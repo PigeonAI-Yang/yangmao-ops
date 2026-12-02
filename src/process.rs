@@ -2,15 +2,22 @@
 mod platform {
     use anyhow::{ensure, Result};
     use serde_json::{json, Value};
-    use std::{io, os::windows::process::CommandExt, path::PathBuf, process::Command};
+    use std::{
+        ffi::OsStr,
+        io,
+        os::windows::{ffi::OsStrExt, process::CommandExt},
+        path::{Path, PathBuf},
+        process::Command,
+    };
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         System::Threading::{
-            GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-            WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE,
+            CreateProcessW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+            TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            STARTUPINFOW,
         },
     };
 
@@ -104,6 +111,63 @@ mod platform {
     }
     pub fn hidden(cmd: &mut Command) {
         cmd.creation_flags(0x08000000);
+    }
+
+    fn quote(out: &mut Vec<u16>, arg: &OsStr) {
+        const QUOTE: u16 = b'"' as u16;
+        const SLASH: u16 = b'\\' as u16;
+        out.push(QUOTE);
+        let mut slashes = 0;
+        for ch in arg.encode_wide() {
+            if ch == SLASH {
+                slashes += 1;
+                continue;
+            }
+            let n = if ch == QUOTE {
+                slashes * 2 + 1
+            } else {
+                slashes
+            };
+            out.extend(std::iter::repeat_n(SLASH, n));
+            out.push(ch);
+            slashes = 0;
+        }
+        out.extend(std::iter::repeat_n(SLASH, slashes * 2));
+        out.push(QUOTE);
+    }
+    // The monitor must not retain an automation's output pipe after the launcher exits.
+    pub fn detached(exe: &Path, args: &[&OsStr]) -> Result<u32> {
+        let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let mut cmd = Vec::new();
+        quote(&mut cmd, exe.as_os_str());
+        for arg in args {
+            cmd.push(b' ' as u16);
+            quote(&mut cmd, arg);
+        }
+        cmd.push(0);
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _process = Handle(info.hProcess);
+        let _thread = Handle(info.hThread);
+        Ok(info.dwProcessId)
     }
 }
 

@@ -1,0 +1,11 @@
+import io, hashlib, re
+live = io.open(r"J:\PigeonYang\yangmao-ops\browser-extension\background.js", encoding="utf-8").read()
+print("live len:", len(live), "sha:", hashlib.sha256(live.encode()).hexdigest().upper()[:16])
+man = io.open(r"J:\PigeonYang\yangmao-ops\browser-extension\manifest.json", encoding="utf-8").read()
+print("version:", re.search(r'"version":\s*"([^"]+)"', man).group(1))
+i = live.find('if(phase==="diagnose")')
+print("--- diagnose phase ---")
+print(live[i:i+460])
+i2 = live.find("const diagnostics={candidate_count")
+print("--- diagnostics assembly ---")
+print(live[i2-300:i2+460])

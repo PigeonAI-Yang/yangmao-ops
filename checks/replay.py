@@ -93,11 +93,12 @@ def main():
                     page = context.new_page()
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
-                    page.goto(base)
+                    page.goto(f"{base}/?date={DAY}")
                     expect(page.locator(".metrics strong").nth(0)).to_have_text("499")
                     expect(page.locator(".metrics strong").nth(1)).to_have_text("42")
                     expect(page.locator(".metrics strong").nth(2)).to_have_text("9")
                     expect(page.get_by_text("07:42:08", exact=True)).to_be_visible()
+                    page.screenshot(path=sample / "today.png")
                     with page.expect_popup() as opened:
                         page.locator(".rows li").filter(has_text="Linux DO 福利羊毛").get_by_role("link").click()
                     raw = opened.value
