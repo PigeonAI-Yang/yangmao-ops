@@ -1,0 +1,414 @@
+use anyhow::Result;
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use crate::{connection, invalid, same_host, ApiResult, App};
+
+#[path = "short_post_budget.rs"]
+pub(crate) mod short_post_budget;
+
+pub(crate) const FORUM_W2: &str = "morning_forum_w2";
+pub(crate) const FOLLOW: &str = "relationship_follow";
+
+fn default_request_min_interval_seconds() -> i64 { 8 }
+fn default_request_jitter_max_seconds() -> i64 { 7 }
+fn default_profile_min_gap_seconds() -> i64 { 6 }
+fn default_hourly_x_request_budget() -> usize { 300 }
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Follow {
+    pub daily_limit: usize,
+    pub rolling_hour_limit: usize,
+    pub empty_discovery_min_seconds: i64,
+    pub empty_discovery_max_seconds: i64,
+    #[serde(default)]
+    pub action_pacing: FollowPacing,
+    #[serde(default = "default_request_min_interval_seconds")]
+    pub request_min_interval_seconds: i64,
+    #[serde(default = "default_request_jitter_max_seconds")]
+    pub request_jitter_max_seconds: i64,
+    #[serde(default = "default_profile_min_gap_seconds")]
+    pub profile_min_gap_seconds: i64,
+    #[serde(default = "default_hourly_x_request_budget")]
+    pub hourly_x_request_budget: usize,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FollowPacing {
+    pub group_min: i64,
+    pub group_max: i64,
+    pub between_actions_min_seconds: i64,
+    pub between_actions_max_seconds: i64,
+    pub between_groups_min_seconds: i64,
+    pub between_groups_max_seconds: i64,
+}
+
+impl Default for FollowPacing {
+    fn default() -> Self {
+        Self {group_min:4,group_max:6,between_actions_min_seconds:18,between_actions_max_seconds:45,
+            between_groups_min_seconds:90,between_groups_max_seconds:240}
+    }
+}
+
+impl FollowPacing {
+    fn valid(&self) -> bool {
+        fn ordered(low:i64, high:i64, ceiling:i64)->bool {
+            (1..=ceiling).contains(&low) && (low..=ceiling).contains(&high)
+        }
+        ordered(self.group_min,self.group_max,12)
+            && ordered(self.between_actions_min_seconds,self.between_actions_max_seconds,Follow::MAX_WAIT_SECONDS)
+            && ordered(self.between_groups_min_seconds,self.between_groups_max_seconds,Follow::MAX_WAIT_SECONDS)
+    }
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self {
+            daily_limit: 300,
+            rolling_hour_limit: 12,
+            empty_discovery_min_seconds: 55,
+            empty_discovery_max_seconds: 90,
+            action_pacing: FollowPacing::default(),
+            request_min_interval_seconds: default_request_min_interval_seconds(),
+            request_jitter_max_seconds: default_request_jitter_max_seconds(),
+            profile_min_gap_seconds: default_profile_min_gap_seconds(),
+            hourly_x_request_budget: default_hourly_x_request_budget(),
+        }
+    }
+}
+
+impl Follow {
+    const MAX_WAIT_SECONDS: i64 = 86_400;
+
+    fn ranges() -> Value {
+        let ceiling = Self::default();
+        json!({"daily_limit":[1,ceiling.daily_limit],"rolling_hour_limit":[1,ceiling.rolling_hour_limit],
+            "empty_discovery_min_seconds":[1,Self::MAX_WAIT_SECONDS],"empty_discovery_max_seconds":[1,Self::MAX_WAIT_SECONDS],
+            "action_pacing":{"group_min":[1,12],"group_max":[1,12],
+                "between_actions_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_actions_max_seconds":[1,Self::MAX_WAIT_SECONDS],
+                "between_groups_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_groups_max_seconds":[1,Self::MAX_WAIT_SECONDS]},
+            "request_min_interval_seconds":[1,60],"request_jitter_max_seconds":[0,60],
+            "profile_min_gap_seconds":[1,120],"hourly_x_request_budget":[1,300]})
+    }
+
+    fn valid(&self) -> bool {
+        let ceiling = Self::default();
+        (1..=ceiling.daily_limit).contains(&self.daily_limit)
+            && (1..=ceiling.rolling_hour_limit.min(self.daily_limit)).contains(&self.rolling_hour_limit)
+            && (1..=Self::MAX_WAIT_SECONDS).contains(&self.empty_discovery_min_seconds)
+            && (self.empty_discovery_min_seconds..=Self::MAX_WAIT_SECONDS).contains(&self.empty_discovery_max_seconds)
+            && self.action_pacing.valid()
+            && (1..=60).contains(&self.request_min_interval_seconds)
+            && (0..=60).contains(&self.request_jitter_max_seconds)
+            && (1..=120).contains(&self.profile_min_gap_seconds)
+            && (1..=300).contains(&self.hourly_x_request_budget)
+    }
+
+    pub(crate) fn valid_recorded_wait(seconds: i64) -> bool {
+        (1..=Self::MAX_WAIT_SECONDS).contains(&seconds)
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForumW2 {
+    pub request_interval_seconds: u64,
+    pub reddit_topic_limit: u64,
+    pub forum_page_limit: u64,
+    pub forum_topic_limit: u64,
+}
+
+impl Default for ForumW2 {
+    fn default() -> Self {
+        Self {
+            request_interval_seconds: 4,
+            reddit_topic_limit: 3,
+            forum_page_limit: 96,
+            forum_topic_limit: 140,
+        }
+    }
+}
+
+impl ForumW2 {
+    fn valid(&self) -> bool {
+        (4..=60).contains(&self.request_interval_seconds)
+            && (1..=3).contains(&self.reddit_topic_limit)
+            && (1..=96).contains(&self.forum_page_limit)
+            && (1..=140).contains(&self.forum_topic_limit)
+    }
+}
+
+pub(crate) fn schema(c: &Connection) -> Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS task_parameter_versions(
+        task TEXT NOT NULL, version INTEGER NOT NULL, saved_at TEXT NOT NULL, actor TEXT NOT NULL,
+        reason TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task,version));
+        CREATE TABLE IF NOT EXISTS task_parameter_freezes(
+        task TEXT NOT NULL, slot_day TEXT NOT NULL, version INTEGER NOT NULL, frozen_at TEXT NOT NULL,
+        body TEXT NOT NULL, PRIMARY KEY(task,slot_day));")?;
+    short_post_budget::schema(c)
+}
+
+type Version = (i64, String, String, String, String);
+
+fn current(c: &Connection, task: &str) -> rusqlite::Result<Option<Version>> {
+    c.query_row(
+        "SELECT version,saved_at,actor,reason,body FROM task_parameter_versions
+        WHERE task=?1 ORDER BY version DESC LIMIT 1",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .optional()
+}
+
+pub(crate) fn follow(c: &Connection) -> rusqlite::Result<(i64, Follow)> {
+    let Some((version, _, _, _, body)) = current(c, FOLLOW)? else {
+        return Ok((0, Follow::default()));
+    };
+    Ok((version, decode_follow(&body)?))
+}
+
+pub(crate) fn follow_at_version(c: &Connection, version: i64) -> rusqlite::Result<Follow> {
+    if version == 0 {
+        return Ok(Follow::default());
+    }
+    let body: String = c.query_row(
+        "SELECT body FROM task_parameter_versions WHERE task=?1 AND version=?2",
+        params![FOLLOW, version], |r| r.get(0),
+    )?;
+    decode_follow(&body)
+}
+
+fn decode_follow(body: &str) -> rusqlite::Result<Follow> {
+    let value: Follow = serde_json::from_str(body).map_err(|error|
+        rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,Box::new(error)))?;
+    if !value.valid() {
+        return Err(rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData,"已保存的关注运行参数无效"))));
+    }
+    Ok(value)
+}
+
+pub(crate) fn freeze_forum_w2(c: &Connection, day: &str) -> Result<()> {
+    let (version, body) = match current(c, FORUM_W2)? {
+        Some(v) => (v.0, v.4),
+        None => (0, serde_json::to_string(&ForumW2::default())?),
+    };
+    c.execute(
+        "INSERT OR IGNORE INTO task_parameter_freezes VALUES (?1,?2,?3,?4,?5)",
+        params![
+            FORUM_W2,
+            day,
+            version,
+            chrono::Utc::now().to_rfc3339(),
+            body
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn for_day(c: &Connection, day: &str) -> Result<(i64, ForumW2)> {
+    let (version, body): (i64, String) = c.query_row(
+        "SELECT version,body FROM task_parameter_freezes
+        WHERE task=?1 AND slot_day=?2",
+        params![FORUM_W2, day],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((version, serde_json::from_str(&body)?))
+}
+
+fn show(c: &Connection, task: &str) -> Result<Value> {
+    let (defaults, limits, takes_effect, owner) = if task == short_post_budget::TASK {
+        (
+            json!(short_post_budget::Limits::default()),
+            short_post_budget::Limits::ranges(),
+            "next_submit_intent",
+            "统筹",
+        )
+    } else if task == FOLLOW {
+        (
+            json!(Follow::default()),
+            Follow::ranges(),
+            "next_follow_batch",
+            "采集",
+        )
+    } else {
+        (
+            json!(ForumW2::default()),
+            json!({"request_interval_seconds":[4,60],"reddit_topic_limit":[1,3],
+            "forum_page_limit":[1,96],"forum_topic_limit":[1,140]}),
+            "next_unfrozen_slot",
+            "采集",
+        )
+    };
+    let parameter = |v: Version| -> Result<Value> {
+        Ok(
+            json!({"version":v.0,"saved_at":v.1,"actor":v.2,"reason":v.3,
+            "parameters":serde_json::from_str::<Value>(&v.4)?}),
+        )
+    };
+    let latest = current(c, task)?
+        .map(parameter)
+        .transpose()?
+        .unwrap_or_else(|| json!({"version":0,"parameters":defaults}));
+    let mut q = c.prepare(
+        "SELECT version,saved_at,actor,reason,body FROM task_parameter_versions
+        WHERE task=?1 ORDER BY version DESC LIMIT 30",
+    )?;
+    let rows = q.query_map([task], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+    let mut history = vec![];
+    for row in rows {
+        history.push(parameter(row?)?);
+    }
+    let mut shown = json!({"task":task,"latest":latest,"defaults":defaults,"history":history,
+        "takes_effect":takes_effect,"owner":owner,"limits":limits});
+    if task == short_post_budget::TASK {
+        shown["budget"] = short_post_budget::overview(c, chrono::Utc::now())?;
+    }
+    Ok(shown)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Action {
+    Save {
+        expected_version: i64,
+        actor: String,
+        reason: String,
+        parameters: Value,
+    },
+    RestoreDefaults {
+        expected_version: i64,
+        actor: String,
+        reason: String,
+    },
+}
+
+fn known(task: &str) -> ApiResult<()> {
+    if !matches!(task, FORUM_W2 | short_post_budget::TASK | FOLLOW) {
+        return Err(invalid(StatusCode::NOT_FOUND, "该任务尚未接入运行参数"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn get(
+    State(app): State<Arc<App>>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &headers)?;
+    known(&task)?;
+    Ok(Json(show(&connection(&app.db)?, &task)?))
+}
+
+pub(crate) async fn put(
+    State(app): State<Arc<App>>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+    Json(action): Json<Action>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &headers)?;
+    known(&task)?;
+    let (version, actor, reason, input) = match action {
+        Action::Save {
+            expected_version,
+            actor,
+            reason,
+            parameters,
+        } => (expected_version, actor, reason, Some(parameters)),
+        Action::RestoreDefaults {
+            expected_version,
+            actor,
+            reason,
+        } => (expected_version, actor, reason, None),
+    };
+    let bad = || {
+        invalid(
+            StatusCode::BAD_REQUEST,
+            "填写实际办理人、变更原因与范围内的参数",
+        )
+    };
+    let actor = actor.trim();
+    let reason = reason.trim();
+    if actor.is_empty()
+        || actor.chars().count() > 80
+        || reason.is_empty()
+        || reason.chars().count() > 400
+        || actor.contains(['\n', '\r'])
+    {
+        return Err(bad());
+    }
+    let mut c = connection(&app.db)?;
+    let body = if task == short_post_budget::TASK {
+        let value: short_post_budget::Limits = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(bad());
+        }
+        serde_json::to_string(&value)
+    } else if task == FOLLOW {
+        let keep_pacing=input.as_ref().is_some_and(|raw|raw.get("action_pacing").is_none());
+        let mut value: Follow = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if keep_pacing {
+            value.action_pacing=follow(&c).map_err(anyhow::Error::from)?.1.action_pacing;
+        }
+        if !value.valid() {
+            return Err(invalid(StatusCode::BAD_REQUEST,
+                "关注日额度须在 1–300，小时额度须在 1–12 且不超过日额度；分组人数须在 1–12，等待须在 1–86400 秒，所有范围上下限须有序"));
+        }
+        serde_json::to_string(&value)
+    } else {
+        let value: ForumW2 = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(bad());
+        }
+        serde_json::to_string(&value)
+    }
+    .map_err(anyhow::Error::from)?;
+
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(anyhow::Error::from)?;
+    let prev = current(&tx, &task).map_err(anyhow::Error::from)?.map(|v| v.0).unwrap_or(0);
+    if version != prev {
+        return Err(invalid(
+            StatusCode::CONFLICT,
+            "运行参数已更新，请刷新后再保存",
+        ));
+    }
+    tx.execute(
+        "INSERT INTO task_parameter_versions VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            task,
+            prev + 1,
+            chrono::Utc::now().to_rfc3339(),
+            actor,
+            reason,
+            body
+        ],
+    )
+    .map_err(anyhow::Error::from)?;
+    tx.commit().map_err(anyhow::Error::from)?;
+    Ok(Json(show(&c, &task)?))
+}

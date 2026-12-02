@@ -1,0 +1,406 @@
+const nightReviewJobs = new Set();
+let unfollowDispatchBusy=false;
+const nightLane = "x-unfollow";
+
+function nightProfileRequest(raw, expected){
+  try{
+    const url=new URL(raw);
+    if(!["https://x.com","https://api.x.com"].includes(url.origin) ||
+       !/^\/(?:i\/api\/)?graphql\/[A-Za-z0-9_-]+\/UserByScreenName$/.test(url.pathname))return false;
+    const args=JSON.parse(url.searchParams.get("variables"));
+    return typeof args?.screen_name==="string"&&args.screen_name.toLowerCase()===expected.target;
+  }catch{return false;}
+}
+
+function nightProfileSignal(raw,expected,observed_at){
+  if(typeof raw!=="string"||raw.length>262144)return null;
+  try{
+    const user=JSON.parse(raw)?.data?.user?.result;
+    const names=[user?.core?.screen_name,user?.legacy?.screen_name].filter(n=>typeof n==="string");
+    if(!names.length||names.some(n=>n.toLowerCase()!==expected.target)||user.rest_id!==expected.uid)return null;
+    const values=[user.relationship_perspectives?.followed_by,user.legacy?.followed_by]
+      .filter(v=>typeof v==="boolean");
+    if(!values.length||values.some(v=>v!==values[0]))return null;
+    return {uid:expected.uid,followed_by:values[0],observed_at};
+  }catch{return null;}
+}
+
+function nightRequestTiming(headers,now){
+  const at=Date.parse(now);
+  const field=(key,relative)=>{
+    if(!headers||typeof headers!=="object")return {state:"not_collected"};
+    const value=Object.entries(headers).find(([name])=>name.toLowerCase()===key)?.[1];
+    if(typeof value!=="string"||!value.trim())return {state:"not_seen"};
+    const raw=value.trim();
+    const when=/^\d{1,12}$/.test(raw)?Number(raw)*1000+(relative?at:0):Date.parse(raw);
+    return Number.isFinite(when)&&when>=at&&when<=at+30*86400000?
+      {state:"observed",time:new Date(when).toISOString()}:{state:"unconfirmed"};
+  };
+  return {request_type:"page_api",observed_at:now,retry_after:field("retry-after",true),reset:field("x-rate-limit-reset",false)};
+}
+
+async function nightWatch(tabId,ctx){
+  const debug={tabId}, requests=new Map();
+  const cmd=(method,p)=>chrome.debugger.sendCommand(debug,method,p);
+  let attached=false,closed=false,started=Infinity,frame=null;
+  const reads=[];
+  const denied=[];
+  const event=(src,name,p)=>{
+    if(closed||src.tabId!==tabId)return;
+    if(name==="Network.requestWillBeSent"){
+      // Redirects reuse request IDs. Re-evaluate the exact normal profile request.
+      requests.delete(p.requestId);
+      if(p.frameId===frame&&p.wallTime>=started/1000&&nightProfileRequest(p.request?.url,ctx)&&requests.size<12)
+        requests.set(p.requestId,{loader:p.loaderId,cached:false,ready:false});
+      return;
+    }
+    const e=requests.get(p.requestId);
+    if(!e)return;
+    if(name==="Network.requestServedFromCache")e.cached=true;
+    if(name==="Network.responseReceived"){
+      const r=p.response;
+      if(p.frameId!==frame||p.loaderId!==e.loader||!nightProfileRequest(r?.url,ctx))return;
+      if([401,403,429].includes(r.status)){
+        const observed_at=new Date().toISOString();
+        denied.push({loader:e.loader,http_status:r.status,observed_at,network:nightRequestTiming(r.headers,observed_at)});
+        requests.delete(p.requestId);
+      }else if(r.status===200&&!r.fromDiskCache&&!r.fromServiceWorker&&!r.fromPrefetchCache&&!e.cached)
+        e.ready=true;
+    }
+    if(name==="Network.loadingFailed")requests.delete(p.requestId);
+    if(name==="Network.loadingFinished"){
+      requests.delete(p.requestId);
+      if(!e.ready||e.cached||p.encodedDataLength>262144||reads.length>=12)return;
+      const at=new Date().toISOString();
+      reads.push({loader:e.loader,value:cmd("Network.getResponseBody",{requestId:p.requestId})
+        .then(r=>r.base64Encoded?null:nightProfileSignal(r.body,ctx,at)).catch(()=>null)});
+    }
+  };
+  const close=async()=>{
+    closed=true;
+    chrome.debugger.onEvent.removeListener(event);
+    if(attached)await chrome.debugger.detach(debug).catch(()=>{});
+  };
+  try{
+    await chrome.debugger.attach(debug,"1.3"); attached=true;
+    frame=(await cmd("Page.getFrameTree"))?.frameTree?.frame?.id;
+    if(!frame){await close();return null;}
+    chrome.debugger.onEvent.addListener(event);
+    await cmd("Network.enable",{maxTotalBufferSize:524288,maxResourceBufferSize:262144});
+  }catch{await close();return null;}
+  return {
+    start:()=>{started=Date.now();}, close,
+    current:async()=>{
+      const top=(await cmd("Page.getFrameTree").catch(()=>null))?.frameTree?.frame;
+      if(!top||top.id!==frame||followProfileRoute(top.url)!==ctx.profile_url)return {};
+      const values=await Promise.race([
+        Promise.all(reads.filter(e=>e.loader===top.loaderId).map(e=>e.value)),
+        waiting(750).then(()=>[])
+      ]);
+      const signals=values.filter(Boolean);
+      return {
+        signal:signals.length&&signals.every(s=>s.followed_by===signals[0].followed_by)?signals[0]:null,
+        stop:denied.find(e=>e.loader===top.loaderId)||null
+      };
+    }
+  };
+}
+
+async function nightPage(h,ctx,stage,expires){
+  const b=h.binding, tab=await chrome.tabs.get(b.tab_id).catch(()=>null);
+  if(!tab||tab.incognito||tab.windowId!==b.window_id||tab.pinned||tab.pendingUrl||!tab.url||
+     !tab.url.startsWith("https://x.com/")||b.navigationConflict)return {result:{status:"loading"}};
+  const matching=followProfileRoute(tab.url)===ctx.profile_url;
+  if(b.document_id&&(!matching||!sameFollowTab(h,await h.ledger.verifyMine(tab.id))))
+    return {result:{status:"document_unconfirmed"}};
+  if(b.document_id){
+    const [top]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},injectImmediately:true,
+      func:href=>window===window.top&&location.href===href,args:[tab.url]}).catch(()=>[]);
+    if(top?.documentId!==b.document_id||top.result!==true)return {result:{status:"document_unconfirmed"}};
+  }
+  const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
+  if(stage&&!b.document_id)return {result:{status:"document_unconfirmed"}};
+  const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
+    func:relationFollowRead,args:[ctx,null,{stage:stage||null,expires:expires||null}]}).catch(()=>[]);
+  if(entry?.frameId!==0||typeof entry.documentId!=="string"||
+     b.document_id&&entry.documentId!==b.document_id)return {result:{status:"document_unconfirmed"}};
+  if(!b.document_id&&matching){
+    const [origin]=await chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[entry.documentId]},
+      func:href=>window===window.top&&location.href===href,args:[tab.url]}).catch(()=>[]);
+    const live=await chrome.tabs.get(tab.id).catch(()=>null);
+    if(origin?.documentId!==entry.documentId||origin.result!==true||live?.url!==tab.url||
+       !await followOpeningReservation(h,live,ctx))return {result:{status:"document_unconfirmed"}};
+    await h.ledger.annotate(tab.id,{url:tab.url,document_id:entry.documentId});
+    b.document_id=entry.documentId;
+    await saveFollowTab(h);
+  }
+  return {result:entry.result,entry};
+}
+
+function nightStop(tabId,result){
+  const seen=stops.get(tabId);
+  if(seen?.reason&&seen.network?.request_type==="document")
+    return {reason:seen.reason,stop_evidence:{...followRequestEvidence(seen),
+      ...(result?.stop===seen.reason&&result?.stop_notice?{visible_notice:result.stop_notice}:{})}};
+  if(result?.stop)
+    return {reason:result.stop,stop_evidence:result.stop_notice?{visible_notice:result.stop_notice}:{}};
+  return null;
+}
+
+async function nightTrackLimited(caseKey,stop){
+  const receipt={status:"profile_request_stopped",operation:"UserByScreenName",http_status:stop.http_status,
+    observed_at:stop.observed_at,network:stop.network};
+  await chrome.storage.local.set({["ym_unfollow_limited:"+caseKey]:receipt}).catch(()=>{});
+  return receipt;
+}
+
+function nightEvidence(h,seen,signal=null){
+  const {status,badge,...browser}=seen.result;
+  return {browser:{...browser,tab_id:h.binding.tab_id,document_id:seen.entry.documentId},
+    badge,profile_signal:signal};
+}
+
+async function nightReviewCommand(message,sender,run){
+  if(engine()!=="chrome"||!/^\d{4}-\d{2}-\d{2}$/.test(message.day)||
+     !Number.isSafeInteger(message.id)||message.id<1||typeof message.actor!=="string"||
+     !message.actor.trim()||message.actor.length>64||!sender.tab||!Number.isSafeInteger(sender.tab.windowId)||
+     !["night_review","night_execute"].includes(message.command))throw Error("请选择日常 Chrome 中已领取的原取关单");
+  const automatic=Boolean(run);
+  const execute=automatic||message.command==="night_execute";
+  const call=(action,extra={})=>relationFollowCall(message,action,extra);
+  const ctx=run?.job||await call(execute?"night_execution_context":"night_review_context");
+  if(!["awaiting_browser_observation","reconciliation_only","ready_to_open_confirmation"].includes(ctx.status))return ctx;
+  if(ctx.review!==true||ctx.account!=="@ymtuanlive"||!/^[a-z0-9_]{1,15}$/.test(ctx.target)||
+    !/^[1-9]\d{0,23}$/.test(ctx.uid)||ctx.profile_url!=="https://x.com/"+ctx.target)return {status:"profile_unconfirmed"};
+  if(execute&&!automatic&&ctx.status!=="ready_to_open_confirmation")return ctx;
+
+  const key=message.day+":"+message.id, holdKey="ym_unfollow_limited:"+key;
+  const reconciling=ctx.status==="reconciliation_only";
+  const limited=(await chrome.storage.local.get(holdKey))[holdKey];
+  let close=false, why="awaiting_operation", intentAttempted=false, watch=null;
+  let h=await loadFollowTab(key,sender.tab.windowId,ctx,nightLane);
+  if(h?.blocked)return {status:h.blocked};
+  if(!h&&(reconciling||execute&&!automatic))return {status:"original_document_unconfirmed"};
+  if(!h&&limited)return limited;
+  if(!h)h=await openFollowTab(key,sender.tab.windowId,ctx.profile_url,nightLane);
+  if(run)run.handle=h;
+  const b=h.binding, tabId=b.tab_id;
+  try{
+    if(!h.referenced||!b.ledger_opened_at)return {status:"tab_ownership_unconfirmed"};
+    const expectedDoc=execute&&!automatic?ctx.browser:reconciling?ctx.original_browser:null;
+    if(expectedDoc&&(expectedDoc.tab_id!==tabId||expectedDoc.document_id!==b.document_id))
+      return {status:"original_document_unconfirmed"};
+    let signal=null, seen=null;
+    const report=async evidence=>{
+      why="access_stop";
+      if(run){run.stop=evidence;return {status:"access_stop"};}
+      return await call("night_review_stop",evidence);
+    };
+    const writeStop=()=>[stops.get(tabId),...(stops.get(tabId)?.narrow||[])].find(e=>
+      e?.network?.request_type==="page_api"&&["DestroyFriendship","DeleteFriendship","Unfollow","FriendshipsDestroy"]
+        .includes(followOperation(e)))||null;
+    const read=async(stage,expires)=>{
+      if(nightStop(tabId,null))return {result:{status:"blocked_before_next_step"}};
+      return nightPage(h,ctx,stage,expires);
+    };
+    if((!execute||automatic)&&!reconciling&&h.blankReady){
+      stops.set(tabId,null);
+      watch=await nightWatch(tabId,ctx);
+      if(run){
+        const grant=await run.send("navigate");
+        if(grant?.allowed!==true)return {status:"navigation_not_permitted"};
+      }
+      watch?.start();
+      await navigateFollowTab(h,6000);
+    }
+    const until=Date.now()+9000;
+    do{
+      seen=await read();
+      const pause=nightStop(tabId,seen.result);
+      if(pause)return report(pause);
+      const data=await watch?.current();
+      signal=data?.signal||null;
+      if(data?.stop){
+        // Only this exact page's native profile request. Never reissue it in this case.
+        const result=await nightTrackLimited(key,data.stop);
+        if(run){
+          const {http_status,operation,network}=result;
+          const evidence={http_status,operation,network};
+          run.issues.push(evidence);
+          run.targetRequestStop=evidence;
+          const saved=await run.send("target_request_stop",{evidence}).catch(()=>null);
+          if(saved?.status==="target_request_stop_recorded")run.targetRequestStop=null;
+        }
+        if(seen.result?.status!=="observed"||!seen.result.badge)return result;
+        signal=null;  // The positive on-page badge can still be retained.
+      }
+      if(seen.result?.status==="observed"&&(!watch||signal||data?.stop||seen.result.badge))break;
+      if(["wrong_account","wrong_uid","wrong_page"].includes(seen.result?.status)||execute&&!automatic||reconciling)break;
+      await waiting(400);
+    }while(Date.now()<until);
+    if(seen?.result?.status!=="observed"){
+      close=!execute&&!reconciling;
+      why=seen?.result?.status||"profile_unconfirmed";return {status:why};
+    }
+    // Bind the read after the asynchronous response and prevent mixing documents.
+    seen=await read();
+    const pause=nightStop(tabId,seen.result);
+    if(pause)return report(pause);
+    if(seen.result?.status!=="observed"||seen.entry?.documentId!==b.document_id)
+      return {status:"profile_unconfirmed"};
+    if(!execute){
+      const r=await call("observe_night_review",{night_read:nightEvidence(h,seen,reconciling?null:signal)});
+      close=r.status==="confirmed"||!reconciling&&
+        !(r.viewer_relationship==="following"&&r.followback==="explicitly_not_seen");
+      why=r.status;
+      return r;
+    }
+    let proofEnd=ctx.evidence_valid_until;
+    if(run){
+      const observation=await run.send("observe",{night_read:nightEvidence(h,seen,signal)});
+      if(observation.viewer_relationship==="not_following")return {status:"already_not_following"};
+      if(observation.followback==="confirmed")return {status:"followback_confirmed"};
+      if(observation.followback!=="explicitly_not_seen")return {status:"followback_unknown"};
+      proofEnd=new Date(Date.parse(observation.profile_signal_at)+120000).toISOString();
+    }
+    if(limited||seen.result.badge||seen.result.viewer_relationship!=="following"||
+       (!automatic&&Date.now()>=Date.parse(ctx.evidence_valid_until)))return {status:"relation_changed_before_action"};
+    seen=await read("plan",proofEnd);
+    const planStop=nightStop(tabId,seen.result);
+    if(planStop)return report(planStop);
+    if(seen.result?.status!=="observed")return {status:seen.result?.status||"unfollow_control_unconfirmed"};
+    // The platform opener might act directly on a future UI; journal before
+    // touching either native control. A lost response never permits a replay.
+    const pacing=await YangmaoXRequestPacer.consume("unfollow_click",ctx.request_pacing||undefined,
+      {profile:ctx.profile_url},Date.parse(proofEnd));
+    if(!pacing||writeStop())return {status:"not_submitted",reason:"pacing_or_access_wait"};
+    const pacedStop=nightStop(tabId);
+    if(pacedStop)return report(pacedStop);
+    why="pending_reconciliation";
+    intentAttempted=true;
+    let permit;
+    try {
+      const browser_evidence=nightEvidence(h,seen).browser;
+      permit=run?await run.send("begin",{browser_evidence}):
+        await call("begin_chrome_unfollow",{approved_observed_at:ctx.observed_at,browser_evidence});
+    }catch(error) {
+      // Only an explicit rejection on the original loopback endpoint is a
+      // known refusal. A timeout/network failure may have committed an intent.
+      if([400,401,403,409].includes(error?.workbenchStatus))
+        return {status:"not_submitted",reason:"intent_rejected",detail:error.message};
+      return {status:"pending_reconciliation",reason:"intent_response_unknown"};
+    }
+    if(permit.status!==(automatic?"chrome_unfollow_round":"chrome_unfollow_once"))return permit;
+    const handoff=permit.execution_handoff;
+    if(handoff?.intent_id!==message.id||handoff.uid!==ctx.uid||handoff.account!==ctx.account||
+      handoff.target!==ctx.target||handoff.browser?.tab_id!==tabId||handoff.browser?.document_id!==b.document_id||
+      !Number.isFinite(Date.parse(handoff.evidence_valid_until)))return {status:"pending_reconciliation"};
+    const expires=handoff.evidence_valid_until;
+    await read("open",expires);
+    let dispatch="not_dispatched", sheetSeen=false;
+    do{
+      const checked=await read("confirmation",expires);
+      const stop=nightStop(tabId,checked.result);
+      if(stop)return report(stop);
+      if(writeStop())break;
+      if(checked.result?.status==="observed"){
+        sheetSeen=true;
+        const browser_evidence=nightEvidence(h,checked).browser;
+        const grant=run?await run.send("confirm",{browser_evidence}):
+          await call("confirm_chrome_unfollow",{browser_evidence});
+        if(grant?.status!=="confirmation_allowed"||grant.intent_id!==message.id||writeStop())break;
+        // Do not loop over submit. This call can have acted even if its reply is lost.
+        const confirmation=await read("submit",expires);
+        dispatch=confirmation.result?.status==="confirmed_once"?"acknowledged":
+          confirmation.result?.status==="document_unconfirmed"?"unknown":"not_dispatched";
+        break;
+      }
+      if(checked.result?.status==="relation_changed_before_action")break;
+      seen=await read();
+      if(seen.result?.viewer_relationship==="not_following")break;
+      await waiting(300);
+    }while(Date.now()<Date.parse(expires));
+    const verifyUntil=Date.now()+3300;
+    do{
+      seen=await read();
+      const stop=nightStop(tabId,seen.result);
+      if(stop)return report(stop);
+      if(seen.result?.status==="observed"&&seen.result.viewer_relationship==="not_following"){
+        const night_read=nightEvidence(h,seen);
+        const r=run?await run.send("readback",{night_read}):await call("observe_night_review",{night_read});
+        close=r.status==="confirmed"; why=r.status; return r;
+      }
+      await waiting(350);
+    }while(Date.now()<verifyUntil);
+    return {status:"pending_reconciliation",confirmation_observed:sheetSeen,confirm_dispatch:dispatch};
+  }catch(error){
+    if(intentAttempted)return {status:"pending_reconciliation",reason:"intent_or_readback_unknown"};
+    throw error;
+  }finally{
+    if(watch)await watch.close();
+    if(run&&intentAttempted){
+      const observed=stops.get(tabId);
+      const writeIssue=[observed,...(observed?.narrow||[])].find(e=>e?.network?.request_type==="page_api"&&
+        ["DestroyFriendship","DeleteFriendship","Unfollow","FriendshipsDestroy"].includes(followOperation(e)));
+      if(writeIssue)run.issues.push(followRequestEvidence(writeIssue));
+    }
+    if(!run)await finishFollowTab(h,close,why).catch(()=>null);
+  }
+}
+
+
+async function pollScheduledUnfollow(){
+  if(unfollowDispatchBusy||reloading||engine()!=="chrome")return;
+  unfollowDispatchBusy=true;
+  let run=null,key=null;
+  let reason="handler_interrupted",detail=null;
+  try{
+    const token=await pairingToken();
+    if(!token)return;
+    const window=await chrome.windows.getLastFocused({windowTypes:["normal"]}).catch(()=>null);
+    if(window?.incognito||!Number.isSafeInteger(window?.id)||window.id<0)return;
+    const call=async (action,fields={})=>{
+      const response=await fetch(ORIGIN+"/api/relationship-unfollow-dispatch",{method:"POST",cache:"no-store",signal:AbortSignal.timeout(8000),
+        headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
+        body:JSON.stringify({action,...fields})});
+      const result=await response.json();
+      if(!response.ok){
+        const error=Error(result?.error||"原取关班未受理");
+        if(typeof result?.error==="string")error.workbenchStatus=response.status;
+        throw error;
+      }
+      return result;
+    };
+    const job=(await call("next")).job;
+    if(!job||!Number.isSafeInteger(job.task)||job.task<1||typeof job.day!=="string"||
+      !/^[0-9a-f]{48}$/.test(job.lease))return;
+    run={job,issues:[],stop:null,handle:null,
+      send:(action,fields)=>call(action,{task:job.task,lease:job.lease,...fields})};
+    const local=job.day+":"+job.task;
+    if(nightReviewJobs.has(local)){reason="case_already_open";return;}
+    key=local;
+    nightReviewJobs.add(key);
+    const v=await nightReviewCommand({day:job.day,id:job.task,actor:"采集",command:"night_execute"},
+      {tab:{windowId:window.id}},run);
+    const mapped={confirmed:"relationship_readback_confirmed",pending_reconciliation:"result_pending",
+      profile_request_stopped:"profile_request_limited",not_submitted:"decision_not_eligible"};
+    reason=mapped[v?.status]||(/^[a-z_]{1,70}$/.test(v?.status||"")?v.status:"result_unconfirmed");
+    detail=v?.detail||v?.reason||null;
+  }catch(error){
+    detail=String(error?.message||error).slice(0,200);
+    if(error?.workbenchStatus)reason="workbench_rejected";
+  }finally{
+    try{
+      if(run){
+        const final=await run.send("finish",{reason,detail,request_issues:run.issues,
+          ...(run.stop?{stop:run.stop}:{}),
+          ...(run.targetRequestStop?{target_request_stop:run.targetRequestStop}:{})}).catch(()=>null);
+        const close=["confirmed","not_submitted","access_stop"].includes(final?.status);
+        await finishFollowTab(run.handle,close,final?reason:"finish_unconfirmed").catch(()=>null);
+      }
+    }finally{
+      if(key)nightReviewJobs.delete(key);
+      unfollowDispatchBusy=false;
+    }
+  }
+}
