@@ -299,7 +299,7 @@ function growthOpeningReadOnly(job,read,args,sortStep){
       (!scan||!scan.viewports&&!scan.advance&&!scan.preview)&&Date.now()<(scan?.deadline||job.threadDeadline);
   }
   return args.mode==="profile"&&!read.result&&!read.recorded&&!read.activity?.steps&&
-    Date.now()<job.profileDeadline;
+    Date.now()<read.profileUntil;
 }
 
 async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
@@ -446,8 +446,8 @@ async function growthTab(job,reader,expected,save,before) {
   if(pacingConfig&&reader!==job.root) pacingConfig.minimum_interval_seconds=Math.max(
     Number(pacingConfig.minimum_interval_seconds)||0,Number(pacingConfig.profile_min_gap_seconds)||0);
   const pacing=await YangmaoXRequestPacer.consume(reader===job.root?"growth_navigation":"growth_profile_navigation",pacingConfig,{
-    profile:reader===job.root?null:reader.url},job.deadline);
-  if(!pacing)return "loading";
+    profile:reader===job.root?null:reader.url},reader.profileUntil??job.deadline);
+  if(!pacing||reader.profileUntil&&Date.now()>=reader.profileUntil)return "loading";
   job.pacingTrace??=[];job.pacingTrace.push(pacing);await save();
   if(!await before()||growthNetworkStop(job))return;
   let navigationFrom=tab;
@@ -458,6 +458,7 @@ async function growthTab(job,reader,expected,save,before) {
       return "wrong_page";
     if(Date.now()>=job.deadline)return "loading";
   }
+  if(reader.profileUntil&&Date.now()>=reader.profileUntil)return "loading";
   reader.navRequested=true;
   await save();
   if(growthNetworkStop(job))return;
@@ -1125,8 +1126,6 @@ async function chromeGrowthCommand(message,sender) {
     await save();
   }
   if(!Array.isArray(job.authors)||job.authors.length>3)return {status:"observation_already_claimed"};
-  job.profileDeadline??=Date.now()+Math.max(44500,job.authors.length*20000);
-  await save();
   const valid=author=>authorPattern.test(author)&&"@"+author!==job.account;
   if(!job.authors.every(valid))throw Error("回执的作者不属于本次资料范围");
   if(!Number.isInteger(job.sampleLimit)||job.sampleLimit<1||job.sampleLimit>40)throw Error("缺本班策略的活动样本上限");
@@ -1139,70 +1138,66 @@ async function chromeGrowthCommand(message,sender) {
     for(const author of pending)job.readers[author].recorded=true;
     await save();
   };
-  while(Date.now()<job.profileDeadline){
+  const pacing=job.requestPacing||await YangmaoXRequestPacer.config();
+  const navigationMs=Math.max(20000,(Math.max(pacing.minimum_interval_seconds,pacing.profile_min_gap_seconds)+
+    pacing.jitter_max_seconds+5)*1000);
+  // A single author keeps its turn through the initial mount and all five scroll
+  // waits. Save its cutoff before opening so a resumed read cannot restart it.
+  const profileReadMs=55000; // 8s initial wait + up to 5 * 6s for new posts, plus probes.
+  for(const author of job.authors){
     if(!await before())return interrupted;
     await record();
-    let authors=job.authors;
-    {
-      const turn=job.profileTurn;
-      if(!turn||Date.now()>=turn.until||job.readers[turn.author]?.result){
-        const last=turn?authors.indexOf(turn.author):-1;
-        const next=authors.slice(last+1).concat(authors.slice(0,last+1)).find(author=>!job.readers[author]?.result);
-        if(!next)break;
-        // One active profile at a time. Let another pending author take a
-        // turn without resetting this reader's own waits or the job deadline.
-        job.profileTurn={author:next,until:Math.min(job.profileDeadline,Date.now()+12000)};
-        await save();
-      }
-      authors=[job.profileTurn.author];
-    }
-    for(const author of authors){
-      let read=job.readers[author];
-      if(!read){
-        const url=profileUrl(author);
-        read=job.readers[author]={tab:null,url};
-        if(job.adoptedProfiles){read.result={state:"original_tab_unconfirmed"};await save();continue;}
-        try { await growthTab(job,read,url,save,before); }
-        catch(error){
-          if(interrupted)return interrupted;
-          if(!read.tab||!read.navRequested)read.result={state:"browser_tab_error"};
-          await save();
-        }
-        if(interrupted)return interrupted;
-      }
-      if(read.result||Date.now()<(read.nextProbeAt||0))continue;
-      const prior=growthNetworkStop(job);
-      if(prior)return finish("stop",prior);
-      if(job.readerWindow&&read.tab&&!await growthSelectReader(job,read)){
-        read.result=read.activity?activityResult(read,false,"document_changed"):{state:"browser_tab_error"};
-        await save();
-        await record();
-        continue;
-      }
-      const args={...expected,mode:"profile",path:"/"+author+"/with_replies",handle:author};
-      read.nextProbeAt=Date.now()+growthRest(750,1050);
-      const result=await growthProbe(job,read,args);
-      if(result.document){read.document=result.document;read.seenUrl=result.seenUrl;}
-      const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
-      if(stop)return finish("stop",stop);
-      if(result.status==="account_mismatch")return finish("stop","wrong_account");
-      if(result.status==="profile"){
-        const blocked=await growthActivity(job,read,args,result,job.sampleLimit,save,before);
-        if(interrupted)return interrupted;
-        if(blocked)return finish("stop",blocked);
-      } else if(growthSettling.has(result.status))read.lastState=result.status;
-      else read.result=read.activity?activityResult(read,false,"document_changed"):{state:result.status};
+    let read=job.readers[author];
+    if(read?.result)continue;
+    if(!read){
+      const url=profileUrl(author);
+      read=job.readers[author]={tab:null,url};
+      if(job.adoptedProfiles){read.result={state:"original_tab_unconfirmed"};await save();continue;}
+      read.profileUntil=Date.now()+navigationMs+profileReadMs;
       await save();
-      if(read.result)await record();
+      try {
+        const opened=await growthTab(job,read,url,save,before);
+        if(opened==="loading"&&!read.navRequested)read.result={state:"loading"};
+      } catch(error){
+        if(!read.tab||!read.navRequested)read.result={state:"browser_tab_error"};
+      }
+      if(interrupted)return interrupted;
+      await save();
     }
-    if(job.authors.every(author=>job.readers[author]?.result))break;
-    await waiting(750);
-  }
-  for(const author of job.authors){
-    const read=job.readers[author]??(job.readers[author]={tab:null,url:profileUrl(author)});
+    read.profileUntil??=Date.now()+profileReadMs;
+    await save();
+    while(!read.result&&Date.now()<read.profileUntil){
+      if(!await before())return interrupted;
+      if(Date.now()>=read.profileUntil)break;
+      if(Date.now()>=(read.nextProbeAt||0)){
+        const prior=growthNetworkStop(job);
+        if(prior)return finish("stop",prior);
+        if(job.readerWindow&&read.tab&&!await growthSelectReader(job,read)){
+          read.result=read.activity?activityResult(read,false,"document_changed"):{state:"browser_tab_error"};
+          break;
+        }
+        const args={...expected,mode:"profile",path:"/"+author+"/with_replies",handle:author};
+        read.nextProbeAt=Date.now()+growthRest(750,1050);
+        const result=await growthProbe(job,read,args);
+        if(result.document){read.document=result.document;read.seenUrl=result.seenUrl;}
+        const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
+        if(stop)return finish("stop",stop);
+        if(result.status==="account_mismatch")return finish("stop","wrong_account");
+        if(result.status==="profile"){
+          const blocked=await growthActivity(job,read,args,result,job.sampleLimit,save,
+            async()=>Date.now()<read.profileUntil&&await before()&&Date.now()<read.profileUntil);
+          if(interrupted)return interrupted;
+          if(blocked)return finish("stop",blocked);
+        } else if(growthSettling.has(result.status))read.lastState=result.status;
+        else read.result=read.activity?activityResult(read,false,"document_changed"):{state:result.status};
+        await save();
+      }
+      if(!read.result&&Date.now()<read.profileUntil)await waiting(Math.min(750,read.profileUntil-Date.now()));
+    }
     read.result??=read.activity?activityResult(read,false,"deadline"):{state:read.lastState||"response_incomplete"};
+    await save();
+    await record();
   }
-  await save();
   if(!await before())return interrupted;
   return finish("complete");
 }
