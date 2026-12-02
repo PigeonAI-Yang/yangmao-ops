@@ -1,0 +1,181 @@
+/* X 短帖批量队列面板 · 与浅色外壳同一套 token */
+
+.short-queue {
+  margin-bottom: 8px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.sq-tablewrap {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sq-pagenav {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding-top: 8px;
+  margin-top: 6px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 13px;
+  color: var(--dim);
+}
+
+.sq-pagenav button {
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 9px;
+  padding: 4px 12px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.sq-pagenav button:hover:not(:disabled) {
+  background: #f3f7fd;
+  border-color: #b9cce7;
+}
+
+.sq-pagenav button:disabled {
+  color: #a5a5a8;
+  cursor: default;
+}
+
+.short-queue h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.short-queue h2 small {
+  font-weight: 400;
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.sq-filters {
+  margin: 8px 0 4px;
+}
+
+.sq-filters button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sq-table {
+  margin-top: 8px;
+}
+
+.sq-table th {
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sq-title {
+  min-width: 240px;
+}
+
+.sq-title small {
+  font-weight: 400;
+}
+
+.sq-detail {
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+
+.sq-status {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  font-size: 12px;
+  white-space: nowrap;
+  width: max-content;
+}
+
+.sq-status--good {
+  background: var(--good-bg);
+  color: var(--good-fg);
+  border-color: transparent;
+}
+
+.sq-status--bad {
+  background: var(--bad-bg);
+  color: var(--bad-fg);
+  border-color: transparent;
+}
+
+.sq-status--wait {
+  background: var(--wait-bg);
+  color: var(--wait-fg);
+  border-color: transparent;
+}
+
+.sq-status--info {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+
+.sq-status--neutral {
+  color: var(--dim);
+}
+
+.sq-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+
+.sq-actions {
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.sq-actions a {
+  display: block;
+  padding: 1px 0;
+}
+
+.sq-row--authorized_elapsed td {
+  background: color-mix(in srgb, var(--bad-bg) 30%, transparent);
+}
+
+@media (max-width: 900px) {
+  .sq-table,
+  .sq-table thead,
+  .sq-table tbody,
+  .sq-table tr,
+  .sq-table td,
+  .sq-table th {
+    display: block;
+  }
+
+  .sq-table thead {
+    display: none;
+  }
+
+  .sq-table td {
+    border: 0;
+    padding: 2px 0;
+  }
+
+  .sq-table tr {
+    border-bottom: 1px solid var(--line-soft);
+    padding: 8px 0;
+  }
+}

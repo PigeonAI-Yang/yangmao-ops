@@ -1,0 +1,5 @@
+exe = open("target/writeoff-20261202/build/release/yangmao-ops.exe","rb").read()
+print("intent_at=NULL in UPDATE:", exe.count("receipt=NULL,intent_at=NULL".encode()))
+print("writeoff kind string:", exe.count("kind='writeoff'".encode()))
+src = open("target/writeoff-20261202/src/extension_jobs.rs", encoding="utf8").read()
+print("source has the fix:", "receipt=NULL,intent_at=NULL" in src)

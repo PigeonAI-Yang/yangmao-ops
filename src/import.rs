@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn optional(path: &Path) -> Result<Option<String>> {
+pub(crate) fn optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(s) => Ok(Some(s.trim_start_matches('\u{feff}').to_owned())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -23,12 +23,12 @@ fn path_string(path: &Path) -> String {
 }
 
 #[derive(Default)]
-struct Evidence {
+pub(crate) struct Evidence {
     paths: BTreeMap<String, PathBuf>,
 }
 
 impl Evidence {
-    fn add(&mut self, path: &Path, allowed: &Path) -> Option<String> {
+    pub(crate) fn add(&mut self, path: &Path, allowed: &Path) -> Option<String> {
         let path = path.canonicalize().ok()?;
         if !path.starts_with(allowed.canonicalize().ok()?)
             || !path.is_file()
@@ -69,6 +69,12 @@ fn pool(
     docs: &Path,
     ev: &mut Evidence,
 ) -> Result<(Value, Vec<Value>, Vec<Value>)> {
+    pool_rows(path,day,name,docs,ev,false)
+}
+
+fn pool_rows(
+    path:&Path, day:&str, name:&str, docs:&Path, ev:&mut Evidence, locate:bool,
+) -> Result<(Value,Vec<Value>,Vec<Value>)> {
     let Some(text) = optional(path)? else {
         return Ok((
             json!({"id": name, "status": "missing", "expected": path_string(path)}),
@@ -92,12 +98,12 @@ fn pool(
             if let [title, status, body, fact] = cols.as_slice() {
                 if let Some((id, title)) = title.split_once(' ') {
                     if id.starts_with(&prefix) {
-                        candidates.push(
-                            json!({"id": id, "title": title, "status": status, "summary": body,
+                        let mut row=json!({"id": id, "title": title, "status": status, "summary": body,
                             "fact": fact.split_whitespace().find(|word| word.starts_with("P-")),
                             "pool": name, "evidence": source,
-                            "links": markdown_links(body, path.parent().unwrap(), docs, ev)}),
-                        );
+                            "links": markdown_links(body, path.parent().unwrap(), docs, ev)});
+                        if locate {row["source_line"]=(line_index+1).into();}
+                        candidates.push(row);
                     }
                 }
             }
@@ -110,10 +116,10 @@ fn pool(
                     .take_while(|s| !s.starts_with('#'))
                     .collect::<Vec<_>>()
                     .join("\n");
-                facts.push(
-                    json!({"id": id, "title": title, "body":body.trim(),"evidence": source,
-                    "links":markdown_links(&body,path.parent().unwrap(),docs,ev)}),
-                );
+                let mut row=json!({"id": id, "title": title, "body":body.trim(),"evidence": source,
+                    "links":markdown_links(&body,path.parent().unwrap(),docs,ev)});
+                if locate {row["source_line"]=(line_index+1).into();}
+                facts.push(row);
             }
         }
     }
@@ -124,39 +130,103 @@ fn pool(
     ))
 }
 
-fn text_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key)?.as_str()
+fn archived_pools(docs: &Path, day: &str) -> Vec<(&'static str, PathBuf)> {
+    if NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
+        return vec![];
+    }
+    [
+        ("主池", format!("{day}.md")),
+        ("社区工具池", format!("{day}-community-resources.md")),
+    ]
+    .into_iter()
+    .map(|(name, file)| (name, docs.join("sources/pool").join(file)))
+    .collect()
 }
 
-fn x_ids(raw: &Value, day: &str, cut: &str, list: &str) -> Option<BTreeSet<String>> {
-    let window = raw.get("morning")?;
-    if text_field(window, "date")? != day
-        || text_field(window, "end")? != cut
-        || text_field(raw, "list_url")?
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()?
-            != list
-    {
-        return None;
+pub(crate) fn archived_writing_source(docs:&Path,source_day:&str,key:&str)->Result<Value> {
+    let invalid=||json!({"status":"invalid_key","source_day":source_day,"key":key,
+        "reason":"原日期和 P/C 编号不一致，或格式无效"});
+    if !NaiveDate::parse_from_str(source_day,"%Y-%m-%d").is_ok_and(|d|d.to_string()==source_day) {
+        return Ok(invalid());
     }
-    let start = DateTime::parse_from_rfc3339(text_field(window, "daily_start")?).ok()?;
-    let end = DateTime::parse_from_rfc3339(cut).ok()?;
-    if end - start != chrono::Duration::hours(24) {
-        return None;
+    let Some((prefix,rest))=key.split_once('-') else {return Ok(invalid());};
+    let Some((digits,number))=rest.split_once('-') else {return Ok(invalid());};
+    if !matches!(prefix,"P"|"C")||digits!=source_day.replace('-', "")||
+        number.is_empty()||number.len()>12||!number.bytes().all(|b|b.is_ascii_digit()) {
+        return Ok(invalid());
     }
-    let mut ids = BTreeSet::new();
-    for row in raw.get("posts")?.as_array()? {
-        let id = text_field(row, "status_id")?;
-        if let Some(at) =
-            text_field(row, "posted_at_raw").and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        {
-            if at > start && at <= end {
-                ids.insert(id.to_owned());
+    let candidate=prefix=="C";
+    let mut references = Evidence::default();
+    let mut rows=Vec::new();
+    let mut checked=Vec::new();
+    for (name, path) in archived_pools(docs, source_day) {
+        let Some(id) = references.add(&path, docs) else {
+            continue;
+        };
+        let canon = references.paths[&id].clone();
+        let (receipt,candidates,facts)=pool_rows(&canon,source_day,name,docs,&mut references,true)?;
+        if receipt["status"]!="loaded" {continue;}
+        let relative=path.strip_prefix(docs)?.to_string_lossy().replace('\\',"/");
+        checked.push(relative.clone());
+        for mut row in if candidate {candidates} else {facts}.into_iter().filter(|v|v["id"]==key) {
+            row["source_day"]=source_day.into();
+            row["source_kind"]=(if candidate {"candidate"}else{"fact"}).into();
+            row["pool"]=name.into();
+            row["source_path"]=relative.clone().into();
+            row["evidence_url"]=format!("/api/days/{source_day}/evidence/{id}").into();
+            if candidate {row["body"]=row["summary"].clone();}
+            if let Some(links)=row["links"].as_array_mut() {
+                for link in links {
+                    if let Some(id)=link["evidence"].as_str() {
+                        link["evidence_url"]=format!("/api/days/{source_day}/evidence/{id}").into();
+                    }
+                }
             }
+            rows.push(row);
         }
     }
-    Some(ids)
+    Ok(match rows.len() {
+        0=>json!({"status":"missing","source_day":source_day,"key":key,"checked_pools":checked,
+            "reason":if checked.is_empty(){"该原日期没有可读的主池或社区工具池"}else{"原日素材池没有这个精确编号"}}),
+        1=>{
+            let source=rows.pop().unwrap();
+            if candidate && source["status"]!="ready" {
+                json!({"status":"not_ready","source_day":source_day,"key":key,"pool_status":source["status"],
+                    "reason":"原候选尚未 ready","source":source})
+            }else{json!({"status":"found","source":source})}
+        }
+        _=>json!({"status":"duplicate","source_day":source_day,"key":key,
+            "reason":"原日素材池中同一编号出现多次，不能择一",
+            "matches":rows.iter().map(|v|json!({"pool":v["pool"],"source_path":v["source_path"],
+                "source_line":v["source_line"],"evidence_url":v["evidence_url"]})).collect::<Vec<_>>()})
+    })
+}
+
+pub(crate) fn archived_fact(docs: &Path, day: &str, fact: &str) -> Result<Option<Value>> {
+    if !fact.starts_with("P-") {return Ok(None);}
+    let mut record=archived_writing_source(docs,day,fact)?;
+    match record["status"].as_str() {
+        Some("found")=>Ok(Some(record["source"].take())),
+        Some("duplicate")=>anyhow::bail!("原日素材池中有多个事实卡 {fact}：{}",record["matches"]),
+        _=>Ok(None),
+    }
+}
+
+pub(crate) fn archived_pool_evidence(docs: &Path, day: &str, id: &str) -> Option<PathBuf> {
+    let mut references = Evidence::default();
+    for (name, path) in archived_pools(docs, day) {
+        let Some(source)=references.add(&path,docs) else{continue;};
+        if source==id {return references.paths.remove(id);}
+        let canonical=references.paths[&source].clone();
+        if pool(&canonical,day,name,docs,&mut references).is_ok() && references.paths.contains_key(id) {
+            return references.paths.remove(id);
+        }
+    }
+    references.paths.remove(id)
+}
+
+fn text_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)?.as_str()
 }
 
 fn ledger(path: &Path, query: &str) -> Result<Value> {
@@ -176,6 +246,11 @@ fn ledger(path: &Path, query: &str) -> Result<Value> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"status":"loaded","source":path_string(path),"limit":50,"items":rows}))
+}
+
+pub(crate) fn legacy_schedule(reader: &Path) -> Result<Value> {
+    ledger(&reader.join(".scratch/x_article_schedule.sqlite3"),
+        "SELECT CAST(id AS TEXT),'X 长文',status,at,p_card_id,url,receipt FROM article_schedule ORDER BY at DESC,id DESC LIMIT 50")
 }
 
 pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
@@ -242,7 +317,10 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
             .and_then(|p| ev.add(p, &docs))
             .or_else(|| status_evidence.clone());
         let mut count = None;
+        let mut stage_status = stage["status"].clone();
+        let mut reason = stage["reason"].clone();
         if stage["kind"] == "x" {
+            let mut covered = false;
             if let Some(id) = text_field(stage, "id") {
                 x_sources.insert(id.to_owned());
                 if let Some(raw) = explicit
@@ -260,19 +338,27 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
                     .map(serde_json::from_str)
                     .transpose()?
                 {
-                    if let Some(ids) = cut.as_deref().and_then(|c| x_ids(&raw, day, c, id)) {
+                    if let Some((ids, proven)) = cut
+                        .as_deref()
+                        .and_then(|c| crate::window::inspect_x(&raw, day, c, id))
+                    {
                         count = Some(ids.len());
                         x.extend(ids);
-                        if stage["status"] == "complete" {
+                        if stage["status"] == "complete" && proven {
                             x_lists.insert(id.to_owned());
+                            covered = true;
                         }
                     }
                 }
             }
+            if stage["status"] == "complete" && !covered {
+                stage_status = json!("evidence_missing");
+                reason = json!("旧流程标为完整，但同窗原件或连续越界证据不足");
+            }
         }
         stages.push(
             json!({"id":stage["id"],"name":stage["source"],"kind":stage["kind"],
-            "status":stage["status"],"reason":stage["reason"],"window":stage["window"],
+            "status":stage_status,"reason":reason,"window":stage["window"],"owner":"旧采集流程",
             "window_unique":count,"details":stage["evidence"],"evidence":source}),
         );
     }
@@ -379,18 +465,23 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
         }
     }
     let scratch = reader.join(".scratch");
-    let schedule = ledger(&scratch.join("x_article_schedule.sqlite3"),
-        "SELECT CAST(id AS TEXT),'X 长文',status,at,p_card_id,url,receipt FROM article_schedule ORDER BY at DESC,id DESC LIMIT 50")?;
+    let schedule = legacy_schedule(reader)?;
     let interaction = ledger(&scratch.join("x_executor.sqlite3"),
         "SELECT CAST(id AS TEXT),'关注记录',verdict,strftime('%Y-%m-%dT%H:%M:%SZ',pressed_at,'unixepoch'),handle,NULL,NULL FROM follow_action ORDER BY pressed_at DESC,id DESC LIMIT 50")?;
     let start_evidence = ev.add(&log, &docs);
     let counts = json!({"x_unique_observed":x.len(),"x_complete_lists":x_lists.len(),"x_expected_lists":6,
         "x_count_complete":x_lists.len()==6 && x_sources.len()==6,"candidates":candidates.len(),"facts":facts.len(),
         "pools_complete":pools.iter().all(|p| p["status"]=="loaded")});
+    let insights = crate::insights::snapshot(&docs, &scratch, day, &mut ev)?;
+    let completeness = |key: &str| match status[key].as_bool() {
+        Some(legacy) => json!(legacy && counts["x_count_complete"] == true),
+        None => Value::Null,
+    };
     Ok(
         json!({"date":day,"planned":format!("{day}T07:30:00+08:00"),"started":start,"cutoff":cut,
-        "complete":status["complete"],"selection_allowed":status["selection_allowed"],"counts":counts,
-        "pools":pools,"candidates":candidates.into_values().collect::<Vec<_>>(),"facts":facts.into_values().collect::<Vec<_>>(),
+        "complete":completeness("complete"),"selection_allowed":completeness("selection_allowed"),"counts":counts,
+        "collection_owner":"旧采集流程",
+        "pools":pools,"candidates":candidates.into_values().collect::<Vec<_>>(),"facts":facts.into_values().collect::<Vec<_>>(),"insights":insights,
         "stages":stages,"inbox":inbox,"work":work,"schedule":schedule,"interaction":interaction,
         "receipt_evidence":status_evidence,"start_evidence":start_evidence,"intake_evidence":intake,
         "evidence":ev.paths}),

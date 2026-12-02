@@ -1,0 +1,415 @@
+--- 
++++ 
+@@ -1,4 +1,3 @@
+-importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-chrome.js", "tab-ledger.js");
+-importScripts("x-post-metrics-transport.js");
++importScripts("x-lists.js", "x-list-transport.js", "ordered-proof.js", "relationship-follow.js", "growth-visible.js", "growth-chrome.js", "tab-ledger.js");
+ importScripts("articles.js", "article-transport.js");
+ importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
+@@ -118,4 +117,14 @@
+   const dialogSelector='[role="dialog"],[role="alertdialog"]';
+   const dialogs=()=>all(document,dialogSelector);
++  // 稳定媒体 ID 提取:pbs.twimg.com/media/<id>/ 的 path 段。cdn 变体、
++  // 尺寸名与格式参数不影响;提取不到即无 ID,绝不从其他字段猜。
++  const mediaIdOf=img=>{
++    try{
++      const url=new URL(img.currentSrc||img.src);
++      if(url.origin!=="https://pbs.twimg.com")return null;
++      const m=url.pathname.match(/^\/media\/([A-Za-z0-9_-]{4,64})(?:[/.?]|$)/);
++      return m?m[1]:null;
++    }catch{return null;}
++  };
+   const portrait=img=>{
+     try{
+@@ -374,4 +383,12 @@
+         const imgs=inRow('[data-testid="tweetPhoto"] img').filter(img=>!img.closest(cardSelector));
+         const image=imgs.length===1&&imgs[0].complete&&imgs[0].naturalWidth&&imgs[0].naturalHeight?imgs[0]:null;
++        // 有序多图:按 DOM 顺序逐位采集实读事实(位置/加载/宽高比/媒体 ID)。
++        // 这里只采集不裁决;顺序证明由 worker 用提交前已证明的 ID 链对照。
++        const orderedCount=Number.isSafeInteger(expected.orderedCount)?expected.orderedCount:null;
++        const mediaItems=orderedCount?imgs.map((node,i)=>({position:i+1,
++          loaded:Boolean(node.complete&&node.naturalWidth>0&&node.naturalHeight>0),
++          width:node.naturalWidth||null,height:node.naturalHeight||null,
++          aspect:node.naturalWidth>0&&node.naturalHeight>0?node.naturalWidth/node.naturalHeight:null,
++          media_id:mediaIdOf(node)})):null;
+       // 配图核验按原稿已审媒体数(由办理时包里的 media 决定,reconcile 也照旧),
+       // 有图稿必须一图且完整加载,纯文字稿必须零图。
+@@ -384,5 +401,8 @@
+         // 配图核验按原稿已审媒体数:有图稿必须一图且完整加载,纯文字稿必须零图;
+         // 不把平台公开图的 SHA/像素设为条件。
+-        media_verified:expectsImage?(imgs.length===1&&Boolean(image)):imgs.length===0}];
++        media_verified:orderedCount!=null?
++          (imgs.length===orderedCount&&mediaItems.every(item=>item.loaded)):
++          expectsImage?(imgs.length===1&&Boolean(image)):imgs.length===0,
++        ...(mediaItems?{media_items:mediaItems}:{})}];
+       });
+     }
+@@ -540,4 +560,36 @@
+   const images=attachments.length===1?all(attachments[0],'[data-testid="tweetPhoto"] img,img[src^="blob:"]').filter(owns): [];
+   const image=images.length===1&&images[0].complete&&images[0].naturalWidth>0&&images[0].naturalHeight>0?images[0]:null;
++  // 有序多图预览事实采集:只有本单是 v2 形状(expected.orderedSha)才发生。
++  // 节点身份用 DOM expando 键——同一节点跨注入保留,React 换节点即换键,
++  // 链断由决策模块裁决,这里不猜测修复。blob 内容按 SHA-256 读字节,
++  // 是源字节证据;同一 blob 的哈希缓存在节点上,内容不可变不会漂移。
++  const collectOrderedTiles=async()=>{
++    if(!expected.orderedSha)return null;
++    const out=[];
++    for(const node of images){
++      if(typeof node.__ymKey!=="string")node.__ymKey=crypto.randomUUID();
++      const key=node.__ymKey;
++      const src=node.currentSrc||node.src||"";
++      const tile={key,src,loaded:Boolean(node.complete&&node.naturalWidth>0&&node.naturalHeight>0),
++        aspect:node.naturalWidth>0&&node.naturalHeight>0?node.naturalWidth/node.naturalHeight:null,
++        src_kind:null,media_id:null,sha:null};
++      if(src.startsWith("blob:")){
++        tile.src_kind="blob";
++        try{
++          if(typeof node.__ymSha!=="string"){
++            const bytes=new Uint8Array(await(await fetch(src)).arrayBuffer());
++            node.__ymSha=[...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))]
++              .map(b=>b.toString(16).padStart(2,"0")).join("");
++          }
++          tile.sha=node.__ymSha;
++        }catch{tile.sha=null;}
++      }else{
++        const mid=mediaIdOf(node);
++        if(mid){tile.src_kind="pbs";tile.media_id=mid;}
++      }
++      out.push(tile);
++    }
++    return out;
++  };
+   const imageShape=Boolean(image&&expected.media?.width>0&&expected.media?.height>0&&
+     Math.abs((image.naturalWidth/image.naturalHeight)/(expected.media.width/expected.media.height)-1)<=0.02);
+@@ -579,4 +631,40 @@
+   if(phase==="upload"){
+     if(proof.editor!==editor||!textMatches)return {reason:"text_changed_before_upload"};
++    // 有序多图:一次有序绑定动作。全部审定原图按位置顺序装进同一个
++    // DataTransfer,一次赋给 file input——这与旧系统 file input 一次多选
++    // 是同一个平台动作;逐位复读 input.files 核对 SHA/尺寸/位置,任何
++    // 一位不符即未绑定,绝不派发 change。
++    if(Array.isArray(expected.orderedMedia)){
++      if(proof.orderedSent||attachments.length||uploadError)return {reason:"image_target_already_used"};
++      const fields2=[...root.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')].filter(owns);
++      if(fields2.length!==1||fields2[0].disabled||fields2[0].files.length)return {reason:"image_field_unconfirmed"};
++      const field=fields2[0];
++      const transfer=new DataTransfer();
++      const extOf=mime=>({"image/png":"png","image/jpeg":"jpg","image/webp":"webp"})[mime];
++      for(const item of expected.orderedMedia){
++        if(typeof item.base64!=="string"||!extOf(item.mime))return {reason:"ordered_media_payload_unconfirmed"};
++        transfer.items.add(new File([Uint8Array.from(atob(item.base64),c=>c.charCodeAt(0))],
++          item.sha+"."+extOf(item.mime),{type:item.mime}));
++      }
++      field.files=transfer.files;
++      const assigned=field.files;
++      if(assigned.length!==expected.orderedMedia.length)return {reason:"original_files_not_bound"};
++      const boundFiles=[];
++      for(let i=0;i<expected.orderedMedia.length;i++){
++        const file=assigned[i],want=expected.orderedMedia[i];
++        if(!file||file.size!==want.bytes_len||file.type!==want.mime)return {reason:"original_files_not_bound"};
++        const hex=[...new Uint8Array(await crypto.subtle.digest("SHA-256",await file.arrayBuffer()))]
++          .map(b=>b.toString(16).padStart(2,"0")).join("");
++        if(hex!==want.sha)return {reason:"original_files_not_bound"};
++        boundFiles.push({position:i+1,sha256:hex});
++      }
++      if(!field.isConnected||field.files!==assigned||!editor.isConnected||
++        readDraftText()!==expected.body||controls('[data-testid="attachments"]').length)
++        return {reason:"original_file_or_editor_changed"};
++      proof.orderedSent=true;
++      proof.orderedBoundSha=boundFiles.map(f=>f.sha256);
++      field.dispatchEvent(new Event("change",{bubbles:true}));
++      return {imageSent:true,bound_files:boundFiles};
++    }
+     if(!expected.media||proof.imageSent||attachments.length||uploadError)return {reason:"image_target_already_used"};
+     const fields=[...root.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')].filter(owns);
+@@ -601,10 +689,25 @@
+     return {imageSent:true};
+   }
++  const orderedTiles=expected.orderedSha?await collectOrderedTiles():null;
++  const orderedOk=expected.orderedSha?Boolean(proof?.orderedSent&&
++     orderedTiles&&orderedTiles.length===expected.orderedSha.length&&
++     orderedTiles.every(tile=>tile.loaded&&(tile.src_kind==="blob"||tile.src_kind==="pbs"))):null;
+   const ready=proof?.editor===editor&&textMatches&&!uploadError&&
+-     Boolean(expected.media?proof.imageSent&&proof.uploadedSha===expected.media.sha&&imageShape:attachments.length===0)&&button&&
++     Boolean(expected.orderedSha?orderedOk:
++       expected.media?proof.imageSent&&proof.uploadedSha===expected.media.sha&&imageShape:attachments.length===0)&&button&&
+      !button.disabled&&button.getAttribute("aria-disabled")!=="true";
+   if(phase==="act"){
+     // 有图稿核对预览未在提交意图后改变;纯文字稿没有预览可核,以 ready 的
+-    // 零附件与正文一致为准。
++    // 零附件与正文一致为准。有序多图按位置对比提交意图那一刻的快照——
++    // 节点键与渲染源逐位一致(blob 内容不可变,键不变即字节不变;pbs 源
++    // 携带稳定媒体 ID),任何位置换节点、重排或换源都视为已变,不点击。
++    if(Array.isArray(expected.orderedSnapshot)){
++      const nowTiles=orderedTiles||[];
++      const same=nowTiles.length===expected.orderedSnapshot.length&&
++        expected.orderedSnapshot.every((snap,i)=>nowTiles[i]&&nowTiles[i].key===snap.key&&nowTiles[i].src===snap.src);
++      if(!ready||!same)return {reason:"composer_changed_after_intent"};
++      button.click();
++      return {clicked:true};
++    }
+     if(!ready||(expected.media&&(!expected.previewSrc||expected.previewSrc!==(image?.currentSrc||image?.src))))
+       return {reason:"composer_changed_after_intent"};
+@@ -617,5 +720,6 @@
+     imageReady:imageShape,attachmentCount:attachments.length,uploadError,
+     uploadedSha:proof?.uploadedSha||null,imageWidth:image?.naturalWidth||null,imageHeight:image?.naturalHeight||null,
+-    previewSrc:image?.currentSrc||image?.src||null};
++    previewSrc:image?.currentSrc||image?.src||null,
++    ...(orderedTiles?{orderedTiles,orderedReady:orderedOk}:{})};
+   }catch(error){
+     return {reason:"page_script_exception",exception:{
+@@ -628,4 +732,24 @@
+ const sha256=async bytes=>[...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))]
+   .map(b=>b.toString(16).padStart(2,"0")).join("");
++// 有序多图取件:按冻结包 images[] 的顺序逐张取原件、核 SHA 与类型、
++// 读固有尺寸。任何一张不符即整单拒绝,绝不只取第一张或跳过。
++async function sourceMediaList(send,pack){
++  if(!Array.isArray(pack.images)||pack.images.length<2)return null;
++  const list=[];
++  for(const img of pack.images){
++    if(!Number.isSafeInteger(img.position)||img.position!==list.length+1||typeof img.href!=="string")
++      throw Error("有序审定图位置或取件路径不符");
++    const original=await send({action:"media",path:img.href});
++    const bytes=bytesOf(original.base64);
++    const sha=await sha256(bytes);
++    if(sha!==img.id||original.mime!==img.mime)throw Error("有序审定原图指纹或类型不符");
++    const image=await createImageBitmap(new Blob([bytes],{type:original.mime}),{imageOrientation:"from-image"});
++    try{list.push({position:img.position,sha,mime:original.mime,bytes_len:bytes.length,
++      base64:original.base64,width:image.width,height:image.height});}
++    finally{image.close();}
++  }
++  return list;
++}
++
+ async function sourceMedia(send,pack){
+   if(!pack.media?.id)return null;
+@@ -814,5 +938,5 @@
+   const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directCall;
+   const {job}=await send({action:message.permalink?"reconcile":"claim",id:message.id,permalink:message.permalink,engine:browser,
+-    protocol:PROTOCOL,prepared_image_resume:true});
++    protocol:PROTOCOL,prepared_image_resume:true,ordered_media:true});
+   if(!job)return {error:"本单未领取。请刷新工作台查看状态。"};
+   let intent=job.purpose==="reconcile", tab=null, known=null, filedIntentAt=job.intent_at;
+@@ -837,11 +961,21 @@
+       params.mode!==(job.purpose==="reconcile"?"reconcile":"compose"))throw Error("缺本单业务与账号参数");
+     const p=job.package;
+-    const media=job.purpose==="reconcile"?null:await sourceMedia(send,p);
++    const isOrdered=Array.isArray(p.images)&&p.images.length>=2&&p.schema==="x_short_media_v2";
++    const media=job.purpose==="reconcile"||isOrdered?null:await sourceMedia(send,p);
++    // 有序多图的审定原图逐张下载核验;对账单只需要形状与逐位 ID 对照,
++    // 不需要原件字节。
++    const orderedList=isOrdered&&job.purpose!=="reconcile"?await sourceMediaList(send,p):null;
++    const orderedApproved=isOrdered?p.images.map((img,i)=>({id:img.id,
++      width:orderedList?orderedList[i].width:null,height:orderedList?orderedList[i].height:null})):null;
+     const imageMeta=media?{sha:media.sha,width:media.width,height:media.height}:null;
+     const expected={account:params.account,origin:params.origin,startURL:params.start_url,composePath:params.compose_path,
+-      nonce:crypto.randomUUID(),body:p.body,media:imageMeta,expectsImage:Boolean(p.media?.id)};
++      nonce:crypto.randomUUID(),body:p.body,media:imageMeta,expectsImage:Boolean(p.media?.id),
++      ...(isOrdered?{orderedSha:orderedApproved.map(o=>o.id),orderedCount:p.images.length}:{})};
+     const windowId=await pickWindow(workbench);
+     const reuse=job.reuse_tab;
+     let publicDocument=null;
++    // 有序多图不支持预填重绑:v2 从未产生过 prepare_only 预填单,重绑
++    // 语义(移除再装)会破坏节点连续性证据。如实停在未提交,不猜。
++    if(reuse&&isOrdered)return finish("not_submitted",{reason:"ordered_media_rebind_unsupported"});
+     if(reuse){
+       if(reuse.media_mode!=="replace_once"||!Number.isSafeInteger(reuse.tab_id)||typeof reuse.document_id!=="string")
+@@ -939,4 +1073,44 @@
+       return value;
+     }
++    let orderedState=null,orderedVerdict=null,orderedUpload=null;
++    // 有序多图装版与逐位证明:上传后反复观察预览,每次把位置事实喂给
++    // 决策模块——源字节证据(blob SHA)是中间态,节点连续性证据(blob
++    // 已证明的同一节点绑定稳定媒体 ID)才是可提交形态。只有尺寸或宽高比
++    // 的位置停在未提交;节点序变化或替换使链作废重来(不猜修复),媒体
++    // ID 翻转与第一眼即 pbs 没有可证明的字节历史,等不到即如实结算。
++    let orderedFacts=null,orderedChainResets=0;
++    const orderedEvaluate=(obs)=>{
++      orderedFacts=obs.orderedTiles;
++      orderedVerdict=YangmaoOrderedProof.decideOrderedProofs(orderedState,{
++        positions:obs.orderedTiles,count_matches:obs.orderedTiles.length===orderedApproved.length},orderedApproved);
++      if(orderedVerdict.chain_broken)orderedChainResets+=1;
++      orderedState=orderedVerdict.state;
++      return orderedVerdict;
++    };
++    // 链作废不是单子死亡:节点序变化或节点替换使既有连续性证明失效,
++    // 但 blob 阶段的源字节证据自包含,可以在新链上立即重新证明。真正
++    // 不可恢复的只有媒体 ID 翻转与第一眼即 pbs——它们没有可证明的字节
++    // 历史,会在证明超时里如实停在未提交。
++    const orderedObserve=async()=>{
++      for(let round=0;round<16;round++){
++        if(checked())return {stop:checked()};
++        const obs=await view("composer");
++        if(obs.stop)return obs;
++        if(obs.reason==="page_script_exception")return obs;
++        if(obs.orderedTiles){
++          orderedEvaluate(obs);
++          // 提交意图要求逐位连续性证据,不是仅仅 blob 字节证明:blob_sha
++          // 证明上传内容,但从不绑定稳定媒体 ID,以它提交的单在公开回读
++          // 里没有任何可对照的 ID,必然落待核。每位置升级到 continuity
++          // (同一已证明节点绑定稳定媒体 ID)才有可确认的端到端链;升级
++          // 不来的位置如实等到执行窗结算,不提前点击浪费确认机会。
++          if(YangmaoOrderedProof.canSubmitOrdered(orderedVerdict,orderedApproved.length)&&obs.ready)
++            return {...obs,ready:true,orderedAllProven:true};
++        }
++        if(["wrong_account","composer_ambiguous","editor_changed_after_text_input"].includes(obs.reason))return obs;
++        await waiting(500);
++      }
++      return {reason:"ordered_preview_not_proven"};
++    };
+     if(job.purpose!=="reconcile"){
+       if(reuse){
+@@ -1029,14 +1203,21 @@
+         (written.unexpectedTextNodes?"unexpected_raw_text":"body_not_stable_or_mismatched"),stage:"text",exception:written.exception});
+       }
+-      if(media){
++      if(isOrdered&&!reuse){
++        const upload=await view("upload",{...expected,orderedMedia:orderedList});
++        if(upload.stop)return finish("access_stop",upload.stop);
++        if(!upload.imageSent)return finish("not_submitted",{reason:upload.reason||"image_upload_unconfirmed",stage:"image_upload",exception:upload.exception});
++        orderedUpload=upload;
++      }else if(media){
+         const upload=await view("upload",{...expected,media});
+         if(upload.stop)return finish("access_stop",upload.stop);
+         if(!upload.imageSent)return finish("not_submitted",{reason:upload.reason||"image_upload_unconfirmed",stage:"image_upload",exception:upload.exception});
+       }
+-      const ready=await stableComposer(x=>x.ready?(x.previewSrc||"text_only"):null);
++      const ready=isOrdered?await orderedObserve():await stableComposer(x=>x.ready?(x.previewSrc||"text_only"):null);
+       if(ready.stop)return finish("access_stop",ready.stop);
+-      if(!ready.stable)return finish("not_submitted",{exception:ready.exception,reason:ready.reason||
+-        (!ready.textMatches?"text_changed_after_input":media&&!ready.imageReady?"image_preview_unconfirmed":"submit_control_unconfirmed"),
+-        stage:!ready.textMatches?"text":media&&!ready.imageReady?"image_preview":"submit_control"});
++      if(isOrdered?!ready.orderedAllProven:!ready.stable)return finish("not_submitted",{exception:ready.exception,reason:ready.reason||
++        (isOrdered?"ordered_media_continuity_not_established":
++        !ready.textMatches?"text_changed_after_input":media&&!ready.imageReady?"image_preview_unconfirmed":"submit_control_unconfirmed"),
++        stage:!ready.textMatches?"text":isOrdered?"ordered_preview":media&&!ready.imageReady?"image_preview":"submit_control",
++        ...(orderedVerdict?{ordered_tiles:orderedVerdict.tiles}:{})});
+       if(job.purpose==="prepare_only")return finish("prepared",{reason:"prefilled_only",media_sha256:media?.sha});
+       // Set local uncertainty before asking the server to persist the intent:
+@@ -1046,5 +1227,11 @@
+       // 纯文字稿声明零附件——服务端按包内媒体数核对,纯文永远不能因为
+       // image_count==1 的硬编码而无法落 confirmed。
+-      const evidence=media?{kind:"single_original_upload",source_sha256:ready.uploadedSha,
++      const buildOrderedEvidence=()=>({kind:"ordered_original_upload",
++        empty_before_upload:true,upload_count:1,upload_error:false,
++        chain_resets:orderedChainResets,
++        bound_files:orderedUpload.bound_files,
++        tiles:orderedVerdict.tiles.map(tl=>({position:tl.position,proof:tl.proof,
++          media_id:tl.media_id,chain:tl.chain,loaded:tl.loaded,source_sha256:tl.source_sha256}))});
++      let evidence=isOrdered?buildOrderedEvidence():media?{kind:"single_original_upload",source_sha256:ready.uploadedSha,
+         empty_before_upload:true,upload_count:1,loaded_count:ready.attachmentCount,upload_error:ready.uploadError,
+         source_width:media.width,source_height:media.height,image_width:ready.imageWidth,image_height:ready.imageHeight}
+@@ -1065,4 +1252,20 @@
+         if(windowEnd!==null&&Date.now()>=windowEnd)
+           return finish("not_submitted",{reason:"window_elapsed_waiting_budget",stage:"submit_intent",deadline:job.deadline});
++        if(isOrdered&&attempt>0){
++          // 装版证据保鲜:每次重发 intent 之前重跑逐位决策。证明退化时
++          // 本轮不发送——退化可能是节点重挂的短暂过程,blob 字节证据会在
++          // 新链上自行恢复;真正不可恢复的(媒体 ID 翻转、第一眼即 pbs)
++          // 由执行窗到期如实结算。证据只携带当下仍然成立的逐位证明,
++          // 绝不让过时证据碰到服务端——它的重跑校验会误读成拒绝。
++          const fresh=await view("composer");
++          if(fresh.stop)return finish("access_stop",fresh.stop);
++          if(!fresh.ready)return finish("not_submitted",{reason:"composer_changed_during_budget_wait",stage:"submit_intent"});
++          if(!Array.isArray(fresh.orderedTiles)){await waiting(4000);continue;}
++          orderedEvaluate(fresh);
++          if(!YangmaoOrderedProof.canSubmitOrdered(orderedVerdict,orderedApproved.length)){
++            await waiting(4000);continue;
++          }
++          evidence=buildOrderedEvidence();
++        }
+         let response;
+         try{
+@@ -1094,13 +1297,17 @@
+         // 装版后等准发:期间页面被改动,装版证据就不再有效——每次轮询前
+         // 复核编辑器状态,而不是只在第一次。服务端在真正落账时同样重跑
+-        // 全部校验,这道页内复核是给本地证据保鲜。
+-        const still=await view("composer");
+-        if(still.stop)return finish("access_stop",still.stop);
+-        if(!still.ready)return finish("not_submitted",{reason:"composer_changed_during_budget_wait",stage:"submit_intent"});
++        // 全部校验,这道页内复核是给本地证据保鲜。有序多图的复核在下一轮
++        // 循环开头做(同时刷新证据),这里只看单图与纯文。
++        if(!isOrdered){
++          const still=await view("composer");
++          if(still.stop)return finish("access_stop",still.stop);
++          if(!still.ready)return finish("not_submitted",{reason:"composer_changed_during_budget_wait",stage:"submit_intent"});
++        }
+         await waiting(4000);
+       }
+       if(!sent)return finish("not_submitted",{reason:"window_elapsed_waiting_budget",stage:"submit_intent",deadline:job.deadline});
+       filedIntentAt=sent.intent_at;
+-      const click=await view("act",{...expected,previewSrc:ready.previewSrc});
++      const orderedSnapshot=isOrdered&&orderedFacts?orderedFacts.map(fact=>({key:fact.key,src:fact.src})):null;
++      const click=await view("act",{...expected,previewSrc:ready.previewSrc,orderedSnapshot});
+       if(click.stop)return finish("access_stop",click.stop);
+       if(!click.clicked)return finish("unknown",{reason:click.reason||"click_unconfirmed",stage:"act",exception:click.exception});
+@@ -1146,5 +1353,26 @@
+     if(!publicPost.media_verified)return finish("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
+       stage:"public",exception:publicPost.exception});
+-    const booked=await finish("confirmed",publicPost);
++    if(isOrdered){
++      // 公开回读顺序核验:唯一可确认证据是稳定媒体 ID 与提交前经节点
++      // 连续性证明绑定的 ID 逐位一致。任何位置没有 ID 证明(仍是
++      // blob_sha)或对不上,保留意图与可见原帖落待核,绝不重发;宽高比
++      // 交叉只作为裁切观察记录,不构成顺序证明(两张同比例图对调也会
++      // 通过,已列入离线反例)。
++      // 提交凭证只在提交意图落账那一刻存在:正常路径用本端连续性链的
++      // 逐位 ID;对账路径没有也不可能有新链——服务端从该单 attachment
++      // 事件里取出同一份历史记录发来对照,缺证的位置是 null,回读必然
++      // unproven。两者都不接受调用方自报的 ID 当证明。
++      const provenIds=job.purpose==="reconcile"?
++        (Array.isArray(job.ordered_proven_ids)?job.ordered_proven_ids.map(x=>typeof x==="string"?x:null):[]):
++        (orderedVerdict?.tiles||[]).map(tl=>tl.proof==="continuity_media_id"?tl.media_id:null);
++      const orderDecision=YangmaoOrderedProof.decidePublicOrder(publicPost.media_items||[],provenIds,orderedApproved);
++      if(orderDecision.order_proof!=="stable_media_ids")return finish("unknown",{
++        reason:"ordered_media_order_unproven",permalink:known,stage:"public",
++        media_items:publicPost.media_items,media_order_proof:orderDecision.order_proof,
++        order_reason:orderDecision.reason,aspect_cross:orderDecision.aspect_cross});
++    }
++    // 有序多图的确认回执必须带上顺序证明等级:服务端只认 stable_media_ids,
++    // 且与提交意图时落库的 attachment 证据逐位独立复核。
++    const booked=await finish("confirmed",isOrdered?{...publicPost,media_order_proof:"stable_media_ids"}:publicPost);
+     // 结案关闭:回执被服务端真实记账(非幂等重放)才关闭;关不上或核验
+     // 不符就走保留路径,台账里看得到原因,可以追踪。
+@@ -1222,13 +1450,4 @@
+     return true;
+   }
+-  if(message?.type==="night-review"&&sender.frameId===0&&!sender.tab?.incognito&&
+-     typeof sender.url==="string"&&/^http:\/\/127\.0\.0\.1:8774\/(?:[?#][\s\S]*)?$/.test(sender.url)){
+-    const key=message.day+":"+message.id;
+-    if(reloading||nightReviewJobs.has(key)){respond({error:"原取关单正在读回或办理"});return;}
+-    nightReviewJobs.add(key);
+-    nightReviewCommand(message,sender).then(respond,error=>respond({error:error.message}))
+-      .finally(()=>nightReviewJobs.delete(key));
+-    return true;
+-  }
+   if(message?.type==="relation-follow"&&sender.frameId===0&&!sender.tab?.incognito&&
+      typeof sender.url==="string"&&/^http:\/\/127\.0\.0\.1:8774\/(?:[?#][\s\S]*)?$/.test(sender.url)){
+@@ -1256,5 +1475,5 @@
+   if(message?.type==="hello"){
+     pairingToken().then(token=>{
+-      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||reloading,paired:Boolean(token),
++      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||biliTransport.busy()||articleTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||followDispatchBusy||reloading,paired:Boolean(token),
+         poll:lastPollNote});
+     });
+@@ -1268,5 +1487,5 @@
+   }
+   if(message?.type==="reload"){
+-    if(reloading||jobs.size||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy){respond({error:"扩展正在办理任务，未重载"});return;}
++    if(reloading||jobs.size||listTransport.busy()||biliTransport.busy()||articleTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||followDispatchBusy){respond({error:"扩展正在办理任务，未重载"});return;}
+     reloading=true;
+     workbenchCall(sender.tab.id,{action:"maintenance_status"}).then(status=>{
+@@ -1315,5 +1534,4 @@
+ const listTransport = YangmaoListTransport.create({engine,pairingToken,stops,inspect,waiting,reloading:()=>reloading,tabLedger});
+ const articleTransport = YangmaoArticleTransport.create({engine,version:VERSION,pairingToken,stops,waiting,reloading:()=>reloading});
+-const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabLedger,stops,reloading:()=>reloading});
+ const biliTransport = YangmaoBiliTransport.create({engine,pairingToken,reloading:()=>reloading});
+ chrome.alarms.create(POLL,{periodInMinutes:0.5});
+@@ -1324,7 +1542,5 @@
+   void articleTransport.poll().catch(()=>{});
+   void biliTransport.poll().catch(()=>{});
+-  void postMetrics.poll().catch(()=>{});
+   void pollScheduledFollow().catch(()=>{});
+-  void pollScheduledUnfollow().catch(()=>{});
+   void pollGrowthObservation().catch(()=>{});
+ });
