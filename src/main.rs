@@ -1044,6 +1044,7 @@ async fn main() -> Result<()> {
                 firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default() });
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
                 .route("/api/workbench-host",get(workbench_host::read))
+                .route("/api/workbench-host/chrome-watchdog",get(workbench_host::browser_watchdog).put(workbench_host::set_browser_watchdog))
                 .route("/api/days",get(dates)).route("/api/days/:date",get(api_day))
                 .route("/api/timeline",get(timeline::read))
                 .route("/api/social-overview",get(social_overview::read))

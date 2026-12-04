@@ -1,6 +1,4 @@
-// 维护页只呈现四件事:扩展版本与协议、连接状态、本机配对、投递开关,
-// 以及它们出现故障时的原始事实。放行、入队、办理、对账全部在原工作台
-// 业务页——本页没有任何执行入口,也没有稿件内容。
+// 放行、入队、办理、对账仍在原业务页。
 const service = "/api/browser-extension/jobs";
 const byId = id => document.getElementById(id);
 let extension=null, requiredProtocol=null, connected=false, busy=false;
@@ -78,3 +76,58 @@ byId("pair-extension").onclick=()=>{
 };
 window.postMessage({type:"ym-extension-hello"},location.origin);
 void refresh();
+
+const watchdog = byId("watchdog-enabled");
+const watchdogState = byId("watchdog-status");
+const watchdogForm = byId("watchdog-settings");
+const watchdogInputs = [...watchdogForm.querySelectorAll("input")];
+const watchdogUrl = "/api/workbench-host/chrome-watchdog";
+let watchdogBusy = false, watchdogStopped = false, watchdogEnabled = false;
+let watchdogDirty = false, watchdogInterval, watchdogTimer;
+const watchdogLabels = {
+  unavailable:"此实例未接入受管宿主。", disabled:"保活已关闭。",
+  waiting:"保活已启用，尚未收到守护进程的状态。", starting:"正在拉起受管 Chrome。",
+  running:"受管 Chrome 正在运行。", blocked:"受管 Chrome 未恢复。",
+};
+async function refreshWatchdog(patch,saveParams=false){
+  if(watchdogBusy||watchdogStopped)return;
+  watchdogBusy=true;
+  clearTimeout(watchdogTimer);
+  try{
+    const options=patch?{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(patch)}:{cache:"no-store"};
+    watchdog.disabled=true;
+    watchdogForm.querySelector("button").disabled=true;
+    const response=await fetch(watchdogUrl,options);
+    if([401,403,429].includes(response.status))watchdogStopped=true;
+    const data=await response.json();
+    if(!response.ok)throw Error(data.error||"保活状态读取失败。");
+    watchdogEnabled=data.enabled;
+    watchdog.checked=watchdogEnabled;
+    watchdog.disabled=!data.available;
+    watchdogForm.hidden=!data.available;
+    watchdogInterval=data.settings?.ui_refresh_seconds;
+    if(saveParams){
+      watchdogDirty=false;
+      byId("watchdog-saved").textContent="保活参数已保存。";
+    }
+    if(data.available&&!watchdogDirty)for(const input of watchdogInputs)input.value=data.settings[input.name];
+    watchdogState.textContent=(watchdogLabels[data.state]||"保活状态未知。")+
+      (data.state==="running"&&data.browser_pid?` PID ${data.browser_pid}。`:"")+
+      (data.state==="blocked"&&data.detail?` ${data.detail}`:"");
+  }catch(error){
+    watchdog.checked=watchdogEnabled;
+    watchdog.disabled=true;
+    watchdogState.textContent=error.message;
+  }finally{
+    watchdogBusy=false;
+    watchdogForm.querySelector("button").disabled=watchdogStopped;
+    if(watchdogInterval&&!watchdogStopped)watchdogTimer=setTimeout(()=>void refreshWatchdog(),1000*watchdogInterval);
+  }
+}
+watchdog.onchange=()=>void refreshWatchdog({enabled:watchdog.checked});
+watchdogForm.oninput=()=>{watchdogDirty=true;byId("watchdog-saved").textContent="";};
+watchdogForm.onsubmit=event=>{
+  event.preventDefault();
+  void refreshWatchdog(Object.fromEntries(watchdogInputs.map(input=>[input.name,input.valueAsNumber])),true);
+};
+void refreshWatchdog();

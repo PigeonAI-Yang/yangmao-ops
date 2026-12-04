@@ -1,5 +1,10 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Start','Status')][string]$Action)
+param(
+    [Parameter(Mandatory)][ValidateSet('Start','Status')][string]$Action,
+    [int]$StartupTimeoutSeconds,
+    [int]$StartupProbeMilliseconds,
+    [int]$HealthTimeoutSeconds
+)
 
 $ErrorActionPreference = 'Stop'
 $binary = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Google/Chrome/Application/chrome.exe'
@@ -32,18 +37,22 @@ if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'The installed Chr
 $current = Read-Browser
 if ($Action -eq 'Status' -or $current.managed) { $current; return }
 if ($current.process_count) { throw 'Chrome is already running with another launch configuration. Close it normally before starting the workbench browser.' }
-$health = Invoke-WebRequest -Uri $startUrl -TimeoutSec 5
+$defaults = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'workbench-chrome-watchdog.json') -Raw | ConvertFrom-Json
+if (!$PSBoundParameters.ContainsKey('StartupTimeoutSeconds')) { $StartupTimeoutSeconds = $defaults.startup_timeout_seconds }
+if (!$PSBoundParameters.ContainsKey('StartupProbeMilliseconds')) { $StartupProbeMilliseconds = $defaults.startup_probe_milliseconds }
+if (!$PSBoundParameters.ContainsKey('HealthTimeoutSeconds')) { $HealthTimeoutSeconds = $defaults.health_timeout_seconds }
+$health = Invoke-WebRequest -Uri $startUrl -TimeoutSec $HealthTimeoutSeconds
 if ($health.StatusCode -ne 200) { throw 'The workbench extension maintenance page is unavailable.' }
 $info = [Diagnostics.ProcessStartInfo]::new($binary)
 foreach ($arg in @("--profile-directory=$($current.profile)") + $policy + @('--new-window',$startUrl)) {
     $info.ArgumentList.Add($arg)
 }
 [Diagnostics.Process]::Start($info).Dispose()
-$end = (Get-Date).AddSeconds(16)
+$end = (Get-Date).AddSeconds($StartupTimeoutSeconds)
 do {
     $current = Read-Browser
     if ($current.managed) { $current; return }
     if ($current.process_count -gt 1) { throw 'More than one Chrome browser process appeared; no additional launch attempted.' }
-    Start-Sleep -Milliseconds 350
+    Start-Sleep -Milliseconds $StartupProbeMilliseconds
 } while ((Get-Date) -lt $end)
 throw 'Chrome did not read back as the managed instance; no additional launch attempted.'
