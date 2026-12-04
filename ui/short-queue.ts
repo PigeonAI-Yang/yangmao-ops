@@ -26,6 +26,7 @@
  */
 
 import {jsonRequest} from "./operations";
+import type {Task} from "./role-work";
 
 /* ---------- 后端读数类型 ---------- */
 
@@ -101,6 +102,18 @@ export type HandoffState = {channel: string; revision: number; receipt: HandoffR
 
 const HANDOFF_BASE = (date: string, fact: string, revision: number) =>
   `/api/days/${date}/drafts/${fact}/x/x-handoff/${revision}`;
+
+async function readHandoff(date: string, fact: string, revision: number) {
+  try {
+    if (!fact) throw new Error("发布原单缺少关联稿号");
+    const handoff = await jsonRequest<HandoffState>(HANDOFF_BASE(date, fact, revision));
+    if (handoff?.channel !== "x" || handoff.revision !== revision || handoff.receipt === undefined)
+      throw new Error("未读到本版交接回执");
+    return {handoff, handoffError: undefined};
+  } catch (e) {
+    return {handoff: null, handoffError: (e as Error).message || "无法读取本版交接回执"};
+  }
+}
 
 export const handoffHref = (date: string, fact: string, revision: number) =>
   `/?date=${date}&fact=${fact}&channel=x&view=handoff&revision=${revision}`;
@@ -217,17 +230,19 @@ async function fetchJobsSummary(): Promise<JobsSummary> {
 export async function composeShortQueue(
   date: string,
   drafts: QueueDraft[],
-): Promise<{rows: QueueRow[]; warnings: string[]}> {
+): Promise<{rows: QueueRow[]; warnings: string[]; tasks?: Task[]}> {
   const now = Date.now();
   const warnings: string[] = [];
   const rows: QueueRow[] = [];
 
   /* 1) 发布任务表：fact 链接与 task 反查 */
   let taskFacts = new Map<number, string>();
-  let publishTasks: {id: number; fact: string | null}[] = [];
+  let publishTasks: Task[] = [];
+  let tasks: Task[] | undefined;
   try {
-    const roleWork = await jsonRequest<{tasks: {id: number; kind: string; fact: string | null}[]}>(`/api/days/${date}/role-work`);
-    publishTasks = (roleWork.tasks || []).filter(t => t.kind === "publish");
+    const roleWork = await jsonRequest<{tasks: Task[]}>(`/api/days/${date}/role-work`);
+    tasks = roleWork.tasks;
+    publishTasks = (tasks || []).filter(t => t.kind === "publish");
     for (const t of publishTasks) if (t.fact) taskFacts.set(t.id, t.fact);
   } catch (e) {
     warnings.push(`岗位回执暂不可读，原稿链接可能不完整：${(e as Error).message}`);
@@ -271,7 +286,7 @@ export async function composeShortQueue(
     if ((latestJobByTask.get(j.task) ?? -1) < j.id) latestJobByTask.set(j.task, j.id);
   }
   for (const job of [...jobsForDay, ...terminalForDay]) {
-    const fact = taskFacts.get(job.task) || "";
+    const fact = (job.purpose === "publish" ? job.fact : null) || taskFacts.get(job.task) || "";
     if (job.purpose !== "publish") {
       // migration_short / prepare_only：单列，绝不合并进发布单进度。
       const label = job.purpose === "migration_short" ? "迁移试投" : "预填办理";
@@ -292,16 +307,17 @@ export async function composeShortQueue(
     // 仅当 grantable 自己证明 already_granted（同版已入队）且本 job 是该任务最新一条时才合并；
     // 否则 job 冻结的是另一稿版（或未走放行直接入队），grantable 行必须独立保留。
     const grant = latestJobByTask.get(job.task) === job.id
-      ? grantableForDay.find(g => g.task === job.task && g.already_granted)
+      ? grantableForDay.find(g => g.task === job.task && g.already_granted && (!job.revision || g.revision === job.revision))
       : undefined;
     if (grant) coveredGrantable.add(grant);
-    const revision = grant?.revision ?? 0;
+    const revision = job.revision || grant?.revision || 0;
     const matchingTasks = fact ? (tasksByFact.get(fact) || []) : [];
     rows.push({
       key: `job|${job.id}`,
       fact,
       revision,
-      title: grant?.title || (fact ? drafts.find(d => d.fact === fact)?.title || fact : `发布任务 #${job.task}`),
+      title: grant?.title || drafts.find(d => d.fact === fact && d.revision === revision)?.title
+        || publishTasks.find(t=>t.id===job.task)?.title || fact || `发布任务 #${job.task}`,
       status: jobStatus(job, now),
       job,
       handoff: null,
@@ -317,16 +333,21 @@ export async function composeShortQueue(
    * 例外：already_granted=true 而对应 job 已到终态（不在在途段）时，该可放行单
    * 已被本次入队消耗——它的队列事实由终态 job 行承担。再显示一行「待放行」
    * 会引导读者把已消耗的稿版重新安排。 */
-  for (const grant of grantableForDay) {
+  const grantHandoffs = await Promise.all(grantableForDay.map(async grant => {
+    if (grant.already_granted || grant.schedule_authorization?.state === "authorized") return;
+    return readHandoff(date, taskFacts.get(grant.task) || "", grant.revision);
+  }));
+  for (const [i,grant] of grantableForDay.entries()) {
     if (coveredGrantable.has(grant)) continue;
     if (grant.already_granted) continue;
     const fact = taskFacts.get(grant.task) || "";
     const gate = grant.schedule_authorization;
-    let status: QueueStatus = "prepared";
+    const {handoff, handoffError} = grantHandoffs[i] || {};
+    let status: QueueStatus = "unknown";
     if (!summary) status = "queue_unverified";
     else if (gate?.state === "authorized") {
       status = grant.target_elapsed_unqueued ? "authorized_elapsed" : "authorized_unqueued";
-    }
+    } else if (handoff?.receipt === null || handoff?.receipt?.state === "prepared") status = "prepared";
     const matchingTasks = fact ? (tasksByFact.get(fact) || []) : [];
     rows.push({
       key: `grant|${grant.task}|${grant.revision}`,
@@ -336,35 +357,30 @@ export async function composeShortQueue(
       status,
       job: null,
       grantable: grant,
-      handoff: null,
+      handoff: handoff || null,
+      handoffError,
       queueUnverified: !summary || undefined,
       publishTaskId: grant.task,
       publishTaskMatches: matchingTasks.length,
-      handoffHref: fact ? handoffHref(date, fact, grant.revision) : undefined,
+      handoffHref: fact && !handoffError ? handoffHref(date, fact, grant.revision) : undefined,
       taskHref: `/?date=${date}&view=work&task=${grant.task}`,
     });
   }
 
   /* 5) C：纯草稿行——未交付签收的 x 短帖草稿，人工链路放行层 */
-  const factsWithPackage = new Set(
-    grantableForDay.map(g => taskFacts.get(g.task)).filter((f): f is string => !!f),
-  );
-  const draftRows = drafts.filter(d => !factsWithPackage.has(d.fact));
+  const draftsWithPackage = new Set(grantableForDay.map(g => JSON.stringify([taskFacts.get(g.task),g.revision])));
+  const draftRows = drafts.filter(d => !draftsWithPackage.has(JSON.stringify([d.fact,d.revision])));
   const handoffs = await Promise.all(
-    draftRows.map(d =>
-      jsonRequest<HandoffState>(HANDOFF_BASE(date, d.fact, d.revision))
-        .then(v => ({draft: d, handoff: v as HandoffState | null, error: ""}))
-        .catch(e => ({draft: d, handoff: null, error: (e as Error).message})),
-    ),
+    draftRows.map(async draft => ({draft, ...await readHandoff(date, draft.fact, draft.revision)})),
   );
-  for (const {draft, handoff, error} of handoffs) {
+  for (const {draft, handoff, handoffError} of handoffs) {
     if (handoff?.post_relation) continue;
     const receipt = handoff?.receipt;
     const matchingTasks = tasksByFact.get(draft.fact) || [];
     const uniqueTask = matchingTasks.length === 1 ? matchingTasks[0] : undefined;
     let status: QueueStatus;
     if (!receipt) {
-      status = error ? "unknown" : "draft_only";
+      status = handoffError ? "unknown" : "draft_only";
     } else {
       switch (receipt.state) {
         case "verified":
@@ -398,11 +414,11 @@ export async function composeShortQueue(
       status,
       job: null,
       handoff,
-      handoffError: error || undefined,
+      handoffError,
       queueUnverified: !summary && status !== "manual_published" && status !== "manual_scheduled" ? true : undefined,
       publishTaskId: uniqueTask,
       publishTaskMatches: matchingTasks.length,
-      handoffHref: handoffHref(date, draft.fact, draft.revision),
+      handoffHref: handoffError ? undefined : handoffHref(date, draft.fact, draft.revision),
       taskHref: uniqueTask !== undefined ? `/?date=${date}&view=work&task=${uniqueTask}` : undefined,
     });
   }
@@ -425,7 +441,7 @@ export async function composeShortQueue(
     });
   }
 
-  return {rows, warnings};
+  return {rows, warnings, tasks};
 }
 
 /* ---------- 展示文案 ---------- */
@@ -497,6 +513,7 @@ const notSubmittedReasons: Record<string, string> = {
 };
 
 export function statusDetail(row: QueueRow): string {
+  if (row.handoffError) return `交接回执读取失败：${row.handoffError}`;
   const job = row.job;
   if (job) {
     const receipt = job.receipt as Record<string, unknown> | null;
@@ -523,7 +540,7 @@ export function statusDetail(row: QueueRow): string {
       }
       case "not_submitted": {
         const reason = typeof receipt?.reason === "string" ? notSubmittedReasons[receipt.reason] || receipt.reason : "未投出";
-        return `${frozen}${reason} · 不会自动补发，需人工重新安排`;
+        return `${frozen}${reason} · ${job.intent_at?"有提交意图，沿原单对账，不得重发":"不会自动补发；授权退回后可在原稿版放行新时刻"}`;
       }
       case "preparing":
         return `${frozen}浏览器已领取 ${beijingMinute(job.claimed_at)}，正在准备（核对账号与稿件）`;
@@ -547,10 +564,9 @@ export function statusDetail(row: QueueRow): string {
       return `放行目标 ${beijingMinute(gate?.target_at)} 已过，从未入队；工作台不会自动补发，需人工重新安排`;
     if (row.status === "authorized_unqueued")
       return `已放行 · 目标 ${beijingMinute(gate?.target_at)} · 尚未入队，入队前不会自动发出`;
-    return "已签收就绪，待负责人放行排期";
+    return row.handoff?.receipt?.state==="prepared"?"本版交接已登记，待负责人放行排期":"已签收就绪，请核对本版交接是否已登记";
   }
   const receipt = row.handoff?.receipt;
-  if (row.handoffError) return `交接回执读取失败：${row.handoffError}`;
   if (!receipt) return "保存后尚未交付签收；派单交付并签收后进入可放行单";
   switch (row.status) {
     case "manual_published":

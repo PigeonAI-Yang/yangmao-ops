@@ -17,6 +17,7 @@ use std::{
 };
 
 const TZ: &str = "Asia/Shanghai";
+const FOLLOW_TASK: &str = "relationship_follow";
 const TICK_WINDOW: i64 = 15;
 #[path = "backup_task.rs"]
 mod backup_task;
@@ -62,6 +63,7 @@ impl Task {
             "x_short_local_dispatch" => Some("x"),
             "x_article_local_dispatch" => Some("x_article"),
             "x_list_intake" => Some("x-intake"),
+            "x_post_metrics" => Some("x-post-metrics"),
             _ => None,
         }
     }
@@ -76,7 +78,7 @@ impl Task {
             // x-intake 只读名单采集同一条已配对扩展线路,同一判定。
             && (self.dispatch_channel().is_none() || app.x_dispatch_fixture ||
                 self.dispatch_channel()==Some("x_article") || self.dispatch_channel()==Some("x")
-                || self.dispatch_channel()==Some("x-intake"))
+                || matches!(self.dispatch_channel(),Some("x-intake" | "x-post-metrics")))
     }
 }
 const CONNECTED: &str = "connected";
@@ -113,7 +115,7 @@ const TASKS: &[Task] = &[
     },
     Task {
         id: "relationship_follow",
-        name: "增长候选复核",
+        name: "X 关注",
         entry: "新任务",
         category: "互动",
         owner: "采集",
@@ -163,7 +165,7 @@ const TASKS: &[Task] = &[
     task!(
         "github_stars",
         "GitHub 星标扫描",
-        "资讯晨采",
+        "收件箱",
         "采集",
         "工具栏目编辑",
         "09:00",
@@ -174,7 +176,7 @@ const TASKS: &[Task] = &[
     task!(
         "github_candidates",
         "GitHub 工具候选",
-        "资讯晨采",
+        "收件箱",
         "采集",
         "工具栏目编辑",
         "09:30",
@@ -207,7 +209,7 @@ const TASKS: &[Task] = &[
     task!(
         "production",
         "视频制作",
-        "日报审定与留存稿",
+        "收件箱",
         "制作",
         "制作",
         "",
@@ -380,6 +382,7 @@ const TASKS: &[Task] = &[
         CONNECTED,
         "本机时钟到点交件；未接入日常浏览器长文投递，不会自行发帖"
     ),
+    task!("x_post_metrics","X 已发帖数据回采","今天","采集","采集","",None,CONNECTED,"按已确认原帖自动回采，公开互动与作者后台分列"),
     task!(
         "x_list_intake",
         "X 六名单 · 只读采集",
@@ -492,6 +495,14 @@ fn set_with_detail(c: &Connection,t: &Task,prev: &Config,next: &Config,saved: &s
     c.execute("INSERT INTO task_config_events VALUES(?1,?2,?3,?4)",params![t.id,next.version,saved,body.to_string()])?;
     Ok(())
 }
+pub(crate) fn begin_bili_manual(c:&Connection,day:&str,slot:&str,when:&str,source:i64)->Result<i64>{
+    let id=c.query_row("INSERT INTO task_runs(task,slot_day,business_day,due,version,enabled,status,started,reason,body)
+        VALUES(?1,?2,?3,?4,1,1,'running',?4,'','{}') RETURNING id",
+        params![crate::video_metrics::bili_chrome::MANUAL_TASK,format!("{day}/{slot}"),day,when],|r|r.get(0))?;
+    event(c,id,when,"decision",json!({"trigger":"manual_bili_supplement","source_task_run":source,"business_day":day,"slot":slot,"planned_at":when}))?;
+    Ok(id)
+}
+
 fn event(c: &Connection, id: i64, when: &str, phase: &str, body: Value) -> Result<()> {
     c.execute(
         "INSERT INTO task_run_events(run,at,phase,body) VALUES(?1,?2,?3,?4)",
@@ -549,6 +560,10 @@ pub(crate) fn start(db: &Path, inherit_from: Option<NaiveDate>) -> Result<File> 
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (id, task, day) in unfinished {
+        if task==crate::video_metrics::bili_chrome::MANUAL_TASK {
+            settle_chrome_video_parent(&mut tx,id,&day,"manual",&now,true)?;
+            continue;
+        }
         if task==offers_task::ID {
             offers_task::reconcile(&tx,db,id,&day,&now)?;
             continue;
@@ -657,6 +672,17 @@ fn due(c: &Config, day: NaiveDate) -> Result<Option<DateTime<FixedOffset>>> {
         .single())
 }
 
+fn operational_due(t: &Task, cfg: &Config, day: NaiveDate) -> Result<Option<DateTime<FixedOffset>>> {
+    if t.id != FOLLOW_TASK {
+        return due(cfg, day);
+    }
+    let midnight = beijing()
+        .from_local_datetime(&day.and_time(NaiveTime::MIN))
+        .single().context("不能确定北京业务日开始时间")?;
+    let effective = parse(&cfg.effective)?;
+    Ok((effective.date_naive() <= day).then(|| midnight.max(effective)))
+}
+
 fn business_date(t: &Task, slot: NaiveDate) -> Result<NaiveDate> {
     if t.relationship == Some("unfollow_review") {
         slot.pred_opt().context("日期没有前一天")
@@ -669,7 +695,7 @@ fn record_missed_days(c: &Connection, now: DateTime<FixedOffset>) -> Result<()> 
     let today = now.date_naive();
     let when = now.to_rfc3339();
     for t in TASKS.iter().filter(|t| t.integration == CONNECTED && t.dispatch_channel().is_none()
-        && t.id!=crate::w1_control::TASK) {
+        && t.id!=crate::w1_control::TASK && t.id!=FOLLOW_TASK) {
         let history = {
             let mut q =
                 c.prepare("SELECT at,body FROM task_config_events WHERE task=?1 ORDER BY version")?;
@@ -752,17 +778,18 @@ fn next(c: &Connection, t: &Task, cfg: &Config, now: DateTime<Utc>) -> Result<Op
     let day = now.with_timezone(&beijing()).date_naive();
     for days in 0..=7 {
         let date = day + Duration::days(days);
-        if let Some(at) = due(cfg, date)? {
+        if let Some(at) = operational_due(t, cfg, date)? {
+            let continuous_now = t.id == FOLLOW_TASK && days == 0 && at <= now;
             let exists: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM task_runs WHERE task=?1 AND slot_day=?2
-                AND (started IS NOT NULL OR version=?3))",
-                params![t.id, date.to_string(), cfg.version],
+                AND (started IS NOT NULL OR (?4=0 AND version=?3)))",
+                params![t.id, date.to_string(), cfg.version, t.id == FOLLOW_TASK],
                 |r| r.get(0),
             )?;
-        if !exists && at >= now && at >= parse(&cfg.effective)?
+            if !exists && (continuous_now || at >= now) && at >= parse(&cfg.effective)?
             && (t.id!=backup_task::ID || backup_task::owns(c,date)?)
             && (t.id!=offers_task::ID || offers_task::owns(c,date)?) {
-                return Ok(Some(at.to_rfc3339()));
+                return Ok(Some(if continuous_now { stamp(now) } else { at.to_rfc3339() }));
             }
         }
     }
@@ -792,13 +819,16 @@ fn assignment_result(day: &str, note: &Value) -> (&'static str, &'static str, Va
             "previous_slot",
             "该业务日已有原班回执，沿用，没有再次派单",
         ),
-        "assigned" => ("success", "assigned", "已生成待人工复核的关系单"),
+        "assigned" if note["follow_mode"]=="automatic_uid_policy" =>
+            ("success", "assigned", "已生成关注单；按本轮策略和 UID 排队，关注结果另记"),
+        "assigned" => ("success", "assigned", "已生成关系复核单"),
         "no_eligible" => ("empty", "no_eligible", "本轮没有合格对象"),
         "source_incomplete" => ("partial", "source_incomplete", "已核当前材料；来源覆盖不足"),
         "growth_assigned_partial" => (
             "partial",
             "growth_assigned_partial",
-            "已派有依据的增长复核单；其余来源或样本仍欠缺",
+            if note["follow_mode"]=="automatic_uid_policy" {"已按本轮策略处理有依据的关注对象；其余样本仍欠缺"}
+            else {"已派有依据的增长复核单；其余来源或样本仍欠缺"},
         ),
         "growth_evidence_incomplete" => (
             "partial",
@@ -836,6 +866,7 @@ fn assignment_result(day: &str, note: &Value) -> (&'static str, &'static str, Va
         json!({"step":"relationship_dispatch","summary":summary,
         "snapshot_revision":note["snapshot_revision"],"candidate_source_complete":note["candidate_source_complete"],
         "strategy_version":note["strategy_version"],
+        "follow_mode":note["follow_mode"],"automatic_follow_queue":note["automatic_follow_queue"],
         "growth_evidence":note["growth_evidence"],"legacy_follow_baseline":note["legacy_follow_baseline"],
         "new_task_ids":note["newly_assigned"].as_array().into_iter().flatten()
             .filter_map(|item|item["task"].as_i64()).collect::<Vec<_>>(),
@@ -1049,6 +1080,20 @@ fn settle_chrome_video_parent(
         Parent::NotChrome => Ok(false),
         Parent::Waiting => Ok(true),
         Parent::Ready { bili, siblings } => {
+            if slot=="manual" {
+                let mut body=bili["receipt"].clone();
+                let count=body["platforms"][0]["samples"].as_array().map_or(0,Vec::len);
+                let status=if bili["state"]=="interrupted"{"interrupted"}else if count==0{"partial"}else{"success"};
+                let why=body["result"]["status"].as_str().unwrap_or("unknown").to_owned();
+                body["step"]="manual_bili_supplement".into();
+                body["summary"]=if count==0{"B 站手动补采未取得后台读数"}else{"B 站手动补采已有后台样本"}.into();
+                body["source_task_run"]=body["result"]["source_task_run"].clone();
+                body["counts"]=json!({"bilibili_samples":count});
+                if recovering {body["recovery"]="read_existing_child_only".into();}
+                event(tx,id,when,"bilibili_chrome_finished",json!({"replayed":false}))?;
+                finish(tx,id,when,status,&why,body)?;
+                return Ok(true);
+            }
             let mut aggregate = video_result(day, slot, Ok(Some(bili)));
             if let Some(siblings) = siblings {
                 merge_video_x(&mut aggregate, siblings.x.into_result());
@@ -1079,8 +1124,10 @@ fn settle_waiting_chrome_video(c: &mut Connection, now: DateTime<Utc>) -> Result
                 "SELECT task,business_day FROM task_runs WHERE id=?1 AND status='running'", [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let slot = TASKS.iter().find(|t| t.id == task).and_then(Task::video_slot)
-                .context("Chrome B 站回执不属于原视频班")?;
+            let slot = if task==crate::video_metrics::bili_chrome::MANUAL_TASK {"manual"}else{
+                TASKS.iter().find(|t| t.id == task).and_then(Task::video_slot)
+                    .context("Chrome B 站回执不属于原视频班")?
+            };
             settle_chrome_video_parent(&mut tx, id, &day, slot, &stamp(now), false)?;
             tx.commit()?;
             Ok(())
@@ -1139,7 +1186,12 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                 "summary":if !cfg.enabled {"配置已关闭，未继续等待"} else {"当天已结束，未继续等待"}}),
             )?;
         }
-        let Some(at) = due(&cfg, date)? else {
+        let continuous = t.id == FOLLOW_TASK;
+        if continuous && !cfg.enabled {
+            tx.commit()?;
+            continue;
+        }
+        let Some(at) = operational_due(t, &cfg, date)? else {
             tx.commit()?;
             continue;
         };
@@ -1147,8 +1199,9 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         let old:Option<(i64,String,String,String,String,bool)>=tx.query_row(
             "SELECT id,status,reason,business_day,due,json_type(body,'$.growth_evidence') IS 'object'
              FROM task_runs WHERE task=?1 AND slot_day=?2
-             AND (started IS NOT NULL OR version=?3 OR task IN ('backup','offers')) ORDER BY (started IS NOT NULL) DESC LIMIT 1",
-            params![t.id,date.to_string(),cfg.version],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+             AND (started IS NOT NULL OR (?4=0 AND (version=?3 OR task IN ('backup','offers'))))
+             ORDER BY (started IS NOT NULL) DESC LIMIT 1",
+            params![t.id,date.to_string(),cfg.version,continuous],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
         let (id, day, at) = if let Some((id, status, reason, day, original_due, growth_evidence)) =
             old
         {
@@ -1256,7 +1309,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                     "configuration_effective_after_slot",
                     "此排程版本在计划时刻后才生效，从下个档口起执行",
                 ))
-            } else if wall - at > Duration::minutes(TICK_WINDOW) {
+            } else if !continuous && wall - at > Duration::minutes(TICK_WINDOW) {
                 Some((
                     "skipped",
                     "missed_window",
@@ -1265,17 +1318,21 @@ pub(crate) fn tick(app: &App) -> Result<()> {
             } else {
                 None
             };
-            tx.execute("INSERT INTO task_runs(task,slot_day,business_day,due,version,enabled,status,started,reason,body)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'','{}')",
+            let id: i64 = tx.query_row("INSERT INTO task_runs(task,slot_day,business_day,due,version,enabled,status,started,reason,body)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'','{}')
+                ON CONFLICT(task,slot_day,version) DO UPDATE SET due=excluded.due,enabled=excluded.enabled,
+                    status=excluded.status,started=excluded.started,finished=NULL,reason='',body='{}'
+                WHERE excluded.task='relationship_follow' AND task_runs.started IS NULL
+                RETURNING id",
                 params![t.id,date.to_string(),day,at.to_rfc3339(),cfg.version,cfg.enabled,
-                    if skip.is_some(){"skipped"}else{"running"},if skip.is_some(){None}else{Some(&when)}])?;
-            let id = tx.last_insert_rowid();
+                    if skip.is_some(){"skipped"}else{"running"},if skip.is_some(){None}else{Some(&when)}],
+                    |row| row.get(0))?;
             event(
                 &tx,
                 id,
                 &when,
                 "decision",
-                json!({"trigger":"wall_clock","timezone":TZ,"owner":t.owner,"config":config_json(&cfg),
+                json!({"trigger":if continuous {"continuous_follow"} else {"wall_clock"},"timezone":TZ,"owner":t.owner,"config":config_json(&cfg),
                 "business_day":day,"planned_at":at.to_rfc3339(),"start_at":if skip.is_some(){None}else{Some(&when)}}),
             )?;
             if let Some((status, reason, summary)) = skip {
@@ -1512,17 +1569,21 @@ fn describe(c: &Connection, t: &Task, active: bool, now: DateTime<Utc>) -> Resul
         "controllable":managed,"enabled":(t.integration==CONNECTED && (dispatch.is_none() || active)).then_some(cfg.enabled),"version":cfg.version,
         "reason":if dispatch.is_some() && !active {"自动提交只在隔离站点可用"} else if t.integration!=CONNECTED {t.reason} else if !active && t.video_slot().is_some() {"此实例未接管后台采样班次"} else if !active {"此实例没有运行工作台时钟"} else if !cfg.enabled {"已关闭"} else if dispatch.is_some() {t.reason} else {""},
         "schedule":{"kind":if dispatch.is_some() {"per_release"} else if cfg.at.is_empty() {"manual"}else {"fixed"},
-            "text":if dispatch==Some("x-intake") {"采集岗交接后逐列执行".into()} else if dispatch.is_some() {"按每篇放行时间执行".into()} else if let Some(n)=cfg.weekday {format!("周{} {}",["","一","二","三","四","五","六","日"][n as usize],cfg.at)}else{cfg.at.clone()},
+            "text":if dispatch==Some("x-post-metrics") {"发布后 1、24、72 小时各回采一次".into()} else if dispatch==Some("x-intake") {"采集岗交接后逐列执行".into()} else if dispatch.is_some() {"按每篇放行时间执行".into()} else if let Some(n)=cfg.weekday {format!("周{} {}",["","一","二","三","四","五","六","日"][n as usize],cfg.at)}else{cfg.at.clone()},
             "editable":dispatch.is_none(),"at":cfg.at,"weekday":cfg.weekday,"timezone":TZ,"next_at":if managed && dispatch.is_none() {next(c,t,&cfg,now)?}else{None}},
         "last_run":runs.first(),"last_actual_run":last_actual,"recent_runs":runs});
-    match t.id {
-        "github_stars" | "github_candidates" => result["entry_url"] = "/?view=task-admin&tab=morning".into(),
-        "production" => result["entry_url"] = "/?view=write&tab=daily-script".into(),
-        _ => (),
-    }
     if t.id == "relationship_follow" {
         result["responsibilities"] = growth_responsibilities();
         result["growth_handoff"] = result["last_actual_run"]["growth_handoff"].clone();
+        let policy = crate::relationship::follow_queue::continuous_policy(c)?;
+        result["schedule"]["kind"] = "continuous".into();
+        result["schedule"]["text"] = format!("全天持续；每日 {}、滚动一小时 {}；空队列后 {}–{} 秒再采",
+            policy["daily_limit"],policy["rolling_hour_limit"],
+            policy["empty_discovery_wait_seconds"]["min"],policy["empty_discovery_wait_seconds"]["max"]).into();
+        result["schedule"]["at"] = Value::Null;
+        result["schedule"]["editable"] = false.into();
+        result["schedule"]["next_at_semantics"] = "next_business_day_run".into();
+        result["follow_execution"] = policy;
     }
     if t.id == "x_short_local_dispatch" && active {
         // 卡可控、扩展连接、单稿履行是三件事:这张卡只管第一件。扩展连接
@@ -2009,7 +2070,12 @@ pub(crate) async fn detail(
         .optional()
         .map_err(anyhow::Error::from)?
         .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "没有该次运行"))?;
-    let t = task(&name)?;
+    let manual;
+    let t = if name==crate::video_metrics::bili_chrome::MANUAL_TASK {
+        manual=Task{id:crate::video_metrics::bili_chrome::MANUAL_TASK,name:"B 站创作后台补采",entry:"经营",category:"经营",owner:"采集",
+            time:"",weekday:None,integration:CONNECTED,reason:"仅补读原班已核作品",relationship:None};
+        &manual
+    } else {task(&name)?};
     let mut row = c
         .query_row(
             &format!("SELECT {RUN_COLUMNS} FROM task_runs WHERE id=?1"),
@@ -2035,6 +2101,10 @@ pub(crate) async fn detail(
             Ok(json!({"at":at,"phase":phase,"data":serde_json::from_str::<Value>(&body)?}))
         })
         .collect::<Result<Vec<_>>>()?;
+    if name==crate::video_metrics::bili_chrome::MANUAL_TASK {
+        row["trigger"]="manual_bili_supplement".into();
+        row["slot_day"]=row["date"].clone();
+    }
     row["task_id"] = json!(t.id);
     row["task_name"] = json!(t.name);
     row["evidence_links"] = json!(row["evidence"]
@@ -2133,6 +2203,9 @@ pub(crate) async fn apply(
             weekday,
             expected_version,
         } => {
+            if t.id == FOLLOW_TASK {
+                return Err(invalid(StatusCode::BAD_REQUEST,"关注业务开启时全天持续，无固定开班时刻"));
+            }
             if t.dispatch_channel().is_some() {
                 return Err(invalid(StatusCode::BAD_REQUEST,"本机投递时刻由每篇稿件的放行单决定"));
             }

@@ -1792,14 +1792,15 @@ impl Session {
     fn creator_metrics(&mut self, db:&Path, request:&crate::video_creator::Read)->Result<Value> {
         if let Some(hold)=request.stop(db)? {return Ok(hold);}
         let platform=request.platform;
-        let origin=self.cfg.fixture.as_deref().unwrap_or(platform.origin()).to_owned();
-        let lane=platform.lane();
-        let list=platform.list(&origin,&request.account);
+        let origin=self.cfg.fixture.as_deref().unwrap_or(if request.public{"https://www.youtube.com"}else{platform.origin()}).to_owned();
+        let lane=if request.public{"youtube-public-metrics"}else{platform.lane()};
+        let direct=platform==crate::video_creator::Platform::Youtube && !request.work_id.is_empty();
+        let list=if request.public{format!("{origin}/watch?v={}",request.work_id)}else if direct{format!("{origin}/video/{}/edit",request.work_id)}else{platform.list(&origin,&request.account)};
         let (reused,current)=self.relationship_tab(lane,&origin,&list)?;
         let start=Instant::now();
         let mut dispatched=0;
         let mut url=list;
-        let mut stage="list";
+        let mut stage=if request.public{"public"}else if direct{"editor"}else{"list"};
         let mut previous=current;
         let mut result=loop {
             if let Some(value)=self.network_stop() {
@@ -1816,7 +1817,7 @@ impl Session {
             navigate?;
             let stage_start=Instant::now();
             let options=json!({"platform":platform.id(),"account":request.account,"workId":request.work_id,
-                "origin":origin,"expected":url,"stage":stage,"fixture":self.cfg.fixture.is_some()});
+                "origin":origin,"expected":url,"stage":stage,"titles":request.titles,"fixture":self.cfg.fixture.is_some()});
             let expression=format!("({})({options})",include_str!("creator_metrics_view.js").trim());
             let view=loop {
                 let actual=self.checked_tab()?;

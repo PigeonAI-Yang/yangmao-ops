@@ -178,9 +178,17 @@ pub(crate) fn slot(c: &Connection, task: i64) -> ApiResult<Value> {
 }
 
 pub(crate) fn held_for(c: &Connection, account: &str, scope: &str) -> ApiResult<Option<Value>> {
+    scoped_stop(c,account,scope,true)
+}
+
+pub(crate) fn held_exactly(c:&Connection,account:&str,scope:&str)->ApiResult<Option<Value>> {
+    scoped_stop(c,account,scope,false)
+}
+
+fn scoped_stop(c:&Connection,account:&str,scope:&str,include_account:bool)->ApiResult<Option<Value>> {
     let mut row=c.query_row("SELECT s.number,s.reason,s.at,s.not_before,s.evidence,s.task,w.day,s.scope FROM firefox_effective_stops s
         LEFT JOIN role_work w ON w.id=s.task WHERE s.account=?1 AND s.cleared_at IS NULL
-        AND s.scope IN ('account',?2) ORDER BY (s.scope='account') DESC,s.number DESC LIMIT 1",params![account,scope],|r|Ok(json!({
+        AND (s.scope=?2 OR (?3 AND s.scope='account')) ORDER BY (s.scope='account') DESC,s.number DESC LIMIT 1",params![account,scope,include_account],|r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"reason":r.get::<_,String>(1)?,"observed_at":r.get::<_,String>(2)?,
             "not_before":r.get::<_,Option<String>>(3)?,"evidence":r.get::<_,String>(4)?,
             "source_task":r.get::<_,i64>(5)?,"source_day":r.get::<_,Option<String>>(6)?,
@@ -220,8 +228,12 @@ pub(crate) fn record_observed_stop(c:&Connection, account:&str, task:i64, reason
         params![account,task,reason,evidence,at,not_before])?;
     let number=c.last_insert_rowid();
     c.execute("INSERT INTO firefox_account_stop_scopes VALUES(?1,?2)",params![number,scope])?;
-    let safe=json!({"request_category":category,"observed_at":at,"http_status":status,"request_type":net["request_type"],
+    let mut safe=json!({"request_category":category,"observed_at":at,"http_status":status,"request_type":net["request_type"],
         "retry_after":retry,"reset":reset,"not_before":not_before});
+    if matches!(category,"x_relationship_profile_chrome"|"x_unfollow_profile_chrome"|"x_unfollow_target_profile_request"){
+        if let Some(op)=result["operation"].as_str(){safe["operation"]=json!(op);}
+        if let Some(notice)=result["visible_notice"].as_str(){safe["visible_notice"]=json!(notice);}
+    }
     c.execute("INSERT INTO firefox_account_stop_network VALUES(?1,?2)",params![number,safe.to_string()])?;
     Ok(())
 }

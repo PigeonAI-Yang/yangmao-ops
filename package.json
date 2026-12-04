@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "scripts": {"build": "vite build", "build:next": "vite build --config vite.next.config.ts", "dev:next": "vite --config vite.next.config.ts"},
+  "scripts": {"build": "vite build --config vite.next.config.ts --outDir ../dist", "build:legacy": "vite build", "build:next": "vite build --config vite.next.config.ts", "dev:next": "vite --config vite.next.config.ts"},
   "dependencies": {"react": "19.2.9", "react-dom": "19.2.9"},
   "devDependencies": {"vite": "6.4.5", "typescript": "5.9.3"}
 }

@@ -1,0 +1,7 @@
+# Rebuilding the local 8774 workbench
+
+The root Cargo project builds the production server. The root Vite project builds the current workbench frontend. Historical checkout folders and releases are not build inputs. Do not include trial credentials, databases, Chrome profiles, or deployment switches in a source build.
+
+In a disposable checkout of the release commit, use the pinned Cargo.lock and package-lock.json. Build the backend with cargo build --offline --locked --release --bin yangmao-ops. The existing build.rs embeds the installed application root J:/PigeonYang/yangmao-ops; never start this binary against default paths as a build check. Use npm ci --offline --ignore-scripts --no-audit --no-fund then npm run build:next for the frontend. Run python scripts/assemble-workbench-assets.py dist-next <new-output-directory> to reproduce the release entry and three assets. The assembly step applies the documented release-only CSS delta and gives JS and CSS their production filenames. A change in compiled CSS requires reviewing that delta. No deployment is part of these commands.
+
+Compare the final asset bytes against a read-only HTTP GET and the files in state/runtime/workbench. A Windows EXE built in a different directory can contain different linker metadata or source paths: identify differences rather than claiming a byte match. Record the commit, toolchain, candidate checksum and tested payloads at release time. Keep rollback packages, recovery maps and business data separate from source.

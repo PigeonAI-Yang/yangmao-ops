@@ -16,7 +16,7 @@ import type {Platform, WorkItem, AccountMetrics} from "./social-overview";
 
 /* 各平台创作者数据分组（对照原型 creatorFields）。键用平台 id。
  * 每组 [标签, 字段名列表]；字段值由 fillStudio 按真实来源填充，无来源给 —。 */
-const CREATOR_GROUPS: Record<string, Array<[string, string]>> = {
+export const CREATOR_GROUPS: Record<string, Array<[string, string]>> = {
   bilibili: [
     ["账号总览", "当前粉丝|粉丝净增|播放|点赞|评论|投币|收藏|分享|弹幕|稿件数|主页访问|新增关注"],
     ["稿件分析", "播放|点赞|投币|收藏|评论|弹幕|分享|平均播放进度|观众留存|播放转粉率|稿件带来的关注|完播率"],
@@ -78,7 +78,7 @@ const compact = (n: number | null | undefined) =>
   n == null ? "—" : n >= 10000 ? Number((n / 10000).toFixed(1)) + "万" : fmt(n);
 const signed = (n: number | null | undefined) => (n == null ? "—" : (n >= 0 ? "+" : "") + fmt(n));
 
-function accountMetricsOf(p: Platform): AccountMetrics | undefined {
+export function accountMetricsOf(p: Platform): AccountMetrics | undefined {
   const v = p.account_metrics as AccountMetrics[] | AccountMetrics | undefined;
   if (!v) return undefined;
   return Array.isArray(v) ? v[0] : v;
@@ -91,7 +91,7 @@ function accountMetricsOf(p: Platform): AccountMetrics | undefined {
  * - 播放/曝光/帖子查看/视频浏览量 等 ← 单帖 observations（individual_work_snapshots），
  *   取该 metric 最新一笔，仅作单帖参考；多帖不合计；
  * - 其余无来源字段一律 —。 */
-function fillStudio(p: Platform, label: string): string {
+export function fillStudio(p: Platform, label: string): string {
   const am = accountMetricsOf(p);
   const obs = p.work_metrics?.observations || [];
   const latestFans = am?.latest?.value ?? null;
@@ -134,7 +134,9 @@ export function PlatformDetailPage({
   days,
   onBack,
   chart,
+  embedded=false,
 }: {
+  embedded?: boolean;
   p: Platform;
   days: number;
   onBack: () => void;
@@ -151,19 +153,21 @@ export function PlatformDetailPage({
   const integrated = p.integration !== "not_integrated";
   const creatorState = p.work_metrics?.creator_state;
   // 该分组是否有任何真实值（决定note文案）。
-  const anyValue = fields.some(f => fillStudio(p, f) !== "—");
+  const readings = fields.map(name=>({name,value:integrated?fillStudio(p,name):"—"}));
+  const anyValue = readings.some(r=>r.value!=="—");
+  const missing = readings.filter(r=>r.value==="—");
 
   return (
     <div className="pdt">
-      <div className="pdt-topbar">
+      {!embedded&&<div className="pdt-topbar">
         <button type="button" className="pdt-back" onClick={onBack}>
           <Ico name="back" size={16} />
           返回平台总览
         </button>
-      </div>
+      </div>}
 
       <div className="pdt-heading">
-        <span className="pdt-logo" style={{color: meta.color}}>
+        <span className="pdt-logo" style={embedded?undefined:{color: meta.color}}>
           <Ico name={meta.icon} size={30} />
         </span>
         <span className="pdt-title">
@@ -188,26 +192,22 @@ export function PlatformDetailPage({
           <h2>{p.name} 创作者数据</h2>
           <div className="pseg studio-seg" role="group" aria-label="创作者数据分类">
             {groups.map(([label], i) => (
-              <button key={label} type="button" aria-pressed={i === tab} onClick={() => setTab(i)}>
+              <button key={label} className={embedded?"tab":undefined} type="button" aria-pressed={i === tab} onClick={() => setTab(i)}>
                 {label}
               </button>
             ))}
           </div>
         </div>
-        <div className="studio-grid">
-          {fields.map(f => (
-            <div className="studio-item" key={f}>
-              <small>{f}</small>
-              <strong>{integrated ? fillStudio(p, f) : "—"}</strong>
-            </div>
-          ))}
-        </div>
+        {(!embedded||anyValue)&&<div className="studio-grid">
+          {(embedded?readings.filter(r=>r.value!=="—"):readings).map(r=><div className="studio-item" key={r.name}><small>{r.name}</small><strong>{r.value}</strong></div>)}
+        </div>}
+        {embedded&&missing.length>0&&<details className="missing-fields" key={activeGroup[0]}><summary>暂无读数的指标（{missing.length}）</summary><ul>{missing.map(r=><li key={r.name}>{r.name}</li>)}</ul></details>}
         <p className="studio-note">
-          {!integrated
+          {embedded&&integrated&&anyValue?"单帖读数不代表账号总量。":!integrated
             ? "该平台未接入，暂无创作者数据。"
             : anyValue
               ? "— 表示暂无该字段数据或未核对账号权限；单帖读数非账号总量。"
-              : "— 暂无对应数据或未核对账号权限。"}
+              : embedded?"本组暂无读数或未核对账号权限。":"— 暂无对应数据或未核对账号权限。"}
         </p>
       </section>
 

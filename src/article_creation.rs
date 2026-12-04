@@ -108,7 +108,7 @@ fn reuse(editor: String) -> Value {
 fn packet(v: &Value, execution: &str) -> Value {
     json!({"execution":execution,"home":HOME,"account":ACCOUNT,"operation":v["operation"],
         "revision":v["revision"],"fingerprint":v["fingerprint"],"title":v["title"],
-        "intent_at":v["intent_at"],"baseline":v["browser"]})
+        "intent_at":v["intent_at"],"baseline":v["browser"],"markdown_stream":v["markdown_stream"]})
 }
 
 pub(super) fn plan(
@@ -152,7 +152,8 @@ pub(super) fn plan(
         .query_row("SELECT lower(hex(randomblob(24)))", [], |r| r.get(0))
         .map_err(sql)?;
     let record = json!({"carrier":CARRIER,"operation":operation,"actor":actor,"day":day,"task":id,
-        "fact":pack.fact,"revision":pack.revision,"fingerprint":pack.fingerprint,"title":pack.title,"planned_at":Utc::now().to_rfc3339()});
+        "fact":pack.fact,"revision":pack.revision,"fingerprint":pack.fingerprint,"title":pack.title,
+        "markdown_stream":pack.markdown_stream,"planned_at":Utc::now().to_rfc3339()});
     c.execute(
         "INSERT INTO firefox_draft_create_journal(task,baseline,stage) VALUES(?1,?2,'planned')
         ON CONFLICT(task) DO UPDATE SET baseline=excluded.baseline WHERE stage='planned'",

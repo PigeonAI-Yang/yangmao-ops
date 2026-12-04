@@ -1,6 +1,6 @@
 /* Visual rules from the approved offline workbench. */
 @scope (:root) to (.business-content) {
-:scope{--rail-bg:#f1f1f4;--input-bg:#fcfcfd;--input-frame:#dddfe7;--th-bg:#fafafd;--btn-bg:#fcfcfe;--sel-row:#e8e9f6;--sel-item:#ebeaf5;--tab-on:#ecedf5;--chip-bg:#eeeff3;color-scheme:light;--canvas:#f2f2f5;--panel:#fff;--frame:#dfe0e7;--line:#eeedf2;--ink:#23242a;--muted:#676b78;--faint:#7c808c;--selected:#eeeef6;--hover:#f5f5f9;--link:#4d54a7;--green:#107448;--green-bg:#ebf4ee;--amber:#815a14;--amber-bg:#faf1dc;--red:#923c49;--red-bg:#f8e9ec;--blue-bg:#ebedf9;--nav:165px;--top:34px;--row:30px;font:13px/1.42 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+:scope{--rail-bg:#f1f1f4;--input-bg:#fcfcfd;--input-frame:#dddfe7;--th-bg:#fafafd;--btn-bg:#fcfcfe;--sel-row:#e8e9f6;--sel-item:#ebeaf5;--tab-on:#ecedf5;--chip-bg:#eeeff3;color-scheme:light;--canvas:#f2f2f5;--panel:#fff;--frame:#dfe0e7;--line:#eeedf2;--ink:#23242a;--muted:#676b78;--faint:#7c808c;--selected:#eeeef6;--hover:#f5f5f9;--link:#4d54a7;--green:#107448;--green-bg:#ebf4ee;--amber:#815a14;--amber-bg:#faf1dc;--red:#923c49;--red-bg:#f8e9ec;--blue-bg:#ebedf9;--nav:165px;--top:39px;--row:30px;font:13px/1.42 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0;overflow:hidden;background:var(--canvas);color:var(--ink)}
 [hidden]{display:none!important}
@@ -193,7 +193,7 @@ dialog::backdrop{background:#22233740}
 
 
 /* Reference-image calibration at 1130 × 842. */
-:scope{--canvas:#eff0f5;--panel:#fdfdfe;--frame:#e0e1e8;--line:#ebecf1;--rail-bg:#f0f0f5;--ink:#282930;--muted:#646674;--nav:166px;--top:34px;--row:32px}
+:scope{--canvas:#eff0f5;--panel:#fdfdfe;--frame:#e0e1e8;--line:#ebecf1;--rail-bg:#f0f0f5;--ink:#282930;--muted:#646674;--nav:166px;--top:39px;--row:32px}
 .rail{background:var(--rail-bg)}
 
 
@@ -536,7 +536,6 @@ small,.top-right,.nav-group>p,.item .entry small,.work-title small,.event .dim,.
  --rail-bg:#242424;--input-bg:#222222;--input-frame:#414141;--th-bg:#2e2e2e;--btn-bg:#2f2f2f;--sel-row:#3d3d3d;--sel-item:#3d3d3d;--tab-on:#3d3d3d;--chip-bg:#383838;
 }
 :scope[data-theme=dark] body{background:var(--canvas)}
-:scope[data-theme=dark] .tbl th{background:var(--th-bg)}
 :scope[data-theme=dark]{--thumb-rule:#626675;--chart-bar:#929cb9;--prog-bg:#3d3d3d;--prog-bg2:#3d3d3d;--chip-blue:#a5b2e8}
 
 /* Reference-measured corrections round: inbox, jobs, selection, spacing. */

@@ -583,6 +583,10 @@ fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &std::path::P
                 params![day,id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional().map_err(sql)?
                 .ok_or_else(||invalid(StatusCode::NOT_FOUND,"没有这条新任务"))?;
+            if row.5=="interaction" && matches!(event,"claim"|"deliver")
+                && crate::relationship::unfollow_queue::active(&tx,id).map_err(sql)? {
+                return Err(conflict("这张到期复核由原零点班领取和回执，无需手工领取"));
+            }
             let expected = if event == "receive" { row.2 } else { row.1 };
             if actor != expected {
                 return Err(conflict("该动作由任务上指定的角色处理"));

@@ -1,4 +1,4 @@
-({platform, account, workId, stage, origin, expected, fixture}) => {
+({platform, account, workId, titles, stage, origin, expected, fixture}) => {
   const out = (status, extra = {}) => JSON.stringify({status, ...extra});
   const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === "visible";
   const all = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
@@ -20,6 +20,22 @@
   if (location.href !== expected) return out("route_unconfirmed");
   if (document.readyState !== "complete") return out("loading");
 
+  if(pageTitle.some(t=>/^(access denied|forbidden|访问被拒绝)$/i.test(t)))return out("forbidden");
+  if(pageTitle.some(t=>/^(too many requests|请求过于频繁)$/i.test(t)))return out("rate_limit");
+  if(stage==="public"&&platform==="youtube"){
+    if(new URL(expected).searchParams.get("v")!==workId)return out("route_unconfirmed");
+    const video=document.querySelector('ytd-watch-flexy[video-id="'+workId+'"]');
+    const channels=[...document.querySelectorAll('meta[itemprop="channelId"]')].map(m=>m.content);
+    const owners=video?all(video,'ytd-video-owner-renderer a[href*="/channel/"]').map(a=>new URL(a.href).pathname.split("/")[2]):[];
+    const ids=new Set([...channels,...owners].filter(Boolean));
+    if(!video||ids.size!==1||!ids.has(account))return out("public_author_unconfirmed");
+    const counts=all(video,'#info-container #info span,#info-strings yt-formatted-string,.view-count').flatMap(el=>{
+      const m=(el.title||text(el)).trim().match(/^([0-9]+(?:,[0-9]{3})*)\s*(?:views?|次观看|次观看次数|次观看回数|次观看量)$/i);
+      return m?[Number(m[1].replaceAll(",",""))]:[];
+    });
+    if(new Set(counts).size!==1||!Number.isSafeInteger(counts[0]))return out("public_count_unavailable");
+    return out("public_observed",{account,work_id:workId,views:counts[0],url:location.href,source:"youtube_watch"});
+  }
   const labels = platform === "youtube" ? {
     "views":"video_views","观看次数":"video_views","观看量":"video_views","播放量":"video_views",
     "impressions":"thumbnail_impressions","展示次数":"thumbnail_impressions","缩略图展示次数":"thumbnail_impressions",
@@ -53,6 +69,21 @@
     }
     return [...matches].filter(([key])=>!ambiguous.has(key)).map(([,metric])=>metric);
   };
+  const discover=(rows,names,idOf)=>{
+    const hits=[];
+    for(const row of rows){
+      const name=all(row,names).map(n=>n.getAttribute("title")?.trim()||text(n)).find(s=>titles.includes(s));
+      if(!name)continue;
+      const states=all(row,".tablecell-visibility,.visibility-text,.post-status,[data-status],.status,.visibility-cell")
+        .map(text);
+      if(!states.some(s=>/^(公开|公開|Public|已发表|已发布|已發表|Published)$/i.test(s)))continue;
+      hits.push({id:idOf(row),name,row});
+    }
+    if(hits.length!==1||!hits[0].id)return out(hits.length>1?"work_identity_ambiguous":"work_identity_unconfirmed");
+    const {id,name,row}=hits[0];const time=all(row,"time[datetime]")[0]?.dateTime;
+    const shares=platform==="wechat"?[...new Set(all(row,"a[href]").map(a=>a.href).filter(u=>/^https:\/\/weixin\.qq\.com\/sph\/[A-Za-z0-9_-]{3,120}$/.test(u)))]:[];
+    return out("work_discovered",{account,work_id:id,title:name,public_url:shares.length===1?shares[0]:null,published_at:time&&/T.*(Z|[+-][0-9]{2}:[0-9]{2})$/.test(time)?time:null});
+  };
   if (platform === "youtube") {
     const videoPrefix="/video/"+workId;
     const linkedVideo = a => route(a)?.match(/^\/video\/([A-Za-z0-9_-]{11})\//)?.[1] || null;
@@ -69,6 +100,9 @@
     if (authors.some(id=>id!==account)) return out("account_mismatch");
     if (stage==="list") {
       if (authors.length!==1) return out("account_identity_unconfirmed");
+      if(!workId&&titles?.length)return discover(all(document,"ytcp-video-row"),"#video-title,.video-title,a[href*='/edit']",row=>{
+        const ids=[...new Set(all(row,"a[href]").map(linkedVideo).filter(Boolean))];return ids.length===1?ids[0]:null;
+      });
       const rows=all(document,"ytcp-video-row").filter(row=>all(row,'a[href]').some(a=>linkedVideo(a)===workId));
       if (rows.length>1) return out("work_identity_ambiguous");
       return out("list_verified",{account, work_id:workId, analytics:rows.length ? analytics(rows[0]) : null,
@@ -100,6 +134,9 @@
   const accounts=[...new Set(identities)];
   if (accounts.length!==1) return out("account_identity_unconfirmed");
   if (accounts[0]!==account) return out("account_mismatch");
+  if(!workId&&titles?.length)return discover(all(root,".post-feed-item"),".post-title,.short-title,.feed-title,[data-title]",row=>{
+    const ids=[...new Set([row.dataset.postId,row.dataset.objectId].filter(Boolean))];return ids.length===1?ids[0]:null;
+  });
   const rows=all(root,".post-feed-item").filter(row=>[row.dataset.postId,row.dataset.objectId].includes(workId));
   if (rows.length!==1) return out(rows.length ? "work_identity_ambiguous" : "work_identity_unconfirmed");
   const row=rows[0];

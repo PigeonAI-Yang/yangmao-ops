@@ -991,14 +991,12 @@ fn write_bili_capture(
             let when = observation["observed_at"]
                 .as_str()
                 .context("后台缺观察时间")?;
-            let published = delivery["published_at"]
-                .as_str()
-                .context("缺交付实发时间")?;
+            let published = delivery["published_at"].as_str();
             let age = stamp(when)
-                .zip(stamp(published))
+                .zip(published.and_then(stamp))
                 .map(|(end, start)| (end - start).num_minutes())
                 .filter(|age| *age >= 0);
-            ensure!(age.is_some(), "实发早于或等于实际观察时间才能登记片龄");
+            ensure!(age.is_some() || (delivery["target_selection"]=="creator_list" && published.is_none()), "实发时间无效");
             let url = delivery["url"].as_str().context("缺交付链接")?;
             let title = result["title"]
                 .as_str()
@@ -1012,7 +1010,7 @@ fn write_bili_capture(
                 BILI_ACCOUNT,
                 url,
                 title,
-                Some(published),
+                published,
             )?;
             let mut document_observation = observation.clone();
             document_observation
@@ -1086,6 +1084,20 @@ fn write_bili_capture(
         surfaces.push(disposition);
     }
     let observed_artifact = !samples.is_empty();
+    let public=&result["public_surface"];
+    if public["status"]=="observed" {
+        let when=public["observed_at"].as_str().context("缺公开观察时间")?;
+        let url=delivery["url"].as_str().context("缺原单作品网址")?;
+        let published=delivery["published_at"].as_str();
+        let title=delivery["discovered_title"].as_str().or(result["title"].as_str()).unwrap_or(&probe.work_id);
+        work(tx,"bilibili",&probe.work_id,episode,BILI_ACCOUNT,url,title,published)?;
+        let bytes=serde_json::to_vec(&json!({"business_day":day,"slot":slot,"public_observation":public}))?;
+        let key=format!("{:x}",Sha256::digest(&bytes));
+        tx.execute("INSERT OR IGNORE INTO video_originals VALUES(?1,?2,?3,?4)",params![key,day,"bilibili-public-plays.json",bytes])?;
+        let plays=public["plays"].as_u64().context("缺公开播放量")?;
+        sample(tx,"bilibili",&probe.work_id,"bilibili_public_plays",when,Some(when),None,"public_exact",plays,&key)?;
+        samples.push(json!({"surface":"public","metric":"bilibili_public_plays","source":"public_video_page","count":plays,"original":key,"observed_at":when}));
+    }
     let state = if probe.inspect_account && result["status"] == "identity_verified" {
         "identity_verified"
     } else if observed_artifact {
@@ -1212,6 +1224,8 @@ pub(crate) struct BiliCaptureRequest {
     delivery_receipt: String,
     #[serde(default)]
     inspect_account: bool,
+    source_task_run: Option<i64>,
+    continuation_of: Option<i64>,
 }
 
 pub(crate) async fn capture_bili_api(
@@ -1222,6 +1236,19 @@ pub(crate) async fn capture_bili_api(
 ) -> crate::ApiResult<Json<Value>> {
     crate::same_host(&app, &headers)?;
     crate::valid_day(&day)?;
+    if let Some(source) = request.source_task_run {
+        if request.inspect_account {
+            return Err(crate::invalid(StatusCode::CONFLICT, "Chrome 补采只读取原班作品"));
+        }
+        return tokio::task::spawn_blocking(move || bili_chrome::prepare_manual(
+            &app, &day, source, &request.run_key, &request.episode, &request.url,
+            Path::new(&request.delivery_receipt),request.continuation_of)
+            .map(Json).map_err(|err|crate::invalid(StatusCode::CONFLICT,&err.to_string())))
+            .await.map_err(anyhow::Error::from)?;
+    }
+    if request.continuation_of.is_some() {
+        return Err(crate::invalid(StatusCode::CONFLICT,"续办必须指定原 Chrome 视频班"));
+    }
     let config = app
         .firefox_observer
         .as_ref()

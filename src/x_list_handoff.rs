@@ -101,10 +101,54 @@ fn recent_delivery(c:&Connection,at:&str)->anyhow::Result<bool>{
       rusqlite::params![at,format!("-{INTAKE_GAP_SECONDS} seconds")],|r|r.get(0))?)
 }
 
-fn next_queue_entry(c:&Connection,at:&str)->anyhow::Result<Option<i64>>{
+fn next_queue_entry(c:&Connection,at:&str,reader_recovery:bool)->anyhow::Result<Option<i64>>{
     Ok(c.query_row("SELECT id FROM x_list_intake_jobs WHERE state='queued'
         AND julianday(due_at)<=julianday(?1) AND julianday(deadline)>julianday(?1)
-        ORDER BY julianday(due_at),due_at,id LIMIT 1",[at],|r|r.get(0)).optional()?)
+        AND (?2 OR id<>19 OR NOT EXISTS(SELECT 1 FROM x_list_intake_prior_attempts WHERE job_id=19 AND attempt=2))
+        ORDER BY julianday(due_at),due_at,id LIMIT 1",rusqlite::params![at,reader_recovery],|r|r.get(0)).optional()?)
+}
+
+// The legacy client did not record the navigation stage. Admit only these six
+// original production receipts corroborated by the exact-version local reproduction;
+// no other legacy document_changed is evidence of a pre-navigation failure.
+fn local_entry_failure(id:i64,day:&str,list:&str,raw:&str,receipt:&Value)->bool{
+    if receipt["outcome"]!="failed" || receipt["stop_scope"]!="job" ||
+        !receipt["visibility_wait"].is_null() || !receipt["detail"]["network_evidence"].is_null(){
+        return false;
+    }
+    let detail=&receipt["detail"]["local_entry"];
+    if matches!(receipt["reason"].as_str(),Some("list_intake_local_entry_unavailable"|
+        "x_list_collect_failed:list_intake_local_entry_unavailable")){
+        return detail["phase"]=="before_navigation" && detail["reason"]=="address_unavailable" &&
+            detail["navigation_dispatched"]==false;
+    }
+    if day!="2026-12-03" || receipt["reason"]!="x_list_collect_failed:list_intake_document_changed"{
+        return false;
+    }
+    const LEGACY:&[(i64,&str,&str)]=&[
+        (17, "2082851520417255750", "059947e88aab4dede2c1b66e8cf1d6b498bc034db1d2c3a31f4caa3bd3331db3"),
+        (18, "2082167563086151821", "5da93098cbc7eccc524969bd22481f12898b6a25d7becdddea8e47d3554dbb25"),
+        (19, "2083262800521224237", "58dc6ae5f369158217941108b72ea99ab5a740c6db8f2aab8ce19e524afc8a06"),
+        (20, "2082177169078251627", "5f906c550dafb9a6456240cbfca7d7fe5665ad1bace1fb366256951dbeb04845"),
+        (21, "2082167416352579643", "b5697329fbff403a31233a0441c4a797f5f081659152118a76454cd23facf891"),
+        (22, "2102660574173606223", "ba6288017f88033d97e4ebfd95ec4fc325fdf30548438dc24ad439f0e3575170"),
+    ];
+    LEGACY.iter().any(|&(job,source,sha)|id==job && list==source && digest(raw.as_bytes())==sha)
+}
+
+fn known_preproof_failed(id:i64,day:&str,list:&str,raw:&str,receipt:&Value,visibility_wait:Option<&str>)->bool{
+    id==19 && day=="2026-12-03" && list=="2083262800521224237"
+        && receipt["outcome"]=="failed" && receipt["stop_scope"]=="job" && receipt["stop"].is_null()
+        && receipt["detail"]["network_evidence"].is_null()
+        && digest(raw.as_bytes())=="4624f5d3abfedd45f3866ed3ac2816c86d03170ca78b7b16aa3dbab2875f9d32"
+        && visibility_wait.and_then(|v|serde_json::from_str::<Value>(v).ok())
+            .is_some_and(|v|v==receipt["visibility_wait"]&&v["phase"]=="before_navigation"&&v["status"]=="resumed")
+}
+
+fn known_preproof_prior(c:&Connection,id:i64)->anyhow::Result<bool>{
+    let receipt:Option<String>=c.query_row("SELECT receipt FROM x_list_intake_prior_attempts
+        WHERE job_id=?1 AND attempt=1 AND file_name=''",[id],|r|r.get(0)).optional()?;
+    Ok(receipt.is_some_and(|raw|digest(raw.as_bytes())=="58dc6ae5f369158217941108b72ea99ab5a740c6db8f2aab8ce19e524afc8a06"))
 }
 
 fn prior_attempts(c:&Connection,id:i64)->anyhow::Result<Vec<Value>>{
@@ -116,7 +160,7 @@ fn prior_attempts(c:&Connection,id:i64)->anyhow::Result<Vec<Value>>{
     let mut out=Vec::new();
     for row in rows{
         let (attempt,due,claimed,finished,file,receipt,requeued,actor,reason)=row?;
-        out.push(json!({"attempt":attempt,"due_at":due,"claimed_at":claimed,"finished_at":finished,"file":file,
+        out.push(json!({"attempt":attempt,"due_at":due,"claimed_at":claimed,"finished_at":finished,"file":(!file.is_empty()).then_some(file),
             "receipt":serde_json::from_str::<Value>(&receipt)?,"continued_at":requeued,"continued_by":actor,"reason":reason}));
     }
     Ok(out)
@@ -297,21 +341,33 @@ fn intake_lists(app:&App,c:&Connection,day:&str)->ApiResult<Value>{
     for list in QUEUE.iter().filter(|s|s.1=="x"){
         let (proven,receipt)=intake_ledger(c,app,day,list.0)?;
         let reservation=reservation(c,day,list.0)?;
-        let job:Option<(i64,String,Option<String>,Option<String>,String,String,Option<String>,Option<String>,Option<String>)>=c.query_row(
-            "SELECT id,state,claimed_at,receipt,due_at,deadline,finished_at,handover,visibility_wait FROM x_list_intake_jobs WHERE day=?1 AND list_id=?2",
-            rusqlite::params![day,list.0],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
+        let job:Option<(i64,String,Option<String>,Option<String>,String,String,Option<String>,Option<String>,Option<String>,Option<String>)>=c.query_row(
+            "SELECT id,state,claimed_at,receipt,due_at,deadline,finished_at,handover,visibility_wait,file_name FROM x_list_intake_jobs WHERE day=?1 AND list_id=?2",
+            rusqlite::params![day,list.0],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))
             .optional().map_err(|e|anyhow::Error::from(e))?;
-        let job=if let Some((id,state,claimed,receipt,due,deadline,finished,handover,visibility_wait))=job{
+        let job=if let Some((id,state,claimed,receipt,due,deadline,finished,handover,visibility_wait,file))=job{
             let attempts=prior_attempts(c,id)?;
-            let receipt=receipt.and_then(|s|serde_json::from_str::<Value>(&s).ok());
-            let continuation_eligible=enabled && hold.is_none() && day==business_day(&now) && state=="received"
+            let parsed=receipt.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok());
+            let local=state=="failed" && file.is_none() && visibility_wait.is_none() && attempts.is_empty() &&
+                claimed.is_some() && finished.is_some() &&
+                receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|local_entry_failure(id,day,list.0,raw,p));
+            let known_preproof=state=="failed" && file.is_none() && claimed.is_some() && finished.is_some()
+                && attempts.len()==1 && receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|
+                    known_preproof_failed(id,day,list.0,raw,p,visibility_wait.as_deref()))
+                && known_preproof_prior(c,id).map_err(|e|anyhow::Error::from(e))?;
+            let partial=state=="received" && parsed.as_ref().is_some_and(technical_partial);
+            let continuation_eligible=enabled && hold.is_none() && day==business_day(&now)
                 && chrono::DateTime::parse_from_rfc3339(&deadline).is_ok_and(|cutoff|cutoff>now)
-                && receipt.as_ref().is_some_and(technical_partial);
+                && (local||known_preproof||partial);
+            let continuation_kind=if !continuation_eligible{None}else if local{Some("local_entry_before_navigation")}
+                else if known_preproof{Some("known_reader_099_failure")}else{Some("technical_partial")};
+            let expected_receipt_sha256=if continuation_eligible&&(local||known_preproof){
+                receipt.as_deref().map(|r|digest(r.as_bytes()))}else{None};
             Some(json!({"id":id,"state":state,"claimed_at":claimed,"due_at":due,"deadline":deadline,"finished_at":finished,
                 "handover":handover.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
                 "visibility_wait":visibility_wait.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
-                "continuation_eligible":continuation_eligible,
-                "receipt":receipt,"attempt":attempts.len()+1,"prior_attempts":attempts}))
+                "continuation_eligible":continuation_eligible,"continuation_kind":continuation_kind,
+                "expected_receipt_sha256":expected_receipt_sha256,"receipt":parsed,"attempt":attempts.len()+1,"prior_attempts":attempts}))
         }else{None};
         let owner=if reservation.is_some()||job.is_some(){"workbench"}else{"legacy"};
         lists.push(json!({"list_id":list.0,"url":list.2,
@@ -448,49 +504,73 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let actor=v["actor"].as_str().unwrap_or("").trim();
             let reason=v["reason"].as_str().unwrap_or("").trim();
             let expected=v["expected_source_sha256"].as_str().unwrap_or("");
-            if actor.is_empty() || actor.chars().count()>64 || reason.is_empty() || reason.chars().count()>300 || expected.len()!=64{
-                return Err(no("补缺需要办理人、具体原因和上次原件指纹"));
+            let expected_receipt=v["expected_receipt_sha256"].as_str().unwrap_or("");
+            let previous_finish=v["expected_finished_at"].as_str();
+            if actor.is_empty() || actor.chars().count()>64 || reason.is_empty() || reason.chars().count()>300 ||
+                (expected.len()!=64 && (previous_finish.is_none() || expected_receipt.len()!=64)){
+                return Err(no("补缺需要办理人、具体原因和上次原件或回执指纹"));
             }
             if !crate::task_admin::dispatch_enabled(&tx,"x-intake")? || lane_hold(&tx,&at)?.is_some(){
                 return Err(no("名单采集已暂停或账号有停点，未登记补缺"));
             }
-            let row=tx.query_row("SELECT day,list_id,due_at,deadline,claimed_at,finished_at,file_name,receipt
-                FROM x_list_intake_jobs WHERE id=?1 AND state='received' AND julianday(deadline)>julianday(?2)",
+            let row=tx.query_row("SELECT day,list_id,due_at,deadline,claimed_at,finished_at,file_name,receipt,state,visibility_wait
+                FROM x_list_intake_jobs WHERE id=?1 AND state IN ('received','failed') AND julianday(deadline)>julianday(?2)",
                 rusqlite::params![id,at],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
                     r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,
-                    r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?)))
+                    r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,String>(8)?,
+                    r.get::<_,Option<String>>(9)?)))
                 .optional().map_err(anyhow::Error::from)?;
-            let Some((day,list,due,deadline,claimed,Some(finished),Some(file),Some(receipt)))=row else{
-                return Err(no("只有当班已收原件且仍在窗口内的采集单可以补缺"));
+            let Some((day,list,due,deadline,claimed,Some(finished),file,Some(receipt),state,visibility_wait))=row else{
+                return Err(no("本班采集单不在可补缺窗口"));
             };
             if day!=business_day(&now){return Err(no("已跨业务日，原单不补采"));}
             let previous:Value=serde_json::from_str(&receipt).map_err(anyhow::Error::from)?;
-            if !technical_partial(&previous) || previous["source_sha256"]!=expected || previous["file"]!=file{
-                return Err(no("上次原件已变、已到界或属于访问停点，未登记补缺"));
-            }
-            let docs=app.docs.canonicalize().map_err(anyhow::Error::from)?;
-            let root=docs.join("sources/x/raw").canonicalize().map_err(anyhow::Error::from)?;
-            if !root.starts_with(&docs) || !file.starts_with(&format!("{day}-list-{list}-morning-")) || file.contains(['/','\\']){
-                return Err(no("上次采集原件不在本单目录"));
-            }
-            let (bytes,raw)=archived(&root,&root.join(&file))?;
-            let cutoff=format!("{day}T07:30:00+08:00");
-            if digest(&bytes)!=expected || raw["boundary"]["stop_reason"]!=previous["stop"]
-                || raw["boundary"]["timeline_url_verified"]!=true || !raw["boundary"]["network_stop_evidence"].is_null()
-                || !matches!(window::inspect_x(&raw,&day,&cutoff,&list),Some((_,false))){
-                return Err(no("上次原件不能证明是同名单的技术中断，未登记补缺"));
+            let attempt:i64=tx.query_row("SELECT coalesce(max(attempt),0)+1 FROM x_list_intake_prior_attempts WHERE job_id=?1",
+                [id],|r|r.get(0)).map_err(anyhow::Error::from)?;
+            let failed=state=="failed";
+            if failed{
+                let local=attempt==1 && visibility_wait.is_none() && local_entry_failure(id,&day,&list,&receipt,&previous);
+                // Exact #19 receipt, not a general retry for document change after reaching X.
+                let known=attempt==2 && known_preproof_failed(id,&day,&list,&receipt,&previous,visibility_wait.as_deref())
+                    && known_preproof_prior(&tx,id).map_err(|e|anyhow::Error::from(e))?;
+                if file.is_some() || claimed.is_none() || previous_finish!=Some(finished.as_str()) || !expected.is_empty() ||
+                    expected_receipt!=digest(receipt.as_bytes()) || !(local||known){
+                    return Err(no("不能证明此失败属于已核实的本机入口或读取器故障，未登记补缺"));
+                }
+                if known && v["known_reader_recovery"]!=true{
+                    return Err(no("本单已到过平台但未产出原件；确认已部署改正后的名单读取器再恢复原单"));
+                }
+            }else{
+                let file=file.as_ref().ok_or_else(||no("原件记录缺失，未登记补缺"))?;
+                if !technical_partial(&previous) || previous["source_sha256"]!=expected || previous["file"]!=file.as_str(){
+                    return Err(no("上次原件已变、已到界或属于访问停点，未登记补缺"));
+                }
+                let docs=app.docs.canonicalize().map_err(anyhow::Error::from)?;
+                let root=docs.join("sources/x/raw").canonicalize().map_err(anyhow::Error::from)?;
+                if !root.starts_with(&docs) || !file.starts_with(&format!("{day}-list-{list}-morning-")) || file.contains(['/','\\']){
+                    return Err(no("上次采集原件不在本单目录"));
+                }
+                let (bytes,raw)=archived(&root,&root.join(&file))?;
+                let cutoff=format!("{day}T07:30:00+08:00");
+                if digest(&bytes)!=expected || raw["boundary"]["stop_reason"]!=previous["stop"]
+                    || raw["boundary"]["timeline_url_verified"]!=true || !raw["boundary"]["network_stop_evidence"].is_null()
+                    || !matches!(window::inspect_x(&raw,&day,&cutoff,&list),Some((_,false))){
+                    return Err(no("上次原件不能证明是同名单的技术中断，未登记补缺"));
+                }
             }
             if shift_evidence(&app,&day,&list).as_array().is_some_and(|entries|entries.iter().any(|e|e["complete"]==true)){
                 return Err(no("同名单已有到界原件，未登记补缺"));
             }
-            let attempt:i64=tx.query_row("SELECT coalesce(max(attempt),0)+1 FROM x_list_intake_prior_attempts WHERE job_id=?1",
-                [id],|r|r.get(0)).map_err(anyhow::Error::from)?;
+            // The prior-attempt table uses NOT NULL for file_name. An empty
+            // value represents no file and is projected as null in the read API.
+            let prior_file=file.as_deref().unwrap_or("");
+            let requeued_due=if failed{due.as_str()}else{at.as_str()};
             tx.execute("INSERT INTO x_list_intake_prior_attempts(job_id,attempt,due_at,claimed_at,finished_at,file_name,receipt,requeued_at,actor,reason)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                rusqlite::params![id,attempt,due,claimed,finished,file,receipt,at,actor,reason]).map_err(anyhow::Error::from)?;
+                rusqlite::params![id,attempt,due,claimed,finished,prior_file,receipt,at,actor,reason]).map_err(anyhow::Error::from)?;
             tx.execute("UPDATE x_list_intake_jobs SET state='queued',due_at=?2,claimed_at=NULL,finished_at=NULL,
-                lease=NULL,file_name=NULL,receipt=NULL,visibility_wait=NULL WHERE id=?1",rusqlite::params![id,at]).map_err(anyhow::Error::from)?;
-            json!({"id":id,"list_id":list,"state":"queued","attempt":attempt+1,"due_at":at,"deadline":deadline,
+                lease=NULL,file_name=NULL,receipt=NULL,visibility_wait=NULL WHERE id=?1",rusqlite::params![id,requeued_due]).map_err(anyhow::Error::from)?;
+            json!({"id":id,"list_id":list,"state":"queued","attempt":attempt+1,"due_at":requeued_due,"deadline":deadline,
                 "previous_receipt":previous})
         },
         "next"=>{
@@ -509,7 +589,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_list_intake_jobs
                     WHERE state IN ('claimed','capturing') AND julianday(deadline)>julianday(?1))",
                     [at.as_str()],|r|r.get(0)).map_err(anyhow::Error::from)?;
-                let id=if busy{None}else{next_queue_entry(&tx,&at)?};
+                let id=if busy{None}else{next_queue_entry(&tx,&at,v["reader_recovery"]=="owned-preproof-v1")?};
                 match id{
                     Some(id)=>json!({"job":{"id":id}}),
                     None=>json!({"job":null}),
@@ -534,7 +614,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 rusqlite::params![id,at],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
             if busy{return Err(no("另一份名单正在采集，等它交回"))}
             if recent_delivery(&tx,&at)?{return Err(no("上一份采集刚交回，间隔未满，稍后再领"))}
-            if next_queue_entry(&tx,&at)?!=Some(id){return Err(no("这份采集单尚未轮到，未领取"));}
+            if next_queue_entry(&tx,&at,v["reader_recovery"]=="owned-preproof-v1")?!=Some(id){return Err(no("这份采集单尚未轮到，未领取"));}
             let lease:String=tx.query_row("SELECT lower(hex(randomblob(16)))",[],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
             let changed=tx.execute("UPDATE x_list_intake_jobs SET state='claimed',claimed_at=?2,lease=?3
                 WHERE id=?1 AND state='queued' AND julianday(deadline)>julianday(?2)

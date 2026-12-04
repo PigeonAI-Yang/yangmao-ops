@@ -45,6 +45,9 @@ struct Placement {
 }
 
 impl Layout {
+    pub(crate) fn article_markdown(cover: String, images: Vec<(String,usize,String)>) -> Self {
+        Self {cover:Some(cover),images:images.into_iter().map(|(media,after,alt)|Placement{media,after,alt}).collect(),post_relation:None}
+    }
     pub(crate) fn media_ids(&self) -> impl Iterator<Item = &str> {
         self.cover
             .iter()
@@ -167,7 +170,7 @@ impl Layout {
     }
 }
 
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {

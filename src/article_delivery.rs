@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct Block {
-    kind: &'static str,
-    text: String,
+    pub(crate) kind: &'static str,
+    pub(crate) text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     marks: Vec<Mark>,
 }
@@ -70,6 +70,17 @@ fn inline(kind: &'static str, raw: &str) -> Option<Block> {
             None
         };
         if let Some((kind, value, href, next)) = parsed {
+            if kind=="strong"&&value.contains('`')&&!value.contains(['\n','*'])&&!value.contains("](") {
+                let inner=inline("p",value)?;
+                if inner.text.is_empty()||inner.marks.is_empty()||inner.marks.iter().any(|m|m.kind!="code"){return None;}
+                let end=offset+inner.text.encode_utf16().count();
+                marks.push(Mark{kind,start:offset,end,href:None});
+                marks.extend(inner.marks.into_iter().map(|m|Mark{start:m.start+offset,end:m.end+offset,..m}));
+                text.push_str(&inner.text);
+                offset=end;
+                rest=next;
+                continue;
+            }
             if value.is_empty()
                 || value.contains('\n')
                 || (kind != "code"
@@ -100,7 +111,7 @@ fn inline(kind: &'static str, raw: &str) -> Option<Block> {
     Some(Block { kind, text, marks })
 }
 
-fn blocks(body: &str) -> ApiResult<Vec<Block>> {
+pub(crate) fn blocks(body: &str) -> ApiResult<Vec<Block>> {
     let mut out = Vec::new();
     let mut paragraph = Vec::new();
     let error = || {
@@ -180,6 +191,7 @@ pub(crate) struct Pack {
     pub(crate) blocks: Vec<Block>,
     cover: Option<(String, String, Vec<u8>)>,
     pub(crate) images: Vec<InlineMedia>,
+    pub(crate) markdown_stream: bool,
 }
 
 pub(crate) struct InlineMedia {
@@ -212,6 +224,7 @@ impl Pack {
     pub(crate) fn browser_packet(&self, day: &str) -> Value {
         let href = |id: &str| format!("/api/days/{day}/media/{}/{id}", self.fact);
         let mut packet = self.input(false);
+        if self.markdown_stream {packet["markdown_stream"]=json!(true);}
         packet["cover"] = self.cover.as_ref().map(|(id, mime, _)| {
             json!({"id":id,"mime":mime,"href":href(id)})
         }).into();
@@ -412,6 +425,13 @@ pub(crate) fn package(db: &Connection, day: &str, task: i64, actor: &str) -> Api
     } else {
         None
     };
+    let imported:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM article_markdown_imports WHERE day=?1 AND fact=?2 AND rev=?3)",
+        params![day,fact,revision],|r|r.get(0)).map_err(anyhow::Error::from)?;
+    let markdown_stream=imported&&!images.is_empty()&&images.iter().all(|item|{
+        let block=&blocks[item.after-1];
+        item.after<blocks.len()&&!block.text.is_empty()&&
+            !(matches!(block.kind,"ul"|"ol")&&blocks[item.after].kind==block.kind)
+    });
     Ok(Pack {
         fact,
         revision,
@@ -422,6 +442,7 @@ pub(crate) fn package(db: &Connection, day: &str, task: i64, actor: &str) -> Api
         blocks,
         cover,
         images,
+        markdown_stream,
     })
 }
 

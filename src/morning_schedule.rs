@@ -241,6 +241,9 @@ pub(crate) fn spawn(
                     if let Err(err) = crate::relationship::follow_queue::tick(&app) {
                         eprintln!("关注过窗结算：{err:#}");
                     }
+                    if let Err(err) = crate::relationship::unfollow_queue::tick(&app) {
+                        eprintln!("取关过窗结算：{err:#}");
+                    }
                     if let Err(err) = crate::morning_w1::tick(&app) {
                         eprintln!("W1 官网来源：{err:#}");
                     }

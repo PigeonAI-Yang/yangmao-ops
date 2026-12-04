@@ -2,6 +2,7 @@ import {createPortal} from "react-dom";
 import React, {useEffect, useRef, useState} from "react";
 import {Calendar, Insights, LayoutEditor, Topic, channelName, channels, editChannels, emptyLayout, jsonRequest, type Channel, type Followup, type InsightsData, type Layout, type PostRelation} from "./operations";
 import {RoleWork} from "./role-work";
+import {ShortDelivery} from "./short-delivery";
 import {Timeline} from "./timeline";
 import {TaskAdmin} from "./task-admin";
 import {TodayProgress} from "./today-progress";
@@ -71,7 +72,7 @@ type Stage = {id:string; name?:string; kind:string; status:string; reason?:strin
     receipt:{href:string; label:string; sha256:string; source:string};
     versions:DailyScriptVersion[]};
   type Inbox = {id:string; role:string; title:string; summary:string; fact_ids:string[]; candidate_ids?:string[]; evidence:Evidence; status:string;
-    kind?:string; source_href?:string; daily_script?:DailyScript};
+    kind?:string; source_href?:string; evidence_url?:string; daily_script?:DailyScript};
 // 候选核据素材链接（DFA9E119+）：writer-assets 直链。kind 决定中文标签与打开方式。
 type AssetLink = {label:string; href:string; kind:string; content_type:string; bytes:number};
 // GET /api/days/:date/topics/:candidateID 的 source：候选当日核据 + 共用历史事实卡。
@@ -119,7 +120,7 @@ type Day = {date:string; revision:number; planned:string; started?:string; compl
   native_material?:{id:string;source:string;received_at:string;bytes:number;fixture:boolean;status:string;kind?:string}[];
   relationship_inbox?:{id:number;title:string;assignee:string}[];
   video_metrics?:VideoMetrics;
-  material_handoff?:{fact:string;digest:string;title:string;snapshot_revision:number;status:string;first_seen_at:string}[];
+  material_handoff?:{fact:string;digest:string;title:string;summary?:string;snapshot_revision:number;status:string;first_seen_at:string}[];
   insights?:InsightsData;
   followups?:Followup[];
   work:{role:string; summary:string; evidence:Evidence}[]; schedule:Ledger; interaction:Ledger;
@@ -297,6 +298,8 @@ function XHandoff({url,revision}:{url:string;revision:number}){
   const [authority,setAuthority]=useState("");
   const [authorization,setAuthorization]=useState("");
   const [platformEvidence,setPlatformEvidence]=useState("");
+  const [deliveryActor,setDeliveryActor]=useState("");
+  const [, , , workDay, , workFact]=url.split("/");
   const firefox=/Firefox\//.test(navigator.userAgent);
   useEffect(()=>{
     let active=true;
@@ -310,6 +313,7 @@ function XHandoff({url,revision}:{url:string;revision:number}){
     if(actor&&!authority)setAuthority(actor);
   },[info,authority]);
   async function apply(action:Record<string,unknown>){
+    if(busy)return;
     setBusy(true);setProblem("");
     try {
       setInfo(await load<XHandoffState>(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(action)}));
@@ -378,12 +382,24 @@ function XHandoff({url,revision}:{url:string;revision:number}){
   const canReschedule=short&&!!gate&&(withdrawn||(receipt?.state==="schedule_authorized"&&gate.state==="authorized"))
     &&!gate.platform_evidence&&digestMatches&&queueIdle;
   const canWithdraw=short&&receipt?.can_withdraw_schedule&&!!gate?.authorized_at&&!!queue?.job_id&&!!queue.target_at;
-  const canAuthorize=short&&receipt?.state==="prepared";
+  const showDelivery=short&&!gate&&(!receipt||receipt.state==="prepared");
+  const canAuthorize=showDelivery&&!!deliveryActor&&receipt?.state==="prepared";
+  const activeActor=canReschedule?authority:deliveryActor;
   // X 短帖走工作台排期队列，区域与说明按实际办理方式命名；
   // 长文等确为人工交接的渠道保留各自文案。
   const regionLabel=short?"X 短帖交接与排期":"Firefox 人工交接";
+  const identity=draftIdentity(workDay,workFact,info.channel as Channel,revision);
+  if(short&&queue?.state==="unknown"){
+    const task=queue.publish_task||gate?.role_task;
+    return <section aria-label={regionLabel}>
+      <h4>交接与排期 · {identity}</h4>
+      <p role="alert">已入队 · 结果待核。只能按原单对账，绝不可重发。</p>
+      {task?<a href={`/?date=${workDay}&view=work&task=${task}`}>发布原单 #{task} · 对账 ↗</a>:<p>办理单 #{queue.job_id} 未返回发布原单链接。</p>}
+    </section>;
+  }
   return <section aria-label={regionLabel}>
     <h4>{short?`交接与排期 · ${info.account}`:`交接到 ${info.account}`}</h4>
+    <p className="dim">{identity}</p>
     {relation&&<div className="post-relation-read">
       {relation.kind==="quote"?<>
         <p><strong>引用帖</strong> · 引用目标：<a href={relation.target_url} target="_blank" rel="noreferrer">{relation.target_url} ↗</a></p>
@@ -399,8 +415,9 @@ function XHandoff({url,revision}:{url:string;revision:number}){
       {info.related_intent&&<p className="dim">已有执行意图：{info.related_intent.actor} · {new Date(info.related_intent.started_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}；结果以原帖回执为准。</p>}
       {!!info.online_hold&&info.related_browser_readback&&<p role="status">本渠道有访问停点，暂不能回读原帖。</p>}
     </div>}
+    {showDelivery&&<ShortDelivery day={workDay} fact={workFact} revision={revision} onReady={setDeliveryActor}/>}
     <div className="tabs">
-      {!receipt&&<button type="button" disabled={busy} onClick={()=>apply({action:"prepare"})}>登记本版交接</button>}
+      {!receipt&&(!short||deliveryActor)&&<button type="button" disabled={busy} onClick={()=>apply({action:"prepare"})}>登记本版交接</button>}
       <button type="button" onClick={copy}>复制交接链接</button>
     </div>
     {copier&&<p role="status">{copier}</p>}
@@ -417,7 +434,7 @@ function XHandoff({url,revision}:{url:string;revision:number}){
             :gate?.state==="local_dispatch"?"已放行 · 已交工作台队列按目标时间办理（旧版通道）"
             :receipt.local_target_elapsed_without_platform_receipt?"已放行，未入队，目标时间已过"
             :"已放行 · 待入队办理（人工原生排期照旧）"
-          :short?"待负责人放行排期":"待人工提交"}</p>
+          :short?"已准备 · 待负责人放行排期":"待人工提交"}</p>
       {short&&enqueued&&queue&&<p className="dim">
         办理单 #{queue.job_id}{queue.publish_task?` · 发布单 #${queue.publish_task}`:""}
         {queue.target_at?` · 到点 ${bjMinute(queue.target_at)}`:""}
@@ -428,15 +445,18 @@ function XHandoff({url,revision}:{url:string;revision:number}){
         onClick={()=>void apply({action:"withdraw_schedule",job_id:queue!.job_id,previous_at:queue!.target_at,
           authorized_at:gate!.authorized_at,actor:authority.trim()})}>撤销本稿排期</button></div>}
       {withdrawn&&queue?.withdrawal&&<p className="dim">{queue.withdrawal.actor} 于 {bjMinute(queue.withdrawal.at)} 撤销。原时刻不会投递。</p>}
-      {short&&!withdrawn&&enqueued&&(queue!.state==="unknown"||queue!.state==="not_submitted")&&
-        <p role="alert">{queue!.state==="unknown"
-          ?"本版提交结果未证实。为避免重复发帖，只能先在 X 核对原帖或排期列表后对账，绝不可重发。"
-          :`本版未投出${queue!.target_at?`（原定到点 ${bjMinute(queue!.target_at)}）`:""}，不会自动补发；需要发出时请人工重新放行安排。`}</p>}
+      {short&&!withdrawn&&enqueued&&queue!.state==="not_submitted"&&
+        <p role="alert">{queue!.intent_at?"本单仍有提交意图，须沿原单核对结果，不可重发。"
+          :`本版未投出${queue!.target_at?`（原定到点 ${bjMinute(queue!.target_at)}）`:""}，不会自动补发；授权退回后可由原负责人登记新的时刻。`}</p>}
       {short&&!relation&&gate&&receipt.local_target_elapsed_without_platform_receipt&&
         (!enqueued||queue!.state==="not_enqueued")&&
         <p role="alert">放行目标时间已过，本篇从未入队，也没有平台排期或原帖；工作台不会自动补发，需人工重新安排。</p>}
-      {short&&(canAuthorize||canReschedule)&&<form className="ops-form" onSubmit={e=>{e.preventDefault();apply({
-          action:"authorize_schedule",at:schedule+":00+08:00",actor:authority,evidence:authorization})}}>
+      {short&&(canAuthorize||canReschedule)&&<form className="ops-form" onSubmit={e=>{
+        e.preventDefault();
+        const at=schedule+":00+08:00";
+        if(!(Date.parse(at)>Date.now())){setProblem("目标时刻须晚于现在（北京时间）。");return;}
+        void apply({action:"authorize_schedule",at,actor:activeActor.trim(),evidence:authorization.trim()});
+      }}>
         {canReschedule&&<p className="dim">
           {relation
             ?"更新本版的放行时间，原审核目标不变。专用发布通道尚未接入。"
@@ -447,12 +467,12 @@ function XHandoff({url,revision}:{url:string;revision:number}){
             :"原放行从未入队。重新放行会就地更新同一授权记录并排入队列，不新建第二份授权。"}
         </p>}
         <label>目标时刻（北京）<input required type="datetime-local" value={schedule} onChange={e=>setSchedule(e.target.value)}/></label>
-        <label>签收负责人<input required value={authority} onChange={e=>setAuthority(e.target.value)}/></label>
+        <label>签收负责人<input required readOnly={!canReschedule} value={activeActor} onChange={e=>setAuthority(e.target.value)}/></label>
         <label>本版排期的放行依据<input required maxLength={2000} value={authorization} onChange={e=>setAuthorization(e.target.value)}/></label>
         {canReschedule&&gate?.actor&&authority.trim()!==gate.actor.trim()&&
           <p className="dim">改期须由原签收负责人 {gate.actor} 办理；他人请走原岗交接。</p>}
         <button type="submit" disabled={busy||(canReschedule&&!!gate?.actor&&authority.trim()!==gate.actor.trim())}>
-          {relation?(canReschedule?"更新关系稿放行时间":"登记关系稿放行"):(canReschedule?"按新时刻重新发布":"按此时间发布")}</button>
+          {relation?(canReschedule?"更新关系稿放行时间":"登记关系稿放行"):(canReschedule?"放行新时刻":"放行并加入队列")}</button>
       </form>}
       {short&&gate&&<p className="dim">#{gate.role_task} · 目标 {new Date(gate.target_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}</p>}
       {short&&gate&&receipt.state==="schedule_reconciliation_required"&&
@@ -486,7 +506,9 @@ function XHandoff({url,revision}:{url:string;revision:number}){
           }catch(error){setProblem((error as Error).message)}
         }}/></label>}
     </>}
-    {problem&&<p role="alert">{problem}</p>}
+    {problem&&<div role="alert"><p>{problem}</p>
+      {showDelivery&&<p>{receipt?"请刷新交付进度，核对签收人已领取本稿的唯一发布单，并检查目标时刻。":"请先确认当前稿版通过审核，交付已签收、发布单已领取，再登记本版交接。"}</p>}
+    </div>}
   </section>;
 }
 function PrefillPreview({url,handoffUrl,revision}:{url:string;handoffUrl:string;revision:number}) {
@@ -512,7 +534,8 @@ function PrefillPreview({url,handoffUrl,revision}:{url:string;handoffUrl:string;
     if(p.get("view")==="handoff" && p.get("revision")===String(revision)){void run("open");}
   },[url,revision]);
   return <div className="previous-review">
-    {!pack?<button type="button" disabled={busy} onClick={()=>run("open")}>发稿预览</button>
+    {!pack?<div className="tabs"><button type="button" disabled={busy} onClick={()=>run("open")}>发稿预览</button>
+      {url.includes("/x/prefill/")&&<span className="dim">短帖的交付进度和排期在预览内办理。</span>}</div>
       : <section aria-label="X 发稿预览">
         <h4>{pack.channel==="x_article"?"X 长文":"X 短帖"} · 第 {pack.revision} 版</h4>
         <div className="tabs">
@@ -571,8 +594,10 @@ function ReviewPanel({day,draft,canReview,daily,prefill}:{day:string;draft:Draft
         : !daily && <button type="button" disabled={busy} onClick={()=>action("reconcile",v.revision)}>对账</button>}
     </div>;
   }
-  return <div className="review-panel" aria-label={daily?"审核与回执":"审核与模拟发布"}>
+  const identity=draftIdentity(day,draft.fact,draft.channel,draft.revision);
+  return <div className="review-panel" role="region" aria-label={`审核 · ${identity}`}>
     <h3>{daily?"审核与回执":"审核与模拟发布"} <small>第 {draft.revision} 版</small></h3>
+    <p className="dim">{identity}</p>
     <p className="dim">{daily?"本地审核；历史模拟回执保留。":"仅使用本地模拟接收方。"}</p>
     {error && <p role="alert">{error}</p>}
     {!current && !error && <p className="dim">正在读取版本状态…</p>}
@@ -621,18 +646,126 @@ function EditorTool({title,children,handoffRevision}:{title:string;children:Reac
   return createPortal(<><button type="button" className="button" onClick={()=>dialog.current?.showModal()}>{title}</button>
     <dialog className="writer-dialog" ref={dialog} aria-label={title}><header className="dialog-title"><h2>{title}</h2><button className="icon-button plain" type="button" aria-label="关闭" onClick={()=>dialog.current?.close()}>×</button></header><div className="dialog-content">{linked&&q.get("revision")!==String(handoffRevision)?<><p role="alert">链接指向第 {q.get("revision")} 版；当前稿件为第 {handoffRevision} 版。</p><a href={"?"+new URLSearchParams({...Object.fromEntries(q),revision:String(handoffRevision)})}>查看当前第 {handoffRevision} 版 ›</a></>:children}</div></dialog></>,host);
 }
-export function DraftEditor(props:{day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void}) {
-  if(props.channel==="x_thread")return <ThreadEditor key={`${props.day.date}:${props.id}:x_thread`} day={props.day} id={props.id} title={props.title} onSaved={props.onSaved}/>;
+type EditBuffer<T>={revision:number;base:T;fields:T};
+function editStore<T>(){
+  return {entries:new Map<string,EditBuffer<T>>(), listeners:new Set<()=>void>()};
+}
+type TextFields={title:string;body:string;layout:Layout};
+type ThreadFields={title:string;segments:NonNullable<Draft["segments"]>};
+const textEdits=editStore<TextFields>(),threadEdits=editStore<ThreadFields>();
+function useEditorBuffer<T>(shared:ReturnType<typeof editStore<T>>|undefined,key:string,revision:number,fields:T,same:(a:T,b:T)=>boolean){
+  const [store]=useState(()=>shared||editStore<T>());
+  const subscribe=React.useCallback((fn:()=>void)=>{store.listeners.add(fn);return ()=>{store.listeners.delete(fn)}},[store]);
+  const pending=React.useSyncExternalStore(subscribe,()=>store.entries.get(key));
+  const notify=()=>store.listeners.forEach(fn=>fn());
+  function edit(change:(fields:T)=>T){
+    const current=store.entries.get(key)??{revision,base:fields,fields};
+    const next=change(current.fields);
+    if(current.revision===revision&&same(next,fields))store.entries.delete(key);
+    else store.entries.set(key,{...current,fields:next});
+    notify();
+  }
+  function reset(){store.entries.delete(key);notify()}
+  function rebase(newRevision:number,base:T,change:(current:T)=>T=(value)=>value){
+    const next=change(store.entries.get(key)?.fields??fields);
+    if(same(next,base))store.entries.delete(key);
+    else store.entries.set(key,{revision:newRevision,base,fields:next});
+    notify();
+  }
+  function saved(newRevision:number,base:T){
+    const latest=store.entries.get(key);
+    if(latest===pending)reset();
+    else if(latest&&latest.revision===(pending?.revision??revision)){
+      // Edits made while this save was running now follow the acknowledged revision.
+      rebase(newRevision,base);
+    }
+  }
+  return {value:pending?.fields??fields,base:pending?.base??fields,baseRevision:pending?.revision??revision,dirty:!!pending,edit,rebase,saved};
+}
+type DraftEditorProps={day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void;rememberEdits?:boolean};
+export function DraftEditor(props:DraftEditorProps) {
+  if(props.channel==="x_thread")return <ThreadEditor key={`${props.day.date}:${props.id}:x_thread`} {...props}/>;
   return <StandardDraftEditor {...props}/>;
 }
-function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void}) {
+const revisionConflict="草稿已更新，请重新载入后再保存";
+const relationKey=(relation:PostRelation|null)=>{
+  const url=(value:string)=>value.trim().toLowerCase();
+  return JSON.stringify(relation?.kind==="quote"?["quote",url(relation.target_url)]
+    :relation?.kind==="article_reply"?["article_reply",url(relation.parent_url),url(relation.article_url)]:null);
+};
+function RelationTargets({relation}:{relation:PostRelation|null}){
+  if(relation?.kind==="quote")return <span>引用 <span>{relation.target_url||"（未填写目标）"}</span></span>;
+  if(relation?.kind==="article_reply")return <span>回复主帖 <span>{relation.parent_url||"（未填写主帖）"}</span>
+    <br/>长文 <span>{relation.article_url||"（未填写长文链接）"}</span></span>;
+  return <span>不设帖文关系</span>;
+}
+function draftIdentity(day:string,id:string,channel:Channel,revision:number){
+  return `${day} · ${id} · ${channelName[channel]} · ${revision? "第 "+revision+" 版":"未写首版"}`;
+}
+function DraftConflict({day,id,channel,baseRevision,serverRevision,relation,accept}:{day:string;id:string;channel:Channel;
+  baseRevision:number;serverRevision:number;
+  relation?:{base:PostRelation|null;local:PostRelation|null};accept:(latest:Draft,resolvedRelation:PostRelation|null)=>void}){
+  const [latest,setLatest]=useState<Draft>();
+  const [problem,setProblem]=useState("");
+  const [loading,setLoading]=useState(false);
+  const [choice,setChoice]=useState<{key:string;side:"local"|"latest"}>();
+  const choiceGroup=React.useId();
+  const latestRelation=latest?.layout?.post_relation??null;
+  const baseKey=relationKey(relation?.base??null);
+  const localKey=relationKey(relation?.local??null);
+  const latestKey=relationKey(latestRelation);
+  const localChanged=Boolean(relation&&localKey!==baseKey);
+  const latestChanged=Boolean(relation&&latest&&latestKey!==baseKey);
+  const bothChanged=localChanged&&latestChanged&&localKey!==latestKey;
+  const key=JSON.stringify([latest?.revision,baseKey,localKey,latestKey]);
+  const side=choice?.key===key?choice.side:undefined;
+  const resolved=relation&&localChanged&&(!bothChanged||side==="local")?relation.local:latestRelation;
+  async function readLatest(){
+    setLoading(true);setLatest(undefined);setChoice(undefined);setProblem("");
+    try{
+      const fresh=await load<Day>(`/api/days/${day}`,{cache:"no-store"});
+      const saved=fresh.drafts.find(d=>d.fact===id&&d.channel===channel);
+      if(!saved)throw new Error("未找到这个稿位的已保存版本");
+      setLatest(saved);
+    }catch(e){setProblem((e as Error).message)}
+    finally{setLoading(false)}
+  }
+  return <section className="previous-review" aria-label="处理保存冲突">
+    <p role="alert">你正在编辑{baseRevision?`基于第 ${baseRevision} 版的旧稿`:"尚未保存首版的本地稿"}。服务器上已有{(latest?.revision||serverRevision)>baseRevision?`第 ${latest?.revision||serverRevision} 版`:"新版"}，本次没有保存。你编辑的内容仍保留。</p>
+    <button type="button" disabled={loading} onClick={()=>void readLatest()}>读取已保存最新版</button>
+    {problem&&<p role="alert">{problem}</p>}
+    {latest&&<><h4>已保存的第 {latest.revision} 版 · {latest.title}</h4>
+      <div style={{whiteSpace:"pre-wrap"}}>{latest.segments?.map((s,i)=><p key={i}>{i+1}. {s.body}（{s.media_ids.length} 张配图）</p>)||latest.body}</div>
+      {latest.layout&&<p>配图 {latest.layout.images.length} 张{latest.layout.cover?" · 含封面":""}</p>}
+      {relation&&bothChanged&&<fieldset style={{overflowWrap:"anywhere"}}>
+        <legend>双方都修改了帖文关系，请选择保存哪个目标</legend>
+        <p><label><input type="radio" name={choiceGroup} checked={side==="latest"} onChange={()=>setChoice({key,side:"latest"})}/>
+          使用最新版的目标：<RelationTargets relation={latestRelation}/></label></p>
+        <p><label><input type="radio" name={choiceGroup} checked={side==="local"} onChange={()=>setChoice({key,side:"local"})}/>
+          使用我编辑的目标：<RelationTargets relation={relation.local}/></label></p>
+      </fieldset>}
+      {relation&&!bothChanged&&(latestRelation||latestChanged||localChanged)&&<div style={{overflowWrap:"anywhere"}}>
+        <p>最新版帖文关系：<RelationTargets relation={latestRelation}/></p>
+        <p>{localChanged?"保留我编辑的帖文关系：":"将沿用最新版帖文关系："}<RelationTargets relation={resolved}/></p>
+      </div>}
+      <p>请对照新版和当前编辑内容，合并需要保留的修改。下次保存会把编辑器内的内容写为新版本。</p>
+      <button type="button" disabled={bothChanged&&!side} onClick={()=>accept(latest,resolved)}>已核对，保留我的编辑</button></>}
+  </section>;
+}
+function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,rememberEdits}:DraftEditorProps) {
   const draft=day.drafts.find(r=>r.fact===id && r.channel===channel);
-  const [title,setTitle]=useState(draft?.title || fallbackTitle);
-  const [body,setBody]=useState(draft?.body || "");
-  const [layout,setLayout]=useState<Layout>(draft?.layout || emptyLayout);
-  const [baseRevision,setBaseRevision]=useState(draft?.revision || 0);
+  const fieldsFrom=(d?:Draft):TextFields=>({title:d?.title||fallbackTitle,body:d?.body||"",layout:d?.layout||emptyLayout});
+  const buffer=useEditorBuffer(rememberEdits?textEdits:undefined,JSON.stringify([day.date,id,channel]),draft?.revision||0,
+    fieldsFrom(draft),
+    (a,b)=>a.title===b.title&&a.body===b.body&&layoutKey(a.layout)===layoutKey(b.layout));
+  const {value:{title,body,layout},baseRevision}=buffer;
+  const setTitle=(title:string)=>buffer.edit(v=>({...v,title}));
+  const setBody=(body:string)=>buffer.edit(v=>({...v,body}));
+  const setLayout=(layout:Layout)=>buffer.edit(v=>({...v,layout}));
   const [message,setMessage]=useState("");
   const [busy,setBusy]=useState(false);
+  const [conflict,setConflict]=useState(false);
+  const needsReload=conflict||(draft?.revision||0)>baseRevision;
   // X 短帖的引用/回复关系。tri-state 语义：UI 里选了「不设关系」即显式 null 删除（保存生成新版）；
   // 稿件字段本身在后端按「省略保留、显式 null 删除」处理，编辑器总是携带完整 layout 提交，语义一致。
   const compact=Boolean(React.useContext(WriterTools));
@@ -648,8 +781,9 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:D
     setLayout({...layout,post_relation:{...savedRelation,...patch} as PostRelation});
   };
   const xPermalink=(value:string)=>/^https:\/\/x\.com\/[A-Za-z0-9_]{1,15}\/status\/[1-9]\d{14,19}$/.test(value.trim());
-  return <><form className="draft" onChange={()=>setMessage("")} onSubmit={async e=>{
-    e.preventDefault(); setMessage(""); setBusy(true);
+  const identity=draftIdentity(day.date,id,channel,baseRevision);
+  return <><form className="draft" aria-label={`编辑草稿 · ${identity}`} onChange={()=>setMessage("")} onSubmit={async e=>{
+    e.preventDefault();if(busy||needsReload)return;setMessage("");setBusy(true);
     if(channel==="x"&&savedRelation){
       if(savedRelation.kind==="quote"&&!xPermalink(savedRelation.target_url)){setBusy(false);setMessage("引用目标须为 X 原帖永久链接（https://x.com/账号/status/数字，不含参数）");return}
       if(savedRelation.kind==="article_reply"){
@@ -661,12 +795,17 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:D
       const result=await load<Draft>(`/api/days/${day.date}/drafts/${id}/${channel}`,{
         method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({title,body,layout,expected_revision:baseRevision}),
       });
-      onSaved(result); setBaseRevision(result.revision); setMessage(`已保存 · 第 ${result.revision} 版`);
-    } catch(e) {setMessage(String((e as Error).message))}
+      onSaved(result);buffer.saved(result.revision,fieldsFrom(result));
+      setMessage(`已保存 · 第 ${result.revision} 版`);
+    } catch(e) {
+      const problem=(e as Error).message;
+      if(problem===revisionConflict)setConflict(true);else setMessage(problem);
+    }
     finally {setBusy(false)}
   }}>
     {/* 空槽（revision=0）显示「待创建」而非「第 0 版」；版本号只有写过首版才存在。 */}
     <h3>{channel==="web"?"网站草稿":channel==="x"?"X 草稿":"X 长文草稿"} <small>{draft&&draft.revision>0 ? `第 ${draft.revision} 版 · ${draft.owner}` : "待创建"}</small></h3>
+    <p className="dim">{identity}</p>
     <div className="draft-field"><label htmlFor="draft-title">标题</label><input id="draft-title" required maxLength={300} value={title} onChange={e=>setTitle(e.target.value)}/></div>
     <div className="draft-field"><label htmlFor="draft-body">正文</label><textarea id="draft-body" rows={7} value={body} onChange={e=>setBody(e.target.value)}/></div>
     {channel==="x"&&<EditorTool title="引用与回复"><fieldset className="post-relation">
@@ -698,11 +837,15 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:D
       </>}
     </fieldset></EditorTool>}
     <EditorTool title="封面与配图"><LayoutEditor date={day.date} fact={id} title={title} body={body} value={layout} change={setLayout}/></EditorTool>
-    {draft && draft.revision !== baseRevision && <p><button type="button" onClick={()=>{
-      setTitle(draft.title);setBody(draft.body);setLayout(draft.layout || emptyLayout);setBaseRevision(draft.revision);setMessage("");
-    }}>载入第 {draft.revision} 版</button></p>}
-    <div className="draft-save"><span role="status">{message || (compact?(title!==(draft?.title||fallbackTitle)||body!==(draft?.body||"")||layoutKey(layout)!==layoutKey(draft?.layout)?"未保存":baseRevision?"r"+baseRevision+" · 已保存":"未写首版"):"")}</span>
-      <button className={compact?"button primary":undefined} type="submit" disabled={busy}>{busy?"保存中…":compact?"保存草稿":"保存本地草稿"}</button></div>
+    {needsReload&&<DraftConflict day={day.date} id={id} channel={channel} baseRevision={baseRevision} serverRevision={draft?.revision||0}
+      relation={channel==="x"?{base:buffer.base.layout.post_relation??null,local:savedRelation}:undefined} accept={(latest,resolvedRelation)=>{
+      onSaved(latest);
+      buffer.rebase(latest.revision,fieldsFrom(latest),current=>channel==="x"
+        ?{...current,layout:{...current.layout,post_relation:resolvedRelation}}:current);
+      setConflict(false);
+    }}/>}
+    <div className="draft-save"><span role="status">{message || (compact?(buffer.dirty?"未保存":baseRevision?"r"+baseRevision+" · 已保存":"未写首版"):"")}</span>
+      <button className={compact?"button primary":undefined} type="submit" disabled={busy||needsReload}>{busy?"保存中…":compact?"保存草稿":"保存本地草稿"}</button></div>
   </form>
   {/* 空槽（revision=0）不渲染审核面板：版本号还不存在，workflow 没有任何可审版本。
       写过首版后自然出现审核与模拟发布。 */}
@@ -725,20 +868,25 @@ const charCount=(s:string)=>[...s].length;
 function emptySegment(){return{body:"",media_ids:[]} as {body:string;media_ids:string[]}}
 // 会话内记住本题上传过的媒体，供各段挑选。接口幂等，重传同一文件即恢复同一 id。
 const threadMediaMemory=new Map<string,{id:string;mime:string}[]>();
-function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;title:string;onSaved:(draft:Draft)=>void}) {
+function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEditorProps) {
   const draft=day.drafts.find(r=>r.fact===id && r.channel==="x_thread");
-  const existing=()=> (draft?.segments && draft.segments.length>=2) ? draft.segments.map(s=>({body:s.body,media_ids:[...s.media_ids]})) : [emptySegment(),emptySegment()];
-  const [title,setTitle]=useState(draft?.title || fallbackTitle);
-  const [segments,setSegments]=useState(existing);
+  const fieldsFrom=(d?:Draft):ThreadFields=>({title:d?.title||fallbackTitle,segments:d?.segments&&d.segments.length>=2
+    ?d.segments.map(s=>({body:s.body,media_ids:[...s.media_ids]})):[emptySegment(),emptySegment()]});
+  const buffer=useEditorBuffer(rememberEdits?threadEdits:undefined,JSON.stringify([day.date,id,"x_thread"]),draft?.revision||0,
+    fieldsFrom(draft),(a,b)=>a.title===b.title&&canon(a.segments)===canon(b.segments));
+  const {value:{title,segments},baseRevision}=buffer;
+  const setTitle=(title:string)=>buffer.edit(v=>({...v,title}));
+  const setSegments=(change:(s:ThreadFields["segments"])=>ThreadFields["segments"])=>buffer.edit(v=>({...v,segments:change(v.segments)}));
   const compact=Boolean(React.useContext(WriterTools));
   const [segmentIndex,selectSegment]=useState(0);
   const currentSegment=Math.min(segmentIndex,segments.length-1);
-  const [baseRevision,setBaseRevision]=useState(draft?.revision || 0);
   const mediaKey=`${day.date}:${id}`;
   const [uploaded,setUploaded]=useState(()=>threadMediaMemory.get(mediaKey)||[]);
   const [message,setMessage]=useState("");
   const [uploading,setUploading]=useState(false);
   const [busy,setBusy]=useState(false);
+  const [conflict,setConflict]=useState(false);
+  const needsReload=conflict||(draft?.revision||0)>baseRevision;
   const mediaPath=`/api/days/${day.date}/media/${id}`;
   const canon=(ss:{body:string;media_ids:string[]}[])=>JSON.stringify(ss.map(s=>({body:s.body,media_ids:s.media_ids})));
   const updateSegment=(index:number,patch:Partial<{body:string;media_ids:string[]}>)=>
@@ -783,8 +931,9 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;ti
   };
   const allProblems=segments.map(segmentProblems);
   const hasProblem=allProblems.some(p=>p.length);
-  return <><form className="draft thread-form" onChange={()=>setMessage("")} onSubmit={async e=>{
-    e.preventDefault();setMessage("");
+  const identity=draftIdentity(day.date,id,"x_thread",baseRevision);
+  return <><form className="draft thread-form" aria-label={`编辑草稿 · ${identity}`} onChange={()=>setMessage("")} onSubmit={async e=>{
+    e.preventDefault();if(busy||needsReload)return;setMessage("");
     if(segments.length<2){setMessage("串帖至少 2 段");return}
     if(segments.length>25){setMessage("串帖最多 25 段");return}
     if(hasProblem){setMessage("请先修正各段标出的问题再保存");return}
@@ -794,11 +943,15 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;ti
         method:"PUT",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({title,expected_revision:baseRevision,segments:segments.map(s=>({body:s.body,media_ids:s.media_ids}))}),
       });
-      onSaved(result);setBaseRevision(result.revision);setMessage(`已保存 · 第 ${result.revision} 版`);
-    }catch(e){setMessage(String((e as Error).message))}
+      onSaved(result);buffer.saved(result.revision,fieldsFrom(result));setMessage(`已保存 · 第 ${result.revision} 版`);
+    }catch(e){
+      const problem=(e as Error).message;
+      if(problem===revisionConflict)setConflict(true);else setMessage(problem);
+    }
     finally{setBusy(false)}
   }}>
     <h3>X 串帖草稿 <small>{draft&&draft.revision>0?`第 ${draft.revision} 版 · ${draft.owner}`:"待创建"}</small></h3>
+    <p className="dim">{identity}</p>
     <p className="dim">配图经本选题原媒体入口登记；同一文件重传即恢复同一图片，不会重复。执行时逐段由发布岗按下一段，自动回复上一段核过的原帖，保持原顺序。</p>
     <div className="draft-field"><label htmlFor="thread-title">标题</label><input id="thread-title" required maxLength={300} value={title} onChange={e=>setTitle(e.target.value)}/></div>
     {compact&&<div className="bar"><label>段落 <select value={currentSegment} onChange={e=>selectSegment(Number(e.target.value))}>{segments.map((_,i)=><option key={i} value={i}>第 {i+1} 段 / {segments.length}</option>)}</select></label><button type="button" className="button" disabled={segments.length>=25} onClick={appendSegment}>＋ 添加一段</button></div>}
@@ -842,10 +995,10 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;ti
       </fieldset>;
     })}
     {!compact&&<div className="tabs"><button type="button" disabled={segments.length>=25} onClick={appendSegment}>添加一段</button></div>}
-    {draft && draft.revision!==baseRevision && <p><button type="button" onClick={()=>{
-      setTitle(draft.title);setSegments(existing());setBaseRevision(draft.revision);setMessage("");
-    }}>载入第 {draft.revision} 版</button></p>}
-    <button type="submit" disabled={busy||uploading}>{busy?"保存中…":"保存串帖草稿"}</button> <span role="status">{message}</span>
+    {needsReload&&<DraftConflict day={day.date} id={id} channel="x_thread" baseRevision={baseRevision} serverRevision={draft?.revision||0} accept={latest=>{
+      onSaved(latest);buffer.rebase(latest.revision,fieldsFrom(latest));setConflict(false);
+    }}/>}
+    <button type="submit" disabled={busy||uploading||needsReload}>{busy?"保存中…":"保存串帖草稿"}</button> <span role="status">{message||(compact&&buffer.dirty?"未保存":"")}</span>
   </form>
   {draft && draft.revision>0 && <EditorTool title="稿件审核" handoffRevision={draft.revision}><ReviewPanel key={`${day.date}:${id}:x_thread:${draft.revision}`}
     day={day.date} draft={draft} daily={!!day.daily} prefill={false}
@@ -924,8 +1077,10 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
   }
   if(compact){
     const title=(r:typeof slotRows[number])=>(r.slot===1?"主稿":"稿 "+r.slot)+(r.draft?.revision?" r"+r.draft.revision:"");
-    return <div className="controls draft-slots" aria-label="本素材下的独立稿">{slotRows.length<=3?slotRows.map(r=><button key={r.key} type="button" className="button slot" title={r.draft?.title} aria-pressed={draftSlot===r.key} onClick={()=>onPick(r.key)}>{title(r)}</button>):<select aria-label="稿位" value={draftSlot} onChange={e=>onPick(e.target.value)}>{slotRows.map(r=><option key={r.key} value={r.key}>{title(r)}</option>)}</select>}
-      <button type="button" className="button" disabled={minting} onClick={mint}>{minting?"创建中…":"＋ 新稿"}</button>{mintMessage?.kind==="error"&&<span role="alert">{mintMessage.text}</span>}</div>;
+    return <div className="draft-slots" role="group" aria-label={`本素材下的独立稿 · ${date} · ${channelName[channel]}`}><div className="controls">{slotRows.length<=3?slotRows.map(r=><button key={r.key} type="button" className="button slot" aria-label={`${title(r)} · ${r.key}`} title={[r.key,r.draft?.title].filter(Boolean).join(" · ")} aria-pressed={draftSlot===r.key} onClick={()=>onPick(r.key)}>{title(r)}</button>):<select aria-label="稿位" value={draftSlot} onChange={e=>onPick(e.target.value)}>{slotRows.map(r=><option key={r.key} value={r.key}>{title(r)} · {r.key}</option>)}</select>}
+      <button type="button" className="button" disabled={minting} onClick={mint}>{minting?"打开中…":"＋ 新稿"}</button>{mintMessage?.kind==="error"&&<span role="alert">{mintMessage.text}</span>}</div>
+      <small className="dim">{draftSlot||groupKey} · 另写一篇用「＋ 新稿」。有空稿位时先沿用，保存首版后可再开一篇。</small>
+    </div>;
   }
   return <div className="draft-slots" aria-label="本素材下的独立稿">
     <h4>本篇稿位 <small className="dim">同一素材可写多篇独立稿，各自修订、交审、排期</small></h4>
@@ -963,11 +1118,11 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
  * 成功只打开返回的独立稿（不自动覆盖正在编辑的内容——编辑器按稿位键寻址，切换是显式动作）；
  * 失败（404/409 中文原因）原样内联展示，当前编辑内容不受影响。
  * 绝不先造同名素材卡或预写正文——服务端逐条校验真实来源。 */
-export function NewDraftFromSource({date,onOpen}:{
-  date:string;
+export function NewDraftFromSource({date,onOpen,compact=false}:{
+  date:string;compact?:boolean;
   onOpen:(key:string,channel:Channel,slotSource:{source_day:string;source_key:string},slotIndex:number,source:Fact)=>void;
 }){
-  const [srcDay,setSrcDay]=useState(()=>new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"}));
+  const [srcDay,setSrcDay]=useState(date);
   const [srcKey,setSrcKey]=useState("");
   const [ch,setCh]=useState<Channel>("x");
   const [busy,setBusy]=useState(false);
@@ -990,9 +1145,8 @@ export function NewDraftFromSource({date,onOpen}:{
       setMessage({kind:"error",text:String((err as Error).message)});
     }finally{setBusy(false)}
   }
-  return <details className="new-draft-source">
-    <summary>用历史素材新建稿</summary>
-    <p className="dim">从归档日的真实素材卡起稿：填来源业务日和原卡号。稿保存到当前业务日（{date}）下，不新造同名素材卡。</p>
+  const fields=<>
+    <p className="dim">填原素材的业务日和事实卡号（P 开头）。打开编辑器后，草稿保存到当前业务日（{date}）；后台会关联原素材。</p>
     <form onSubmit={mint}>
       <label>来源业务日 <input type="date" value={srcDay} onChange={e=>setSrcDay(e.target.value)} required/></label>
       <label>原卡号 <input value={srcKey} onChange={e=>setSrcKey(e.target.value)} required maxLength={60}
@@ -1000,10 +1154,12 @@ export function NewDraftFromSource({date,onOpen}:{
       <label>渠道 <select value={ch} onChange={e=>setCh(e.target.value as Channel)}>
         {editChannels.map(c=><option key={c} value={c}>{c==="x"?"X 短帖":channelName[c]}</option>)}
       </select></label>
-      <button type="submit" disabled={busy}>{busy?"正在创建…":"创建独立稿"}</button>
+      <button type="submit" disabled={busy}>{busy?"正在打开…":"打开编辑器"}</button>
     </form>
     {message&&<p className={message.kind==="error"?"slot-mint-msg error":"slot-mint-msg"} role={message.kind==="error"?"alert":"status"}>{message.text}</p>}
-  </details>;
+  </>;
+  return compact?<div className="new-draft-source">{fields}</div>:<details className="new-draft-source">
+    <summary>用历史素材新建稿</summary>{fields}</details>;
 }
 
 export type FrameProps = {
@@ -1135,7 +1291,7 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
   const activeKey=(sourceKey:string)=>draftSlot||sourceKey;
   // 保存后合并日视图：后端 PUT 回执若不携带 slot 关联字段，沿用本行已有值，避免归组信息丢失。
   const mergeDraft=(saved:Draft)=>setDay(current=>{
-    if(!current)return current;
+    if(!current||current.date!==date)return current;
     const old=current.drafts.find(d=>d.fact===saved.fact&&d.channel===saved.channel);
     const merged:Draft={...saved,slot_source:saved.slot_source||old?.slot_source,slot_index:saved.slot_index||old?.slot_index};
     return {...current,drafts:[...current.drafts.filter(d=>!(d.fact===saved.fact&&d.channel===saved.channel)),merged]};
@@ -1310,48 +1466,6 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
           </> : <><h2>事实卡</h2><ul className="pick">{day.facts.map(f=><li key={f.id}><button onClick={()=>chooseFact(f.id)}>{f.title}</button></li>)}</ul></>}
         </section>
       </div>}
-      {day && page==="收件箱" && day.inbox.some(r=>r.kind==="morning_source") && <section><h2>晨班来源回执</h2>
-        {day.inbox.filter(r=>r.kind==="morning_source").map(r=><article key={r.id}><strong>{r.title}</strong> · {r.status}
-          {r.source_href && <a href={r.source_href} target="_blank" rel="noreferrer">查看回执 ↗</a>}</article>)}
-        {day.native_material?.filter(r=>r.kind==="morning-source").map(r=><article key={r.id}><strong>{r.source}</strong>
-          <p>{r.status} · {time(r.received_at)}</p>
-          <a href={`/api/days/${date}/native-material/${r.id}`} target="_blank" rel="noreferrer">查看来源原件 ↗</a></article>)}
-      </section>}
-      {day && !notImported && page==="收件箱" && <>
-        <p className="dim">视频后台的作品登记与采样状态在「经营」页办理；各班定时与归属在「任务管理」页。</p>
-        {!!day.relationship_inbox?.length && <section><h2>关系待办</h2>
-          {day.relationship_inbox.map(r=><p key={r.id}>#{r.id} · {r.title} · {r.assignee}</p>)}
-          <button type="button" onClick={()=>route("新任务")}>打开待办</button>
-        </section>}
-        {!!day.native_material?.some(r=>r.kind!=="morning-source") && <section><h2>采集原件</h2>
-          {day.native_material.filter(r=>r.kind!=="morning-source").map(r=><article key={r.id}><strong>{r.source}</strong><p>{r.status} · {r.fixture?"回环演练":r.kind==="round"?"整班归档":r.kind==="x-list"?"X 名单":"静态公开源"}
-            {" · "}{time(r.received_at)} · {r.bytes} 字节</p>
-            <a href={`/api/days/${date}/native-material/${r.id}`} target="_blank" rel="noreferrer">{r.kind==="x-list"?"查看名单原件":"查看静态原件"} ↗</a></article>)}</section>}
-        <section><h2>写手交接</h2>{!day.inbox.some(r=>r.kind!=="morning_source") && <p className="dim">还没有可读回的交接记录</p>}
-          {day.inbox.filter(r=>r.kind!=="morning_source").map(r=><article key={r.id}><h3>{r.title}</h3><small>{r.status}</small><p>{compact(r.summary)}</p><Source date={date} id={r.evidence}/>
-            {r.kind==="daily_script"&&r.daily_script&&<DailyScriptPanel ds={r.daily_script}/>}
-            <div className="tabs">{r.fact_ids.map(id=><button key={id} onClick={()=>chooseFact(id)}>{id}</button>)}
-              {r.candidate_ids?.map(id=><button key={id} className="candidate-id-btn" onClick={()=>chooseCandidate(id)}>{id}</button>)}
-            </div></article>)}</section>
-        <section><h2>本地草稿</h2>{day.drafts.map(r=><article key={r.fact+":"+r.channel+":"+(r.slot_index||1)}>
-          <strong>{r.title.trim()||"（未写首版）"}</strong>
-          <p>{r.revision>0?`${r.owner||"未署名"} · 第 ${r.revision} 版`:"空槽 · 待写首版"}
-            {r.slot_index&&r.slot_index>1?` · 同素材第 ${r.slot_index} 篇 · 稿号 ${r.fact}`:r.fact!==(r.slot_source?.source_key||r.fact)?` · 稿号 ${r.fact}`:""}</p>
-          {/* 铸造稿（D- 键）按 slot_source.source_key 还原素材上下文打开：C- 开头进候选，否则进事实卡；
-              素材键原稿照旧按自身 key 打开。渠道切换不重置稿位——这里显式设置目标稿位。 */}
-          <button onClick={()=>{
-            const source=r.slot_source?.source_key||r.fact;
-            const isMinted=r.fact!==source;
-            setChannel(r.channel);
-            if(/^C-/.test(isMinted?source:r.fact)){chooseCandidate(isMinted?source:r.fact)}else{chooseFact(isMinted?source:r.fact)}
-            if(isMinted)setDraftSlot(r.fact);
-          }}>打开草稿</button></article>)}</section>
-        {!!day.material_handoff?.length && <section><h2>工作台收到的事实版本</h2>
-          {day.material_handoff.map(r=><article key={r.fact+":"+r.digest}><strong>{r.title}</strong>
-            <p>{r.status} · 快照 {r.snapshot_revision} · 北京时间 {time(r.first_seen_at)}</p>
-            {day.facts.some(f=>f.id===r.fact)&&<button onClick={()=>chooseFact(r.fact)}>打开选题</button>}</article>)}</section>}
-        <section><h2>在途稿与制作记录</h2>{day.work.map((r,i)=><article key={i}><small>{r.role}</small> {compact(r.summary)} <Source date={date} id={r.evidence}/></article>)}</section>
-      </>}
       {page==="新任务" && (day?.daily || notImported) && <>
         {/* 交付版本只收 revision>0（CTO 契约）：零版本空槽不进队列/排期，防止占位稿被当可发布稿。 */}
         <ShortQueuePanel key={`sq:${date}`} date={date}
@@ -1378,7 +1492,15 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
         if(/^C-/.test(id))chooseCandidate(id);else chooseFact(id);setChannel(ch);setDraftSlot(slot);
         const u=new URL(location.href);u.search=new URLSearchParams({date,view:"write",channel:ch,[!slot&&/^C-/.test(id)?"candidate":"fact"]:slot||id}).toString();history.replaceState(null,"",u);
       }}}
-    chooseDate={value=>{userPickedRef.current=true;setDate(value)}} navigate={route}>{pages}</Frame>;
+    chooseDate={value=>{userPickedRef.current=true;setDate(value)}} navigate={to=>{
+      const q=new URLSearchParams(location.search),d=q.get("date");
+      explicitDateRef.current=!!d;userPickedRef.current=false;
+      const nextDay=d||new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"});
+      if(nextDay!==date){setDay(undefined);setDate(nextDay)}
+      route(to);setCandidate(q.get("candidate")||"");setPickedFact(q.get("fact")||"");
+      const ch=q.get("channel") as Channel;
+      setChannel(editChannels.includes(ch)?ch:"x");setTopicView(q.get("view")==="topic");
+    }}>{pages}</Frame>;
   return <div className="shell">
     <aside>
       <div className="brand"><span className="brandmark"><BrandIcon size={38}/></span><span className="brandtext"><strong>羊毛团</strong><span>运营工作台</span></span></div>
@@ -1386,7 +1508,6 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
         ["社媒总览","bars"],
         ["今天","check"],
         ["选题与草稿","pen"],
-        ["收件箱","box"],
         ...((day?.daily || notImported)?[["新任务","check"] as const]:[]),
         ["排期","calendar"],
         ["时间线","tree"],

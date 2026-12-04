@@ -10,6 +10,8 @@ use std::path::Path;
 mod execution;
 #[path = "relationship_follow_queue.rs"]
 pub(crate) mod follow_queue;
+#[path = "relationship_unfollow_queue.rs"]
+pub(crate) mod unfollow_queue;
 
 pub(crate) const ACCOUNT: &str = "@ymtuanlive";
 
@@ -53,7 +55,8 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
         CREATE TABLE IF NOT EXISTS relationship_unfollow_approvals(
           task INTEGER PRIMARY KEY, actor TEXT NOT NULL, uid TEXT NOT NULL, observation_seq INTEGER NOT NULL,
           approved_at TEXT NOT NULL, FOREIGN KEY(task) REFERENCES role_work(id));")?;
-    follow_queue::schema(c)
+    follow_queue::schema(c)?;
+    unfollow_queue::schema(c)
 }
 
 pub(crate) fn legacy_episode(c:&Connection,task:i64)->anyhow::Result<Option<Value>> {
@@ -204,9 +207,10 @@ pub fn read(c: &Connection, id: i64) -> anyhow::Result<Option<Value>> {
         "browser_observation":crate::growth_observation::case_readback(c,id)?,
         "manual_action":manual_status(c,id)?,"unfollow_approval":approval(c,id)?,
         "follow_schedule":if intent=="follow_candidate"{follow_queue::view(c,id)?}else{None},
+        "unfollow_execution":if intent=="unfollow_review"{unfollow_queue::view(c,id)?}else{None},
         "execution_lane":execution_lane(c,&intent)?,
         "account_held":crate::browser_work::held_for(c,&account,intent_scope(&intent)).map_err(|e|anyhow::anyhow!("{}",e.1))?.is_some(),
-        "operation":"human_only"}),
+        "operation":if intent=="unfollow_review" && unfollow_queue::exists(c,id)?{"automatic_unfollow_round"}else{"human_only"}}),
     ))
 }
 
@@ -351,8 +355,14 @@ pub(crate) fn follow_context(c: &Connection, day: &str, id: i64, actor: &str) ->
         else if action.is_some() {"reconciliation_only"}
         else if scheduled {"follow_scheduled"}
         else if lane["enabled"]!=true {"disabled"} else {"awaiting_browser_observation"};
+    let request_pacing=crate::task_parameters::follow(c).map_err(sql).ok().map(|(version,settings)|json!({
+        "parameter_version":version,"minimum_interval_seconds":settings.request_min_interval_seconds,
+        "jitter_max_seconds":settings.request_jitter_max_seconds,
+        "profile_min_gap_seconds":settings.profile_min_gap_seconds,
+        "hourly_x_request_budget":settings.hourly_x_request_budget}));
     Ok(json!({"status":status,"business_day":day,"task":id,"actor":actor,"account":ACCOUNT,
         "target":target,"uid":uid,"profile_url":format!("https://x.com/{target}"),"execution_lane":lane,
+        "request_pacing":request_pacing,
         "action":action,"stop":hold,"schedule":follow_queue::view(c,id).map_err(sql)?,
         "authorized_to_submit":ready && status=="awaiting_browser_observation"}))
 }
@@ -376,8 +386,12 @@ fn follow_browser_evidence(c: &Connection, day: &str, id: i64, actor: &str, inpu
         return Err(conflict("关注车道有访问停点，保留原单和未决动作"));
     }
     let observed=json!(input.observed_at);
+    let doc=input.document_id.as_bytes();
+    let document_ok=(doc.len()==32 && doc.iter().all(u8::is_ascii_hexdigit)) ||
+        (doc.len()==36 && doc.iter().enumerate().all(|(i,b)|
+            if matches!(i,8|13|18|23) {*b==b'-'} else {b.is_ascii_hexdigit()}));
     if !input.account.eq_ignore_ascii_case(ACCOUNT) || target(&input.profile_url).as_deref()!=Some(&target_name) ||
-        uid!=input.uid || !recent(&observed,5) || input.tab_id<0 || !valid_browser_document(&input.document_id) ||
+        uid!=input.uid || !recent(&observed,5) || input.tab_id<0 || !document_ok ||
         !matches!(input.viewer_relationship.as_str(),"following"|"not_following") {
         return Err(conflict("浏览器读回缺同账号、同 UID、当前关系或可核对的页面身份"));
     }
@@ -387,13 +401,6 @@ fn follow_browser_evidence(c: &Connection, day: &str, id: i64, actor: &str, inpu
         "source":"workbench_extension_readback","observer":actor,"observed_at":observed,
         "browser":{"tab_id":input.tab_id,"document_id":input.document_id},
         "evidence":"本单工作台扩展读回页面账号、目标 UID 与当前关系"}))
-}
-
-fn valid_browser_document(id:&str)->bool{
-    let doc=id.as_bytes();
-    (doc.len()==32 && doc.iter().all(u8::is_ascii_hexdigit)) ||
-        (doc.len()==36 && doc.iter().enumerate().all(|(i,b)|
-            if matches!(i,8|13|18|23) {*b==b'-'} else {b.is_ascii_hexdigit()}))
 }
 
 pub(crate) fn prepare_follow(c: &mut Connection,reader: &Path,day: &str,id: i64,actor: &str,
@@ -488,24 +495,32 @@ pub(crate) fn night_review_context(c:&Connection,day:&str,id:i64,actor:&str)->Ap
     let uid:Option<String>=if let Some(episode)=old{
         episode["uid"].as_str().map(str::to_owned)
     }else{
-        c.query_row("SELECT DISTINCT a.uid FROM relationship_rounds r
+        c.query_row("SELECT CASE WHEN count(DISTINCT a.uid)=1 THEN min(a.uid) END FROM relationship_rounds r
           JOIN json_each(r.body,'$.assigned') item
           JOIN relationship_observations o ON o.seq=json_extract(item.value,'$.original_observation')
           JOIN relationship_manual_actions a ON a.task=o.task AND a.confirmed_at IS NOT NULL
           WHERE r.day=?1 AND r.kind='unfollow_review' AND json_extract(item.value,'$.task')=?2
           AND o.account=?3 AND o.target=?4 AND o.outcome='followed_manually'",
-          params![day,id,ACCOUNT,target],|r|r.get(0)).optional().map_err(sql)?
+          params![day,id,ACCOUNT,target],|r|r.get(0)).map_err(sql)?
     };
     let known=crate::growth_observation::known_uid(c,id,target)?;
-    let uid=uid.filter(|uid|known.as_ref().is_none_or(|known|known==uid))
+    let uid=uid.filter(|uid|!uid.starts_with('0') && (1..=24).contains(&uid.len()) && uid.bytes().all(|b|b.is_ascii_digit()) && known.as_ref().is_none_or(|known|known==uid))
         .ok_or_else(||conflict("夜审原关注记录的 UID 尚未绑定或有冲突"))?;
     let action=manual_status(c,id)?;
-    let hold=crate::browser_work::held_for(c,ACCOUNT,"x-unfollow")?;
+    let hold=match crate::browser_work::held_for(c,ACCOUNT,"x-unfollow")? {
+        Some(stop)=>Some(stop),None=>unfollow_queue::target_read_hold(c,&uid)?
+    };
     let status=if action.as_ref().is_some_and(|a|a["status"]=="confirmed"){"confirmed"}
         else if hold.is_some(){"access_stop"}
         else if action.is_some(){"reconciliation_only"}else{"awaiting_browser_observation"};
+    let request_pacing=crate::task_parameters::follow(c).map_err(sql).ok().map(|(version,settings)|json!({
+        "parameter_version":version,"minimum_interval_seconds":settings.request_min_interval_seconds,
+        "jitter_max_seconds":settings.request_jitter_max_seconds,
+        "profile_min_gap_seconds":settings.profile_min_gap_seconds,
+        "hourly_x_request_budget":settings.hourly_x_request_budget}));
     Ok(json!({"status":status,"task":id,"account":ACCOUNT,"target":target,"uid":uid,
-        "profile_url":case["url"],"review":true,"stop":hold}))
+        "profile_url":case["url"],"review":true,"request_pacing":request_pacing,"stop":hold,
+        "action_recorded":action.is_some(),"original_browser":action.as_ref().and_then(|v|v["before"].get("browser")).cloned()}))
 }
 
 #[derive(Deserialize)]
@@ -519,11 +534,29 @@ struct NightSignal {uid:String,followed_by:bool,observed_at:DateTime<Utc>}
 pub(crate) fn observe_night_review(c:&mut Connection,day:&str,id:i64,actor:&str,input:NightRead)->ApiResult<Value>{
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let ctx=night_review_context(&tx,day,id,actor)?;
+    if unfollow_queue::active(&tx,id).map_err(sql)? {
+        return Err(conflict("此单由零点取关班办理；原执行结果随后回到本单"));
+    }
     if ctx["status"]=="access_stop" {return Err(conflict("夜审有访问停点，暂不登记"));}
     if ctx["status"]=="confirmed" {return Ok(manual_status(&tx,id)?.unwrap_or_default());}
+    let value=night_observation(&ctx,id,actor,input)?;
+    if ctx["status"]=="reconciliation_only"{
+        tx.commit().map_err(sql)?;
+        return reconcile(c,day,id,actor,value);
+    }
+    let last=crate::growth_observation::case_readback(&tx,id)?;
+    if last.as_ref().is_some_and(|last|at_or_before(&value["observed_at"],&last["observed_at"])) {
+        return Err(conflict("已有相同或更新的取关观察，保留原证据"));
+    }
+    save_observation(&tx,day,id,actor,&value,"night-chrome")?;
+    tx.commit().map_err(sql)?;
+    Ok(value)
+}
+
+fn night_observation(ctx:&Value,id:i64,actor:&str,input:NightRead)->ApiResult<Value> {
     let b=input.browser;
     if ctx["uid"]!=b.uid||ctx["account"]!=b.account||ctx["profile_url"]!=b.profile_url||
-        !recent(&json!(b.observed_at),5)||b.tab_id<0||!valid_browser_document(&b.document_id)||
+        b.observed_at>Utc::now()+Duration::seconds(2)||!recent(&json!(b.observed_at),2)||b.tab_id<0||!valid_browser_document(&b.document_id)||
         !matches!(b.viewer_relationship.as_str(),"following"|"not_following"){
         return Err(conflict("夜审回读未证实原账号、主页、UID 或当前关系"));
     }
@@ -543,17 +576,107 @@ pub(crate) fn observe_night_review(c:&mut Connection,day:&str,id:i64,actor:&str,
         "profile_followed_by_false"=>"同 UID 当次主页响应明确显示未回关。",
         _=>"已核对当前关注关系；未读到明确回关证据，不推断未回关。",
     };
-    let value=json!({"status":"observed","task":id,"account":ACCOUNT,"target":ctx["target"],"uid":b.uid,
+    Ok(json!({"status":"observed","task":id,"account":ACCOUNT,"target":ctx["target"],"uid":b.uid,
         "uid_binding":"matches_existing_evidence","profile_url":b.profile_url,"viewer_relationship":b.viewer_relationship,
         "followback":relation,"source":"workbench_chrome_night_review","observer":actor,"observed_at":b.observed_at,
-        "browser":{"tab_id":b.tab_id,"document_id":b.document_id},"evidence_kind":kind,"evidence":note});
-    if ctx["status"]=="reconciliation_only"{
-        tx.commit().map_err(sql)?;
-        return reconcile(c,day,id,actor,value);
+        "browser":{"tab_id":b.tab_id,"document_id":b.document_id},"profile_signal_at":evidence.as_ref().map(|s|s.observed_at), "evidence_kind":kind,"evidence":note}))
+}
+
+fn valid_browser_document(id:&str)->bool {
+    let b=id.as_bytes();
+    (b.len()==32 && b.iter().all(u8::is_ascii_hexdigit)) ||
+        (b.len()==36 && b.iter().enumerate().all(|(i,n)|
+            if matches!(i,8|13|18|23) {*n==b'-'} else {n.is_ascii_hexdigit()}))
+}
+
+fn at_or_before(a:&Value,b:&Value)->bool {
+    a.as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
+        .zip(b.as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()))
+        .is_some_and(|(a,b)|a<=b)
+}
+
+fn night_proof_end(v:&Value)->Option<DateTime<Utc>> {
+    (v["evidence_kind"]=="profile_followed_by_false").then_some(())?;
+    v["profile_signal_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
+        .map(|t|t.with_timezone(&Utc)+Duration::seconds(120))
+}
+
+pub(crate) fn night_execution_context(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str)->ApiResult<Value> {
+    if unfollow_queue::exists(c,id).map_err(sql)? {
+        return Err(conflict("此单由原零点班自动办理，不另领手工许可"));
     }
-    save_observation(&tx,day,id,actor,&value,"night-chrome")?;
+    let mut ctx=night_review_context(c,day,id,actor)?;
+    if ctx["status"]!="awaiting_browser_observation" {return Ok(ctx);}
+    let before=crate::growth_observation::case_readback(c,id)?.unwrap_or_default();
+    if before["source"]!="workbench_chrome_night_review" || before["observer"]!=actor {
+        return Err(conflict("请用原单 Chrome 入口先读出本次关系"));
+    }
+    let (_,negative)=preflight(c,reader,id,&before)?;
+    let negative=negative.ok_or_else(||conflict("缺明确未回关证据"))?;
+    approval(c,id)?.filter(|p|p["uid"]==before["uid"] && p["observation_seq"]==negative["seq"]
+        && recent(&p["approved_at"],30))
+        .ok_or_else(||conflict("原接收岗尚未放行这份同 UID 证据"))?;
+    execution::lane("unfollow_review").unwrap().authorize(c,reader,
+        ctx["target"].as_str().unwrap_or_default(),ctx["uid"].as_str().unwrap_or_default(),Utc::now())?;
+    ctx["status"]=json!("ready_to_open_confirmation");
+    ctx["browser"]=before["browser"].clone();
+    ctx["observed_at"]=before["observed_at"].clone();
+    ctx["evidence_valid_until"]=json!(night_proof_end(&before));
+    Ok(ctx)
+}
+
+pub(crate) fn begin_chrome_unfollow(c:&mut Connection,reader:&Path,day:&str,id:i64,actor:&str,
+    input:FollowBrowserRead,approved_observed_at:&str)->ApiResult<Value>{
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let ctx=night_execution_context(&tx,reader,day,id,actor)?;
+    if ctx["status"]!="ready_to_open_confirmation" {return Ok(ctx);}
+    if ctx["observed_at"]!=approved_observed_at || input.account!=ACCOUNT ||
+        ctx["uid"]!=input.uid || ctx["profile_url"]!=input.profile_url ||
+        input.viewer_relationship!="following" ||
+        ctx["browser"]!=json!({"tab_id":input.tab_id,"document_id":input.document_id}) ||
+        input.observed_at>Utc::now()+Duration::seconds(2) ||
+        Utc::now().signed_duration_since(input.observed_at)>Duration::seconds(12) {
+        return Err(conflict("原单证据、当前关系或原页面已变化，未登记取关意图"));
+    }
+    let before=crate::growth_observation::case_readback(&tx,id)?.unwrap_or_default();
+    let permit=prepare_inner(&tx,reader,day,id,actor,before,"chrome_unfollow_once",None)?;
     tx.commit().map_err(sql)?;
-    Ok(value)
+    Ok(permit)
+}
+
+pub(crate) fn check_chrome_unfollow_confirmation(c:&mut Connection,reader:&Path,day:&str,id:i64,
+    actor:&str,input:FollowBrowserRead)->ApiResult<Value> {
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    claim_role(&tx,day,id,actor,false)?;
+    let action=manual_status(&tx,id)?.ok_or_else(||conflict("缺原单取关意图"))?;
+    if action["status"]!="pending_reconciliation"||action["actor"]!=actor||
+        action["execution_config_at_intent"]["mode"]!="chrome_unfollow_once" {
+        return Err(conflict("没有可用于本单当前确认窗的取关意图"));
+    }
+    let before=&action["before"];
+    let (_,negative)=preflight(&tx,reader,id,before)?;
+    let negative=negative.ok_or_else(||conflict("未回关证据已变化"))?;
+    if !approval(&tx,id)?.is_some_and(|p|p["uid"]==before["uid"]&&p["observation_seq"]==negative["seq"]&&recent(&p["approved_at"],30)) {
+        return Err(conflict("原证据的放行已变化"));
+    }
+    execution::lane("unfollow_review").unwrap().check_switch(&tx)?;
+    let until:Option<String>=tx.query_row("SELECT json_extract(decision_evidence,'$.handoff.evidence_valid_until')
+        FROM relationship_manual_actions WHERE task=?1",[id],|r|r.get(0)).map_err(sql)?;
+    let valid=until.as_deref().and_then(|s|DateTime::parse_from_rfc3339(s).ok()).is_some_and(|t|t>Utc::now());
+    if !valid||before["browser"]!=json!({"tab_id":input.tab_id,"document_id":input.document_id})||
+       before["uid"]!=input.uid||before["profile_url"]!=input.profile_url||input.account!=ACCOUNT||
+       input.viewer_relationship!="following"||input.observed_at>Utc::now()+Duration::seconds(2)||
+       Utc::now().signed_duration_since(input.observed_at)>Duration::seconds(12) {
+        return Err(conflict("确认窗、原文档或当前关系已变化，保留意图只对账"));
+    }
+    let first=tx.execute("UPDATE relationship_manual_actions
+        SET decision_evidence=json_set(decision_evidence,'$.chrome_unfollow_confirmation_requested_at',?2)
+        WHERE task=?1 AND confirmed_at IS NULL
+          AND json_type(decision_evidence,'$.chrome_unfollow_confirmation_requested_at') IS NULL",
+        params![id,Utc::now().to_rfc3339()]).map_err(sql)?;
+    if first!=1 {return Ok(json!({"status":"reconciliation_only"}));}
+    tx.commit().map_err(sql)?;
+    Ok(json!({"status":"confirmation_allowed","intent_id":id}))
 }
 
 #[derive(Deserialize)]
@@ -595,13 +718,14 @@ pub(crate) fn manual_evidence(c: &Connection, day: &str, id: i64, actor: &str, i
 pub(crate) fn save_manual_observation(c: &mut Connection, day: &str, id: i64, actor: &str, input: ManualEvidence) -> ApiResult<Value> {
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     if manual_status(&tx,id)?.is_some() { return Err(conflict("已登记操作的单只读回结果")); }
+    if unfollow_queue::active(&tx,id).map_err(sql)? {return Err(conflict("本单正由零点取关班读取"));}
     let value=manual_evidence(&tx,day,id,actor,input)?;
     save_observation(&tx,day,id,actor,&value,"manual-page")?;
     tx.commit().map_err(sql)?;
     Ok(value)
 }
 
-fn save_observation(c:&Connection,day:&str,id:i64,actor:&str,value:&Value,key:&str)->ApiResult<()>{
+fn save_observation(c:&Connection,day:&str,id:i64,actor:&str,value:&Value,key:&str)->ApiResult<()> {
     let at=value["observed_at"].as_str().unwrap();
     c.execute("INSERT INTO relationship_browser_reads VALUES(?1,?2,?3,?4,?5)
         ON CONFLICT(task) DO UPDATE SET observed_at=excluded.observed_at,body=excluded.body",
@@ -640,8 +764,7 @@ fn preflight(c: &Connection, reader: &Path, id: i64, readback: &Value) -> ApiRes
         readback["target"]!=target || readback["uid_binding"]!="matches_existing_evidence" ||
         !(readback["source"]=="human_confirmed_page" ||
             (case["intent"]=="follow_candidate" && readback["source"]=="workbench_extension_readback") ||
-            (case["intent"]=="unfollow_review" && readback["source"]=="workbench_chrome_night_review"
-                && readback["evidence_kind"]=="profile_followed_by_false")) ||
+            (case["intent"]=="unfollow_review" && readback["source"]=="workbench_chrome_night_review")) ||
         !recent(&readback["observed_at"],10) {
         return Err(conflict("缺同一账号、同一对象 UID 的新鲜受管页面证据"));
     }
@@ -656,9 +779,16 @@ fn preflight(c: &Connection, reader: &Path, id: i64, readback: &Value) -> ApiRes
         }
         return Ok((case,None));
     }
+    if readback["source"]=="workbench_chrome_night_review" &&
+        night_proof_end(readback).is_none_or(|end|end<=Utc::now()) {
+        return Err(conflict("原主页明确未回关的观察已过 120 秒或未取得"));
+    }
     if case["intent"]!="unfollow_review" || readback["viewer_relationship"]!="following"
         || readback["followback"]!="explicitly_not_seen" {
         return Err(conflict("只对仍在关注且有明确未回关证据的到期对象办理"));
+    }
+    if let Some(stop)=unfollow_queue::target_read_hold(c,uid)? {
+        return Err(conflict(&format!("此 UID 的主页关系请求停点 #{} 尚未恢复",stop["id"])));
     }
     use crate::relationship_parity::{current_unfollow_protections, permanent_unfollow_protection};
     let hold = if let Some(hold)=permanent_unfollow_protection(target) { Some(hold) } else {
@@ -704,6 +834,7 @@ fn preflight(c: &Connection, reader: &Path, id: i64, readback: &Value) -> ApiRes
 pub(crate) fn approve(c: &mut Connection, reader: &Path, day: &str, id: i64, actor: &str) -> ApiResult<Value> {
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     claim_role(&tx,day,id,actor,true)?;
+    if unfollow_queue::exists(&tx,id).map_err(sql)? {return Err(conflict("本单由零点班按规则办理，不逐人放行"));}
     if manual_status(&tx,id)?.is_some() { return Err(conflict("该单已登记人工操作，只能对账")); }
     let before=crate::growth_observation::case_readback(&tx,id)?.unwrap_or_default();
     let (_,negative)=preflight(&tx,reader,id,&before)?;
@@ -721,6 +852,11 @@ pub(crate) fn prepare(c: &mut Connection, reader: &Path, day: &str, id: i64, act
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     claim_role(&tx,day,id,actor,false)?;
     if let Some(existing)=manual_status(&tx,id)? {return Ok(existing);}
+    if unfollow_queue::exists(&tx,id).map_err(sql)? {return Err(conflict("原零点班自办，禁止重复人工操作"));}
+    if before["source"]=="workbench_chrome_night_review" &&
+        !crate::growth_observation::case_readback(&tx,id)?.is_some_and(|v|v==before) {
+        return Err(conflict("取关前态读回已变化，请按原单最新结果核对"));
+    }
     if before["source"]=="workbench_extension_readback" &&
         !crate::growth_observation::case_readback(&tx,id)?.is_some_and(|v|
             v["observation_id"]==before["observation_id"] && v["source"]==before["source"]) {
@@ -740,24 +876,43 @@ fn prepare_inner(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str,before:Va
     }
     let (case,negative)=preflight(c,reader,id,&before)?;
     let evidence=if let Some(negative)=negative {
+        if mode=="chrome_unfollow_round" {
+            let auth=chrome_approval.filter(|v|v["source"]=="scheduled_unfollow_policy"&&
+                v["original_observation"].is_i64()&&v["round_due"].is_string())
+                .ok_or_else(||conflict("缺零点班授权与原关注回执"))?;
+            json!({"evidence":negative,"authorization":auth})
+        } else {
         let approved=approval(c,id)?.filter(|p|p["uid"]==before["uid"] &&
             p["observation_seq"]==negative["seq"] && recent(&p["approved_at"],30))
             .ok_or_else(||conflict("仅原接收岗可为本次同 UID、同一份未回关证据放行"))?;
         json!({"evidence":negative,"approval":approved})
+        }
     }else{json!({"approval":chrome_approval.unwrap_or_else(||json!({"actor":actor,"source":"assignee_explicit_prepare",
         "browser_observation_id":before["observation_id"]}))})};
     let who=case["target"].as_str().ok_or_else(||conflict("缺本单对象"))?;
     let uid=before["uid"].as_str().ok_or_else(||conflict("未读到目标 UID"))?;
     let lane=execution::lane(case["intent"].as_str().unwrap_or_default())
         .ok_or_else(||conflict("本单只用于复核"))?;
-    let mut config=lane.authorize(c,reader,who,uid,Utc::now())?;
+    let follow_version=if case["intent"]=="follow_candidate" {
+        follow_queue::budget_version(c,id).map_err(sql)?
+    } else {None};
+    let mut config=lane.authorize_with_follow_version(c,reader,who,uid,Utc::now(),follow_version)?;
     let issued_at=Utc::now();
     let expires=before["observed_at"].as_str().and_then(|at|DateTime::parse_from_rfc3339(at).ok())
         .map(|at|at.with_timezone(&Utc)+Duration::minutes(10)).filter(|at|*at>issued_at)
         .ok_or_else(||conflict("操作前证据已过期，请重新核对"))?;
-    config["pacing_decision"]=lane.choose_pacing(c,id,issued_at)?;
-    if mode=="chrome_follow_once"{config["mode"]=json!(mode);}
-    let expires=if mode=="chrome_follow_once"{expires.min(issued_at+Duration::seconds(12))}else{expires};
+    let group=if follow_version.is_some(){follow_queue::pacing::view(c,id).map_err(sql)?}else{None};
+    if let Some(group)=group {
+        config["automatic_action_pacing"]=group;
+    }else{
+        config["pacing_decision"]=lane.choose_pacing(c,id,issued_at)?;
+    }
+    let chrome_once=matches!(mode,"chrome_follow_once"|"chrome_unfollow_once"|"chrome_unfollow_round");
+    if chrome_once {config["mode"]=json!(mode);}
+    let expires=if chrome_once {expires.min(issued_at+Duration::seconds(12))}else{expires};
+    let expires=if before["source"]=="workbench_chrome_night_review" {
+        expires.min(night_proof_end(&before).ok_or_else(||conflict("缺明确未回关证据"))?)
+    } else {expires};
     let expires=scheduled.map_or(expires,|end|expires.min(end));
     if expires<=issued_at{return Err(conflict("原单领取窗口已结束"));}
     let handoff=json!({"mode":mode,"intent_id":id,"task":id,"business_day":day,
@@ -766,7 +921,8 @@ fn prepare_inner(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str,before:Va
         "expected_before":before["viewer_relationship"],"observed_at":before["observed_at"],
         "browser":before["browser"],
         "issued_at":issued_at.to_rfc3339(),"evidence_valid_until":expires,
-        "reconcile_action":if before["source"]=="workbench_extension_readback" {"reconcile_follow"} else {"reconcile"}});
+        "reconcile_action":match before["source"].as_str(){Some("workbench_extension_readback")=>"reconcile_follow",
+            Some("workbench_chrome_night_review")=>"observe_night_review",_=>"reconcile"}});
     let mut permit=evidence;
     permit["handoff"]=handoff.clone();
     c.execute("INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence)
@@ -774,46 +930,62 @@ fn prepare_inner(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str,before:Va
         params![id,ACCOUNT,who,case["intent"].as_str(),actor,uid,
             issued_at.to_rfc3339(),before.to_string(),permit.to_string()]).map_err(sql)?;
     let result=manual_status(c,id)?;
-    Ok(json!({"status":if mode=="chrome_follow_once"{"chrome_follow_once"}else{"manual_step_ready"},
+    Ok(json!({"status":if chrome_once{mode}else{"manual_step_ready"},
         "action":result,"execution_handoff":handoff}))
 }
 
 pub(crate) fn reconcile(c: &mut Connection, day: &str, id: i64, actor: &str, after: Value) -> ApiResult<Value> {
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    claim_role(&tx,day,id,actor,false)?;
-    let action=manual_status(&tx,id)?.ok_or_else(||conflict("本单未登记人工操作前状态"))?;
+    let result=reconcile_inner(&tx,day,id,actor,after)?;
+    tx.commit().map_err(sql)?;
+    Ok(result)
+}
+
+fn reconcile_inner(c:&Connection,day:&str,id:i64,actor:&str,mut after:Value)->ApiResult<Value> {
+    claim_role(c,day,id,actor,false)?;
+    let action=manual_status(c,id)?.ok_or_else(||conflict("本单未登记操作前状态"))?;
     if action["status"]=="confirmed" {return Ok(action);}
     if action["actor"]!=actor {return Err(conflict("请回原领取岗对账"));}
     let change=if action["intent"]=="follow_candidate" {"following"} else {"not_following"};
     let confirmed=after["status"]=="observed" && (after["source"]=="human_confirmed_page" ||
         (action["intent"]=="follow_candidate" && after["source"]=="workbench_extension_readback") ||
-        (action["intent"]=="unfollow_review" && after["source"]=="workbench_chrome_night_review"))
-        && crate::browser_work::held_for(&tx,ACCOUNT,case_scope(&tx,id)?)?.is_none() && after["task"]==id && after["account"]==ACCOUNT &&
+        (action["intent"]=="unfollow_review" && after["source"]=="workbench_chrome_night_review" &&
+            (action["before"]["source"]!="workbench_chrome_night_review" ||
+                action["before"]["browser"]==after["browser"]))) &&
+        (!matches!(action["execution_config_at_intent"]["mode"].as_str(),Some("chrome_unfollow_once"|"chrome_unfollow_round")) ||
+            after["source"]=="workbench_chrome_night_review")
+        && crate::browser_work::held_for(c,ACCOUNT,case_scope(c,id)?)?.is_none() && after["task"]==id && after["account"]==ACCOUNT &&
         after["target"]==action["before"]["target"] && after["uid"]==action["uid"] &&
         after["viewer_relationship"]==change && recent(&after["observed_at"],5) &&
         after["observed_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
             .zip(action["prepared_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()))
             .is_some_and(|(after,before)|after>before);
     if confirmed {
+        if matches!(action["execution_config_at_intent"]["mode"].as_str(),Some("chrome_unfollow_once"|"chrome_unfollow_round")) {
+            after["unfollow_pacing"]=execution::lane("unfollow_review").unwrap().record_unfollow_success(c,day,Utc::now())?;
+        }
         let at=after["observed_at"].as_str().unwrap();
         let method=if action["execution_config_at_intent"]["mode"]=="chrome_follow_once" {
             "workbench:chrome-follow"
+        } else if matches!(action["execution_config_at_intent"]["mode"].as_str(),Some("chrome_unfollow_once"|"chrome_unfollow_round")) {
+            "workbench:chrome-unfollow"
         } else {"workbench:manual-readback"};
-        tx.execute("INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence)
+        c.execute("INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence)
             VALUES (?1,?2,?3,?8,?4,?5,?6,?7)",
             params![id,ACCOUNT,after["target"].as_str(),actor,
                 if change=="following" {"followed_manually"} else {"unfollowed_manually"},at,
                 format!("本单关系读回：同账号同 UID {}，当前关系为 {}。{}",
                     action["uid"].as_str().unwrap_or_default(),change,after["evidence"].as_str().unwrap_or_default()),method]).map_err(sql)?;
-        tx.execute("UPDATE relationship_manual_actions SET last_readback=?2,confirmed_at=?3 WHERE task=?1",
+        c.execute("UPDATE relationship_manual_actions SET last_readback=?2,confirmed_at=?3 WHERE task=?1",
             params![id,after.to_string(),at]).map_err(sql)?;
-        tx.execute("UPDATE relationship_follow_queue SET state='confirmed',reason=NULL,finished_at=?2
+        c.execute("UPDATE relationship_follow_queue SET state='confirmed',reason=NULL,finished_at=?2
             WHERE task=?1 AND state='unknown'",params![id,at]).map_err(sql)?;
+        if action["execution_config_at_intent"]["mode"]=="chrome_unfollow_round" {
+            unfollow_queue::confirm_reconciled(c,id,at).map_err(sql)?;
+        }
     } else {
-        tx.execute("UPDATE relationship_manual_actions SET last_readback=?2 WHERE task=?1",
+        c.execute("UPDATE relationship_manual_actions SET last_readback=?2 WHERE task=?1",
             params![id,after.to_string()]).map_err(sql)?;
     }
-    let result=manual_status(&tx,id)?.unwrap_or_default();
-    tx.commit().map_err(sql)?;
-    Ok(result)
+    Ok(manual_status(c,id)?.unwrap_or_default())
 }

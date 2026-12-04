@@ -37,7 +37,7 @@ fn platform_id(value: &str) -> bool {
     (15..=20).contains(&value.len()) && value.bytes().all(|v| v.is_ascii_digit())
 }
 
-pub(super) fn bound_editor(c: &Connection, id: i64) -> ApiResult<Option<String>> {
+pub(crate) fn bound_editor(c: &Connection, id: i64) -> ApiResult<Option<String>> {
     let pending: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM firefox_draft_creations WHERE task=?1 AND state='pending')",
         [id], |r| r.get(0)).map_err(sql)?;
@@ -292,6 +292,7 @@ pub(crate) struct Observation {
     draft_id: String,
     account: String,
     observed_at: String,
+    #[serde(default)]
     title: String,
     blocks: Value,
     cover: Option<SeenMedia>,
@@ -314,6 +315,15 @@ pub(crate) enum Command {
     BindCreated {
         operation: String,
         observed: creation::CreatedDraft,
+    },
+    PlanReadonlyRecheck { revision:i64, fingerprint:String, phase:String, operation:Option<String>, after_slot_repair_at:Option<String> },
+    PlanEditorSlotRepair { operation:String, revision:i64, fingerprint:String, after_block:i64, confirmed:bool },
+    ClaimEditorSlotInsert { operation:String, document_id:String, cover_id:String },
+    PlanLayoutResume {
+        operation: String, revision: i64, fingerprint: String, editor: String,
+        expected_attempt: i64, confirmed: bool,
+        #[serde(default)] allow_missing_once: bool,
+        #[serde(default)] use_saved_only: bool,
     },
     PrepareLayout {
         revision: i64,
@@ -493,15 +503,15 @@ pub(crate) fn apply_transport(
     id: i64,
     actor: &str,
     command: Command,
-    offered: Option<(&str,&str)>,
+    offered: Option<(&str,&str,Option<i64>)>,
 ) -> ApiResult<Value> {
     let mut c = connection(&app.db)?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
-    if let Some((operation,action))=offered {
-        crate::article_transport::require_offer(&tx,day,id,actor,operation,action)?;
-    }
+    let offer=offered.map(|(operation,action,attempt)|
+        crate::article_transport::require_offer(&tx,day,id,actor,operation,action,attempt)
+            .map(|n|(action,n))).transpose()?;
     let (owner, _, state, kind) = task(&tx, day, id)?;
     if kind != "publish"
         || actor != owner
@@ -558,6 +568,100 @@ pub(crate) fn apply_transport(
             observed,
         } => {
             packet = creation::bind(&tx, id, actor, &operation, observed)?;
+        }
+        Command::PlanReadonlyRecheck { revision, fingerprint, phase, operation, after_slot_repair_at } => {
+            if offer.is_some(){return Err(no("须由原办理人从原发布单发起只读续核"));}
+            if after_slot_repair_at.is_some()&&phase!="editor_snapshot_ordered"{
+                return Err(no("纠正后行盘点只能沿原有序只读核对"));
+            }
+            if phase=="observe_public" {
+                let operation=operation.as_deref().ok_or_else(||no("请从已登记原帖链接的原操作发起只读续核"))?;
+                let current=active(&tx,id,operation)?;
+                if current["package"]["revision"]!=revision||current["package"]["fingerprint"]!=fingerprint{
+                    return Err(no("请刷新本单该次提交的冻结稿版"));
+                }
+                if !current["intent_at"].is_string()||!current["public_url"].is_null()||!current["public"].is_null(){
+                    return Err(no("只有已登记提交意图且原帖未核的长文可续核"));
+                }
+                crate::article_transport::plan_recheck(&tx,day,id,actor,operation,&phase)?;
+            } else {
+                let pack=article_delivery::package(&tx,day,id,actor)?;
+                if revision!=pack.revision||fingerprint!=pack.fingerprint{return Err(no("请刷新本单审定稿版"));}
+                let current=read_receipts(&tx,id)?.ok_or_else(||no("原单没有装版记录"))?;
+                require_version(&pack,&current)?;
+                let original=current["operation"].as_str().ok_or_else(||no("原单缺操作号"))?;
+                if matches!(phase.as_str(),"editor_snapshot"|"editor_snapshot_ordered") {
+                    let bound=bound_editor(&tx,id)?;
+                    if operation.as_deref()!=Some(original)||current["editor"].as_str().is_none_or(|editor|
+                        bound.as_deref()!=Some(editor)){
+                        return Err(no("只读核对须绑定原稿的原操作号和编辑器"));
+                    }
+                    let editor=current["editor"].as_str().unwrap_or_default();
+                    let available:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs
+                        WHERE task=?1 AND operation=?2 AND action='layout' AND finished_at IS NOT NULL)
+                        AND NOT EXISTS(SELECT 1 FROM article_transport_runs WHERE task=?1 AND finished_at IS NULL)
+                        AND NOT EXISTS(SELECT 1 FROM article_layout_resumes WHERE task=?1 AND finished_at IS NULL
+                            AND julianday(expires_at)>julianday('now'))",params![id,original],|r|r.get(0)).map_err(sql)?;
+                    if !available||!crate::article_transport::layout_resume_original(&tx,id,original,editor,revision,&fingerprint)?{
+                        return Err(no("原稿暂无可独立核对的已结装版，或已有排期或在办"));
+                    }
+                } else {
+                    if !current["layout"].is_object()||current["reopened"].is_object()||
+                        current["release_at"].is_string()||current["intent_at"].is_string()||
+                        current["public"].is_object()||current["public_url"].is_string(){
+                        return Err(no("原单当前不能再发起私有预览或重开核对"));
+                    }
+                    let wanted=if current["preview"].is_object(){"reopen_draft"}else{"private_preview"};
+                    if phase!=wanted{return Err(no("请从原单当前阶段发起只读续核"));}
+                }
+                if let Some(repair_at)=after_slot_repair_at.as_deref(){
+                    crate::article_transport::plan_model_inventory(&tx,day,id,actor,original,repair_at)?;
+                }else{
+                    crate::article_transport::plan_recheck(&tx,day,id,actor,original,&phase)?;
+                }
+            }
+        }
+        Command::PlanEditorSlotRepair { operation,revision,fingerprint,after_block,confirmed } => {
+            if offer.is_some()||!confirmed||after_block!=3{
+                return Err(no("仅原岗可明确登记一次第 3 块之后的图位纠正"));
+            }
+            let current=active(&tx,id,&operation)?;
+            let pack=article_delivery::package(&tx,day,id,actor)?;
+            require_version(&pack,&current)?;
+            if revision!=pack.revision||fingerprint!=pack.fingerprint{return Err(no("原稿审定版已变化"));}
+            let editor=bound_editor(&tx,id)?.ok_or_else(||no("原稿草稿未绑定"))?;
+            crate::article_transport::plan_slot_repair(&tx,day,id,actor,&operation,&editor,&pack)?;
+        }
+        Command::ClaimEditorSlotInsert { operation,document_id,cover_id } => {
+            if offer!=Some(("editor_slot_repair",1)){
+                return Err(invalid(StatusCode::FORBIDDEN,"仅限本单已派发的单次图位操作"));
+            }
+            crate::article_transport::claim_slot_insert(&tx,day,id,actor,&operation,&document_id,&cover_id)?;
+            submission=json!({"slot_insert_granted":true});
+        }
+        Command::PlanLayoutResume { operation,revision,fingerprint,editor,expected_attempt,confirmed,allow_missing_once,use_saved_only } => {
+            if !confirmed || (allow_missing_once||use_saved_only)&&expected_attempt<8 || allow_missing_once&&use_saved_only || !(matches!(expected_attempt,1..=4|7)||expected_attempt>=8){return Err(no("续办须明确确认同一草稿的对应装版回执"));}
+            let current=active(&tx,id,&operation)?;
+            let pack=article_delivery::package(&tx,day,id,actor)?;
+            require_version(&pack,&current)?;
+            if revision!=pack.revision || fingerprint!=pack.fingerprint || current["editor"]!=editor {
+                return Err(no("原草稿或审定稿版变化，未登记装版续办"));
+            }
+            if expected_attempt==1{
+                crate::article_transport::plan_layout_resume(&tx,day,id,actor,&operation,&editor,&pack)?;
+            }else if expected_attempt==2{
+                crate::article_transport::plan_picker_resume(&tx,day,id,actor,&operation,&editor,&pack)?;
+            }else if expected_attempt==3{
+                crate::article_transport::plan_picker_binding_recheck(&tx,day,id,actor,&operation,&editor,&pack)?;
+            }else if expected_attempt==4{
+                crate::article_transport::plan_stream_persisted_resume(&tx,day,id,actor,&operation,&editor,&pack)?;
+            }else if expected_attempt==7{
+                crate::article_transport::plan_stream_visual_resume(&tx,day,id,actor,&operation,&editor,&pack)?;
+            }else if use_saved_only{
+                crate::article_transport::plan_persisted_side_resume(&tx,day,id,actor,&operation,&editor,&pack,expected_attempt)?;
+            }else{
+                crate::article_transport::plan_stream_checkpoint_resume(&tx,day,id,actor,&operation,&editor,&pack,expected_attempt,allow_missing_once)?;
+            }
         }
         Command::PrepareLayout {
             revision,
@@ -632,6 +736,13 @@ pub(crate) fn apply_transport(
         }
         Command::Inspect { operation } => {
             let r = active(&tx, id, &operation)?;
+            if offer.is_some_and(|(action,n)|action=="layout"&&n>1){
+                let pack=article_delivery::package(&tx,day,id,actor)?;
+                require_version(&pack,&r)?;
+                if bound_editor(&tx,id)?.as_deref()!=r["editor"].as_str(){
+                    return Err(no("原草稿绑定变化，未继续装版"));
+                }
+            }
             packet = json!({"operation":operation,"account":ACCOUNT,"editor":r["editor"],
                 "draft_id":r["editor"].as_str().and_then(|url|url.strip_prefix(EDITOR)),
                 "material":r["package"]["material"],"revision":r["package"]["revision"],
@@ -645,7 +756,45 @@ pub(crate) fn apply_transport(
             let current = active(&tx, id, &operation)?;
             let pack = article_delivery::package(&tx, day, id, actor)?;
             require_version(&pack, &current)?;
-            record_readback(&tx, id, &current, phase, observed)?;
+            let readonly=match phase{
+                ReadbackPhase::Layout=>None,
+                ReadbackPhase::PrivatePreview=>Some("private_preview"),
+                ReadbackPhase::Reopened=>Some("reopen_draft"),
+            };
+            if let Err(error)=record_readback(&tx,id,&current,phase,&observed){
+                // Commit the rejected observation before returning 409, even if
+                // the browser loses its own final report.
+                if let Some(action)=readonly.filter(|_|error.0==StatusCode::CONFLICT){
+                    let expected=&current["package"]["material"];
+                    let mut evidence=json!({"phase":action,"operation":operation,
+                        "attempt":offer.map(|(_,n)|n),"reason":error.1,
+                        "observed_url":observed.url.split(['?','#']).next().filter(|s|s.starts_with(EDITOR)&&s.len()<180),
+                        "correct_account":observed.account==ACCOUNT,
+                        "title_matches":observed.title==expected["title"],
+                        "observed_at":timestamp(&observed.observed_at).ok().map(|at|at.to_rfc3339()),
+                        "expected_draft_id":current["editor"].as_str().and_then(|s|s.strip_prefix(EDITOR)),
+                        "observed_draft_id":Some(observed.draft_id.as_str()).filter(|s|platform_id(s)),
+                        "expected_block_count":expected["blocks"].as_array().map(Vec::len),
+                        "observed_block_count":observed.blocks.as_array().map(Vec::len),
+                        "expected_cover_id":current["layout"]["cover_id"],
+                        "observed_cover_id":observed.cover.as_ref().filter(|m|media_id(&m.id)).map(|m|&m.id),
+                        "cover_loaded":observed.cover.as_ref().map(|m|m.loaded),
+                        "observed_inline_count":observed.images.len(),
+                        "expected_inline_count":expected["images"].as_array().map(Vec::len)});
+                    if let Err((kind,index))=article_text_match(&observed.blocks,&expected["blocks"],action=="private_preview"){
+                        evidence["text_difference"]=json!({"kind":kind,"block_index":index});
+                    }
+                    event(&tx,id,"article-readonly-readback-rejected",&evidence.to_string())?;
+                    if let Some((action,attempt))=offer{
+                        crate::article_transport::reject_readback(&tx,id,&operation,action,attempt,&error.1,&evidence)?;
+                    }
+                    tx.commit().map_err(sql)?;
+                }
+                return Err(error);
+            }
+            if let Some((action,attempt))=offer{
+                crate::article_transport::finish_recheck(&tx,id,&operation,action,attempt,&Utc::now().to_rfc3339())?;
+            }
         }
         Command::Release {
             operation,
@@ -775,11 +924,23 @@ pub(crate) fn apply_transport(
             operation,
             observed,
         } => {
-            if offered.is_some() && crate::article_transport::public_readback_url(&tx,id,&operation)?.as_deref()
-                != Some(observed.url.as_str()) {
-                return Err(no("公开回执不是原单本次派发所指定的原帖"));
+            let current=active(&tx,id,&operation)?;
+            if let Some((_,action,_))=offered {
+                let designated=crate::article_transport::public_readback_url(&tx,id,&operation)?;
+                let matches_offer=match action {
+                    "observe_public"=>designated.as_deref()==Some(observed.url.as_str()),
+                    "observe_profile"=>{
+                        let intent=current["intent_at"].as_str().ok_or_else(||no("原发布单没有提交意图"))?;
+                        let expires=crate::article_transport::profile_readback_deadline(&tx,id,intent)?;
+                        let at=timestamp(&observed.published_at)?;
+                        let within_window=match expires {Some(end)=>at<=timestamp(&end)?,None=>true};
+                        within_window && designated.as_deref().is_none_or(|url|url==observed.url)
+                    }
+                    _=>false,
+                };
+                if !matches_offer{return Err(no("公开回执不是原单本次派发所指定的原帖"));}
             }
-            read_public(&tx, day, id, &active(&tx, id, &operation)?, observed)?;
+            read_public(&tx, day, id, &current, observed)?;
         }
         Command::RequestPublicReadback { operation, url } => {
             if offered.is_some() {
@@ -852,7 +1013,7 @@ fn record_readback(
     id: i64,
     r: &Value,
     phase: ReadbackPhase,
-    o: Observation,
+    o: &Observation,
 ) -> ApiResult<()> {
     let editor = r["editor"].as_str().unwrap_or_default();
     let (field, predecessor, wanted_url) = match phase {
@@ -867,7 +1028,7 @@ fn record_readback(
     if r["release_at"].is_string() || r[field].is_object() {
         return Err(no("已登记该步骤或已放行，保留原回执"));
     }
-    let proof = verify_editor(r, &o, &wanted_url, predecessor, field == "layout")?;
+    let proof = verify_editor_mode(r,o,&wanted_url,predecessor,field=="layout",field=="preview")?;
     c.execute(
         &format!("UPDATE article_workbench_receipts SET {field}=?2 WHERE task=?1"),
         params![id, proof.to_string()],
@@ -881,30 +1042,131 @@ fn record_readback(
     )
 }
 
+fn normalized_visible(text:&str)->String{
+    text.replace('\u{200b}',"").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// Both the frozen package and observations use UTF-16 offsets.
+fn normalized_links(block:&Value)->Option<Vec<(usize,String,String)>>{
+    let text:Vec<u16>=block["text"].as_str()?.encode_utf16().collect();
+    let mut links=Vec::new();
+    if block["marks"].is_null(){return Some(links);}
+    for mark in block["marks"].as_array()?{
+        if mark["kind"]!="link"{continue}
+        let start=usize::try_from(mark["start"].as_u64()?).ok()?;
+        let end=usize::try_from(mark["end"].as_u64()?).ok()?;
+        if start>=end||end>text.len(){return None;}
+        let before=String::from_utf16(&text[..start]).ok()?.replace('\u{200b}',"");
+        let raw_label=String::from_utf16(&text[start..end]).ok()?.replace('\u{200b}',"");
+        let label=normalized_visible(&raw_label);
+        if label.is_empty(){return None;}
+        let prefix=normalized_visible(&before);
+        let sep=!prefix.is_empty()&&(before.ends_with(char::is_whitespace)||raw_label.starts_with(char::is_whitespace));
+        let href=mark["href"].as_str()?;
+        if !(href.starts_with("https://")||href.starts_with("http://")){return None;}
+        links.push((prefix.encode_utf16().count()+usize::from(sep),label,href.to_owned()));
+    }
+    links.sort();
+    if links.windows(2).any(|w|w[0].0==w[1].0){return None;}
+    Some(links)
+}
+
+type LinkEvidence=(usize,String,String);
+type TextDifference=(&'static str,Option<usize>);
+
+fn visible_text_and_links(blocks:&Value)->Result<(String,Vec<(LinkEvidence,usize)>),TextDifference>{
+    let mut text=String::new();
+    let mut offset=0;
+    let mut links=Vec::new();
+    for (index,block) in blocks.as_array().ok_or(("blocks_missing",None))?.iter()
+        .filter(|b|b["kind"]!="image").enumerate(){
+        let here=Some(index+1);
+        let block_text=normalized_visible(block["text"].as_str().ok_or(("text_unreadable",here))?);
+        let block_links=normalized_links(block).ok_or(("link_evidence_invalid",here))?;
+        if block_text.is_empty(){continue}
+        if !text.is_empty(){text.push(' '); offset+=1;}
+        links.extend(block_links.into_iter().map(|(pos,label,href)|((offset+pos,label,href),index+1)));
+        offset+=block_text.encode_utf16().count();
+        text.push_str(&block_text);
+    }
+    Ok((text,links))
+}
+
+fn visible_blocks_match(actual:&Value,expected:&Value)->Result<(),TextDifference>{
+    let (seen,found)=visible_text_and_links(actual)?;
+    let (approved,wanted)=visible_text_and_links(expected)?;
+    if seen.is_empty()||seen!=approved {return Err(("visible_text",None));}
+    if let Some((_,i))=wanted.iter().find(|(link,_)|!found.iter().any(|(a,_)|a==link)){
+        return Err(("approved_link_missing_or_redirected",Some(*i)));
+    }
+    if let Some((_,i))=found.iter().find(|(link,_)|!wanted.iter().any(|(a,_)|a==link)&&link.1!=link.2){
+        return Err(("added_link_redirects",Some(*i)));
+    }
+    Ok(())
+}
+
+// The retired editor/public checks compare ordered, nonempty visible text
+// blocks. Presentation marks do not affect that result; links still do.
+fn ordered_visible_blocks_match(actual:&Value,expected:&Value)->Result<(),TextDifference>{
+    let read=|blocks:&Value|->Result<Vec<(usize,String,Vec<LinkEvidence>)>,TextDifference>{
+        let mut text=Vec::new();
+        for (idx,block) in blocks.as_array().ok_or(("blocks_missing",None))?.iter()
+            .filter(|b|b["kind"]!="image").enumerate(){
+            let here=Some(idx+1);
+            let value=normalized_visible(block["text"].as_str().ok_or(("text_unreadable",here))?);
+            let links=normalized_links(block).ok_or(("link_evidence_invalid",here))?;
+            if !value.is_empty(){text.push((idx+1,value,links));}
+        }
+        Ok(text)
+    };
+    let a=read(actual)?;
+    let w=read(expected)?;
+    if a.is_empty()||a.len()!=w.len(){return Err(("visible_block_count",None));}
+    for ((a_idx,actual,found),(w_idx,approved,wanted)) in a.iter().zip(w.iter()){
+        if actual!=approved{return Err(("visible_block_text",Some(*a_idx)));}
+        if wanted.iter().any(|link|!found.contains(link)){
+            return Err(("approved_link_missing_or_redirected",Some(*w_idx)));
+        }
+        if found.iter().any(|link|!wanted.contains(link)&&link.1!=link.2){
+            return Err(("added_link_redirects",Some(*a_idx)));
+        }
+    }
+    Ok(())
+}
+
+fn article_text_match(actual:&Value,expected:&Value,preview:bool)->Result<(),TextDifference>{
+    if preview{visible_blocks_match(actual,expected)}else{ordered_visible_blocks_match(actual,expected)}
+}
+
 fn verify_editor(
-    r: &Value,
-    o: &Observation,
-    wanted_url: &str,
-    predecessor: &Value,
-    first: bool,
-) -> ApiResult<Value> {
-    let editor = r["editor"].as_str().unwrap_or_default();
-    let material = &r["package"]["material"];
-    let at = timestamp(&o.observed_at)?;
-    let min = timestamp(
-        predecessor
-            .as_str()
-            .ok_or_else(|| no("先交上一步同稿回执"))?,
-    )?;
-    if o.url != wanted_url
-        || o.account != ACCOUNT
-        || editor.strip_prefix(EDITOR) != Some(o.draft_id.as_str())
-        || at <= min
-        || at > Utc::now() + Duration::seconds(30)
-        || o.title != material["title"]
-        || o.blocks != material["blocks"]
-    {
-        return Err(no("回执的草稿、账号、顺序或正文不符；保留原办理记录"));
+    r:&Value,o:&Observation,wanted_url:&str,predecessor:&Value,first:bool,
+)->ApiResult<Value>{
+    verify_editor_mode(r,o,wanted_url,predecessor,first,false)
+}
+
+fn verify_editor_mode(
+    r:&Value,o:&Observation,wanted_url:&str,predecessor:&Value,first:bool,preview:bool,
+)->ApiResult<Value>{
+    let editor=r["editor"].as_str().unwrap_or_default();
+    let material=&r["package"]["material"];
+    let at=timestamp(&o.observed_at)?;
+    let min=timestamp(predecessor.as_str().ok_or_else(||no("先交上一步同稿回执"))?)?;
+    if o.url!=wanted_url{return Err(no("所读页面地址不是本单预览或原编辑器"));}
+    if o.account!=ACCOUNT{return Err(no("回执账号与本单不符"));}
+    if editor.strip_prefix(EDITOR)!=Some(o.draft_id.as_str()){return Err(no("回执草稿号与原单不符"));}
+    if at<=min||at>Utc::now()+Duration::seconds(30){return Err(no("回执时间不在本步骤范围"));}
+    if !preview&&o.title!=material["title"]{
+        return Err(no("回执标题与审定稿不符"));
+    }
+    if let Err((kind,_))=article_text_match(&o.blocks,&material["blocks"],preview){
+        return Err(no(match kind{
+            "approved_link_missing_or_redirected"=>"回执缺少审定链接或链接目标已改变",
+            "added_link_redirects"=>"平台所见新增链接与可见裸链接目标不一致",
+            "link_evidence_invalid"=>"回执的链接位置或目标无法核实",
+            "visible_block_count"=>"回执可见正文块数与审定稿不符",
+            "visible_block_text"=>"回执可见正文或块序与审定稿不符",
+            _=>"回执可见正文或阅读顺序与审定稿不符",
+        }));
     }
     let old = &r["layout"];
     let cover = match (&o.cover, material["cover"]["id"].as_str()) {
@@ -950,7 +1212,8 @@ fn verify_editor(
     }
     Ok(
         json!({"source":"browser_adapter_observation","observed_at":at.to_rfc3339(),"account":ACCOUNT,"url":o.url,
-        "draft_id":o.draft_id,"matched_blocks":o.blocks.as_array().map(Vec::len),"cover_id":cover,"inline":images}),
+        "draft_id":o.draft_id,"matched_blocks":o.blocks.as_array().map(Vec::len),"cover_id":cover,"inline":images,
+        "text_verification":if preview{"normalized_visible_with_exact_links"}else{"normalized_ordered_blocks_with_exact_links"}}),
     )
 }
 
@@ -970,7 +1233,7 @@ fn read_public(c: &Connection, day: &str, id: i64, r: &Value, o: PublicReadback)
     if post.is_none()
         || o.account != ACCOUNT
         || o.title != material["title"]
-        || o.blocks != material["blocks"]
+        || ordered_visible_blocks_match(&o.blocks,&material["blocks"]).is_err()
         || at < intent - Duration::seconds(2)
         || at > now
     {
