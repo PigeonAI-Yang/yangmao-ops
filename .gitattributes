@@ -1,0 +1,19 @@
+# The 8774 release build uses these checked-in bytes verbatim on Windows and in git archive.
+/src/** -text
+/ui/** -text
+/workbench-next/** -text
+/Cargo.lock -text
+/Cargo.toml -text
+/browser-extension/workbench.html -text
+/browser-extension/workbench.js -text
+/build.rs -text
+/checks/chrome_watchdog.py -text
+/docs/operations/workbench-release-build.md -text
+/package-lock.json -text
+/package.json -text
+/scripts/assemble-workbench-assets.py -text
+/scripts/workbench-chrome-watchdog.json -text
+/scripts/workbench-chrome-watchdog.ps1 -text
+/scripts/workbench-chrome.ps1 -text
+/scripts/workbench-release-style.json -text
+/vite.next.config.ts -text
