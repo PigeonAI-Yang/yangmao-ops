@@ -253,7 +253,7 @@ pub(crate) fn legacy_schedule(reader: &Path) -> Result<Value> {
         "SELECT CAST(id AS TEXT),'X 长文',status,at,p_card_id,url,receipt FROM article_schedule ORDER BY at DESC,id DESC LIMIT 50")
 }
 
-pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
+pub fn snapshot(site: &Path, reader: &Path, day: &str, c: &Connection) -> Result<Value> {
     NaiveDate::parse_from_str(day, "%Y-%m-%d")?;
     let docs = site.join("docs/operations");
     let run = docs.join("runs").join(day);
@@ -282,6 +282,7 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
     }
     let mut stages = Vec::new();
     let mut x = BTreeSet::new();
+    let mut per_list: BTreeMap<String,BTreeSet<String>> = BTreeMap::new();
     let mut x_lists = BTreeSet::new();
     let mut x_sources = BTreeSet::new();
     let status_path = [
@@ -343,6 +344,7 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
                         .and_then(|c| crate::window::inspect_x(&raw, day, c, id))
                     {
                         count = Some(ids.len());
+                        per_list.entry(id.to_owned()).or_default().extend(ids.iter().cloned());
                         x.extend(ids);
                         if stage["status"] == "complete" && proven {
                             x_lists.insert(id.to_owned());
@@ -362,6 +364,47 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
             "window_unique":count,"details":stage["evidence"],"evidence":source}),
         );
     }
+    // Read the same receipts the list operator received, including partial captures
+    // retained when an original job continued. Both carriers share post IDs.
+    let cutoff=format!("{day}T07:30:00+08:00");
+    let mut q=c.prepare("SELECT list_id,file_name,receipt FROM x_list_intake_jobs WHERE day=?1 AND file_name IS NOT NULL
+        UNION SELECT j.list_id,a.file_name,a.receipt FROM x_list_intake_prior_attempts a JOIN x_list_intake_jobs j ON a.job_id=j.id WHERE j.day=?1 AND a.file_name<>'' ORDER BY 1,2")?;
+    let registered=crate::morning_round::manual_browser_sources("x-intake");
+    let raw_root=docs.join("sources/x/raw").canonicalize().ok().filter(|p|docs.canonicalize().is_ok_and(|root|p.starts_with(root)));
+    let mut from_workbench=false;
+    for record in q.query_map([day],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))? {
+        let (id,name,raw_receipt)=record?;
+        if !registered.iter().any(|(key,_)|*key==id) || Path::new(&name).file_name().and_then(|v|v.to_str())!=Some(&name)
+            || !name.starts_with(&format!("{day}-list-{id}-morning-")) || !name.ends_with(".json"){continue}
+        let receipt:Value=serde_json::from_str(&raw_receipt)?;
+        if receipt["file"]!=name{continue}
+        let Some(root)=raw_root.as_ref() else{continue};
+        let Some(path)=root.join(&name).canonicalize().ok().filter(|p|p.starts_with(root)) else{continue};
+        let bytes=fs::read(&path)?;
+        if receipt["source_sha256"]!=format!("{:x}",Sha256::digest(&bytes)){continue}
+        let raw:Value=serde_json::from_slice(&bytes)?;
+        let Some((ids,done))=crate::window::inspect_x(&raw,day,&cutoff,&id) else{continue};
+        let Some(evidence)=ev.add(&path,&docs) else{continue};
+        from_workbench=true;
+        x_sources.insert(id.clone());
+        x.extend(ids.iter().cloned());
+        let per=per_list.entry(id.clone()).or_default();per.extend(ids);
+        if done{x_lists.insert(id.clone());}
+        let idx=stages.iter().position(|row|row["kind"]=="x" && row["id"]==id);
+        let row=match idx{Some(i)=>&mut stages[i],None=>{
+            stages.push(json!({"id":id,"name":format!("X 名单 {id}"),"kind":"x","window":raw["morning"],"evidence":null}));stages.last_mut().unwrap()
+        }};
+        if row.get("originals").is_none(){
+            let previous=row["evidence"].clone();
+            row["originals"]=if previous.is_null(){json!([])}else{json!([previous])};
+        }
+        if let Some(a)=row["originals"].as_array_mut(){if !a.contains(&json!(evidence)){a.push(json!(evidence));}}
+        row["owner"]=json!("名单采集");row["evidence"]=json!(evidence);
+        row["status"]=json!(if x_lists.contains(&id){"complete"}else{"partial"});
+        row["reason"]=json!(if x_lists.contains(&id){"已核窗内原件和到界记录"}else{"已取得部分窗内原件"});
+        row["window_unique"]=json!(per.len());
+    }
+    let cut=cut.or_else(||from_workbench.then_some(cutoff));
     let log = run.join("first-pass-morning-run.log");
     let start = optional(&log)?.and_then(|s| {
         s.lines()
@@ -480,7 +523,7 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str) -> Result<Value> {
     Ok(
         json!({"date":day,"planned":format!("{day}T07:30:00+08:00"),"started":start,"cutoff":cut,
         "complete":completeness("complete"),"selection_allowed":completeness("selection_allowed"),"counts":counts,
-        "collection_owner":"旧采集流程",
+        "collection_owner":if from_workbench{"工作台名单采集与原采集流程"}else{"旧采集流程"},
         "pools":pools,"candidates":candidates.into_values().collect::<Vec<_>>(),"facts":facts.into_values().collect::<Vec<_>>(),"insights":insights,
         "stages":stages,"inbox":inbox,"work":work,"schedule":schedule,"interaction":interaction,
         "receipt_evidence":status_evidence,"start_evidence":start_evidence,"intake_evidence":intake,

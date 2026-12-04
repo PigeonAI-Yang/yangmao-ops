@@ -1,4 +1,5 @@
 mod article_delivery;
+mod article_markdown;
 mod article_repair;
 mod article_transport;
 mod x_post_metrics;
@@ -34,6 +35,7 @@ mod w1_control;
 mod workbench_host;
 mod video_x;
 mod video_creator;
+mod video_delivery_lookup;
 mod prefill;
 mod process;
 mod public_read;
@@ -151,6 +153,7 @@ fn connection(db: &Path) -> Result<Connection> {
     browser_routing::schema(&c)?;
     review::schema(&c)?;
     layout::schema(&c)?;
+    article_markdown::schema(&c)?;
     manual_x::schema(&c)?;
     calendar::schema(&c)?;
     topics::schema(&c)?;
@@ -893,7 +896,7 @@ async fn main() -> Result<()> {
     let date = opt(&args, "--date").unwrap_or("");
     let result=match args.first().map(String::as_str) {
         Some("w1-maintenance-freeze") => morning_w1::maintenance_freeze(&args,&db,&site,date)?,
-        Some("import") => put_snapshot(&connection(&db)?,date,import::snapshot(&site,&reader,date)?)?,
+        Some("import") => { let c=connection(&db)?; put_snapshot(&c,date,import::snapshot(&site,&reader,date,&c)?)? },
         Some("today"|"inbox"|"drafts"|"candidate") => {
             chrono::NaiveDate::parse_from_str(date,"%Y-%m-%d")?;
             let v=cli_api(port,"GET",&format!("/api/days/{date}"),"")?;
@@ -980,11 +983,6 @@ async fn main() -> Result<()> {
         },
         Some("serve") => {
             let (db,site,reader,assets)=serve_paths(&args)?;
-            let isolated=args.iter().any(|a|a=="--isolated-api");
-            if isolated && (daily_database(&db) || !db.is_file() || opt(&args,"--db").is_none()
-                || args.iter().filter(|v|v.starts_with("--")).any(|v|!matches!(v.as_str(),"--isolated-api"|"--db"|"--port"|"--daily"|"--site"|"--reader"|"--assets"))) {
-                bail!("隔离验收只接受现有的非正式库副本和本地路径参数");
-            }
             let daily=args.iter().any(|arg|arg=="--daily") || daily_database(&db);
             let host_control=workbench_host::control(opt(&args,"--host-control"),&db)?;
             let _daily_lease=daily_database(&db).then(||workbench_host::hold_daily(&db)).transpose()
@@ -1006,7 +1004,7 @@ async fn main() -> Result<()> {
             let relation_clock=relationship_schedule::Clock::from_args(&args,daily_database(&db))?;
             let inherit=relation_clock.as_ref().and_then(relationship_schedule::Clock::managed_from);
             let legacy_test=relation_clock.filter(|_|inherit.is_none());
-            let task_clock=!isolated && legacy_test.is_none();
+            let task_clock=legacy_test.is_none();
             let video_clock=args.iter().any(|arg|arg=="--video-live-clock");
             let video_bili_chrome=args.iter().any(|arg|arg=="--video-bili-chrome");
             if video_bili_chrome && (!daily_database(&db) || !video_clock || !task_clock) {
@@ -1082,6 +1080,7 @@ async fn main() -> Result<()> {
                 .route("/api/role-work/open",get(work_handoffs::read_open))
                 .route("/api/days/:date/growth-observation",axum::routing::post(growth_observation::run))
                 .route("/api/days/:date/growth-observation/next",axum::routing::post(growth_observation::run_next))
+                .route("/api/relationship-unfollow-dispatch",axum::routing::post(relationship::unfollow_queue::serve))
                 .route("/api/relationship-follow-dispatch",axum::routing::post(relationship::follow_queue::serve))
                 .route("/api/days/:date/role-work",get(work_handoffs::read).post(work_handoffs::apply))
                 .route("/api/days/:date/morning-w1",get(morning_w1::read).post(morning_w1::apply))
@@ -1104,6 +1103,12 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/role-work/:id/x-thread",get(x_thread::read).post(x_thread::apply))
                 .route("/api/browser-extension/jobs",get(extension_jobs::list).post(extension_jobs::apply))
                 .route("/browser-extension",get(extension_jobs::page))
+                .route("/browser-extension/reader-blank",get(|| async {
+                    ([
+                        (axum::http::header::CACHE_CONTROL, "no-store"),
+                        (axum::http::header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'"),
+                    ], axum::response::Html("<!doctype html><meta charset=utf-8><title></title>"))
+                }))
                 .route("/browser-extension/workbench.js",get(extension_jobs::page_script))
                 .route("/api/days/:date/role-work/:id/article-repair",get(article_repair::read).post(article_repair::apply))
                 .route("/api/article-transport",axum::routing::post(article_transport::apply)
@@ -1112,6 +1117,8 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/topics/:fact",get(topics::read).put(topics::save))
                 .route("/api/days/:date/topics/:fact/feedback",axum::routing::post(topics::feedback))
                 .route("/api/days/:date/drafts/:fact/:channel",axum::routing::put(save_draft))
+                .route("/api/days/:date/drafts/:fact/x_article/markdown",axum::routing::post(article_markdown::import)
+                    .layer(axum::extract::DefaultBodyLimit::max(article_markdown::MAX_REQUEST)))
                 .route("/api/days/:date/draft-slots",axum::routing::put(mint_draft_slot))
                 .route("/api/days/:date/drafts/:fact/:channel/workflow",get(review::read).post(review::apply))
                 .route("/api/days/:date/drafts/:fact/:channel/prefill/:rev",get(prefill::read))
@@ -1119,10 +1126,6 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/drafts/:fact/:channel/receipts/:rev",get(review::receipt))
                 .with_state(app.clone());
             let listener=tokio::net::TcpListener::bind(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST,port)).await?;
-            if isolated {
-                axum::serve(listener,router).await?;
-                return Ok(());
-            }
             let morning=args.iter().any(|arg|arg=="--morning-clock");
             let clock_db=app.db.clone();
             let closing=args.iter().any(|arg|arg=="--video-replay-clock");

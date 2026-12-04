@@ -682,13 +682,45 @@ pub(crate) struct ReadCase {
     observation_id: Option<String>,
     follow_at: Option<DateTime<Utc>>,
     night_read: Option<crate::relationship::NightRead>,
+    approved_observed_at: Option<String>,
+    #[serde(default)]
+    stop_evidence: Value,
+}
+
+pub(crate) fn safe_follow_request(raw:&Value)->Value{
+    let status=raw["http_status"].as_u64().filter(|n|matches!(n,401|403|429));
+    let net=&raw["network"];
+    let observed=net["observed_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok());
+    let request_type=net["request_type"].as_str().filter(|s|matches!(*s,"document"|"page_api"));
+    let operation=raw["operation"].as_str().filter(|s|!s.is_empty()&&s.len()<=64&&
+        s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));
+    let notice=raw["visible_notice"].as_str().map(str::trim).filter(|s|!s.is_empty()&&s.chars().count()<=160);
+    let mut safe=Value::Null;
+    if let (Some(code),Some(at),Some(kind))=(status,observed,request_type){
+        if at.with_timezone(&Utc)<=Utc::now()+chrono::Duration::seconds(5){
+            let deadline=|v:&Value|match v["state"].as_str(){
+                Some("not_seen")=>json!({"state":"not_seen"}),
+                Some("observed")=>match v["time"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()){
+                    Some(t) if t>=at&&t<=at+chrono::Duration::days(30)=>json!({"state":"observed","time":t.to_rfc3339()}),
+                    _=>json!({"state":"unconfirmed"}),
+                },
+                Some("unconfirmed")=>json!({"state":"unconfirmed"}),
+                _=>json!({"state":"not_collected"}),
+            };
+            safe=json!({"http_status":code,"operation":operation,"network":{"observed_at":at.to_rfc3339(),
+                "request_type":kind,"retry_after":deadline(&net["retry_after"]),"reset":deadline(&net["reset"])}});
+        }
+    }
+    if let Some(notice)=notice{safe["visible_notice"]=json!(notice);}
+    safe
 }
 
 #[derive(Default,Deserialize)]
 #[serde(rename_all="snake_case")]
 enum CaseAction { #[default] Observe, ApproveUnfollow, PrepareHuman, Reconcile, ReportStop,
     FollowContext, PrepareFollow, ObserveFollow, ReconcileFollow, FollowStop, AuthorizeChromeFollow, BeginChromeFollow,
-    ScheduleChromeFollow, CancelScheduleChromeFollow, NightReviewContext, ObserveNightReview, NightReviewStop }
+    ScheduleChromeFollow, CancelScheduleChromeFollow, NightReviewContext, ObserveNightReview,
+    NightExecutionContext, BeginChromeUnfollow, ConfirmChromeUnfollow, NightReviewStop }
 
 pub(crate) async fn run_case(
     State(app): State<Arc<App>>,
@@ -698,7 +730,7 @@ pub(crate) async fn run_case(
 ) -> ApiResult<Json<Value>> {
     if matches!(input.action,CaseAction::FollowContext|CaseAction::ObserveFollow|CaseAction::ReconcileFollow|
         CaseAction::FollowStop|CaseAction::BeginChromeFollow|CaseAction::NightReviewContext|
-        CaseAction::ObserveNightReview|CaseAction::NightReviewStop) {
+        CaseAction::ObserveNightReview|CaseAction::NightExecutionContext|CaseAction::BeginChromeUnfollow|CaseAction::ConfirmChromeUnfollow|CaseAction::NightReviewStop) {
         crate::extension_jobs::require_paired(&app,&headers)?;
         if !app.daily { return Err(invalid(StatusCode::FORBIDDEN,"关注扩展只从原日常工作台办理")); }
     } else {
@@ -728,9 +760,6 @@ pub(crate) async fn run_case(
             },
             CaseAction::ObserveFollow=>crate::relationship::observe_follow(&mut c,&day,task,actor,input.browser_evidence)?,
             CaseAction::ReconcileFollow=>crate::relationship::reconcile_follow(&mut c,&day,task,actor,input.browser_evidence)?,
-            CaseAction::NightReviewContext=>crate::relationship::night_review_context(&c,&day,task,actor)?,
-            CaseAction::ObserveNightReview=>crate::relationship::observe_night_review(&mut c,&day,task,actor,
-                input.night_read.ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺夜审浏览器读回"))?)?,
             CaseAction::Observe=>match input.evidence {
                 Some(evidence)=>crate::relationship::save_manual_observation(&mut c,&day,task,actor,evidence)?,
                 None=>read()?,
@@ -751,6 +780,15 @@ pub(crate) async fn run_case(
                 let after=crate::relationship::manual_evidence(&c,&day,task,actor,evidence)?;
                 crate::relationship::reconcile(&mut c,&day,task,actor,after)?
             },
+            CaseAction::NightReviewContext=>crate::relationship::night_review_context(&c,&day,task,actor)?,
+            CaseAction::ObserveNightReview=>crate::relationship::observe_night_review(&mut c,&day,task,actor,
+                input.night_read.ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺取关原单的浏览器观察"))?)?,
+            CaseAction::NightExecutionContext=>crate::relationship::night_execution_context(&c,&app.reader,&day,task,actor)?,
+            CaseAction::BeginChromeUnfollow=>crate::relationship::begin_chrome_unfollow(&mut c,&app.reader,&day,task,actor,
+                input.browser_evidence.ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺确认时的现页关系"))?,
+                input.approved_observed_at.as_deref().unwrap_or_default())?,
+            CaseAction::ConfirmChromeUnfollow=>crate::relationship::check_chrome_unfollow_confirmation(&mut c,&app.reader,&day,task,actor,
+                input.browser_evidence.ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺取关确认窗对应的当前关系"))?)?,
             CaseAction::ReportStop|CaseAction::FollowStop|CaseAction::NightReviewStop=>{
                 let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
                 crate::relationship::claim_role(&tx,&day,task,actor,false)?;
@@ -758,14 +796,27 @@ pub(crate) async fn run_case(
                 if matches!(input.action,CaseAction::FollowStop) && scope!="x-follow" {
                     return Err(invalid(StatusCode::CONFLICT,"配对扩展只能报告本关注单的页面停点"));
                 }
-                if matches!(input.action,CaseAction::NightReviewStop) && scope!="x-unfollow" {
-                    return Err(invalid(StatusCode::CONFLICT,"配对扩展只能报告本夜审单的页面停点"));
-                }
                 if let Some(stop)=browser_work::held_for(&tx,crate::relationship::ACCOUNT,scope)? {return Ok(Json(stop));}
                 let reason=input.reason.as_deref().filter(|r|matches!(*r,"login"|"challenge"|"forbidden"|"rate_limit"))
                     .ok_or_else(||invalid(StatusCode::BAD_REQUEST,"请选择实际看到的页面停点"))?;
+                let night=matches!(input.action,CaseAction::NightReviewStop);
+                if night && scope!="x-unfollow" {
+                    return Err(invalid(StatusCode::CONFLICT,"此停点仅能由原取关单报告"));
+                }
+                let paired=night||matches!(input.action,CaseAction::FollowStop);
+                let mut evidence=if paired{safe_follow_request(&input.stop_evidence)}else{Value::Null};
+                let code=match reason{"rate_limit"=>429,"forbidden"=>403,"login"=>401,_=>0};
+                if evidence["http_status"].as_u64().is_some_and(|n|n!=code){
+                    evidence=evidence["visible_notice"].as_str()
+                        .map(|notice|json!({"visible_notice":notice})).unwrap_or(Value::Null);
+                }
+                if reason=="rate_limit"&&evidence["network"]["request_type"]=="page_api"&&
+                    evidence["visible_notice"].is_null(){
+                    return Err(invalid(StatusCode::CONFLICT,"子请求限流只记本次请求，不登记账号停点"));
+                }
                 browser_work::record_observed_stop(&tx,crate::relationship::ACCOUNT,task,reason,scope,
-                    "x_relationship_profile_manual","采集岗报告页面停点",&Value::Null)?;
+                    if night{"x_unfollow_profile_chrome"}else if paired{"x_relationship_profile_chrome"}else{"x_relationship_profile_manual"},
+                    if night{"Chrome 取关单观察到页面停点"}else if paired{"Chrome 关注单观察到页面停点"}else{"采集岗报告页面停点"},&evidence)?;
                 let result=browser_work::held_for(&tx,crate::relationship::ACCOUNT,scope)?;
                 tx.commit().map_err(anyhow::Error::from)?;
                 json!({"status":"platform_stop_recorded","stop":result})

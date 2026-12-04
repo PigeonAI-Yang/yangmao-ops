@@ -85,7 +85,8 @@
   const avatarPanelAttributeAccounts=accountAttributes(avatarPanel?[avatarPanel]:[],identityAttrs);
   const avatarPanelSpaceAccounts=avatarPanel&&visible(avatarPanel)?accountAttributes([avatarPanel],
     ["href","data-href","data-url","data-link","data-path","to"]):[];
-  const runtimeUidAccounts=runtimeAccounts();
+  const runtimeUidAccounts=expected.background?[]:runtimeAccounts();
+  const confirmedSelf=expected.background===true&&expected.self_space_uid===expected.uid;
   const avatarAccounts=[...new Set([...direct,...avatarMenu,...avatarPanelSpaceAccounts,
     ...avatarAttributeAccounts,...avatarPanelAttributeAccounts,...runtimeUidAccounts])];
   const accounts=avatars.length?new Set(avatarAccounts):menuAccounts.size?menuAccounts:
@@ -129,10 +130,15 @@
     trigger.click();
     return result("account_unconfirmed",{diagnostic,menu_action:"dispatched"});
   }
-  if(accounts.size!==1) return result("account_unconfirmed",{diagnostic,may_open_menu:canOpen,may_hover_avatar:canHover});
-  if(!accounts.has(expected.uid)) return result("account_mismatch",{diagnostic});
-  const identity={uid:expected.uid,identity_source:identitySource};
-  if(!expected.bvid) return result("identity_verified",{...identity,diagnostic});
+  if(confirmedSelf){
+    if([...new Set([...avatarAccounts,...menuAccounts])].some(id=>id!==expected.uid))
+      return result("account_mismatch",{diagnostic});
+  }else{
+    if(accounts.size!==1) return result("account_unconfirmed",{diagnostic,may_open_menu:canOpen,may_hover_avatar:canHover});
+    if(!accounts.has(expected.uid)) return result("account_mismatch",{diagnostic});
+  }
+  const identity={uid:expected.uid,identity_source:confirmedSelf?"creator_self_space_redirect":identitySource};
+  if(!expected.bvid&&!expected.titles?.length) return result("identity_verified",{...identity,diagnostic});
   if(expected.action==="archives_once"){
     return (async()=>{
       try{
@@ -163,7 +169,7 @@
     if(!m||(!m[3]&&m[2])) return null;
     return {label,value:m[1].replace(/,/g,"")+(m[2]||""),unit:m[3]||null,raw};
   };
-  const collect=root=>{
+  const collect=(root,creatorRow=false)=>{
     const readings=new Map();
     const seen=new Set();
     const add=(label,raw)=>{
@@ -174,6 +180,11 @@
     };
     for(const node of found(root,'[aria-label],[title],span,dt,th,td,div,p')){
       const v=(node.getAttribute("aria-label")||node.getAttribute("title")||text(node)).trim();
+      if(creatorRow&&v==="播放"){
+        const quantities=[text(node),...found(node,"span,strong,b").map(text)]
+          .map(s=>s.replace(/^播放\s*/,"").trim()).filter(s=>/^[0-9]+(?:,[0-9]{3})*(?:\s*次)?$/.test(s));
+        for(const value of new Set(quantities))add("播放量",value);
+      }
       const m=v.match(combinedMetric);
       if(m)add(m[1],m[2]);
       if(metricLabel.test(v)){
@@ -207,18 +218,56 @@
     return result(values.metrics.length?"observed":"analysis_metrics_unconfirmed",
       {...identity,bvid:expected.bvid,source:"bilibili_creator_analysis",...values});
   }
+  let discovery={};
+  if(!expected.bvid){
+    const hits=new Map();
+    for(const a of found(document,"a[href]")){
+      const id=canonicalLink(a),row=a.closest('tr,[role="row"],[data-bvid],.article-item,.video-item');
+      const name=(a.getAttribute("title")||text(a)).trim();
+      if(!id||!row||!expected.titles.includes(name))continue;
+      if(row.getAttribute("data-bvid")&&row.getAttribute("data-bvid")!==id)continue;
+      const published=found(row,".status,.state,.article-status,[data-status],span").some(el=>/^(已发布|已通过|已开放浏览|开放浏览|已投稿通过)$/.test(text(el)));
+      if(!published)continue;
+      hits.set(id,name);
+    }
+    if(hits.size!==1)return result("work_unconfirmed",{...identity,matching_works:hits.size});
+    const [[id,title]]=hits; expected={...expected,bvid:id};
+    discovery={discovered_url:"https://www.bilibili.com/video/"+id,discovered_title:title,published_row:true};
+  }
   const anchors=found(document,'a[href]').filter(a=>canonicalLink(a)===expected.bvid);
-  const candidates=new Map(anchors.flatMap(a=>{
-    const row=a.closest('tr,[role="row"],[data-bvid],.article-item,.video-item');
-    if(!row||!visible(row)||row.getAttribute("data-bvid")&&row.getAttribute("data-bvid")!==expected.bvid) return [];
-    return [[row,a]];
-  }));
-  if(candidates.size!==1) return result("work_unconfirmed",{...identity,bvid:expected.bvid});
+  const dataPath="/platform/upload-manager/article/data/"+expected.bvid;
+  const dataHref=location.origin+dataPath;
+  const dataLinks=confirmedSelf?found(document,"a[href]").filter(a=>a.href===dataHref):[];
+  const candidates=new Map();
+  if(confirmedSelf&&dataLinks.length===1&&anchors.length){
+    // Cover and title may sit in different inner wrappers. Begin at the
+    // unique Data control and find their common row, excluding other BVs.
+    for(let row=dataLinks[0].parentElement,hops=0;row&&hops<12;row=row.parentElement,hops++){
+      if(!anchors.every(a=>row.contains(a)))continue;
+      const all=found(row,"a[href]");
+      if(all.some(a=>{
+        const id=canonicalLink(a);
+        return id&&id!==expected.bvid||a.href.startsWith(location.origin+"/platform/upload-manager/article/data/")&&a.href!==dataHref;
+      }))break;
+      if(!row.getAttribute("data-bvid")||row.getAttribute("data-bvid")===expected.bvid)
+        candidates.set(row,anchors.find(a=>text(a))||anchors[0]);
+      break;
+    }
+  }else if(!confirmedSelf){
+    for(const a of anchors){
+      const row=a.closest('tr,[role="row"],[data-bvid],.article-item,.video-item');
+      if(row&&visible(row)&&(!row.getAttribute("data-bvid")||row.getAttribute("data-bvid")===expected.bvid))
+        candidates.set(row,a);
+    }
+  }
+  const workDiagnostic={target_links:anchors.length,target_data_links:dataLinks.length,matching_rows:candidates.size};
+  if(candidates.size!==1) return result("work_unconfirmed",{...identity,bvid:expected.bvid,work_diagnostic:workDiagnostic});
   const [row,link]=[...candidates][0];
-  const values=collect(row);
+  const values=collect(row,confirmedSelf);
   const plays=values.metrics.find(m=>m.label==="播放量"&&/^\d+$/.test(m.value)&&[null,"次"].includes(m.unit));
   const entryName=/^(?:数据分析|稿件分析|稿件数据|数据详情|查看数据)$/;
-  const entries=found(row,'a[href],button,[role="button"]').filter(a=>entryName.test(named(a)));
+  const entries=found(row,'a[href],button,[role="button"]').filter(a=>entryName.test(named(a))||
+    confirmedSelf&&a.href===dataHref&&named(a).replace(/[-]/g,"").trim()==="数据");
   const analysisUrls=[...new Set(entries.filter(a=>a.matches('a[href]')).flatMap(a=>{
     const url=new URL(a.href);
     const ids=[...url.searchParams].filter(([key])=>key.toLowerCase()==="bvid").map(([,value])=>value);
@@ -229,7 +278,7 @@
   }))];
   return result(values.metrics.length?"observed":"metric_unconfirmed",
     {...identity,bvid:expected.bvid,...(plays?{label:plays.label,value:plays.value}:{}),
-      title:text(link).slice(0,200),source:"bilibili_creator_visible_work_row",...values,
+      ...discovery,work_diagnostic:workDiagnostic,title:discovery.discovered_title||text(link).slice(0,200),source:"bilibili_creator_visible_work_row",...values,
       analysis_entry:entries.length===1&&analysisUrls.length===1?
         {status:"identified",url:analysisUrls[0]}:{status:entries.length?"analysis_entry_unconfirmed":"analysis_entry_not_visible",
           visible_controls:entries.length,safe_links:analysisUrls.length}});

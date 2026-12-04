@@ -276,7 +276,7 @@ fn skip(c: &Connection, day: &str, item: &Item) -> Result<Option<&'static str>> 
     Ok(None)
 }
 
-fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_legacy:bool) -> Result<()> {
+fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_legacy:bool, managed:bool) -> Result<()> {
     let day = s.day.to_string();
     let due = s.due.to_rfc3339();
     let snap = c
@@ -304,6 +304,7 @@ fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_lega
     let mut scanned = 0;
     let mut source_complete = None;
     let mut legacy_summary=Value::Null;
+    let automatic=managed&&s.kind=="unfollow_review"&&relationship::unfollow_queue::enabled(c)?;
     let state = if snap.is_some() || s.kind == "unfollow_review" {
         let items = if s.kind == "follow_candidate" {
             let snapshot: Value =
@@ -334,17 +335,38 @@ fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_lega
                 skipped.push(json!({"target":item.case.target,"reason":reason,"source":item.case.source}));
                 continue;
             }
+            let origin=if automatic {
+                relationship::unfollow_queue::origin(c,&item.case.target,item.original_task,item.original_observation)?
+            } else {None};
+            if let Some(origin)=&origin {
+                if relationship::unfollow_queue::terminal_episode(c,origin.observation)? {
+                    skipped.push(json!({"target":item.case.target,"reason":"same_episode_already_not_following",
+                        "original_observation":item.original_observation}));
+                    continue;
+                }
+                if let Some(stop)=relationship::unfollow_queue::target_read_hold(c,&origin.uid)
+                    .map_err(|e| anyhow::anyhow!("{}",e.1))? {
+                    skipped.push(json!({"target":item.case.target,"uid":origin.uid,"reason":"target_profile_request_held",
+                        "original_observation":item.original_observation,"request_hold":stop}));
+                    continue;
+                }
+            }
+            let brief=if origin.is_some() {"零点班核同 UID、当前关注与回关；明确符合旧规则才自动办理，结果回到此单。"}
+                else {&item.brief};
             let id = work_handoffs::assign_relationship(
                 c,
                 &day,
                 &now.to_rfc3339(),
                 &item.case,
                 item.fact.as_deref(),
-                &item.brief,
+                brief,
             )
             .map_err(|e| anyhow::anyhow!("关系单写入失败：{}", e.1))?;
+            let execution=if let Some(origin)=origin {
+                relationship::unfollow_queue::enqueue(c,id,&origin,s.due.with_timezone(&Utc),now)?
+            } else {"review_only"};
             assigned.push(json!({"task":id,"target":item.case.target,"fact":item.fact,"source":item.case.source,
-                "original_task":item.original_task,"original_observation":item.original_observation}));
+                "original_task":item.original_task,"original_observation":item.original_observation,"execution":execution}));
         }
         if s.kind=="unfollow_review" && include_legacy {
             let legacy=crate::relationship_parity::legacy_night(reader,s.due)?;
@@ -406,7 +428,8 @@ fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_lega
         "account":relationship::ACCOUNT,"assignee":"采集","recipient":"统筹",
         "candidate_source_complete":source_complete,"eligible_before_dedup":scanned,"assigned":assigned,
         "skipped":skipped,"scope":"local_assignment_only","platform_actions_by_scheduler":0,
-        "night_audit":"read_local_ledger_only","legacy_follow_baseline":legacy_summary});
+        "night_audit":if automatic{"paired_chrome_due_queue"}else{"read_local_ledger_only"},
+        "legacy_follow_baseline":legacy_summary});
     c.execute("INSERT INTO relationship_rounds (day,kind,due,snapshot_rev,state,body) VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(kind,due,snapshot_rev) DO UPDATE SET state=excluded.state,body=excluded.body",
         params![day,s.kind,due,key,state,note.to_string()])?;
@@ -449,7 +472,22 @@ pub(crate) fn run_managed(
                 return Ok(note);
             }
         }
-        let (version, policy) = if let Some((_, note)) = &prior {
+        let dir = reader.join(".scratch");
+        let input = growth_update
+            .unwrap_or_else(|| crate::relationship_parity::load_dispatch_capture(&dir));
+        // Only the committed browser receipt can set the policy version used for its capture.
+        let browser_batch: Option<(i64,Value)>=c.query_row("SELECT CAST(json_extract(body,'$.policy_version') AS INTEGER),body
+            FROM growth_browser_batches WHERE day=?1 AND finished_at IS NOT NULL
+            AND json_extract(body,'$.sha256')=?2 AND json_extract(body,'$.status')='captured'
+            AND json_extract(body,'$.source')='workbench_chrome'
+            AND json_extract(body,'$.follow_mode')='automatic_uid_policy'
+            ORDER BY finished_at DESC LIMIT 1",
+            params![date,input.sha.as_deref().unwrap_or_default()],
+            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?
+            .map(|(version,body)| Ok::<_,anyhow::Error>((version,serde_json::from_str(&body)?))).transpose()?;
+        let (version, policy) = if let Some((version,_)) = &browser_batch {
+            (*version, crate::growth_policy::at_version(c, *version)?)
+        } else if let Some((_, note)) = &prior {
             let version = note["strategy_version"]
                 .as_i64()
                 .context("原增长班缺策略版本")?;
@@ -458,22 +496,30 @@ pub(crate) fn run_managed(
             let (version, policy, _) = crate::growth_policy::active(c)?;
             (version, policy)
         };
-        let dir = reader.join(".scratch");
-        let input = growth_update
-            .unwrap_or_else(|| crate::relationship_parity::load_dispatch_capture(&dir));
-        let evidence =
-            crate::relationship_parity::dispatch_capture(&dir, &input, day, now, &policy);
+        let evidence = crate::relationship_parity::dispatch_capture(&dir, &input, day, now, &policy);
+        let growth_sha=evidence["sha256"].as_str().unwrap_or_default();
+        let automatic=browser_batch.is_some();
         let mut skipped = evidence["skipped"].as_array().cloned().unwrap_or_default();
-        let screened = evidence["candidates"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let mut screened = evidence["candidates"].as_array().cloned().unwrap_or_default();
+        if automatic {
+            // Stable sort: tied scores retain the original reply encounter order.
+            screened.sort_by(|a,b| {
+                let count=|row:&Value,key:&str|row[key].as_u64().unwrap_or(0);
+                count(b,"recent_replies").cmp(&count(a,"recent_replies"))
+                    .then_with(|| count(b,"recent_days").cmp(&count(a,"recent_days")))
+                    .then_with(|| {
+                        let left=count(b,"replies")*count(a,"sampled").max(1);
+                        let right=count(a,"replies")*count(b,"sampled").max(1);
+                        left.cmp(&right)
+                    })
+            });
+        }
         let mut assigned: Vec<Value> = vec![];
         if let Some(source) = evidence["thread"]
             .as_str()
             .filter(|_| evidence["status"] == "available")
         {
-            for row in screened {
+            for row in &screened {
                 let verdict = row["verdict"]
                     .as_str()
                     .unwrap_or("profile_or_relationship_unconfirmed");
@@ -497,7 +543,9 @@ pub(crate) fn run_managed(
                     rationale:format!("AI 原帖最新评论候选。证据 {}，策略版本 {version}，活跃回复样本 {}/{}。",
                         evidence["sha256"].as_str().unwrap_or_default(),row["replies"],row["sampled"])},
                     fact:None,original_task:None,original_observation:None,
-                    brief:format!("对照原帖 {source} 与原回复 {reply}，核对对象 UID {uid}、关系和候选资格。只派人工复核，本单不授权关注。")};
+                    brief:if automatic {
+                        format!("原班策略按原帖 {source} 与原回复 {reply} 选出 UID {uid}。工作台按开关和额度办理，回执以实际读回为准。")
+                    } else { format!("对照原帖 {source} 与原回复 {reply}，核对对象 UID {uid}、关系和候选资格。只派人工复核，本单不授权关注。") }};
                 if let Some(reason) = skip(c, &date, &item)? {
                     skipped.push(json!({"target":target,"reply":reply,"reason":reason}));
                     continue;
@@ -512,7 +560,9 @@ pub(crate) fn run_managed(
                 )
                 .map_err(|e| anyhow::anyhow!("增长复核单写入失败：{}", e.1))?;
                 assigned.push(
-                    json!({"task":id,"target":target,"uid":uid,"source":source,"reply":reply}),
+                    json!({"task":id,"target":target,"uid":uid,"source":source,"reply":reply,
+                        "quality":{"recent_replies":row["recent_replies"],"recent_days":row["recent_days"],
+                            "replies":row["replies"],"sampled":row["sampled"]}}),
                 );
             }
         }
@@ -534,7 +584,7 @@ pub(crate) fn run_managed(
         } else {
             "growth_evidence_incomplete"
         };
-        let report = json!({"state":state,"kind":kind,"business_day":date,"due":plan,
+        let mut report = json!({"state":state,"kind":kind,"business_day":date,"due":plan,
             "checked_at":now.with_timezone(&beijing()).to_rfc3339(),"snapshot_revision":revision,
             "strategy_version":version,"track":"growth","account":relationship::ACCOUNT,"assignee":"采集","recipient":"统筹",
             "growth_evidence":{"artifact":evidence["artifact"],"sha256":evidence["sha256"],"thread":evidence["thread"],
@@ -566,6 +616,44 @@ pub(crate) fn run_managed(
             )?
         };
         ensure!(written == 1, "已有原班回执，未覆盖先前派单结果");
+        if automatic {
+            let mut queued=Vec::new();
+            for row in &newly_assigned {
+                let id=row["task"].as_i64().context("原班关注单缺任务号")?;
+                let target=row["target"].as_str().context("原班关注单缺对象")?;
+                let uid=row["uid"].as_str().context("原班关注单缺 UID")?;
+                let mut result=relationship::follow_queue::enqueue_policy_follow(c,&date,id,target,uid,growth_sha,version,now)?;
+                if result["state"]=="queued" {
+                    let (_, batch)=browser_batch.as_ref().context("增长回执没有浏览器批次")?;
+                    let quality=&row["quality"];
+                    c.execute("INSERT INTO relationship_follow_rank(task,home_run,home_batch,recent,recent_days,replies,sampled)
+                        VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,batch["parent_run"].as_i64().filter(|_|batch["home_batch"].is_i64()),
+                            batch["home_batch"].as_i64(),quality["recent_replies"].as_i64(),quality["recent_days"].as_i64(),
+                            quality["replies"].as_i64(),quality["sampled"].as_i64()])?;
+                    result["quality"]=quality.clone();
+                    result["home_batch"]=batch["home_batch"].clone();
+                }
+                queued.push(result);
+            }
+            report["follow_mode"]=json!("automatic_uid_policy");
+            report["quality_order"]=json!(["recent_replies","recent_days","reply_ratio"]);
+            if let Some((_, batch))=browser_batch.as_ref(){
+                report["discovery_parameter_version"]=batch["parameter_version"].clone();
+                report["home_batch"]=batch["home_batch"].clone();
+                if let (Some(run),Some(number),Some(sample))=(batch["parent_run"].as_i64(),
+                    batch["home_batch"].as_i64(),batch["source_sample"].as_i64()){
+                    c.execute("UPDATE growth_chrome_home SET receipt=json_insert(receipt,'$.consumed_source_ids[#]',?4)
+                        WHERE day=?1 AND task_run=?2 AND json_extract(receipt,'$.batch')=?3
+                        AND EXISTS(SELECT 1 FROM json_each(receipt,'$.source_ids') WHERE value=?4)
+                        AND NOT EXISTS(SELECT 1 FROM json_each(receipt,'$.consumed_source_ids') WHERE value=?4)",
+                        params![date,run,number,sample])?;
+                }
+            }
+            report["automatic_follow_queue"]=json!(queued);
+            let revision=prior.as_ref().map_or(revision,|(rev,_)|*rev);
+            c.execute("UPDATE relationship_rounds SET body=?5 WHERE day=?1 AND kind=?2 AND due=?3 AND snapshot_rev=?4",
+                params![date,kind,plan,revision,report.to_string()])?;
+        }
         return Ok(report);
     }
     let previous = |c: &Connection| -> Result<Option<Value>> {
@@ -589,7 +677,7 @@ pub(crate) fn run_managed(
     if let Some(note) = previous(c)? {
         return Ok(note);
     }
-    run(c, reader, &Slot { day, kind, due }, now,include_legacy)?;
+    run(c, reader, &Slot { day, kind, due }, now,include_legacy,true)?;
     Ok(c.query_row(
         "SELECT body FROM relationship_rounds WHERE day=?1 AND kind=?2 AND due=?3
          AND snapshot_rev=CASE WHEN ?2='follow_candidate' THEN ?4 ELSE 0 END",
@@ -608,7 +696,7 @@ pub(crate) fn tick(db: &Path, reader: &Path, config: &Clock) -> Result<()> {
     let mut c = crate::connection(db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for s in slots {
-        run(&tx, reader, &s, now,false)?;
+        run(&tx, reader, &s, now,false,false)?;
     }
     tx.commit()?;
     Ok(())

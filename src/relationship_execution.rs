@@ -1,7 +1,5 @@
 use super::{conflict, intent_scope, sql, ACCOUNT};
-use crate::relationship_parity::{
-    legacy_follow_attempts, FOLLOW_BEIJING_DAY_LIMIT, FOLLOW_ROLLING_HOUR_LIMIT,
-};
+use crate::relationship_parity::legacy_follow_attempts;
 use crate::ApiResult;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -60,16 +58,53 @@ impl Lane {
         .unwrap_or_else(|| (false, self.scheduled_at.into(), 0)))
     }
 
+    pub(super) fn check_switch(self,c:&Connection)->ApiResult<()> {
+        if !self.config(c).map_err(sql)?.0 {
+            return Err(conflict("本车道已关闭；原意图只对账"));
+        }
+        Ok(())
+    }
+
+    fn unfollow_success(self,c:&Connection,day:Option<&str>)->rusqlite::Result<Option<Value>> {
+        if self.intent!="unfollow_review" {return Ok(None);}
+        let raw:Option<String>=c.query_row("SELECT json_extract(a.last_readback,'$.unfollow_pacing')
+            FROM relationship_manual_actions a JOIN role_work w ON w.id=a.task
+            WHERE a.account=?1 AND a.intent=?2 AND a.confirmed_at IS NOT NULL AND
+              (?3 IS NULL OR w.day=?3) AND json_valid(a.last_readback) AND
+              json_type(a.last_readback,'$.unfollow_pacing')='object'
+            ORDER BY julianday(a.confirmed_at) DESC,a.task DESC LIMIT 1",
+            params![ACCOUNT,self.intent,day],|r|r.get(0)).optional()?;
+        Ok(raw.and_then(|r|serde_json::from_str(&r).ok()))
+    }
+
+    pub(super) fn record_unfollow_success(self,c:&Connection,day:&str,now:DateTime<Utc>)->ApiResult<Value> {
+        let prior=self.unfollow_success(c,Some(day)).map_err(sql)?.unwrap_or_default();
+        let draw=|lo:i64,hi:i64| c.query_row(
+            "SELECT ?1 + ((random() % ?2) + ?2) % ?2",params![lo,hi-lo+1],|r|r.get::<_,i64>(0)).map_err(sql);
+        let mut burst=if let Some(v)=prior["burst_size"].as_i64().filter(|v|(4..=6).contains(v)){v}else{draw(4,6)?};
+        let mut count=prior["successes_in_burst"].as_i64().unwrap_or(0)+1;
+        let boundary=count>=burst;
+        let seconds=if boundary {
+            count=0;
+            burst=draw(4,6)?;
+            draw(80,180)?
+        }else{draw(self.minimum_gap_seconds,self.maximum_gap_seconds)?};
+        Ok(json!({"business_day":day,"reason":if boundary{"burst_completed"}else{"unfollow_confirmed"},
+            "burst_size":burst,"successes_in_burst":count,"interval_seconds":seconds,
+            "confirmed_at":now,"next_allowed_at":now+Duration::seconds(seconds)}))
+    }
+
     fn latest_local(self, c: &Connection) -> rusqlite::Result<Option<DateTime<Utc>>> {
         let latest: Option<i64> = c.query_row(
             "SELECT max(unixepoch(max(julianday(prepared_at),coalesce(julianday(confirmed_at),julianday(prepared_at))),'subsec')*1000)
-             FROM relationship_manual_actions WHERE account=?1 AND intent=?2",
+             FROM relationship_manual_actions a WHERE account=?1 AND intent=?2
+             AND (?2<>'follow_candidate' OR NOT EXISTS(SELECT 1 FROM relationship_follow_group g WHERE g.task=a.task AND g.finished_at IS NOT NULL))",
             params![ACCOUNT,self.intent], |r| r.get::<_, Option<f64>>(0),
         )?.map(|ms| ms.round() as i64);
         Ok(latest.and_then(DateTime::from_timestamp_millis))
     }
 
-    fn pacing_policy(self) -> Value {
+    pub(super) fn pacing_policy(self) -> Value {
         json!({"method":"uniform_seconds","minimum_seconds":self.minimum_gap_seconds,
             "maximum_seconds":self.maximum_gap_seconds,"anchor":"manual_intent"})
     }
@@ -89,8 +124,11 @@ impl Lane {
 
     fn next_local_permit(self, c: &Connection, saved: Option<&PacingDecision>)
         -> rusqlite::Result<Option<DateTime<Utc>>> {
+        let success=self.unfollow_success(c,None)?.and_then(|v|v["next_allowed_at"].as_str()
+            .and_then(|at|DateTime::parse_from_rfc3339(at).ok()).map(|at|at.with_timezone(&Utc)));
+        let grouped=if self.intent=="follow_candidate" {super::follow_queue::pacing::next_at(c)?}else{None};
         Ok(self.latest_local(c)?.map(|at|at+Duration::seconds(self.minimum_gap_seconds))
-            .into_iter().chain(saved.map(|decision|decision.next_allowed_at)).max())
+            .into_iter().chain(saved.map(|decision|decision.next_allowed_at)).chain(success).chain(grouped).max())
     }
 
     pub(super) fn choose_pacing(self, c: &Connection, task: i64, issued_at: DateTime<Utc>) -> ApiResult<Value> {
@@ -107,12 +145,18 @@ impl Lane {
         let (enabled, at, version) = self.config(c)?;
         let saved = self.last_pacing_decision(c)?;
         let next = self.next_local_permit(c,saved.as_ref())?;
-        Ok(
-            json!({"lane":intent_scope(self.intent),"task":self.task,"enabled":enabled,"schedule_at":at,
+        let follow = self.intent == "follow_candidate";
+        let mut view=json!({"lane":intent_scope(self.intent),"task":self.task,"enabled":enabled,"schedule_at":(!follow).then_some(at),
+            "schedule_kind":if follow {"continuous"} else {"fixed"},
+            "follow_execution":if follow {super::follow_queue::continuous_policy(c)?} else {Value::Null},
             "config_version":version,"minimum_gap_seconds":self.minimum_gap_seconds,
             "pacing_policy":self.pacing_policy(),"last_pacing_decision":saved,"next_local_permit_at":next,
-            "local_spacing_until":next.filter(|at|*at>Utc::now()),"mode":"manual_platform_action_only"}),
-        )
+            "local_spacing_until":next.filter(|at|*at>Utc::now()),"mode":"manual_platform_action_only"});
+        if !follow {
+            view["last_unfollow_pacing"]=json!(self.unfollow_success(c,None)?);
+            view["browser_mode"]=json!("paired_chrome_due_queue");
+        }
+        Ok(view)
     }
 
     pub(super) fn authorize(
@@ -122,6 +166,18 @@ impl Lane {
         target: &str,
         uid: &str,
         now: DateTime<Utc>,
+    ) -> ApiResult<Value> {
+        self.authorize_with_follow_version(c, reader, target, uid, now, None)
+    }
+
+    pub(super) fn authorize_with_follow_version(
+        self,
+        c: &Connection,
+        reader: &Path,
+        target: &str,
+        uid: &str,
+        now: DateTime<Utc>,
+        follow_version: Option<i64>,
     ) -> ApiResult<Value> {
         let (enabled, at, version) = self.config(c).map_err(sql)?;
         if !enabled {
@@ -161,15 +217,26 @@ impl Lane {
             )));
         }
         let budget = if self.intent == "follow_candidate" {
-            Some(check_follow_budget(c, now, &legacy.follow_attempts)?)
+            Some(check_follow_budget(c, now, &legacy.follow_attempts, follow_version)?)
         } else {
             None
         };
-        Ok(
-            json!({"lane":intent_scope(self.intent),"task_config":self.task,"schedule_at":at,
+        let mut result=json!({"lane":intent_scope(self.intent),"task_config":self.task,
+            "schedule_at":(self.intent!="follow_candidate").then_some(at),
             "schedule_version":version,"minimum_gap_seconds":self.minimum_gap_seconds,
-            "expected_after":self.expected_after,"pacing_policy":self.pacing_policy(),"budget_before_intent":budget}),
-        )
+            "expected_after":self.expected_after,"pacing_policy":self.pacing_policy(),"budget_before_intent":budget});
+        if self.intent=="follow_candidate" {
+            let (parameter_version,settings)=match follow_version {
+                Some(v)=>(v,crate::task_parameters::follow_at_version(c,v).map_err(sql)?),
+                None=>crate::task_parameters::follow(c).map_err(sql)?,
+            };
+            result["request_pacing"]=json!({"parameter_version":parameter_version,
+                "minimum_interval_seconds":settings.request_min_interval_seconds,
+                "jitter_max_seconds":settings.request_jitter_max_seconds,
+                "profile_min_gap_seconds":settings.profile_min_gap_seconds,
+                "hourly_x_request_budget":settings.hourly_x_request_budget});
+        }
+        Ok(result)
     }
 }
 
@@ -260,10 +327,21 @@ fn legacy_state(
     })
 }
 
+pub(super) fn discovery_budget(c: &Connection, reader: &Path, now: DateTime<Utc>) -> ApiResult<Value> {
+    let dir=reader.join(".scratch");
+    let legacy=Connection::open_with_flags(dir.join("x_executor.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(sql)?;
+    let attempts=legacy_follow_attempts(&legacy,&dir,
+        now.with_timezone(&FixedOffset::east_opt(28_800).unwrap()))?;
+    let attempts=attempts.into_iter().map(|((target,_),at)|(target,at)).collect::<Vec<_>>();
+    check_follow_budget(c,now,&attempts,None)
+}
+
 fn check_follow_budget(
     c: &Connection,
     now: DateTime<Utc>,
     legacy: &[(String, f64)],
+    frozen_version: Option<i64>,
 ) -> ApiResult<Value> {
     let tz = FixedOffset::east_opt(28_800).unwrap();
     let midnight = tz
@@ -298,14 +376,18 @@ fn check_follow_budget(
             in_day += usize::from(*at >= midnight);
         }
     }
-    if in_day >= FOLLOW_BEIJING_DAY_LIMIT {
+    let (version, settings) = match frozen_version {
+        Some(version) => (version, crate::task_parameters::follow_at_version(c, version).map_err(sql)?),
+        None => crate::task_parameters::follow(c).map_err(sql)?,
+    };
+    if in_day >= settings.daily_limit {
         return Err(conflict("关注已到原每日额度（北京时间）"));
     }
-    if in_hour >= FOLLOW_ROLLING_HOUR_LIMIT {
+    if in_hour >= settings.rolling_hour_limit {
         return Err(conflict("关注已到原滚动一小时额度"));
     }
     Ok(
-        json!({"rolling_hour":in_hour,"rolling_hour_limit":FOLLOW_ROLLING_HOUR_LIMIT,
-        "beijing_day":in_day,"beijing_day_limit":FOLLOW_BEIJING_DAY_LIMIT}),
+        json!({"rolling_hour":in_hour,"rolling_hour_limit":settings.rolling_hour_limit,
+        "beijing_day":in_day,"beijing_day_limit":settings.daily_limit,"parameter_version":version}),
     )
 }

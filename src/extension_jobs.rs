@@ -555,17 +555,17 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         if until<=now{return Err(no("本次执行窗已经过期"))}
         if v["confirmed"]!=true{return Err(no("本次办理需明确确认"))}
         if purpose=="publish"{
+            let key=(day.to_owned(),p["fact"].as_str().unwrap_or("").to_owned(),"x".to_owned());
+            let rev=p["revision"].as_i64().ok_or_else(||no("冻结包缺审定稿版"))?;
+            if crate::manual_x::short_publish_conflicts(&tx,&key,rev)? {
+                return Err(no("本稿已在其他通道排期或有原帖；不能重复办理"));
+            }
             // Publishing consumes the schedule authorization for this exact approved
             // revision, mirroring the retired local lane: one authorization, one dispatch.
             let consumed=tx.execute("UPDATE short_schedule_authorizations SET state='extension_dispatch'
                 WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='authorized' AND platform_evidence IS NULL",
                 params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
             if consumed!=1{return Err(no("本版没有有效放行；请先在工作台对本版授权排期"))}
-            let elsewhere:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2 AND channel='x'
-                AND (planned_at IS NOT NULL OR post_id IS NOT NULL))
-                OR EXISTS(SELECT 1 FROM x_local_dispatch WHERE day=?1 AND fact=?2 AND channel='x' AND (state='queued' OR intent IS NOT NULL))",
-                params![day,p["fact"].as_str().unwrap_or("")],|r|r.get(0)).map_err(db)?;
-            if elsewhere{return Err(no("本稿已在其他通道排期或有原帖；不能重复办理"))}
         }
         let engine=browser_routing::effective_desktop(&tx,"x-short")?.0;
         if engine!="chrome" && engine!="edge"{return Err(no("当前扩展仅接 Chrome / Edge；没有切换浏览器"))}
@@ -668,15 +668,36 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         json!({"id":id,"state":"not_submitted","writeoff":true})
     }else if action=="reconcile"{
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
-        let url=field(&v,"permalink")?;
-        if !status_url(url){return Err(no("只能回读该账号原帖永久链接"));}
+        let auto=if v["metrics_reconcile"].is_object(){
+            if field(&v,"engine")?!="chrome"||browser_work::held_for(&tx,ACCOUNT,"x-metrics")?.is_some(){
+                return Err(no("每日回读通道不可用"))
+            }
+            Some(crate::x_post_metrics::automatic_short_claim(&tx,id,&v["metrics_reconcile"],&at,"claimed")?)
+        }else{None};
+        let supplied=v["permalink"].as_str();
+        if auto.is_none()&&!supplied.is_some_and(status_url){return Err(no("只能回读该账号原帖永久链接"));}
         // 对账回读一律尊重访问停点:平台给的 retry-after/reset 是最早可人工
         // 核验的时刻,不是自动重试的排程。停点核销后由人工发起回读。
         if browser_work::held_for(&tx,ACCOUNT,"x-short")?.is_some(){return Err(no("仍有访问停点，未发出回读请求"));}
-        let (p,intent)=tx.query_row("SELECT package,intent_at FROM browser_extension_jobs WHERE id=?1 AND engine=?2
+        let (p,intent,latest,receipt,purpose)=tx.query_row("SELECT package,intent_at,deadline,receipt,purpose FROM browser_extension_jobs WHERE id=?1 AND engine=?2
             AND state='unknown' AND intent_at IS NOT NULL AND julianday(intent_at)<=julianday('now','-60 seconds')",
-            params![id,field(&v,"engine")?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(db)?
+            params![id,field(&v,"engine")?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).optional().map_err(db)?
             .ok_or_else(||no("原单不在待对账状态，或提交回读仍在进行"))?;
+        let recorded=receipt.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok());
+        let url=if let Some((key,wanted,_))=&auto {
+            if purpose!="publish"||wanted!=&intent{return Err(no("每日回读不是当前原发布意图"))}
+            tx.execute("UPDATE x_post_metrics_jobs SET state='reading' WHERE id=?1",[key]).map_err(db)?;
+            recorded.as_ref().and_then(|r|r["permalink"].as_str()).filter(|url|status_url(url))
+        }else{
+            let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE post_job=?1
+                AND json_type(packet,'$.daily_reconcile')='object' AND state IN ('claimed','reading')
+                AND julianday(deadline)>julianday(?2))",params![id,at],|r|r.get(0)).map_err(db)?;
+            if pending{return Err(no("每日只读对账正在办理这张原单"))}
+            tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+                VALUES(?1,'manual_public_readback','',?2,'{}')",params![id,at]).map_err(db)?;
+            supplied
+        };
         let package:Value=serde_json::from_str(&p).map_err(anyhow::Error::from)?;
         // 有序多图的对账回读:唯一可用的顺序证据是该单提交意图落账时
         // 记入 attachment 事件的逐位连续性媒体 ID。服务端在这里把同一份
@@ -700,7 +721,8 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?;
         tx.execute("UPDATE browser_extension_jobs SET lease=?2 WHERE id=?1",params![id,lease]).map_err(db)?;
         json!({"job":{"id":id,"lease":lease,"purpose":"reconcile","browser":browser_params("reconcile"),"package":package,"permalink":url,"intent_at":intent,
-            "ordered_proven_ids":ordered_proven_ids}})
+            "ordered_proven_ids":ordered_proven_ids,"readback_deadline":auto.as_ref().map(|(_,_,deadline)|deadline),
+            "latest_publication_at":if auto.is_some(){Some(latest)}else{None}}})
     }else{
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?; let lease=field(&v,"lease")?;
         let (state,purpose,package,deadline,day,task,actor,intent,receipt_stored):(String,String,String,String,String,i64,String,Option<String>,Option<String>)=tx.query_row(
@@ -811,6 +833,25 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let stored_permalink=receipt_stored.as_deref()
                 .and_then(|s|serde_json::from_str::<Value>(s).ok())
                 .and_then(|r0|r0["permalink"].as_str().map(str::to_owned));
+            let auto=if v["metrics_reconcile"].is_object(){
+                let (key,wanted,_)=crate::x_post_metrics::automatic_short_claim(&tx,id,&v["metrics_reconcile"],&at,"reading")?;
+                if state!="unknown"||purpose!="publish"||intent.as_deref()!=Some(wanted.as_str())
+                    || !matches!(result,"confirmed"|"unknown"|"access_stop") {
+                    return Err(no("每日回读不能改变原发布意图"))
+                }
+                if result=="confirmed"{
+                    let url=field(r,"permalink")?;
+                    let published=time(field(r,"published_at")?)?;
+                    if url.strip_prefix("https://x.com/ymtuanlive/status/").is_none_or(|n|n.len()>20||n.starts_with('0'))
+                        || stored_permalink.as_deref().filter(|u|status_url(u)).is_some_and(|u|u!=url)
+                        || published>time(&deadline)?+chrono::Duration::seconds(5)
+                        || tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_jobs WHERE id<>?1 AND state='confirmed'
+                            AND json_extract(receipt,'$.permalink')=?2)",params![id,url],|r|r.get::<_,bool>(0)).map_err(db)? {
+                        return Err(no("原帖链接、时间或归属与该发布意图不符"))
+                    }
+                }
+                Some(key)
+            }else{None};
             match result{
                 // 落账按原稿已审媒体数核验:有图稿要求回读一图且完整加载,
                 // 纯文字稿要求回读零图——硬编码一图会让 49/57 的纯文字旧队列
@@ -891,7 +932,12 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 _=>return Err(no("回执与已存意图或原稿不符"))
             }
             let stored=if result=="access_stop" && intent.is_some(){"unknown"}else{result};
-            tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
+            if auto.is_none()||stored=="confirmed" {
+                tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
+            }
+            if let Some(key)=auto {
+                crate::x_post_metrics::settle_short_check(&tx,key,id,result,r,&at)?;
+            }
             tx.commit().map_err(db)?;
             return Ok(Json(json!({"id":id,"state":stored,"recorded":true})));
         }else{return Err(no("未知动作"))}

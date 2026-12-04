@@ -68,16 +68,22 @@ pub(crate) struct Binding {
     published_at: String,
     title: String,
     studio_reference: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    public_url: Option<String>,
     evidence: String,
     actor: String,
     confirmed: bool,
 }
 
+fn wechat_share(value:&str)->bool{
+    value.strip_prefix("https://weixin.qq.com/sph/").is_some_and(|id|(3..=120).contains(&id.len())&&safe_id(id))
+}
 fn check_binding(p:Platform, episode:&str, b:&Binding)->Result<()> {
     let expected=match p {
         Platform::Youtube=>format!("{}/video/{}/edit",p.origin(),b.work_id),
         Platform::Wechat=>p.list(p.origin(),&b.account),
     };
+    ensure!(b.public_url.as_ref().is_none_or(|u|if p==Platform::Wechat{wechat_share(u)}else{u==&format!("https://youtu.be/{}",b.work_id)}),"作品链接不是已支持的原帖地址");
     ensure!(p.account_valid(&b.account) && p.work_valid(&b.work_id) && b.studio_reference==expected,
         "需核对统计账号与唯一作品 ID；不接受标题匹配");
     ensure!(b.confirmed && matches!(b.actor.as_str(),"统筹"|"发布岗")
@@ -132,6 +138,8 @@ pub(crate) struct Read {
     pub(crate) platform: Platform,
     pub(crate) account: String,
     pub(crate) work_id: String,
+    pub(crate) titles: Vec<String>,
+    pub(crate) public: bool,
 }
 
 impl Read {
@@ -155,12 +163,12 @@ fn configured_account(c:&Connection,p:Platform,is_fixture:bool)->Result<Option<S
     Ok(account)
 }
 
-fn observe(app:&App,p:Platform,b:&Binding)->Result<Value> {
-    let request=Read {platform:p,account:b.account.clone(),work_id:b.work_id.clone()};
+fn observe(app:&App,request:Read)->Result<Value> {
+    let p=request.platform;
     if let Some(stop)=request.stop(&app.db)? {return Ok(stop);}
     let c=connection(&app.db)?;
     let Some(account)=configured_account(&c,p,fixture(app))? else {return Ok(json!({"status":"account_unconfigured","navigation_sent":false}));};
-    if account!=b.account {return Ok(json!({"status":"profile_account_mismatch","navigation_sent":false}));}
+    if account!=request.account {return Ok(json!({"status":"profile_account_mismatch","navigation_sent":false}));}
     let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM firefox_slots WHERE lane=?1 AND state IN ('reserved','attached','human','reconcile'))",
         [p.lane()],|r|r.get(0))?;
     if busy {return Ok(json!({"status":"profile_reserved","navigation_sent":false}));}
@@ -181,10 +189,10 @@ fn observe(app:&App,p:Platform,b:&Binding)->Result<Value> {
     }
     let window=&windows[&group];
     ensure!(window.profile==path,"共享统计窗口的配置已变化");
-    let result=window.creator(&app.db,request)?;
+    let result=window.creator(&app.db,request.clone())?;
     if matches!(result["status"].as_str(),Some("login"|"login_required"|"challenge"|"verification_required"|"forbidden"|"rate_limit")) {
         c.execute("INSERT INTO firefox_account_stops(account,task,reason,evidence,at) VALUES(?1,0,?2,?3,?4)",
-            params![b.account,result["status"].as_str(),format!("{} 创作后台访问停止{}",p.id(),
+            params![request.account,result["status"].as_str(),format!("{} 创作后台访问停止{}",p.id(),
                 result["http_status"].as_u64().map(|n|format!(" HTTP {n}")).unwrap_or_default()),now()])?;
     }
     Ok(result)
@@ -207,9 +215,9 @@ fn finish(c:&mut Connection,p:Platform,day:&str,slot:&str,episode:&str,b:&Bindin
     if result["status"]=="observed" && result["account"]==b.account && result["work_id"]==b.work_id && result["period"]=="since_published" {
         let precision=if fixture {"creator_fixture_exact"} else {"creator_exact"};
         let evidence=serde_json::to_vec(&json!({"scope":scope,"business_day":day,"slot":slot,
-            "episode":episode,"published_at":b.published_at,"observed_at":at,"observation":result}))?;
+            "episode":episode,"published_at":(!b.published_at.is_empty()).then_some(&b.published_at),"observed_at":at,"observation":result}))?;
         let sha=format!("{:x}",Sha256::digest(&evidence));
-        let age=(instant(&at).unwrap()-instant(&b.published_at).context("缺有效实发时间")?).num_minutes();
+        let age=instant(&b.published_at).map(|published|(instant(&at).unwrap()-published).num_minutes());
         let mut seen=BTreeSet::new();
         for metric in result["metrics"].as_array().into_iter().flatten() {
             let key=metric["metric"].as_str().unwrap_or_default();
@@ -221,12 +229,12 @@ fn finish(c:&mut Connection,p:Platform,day:&str,slot:&str,episode:&str,b:&Bindin
             if samples.is_empty() {
                 tx.execute("INSERT OR IGNORE INTO video_originals VALUES(?1,?2,?3,?4)",
                     params![sha,day,format!("{}-creator-visible.json",p.id()),evidence])?;
-                let url=if p==Platform::Youtube {format!("https://youtu.be/{}",b.work_id)}else{String::new()};
-                video_metrics::work(&tx,p.id(),&b.work_id,episode,&b.account,&url,&b.title,Some(&b.published_at))?;
+                let url=if p==Platform::Youtube {format!("https://youtu.be/{}",b.work_id)}else{b.public_url.clone().unwrap_or_default()};
+                video_metrics::work(&tx,p.id(),&b.work_id,episode,&b.account,&url,&b.title,(!b.published_at.is_empty()).then_some(b.published_at.as_str()))?;
                 original=format!("/api/video-originals/{sha}").into();
             }
             let once=format!("{}|{}",at,slot);
-            video_metrics::sample(&tx,p.id(),&b.work_id,key,&once,Some(&at),Some(age),precision,value,&sha)?;
+            video_metrics::sample(&tx,p.id(),&b.work_id,key,&once,Some(&at),age,precision,value,&sha)?;
             let unit=match key {"video_views"|"thumbnail_impressions"|"likes"=>"次","unique_viewers"=>"人",_=>"条"};
             tx.execute("INSERT INTO video_creator_sample_labels VALUES(?1,?2,?3,?4,?5,?6,?7,'since_published')",
                 params![p.id(),b.work_id,key,once,label,unit,raw])?;
@@ -242,9 +250,19 @@ fn finish(c:&mut Connection,p:Platform,day:&str,slot:&str,episode:&str,b:&Bindin
         }
     }
     let state=if samples.is_empty() {"partial"}else if fixture {"creator_fixture_observed"}else{"creator_observed"};
+    let public=&result["public_surface"];
+    if p==Platform::Youtube && public["status"]=="public_observed" && public["account"]==b.account && public["work_id"]==b.work_id {
+        let plays=public["views"].as_u64().context("缺公开数")?;let url=format!("https://youtu.be/{}",b.work_id);
+        let bytes=serde_json::to_vec(&json!({"public_observation":public,"slot":slot,"date":day}))?;
+        let sha=format!("{:x}",Sha256::digest(&bytes));
+        tx.execute("INSERT OR IGNORE INTO video_originals VALUES(?1,?2,?3,?4)",params![sha,day,"youtube-public-views.json",bytes])?;
+        video_metrics::work(&tx,p.id(),&b.work_id,episode,&b.account,&url,&b.title,(!b.published_at.is_empty()).then_some(b.published_at.as_str()))?;
+        video_metrics::sample(&tx,p.id(),&b.work_id,"youtube_public_views",&at,Some(&at),None,if fixture{"public_fixture_exact"}else{"public_exact"},plays,&sha)?;
+        samples.push(json!({"surface":"public","source":"youtube_watch","metric":"youtube_public_views","value":plays,"original":sha}));
+    }
     let proof=json!({"scope":scope,"business_day":day,"slot":slot,"state":state,"target":{
-        "episode":episode,"account":b.account,"work_id":b.work_id,"published_at":b.published_at},
-        "result":{"status":result["status"],"navigation_sent":result["navigation_sent"],"navigations":result["navigations"],"managed_tab":result["managed_tab"],
+        "episode":episode,"account":b.account,"work_id":b.work_id,"public_url":b.public_url,"creator_reference":b.studio_reference,"published_at":(!b.published_at.is_empty()).then_some(&b.published_at)},
+        "result":{"status":result["status"],"public_surface":public,"navigation_sent":result["navigation_sent"],"navigations":result["navigations"],"managed_tab":result["managed_tab"],
             "stop":result["stop"],"http_status":result["http_status"],"reason":result["reason"]},
         "platforms":[{"platform":p.id(),"work_id":b.work_id,"status":if samples.is_empty() {
             result["status"].as_str().filter(|s|*s!="observed").unwrap_or("metrics_unconfirmed")}else{"sampled"},
@@ -256,7 +274,7 @@ fn finish(c:&mut Connection,p:Platform,day:&str,slot:&str,episode:&str,b:&Bindin
 }
 
 fn capture(app:&App,p:Platform,day:&str,slot:&str,episode:&str,b:&Binding,planned:Option<&str>)->Result<Value> {
-    check_binding(p,episode,b)?;
+    if b.actor!="creator_list" {check_binding(p,episode,b)?;}
     ensure!(fixture(app) || now().starts_with(day),"后台样本必须归实际北京时间业务日");
     let mut c=connection(&app.db)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -273,7 +291,14 @@ fn capture(app:&App,p:Platform,day:&str,slot:&str,episode:&str,b:&Binding,planne
         params![day,slot,planned.unwrap_or(&started),episode,format!("{}-creator",p.id()),started])?;
     tx.execute("INSERT INTO video_creator_runs VALUES(?1,?2,?3)",params![day,slot,fingerprint])?;
     tx.commit()?;
-    let result=observe(app,p,b).unwrap_or_else(|e|json!({"status":"observer_error","reason":e.to_string()}));
+    let read=|public|observe(app,Read{platform:p,account:b.account.clone(),work_id:b.work_id.clone(),titles:vec![],public})
+        .unwrap_or_else(|e|json!({"status":"observer_error","reason":e.to_string()}));
+    let public=if p==Platform::Youtube {Some(read(true))}else{None};
+    let mut result=match public.as_ref() {
+        Some(v) if !matches!(v["status"].as_str(),Some("public_observed"|"public_count_unavailable"|"public_author_unconfirmed"))=>v.clone(),
+        _=>read(false)
+    };
+    result["public_surface"]=public.unwrap_or_else(||json!({"status":"public_surface_unavailable"}));
     let receipt=finish(&mut c,p,day,slot,episode,b,fixture(app),result).or_else(|e|finish(&mut c,p,day,slot,episode,b,
         fixture(app),json!({"status":"sample_conflict","reason":e.to_string()})))?;
     Ok(json!({"deduplicated":false,"receipt":receipt}))
@@ -296,13 +321,42 @@ fn preflight(c:&Connection,p:Platform,is_fixture:bool)->Result<Option<Value>> {
     Ok(None)
 }
 
+fn catalog(app:&App,p:Platform,day:&str,exact:bool)->Result<Option<(String,Vec<String>)>>{
+    let base=if fixture(app){app.db.parent().context("无副本目录")?.join("video-deliveries")}else{"G:/Yangmao-Media/video".into()};
+    crate::video_delivery_lookup::find(&base,day,exact,p.id())
+}
+
+fn find_and_capture(app:&App,c:&Connection,p:Platform,day:&str,slot:&str,ep:&str,titles:Vec<String>,planned:Option<&str>)->Result<Value>{
+    if let Some(status)=preflight(c,p,fixture(app))?{return Ok(status)}
+    let account=configured_account(c,p,fixture(app))?.context("缺统计账号")?;
+    let result=observe(app,Read{platform:p,account:account.clone(),work_id:String::new(),titles:titles.clone(),public:false})?;
+    let id=result["work_id"].as_str().unwrap_or_default(); let title=result["title"].as_str().unwrap_or_default();
+    if result["status"]!="work_discovered" || result["account"]!=account || !p.work_valid(id) || !titles.iter().any(|s|s==title){
+        return Ok(json!({"no_target":true,"status":result["status"],"episode":ep,"observation":result}));
+    }
+    let published=result["published_at"].as_str().unwrap_or("");
+    if !published.is_empty() {
+        let limit=planned.and_then(instant).unwrap_or_else(||Utc::now().fixed_offset());
+        let Some(at)=instant(published) else{return Ok(missing("publication_time_unconfirmed"))};
+        if at>limit || at.with_timezone(&FixedOffset::east_opt(28800).unwrap()).date_naive().to_string().as_str()<ep{return Ok(missing("publication_outside_window"))}
+    }
+    let b=Binding{account:account.clone(),work_id:id.into(),title:title.into(),published_at:published.into(),confirmed:true,
+        actor:"creator_list".into(),evidence:"创作者作品列表：账号、已发布作品、交付标题与唯一作品 ID".into(),
+        public_url:if p==Platform::Youtube{Some(format!("https://youtu.be/{id}"))}else{result["public_url"].as_str().filter(|s|wechat_share(s)).map(str::to_owned)},
+        studio_reference:if p==Platform::Youtube{format!("{}/video/{id}/edit",p.origin())}else{p.list(p.origin(),&account)}};
+    c.execute("INSERT OR IGNORE INTO video_creator_targets VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![p.id(),ep,account,id,published,fixture(app),serde_json::to_string(&b)?])?;
+    let Some(actual)=load(c,p,ep,fixture(app))? else{return Ok(missing("work_bound_to_another_episode"))};
+    if actual.account!=account || actual.work_id!=id{return Ok(missing("work_identity_ambiguous"))}
+    capture(app,p,day,slot,ep,&actual,planned)
+}
 pub(crate) fn readiness(c:&Connection,p:Platform,app:&App)->Result<Value> {
     if let Some(status)=preflight(c,p,fixture(app))? {return Ok(status);}
     let target:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM video_creator_targets WHERE platform=?1 AND fixture=?2)",
         params![p.id(),fixture(app)],|r|r.get(0))?;
-    if !target {return Ok(missing("no_bound_work"));}
+    if !target && catalog(app,p,&now()[..10],false)?.is_none() {return Ok(missing("no_bound_work"));}
     if browser_routing::shared_profile(c,p.lane())?.is_none() {return Ok(missing("shared_profile_unconfigured"));}
-    Ok(json!({"status":"bound","navigation_sent":false}))
+    Ok(json!({"status":if target{"bound"}else{"list_lookup_available"},"navigation_sent":false}))
 }
 
 pub(crate) async fn capture_api(State(app):State<Arc<App>>,Route((day,p)):Route<(String,Platform)>,h:HeaderMap,
@@ -317,7 +371,11 @@ pub(crate) async fn capture_api(State(app):State<Arc<App>>,Route((day,p)):Route<
         if !app.video_creator_live {return Ok(missing("not_enabled"));}
         let c=connection(&app.db)?;
         let Some(b)=load(&c,p,&request.episode,fixture(&app))? else {
-            return Ok(preflight(&c,p,fixture(&app))?.unwrap_or_else(||missing("no_bound_work")));
+            if let Some(block)=preflight(&c,p,fixture(&app))? {return Ok(block)}
+            if let Some((ep,titles))=catalog(&app,p,&request.episode,true)? {
+                return find_and_capture(&app,&c,p,&day,&format!("manual-{}-{}",p.id(),request.run_key),&ep,titles,None);
+            }
+            return Ok(missing("no_bound_work"));
         };
         capture(&app,p,&day,&format!("manual-{}-{}",p.id(),request.run_key),&request.episode,&b,None)
     }).await.map_err(anyhow::Error::from)?.map_err(error)?;
@@ -329,9 +387,12 @@ pub(crate) fn scheduled(app:&App,p:Platform,day:&str,name:&str,planned:&str)->Re
     let c=connection(&app.db)?;
     if let Some(block)=preflight(&c,p,fixture(app))? {return Ok(Some(block));}
     let target=c.query_row("SELECT episode,body FROM video_creator_targets
-        WHERE platform=?1 AND episode<=?2 AND fixture=?3 AND julianday(published)<=julianday(?4)
+        WHERE platform=?1 AND episode<=?2 AND fixture=?3 AND (published='' OR julianday(published)<=julianday(?4))
         ORDER BY episode DESC,julianday(published) DESC LIMIT 1",
         params![p.id(),day,fixture(app),planned],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    if let Some((ep,titles))=catalog(app,p,day,false)?{
+        if target.as_ref().is_none_or(|(existing,_)|existing<&ep){return Ok(Some(find_and_capture(app,&c,p,day,&p.slot(name),&ep,titles,Some(planned))?))}
+    }
     let Some((episode,raw))=target else {return Ok(Some(missing("no_bound_work")));};
     Ok(Some(capture(app,p,day,&p.slot(name),&episode,&serde_json::from_str(&raw)?,Some(planned))?))
 }
@@ -349,4 +410,20 @@ pub(crate) fn reconcile(c:&Connection,p:Platform,day:&str,name:&str,at:&str)->Re
         return Ok(Some(json!({"state":"interrupted","receipt":receipt})));
     }
     Ok(Some(json!({"state":state,"receipt":raw.as_deref().map(serde_json::from_str::<Value>).transpose()?})))
+}
+
+#[cfg(test)]
+mod metrics_profile_lookup_checks {
+    use super::*;
+    #[test]
+    fn youtube_public_zero_survives_creator_stop(){
+        let mut c=Connection::open_in_memory().unwrap(); video_metrics::schema(&c).unwrap();
+        let day="2026-12-01";let slot="test-youtube";
+        c.execute("INSERT INTO video_collection_jobs(day,slot,due,scheduled_for,source_day,site,state) VALUES(?1,?2,?1,?1,?1,'youtube','running')",params![day,slot]).unwrap();
+        let b=Binding{account:"UCabcdefghijklmnopqrstuv".into(),work_id:"ABCDEFGHIJK".into(),title:"交付标题".into(),published_at:String::new(),confirmed:true,actor:"creator_list".into(),evidence:"fixture".into(),studio_reference:"https://studio.youtube.com/video/ABCDEFGHIJK/edit".into(),public_url:Some("https://youtu.be/ABCDEFGHIJK".into())};
+        let r=finish(&mut c,Platform::Youtube,day,slot,day,&b,true,json!({"status":"rate_limit","http_status":429,"public_surface":{"account":b.account,"work_id":b.work_id,"status":"public_observed","views":0,"source":"youtube_watch"}})).unwrap();
+        assert_eq!(r["result"]["status"],"rate_limit");
+        let rows:i64=c.query_row("SELECT COUNT(*) FROM video_samples",[],|r|r.get(0)).unwrap();assert_eq!(rows,1);
+        let count:i64=c.query_row("SELECT value FROM video_samples WHERE metric='youtube_public_views' AND age_minutes IS NULL",[],|r|r.get(0)).unwrap();assert_eq!(count,0);
+    }
 }

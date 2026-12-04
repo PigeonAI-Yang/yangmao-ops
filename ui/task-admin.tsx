@@ -205,7 +205,7 @@ export type TaskAdminIndex = {
   tasks: OpsTask[];
 };
 
-type RunDetail = TaskRun & {
+export type RunDetail = TaskRun & {
   task_id?: string;
   task_name?: string;
   reason?: string;
@@ -243,7 +243,7 @@ type RunFilter = {
   status: string;
 };
 
-const statusLabel: Record<string, string> = {
+export const statusLabel: Record<string, string> = {
   success: "成功",
   partial: "部分完成",
   failed: "失败",
@@ -262,7 +262,7 @@ const integrationLabel: Record<string, string> = {
   not_integrated: "未接入",
 };
 
-const entryOrder = ["今天", "选题与草稿", "收件箱", "新任务", "排期", "时间线", "经营", "台账"];
+const entryOrder = ["今天", "资讯晨采", "选题与草稿", "日报审定与留存稿", "新任务", "排期", "时间线", "经营", "台账"];
 const weekdayNames = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
 function weekdayLabel(weekday?: number | null) {
@@ -388,6 +388,17 @@ function relationshipWorkUrl(date?: string, taskId?: number | null) {
   if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) params.set("date", date);
   if (typeof taskId === "number" && Number.isFinite(taskId) && taskId > 0) params.set("task", String(taskId));
   return `/?${params.toString()}`;
+}
+
+export function migratedTaskEntry(task: OpsTask,date?:string|null) {
+  const p=new URLSearchParams();
+  if(task.id==="github_stars"||task.id==="github_candidates"){
+    p.set("view","task-admin");p.set("tab","morning");
+  }else if(task.id==="production"){
+    p.set("view","write");p.set("tab","daily-script");
+  }else return;
+  if(date)p.set("date",date);
+  return {href:`/?${p}`,label:task.id==="production"?"日报审定与留存稿":"资讯晨采"};
 }
 
 function effectiveEntryUrl(task: OpsTask) {
@@ -967,7 +978,7 @@ function scheduleText(task: OpsTask) {
   return "未登记";
 }
 
-function ScheduleControl({
+export function ScheduleControl({
   task,
   busy,
   onSave,
@@ -1052,7 +1063,7 @@ function RunRow({
   );
 }
 
-function DiagnosticView({detail, loading, error}: {detail?: RunDetail; loading: boolean; error: string}) {
+export function DiagnosticView({detail, loading, error}: {detail?: RunDetail; loading: boolean; error: string}) {
   if (loading) return <div className="ta-diagnostic"><p className="dim">正在读取诊断详情…</p></div>;
   if (error) return <div className="ta-diagnostic"><p role="alert">{error}</p></div>;
   if (!detail) {
@@ -1491,6 +1502,7 @@ function TaskCard({
   historyLoading,
   actionBusy,
   selectedDay,
+  showRuns=true,
 }: {
   task: OpsTask;
   selectedRun?: string;
@@ -1506,6 +1518,7 @@ function TaskCard({
   historyLoading?: boolean;
   actionBusy: boolean;
   selectedDay?: string | null;
+  showRuns?: boolean;
 }) {
   const allRuns = useMemo(() => {
     const rows = task.recent_runs?.length ? task.recent_runs : task.last_run ? [task.last_run] : [];
@@ -1513,7 +1526,9 @@ function TaskCard({
   }, [task.recent_runs, task.last_run]);
   const runs = allRuns.filter(run => matchesFilter(run, filter));
   const last = task.last_actual_run || task.last_run || allRuns[0];
-  const entryUrl = effectiveEntryUrl(task);
+  const migratedEntry=migratedTaskEntry(task,selectedDay);
+  const entryUrl = migratedEntry?.href||effectiveEntryUrl(task);
+  const entryLabel=migratedEntry?.label||task.entry;
   const businessLinks = relationshipEvidenceLinks(last);
   return (
     <section className="ta-card" aria-label={task.name}>
@@ -1522,8 +1537,8 @@ function TaskCard({
           <h2>{task.name}</h2>
           <p className="dim">
             {entryUrl
-              ? <a className="ta-entry-link" href={entryUrl}>{task.entry || "打开入口"}</a>
-              : (task.entry || "未登记入口")}
+              ? <a className="ta-entry-link" href={entryUrl}>{entryLabel || "打开入口"}</a>
+              : (entryLabel || "未登记入口")}
             {task.category ? ` · ${task.category}` : ""}
           </p>
           {task.reason && <p className="dim">{task.reason}</p>}
@@ -1546,7 +1561,7 @@ function TaskCard({
 
       {entryUrl && (
         <div className="ta-entrybar">
-          <a className="ta-entrybar__link" href={entryUrl}>前往业务入口：{task.entry || "打开"}</a>
+          <a className="ta-entrybar__link" href={entryUrl}>前往业务入口：{entryLabel || "打开"}</a>
           <span className="dim">{entryUrl}</span>
         </div>
       )}
@@ -1805,7 +1820,7 @@ function TaskCard({
             {" · 平台动作 "}{last.growth_handoff.platform_actions??0}
             {last.growth_handoff.started_at&&<span className="dim"> · {beijingTime(last.growth_handoff.started_at)}</span>}
           </p>
-          {last.growth_handoff.diagnostic_href&&
+          {showRuns&&last.growth_handoff.diagnostic_href&&
             <a href={last.growth_handoff.diagnostic_href} target="_blank" rel="noreferrer">查看诊断 ↗</a>}
         </div>
       )}
@@ -1827,7 +1842,7 @@ function TaskCard({
         </div>
       )}
 
-      <div className="ta-runs">
+      {showRuns&&<div className="ta-runs">
         <div className="ta-runs__head">
           <h3>最近班次</h3>
           <div className="ta-filters" aria-label={`${task.name}班次筛选`}>
@@ -1871,14 +1886,14 @@ function TaskCard({
         ) : (
           <p className="dim">尚无系统班次记录。</p>
         )}
-      </div>
+      </div>}
     </section>
   );
 }
 
 export type TaskLayoutProps = {
   tasks: OpsTask[]; issues: Attention[]; error:string; message:string; loading:boolean; busy:boolean;
-  toggle:(task:OpsTask,enabled:boolean)=>void; reload:()=>void; inspect:(id:string)=>void; close:()=>void;
+  saveSchedule:(task:OpsTask,value:{at:string;weekday:number|null})=>void; toggle:(task:OpsTask,enabled:boolean)=>void; reload:()=>void; inspect:(id:string)=>void; close:()=>void;
   detail:React.ReactNode; host:React.ReactNode;
 };
 export function taskResult(task:OpsTask){
@@ -1888,7 +1903,7 @@ export function taskResult(task:OpsTask){
   return ext?(externalStatusLabel[ext.status||""]||"原作业有回执"):"尚无记录";
 }
 export {nextRunLabel,scheduleText};
-export function TaskAdmin({initialData, preview, selectedDay, Layout}: {initialData?: TaskAdminIndex; preview?: boolean; selectedDay?: string | null; Layout?:React.ComponentType<TaskLayoutProps>}) {
+export function TaskAdmin({initialData, preview, selectedDay, Layout, diagnosticsInSettings=false}: {initialData?: TaskAdminIndex; preview?: boolean; selectedDay?: string | null; Layout?:React.ComponentType<TaskLayoutProps>; diagnosticsInSettings?:boolean}) {
   const [data, setData] = useState<TaskAdminIndex | undefined>(initialData);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(!initialData);
@@ -2289,15 +2304,16 @@ export function TaskAdmin({initialData, preview, selectedDay, Layout}: {initialD
                 historyLoading={historyLoading[detailTask.id]}
                 actionBusy={actionBusy}
                 selectedDay={selectedDay}
+                showRuns={!diagnosticsInSettings}
               />
             </div>
-            <aside className="ta-side">
+            {!diagnosticsInSettings&&<aside className="ta-side">
               <DiagnosticView detail={detail} loading={detailLoading} error={detailError} />
-            </aside>
+            </aside>}
           </div>
         </div>
   ):null;
-  if(Layout)return <Layout tasks={tasks.map(withServerRuns)} issues={attentionList} error={error} message={actionMessage} loading={loading} busy={actionBusy} toggle={toggleTask} reload={reload} inspect={id=>{setExpandedTask(id);setSelected(null);setDetail(undefined)}} close={()=>setExpandedTask("")} detail={detailView} host={<ServiceHostPanel host={host} loading={hostLoading} error={hostError}/>} />;
+  if(Layout)return <Layout tasks={tasks.map(withServerRuns)} issues={attentionList} error={error} message={actionMessage} loading={loading} busy={actionBusy} toggle={toggleTask} saveSchedule={saveSchedule} reload={reload} inspect={id=>{setExpandedTask(id);setSelected(null);setDetail(undefined)}} close={()=>setExpandedTask("")} detail={detailView} host={<ServiceHostPanel host={host} loading={hostLoading} error={hostError}/>} />;
   return (
     <div className="ta-page" ref={pageRef}>
       <header className="ta-hero">

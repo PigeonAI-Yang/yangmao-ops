@@ -42,25 +42,78 @@ fn err(e: rusqlite::Error) -> crate::ApiError {
     anyhow::Error::from(e).into()
 }
 
+// A writeoff is evidence about this exact attempt. Keep its intent and receipt
+// intact; only a returned authorization with matching job and audit evidence
+// ceases to block another revision.
+const RECORDED_SHORT_WRITEOFF: &str = "
+    j.state='not_submitted' AND j.intent_at IS NOT NULL AND EXISTS (
+      SELECT 1 FROM short_schedule_authorizations a
+      JOIN role_work w ON w.id=j.task AND w.day=j.day AND w.fact=a.fact AND w.kind='publish'
+      JOIN browser_extension_preparation_events e ON e.job=j.id AND e.kind='writeoff'
+      WHERE a.day=j.day AND a.rev=j.rev AND a.fact=json_extract(j.package,'$.fact')
+        AND a.digest=json_extract(j.package,'$.fingerprint')
+        AND a.role_task=json_extract(j.package,'$.source_task') AND a.actor=j.actor
+        AND a.state='authorized' AND a.platform_evidence IS NULL
+        AND json_extract(j.receipt,'$.reason')='writeoff_not_on_platform'
+        AND json_extract(j.receipt,'$.actor')=j.actor
+        AND json_extract(j.receipt,'$.confirmation')='已在平台核实未发出'
+        AND json_extract(j.receipt,'$.prior_intent_at')=j.intent_at
+        AND json_extract(j.receipt,'$.writeoff_at')=e.at
+        AND json_extract(e.body,'$.actor')=j.actor
+        AND json_extract(e.body,'$.confirmation')='已在平台核实未发出'
+        AND json_extract(e.body,'$.prior_intent_at')=j.intent_at
+        AND json_extract(j.receipt,'$.permalink') IS NULL
+        AND json_extract(j.receipt,'$.platform_evidence') IS NULL
+        AND json_extract(
+          CASE WHEN json_valid(json_extract(e.body,'$.prior_receipt'))
+            THEN json_extract(e.body,'$.prior_receipt') ELSE '{}' END,
+          '$.permalink') IS NULL
+    )";
+
 fn other_short_authorization_blocks(c: &Connection, key: &review::Key, rev: i64) -> ApiResult<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM short_schedule_authorizations g
-         WHERE g.day=?1 AND g.fact=?2 AND g.rev<>?3 AND g.state<>'withdrawn' AND NOT (
-           g.state='authorized' AND g.platform_evidence IS NULL AND EXISTS (
-             SELECT 1 FROM browser_extension_jobs j WHERE j.day=g.day AND j.rev=g.rev
-             AND j.purpose='publish' AND j.state IN ('not_submitted','access_stop')
-             AND j.receipt IS NOT NULL AND j.intent_at IS NULL
-             AND json_extract(j.package,'$.fact')=g.fact
-             AND json_extract(j.package,'$.fingerprint')=g.digest
-             AND json_extract(j.package,'$.source_task')=g.role_task
-           ) AND NOT EXISTS (
-             SELECT 1 FROM browser_extension_jobs j WHERE j.day=g.day AND j.rev=g.rev
-             AND j.purpose='publish' AND json_extract(j.package,'$.fact')=g.fact
-             AND (j.intent_at IS NOT NULL OR j.state IN ('queued','preparing','unknown','confirmed'))
-           )
-         ))",
-        params![key.0,key.1,rev], |r|r.get(0),
-    ).map_err(err)
+    let statement = format!(
+        "WITH other_jobs AS (
+           SELECT j.*, (j.rev<?3 AND ({RECORDED_SHORT_WRITEOFF})) AS written_off
+           FROM browser_extension_jobs j WHERE j.day=?1 AND j.rev<>?3
+           AND j.purpose='publish' AND json_extract(j.package,'$.fact')=?2
+         )
+         SELECT EXISTS(
+           SELECT 1 FROM other_jobs j
+           WHERE (j.intent_at IS NOT NULL OR j.state IN ('queued','preparing','submitting','unknown','confirmed'))
+             AND NOT j.written_off
+           UNION ALL
+           SELECT 1 FROM short_schedule_authorizations g
+           WHERE g.day=?1 AND g.fact=?2 AND g.rev<>?3
+             AND (g.state<>'withdrawn' OR g.platform_evidence IS NOT NULL) AND NOT (
+               g.state='authorized' AND g.platform_evidence IS NULL AND EXISTS (
+                 SELECT 1 FROM other_jobs j WHERE j.rev=g.rev AND (
+                   j.written_off OR (j.state IN ('not_submitted','access_stop')
+                     AND j.receipt IS NOT NULL AND j.intent_at IS NULL))
+                 AND json_extract(j.package,'$.fingerprint')=g.digest
+                 AND json_extract(j.package,'$.source_task')=g.role_task
+               )
+             )
+         )"
+    );
+    c.query_row(&statement, params![key.0,key.1,rev], |r|r.get(0)).map_err(err)
+}
+
+pub(crate) fn short_publish_conflicts(c: &Connection, key: &review::Key, rev: i64) -> ApiResult<bool> {
+    if other_short_authorization_blocks(c,key,rev)? { return Ok(true); }
+    let statement = format!(
+        "SELECT EXISTS(
+          SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2 AND channel='x'
+            AND (planned_at IS NOT NULL OR post_id IS NOT NULL)
+          UNION ALL SELECT 1 FROM x_local_dispatch WHERE day=?1 AND fact=?2 AND channel='x'
+            AND (state='queued' OR intent IS NOT NULL)
+          UNION ALL SELECT 1 FROM browser_extension_jobs j WHERE j.day=?1 AND j.rev=?3
+            AND json_extract(j.package,'$.fact')=?2 AND j.purpose='publish'
+            AND (j.intent_at IS NOT NULL OR j.state IN ('queued','preparing','submitting','unknown','confirmed'))
+            AND NOT ({RECORDED_SHORT_WRITEOFF})
+          UNION ALL SELECT 1 FROM x_related_post_intents WHERE day=?1 AND fact=?2 AND channel='x'
+        )"
+    );
+    c.query_row(&statement, params![key.0,key.1,rev], |r|r.get(0)).map_err(err)
 }
 
 fn state(c: &Connection, key: &review::Key, rev: i64) -> ApiResult<Value> {
@@ -517,15 +570,7 @@ pub async fn apply(
                 }
                 return Err(conflict("排期已放行；结果未确认时只对账，不新建、不重排"));
             }
-            // A returned authorization is history. Active jobs or attempted submissions still take precedence.
-            let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2 AND channel='x' AND (planned_at IS NOT NULL OR post_id IS NOT NULL)
-                UNION SELECT 1 FROM x_local_dispatch WHERE day=?1 AND fact=?2 AND channel='x' AND (state='queued' OR intent IS NOT NULL)
-                UNION SELECT 1 FROM browser_extension_jobs j WHERE j.day=?1 AND json_extract(j.package,'$.fact')=?2
-                  AND j.purpose='publish' AND (j.intent_at IS NOT NULL OR j.state IN ('queued','preparing','unknown','confirmed'))
-                  AND NOT (j.state='not_submitted' AND EXISTS(SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id AND e.kind='writeoff'))
-                UNION SELECT 1 FROM x_related_post_intents WHERE day=?1 AND fact=?2 AND channel='x')",
-                params![key.0,key.1],|r|r.get(0)).map_err(err)?;
-            if active || other_short_authorization_blocks(&tx, &key, rev)? {
+            if short_publish_conflicts(&tx, &key, rev)? {
                 return Err(conflict("该短帖已有排期或原帖，请先对账"));
             }
             let mut q=tx.prepare("SELECT p.task_id FROM role_work_packages p JOIN role_work w ON p.task_id=w.id
@@ -663,6 +708,9 @@ pub async fn apply(
             {
                 return Err(conflict("稿版或时刻已不适用，请核对原放行记录"));
             }
+            if short_publish_conflicts(&tx,&key,rev)? {
+                return Err(conflict("该短帖已有排期或原帖，请先对账"));
+            }
             tx.execute(
                 "UPDATE short_schedule_authorizations SET state='submitting'
                 WHERE day=?1 AND fact=?2 AND rev=?3 AND state='authorized'",
@@ -682,6 +730,9 @@ pub async fn apply(
             }
             if crate::browser_work::held_for(&tx,crate::relationship::ACCOUNT,"x-short")?.is_some(){
                 return Err(conflict("X 账号暂停；没有登记提交意图"));
+            }
+            if short_publish_conflicts(&tx,&key,rev)? {
+                return Err(conflict("该短帖已有排期或原帖，请先对账"));
             }
             let proof=post_relation::article_targets(&tx,&app.reader,&key,rev,rel)?.unwrap_or(Value::Null);
             let rel_json=json!(rel).to_string();
