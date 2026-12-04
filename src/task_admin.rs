@@ -163,7 +163,7 @@ const TASKS: &[Task] = &[
     task!(
         "github_stars",
         "GitHub 星标扫描",
-        "收件箱",
+        "资讯晨采",
         "采集",
         "工具栏目编辑",
         "09:00",
@@ -174,7 +174,7 @@ const TASKS: &[Task] = &[
     task!(
         "github_candidates",
         "GitHub 工具候选",
-        "收件箱",
+        "资讯晨采",
         "采集",
         "工具栏目编辑",
         "09:30",
@@ -207,7 +207,7 @@ const TASKS: &[Task] = &[
     task!(
         "production",
         "视频制作",
-        "收件箱",
+        "日报审定与留存稿",
         "制作",
         "制作",
         "",
@@ -1515,6 +1515,11 @@ fn describe(c: &Connection, t: &Task, active: bool, now: DateTime<Utc>) -> Resul
             "text":if dispatch==Some("x-intake") {"采集岗交接后逐列执行".into()} else if dispatch.is_some() {"按每篇放行时间执行".into()} else if let Some(n)=cfg.weekday {format!("周{} {}",["","一","二","三","四","五","六","日"][n as usize],cfg.at)}else{cfg.at.clone()},
             "editable":dispatch.is_none(),"at":cfg.at,"weekday":cfg.weekday,"timezone":TZ,"next_at":if managed && dispatch.is_none() {next(c,t,&cfg,now)?}else{None}},
         "last_run":runs.first(),"last_actual_run":last_actual,"recent_runs":runs});
+    match t.id {
+        "github_stars" | "github_candidates" => result["entry_url"] = "/?view=task-admin&tab=morning".into(),
+        "production" => result["entry_url"] = "/?view=write&tab=daily-script".into(),
+        _ => (),
+    }
     if t.id == "relationship_follow" {
         result["responsibilities"] = growth_responsibilities();
         result["growth_handoff"] = result["last_actual_run"]["growth_handoff"].clone();

@@ -43,6 +43,7 @@ type Draft = {fact:string; channel:Channel; owner:string; title:string; body:str
    * 铸造的独立稿 fact 是 D-<yyyymmdd>-<seq> 不透明键，写稿/审核/交接/派单全按这个键走。 */
   slot_index?:number; slot_source?:{source_day:string; source_key:string}};
 type ReviewStep = {revision:number; layout_reviewed_at:string|null; review:{decision:"approved"|"changes_requested";note:string;at:string}|null;
+    fact_check?:{actor:string;note:string;at:string};
   simulation:{job_id:string;state:"awaiting_reconciliation"|"simulated_confirmed";receipt_id:string|null}|null};
 type ReviewFlow = {versions:ReviewStep[]};
 type ReviewAction = "approve"|"approve_layout"|"request_changes"|"simulate"|"reconcile";
@@ -578,6 +579,7 @@ function ReviewPanel({day,draft,canReview,daily,prefill}:{day:string;draft:Draft
     {current && <div>
       <p>{current.review?.decision==="approved"?"审核通过":current.review?.decision==="changes_requested"?"已退回":"待审核"}
         {current.review?.note && ` · ${current.review.note}`}</p>
+      {current.fact_check && <p>事实校对意见（{current.fact_check.actor}）：{current.fact_check.note}</p>}
       {!canReview && <p className="dim">请先保存或载入本版草稿。</p>}
       {!current.review && <div>
         <label htmlFor="review-note">审核意见</label>
@@ -601,9 +603,10 @@ function ReviewPanel({day,draft,canReview,daily,prefill}:{day:string;draft:Draft
         (draft.channel==="x" || current.layout_reviewed_at) &&
         <PrefillPreview url={`${base}/prefill/${current.revision}`} handoffUrl={`${base}/x-handoff/${current.revision}`} revision={current.revision}/>}
     </div>}
-    {flow?.versions.filter(v=>v.revision!==draft.revision && (v.review || v.simulation)).map(v=>
+    {flow?.versions.filter(v=>v.revision!==draft.revision && (v.review || v.simulation || v.fact_check)).map(v=>
       <div className="previous-review" key={v.revision}>
-        <p>第 {v.revision} 版 · {v.review?.decision==="approved"?"已审核":"已退回"}</p>
+        <p>第 {v.revision} 版 · {v.review?.decision==="approved"?"已审核":v.review?.decision==="changes_requested"?"已退回":"无终审决定"}</p>
+        {v.fact_check && <p>事实校对意见（{v.fact_check.actor}）：{v.fact_check.note}</p>}
         {simulation(v)}
       </div>)}
   </div>;
