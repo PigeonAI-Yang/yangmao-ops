@@ -11,6 +11,21 @@
 <button id="pair-extension" type="button" hidden>为本机自动接单配对扩展</button>
 <button id="reload-extension" type="button" disabled>重新加载扩展</button>
 <p id="result" role="status"></p>
+<section id="chrome-watchdog" aria-labelledby="watchdog-title">
+  <h2 id="watchdog-title">受管 Chrome 保活</h2>
+  <label><input type="checkbox" id="watchdog-enabled" role="switch" disabled> 启用受管 Chrome 保活</label>
+  <p id="watchdog-status" role="status">正在读取保活状态。</p>
+  <form id="watchdog-settings" hidden>
+    <p><label>检查间隔（秒） <input type="number" name="poll_seconds" min="1" max="60" required></label></p>
+    <p><label>首次拉起延迟（秒） <input type="number" name="restart_delay_seconds" min="0" max="120" required></label></p>
+    <p><label>最多拉起次数 <input type="number" name="retry_limit" min="1" max="20" required></label></p>
+    <p><label>重试间隔（秒） <input type="number" name="retry_delay_seconds" min="1" max="600" required></label></p>
+    <p><label>启动超时（秒） <input type="number" name="startup_timeout_seconds" min="1" max="120" required></label></p>
+    <button type="submit">保存保活参数</button>
+    <span id="watchdog-saved" role="status"></span>
+  </form>
+  <p>启用后，受管 Chrome 退出时会自动拉起；关闭保活不会退出当前浏览器。</p>
+</section>
 <p>办理单与对账入口在原工作台：队列总览随业务页提供；确需核对本通道状态时，原办理人可在原单查看冻结包与回执。</p>
 <script src="/browser-extension/workbench.js" defer></script>
 </html>
