@@ -27,7 +27,11 @@ pub fn schema(db: &Connection) -> Result<()> {
         FOREIGN KEY(job_id) REFERENCES simulated_publications(job_id));
       CREATE TABLE IF NOT EXISTS layout_reviews (
         day TEXT NOT NULL,fact TEXT NOT NULL,channel TEXT NOT NULL,rev INTEGER NOT NULL,reviewed_at TEXT NOT NULL,
-        PRIMARY KEY(day,fact,channel,rev),FOREIGN KEY(day,fact,channel,rev) REFERENCES draft_reviews(day,fact,channel,rev));")?;
+        PRIMARY KEY(day,fact,channel,rev),FOREIGN KEY(day,fact,channel,rev) REFERENCES draft_reviews(day,fact,channel,rev));
+      CREATE TABLE IF NOT EXISTS draft_fact_checks (
+        day TEXT NOT NULL, fact TEXT NOT NULL, channel TEXT NOT NULL, rev INTEGER NOT NULL,
+        actor TEXT NOT NULL, note TEXT NOT NULL, recorded_at TEXT NOT NULL,
+        PRIMARY KEY(day,fact,channel,rev), FOREIGN KEY(day,fact,channel,rev) REFERENCES draft_versions(day,fact,channel,rev));")?;
     Ok(())
 }
 
@@ -55,10 +59,11 @@ fn now() -> String {
 fn view(db: &Connection, key: &Key) -> Result<Value> {
     let mut q = db.prepare(
         "SELECT v.rev, r.decision, r.note, r.reviewed_at,
-        p.job_id, p.submitted_at, p.confirmed_at, u.receipt_id, u.received_at, l.reviewed_at
+        p.job_id, p.submitted_at, p.confirmed_at, u.receipt_id, u.received_at, l.reviewed_at, f.actor, f.note, f.recorded_at
         FROM draft_versions v LEFT JOIN draft_reviews r USING(day,fact,channel,rev)
         LEFT JOIN simulated_publications p USING(day,fact,channel,rev)
         LEFT JOIN layout_reviews l USING(day,fact,channel,rev)
+        LEFT JOIN draft_fact_checks f USING(day,fact,channel,rev)
         LEFT JOIN simulated_receiver u ON u.job_id=p.job_id AND p.confirmed_at IS NOT NULL
         WHERE v.day=?1 AND v.fact=?2 AND v.channel=?3 ORDER BY v.rev DESC",
     )?;
@@ -66,12 +71,17 @@ fn view(db: &Connection, key: &Key) -> Result<Value> {
         let decision=r.get::<_,Option<String>>(1)?;
         let task=r.get::<_,Option<String>>(4)?;
         let confirmed=r.get::<_,Option<String>>(6)?;
-        Ok(json!({"revision":r.get::<_,i64>(0)?,"layout_reviewed_at":r.get::<_,Option<String>>(9)?,
+        let actor = r.get::<_, Option<String>>(10)?;
+        let mut row = json!({"revision":r.get::<_,i64>(0)?,"layout_reviewed_at":r.get::<_,Option<String>>(9)?,
             "review":if decision.is_some() {json!({"decision":decision,"note":r.get::<_,String>(2)?,"at":r.get::<_,String>(3)?})} else {Value::Null},
             "simulation":if task.is_some() {json!({"job_id":task,
                 "state":if confirmed.is_some() {"simulated_confirmed"} else {"awaiting_reconciliation"},
                 "submitted_at":r.get::<_,String>(5)?,"confirmed_at":confirmed,
-                "receipt_id":r.get::<_,Option<String>>(7)?,"received_at":r.get::<_,Option<String>>(8)?})} else {Value::Null}}))
+                "receipt_id":r.get::<_,Option<String>>(7)?,"received_at":r.get::<_,Option<String>>(8)?})} else {Value::Null}});
+        if let Some(actor) = actor {
+            row["fact_check"] = json!({"actor":actor,"note":r.get::<_,String>(11)?,"at":r.get::<_,String>(12)?});
+        }
+        Ok(row)
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     if key.2==crate::x_thread::CHANNEL {
         let mut content=db.prepare("SELECT title,body FROM draft_versions WHERE day=?1 AND fact=?2 AND channel=?3 AND rev=?4")?;
@@ -95,6 +105,7 @@ fn view(db: &Connection, key: &Key) -> Result<Value> {
 #[serde(rename_all = "snake_case")]
 enum Action {
     Approve,
+    RecordFactCheck,
     ApproveLayout,
     RequestChanges,
     Simulate,
@@ -107,6 +118,8 @@ pub struct Request {
     revision: i64,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    actor: String,
 }
 
 pub async fn read(
@@ -175,6 +188,7 @@ pub(crate) fn scheduled_simulation(tx: &Transaction<'_>, key: &Key, rev: i64) ->
             action: Action::Simulate,
             revision: rev,
             note: String::new(),
+            actor: String::new(),
         },
         true,
     )
@@ -202,6 +216,34 @@ fn perform(tx: &Transaction<'_>, key: &Key, request: Request, scheduled: bool) -
         .optional()
         .map_err(sql)?;
     match request.action {
+        Action::RecordFactCheck => {
+            if key.2 != "x" {
+                return Err(invalid(StatusCode::BAD_REQUEST, "事实校对登记仅用于 X 短帖"));
+            }
+            if !current {
+                return Err(conflict("稿件已有新版，请先核对最新版"));
+            }
+            let actor = request.actor.trim();
+            let note = request.note.trim();
+            if actor.is_empty() || actor.chars().count() > 80 || note.is_empty() || note.chars().count() > 1000 {
+                return Err(invalid(StatusCode::BAD_REQUEST, "请填写经办人（最多 80 字）和事实意见（最多 1000 字）"));
+            }
+            let old = tx.query_row(
+                "SELECT actor,note FROM draft_fact_checks WHERE day=?1 AND fact=?2 AND channel=?3 AND rev=?4",
+                params![key.0, key.1, key.2, rev],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(sql)?;
+            if let Some((old_actor, old_note)) = old {
+                if old_actor == actor && old_note == note {
+                    return Ok(());
+                }
+                return Err(conflict("本版已有事实校对意见，请先回读原记录"));
+            }
+            tx.execute(
+                "INSERT INTO draft_fact_checks(day,fact,channel,rev,actor,note,recorded_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![key.0, key.1, key.2, rev, actor, note, now()],
+            ).map_err(sql)?;
+        }
         Action::Approve | Action::RequestChanges => {
             if !current {
                 return Err(conflict("稿件已有新版，请审核最新版"));
