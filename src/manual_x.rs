@@ -493,6 +493,12 @@ pub async fn apply(
             params![key.0,key.1],|r|r.get(0)).map_err(err)?;
         if scheduled { return Err(conflict("该长文已有原发布单的本机排期，请在原单核对公开回执")); }
     }
+    // 排期/准备/放行这类前进动作按 CTO 方案必须有每日清单绑定；
+    // 撤销、对账、回执登记是事实记录或退出通道，不受绑定闸门限制。
+    if matches!(&action, Action::Prepare | Action::AuthorizeSchedule{..} | Action::BeginSchedule
+        | Action::BeginRelated{..} | Action::Schedule{..}) {
+        crate::creative_plan::require_binding(&tx, &key.0, &key.1, &key.2)?;
+    }
     match action {
         Action::Prepare => {
             let hash = review::approved_fingerprint(&tx, &key, rev)?;

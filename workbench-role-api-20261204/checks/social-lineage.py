@@ -1,0 +1,13 @@
+import re
+bundle = open("state/runtime/workbench/assets/assets/index-BUiJUGzp.js", encoding="utf8", errors="replace").read()
+nw = open("target/narrow-uifix-src/ui/social-overview.tsx", encoding="utf8").read()
+b3 = open("target/batch3-social-src/ui/social-overview.tsx", encoding="utf8").read()
+wt = open("ui/social-overview.tsx", encoding="utf8").read()
+print("sizes: narrow", len(nw), "batch3", len(b3), "worktree", len(wt))
+def strs(t): return sorted({s for s in re.findall(r'[「]([^」\n]{4,30})」', t) + [s for s in re.findall(r'"([^"\n]{8,30})"', t) if re.search(r"[一-鿿]", s)]})
+sn, sb, sw = set(strs(nw)), set(strs(b3)), set(strs(wt))
+only_b3 = sorted(sb - sn)
+only_nw = sorted(sn - sb)
+print("batch3-only social strings:", len(only_b3), "in live:", sum(1 for s in only_b3 if s in bundle), "| sample:", only_b3[:3])
+print("narrow-only social strings:", len(only_nw), "in live:", sum(1 for s in only_nw if s in bundle), "| sample:", only_nw[:3])
+print("worktree vs narrow same social?", sw == sn, "| worktree vs batch3 same?", sw == sb)

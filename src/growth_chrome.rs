@@ -14,6 +14,7 @@ pub(super) enum Input {
     Status,
     Next { #[serde(default)] home_refill: bool },
     HomeClaim { run: i64, #[serde(default)] batch: Option<u64> },
+    HomeReset { run: i64, confirmed: bool, note: String },
     HomeCheck { run: i64, lease: String, #[serde(default)] batch: Option<u64> },
     HomeScan { run: i64, lease: String, viewport: u64, roots: Vec<HomeRoot> },
     HomeFinish { run: i64, lease: String, reason: String, #[serde(default)] batch: Option<u64>,
@@ -109,6 +110,15 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
        CREATE TABLE IF NOT EXISTS growth_chrome_home_history(
        day TEXT NOT NULL, task_run INTEGER NOT NULL, batch INTEGER NOT NULL,
        receipt TEXT NOT NULL, PRIMARY KEY(day,task_run,batch));")?;
+    // 首页派单瞭望台（2a，CEO msg_6eac2f3289c3）：服务端每次评估是否发放
+    // 下一批时都记录结论。拒发不再是静默的 None——原因、细节与下次评估时间
+    // 持久落库，任何角色经状态接口可查。2026-12-07 batch 34 停摆 16 小时无人
+    // 发现的根子就是静默拒单，此表是那条缺口的修复。
+    c.execute_batch("CREATE TABLE IF NOT EXISTS growth_home_dispatch(
+        day TEXT NOT NULL, task_run INTEGER NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL,
+        next_eval_at TEXT, evaluated_at TEXT NOT NULL,
+        PRIMARY KEY(day,task_run))")?;
     Ok(())
 }
 
@@ -121,6 +131,54 @@ fn request_pacing(c: &Connection) -> Result<Value> {
         "profile_min_gap_seconds": settings.profile_min_gap_seconds,
         "hourly_x_request_budget": settings.hourly_x_request_budget
     }))
+}
+
+// 发布车道避让:发布执行独占受管浏览器标签焦点(2026-12-06 job 93
+// 实证:编辑器就位校验要求标签 active,扫描开新标签抢走焦点即判死)。
+// 在发布单的 due 窗口及执行期,增长车道一律不发新 offer。闸只拦新
+// 派发——在办批次与已领取采样照常收尾,不做不可逆终结;窗口在
+// task_parameters(follow)集中配置,默认 due 前 300 秒至发回结论后
+// 60 秒(回执未落的按死线兜底)。
+fn publish_lane_hold(c: &Connection, now: DateTime<FixedOffset>) -> Result<Option<Value>> {
+    let (_, settings) = crate::task_parameters::follow(c)?;
+    let before = settings.publish_hold_before_seconds.max(0);
+    let after = settings.publish_hold_after_seconds.max(0);
+    if before == 0 && after == 0 {
+        return Ok(None);
+    }
+    let now_utc = now.with_timezone(&Utc).to_rfc3339();
+    // 三种情形都算发布占用窗口:
+    // 1) 排队待执行:due 前 before 秒起开始避让,直到死线;
+    // 2) 意图已提交:发后核验仍在进行,按 after+核验余量继续避让;
+    // 回执落库(receipt 非空)即视为浏览器侧活动结束,自然释放。
+    let verify_margin = after + 120;
+    let hit: Option<(i64, String, Option<String>)> = c.query_row(
+        "SELECT id,state,COALESCE(due_at,intent_at) FROM browser_extension_jobs
+        WHERE purpose='publish' AND receipt IS NULL AND (
+          (intent_at IS NULL AND state IN ('queued','preparing','unknown')
+             AND due_at IS NOT NULL
+             AND datetime(due_at)<=datetime(?1,'+'||?2||' seconds')
+             AND datetime(due_at,'+3600 seconds')>=datetime(?1))
+          OR
+          (intent_at IS NOT NULL AND datetime(intent_at,'+'||?3||' seconds')>=datetime(?1))
+        )
+        ORDER BY due_at LIMIT 1",
+        params![now_utc, before, verify_margin],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+    ).optional()?;
+    let Some((id, state, due)) = hit else { return Ok(None) };
+    let due_ref = due.clone().unwrap_or_else(|| now.to_rfc3339());
+    let due_at = DateTime::parse_from_rfc3339(&due_ref).unwrap_or(now);
+    Ok(Some(json!({
+        "status": "publish_lane_hold",
+        "publish_job": id,
+        "publish_state": state,
+        "publish_due_at": due,
+        "hold_before_seconds": before,
+        "hold_after_seconds": after,
+        "hold_until_at": (due_at.with_timezone(&Utc) + Duration::seconds(3600 + after)).to_rfc3339(),
+        "detail": "发布单窗口内增长车道暂停派发,在办批次不受影响"
+    })))
 }
 
 fn local_now() -> DateTime<FixedOffset> {
@@ -166,11 +224,28 @@ fn read(c: &Connection, day: &str) -> Result<Value> {
             history.push(json!({"batch":batch,"receipt":serde_json::from_str::<Value>(&raw)?}));
         }
     }
+    let dispatch=match run {
+        Some((id,_))=>home_dispatch_row(c,day,id)?,
+        None=>None,
+    };
     Ok(
         json!({"status":"chrome_growth","business_day":day,"run_id":run.map(|(id,_)|id),
         "request_pacing":request_pacing(c)?, "home_discovery":home.map(|(phase,_,_,_,receipt)|json!({"phase":phase,"batch":home_batch(&receipt),"receipt":receipt,"previous_batches":history})),
+        "home_dispatch":dispatch,
         "online_hold":held.and_then(|v|v.get("stop").cloned()),"samples":samples}),
     )
+}
+
+fn home_dispatch_row(c:&Connection,day:&str,run:i64)->Result<Option<Value>>{
+    let row=c.query_row("SELECT outcome,reason,detail,next_eval_at,evaluated_at FROM growth_home_dispatch
+        WHERE day=?1 AND task_run=?2",params![day,run],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).optional()?;
+    row.map(|(outcome,reason,detail,next_eval,evaluated)|{
+        let detail:Value=serde_json::from_str(&detail)?;
+        Ok(json!({"outcome":outcome,"reason":reason,"detail":detail,
+            "next_eval_at":next_eval,"evaluated_at":evaluated}))
+    }).transpose()
 }
 
 fn round(c: &Connection, day: &str) -> Result<Option<(i64, i64)>> {
@@ -267,9 +342,20 @@ fn home_end_scope(reason:&str)->Option<&'static str>{
 
 // Badge counts do not own the home timeline. The same classification is
 // used for older receipts that saved the operation but called it unknown.
+// 续批判定是功能本位（站长 2026-12-07 裁定）：只问这个批次的读取动作
+// 本身干成了没有，不看 X 接口名。request_issues 只作日志留痕，不进判定——
+// 枚举接口名永远有漏网之鱼（2026-12-07 batch 34 实证：未豁免名单里的
+// useFetchProductSubscriptionsQuery 429 把整班首页扫描锁死 16 小时，
+// 且服务端没有任何运维恢复路径）。技术死亡（页面加载/解析失败）仍按
+// 可重试续批，真实读取受限由访问停点链路（access_stop）专门表达。
+// 下面这个函数只用于收据留痕的归类标注（把已知的非读取链轮询从 unknown
+// 标成 other_surface，便于排查时区分噪音与信号）；它不参与任何续批或
+// 停点判定，未识别的接口保持 unknown 原样，不影响功能语义。
 fn home_badge_count_issue(issue:&Value)->bool{
     issue["surface"]=="home" && issue["scope"]=="subrequest" &&
-        issue["operation"]=="ViewerBadgeCounts" && issue["http_status"]==429 &&
+        matches!(issue["operation"].as_str(),
+            Some("ViewerBadgeCounts") | Some("useFetchProductSubscriptionsQuery")) &&
+        issue["http_status"]==429 &&
         issue["network"]["request_type"]=="page_api"
 }
 
@@ -279,10 +365,6 @@ fn stopped_home_can_continue(receipt:&Value)->bool{
         && receipt["platform_actions"].as_u64()==Some(0)
         && receipt["queued_sources"].as_u64()==Some(0)
         && ["stop_id","stop_evidence","visible_stop_notice"].iter().all(|key|receipt[*key].is_null())
-        && (receipt["request_issues"].is_null()||receipt["request_issues"].as_array()
-            .is_some_and(|issues|issues.iter().all(|issue|
-                matches!(issue["relationship_to_read"].as_str(),Some("other_surface"|"other_feed")) ||
-                (issue["relationship_to_read"]=="unknown" && home_badge_count_issue(issue)))))
 }
 
 // The terminal receipt can retire an empty, abandoned reader batch.
@@ -314,29 +396,77 @@ fn home_opening(raw:&Value)->Vec<Value>{
     }).collect()
 }
 
+// 首页派单判定的结构化结论。拒绝发放不再是静默的 None：每次评估都带着
+// 机器可读原因与细节持久落库（growth_home_dispatch），任何角色经状态接口
+// 可查——2026-12-07 batch 34 停摆 16 小时无人发现的根子就是静默拒单。
+enum HomeDecision {
+    Offer(u64),
+    Withheld(&'static str, Value),
+}
+
+fn withheld(reason:&'static str, detail:Value)->Result<Option<HomeDecision>> {
+    Ok(Some(HomeDecision::Withheld(reason, detail)))
+}
+
+// 连续技术死亡（page_technical）退避计数：最新批次必须是技术死亡，
+// 再从档案尾部向前数连续同型死亡的批次数。中途任何一批以正常读取收口
+// 或访问停点结束，连击即断。
+fn technical_streak(c:&Connection,day:&str,run:i64,current:&Value)->Result<u32>{
+    if current["end_scope"].as_str()!=Some("page_technical") {
+        return Ok(0);
+    }
+    let mut streak=1u32;
+    let mut q=c.prepare("SELECT json_extract(receipt,'$.end_scope') FROM growth_chrome_home_history
+        WHERE day=?1 AND task_run=?2 ORDER BY batch DESC LIMIT 32")?;
+    let rows=q.query_map(params![day,run],|r|r.get::<_,Option<String>>(0))?;
+    for row in rows {
+        if row?.as_deref()==Some("page_technical") { streak+=1; } else { break; }
+    }
+    Ok(streak)
+}
+
 fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>,
-    enabled:bool,now:DateTime<FixedOffset>)->Result<Option<u64>>{
+    enabled:bool,now:DateTime<FixedOffset>)->Result<Option<HomeDecision>>{
     use crate::relationship::follow_queue::{discovery_budget_available,next_action_time};
     // The retired runner pauses before taking another group, including before a refill.
-    if next_action_time(c)?.is_some_and(|at|at>now.with_timezone(&Utc)){return Ok(None);}
+    if let Some(at)=next_action_time(c)?.filter(|at|*at>now.with_timezone(&Utc)) {
+        return withheld("runner_paused", json!({"resume_at":at.to_rfc3339()}));
+    }
     let Some((phase,lease,_,_,receipt))=home else {
-        if home_preflight(c,app,day,run,now).is_err(){return Ok(None);}
+        if let Err(e)=home_preflight(c,app,day,run,now) {
+            return withheld("preflight", json!({"detail":e.to_string()}));
+        }
         let budget=discovery_budget_available(c,&app.reader,now.with_timezone(&Utc))
             .map_err(|e|anyhow::anyhow!("{}",e.1))?;
-        return Ok(budget.then_some(1));
+        return Ok(Some(if budget { HomeDecision::Offer(1) }
+            else { HomeDecision::Withheld("discovery_budget", json!({"first_batch":true})) }));
     };
-    if !enabled || home_preflight(c,app,day,run,now).is_err(){return Ok(None);}
+    if !enabled {
+        return withheld("refill_disabled", json!({"home_refill":false}));
+    }
+    if let Err(e)=home_preflight(c,app,day,run,now) {
+        return withheld("preflight", json!({"detail":e.to_string()}));
+    }
     let technical_stop=phase=="stopped"&&stopped_home_can_continue(receipt);
     let abandoned=phase=="stopped"&&lease.is_none()&&abandoned_home_can_continue(receipt);
-    if phase!="completed"&&!technical_stop&&!abandoned&&
-        !(phase=="access_stop"&&cleared_home_stop(c,day,run,receipt)?.is_some()) {
-        return Ok(None);
+    let stop_cleared=phase=="access_stop"&&cleared_home_stop(c,day,run,receipt)?.is_some();
+    // 显式重置（2b）：操作员确认卡死后退休的批次构成续批前提，
+    // 与技术死亡/弃批同等可续，但重置事实留在收据 reset_* 字段可审计。
+    let operator_reset=phase=="stopped"&&receipt["reason"].as_str()==Some("operator_reset");
+    if phase!="completed"&&!technical_stop&&!abandoned&&!stop_cleared&&!operator_reset {
+        return withheld("phase_blocked", json!({"phase":phase,
+            "reason":receipt["reason"].clone(),"end_scope":receipt["end_scope"].clone(),
+            "batch":home_batch(receipt)}));
     }
     let busy:bool=c.query_row("SELECT EXISTS(
         SELECT 1 FROM growth_chrome_samples WHERE day=?1 AND phase IN ('authorized','thread_pending','profiles_pending')
         UNION ALL SELECT 1 FROM relationship_follow_queue WHERE day=?1 AND state IN ('queued','leased'))",[day],|r|r.get(0))?;
-    if busy{return Ok(None);}
-    let finished=receipt["finished_at"].as_str().context("上批首页缺结束时间")?;
+    if busy {
+        return withheld("downstream_busy", json!({"batch":home_batch(receipt)}));
+    }
+    let Some(finished)=receipt["finished_at"].as_str() else {
+        return withheld("malformed_receipt", json!({"missing":"finished_at","batch":home_batch(receipt)}));
+    };
     let last:String=c.query_row("SELECT t FROM (
         SELECT ?3 AS t UNION ALL
         SELECT json_extract(receipt,'$.finished_at') FROM growth_chrome_samples WHERE day=?1 AND task_run=?2
@@ -349,17 +479,68 @@ fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>
         params![day,receipt["started_at"].as_str().context("上批首页缺开始时间")?],|r|r.get(0))?;
     // The 55–90s range belongs to the retired empty hunt, not to writes.
     // Old receipts are left untouched and use the upper end on this first transition.
-    let seconds=if gained_candidate&&!technical_stop {24}else{receipt["empty_discovery_wait_seconds"].as_i64()
+    let base_seconds=if gained_candidate&&!technical_stop {24}else{receipt["empty_discovery_wait_seconds"].as_i64()
         .filter(|n|crate::task_parameters::Follow::valid_recorded_wait(*n))
         .unwrap_or(crate::task_parameters::Follow::default().empty_discovery_max_seconds)};
     // A repeated lost reader must not become a rapid loop opening windows.
-    let seconds=if abandoned&&receipt["recovered_abandoned_batch"].as_u64().is_some(){
-        seconds.max(600)
-    }else{seconds};
-    if now<DateTime::parse_from_rfc3339(&last)?+Duration::seconds(seconds){return Ok(None);}
+    let base_seconds=if abandoned&&receipt["recovered_abandoned_batch"].as_u64().is_some(){
+        base_seconds.max(600)
+    }else{base_seconds};
+    // 软刹车（CEO msg_6eac2f3289c3 拍板）：连续技术死亡按 2^(N-1) 倍拉长间隔、
+    // technical_retry_max_seconds 封顶——冷却降速不硬撞。间隔写回收据留痕，
+    // 历史收据里的既有值不受影响。
+    let (_,follow_settings)=crate::task_parameters::follow(c)?;
+    let mut seconds=base_seconds;
+    let mut streak=0u32;
+    if technical_stop {
+        streak=technical_streak(c,day,run,receipt)?;
+        // 封顶覆盖所有技术失败，包括首次（CTO 验收退回修正）：
+        // 首次失败受限于 cap，否则 cap<base 时第二次反而比第一次等得短。
+        let cap=follow_settings.technical_retry_max_seconds.max(60);
+        if streak>1 {
+            seconds=seconds.saturating_mul(1i64.checked_shl(streak.min(20)-1).unwrap_or(1<<19));
+        }
+        seconds=seconds.min(cap);
+    }
+    let next_at=DateTime::parse_from_rfc3339(&last)?+Duration::seconds(seconds);
+    if now<next_at&&!operator_reset {
+        return withheld("retry_wait", json!({"wait_seconds":seconds,"base_seconds":base_seconds,
+            "technical_streak":streak,"next_batch_at":next_at.to_rfc3339(),"batch":home_batch(receipt)}));
+    }
     let budget=discovery_budget_available(c,&app.reader,now.with_timezone(&Utc))
         .map_err(|e|anyhow::anyhow!("{}",e.1))?;
-    Ok(budget.then(||home_batch(receipt)+1))
+    if !budget {
+        return withheld("discovery_budget", json!({"batch":home_batch(receipt)}));
+    }
+    Ok(Some(HomeDecision::Offer(home_batch(receipt)+1)))
+}
+
+// 每次派单评估后持久瞭望台行。同一原因持续时只刷新 evaluated_at（10 分钟
+// 粒度），原因变化立即换行——可查性优先，写放大受控。
+fn record_home_dispatch(c:&Connection,day:&str,run:i64,decision:&HomeDecision,
+    now:DateTime<FixedOffset>)->Result<()>{
+    let (outcome,reason,detail)=match decision {
+        HomeDecision::Offer(batch)=>("offer","",json!({"batch":batch})),
+        HomeDecision::Withheld(reason,detail)=>("withheld",*reason,detail.clone()),
+    };
+    let next_eval=detail["next_batch_at"].as_str().map(str::to_string);
+    let previous:Option<(String,String,String)>=c.query_row(
+        "SELECT outcome,reason,detail FROM growth_home_dispatch WHERE day=?1 AND task_run=?2",
+        params![day,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let stale=previous.as_ref().is_some_and(|(o,r,d)|{
+        *o==outcome && r==reason && d==&detail.to_string()
+    });
+    if stale {
+        // 同因持续：10 分钟粒度刷新评估时间，避免每 30 秒轮询都写库。
+        c.execute("UPDATE growth_home_dispatch SET evaluated_at=?3
+            WHERE day=?1 AND task_run=?2 AND evaluated_at<?4",
+            params![day,run,now.to_rfc3339(),(now-Duration::minutes(10)).to_rfc3339()])?;
+        return Ok(());
+    }
+    c.execute("INSERT INTO growth_home_dispatch VALUES(?1,?2,?3,?4,?5,?6,?7)
+        ON CONFLICT(day,task_run) DO UPDATE SET outcome=?3,reason=?4,detail=?5,next_eval_at=?6,evaluated_at=?7",
+        params![day,run,outcome,reason,detail.to_string(),next_eval,now.to_rfc3339()])?;
+    Ok(())
 }
 
 fn source_used(c: &Connection, post: &str) -> rusqlite::Result<bool> {
@@ -891,6 +1072,9 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             if let Some(stop)=guard(&tx)? {
                 return Ok(json!({"status":"growth_dispatch","business_day":day,"home":null,"job":null,"stop":stop}));
             }
+            if let Some(hold)=publish_lane_hold(&tx,now)? {
+                return Ok(json!({"status":"growth_dispatch","business_day":day,"home":null,"job":null,"hold":hold,"request_pacing":request_pacing(&tx)?}));
+            }
             let round = round(&tx,day)?;
             let home = round.map(|(run,_)| run)
                 .map(|run| home_row(&tx,day,run)).transpose()?.flatten();
@@ -914,21 +1098,124 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 _ => None,
             };
             let offer_home=if let Some((run,_))=round.filter(|_|job.is_none()) {
-                next_home_batch(&tx,app,day,run,home.as_ref(),home_refill,now)?
-                    .map(|batch|json!({"run":run,"batch":batch}))
+                match next_home_batch(&tx,app,day,run,home.as_ref(),home_refill,now)? {
+                    Some(decision)=>{
+                        // 扩展每 30 秒轮询一次：同因持续时 record 内部按 10 分钟
+                        // 粒度才刷新，原因变化或发放立即换行，写放大可控。
+                        record_home_dispatch(&tx,day,run,&decision,now)?;
+                        match decision {
+                            HomeDecision::Offer(batch)=>Some(json!({"run":run,"batch":batch})),
+                            HomeDecision::Withheld(..)=>None,
+                        }
+                    }
+                    None=>None,
+                }
             } else { None };
             json!({"status":"growth_dispatch","business_day":day,"job":job,"home":offer_home,"request_pacing":request_pacing(&tx)?})
+        }
+        Input::HomeReset { run, confirmed, note } => {
+            // 2b 显式重置（CEO msg_6eac2f3289c3）：卡死批次由人工确认后退休。
+            // 只对真正卡死的行生效——已收口/可续/活停点一律拒绝，活租约未陈旧
+            // 也拒绝；全程留痕在收据 reset_* 字段，绝不改写历史批次记录。
+            ensure!(confirmed, "显式重置必须 confirmed=true");
+            ensure!(!note.trim().is_empty(), "显式重置必须给注记");
+            ensure!(note.trim().chars().count() <= 500, "注记过长");
+            if let Some(stop) = guard(&tx)? {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"live_account_stop","stop":stop}));
+            }
+            let Some((phase,lease,_version,at,receipt)) = home_row(&tx,day,run)? else {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused","reason":"no_home_row"}));
+            };
+            let batch_no = home_batch(&receipt);
+            let started = DateTime::parse_from_rfc3339(at.as_str())?;
+            let fresh_lease = lease.is_some() && now - started < Duration::minutes(30);
+            let continued = phase=="completed"
+                || phase=="stopped" && (stopped_home_can_continue(&receipt) || abandoned_home_can_continue(&receipt)
+                    || receipt["reason"].as_str()==Some("operator_reset"));
+            let stop_cleared_now = phase=="access_stop" && cleared_home_stop(&tx,day,run,&receipt)?.is_some();
+            if continued || stop_cleared_now {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"reset_unneeded","phase":phase,"batch":batch_no,
+                    "detail":"批次已收口或可续，正常派发链会处理"}));
+            }
+            if phase=="access_stop" {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"live_stop_requires_review","batch":batch_no,
+                    "detail":"访问停点须走停点审查解除，不由重置绕过"}));
+            }
+            // wrong_account/login/challenge/rate_limit 等 access 终态是平台或账号层面的
+            // 真实受限信号（CTO msg_b17785ac91d3 退回修正）：重置它等于绕过停点审查
+            // 直接续扫，绝不放行；解除须走停点链路的既有审查。
+            if phase=="stopped" && (receipt["end_scope"].as_str()==Some("access")
+                || matches!(receipt["reason"].as_str(),Some("wrong_account"|"login"|"challenge"
+                    |"forbidden"|"rate_limit"|"account_stop"|"subrequest_limited"|"rate_limit_unconfirmed"))) {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"access_scope_requires_review","batch":batch_no,
+                    "receipt_reason":receipt["reason"].clone(),
+                    "detail":"access 类终态是访问受限证据，须走停点审查，不由重置绕过"}));
+            }
+            // 其余终态批次（page_technical 已由上面的可续检查拦住并拒为 reset_unneeded，
+            // round_closed/browser_changed 等是到期收口而非卡死）：批次本身已经结束，
+            // 没有在办工作被卡住，重置无事可救。重置只对仍在在办相位（observing）
+            // 且租约已过期/未领的真卡死批次生效。
+            if phase=="stopped" || phase=="completed" {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"terminal_not_resettable","phase":phase,"batch":batch_no,
+                    "receipt_reason":receipt["reason"].clone(),"end_scope":receipt["end_scope"].clone(),
+                    "detail":"批次已终态收口，没有在办工作被卡；正常派发链与停点审查各就其位"}));
+            }
+            // 未识别相位一律拒写（CTO rev2 复核补口）：正式路径只产生 observing/completed/
+            // stopped/access_stop 四种相位。出现任何其他值说明行来自非正式路径或数据异常，
+            // 重置这种行既无运维意义也可能掩盖数据问题——明确拒绝，不写行、不归档。
+            if phase!="observing" {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"unknown_phase","phase":phase,"batch":batch_no,
+                    "detail":"非正式路径相位，重置不予处理；行与归档保持原样"}));
+            }
+            if fresh_lease {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"lease_still_fresh","batch":batch_no,"started_at":at,
+                    "detail":"在办租约未满 30 分钟，先等自然收尾或过期"}));
+            }
+            // 退休当前行：归档只走领取时的既有路径一次落档（day+run+batch 主键唯一）。
+            // 原收据原文内嵌进重置收据的 reset_original_receipt，随之一并归档——
+            // 批次被卡时的完整现场与重置审计在同一档案行里可查，且不产生重复主键。
+            let mut next_receipt = receipt.clone();
+            next_receipt["reset_original_receipt"] = receipt.clone();
+            next_receipt["status"] = json!("stopped");
+            next_receipt["reason"] = json!("operator_reset");
+            next_receipt["end_scope"] = json!("operator_reset");
+            next_receipt["finished_at"] = json!(now.to_rfc3339());
+            next_receipt["reset_actor"] = json!(actor);
+            next_receipt["reset_note"] = json!(note.trim());
+            next_receipt["reset_at"] = json!(now.to_rfc3339());
+            next_receipt["reset_previous"] = json!({"phase":phase,"lease_present":lease.is_some(),
+                "reason":receipt["reason"],"end_scope":receipt["end_scope"]});
+            tx.execute("UPDATE growth_chrome_home SET phase='stopped',lease=NULL,receipt=?3 WHERE day=?1 AND task_run=?2",
+                params![day,run,next_receipt.to_string()])?;
+            json!({"status":"home_reset","batch":batch_no,"run":run,
+                "previous_phase":phase,"reset_at":now.to_rfc3339()})
         }
         Input::HomeClaim { run, batch } => {
             let prior=home_row(&tx,day,run)?;
             let requested=batch.unwrap_or(1);
             let existing=prior.as_ref().filter(|r|home_batch(&r.4)==requested);
+            // 陈旧 offer 竞态闸:派发端已停发后,扩展仍可能拿着窗口前
+            // 领到的 offer 来认领;新领取一律在发布避让窗内拒绝。
+            // 已存在的在办批次(重入/恢复)不在此限,照常继续。
+            if existing.is_none() {
+                if let Some(hold)=publish_lane_hold(&tx,now)? {
+                    return Ok(json!({"status":"publish_lane_hold","dispatch":"hold","hold":hold}));
+                }
+            }
             if let Some((phase,_,version,at,receipt))=existing {
                 if phase=="observing" && now-DateTime::parse_from_rfc3339(at)?>=Duration::minutes(2) {
                     home_terminal(&tx,day,run,*version,receipt.clone(),"original_tab_unconfirmed",now,&Value::Null,&[])?
                 } else { json!({"status":phase,"dispatch":"already_claimed"}) }
             } else {
-                ensure!(next_home_batch(&tx,app,day,run,prior.as_ref(),batch.is_some(),now)?==Some(requested),
+                ensure!(matches!(next_home_batch(&tx,app,day,run,prior.as_ref(),batch.is_some(),now)?,
+                        Some(HomeDecision::Offer(b)) if b==requested),
                     "还不能领取该首页批次；原批次或原班条件已变");
                 let version=crate::growth_policy::active(&tx)?.0;
                 let (parameter_version,parameters)=crate::task_parameters::follow(&tx)?;
@@ -1062,6 +1349,11 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             let job = get(&tx, day, id)?;
             if job.phase != "authorized" {
                 return Ok(json!({"status":"observation_already_claimed","phase":job.phase}));
+            }
+            // 与首页批次同理:发布避让窗内不放新的采样领取(采样领取
+            // 会激活新标签,是抢焦点的直接来源)。
+            if let Some(hold)=publish_lane_hold(&tx,now)? {
+                return Ok(json!({"status":"publish_lane_hold","dispatch":"hold","hold":hold}));
             }
             active(&tx, day, job.run)?;
             require_previous_consumed(&tx, app, day, now,Some(id))?;

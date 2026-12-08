@@ -1,0 +1,16 @@
+{
+  "user": "COMPUTER\\yangda01",
+  "app_root": "J:/PigeonYang/yangmao-ops",
+  "database": "J:/PigeonYang/yangmao-ops/state/ops.sqlite3",
+  "site": "J:/PigeonYang/yangmao-web",
+  "reader": "J:/PigeonYang/pyaireader",
+  "assets": "J:/PigeonYang/yangmao-ops/state/runtime/workbench/assets",
+  "firefox": "C:/Program Files/Mozilla Firefox/firefox.exe",
+  "relationship_from": "2026-11-29",
+  "relationship_legacy_baseline": false,
+  "w1_native": false,
+  "forum_w2_native": false,
+  "video_live_clock": false,
+  "video_creator_live": false,
+  "video_x_live": false
+}

@@ -2,23 +2,62 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>羊毛团运营工作台</title>
 <style>
 :root{color-scheme:light;--bar:#f0f0f5;--ink:#282930}html[data-theme=dark]{color-scheme:dark;--bar:#242424;--ink:#eee}
-*{box-sizing:border-box}body{margin:0;background:var(--bar);color:var(--ink);font:14px "Segoe UI","Microsoft YaHei",sans-serif}
-iframe{position:fixed;inset:0;width:100%;height:100%;border:0}#drag{position:fixed;left:116px;right:380px;top:0;height:32px}
-#window{position:fixed;right:0;top:0;height:33px;display:flex;background:var(--bar)}button{color:inherit;font:16px "Segoe UI Symbol",sans-serif;background:none;border:0;width:40px;cursor:pointer}button:hover{background:#90909a30}#close:hover{background:#c42b38;color:white}
-#offline{position:fixed;inset:34px 0 0;display:grid;place-content:center;text-align:center;background:var(--bar)}#offline[hidden]{display:none}#offline button{width:auto;font:inherit;text-decoration:underline}
+*{box-sizing:border-box}html,body,iframe{background:var(--canvas,var(--bar))}body{margin:0;color:var(--ink);font:14px "Segoe UI","Microsoft YaHei",sans-serif}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0}#drag{position:fixed;left:116px;right:380px;top:0;height:39px}
+#offline{position:fixed;inset:39px 0 0;display:grid;place-content:center;text-align:center;background:var(--bar)}#offline[hidden]{display:none}#offline button{width:auto;font:inherit;text-decoration:underline}
+#caption{position:fixed;right:0;top:0;width:120px;height:39px;display:flex}#caption button{flex:1;border:0;opacity:0;cursor:pointer}
 </style></head><body>
 <iframe title="运营工作台" id="app" allow="clipboard-write" sandbox="allow-same-origin allow-scripts allow-forms allow-modals allow-downloads allow-popups allow-popups-to-escape-sandbox"></iframe>
 <div id="offline"><p id="status">正在连接工作台…</p><button id="retry">重新连接</button></div>
-<div id="drag" data-tauri-drag-region></div><div id="window"><button id="min" aria-label="最小化">−</button><button id="max" aria-label="最大化">□</button><button id="close" aria-label="关闭">×</button></div>
+<div id="drag" data-tauri-drag-region></div>
+<div id="caption"><button id="min" aria-label="最小化">−</button><button id="max" aria-label="最大化">□</button><button id="close" aria-label="关闭">×</button></div>
 <script>
 const origin="http://127.0.0.1:"+(Number(new URLSearchParams(location.search).get("port"))||8774),frame=document.querySelector("#app"),offline=document.querySelector("#offline");
 let timeout;
 function connect(){clearTimeout(timeout);offline.hidden=false;document.querySelector("#status").textContent="正在连接工作台…";frame.src=origin+"/";timeout=setTimeout(()=>document.querySelector("#status").textContent="新版工作台未连接。",6000)}
 addEventListener("message",e=>{if(e.source!==frame.contentWindow||e.origin!==origin||e.data?.type!=="workbench-frame")return;
   clearTimeout(timeout);offline.hidden=true;document.documentElement.dataset.theme=e.data.theme==="dark"?"dark":"light";
+  const rgb=/^rgb\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\)$/.exec(e.data.canvas||"");
+  const channels=rgb?rgb.slice(1).map(Number):e.data.theme==="dark"?[30,30,30]:[241,241,248];
+  if(channels.every(n=>n<=255)){
+    document.documentElement.style.setProperty("--canvas","rgb("+channels.join(",")+")");
+    window.__TAURI_INTERNALS__.invoke("plugin:event|emit",{event:"ym-frame-canvas",payload:channels});
+  }
 });
-window.__ymShellMax=max=>{const b=document.querySelector("#max");b.textContent=max?"❐":"□";b.setAttribute("aria-label",max?"还原":"最大化")};
+const drag=document.querySelector("#drag");
+let maximized=false, press=null;
+window.__ymShellMax=max=>{
+  const b=document.querySelector("#max");b.setAttribute("aria-label",max?"还原":"最大化");
+  maximized=max;drag.toggleAttribute("data-tauri-drag-region",!max);
+
+};
+// A click stays in the WebView so Windows does not tear the capped window
+// out of maximized mode, and a second click is still recognized.
+drag.onmousedown=e=>{
+  if(maximized && e.button===0 && e.detail===2){
+    press=null;
+    window.__TAURI_INTERNALS__.invoke("plugin:window|toggle_maximize");
+  }
+};
+drag.onpointerdown=e=>{
+  if(!maximized || e.button!==0 || !e.isPrimary)return;
+  drag.setPointerCapture(e.pointerId);
+  press={id:e.pointerId,x:e.clientX,y:e.clientY};
+};
+drag.onpointermove=e=>{
+  if(!maximized || !press || e.pointerId!==press.id || !(e.buttons&1))return;
+  if(Math.max(Math.abs(e.clientX-press.x),Math.abs(e.clientY-press.y))<3)return;
+  const payload=[press.x,press.y].map(n=>Math.round(n*devicePixelRatio));
+  press=null;
+  window.__TAURI_INTERNALS__.invoke("plugin:event|emit",{event:"ym-maximized-drag",payload});
+};
+drag.onpointerup=drag.onlostpointercapture=drag.onpointercancel=()=>{press=null};
+const buttons=[...document.querySelectorAll("#caption button")];
+let highlighted=-1;
+function highlight(){const i=buttons.findIndex(b=>b.matches(":hover,:focus-visible"));if(i===highlighted)return;highlighted=i;window.__TAURI_INTERNALS__.invoke("plugin:event|emit",{event:"ym-caption-hover",payload:i})}
+for(const event of ["pointerover","pointerout","focusin","focusout"])document.addEventListener(event,()=>requestAnimationFrame(highlight));
 for(const [id,cmd] of [["min","minimize"],["max","toggle_maximize"],["close","close"]])
   document.getElementById(id).onclick=()=>window.__TAURI_INTERNALS__.invoke("plugin:window|"+cmd);
+
 document.querySelector("#retry").onclick=connect;connect();
 </script></body></html>

@@ -35,7 +35,7 @@ function RunHistory({date}:Pick<Props,"date">){
  const fail=index.error||history.error;
  const close=()=>{setPicked("");if(params.has("run")){const url=new URL(location.href);url.searchParams.delete("run");window.history.replaceState(null,"",url)}};
  return <section className="group diag-list" aria-label="任务诊断记录">
- <div className="diag-toolbar">
+ <div className="diag-toolbar page-inline-tools">
  <label>任务<select value={chosen||""} disabled={!tasks.length} onChange={e=>{setTask(e.target.value);setPage(0)}}>{!tasks.length&&<option value="">等待任务</option>}{tasks.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
  <label>状态<select value={status} onChange={e=>{setStatus(e.target.value);setPage(0)}}><option value="">全部</option>{Object.entries(statusLabel).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
  <label><input type="checkbox" checked={currentDay} disabled={!date} onChange={e=>{setCurrentDay(e.target.checked);setPage(0)}}/>仅 {date||"当前业务日"}</label>

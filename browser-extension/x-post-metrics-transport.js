@@ -7,7 +7,7 @@
   const endpoint = "http://127.0.0.1:8774/api/x-post-metrics";
   const stopReasons = { 401: "x_login_required", 403: "x_forbidden", 429: "x_safety_cooldown" };
 
-  function create({ engine, pairingToken, reloading, tabLedger, stops }) {
+  function create({ engine, pairingToken, reloading, tabLedger, stops, readback, inlineMentionReadback=false }) {
     let busy = false;
 
     async function call(token, body) {
@@ -20,7 +20,7 @@
     async function run(token, job) {
       const packet=job.packet, key=String(job.id), lane="x-post-metrics";
       const deadline=Date.parse(job.deadline);
-      let tabId, doc, finish, reading, entryUrl, profileProof, held=false;
+      let tabId, doc, finish, reading, entryUrl, profileProof, held=false, pageStopped=false;
       const delay=()=>new Promise(r=>setTimeout(r,500));
       function guard(method){
         const event=stops.get(tabId);
@@ -72,7 +72,8 @@
         entryUrl="about:blank";
         const tab=await chrome.tabs.create({url:entryUrl,active:false});
         tabId=tab.id;
-        await tabLedger.open(tabId,{lane,key,url:entryUrl,windowId:tab.windowId});
+        await tabLedger.open(tabId,{lane,key,url:entryUrl,windowId:tab.windowId,terminalReader:true,
+          readerAttempt:{id:job.id,post_job:job.post_job,claimed_at:job.claimed_at}});
         await tabLedger.use(tabId);held=true;
         // Register the stop observation before the first X navigation.
         stops.set(tabId,null);
@@ -122,6 +123,7 @@
         reading.metrics.quotes=reading.metrics.author_analytics?.quotes||{count:null,reason:"not_observed"};
         finish={outcome:"capture",capture:reading};
       }catch(e){
+        pageStopped=Boolean(e.stop);
         finish={outcome:e.stop?"stop":"failed",reason:String(e.message).slice(0,180),detail:e.stop||e.detail||null};
         if(reading?.metrics && reading.permalink===packet.permalink && reading.author===packet.account && (!profileProof||reading.evidence?.profile_match)){
           reading.metrics.impressions_unavailable=finish.reason;
@@ -131,12 +133,17 @@
           finish={outcome:"capture",capture:reading};
         }
       }finally{
-        try{await call(token,{action:"finish",id:job.id,lease:job.lease,...finish})}
+        let settled;
+        try{settled=await call(token,{action:"finish",id:job.id,lease:job.lease,...finish})}
         finally{
           if(tabId!==undefined){
             stops.delete(tabId);
+            const owner={expectedLane:lane,expectedKey:key};
+            const cleanup=settled?.ok===true&&!pageStopped&&doc?
+              await tabLedger.terminalRead(tabId,{lane,key,documentId:doc,receiptId:job.id}).catch(()=>null):null;
             if(held)await tabLedger.release(tabId);
-            await tabLedger.closeOwned(tabId,{expectedLane:lane,expectedKey:key});
+            if(cleanup)void tabLedger.closeTerminal(tabId,cleanup,"automatic").catch(()=>{});
+            else if(pageStopped)await tabLedger.retain(tabId,"metrics_access_evidence","evidence",owner).catch(()=>{});
           }
         }
       }
@@ -148,19 +155,36 @@
       try {
         const token = await pairingToken();
         if (!token) return;
-        const next = await call(token, { action: "next", profile_lookup:true });
+        const capability={profile_lookup:true,daily_reconcile:typeof readback==="function",
+          inline_mention_readback:inlineMentionReadback===true};
+        const next = await call(token, { action: "next", ...capability });
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token, { action: "claim", id, profile_lookup:true });
+        const claimed = await call(token, { action: "claim", id, ...capability });
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
-          await run(token, claimed.job);
+          const job=claimed.job;
+          if(job.packet?.daily_reconcile){
+            let reason="daily_readback_unconfirmed";
+            try{
+              if(!Number.isSafeInteger(job.packet.post_job)||job.packet.post_job<1)throw Error("daily_origin_unconfirmed");
+              const result=await readback(job.packet.post_job,{id,lease:job.lease,claimed_at:job.claimed_at});
+              if(result?.recorded===true)return;
+              if(result?.error)reason=String(result.error).slice(0,180);
+            }catch(error){reason=String(error?.message||reason).slice(0,180);}
+            await call(token,{action:"finish",id,lease:job.lease,outcome:"failed",reason});
+          }else await run(token, job);
         }
       } finally {
         busy = false;
       }
     }
 
-    return { poll, busy: () => busy };
+    async function cleanupStatus(candidates){
+      const token=await pairingToken();
+      return token?call(token,{action:"reader_cleanup_status",candidates}):{terminal:[]};
+    }
+
+    return { poll, cleanupStatus, busy: () => busy };
   }
 
   globalThis.YangmaoPostMetricsTransport = { create };

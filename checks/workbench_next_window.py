@@ -28,7 +28,8 @@ def main(test_origin=None):
                 except OSError:time.sleep(.12)
             with sync_playwright() as pw:
                 browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9224")
-                p=browser.contexts[0].pages[0];p.set_default_timeout(10000)
+                pages=browser.contexts[0].pages
+                p=next(page for page in pages if "next.html" in page.url);p.set_default_timeout(10000)
                 frame=p.frame_locator("#app")
                 expect(frame.get_by_role("navigation",name="主导航")).to_be_visible()
                 print("frame",p.url,p.locator("#app").get_attribute("src"),flush=True)
@@ -44,6 +45,38 @@ def main(test_origin=None):
                 windows=[]
                 gui.EnumWindows(lambda w,_:windows.append(w) if win32process.GetWindowThreadProcessId(w)[1]==proc.pid and gui.IsWindowVisible(w) else None,None)
                 hwnd=next(w for w in windows if "运营工作台" in gui.GetWindowText(w))
+                work=api.GetMonitorInfo(api.MonitorFromWindow(hwnd,con.MONITOR_DEFAULTTONEAREST))["Work"]
+                dpi=C.windll.user32.GetDpiForWindow(hwnd)
+                def bounds(w,h):
+                    return min((w*dpi+48)//96,work[2]-work[0]),min((h*dpi+48)//96,work[3]-work[1])
+                def size():
+                    l,t,r,b=gui.GetWindowRect(hwnd)
+                    assert l>=work[0] and t>=work[1] and r<=work[2] and b<=work[3],(work,(l,t,r,b))
+                    return r-l,b-t
+                assert size()==bounds(1130,842),(size(),dpi,work)
+                for request,expected in [((80,90),(1024,600)),((9000,9000),(1440,900))]:
+                    gui.SetWindowPos(hwnd,0,work[0]-10,work[1]-18,*request,con.SWP_NOACTIVATE|con.SWP_NOZORDER)
+                    assert size()==bounds(*expected),(request,size(),bounds(*expected))
+                print("native default/min/max",bounds(1130,842),bounds(1024,600),bounds(1440,900),"work area",work,flush=True)
+                frame.locator(".rail").evaluate("rail=>window.__navigationRail=rail")
+                for theme in ("dark","light"):
+                    if frame.locator("html").get_attribute("data-theme")!=theme:
+                        frame.get_by_role("button",name="切换主题").click()
+                    if "--resize" in sys.argv:
+                        from workbench_next_drag_frames import check_drag_frames
+                        expect(p.locator("html")).to_have_attribute("data-theme",theme)
+                        assert frame.locator("header.top").bounding_box()["height"]==39
+                        check_drag_frames(hwnd,theme)
+                    for label,view in [("社媒总览","social"),("写稿","write"),("设置","settings"),("今天","today")]:
+                        frame.locator(".rail").get_by_role("link",name=label,exact=True).click()
+                        expect(frame.locator("main .view")).to_have_attribute("data-view",view)
+                        assert frame.locator(".rail").evaluate("rail=>window.__navigationRail===rail")
+                        assert frame.locator("html").get_attribute("data-theme")==theme
+                frame.locator("html").evaluate("()=>history.back()")
+                expect(frame.locator("main .view")).to_have_attribute("data-view","settings")
+                frame.locator("html").evaluate("()=>history.forward()")
+                expect(frame.locator("main .view")).to_have_attribute("data-view","today")
+                print("eight sidebar switches and back/forward kept the same document and rail",flush=True)
                 x,y=gui.GetWindowRect(hwnd)[:2];x=max(40,x);y=max(40,y)
                 gui.SetWindowPos(hwnd,0,x,y,820,600,con.SWP_NOZORDER|con.SWP_NOACTIVATE)
                 time.sleep(.3)
@@ -59,10 +92,11 @@ def main(test_origin=None):
                 wc=gui.WNDCLASS();wc.hInstance=api.GetModuleHandle(None);wc.lpszClassName=cname;wc.lpfnWndProc=paint;gui.RegisterClass(wc)
                 backdrop=gui.CreateWindowEx(con.WS_EX_NOACTIVATE|con.WS_EX_TOOLWINDOW,cname,"",con.WS_POPUP,l-16,t-16,r-l+32,b-t+32,0,0,wc.hInstance,None)
                 gui.SetWindowPos(backdrop,hwnd,l-16,t-16,r-l+32,b-t+32,con.SWP_NOACTIVATE|con.SWP_SHOWWINDOW)
-                def corners(c):
+                def corners(c,box):
+                    l,t,r,b=box
                     color[0]=c;gui.InvalidateRect(backdrop,None,True);gui.UpdateWindow(backdrop);gui.PumpWaitingMessages();time.sleep(.15)
                     return [ImageGrab.grab(bbox=(u,v,u+14,v+14)).convert("RGB") for u,v in [(l,t),(r-14,t),(l,b-14),(r-14,b-14)]]
-                a=corners(0x0077ff);z=corners(0xff7700)
+                a=corners(0x0077ff,(l,t,r,b));z=corners(0xff7700,(l,t,r,b))
                 diff=[sum(max(rgb)>50 for rgb in ImageChops.difference(m,n).get_flattened_data()) for m,n in zip(a,z)]
                 print("composited corner pixels revealing changed backing TL/TR/BL/BR",diff,flush=True)
                 tile=Image.new("RGB",(56,14))
@@ -80,30 +114,89 @@ def main(test_origin=None):
                     for key in [vk,vk,con.VK_RETURN]:
                         time.sleep(.09)
                         gui.PostMessage(hwnd,con.WM_KEYDOWN,key,1);gui.PostMessage(hwnd,con.WM_KEYUP,key,1)
-                before=gui.GetWindowRect(hwnd);drag=p.locator("#drag").bounding_box()
-                origin=gui.ClientToScreen(hwnd,(0,0));scale=C.windll.user32.GetDpiForWindow(hwnd)/96
-                pt=(origin[0]+round((drag["x"]+18)*scale),origin[1]+round((drag["y"]+18)*scale))
-                if gui.GetAncestor(gui.WindowFromPoint(pt),2)!=hwnd:
-                    raise RuntimeError("Test title bar is covered; leave the pointer alone")
-                saved=api.GetCursorPos()
-                # Press only inside the shell, including when the test window is inactive.
-                try:
-                    api.SetCursorPos(pt);api.mouse_event(con.MOUSEEVENTF_LEFTDOWN,0,0);time.sleep(.12)
-                    for delta in (4,10,16,24):
-                        api.SetCursorPos((pt[0]+delta,pt[1]+delta));time.sleep(.035)
-                finally:
-                    api.mouse_event(con.MOUSEEVENTF_LEFTUP,0,0)
-                    if api.GetCursorPos()==(pt[0]+24,pt[1]+24):api.SetCursorPos(saved)
-                time.sleep(.12)
+                scale=dpi/96
+                def title_gesture(delta=(0,0),clicks=1):
+                    time.sleep(C.windll.user32.GetDoubleClickTime()/1000+.05)
+                    drag=p.locator("#drag").bounding_box()
+                    origin=gui.ClientToScreen(hwnd,(0,0))
+                    pt=(origin[0]+round((drag["x"]+18)*scale),origin[1]+round((drag["y"]+18)*scale))
+                    saved=api.GetCursorPos()
+                    last=pt
+                    try:
+                        for _ in range(clicks):
+                            assert gui.GetAncestor(gui.WindowFromPoint(pt),2)==hwnd,("test title bar covered",pt)
+                            api.SetCursorPos(pt);api.mouse_event(con.MOUSEEVENTF_LEFTDOWN,0,0)
+                            try:
+                                time.sleep(.06)
+                                if delta!=(0,0):
+                                    for n in (1,2,3,4):
+                                        last=(pt[0]+delta[0]*n//4,pt[1]+delta[1]*n//4)
+                                        api.SetCursorPos(last);time.sleep(.05)
+                            finally:
+                                api.mouse_event(con.MOUSEEVENTF_LEFTUP,0,0)
+                            time.sleep(.06)
+                    finally:
+                        if api.GetCursorPos()==last:api.SetCursorPos(saved)
+                    time.sleep(.12)
+                before=gui.GetWindowRect(hwnd)
+                title_gesture((24,24))
                 moved=gui.GetWindowRect(hwnd)
                 print("title drag displacement",moved[0]-before[0],moved[1]-before[1],flush=True)
                 gui.PostMessage(hwnd,con.WM_SYSCOMMAND,con.SC_SIZE+2,0);nudge(con.VK_RIGHT);time.sleep(.15)
                 sized=gui.GetWindowRect(hwnd)
                 print("right edge native resize width delta",(sized[2]-sized[0])-(moved[2]-moved[0]),flush=True)
-                expect(p.locator("#max")).to_be_visible();p.locator("#max").click();expect(p.locator("#max")).to_have_attribute("aria-label","还原")
-                p.locator("#max").click();expect(p.locator("#max")).to_have_attribute("aria-label","最大化")
+                def check_content_geometry():
+                    l,t,r,b=gui.GetWindowRect(hwnd)
+                    x,y=gui.ClientToScreen(hwnd,(0,0))
+                    _,_,cw,ch=gui.GetClientRect(hwnd)
+                    assert l<=x<x+cw<=r and t<=y<y+ch<=b,("client outside window",(l,t,r,b),(x,y,cw,ch))
+                    p.wait_for_function("([w,h])=>Math.abs(innerWidth*devicePixelRatio-w)<=1 && Math.abs(innerHeight*devicePixelRatio-h)<=1",arg=[cw,ch],timeout=3500)
+                    viewport=frame.locator("html").evaluate("el=>[innerWidth*devicePixelRatio,innerHeight*devicePixelRatio]")
+                    assert abs(viewport[0]-cw)<=1 and abs(viewport[1]-ch)<=1,(viewport,cw,ch)
+                    for loc in (p.locator("#max"),frame.locator(".logo")):
+                        bb=loc.bounding_box();px=x+round((bb["x"]+bb["width"]/2)*scale);py=y+round((bb["y"]+bb["height"]/2)*scale)
+                        assert l<=px<r and t<=py<b and gui.GetAncestor(gui.WindowFromPoint((px,py)),2)==hwnd,("control clipped",px,py)
+                    return cw,ch
+                def check_shell_corners(state):
+                    visible=wintypes.RECT()
+                    assert C.windll.dwmapi.DwmGetWindowAttribute(hwnd,9,C.byref(visible),C.sizeof(visible))==0
+                    box=l,t,r,b=(visible.left,visible.top,visible.right,visible.bottom)
+                    gui.SetWindowPos(backdrop,hwnd,l-16,t-16,r-l+32,b-t+32,con.SWP_NOACTIVATE|con.SWP_SHOWWINDOW)
+                    under=corners(0x0077ff,box)
+                    over=corners(0xff7700,box)
+                    counts=[sum(max(rgb)>50 for rgb in ImageChops.difference(a,b).get_flattened_data()) for a,b in zip(under,over)]
+                    print(state,"corner pixels revealing backing TL/TR/BL/BR",counts,flush=True)
+                    assert all(0<n<170 for n in counts),(state,counts)
+                original=gui.GetWindowRect(hwnd)
+                for cycle in range(3):
+                    if cycle==1:title_gesture(clicks=2)
+                    else:p.locator("#max").click()
+                    expect(p.locator("#max")).to_have_attribute("aria-label","还原")
+                    assert size()==bounds(1440,900)
+                    maximized_client=check_content_geometry()
+                    if cycle==0:
+                        check_shell_corners("maximized")
+                        expanded=gui.GetWindowRect(hwnd)
+                        title_gesture()
+                        assert C.windll.user32.IsZoomed(hwnd) and gui.GetWindowRect(hwnd)==expanded,("click restored",expanded,gui.GetWindowRect(hwnd))
+                        dx=min(24,work[2]-expanded[2]) or -min(24,expanded[0]-work[0])
+                        dy=min(24,work[3]-expanded[3]) or -min(24,expanded[1]-work[1])
+                        title_gesture((dx,dy) if dx or dy else (24,24))
+                        expected=tuple(v+(dx,dy)[i%2] for i,v in enumerate(expanded))
+                        observed=gui.GetWindowRect(hwnd)
+                        print("maximized physical drag",expanded,"->",observed,"zoomed",C.windll.user32.IsZoomed(hwnd),flush=True)
+                        assert C.windll.user32.IsZoomed(hwnd) and observed==expected,(observed,expected)
+                        check_content_geometry()
+                        title_gesture(clicks=2)
+                    else:
+                        p.locator("#max").click()
+                    expect(p.locator("#max")).to_have_attribute("aria-label","最大化")
+                    assert gui.GetWindowRect(hwnd)==original
+                    check_content_geometry()
+                    if cycle==0:check_shell_corners("restored")
+                print("maximize/restore x3: client and WebView agree",maximized_client,"; title bar and logo on screen",flush=True)
                 p.locator("#min").click();time.sleep(.18);assert gui.IsIconic(hwnd);gui.ShowWindow(hwnd,con.SW_RESTORE)
-                p.locator("#close").evaluate("(b)=>setTimeout(()=>b.click(),0)");proc.wait(timeout=8)
+                p.locator("#close").evaluate("(b)=>setTimeout(()=>b.click(),0)");assert proc.wait(timeout=8)==0,proc.returncode
                 assert moved[:2]!=before[:2] and sized[2]-sized[0]!=moved[2]-moved[0],(before,moved,sized)
                 assert all(0<n<170 for n in diff),diff
                 assert hits==[con.HTLEFT,con.HTRIGHT,con.HTBOTTOM,con.HTTOP],hits

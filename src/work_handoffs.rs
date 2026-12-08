@@ -93,6 +93,8 @@ fn check_draft(
         "image" | "publish" => matches!(b.channel.as_str(), "x" | "x_article" | "web" | crate::x_thread::CHANNEL),
         _ => false,
     };
+    // 交付与派发的稿件必须有每日清单绑定（CTO 方案：新交付一律拒绝未绑定稿）。
+    crate::creative_plan::require_binding(c, day, &b.fact, &b.channel)?;
     if !valid_channel || fact.is_some_and(|f| f != b.fact) {
         return Err(invalid(
             StatusCode::BAD_REQUEST,

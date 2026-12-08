@@ -3,6 +3,52 @@
   const post=(type,value={})=>window.postMessage({type,...value},location.origin);
   const hello=()=>chrome.runtime.sendMessage({type:"hello"})
     .then(result=>post("ym-extension-ready",result||{})).catch(error=>post("ym-extension-ready",{error:error.message}));
+  // Destructive requests originate only from a real click in this isolated script.
+  const cleanup=document.createElement("details");
+  const title=document.createElement("summary"), status=document.createElement("p"), list=document.createElement("ul");
+  const refresh=document.createElement("button");
+  title.textContent="标签清理";refresh.type="button";refresh.textContent="检查工作标签";
+  status.setAttribute("role","status");
+  cleanup.append(title,refresh,status,list);
+  document.body.append(cleanup);
+  async function inspectTabs(){
+    const result=await chrome.runtime.sendMessage({type:"tab-ledger",op:"audit"});
+    if(!Array.isArray(result?.rows))throw Error("未能取得扩展台账，请检查扩展连接。");
+    list.replaceChildren();
+    for(const row of result.rows){
+      const item=document.createElement("li");
+      const state=row.live_state==="absent"?"标签已不在":row.eligibility==="eligible"?"可安全关闭":"保留";
+      item.textContent=`${row.lane} / ${row.key} · 标签 ${row.tab_id??"待绑定"} · ${state}${row.reason?`（${row.reason}）`:""} `;
+      if(row.cleanup_id){
+        const close=document.createElement("button");
+        close.type="button";close.textContent="关闭此任务标签";
+        close.onclick=async event=>{
+          if(!event.isTrusted||close.disabled)return;
+          close.disabled=true;
+          try{
+            const answer=await chrome.runtime.sendMessage({type:"tab-ledger",op:"close",tab_id:row.tab_id,cleanup_id:row.cleanup_id});
+            await inspectTabs();
+            status.textContent=answer?.closed?`已确认标签 ${row.tab_id} 关闭。`:`未关闭标签 ${row.tab_id}；当前归属或使用状态未满足条件。`;
+          }catch{status.textContent="未能确认关闭结果，请重新检查工作标签。";}
+        };
+        item.append(close);
+      }
+      list.append(item);
+    }
+    for(const rec of (result.receipts||[]).slice(0,12)){
+      if(!["already_absent","closed_and_absent"].includes(rec.result))continue;
+      const item=document.createElement("li");
+      item.textContent=`${rec.at} · 标签 ${rec.tab_id} · ${rec.result==="already_absent"?"盘点时已不在，关闭者未知":rec.actor==="manual"?"人工清理，已确认关闭":"自动收尾，已确认关闭"}`;
+      list.append(item);
+    }
+    status.textContent=`台账中有 ${result.rows.length} 条登记。有证据用途、归属未确认或仍在使用的标签会保留。`;
+  }
+  refresh.onclick=async event=>{
+    if(!event.isTrusted||refresh.disabled)return;
+    refresh.disabled=true;
+    try{await inspectTabs();}catch(error){status.textContent=error.message;}
+    finally{refresh.disabled=false;}
+  };
   window.addEventListener("message",event=>{
     if(event.origin!==location.origin||event.source!==window)return;
     const value=event.data;

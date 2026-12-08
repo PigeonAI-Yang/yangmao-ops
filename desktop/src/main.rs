@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod resize_hittest;
+mod window_bounds;
+mod chrome_visuals;
 
 use tauri::webview::NewWindowResponse;
 use tauri::{
@@ -51,8 +53,8 @@ fn layout_shell(window: &tauri::Window) {
     if size.width == 0 || size.height == 0 {
         return;
     }
-    if let Some(view) = window.get_webview("next-frame") {
-        let _ = view.set_size(size);
+    if let Some(frame)=window.get_webview("next-frame") {
+        let _=frame.set_size(size);
         if let Ok(parent) = window.hwnd() {
             resize_hittest::update_resize_edges(
                 RESIZE_EDGE_HWND.load(std::sync::atomic::Ordering::Relaxed), parent.0 as isize);
@@ -84,15 +86,43 @@ fn layout_shell(window: &tauri::Window) {
 fn sync_titlebar(window: &tauri::Window) {
     if let Some(bar) = window.get_webview("titlebar").or_else(||window.get_webview("next-frame")) {
         let maximized = window.is_maximized().unwrap_or(false);
+        if bar.label()=="next-frame" {chrome_visuals::maximized(maximized);}
         let _ = bar.eval(format!(
             "window.__ymShellMax&&window.__ymShellMax({})",
             if maximized { "true" } else { "false" }
         ));
     }
+
 }
 
+// Both desktop builds use the same session-local name, before WebView2 opens its profile.
+const WINDOW_CLASS: &str = "YangmaoOperationsWorkbench";
 fn main() {
-    let next = (cfg!(feature = "workbench-next") && !std::env::args().any(|arg| arg == "--legacy"))
+    use windows::{core::{w, Owned}, Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+        UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
+    }};
+    let _instance = unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\YangmaoOperationsWorkbench.Desktop"))
+            .expect("cannot acquire the desktop instance lock");
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let guard = Owned::new(handle);
+        if existing {
+            let class = windows::core::HSTRING::from(WINDOW_CLASS);
+            for _ in 0..30 {
+                if let Ok(hwnd) = FindWindowW(&class, None) {
+                    if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
+                    let _ = SetForegroundWindow(hwnd);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return;
+        }
+        guard
+    };
+    let next = ((!cfg!(debug_assertions) || cfg!(feature = "workbench-next")) && !std::env::args().any(|arg| arg == "--legacy"))
         || std::env::args().any(|arg| arg == "--next");
     let dev_next = cfg!(debug_assertions) && (std::env::args().any(|arg| arg == "--next-dev")
         || (cfg!(feature = "workbench-next") && !std::env::args().any(|arg| arg == "--next" || arg == "--legacy")));
@@ -113,6 +143,7 @@ fn main() {
             // 裸窗口：无原生标题栏。顶栏是独立的本地 webview，
             // 拖拽、最小化、最大化、关闭全部在受信任的本地页面里发内核窗口命令。
             let window = WindowBuilder::new(app, "main")
+                .window_classname(WINDOW_CLASS)
                 .title("羊毛团 · 运营工作台")
                 .decorations(false)
                 // 阴影模式不只是好看：tao 用它在 WM_NCCALCSIZE 里补偿无边框
@@ -121,10 +152,11 @@ fn main() {
                 .shadow(true)
                 .transparent(false)
                 .visible(false)
-                .inner_size(1440.0, 900.0)
+                .inner_size(if next {1130.0} else {1440.0}, if next {842.0} else {900.0})
                 .center()
                 .build()?;
 
+            if next { window_bounds::install(windows::Win32::Foundation::HWND(window.hwnd()?.0))?; }
             let initial = window.inner_size()?;
             if next {
                 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
@@ -134,7 +166,7 @@ fn main() {
                     windows::Win32::Foundation::HWND(hwnd.0), DWMWA_WINDOW_CORNER_PREFERENCE,
                     &preference as *const _ as *const std::ffi::c_void, std::mem::size_of_val(&preference) as u32
                 ) }?;
-                window.add_child(
+                let frame = window.add_child(
                     WebviewBuilder::new("next-frame",WebviewUrl::App(format!("next.html?port={port}").into()))
                         .on_navigation(move |url| matches!(url.scheme(),"tauri"|"about") || matches!(url.host_str(),Some("tauri.localhost"|"devtauri.localhost"))
                             || (url.scheme()=="http" && url.host_str()==Some("127.0.0.1") && url.port()==Some(port)))
@@ -144,6 +176,34 @@ fn main() {
                         }),
                     PhysicalPosition::new(0i32,0i32),initial
                 )?;
+                let root_hwnd=window.hwnd()?.0 as isize;
+                chrome_visuals::install(windows::Win32::Foundation::HWND(root_hwnd as _))?;
+                let hover_window=window.clone();
+                frame.listen("ym-caption-hover",move |event| {
+                    if let Ok(index @ -1..=2)=serde_json::from_str::<i32>(event.payload()){
+                        let _=hover_window.run_on_main_thread(move || chrome_visuals::hover(index));
+                    }
+                });
+                use tauri::Listener;
+                let canvas_window = window.clone();
+                let canvas_view = frame.clone();
+                frame.listen("ym-frame-canvas", move |event| {
+                    let Ok([r,g,b]) = serde_json::from_str::<[u8;3]>(event.payload()) else { return };
+                    let color = tauri::window::Color(r,g,b,255);
+                    let _ = canvas_window.set_background_color(Some(color));
+                    let _ = canvas_view.set_background_color(Some(color));
+                    let _=canvas_window.run_on_main_thread(move||chrome_visuals::theme([r,g,b]));
+                });
+                let drag_window = window.clone();
+                frame.listen("ym-maximized-drag", move |event| {
+                    let Ok(offset) = serde_json::from_str::<[i32; 2]>(event.payload()) else { return };
+                    let w = drag_window.clone();
+                    let _ = drag_window.run_on_main_thread(move || {
+                        if let Ok(hwnd) = w.hwnd() {
+                            window_bounds::start_maximized_drag(hwnd, offset);
+                        }
+                    });
+                });
             } else {
             let scale = window.scale_factor().unwrap_or(1.0);
             let bar_h = ((TITLEBAR_CSS_PX as f64) * scale).round().max(1.0) as u32;

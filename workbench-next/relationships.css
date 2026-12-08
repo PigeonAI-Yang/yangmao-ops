@@ -1,18 +1,19 @@
 @scope ([data-view=relationships]){
  :scope{gap:18px}
  .rel-platform,.rel-platform>div,.rel-platform label{display:flex;align-items:center;gap:8px}
- .rel-platform{justify-content:space-between;flex-wrap:wrap}
+ .rel-platform{flex-wrap:wrap}
  .rel-platform h2{margin:0}
  .rel-platform label{color:var(--muted)}
  .section{flex:none;gap:8px}
  .head,.rel-tools,.rel-switch,.ta-schedule-view,.ta-schedule-edit,.gp__meta,.gp-actions,.gp-rowline{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
  .head{justify-content:space-between}
- .rel-status{padding:4px 12px}
+ .head.page-inline-tools{justify-content:flex-start}
+ .rel-status,.rel-list,.rel-parameters{padding:var(--card-inset-y) var(--card-inset-x)}
  .rel-lane{display:grid;grid-template-columns:minmax(170px,2fr) minmax(85px,1fr) minmax(125px,1fr) auto;align-items:center;gap:16px;padding:12px 8px}
  .rel-lane+.rel-lane{border-top:1px solid var(--line)}
  .rel-lane small{display:block;color:var(--muted)}
  .rel-lane strong,.rel-lane small+span{display:block}
- .rel-list{padding:0 14px;font-size:calc(var(--t-meta) - 1px);line-height:1.45}
+ .rel-list{font-size:calc(var(--t-meta) - 1px);line-height:1.45}
  .rel-tools{display:grid;grid-template-columns:21% minmax(0,1fr) auto;align-items:center;gap:0;padding-block:8px}
  .rel-tools>*{margin-inline:8px}
  .rel-list .rel-tools :is(select,input){width:calc(100% - 16px);font-size:inherit}
@@ -33,7 +34,7 @@
  .rel-config .controls,.gp-actions,.gp-rowline{margin-top:10px}
  .gp__meta{justify-content:flex-end}
  .ta-mini,.ta-schedule-edit button,.gp-actions button{color:var(--link);background:var(--btn-bg);border:1px solid var(--input-frame);border-radius:5px;padding:3px 8px}
- .rel-parameters{padding-inline:14px;font-size:calc(var(--t-meta) - 1px);line-height:1.4}
+ .rel-parameters{font-size:calc(var(--t-meta) - 1px);line-height:1.4}
  .rel-parameters .rel-config{padding:10px 0}
  .rel-parameters .rel-config+.rel-config{border-top:1px solid var(--frame)}
  .rel-title{display:flex;align-items:baseline;gap:8px}
