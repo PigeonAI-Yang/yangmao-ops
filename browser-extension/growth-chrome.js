@@ -662,6 +662,26 @@ async function scanGrowthReplies(job,args,first,save,before,preview){
       if(!Number.isFinite(page.scroll_y))return {stop:"thread_unconfirmed"};
       if(!scan.viewports){
         const state=growthFirstReplyState(page);
+        // X's virtualized reply list does not hydrate while the scan tab stays
+        // inactive in its dedicated window (document.visibilityState hidden).
+        // Selecting it once inside our own window never moves focus away from
+        // the user's screen: activation is window-local and the window itself
+        // stays unfocused. The anchor tab is excluded by role, so this is safe
+        // only while the scan runs before any profile reader tab exists.
+        if(!scan.selectTried&&state!=="ready"&&job.windowId&&root.tab&&!growthNetworkStop(job)){
+          scan.selectTried=true;
+          await save();
+          const live=await chrome.tabs.get(root.tab).catch(()=>null);
+          const peers=live?await chrome.tabs.query({windowId:job.windowId}):[];
+          const readers=peers.filter(peer=>peer.id!==root.tab&&!peer.incognito&&
+            growthReaders(job).some(r=>r.owned&&r.tab===peer.id));
+          if(live&&!live.active&&live.windowId===job.windowId&&!live.pendingUrl&&
+            !readers.length&&growthUrl(live.url||"")===growthUrl(scan.href)){
+            await chrome.tabs.update(root.tab,{active:true}).catch(()=>{});
+            scan.selectTriedAt=Date.now();
+            await save();
+          }
+        }
         if(scan.firstWait||state!=="ready"){
           const observation={state,...page.reply_diagnostic};
           const now=Date.now();
