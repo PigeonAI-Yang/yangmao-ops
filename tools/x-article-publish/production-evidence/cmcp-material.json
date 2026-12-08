@@ -1,0 +1,591 @@
+{
+ "title": "让 AI 编程助手自己开 Chrome 查报错、看网络、截渲染图：Google 官方 chrome-devtools-mcp 上手指南",
+ "blocks": [
+  {
+   "kind": "p",
+   "text": "用 AI 写前端代码，最折磨人的环节往往不是写不出来，而是「盲人摸象」：模型在编辑器里改完样式和接口，你得切到浏览器刷新、打开 F12 抄报错、再截张图贴回对话框。它根本看不到页面到底渲染成了什么样，也看不到控制台里究竟报了什么警告。"
+  },
+  {
+   "kind": "p",
+   "text": "Google Chrome DevTools 团队官方开源的 chrome-devtools-mcp（Apache-2.0 协议，目前 GitHub 已经 6.1 万星、更新到 v1.15.0）就是冲着这个痛点来的——把 Chrome 开发者工具直接做成标准 MCP 服务，让支持 MCP 的编程助手能够自己开 Chrome、读控制台信息、翻网络请求、跑页面脚本、顺手截张视口图。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 31,
+     "end": 50
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "一、接通之后，AI 到底能看到什么"
+  },
+  {
+   "kind": "p",
+   "text": "为了看清它到底能摸到多细的页面信息，我先在本地用 Python 脚本直连服务端，拿 github.com/trending 跑了一遍基础调用。下面这张终端截图是脚本整理后的调用摘要：",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 42,
+     "end": 61
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "一次连贯跑下来，它顺手拿到了五类实打实的浏览器现场信息："
+  },
+  {
+   "kind": "ul",
+   "text": "工具清单（tools/list）：服务端一共暴露了 33 个工具，从 new_page、navigate_page、click、fill、hover、drag 到 list_console_messages、list_network_requests、evaluate_script、take_screenshot、take_snapshot 都在里面。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 16
+    },
+    {
+     "kind": "code",
+     "start": 5,
+     "end": 15
+    },
+    {
+     "kind": "strong",
+     "start": 26,
+     "end": 32
+    },
+    {
+     "kind": "code",
+     "start": 35,
+     "end": 43
+    },
+    {
+     "kind": "code",
+     "start": 44,
+     "end": 57
+    },
+    {
+     "kind": "code",
+     "start": 58,
+     "end": 63
+    },
+    {
+     "kind": "code",
+     "start": 64,
+     "end": 68
+    },
+    {
+     "kind": "code",
+     "start": 69,
+     "end": 74
+    },
+    {
+     "kind": "code",
+     "start": 75,
+     "end": 79
+    },
+    {
+     "kind": "code",
+     "start": 82,
+     "end": 103
+    },
+    {
+     "kind": "code",
+     "start": 104,
+     "end": 125
+    },
+    {
+     "kind": "code",
+     "start": 126,
+     "end": 141
+    },
+    {
+     "kind": "code",
+     "start": 142,
+     "end": 157
+    },
+    {
+     "kind": "code",
+     "start": 158,
+     "end": 171
+    }
+   ]
+  },
+  {
+   "kind": "ul",
+   "text": "控制台信息（list_console_messages）：打开 GitHub Trending 后，直接抓回页面上的两条真实消息——一条是 CSS position-visibility: anchors-visible 的弃用警告（[warn]），一条是表单元素缺少 id 或 name 属性的检查提示（[issue]）。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 28
+    },
+    {
+     "kind": "code",
+     "start": 6,
+     "end": 27
+    },
+    {
+     "kind": "code",
+     "start": 74,
+     "end": 110
+    },
+    {
+     "kind": "code",
+     "start": 117,
+     "end": 123
+    },
+    {
+     "kind": "code",
+     "start": 135,
+     "end": 137
+    },
+    {
+     "kind": "code",
+     "start": 140,
+     "end": 144
+    },
+    {
+     "kind": "code",
+     "start": 153,
+     "end": 160
+    }
+   ]
+  },
+  {
+   "kind": "ul",
+   "text": "网络请求列表（list_network_requests）：一共抓到 116 条网络请求（第一页展示 1–8 条），主页面和 React 脚本资源的状态码与完整 URL 清清楚楚。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 29
+    },
+    {
+     "kind": "code",
+     "start": 7,
+     "end": 28
+    },
+    {
+     "kind": "strong",
+     "start": 35,
+     "end": 44
+    },
+    {
+     "kind": "code",
+     "start": 51,
+     "end": 54
+    }
+   ]
+  },
+  {
+   "kind": "ul",
+   "text": "执行页面脚本（evaluate_script）：跑了一句 () => document.title，直接返回真实标题 \"Trending repositories on GitHub today · GitHub\"。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 23
+    },
+    {
+     "kind": "code",
+     "start": 7,
+     "end": 22
+    },
+    {
+     "kind": "code",
+     "start": 29,
+     "end": 49
+    },
+    {
+     "kind": "code",
+     "start": 59,
+     "end": 107
+    }
+   ]
+  },
+  {
+   "kind": "ul",
+   "text": "无障碍结构与视口截图（take_snapshot / take_screenshot）：take_snapshot 会抓取页面的无障碍树文本帮模型定位元素；take_screenshot 默认截取当前视口 PNG 并把图片数据回传给客户端——下面就是服务端直接截回来并保存的视口渲染图：",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 43
+    },
+    {
+     "kind": "code",
+     "start": 11,
+     "end": 24
+    },
+    {
+     "kind": "code",
+     "start": 27,
+     "end": 42
+    },
+    {
+     "kind": "code",
+     "start": 44,
+     "end": 57
+    },
+    {
+     "kind": "code",
+     "start": 78,
+     "end": 93
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "官方工具清单里还带了 lighthouse_audit 和性能追踪工具（performance_start_trace 等），我这轮没顾上测，有性能排查需求的配好后可以顺手试下。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 11,
+     "end": 27
+    },
+    {
+     "kind": "code",
+     "start": 36,
+     "end": 59
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "二、两步接入你常用的编程助手"
+  },
+  {
+   "kind": "p",
+   "text": "先确认本机装了 Node.js（LTS） 和 Google Chrome（官方只稳保 Google Chrome 和 Chrome for Testing，其他套壳 Chromium 浏览器不保证没坑）。命令行跑一下 node -v 能出版本号就齐活了。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 8,
+     "end": 20
+    },
+    {
+     "kind": "strong",
+     "start": 23,
+     "end": 36
+    },
+    {
+     "kind": "code",
+     "start": 109,
+     "end": 116
+    }
+   ]
+  },
+  {
+   "kind": "h3",
+   "text": "第一步：写入标准 MCP 配置"
+  },
+  {
+   "kind": "p",
+   "text": "大部分支持 MCP 的客户端都认同一份标准 JSON 配置。建议一开始就把 --no-usage-statistics 加上（原因见下一节的隐私开关说明）：",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 30,
+     "end": 62
+    },
+    {
+     "kind": "code",
+     "start": 38,
+     "end": 59
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "{\n\"mcpServers\": {\n\"chrome-devtools\": {\n\"command\": \"npx\",\n\"args\": [\n\"-y\",\n\"chrome-devtools-mcp@latest\",\n\"--no-usage-statistics\"\n]\n}\n}\n}"
+  },
+  {
+   "kind": "p",
+   "text": "不同客户端放配置的位置和命令写法各有差别——仓库根目录本身就带了 .claude-plugin、.codex-plugin、.cursor-plugin、.gemini、.kimi-code-plugin 等目录，具体到你用的工具该写进哪个配置文件或敲什么注册命令，直接照着官方仓库里的 docs/client-configurations.md 复制最稳。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 33,
+     "end": 47
+    },
+    {
+     "kind": "code",
+     "start": 48,
+     "end": 61
+    },
+    {
+     "kind": "code",
+     "start": 62,
+     "end": 76
+    },
+    {
+     "kind": "code",
+     "start": 77,
+     "end": 84
+    },
+    {
+     "kind": "code",
+     "start": 85,
+     "end": 102
+    },
+    {
+     "kind": "code",
+     "start": 144,
+     "end": 173
+    }
+   ]
+  },
+  {
+   "kind": "h3",
+   "text": "第二步：重启客户端，用三句指令验一下通没通"
+  },
+  {
+   "kind": "p",
+   "text": "配完重启你的编程助手，别一上来就丢大项目，先给它下三句最直白的小指令验一轮："
+  },
+  {
+   "kind": "ol",
+   "text": "「用 chrome-devtools 打开 https://github.com/trending，看看控制台有哪些警告或问题。」",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 22,
+     "end": 49
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "「列出这个页面的网络请求总数和前几条 URL，顺便执行一下 document.title。」",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 30,
+     "end": 44
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "「给当前页面截一张图看看渲染效果。」"
+  },
+  {
+   "kind": "p",
+   "text": "只要它能准确报出控制台里的真实条目、具体的网络请求数量和真实页面标题，这套浏览器调试通道就通了。"
+  },
+  {
+   "kind": "h2",
+   "text": "三、动手前先把这 4 个坑和隐私开关搞明白"
+  },
+  {
+   "kind": "p",
+   "text": "给 AI 开了一扇直接操作浏览器的门，顺手归顺手，安全边界和几个小坑最好在配置阶段一次性解决："
+  },
+  {
+   "kind": "ol",
+   "text": "用量统计默认是开着的，且和 Chrome 浏览器分开算",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 27
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "Google 默认会收集这个 MCP 服务的工具调用成功率、延迟和环境信息，而且这项统计和 Chrome 浏览器自己的用量统计互相独立——你在 Chrome 设置里关了统计，并不会自动关掉它。想关掉的话，启动参数加 --no-usage-statistics，或者设环境变量 CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS；另外如果你不想让它定期检查 npm 新版本，可以顺手加上环境变量 CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 40,
+     "end": 67
+    },
+    {
+     "kind": "code",
+     "start": 108,
+     "end": 129
+    },
+    {
+     "kind": "code",
+     "start": 138,
+     "end": 177
+    },
+    {
+     "kind": "code",
+     "start": 211,
+     "end": 247
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "性能追踪工具可能会上传网址，内网项目记得多加一个参数",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 26
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "官方说明写得很清楚：部分性能工具可能会把追踪里的网址发给 Google CrUX API 拿真实用户性能数据。如果你调试的是公司内网或涉密页面，启动参数里再补上一个 --no-performance-crux 关掉它（它和上面的用量统计是两个独立开关）。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 16,
+     "end": 18
+    },
+    {
+     "kind": "code",
+     "start": 83,
+     "end": 104
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "别在连着 MCP 的浏览器实例里登敏感账号",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 21
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "接通之后，那个 Chrome 实例里的页面内容对 MCP 客户端完全可见。千万别拿它开网银、公司核心管理后台或个人隐私页面，日常调试就让它跑在一个干净的测试环境里。"
+  },
+  {
+   "kind": "ol",
+   "text": "首次拉包与 Windows 启动排查",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 18
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "首次通过 npx 启动需要联网下载包，离线环境起不来；如果 Windows 上遇到启动失败，直接翻仓库里的 docs/troubleshooting.md 照着排查就行（自己写脚本调的话，偶尔需要指定完整 npx.cmd 路径）。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 5,
+     "end": 8
+    },
+    {
+     "kind": "code",
+     "start": 54,
+     "end": 77
+    },
+    {
+     "kind": "code",
+     "start": 103,
+     "end": 110
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "四、平时写前端怎么用最省事"
+  },
+  {
+   "kind": "p",
+   "text": "接通之后，最值回票价的不是拿它写复杂的自动化测试脚本——写固定回归用例还是 Playwright 更合适——而是即时排查和改一版看一版：",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 56,
+     "end": 67
+    }
+   ]
+  },
+  {
+   "kind": "ul",
+   "text": "改完组件样式，让编程助手自己开本地开发地址截张图，核对有没有文字溢出或布局错位；"
+  },
+  {
+   "kind": "ul",
+   "text": "点按钮没反应时，不用自己翻 Network 和 Console 再截三张图发给它，直接让它自己查刚发出去的接口返回码和控制台报错，当场定位改代码；"
+  },
+  {
+   "kind": "ul",
+   "text": "碰上某个必须点几步、填个表单才会复现的交互问题，让它用 fill、click 自己走一遍流程再抓现场。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 28,
+     "end": 32
+    },
+    {
+     "kind": "code",
+     "start": 33,
+     "end": 38
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "最后"
+  },
+  {
+   "kind": "p",
+   "text": "以前用编程助手修前端问题，人像个传话筒，一直在浏览器和聊天框之间来回搬运报错和截图。给它接上 chrome-devtools-mcp 之后，至少「页面到底长啥样、接口发没发出去、控制台报了什么」这几件事它能自己看明白了。花两分钟加一段配置、顺手把 --no-usage-statistics 带上，下次调页面会省心很多。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 47,
+     "end": 66
+    },
+    {
+     "kind": "code",
+     "start": 124,
+     "end": 145
+    }
+   ]
+  }
+ ],
+ "images": [
+  {
+   "after": 2,
+   "id": "d479ab54e7001638ddd576058dbf1154cc44379fefd8644b750f70e2acf7c3cc",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0002/d479ab54e7001638ddd576058dbf1154cc44379fefd8644b750f70e2acf7c3cc"
+  },
+  {
+   "after": 4,
+   "id": "1fd005ad11ec8472a5823549a94037109bf097291c6bf2453cfa5f41728f0b80",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0002/1fd005ad11ec8472a5823549a94037109bf097291c6bf2453cfa5f41728f0b80"
+  },
+  {
+   "after": 10,
+   "id": "2ba68747142d5416c2f5f4d21a4178d6be67176f7eac3ee13fe6a5e91b0adbcd",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0002/2ba68747142d5416c2f5f4d21a4178d6be67176f7eac3ee13fe6a5e91b0adbcd"
+  },
+  {
+   "after": 25,
+   "id": "c322c1a7fbf69fb0ce6c36268277d473a3d21ffccb0dd99d7b18d7c29509bd08",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0002/c322c1a7fbf69fb0ce6c36268277d473a3d21ffccb0dd99d7b18d7c29509bd08"
+  }
+ ],
+ "cover": {
+  "id": "da7cd521885d5fbd8f82e9e38c3094ecd36d13d03b380ed3bf98c7ab4b169547",
+  "mime": "image/png",
+  "href": "/api/days/2026-12-08/media/D-20261208-0002/da7cd521885d5fbd8f82e9e38c3094ecd36d13d03b380ed3bf98c7ab4b169547"
+ },
+ "markdown_stream": true,
+ "fact": "D-20261208-0002",
+ "rev": 1,
+ "day": "2026-12-08"
+}

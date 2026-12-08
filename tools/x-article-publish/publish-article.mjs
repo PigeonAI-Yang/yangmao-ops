@@ -76,27 +76,42 @@ async function pickTab() {
   return t.id;
 }
 
-// ═══ 步骤 1：开新空白草稿 ═══
+// ═══ 步骤 1：开新空白草稿（或 --reuse 复用既有草稿）═══
+const REUSE = opt("--reuse", null);
 const tabId = await pickTab();
 step("tab", { tabId: tabId.slice(0, 8) });
-await evaluate(tabId, 'location.href="https://x.com/compose/articles"');
-await sleep(5000);
-const cr = await evaluate(tabId, `(() => {
-  const b = [...document.querySelectorAll('[role=button],button')].find(b => (b.getAttribute('aria-label') || '').trim() === 'create');
-  if (!b) return { clicked: false };
-  b.click();
-  return { clicked: true };
-})()`);
-if (!cr.clicked) fail("create", "create_button_not_found");
-let draftUrl = null;
-for (let i = 0; i < 25 && !draftUrl; i++) {
-  await sleep(1000);
-  const url = await evaluate(tabId, "location.href");
-  if (/articles\/edit\/\d+/.test(url)) draftUrl = url;
+if (REUSE) {
+  await evaluate(tabId, `location.href=${JSON.stringify(REUSE.startsWith("http") ? REUSE : "https://x.com/compose/articles/edit/" + REUSE)}`);
+  await sleep(5000);
 }
-if (!draftUrl) fail("create", "no_draft_redirect");
+let draftUrl = null;
+if (REUSE) {
+  for (let i = 0; i < 20 && !draftUrl; i++) {
+    await sleep(1000);
+    const url = await evaluate(tabId, "location.href");
+    if (/articles\/edit\/\d+/.test(url)) draftUrl = url;
+  }
+  if (!draftUrl) fail("create", "reuse_not_editor_url");
+  step("create", { draftId: draftUrl.match(/edit\/(\d+)/)[1], draftUrl, reused: true });
+} else {
+  await evaluate(tabId, 'location.href="https://x.com/compose/articles"');
+  await sleep(5000);
+  const cr = await evaluate(tabId, `(() => {
+    const b = [...document.querySelectorAll('[role=button],button')].find(b => (b.getAttribute('aria-label') || '').trim() === 'create');
+    if (!b) return { clicked: false };
+    b.click();
+    return { clicked: true };
+  })()`);
+  if (!cr.clicked) fail("create", "create_button_not_found");
+  for (let i = 0; i < 25 && !draftUrl; i++) {
+    await sleep(1000);
+    const url = await evaluate(tabId, "location.href");
+    if (/articles\/edit\/\d+/.test(url)) draftUrl = url;
+  }
+  if (!draftUrl) fail("create", "no_draft_redirect");
+  step("create", { draftId: draftUrl.match(/edit\/(\d+)/)[1], draftUrl });
+}
 const draftId = draftUrl.match(/edit\/(\d+)/)[1];
-step("create", { draftId, draftUrl });
 
 // 壳层适配：后台标签 setTimeout 被 Chrome 节流会吞粘贴事件（实例2实证 text 粘贴丢失，
 // 引擎 paste 依赖 150ms 定时器）。装稿全程把载具标签激活到前台，发布完成后不刻意切回。
@@ -112,16 +127,17 @@ if (!hydrated) {
 if (!hydrated) fail("hydrate", "composer_missing_after_one_reload", { draftUrl });
 step("hydrate", { reloaded: true });
 
-// ═══ 步骤 3：装稿（runner-v2 形状逐行照抄）═══
+// ═══ 步骤 3：装稿（runner-v2 形状逐行照抄；--reuse 跳过装稿直接核对）═══
 const parsed = parseNote(readFileSync(mdPath, "utf8"));
 let st = await exec(tabId, "state");
 if (!st || !st.composer || !st.draftOk) fail("load", "editor_not_ready", { draftUrl });
-if (st.textBlocks > 0) fail("load", "draft_not_empty", { draftUrl, blocks: st.textBlocks });
+if (!REUSE && st.textBlocks > 0) fail("load", "draft_not_empty", { draftUrl, blocks: st.textBlocks });
 const startImgs = st.imgs;
+const cover = parsed.coverRef && loadImage(parsed.coverRef);
+if (!REUSE) {
 log(`标题：${parsed.title}`);
 if (parsed.title) await exec(tabId, "setTitle", parsed.title);
 
-const cover = parsed.coverRef && loadImage(parsed.coverRef);
 if (cover) {
   await exec(tabId, "setCover", cover); await sleep(1500);
   const w = async (check, ms, iv = 1000) => { const end = Date.now() + ms; while (Date.now() < end) { const s = await exec(tabId, "state"); if (check(s)) return s; await sleep(iv); } return null; };
@@ -172,6 +188,10 @@ for (const [i, seg] of parsed.segments.entries()) {
 const c = await exec(tabId, "cleanup");
 log(`清理：${c.stripped} 占位字符、${c.removed} 空段落`);
 step("load", { draftId, segments: parsed.segments.length });
+} else {
+  log(`复用既有草稿 ${draftId}：跳过装稿，直接逐字核对`);
+  step("load", { draftId, reused: true, skipped: true });
+}
 
 // ═══ 步骤 4：逐字核对（失败即放弃整篇）═══
 const texts = await evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify("texts")}, null)`);

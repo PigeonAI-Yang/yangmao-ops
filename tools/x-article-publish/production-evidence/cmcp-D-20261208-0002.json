@@ -1,0 +1,90 @@
+{
+ "label": "note.md",
+ "mode": "production",
+ "started_at": "2026-12-08T09:19:18.188Z",
+ "steps": [
+  {
+   "name": "tab",
+   "at": "2026-12-08T09:19:18.216Z",
+   "tabId": "71D725A8"
+  },
+  {
+   "name": "create",
+   "at": "2026-12-08T09:19:24.237Z",
+   "draftId": "2130214841172574208",
+   "draftUrl": "https://x.com/compose/articles/edit/2130214841172574208",
+   "reused": true
+  },
+  {
+   "name": "hydrate",
+   "at": "2026-12-08T09:19:27.248Z",
+   "reloaded": true
+  },
+  {
+   "name": "load",
+   "at": "2026-12-08T09:19:27.256Z",
+   "draftId": "2130214841172574208",
+   "reused": true,
+   "skipped": true
+  },
+  {
+   "name": "verify",
+   "at": "2026-12-08T09:19:27.261Z",
+   "expected": 51,
+   "actual": 40,
+   "missing": 0,
+   "mismatched": 0,
+   "title_ok": true,
+   "cover_ok": true,
+   "observed_imgs": 4,
+   "expected_inline": 4
+  },
+  {
+   "name": "publish",
+   "at": "2026-12-08T09:19:30.950Z",
+   "postId": "2130230802030154062",
+   "postUrl": "https://x.com/ymtuanlive/status/2130230802030154062"
+  },
+  {
+   "name": "oembed",
+   "at": "2026-12-08T09:19:33.484Z",
+   "ok": true,
+   "type": "rich",
+   "author": "羊毛团 | Dibo",
+   "html_imgs": 0,
+   "html_len": 353
+  },
+  {
+   "name": "ledger",
+   "at": "2026-12-08T09:19:33.587Z",
+   "fact": "D-20261208-0002",
+   "carrier": "x-article-publish-shell"
+  }
+ ],
+ "finished_at": "2026-12-08T09:19:33.587Z",
+ "elapsed_ms": 15399,
+ "ok": true,
+ "postId": "2130230802030154062",
+ "postUrl": "https://x.com/ymtuanlive/status/2130230802030154062",
+ "verify": {
+  "expected": 51,
+  "actual": 40,
+  "missing": 0,
+  "mismatched": 0,
+  "title_ok": true,
+  "cover_ok": true,
+  "observed_imgs": 4,
+  "expected_inline": 4
+ },
+ "log": [
+  "09:19:18 step=tab {\"tabId\":\"71D725A8\"}",
+  "09:19:24 step=create {\"draftId\":\"2130214841172574208\",\"draftUrl\":\"https://x.com/compose/articles/edit/2130214841172574208\",\"reused\":true}",
+  "09:19:27 step=hydrate {\"reloaded\":true}",
+  "09:19:27 复用既有草稿 2130214841172574208：跳过装稿，直接逐字核对",
+  "09:19:27 step=load {\"draftId\":\"2130214841172574208\",\"reused\":true,\"skipped\":true}",
+  "09:19:27 step=verify {\"expected\":51,\"actual\":40,\"missing\":0,\"mismatched\":0,\"title_ok\":true,\"cover_ok\":true,\"observed_imgs\":4,\"expected_inline\":4}",
+  "09:19:30 step=publish {\"postId\":\"2130230802030154062\",\"postUrl\":\"https://x.com/ymtuanlive/status/2130230802030154062\"}",
+  "09:19:33 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}",
+  "09:19:33 step=ledger {\"fact\":\"D-20261208-0002\",\"carrier\":\"x-article-publish-shell\"}"
+ ]
+}
