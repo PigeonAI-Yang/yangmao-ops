@@ -100,22 +100,185 @@ pub struct Request {
 }
 
 fn item_ok(x: &Item) -> ApiResult<()> {
+    // 结构性校验只保留 request_key——长度上限等字段级约束全部由
+    // validate_contract 按冻结 schema 执行（与返回给前端的元数据同一常量），
+    // 不再维护第二套会漂移的数字。
     if x.request_key.trim().is_empty()
         || x.request_key.len() > 120
         || !x.request_key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        || x.title.trim().is_empty()
-        || x.title.chars().count() > 200
-        || x.direction.chars().count() > 500
-        || x.materials.len() > 30
-        || x.materials.iter().any(|m| m.len() > 64)
-        || x.format.chars().count() > 40
-        || x.priority.chars().count() > 20
-        || x.section.chars().count() > 40
-        || x.carrier.chars().count() > 80
     {
-        return Err(invalid(StatusCode::BAD_REQUEST, "清单行字段无效"));
+        return Err(invalid(StatusCode::BAD_REQUEST, "清单行 request_key 无效"));
+    }
+    Ok(())
+}
+
+// —— 字段类型契约（field_schema） ——
+// 与前端工作台清单页共享同一份形状（CTO 12-07 冻结，UI 侧 FALLBACK_SCHEMA
+// 逐字同值）：GET 顶层携带 field_schema，前端拿到后停用本地回退表。
+// version 用于将来 schema 演进的双写/迁移协调；version 1 枚举集合即冻结表。
+// 枚举值是数据模型，不做运行时任务参数——改枚举等于改数据契约，必须走
+// 代码评审（与 UI 侧冻结裁决一致），因此集中在此常量而不进 ops 参数表。
+const SCHEMA_VERSION: i64 = 1;
+const PRIORITY_VALUES: [&str; 4] = ["P0", "P1", "P2", "-"];
+const FORMAT_VALUES: [&str; 3] = ["短帖", "日报", "长文"];
+const SECTION_VALUES: [&str; 3] = ["X", "日报", "网站"];
+// 冻结契约的长度/条数上限。元数据与写入校验共用同一组常量，
+// 改数字只改这里（CTO 12-07 裁定：direction 元数据与校验必须同源）。
+const TITLE_MAX_LEN: usize = 200;
+const DIRECTION_MAX_LEN: usize = 2000;
+const MATERIALS_MAX_ITEMS: usize = 20;
+const GATE_MAX_LEN: usize = 500;
+
+fn enum_options(values: &[&str]) -> Value {
+    Value::Array(
+        values
+            .iter()
+            .map(|v| json!({"value": v, "label": v}))
+            .collect(),
+    )
+}
+
+// 服务端返回的 field_schema。布局键的 width_weight/min_width_px/mobile_span
+// 与前端 LAYOUT_DEFAULTS 同名同值回填（前端注释写明服务端落地后同名回填）。
+pub(crate) fn field_schema() -> Value {
+    let layout = |ww: f64, mw: i64, ms: i64| json!({"width_weight": ww, "min_width_px": mw, "mobile_span": ms});
+    json!({
+        "version": SCHEMA_VERSION,
+        "fields": [
+            {"key":"priority","type":"enum","editable":true,"required":true,
+             "options":enum_options(&PRIORITY_VALUES),"layout":layout(5.5,52,1)},
+            {"key":"format","type":"enum","editable":true,"required":true,
+             "options":enum_options(&FORMAT_VALUES),"layout":layout(6.0,56,1)},
+            {"key":"section","type":"enum","editable":true,"required":true,
+             "options":enum_options(&SECTION_VALUES),"layout":layout(4.5,48,1)},
+            {"key":"carrier","type":"enum","editable":true,"required":true,
+             "options":enum_options(&SECTION_VALUES),"layout":layout(4.5,48,1)},
+            {"key":"title","type":"text","editable":true,"required":true,
+             "max_length":TITLE_MAX_LEN,"layout":layout(13.0,110,2)},
+            {"key":"direction","type":"text","editable":true,"required":false,
+             "max_length":DIRECTION_MAX_LEN,"layout":layout(12.0,100,2)},
+            {"key":"materials","type":"materials","editable":true,"required":false,
+             "max_items":MATERIALS_MAX_ITEMS,"pattern":"^[CP]-\\d{8}-\\d{2,3}$","layout":layout(8.5,84,2)},
+            {"key":"gate","type":"text","editable":true,"required":false,
+             "max_length":GATE_MAX_LEN,"layout":layout(7.0,72,2)},
+        ]
+    })
+}
+
+// 枚举写入校验（站长口径的对偶：闸门拦流程，契约拦脏值）。
+// 规则（CTO 验收口径"旧值兼容"）：
+//  - 新值在枚举集合内：放行；
+//  - 新值不在集合内、但与该行当前版本的存量值逐字相同：放行——存量历史
+//    值（如实测 format=日报口播、carrier=视频 各一行）不因此锁死，其他
+//    字段仍可编辑保存，UI 侧按 invalid 原样展示；
+//  - 其余一律 400 拒绝：新行不得写入非法枚举，编辑也不得把合法值改成
+//    非法值或引入新的非法值。
+fn enum_check(field: &str, new: &str, legacy: Option<&str>) -> ApiResult<()> {
+    let allowed: &[&str] = match field {
+        "priority" => &PRIORITY_VALUES,
+        "format" => &FORMAT_VALUES,
+        "section" | "carrier" => &SECTION_VALUES,
+        _ => return Ok(()),
+    };
+    if allowed.iter().any(|v| *v == new) {
+        return Ok(());
+    }
+    if legacy == Some(new) {
+        return Ok(());
+    }
+    Err(invalid(
+        StatusCode::BAD_REQUEST,
+        &format!(
+            "enum_invalid:{}不在枚举集合内（{}={}）",
+            field, field, new
+        ),
+    ))
+}
+
+// ASCII 卡号形状 ^[CP]-\d{8}-\d{2,3}$ 的手写等价校验（不引 regex 依赖）：
+// C/P 开头 + 连字符 + 8 位数字 + 连字符 + 2~3 位数字，总长 13~14。
+fn card_key_shape(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 13 && b.len() != 14 {
+        return false;
+    }
+    if !(b[0] == b'C' || b[0] == b'P') || b[1] != b'-' || b[10] != b'-' {
+        return false;
+    }
+    b[2..10].iter().all(|c| c.is_ascii_digit()) && b[11..].iter().all(|c| c.is_ascii_digit())
+}
+
+// 冻结契约写入校验（CTO 12-07 裁定：写入校验与公布元数据同一份）。
+// 祖父豁免通则：存量行某字段当前版本的值与提交值逐字相同（materials 为
+// 数组逐项相同）时，该字段不做契约校验——存量历史值不重写、不锁死其他
+// 字段的编辑；一旦该字段被改动（含新行），新值必须满足全部契约。
+fn validate_enums(x: &Item, legacy_snap: Option<&Value>) -> ApiResult<()> {
+    for field in ["priority", "format", "section", "carrier"] {
+        let new = match field {
+            "priority" => x.priority.as_str(),
+            "format" => x.format.as_str(),
+            "section" => x.section.as_str(),
+            _ => x.carrier.as_str(),
+        };
+        let legacy = legacy_snap.and_then(|s| s[field].as_str());
+        enum_check(field, new, legacy)?;
+    }
+    // title：required + max 200。空标题只在存量同值时豁免。
+    let legacy_title = legacy_snap.and_then(|s| s["title"].as_str());
+    if legacy_title != Some(x.title.as_str()) {
+        if x.title.trim().is_empty() {
+            return Err(invalid(StatusCode::BAD_REQUEST, "title_required:标题不能为空"));
+        }
+        if x.title.chars().count() > TITLE_MAX_LEN {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                &format!("title_too_long:标题超过{}字", TITLE_MAX_LEN),
+            ));
+        }
+    }
+    // direction：max 2000（与元数据同一常量）。
+    let legacy_direction = legacy_snap.and_then(|s| s["direction"].as_str());
+    if legacy_direction != Some(x.direction.as_str())
+        && x.direction.chars().count() > DIRECTION_MAX_LEN
+    {
+        return Err(invalid(
+            StatusCode::BAD_REQUEST,
+            &format!("direction_too_long:内容方向超过{}字", DIRECTION_MAX_LEN),
+        ));
+    }
+    // materials：最多 20 项，逐项满足卡号形状。数组与存量逐项相同时豁免。
+    let legacy_materials: Option<Vec<String>> = legacy_snap.and_then(|s| {
+        s["materials"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+    });
+    let materials_unchanged = legacy_materials.as_deref() == Some(x.materials.as_slice());
+    if !materials_unchanged {
+        if x.materials.len() > MATERIALS_MAX_ITEMS {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                &format!("materials_too_many:素材卡超过{}项", MATERIALS_MAX_ITEMS),
+            ));
+        }
+        if let Some(bad) = x.materials.iter().find(|m| !card_key_shape(m)) {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                &format!("material_shape:素材卡编号不符合形状（{}）", bad),
+            ));
+        }
+    }
+    // gate：max 500。
+    let gate = x.gate.as_deref().unwrap_or("");
+    let legacy_gate = legacy_snap.and_then(|s| s["gate"].as_str()).unwrap_or("");
+    if legacy_gate != gate && gate.chars().count() > GATE_MAX_LEN {
+        return Err(invalid(
+            StatusCode::BAD_REQUEST,
+            &format!("gate_too_long:核验门禁超过{}字", GATE_MAX_LEN),
+        ));
     }
     Ok(())
 }
@@ -260,6 +423,20 @@ pub async fn save(
         item_ok(x)?;
     }
     let mut c = connection(&app.db).map_err(anyhow::Error::from)?;
+    // 采集收口硬闸（站长 12-07 指令）：当日采集未在工作台确认收口前，
+    // 清单一律写不进。fail-closed：闸门读失败同样按拦截处理。
+    // 历史日（applies_from 之前）不受约束，收口确认后闸自动解除。
+    let verdict = crate::intake_closeout::evaluate(&c, &day).map_err(anyhow::Error::from)?;
+    if verdict.blocked {
+        let reason = verdict.detail["reason"]
+            .as_str()
+            .unwrap_or("当日采集未确认收口，清单写入被拦截");
+        let code = verdict.detail["reason_code"].as_str().unwrap_or("intake_not_closed");
+        return Err(invalid(
+            StatusCode::CONFLICT,
+            &format!("{code}：{reason}"),
+        ));
+    }
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(anyhow::Error::from)?;
@@ -291,6 +468,10 @@ pub async fn save(
                 result.push(json!({"plan_item_id":pid,"plan_item_version":current,"request_key":x.request_key,"event":"idempotent_replay"}));
                 continue;
             }
+            let legacy_snap = current_snap
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            validate_enums(x, legacy_snap.as_ref())?;
             // 编辑必须带基线版本：不知道服务端当前版本的写入一律按
             // 陈旧处理，避免两个填单人互相覆盖编排。
             let base = req
@@ -310,6 +491,7 @@ pub async fn save(
             };
             (pid, current + 1, event)
         } else {
+            validate_enums(x, None)?;
             let event = if x.withdrawn { "withdraw" } else { "create" };
             (new_id(&tx)?, 1, event)
         };
@@ -694,6 +876,7 @@ pub async fn read(
     Ok(Json(json!({
         "day": day, "items": page_rows, "quotas": quotas,
         "page": {"offset": offset, "limit": limit, "total": total},
+        "field_schema": field_schema(),
         "read_only": true,
     })))
 }
@@ -738,3 +921,163 @@ pub async fn history(
     }
     Ok(Json(json!({"day":day,"history":rows})))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_item(priority: &str, format: &str) -> Item {
+        Item {
+            request_key: "rk-1".to_owned(),
+            priority: priority.to_owned(),
+            format: format.to_owned(),
+            section: "X".to_owned(),
+            title: "t".to_owned(),
+            direction: String::new(),
+            materials: vec![],
+            carrier: "X".to_owned(),
+            gate: None,
+            withdrawn: false,
+            superseded_by: None,
+        }
+    }
+
+    #[test]
+    fn schema_shape_matches_frozen_contract() {
+        let s = field_schema();
+        assert_eq!(s["version"], 1);
+        let fields = s["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 8);
+        let keys: Vec<&str> = fields.iter().map(|f| f["key"].as_str().unwrap()).collect();
+        assert_eq!(
+            keys,
+            ["priority", "format", "section", "carrier", "title", "direction", "materials", "gate"]
+        );
+        let prio = &fields[0];
+        let values: Vec<&str> = prio["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, ["P0", "P1", "P2", "-"]);
+        let mats = fields.iter().find(|f| f["key"] == "materials").unwrap();
+        assert_eq!(mats["pattern"], "^[CP]-\\d{8}-\\d{2,3}$");
+        assert_eq!(mats["max_items"], 20);
+        let dir = fields.iter().find(|f| f["key"] == "direction").unwrap();
+        assert_eq!(dir["max_length"], 2000);
+        // 布局键同名同值回填（前端 LAYOUT_DEFAULTS）
+        assert_eq!(prio["layout"]["width_weight"], 5.5);
+        assert_eq!(prio["layout"]["mobile_span"], 1);
+        let title = fields.iter().find(|f| f["key"] == "title").unwrap();
+        assert_eq!(title["layout"]["mobile_span"], 2);
+    }
+
+    #[test]
+    fn enum_values_accepted() {
+        let x = fixture_item("P1", "短帖");
+        assert!(validate_enums(&x, None).is_ok());
+    }
+
+    #[test]
+    fn enum_invalid_rejected_for_new_row() {
+        let x = fixture_item("P9", "短帖");
+        assert!(validate_enums(&x, None).is_err());
+        let y = fixture_item("P0", "日报口播");
+        assert!(validate_enums(&y, None).is_err());
+    }
+
+    #[test]
+    fn legacy_value_grandfathered_when_unchanged() {
+        let x = fixture_item("P0", "日报口播");
+        let legacy = serde_json::json!({"format":"日报口播","priority":"P0","section":"X","carrier":"X"});
+        assert!(validate_enums(&x, Some(&legacy)).is_ok());
+    }
+
+    #[test]
+    fn legacy_value_rejected_when_changed_to_invalid() {
+        let x = fixture_item("P0", "乱写");
+        let legacy = serde_json::json!({"format":"日报口播"});
+        assert!(validate_enums(&x, Some(&legacy)).is_err());
+    }
+
+    #[test]
+    fn legacy_value_correctable_to_valid() {
+        let x = fixture_item("P0", "日报");
+        let legacy = serde_json::json!({"format":"日报口播"});
+        assert!(validate_enums(&x, Some(&legacy)).is_ok());
+    }
+
+    fn fixture_full(x: &mut Item) {
+        x.materials = vec!["C-20261207-01".to_owned()];
+        x.direction = "方向".to_owned();
+        x.gate = Some("门禁".to_owned());
+    }
+
+    #[test]
+    fn direction_boundary_2000_passes_2001_rejected() {
+        let mut x = fixture_item("P0", "短帖");
+        fixture_full(&mut x);
+        x.direction = "方".repeat(2000);
+        assert!(validate_enums(&x, None).is_ok());
+        x.direction = "方".repeat(2001);
+        assert!(validate_enums(&x, None).is_err());
+    }
+
+    #[test]
+    fn materials_boundary_20_passes_21_rejected() {
+        let mut x = fixture_item("P0", "短帖");
+        x.materials = (1..=20).map(|i| format!("C-20261207-{:03}", i)).collect();
+        assert!(validate_enums(&x, None).is_ok());
+        x.materials = (1..=21).map(|i| format!("C-20261207-{:03}", i)).collect();
+        assert!(validate_enums(&x, None).is_err());
+    }
+
+    #[test]
+    fn materials_bad_card_shape_rejected() {
+        let mut x = fixture_item("P0", "短帖");
+        x.materials = vec!["X-20261207-001".to_owned()];
+        assert!(validate_enums(&x, None).is_err());
+        x.materials = vec!["C-2026127-001".to_owned()]; // 7 位日期
+        assert!(validate_enums(&x, None).is_err());
+        x.materials = vec!["P-20261205-01".to_owned()]; // 两位尾号合法
+        assert!(validate_enums(&x, None).is_ok());
+        x.materials = vec!["P-20261205-0123".to_owned()]; // 四位尾号非法
+        assert!(validate_enums(&x, None).is_err());
+        x.materials = vec!["资料员手输备注".to_owned()];
+        assert!(validate_enums(&x, None).is_err());
+    }
+
+    #[test]
+    fn legacy_unchanged_materials_exempt() {
+        let mut x = fixture_item("P0", "短帖");
+        x.materials = vec!["不符合形状的历史卡".to_owned()];
+        let legacy = serde_json::json!({"materials":["不符合形状的历史卡"]});
+        assert!(validate_enums(&x, Some(&legacy)).is_ok());
+        // 数组改一项即失去豁免
+        let legacy2 = serde_json::json!({"materials":["不符合形状的历史卡","C-20261207-001"]});
+        assert!(validate_enums(&x, Some(&legacy2)).is_err());
+    }
+
+    #[test]
+    fn gate_boundary_500_passes_501_rejected() {
+        let mut x = fixture_item("P0", "短帖");
+        fixture_full(&mut x);
+        x.gate = Some("门".repeat(500));
+        assert!(validate_enums(&x, None).is_ok());
+        x.gate = Some("门".repeat(501));
+        assert!(validate_enums(&x, None).is_err());
+    }
+
+    #[test]
+    fn card_key_shape_exact() {
+        assert!(card_key_shape("C-20261207-01"));
+        assert!(card_key_shape("P-20261205-123"));
+        assert!(!card_key_shape("C-20261207-1"));
+        assert!(!card_key_shape("C-20261207-0123"));
+        assert!(!card_key_shape(""));
+        assert!(!card_key_shape("c-20261207-01"));
+        assert!(!card_key_shape("C-2026120a-01"));
+    }
+}
+
