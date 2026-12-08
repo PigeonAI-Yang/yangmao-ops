@@ -373,14 +373,20 @@ impl Window {
             catchup,
         })
     }
-    fn check_due(&self, day: &str) -> ApiResult<()> {
-        let now = Utc::now();
+    fn check_due(&self, day: &str, now: DateTime<Utc>, article_booking: bool) -> ApiResult<()> {
         if self.due.offset().local_minus_utc() != 28800
             || self.due.format("%Y-%m-%d").to_string().as_str() < day
             || self.due <= now
-            || self.due > now + Duration::hours(4)
         {
-            return Err(no("到期时刻须为本业务日内未来四小时的北京时间"));
+            return Err(no("排期须使用北京时间，晚于现在且不早于稿件业务日"));
+        }
+        if article_booking {
+            let today = now.with_timezone(self.due.offset()).date_naive();
+            if (self.due.date_naive() - today).num_days() > 1 {
+                return Err(no("X 文章只可预约北京时间今天或明天的档期"));
+            }
+        } else if self.due > now + Duration::hours(4) {
+            return Err(no("到期时刻须为未来四小时内的北京时间"));
         }
         Ok(())
     }
@@ -395,6 +401,27 @@ impl Window {
                 params![task,closes.to_rfc3339(),self.catchup.map(|v|v.to_rfc3339()),self.catchup.is_some().then(now)]).map_err(sql)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod article_booking_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_can_book_tomorrow_in_beijing_but_not_the_day_after() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T16:15:00Z").unwrap().to_utc();
+        let check = |due: &str, article| {
+            let window = Window { due: DateTime::parse_from_rfc3339(due).unwrap(), closes: None, catchup: None };
+            window.check_due("2026-12-06", now, article).is_ok()
+        };
+        assert!(check("2026-12-07T09:00:00+08:00", true));
+        assert!(check("2026-12-08T21:00:00+08:00", true));
+        assert!(!check("2026-12-09T00:00:00+08:00", true));
+        assert!(!check("2026-12-07T00:15:00+08:00", true));
+        assert!(!check("2026-12-08T09:00:00Z", true));
+        assert!(check("2026-12-07T04:15:00+08:00", false));
+        assert!(!check("2026-12-07T04:15:01+08:00", false));
     }
 }
 
@@ -422,7 +449,7 @@ pub(crate) fn grant_article_browser(
         }
         return Err(no("原发布单已有排期，不能换稿或重复放行"));
     }
-    window.check_due(day)?;
+    window.check_due(day, Utc::now(), true)?;
     let other:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM manual_x_handoffs
         WHERE day=?1 AND fact=?2 AND channel='x_article' AND (planned_at IS NOT NULL OR post_id IS NOT NULL))",
         params![day,pack.fact],|r|r.get(0)).map_err(sql)?;
@@ -622,7 +649,7 @@ pub async fn apply(
                 }
                 return Err(no("原发布单已有到点记录，不能换稿或重复放行"));
             }
-            window.check_due(&day)?;
+            window.check_due(&day, Utc::now(), false)?;
             if !work_claimed(&tx, task, &day, &actor).map_err(sql)? {
                 return Err(no("只可由本单领取的发布岗放行"));
             }

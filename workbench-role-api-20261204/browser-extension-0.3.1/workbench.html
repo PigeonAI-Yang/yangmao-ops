@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>羊毛团工作台 · 短帖发布通道</title>
+<h1>短帖发布通道</h1>
+<p>任何审核通过、获得放行排期的短帖，由扩展在日常浏览器发出：逐字输入、传图、提交、回读核对。已放行不等于入队，入队不等于提交，提交不等于证实。</p>
+<p id="connection" role="status">等待日常浏览器的工作台扩展。</p>
+<p id="pairing" role="status"></p>
+<button id="pair-extension" type="button" hidden>为本机自动接单配对扩展</button>
+<button id="reload-extension" type="button" disabled>重新加载扩展</button>
+<p id="result" role="status"></p>
+<h2>隔离输入验证</h2>
+<p>新开一个撰写框，用与正式办理相同的输入管线逐字输入，每字校验净增长；结束后清空草稿并关闭，不接触队列，绝不发送。失败时标签保留供核对。</p>
+<form id="probe-form">
+<input id="probe-text" type="text" maxlength="200" aria-label="验证文本" placeholder="输入 1–200 字验证文本">
+<button id="probe-run" type="submit" disabled>运行输入验证</button>
+</form>
+<pre id="probe-result"></pre>
+<h2>可放行的短帖</h2>
+<div id="grantable"></div>
+<h2>办理单</h2>
+<button id="refresh" type="button">刷新</button>
+<div id="jobs"></div>
+<button id="more-terminal" type="button" hidden>翻看更早终态</button>
+<script src="/browser-extension/workbench.js" defer></script>
+</html>

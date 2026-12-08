@@ -306,6 +306,7 @@ pub(crate) enum Command {
         revision: i64,
         fingerprint: String,
         confirmed: bool,
+        after_baseline_change: Option<String>,
     },
     BeginCreate {
         operation: String,
@@ -543,12 +544,13 @@ pub(crate) fn apply_transport(
             revision,
             fingerprint,
             confirmed,
+            after_baseline_change,
         } => {
             let pack = article_delivery::package(&tx, day, id, actor)?;
             if !confirmed || pack.revision != revision || pack.fingerprint != fingerprint {
                 return Err(no("请在原单确认当前审定稿的建稿动作"));
             }
-            packet = creation::plan(&tx, day, id, actor, &pack)?;
+            packet = creation::plan(&tx, day, id, actor, &pack, after_baseline_change.as_deref())?;
         }
         Command::BeginCreate {
             operation,

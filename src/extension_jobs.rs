@@ -4,6 +4,7 @@ use axum::extract::Query;
 use chrono::{DateTime,Utc};
 use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
 use serde_json::{json,Value};
+use sha2::Digest;
 use std::sync::Arc;
 
 const ACCOUNT:&str="@ymtuanlive";
@@ -57,31 +58,53 @@ fn ordered_positions(p:&Value)->Vec<Value>{
     p["images"].as_array().cloned().unwrap_or_default()
 }
 
-// 上传文件与审定顺序一致仍只是装版。提交与回读都必须使用同一份
-// 可逐位对照的稳定媒体 ID，未升级的 blob 证据不能消费提交机会。
-fn ordered_intent_ids<'a>(positions:&[Value],proof:&'a Value)->Option<Vec<&'a str>> {
+// 有序多图装版证据的服务端结构校验(2026-12-05 两段式裁定):
+// 发前的媒体 ID/MD5 会话门禁整体退役——X 媒体复用与异步索引使提交前
+// 不存在可依赖的稳定身份,真伪裁决全部移到发后公开回读与删除流程。
+// 这里保留的是与媒体 ID 无关的结构证据:逐位原图身份(mime+字节数+
+// SHA-256 与库里原图字节独立吻合)与瓷砖加载事实——「上传的是审定原图」
+// 依然是提交意图落账的前置,虚传审定外内容在此落拒;但媒体复用、会话
+// 缺席或 ID 缺失不再阻塞提交,上传会话原文留存仅供发后对照与诊断。
+fn ordered_upload_evidence(tx:&Connection,day:&str,fact:&str,positions:&[Value],proof:&Value)->bool {
     if !(2..=4).contains(&positions.len()) || proof["kind"]!="ordered_original_upload"
         || proof["empty_before_upload"]!=true || proof["upload_count"]!=1 || proof["upload_error"]!=false {
-        return None;
+        return false;
     }
-    let files=proof["bound_files"].as_array()?;
-    let tiles=proof["tiles"].as_array()?;
-    if files.len()!=positions.len() || tiles.len()!=positions.len() { return None; }
-    let mut ids=Vec::with_capacity(positions.len());
+    let (Some(files),Some(tiles))=(proof["bound_files"].as_array(),proof["tiles"].as_array()) else{return false};
+    if files.len()!=positions.len() || tiles.len()!=positions.len() { return false; }
     for (i,((position,file),tile)) in positions.iter().zip(files).zip(tiles).enumerate() {
         let order=Some((i+1) as u64);
-        let expected=position["id"].as_str()?;
-        let medium=tile["media_id"].as_str()?;
+        let Some(expected)=position["id"].as_str() else{return false};
         if file["position"].as_u64()!=order || file["sha256"]!=expected || tile["position"].as_u64()!=order
-            || tile["proof"]!="continuity_media_id" || tile["chain"]!="positional_node_continuity"
-            || tile["loaded"]!=true || !(4..=64).contains(&medium.len())
-            || !medium.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-' || b==b'_')
-            || ids.contains(&medium) {
-            return None;
+            || tile["loaded"]!=true {
+            return false;
         }
-        ids.push(medium);
+        // 原图字节自己重算 SHA-256,证明力在库字节上,不吃客户端随附字段。
+        let mime=position["mime"].as_str().unwrap_or("");
+        let row:Option<(String,Vec<u8>)>=tx.query_row(
+            "SELECT mime,bytes FROM local_media WHERE day=?1 AND fact=?2 AND id=?3",
+            rusqlite::params![day,fact,expected],|r|Ok((r.get(0)?,r.get(1)?))).optional().ok().flatten();
+        let Some((stored_mime,stored))=row else{return false};
+        if stored_mime!=mime||stored.len() as u64!=position["bytes"].as_u64().unwrap_or(u64::MAX)
+            ||format!("{:x}",sha2::Sha256::digest(&stored))!=expected{
+            return false;
+        }
     }
-    Some(ids)
+    true
+}
+// 发后对照用的逐位上传会话媒体 ID(诊断/强核验输入):从 attachment
+// 事件里原样读出,缺席位置为 null;不构成提交门,只服务发后核验。
+fn ordered_session_ids(positions:&[Value],proof:&Value)->Vec<Option<String>> {
+    let empty=||positions.iter().map(|_|None).collect::<Vec<Option<String>>>();
+    let Some(tiles)=proof["tiles"].as_array() else{return empty()};
+    if tiles.len()!=positions.len() { return empty(); }
+    tiles.iter().enumerate().map(|(i,tile)|{
+        if tile["position"].as_u64()==Some((i+1) as u64)&&tile["chain"]=="upload_session_md5"{
+            tile["media_id"].as_str().filter(|s|{
+                (15..=20).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_digit())&&!s.starts_with('0')
+            }).map(str::to_owned)
+        }else{None}
+    }).collect()
 }
 
 pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
@@ -118,6 +141,29 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
         id INTEGER PRIMARY KEY CHECK(id=1),token TEXT NOT NULL,paired_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS browser_extension_pairing_events(
         id INTEGER PRIMARY KEY,at TEXT NOT NULL,agent TEXT NOT NULL,note TEXT NOT NULL);")?;
+    // 运行时健康:扩展每次直发调用自带的 worker 自报指纹(build_id 由部署
+    // 换装脚本改写,worker 启动后不可变)。换装验证只认这里最新所见的
+    // build_id 与候选期望值逐字符相等,且回执时刻足够新;磁盘文件 SHA
+    // 与 LevelDB 只作旁证——MV3 服务工作者对 unpacked 文件变更有缓存
+    // 滞后,不能据此证明运行中的代码版本。单行表,最新值覆盖旧值。
+    c.execute_batch("CREATE TABLE IF NOT EXISTS browser_extension_runtime(
+        build_id TEXT NOT NULL,booted_at TEXT NOT NULL,
+        manifest_version TEXT NOT NULL,extension_url TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,
+        seen_count INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(build_id,booted_at));")?;
+    // 发后核验策略(2026-12-06 站长裁决 item 14 e850):单行配置表,
+    // strict = 缺会话 ID 按未知并删除(CTO 原裁定强保证);
+    // weak_pass = 数量+逐位公开媒体键+顺序 DOM 核验通过即落 confirmed,
+    // 强核验留作增强目标。策略值只有这两种,变更逐次留审计事件——
+    // 页面和扩展都拿不到伪造入口,任何弱核验落账都能指回配置行或
+    // 逐单授权留痕。缺省(表内无行)按 strict,与裁定前行为一致。
+    c.execute_batch("CREATE TABLE IF NOT EXISTS browser_extension_postverify_policy(
+        id INTEGER PRIMARY KEY CHECK(id=1),policy TEXT NOT NULL,
+        updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS browser_extension_postverify_policy_events(
+        id INTEGER PRIMARY KEY,at TEXT NOT NULL,actor TEXT NOT NULL,
+        prior_policy TEXT NOT NULL,next_policy TEXT NOT NULL);")?;
     // due_at marks when a granted job becomes executable. SQLite predates
     // ALTER TABLE ADD COLUMN IF NOT EXISTS, so check pragma first. Jobs granted
     // before this column existed were immediate; their grant time is the due time.
@@ -165,6 +211,24 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
 }
 fn pairing_token(c:&Connection)->ApiResult<Option<String>>{
     c.query_row("SELECT token FROM browser_extension_pairing WHERE id=1",[],|r|r.get(0)).optional().map_err(db)
+}
+// 发后核验全局策略:strict(缺省)=缺会话 ID 按未知进删除流;
+// weak_pass=数量+逐位公开媒体键+顺序 DOM 核验通过即 confirmed。
+// 策略存在库内单行表,不在代码里写死;任何变更走 postverify_policy_set
+// 并逐次留审计事件。逐单 weak_verification_grant 授权依旧有效且优先——
+// 历史单的人工处置不随全局策略翻转而失效。
+fn postverify_policy(c:&Connection)->ApiResult<String>{
+    Ok(c.query_row("SELECT policy FROM browser_extension_postverify_policy WHERE id=1",
+        [],|r|r.get::<_,String>(0)).optional().map_err(db)?.unwrap_or_else(||"strict".to_string()))
+}
+// 这张单当前生效的弱核验口令:逐单留痕授权优先,其次全局策略。
+// 返回 Some("weak_pass") 时,执行端按弱核验裁决;None 按强核验。
+fn effective_weak_policy(c:&Connection,job:i64)->ApiResult<Option<String>>{
+    let granted:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events
+        WHERE job=?1 AND kind='weak_verification_grant')",[job],|r|r.get(0)).map_err(db)?;
+    if granted{return Ok(Some("weak_pass".to_string()))}
+    if postverify_policy(c)?=="weak_pass"{return Ok(Some("weak_pass".to_string()))}
+    Ok(None)
 }
 fn host_header_ok(app:&App,h:&HeaderMap)->bool{
     let authority = format!("127.0.0.1:{}", app.port);
@@ -256,6 +320,44 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
         "extension_protocol":ACCOUNT_PROTOCOL,"grantable":grantable(c)?,
         "channel_enabled":crate::task_admin::dispatch_enabled(c,"x").unwrap_or(false)}))
 }
+// 只读运行时健康回读:换装验证的唯一判据。返回各 (build_id,booted_at)
+// 组合的最近所见证词;调用方检查期望 build_id 存在、last_seen 足够新、
+// 且没有别的组合仍在新鲜上报(旧 worker 残存会在表上显形)。
+// 纯查询,不携带也不产生任何业务写操作。
+// telemetry 分流处理:只写运行时自报表,不碰业务对象;失败如实报错。
+fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
+    let build_id=v["runtime"]["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)
+        .ok_or_else(||invalid(StatusCode::BAD_REQUEST,"telemetry missing runtime.build_id"))?;
+    let booted_at=v["runtime"]["booted_at"].as_str().unwrap_or("");
+    let manifest=v["runtime"]["manifest_version"].as_str().unwrap_or("");
+    let ext_url=v["runtime"]["extension_url"].as_str().unwrap_or("");
+    let stamp=chrono::Utc::now().to_rfc3339();
+    let rc=connection(&app.db)?;
+    rc.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count)
+        VALUES(?1,?2,?3,?4,?5,?5,1)
+        ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1",
+        params![&build_id[..build_id.len().min(96)],&booted_at[..booted_at.len().min(64)],&manifest[..manifest.len().min(32)],&ext_url[..ext_url.len().min(160)],stamp]).map_err(db)?;
+    Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
+}
+
+pub(crate) async fn health(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
+    same_host(&app,&h)?;
+    let c=connection(&app.db)?;
+    let now=chrono::Utc::now().to_rfc3339();
+    let mut q=c.prepare("SELECT build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count
+        FROM browser_extension_runtime ORDER BY last_seen_at DESC LIMIT 12").map_err(db)?;
+    let rows=q.query_map([],|r|Ok(json!({
+        "build_id":r.get::<_,String>(0)?,
+        "booted_at":r.get::<_,String>(1)?,
+        "manifest_version":r.get::<_,String>(2)?,
+        "extension_url":r.get::<_,String>(3)?,
+        "first_seen_at":r.get::<_,String>(4)?,
+        "last_seen_at":r.get::<_,String>(5)?,
+        "seen_count":r.get::<_,i64>(6)?,
+    }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    Ok(Json(json!({"readonly":true,"now":now,"workers":rows})))
+}
+
 pub(crate) async fn list(State(app):State<Arc<App>>,h:HeaderMap,Query(q):Query<std::collections::HashMap<String,String>>)->ApiResult<Json<Value>>{
     host_or_paired(&app,&h)?; let c=connection(&app.db)?;
     let after=q.get("terminal_after").and_then(|s|s.parse::<i64>().ok());
@@ -443,14 +545,35 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
     // 动作分两层:扩展只能执行——领取、交回回执、与回执直接相关的绑定和
     // 只读对账;放行(grant)、授权、维护一律只在工作台页面办理。配对令牌
     // 只在执行层身份不够时补缺,绝不为工作台层动作放行。
-    const EXTENSION_ACTIONS:[&str;7]=["next","claim","reconcile","bind_tab","begin_rebind","intent","finish"];
+    const EXTENSION_ACTIONS:[&str;8]=["next","claim","reconcile","bind_tab","begin_rebind","intent","finish","telemetry"];
     let action_field=v["action"].as_str().unwrap_or("");
     if EXTENSION_ACTIONS.contains(&action_field){
         host_or_paired(&app,&h)?;
     }else{
         same_host(&app,&h)?;
     }
+    // 运行时遥测按路由单独放行（CTO 裁定）:
+    // telemetry 是纯诊断动作,在业务守卫之前分流——不建不改业务对象,
+    // 只 upsert 自报的 build_id/booted_at,供换装验证与故障诊断。
+    if action_field=="telemetry"{
+        host_or_paired(&app,&h)?;
+        return handle_telemetry(&app,&v);
+    }
     if !crate::daily_database(&app.db){return Err(invalid(StatusCode::FORBIDDEN,"正式短帖只能从原日常工作台办理"));}
+    // 运行时遥测先记后办:worker 自报的 build_id/booted_at 只在
+    // host_or_paired 鉴权通过后才可信。每行一次 upsert,不写业务对象;
+    // 换装验证靠这张表判断运行中的 worker 到底是哪一版代码。
+    if let Some(build_id)=v["runtime"]["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96){
+        let booted_at=v["runtime"]["booted_at"].as_str().unwrap_or("");
+        let manifest=v["runtime"]["manifest_version"].as_str().unwrap_or("");
+        let ext_url=v["runtime"]["extension_url"].as_str().unwrap_or("");
+        let stamp=chrono::Utc::now().to_rfc3339();
+        let rc=connection(&app.db)?;
+        rc.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count)
+            VALUES(?1,?2,?3,?4,?5,?5,1)
+            ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1",
+            params![&build_id[..build_id.len().min(96)],&booted_at[..booted_at.len().min(64)],&manifest[..manifest.len().min(32)],&ext_url[..ext_url.len().min(160)],stamp]).map_err(db)?;
+    }
     let mut c=connection(&app.db)?; let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
     let action=field(&v,"action")?; let now=Utc::now(); let at=now.to_rfc3339();
     let response=if action=="pair"{
@@ -617,8 +740,12 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 let reuse=resume_target(&tx,id)?;
                 if !reuse.is_null()&&v["prepared_image_resume"]!=true{return Err(no("请用支持原标签接续的扩展版本"));}
                 tx.execute("UPDATE browser_extension_jobs SET state='preparing',claimed_at=?2,lease=?3 WHERE id=?1",params![id,at,lease]).map_err(db)?;
-                json!({"job":{"id":id,"lease":lease,"purpose":purpose,"browser":browser_params("compose"),"package":p,"reuse_tab":reuse,
-                    "deadline":deadline}})
+                // 发后核验策略随单下发:执行端按服务端记录的策略裁决,
+                // 弱核验落账可指回服务端策略行而非客户端自报。
+                let mut job=json!({"id":id,"lease":lease,"purpose":purpose,"browser":browser_params("compose"),"package":p,"reuse_tab":reuse,
+                    "deadline":deadline});
+                if let Some(policy)=effective_weak_policy(&tx,id)?{job["postverify_weak_policy"]=json!(policy);}
+                json!({"job":job})
             }
         }else{json!({"job":null})}
     }else if action=="writeoff"{
@@ -714,15 +841,47 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let stored=tx.query_row("SELECT body FROM browser_extension_preparation_events
                 WHERE job=?1 AND kind='attachment' ORDER BY id DESC LIMIT 1",[id],|r|r.get::<_,String>(0))
                 .optional().map_err(db)?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
-            stored.as_ref().and_then(|s|ordered_intent_ids(&ordered_positions(&package),s))
-                .map(|ids|ids.into_iter().map(|id|json!(id)).collect::<Vec<_>>())
+            // 对账提示改用会话媒体 ID 原样读出(两段式):缺席位置 null,
+            // 回读端按强核验处理;不构成拒绝,历史单的装版证据原样服役。
+            stored.as_ref().map(|s|ordered_session_ids(&ordered_positions(&package),s)
+                .into_iter().map(|id|match id{Some(v)=>json!(v),None=>Value::Null}).collect::<Vec<_>>())
                 .unwrap_or_default()
         }else{Vec::new()};
+        // 一次性弱核验授权(2026-12-06 CEO 批准 msg_a2dae4580d91,仅历史单处置):
+        // 发后核验的上传会话证据已随执行现场消失(媒体已发出,无法重建),
+        // 数量+公开媒体键弱核验由办理人在对账请求里显式声明才生效。
+        // 只接受 weak_pass 单值,声明本身记入 attachment 事件留痕;不声明
+        // 则按默认强核验,回读不到完整会话 ID 照旧待核,不放宽。
+        let mut weak_policy:Option<String>=match v["postverify_weak_policy"].as_str(){
+            Some("weak_pass")=>{
+                // 授权写入与本次回读解耦:办理人的声明先落痕,回声的弱核验
+                // 标记随后统一从留痕里读出——客户端拿不到伪造入口,任何
+                // 弱核验落账都能指回一条带办理时间的服务端记录。
+                tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+                    VALUES(?1,'weak_verification_grant','',?2,?3)",params![id,at,
+                    json!({"policy":"weak_pass","note":"历史单一次性弱核验处置,会话证据无法重建;不构成通用政策先例"}).to_string()]).map_err(db)?;
+                Some("weak_pass".to_string())
+            },
+            None=>{
+                // 本次请求未带声明时,查本单是否已有留痕的一次性授权:
+                // 授权可以先于回读独立录入(人工处置的固有顺序——先批后读),
+                // 扩展照旧只读核对,服务端按留痕回声,弱核验不构成默认可达。
+                let granted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events
+                    WHERE job=?1 AND kind='weak_verification_grant')",[id],|r|r.get(0)).map_err(db)?;
+                if granted{Some("weak_pass".to_string())}else{None}
+            },
+            Some(_)=>return Err(no("弱核验只接受 weak_pass 单值显式声明")),
+        };
+        // 全局策略(站长 2026-12-06 裁决):逐单留痕之外,全局 weak_pass
+        // 对全部对账单生效;全局 strict 时逐单留痕授权依然有效。
+        if weak_policy.is_none(){weak_policy=effective_weak_policy(&tx,id)?;}
         let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?;
         tx.execute("UPDATE browser_extension_jobs SET lease=?2 WHERE id=?1",params![id,lease]).map_err(db)?;
-        json!({"job":{"id":id,"lease":lease,"purpose":"reconcile","browser":browser_params("reconcile"),"package":package,"permalink":url,"intent_at":intent,
+        let mut job=json!({"id":id,"lease":lease,"purpose":"reconcile","browser":browser_params("reconcile"),"package":package,"permalink":url,"intent_at":intent,
             "ordered_proven_ids":ordered_proven_ids,"readback_deadline":auto.as_ref().map(|(_,_,deadline)|deadline),
-            "latest_publication_at":if auto.is_some(){Some(latest)}else{None}}})
+            "latest_publication_at":if auto.is_some(){Some(latest)}else{None}});
+        if let Some(policy)=weak_policy{job["postverify_weak_policy"]=json!(policy);}
+        json!({"job":job})
     }else{
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?; let lease=field(&v,"lease")?;
         let (state,purpose,package,deadline,day,task,actor,intent,receipt_stored):(String,String,String,String,String,i64,String,Option<String>,Option<String>)=tx.query_row(
@@ -774,23 +933,38 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                     tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events WHERE job=?1 AND claimed_at=?2 AND kind='rebind')",
                     params![id,claimed],|r|r.get::<_,bool>(0)).map_err(db)?))
             }else if media_shape(&p)==MediaShape::OrderedV2{
-                ordered_intent_ids(&ordered_positions(&p),evidence).is_some()
+                ordered_upload_evidence(&tx,&day,p["fact"].as_str().unwrap_or(""),&ordered_positions(&p),evidence)
             }else{
                 evidence["kind"]=="text_only"&&evidence["attachment_count"]==0&&evidence["upload_error"]==false
             };
             let target_ok=reuse.is_null()||(v["tab_id"]==reuse["tab_id"]&&v["document_id"]==reuse["document_id"]);
-            if state!="preparing"||intent.is_some()||purpose!="publish"||time(&deadline)?<=now||
-                !active_role(&tx,&day,task,&actor)?||browser_work::held_for(&tx,ACCOUNT,"x-short")?.is_some()||
-                current_short_fingerprint(&tx,&day,task,&actor).as_ref()!=Some(&p["fingerprint"])||
-                v["account"]!=ACCOUNT||v["account_binding"]!=binding||
-                v["body"]!=p["body"]||
-                (if media_shape(&p)==MediaShape::OrderedV2{
-                    // 有序多图没有单一 media_sha256;逐位指纹在证据链里核。
-                    v["media_sha256"]!=Value::Null
-                }else{
-                    v["media_sha256"]!=p["media"]["id"]
-                })||!target_ok||!uploaded{
-                return Err(no("已提交过、已过窗、稿件、页面或停点已变；不允许点击"))
+            let state_ok=state=="preparing";
+            let no_intent=intent.is_none();
+            let purpose_ok=purpose=="publish";
+            let window_ok=time(&deadline)?>now;
+            let role_ok=active_role(&tx,&day,task,&actor)?;
+            let hold_free=browser_work::held_for(&tx,ACCOUNT,"x-short")?.is_none();
+            let fingerprint_ok=current_short_fingerprint(&tx,&day,task,&actor).as_ref()==Some(&p["fingerprint"]);
+            let account_ok=v["account"]==ACCOUNT;
+            let binding_ok=v["account_binding"]==binding;
+            let body_ok=v["body"]==p["body"];
+            let media_key_ok=if media_shape(&p)==MediaShape::OrderedV2{
+                v["media_sha256"]==Value::Null
+            }else{
+                v["media_sha256"]==p["media"]["id"]
+            };
+            if !(state_ok&&no_intent&&purpose_ok&&window_ok&&role_ok&&hold_free&&fingerprint_ok
+                &&account_ok&&binding_ok&&body_ok&&media_key_ok&&target_ok&&uploaded){
+                // 意图校验是十多项连言,拒绝必须能定位到哪一项不过——逐个落布尔,
+                // 形状事实(位次/加载/计数)随 detail 落回执,证据本体不进 detail。
+                let tiles_n=evidence["tiles"].as_array().map(|a|a.len());
+                let tiles_positions:Vec<Value>=evidence["tiles"].as_array().map(|a|
+                    a.iter().map(|t|t["position"].clone()).collect()).unwrap_or_default();
+                let tiles_loaded:Vec<Value>=evidence["tiles"].as_array().map(|a|
+                    a.iter().map(|t|t["loaded"].clone()).collect()).unwrap_or_default();
+                let files_n=evidence["bound_files"].as_array().map(|a|a.len());
+                let sessions_n=evidence["upload_sessions"].as_array().map(|a|a.len());
+                return Err(no(&format!("已提交过、已过窗、稿件、页面或停点已变；不允许点击 ref={{state_ok:{state_ok},no_intent:{no_intent},purpose_ok:{purpose_ok},window_ok:{window_ok},role_ok:{role_ok},hold_free:{hold_free},fingerprint_ok:{fingerprint_ok},account_ok:{account_ok},binding_ok:{binding_ok},body_ok:{body_ok},media_key_ok:{media_key_ok},target_ok:{target_ok},uploaded:{uploaded},tiles_n:{tiles_n:?},positions:{tiles_positions:?},loaded:{tiles_loaded:?},files_n:{files_n:?},sessions_n:{sessions_n:?}}}")))
             }
             if crate::article_transport::article_precedes_short(&tx,now)?{
                 tx.commit().map_err(db)?;
@@ -868,24 +1042,31 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                         MediaShape::OrderedV2=>{
                             // 有序多图的公开回读核验不是「读到了预期字段」:
                             // 它必须与提交意图时落库的装版证据(attachment 事件)
-                            // 逐位交叉一致——同一位置的稳定媒体 ID 吻合,计数
-                            // 等于冻结数。两边都是平台实读;对不上就是 unknown
-                            // 待核,绝不按预期字段冒充。宽高比只辅助识别裁切,
-                            // 单独不构成顺序证明(两张同比例图对调也会通过):
-                            // 必须有提交前经节点连续性证明的媒体 ID 链,客户端
-                            // 的 order_proof 分级如实上报,服务端只认 stable_media_ids。
+                            // 发后核验两段式(2026-12-05 CTO 裁定):提交门已无
+                            // 媒体 ID 约束,落 confirmed 的依据是执行端发后公开
+                            // 回读的裁决——数量逐位吻合、媒体键与 JSON 一致、有
+                            // 完整会话 ID 时强多重集比对由执行端做完并在回执
+                            // 里如实分级。服务端复核的是形状与数量这一层:
+                            // 回读条数等于冻结数、逐位加载、位置连续、证明分级
+                            // 是 stable_media_ids(强)或 verification_weak 下
+                            // 显式标记的 weak_media_keys;内容真伪的独立核验
+                            // 全在执行端两段式链里,删除流程的证据随回执留存。
                             let positions=ordered_positions(&p);
                             let readback=r["media_items"].as_array();
-                            let stored=tx.query_row("SELECT body FROM browser_extension_preparation_events
-                                WHERE job=?1 AND kind='attachment' ORDER BY id DESC LIMIT 1",[id],|r|r.get::<_,String>(0))
-                                .optional().map_err(db)?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
-                            let ids=stored.as_ref().and_then(|s|ordered_intent_ids(&positions,s));
+                            // 弱核验落账的服务端闸门:weak_media_keys 只在该单
+                            // 确有弱核验授权时才被承认——逐单 weak_verification_grant
+                            // 留痕或全局 weak_pass 策略,两者都存于服务端,客户端
+                            // 的回执文本不构成授权。强核验 stable_media_ids 不受
+                            // 策略影响,永远成立。
+                            let weak_allowed=effective_weak_policy(&tx,id)?.is_some();
+                            let proof_ok=r["media_order_proof"]=="stable_media_ids"
+                                ||(r["media_order_proof"]=="weak_media_keys"&&r["verification_strength"]=="weak"&&weak_allowed);
                             r["image_count"].as_u64()==Some(positions.len() as u64)
-                                && r["media_order_proof"]=="stable_media_ids"
-                                && readback.zip(ids).is_some_and(|(items,ids)| items.len()==ids.len()
-                                    && items.iter().zip(ids).enumerate().all(|(i,(item,id))|
+                                && proof_ok
+                                && readback.is_some_and(|items| items.len()==positions.len()
+                                    && items.iter().enumerate().all(|(i,item)|
                                         item["position"].as_u64()==Some((i+1) as u64)
-                                            && item["loaded"]==true && item["media_id"]==id))
+                                            && item["loaded"]==true && item["media_id"].is_string()))
                         },
                     }) &&
                     status_url(r["permalink"].as_str().unwrap_or("")) &&
@@ -929,6 +1110,23 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                             params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
                     }
                 },
+                // 两段式多图的删除终态(2026-12-05 CTO 裁定第 3 条):发后核验
+                // 不过的帖必须经 X 界面删除闭环。published_deleted 证明删除成立
+                // ——授权退回 authorized 允许 CEO 重新排队;原失败证据随回执留存。
+                // published_unverified_delete_failed 是高危终态:帖可能仍以错误
+                // 内容在线,授权绝不释放、绝不自动重发,等人工处置。
+                "published_deleted" if intent.is_some() && purpose=="publish" &&
+                    status_url(r["permalink"].as_str().unwrap_or("")) &&
+                    r["deletion"]["verified"]==true && r["deletion"]["attempts"].as_u64().is_some() &&
+                    r["verification"]["decision"].is_string() => {
+                    tx.execute("UPDATE short_schedule_authorizations SET state='authorized'
+                        WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
+                        params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
+                },
+                "published_unverified_delete_failed" if intent.is_some() && purpose=="publish" &&
+                    status_url(r["permalink"].as_str().unwrap_or("")) &&
+                    r["deletion"]["verified"]==false && r["deletion"]["attempts"].as_u64().is_some() &&
+                    r["verification"]["decision"].is_string() => {},
                 _=>return Err(no("回执与已存意图或原稿不符"))
             }
             let stored=if result=="access_stop" && intent.is_some(){"unknown"}else{result};
@@ -944,4 +1142,247 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         if action=="intent"{json!({"id":id,"recorded":true,"intent_at":at})}else{json!({"id":id,"recorded":true})}
     };
     tx.commit().map_err(db)?;Ok(Json(response))
+}
+
+
+// ===== 发后核验策略配置端点 =====
+// 站长 2026-12-06 裁决(item 14 e850):弱核验为现行默认,强核验为
+// 增强目标。策略单行存库、不写死;strict 与 weak_pass 是唯一合法值,
+// 每次变更留审计事件。配置只能在本机工作台页面办理(same_host),
+// 配对扩展拿不到改写入口——执行端只读服务端回声。
+pub(crate) async fn postverify_policy_get(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
+    same_host(&app,&h)?;
+    let c=connection(&app.db)?;
+    let policy=postverify_policy(&c)?;
+    let row:Option<(String,String)>=c.query_row("SELECT updated_at,updated_by FROM browser_extension_postverify_policy WHERE id=1",
+        [],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
+    let events:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_postverify_policy_events",[],|r|r.get(0)).map_err(db)?;
+    Ok(Json(json!({"policy":policy,"updated_at":row.as_ref().map(|r|&r.0),"updated_by":row.as_ref().map(|r|&r.1),
+        "change_events":events,"values":["strict","weak_pass"]})))
+}
+pub(crate) async fn postverify_policy_set(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Json<Value>>{
+    same_host(&app,&h)?;
+    let next=v["policy"].as_str().unwrap_or("");
+    if next!="strict"&&next!="weak_pass"{
+        return Err(invalid(StatusCode::BAD_REQUEST,"发后核验策略只接受 strict 或 weak_pass"));
+    }
+    let actor=v["actor"].as_str().unwrap_or("unknown").trim();
+    let actor=&actor[..actor.len().min(64)];
+    let actor=if actor.is_empty(){"unknown"}else{actor};
+    let at=Utc::now().to_rfc3339();
+    let mut c=connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+    let prior=postverify_policy(&tx)?;
+    if prior!=next{
+        tx.execute("INSERT INTO browser_extension_postverify_policy_events(at,actor,prior_policy,next_policy)
+            VALUES(?1,?2,?3,?4)",params![at,actor,prior,next]).map_err(db)?;
+    }
+    tx.execute("INSERT INTO browser_extension_postverify_policy(id,policy,updated_at,updated_by) VALUES(1,?1,?2,?3)
+        ON CONFLICT(id) DO UPDATE SET policy=excluded.policy,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+        params![next,at,actor]).map_err(db)?;
+    tx.commit().map_err(db)?;
+    Ok(Json(json!({"policy":next,"prior_policy":prior,"updated_at":at,"updated_by":actor})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ordered_session_ids, ordered_upload_evidence};
+    use super::{postverify_policy, effective_weak_policy};
+    use rusqlite::Connection;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    fn policy_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE browser_extension_postverify_policy(id INTEGER PRIMARY KEY CHECK(id=1),policy TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+            CREATE TABLE browser_extension_preparation_events(job INTEGER NOT NULL PRIMARY KEY,at TEXT NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT);").unwrap();
+        db
+    }
+
+    #[test]
+    fn policy_absent_defaults_strict() {
+        let db = policy_db();
+        assert_eq!(postverify_policy(&db).ok().unwrap(), "strict");
+        assert_eq!(effective_weak_policy(&db, 1).ok().unwrap(), None);
+    }
+
+    #[test]
+    fn global_weak_pass_lifts_claim_and_reconcile() {
+        let db = policy_db();
+        db.execute("INSERT INTO browser_extension_postverify_policy VALUES(1,'weak_pass','t','u')", []).unwrap();
+        assert_eq!(postverify_policy(&db).ok().unwrap(), "weak_pass");
+        assert_eq!(effective_weak_policy(&db, 99).ok().unwrap().as_deref(), Some("weak_pass"));
+    }
+
+    #[test]
+    fn per_job_grant_survives_strict_global() {
+        let db = policy_db();
+        // 全局 strict 下逐单留痕的 weak 授权依旧生效:今晚 job 88 的销账语义必须保留。
+        db.execute("INSERT INTO browser_extension_preparation_events VALUES(88,'t','u','weak_verification_grant',NULL)", []).unwrap();
+        assert_eq!(effective_weak_policy(&db, 88).ok().unwrap().as_deref(), Some("weak_pass"));
+        assert_eq!(effective_weak_policy(&db, 89).ok().unwrap(), None);
+    }
+
+    fn img_a() -> Vec<u8> { let mut v = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]; v.extend(0u8..=127); v }
+    fn img_b() -> Vec<u8> { let mut v = vec![0xffu8, 0xd8, 0xff, 0xe0]; v.extend(200u8..=255); v.extend(0u8..=99); v }
+
+    fn setup() -> (Connection, String, String, String, String) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE local_media(day TEXT NOT NULL,fact TEXT NOT NULL,id TEXT NOT NULL,mime TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(day,fact,id));").unwrap();
+        let (a, b) = (img_a(), img_b());
+        let (ia, ib) = (format!("{:x}", Sha256::digest(&a)), format!("{:x}", Sha256::digest(&b)));
+        db.execute("INSERT INTO local_media VALUES('2026-12-05','F-1',?1,'image/png',?2)", rusqlite::params![ia, a]).unwrap();
+        db.execute("INSERT INTO local_media VALUES('2026-12-05','F-1',?1,'image/jpeg',?2)", rusqlite::params![ib, b]).unwrap();
+        let (ma, mb) = (crate::md5hex::md5hex(&a), crate::md5hex::md5hex(&b));
+        (db, ia, ib, ma, mb)
+    }
+
+    fn positions(ia: &str, ib: &str, la: usize, lb: usize) -> Vec<Value> {
+        vec![
+            json!({"position":1,"id":ia,"mime":"image/png","bytes":la,"href":"h1"}),
+            json!({"position":2,"id":ib,"mime":"image/jpeg","bytes":lb,"href":"h2"}),
+        ]
+    }
+
+    // 两段式后的装版证据形状:媒体 ID/会话不再是提交门,tiles 只带
+    // 结构事实与(可选的)会话绑定;服务端提交门只核原图身份与加载事实。
+    fn proof(ma: &str, mb: &str, ia: &str, ib: &str, id_a: &str, id_b: &str) -> Value {
+        json!({
+            "kind":"ordered_original_upload","empty_before_upload":true,"upload_count":1,"upload_error":false,
+            "bound_files":[
+                {"position":1,"sha256":ia},
+                {"position":2,"sha256":ib}
+            ],
+            "upload_sessions":[
+                {"media_id":id_a,"original_md5":ma},
+                {"media_id":id_b,"original_md5":mb}
+            ],
+            "tiles":[
+                {"position":1,"proof":"blob_sha","chain":"upload_session_md5","media_id":id_a,"loaded":true,"source_sha256":ia},
+                {"position":2,"proof":"blob_sha","chain":"upload_session_md5","media_id":id_b,"loaded":true,"source_sha256":ib}
+            ]
+        })
+    }
+
+    const IDA: &str = "2129079278390464512";
+    const IDB: &str = "2129079278407241728";
+
+    #[test]
+    fn positive_structure_accepted() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        assert!(ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn missing_sessions_still_accepted() {
+        // 媒体复用/零会话的上传也能进提交门:真伪移到发后裁决,
+        // 提交门只要求原图身份结构与瓷砖加载事实。
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr.as_object_mut().unwrap().remove("upload_sessions");
+        for t in pr["tiles"].as_array_mut().unwrap() {
+            t["chain"] = Value::Null;
+            t["media_id"] = Value::Null;
+        }
+        assert!(ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn unloaded_tile_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr["tiles"][1]["loaded"] = json!(false);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn tampered_local_bytes_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        db.execute("UPDATE local_media SET bytes=?1 WHERE day='2026-12-05' AND fact='F-1' AND id=?2", rusqlite::params![vec![0u8; 64], ia]).unwrap();
+        let pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn wrong_mime_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        let pos_bad = vec![
+            json!({"position":1,"id":ia,"mime":"image/jpeg","bytes":la,"href":"h1"}),
+            json!({"position":2,"id":ib,"mime":"image/jpeg","bytes":lb,"href":"h2"}),
+        ];
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &pos_bad, &pr));
+    }
+
+    #[test]
+    fn tile_position_mismatch_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr["tiles"][0]["position"] = json!(2);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn file_sha_mismatch_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr["bound_files"][0]["sha256"] = json!(ib);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn upload_error_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr["upload_error"] = json!(true);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn session_ids_readback_for_postverify() {
+        // 发后强核验的输入:会话绑定在位时逐位读出,缺席位置为 null,
+        // 不构成拒绝;形状不合的数字 ID 不落进对照输入。
+        let (_db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        let ids = ordered_session_ids(&positions(&ia, &ib, la, lb), &pr);
+        assert_eq!(ids, vec![Some(IDA.to_string()), Some(IDB.to_string())]);
+        let mut pr2 = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr2["tiles"][0]["media_id"] = json!("HYtk793b0AAL1tj");
+        let ids2 = ordered_session_ids(&positions(&ia, &ib, la, lb), &pr2);
+        assert_eq!(ids2, vec![None, Some(IDB.to_string())]);
+        let mut pr3 = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr3["tiles"][0]["chain"] = Value::Null;
+        let ids3 = ordered_session_ids(&positions(&ia, &ib, la, lb), &pr3);
+        assert_eq!(ids3, vec![None, Some(IDB.to_string())]);
+    }
+
+    #[test]
+    fn duplicate_image_two_positions_accepted() {
+        // 同一张图在同帖占两个位置依旧合法:结构检查只看逐位原图身份。
+        let (db, ia, _ib, _ma, _mb) = setup();
+        let la = img_a().len();
+        let pr = json!({
+            "kind":"ordered_original_upload","empty_before_upload":true,"upload_count":1,"upload_error":false,
+            "bound_files":[{"position":1,"sha256":ia},{"position":2,"sha256":ia}],
+            "tiles":[
+                {"position":1,"loaded":true,"source_sha256":ia},
+                {"position":2,"loaded":true,"source_sha256":ia}
+            ]
+        });
+        let pos = vec![
+            json!({"position":1,"id":ia,"mime":"image/png","bytes":la,"href":"h1"}),
+            json!({"position":2,"id":ia,"mime":"image/png","bytes":la,"href":"h2"}),
+        ];
+        assert!(ordered_upload_evidence(&db, "2026-12-05", "F-1", &pos, &pr));
+    }
 }

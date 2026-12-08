@@ -11,7 +11,7 @@ import "./relationships.css";
 const names:Record<string,string>={follow_candidate:"关注候选",unfollow_review:"取关复核",nightly_audit:"夜审复核",assigned:"待领取",claimed:"处理中",delivered:"待签收",received:"已签收",
  followed_manually:"已关注",unfollowed_manually:"已取关",followback_confirmed:"已确认回关",no_followback_observed:"已核未回关",observation_unknown:"回关待核",no_action:"决定不操作",action_unknown:"动作待对账",followed:"已关注",unfollowed:"已取关"};
 function LaneStatus({tasks,error,message,loading,busy,toggle,saveSchedule,reload,editingParams}:TaskLayoutProps & {editingParams:boolean}){
- return <section className="section"><div className="head"><h2>运行状态</h2><button className="link-button" disabled={loading||busy} onClick={reload}>刷新状态</button></div>
+ return <section className="section"><div className="head page-inline-tools"><h2>运行状态</h2><button className="link-button" disabled={loading||busy} onClick={reload}>刷新状态</button></div>
  <div className="group rel-status">{["relationship_follow","relationship_review"].map((id,i)=>{
   const task=tasks.find(t=>t.id===id),label=i?"取关 · 到期复核":"X 关注";
   if(!task)return <p key={id}>{label}：{loading?"正在读取…":"未取得班次状态"}</p>;
@@ -34,7 +34,7 @@ export function Relationships(props:PageData){
   const url=new URL(location.href);url.searchParams.set("platform",id);
   history.pushState(null,"",url);selectPlatform(id);
  }
- return <div className="view" data-view="relationships"><header className="rel-platform">
+ return <div className="view" data-view="relationships"><header className="rel-platform page-inline-tools">
   <div><h2>{isX?"X · 关注与取关":name?name+" · 账号互动":"账号互动"}</h2>{active?.account?.id&&<small className="dim">{active.account.id}</small>}</div>
   <label>平台<select aria-label="社媒平台" value={platform} onChange={e=>select(e.target.value)}>
    {!platforms.some(p=>p.id==="x")&&<option value="x">X</option>}

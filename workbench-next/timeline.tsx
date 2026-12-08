@@ -38,15 +38,15 @@ export function AxisPage({date,dates}:{date:string;dates:string[]}){
   },[requested]);
   const groups=useMemo(()=>{
     const dated=new Map<number,AxisEvent[]>(),undated:AxisEvent[]=[];
-    for(const e of [...base||[],...relations,...process].sort((a,b)=>a.ms-b.ms)){
+    for(const e of [...base||[],...relations,...process].sort((a,b)=>b.ms-a.ms)){
       const d=dayAt(e.ms);if(d<startDate||d>date)continue;if(e.dateOnly&&!weekly){undated.push(e);continue}
       const t=weekly?Date.parse(d+"T00:00:00Z")/60000:Math.floor((e.ms+28800000)/60000)%1440;
       if(!dated.has(t))dated.set(t,[]);dated.get(t)!.push(e)
     }
-    return {stops:Array.from(dated).sort(([a],[b])=>a-b),undated}
+    return {stops:Array.from(dated),undated}
   },[base,relations,process,date,startDate,weekly]);
   useLayoutEffect(()=>{if(root.current)return mountAxis(root.current,range,endDay)},[range,groups,endDay]);
-  return <div className="view" data-view="timeline" ref={root}><h1 className="view-title">时间线</h1><div className="bar timeframe"><div className="controls"><span className="date"><Icon name="calendar"/>{date}</span><div className="tabs">{["日","周"].map(r=><button key={r} className="tab" aria-pressed={range===r} onClick={()=>{setShow(undefined);setRange(r)}}>{r}</button>)}</div></div>
+  return <div className="view" data-view="timeline" ref={root}><h1 className="view-title">时间线</h1><div className="bar timeframe page-inline-tools"><div className="controls"><span className="date"><Icon name="calendar"/>{date}</span><div className="tabs">{["日","周"].map(r=><button key={r} className="tab" aria-pressed={range===r} onClick={()=>{setShow(undefined);setRange(r)}}>{r}</button>)}</div></div>
     <div className="chrono-scale" role="group" aria-label="时间刻度"><button className="tab fit-scale" disabled={!groups.stops.length}>适应高度</button><span>−</span><input type="range" min="0" max="100" step="1" aria-label="时间轴缩放" disabled={!groups.stops.length}/><span>+</span><output/></div></div>
     {error&&<p role="alert">{error}</p>}{missing.length>0&&<p role="status">以下日期的互动记录未读到：{missing.join("、")}</p>}
     {unread.length>0&&<p role="status">以下业务日的过程记录未读到：{unread.join("、")}</p>}

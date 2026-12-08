@@ -2,8 +2,12 @@
 
 > **前端设计唯一真相源：[docs/ui/workbench-ia-20261201.md](docs/ui/workbench-ia-20261201.md)**（站主 2026-12-01 确立）。工作台的一切前端布局与设计改动以该文档为准；站主认可的改动若与之矛盾，须在同一交付中先修正该文档再实施。
 
+工作树治理遵循 [Yangmao Worktree Policy](docs/operations/WORKTREE-POLICY.md)：优先复用现有工作树，新建必须有隔离理由和回收条件，验收完成后及时清理。
 
-日常入口：[打开 8774 工作台](http://127.0.0.1:8774/)。默认状态库 `state/ops.sqlite3` 启用日常模式：选题、分渠道编辑和本地审核可写，旧排期直接只读；既有模拟回执保留，日常库不运行模拟发布或实验晨班。试验库不并入此入口。
+
+AI 岗位默认使用本地工作台的正式业务 API 或调用同一接口的 CLI；查待办、存稿、审核、交付、签收和获授权的排期均按[工作台岗位手册](../yangmao-web/skills/yangmao-workbench/SKILL.md)办理。接口缺必要校验时先补后端；结果不明先回读原单，不能换通道重做。网页用于人工操作、视觉核对和界面验收。
+
+人工使用新版前端。双击桌面的「羊毛团工作台」，或[打开 8774 工作台](http://127.0.0.1:8774/)。默认状态库 `state/ops.sqlite3` 启用日常模式：选题、分渠道编辑和本地审核可写，旧排期直接只读；既有模拟回执保留，日常库不运行模拟发布或实验晨班。试验库不并入此入口。
 
 任务管理的「资讯晨采」分别呈现原采集岗实际启动、逐源覆盖和当日交付，以及本台是否接管。原回执从卡片查看；交付候选和事实卡不代表整轮完成。
 
@@ -213,7 +217,7 @@ Rust 用业务日键领取任务，记调度进程与执行器各自的 PID、Wi
 
 ```powershell
 cargo build --locked --offline --target-dir target/workflow
-npm run build -- --outDir target/workflow-ui
+npm run build:legacy -- --outDir target/workflow-ui
 python -B -X utf8 checks/simulated_release.py
 ```
 
@@ -221,7 +225,7 @@ python -B -X utf8 checks/simulated_release.py
 
 ```powershell
 cargo build --locked --offline --target-dir target/loop
-npm run build -- --outDir target/loop-ui
+npm run build:legacy -- --outDir target/loop-ui
 python -B -X utf8 checks/operations.py intake
 python -B -X utf8 checks/operations.py delivery
 python -B -X utf8 checks/operations.py insights
@@ -234,7 +238,7 @@ python -B -X utf8 checks/public_read.py
 
 ```powershell
 cargo build --locked --offline --target-dir target/morning-joined
-npm run build -- --outDir target/morning-ui
+npm run build:legacy -- --outDir target/morning-ui
 python -B -X utf8 checks/morning_public.py
 $env:YANGMAO_OPS_TEST_BIN=(Resolve-Path 'target/morning-joined/debug/yangmao-ops.exe').Path
 $env:YANGMAO_OPS_TEST_ASSETS=(Resolve-Path 'target/morning-ui').Path

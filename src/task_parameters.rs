@@ -21,6 +21,13 @@ fn default_request_min_interval_seconds() -> i64 { 8 }
 fn default_request_jitter_max_seconds() -> i64 { 7 }
 fn default_profile_min_gap_seconds() -> i64 { 6 }
 fn default_hourly_x_request_budget() -> usize { 300 }
+fn default_publish_hold_before_seconds() -> i64 { 300 }
+fn default_publish_hold_after_seconds() -> i64 { 60 }
+// 首页批次连续技术死亡（page_technical）指数退避的间隔上限（秒）。
+// 软刹车：连续 N 次技术死亡后间隔按 2^(N-1) 倍拉长，到这里封顶。
+// 冷却降速不硬撞——技术死亡不等于限流，但无节制 55-90 秒重试撞墙
+// 不符合站长口径（CEO msg_6eac2f3289c3 拍板，2026-12-07）。
+fn default_technical_retry_max_seconds() -> i64 { 1800 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +46,16 @@ pub(crate) struct Follow {
     pub profile_min_gap_seconds: i64,
     #[serde(default = "default_hourly_x_request_budget")]
     pub hourly_x_request_budget: usize,
+    // 发布车道避让窗:短帖/媒体发布单在 due_at 前后这段时间内,
+    // 增长车道(首页发现/采样/关注)一律不发新 offer、不放新领取,
+    // 在办批次照常收尾。发布执行要求独占受管浏览器标签焦点,
+    // 扫描开新标签会抢焦点杀死发布单(2026-12-06 job 93 实证)。
+    #[serde(default = "default_publish_hold_before_seconds")]
+    pub publish_hold_before_seconds: i64,
+    #[serde(default = "default_publish_hold_after_seconds")]
+    pub publish_hold_after_seconds: i64,
+    #[serde(default = "default_technical_retry_max_seconds")]
+    pub technical_retry_max_seconds: i64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -82,6 +99,9 @@ impl Default for Follow {
             request_jitter_max_seconds: default_request_jitter_max_seconds(),
             profile_min_gap_seconds: default_profile_min_gap_seconds(),
             hourly_x_request_budget: default_hourly_x_request_budget(),
+            publish_hold_before_seconds: default_publish_hold_before_seconds(),
+            publish_hold_after_seconds: default_publish_hold_after_seconds(),
+            technical_retry_max_seconds: default_technical_retry_max_seconds(),
         }
     }
 }
@@ -97,7 +117,9 @@ impl Follow {
                 "between_actions_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_actions_max_seconds":[1,Self::MAX_WAIT_SECONDS],
                 "between_groups_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_groups_max_seconds":[1,Self::MAX_WAIT_SECONDS]},
             "request_min_interval_seconds":[1,60],"request_jitter_max_seconds":[0,60],
-            "profile_min_gap_seconds":[1,120],"hourly_x_request_budget":[1,300]})
+            "profile_min_gap_seconds":[1,120],"hourly_x_request_budget":[1,300],
+            "publish_hold_before_seconds":[0,3600],"publish_hold_after_seconds":[0,3600],
+            "technical_retry_max_seconds":[60,Self::MAX_WAIT_SECONDS]})
     }
 
     fn valid(&self) -> bool {
@@ -111,6 +133,9 @@ impl Follow {
             && (0..=60).contains(&self.request_jitter_max_seconds)
             && (1..=120).contains(&self.profile_min_gap_seconds)
             && (1..=300).contains(&self.hourly_x_request_budget)
+            && (0..=3600).contains(&self.publish_hold_before_seconds)
+            && (0..=3600).contains(&self.publish_hold_after_seconds)
+            && (60..=Self::MAX_WAIT_SECONDS).contains(&self.technical_retry_max_seconds)
     }
 
     pub(crate) fn valid_recorded_wait(seconds: i64) -> bool {
@@ -233,6 +258,20 @@ fn show(c: &Connection, task: &str) -> Result<Value> {
             "next_submit_intent",
             "统筹",
         )
+    } else if task == crate::writer_intake_gate::TASK {
+        (
+            json!(crate::writer_intake_gate::Config::default()),
+            json!({"min_active_items":[1,40]}),
+            "immediate",
+            "统筹",
+        )
+    } else if task == crate::intake_closeout::TASK {
+        (
+            json!(crate::intake_closeout::Config::default()),
+            json!({"applies_from":"YYYY-MM-DD","known_channels":"通道名数组，空数组=不冻结"}),
+            "immediate",
+            "统筹",
+        )
     } else if task == FOLLOW {
         (
             json!(Follow::default()),
@@ -295,7 +334,10 @@ pub(crate) enum Action {
 }
 
 fn known(task: &str) -> ApiResult<()> {
-    if !matches!(task, FORUM_W2 | short_post_budget::TASK | FOLLOW) {
+    if !matches!(
+        task,
+        FORUM_W2 | short_post_budget::TASK | FOLLOW | crate::writer_intake_gate::TASK | crate::intake_closeout::TASK
+    ) {
         return Err(invalid(StatusCode::NOT_FOUND, "该任务尚未接入运行参数"));
     }
     Ok(())
@@ -357,6 +399,32 @@ pub(crate) async fn put(
             .unwrap_or_default();
         if !value.valid() {
             return Err(bad());
+        }
+        serde_json::to_string(&value)
+    } else if task == crate::writer_intake_gate::TASK {
+        let value: crate::writer_intake_gate::Config = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "适用起点须为 YYYY-MM-DD，最少有效选题行数须在 1–40",
+            ));
+        }
+        serde_json::to_string(&value)
+    } else if task == crate::intake_closeout::TASK {
+        let value: crate::intake_closeout::Config = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "适用起点须为 YYYY-MM-DD，通道名非空且不超过 64 字",
+            ));
         }
         serde_json::to_string(&value)
     } else if task == FOLLOW {

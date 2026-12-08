@@ -41,7 +41,7 @@ export function FollowParameters(){
    edit(false);refresh(v=>v+1);say(restore?"已恢复默认值。":"已保存，下一批关注生效。");
   }catch(err){say((err as Error).message)}finally{wait(false)}
  }
- return <section className="rel-config"><div className="head rel-config-head"><div className="rel-title"><h2>关注运行参数</h2>{data&&<small className="dim">版本 {data.latest.version}</small>}</div>
+ return <section className="rel-config"><div className="head rel-config-head page-inline-tools"><div className="rel-title"><h2>关注运行参数</h2>{data&&<small className="dim">版本 {data.latest.version}</small>}</div>
  {data&&!editing&&<button type="button" className="link-button" onClick={()=>{say("");edit(true)}}>编辑参数</button>}</div>
  {error&&<p role="alert">{error} <button type="button" className="link-button" onClick={()=>refresh(v=>v+1)}>重新读取</button></p>}{!data&&!error&&<p role="status">正在读取参数…</p>}
  {data&&<form key={data.latest.version+"-"+rev} onSubmit={submit}><fieldset disabled={busy}>

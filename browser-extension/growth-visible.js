@@ -289,15 +289,32 @@ async function chromeGrowthVisible(expected) {
       const direct=menuClosed?localSort.filter(e=>e.getAttribute("role")==="tab"&&enabled(e)&&
         state(e,"false")&&latest.test(sortName(e))):[];
       const option=choices.length===1?choices[0]:direct.length===1?direct[0]:null;
+      // Bounded control evidence. The broader selector is observed only; it
+      // never supplies a control to click or satisfies selected-sort checks.
+      const rawControls='button,[role="button"],[role="tab"]';
+      const unsupported=e=>group(e)&&!e.matches(controls);
+      const sortDiagnostic={
+        root_controls:rootSort.length, scoped_controls:localSort.length,
+        outside_root_controls:all(column,controls).filter(e=>group(e)&&!e.closest("article")).length,
+        unsupported_root_controls:(rootArticle?all(rootArticle,rawControls):[])
+          .filter(e=>unsupported(e)&&e.closest("article")===rootArticle).length,
+        unsupported_column_controls:all(column,rawControls).filter(e=>unsupported(e)&&!e.closest("article")).length,
+        native_triggers:triggers.length, generic_triggers:triggers.filter(e=>generic.test(sortName(e))).length,
+        menus:menus.length, linked_menus:linked.length, choices:choices.length, direct_choices:direct.length,
+        selected_latest_choices:choices.filter(e=>state(e,"true")).length,
+        active_sort_controls:active.length, trigger_expanded:expanded, recency_requested:recency.length===1&&recency[0]==="recency",
+        surface_visibility:document.visibilityState
+      };
       if(expected.sortStep==="open"&&trigger&&menuClosed&&menus.length===0&&!option){
         trigger.click();
-        return out("sort_menu_requested");
+        return out("sort_menu_requested",{sortDiagnostic});
       }
       if(expected.sortStep==="latest"&&option){
         option.click();
-        return out("latest_requested");
+        return out("latest_requested",{sortDiagnostic});
       }
-      return out("latest_sort_unconfirmed",{sortReady:option?"latest":trigger&&menuClosed&&!menus.length?"open":null});
+      return out("latest_sort_unconfirmed",{sortDiagnostic,
+        sortReady:option?"latest":trigger&&menuClosed&&!menus.length?"open":null});
     }
     if(expected.sortStep==="thread_scroll"){
       if(!continuation)return out("thread_unconfirmed");

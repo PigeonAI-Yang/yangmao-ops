@@ -1,0 +1,29 @@
+    }else if action=="grant"{
+        let purpose=field(&v,"purpose")?;
+        if purpose!="publish"&&purpose!="prepare_only"{return Err(no("业务稿用途须为发布或预填"))}
+        let (day,task)=(field(&v,"day")?,v["task"].as_i64().ok_or_else(||no("缺任务"))?);
+        crate::valid_day(day)?;
+        let actor=current_assignee(&tx,day,task)?.ok_or_else(||no("原发布单尚无已领取的办理人"))?;
+        let until=time(field(&v,"deadline")?)?;
+        if until<=now || until>now+chrono::Duration::hours(2) || v["confirmed"]!=true{return Err(no("本次办理需有效放行和截止时刻"))}
+        if browser_work::held_for(&tx,ACCOUNT,"x-short")?.is_some(){return Err(no("短帖有访问停点"))}
+        let p=compact(article_delivery::short_package(&tx,day,task,&actor)?,day);
+        if purpose=="publish"{
+            // Publishing consumes the schedule authorization for this exact approved
+            // revision, mirroring the retired local lane: one authorization, one dispatch.
+            let consumed=tx.execute("UPDATE short_schedule_authorizations SET state='extension_dispatch'
+                WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='authorized' AND platform_evidence IS NULL",
+                params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
+            if consumed!=1{return Err(no("本版没有有效放行；请先在工作台对本版授权排期"))}
+            let elsewhere:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2 AND channel='x'
+                AND (planned_at IS NOT NULL OR post_id IS NOT NULL))
+                OR EXISTS(SELECT 1 FROM x_local_dispatch WHERE day=?1 AND fact=?2 AND channel='x' AND (state='queued' OR intent IS NOT NULL))",
+                params![day,p["fact"].as_str().unwrap_or("")],|r|r.get(0)).map_err(db)?;
+            if elsewhere{return Err(no("本稿已在其他通道排期或有原帖；不能重复办理"))}
+        }
+        let engine=browser_routing::effective_desktop(&tx,"x-short")?.0;
+        if engine!="chrome" && engine!="edge"{return Err(no("当前扩展仅接 Chrome / Edge；没有切换浏览器"))}
+        tx.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline)
+          VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9) ON CONFLICT(day,task,rev,purpose) DO NOTHING",
+          params![day,task,actor,p["revision"].as_i64(),purpose,engine,p.to_string(),at,until.to_rfc3339()]).map_err(db)?;
+        summary(&tx)?

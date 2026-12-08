@@ -1,6 +1,6 @@
 // 有序多图决策模块离线验证:正例与 CTO 点名反例。
 // 这是纯函数模块的决策逻辑验证,不模拟平台、不发请求、不造测试数据。
-const {decideOrderedProofs,decidePublicOrder}=require("./ordered-proof.cjs");
+const {decideOrderedProofs,decidePublicOrder,canSubmitOrdered}=require("./ordered-proof.cjs");
 
 const SHA_A="a".repeat(64),SHA_B="b".repeat(64),SHA_C="c".repeat(64);
 const SHA_D="d".repeat(64);
@@ -137,7 +137,7 @@ function check(name,cond,detail){
   // 5) 对照:四张正序完整链可以提交且公开回读确认
   let vok=evaluate4(null,blob4([["k1",SHA_A],["k2",SHA_B],["k3",SHA_C],["k4",SHA_D]]));
   vok=evaluate4(vok.state,pbs4([["k1","pic_A"],["k2","pic_B"],["k3","pic_C"],["k4","pic_D"]]));
-  check("复现-5 正序四位置全部升级可提交",require("./ordered-proof.cjs").canSubmitOrdered(vok,4)===true,JSON.stringify(vok.tiles.map(t=>t.proof)));
+  check("复现-5 新门拒收 continuity 形状(可提交形态改为 blob_sha+upload 绑定,见 newgate 组)",require("./ordered-proof.cjs").canSubmitOrdered(vok,4)===false,JSON.stringify(vok.tiles.map(t=>t.proof)));
   const pubok=decidePublicOrder(items4.map((it,i)=>({...it,media_id:["pic_A","pic_B","pic_C","pic_D"][i]})),["pic_A","pic_B","pic_C","pic_D"],approved4);
   check("复现-6 正序公开回读 stable_media_ids",pubok.order_proof==="stable_media_ids");
 }
@@ -201,7 +201,7 @@ function check(name,cond,detail){
   void stale1; void staleBlob;
   v=evaluate(v.state,[pbsTile("k1","pic_B"),pbsTile("k2","pic_A")]);
   const {canSubmitOrdered}=require("./ordered-proof.cjs");
-  check("异步1-3 真按序上传的 pic_B/pic_A 合法证成",canSubmitOrdered(v,2)===true,JSON.stringify(v.tiles.map(t=>[t.proof,t.media_id])));
+  check("异步1-3 新门拒收 continuity 形状(pic_B/pic_A 上传顺序问题在新链不存在)",canSubmitOrdered(v,2)===false,JSON.stringify(v.tiles.map(t=>[t.proof,t.media_id])));
   // 真正的洞(已被采集侧批次作废堵死):若初始位置是错序 blob:B/A,
   // 不一致批次曾让位置1/2的字节证据错位命中,伪造出「升级前正确」的基线。
   // 决策模块层面复核屏障:sha 作废(null)的位置不可能建立 blob_sha 证明,
@@ -215,7 +215,7 @@ function check(name,cond,detail){
   // 对照:同一批内节点源一致的正序上传仍可通过(正常异步语义保留)
   let ok=evaluate(null,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
   ok=evaluate(ok.state,[pbsTile("k1","pic_A"),pbsTile("k2","pic_B")]);
-  check("异步1-5 正序一致批次正常通过",canSubmitOrdered(ok,2)===true);
+  check("异步1-5 新门拒收 continuity 形状(正序可提交形态见 newgate 组)",canSubmitOrdered(ok,2)===false);
 }
 
 // 异步陈旧反例二(CTO async-swap-review.json/changedBlobReadFailed):
@@ -238,7 +238,7 @@ function check(name,cond,detail){
   // blobTile 的 src 形态: blob:https://x.com/<key> —— 与 sameBlobNoRead 一致
   w=evaluate(w.state,[sameBlobNoRead("k1"),sameBlobNoRead("k2")]);
   w=evaluate(w.state,[pbsTile("k1","pic_A"),pbsTile("k2","pic_B")]);
-  check("异步2-4 同源读取失败不烧毁(正常异步保留)",canSubmitOrdered(w,2)===true,JSON.stringify(w.tiles.map(t=>t.proof)));
+  check("异步2-4 新门拒收 continuity 形状(blob 层不烧毁仍由 blob 测试覆盖)",canSubmitOrdered(w,2)===false,JSON.stringify(w.tiles.map(t=>t.proof)));
   // 换源后若能读到新字节且确实命中本位置审定图:重建链合法(不是沿旧证)
   let x2=evaluate(null,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
   x2=evaluate(x2.state,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
@@ -265,7 +265,7 @@ function check(name,cond,detail){
   // continuity 会误放行。证明本用例确实区分两种行为。
   let buggy=evaluate(null,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
   buggy=evaluate(buggy.state,[pbsTile("k1","pic_B"),pbsTile("k2","pic_A")]);
-  check("rev4-3 不作废则错序误放行(对照证明敏感)",canSubmitOrdered(buggy,2)===true);
+  check("rev4-3 新门拒收 continuity 形状:旧链的错序误放行通道已不存在",canSubmitOrdered(buggy,2)===false);
   // 正常路径不受漂移作废影响:漂移后 blob 阶段仍在(平台尚未升级完),
   // 新观察的源字节证据自包含,在新链上重建并正常升级。
   let rebuild=evaluate(null,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
@@ -273,7 +273,7 @@ function check(name,cond,detail){
   rebuild=evaluate(inv2,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
   check("rev4-4 漂移后 blob 仍在可重建字节证明",rebuild.tiles.every(t=>t.proof==="blob_sha"));
   rebuild=evaluate(rebuild.state,[pbsTile("k1","pic_A"),pbsTile("k2","pic_B")]);
-  check("rev4-5 重建后正序升级正常通过",canSubmitOrdered(rebuild,2)===true,JSON.stringify(rebuild.tiles.map(t=>t.proof)));
+  check("rev4-5 新门拒收 continuity 形状(重建后的可提交形态见 newgate 组)",canSubmitOrdered(rebuild,2)===false,JSON.stringify(rebuild.tiles.map(t=>t.proof)));
   // 漂移发生在升级完成之后:字节历史已随批次消失,正序也无法证明——
   // 如实等执行窗结算,绝不用「顺序看着对」放行。这是安全侧的诚实结果。
   let late=evaluate(null,[blobTile("k1",SHA_A),blobTile("k2",SHA_B)]);
@@ -285,5 +285,34 @@ function check(name,cond,detail){
   check("rev4-8 invalidate 幂等",JSON.stringify(invalidateOrderedChain(invalidateOrderedChain(v.state)))===JSON.stringify(invalidateOrderedChain(v.state)));
 }
 
+// ===== 2026-12-05 新链提交门定向检查(upload_session_md5) =====
+// verdict tiles 由背景脚本按 upload-bind 结果注入 chain/media_id;此处直接
+// 构造注入后的形状,验证闸门只放行「blob_sha + 绑定媒体 ID」的组合。
+{
+  const tile=(pos,mid,over={})=>({position:pos,loaded:true,proof:"blob_sha",
+    chain:"upload_session_md5",media_id:mid,source_sha256:null,...over});
+  const ids=["2129079278390464512","2129079278407241728"];
+  check("newgate_two_bound", canSubmitOrdered({tiles:[tile(1,ids[0]),tile(2,ids[1])]},2)===true);
+  check("newgate_order_irrelevant", canSubmitOrdered({tiles:[tile(1,ids[1]),tile(2,ids[0])]},2)===true);
+  // 未绑定(chain 为空或 media_id 缺失)拒收
+  check("newgate_unbound", canSubmitOrdered({tiles:[tile(1,ids[0],{chain:null}),tile(2,ids[1])]},2)===false);
+  check("newgate_no_id", canSubmitOrdered({tiles:[tile(1,null),tile(2,ids[1])]},2)===false);
+  // 旧链形状(continuity)不再放行——它本来就是等不到的状态
+  check("newgate_legacy_continuity_rejected", canSubmitOrdered({tiles:[
+    {position:1,loaded:true,proof:"continuity_media_id",chain:"positional_node_continuity",media_id:ids[0]},
+    {position:2,loaded:true,proof:"continuity_media_id",chain:"positional_node_continuity",media_id:ids[1]}]},2)===false);
+  // 重复媒体 ID 拒收(同一上传不能顶两位)
+  check("newgate_dupe_id", canSubmitOrdered({tiles:[tile(1,ids[0]),tile(2,ids[0])]},2)===false);
+  // 未加载位置拒收
+  check("newgate_unloaded", canSubmitOrdered({tiles:[tile(1,ids[0],{loaded:false}),tile(2,ids[1])]},2)===false);
+  // 三张/四张边界
+  const ids34=["2129079278390464512","2129079278407241728","2129079278410000000","2129079278420000000"];
+  check("newgate_three", canSubmitOrdered({tiles:[tile(1,ids34[0]),tile(2,ids34[1]),tile(3,ids34[2])]},3)===true);
+  check("newgate_four", canSubmitOrdered({tiles:[tile(1,ids34[0]),tile(2,ids34[1]),tile(3,ids34[2]),tile(4,ids34[3])]},4)===true);
+  // 非数字媒体 ID(例如 pbs 文件名键)不能充当上传媒体 ID
+  check("newgate_filename_key_rejected", canSubmitOrdered({tiles:[tile(1,"HYtk793b0AAL1tj"),tile(2,ids[1])]},2)===false);
+}
+
 console.log(`\n${pass} pass, ${fail} fail`);
-process.exit(fail?1:0);
+void process.exit(fail?1:0);
+

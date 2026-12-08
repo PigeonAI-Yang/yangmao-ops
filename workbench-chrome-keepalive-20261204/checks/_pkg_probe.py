@@ -1,0 +1,11 @@
+import sqlite3, json
+con=sqlite3.connect('file:J:/PigeonYang/yangmao-ops/state/ops.sqlite3?mode=ro',uri=True)
+r=con.execute("SELECT task_id,seq,day,fact,channel,rev,result,artifact,delivered_at,received_by,received_at FROM role_work_packages WHERE channel='x' AND rev IS NOT NULL LIMIT 4").fetchall()
+for row in r: print(row)
+print('--- drafts for C-20261129-1014:')
+for row in con.execute("SELECT day,fact,channel,owner FROM drafts WHERE fact='C-20261129-1014'").fetchall(): print(row)
+print('--- draft_versions x channel for that fact:')
+for row in con.execute("SELECT day,fact,channel,rev,substr(title,1,30) FROM draft_versions WHERE fact='C-20261129-1014'").fetchall(): print(row)
+print('--- review table names:')
+for row in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE '%review%' OR name LIKE '%approval%')").fetchall(): print(row)
+con.close()
