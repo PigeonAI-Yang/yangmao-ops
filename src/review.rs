@@ -245,6 +245,7 @@ fn perform(tx: &Transaction<'_>, key: &Key, request: Request, scheduled: bool) -
             ).map_err(sql)?;
         }
         Action::Approve | Action::RequestChanges => {
+            crate::creative_plan::require_binding(tx, &key.0, &key.1, &key.2)?;
             if !current {
                 return Err(conflict("稿件已有新版，请审核最新版"));
             }
