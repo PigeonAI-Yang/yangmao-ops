@@ -55,10 +55,6 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()>{
         operation TEXT PRIMARY KEY,task INTEGER NOT NULL UNIQUE,day TEXT NOT NULL,actor TEXT NOT NULL,
         editor TEXT NOT NULL,revision INTEGER NOT NULL,fingerprint TEXT NOT NULL,after_block INTEGER NOT NULL,
         asked_at TEXT NOT NULL,expires_at TEXT NOT NULL,attempt INTEGER,finished_at TEXT);
-      CREATE TABLE IF NOT EXISTS article_saved_media_readbacks(
-        operation TEXT PRIMARY KEY,task INTEGER NOT NULL UNIQUE,day TEXT NOT NULL,actor TEXT NOT NULL,
-        editor TEXT NOT NULL,revision INTEGER NOT NULL,fingerprint TEXT NOT NULL,after_block INTEGER NOT NULL,
-        asked_at TEXT NOT NULL,expires_at TEXT NOT NULL,attempt INTEGER,finished_at TEXT);
       CREATE TABLE IF NOT EXISTS article_picker_resumes(
         operation TEXT PRIMARY KEY,task INTEGER NOT NULL UNIQUE,day TEXT NOT NULL,actor TEXT NOT NULL,
         editor TEXT NOT NULL,revision INTEGER NOT NULL,fingerprint TEXT NOT NULL,anchor INTEGER NOT NULL,
@@ -147,7 +143,7 @@ fn readonly_action(action:&str)->bool{
 
 pub(crate) fn finish_recheck(c:&Connection,task:i64,operation:&str,action:&str,attempt:i64,at:&str)->ApiResult<()>{
     if action=="layout"&&attempt>1{
-        for table in ["article_stream_checkpoint_resumes","article_stream_persisted_side_resumes","article_saved_media_readbacks"]{
+        for table in ["article_stream_checkpoint_resumes","article_stream_persisted_side_resumes"]{
             c.execute(&format!("UPDATE {table} SET finished_at=?4
                 WHERE task=?1 AND operation=?2 AND attempt=?3 AND finished_at IS NULL"),
                 params![task,operation,attempt,at]).map_err(sql)?;
@@ -192,40 +188,16 @@ pub(crate) fn plan_recheck(c:&Connection,day:&str,task:i64,actor:&str,operation:
         params![task,operation,action,actor,at],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
         .optional().map_err(sql)?;
     if matches!(action,"editor_snapshot"|"editor_snapshot_ordered")&&grant.is_some(){
-        // 装版推进后原快照证据已失效（内容、图片与装版台账都可能变化）。
-        // 仅在满足全部条件时允许按同一操作重登记一次新快照：
-        // 旧授权已消费（非在办、非未领取）、对应快照回执已结案，
-        // 且快照结案之后确有新的装版尝试——否则证据形状未变，重复登记没有依据。
-        if action=="editor_snapshot"{
-            if let Some((Some(n),false,_))=grant{
-                let progressed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs s
-                    JOIN article_transport_runs l ON l.task=s.task AND l.operation=s.operation AND l.action='layout'
-                    WHERE s.task=?1 AND s.operation=?2 AND s.action='editor_snapshot' AND s.attempt=?3
-                      AND s.finished_at IS NOT NULL AND l.finished_at IS NOT NULL
-                      AND julianday(l.finished_at)>julianday(s.finished_at))",
-                    params![task,operation,n],|r|r.get(0)).map_err(sql)?;
-                if !progressed{
-                    return Err(no("旧快照回执之后没有新的装版办理，证据形状未变，不再重派"));
-                }
-            }
-            // 授权未消费（从未派发、或派发后未结案即过期）不按「已登记」拒绝：
-            // 新鲜授权下方幂等返回，过期授权从未取得任何证据，必须允许重新签发，
-            // 否则授权一旦过期未领即成永久死锁。
-        }else{
-            return Err(no("原稿这类只读核对已登记过，保留原记录"));
-        }
+        return Err(no("原稿这类只读核对已登记过，保留原记录"));
     }
     if action=="editor_snapshot_ordered"{
         let original:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs
            WHERE task=?1 AND operation=?2 AND action='editor_snapshot' AND attempt=1 AND finished_at IS NOT NULL
              AND json_extract(result,'$.status')='editor_snapshot_observed'
+             AND json_extract(result,'$.evidence.text_matches')=1
              AND json_extract(result,'$.evidence.title_matches')=1
-             AND ((json_extract(result,'$.evidence.text_matches')=1
-               AND json_extract(result,'$.evidence.after_3.anchor_in_model')=1
-               AND json_type(result,'$.evidence.after_3.ordered_model') IS NULL)
-               OR (json_extract(result,'$.evidence.text_difference.clause')='additional_redirect'
-               AND json_type(result,'$.evidence.text_difference.detail') IS NULL
-               AND json_extract(result,'$.evidence.expected_blocks')=json_extract(result,'$.evidence.observed_blocks')) ))",
+             AND json_extract(result,'$.evidence.after_3.anchor_in_model')=1
+             AND json_type(result,'$.evidence.after_3.ordered_model') IS NULL)",
            params![task,operation],|r|r.get(0)).map_err(sql)?;
         if !original{return Err(no("只为一次已结、原稿相符但缺模型顺序的只读回执补核")); }
     }
@@ -286,41 +258,8 @@ fn stream_resume_state(c:&Connection,task:i64,operation:&str,editor:&str,revisio
         difference["block"]==after+1).then_some("prefix"))
 }
 
-// Grant only a conditional continuation. The paired editor must verify the current
-// text, link targets and every frozen image before its single cover upload.
-fn saved_body_evidence(c:&Connection,task:i64,op:&str,editor:&str,pack:&crate::article_delivery::Pack)->ApiResult<bool>{
-    let raw:Option<String>=c.query_row("SELECT result FROM article_transport_runs
-        WHERE task=?1 AND operation=?2 AND action='editor_snapshot_ordered' AND attempt=1 AND finished_at IS NOT NULL
-          AND NOT EXISTS(SELECT 1 FROM firefox_article_cover_attempt WHERE task=?1)",
-        params![task,op],|r|r.get(0)).optional().map_err(sql)?.flatten();
-    let Some(v)=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok())else{return Ok(false)};
-    let e=&v["evidence"];
-    let images=e["inline"].as_array();
-    let detail=&e["text_difference"]["detail"];
-    let domain_detail=(|| {
-        let label=detail["label"].as_str()?;
-        let href=detail["href"].as_str()?;
-        let index=detail["block"].as_u64()?.checked_sub(1)?;
-        let block=pack.blocks.get(usize::try_from(index).ok()?)?;
-        let text=block.text.encode_utf16().collect::<Vec<_>>();
-        let start=usize::try_from(detail["start"].as_u64()?).ok()?;
-        let end=usize::try_from(detail["end"].as_u64()?).ok()?;
-        Some(detail["block"]==e["text_difference"]["block"] && String::from_utf16(text.get(start..end)?).ok()?==label &&
-            crate::browser_work::article_workbench::literal_domain_link(label,href))
-    })()==Some(true);
-    let body_seen=e["text_matches"]==true || (e["text_difference"]["clause"]=="additional_redirect" && domain_detail);
-    Ok(v["status"]=="editor_snapshot_observed" && e["editor"]==editor && e["account"]==ACCOUNT &&
-        e["revision"]==pack.revision && e["fingerprint"]==pack.fingerprint && e["title_matches"]==true &&
-        e["expected_blocks"]==pack.blocks.len() && e["observed_blocks"]==pack.blocks.len() && body_seen &&
-        e["cover_known"]==true && e["cover_count"]==0 && e["journal_cover_id"].is_null() &&
-        e["journal_pending"]==format!("stream_paste:{}",pack.blocks.len()) &&
-        e["inline_count"]==pack.images.len() && e["journal_inline_count"]==pack.images.len() &&
-        images.is_some_and(|xs|xs.len()==pack.images.len()&&xs.iter().zip(&pack.images)
-            .all(|(m,img)|m["loaded"]==true&&m["id"].as_str().is_some_and(|id|!id.is_empty())&&m["after"]==img.after)))
-}
-
 pub(crate) fn plan_layout_resume(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
-    pack:&crate::article_delivery::Pack,saved_body:bool)->ApiResult<()>{
+    pack:&crate::article_delivery::Pack)->ApiResult<()>{
     if !crate::task_admin::dispatch_enabled(c,"x_article")? ||
        crate::browser_work::article_workbench::bound_editor(c,task)?.as_deref()!=Some(editor) ||
        !layout_resume_original(c,task,operation,editor,pack.revision,&pack.fingerprint)?{
@@ -335,30 +274,19 @@ pub(crate) fn plan_layout_resume(c:&Connection,day:&str,task:i64,actor:&str,oper
     let previous=previous.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
     let phase=previous["phase"].as_str().unwrap_or("");
     let stream=pack.markdown_stream&&previous["reason"]=="article_stream_tail_unconfirmed";
-    let (after,mode)=if saved_body {
-        let n=pack.blocks.len();
-        if !pack.markdown_stream || !saved_body_evidence(c,task,operation,editor,pack)? ||
-           phase!=format!("stream_paste:{n}") || previous["reason"]!="article_readback_unconfirmed" ||
-           previous["status"]!="not_completed" || previous["intent_confirmed"]!=false {
-            return Err(no("原单缺少末段已存且封面未办的核对证据"));
-        }
-        (n,Some("saved_body_cover"))
-    } else {
-        let after=phase.strip_prefix(if stream{"stream_media:"}else{"inline:"}).and_then(|s|s.parse::<usize>().ok());
-        let Some(after)=after.filter(|after|previous["status"]=="not_completed"&&previous["intent_confirmed"]==false&&
-            if stream{pack.images.first().is_some_and(|img|img.after==*after)}else{
-                previous["reason"]=="enter_needed"&&pack.images.iter().any(|image|image.after==*after)})else{
-            return Err(no("首次装版回执不能证明停在已审图位的文件选择之前"));
-        };
-        let mode=if stream{
-            let media_attempted:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM firefox_article_cover_attempt WHERE task=?1
-              UNION ALL SELECT 1 FROM firefox_article_inline_attempt WHERE task=?1)",[task],|r|r.get(0)).map_err(sql)?;
-            if media_attempted{return Err(no("首图前的续办不能覆盖媒体尝试"));}
-            Some(stream_resume_state(c,task,operation,editor,pack.revision,&pack.fingerprint,after)?
-                .ok_or_else(||no("须先只读证实同一原稿仍为空或恰好保存了首图前的审定正文，未授权续写"))?)
-        }else{None};
-        (after,mode)
+    let after=phase.strip_prefix(if stream{"stream_media:"}else{"inline:"}).and_then(|s|s.parse::<usize>().ok());
+    let Some(after)=after.filter(|after|previous["status"]=="not_completed"&&previous["intent_confirmed"]==false&&
+        if stream{pack.images.first().is_some_and(|img|img.after==*after)}else{
+            previous["reason"]=="enter_needed"&&pack.images.iter().any(|image|image.after==*after)})else{
+        return Err(no("首次装版回执不能证明停在已审图位的文件选择之前"));
     };
+    let mode=if stream{
+        let media_attempted:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM firefox_article_cover_attempt WHERE task=?1
+          UNION ALL SELECT 1 FROM firefox_article_inline_attempt WHERE task=?1)",[task],|r|r.get(0)).map_err(sql)?;
+        if media_attempted{return Err(no("首图前的续办不能覆盖媒体尝试"));}
+        Some(stream_resume_state(c,task,operation,editor,pack.revision,&pack.fingerprint,after)?
+            .ok_or_else(||no("须先只读证实同一原稿仍为空或恰好保存了首图前的审定正文，未授权续写"))?)
+    }else{None};
     let now=chrono::Utc::now();
     let at=now.to_rfc3339();
     let expires=(now+chrono::Duration::minutes(10)).to_rfc3339();
@@ -370,253 +298,6 @@ pub(crate) fn plan_layout_resume(c:&Connection,day:&str,task:i64,actor:&str,oper
     crate::browser_work::event(c,task,"article-layout-resume-request",
         &json!({"operation":operation,"actor":actor,"revision":pack.revision,"editor":editor,
             "after":after,"expected_attempt":1,"stream_state":mode,"expires_at":expires}).to_string())
-}
-
-pub(crate) fn plan_saved_media_or_cover(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
-    pack:&crate::article_delivery::Pack)->ApiResult<()>{
-    // 形状分流只信库内回执：第二棒已结（无论成败）说明链条已越过封面，按已存媒体核对走；
-    // 否则只有首次装版停在封面持久化断点这一种可受理形状。
-    let second:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs
-        WHERE task=?1 AND operation=?2 AND action='layout' AND attempt=2 AND finished_at IS NOT NULL)",
-        params![task,operation],|r|r.get(0)).map_err(sql)?;
-    if second{
-        plan_saved_media_readback(c,day,task,actor,operation,editor,pack)
-    }else{
-        plan_saved_cover_finalize(c,day,task,actor,operation,editor,pack)
-    }
-}
-
-fn plan_saved_media_readback(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
-    pack:&crate::article_delivery::Pack)->ApiResult<()>{
-    if !pack.markdown_stream || !crate::task_admin::dispatch_enabled(c,"x_article")? ||
-       crate::browser_work::held_for(c,ACCOUNT,LANE)?.is_some() ||
-       !layout_resume_original(c,task,operation,editor,pack.revision,&pack.fingerprint)? ||
-       crate::browser_work::article_workbench::bound_editor(c,task)?.as_deref()!=Some(editor){
-        return Err(no("须在仍绑定的原稿上核对已存封面"));
-    }
-    let at=chrono::Utc::now();
-    let expires=(at+chrono::Duration::minutes(10)).to_rfc3339();
-    let changed=c.execute("INSERT OR IGNORE INTO article_saved_media_readbacks
-        (operation,task,day,actor,editor,revision,fingerprint,after_block,asked_at,expires_at)
-        SELECT g.operation,g.task,g.day,g.actor,g.editor,g.revision,g.fingerprint,g.after_block,?8,?9
-        FROM article_layout_resumes g JOIN article_transport_runs r ON r.task=g.task AND r.operation=g.operation
-        WHERE g.task=?1 AND g.operation=?2 AND g.day=?3 AND g.actor=?4 AND g.editor=?5 AND g.revision=?6 AND g.fingerprint=?7
-          AND g.attempt=2 AND g.finished_at IS NOT NULL AND g.after_block=?10
-          AND r.action='layout' AND r.attempt=2 AND r.finished_at IS NOT NULL
-          AND json_extract(r.result,'$.status')='not_completed' AND json_extract(r.result,'$.intent_confirmed')=0
-          AND json_extract(r.result,'$.phase')='final_verify' AND json_extract(r.result,'$.reason')='article_canonical_preview_unconfirmed'
-          AND json_extract(r.result,'$.evidence.preview_only')=1 AND json_extract(r.result,'$.evidence.media.cover_expected')=1
-          AND json_extract(r.result,'$.evidence.media.inline_ready')=?11 AND json_extract(r.result,'$.evidence.media.inline_expected')=?11
-          AND NOT EXISTS(SELECT 1 FROM article_transport_runs x WHERE x.task=g.task AND
-            (x.finished_at IS NULL OR json_extract(x.result,'$.status')='access_stop' OR (x.operation=g.operation AND x.action='layout' AND x.attempt>2)))",
-        params![task,operation,day,actor,editor,pack.revision,pack.fingerprint,at.to_rfc3339(),expires,pack.blocks.len() as i64,pack.images.len() as i64]).map_err(sql)?;
-    if changed!=1{return Err(no("须有原稿私有预览媒体核对断点，且只能登记一次"))}
-    crate::browser_work::event(c,task,"article-saved-media-readback-request",
-      &json!({"operation":operation,"actor":actor,"expected_attempt":2,"editor":editor,"expires_at":expires}).to_string())
-}
-
-pub(crate) fn renew_saved_media_readback(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
-    pack:&crate::article_delivery::Pack,prior:i64)->ApiResult<()>{
-    if prior<3 || !crate::task_admin::dispatch_enabled(c,"x_article")? ||
-       crate::browser_work::held_for(c,ACCOUNT,LANE)?.is_some() ||
-       !layout_resume_original(c,task,operation,editor,pack.revision,&pack.fingerprint)? ||
-       crate::browser_work::article_workbench::bound_editor(c,task)?.as_deref()!=Some(editor){
-       return Err(no("只可在同一原稿上重新领取已存媒体的只读核对"));
-    }
-    let at=chrono::Utc::now();
-    let now=at.to_rfc3339();
-    let until=(at+chrono::Duration::minutes(10)).to_rfc3339();
-    let record:Option<(String,Option<String>,Option<String>)>=c.query_row(
-      "SELECT g.expires_at,r.finished_at,r.result FROM article_saved_media_readbacks g
-       JOIN article_transport_runs r ON r.task=g.task AND r.operation=g.operation AND r.attempt=g.attempt AND r.action='layout'
-       WHERE g.task=?1 AND g.day=?2 AND g.actor=?3 AND g.operation=?4 AND g.editor=?5 AND g.revision=?6 AND g.fingerprint=?7
-         AND g.attempt=?8 AND NOT EXISTS(SELECT 1 FROM article_transport_runs x WHERE x.task=g.task AND
-          (json_extract(x.result,'$.status')='access_stop' OR (x.finished_at IS NULL AND
-           (x.operation<>g.operation OR x.action<>'layout' OR x.attempt<>g.attempt))
-           OR (x.operation=g.operation AND x.action='layout' AND x.attempt>g.attempt)))",
-       params![task,day,actor,operation,editor,pack.revision,pack.fingerprint,prior],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?;
-    let Some((deadline,ended,result))=record else{return Err(no("原单没有对应次数的已存媒体只读授权"));};
-    if ended.is_none(){
-       if !chrono::DateTime::parse_from_rfc3339(&deadline).is_ok_and(|end|end<=at){return Err(no("原只读核对仍在有效期内"))}
-       let missing=json!({"status":"not_completed","reason":"saved_media_readback_expired_without_report","reported_by":"workbench","expired_at":deadline});
-       if c.execute("UPDATE article_transport_runs SET finished_at=?4,result=?5 WHERE task=?1 AND operation=?2
-         AND action='layout' AND attempt=?3 AND finished_at IS NULL AND result IS NULL",params![task,operation,prior,now,missing.to_string()]).map_err(sql)?!=1{
-         return Err(no("原只读回执已变化"))
-       }
-    }else{
-       let r:Value=serde_json::from_str(result.as_deref().unwrap_or("")).unwrap_or_default();
-       if r["status"]!="not_completed"||r["intent_confirmed"]!=false||r["reason"]!="article_saved_media_cover_canonical_unconfirmed"{
-          return Err(no("原只读回执不属于可复核的封面呈现差异"))
-       }
-    }
-    if c.execute("UPDATE article_saved_media_readbacks SET asked_at=?4,expires_at=?5,attempt=NULL,finished_at=NULL
-      WHERE task=?1 AND operation=?2 AND attempt=?3",params![task,operation,prior,now,until]).map_err(sql)?!=1{return Err(no("只读授权已变更"))}
-    crate::browser_work::event(c,task,"article-saved-media-readback-renew",
-      &json!({"operation":operation,"actor":actor,"prior_attempt":prior,"previous_expiry":deadline,"expires_at":until}).to_string())
-}
-
-
-pub(crate) fn renew_persisted_side_resume(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
-    pack:&crate::article_delivery::Pack,prior:i64)->ApiResult<()>{
-    if prior<2 || !pack.markdown_stream || !crate::task_admin::dispatch_enabled(c,"x_article")? ||
-       crate::browser_work::held_for(c,ACCOUNT,LANE)?.is_some() ||
-       !layout_resume_original(c,task,operation,editor,pack.revision,&pack.fingerprint)? ||
-       crate::browser_work::article_workbench::bound_editor(c,task)?.as_deref()!=Some(editor){
-       return Err(no("只可在同一原稿上重新领取沿已保存侧的续办"));
-    }
-    let at=chrono::Utc::now();
-    let now=at.to_rfc3339();
-    let until=(at+chrono::Duration::minutes(20)).to_rfc3339();
-    let record:Option<(String,Option<String>,Option<String>)>=c.query_row(
-      "SELECT g.expires_at,r.finished_at,r.result FROM article_stream_persisted_side_resumes g
-       JOIN article_transport_runs r ON r.task=g.task AND r.operation=g.operation AND r.attempt=g.attempt AND r.action='layout'
-       WHERE g.task=?1 AND g.day=?2 AND g.actor=?3 AND g.operation=?4 AND g.editor=?5 AND g.revision=?6 AND g.fingerprint=?7
-         AND g.attempt=?8 AND NOT EXISTS(SELECT 1 FROM article_transport_runs x WHERE x.task=g.task AND
-          (json_extract(x.result,'$.status')='access_stop' OR (x.finished_at IS NULL AND
-           (x.operation<>g.operation OR x.action<>'layout' OR x.attempt<>g.attempt))
-           OR (x.operation=g.operation AND x.action='layout' AND x.attempt>g.attempt)))",
-       params![task,day,actor,operation,editor,pack.revision,pack.fingerprint,prior],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?;
-    let Some((deadline,ended,result))=record else{return Err(no("原单没有对应次数的沿已保存侧授权"));};
-    if ended.is_none(){
-       if !chrono::DateTime::parse_from_rfc3339(&deadline).is_ok_and(|end|end<=at){return Err(no("原沿已保存侧续办仍在有效期内"))}
-       let missing=json!({"status":"not_completed","reason":"persisted_side_resume_expired_without_report","reported_by":"workbench","expired_at":deadline});
-       if c.execute("UPDATE article_transport_runs SET finished_at=?4,result=?5 WHERE task=?1 AND operation=?2
-         AND action='layout' AND attempt=?3 AND finished_at IS NULL AND result IS NULL",params![task,operation,prior,now,missing.to_string()]).map_err(sql)?!=1{
-         return Err(no("原只读回执已变化"))
-       }
-    }else{
-       let r:Value=serde_json::from_str(result.as_deref().unwrap_or("")).unwrap_or_default();
-       // 只允许回执本身是终态证据的失败形状重领：未登记意图、非成功状态。
-       // 成功或有意图的单不能靠续办覆盖。
-       if r["status"]!="not_completed"||r["intent_confirmed"]!=false{
-          return Err(no("原沿已保存侧回执不属于可复核的失败形状"))
-       }
-    }
-    // prior_attempt 随重领推进到刚失败的棒次：derive 的派发以「上一棒」为键,
-    // 不重写旧次数,重领的授权永远不会落到下一次派发上。
-    if c.execute("UPDATE article_stream_persisted_side_resumes SET expires_at=?4,attempt=NULL,finished_at=NULL,prior_attempt=?3
-      WHERE task=?1 AND operation=?2 AND attempt=?3",params![task,operation,prior,until]).map_err(sql)?!=1{return Err(no("沿已保存侧授权已变更"))}
-    crate::browser_work::event(c,task,"article-stream-persisted-side-renew",
-      &json!({"operation":operation,"actor":actor,"prior_attempt":prior,"previous_expiry":deadline,"expires_at":until}).to_string())
-}
-
-pub(crate) fn plan_saved_cover_finalize(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
-    pack:&crate::article_delivery::Pack)->ApiResult<()>{
-    if !pack.markdown_stream || !crate::task_admin::dispatch_enabled(c,"x_article")? ||
-       crate::browser_work::held_for(c,ACCOUNT,LANE)?.is_some() ||
-       !layout_resume_original(c,task,operation,editor,pack.revision,&pack.fingerprint)? ||
-       crate::browser_work::article_workbench::bound_editor(c,task)?.as_deref()!=Some(editor){
-        return Err(no("须在仍绑定的原稿上核对已存封面"));
-    }
-    // 装版必须已停在封面持久化断点：正文与正文图已交付、封面上 CDN、
-    // 工作页归属齐全。断点可能出现在首棒，也可能出现在检查点续办棒
-    // （粘贴读回断点续办走到封面才死）。取最新一次封面持久化失败形状的回执——
-    // 其后若有走错路的检查点重试失败，并不改写草稿事实；草稿现状由快照核对负责，
-    // 快照必须晚于全部装版结案，封面身份必须与此回执逐字一致。
-    // 任何一次装版成功（登记过意图）都使续办失去意义，直接拒绝。
-    let any_intent:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs r
-        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.finished_at IS NOT NULL
-          AND json_extract(r.result,'$.intent_confirmed')=1)",
-        params![task,operation],|r|r.get(0)).map_err(sql)?;
-    if any_intent{
-        return Err(no("原稿装版已登记过提交意图，不能再沿已存封面续办"));
-    }
-    let raw:Option<String>=c.query_row("SELECT result FROM article_transport_runs r
-        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.finished_at IS NOT NULL
-          AND json_extract(r.result,'$.phase')='cover'
-          AND json_extract(r.result,'$.reason')='article_cover_persistence_unconfirmed'
-          AND r.attempt=(SELECT max(x.attempt) FROM article_transport_runs x WHERE x.task=r.task
-            AND x.operation=r.operation AND x.action='layout' AND x.finished_at IS NOT NULL
-            AND json_extract(x.result,'$.phase')='cover'
-            AND json_extract(x.result,'$.reason')='article_cover_persistence_unconfirmed')
-          AND NOT EXISTS(SELECT 1 FROM article_transport_runs o WHERE o.task=r.task AND
-            (o.finished_at IS NULL OR json_extract(o.result,'$.status')='access_stop'))",
-        params![task,operation],|r|r.get(0)).optional().map_err(sql)?.flatten();
-    let prior=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
-    let media=&prior["evidence"]["media"];
-    let working=&prior["working_tab"];
-    let cover_id=media["id"].as_str().unwrap_or_default();
-    let position=(working["document_id"].as_str().filter(|id|id.len()==32&&id.bytes().all(|x|x.is_ascii_hexdigit())),
-        working["tab_id"].as_i64().filter(|n|*n>=0),working["window_id"].as_i64().filter(|n|*n>=0));
-    let (Some(doc),Some(tab),Some(window))=position else{
-        return Err(no("封面持久化回执缺少已保留的原工作页归属证据"));
-    };
-    if prior["status"]!="not_completed"||prior["intent_confirmed"]!=false||prior["phase"]!="cover"||
-       prior["reason"]!="article_cover_persistence_unconfirmed"||media["current"]!="cdn"||cover_id.is_empty()||
-       prior["evidence"]["uploads_resolved"]!=true||working["owned"]!=true||working["retained"]!=true{
-        return Err(no("原稿最新一次装版未停在可核的封面持久化断点"));
-    }
-    // 同一操作的只读核对必须证明：草稿正文标题逐字相符、审定正文图全部在位、
-    // 装版台账恰好停在封面这一步（journal_cover_id 仍空、pending=cover），
-    // 且编辑器里那张封面就是装版回执上报的同一张 CDN 图。
-    // 快照必须取最新一次已结的——续办推进后的装版台账只有新快照才看得见，
-    // 且快照结案时间必须晚于那次封面持久化失败，否则核对的是推进前的旧现场。
-    let snap:Option<(String,String)>=c.query_row("SELECT result,r.finished_at FROM article_transport_runs r
-        WHERE r.task=?1 AND r.operation=?2 AND r.action='editor_snapshot' AND r.finished_at IS NOT NULL
-          AND r.attempt=(SELECT max(attempt) FROM article_transport_runs x WHERE x.task=r.task
-            AND x.operation=r.operation AND x.action='editor_snapshot' AND x.finished_at IS NOT NULL)
-          AND NOT EXISTS(SELECT 1 FROM article_transport_runs o WHERE o.task=r.task AND o.finished_at IS NULL)",
-        params![task,operation],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
-    let Some((snap,snap_at))=snap else{
-        return Err(no("缺少草稿完整、图片在位且恰好停在封面的只读核对回执"));
-    };
-    let layout_finished:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs r
-        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.finished_at IS NOT NULL
-          AND r.finished_at<=?3
-          AND r.attempt=(SELECT max(attempt) FROM article_transport_runs x WHERE x.task=r.task
-            AND x.operation=r.operation AND x.action='layout' AND x.finished_at IS NOT NULL))",
-        params![task,operation,snap_at],|r|r.get(0)).map_err(sql)?;
-    if !layout_finished{
-        return Err(no("只读核对先于最新装版结案，不能据旧现场核对已存封面"));
-    }
-    let seen:Value=serde_json::from_str(&snap).unwrap_or_default();
-    let e=&seen["evidence"];
-    let images=e["inline"].as_array();
-    let inline_ok=images.is_some_and(|xs|xs.len()==pack.images.len()&&xs.iter().zip(&pack.images)
-        .all(|(m,img)|m["loaded"]==true&&m["id"].as_str().is_some_and(|id|!id.is_empty())&&m["after"]==img.after));
-    if seen["status"]!="editor_snapshot_observed"||e["editor"]!=editor||e["account"]!=ACCOUNT||
-       e["revision"]!=pack.revision||e["fingerprint"]!=pack.fingerprint||e["title_matches"]!=true||
-       e["text_matches"]!=true||e["expected_blocks"]!=pack.blocks.len()||e["observed_blocks"]!=pack.blocks.len()||
-       e["cover_known"]!=true||e["cover_count"]!=1||e["cover"]["loaded"]!=true||e["cover"]["id"]!=cover_id||
-       !e["journal_cover_id"].is_null()||e["journal_pending"]!="cover"||
-       e["inline_count"]!=pack.images.len()||e["journal_inline_count"]!=pack.images.len()||!inline_ok{
-        return Err(no("缺少草稿完整、图片在位且恰好停在封面的只读核对回执"));
-    }
-    let material=pack.metadata();
-    let cover_sha=material["cover"].as_str().ok_or_else(||no("冻结封面缺失"))?;
-    let now=chrono::Utc::now();
-    let expires=(now+chrono::Duration::minutes(20)).to_rfc3339();
-    // 检查点续办走到封面才死的形状：同一操作已有一行粘贴断点授权。
-    // 该授权只有三种形态可以安全替换——已消费（尝试已结案，再发也走不通，
-    // 因为正文早已超出断点形状）、已过期、或孤儿化（对应在办已不存在）。
-    // 未消费的存活授权必须沿 renew 原路，不允许被 finalize 覆盖。
-    let stale:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes g
-        WHERE g.task=?1 AND g.operation=?2 AND g.anchor<>-1 AND (g.finished_at IS NOT NULL
-          OR g.attempt IS NOT NULL
-          OR julianday(g.expires_at)<=julianday('now'))
-        AND NOT EXISTS(SELECT 1 FROM article_transport_runs r WHERE r.task=g.task AND r.finished_at IS NULL))",
-        params![task,operation],|r|r.get(0)).map_err(sql)?;
-    if stale{
-        c.execute("DELETE FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND anchor<>-1",
-            params![task,operation]).map_err(sql)?;
-    }
-    // prior_attempt 必须等于已结的最大 layout 尝试号：derive 以 last 续派、领取记账按
-    // prior_attempt=attempt-1 原子核对。隔离验证恰好单棒装版（last=1）掩盖了硬编码 1 的偏差，
-    // 实战多棒续办的单会因此永远领不到授权。
-    let last_layout:i64=c.query_row("SELECT coalesce(max(attempt),0) FROM article_transport_runs
-        WHERE task=?1 AND operation=?2 AND action='layout' AND finished_at IS NOT NULL",
-        params![task,operation],|r|r.get(0)).map_err(sql)?;
-    if last_layout<1{
-        return Err(no("原稿尚无已结装版，不能核对已存封面"));
-    }
-    if c.execute("INSERT OR IGNORE INTO article_stream_persisted_side_resumes(operation,task,day,actor,editor,revision,fingerprint,
-        anchor,prior_attempt,source_sha,original_document,original_tab,original_window,expires_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,-1,?13,?8,?9,?10,?11,?12)",
-        params![operation,task,day,actor,editor,pack.revision,pack.fingerprint,cover_sha,doc,tab,window,expires,last_layout]).map_err(sql)?!=1{
-        return Err(no("已存封面的只读核对续办已经登记，或断点授权仍在有效期内"));
-    }
-    crate::browser_work::event(c,task,"article-saved-cover-finalize-request",
-      &json!({"operation":operation,"actor":actor,"after":-1,"expected_attempt":2,"editor":editor,"expires_at":expires}).to_string())
 }
 
 pub(crate) fn plan_picker_resume(c:&Connection,day:&str,task:i64,actor:&str,operation:&str,editor:&str,
@@ -867,72 +548,21 @@ pub(crate) fn plan_stream_checkpoint_resume(c:&Connection,day:&str,task:i64,acto
              (o.action='layout' AND o.operation=r.operation AND o.attempt>r.attempt)))",
         params![task,operation,attempt],|r|r.get(0)).optional().map_err(sql)?.flatten();
     let prior=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
-    let paste_break=prior["phase"].as_str().and_then(|p|p.strip_prefix("stream_paste:")).and_then(|p|p.parse::<usize>().ok());
-    let anchor=if let Some(anchor)=paste_break{
-        // 读回超时形状：粘贴已落冻结前缀、运行死在第 N 块检查点的确认读回，
-        // 等价于停在第 N 块后图位选择之前的断点。只读核对必须逐图验明已交图片，
-        // 粘贴状态本身不可证明,只允许恰好一个完整块边界形状（冻结前缀 N 块+恰好
-        // index 张已交图,无封面）,并沿用既有 checkpoint 的粘贴前缀+图位一一对应校验。
-        let Some(index)=pack.images.iter().position(|img|img.after==anchor)else{
-            return Err(no("粘贴读回断点不在已审图位"));
-        };
-        let raw:Option<String>=c.query_row("SELECT result FROM article_transport_runs WHERE task=?1 AND operation=?2
-            AND action='editor_snapshot' AND attempt=1 AND finished_at IS NOT NULL",params![task,operation],|r|r.get(0)).optional().map_err(sql)?.flatten();
-        let Some(v)=raw.and_then(|r|serde_json::from_str::<Value>(&r).ok())else{
-            return Err(no("粘贴读回断点续办须先只读盘点原稿实际保存形状"));
-        };
-        let e=&v["evidence"];
-        let inline=e["inline"].as_array();
-        let proven=v["status"]=="editor_snapshot_observed"&&e["editor"]==editor&&e["account"]==ACCOUNT&&
-            e["revision"]==pack.revision&&e["fingerprint"]==pack.fingerprint&&e["title_matches"]==true&&
-            e["observed_blocks"]==anchor&&e["text_matches"]==false&&e["text_difference"]["clause"]=="body_text"&&
-            e["text_difference"]["block"]==anchor+1&&e["cover_known"]==true&&e["cover_count"]==0&&
-            e["journal_pending"]==format!("stream_paste:{anchor}")&&e["journal_cover_id"].is_null()&&
-            e["inline_count"]==index&&e["journal_inline_count"]==index&&e["reads"].as_u64().unwrap_or(0)>=2&&
-            inline.is_some_and(|xs|xs.len()==index&&xs.iter().zip(pack.images[..index].iter())
-                .all(|(m,img)|m["after"]==img.after&&m["loaded"]==true&&m["id"].as_str().is_some_and(|id|!id.is_empty())));
-        if !proven{
-            return Err(no("原稿保存形状不能证明恰好停在粘贴读回断点"));
-        }
-        anchor
-    }else{
-        let Some(anchor)=prior["phase"].as_str().and_then(|p|p.strip_prefix("stream_media:")).and_then(|p|p.parse::<usize>().ok())
-          else{return Err(no("原回执未停在可核的一个正文图位"));};
-        anchor
-    };
+    let Some(anchor)=prior["phase"].as_str().and_then(|p|p.strip_prefix("stream_media:")).and_then(|p|p.parse::<usize>().ok())
+      else{return Err(no("原回执未停在可核的一个正文图位"));};
     let Some(image)=pack.images.iter().find(|img|img.after==anchor)else{return Err(no("原回执图位不在冻结稿件"));};
     let t=&prior["working_tab"];
     let Some(doc)=t["document_id"].as_str().filter(|d|d.len()==32&&d.bytes().all(|x|x.is_ascii_hexdigit()))
       else{return Err(no("缺少原装版文档的归属证据"));};
     let (Some(tab),Some(window))=(t["tab_id"].as_i64().filter(|id|*id>0),t["window_id"].as_i64().filter(|id|*id>0))
       else{return Err(no("缺少原装版标签和窗口的归属证据"));};
-    let paste_valid=paste_break.is_some()&&prior["reason"]=="article_readback_unconfirmed"&&
-        !prior["evidence"]["file_dispatched"].as_bool().unwrap_or(false);
-    let valid=paste_valid||prior["reason"]=="article_visual_media_scope_unconfirmed" ||
+    let valid=prior["reason"]=="article_visual_media_scope_unconfirmed" ||
       prior["reason"]=="article_visual_media_read_unconfirmed"&&prior["evidence"]["file_dispatched"]==true;
     if !valid||prior["status"]!="not_completed"||prior["intent_confirmed"]!=false||
        t["owned"]!=true||t["retained"]!=true{
        return Err(no("当前不能确认是文件已交后的只读媒体核对技术失败"));
     }
     let expires=(chrono::Utc::now()+chrono::Duration::minutes(20)).to_rfc3339();
-    if paste_break.is_some(){
-        // 粘贴读回断点走已存侧单次核对：新开的原稿文档即服务端持久化事实，
-        // 无需比对旧工作页内存态。冻结前缀逐块一致且恰好缺本图位资产才可授权一次插入,
-        // 其他任何形状失败关闭。allow_missing_once 恒为 false——断点前从未派发文件,
-        // 本次插入是首次且唯一交付,不是替代授权。
-        if allow_missing_once{
-            return Err(no("粘贴读回断点的续办不接受替代授权参数"));
-        }
-        if c.execute("INSERT OR IGNORE INTO article_stream_persisted_side_resumes(operation,task,day,actor,editor,revision,fingerprint,
-            anchor,prior_attempt,source_sha,original_document,original_tab,original_window,expires_at)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![operation,task,day,actor,editor,pack.revision,pack.fingerprint,anchor as i64,attempt,image.id,doc,tab,window,expires]).map_err(sql)?!=1 {
-            return Err(no("这个图位已登记过同稿保存续办"));
-        }
-        crate::browser_work::event(c,task,"article-stream-paste-break-resume-request",
-            &json!({"operation":operation,"actor":actor,"after":anchor,"expected_attempt":attempt,"expires_at":expires}).to_string())?;
-        return Ok(());
-    }
     if c.execute("INSERT OR IGNORE INTO article_stream_checkpoint_resumes(operation,task,day,actor,editor,revision,fingerprint,
          anchor,prior_attempt,source_sha,original_document,original_tab,original_window,allow_missing_once,expires_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -1161,14 +791,13 @@ pub(crate) fn layout_resume_original(c:&Connection,task:i64,operation:&str,edito
         params![task,operation,editor,revision,fingerprint],|r|r.get(0)).map_err(sql)
 }
 
-fn layout_resume_grant(c:&Connection,task:i64,operation:&str,at:&str,packet:&Value,stream_capable:bool,media_only:bool)->ApiResult<Option<(i64,String,Option<&'static str>)>>{
-    let table=if media_only{"article_saved_media_readbacks"}else{"article_layout_resumes"};
+fn layout_resume_grant(c:&Connection,task:i64,operation:&str,at:&str,packet:&Value,stream_capable:bool)->ApiResult<Option<(i64,String,Option<&'static str>)>>{
     let entry:Option<(String,String,String,i64,String,i64,String)>=c.query_row(
-        &format!("SELECT g.day,g.actor,g.editor,g.revision,g.fingerprint,g.after_block,g.expires_at
-         FROM {table} g JOIN role_work w ON w.id=g.task AND w.day=g.day AND w.assignee=g.actor
+        "SELECT g.day,g.actor,g.editor,g.revision,g.fingerprint,g.after_block,g.expires_at
+         FROM article_layout_resumes g JOIN role_work w ON w.id=g.task AND w.day=g.day AND w.assignee=g.actor
          WHERE g.task=?1 AND g.operation=?2 AND g.attempt IS NULL AND g.finished_at IS NULL
           AND julianday(g.expires_at)>julianday(?3) AND w.state='claimed' AND w.kind='publish'
-          AND NOT EXISTS(SELECT 1 FROM article_transport_runs r WHERE r.task=g.task AND r.finished_at IS NULL)"),
+          AND NOT EXISTS(SELECT 1 FROM article_transport_runs r WHERE r.task=g.task AND r.finished_at IS NULL)",
         params![task,operation,at],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))
         .optional().map_err(sql)?;
     let Some((day,actor,editor,revision,fingerprint,after,expires))=entry else{return Ok(None)};
@@ -1176,18 +805,10 @@ fn layout_resume_grant(c:&Connection,task:i64,operation:&str,at:&str,packet:&Val
        layout_resume_original(c,task,operation,&editor,revision,&fingerprint)? &&
        matches!(crate::browser_work::article_workbench::bound_editor(c,task),Ok(Some(current)) if current==editor) &&
        crate::article_delivery::package(c,&day,task,&actor).is_ok_and(|p|p.revision==revision&&p.fingerprint==fingerprint){
-        if media_only{return Ok(Some((after,expires,Some("saved_media_readback"))));}
         let stream_prior:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs WHERE task=?1 AND operation=?2
             AND action='layout' AND attempt=1 AND json_extract(result,'$.reason')='article_stream_tail_unconfirmed')",
             params![task,operation],|r|r.get(0)).map_err(sql)?;
-        let saved_prior:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs WHERE task=?1 AND operation=?2 AND action='layout' AND attempt=1
-            AND json_extract(result,'$.reason')='article_readback_unconfirmed' AND json_extract(result,'$.phase')=?3)",
-            params![task,operation,format!("stream_paste:{after}")],|r|r.get(0)).map_err(sql)?;
-        let mode=if saved_prior{
-            let pack=crate::article_delivery::package(c,&day,task,&actor)?;
-            if !stream_capable||after!=pack.blocks.len() as i64||!saved_body_evidence(c,task,operation,&editor,&pack)?{return Ok(None)}
-            Some("saved_body_cover")
-        }else if stream_prior{
+        let mode=if stream_prior{
             if !stream_capable||packet["material"]["markdown_stream"]!=true{return Ok(None)}
             let Some(mode)=stream_resume_state(c,task,operation,&editor,revision,&fingerprint,after as usize)?else{return Ok(None)};
             Some(mode)
@@ -1349,7 +970,7 @@ pub(crate) fn article_precedes_short(c:&Connection,now:chrono::DateTime<chrono::
 
 // 推导下一个可派发动作。返回 (task, day, action, packet, public_url)。
 // 优先级:submit_due（时钟已放行到点,过期不候）在前,其余按账本先后。
-fn derive(tx:&Connection,at:&str,attempt_echo:bool,profile_readback:bool,public_identity_recheck:bool,layout_resume:bool,stream_capable:bool,picker_capable:bool,picker_recheck:bool,stream_persistence:bool,media_visibility:bool,editor_hydration:bool,visual_media:bool,stream_checkpoint:bool,persisted_side:bool,editor_snapshot:bool,editor_snapshot_ordered:bool,slot_repair:bool,model_inventory:bool,saved_cover_capable:bool,saved_media_capable:bool)->ApiResult<Option<Value>>{
+fn derive(tx:&Connection,at:&str,attempt_echo:bool,profile_readback:bool,public_identity_recheck:bool,layout_resume:bool,stream_capable:bool,picker_capable:bool,picker_recheck:bool,stream_persistence:bool,media_visibility:bool,editor_hydration:bool,visual_media:bool,stream_checkpoint:bool,persisted_side:bool,editor_snapshot:bool,editor_snapshot_ordered:bool,slot_repair:bool,model_inventory:bool)->ApiResult<Option<Value>>{
     // 长文开关或账号停点在：整条通道静默,不派任何动作。
     if !crate::task_admin::dispatch_enabled(tx,"x_article")?{
         return Ok(None);
@@ -1490,12 +1111,11 @@ fn derive(tx:&Connection,at:&str,attempt_echo:bool,profile_readback:bool,public_
                 AND julianday(g.expires_at)>julianday(?4) AND g.day=w.day AND g.actor=w.assignee
                 AND w.state='claimed'",params![task_id,operation,action,at],|r|r.get(0)).optional().map_err(sql)?
         }else{None};
-        let resume=if action=="layout"&&total==last&&(last==1||last>=2&&saved_media_capable)&&attempt_echo&&layout_resume{
-            layout_resume_grant(tx,task_id,&operation,at,&job["packet"],stream_capable,last>=2)?
+        let resume=if action=="layout"&&total==1&&last==1&&attempt_echo&&layout_resume{
+            layout_resume_grant(tx,task_id,&operation,at,&job["packet"],stream_capable)?
         }else{None};
         if let Some((after,expires,mode))=&resume{
-            if *mode==Some("saved_body_cover") && !saved_cover_capable{continue}
-            job["packet"]["resume_layout"]=json!({"after":after,"prior_attempt":last});
+            job["packet"]["resume_layout"]=json!({"after":after,"prior_attempt":1});
             if let Some(mode)=mode {job["packet"]["resume_layout"]["stream_state"]=json!(mode);}
             job["packet"]["expires_at"]=json!(expires);
         }
@@ -1523,13 +1143,8 @@ fn derive(tx:&Connection,at:&str,attempt_echo:bool,profile_readback:bool,public_
             job["packet"]["expires_at"]=json!(expires);
         }
         if matches!(action.as_str(),"editor_snapshot"|"editor_snapshot_ordered"){
-            // editor_snapshot 允许重登记：授权行在领取时即写回 attempt（此后 grant.is_none()），
-            // 授权行本身就是唯一派发依据；total/last 的首发形状约束会把重登记的新授权
-            // 永久挡在派发之外。editor_snapshot_ordered 不可重登记，维持首发形状约束。
-            if action=="editor_snapshot_ordered"{
-                let prior=if job["packet"]["after_slot_repair_at"].is_string(){1}else{0};
-                if total!=prior||last!=prior||grant.is_none(){continue}
-            }else if grant.is_none(){continue}
+            let prior=if action=="editor_snapshot_ordered"&&job["packet"]["after_slot_repair_at"].is_string(){1}else{0};
+            if total!=prior||last!=prior||grant.is_none(){continue}
         }
         if (total!=0&&grant.is_none()&&resume.is_none()&&picker.is_none()&&saved.is_none()&&checkpoint.is_none()) || (grant.is_some()&&(!attempt_echo||action=="observe_public"&&!public_identity_recheck)){continue}
         job["attempt"]=json!(last+1);
@@ -1658,7 +1273,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let enabled=crate::task_admin::dispatch_enabled(&tx,"x_article")?;
             match derive(&tx,&at,v["attempt_echo"]==true,v["profile_readback"]==true,v["public_identity_recheck"]==true,
                  v["layout_resume"]==LAYOUT_RESUME_CAPABILITY,v["stream_layout_resume"]==STREAM_RESUME_CAPABILITY,v["picker_layout_resume"]==PICKER_RESUME_CAPABILITY,v["picker_binding_recheck"]==PICKER_RECHECK_CAPABILITY,v["stream_media_persistence"]==STREAM_PERSISTENCE_CAPABILITY,v["stream_saved_media_visibility"]==SAVED_MEDIA_VISIBILITY_CAPABILITY,v["stream_saved_editor_hydration"]==SAVED_EDITOR_HYDRATION_CAPABILITY,v["stream_visual_media"]==STREAM_VISUAL_MEDIA_CAPABILITY,v["stream_checkpoint"]==STREAM_CHECKPOINT_CAPABILITY,v["stream_persisted_side"]==PERSISTED_CHECKPOINT_CAPABILITY,v["editor_snapshot"]=="article-editor-read-only-v1",v["editor_snapshot_ordered"]=="article-editor-order-v1",
-                 v["editor_slot_repair"]==SLOT_REPAIR_CAPABILITY,v["editor_model_inventory"]=="article-editor-model-inventory-v1",v["saved_body_cover"]=="saved-body-cover-v1",v["saved_media_readback"]=="saved-media-readback-v1")?{
+                 v["editor_slot_repair"]==SLOT_REPAIR_CAPABILITY,v["editor_model_inventory"]=="article-editor-model-inventory-v1")?{
                 Some(job)=>{
                     let operation=job["operation"].as_str().unwrap_or("").to_string();
                     let act=job["action"].as_str().unwrap_or("").to_string();
@@ -1672,9 +1287,8 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                            params![task_id,operation,act,attempt]).map_err(sql)?!=1 {
                         return Err(no("这次只读授权已变化，未派发"));
                     }
-                    let table=if job["packet"]["resume_layout"]["stream_state"]=="saved_media_readback"{"article_saved_media_readbacks"}else{"article_layout_resumes"};
                     if job["packet"]["resume_layout"].is_object() &&
-                       tx.execute(&format!("UPDATE {table} SET attempt=?3 WHERE task=?1 AND operation=?2 AND attempt IS NULL"),
+                       tx.execute("UPDATE article_layout_resumes SET attempt=?3 WHERE task=?1 AND operation=?2 AND attempt IS NULL",
                          params![task_id,operation,attempt]).map_err(sql)?!=1{
                         return Err(no("装版续办已变化，未重复派发"));
                     }
@@ -1822,7 +1436,7 @@ pub(crate) fn require_offer(c:&Connection,day:&str,task:i64,actor:&str,operation
         let table=layout_grant_table(n);
         let (claim,finished)=layout_grant_fields(n);
         let mut checkpoint=None;
-        for table in ["article_stream_checkpoint_resumes","article_stream_persisted_side_resumes","article_saved_media_readbacks"]{
+        for table in ["article_stream_checkpoint_resumes","article_stream_persisted_side_resumes"]{
             checkpoint=c.query_row(&format!("SELECT editor,revision,fingerprint FROM {table}
                 WHERE task=?1 AND operation=?2 AND attempt=?3 AND day=?4 AND actor=?5 AND finished_at IS NULL
                   AND julianday(expires_at)>julianday('now')"),params![task,operation,n,day,actor],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))

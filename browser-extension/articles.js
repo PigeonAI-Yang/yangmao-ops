@@ -2059,10 +2059,8 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
       const anchor=checkpoint.after, index=material.images.findIndex(m=>m.after===anchor);
       const laterSavedCheckpoint=checkpoint.use_saved_only===true&&record?.last_checkpoint?.decision==="saved_side_verified_no_reupload";
       setPhase("stream_checkpoint:"+anchor);
-      const pasteBreak=record?.pending==="stream_paste:"+anchor&&!record?.inline_dispatch;
       if(!material.markdown_stream||!record?.stream_layout||record.stream_complete||record.text||record.cover||
-         index<0||record.checkpoint_replacement_intent?.after===anchor||record.images?.length!==index||
-         !(record.pending==="stream_media:"+anchor||pasteBreak)||
+         index<0||record.checkpoint_replacement_intent?.after===anchor||record.images?.length!==index||record.pending!=="stream_media:"+anchor||
          !record.stream_workspace||record.stream_workspace.document_id!==checkpoint.original_document_id||
          doc===checkpoint.original_document_id||checkpoint.source_sha!==material.images[index].id||
          laterSavedCheckpoint&&(!record.inline_dispatch||record.last_checkpoint.after>=anchor)||
@@ -2122,12 +2120,9 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
       if(savedOnly&&checkpoint.allow_missing_once!==false)fail("article_checkpoint_conflicting_authorization");
       if(!savedOnly&&typeof adapter.readCheckpointOriginal!=="function")fail("article_checkpoint_original_read_unavailable");
       const fresh=await collect(view,doc,true);
-      if(savedOnly&&!pasteBreak&&fresh.kind!=="with_asset")
+      if(savedOnly&&fresh.kind!=="with_asset")
         throw Object.assign(Error("article_checkpoint_saved_side_unconfirmed"),{evidence:{
           pending_asset:unknown,expected_after:anchor,original:"left_untouched",independent:details(fresh)}});
-      if(savedOnly&&pasteBreak&&fresh.kind!=="without_asset")
-        throw Object.assign(Error("article_checkpoint_paste_break_shape_unconfirmed"),{evidence:{
-          pending_asset:"never_dispatched_first_insert",expected_after:anchor,original:"left_untouched",independent:details(fresh)}});
       async function verifyAsset(v,document,entry,i,confirmed){
         const spec=material.images[i],data=await fileFor(spec,adapter);
         const evidence=await compareFrozenMedia(v,document,{
@@ -2148,7 +2143,7 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
       if(!savedOnly&&(!fresh.kind||!original?.kind||fresh.kind!==original.kind))
         throw Object.assign(Error("article_stream_checkpoint_not_proven_saved"),{evidence:{
           pending_asset:unknown,expected_after:anchor,original:details(original),independent:details(fresh)}});
-      if(fresh.kind==="without_asset"&&checkpoint.allow_missing_once!==true&&!pasteBreak)
+      if(fresh.kind==="without_asset"&&checkpoint.allow_missing_once!==true)
         throw Object.assign(Error("article_stream_checkpoint_missing_not_authorized"),{evidence:{
           pending_asset:"absent_in_both_views",expected_after:anchor,original:details(original),independent:details(fresh)}});
       const verified=[];
@@ -2160,8 +2155,7 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
         fail("article_stream_checkpoint_changed_before_use");
       const missing=fresh.kind==="without_asset";
       journal.images=verified;journal.pending=null;delete journal.inline_dispatch;
-      journal.last_checkpoint={after:anchor,decision:missing&&pasteBreak?"paste_break_insert_once":
-        missing?"confirmed_missing_replacement_once":
+      journal.last_checkpoint={after:anchor,decision:missing?"confirmed_missing_replacement_once":
         savedOnly?"saved_side_verified_no_reupload":"already_saved_no_reupload",
         original:savedOnly?"left_untouched":details(original),independent:details(fresh),at:final.observed.observed_at,prior_attempt:checkpoint.prior_attempt};
       if(missing){
@@ -2983,8 +2977,8 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
        journal.stream_workspace?.document_id!==grant.original_document_id||journal.stream_workspace.tab_id!==grant.original_tab_id||
        journal.stream_workspace.editor!==packet.editor||
        doc===grant.original_document_id||tabId===grant.original_tab_id||
-       (journal.last_checkpoint&&(journal.last_checkpoint.after!==material.images.at(-1)?.after||
-         journal.last_checkpoint.decision!=="saved_side_verified_no_reupload")))
+       journal.last_checkpoint?.after!==material.images.at(-1)?.after||
+       journal.last_checkpoint?.decision!=="saved_side_verified_no_reupload")
       fail("article_saved_cover_journal_unconfirmed");
     const sameText=o=>o.title===material.title&&blocksEquivalent(o.blocks,material.blocks);
     const exact=v=>v?.status==="observed"&&v.cover_known&&!v.dialogs_open&&v.stream_media?.uploading===false&&
