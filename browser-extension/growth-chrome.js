@@ -38,6 +38,43 @@ async function recoverGrowthReservations(ledger){
   return ready;
 }
 
+
+// Scan windows must stay unoccluded: X only hydrates virtualized reply lists while
+// document.visibilityState is "visible", and Chrome marks fully covered windows
+// hidden regardless of --disable-backgrounding-occluded-windows. Pinning the scan
+// window small in the bottom-right corner keeps at least part of it visible unless
+// the owner deliberately covers that exact corner. Enforcement is periodic because
+// the owner or other windows may cover it later; windows.update never steals focus.
+const growthScanWindowPin = {width:440, height:480};
+async function growthScanWindowGeometry(){
+  try{
+    const display=(await chrome.system?.display?.getInfo?.()||[])[0];
+    const area=display?.workArea;
+    if(area&&area.width>=900&&area.height>=700)
+      return {left:area.left+area.width-growthScanWindowPin.width,
+              top:area.top+area.height-growthScanWindowPin.height,
+              width:growthScanWindowPin.width,height:growthScanWindowPin.height};
+  }catch{}
+  return {left:1920-growthScanWindowPin.width,top:1080-growthScanWindowPin.height,
+          width:growthScanWindowPin.width,height:growthScanWindowPin.height};
+}
+async function growthPinScanWindow(job,force){
+  if(!job.windowId||!Number.isSafeInteger(job.windowId))return;
+  const now=Date.now();
+  if(!force&&job.scanPinAt&&now-job.scanPinAt<45000)return;
+  const geo=await growthScanWindowGeometry();
+  const update={state:"normal",width:geo.width,height:geo.height,left:geo.left,top:geo.top};
+  try{
+    const win=await chrome.windows.get(job.windowId);
+    if(!win||win.incognito)return;
+    if(force||win.state!=="normal"||win.width!==geo.width||win.height!==geo.height||
+       win.left!==geo.left||win.top!==geo.top){
+      await chrome.windows.update(job.windowId,update).catch(()=>{});
+    }
+    job.scanPinAt=now;
+  }catch{}
+}
+
 async function growthReaderAnchors(ledger){
   const rows=(await ledger.growthEntries()).filter(r=>r.tabId!==null&&r.entry.growth.role==="anchor");
   const anchors=[];
@@ -59,7 +96,8 @@ async function growthManagedWindow(job){
     if(job.windowId!=null)throw Error("growth_reader_window_changed");
     const marker=growthMarker();
     await ledger.reserveGrowth({key:"reader-window",marker,role:"anchor"});
-    const opened=await chrome.windows.create({type:"normal",url:marker,focused:false,incognito:false});
+    const pinGeo=await growthScanWindowGeometry();
+    const opened=await chrome.windows.create({type:"normal",url:marker,focused:false,incognito:false,width:pinGeo.width,height:pinGeo.height,left:pinGeo.left,top:pinGeo.top});
     if(opened.incognito||!Number.isSafeInteger(opened.id))throw Error("growth_reader_window_unconfirmed");
     const [tab,...other]=await chrome.tabs.query({windowId:opened.id});
     if(other.length||!await ledger.attachGrowth(marker,tab))throw Error("growth_reader_anchor_unconfirmed");
@@ -413,7 +451,8 @@ async function growthTab(job,reader,expected,save,before) {
     job.windowRequested=true;
     await save();
     if(!await before()||growthNetworkStop(job))return;
-    const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+    const pinGeo2=await growthScanWindowGeometry();
+    const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,width:pinGeo2.width,height:pinGeo2.height,left:pinGeo2.left,top:pinGeo2.top});
     if(win.incognito||!Number.isSafeInteger(win.id))throw Error("growth_window_unconfirmed");
     job.windowId=win.id;
     await save();
@@ -635,6 +674,7 @@ async function scanGrowthReplies(job,args,first,save,before,preview){
     (result.status==="account_mismatch"?"wrong_account":null);
   while(!scan.reason&&Date.now()<scan.deadline){
     if(!await before())return null;
+    await growthPinScanWindow(job,false);
     if(Date.now()>=scan.deadline)break;
     if(scan.advance){
       const wait=scan.advance.readyAt-Date.now();
