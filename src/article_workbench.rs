@@ -675,6 +675,17 @@ pub(crate) fn apply_transport(
                 // 第二棒的存档媒体/封面核对专属 lane。已存在已存侧授权的续办形状不属于这里——
                 // 它们的重领走下方按授权行路由的分支。
                 crate::article_transport::plan_saved_media_or_cover(&tx,day,id,actor,&operation,&editor,&pack)?;
+            }else if expected_attempt>=2&&use_saved_only
+                && tx.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND anchor<>-1)
+                    AND EXISTS(SELECT 1 FROM article_transport_runs r WHERE r.task=?1 AND r.operation=?2 AND r.action='layout'
+                      AND r.finished_at IS NOT NULL
+                      AND json_extract(r.result,'$.phase')='cover'
+                      AND json_extract(r.result,'$.reason')='article_cover_persistence_unconfirmed')",
+                    params![id,operation],|r|r.get::<_,bool>(0)).map_err(sql)?{
+                // 检查点续办已越过断点、停在封面持久化：正文与图超出断点形状，
+                // 断点授权再发也走不通，唯一正确的续办是沿已存封面的只读核对。
+                // finalize 车道内部负责安全替换已消费的断点授权。
+                crate::article_transport::plan_saved_cover_finalize(&tx,day,id,actor,&operation,&editor,&pack)?;
             }else if expected_attempt==2&&use_saved_only
                 && tx.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND attempt=?3)",
                     params![id,operation,expected_attempt],|r|r.get::<_,bool>(0)).map_err(sql)?{
