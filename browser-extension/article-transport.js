@@ -199,7 +199,7 @@
     }
 
     // 一次性受控 Enter:只在已定位的原稿图位、同一文档时插入一个普通换行。
-    async function enter(tabId, documentId, editorUrl, stopped) {
+    async function enter(tabId, documentId, editorUrl, stopped, verifyCaret=null) {
       if (!documentId || stopped()) throw new Error("article_native_input_document_unconfirmed");
       await chrome.debugger.attach({tabId}, "1.3");
       try {
@@ -211,6 +211,7 @@
         if (scope?.documentId !== documentId || scope.result !== true || stopped()) {
           throw new Error("article_native_input_document_unconfirmed");
         }
+        if(verifyCaret&&(!await verifyCaret()||stopped()))throw Error("article_slot_caret_unconfirmed");
         await chrome.debugger.sendCommand({tabId}, "Input.dispatchKeyEvent",
           {type:"keyDown", key:"Enter", code:"Enter", windowsVirtualKeyCode:13,
            nativeVirtualKeyCode:13, text:"\r", modifiers:0});
@@ -223,12 +224,151 @@
       }
     }
 
+    async function placeTail(tabId,allowed,aim,position){
+      if(!await allowed())throw Error("article_native_tail_scope_unconfirmed");
+      await chrome.debugger.attach({tabId},"1.3");
+      try{
+        if(!await allowed())throw Error("article_native_tail_scope_unconfirmed");
+        const target=await aim();
+        if(target.status!=="stream_tail_target"||!Number.isFinite(target.point?.x)||!Number.isFinite(target.point?.y))return target;
+        const {x,y}=target.point;
+        const mouse=(type)=>chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type,x,y,button:"left",clickCount:1});
+        await mouse("mousePressed");await mouse("mouseReleased");
+        let at=await position();
+        if(at.status!=="stream_tail_same_leaf"||!await allowed())return at;
+        const key=type=>chrome.debugger.sendCommand({tabId},"Input.dispatchKeyEvent",{type,key:"End",code:"End",
+          windowsVirtualKeyCode:35,nativeVirtualKeyCode:35,modifiers:0});
+        await key("rawKeyDown");await key("keyUp");
+        return position();
+      }finally{try{await chrome.debugger.detach({tabId});}catch{}}
+    }
+
+    // 正文顺序手术(article-frozen-tail-order-v1):一次性受控可信输入。
+    // 与 placeTail 同一 debugger 通道:aim 在页内用 Range 几何+elementFromPoint
+    // 算出精确字符边界坐标;perform 收到 exec 原语(click/key/cut/wait/scope),
+    // 每个动作之间由调用方页内回读真实形状核验,任何一步偏离预期即中止,
+    // 绝不在偏离状态上继续。全程 attach 不断开,scope 丢失立即收场。
+    async function repairOrderSurgery(tabId,allowed,aim,perform,startPhase){
+      if(!await allowed())throw Error("article_repair_order_scope_unconfirmed");
+      // 标签激活是点击落焦的前提:后台标签里合成点击不会更新
+      // document.activeElement(X 编辑器焦点态由真实窗口焦点链决定)。
+      // 激活原单所属标签与其窗口,再核验 active,失败即收场不盲点。
+      try{
+        const tab0=await chrome.tabs.get(tabId);
+        if(!tab0.active)await chrome.tabs.update(tabId,{active:true});
+        try{await chrome.windows.update(tab0.windowId,{focused:true});}catch{}
+        const tab1=await chrome.tabs.get(tabId);
+        if(!tab1.active)return {status:"repair_order_failed",reason:"tab_not_active"};
+      }catch(e){return {status:"repair_order_failed",reason:"tab_activation_failed:"+String(e&&e.message||e)};}
+      await chrome.debugger.attach({tabId},"1.3");
+      try{
+        if(!await allowed())throw Error("article_repair_order_scope_unconfirmed");
+        const target=await aim(startPhase||"A");
+        if(!target||(target.status!=="repair_order_target"&&target.status!=="repair_order_stray_target")||!Number.isFinite(target.point?.x)||!Number.isFinite(target.point?.y))
+          return {status:"repair_order_failed",reason:target?.status||"repair_order_target_unconfirmed",evidence:target?.evidence||null};
+        let aimPoint=target.point,currentPhase=startPhase||"A";
+        const vkey=code=>code==="Backspace"?8:code==="Home"?36:code==="End"?35:code==="ArrowLeft"?37:code==="ArrowRight"?39:0;
+        const press=async(code,mods)=>{
+          await chrome.debugger.sendCommand({tabId},"Input.dispatchKeyEvent",
+            {type:"rawKeyDown",code,key:code,windowsVirtualKeyCode:vkey(code),nativeVirtualKeyCode:vkey(code),modifiers:mods||0});
+          await chrome.debugger.sendCommand({tabId},"Input.dispatchKeyEvent",
+            {type:"keyUp",code,key:code,windowsVirtualKeyCode:vkey(code),nativeVirtualKeyCode:vkey(code),modifiers:mods||0});
+        };
+        const exec={
+          click:async()=>{
+            if(!await allowed())throw Error("article_repair_order_scope_unconfirmed");
+            // 点击前重新瞄准:坐标在滚动/布局变化后可能过时,
+            // aim 内部做隔帧几何稳定核验,命中失败即抛,绝不盲点旧坐标。
+            // 两次瞄准比对:间隔一个真实帧周期,坐标一致才算布局稳定;
+            // 不一致说明还在抖动,等一拍重试,绝不拿过时坐标盲点。
+            let fresh=null;
+            for(let attempt=0;attempt<3;attempt++){
+              const a=await aim(currentPhase);
+              await new Promise(r=>setTimeout(r,130));
+              const b=await aim(currentPhase);
+              const ok=t=>(t&&(t.status==="repair_order_target"||t.status==="repair_order_stray_target")&&Number.isFinite(t.point?.x)&&Number.isFinite(t.point?.y));
+              if(ok(a)&&ok(b)&&Math.abs(a.point.x-b.point.x)<0.5&&Math.abs(a.point.y-b.point.y)<0.5){fresh=b;break;}
+            }
+            if(!fresh)throw Error("repair_order_aim_unstable");
+            aimPoint=fresh.point;
+            await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mousePressed",x:aimPoint.x,y:aimPoint.y,button:"left",clickCount:1,modifiers:0});
+            await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mouseReleased",x:aimPoint.x,y:aimPoint.y,button:"left",clickCount:1,modifiers:0});
+          },
+          key:async(code,mods,count=1)=>{
+            if(!await allowed())throw Error("article_repair_order_scope_unconfirmed");
+            for(let i=0;i<count;i++)await press(code,mods);
+          },
+          cut:async()=>{
+            if(!await allowed())throw Error("article_repair_order_scope_unconfirmed");
+            await press("Backspace",0);
+          },
+          wait:ms=>new Promise(r=>setTimeout(r,ms)),
+          repick:async(phase)=>{
+            if(!await allowed())throw Error("article_repair_order_scope_unconfirmed");
+            const next=await aim(phase);
+            if(!next||(next.status!=="repair_order_target"&&next.status!=="repair_order_stray_target")||!Number.isFinite(next.point?.x)||!Number.isFinite(next.point?.y))
+              throw Error("repair_order_repick_failed:"+(next?.status||"unknown"));
+            aimPoint=next.point;currentPhase=phase;
+          },
+        };
+        if(typeof perform!=="function")return {status:"repair_order_failed",reason:"perform_missing"};
+        return await perform(exec);
+      }finally{try{await chrome.debugger.detach({tabId});}catch{}}
+    }
+
     async function runJob(token, job) {
       const {task, day, actor, action, packet, public_url} = job;
+      const snapshot=action==="editor_snapshot"||action==="editor_snapshot_ordered";
+      const slotRepair=action==="editor_slot_repair";
       const profile=action==="observe_profile"?"https://x.com/ymtuanlive":null;
       if(profile && packet?.profile_lookup?.url!==profile)return;
       let profilePost=null;
       if (!Number.isSafeInteger(task) || !day || !actor || !packet?.operation) return;
+      const inventory=typeof packet.after_slot_repair_at==="string";
+      if(inventory&&(!snapshot||task!==487||action!=="editor_snapshot_ordered"||
+         globalThis.YangmaoArticles?.editorModelInventory!=="article-editor-model-inventory-v1"||
+         !Number.isFinite(Date.parse(packet.expires_at))))return;
+      if(snapshot&&(job.attempt!==(inventory?2:1)||job.manual_recheck!==true||packet.execution!=="editor_snapshot_read_only"||
+         globalThis.YangmaoArticles?.editorSnapshot!=="article-editor-read-only-v1"||
+         action==="editor_snapshot_ordered"&&globalThis.YangmaoArticles?.editorSnapshotOrdered!=="article-editor-order-v1"))return;
+      if(slotRepair&&(task!==487||job.attempt!==1||!Number.isFinite(Date.parse(packet.expires_at))||
+         packet.execution!=="editor_slot_once"||globalThis.YangmaoArticles?.editorSlotRepair!=="article-editor-slot-once-v1"))return;
+      if(packet.resume_layout){
+        // saved_media_readback renews as attempt=prior_attempt+1 with prior>=2
+        // (the first readback runs at prior=2, renewals keep incrementing);
+        // every other stream resume shape stays first-resume-only at attempt 2.
+        const streamState=packet.resume_layout.stream_state;
+        const prior=packet.resume_layout.prior_attempt;
+        const expected=streamState==="saved_media_readback"&&Number.isSafeInteger(prior)&&prior>=2?prior+1:2;
+        if(action!=="layout"||job.attempt!==expected||
+           globalThis.YangmaoArticles?.layoutResume!=="article-inline-slot-v1")return;
+      }
+      if(packet.resume_layout?.stream_state==="saved_body_cover"){
+       if(globalThis.YangmaoArticles?.savedBodyCover!=="saved-body-cover-v1")return;
+     }else if(packet.resume_layout?.stream_state==="saved_media_readback"){
+       if(globalThis.YangmaoArticles?.savedMediaReadback!=="saved-media-readback-v1")return;
+     }else if(packet.resume_layout?.stream_state&&globalThis.YangmaoArticles?.streamLayoutResume!=="article-markdown-stream-resume-v1")return;
+      const pickup=packet.resume_picker;
+      const saved=packet.resume_persisted,checkpoint=packet.resume_checkpoint;
+      if(checkpoint&&(action!=="layout"||job.attempt!==checkpoint.prior_attempt+1||
+        globalThis.YangmaoArticles?.streamCheckpoint!=="article-stream-saved-checkpoint-v1"||
+        checkpoint.use_saved_only===true&&globalThis.YangmaoArticles?.streamPersistedSide!=="article-stream-persisted-side-v3"))return;
+      if(saved&&(action!=="layout"||![5,6,7,8].includes(job.attempt)||saved.prior_attempt!==4||
+         Boolean(saved.visibility_recheck)!==(job.attempt>=6)||Boolean(saved.hydration_recheck)!==(job.attempt===7)||
+         Boolean(saved.visual_resume)!==(job.attempt===8)||
+         globalThis.YangmaoArticles?.streamMediaPersistence!=="article-stream-persistence-v1"))return;
+      if(pickup&&(action!=="layout"||![3,4].includes(job.attempt)||pickup.prior_attempt!==job.attempt-1||
+        globalThis.YangmaoArticles?.pickerLayoutResume!=="article-inline-picker-resume-v1"))return;
+      if(packet.repair_frozen_tail&&(action!=="submit_due"||
+         (packet.repair_frozen_tail.misordered_tail===true?(
+           packet.repair_frozen_tail.saved_tail_continuation===true?(
+             globalThis.YangmaoArticles?.frozenTailOrderResume!=="article-frozen-tail-order-resume-v1"||
+             job.attempt!==(packet.repair_frozen_tail.previous_attempt||0)+1):
+             (globalThis.YangmaoArticles?.frozenTailOrder!=="article-frozen-tail-order-v1"||
+             packet.repair_frozen_tail.previous_attempt!==4||job.attempt!==5)):
+           globalThis.YangmaoArticles?.frozenTailRepair!=="article-frozen-tail-repair-v1")||(
+           packet.repair_frozen_tail.previous_fingerprint&&
+           globalThis.YangmaoArticles?.frozenTitleRepair!=="article-frozen-title-repair-v1")))return;
       const creating = action === "create_draft";
       const reconciling = action === "reconcile_create";
       const creation = creating || reconciling;
@@ -238,14 +378,16 @@
       // 链式动作没有 expires_at（不是时钟件），给传输层自己的最长执行保险：
       // 单动作 30 分钟,超时即弃,结果未知如实上报。写动作服务端不重派。
       const hardDeadline = Number.isFinite(Date.parse(packet.expires_at || "")) ? deadline : Date.now() + 30 * 60000;
-      let win = null, tabId = null, ownsWindow = false;
-      let result = {status:"not_completed", reason:"transport_not_started"};
+      let win = null, tabId = null, initialDocument=null, ownsWindow = false;
+      let result = {status:"not_completed", reason:"transport_not_started"},pickerBinding=null,supplementalStop=null;
+      const mediaProbes=[];
       const assertTime = () => {
         if (Date.now() >= hardDeadline) throw new Error("article_transport_window_closed");
       };
       const networkStop = () => {
         const entry = tabId == null ? null : stops.get(tabId);
         if(entry?.reason)return entry;
+        if(supplementalStop?.reason)return supplementalStop;
         if(!profile)return null;
         const limited=entry?.narrow?.find(e=>e.http_status===429&&
           /\/graphql\/[^/]+\/(?:UserByScreenName|UserTweets|UserTweetsAndReplies|TweetDetail)$/.test(e.endpoint||""));
@@ -263,6 +405,25 @@
           tabId = original;
           win = {id:tab.windowId};
           if (stops.get(tabId)?.reason) throw new Error("article_access_stop_network");
+        } else if(pickup){
+          if(!Number.isSafeInteger(pickup.tab_id)||!Number.isSafeInteger(pickup.window_id)||
+             !/^[0-9a-f]{32}$/i.test(pickup.document_id||"")||packet.editor!==home+"/edit/"+packet.draft_id)
+            throw Error("article_picker_scope_invalid");
+          const verify=globalThis.YangmaoTabLedger?.verifyArticleLayout;
+          if(typeof verify!=="function")throw Error("article_picker_binding_unavailable");
+          let own;
+          for(let i=0;i<4;i++){
+            if(stops.get(pickup.tab_id)?.reason)throw Error("article_access_stop_network");
+            own=await verify(pickup.tab_id,{windowId:pickup.window_id,documentId:pickup.document_id,url:packet.editor,
+                key:"stream-layout:"+packet.operation});
+            if(own.mine||!["same_target_pending","same_target_loading"].includes(own.reason))break;
+            if(i<3)await waiting(400);
+          }
+          pickerBinding={reason:own.reason??null,...own.evidence};
+          if(!own.mine)throw Error("article_picker_"+own.reason);
+          const tab=own.tab;
+          tabId=tab.id;win={id:tab.windowId};initialDocument=pickup.document_id;ownsWindow=true;
+          if(networkStop())throw Error("article_access_stop_network");
         } else {
           // The extension cannot inspect a new about:blank document. Open the bound
           // business URL and verify the tab returned by windows.create on that URL.
@@ -286,7 +447,9 @@
             if(current.incognito||current.windowId!==win.id)throw Error("article_transport_tab_changed");
             if(current.status==="complete"&&!current.pendingUrl&&current.url===initial){
               const [doc]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},func:()=>location.href});
-              if(doc?.frameId===0&&doc.documentId&&doc.result===initial){verified=true;break}
+              if(doc?.frameId===0&&doc.documentId&&doc.result===initial){
+                initialDocument=doc.documentId;verified=true;break;
+              }
             }
             if(current.url?.startsWith("https://x.com/")&&current.url!==initial&&!current.pendingUrl){
               if(/^https:\/\/x\.com\/(?:i\/flow\/|account\/access)/.test(current.url))
@@ -306,6 +469,12 @@
           try {
             const current = await chrome.tabs.get(tabId);
             if (current.incognito || current.windowId !== win.id) return false;
+            if(pickup&&(current.pinned||current.discarded||current.pendingUrl||current.url!==packet.editor||scope.url!==packet.editor))
+              return false;
+            if(snapshot)return scope.action==="read"&&scope.url===packet.editor&&
+              current.url===packet.editor&&!current.pendingUrl;
+            if(slotRepair)return ["slot_repair_probe","slot_repair_focus","slot_repair_caret","slot_repair_enter"].includes(scope.action)&&
+              scope.url===packet.editor&&current.url===packet.editor&&!current.pendingUrl&&!current.pinned;
             if (creation) {
               const seenEditor = /^https:\/\/x\.com\/compose\/articles\/edit\/\d{8,32}$/;
               return (scope.url === home || seenEditor.test(scope.url)) &&
@@ -324,8 +493,8 @@
           // 发布类动作前核稿件当前审定版与最后时限:版本翻版或过期立即停止,
           // 服务端 claim_scheduled 还会原子复核,这里是传输层的提前停手。
           // 装版写相位与发布写相位同名单:文字、封面、正文图、原生换行。
-          if (["text","cover_file","crop_cover","inline_open","inline_picker","inline_file","native_enter",
-               "publish","publish_ready","publish_confirm","publish_outcome"].includes(scope.action)) {
+          if (["text","cover_file","crop_cover","inline_open","inline_picker","inline_file","native_enter","stream_paste","stream_media_open","stream_native_tail","stream_picker_dismiss",
+               "stream_restore","repair_tail","repair_order_paste","repair_order_focus","publish","publish_ready","publish_confirm","publish_outcome"].includes(scope.action)) {
             if (scope.expires_at && Date.now() >= Date.parse(scope.expires_at)) return false;
             try {
               const reply = await post({step:"inspect", operation:packet.operation});
@@ -338,6 +507,8 @@
 
         async function post(command) {
           assertTime();
+          if(snapshot&&command.step!=="record_stop")throw Error("article_snapshot_is_read_only");
+          if(slotRepair&&!["record_stop","claim_editor_slot_insert"].includes(command.step))throw Error("article_slot_repair_scope_unconfirmed");
           const response = await fetch(endpoint, {method:"POST", signal:AbortSignal.timeout(8000), headers:{
             "Content-Type":"application/json", "X-YM-Extension-Pairing":token,
           }, body:JSON.stringify({action:"command", run_action:action, attempt:job.attempt, day, task, actor, command})});
@@ -390,7 +561,8 @@
           assertTime();
           // href 形状 /api/days/:day/media/:fact/:id,换成配对窄口。
           const match = /^\/api\/days\/(\d{4}-\d{2}-\d{2})\/media\/([^/]+)\/([a-f0-9]{64})$/.exec(href || "");
-          if (!match || match[1] !== day || action !== "layout") throw new Error("article_media_address_invalid");
+          if (!match || match[1] !== day || action !== "layout"&&
+            !(action==="reopen_draft"&&packet.material?.markdown_stream===true)) throw new Error("article_media_address_invalid");
           const scope = new URLSearchParams({task:String(task),operation:packet.operation});
           const response = await fetch(mediaEndpoint + match[1] + "/" + match[2] + "/" + match[3] + "?" + scope,
             {signal:AbortSignal.timeout(8000),headers:{"X-YM-Extension-Pairing":token}});
@@ -398,9 +570,167 @@
           return response.arrayBuffer();
         }
 
-        const grant = {action, tabId, packet, publicUrl: public_url};
+        // Mirrors the old post-upload reopen check. Keep the working page
+        // intact until a separate, read-only document proves the saved image.
+        // 改题复签 submit 包在单一受保护流内重开原稿:沿用 layout 同款只读重开路径,
+        // 但限 submit_due+title-repair 包;像素身份跨重开实例必然换本地 id,
+        // 其核认由 articles.js 的 journal 证据桥承担(见下方 identity 分支)。
+        const titleRepairSubmit=action==="submit_due"&&typeof packet.repair_frozen_tail?.previous_fingerprint==="string"&&packet.material?.markdown_stream===true;
+        async function reopenStreamMedia(oldDocument,readSaved,verifyOriginal,previewOnly=false){
+          const url=packet.editor+(previewOnly?"/preview":"");
+          if((action!=="layout"&&!titleRepairSubmit)||packet.material?.markdown_stream!==true||oldDocument!==initialDocument||
+             !await guard({tabId,action:"stream_restore",url:packet.editor}))throw Error("article_stream_reopen_scope_unconfirmed");
+          const clean=(t,id,w)=>t?.id===id&&t.windowId===w&&!t.incognito&&!t.pinned&&!t.discarded&&t.url===url&&!t.pendingUrl;
+          const cap=()=>Math.min(hardDeadline,Date.now()+25000);
+          async function boundTop(id,window,notDoc){
+            const until=cap();
+            while(Date.now()<until){
+              if(networkStop()||stops.get(id)?.reason)throw Error("article_access_stop_network");
+              const t=await chrome.tabs.get(id);
+              if(t.incognito||t.pinned||t.windowId!==window)break;
+              if(clean(t,id,window)&&t.status==="complete"){
+                const [probe]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},func:()=>location.href});
+                if(probe?.frameId===0&&probe.result===url&&probe.documentId&&probe.documentId!==notDoc)return probe.documentId;
+              }else if(t.url?.startsWith("https://x.com/")&&t.url!==url&&!t.pendingUrl)break;
+              await waiting(350);
+            }
+            return null;
+          }
+          let proof=null, probeTab=null, probeWindow=null, probeDoc=null;
+          try{
+            const w=await chrome.windows.create({type:"normal",url,focused:false,incognito:false});
+            const t=w?.tabs?.length===1?w.tabs[0]:null;
+            if(t&&!w.incognito&&!t.incognito&&t.windowId===w.id&&Number.isSafeInteger(t.id)){
+              probeTab=t.id;probeWindow=w.id;
+              if(!stops.has(probeTab))stops.set(probeTab,null);
+              probeDoc=await boundTop(probeTab,probeWindow,oldDocument);
+              if(probeDoc){
+                const readerGuard=async scope=>{
+                  const allowed=previewOnly?["read","article_readback_reveal","article_media_visual","article_preview_cover_probe"]:
+                    ["read","stream_media_reveal","article_readback_reveal","article_media_visual"];
+                  if(!allowed.includes(scope?.action)||scope.tabId!==probeTab||scope.url!==url||
+                     Date.now()>=hardDeadline||networkStop()||stops.get(probeTab)?.reason)return false;
+                  return clean(await chrome.tabs.get(probeTab),probeTab,probeWindow);
+                };
+                proof=await readSaved(probeTab,probeDoc,readerGuard);
+              }
+            }
+          }finally{
+            if(probeTab!==null){
+              supplementalStop=stops.get(probeTab)||supplementalStop;
+              const receipt={tab_id:probeTab,window_id:probeWindow,document_id:probeDoc,
+                mode:previewOnly?"private_preview":"editor_reopen",persisted:!!proof,closed:false,reason:"document_not_bound"};
+              try{
+                const current=await chrome.tabs.get(probeTab);
+                if(clean(current,probeTab,probeWindow)&&probeDoc){
+                  const [same]=await chrome.scripting.executeScript({target:{tabId:probeTab,documentIds:[probeDoc]},
+                    func:target=>location.href===target,args:[url]});
+                  if(same?.frameId===0&&same.documentId===probeDoc&&same.result===true&&
+                     clean(await chrome.tabs.get(probeTab),probeTab,probeWindow)){
+                    await chrome.tabs.remove(probeTab);
+                    receipt.closed=!(await chrome.windows.getAll({populate:true}))
+                      .some(w=>w.tabs?.some(t=>t.id===probeTab));
+                    receipt.reason=receipt.closed?"closed_owned_tab":"still_present_after_close";
+                  }else receipt.reason="ownership_changed";
+                }
+              }catch{receipt.reason="closure_unconfirmed";}
+              mediaProbes.push(receipt);
+              stops.delete(probeTab);
+            }
+          }
+          if(networkStop())throw Error("article_access_stop_network");
+          if(previewOnly)return proof;
+          if(!proof||!await verifyOriginal()||!clean(await chrome.tabs.get(tabId),tabId,win.id))return null;
+          const [owner]=await chrome.scripting.executeScript({target:{tabId,documentIds:[oldDocument]},
+            func:target=>location.href===target,args:[url]});
+          if(owner?.frameId!==0||owner.documentId!==oldDocument||owner.result!==true||
+             !await guard({tabId,action:"stream_restore",url}))return null;
+          await chrome.tabs.reload(tabId);
+          const reopened=await boundTop(tabId,win.id,oldDocument);
+          if(!reopened)return null;
+          const result=await readSaved(tabId,reopened,guard);
+          const identity=o=>JSON.stringify([o?.saved_cover_verified?.source_sha??o?.observed?.cover?.id??null,Array.isArray(o?.saved_media_verified)?
+            o.saved_media_verified.map(i=>[i.after,i.source_sha]):o?.observed?.images.map(i=>i.id)]);
+          // 改题 submit 流的读数是纯观察(无像素证据形态),跨实例本地媒体 id 必然不同;
+          // 其身份核对由 articles.js 的 journal 证据桥承担,这里只要求两边都读到了观察。
+          if(!result||(titleRepairSubmit?!result.observed:identity(result)!==identity(proof)))return null;
+          initialDocument=reopened;
+          return result;
+        }
+
+        async function readCheckpointOriginal(read){
+          if(action!=="layout"||!checkpoint||checkpoint.use_saved_only===true||!Number.isSafeInteger(checkpoint.original_tab_id)||
+             !Number.isSafeInteger(checkpoint.original_window_id)||checkpoint.original_tab_id===tabId||
+             !/^[a-f0-9]{32}$/i.test(checkpoint.original_document_id||""))throw Error("article_checkpoint_original_scope_unconfirmed");
+          const previous=checkpoint.original_tab_id, document=checkpoint.original_document_id, url=packet.editor;
+          const key="stream-layout:"+packet.operation;
+          const proof=await globalThis.YangmaoTabLedger?.verifyArticleLayout(previous,{key,url,documentId:document,
+            windowId:checkpoint.original_window_id});
+          if(!proof?.mine)throw Object.assign(Error("article_checkpoint_original_scope_unconfirmed"),{
+            evidence:{previous_tab:previous,document,reason:proof?.reason??null}});
+          const had=stops.has(previous);
+          if(!had)stops.set(previous,null);
+          try{
+            const readerGuard=async scope=>{
+              if(scope?.tabId!==previous||scope.url!==url||
+                 !["read","article_media_visual","inline_upload_state"].includes(scope.action)||
+                 Date.now()>=hardDeadline||networkStop()||stops.get(previous)?.reason)return false;
+              const t=await chrome.tabs.get(previous);
+              return t.id===previous&&t.windowId===checkpoint.original_window_id&&!t.pendingUrl&&t.url===url&&
+                     !t.discarded&&!t.pinned&&!t.incognito;
+            };
+            return await read(previous,document,readerGuard);
+          }finally{
+            supplementalStop=stops.get(previous)||supplementalStop;
+            if(!had)stops.delete(previous);
+          }
+        }
+
+        async function readVisualCdn(href){
+          const url=new URL(href);
+          if(!["layout","reopen_draft"].includes(action)||packet.material?.markdown_stream!==true||url.origin!=="https://pbs.twimg.com"||
+             url.username||url.password||url.hash||!/^\/media\/[A-Za-z0-9_-]+(?:[.:][A-Za-z0-9_-]+)*$/.test(url.pathname)||
+             [...url.searchParams].some(([k,v])=>!["format","name"].includes(k)||!/^[A-Za-z0-9_:-]{1,40}$/.test(v))||
+             !await guard({tabId,action:action==="layout"?"stream_restore":"article_media_visual",url:packet.editor}))
+            throw Error("article_visual_cdn_scope_unconfirmed");
+          const response=await fetch(url.href,{credentials:"omit",redirect:"error",signal:AbortSignal.timeout(12000)});
+          const stop=({401:"login_required",403:"access_denied",429:"rate_limit"})[response.status];
+          if(stop){supplementalStop={reason:stop,http_status:response.status,network:{
+            observed_at:new Date().toISOString(),surface:"private_preview_media"}};throw Error("article_access_stop_network");}
+          if(!response.ok||!/^image\/(?:png|jpeg|webp|avif)(?:\s*;|$)/i.test(response.headers.get("content-type")||""))
+            throw Error("article_visual_cdn_unavailable_"+response.status);
+          const declared=Number(response.headers.get("content-length"));
+          if(declared>16*1024*1024)throw Error("article_visual_cdn_too_large");
+          const bytes=await response.arrayBuffer();
+          if(!bytes.byteLength||bytes.byteLength>16*1024*1024)throw Error("article_visual_cdn_size_unconfirmed");
+          return bytes;
+        }
+
+        const grant = {action, task, tabId, packet, publicUrl: public_url,
+          ...(snapshot||slotRepair?{documentId:initialDocument}:{})};
         result = await globalThis.YangmaoArticles.run(grant,
-          {guard, post, navigate, media, enter:async(id,documentId)=>{
+          {guard, post, navigate, media,reopenStreamMedia,readVisualCdn,readCheckpointOriginal,
+            layoutPreview:(documentId,readSaved)=>reopenStreamMedia(documentId,readSaved,null,true),
+            nativeTail:async(documentId,aim,position)=>{
+              const allowed=async()=>action==="layout"&&packet.material?.markdown_stream===true&&documentId===initialDocument&&
+                await guard({tabId,action:"stream_native_tail",url:packet.editor})&&
+                await chrome.tabs.get(tabId).then(t=>t.windowId===win.id&&t.active&&!t.incognito&&!t.pinned&&!t.pendingUrl&&t.url===packet.editor,()=>false);
+              return placeTail(tabId,allowed,aim,position);
+            },
+            repairOrder:async(documentId,aim,perform,startPhase)=>{
+              const allowed=async()=>action==="submit_due"&&packet.material?.markdown_stream===true&&documentId===initialDocument&&
+                typeof packet.repair_frozen_tail?.previous_fingerprint==="string"&&packet.repair_frozen_tail.misordered_tail===true&&
+                await guard({tabId,action:"repair_tail",url:packet.editor})&&
+                await chrome.tabs.get(tabId).then(t=>t.windowId===win.id&&!t.incognito&&!t.pinned&&!t.pendingUrl&&t.url===packet.editor,()=>false);
+              return repairOrderSurgery(tabId,allowed,aim,perform,startPhase);
+            },
+            enterRepair:async(id,documentId,checkCaret)=>{
+              if(!slotRepair||id!==tabId||documentId!==initialDocument||
+                 !await guard({tabId,action:"slot_repair_enter",url:packet.editor}))
+                throw Error("article_slot_native_scope_unconfirmed");
+              return enter(id,documentId,packet.editor,()=>Boolean(networkStop())||Date.now()>=hardDeadline,checkCaret);
+            },
+            enter:async(id,documentId)=>{
             if (action !== "layout" || id !== tabId || !await guard({tabId,action:"native_enter"})) {
               throw new Error("article_native_input_document_unconfirmed");
             }
@@ -409,6 +739,8 @@
       } catch (error) {
         result = {status:"transport_failed", reason:String(error?.message || error).slice(0, 200)};
       } finally {
+        if(pickerBinding)result.picker_binding=pickerBinding;
+        if(mediaProbes.length)result.media_probes=mediaProbes;
         const observed = networkStop();
         if (observed) {
           const reason = ({401:"login_required", 403:"access_denied", 429:"rate_limit"})[observed.http_status];
@@ -432,7 +764,53 @@
         // 自己的地址(过渡页/编辑器/预览/公开页/建稿主页之一)。操作者把
         // 它导航去了别处、挪了窗,或窗里后来进了别的页,一律原样保留——
         // 草稿在云端,留着标签不丢内容,误关才会丢操作者的现场。
-        if (ownsWindow && win && Number.isSafeInteger(win.id) && tabId !== null &&
+        let preserveLayout=false;
+        if(action==="layout"&&ownsWindow&&tabId!==null&&packet.material?.markdown_stream===true){
+          const key="article-layout:"+packet.operation;
+          const stored=await chrome.storage.local.get(key).catch(()=>null);
+          const journal=stored?.[key], workspace=journal?.stream_workspace;
+          preserveLayout=!stored||journal?.stream_layout===true&&journal.draft_id===packet.draft_id&&
+             journal.fingerprint===packet.fingerprint&&workspace?.tab_id===tabId&&workspace.editor===packet.editor;
+          if(preserveLayout){
+            let reason="article_save_or_reopen_unverified", bound=false;
+            try{
+              const t=await chrome.tabs.get(tabId);
+              if(workspace?.document_id&&t.windowId===win.id&&t.url===packet.editor&&!t.pendingUrl&&!t.incognito){
+                const [proof]=await chrome.scripting.executeScript({target:{tabId,documentIds:[workspace.document_id]},
+                  func:url=>location.href===url,args:[packet.editor]});
+                if(proof?.frameId===0&&proof.documentId===workspace.document_id&&proof.result===true){
+                  const ledger=globalThis.YangmaoTabLedger;
+                  bound=await ledger?.open(tabId,{lane:"x-article",key:"stream-layout:"+packet.operation,url:packet.editor,
+                    windowId:win.id,documentId:workspace.document_id,preserveOwner:true,retention:"evidence",reason})===true;
+                }
+              }
+            }catch{reason="article_save_and_tab_ownership_unverified";}
+            result.working_tab={tab_id:tabId,window_id:win.id,document_id:workspace?.document_id??null,
+              retained:true,owned:bound,reason};
+          }
+        }
+        if((snapshot||slotRepair)&&tabId!==null&&win){
+          const cleanup={tab_id:tabId,window_id:win.id,document_id:initialDocument,
+            closed:false,window_gone:false,reason:"ownership_unconfirmed"};
+          try{
+            const t=await chrome.tabs.get(tabId);
+            if(!t.incognito&&!t.pinned&&t.windowId===win.id&&t.url===packet.editor&&!t.pendingUrl&&initialDocument){
+              const [proof]=await chrome.scripting.executeScript({target:{tabId,documentIds:[initialDocument]},
+                func:url=>location.href===url,args:[packet.editor]});
+              if(proof?.frameId===0&&proof.documentId===initialDocument&&proof.result===true){
+                const final=await chrome.tabs.get(tabId);
+                if(final.windowId===win.id&&!final.pinned&&!final.incognito&&final.url===packet.editor&&!final.pendingUrl){
+                  await chrome.tabs.remove(tabId);
+                  const rest=await chrome.windows.getAll({populate:true});
+                  cleanup.closed=!rest.some(w=>w.tabs?.some(t=>t.id===tabId));
+                  cleanup.window_gone=!rest.some(w=>w.id===win.id);
+                  cleanup.reason=cleanup.closed?"closed_owned_tab":"tab_still_present";
+                }
+              }
+            }
+          }catch {cleanup.reason="close_unconfirmed";}
+          result.page_cleanup=cleanup;
+        }else if (!preserveLayout && ownsWindow && win && Number.isSafeInteger(win.id) && tabId !== null &&
             (!creating || result.status === "draft_bound")) {
           try {
             const own=profile?[profile,profilePost].filter(Boolean):
@@ -460,11 +838,16 @@
         const token = await pairingToken();
         if (!token) return;
         const next = await call(token, {action:"next",engine:"chrome",version,capability:"article-transport-v1",legacy_readback:true,attempt_echo:true,pending_reconcile:true,crop_attribution:true,profile_readback:true,
-          public_identity_recheck:globalThis.YangmaoArticles?.publicIdentityRecheck===true});
+          public_identity_recheck:globalThis.YangmaoArticles?.publicIdentityRecheck===true,
+          editor_snapshot:globalThis.YangmaoArticles?.editorSnapshot,editor_snapshot_ordered:globalThis.YangmaoArticles?.editorSnapshotOrdered,editor_model_inventory:globalThis.YangmaoArticles?.editorModelInventory,editor_slot_repair:globalThis.YangmaoArticles?.editorSlotRepair,layout_resume:globalThis.YangmaoArticles?.layoutResume,
+          stream_layout_resume:globalThis.YangmaoArticles?.streamLayoutResume,picker_layout_resume:globalThis.YangmaoArticles?.pickerLayoutResume,picker_binding_recheck:"article-inline-picker-binding-v1",stream_media_persistence:globalThis.YangmaoArticles?.streamMediaPersistence,stream_saved_media_visibility:globalThis.YangmaoArticles?.savedMediaVisibility,stream_saved_editor_hydration:globalThis.YangmaoArticles?.savedEditorHydration,stream_visual_media:globalThis.YangmaoArticles?.streamVisualMedia,stream_checkpoint:globalThis.YangmaoArticles?.streamCheckpoint,stream_persisted_side:globalThis.YangmaoArticles?.streamPersistedSide,saved_body_cover:globalThis.YangmaoArticles?.savedBodyCover,saved_media_readback:globalThis.YangmaoArticles?.savedMediaReadback,
+          submit_hydration:globalThis.YangmaoArticles?.submitHydration,
+          submit_control_ready:globalThis.YangmaoArticles?.submitControlReady,
+          frozen_tail_repair:globalThis.YangmaoArticles?.frozenTailRepair,frozen_title_repair:globalThis.YangmaoArticles?.frozenTitleRepair,frozen_tail_order:globalThis.YangmaoArticles?.frozenTailOrder,frozen_tail_order_resume:globalThis.YangmaoArticles?.frozenTailOrderResume});
         const job = next?.job;
         if (!job || reloading()) return;
         if(job.action==="read_legacy_draft"){await readLegacy(token,job);return;}
-        if (!["create_draft", "reconcile_create", "layout", "private_preview", "reopen_draft", "submit_due", "observe_public", "observe_profile"].includes(job.action)) return;
+        if (!["create_draft", "reconcile_create", "layout", "editor_snapshot", "editor_snapshot_ordered", "editor_slot_repair", "private_preview", "reopen_draft", "submit_due", "observe_public", "observe_profile"].includes(job.action)) return;
         await runJob(token, job);
       } finally {
         busy = false;

@@ -1,13 +1,20 @@
 // 有序多图证据链决策（纯函数模块,扩展 worker 与离线验证共用同一份）。
 // 输入是页面侧采集的原始事实(位置/加载/宽高比/源类型/媒体 ID/blob 指纹命中/
-// 节点键),输出是逐位证明等级与链状态。规则:
+// 节点键),输出是逐位证明等级与链状态。规则(2026-12-05 修订):
 //
-// 装版观察区分两种证据。只有每位置都升级且媒体 ID 互异时才能提交:
+// 旧链「positional_node_continuity」已废弃:实测 X 发帖预览瓷砖的渲染源
+// 始终是 blob: 本地对象 URL,从不升级成 pbs 稳定媒体 ID(连续观察 40 秒
+// 不动,生产回执 3/3 单全部死在升级等待),等不到升级的单必然 not_submitted。
+// 新链不再依赖任何 pbs 绑定,改用上传协议自带的密码学证据:客户端每张图
+// 按 INIT/APPEND/FINALIZE 三段上传,FINALIZE 请求 URL 的 original_md5 是
+// 【源文件字节】的 MD5——媒体 ID 与审定原图按内容逐位绑定,绑定不依赖
+// 客户端内部排序,上传先后顺序无关。绑定计算在 upload-bind.js。
+//
+// 装版观察区分两种证据。只有每位置都证成且媒体 ID 互异时才能提交:
 //   blob_sha —— 该位置预览仍是 blob: 源,内容 SHA-256 与审定原图逐位一致。
 //               这是按位置的源字节证据(预览 blob 即原始文件字节,非像素比较)。
-//   continuity_media_id —— 同一已证明预览节点(节点键不变、位置序不变、
-//               宽高比连续)在上传后绑定到稳定媒体 ID;blob 阶段的源字节
-//               证据经节点连续性传递到该 ID。
+//   upload_session_md5 —— 存在一条 FINALIZE 上传会话,其 original_md5 等于
+//               本位置审定原图的 MD5;会话媒体 ID 即本位置绑定的稳定媒体 ID。
 // 宽高比只辅助识别裁切,单独不构成顺序证明;链在任何位置节点序变化、
 // 节点替换、媒体 ID 翻转时立即作废,绝不猜测修复。
 //
@@ -127,10 +134,15 @@ function decideOrderedProofs(state, facts, approved) {
 
 function canSubmitOrdered(verdict, count) {
   const tiles = verdict?.tiles;
+  // 可提交形态:每位置都已加载、源字节证明成立(blob_sha)、并经上传会话
+  // 绑定稳定媒体 ID(chain=upload_session_md5,由 upload-bind.js 按 original_md5
+  // 内容归位后注入);互不相同的媒体 ID 数必须等于位置数。绑定按内容归位,
+  // 上传顺序与图面对调无关——不同内容的图不可能错位绑定,服务端按同一
+  // 规则独立复核,任何错位在 md5 交叉核验处就会被拒绝。
   if (count < 2 || count > 4 || !Array.isArray(tiles) || tiles.length !== count ||
       !tiles.every((tile, i) => tile.position === i + 1 && tile.loaded &&
-        tile.proof === "continuity_media_id" && tile.chain === "positional_node_continuity" &&
-        typeof tile.media_id === "string" && /^[A-Za-z0-9_-]{4,64}$/.test(tile.media_id))) return false;
+        tile.proof === "blob_sha" && tile.chain === "upload_session_md5" &&
+        typeof tile.media_id === "string" && /^[0-9]{4,32}$/.test(tile.media_id))) return false;
   return new Set(tiles.map(tile => tile.media_id)).size === count;
 }
 
@@ -168,6 +180,6 @@ function invalidateOrderedChain(state) {
   return { keys: [], tiles: Array.isArray(state.tiles) ? state.tiles.map(() => null) : [] };
 }
 
-const api = { decideOrderedProofs, decidePublicOrder, aspectNear, canSubmitOrdered, invalidateOrderedChain };
-if (typeof module !== "undefined" && module.exports) module.exports = api;
-if (typeof globalThis !== "undefined") globalThis.YangmaoOrderedProof = api;
+const orderedProofApi = { decideOrderedProofs, decidePublicOrder, aspectNear, canSubmitOrdered, invalidateOrderedChain };
+if (typeof module !== "undefined" && module.exports) module.exports = orderedProofApi;
+if (typeof globalThis !== "undefined") globalThis.YangmaoOrderedProof = orderedProofApi;

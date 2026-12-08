@@ -1,7 +1,7 @@
 (() => {
   const origin = "http://127.0.0.1:8774";
   const endpoint = origin + "/api/x-list-intake";
-  const waitingPage = "about:blank";
+  const newLocalEntry = () => origin + "/browser-extension/reader-blank#ym-list-" + crypto.randomUUID();
   const forbidden = {login:"x_login_required",challenge:"x_captcha_required",forbidden:"x_forbidden",rate_limit:"x_safety_cooldown"};
   const accessReasons = new Set([...Object.values(forbidden),"x_access_stop","x_account_mismatch","x_list_request_denied"]);
 
@@ -53,9 +53,17 @@
       let tabId = null;
       let windowId = null;
       let documentId = null;
+      let localDocumentId = null;
+      let targetDocumentId = null;
+      let navigationDispatched = false;
+      let ledgerAcquired = false;
+      let reserved=false;
+      const owner={expectedLane:"x-list",expectedKey:String(job.id)};
       let proven = false;
       let identity = null;
       let finish;
+      const waitingPage = newLocalEntry();
+      let localEntryUnavailable = false;
       const assertWindow = () => {
         if (!Number.isFinite(deadline) || Date.now() >= deadline) throw new Error("list_intake_window_closed");
       };
@@ -65,20 +73,25 @@
           throw new Error("list_intake_packet_unconfirmed");
         }
         assertWindow();
-        const win = await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
-        if (win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
+        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
+          throw new Error("list_intake_previous_window_pending");
+        reserved=true;
+        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+        if (!win||win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
         windowId = win.id;
-        const [tab,...other] = await chrome.tabs.query({windowId:win.id});
-        if (other.length || !tab || tab.incognito || !Number.isSafeInteger(tab.id)) {
+        if(!await tabLedger.registerListWindow(waitingPage,windowId))
+          throw new Error("list_intake_window_ownership_unconfirmed");
+        const created=win.tabs;
+        const fromCreate=created?.length===1&&created[0].windowId===windowId&&Number.isSafeInteger(created[0].id);
+        const [tab,...other] = fromCreate ? created : await chrome.tabs.query({windowId:win.id});
+        if (other.length || !tab || tab.incognito || tab.windowId!==windowId || !Number.isSafeInteger(tab.id)) {
           throw new Error("list_intake_tab_unavailable");
         }
         tabId = tab.id;
         stops.set(tabId, null);
-        if (tabLedger) {
-          await tabLedger.open(tabId,{lane:"x-list",key:job.id,url:packet.list_url,
-            windowId,retention:"in_progress"}).catch(()=>{});
-          await tabLedger.use(tabId).catch(()=>{});
-        }
+        if(!await tabLedger.attachList(waitingPage,tab))throw new Error("list_intake_tab_reassigned");
+        await tabLedger.use(tabId);
+        ledgerAcquired=true;
 
         const networkStops = id => {
           if (id !== tabId) throw new Error("list_intake_tab_changed");
@@ -98,20 +111,36 @@
         }
         async function awaitVisible(id, expectedUrl, boundDocument, phase) {
           let reported = false;
+          const preflight = phase === "before_navigation";
+          const localMountUntil = Date.now() + 3000;
           for (;;) {
             assertWindow();
             guardStop();
             const tab = await chrome.tabs.get(id);
-            if (tab.incognito || tab.windowId !== win.id ||
-                (tab.url !== expectedUrl && tab.pendingUrl !== expectedUrl) ||
+            if (tab.incognito || tab.windowId !== win.id) throw new Error("list_intake_tab_changed");
+            if(preflight && !tab.url && !tab.pendingUrl){
+              if(Date.now() >= localMountUntil){
+                localEntryUnavailable = true;
+                throw new Error("list_intake_local_entry_unavailable");
+              }
+              await waiting(100);
+              continue;
+            }
+            if ((tab.url !== expectedUrl && tab.pendingUrl !== expectedUrl) ||
                 (tab.pendingUrl && tab.pendingUrl !== expectedUrl)) throw new Error("list_intake_document_changed");
             if (tab.status === "complete" && tab.url === expectedUrl) {
-              const target = boundDocument ? {tabId:id,documentIds:[boundDocument]} : {tabId:id};
+              const target = boundDocument ? {tabId:id,documentIds:[boundDocument]} : {tabId:id,frameIds:[0]};
               const [view] = await chrome.scripting.executeScript({target,
                 func:url=>location.href===url ? document.visibilityState : null,args:[expectedUrl]});
               guardStop();
-              if (!view?.documentId || view.result===null || view.error || (boundDocument && view.documentId!==boundDocument))
-                throw new Error("list_intake_document_changed");
+              if (!view?.documentId || !["visible","hidden"].includes(view.result) || view.error ||
+                  (boundDocument && view.documentId!==boundDocument)) throw new Error("list_intake_document_changed");
+              if (preflight) {
+                if(view.frameId!==0||localDocumentId&&view.documentId!==localDocumentId)
+                  throw new Error("list_intake_document_changed");
+                localDocumentId=boundDocument=view.documentId;
+                if(tabLedger)await tabLedger.annotate(id,{document_id:localDocumentId},owner).catch(()=>{});
+              }
               if (view.result === "visible") {
                 if (reported) await call(token,{action:"visibility",id:job.id,lease,phase,status:"resumed"});
                 guardStop();
@@ -146,10 +175,17 @@
           if (id !== tabId || url !== packet.list_url || documentId) throw new Error("list_intake_navigation_refused");
           // Visibility is checked first on a local page. A covered or locked
           // window must not even navigate to X while waiting.
-          await awaitVisible(id,waitingPage,null,"before_navigation");
+          const localDocument = await awaitVisible(id,waitingPage,null,"before_navigation");
+          const local = await chrome.tabs.get(id);
+          if(local.incognito || local.windowId!==win.id || local.url!==waitingPage || local.pendingUrl)
+            throw new Error("list_intake_document_changed");
+          const again = await awaitVisible(id,waitingPage,localDocument,"before_navigation");
+          if(again!==localDocument) throw new Error("list_intake_document_changed");
           assertWindow();
           guardStop();
+          if(!await tabLedger.issueList(id,owner.expectedKey))throw new Error("list_intake_navigation_unrecorded");
           sourcePage={tab:id,window:win.id,url};
+          navigationDispatched=true;
           await chrome.tabs.update(id, {url});
           const until = Math.min(deadline, Date.now() + 22000);
           identity={samples:0,inspect_reads:0,last_reason:null};
@@ -161,7 +197,7 @@
               exact_url:current.url===url,pending:!!current.pendingUrl});
             if ((!current.pendingUrl || current.pendingUrl === current.url) &&
                 current.url?.startsWith("https://x.com/")) {
-              const [entry] = await chrome.scripting.executeScript({target:{tabId:id},func:inspect,
+              const [entry] = await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},func:inspect,
                 args:["identity",{origin:"https://x.com",account:packet.account,startURL:url}]});
               guardStop();
               let result = entry?.result;
@@ -169,6 +205,14 @@
               if (result?.stop?.reason) throw accessStop(forbidden[result.stop.reason] || "x_access_stop");
               if (result?.reason === "wrong_account") throw accessStop("x_account_mismatch");
               if (current.url !== url) throw new Error("list_intake_target_not_reached");
+              if(entry?.documentId&&entry.frameId===0){
+                if(targetDocumentId&&entry.documentId!==targetDocumentId)
+                  identity.preproof_document_changed=true;
+                if(!targetDocumentId){
+                  targetDocumentId=entry.documentId;
+                  if(tabLedger)await tabLedger.annotate(id,{url,document_id:targetDocumentId},owner).catch(()=>{});
+                }
+              }
               if(result?.reason==="home_account_unconfirmed" && entry?.documentId){
                 // A narrow navigation bar displays just the native account avatar.
                 // Read the same document; a list read has no use for the compose display name.
@@ -181,7 +225,9 @@
                   if(proof.result.match)result={proofReady:true};
                 }
               }
-              if (result?.proofReady && entry.documentId) {
+              if (result?.proofReady && entry?.frameId===0 && entry.documentId) {
+                // Before the first account proof, a replacement document is a
+                // new candidate for reading, never proof that we may close it.
                 documentId = entry.documentId;
                 sourcePage=null;
                 proven = true;
@@ -213,56 +259,73 @@
         finish = {outcome:error?.accessStop ? "stop" : "failed",reason:String(error?.message || error).slice(0,180),
           detail:{network_evidence:error?.networkEvidence || null,...(!proven&&identity?{list_identity:identity}:{})}};
       }
+      if(localEntryUnavailable && finish.outcome==="failed" &&
+          /^(?:x_list_collect_failed:)?list_intake_local_entry_unavailable$/.test(finish.reason)){
+        finish.detail.local_entry={phase:"before_navigation",reason:"address_unavailable",navigation_dispatched:false};
+      }
+      if(finish?.outcome==="failed"&&identity)
+        finish.detail.list_identity={...identity,read_document_bound:!!documentId};
       sourcePage=null;
-      // 收尾判定:回执被服务端真实记账(非幂等重放)的单已确认,同单
-      // 没有继续办理的必要——capture/failed 按归属核验关闭;停点单
-      // (登录/挑战/账号不符/限流/拒绝)是取证现场,沿用已验证矩阵
-      // 保留。capture 结案沿用 0.3.24.4 已验证原件的判定与关闭原语
-      // (逐字)。回执未确认的(记账请求失败/异常)结果未知,保留等
-      // 人工,不视为可丢弃。
-      let settledClose = false, settled = false, captureSettled = false, receipt = null;
+      // 本地入口是每次创建时的唯一地址；未离开该文档，即使写回
+      // 失败也无站点证据可保留。已到业务文档则先看正式回执，停点或
+      // 回执未知都保留。只移除自身 tab，最后一页由 Chrome 自然收窗。
+      let settled=false, receipt=null, receiptFailure=null;
       try {
         const result = await call(token,{action:"finish",id:job.id,lease,...finish});
-        settled = result && result.ok === true && !result.idempotent;
-        receipt = settled && result.receipt;
-        captureSettled = settled&&finish.outcome==="capture"&&typeof receipt?.file==="string"&&
-           /^[a-f0-9]{64}$/.test(receipt.source_sha256)&&receipt.stop_scope!=="account"&&
-           !accessReasons.has(receipt.stop);
-        if(captureSettled){
-          settledClose=await closeFinishedWorkTab(tabId,windowId,documentId,packet.list_url);
-          if(settledClose&&tabLedger)await tabLedger.unregister(tabId).catch(()=>{});
-        }
+        settled = result?.ok===true && !result.idempotent;
+        receipt = settled ? result.receipt : null;
+      } catch(error) {
+        receiptFailure=error;
       } finally {
-        if (tabId !== null) {
-          stops.delete(tabId);
-          if(tabLedger){
-            await tabLedger.release(tabId).catch(()=>{});
-            if(!settledClose){
-              const outcome=finish?.outcome||"interrupted";
-              // 停点单(登录/挑战/账号不符/限流/拒绝,含窄停点)是取证
-              // 现场,沿用已验证矩阵的保留语义;已确认的 capture/failed
-              // 没有继续办理或取证用途,按归属核验关闭,不重新堆积。
-              // 停点判定以服务端记账票据为准:outcome 是 capture 但票据
-              // 记了访问停点(如分页限流收尾)或账户范围停点的,同样是取证
-              // 现场,不能被降级关闭——已验证矩阵按票据说话,不只看本端结局。
-              const receiptStop=Boolean(settled&&receipt&&(receipt.stop_scope==="account"||accessReasons.has(receipt.stop)));
-              const isStop=finish?.outcome==="stop"||receiptStop;
-              if(settled&&!isStop){
-                // 归属地址只用打开时登记的业务地址(packet.list_url),
-                // 采集全程的文档级检查以它为基准;绝不拿标签当前任意
-                // 位置覆盖归属——操作者导航走的页面核验不过,解除登记
-                // 交还用户,绝不冒领。
-                const closed=await tabLedger.closeOwned(tabId,{closeWindowIfSole:true}).catch(()=>null);
-                if(!closed?.closed)await tabLedger.retain(tabId,`list_${outcome}_close_failed`).catch(()=>{});
-              }else{
-                const reason=!settled?`list_${outcome}_unrecorded`:
-                  receiptStop&&finish?.outcome!=="stop"?`list_${outcome}_access_stop`:`list_${outcome}`;
-                await tabLedger.retain(tabId,reason,"evidence").catch(()=>{});
+        if (tabId!==null) stops.delete(tabId);
+        if(reserved&&!ledgerAcquired)await tabLedger.listOpeningFailed(waitingPage).catch(()=>{});
+        if(ledgerAcquired){
+          await tabLedger.release(tabId);
+          const outcome=finish.outcome;
+          const isStop=outcome==="stop" || Boolean(settled&&receipt&&
+            (receipt.stop_scope==="account"||accessReasons.has(receipt.stop)));
+          let localOnly=false;
+          if(!isStop&&!targetDocumentId){
+            try{
+              const tab=await chrome.tabs.get(tabId);
+              if(!tab.incognito&&!tab.pinned&&tab.windowId===windowId&&tab.url===waitingPage&&!tab.pendingUrl){
+                const target=localDocumentId?{tabId,documentIds:[localDocumentId]}:{tabId,frameIds:[0]};
+                const [probe]=await chrome.scripting.executeScript({target,
+                  func:url=>location.href===url,args:[waitingPage]});
+                if(probe?.frameId===0&&probe.result===true&&typeof probe.documentId==="string"&&
+                  (!localDocumentId||probe.documentId===localDocumentId)){
+                  localDocumentId=probe.documentId;
+                  localOnly=!navigationDispatched||settled;
+                  await tabLedger.annotate(tabId,{document_id:localDocumentId},owner).catch(()=>{});
+                }
               }
-            }
+            }catch{}
+          }
+          const canCloseLocal=localOnly&&localDocumentId;
+          const captureReceived=settled&&outcome==="capture"&&typeof receipt?.file==="string"&&
+            /^[a-f0-9]{64}$/.test(receipt.source_sha256);
+          const canCloseTarget=settled&&targetDocumentId&&outcome==="failed";
+          const cleanup=!isStop&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
+          await tabLedger.settleList(tabId,owner.expectedKey,{cleanup:cleanup?"eligible":"hold",captureReceived,
+            reason:isStop?`list_${outcome}_access_stop`:!settled?`list_${outcome}_unrecorded`:
+              `list_${outcome}_ownership_unconfirmed`}).catch(()=>{});
+          let close=null;
+          if(!isStop&&captureReceived){
+            close=await tabLedger.closeReceivedList(tabId,owner.expectedKey).catch(()=>null);
+          }else if(!isStop&&(canCloseLocal||canCloseTarget)){
+            close=await tabLedger.closeOwned(tabId,{...owner,
+              expectedDocumentId:canCloseLocal?localDocumentId:targetDocumentId}).catch(()=>null);
+          }
+          if(!close?.closed){
+            const reason=!settled?`list_${outcome}_unrecorded`:
+              isStop?`list_${outcome}_access_stop`:
+              close?`list_${outcome}_${close.reason}`:`list_${outcome}_ownership_unconfirmed`;
+            // Only the current registered owner may write its retention note.
+            await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
           }
         }
       }
+      if(receiptFailure)throw receiptFailure;
     }
 
     async function poll() {
@@ -270,11 +333,13 @@
       busy = true;
       try {
         const token = await pairingToken();
-        if (!token) return;
-        const next = await call(token,{action:"next"});
+        if (!token || !tabLedger) return;
+        const previous=await tabLedger.settleListBeforeClaim();
+        if(previous.held.length||reloading())return;
+        const next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token,{action:"claim",id});
+        const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"});
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           await run(token,claimed.job);
         }
