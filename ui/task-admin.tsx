@@ -205,7 +205,7 @@ export type TaskAdminIndex = {
   tasks: OpsTask[];
 };
 
-type RunDetail = TaskRun & {
+export type RunDetail = TaskRun & {
   task_id?: string;
   task_name?: string;
   reason?: string;
@@ -243,7 +243,7 @@ type RunFilter = {
   status: string;
 };
 
-const statusLabel: Record<string, string> = {
+export const statusLabel: Record<string, string> = {
   success: "成功",
   partial: "部分完成",
   failed: "失败",
@@ -967,7 +967,7 @@ function scheduleText(task: OpsTask) {
   return "未登记";
 }
 
-function ScheduleControl({
+export function ScheduleControl({
   task,
   busy,
   onSave,
@@ -1052,7 +1052,7 @@ function RunRow({
   );
 }
 
-function DiagnosticView({detail, loading, error}: {detail?: RunDetail; loading: boolean; error: string}) {
+export function DiagnosticView({detail, loading, error}: {detail?: RunDetail; loading: boolean; error: string}) {
   if (loading) return <div className="ta-diagnostic"><p className="dim">正在读取诊断详情…</p></div>;
   if (error) return <div className="ta-diagnostic"><p role="alert">{error}</p></div>;
   if (!detail) {
@@ -1491,6 +1491,7 @@ function TaskCard({
   historyLoading,
   actionBusy,
   selectedDay,
+  showRuns=true,
 }: {
   task: OpsTask;
   selectedRun?: string;
@@ -1506,6 +1507,7 @@ function TaskCard({
   historyLoading?: boolean;
   actionBusy: boolean;
   selectedDay?: string | null;
+  showRuns?: boolean;
 }) {
   const allRuns = useMemo(() => {
     const rows = task.recent_runs?.length ? task.recent_runs : task.last_run ? [task.last_run] : [];
@@ -1805,7 +1807,7 @@ function TaskCard({
             {" · 平台动作 "}{last.growth_handoff.platform_actions??0}
             {last.growth_handoff.started_at&&<span className="dim"> · {beijingTime(last.growth_handoff.started_at)}</span>}
           </p>
-          {last.growth_handoff.diagnostic_href&&
+          {showRuns&&last.growth_handoff.diagnostic_href&&
             <a href={last.growth_handoff.diagnostic_href} target="_blank" rel="noreferrer">查看诊断 ↗</a>}
         </div>
       )}
@@ -1827,7 +1829,7 @@ function TaskCard({
         </div>
       )}
 
-      <div className="ta-runs">
+      {showRuns&&<div className="ta-runs">
         <div className="ta-runs__head">
           <h3>最近班次</h3>
           <div className="ta-filters" aria-label={`${task.name}班次筛选`}>
@@ -1871,14 +1873,14 @@ function TaskCard({
         ) : (
           <p className="dim">尚无系统班次记录。</p>
         )}
-      </div>
+      </div>}
     </section>
   );
 }
 
 export type TaskLayoutProps = {
   tasks: OpsTask[]; issues: Attention[]; error:string; message:string; loading:boolean; busy:boolean;
-  toggle:(task:OpsTask,enabled:boolean)=>void; reload:()=>void; inspect:(id:string)=>void; close:()=>void;
+  saveSchedule:(task:OpsTask,value:{at:string;weekday:number|null})=>void; toggle:(task:OpsTask,enabled:boolean)=>void; reload:()=>void; inspect:(id:string)=>void; close:()=>void;
   detail:React.ReactNode; host:React.ReactNode;
 };
 export function taskResult(task:OpsTask){
@@ -1888,7 +1890,7 @@ export function taskResult(task:OpsTask){
   return ext?(externalStatusLabel[ext.status||""]||"原作业有回执"):"尚无记录";
 }
 export {nextRunLabel,scheduleText};
-export function TaskAdmin({initialData, preview, selectedDay, Layout}: {initialData?: TaskAdminIndex; preview?: boolean; selectedDay?: string | null; Layout?:React.ComponentType<TaskLayoutProps>}) {
+export function TaskAdmin({initialData, preview, selectedDay, Layout, diagnosticsInSettings=false}: {initialData?: TaskAdminIndex; preview?: boolean; selectedDay?: string | null; Layout?:React.ComponentType<TaskLayoutProps>; diagnosticsInSettings?:boolean}) {
   const [data, setData] = useState<TaskAdminIndex | undefined>(initialData);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(!initialData);
@@ -2289,15 +2291,16 @@ export function TaskAdmin({initialData, preview, selectedDay, Layout}: {initialD
                 historyLoading={historyLoading[detailTask.id]}
                 actionBusy={actionBusy}
                 selectedDay={selectedDay}
+                showRuns={!diagnosticsInSettings}
               />
             </div>
-            <aside className="ta-side">
+            {!diagnosticsInSettings&&<aside className="ta-side">
               <DiagnosticView detail={detail} loading={detailLoading} error={detailError} />
-            </aside>
+            </aside>}
           </div>
         </div>
   ):null;
-  if(Layout)return <Layout tasks={tasks.map(withServerRuns)} issues={attentionList} error={error} message={actionMessage} loading={loading} busy={actionBusy} toggle={toggleTask} reload={reload} inspect={id=>{setExpandedTask(id);setSelected(null);setDetail(undefined)}} close={()=>setExpandedTask("")} detail={detailView} host={<ServiceHostPanel host={host} loading={hostLoading} error={hostError}/>} />;
+  if(Layout)return <Layout tasks={tasks.map(withServerRuns)} issues={attentionList} error={error} message={actionMessage} loading={loading} busy={actionBusy} toggle={toggleTask} saveSchedule={saveSchedule} reload={reload} inspect={id=>{setExpandedTask(id);setSelected(null);setDetail(undefined)}} close={()=>setExpandedTask("")} detail={detailView} host={<ServiceHostPanel host={host} loading={hostLoading} error={hostError}/>} />;
   return (
     <div className="ta-page" ref={pageRef}>
       <header className="ta-hero">

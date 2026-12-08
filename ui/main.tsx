@@ -621,16 +621,50 @@ function EditorTool({title,children,handoffRevision}:{title:string;children:Reac
   return createPortal(<><button type="button" className="button" onClick={()=>dialog.current?.showModal()}>{title}</button>
     <dialog className="writer-dialog" ref={dialog} aria-label={title}><header className="dialog-title"><h2>{title}</h2><button className="icon-button plain" type="button" aria-label="关闭" onClick={()=>dialog.current?.close()}>×</button></header><div className="dialog-content">{linked&&q.get("revision")!==String(handoffRevision)?<><p role="alert">链接指向第 {q.get("revision")} 版；当前稿件为第 {handoffRevision} 版。</p><a href={"?"+new URLSearchParams({...Object.fromEntries(q),revision:String(handoffRevision)})}>查看当前第 {handoffRevision} 版 ›</a></>:children}</div></dialog></>,host);
 }
-export function DraftEditor(props:{day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void}) {
-  if(props.channel==="x_thread")return <ThreadEditor key={`${props.day.date}:${props.id}:x_thread`} day={props.day} id={props.id} title={props.title} onSaved={props.onSaved}/>;
+type EditBuffer<T>={revision:number;fields:T};
+function editStore<T>(){
+  return {entries:new Map<string,EditBuffer<T>>(), listeners:new Set<()=>void>()};
+}
+type TextFields={title:string;body:string;layout:Layout};
+type ThreadFields={title:string;segments:NonNullable<Draft["segments"]>};
+const textEdits=editStore<TextFields>(),threadEdits=editStore<ThreadFields>();
+function useEditorBuffer<T>(shared:ReturnType<typeof editStore<T>>|undefined,key:string,revision:number,fields:T,same:(a:T,b:T)=>boolean){
+  const [store]=useState(()=>shared||editStore<T>());
+  const subscribe=React.useCallback((fn:()=>void)=>{store.listeners.add(fn);return ()=>{store.listeners.delete(fn)}},[store]);
+  const pending=React.useSyncExternalStore(subscribe,()=>store.entries.get(key));
+  const notify=()=>store.listeners.forEach(fn=>fn());
+  function edit(change:(fields:T)=>T){
+    const current=store.entries.get(key)??{revision,fields};
+    const next=change(current.fields);
+    if(current.revision===revision&&same(next,fields))store.entries.delete(key);
+    else store.entries.set(key,{revision:current.revision,fields:next});
+    notify();
+  }
+  function reset(){store.entries.delete(key);notify()}
+  function saved(newRevision:number){
+    const latest=store.entries.get(key);
+    if(latest===pending)reset();
+    else if(latest&&latest.revision===(pending?.revision??revision)){
+      // Edits made while this save was running now follow the acknowledged revision.
+      store.entries.set(key,{...latest,revision:newRevision});notify();
+    }
+  }
+  return {value:pending?.fields??fields,baseRevision:pending?.revision??revision,dirty:!!pending,edit,reset,saved};
+}
+type DraftEditorProps={day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void;rememberEdits?:boolean};
+export function DraftEditor(props:DraftEditorProps) {
+  if(props.channel==="x_thread")return <ThreadEditor key={`${props.day.date}:${props.id}:x_thread`} {...props}/>;
   return <StandardDraftEditor {...props}/>;
 }
-function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void}) {
+function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,rememberEdits}:DraftEditorProps) {
   const draft=day.drafts.find(r=>r.fact===id && r.channel===channel);
-  const [title,setTitle]=useState(draft?.title || fallbackTitle);
-  const [body,setBody]=useState(draft?.body || "");
-  const [layout,setLayout]=useState<Layout>(draft?.layout || emptyLayout);
-  const [baseRevision,setBaseRevision]=useState(draft?.revision || 0);
+  const buffer=useEditorBuffer(rememberEdits?textEdits:undefined,JSON.stringify([day.date,id,channel]),draft?.revision||0,
+    {title:draft?.title||fallbackTitle,body:draft?.body||"",layout:draft?.layout||emptyLayout},
+    (a,b)=>a.title===b.title&&a.body===b.body&&layoutKey(a.layout)===layoutKey(b.layout));
+  const {value:{title,body,layout},baseRevision}=buffer;
+  const setTitle=(title:string)=>buffer.edit(v=>({...v,title}));
+  const setBody=(body:string)=>buffer.edit(v=>({...v,body}));
+  const setLayout=(layout:Layout)=>buffer.edit(v=>({...v,layout}));
   const [message,setMessage]=useState("");
   const [busy,setBusy]=useState(false);
   // X 短帖的引用/回复关系。tri-state 语义：UI 里选了「不设关系」即显式 null 删除（保存生成新版）；
@@ -661,7 +695,7 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:D
       const result=await load<Draft>(`/api/days/${day.date}/drafts/${id}/${channel}`,{
         method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({title,body,layout,expected_revision:baseRevision}),
       });
-      onSaved(result); setBaseRevision(result.revision); setMessage(`已保存 · 第 ${result.revision} 版`);
+      onSaved(result); buffer.saved(result.revision); setMessage(`已保存 · 第 ${result.revision} 版`);
     } catch(e) {setMessage(String((e as Error).message))}
     finally {setBusy(false)}
   }}>
@@ -699,9 +733,9 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved}:{day:D
     </fieldset></EditorTool>}
     <EditorTool title="封面与配图"><LayoutEditor date={day.date} fact={id} title={title} body={body} value={layout} change={setLayout}/></EditorTool>
     {draft && draft.revision !== baseRevision && <p><button type="button" onClick={()=>{
-      setTitle(draft.title);setBody(draft.body);setLayout(draft.layout || emptyLayout);setBaseRevision(draft.revision);setMessage("");
+      buffer.reset();setMessage("");
     }}>载入第 {draft.revision} 版</button></p>}
-    <div className="draft-save"><span role="status">{message || (compact?(title!==(draft?.title||fallbackTitle)||body!==(draft?.body||"")||layoutKey(layout)!==layoutKey(draft?.layout)?"未保存":baseRevision?"r"+baseRevision+" · 已保存":"未写首版"):"")}</span>
+    <div className="draft-save"><span role="status">{message || (compact?(buffer.dirty?"未保存":baseRevision?"r"+baseRevision+" · 已保存":"未写首版"):"")}</span>
       <button className={compact?"button primary":undefined} type="submit" disabled={busy}>{busy?"保存中…":compact?"保存草稿":"保存本地草稿"}</button></div>
   </form>
   {/* 空槽（revision=0）不渲染审核面板：版本号还不存在，workflow 没有任何可审版本。
@@ -725,15 +759,17 @@ const charCount=(s:string)=>[...s].length;
 function emptySegment(){return{body:"",media_ids:[]} as {body:string;media_ids:string[]}}
 // 会话内记住本题上传过的媒体，供各段挑选。接口幂等，重传同一文件即恢复同一 id。
 const threadMediaMemory=new Map<string,{id:string;mime:string}[]>();
-function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;title:string;onSaved:(draft:Draft)=>void}) {
+function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEditorProps) {
   const draft=day.drafts.find(r=>r.fact===id && r.channel==="x_thread");
   const existing=()=> (draft?.segments && draft.segments.length>=2) ? draft.segments.map(s=>({body:s.body,media_ids:[...s.media_ids]})) : [emptySegment(),emptySegment()];
-  const [title,setTitle]=useState(draft?.title || fallbackTitle);
-  const [segments,setSegments]=useState(existing);
+  const buffer=useEditorBuffer(rememberEdits?threadEdits:undefined,JSON.stringify([day.date,id,"x_thread"]),draft?.revision||0,
+    {title:draft?.title||fallbackTitle,segments:existing()},(a,b)=>a.title===b.title&&canon(a.segments)===canon(b.segments));
+  const {value:{title,segments},baseRevision}=buffer;
+  const setTitle=(title:string)=>buffer.edit(v=>({...v,title}));
+  const setSegments=(change:(s:ThreadFields["segments"])=>ThreadFields["segments"])=>buffer.edit(v=>({...v,segments:change(v.segments)}));
   const compact=Boolean(React.useContext(WriterTools));
   const [segmentIndex,selectSegment]=useState(0);
   const currentSegment=Math.min(segmentIndex,segments.length-1);
-  const [baseRevision,setBaseRevision]=useState(draft?.revision || 0);
   const mediaKey=`${day.date}:${id}`;
   const [uploaded,setUploaded]=useState(()=>threadMediaMemory.get(mediaKey)||[]);
   const [message,setMessage]=useState("");
@@ -794,7 +830,7 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;ti
         method:"PUT",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({title,expected_revision:baseRevision,segments:segments.map(s=>({body:s.body,media_ids:s.media_ids}))}),
       });
-      onSaved(result);setBaseRevision(result.revision);setMessage(`已保存 · 第 ${result.revision} 版`);
+      onSaved(result);buffer.saved(result.revision);setMessage(`已保存 · 第 ${result.revision} 版`);
     }catch(e){setMessage(String((e as Error).message))}
     finally{setBusy(false)}
   }}>
@@ -843,9 +879,9 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved}:{day:Day;id:string;ti
     })}
     {!compact&&<div className="tabs"><button type="button" disabled={segments.length>=25} onClick={appendSegment}>添加一段</button></div>}
     {draft && draft.revision!==baseRevision && <p><button type="button" onClick={()=>{
-      setTitle(draft.title);setSegments(existing());setBaseRevision(draft.revision);setMessage("");
+      buffer.reset();setMessage("");
     }}>载入第 {draft.revision} 版</button></p>}
-    <button type="submit" disabled={busy||uploading}>{busy?"保存中…":"保存串帖草稿"}</button> <span role="status">{message}</span>
+    <button type="submit" disabled={busy||uploading}>{busy?"保存中…":"保存串帖草稿"}</button> <span role="status">{message||(compact&&buffer.dirty?"未保存":"")}</span>
   </form>
   {draft && draft.revision>0 && <EditorTool title="稿件审核" handoffRevision={draft.revision}><ReviewPanel key={`${day.date}:${id}:x_thread:${draft.revision}`}
     day={day.date} draft={draft} daily={!!day.daily} prefill={false}
@@ -1135,7 +1171,7 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
   const activeKey=(sourceKey:string)=>draftSlot||sourceKey;
   // 保存后合并日视图：后端 PUT 回执若不携带 slot 关联字段，沿用本行已有值，避免归组信息丢失。
   const mergeDraft=(saved:Draft)=>setDay(current=>{
-    if(!current)return current;
+    if(!current||current.date!==date)return current;
     const old=current.drafts.find(d=>d.fact===saved.fact&&d.channel===saved.channel);
     const merged:Draft={...saved,slot_source:saved.slot_source||old?.slot_source,slot_index:saved.slot_index||old?.slot_index};
     return {...current,drafts:[...current.drafts.filter(d=>!(d.fact===saved.fact&&d.channel===saved.channel)),merged]};
@@ -1378,7 +1414,15 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
         if(/^C-/.test(id))chooseCandidate(id);else chooseFact(id);setChannel(ch);setDraftSlot(slot);
         const u=new URL(location.href);u.search=new URLSearchParams({date,view:"write",channel:ch,[!slot&&/^C-/.test(id)?"candidate":"fact"]:slot||id}).toString();history.replaceState(null,"",u);
       }}}
-    chooseDate={value=>{userPickedRef.current=true;setDate(value)}} navigate={route}>{pages}</Frame>;
+    chooseDate={value=>{userPickedRef.current=true;setDate(value)}} navigate={to=>{
+      const q=new URLSearchParams(location.search),d=q.get("date");
+      explicitDateRef.current=!!d;userPickedRef.current=false;
+      const nextDay=d||new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"});
+      if(nextDay!==date){setDay(undefined);setDate(nextDay)}
+      route(to);setCandidate(q.get("candidate")||"");setPickedFact(q.get("fact")||"");
+      const ch=q.get("channel") as Channel;
+      setChannel(editChannels.includes(ch)?ch:"x");setTopicView(q.get("view")==="topic");
+    }}>{pages}</Frame>;
   return <div className="shell">
     <aside>
       <div className="brand"><span className="brandmark"><BrandIcon size={38}/></span><span className="brandtext"><strong>羊毛团</strong><span>运营工作台</span></span></div>

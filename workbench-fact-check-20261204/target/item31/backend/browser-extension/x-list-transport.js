@@ -1,0 +1,355 @@
+(() => {
+  const origin = "http://127.0.0.1:8774";
+  const endpoint = origin + "/api/x-list-intake";
+  const newLocalEntry = () => origin + "/browser-extension/reader-blank#ym-list-" + crypto.randomUUID();
+  const forbidden = {login:"x_login_required",challenge:"x_captcha_required",forbidden:"x_forbidden",rate_limit:"x_safety_cooldown"};
+  const accessReasons = new Set([...Object.values(forbidden),"x_access_stop","x_account_mismatch","x_list_request_denied"]);
+
+  function accessStop(reason, evidence) {
+    return Object.assign(new Error(reason), {accessStop:reason, networkEvidence:evidence});
+  }
+
+  function listAccountAvatar(url,account){
+    const all=(root,q)=>[...root.querySelectorAll(q)].filter(e=>e.getClientRects().length&&
+      !e.closest('[hidden],[inert],[aria-hidden="true"]')&&getComputedStyle(e).visibility==="visible");
+    const switches=all(document,'[data-testid="SideNav_AccountSwitcher_Button"]');
+    const profiles=all(document,'a[data-testid="AppTabBar_Profile_Link"][href]');
+    const sw=switches.length===1?switches[0]:null;
+    const avatars=sw?all(sw,'[data-testid^="UserAvatar-Container-"]'):[];
+    const names=avatars.map(n=>/^UserAvatar-Container-([A-Za-z0-9_]{1,15})$/.exec(n.dataset.testid)?.[1]?.toLowerCase());
+    const labels=sw?[sw.innerText,sw.getAttribute("aria-label"),...all(sw,'img[alt],[role="img"][aria-label]')
+      .map(n=>n.getAttribute("alt")||n.getAttribute("aria-label"))]:[];
+    const other=names.some(n=>n&&"@"+n!==account)||labels.some(s=>(s?.match(/@[A-Za-z0-9_]{1,15}\b/g)||[]).some(h=>h.toLowerCase()!==account));
+    const exact=location.href===url;
+    const own=profiles.length===1&&profiles[0].href.toLowerCase()==="https://x.com/"+account.slice(1);
+    return {switchers:switches.length,profiles:profiles.length,avatars:avatars.length,switcher_text:!!sw?.innerText.trim(),
+      own_link:own,wrong:exact&&(other||(profiles.length===1&&!own)),
+      match:exact&&!other&&own&&names.length===1&&"@"+names[0]===account&&all(document,'[role="dialog"],[role="alertdialog"]').length===0};
+  }
+
+  function create({engine, pairingToken, stops, inspect, waiting, reloading, tabLedger}) {
+    let busy = false;
+    let sourcePage = null;
+    function claimSourcePage(sender) {
+      const slot=sourcePage;
+      if(!slot || sender.frameId!==0 || sender.tab?.incognito || sender.tab?.id!==slot.tab ||
+         sender.tab?.windowId!==slot.window || sender.url!==slot.url || !sender.documentId) return false;
+      sourcePage=null;
+      return true;
+    }
+
+    async function call(token, body) {
+      const response = await fetch(endpoint, {method:"POST", signal:AbortSignal.timeout(8000), headers:{
+        "Content-Type":"application/json", "X-YM-Extension-Pairing":token,
+      }, body:JSON.stringify(body)});
+      if (!response.ok) throw new Error("list_intake_http_" + response.status);
+      return response.json();
+    }
+
+    async function run(token, job) {
+      const packet = job.packet;
+      const lease = job.lease;
+      const deadline = Date.parse(job.deadline);
+      let tabId = null;
+      let windowId = null;
+      let documentId = null;
+      let localDocumentId = null;
+      let targetDocumentId = null;
+      let navigationDispatched = false;
+      let ledgerAcquired = false;
+      let reserved=false;
+      const owner={expectedLane:"x-list",expectedKey:String(job.id)};
+      let proven = false;
+      let identity = null;
+      let finish;
+      const waitingPage = newLocalEntry();
+      let localEntryUnavailable = false;
+      const assertWindow = () => {
+        if (!Number.isFinite(deadline) || Date.now() >= deadline) throw new Error("list_intake_window_closed");
+      };
+      try {
+        if (packet?.readonly !== true || !/^@[a-z0-9_]{1,15}$/.test(packet.account) ||
+            !/^\d{1,20}$/.test(packet.list_id) || packet.list_url !== `https://x.com/i/lists/${packet.list_id}`) {
+          throw new Error("list_intake_packet_unconfirmed");
+        }
+        assertWindow();
+        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
+          throw new Error("list_intake_previous_window_pending");
+        reserved=true;
+        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+        if (!win||win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
+        windowId = win.id;
+        if(!await tabLedger.registerListWindow(waitingPage,windowId))
+          throw new Error("list_intake_window_ownership_unconfirmed");
+        const created=win.tabs;
+        const fromCreate=created?.length===1&&created[0].windowId===windowId&&Number.isSafeInteger(created[0].id);
+        const [tab,...other] = fromCreate ? created : await chrome.tabs.query({windowId:win.id});
+        if (other.length || !tab || tab.incognito || tab.windowId!==windowId || !Number.isSafeInteger(tab.id)) {
+          throw new Error("list_intake_tab_unavailable");
+        }
+        tabId = tab.id;
+        stops.set(tabId, null);
+        if(!await tabLedger.attachList(waitingPage,tab))throw new Error("list_intake_tab_reassigned");
+        await tabLedger.use(tabId);
+        ledgerAcquired=true;
+
+        const networkStops = id => {
+          if (id !== tabId) throw new Error("list_intake_tab_changed");
+          const entry = stops.get(id);
+          return {full:entry?.reason ? entry : null, narrow:(entry?.narrow || [])
+            .filter(e => /\/List(?:LatestTweets|Tweets)Timeline\/?$/.test(e.endpoint || ""))};
+        };
+        function guardStop() {
+          const {full,narrow} = networkStops(tabId);
+          const stop = full || narrow[0];
+          if (!stop) return;
+          const requestType = stop.network?.request_type;
+          const reason = requestType !== "document" && [401,403].includes(stop.http_status) ?
+            "x_list_request_denied" : (forbidden[stop.reason] || "x_access_stop");
+          throw accessStop(reason, {http_status:stop.http_status,endpoint:stop.endpoint,request_type:requestType,
+            retry_after:stop.network?.retry_after,reset:stop.network?.reset});
+        }
+        async function awaitVisible(id, expectedUrl, boundDocument, phase) {
+          let reported = false;
+          const preflight = phase === "before_navigation";
+          const localMountUntil = Date.now() + 3000;
+          for (;;) {
+            assertWindow();
+            guardStop();
+            const tab = await chrome.tabs.get(id);
+            if (tab.incognito || tab.windowId !== win.id) throw new Error("list_intake_tab_changed");
+            if(preflight && !tab.url && !tab.pendingUrl){
+              if(Date.now() >= localMountUntil){
+                localEntryUnavailable = true;
+                throw new Error("list_intake_local_entry_unavailable");
+              }
+              await waiting(100);
+              continue;
+            }
+            if ((tab.url !== expectedUrl && tab.pendingUrl !== expectedUrl) ||
+                (tab.pendingUrl && tab.pendingUrl !== expectedUrl)) throw new Error("list_intake_document_changed");
+            if (tab.status === "complete" && tab.url === expectedUrl) {
+              const target = boundDocument ? {tabId:id,documentIds:[boundDocument]} : {tabId:id,frameIds:[0]};
+              const [view] = await chrome.scripting.executeScript({target,
+                func:url=>location.href===url ? document.visibilityState : null,args:[expectedUrl]});
+              guardStop();
+              if (!view?.documentId || !["visible","hidden"].includes(view.result) || view.error ||
+                  (boundDocument && view.documentId!==boundDocument)) throw new Error("list_intake_document_changed");
+              if (preflight) {
+                if(view.frameId!==0||localDocumentId&&view.documentId!==localDocumentId)
+                  throw new Error("list_intake_document_changed");
+                localDocumentId=boundDocument=view.documentId;
+                if(tabLedger)await tabLedger.annotate(id,{document_id:localDocumentId},owner).catch(()=>{});
+              }
+              if (view.result === "visible") {
+                if (reported) await call(token,{action:"visibility",id:job.id,lease,phase,status:"resumed"});
+                guardStop();
+                return view.documentId;
+              }
+            }
+            if (!reported) {
+              await call(token,{action:"visibility",id:job.id,lease,phase,status:"waiting"});
+              reported = true;
+            }
+            await waiting(5000);
+          }
+        }
+        function guard(id) {
+          assertWindow();
+          if (id !== tabId || !documentId) throw new Error("list_intake_document_unbound");
+          guardStop();
+        }
+        async function evalIn(id, func, args = []) {
+          for (;;) {
+            guard(id);
+            await awaitVisible(id,packet.list_url,documentId,"during_capture");
+            guardStop();
+            const [entry] = await chrome.scripting.executeScript({target:{tabId:id,documentIds:[documentId]},func,args});
+            guardStop();
+            if (!entry || entry.documentId !== documentId || entry.error) throw new Error("list_intake_document_changed");
+            if (!entry.result?.list_intake_visibility_wait) return entry.result;
+          }
+        }
+        async function navigate(id, url) {
+          assertWindow();
+          if (id !== tabId || url !== packet.list_url || documentId) throw new Error("list_intake_navigation_refused");
+          // Visibility is checked first on a local page. A covered or locked
+          // window must not even navigate to X while waiting.
+          const localDocument = await awaitVisible(id,waitingPage,null,"before_navigation");
+          const local = await chrome.tabs.get(id);
+          if(local.incognito || local.windowId!==win.id || local.url!==waitingPage || local.pendingUrl)
+            throw new Error("list_intake_document_changed");
+          const again = await awaitVisible(id,waitingPage,localDocument,"before_navigation");
+          if(again!==localDocument) throw new Error("list_intake_document_changed");
+          assertWindow();
+          guardStop();
+          if(!await tabLedger.issueList(id,owner.expectedKey))throw new Error("list_intake_navigation_unrecorded");
+          sourcePage={tab:id,window:win.id,url};
+          navigationDispatched=true;
+          await chrome.tabs.update(id, {url});
+          const until = Math.min(deadline, Date.now() + 22000);
+          identity={samples:0,inspect_reads:0,last_reason:null};
+          while (Date.now() < until) {
+            guardStop();
+            const current = await chrome.tabs.get(id);
+            if (current.incognito || current.windowId !== win.id) throw new Error("list_intake_tab_changed");
+            Object.assign(identity,{samples:identity.samples+1,tab_status:current.status||null,
+              exact_url:current.url===url,pending:!!current.pendingUrl});
+            if ((!current.pendingUrl || current.pendingUrl === current.url) &&
+                current.url?.startsWith("https://x.com/")) {
+              const [entry] = await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},func:inspect,
+                args:["identity",{origin:"https://x.com",account:packet.account,startURL:url}]});
+              guardStop();
+              let result = entry?.result;
+              identity.inspect_reads++;identity.last_reason=result?.reason||null;
+              if (result?.stop?.reason) throw accessStop(forbidden[result.stop.reason] || "x_access_stop");
+              if (result?.reason === "wrong_account") throw accessStop("x_account_mismatch");
+              if (current.url !== url) throw new Error("list_intake_target_not_reached");
+              if(entry?.documentId&&entry.frameId===0){
+                if(targetDocumentId&&entry.documentId!==targetDocumentId)
+                  identity.preproof_document_changed=true;
+                if(!targetDocumentId){
+                  targetDocumentId=entry.documentId;
+                  if(tabLedger)await tabLedger.annotate(id,{url,document_id:targetDocumentId},owner).catch(()=>{});
+                }
+              }
+              if(result?.reason==="home_account_unconfirmed" && entry?.documentId){
+                // A narrow navigation bar displays just the native account avatar.
+                // Read the same document; a list read has no use for the compose display name.
+                const [proof]=await chrome.scripting.executeScript({target:{tabId:id,documentIds:[entry.documentId]},
+                  func:listAccountAvatar,args:[url,packet.account]});
+                guardStop();
+                if(proof?.documentId===entry.documentId && proof.result){
+                  identity.controls=proof.result;
+                  if(proof.result.wrong)throw accessStop("x_account_mismatch");
+                  if(proof.result.match)result={proofReady:true};
+                }
+              }
+              if (result?.proofReady && entry?.frameId===0 && entry.documentId) {
+                // Before the first account proof, a replacement document is a
+                // new candidate for reading, never proof that we may close it.
+                documentId = entry.documentId;
+                sourcePage=null;
+                proven = true;
+                await awaitVisible(id,url,documentId,"during_capture");
+                return;
+              }
+            }
+            await waiting(350);
+          }
+          throw new Error("list_intake_account_or_page_unconfirmed");
+        }
+        async function scroll(id, distance) {
+          return evalIn(id, (pixels, expectedUrl) => {
+            if (location.href !== expectedUrl) throw new Error("list_intake_document_changed");
+            if (document.visibilityState!=="visible") return {list_intake_visibility_wait:true};
+            const top = window.scrollY;
+            window.scrollBy({top:pixels,behavior:"instant"});
+            return {from:Math.round(top),to:Math.round(window.scrollY)};
+          }, [distance,packet.list_url]);
+        }
+
+        const capture = await globalThis.YangmaoLists.run({jobId:job.id,lease,packet,tabId},
+          {evalIn,navigate,scroll,guard,networkStops});
+        const reason = capture.boundary?.stop_reason || "list_intake_readback_missing";
+        if (proven && capture.count > 0) finish = {outcome:"capture",capture};
+        else finish = {outcome:accessReasons.has(reason) ? "stop" : "failed",
+          reason,detail:{network_evidence:capture.boundary?.network_stop_evidence || null}};
+      } catch (error) {
+        finish = {outcome:error?.accessStop ? "stop" : "failed",reason:String(error?.message || error).slice(0,180),
+          detail:{network_evidence:error?.networkEvidence || null,...(!proven&&identity?{list_identity:identity}:{})}};
+      }
+      if(localEntryUnavailable && finish.outcome==="failed" &&
+          /^(?:x_list_collect_failed:)?list_intake_local_entry_unavailable$/.test(finish.reason)){
+        finish.detail.local_entry={phase:"before_navigation",reason:"address_unavailable",navigation_dispatched:false};
+      }
+      if(finish?.outcome==="failed"&&identity)
+        finish.detail.list_identity={...identity,read_document_bound:!!documentId};
+      sourcePage=null;
+      // 本地入口是每次创建时的唯一地址；未离开该文档，即使写回
+      // 失败也无站点证据可保留。已到业务文档则先看正式回执，停点或
+      // 回执未知都保留。只移除自身 tab，最后一页由 Chrome 自然收窗。
+      let settled=false, receipt=null, receiptFailure=null;
+      try {
+        const result = await call(token,{action:"finish",id:job.id,lease,...finish});
+        settled = result?.ok===true && !result.idempotent;
+        receipt = settled ? result.receipt : null;
+      } catch(error) {
+        receiptFailure=error;
+      } finally {
+        if (tabId!==null) stops.delete(tabId);
+        if(reserved&&!ledgerAcquired)await tabLedger.listOpeningFailed(waitingPage).catch(()=>{});
+        if(ledgerAcquired){
+          await tabLedger.release(tabId);
+          const outcome=finish.outcome;
+          const isStop=outcome==="stop" || Boolean(settled&&receipt&&
+            (receipt.stop_scope==="account"||accessReasons.has(receipt.stop)));
+          let localOnly=false;
+          if(!isStop&&!targetDocumentId){
+            try{
+              const tab=await chrome.tabs.get(tabId);
+              if(!tab.incognito&&!tab.pinned&&tab.windowId===windowId&&tab.url===waitingPage&&!tab.pendingUrl){
+                const target=localDocumentId?{tabId,documentIds:[localDocumentId]}:{tabId,frameIds:[0]};
+                const [probe]=await chrome.scripting.executeScript({target,
+                  func:url=>location.href===url,args:[waitingPage]});
+                if(probe?.frameId===0&&probe.result===true&&typeof probe.documentId==="string"&&
+                  (!localDocumentId||probe.documentId===localDocumentId)){
+                  localDocumentId=probe.documentId;
+                  localOnly=!navigationDispatched||settled;
+                  await tabLedger.annotate(tabId,{document_id:localDocumentId},owner).catch(()=>{});
+                }
+              }
+            }catch{}
+          }
+          const canCloseLocal=localOnly&&localDocumentId;
+          const captureReceived=settled&&outcome==="capture"&&typeof receipt?.file==="string"&&
+            /^[a-f0-9]{64}$/.test(receipt.source_sha256);
+          const canCloseTarget=settled&&targetDocumentId&&outcome==="failed";
+          const cleanup=!isStop&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
+          await tabLedger.settleList(tabId,owner.expectedKey,{cleanup:cleanup?"eligible":"hold",captureReceived,
+            reason:isStop?`list_${outcome}_access_stop`:!settled?`list_${outcome}_unrecorded`:
+              `list_${outcome}_ownership_unconfirmed`}).catch(()=>{});
+          let close=null;
+          if(!isStop&&captureReceived){
+            close=await tabLedger.closeReceivedList(tabId,owner.expectedKey).catch(()=>null);
+          }else if(!isStop&&(canCloseLocal||canCloseTarget)){
+            close=await tabLedger.closeOwned(tabId,{...owner,
+              expectedDocumentId:canCloseLocal?localDocumentId:targetDocumentId}).catch(()=>null);
+          }
+          if(!close?.closed){
+            const reason=!settled?`list_${outcome}_unrecorded`:
+              isStop?`list_${outcome}_access_stop`:
+              close?`list_${outcome}_${close.reason}`:`list_${outcome}_ownership_unconfirmed`;
+            // Only the current registered owner may write its retention note.
+            await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
+          }
+        }
+      }
+      if(receiptFailure)throw receiptFailure;
+    }
+
+    async function poll() {
+      if (busy || reloading() || engine() !== "chrome") return;
+      busy = true;
+      try {
+        const token = await pairingToken();
+        if (!token || !tabLedger) return;
+        const previous=await tabLedger.settleListBeforeClaim();
+        if(previous.held.length||reloading())return;
+        const next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
+        if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
+        const id = next.job.id;
+        const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"});
+        if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
+          await run(token,claimed.job);
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    return {poll,busy:()=>busy,claimSourcePage};
+  }
+
+  globalThis.YangmaoListTransport = {create};
+})();

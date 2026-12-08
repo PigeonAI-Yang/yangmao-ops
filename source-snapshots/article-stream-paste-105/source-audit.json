@@ -1,0 +1,19 @@
+{
+  "baseline": "0.3.105",
+  "armed_trial_task": null,
+  "patch_applies_byte_exactly": true,
+  "files": {
+    "articles.js": {
+      "baseline_sha256": "ad32110afda99ca6f061232ef7ca883f9a3650f0ac622dd323ba0e143d55690c",
+      "candidate_sha256": "63fe71a9aa65c9f20c7dd04c0e3d7acac29f51e4986e76f39f2108cb7d370b54",
+      "added": 159,
+      "removed": 24
+    },
+    "article-transport.js": {
+      "baseline_sha256": "6da53953913f1d76561b439839c0d52e6831d5e9dc19c4405c7045ba019e2e82",
+      "candidate_sha256": "ed35cc74c7f38f02b1765d4809c9348942f60069a78b32261af1e2e36fd2768b",
+      "added": 2,
+      "removed": 2
+    }
+  }
+}

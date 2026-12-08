@@ -6,21 +6,11 @@
 
 ## 启动入口
 
-开发用可执行件（已构建）：
+日常使用桌面的「羊毛团工作台」，目标为 `state/runtime/workbench/desktop/yangmao-ops-shell.exe --next`，连接本机 8774。正式版不启用远程调试端口。正式版和开发版共用当前 Windows 会话的单例锁；再次启动会返回现有窗口。关闭桌面窗口不影响后台服务。
 
-```
-J:\PigeonYang\yangmao-ops\desktop\target\debug\yangmao-ops-shell.exe
-```
+开发预览使用 `npm run dev:next` 和 `desktop/run-dev.ps1`，默认连接 5184，只读。`-BuildOnly` 只构建，`-Legacy` 显式选择已退役的旧壳。维护时用 `cargo build --locked --offline --release --features workbench-next,custom-protocol --manifest-path desktop/Cargo.toml --target-dir desktop/target-next` 编译正式壳；日常快捷方式不指向构建目录。
 
-双击或命令行启动均可。也可以用脚本一步构建并启动：
-
-```
-powershell -ExecutionPolicy Bypass -File J:\PigeonYang\yangmao-ops\desktop\run-dev.ps1
-```
-
-`-BuildOnly` 参数只构建不启动。全程离线，只用本机 cargo 缓存，不查询公网，不需要管理员权限，不写注册表，不生成安装器。
-
-## 窗口架构（无边框重构，2026-11-30 最终版）
+## 旧壳归档（2026-11-30）
 
 窗口没有系统原生标题栏，用两个独立 webview 分区组成：
 
