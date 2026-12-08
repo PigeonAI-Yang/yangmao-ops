@@ -21,7 +21,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // worker 自报值与候选期望值的逐字符相等——MV3 服务工作者对磁盘文件
 // 变更有分钟级缓存滞后,磁盘 SHA 不能证明运行中的是哪份代码。
 // BOOTED_AT 是本次 worker 启动时刻,供区分「同一 id 但换了实例」。
-const BUILD_ID = "tailorder-20261208T0042Z-r14";
+const BUILD_ID = "scanpin-20261208T1835Z-r18";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
