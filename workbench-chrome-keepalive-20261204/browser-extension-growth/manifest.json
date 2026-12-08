@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "羊毛团工作台",
+  "version": "0.3.9",
+  "description": "办理工作台已放行的发布任务，并用日常 Chrome 读取获准的增长素材及关注单。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["scripting", "webRequest", "alarms", "debugger", "storage"],
+  "host_permissions": ["https://x.com/*", "https://pbs.twimg.com/*", "http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js"},
+  "content_scripts": [
+    {"matches": ["http://127.0.0.1/browser-extension*"], "js": ["workbench-bridge.js"], "run_at": "document_idle"},
+    {"matches": ["http://127.0.0.1/"], "js": ["relationship-bridge.js"], "run_at": "document_idle"}
+  ]
+}

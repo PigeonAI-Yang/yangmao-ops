@@ -1,0 +1,33 @@
+{
+  "checks": [
+    {
+      "name": "editor present on first read returns immediately",
+      "pass": true
+    },
+    {
+      "name": "CTO counterexample: static shell past 24 rounds then ready passes",
+      "pass": true
+    },
+    {
+      "name": "evolving mount keeps waiting until editor",
+      "pass": true
+    },
+    {
+      "name": "wrong_account terminates immediately",
+      "pass": true
+    },
+    {
+      "name": "local wait bound exhausts with observation not verdict",
+      "pass": true
+    },
+    {
+      "name": "execution window bounds wait before local rounds",
+      "pass": true
+    },
+    {
+      "name": "no stall-verdict reason ever emitted",
+      "pass": true
+    }
+  ],
+  "mode": "extracted real mountWait + scripted view; no live visits"
+}

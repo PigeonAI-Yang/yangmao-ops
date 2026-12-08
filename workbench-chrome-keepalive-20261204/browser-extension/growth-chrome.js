@@ -1,0 +1,1364 @@
+const chromeGrowthJobs = new Set();
+const growthStops = new Set(["login","challenge","forbidden","rate_limit"]);
+const growthTerminal = new Set(["captured","stopped","access_stop"]);
+const growthSettling = new Set(["loading","account_unconfirmed","page_unconfirmed",
+  "profile_unconfirmed","uid_unconfirmed","thread_unconfirmed","latest_sort_unconfirmed"]);
+const growthRest=(low,high)=>low+Math.floor(Math.random()*(high-low+1));
+const growthPrefix = "ym_growth:";
+const growthHomePrefix = "ym_growth_home:";
+const growthOpenings = new Map();
+const growthReaderLane = "x-growth-read";
+const growthLedger = () => globalThis.YangmaoTabLedger;
+const growthLedgerReferences = new Set();
+
+chrome.tabs.onUpdated.addListener((id,change,tab)=>{
+  if(change.url!==undefined||change.pinned!==undefined||change.status==="loading"&&tab.pendingUrl)
+    void growthLedger()?.observeGrowth(id,tab).catch(()=>{});
+});
+chrome.tabs.onDetached.addListener(id=>{void growthLedger()?.observeGrowth(id,null,true).catch(()=>{});});
+
+// Without the "tabs" permission, Chrome only exposes Tab.url for allowed hosts.
+const growthNeutralPage=()=>WORKBENCH+"/reader-blank";
+const growthMarker=()=>growthNeutralPage()+"#ym-growth-reader-"+crypto.randomUUID();
+
+async function recoverGrowthReservations(ledger){
+  const pending=(await ledger.growthEntries()).filter(r=>r.tabId===null);
+  if(!pending.length)return true;
+  const tabs=await chrome.tabs.query({});
+  let ready=true;
+  for(const {entry:e} of pending){
+    const matches=tabs.filter(t=>!t.incognito&&(t.pendingUrl||t.url)===e.growth.marker&&
+      (e.window_id==null||e.window_id===t.windowId));
+    if(matches.length===1){
+      if(!await ledger.attachGrowth(e.growth.marker,matches[0]))ready=false;
+    } else if(!matches.length&&Date.now()-Date.parse(e.opened_at)>=45000){
+      await ledger.forgetGrowthReservation(e.growth.marker);
+    } else ready=false;
+  }
+  return ready;
+}
+
+async function growthReaderAnchors(ledger){
+  const rows=(await ledger.growthEntries()).filter(r=>r.tabId!==null&&r.entry.growth.role==="anchor");
+  const anchors=[];
+  for(const row of rows){
+    const found=await ledger.verifyMine(row.tabId);
+    if(found.mine&&found.entry.lane===growthReaderLane&&found.entry.growth.role==="anchor")anchors.push(found.tab);
+    else if(found.reason==="tab_gone")await ledger.unregister(row.tabId);
+  }
+  return anchors;
+}
+
+async function growthManagedWindow(job){
+  const ledger=growthLedger();
+  if(!ledger||!await recoverGrowthReservations(ledger))throw Error("growth_reader_reservation_unconfirmed");
+  const anchors=await growthReaderAnchors(ledger);
+  if(anchors.length>1)throw Error("growth_reader_window_conflict");
+  let anchor=anchors[0];
+  if(!anchor){
+    if(job.windowId!=null)throw Error("growth_reader_window_changed");
+    const marker=growthMarker();
+    await ledger.reserveGrowth({key:"reader-window",marker,role:"anchor"});
+    const opened=await chrome.windows.create({type:"normal",url:marker,focused:false,incognito:false});
+    if(opened.incognito||!Number.isSafeInteger(opened.id))throw Error("growth_reader_window_unconfirmed");
+    const [tab,...other]=await chrome.tabs.query({windowId:opened.id});
+    if(other.length||!await ledger.attachGrowth(marker,tab))throw Error("growth_reader_anchor_unconfirmed");
+    anchor=tab;
+  }
+  if(job.windowId!=null&&(job.windowId!==anchor.windowId||job.anchorTab!==anchor.id))
+    throw Error("growth_reader_window_changed");
+  job.windowId=anchor.windowId;
+  job.anchorTab=anchor.id;
+  const proof=await ledger.verifyMine(anchor.id);
+  if(!proof.mine)throw Error("growth_reader_anchor_unconfirmed");
+  job.anchorUrl=proof.entry.growth.marker;
+}
+
+async function sweepGrowthReader(){
+  const ledger=growthLedger();
+  if(!ledger)return;
+  await recoverGrowthReservations(ledger);
+  for(const {tabId,entry} of await ledger.growthEntries()){
+    if(tabId===null||entry.growth.role!=="page"||entry.growth.detached)continue;
+    const result=await ledger.closeOwned(tabId,{expectedLane:growthReaderLane,expectedKey:entry.key});
+    if(!result.closed){
+      if(result.reason==="growth_not_owned"||result.reason==="window_changed"||result.reason==="incognito")
+        await ledger.observeGrowth(tabId,null,true);
+    }
+  }
+  await growthReaderAnchors(ledger);
+}
+
+async function growthCall(day,action,body = {}) {
+  const token=await pairingToken();
+  if(!token)throw Error("请先在原工作台配对当前 Chrome");
+  const response=await fetch(ORIGIN+"/api/days/"+day+"/growth-observation/next",{method:"POST",cache:"no-store",
+    signal:AbortSignal.timeout(5000),
+    headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
+    body:JSON.stringify({actor:"采集",chrome:{action,...body}})});
+  const value=await response.json();
+  if(!response.ok)throw Object.assign(Error(value?.error||"采样未受理"),{status:response.status});
+  return value;
+}
+
+function growthDate() {
+  return new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+}
+
+function growthReaders(job) {
+  return [job.root,...Object.values(job.readers)].filter(Boolean);
+}
+
+const growthSurface=(job,read)=>growthUrl(read.url)==="https://x.com/home"?"home":read===job.root?"thread":"profile";
+const growthIsNarrow=event=>event?.http_status===429&&event.network?.request_type==="page_api";
+const growthNarrow=read=>{
+  const evidence=stops.get(read?.tab);
+  return [evidence,...(evidence?.narrow||[])].filter(growthIsNarrow);
+};
+const growthReadOperations=new Map([
+  ["HomeTimeline","home"],["HomeLatestTimeline","home"],
+  ["TweetDetail","thread"],["UserTweetsAndReplies","profile"]
+]);
+const growthOperation=event=>typeof event.endpoint==="string"?
+  /^\/i\/api\/graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(event.endpoint)?.[1]:undefined;
+function growthRequestRelation(job,read,event){
+  const operation=growthOperation(event);
+  const owner=growthReadOperations.get(operation);
+  if(!owner)return "unknown";
+  if(owner!==growthSurface(job,read))return "other_surface";
+  if(owner==="home"){
+    if(!read.homeFeed)return "unknown";
+    const feed=operation==="HomeTimeline"?"for_you":"following";
+    if(feed!==read.homeFeed)return "other_feed";
+  }
+  return "current_surface";
+}
+const growthReadAffected=(job,read)=>growthNarrow(read).some(event=>
+  growthRequestRelation(job,read,event)==="current_surface");
+
+function growthRequestIssues(job){
+  const current=growthReaders(job).flatMap(read=>growthNarrow(read).map(event=>({
+    surface:growthSurface(job,read),http_status:event.http_status,network:event.network,
+    operation:growthOperation(event),relationship_to_read:growthRequestRelation(job,read,event)
+  })));
+  return [...new Map([...(job.requestIssues||[]),...current].map(issue=>[
+    [issue.surface,issue.operation,issue.network?.observed_at].join("|"),issue
+  ])).values()].slice(-12);
+}
+
+function growthNetworkEvent(job,reason) {
+  for(const read of growthReaders(job)){
+    const evidence=stops.get(read.tab);
+    if(!growthIsNarrow(evidence)&&growthStops.has(evidence?.reason)&&(!reason||evidence.reason===reason))
+      return {event:evidence,surface:growthSurface(job,read)};
+  }
+  return null;
+}
+
+function growthNetworkStop(job) {
+  return growthNetworkEvent(job)?.event.reason||null;
+}
+
+function rememberGrowthStop(job,reason){
+  const observed=growthNetworkEvent(job,reason);
+  const notice=job.stopNotice?.reason===reason?job.stopNotice:null;
+  if(observed?.event.network)
+    job.stopEvidence={reason,surface:observed.surface,http_status:observed.event.http_status,network:observed.event.network};
+  if(notice)job.stopEvidence={...(job.stopEvidence?.reason===reason?job.stopEvidence:{}),
+    reason,surface:notice.surface,visible_notice:notice.text};
+  return job.stopEvidence?.reason===reason?job.stopEvidence:undefined;
+}
+
+function growthUrl(url) {
+  try {
+    const u=new URL(url);
+    return u.origin+u.pathname.toLowerCase().replace(/\/$/,"");
+  } catch { return null; }
+}
+
+function growthHomeRoute(url){
+  if(!url)return "none";
+  if(url===WORKBENCH||url.startsWith(WORKBENCH+"#growth-reader-"))return "workbench";
+  if(url==="about:blank"||url.startsWith(growthNeutralPage()+"#ym-growth-reader-"))return "blank";
+  if(url.startsWith("chrome-error:"))return "browser_error";
+  try{
+    const target=new URL(url);
+    if(target.origin!=="https://x.com")return "other";
+    if(target.pathname.replace(/\/$/,"")==="/home")return "x_home";
+    if(/^\/(?:login|i\/flow\/login)(?:\/|$)/.test(target.pathname))return "x_login";
+    if(/^\/account\/access(?:\/|$)/.test(target.pathname))return "x_challenge";
+    return "x_other";
+  }catch{return "other";}
+}
+
+function recordHomeOpening(job,stage,tab,document="none"){
+  const trace=job.openingTrace;
+  if(!trace)return;
+  const event={stage,elapsed_ms:Math.max(0,Date.now()-job.openingAt),route:growthHomeRoute(tab?.url),
+    pending:growthHomeRoute(tab?.pendingUrl),document,status:tab?.status};
+  const before=trace.at(-1);
+  if(before&&["stage","route","pending","document","status"].every(key=>before[key]===event[key]))return;
+  if(trace.length===16)trace.splice(8,1);
+  trace.push(event);
+}
+
+function trackGrowthOpening(job,reader,tab,expected){
+  const witness={lease:job.lease,expected,started:false,loading:false,committed:false,
+    localComplete:tab.status==="complete",conflict:false,trace:job.openingTrace};
+  const matches=live=>!live.incognito&&live.windowId===job.windowId;
+  witness.capture=live=>{
+    if(!witness.committed||witness.conflict||witness.probe||witness.bound||
+       !matches(live)||live.url!==expected||live.pendingUrl)return;
+    witness.captureAt=Date.now();
+    witness.probe=chrome.scripting.executeScript({
+      target:{tabId:tab.id,frameIds:[0]},injectImmediately:true,
+      func:url=>location.href===url&&window===window.top,args:[expected]
+    }).then(([view])=>{
+      if(!witness.conflict&&growthOpenings.get(tab.id)===witness&&view?.frameId===0&&
+         view.result===true&&typeof view.documentId==="string"){
+        witness.bound=view.documentId;
+        recordHomeOpening(job,"target_bound",live,"target");
+      }
+    }).catch(()=>{}).finally(()=>{witness.settled=true;});
+  };
+  witness.track=(id,change,live)=>{
+    if(id!==tab.id||witness.conflict)return;
+    if(change.status||change.url)
+      recordHomeOpening(job,"tab_updated",live,witness.bound?"target":reader.localDocument?"local":"none");
+    if(!matches(live)){witness.conflict=true;return;}
+    if(!witness.started){
+      if((witness.trace||reader.ledgerManaged)&&!witness.localComplete&&change.url==="about:blank"&&
+         live.pendingUrl===reader.waitUrl)return;
+      if((change.url&&change.url!==reader.waitUrl)||(live.pendingUrl&&live.pendingUrl!==reader.waitUrl)||
+         (witness.localComplete&&change.status==="loading"))witness.conflict=true;
+      if(change.status==="complete")witness.localComplete=true;
+      return;
+    }
+    if(live.pendingUrl&&live.pendingUrl!==expected){witness.conflict=true;return;}
+    if(witness.committed&&live.url===expected&&
+       (!change.url||change.url===expected)&&(change.status==="loading"||change.url===expected)){
+      // tabs.onUpdated can report loading again for the already committed page.
+      witness.loadEpoch=(witness.loadEpoch||0)+1;
+      witness.capture(live);
+      return;
+    }
+    if(change.status==="loading"&&(witness.committed||live.pendingUrl===expected||live.url===expected)){
+      if(witness.committed){witness.conflict=true;return;}
+      // Repeated status signals while the one requested navigation is still pending
+      // do not identify another navigation or a different document.
+      witness.loading=true;
+    }
+    if(change.url){
+      if((witness.trace&&reader.localDocument||reader.ledgerManaged)&&!witness.committed&&change.url===reader.waitUrl&&
+         live.url===reader.waitUrl&&live.pendingUrl===expected&&change.status!=="loading")return;
+      if(witness.bound&&growthUrl(change.url)===growthUrl(expected)&&!live.pendingUrl&&
+         change.status!=="loading")return;
+      if(change.url!==expected||witness.committed){witness.conflict=true;return;}
+      witness.committed=true;
+      recordHomeOpening(job,"target_committed",live);
+    }
+    witness.capture(live);
+  };
+  growthOpenings.set(tab.id,witness);
+  chrome.tabs.onUpdated.addListener(witness.track);
+  return witness;
+}
+
+function growthOpeningProof(job,read,live){
+  const witness=growthOpenings.get(read.tab);
+  if(witness?.lease!==job.lease)return null;
+  if(witness.trace)job.openingTrace=witness.trace;
+  if(witness.conflict||witness.bound&&read.document&&witness.bound!==read.document){
+    read.openingConflict=true;
+    recordHomeOpening(job,"opening_conflict",live,"changed");
+  }
+  if(live)witness.capture(live);
+  if(witness.bound&&!read.openedDocument&&(!read.openingConflict||witness.trace)){
+    read.openedDocument=witness.bound;
+    read.openedUrl=witness.expected;
+  }
+  return witness;
+}
+
+async function probeGrowthDocument(tabId,url,bound,ms){
+  const target=bound?{tabId,documentIds:[bound]}:{tabId,frameIds:[0]};
+  const probe=chrome.scripting.executeScript({target,injectImmediately:true,
+    func:expected=>window===window.top&&location.href===expected,args:[url]}).catch(()=>[]);
+  const [entry]=await Promise.race([probe,waiting(ms).then(()=>[])]);
+  return entry?.frameId===0&&entry.result===true&&typeof entry.documentId==="string"?entry.documentId:null;
+}
+
+function growthOpeningReadOnly(job,read,args,sortStep){
+  if(sortStep||!read.owned||read.openingReloadUsed)return false;
+  if(args.mode==="home")
+    return !!args.homeMayRebind&&!job.homeReadDispatched&&job.scrollRequested==null&&!job.homeReloadUsed&&
+      Date.now()<job.deadline;
+  if(args.mode==="thread"){
+    const scan=job.replyScan;
+    return !job.threadEvidence&&!job.sort?.open&&!job.sort?.latest&&
+      (!scan||!scan.viewports&&!scan.advance&&!scan.preview)&&Date.now()<(scan?.deadline||job.threadDeadline);
+  }
+  return args.mode==="profile"&&!read.result&&!read.recorded&&!read.activity?.steps&&
+    Date.now()<read.profileUntil;
+}
+
+async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
+  const epoch=witness?.loadEpoch;
+  const bound=read.openedDocument||read.document;
+  if(!epoch||epoch===witness.checkedEpoch)return "ready";
+  if(!bound&&witness.trace)return "ready";
+  if(!bound&&(!witness.committed||!witness.settled))return "loading";
+  if(tab.url!==witness.expected||tab.pendingUrl)return "loading";
+  const id=bound?await probeGrowthDocument(tab.id,witness.expected,bound,750):null;
+  if(witness.conflict)return "wrong_page";
+  if(epoch!==witness.loadEpoch)return "loading";
+  if(bound&&id===bound){
+    witness.checkedEpoch=epoch;
+    recordHomeOpening(job,"probe",tab,"target");
+    return "ready";
+  }
+  const current=await probeGrowthDocument(tab.id,witness.expected,null,750);
+  const live=await chrome.tabs.get(tab.id).catch(()=>null);
+  if(witness.conflict||!live||live.incognito||live.windowId!==job.windowId||live.url!==witness.expected)
+    return "wrong_page";
+  if(live.pendingUrl||epoch!==witness.loadEpoch||!current)return "loading";
+  if(current!==bound){
+    const mayFollow=growthOpeningReadOnly(job,read,args,sortStep);
+    // All three managed readers are intentionally opened in the background.
+    // An active bit is not ownership of their original business tab.
+    let owned=!read.ledgerManaged&&live.active;
+    if(mayFollow&&read.ledgerManaged&&job.readerKey){
+      const proof=await growthLedger()?.verifyMine(tab.id);
+      if(witness.conflict)return "wrong_page";
+      if(epoch!==witness.loadEpoch)return "loading";
+      owned=proof?.mine===true&&proof.entry.lane===growthReaderLane&&proof.entry.key===job.readerKey&&
+        proof.tab.id===tab.id&&proof.tab.windowId===job.windowId&&
+        proof.tab.url===witness.expected&&!proof.tab.pendingUrl;
+    }
+    if(!mayFollow||!owned){
+      read.openingConflict=true;
+      recordHomeOpening(job,"opening_conflict",live,"changed");
+      return "wrong_page";
+    }
+    if(args.mode==="home")job.homeReloadUsed=true;
+    read.openingReloadUsed=true;
+    witness.bound=current;
+    read.openedDocument=current;
+    read.document=current;
+    read.seenUrl=witness.expected;
+    if(args.mode==="thread"&&job.replyScan){
+      job.replyScan.rebase=true;
+      delete job.replyScan.firstWait;
+    }
+    if(args.mode==="profile"&&read.activity)delete read.activity;
+    recordHomeOpening(job,"target_bound",live,"target");
+  }
+  witness.checkedEpoch=epoch;
+  return "ready";
+}
+
+function releaseGrowthOpening(job,read){
+  const witness=growthOpenings.get(read.tab);
+  if(witness?.lease!==job.lease)return;
+  chrome.tabs.onUpdated.removeListener(witness.track);
+  growthOpenings.delete(read.tab);
+}
+
+async function settleGrowthHomeLocal(job,read,witness){
+  while(Date.now()<job.deadline){
+    const tab=await chrome.tabs.get(read.tab).catch(()=>null);
+    if(witness.conflict||!tab||tab.incognito||tab.windowId!==job.windowId)
+      return "wrong_page";
+    if(tab.status==="complete"&&!tab.pendingUrl&&tab.url===read.waitUrl){
+      const probe=chrome.scripting.executeScript({target:{tabId:read.tab,frameIds:[0]},
+        injectImmediately:true,func:url=>window===window.top&&location.href===url,args:[read.waitUrl]}).catch(()=>[]);
+      const remaining=job.deadline-Date.now();
+      if(remaining<=0)return "loading";
+      const [view]=await Promise.race([probe,waiting(Math.min(remaining,1250)).then(()=>[])]);
+      if(witness.conflict)return "wrong_page";
+      if(view?.frameId!==0||view.result!==true||typeof view.documentId!=="string")return "loading";
+      read.localDocument=view.documentId;
+      recordHomeOpening(job,"local_bound",tab,"local");
+      return "ready";
+    }
+    if((tab.pendingUrl||tab.url)!==read.waitUrl)return "wrong_page";
+    await waiting(Math.min(400,Math.max(1,job.deadline-Date.now())));
+  }
+  return "loading";
+}
+
+async function growthTab(job,reader,expected,save,before) {
+  // Persist the reservation before creating a tab. A lost create/navigation
+  // response is not permission to create a replacement.
+  const managed=!!job.readerKey;
+  const waitingPage=managed?growthMarker():"about:blank";
+  if(job.readerWindow)reader.waitUrl=waitingPage;
+  await save();
+  if(!await before())return;
+  let tab;
+  if(managed){
+    await growthManagedWindow(job);
+    await save();
+    if(!await before()||growthNetworkStop(job))return;
+    const ledger=growthLedger();
+    await ledger.reserveGrowth({key:job.readerKey,marker:waitingPage,role:"page",target:expected,
+      anchorTab:job.anchorTab,anchorUrl:job.anchorUrl,windowId:job.windowId});
+    tab=await chrome.tabs.create({windowId:job.windowId,url:waitingPage,active:false});
+    if(!await ledger.attachGrowth(waitingPage,tab))throw Error("growth_reader_page_unconfirmed");
+    await ledger.use(tab.id);
+    growthLedgerReferences.add(tab.id);
+    reader.ledgerManaged=true;
+  } else if(job.readerWindow&&reader===job.root){
+    if(job.windowRequested)throw Error("growth_window_already_requested");
+    job.windowRequested=true;
+    await save();
+    if(!await before()||growthNetworkStop(job))return;
+    const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+    if(win.incognito||!Number.isSafeInteger(win.id))throw Error("growth_window_unconfirmed");
+    job.windowId=win.id;
+    await save();
+    const [first,...others]=await chrome.tabs.query({windowId:win.id});
+    if(others.length||!first||first.incognito||!Number.isSafeInteger(first.id)||
+       (first.pendingUrl||first.url)!==waitingPage)
+      throw Error("growth_window_tab_unconfirmed");
+    tab=first;
+  } else {
+    if(job.readerWindow&&!await growthOwnsActiveTab(job))throw Error("growth_window_tab_changed");
+    tab=await chrome.tabs.create({windowId:job.windowId,url:waitingPage,active:false});
+  }
+  reader.tab=tab.id;
+  reader.owned=true;
+  recordHomeOpening(job,"created",tab);
+  const witness=job.readerWindow?trackGrowthOpening(job,reader,tab,expected):null;
+  if(witness)reader.openingWatched=true;
+  await save();
+  stops.set(tab.id,null);
+  if(witness?.trace){
+    const local=await settleGrowthHomeLocal(job,reader,witness);
+    if(local!=="ready"){
+      recordHomeOpening(job,"opening_failed",await chrome.tabs.get(tab.id).catch(()=>null));
+      return local;
+    }
+  }
+  if(!await before())return;
+  if(job.readerWindow&&!await growthOwnsActiveTab(job,reader))throw Error("growth_window_tab_changed");
+  const pacingConfig=job.requestPacing?{...job.requestPacing}:undefined;
+  if(pacingConfig&&reader!==job.root) pacingConfig.minimum_interval_seconds=Math.max(
+    Number(pacingConfig.minimum_interval_seconds)||0,Number(pacingConfig.profile_min_gap_seconds)||0);
+  const pacing=await YangmaoXRequestPacer.consume(reader===job.root?"growth_navigation":"growth_profile_navigation",pacingConfig,{
+    profile:reader===job.root?null:reader.url},reader.profileUntil??job.deadline);
+  if(!pacing||reader.profileUntil&&Date.now()>=reader.profileUntil)return "loading";
+  job.pacingTrace??=[];job.pacingTrace.push(pacing);await save();
+  if(!await before()||growthNetworkStop(job))return;
+  let navigationFrom=tab;
+  if(witness?.trace){
+    navigationFrom=await chrome.tabs.get(tab.id).catch(()=>null);
+    if(!navigationFrom||navigationFrom.incognito||navigationFrom.windowId!==job.windowId||
+       navigationFrom.url!==reader.waitUrl||navigationFrom.pendingUrl||witness.conflict)
+      return "wrong_page";
+    if(Date.now()>=job.deadline)return "loading";
+  }
+  if(reader.profileUntil&&Date.now()>=reader.profileUntil)return "loading";
+  reader.navRequested=true;
+  await save();
+  if(growthNetworkStop(job))return;
+  if(witness?.conflict)throw Error("growth_window_tab_changed");
+  if(managed&&!await growthLedger().issueGrowth(tab.id,job.readerKey))throw Error("growth_reader_page_changed");
+  if(growthNetworkStop(job))return;
+  if(witness)witness.started=true;
+  recordHomeOpening(job,"navigation_dispatched",navigationFrom,reader.localDocument?"local":"none");
+  const select=managed&&growthHomeRoute(expected)!=="x_home"&&await growthMaySelectDedicatedReader(job,reader);
+  if(growthNetworkStop(job))return;
+  await chrome.tabs.update(tab.id,{url:expected,...(select?{active:true}:{})});
+}
+
+async function growthOwnsActiveTab(job,expected){
+  const tabs=await chrome.tabs.query({windowId:job.windowId});
+  for(const tab of tabs){
+    if(tab.incognito||!Number.isSafeInteger(tab.id))continue;
+    if(!expected&&job.readerKey&&tab.id===job.anchorTab&&(tab.pendingUrl||tab.url)===job.anchorUrl)return true;
+    const read=growthReaders(job).find(r=>r.owned&&r.tab===tab.id);
+    const url=tab.pendingUrl||tab.url;
+    if(read&&(!expected||read===expected)&&(growthUrl(url)===read.url||url===read.waitUrl&&!read.document))return true;
+  }
+  return false;
+}
+
+async function growthMaySelectDedicatedReader(job,read){
+  if(!job.readerKey||!read.ledgerManaged||!read.owned)return false;
+  const ledger=growthLedger();
+  if(!ledger)return false;
+  const belongs=(row,id)=>row?.mine&&row.tab?.id===id&&row.tab.windowId===job.windowId&&
+    row.entry?.lane===growthReaderLane;
+  try{
+    const wanted=await ledger.verifyMine(read.tab);
+    if(!belongs(wanted,read.tab)||wanted.entry.key!==job.readerKey||wanted.entry.growth?.role!=="page")return false;
+    const [active,...extra]=await chrome.tabs.query({windowId:job.windowId,active:true});
+    if(!active||extra.length||active.incognito||active.windowId!==job.windowId)return false;
+    if(active.id===read.tab)return true;
+    const owner=await ledger.verifyMine(active.id);
+    if(!belongs(owner,active.id))return false;
+    if(active.id===job.anchorTab&&owner.entry.growth?.role==="anchor"&&owner.entry.growth.marker===job.anchorUrl&&
+      active.url===job.anchorUrl&&!active.pendingUrl)return true;
+    return owner.entry.growth?.role==="page"&&owner.entry.key===job.readerKey&&
+      growthReaders(job).some(r=>r.owned&&r.ledgerManaged&&r.tab===active.id);
+  }catch{return false;}
+}
+
+async function growthSelectReader(job,read){
+  const tab=await chrome.tabs.get(read.tab).catch(()=>null);
+  if(!tab||!read.owned||tab.incognito||tab.windowId!==job.windowId)return false;
+  // Let the common reader report a real login/challenge instead of hiding it as a
+  // profile selection error. This does not authorize reading or rebinding it.
+  if(!tab.pendingUrl&&["x_login","x_challenge"].includes(growthHomeRoute(tab.url)))return true;
+  const witness=growthOpeningProof(job,read,tab);
+  if(read.openingConflict)return false;
+  if((tab.pendingUrl||tab.url)===read.waitUrl&&!read.document)return true;
+  if(growthUrl(tab.pendingUrl||tab.url)!==read.url)return false;
+  if(!await growthOwnsActiveTab(job,read))return false;
+  // growthProbe owns the same-document recheck before any profile data or action.
+  // An obsolete document id must not terminate the author before that check.
+  if(read.ledgerManaged&&witness?.loadEpoch&&witness.loadEpoch!==witness.checkedEpoch)return true;
+  const document=read.openedDocument||read.document;
+  if(document){
+    const [view]=await chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[document]},
+      injectImmediately:true,func:url=>location.href===url,args:[tab.url]}).catch(()=>[]);
+    if(view?.documentId!==document||view.result!==true)
+      return scheduleGrowthDocumentCheck(job,read,tab,witness,{mode:"profile"},null);
+  }
+  // X may leave replies/timeline unmounted in an inactive tab. Selection is
+  // local to our dedicated window; never focus or take over another window.
+  if(!tab.active&&!tab.pendingUrl&&!growthNetworkStop(job)&&await growthMaySelectDedicatedReader(job,read)){
+    if(!growthNetworkStop(job))await chrome.tabs.update(read.tab,{active:true}).catch(()=>{});
+  }
+  return true;
+}
+
+function scheduleGrowthDocumentCheck(job,read,tab,witness,args,sortStep){
+  if(!read.ledgerManaged||!witness?.committed||witness.conflict||witness.probeRecheckUsed||
+     tab.url!==witness.expected||tab.pendingUrl||!growthOpeningReadOnly(job,read,args,sortStep))return false;
+  witness.probeRecheckUsed=true;
+  witness.loadEpoch=(witness.loadEpoch||0)+1;
+  return true;
+}
+
+async function growthProbe(job,read,args,sortStep) {
+  if(!read.tab)return {status:"original_tab_unconfirmed"};
+  const tab=await chrome.tabs.get(read.tab).catch(()=>null);
+  if(!tab||tab.incognito||tab.windowId!==job.windowId)return {status:"wrong_page"};
+  if(args.mode==="home")
+    recordHomeOpening(job,"probe",tab,read.openedDocument?"target":read.localDocument&&tab.url===read.waitUrl?"local":"none");
+  if(!tab.pendingUrl){
+    const route=growthHomeRoute(tab.url);
+    if(route==="x_login"||route==="x_challenge")return {status:route==="x_login"?"login":"challenge"};
+  }
+  const witness=growthOpeningProof(job,read,tab);
+  if(read.openingConflict)return {status:"wrong_page"};
+  const threadRead=args.mode==="thread";
+  const homeRead=args.mode==="home";
+  const rechecking=!!witness?.loadEpoch;
+  if(tab.pendingUrl||!threadRead&&!homeRead&&!rechecking&&tab.status!=="complete")return {status:"loading"};
+  if(!tab.url||tab.url==="about:blank"||tab.url===read.waitUrl)
+    return {status:read.navRequested?"loading":"original_tab_unconfirmed"};
+  if(!tab.url.startsWith("https://x.com/"))return {status:"wrong_page"};
+  if(!stops.has(tab.id))stops.set(tab.id,null);
+  if(homeRead||rechecking){
+    const checked=await checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep);
+    const stop=growthNetworkStop(job);
+    if(stop)return {status:stop};
+    if(checked!=="ready")return {status:checked};
+    if(sortStep?.endsWith("_scroll")&&growthReadAffected(job,read))return {status:"subrequest_limited"};
+    if(homeRead&&Date.now()>=job.deadline)return {status:"loading"};
+  }
+  const bound=read.openedDocument||read.document;
+  try {
+    const target=sortStep||args.threadAnchor||job.readerWindow&&bound?
+      {tabId:tab.id,documentIds:[bound]}:{tabId:tab.id,frameIds:[0]};
+    const accepted=args.mode==="thread"&&job.replyScan?.rebase?{...args,threadAnchor:undefined}:args;
+    const [entry]=await chrome.scripting.executeScript({target,injectImmediately:threadRead||homeRead||rechecking,
+      func:chromeGrowthVisible,args:[{...accepted,sortStep}]});
+    if(entry?.frameId!==0||typeof entry.result!=="string")return {status:"page_unconfirmed"};
+    const result=JSON.parse(entry.result);
+    if(growthStops.has(result.status)&&typeof result.stop_notice==="string")
+      job.stopNotice={reason:result.status,surface:growthSurface(job,read),text:result.stop_notice};
+    return {...result,document:entry.documentId,seenUrl:tab.url};
+  } catch {
+    if(bound&&scheduleGrowthDocumentCheck(job,read,tab,witness,args,sortStep))
+      return {status:"loading"};
+    return {status:sortStep?"sort_action_unconfirmed":
+      (threadRead&&!read.document||homeRead)&&tab.status!=="complete"?"loading":"browser_tab_error"};
+  }
+}
+
+function replyEvidence(job){
+  const scan=job.replyScan;
+  return {url:job.source,account:job.account,text:scan.text,sort:"latest_confirmed",
+    replies:Object.values(scan.replies),context_unconfirmed:scan.context};
+}
+
+function growthReplyDiagnostic(job){
+  const scan=job.replyScan;
+  if(!scan?.diagnostics?.length&&!scan?.firstWait)return undefined;
+  return {viewports:scan.diagnostics||[],end_reason:scan.reason||null,last_scroll:scan.lastScroll||null,
+    first_screen_wait:scan.firstWait};
+}
+
+function growthFirstReplyState(page){
+  const observation=page.reply_diagnostic;
+  if(page.replies?.length||!observation)return "ready";
+  if(observation.reply_region_error)return "error";
+  if(observation.reply_region_busy)return "loading";
+  if(observation.root_reply_count>0&&!observation.scoped_mounted)return "not_mounted";
+  return "ready";
+}
+
+function growthExplicitZero(diagnostic){
+  const viewports=diagnostic?.viewports||[];
+  const reported=viewports.map(v=>v.root_reply_count).filter(Number.isSafeInteger);
+  return reported.includes(0)&&reported.every(n=>n===0)&&viewports.every(v=>{
+    const r=v.rejected;
+    return !v.reply_region_busy&&!v.reply_region_error&&
+      r&&!r.author_header&&!r.permalink&&!r.author_identity&&!r.reply_text;
+  });
+}
+
+async function scanGrowthReplies(job,args,first,save,before,preview){
+  const scan=job.replyScan, root=job.root;
+  const anchor=()=>({...args,threadAnchor:{href:scan.href,previous:scan.previous}});
+  const stopFor=result=>growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null)||
+    (result.status==="account_mismatch"?"wrong_account":null);
+  while(!scan.reason&&Date.now()<scan.deadline){
+    if(!await before())return null;
+    if(Date.now()>=scan.deadline)break;
+    if(scan.advance){
+      const wait=scan.advance.readyAt-Date.now();
+      if(wait>0){await waiting(wait);continue;}
+    }
+    if(!scan.needsScroll){
+      const page=first||await growthProbe(job,root,anchor());
+      first=null;
+      const stop=stopFor(page);
+      if(stop)return {stop};
+      if(Date.now()>=scan.deadline)break;
+      if(page.status!=="thread"){
+        if(!growthSettling.has(page.status))return {stop:page.status==="wrong_page"?"wrong_page":"thread_unconfirmed"};
+        scan.lastState=page.status;
+        await waiting(400);continue;
+      }
+      if(scan.rebase){
+        if(page.document!==root.openedDocument||page.href!==scan.href||!page.root?.text)return {stop:"wrong_page"};
+        scan.document=page.document;
+        scan.text=page.root.text;
+        scan.context=page.context_unconfirmed;
+        scan.rebase=false;
+      }
+      if(page.document!==scan.document||page.href!==scan.href)return {stop:"wrong_page"};
+      if(!Number.isFinite(page.scroll_y))return {stop:"thread_unconfirmed"};
+      if(!scan.viewports){
+        const state=growthFirstReplyState(page);
+        if(scan.firstWait||state!=="ready"){
+          const observation={state,...page.reply_diagnostic};
+          const now=Date.now();
+          scan.firstWait??={startedAt:now,first:observation};
+          scan.firstWait.last=observation;
+          scan.firstWait.elapsed_ms=now-scan.firstWait.startedAt;
+          if(state==="error")scan.reason="reply_region_error";
+          await save();
+        }
+        if(state==="error")return {stop:"replies_unconfirmed"};
+        if(state!=="ready"){
+          if(growthReadAffected(job,root))return {stop:"subrequest_limited"};
+          // Same lease and document; the page loads on its own. No scroll or navigation.
+          const left=scan.deadline-Date.now();
+          if(left>0)await waiting(Math.min(1500,left));
+          continue;
+        }
+      }
+      const sameScreen=scan.advance&&Math.abs(page.scroll_y-scan.advance.from)<1;
+      if(scan.advance)scan.lastScroll={from:scan.advance.from,to:page.scroll_y,moved:!sameScreen};
+      root.seenUrl=page.href;
+      scan.offset=page.scroll_y;
+      scan.advance=null;
+      const previous=[], rootId=args.path.split("/").at(-1);
+      let added=0;
+      for(const row of page.replies||[]){
+        const path=/^\/[a-z0-9_]{1,15}\/status\/([1-9]\d{14,19})$/i.exec(row.path);
+        if(!path||path[1]!==row.id||row.id===rootId||typeof row.text!=="string"||!row.text.trim()||
+          typeof row.verified!=="boolean")continue;
+        previous.push(row.id);
+        if(Object.hasOwn(scan.replies,row.id))continue;
+        scan.replies[row.id]={url:"https://x.com"+row.path,text:row.text,verified:row.verified};
+        added++;
+        if(Object.keys(scan.replies).length>=60)break;
+      }
+      scan.previous=previous;
+      scan.diagnostics??=[];
+      if(sameScreen){
+        if(page.reply_diagnostic&&scan.diagnostics.length)
+          scan.diagnostics[scan.diagnostics.length-1]=page.reply_diagnostic;
+        if(added)scan.empty=0;
+      }else{
+        scan.viewports++;
+        if(page.reply_diagnostic)scan.diagnostics.push(page.reply_diagnostic);
+        scan.empty=added?0:scan.empty+1;
+      }
+      const replies=replyEvidence(job).replies;
+      const authors=new Set(replies.map(row=>new URL(row.url).pathname.split("/")[1].toLowerCase()));
+      scan.preview=added>0&&authors.size>=3;
+      scan.needsScroll=true;
+      if(replies.length===60)scan.reason="reply_limit";
+      else if(sameScreen)scan.reason="scroll_no_movement";
+      else if(scan.empty===4)scan.reason="consecutive_no_new";
+      else if(scan.viewports===11)scan.reason="viewport_limit";
+      await save();
+    }
+    if(scan.reason)break;
+    if(scan.preview){
+      let plan;
+      try{plan=await preview(replyEvidence(job));}
+      catch(error){
+        if(error.status===409&&error.message==="原帖正文未通过本班 AI 话题规则")return {stop:"topic_unconfirmed"};
+        throw error;
+      }
+      if(plan.status!=="thread_pending")throw Error("未收到本班回复初筛回执");
+      scan.preview=false;
+      if(plan.authors_ready===true)scan.reason="authors_ready";
+      await save();
+      if(scan.reason)break;
+    }
+    if(!await before())return null;
+    if(Date.now()>=scan.deadline)break;
+    const rest=growthRest(850,1600);
+    scan.advance={from:scan.offset,readyAt:Date.now()+rest};
+    scan.needsScroll=false;
+    await save();
+    const lateStop=growthNetworkStop(job);
+    if(lateStop)return {stop:lateStop};
+    if(growthReadAffected(job,root))return {stop:"subrequest_limited"};
+    const advanced=await growthProbe(job,root,anchor(),"thread_scroll");
+    const stop=stopFor(advanced);
+    if(stop)return {stop};
+    if(advanced.status==="subrequest_limited")return {stop:advanced.status};
+    if(advanced.status!=="thread_scroll_requested"||advanced.document!==scan.document)
+      return {stop:advanced.status==="wrong_page"?"wrong_page":"thread_unconfirmed"};
+    if(Number.isFinite(advanced.from)&&Number.isFinite(advanced.to)){
+      scan.advance.from=advanced.from;
+      scan.lastScroll={from:advanced.from,to:advanced.to,moved:Math.abs(advanced.to-advanced.from)>=1};
+    }
+    scan.advance.readyAt=Date.now()+rest;
+    await save();
+  }
+  if(!scan.reason){
+    if(!scan.viewports&&scan.firstWait){
+      scan.reason="reply_first_screen_timeout";
+      scan.firstWait.elapsed_ms=Date.now()-scan.firstWait.startedAt;
+      await save();
+      return {stop:"replies_unconfirmed"};
+    }
+    return {stop:scan.lastState==="latest_sort_unconfirmed"?"latest_sort_unconfirmed":"thread_unconfirmed"};
+  }
+  const seen=replyEvidence(job),reply_diagnostic=growthReplyDiagnostic(job);
+  if(!seen.replies.length&&!growthExplicitZero(reply_diagnostic))return {stop:"replies_unconfirmed"};
+  return {evidence:{...seen,reply_diagnostic,reply_scan:{viewports:scan.viewports,empty_viewports:scan.empty,reason:scan.reason}}};
+}
+
+function growthProfiles(job) {
+  return Object.fromEntries(Object.entries(job.readers)
+    .flatMap(([author,read])=>{
+      const result=read.result||(read.activity?activityResult(read,false,"interrupted"):null);
+      return result?[[author,result]]:[];
+    }));
+}
+
+function activityResult(read,complete,reason) {
+  return {state:complete?"verified_follow_control":"activity_incomplete",already_followed:false,
+    uid:read.activity.uid,rows:Object.values(read.activity.rows),activity_end:reason};
+}
+
+async function growthActivity(job,read,args,result,limit,save,before) {
+  if(!result.document||read.activity&&(read.activity.uid!==result.uid||read.activity.document!==result.document)){
+    read.result=read.activity?activityResult(read,false,"document_changed"):{state:"uid_unconfirmed"};
+    return null;
+  }
+  const activity=read.activity??(read.activity={uid:result.uid,document:result.document,rows:{},
+    steps:0,moved:0,pending:null,initialUntil:Date.now()+8000});
+  for(const row of result.rows||[]){
+    if(!/^[1-9]\d{14,19}$/.test(row.id)||!Number.isFinite(Date.parse(row.timestamp)))continue;
+    if(activity.rows[row.id]){
+      if(row.reply&&!activity.rows[row.id].reply)activity.rows[row.id]=row;
+    } else if(Object.keys(activity.rows).length<limit)activity.rows[row.id]=row;
+  }
+  const count=Object.keys(activity.rows).length;
+  if(count>=limit){read.result=activityResult(read,true,"sample_limit");return null;}
+  if(growthReadAffected(job,read)){read.result=activityResult(read,false,"subrequest_limited");return null;}
+  if(!count&&result.activity_viewport?.empty&&result.activity_viewport.busy===false){
+    read.result=activityResult(read,true,"no_new_posts");return null;
+  }
+  if(activity.pending){
+    const pending=activity.pending, view=result.activity_viewport;
+    if(count===pending.count&&Date.now()<pending.until)return null;
+    if(Number.isFinite(view?.offset)&&Number.isFinite(pending.from)&&Math.abs(view.offset-pending.from)>=1)
+      activity.moved=(activity.moved||0)+1;
+    if(count>0&&count===pending.count&&pending.atBottom&&view?.at_bottom&&view.busy===false&&
+       Number.isFinite(pending.bottom)&&Math.abs(view.bottom-pending.bottom)<=2){
+      read.result=activityResult(read,true,"no_new_posts");
+      return null;
+    }
+    activity.pending=null;
+  } else if(!count&&!activity.steps&&Date.now()<activity.initialUntil) return null;
+  if(activity.steps>=5){
+    const covered=(activity.moved||0)>0;
+    read.result=activityResult(read,covered,covered?"scroll_limit":"scroll_unconfirmed");return null;
+  }
+  if(!await before())return null;
+  activity.steps++;
+  const rest=growthRest(1300,2100);
+  activity.pending={count,until:Date.now()+6000};
+  read.nextProbeAt=Date.now()+rest;
+  await save();
+  const preStop=growthNetworkStop(job);
+  if(preStop)return preStop;
+  if(growthReadAffected(job,read)){read.result=activityResult(read,false,"subrequest_limited");return null;}
+  const scrolled=await growthProbe(job,read,{...args,uid:activity.uid},"activity_scroll");
+  const stop=growthNetworkStop(job)||(growthStops.has(scrolled.status)?scrolled.status:null);
+  if(stop)return stop;
+  if(scrolled.status==="account_mismatch")return "wrong_account";
+  if(scrolled.status==="subrequest_limited"){
+    read.result=activityResult(read,false,"subrequest_limited");
+    return null;
+  }
+  if(scrolled.status!=="activity_scroll_requested"||scrolled.document!==activity.document) {
+    read.result=activityResult(read,false,"scroll_unconfirmed");
+    return null;
+  }
+  activity.pending.from=scrolled.from;
+  activity.pending.atBottom=scrolled.activity_viewport?.at_bottom===true&&
+    scrolled.activity_viewport?.busy===false;
+  activity.pending.bottom=scrolled.activity_viewport?.bottom;
+  activity.pending.until=Date.now()+6000;
+  read.nextProbeAt=Date.now()+rest;
+
+  return null;
+}
+
+function legacyHomeCleanupEligible(job,key,read){
+  if(!key.startsWith(growthHomePrefix)||job.terminal!=="stopped"||job.finish!=="wrong_page"||
+     job.homeDocumentProtocol||job.homeReadDispatched||job.scrollRequested!=null||read?.sameHomeCleanupReviewed||
+     !read?.owned||read.cleanup!=="ownership_unconfirmed"||!read.openingConflict||
+     !read.openedDocument||read.openedUrl!=="https://x.com/home")return false;
+  const trace=job.openingTrace||[];
+  const bound=trace.findIndex(e=>e.stage==="target_bound"&&e.document==="target"&&e.route==="x_home");
+  if(bound<0)return false;
+  const after=trace.slice(bound+1);
+  return after.some(e=>e.stage==="tab_updated"&&e.status==="loading")&&
+    after.some(e=>e.stage==="opening_conflict")&&after.every(e=>e.route==="x_home"&&e.pending==="none");
+}
+
+async function growthCleanup(job,save,key) {
+  for(const read of growthReaders(job)){
+    const legacy=legacyHomeCleanupEligible(job,key,read);
+    if(!read.owned||!read.tab||read.cleanup&&!legacy)continue;
+    if(read.ledgerManaged){
+      const ledger=growthLedger();
+      if(ledger&&growthLedgerReferences.delete(read.tab))await ledger.release(read.tab);
+      const result=await ledger?.closeOwned(read.tab,{expectedLane:growthReaderLane,expectedKey:job.readerKey});
+      if(!result)continue;
+      if(result.closed||result.reason==="tab_gone")read.cleanup=result.closed?"closed":"missing";
+      else if(["growth_not_owned","window_changed","incognito","unregistered","owner_changed"].includes(result.reason)){
+        if(result.reason==="growth_not_owned")await ledger.observeGrowth(read.tab,null,true);
+        read.cleanup="ownership_unconfirmed";
+      }
+      if(read.cleanup){releaseGrowthOpening(job,read);await save();}
+      continue;
+    }
+    const tab=await chrome.tabs.get(read.tab).catch(()=>null);
+    if(legacy){read.sameHomeCleanupReviewed=true;await save();}
+    if(!tab){releaseGrowthOpening(job,read);read.cleanup="missing";await save();continue;}
+    // Keep unproven/reassigned tabs and their binding; never close an adopted
+    // tab or a different document now occupying the same tab.
+    const url=tab.url;
+    const previouslyOpened=read.openedDocument;
+    const witness=growthOpeningProof(job,read,tab);
+    if(previouslyOpened!==read.openedDocument)await save();
+    if(witness?.probe&&!witness.settled&&!read.openingConflict&&Date.now()-witness.captureAt<5000)continue;
+    if(tab.pendingUrl&&growthUrl(tab.pendingUrl)===read.url)continue;
+    let proven=(!read.openingConflict||legacy)&&!tab.incognito&&tab.windowId===job.windowId&&!tab.pendingUrl;
+    const document=read.openingWatched?read.openedDocument:read.document;
+    const seenUrl=read.openingWatched?read.openedUrl:read.seenUrl;
+    if(proven&&(url==="about:blank"||url===read.waitUrl)&&!read.navRequested) {
+      proven=true;
+    } else if(proven&&document&&growthUrl(url)===read.url&&
+              (read.openingWatched?growthUrl(seenUrl)===read.url:url===seenUrl)) {
+      const verification=chrome.scripting.executeScript({target:{tabId:read.tab,documentIds:[document]},
+        injectImmediately:true,func:expected=>location.href===expected,args:[url]}).catch(()=>[]);
+      const entries=await Promise.race([verification,waiting(1250).then(()=>null)]);
+      if(!legacy&&(entries===null||!entries?.length&&tab.status==="loading")&&
+         !read.closeProofDeferred&&!witness?.conflict){
+        read.closeProofDeferred=true;
+        await save();
+        continue;
+      }
+      const [entry]=entries||[];
+      const activeDocument=legacy&&entry?.documentId===document?
+        await probeGrowthDocument(read.tab,url,null,750):document;
+      const latest=await chrome.tabs.get(read.tab).catch(()=>null);
+      proven=entry?.frameId===0&&entry.documentId===document&&entry.result===true&&activeDocument===document&&
+        latest?.url===url&&!latest.pendingUrl&&!latest.incognito&&latest.windowId===job.windowId&&!witness?.conflict;
+    } else if(proven&&!job.readerWindow&&!read.document&&growthUrl(url)===read.url) {
+      // A stop can be observed before a document can be injected. The original
+      // browser-owned tab, unchanged window and exact requested URL are the proof.
+      proven=read.navRequested===true;
+    } else proven=false;
+    if(!proven){releaseGrowthOpening(job,read);read.cleanup="ownership_unconfirmed";await save();continue;}
+    const removed=await chrome.tabs.remove(read.tab).then(()=>true,()=>false);
+    if(removed){releaseGrowthOpening(job,read);read.cleanup="closed";await save();}
+  }
+  if(growthReaders(job).every(read=>!read.owned||!read.tab||read.cleanup)){
+    for(const read of growthReaders(job))if(read.tab)stops.delete(read.tab);
+    if((job.readerWindow&&job.windowRequested&&!job.root?.tab)||
+       growthReaders(job).some(read=>read.cleanup==="ownership_unconfirmed")){
+      job.cleanupDone=true;await save();
+    } else await chrome.storage.session.remove(key);
+  }
+}
+
+async function chromeGrowthCommand(message,sender) {
+  const {day,id,command}=message;
+  if(engine()!=="chrome")throw Error("增长采样只使用已配对的日常 Chrome");
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isSafeInteger(id)||id<1||
+    !["open","read","stop","dispatch"].includes(command))throw Error("缺原业务日、采样号或办理步骤");
+  const key=growthPrefix+day+":"+id;
+  let job=(await chrome.storage.session.get(key))[key];
+  const save=()=>chrome.storage.session.set({[key]:job});
+  const sourcePattern=/^https:\/\/x\.com\/[a-z0-9_]{1,15}\/status\/[1-9]\d{14,19}$/;
+  const authorPattern=/^[a-z0-9_]{1,15}$/;
+  const rootUrl=context=>sourcePattern.test(context.source_url)&&context.account==="@ymtuanlive"?context.source_url:null;
+  const profileUrl=author=>"https://x.com/"+author+"/with_replies";
+  const newJob=(context,windowId,root)=>({lease:context.lease,source:context.source_url,account:context.account,windowId,
+    root,authors:context.authors||null,readers:Object.create(null),sort:{},
+    requestPacing:context.request_pacing||null,pacingTrace:[]});
+  let opening=false;
+  if(!job){
+    const authorizing=command==="open"||command==="dispatch"&&message.phase==="authorized";
+    if(authorizing){
+      const window=sender?.tab?await chrome.windows.get(sender.tab.windowId):
+        await chrome.windows.getLastFocused({windowTypes:["normal"]});
+      if(window?.type!=="normal"||window.incognito||!Number.isSafeInteger(window.id)||reloading)return {status:"normal_window_missing"};
+      const claim=await growthCall(day,"claim",{id});
+      if(claim.status!=="thread_pending")return claim;
+      const url=rootUrl(claim);
+      if(!url||!(/^[a-f0-9]{48}$/.test(claim.lease)))throw Error("工作台未签发确切原帖");
+      job=newJob(claim,null,{tab:null,url});
+      job.readerWindow=true;
+      job.readerKey=key;
+      await save();
+      opening=true;
+    } else if(command==="read"||command==="dispatch") {
+      const context=await growthCall(day,"resume_thread",{id});
+      const url=rootUrl(context);
+      if(!url||!["thread_pending","profiles_pending"].includes(context.status))return {status:"observation_already_claimed"};
+      const tabs=(await chrome.tabs.query({url:"https://x.com/*",windowType:"normal"}))
+        .filter(tab=>!tab.incognito&&Number.isSafeInteger(tab.id)&&!tab.pendingUrl);
+      const threads=tabs.filter(tab=>growthUrl(tab.url)===url);
+      if(threads.length!==1)return growthCall(day,"original_binding_missing",{id});
+      const anchor=threads[0];
+      const resumed=await growthCall(day,"resume_thread",{id,existing_source_url:url});
+      if(resumed.status!==context.status||rootUrl(resumed)!==url||!/^[a-f0-9]{48}$/.test(resumed.lease))
+        return {status:"observation_already_claimed"};
+      job=newJob(resumed,anchor.windowId,{tab:anchor.id,url,owned:false,navRequested:true});
+      // With no original ownership record, existing pages can be read, but
+      // missing author pages in an already-started batch cannot be re-opened.
+      job.adoptedProfiles=resumed.status==="profiles_pending";
+      await save();
+      if(!stops.has(anchor.id))stops.set(anchor.id,null);
+      for(const author of job.authors||[]){
+        if(!authorPattern.test(author))continue;
+        const url=profileUrl(author);
+        const matches=tabs.filter(tab=>tab.windowId===anchor.windowId&&growthUrl(tab.url)===url);
+        job.readers[author]=matches.length===1?{tab:matches[0].id,url,owned:false,navRequested:true}:
+          {tab:null,url,result:{state:"original_tab_unconfirmed"}};
+        if(matches.length===1&&!stops.has(matches[0].id))stops.set(matches[0].id,null);
+      }
+      await save();
+    } else return {status:"observation_already_claimed"};
+  }
+  job.readers=Object.assign(Object.create(null),job.readers);
+  job.sort??={};
+  if(!job.root&&job.threadTab){
+    job.root={tab:job.threadTab,url:job.source,owned:false,navRequested:true};
+    for(const [author,reader] of Object.entries(job.readers)){
+      reader.url=profileUrl(author);
+      reader.navRequested=!!reader.tab;
+    }
+    await save();
+  }
+  if(job.cleanupDone)return {status:job.terminal};
+  if(job.terminal){await growthCleanup(job,save,key);return {status:job.terminal};}
+  const core={id,lease:job.lease};
+  const finish=async (action,reason)=>{
+    const observed=action==="stop"?rememberGrowthStop(job,reason):undefined;
+    job.requestIssues=growthRequestIssues(job);
+    job.finish={action,reason};await save();
+    const result=await growthCall(day,action,{...core,...(reason?{reason}:{}),profiles:growthProfiles(job),
+      request_issues:job.requestIssues,
+      pacing:{config:job.requestPacing||YangmaoXRequestPacer.defaults,events:job.pacingTrace||[]},
+      ...(action==="stop"?{stop_evidence:observed,reply_diagnostic:growthReplyDiagnostic(job)}:{})});
+    if(growthTerminal.has(result.status)){
+      job.terminal=result.status;await save();
+      await growthCleanup(job,save,key);
+    }
+    return result;
+  };
+  let interrupted=null;
+  const before=async()=>{
+    const stop=growthNetworkStop(job);
+    const current=await growthCall(day,"check",core);
+    const currentStop=growthNetworkStop(job);
+    if(current.dispatch==="terminal"){
+      job.terminal=current.status;await save();
+      await growthCleanup(job,save,key);
+      interrupted=current;return null;
+    }
+    if(stop||currentStop){interrupted=await finish("stop",stop||currentStop);return null;}
+    if(current.dispatch==="round_closed"||current.dispatch==="account_stop"){
+      interrupted=await finish("stop",current.dispatch==="account_stop"?"existing_access_stop":"round_closed");
+      return null;
+    }
+    if(current.dispatch){interrupted={status:current.dispatch};return null;}
+    return current;
+  };
+  if(job.finish){
+    const current=await before();
+    if(!current)return interrupted;
+    return finish(job.finish.action,job.finish.reason);
+  }
+  if(command==="stop")return finish("stop",growthNetworkStop(job)||"operator_cancelled");
+  const current=await before();
+  if(!current)return interrupted;
+  const expected={origin:"https://x.com",account:job.account};
+  if(current.status==="thread_pending"){
+    if(opening){
+      // Request the native reply sort on the first navigation. The page still
+      // has to prove the original post, account and selected sort.
+      try { await growthTab(job,job.root,job.source+"?sort_replies=recency",save,before); }
+      catch(error){
+        if(interrupted)return interrupted;
+        if(!job.root.tab||!job.root.navRequested)return finish("stop","browser_tab_error");
+      }
+      if(interrupted)return interrupted;
+    }
+    if(!job.threadEvidence){
+      if(!job.root?.tab)return finish("stop","original_tab_unconfirmed");
+      let thread;
+      const args={...expected,mode:"thread",path:new URL(job.source).pathname};
+      if(!job.replyScan){
+        job.threadDeadline??=Date.now()+11000;
+        await save();
+        while(Date.now()<job.threadDeadline){
+          if(!await before())return interrupted;
+          const result=await growthProbe(job,job.root,args);
+          const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
+          if(result.document){job.root.document=result.document;job.root.seenUrl=result.seenUrl;}
+          if(stop)return finish("stop",stop);
+          if(result.status==="account_mismatch")return finish("stop","wrong_account");
+          if(result.status==="thread"){thread=result;break;}
+          if(!growthSettling.has(result.status))return finish("stop",
+            result.status==="browser_tab_error"?"browser_tab_error":"wrong_page");
+          const step=result.status==="latest_sort_unconfirmed"?result.sortReady:null;
+          if((step==="open"||step==="latest")&&!job.sort[step]&&job.root.document){
+            if(!await before())return interrupted;
+            job.sort[step]=true;await save();
+            const lateStop=growthNetworkStop(job);
+            if(lateStop)return finish("stop",lateStop);
+            if(growthReadAffected(job,job.root))return finish("stop","subrequest_limited");
+            // Bind the action to the document that advertised this precise sort control.
+            const action=await growthProbe(job,job.root,args,step);
+            if(growthStops.has(action.status))return finish("stop",action.status);
+            if(action.status==="account_mismatch")return finish("stop","wrong_account");
+            // Only these same-document readbacks prove that no control was clicked.
+            if(action.document===job.root.document&&
+               (action.status==="loading"||action.status==="latest_sort_unconfirmed"))delete job.sort[step];
+          }
+          job.lastThreadState=result.status;await save();
+          await waiting(400);
+        }
+        if(!thread)return finish("stop",job.lastThreadState||"thread_not_ready");
+        if(typeof thread.document!=="string"||growthUrl(thread.href)!==job.source||!thread.root?.text)
+          return finish("stop","thread_unconfirmed");
+        job.replyScan={document:thread.document,href:thread.href,text:thread.root.text,
+          context:thread.context_unconfirmed,replies:{},previous:[],viewports:0,empty:0,deadline:Date.now()+45000};
+        await save();
+      }
+      const scanned=await scanGrowthReplies(job,args,thread,save,before,
+        payload=>growthCall(day,"thread_preview",{...core,thread:payload}));
+      if(!scanned)return interrupted;
+      if(scanned.stop)return finish("stop",scanned.stop);
+      job.threadEvidence=scanned.evidence;
+      await save();
+    }
+    if(!await before())return interrupted;
+    try {
+      const plan=await growthCall(day,"thread",{...core,thread:job.threadEvidence});
+      if(growthTerminal.has(plan.status)){
+        job.terminal=plan.status;await save();
+        await growthCleanup(job,save,key);
+        return plan;
+      }
+      job.authors=plan.authors;
+      job.sampleLimit=plan.sample_limit;
+      await save();
+    } catch(error) {
+      const recheck=await before();
+      if(!recheck)return interrupted;
+      if(recheck.status!=="profiles_pending"){
+        if(error.status===409)return finish("stop","topic_unconfirmed");
+        throw error;
+      }
+      job.authors=recheck.authors;job.sampleLimit=recheck.sample_limit;await save();
+    }
+  } else if(current.status==="profiles_pending"){
+    job.authors=current.authors;job.sampleLimit=current.sample_limit;
+    for(const [author,result] of Object.entries(current.recorded_profiles||{})){
+      const read=job.readers[author]??(job.readers[author]={tab:null,url:profileUrl(author)});
+      read.result=result;
+      read.recorded=true;
+    }
+    await save();
+  }
+  if(!Array.isArray(job.authors)||job.authors.length>3)return {status:"observation_already_claimed"};
+  const valid=author=>authorPattern.test(author)&&"@"+author!==job.account;
+  if(!job.authors.every(valid))throw Error("回执的作者不属于本次资料范围");
+  if(!Number.isInteger(job.sampleLimit)||job.sampleLimit<1||job.sampleLimit>40)throw Error("缺本班策略的活动样本上限");
+  const record=async()=>{
+    const pending=job.authors.filter(author=>job.readers[author]?.result&&!job.readers[author]?.recorded);
+    if(!pending.length)return;
+    const result=await growthCall(day,"profile_progress",{...core,
+      profiles:Object.fromEntries(pending.map(author=>[author,job.readers[author].result]))});
+    if(result.status!=="profiles_pending")throw Error("工作台未接收作者资料回执");
+    for(const author of pending)job.readers[author].recorded=true;
+    await save();
+  };
+  const pacing=job.requestPacing||await YangmaoXRequestPacer.config();
+  const navigationMs=Math.max(20000,(Math.max(pacing.minimum_interval_seconds,pacing.profile_min_gap_seconds)+
+    pacing.jitter_max_seconds+5)*1000);
+  // A single author keeps its turn through the initial mount and all five scroll
+  // waits. Save its cutoff before opening so a resumed read cannot restart it.
+  const profileReadMs=55000; // 8s initial wait + up to 5 * 6s for new posts, plus probes.
+  for(const author of job.authors){
+    if(!await before())return interrupted;
+    await record();
+    let read=job.readers[author];
+    if(read?.result)continue;
+    if(!read){
+      const url=profileUrl(author);
+      read=job.readers[author]={tab:null,url};
+      if(job.adoptedProfiles){read.result={state:"original_tab_unconfirmed"};await save();continue;}
+      read.profileUntil=Date.now()+navigationMs+profileReadMs;
+      await save();
+      try {
+        const opened=await growthTab(job,read,url,save,before);
+        if(opened==="loading"&&!read.navRequested)read.result={state:"loading"};
+      } catch(error){
+        if(!read.tab||!read.navRequested)read.result={state:"browser_tab_error"};
+      }
+      if(interrupted)return interrupted;
+      await save();
+    }
+    read.profileUntil??=Date.now()+profileReadMs;
+    await save();
+    while(!read.result&&Date.now()<read.profileUntil){
+      if(!await before())return interrupted;
+      if(Date.now()>=read.profileUntil)break;
+      if(Date.now()>=(read.nextProbeAt||0)){
+        const prior=growthNetworkStop(job);
+        if(prior)return finish("stop",prior);
+        if(job.readerWindow&&read.tab&&!await growthSelectReader(job,read)){
+          read.result=read.activity?activityResult(read,false,"document_changed"):{state:"browser_tab_error"};
+          break;
+        }
+        const args={...expected,mode:"profile",path:"/"+author+"/with_replies",handle:author};
+        read.nextProbeAt=Date.now()+growthRest(750,1050);
+        const result=await growthProbe(job,read,args);
+        if(result.document){read.document=result.document;read.seenUrl=result.seenUrl;}
+        const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
+        if(stop)return finish("stop",stop);
+        if(result.status==="account_mismatch")return finish("stop","wrong_account");
+        if(result.status==="profile"){
+          const blocked=await growthActivity(job,read,args,result,job.sampleLimit,save,
+            async()=>Date.now()<read.profileUntil&&await before()&&Date.now()<read.profileUntil);
+          if(interrupted)return interrupted;
+          if(blocked)return finish("stop",blocked);
+        } else if(growthSettling.has(result.status))read.lastState=result.status;
+        else read.result=read.activity?activityResult(read,false,"document_changed"):{state:result.status};
+        await save();
+      }
+      if(!read.result&&Date.now()<read.profileUntil)await waiting(Math.min(750,read.profileUntil-Date.now()));
+    }
+    read.result??=read.activity?activityResult(read,false,"deadline"):{state:read.lastState||"response_incomplete"};
+    await save();
+    await record();
+  }
+  if(!await before())return interrupted;
+  return finish("complete");
+}
+
+async function pollGrowthObservation(){
+  if(reloading||chromeGrowthJobs.size||engine()!=="chrome")return;
+  const lock="growth_dispatch";
+  chromeGrowthJobs.add(lock);
+  let permit;
+  try{
+    if(!await pairingToken())return;
+    const day=growthDate();
+    const stored=(await chrome.storage.session.getKeys())
+      .filter(key=>key.startsWith(growthPrefix)||key.startsWith(growthHomePrefix));
+    for(const key of stored){
+      const saved=(await chrome.storage.session.get(key))[key];
+      if(!saved||saved.cleanupDone&&!legacyHomeCleanupEligible(saved,key,saved.root))continue;
+      const [,businessDay,id,batch]=key.split(":");
+      if(saved.terminal){
+        await growthCleanup(saved,()=>chrome.storage.session.set({[key]:saved}),key);
+        continue;
+      }
+      if(key.startsWith(growthHomePrefix)){
+        await growthHome(businessDay,Number(id),Number(batch||1),saved);
+        return;
+      }
+      const candidate=businessDay+":"+id;
+      if(chromeGrowthJobs.has(candidate))return;
+      permit=candidate;chromeGrowthJobs.add(permit);
+      await chromeGrowthCommand({day:businessDay,id:Number(id),command:"dispatch"},null);
+      return;
+    }
+    await sweepGrowthReader();
+    const answer=await growthCall(day,"next",{home_refill:true});
+    if(answer.request_pacing){await YangmaoXRequestPacer.config(answer.request_pacing);}
+    if(answer.business_day!==day||reloading)return;
+    if(Number.isSafeInteger(answer.home?.run)&&Number.isSafeInteger(answer.home.batch)&&answer.home.batch>0){
+      await growthHome(day,answer.home.run,answer.home.batch,null);
+      return;
+    }
+    if(!Number.isSafeInteger(answer.job?.id))return;
+    const candidate=day+":"+answer.job.id;
+    if(chromeGrowthJobs.has(candidate))return;
+    permit=candidate;chromeGrowthJobs.add(permit);
+    await chromeGrowthCommand({day,id:answer.job.id,phase:answer.job.phase,command:"dispatch"},null);
+  }finally{
+    if(permit)chromeGrowthJobs.delete(permit);
+    chromeGrowthJobs.delete(lock);
+  }
+}
+
+async function growthHome(day,run,batch,job){
+  const key=growthHomePrefix+day+":"+run+(batch===1?"":":"+batch);
+  const url="https://x.com/home";
+  const save=()=>chrome.storage.session.set({[key]:job});
+  let open=false;
+  if(!job){
+    const window=await chrome.windows.getLastFocused({windowTypes:["normal"]});
+    if(window?.type!=="normal"||window.incognito||!Number.isSafeInteger(window.id)||reloading)return;
+    const packet=await growthCall(day,"home_claim",{run,batch});
+    if(packet.status!=="home_claimed"||packet.run!==run||packet.batch!==batch||packet.source_url!==url||
+      packet.account!=="@ymtuanlive"||!(/^[a-f0-9]{48}$/.test(packet.lease)))return;
+    job={root:{url,tab:null},readers:{},windowId:null,readerWindow:true,
+      lease:packet.lease,deadline:Date.now()+28000,openingAt:Date.now(),openingTrace:[],homeDocumentProtocol:1,readerKey:key,
+      requestPacing:await YangmaoXRequestPacer.config(),pacingTrace:[]};
+    open=true;
+    await save();
+  }
+  const core={run,lease:job.lease};
+  const terminal=async status=>{
+    job.terminal=status;await save();
+    await growthCleanup(job,save,key);
+  };
+  const finish=async reason=>{
+    const observed=rememberGrowthStop(job,reason);
+    job.requestIssues=growthRequestIssues(job);
+    job.finish=reason;await save();
+    const result=await growthCall(day,"home_finish",{...core,batch,reason,stop_evidence:observed,
+      request_issues:job.requestIssues,pacing:{config:job.requestPacing||YangmaoXRequestPacer.defaults,events:job.pacingTrace||[]},...(job.openingTrace?.length?{opening:job.openingTrace}:{})});
+    if(result.status!=="observing")await terminal(result.status);
+  };
+  const before=async()=>{
+    const current=await growthCall(day,"home_check",{...core,batch});
+    if(current.dispatch==="terminal"){await terminal(current.status);return null;}
+    const stop=growthNetworkStop(job);
+    if(stop||current.dispatch){await finish(stop||current.dispatch);return null;}
+    return current;
+  };
+  if(job.finish){
+    const current=await before();
+    if(current)await finish(job.finish);
+    return;
+  }
+  if(open){
+    let opening;
+    try {
+      opening=await growthTab(job,job.root,url,save,before);
+    }
+    catch(error) {
+      if(job.terminal)return;
+      recordHomeOpening(job,"opening_failed",job.root.tab?await chrome.tabs.get(job.root.tab).catch(()=>null):null);
+      if(!job.root.tab||!job.root.navRequested){await finish("browser_tab_error");return;}
+    }
+    if(opening){await finish(opening);return;}
+  }
+  if(job.terminal)return;
+  if(!job.root.tab){await finish("original_tab_unconfirmed");return;}
+  const args={origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"};
+  const initial=await before();
+  if(!initial)return;
+  let seen=initial.receipt?.viewports||0;
+  while(Date.now()<job.deadline){
+    const ready=(job.homeScrollReadyAt||0)-Date.now();
+    if(ready>0){await waiting(Math.min(ready,job.deadline-Date.now()));continue;}
+    const current=await before();
+    if(!current)return;
+    seen=current.receipt?.viewports||0;
+    if(seen>=9){await finish("viewport_limit");return;}
+    const result=await growthProbe(job,job.root,{...args,homeMayRebind:seen===0});
+    if(result.document){
+      if(job.root.document&&job.root.document!==result.document){await finish("wrong_page");return;}
+      job.root.document=result.document;job.root.seenUrl=result.seenUrl;
+      if(result.status==="home")job.root.homeFeed=result.selected_feed||null;
+    }
+    const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
+    if(stop){await finish(stop);return;}
+    if(result.status==="account_mismatch"){await finish("wrong_account");return;}
+    if(result.status!=="home"||!job.root.document){
+      if(!growthSettling.has(result.status)){await finish(result.status==="browser_tab_error"?"browser_tab_error":"wrong_page");return;}
+      job.lastState=result.status;await save();await waiting(400);continue;
+    }
+    // A viewport received by SQLite must not be counted twice when a local
+    // reply is lost. Its next scroll is recorded separately before touching the page.
+    if(seen<1||job.scrolledThrough===seen){
+      const viewport=seen+1;
+      const roots=result.cards.slice(0,60).map(card=>({url:"https://x.com"+card.path,text:card.text}));
+      if(!job.homeReadDispatched){job.homeReadDispatched=true;await save();}
+      const report=await growthCall(day,"home_scan",{...core,viewport,roots});
+      seen=report.viewports;
+      if(report.matching_sources>=9){await finish("root_limit");return;}
+      if(seen>=9){await finish("viewport_limit");return;}
+    }
+    if(growthReadAffected(job,job.root)){await finish("subrequest_limited");return;}
+    if(job.scrollRequested===seen&&job.scrolledThrough!==seen){
+      await finish("observation_window_elapsed");return;
+    }
+    if(!await before())return;
+    job.scrollRequested=seen;await save();
+    const lateStop=growthNetworkStop(job);
+    if(lateStop){await finish(lateStop);return;}
+    if(growthReadAffected(job,job.root)){await finish("subrequest_limited");return;}
+    const advance=await growthProbe(job,job.root,args,"home_scroll");
+    const advanceStop=growthNetworkStop(job)||(growthStops.has(advance.status)?advance.status:null);
+    if(advanceStop){await finish(advanceStop);return;}
+    if(advance.status==="subrequest_limited"){await finish(advance.status);return;}
+    if(advance.status!=="home_scroll_requested"){await finish("page_unconfirmed");return;}
+    if(advance.from===advance.to){await finish("feed_end");return;}
+    job.scrolledThrough=seen;
+    job.homeScrollReadyAt=Date.now()+growthRest(800,1300);
+    await save();
+  }
+  await finish(growthReadAffected(job,job.root)?"subrequest_limited":
+    seen>0?"observation_window_elapsed":["account_unconfirmed","loading"].includes(job.lastState)?job.lastState:"page_unconfirmed");
+}
