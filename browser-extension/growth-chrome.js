@@ -579,6 +579,11 @@ async function growthProbe(job,read,args,sortStep) {
       func:chromeGrowthVisible,args:[{...accepted,sortStep}]});
     if(entry?.frameId!==0||typeof entry.result!=="string")return {status:"page_unconfirmed"};
     const result=JSON.parse(entry.result);
+    if(threadRead&&result.sortDiagnostic){
+      job.sortDiagnostic??={attempts:[]};
+      job.sortDiagnostic.first??=result.sortDiagnostic;
+      job.sortDiagnostic.last=result.sortDiagnostic;
+    }
     if(growthStops.has(result.status)&&typeof result.stop_notice==="string")
       job.stopNotice={reason:result.status,surface:growthSurface(job,read),text:result.stop_notice};
     return {...result,document:entry.documentId,seenUrl:tab.url};
@@ -598,9 +603,10 @@ function replyEvidence(job){
 
 function growthReplyDiagnostic(job){
   const scan=job.replyScan;
-  if(!scan?.diagnostics?.length&&!scan?.firstWait)return undefined;
-  return {viewports:scan.diagnostics||[],end_reason:scan.reason||null,last_scroll:scan.lastScroll||null,
-    first_screen_wait:scan.firstWait};
+  const sort=job.sortDiagnostic;
+  if(!scan?.diagnostics?.length&&!scan?.firstWait&&!sort)return undefined;
+  return {viewports:scan?.diagnostics||[],end_reason:scan?.reason||null,last_scroll:scan?.lastScroll||null,
+    first_screen_wait:scan?.firstWait,sort};
 }
 
 function growthFirstReplyState(page){
@@ -1073,6 +1079,9 @@ async function chromeGrowthCommand(message,sender) {
             if(growthReadAffected(job,job.root))return finish("stop","subrequest_limited");
             // Bind the action to the document that advertised this precise sort control.
             const action=await growthProbe(job,job.root,args,step);
+            if(job.sortDiagnostic&&job.sortDiagnostic.attempts.length<6)
+              job.sortDiagnostic.attempts.push({step,result:action.status,
+                same_document:!!action.document&&action.document===job.root.document});
             if(growthStops.has(action.status))return finish("stop",action.status);
             if(action.status==="account_mismatch")return finish("stop","wrong_account");
             // Only these same-document readbacks prove that no control was clicked.
