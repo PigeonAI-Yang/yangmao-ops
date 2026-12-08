@@ -1,0 +1,97 @@
+{
+ "label": "h6",
+ "mode": "harness",
+ "started_at": "2026-12-08T09:09:19.400Z",
+ "steps": [
+  {
+   "name": "tab",
+   "at": "2026-12-08T09:09:19.428Z",
+   "tabId": "71D725A8"
+  },
+  {
+   "name": "create",
+   "at": "2026-12-08T09:09:25.466Z",
+   "draftId": "2130228262425239552",
+   "draftUrl": "https://x.com/compose/articles/edit/2130228262425239552"
+  },
+  {
+   "name": "hydrate",
+   "at": "2026-12-08T09:09:28.481Z",
+   "reloaded": true
+  },
+  {
+   "name": "load",
+   "at": "2026-12-08T09:09:54.325Z",
+   "draftId": "2130228262425239552",
+   "segments": 5
+  },
+  {
+   "name": "verify",
+   "at": "2026-12-08T09:09:54.333Z",
+   "expected": 9,
+   "actual": 9,
+   "missing": 0,
+   "mismatched": 0,
+   "title_ok": true,
+   "cover_ok": true
+  },
+  {
+   "name": "publish",
+   "at": "2026-12-08T09:10:02.000Z",
+   "postId": "2130228415676686392",
+   "postUrl": "https://x.com/ymtuanlive/status/2130228415676686392"
+  },
+  {
+   "name": "oembed",
+   "at": "2026-12-08T09:10:03.160Z",
+   "ok": true,
+   "type": "rich",
+   "author": "羊毛团 | Dibo",
+   "html_imgs": 0,
+   "html_len": 353
+  },
+  {
+   "name": "cleanup",
+   "at": "2026-12-08T09:10:10.740Z",
+   "deleted": true,
+   "oembed_after": {
+    "ok": false,
+    "http": 404
+   },
+   "verified_gone": true
+  }
+ ],
+ "finished_at": "2026-12-08T09:10:10.740Z",
+ "elapsed_ms": 51340,
+ "ok": true,
+ "postId": "2130228415676686392",
+ "postUrl": "https://x.com/ymtuanlive/status/2130228415676686392",
+ "verify": {
+  "expected": 9,
+  "actual": 9,
+  "missing": 0,
+  "mismatched": 0,
+  "title_ok": true,
+  "cover_ok": true
+ },
+ "cleanup_verified": true,
+ "log": [
+  "09:09:19 step=tab {\"tabId\":\"71D725A8\"}",
+  "09:09:25 step=create {\"draftId\":\"2130228262425239552\",\"draftUrl\":\"https://x.com/compose/articles/edit/2130228262425239552\"}",
+  "09:09:28 step=hydrate {\"reloaded\":true}",
+  "09:09:28 标题：【验证06】【旧代码实测】虚拟机一键开机：这篇是发布链验证草稿",
+  "09:09:31 封面裁剪对话框已应用",
+  "09:09:31 封面 ✓ cover-21x9.png",
+  "09:09:33 [1/5] 📝 这篇是用羊毛团旧发布脚本实测的验证稿，用",
+  "09:09:36 [2/5] 🖼 fig01-home.png",
+  "09:09:43 [3/5] 📝 第二关是正文逐段粘贴。每贴一段，脚本在页",
+  "09:09:46 [4/5] 🖼 fig03-kernel-download.png",
+  "09:09:54 [5/5] 📝 列表第一项",
+  "09:09:54 清理：3 占位字符、3 空段落",
+  "09:09:54 step=load {\"draftId\":\"2130228262425239552\",\"segments\":5}",
+  "09:09:54 step=verify {\"expected\":9,\"actual\":9,\"missing\":0,\"mismatched\":0,\"title_ok\":true,\"cover_ok\":true}",
+  "09:10:02 step=publish {\"postId\":\"2130228415676686392\",\"postUrl\":\"https://x.com/ymtuanlive/status/2130228415676686392\"}",
+  "09:10:03 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}",
+  "09:10:10 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}"
+ ]
+}

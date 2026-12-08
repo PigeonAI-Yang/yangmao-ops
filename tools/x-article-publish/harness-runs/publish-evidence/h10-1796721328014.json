@@ -1,0 +1,101 @@
+{
+ "label": "h10",
+ "mode": "harness",
+ "started_at": "2026-12-08T09:14:09.469Z",
+ "steps": [
+  {
+   "name": "tab",
+   "at": "2026-12-08T09:14:09.520Z",
+   "tabId": "71D725A8"
+  },
+  {
+   "name": "create",
+   "at": "2026-12-08T09:14:15.552Z",
+   "draftId": "2130229479218040832",
+   "draftUrl": "https://x.com/compose/articles/edit/2130229479218040832"
+  },
+  {
+   "name": "hydrate",
+   "at": "2026-12-08T09:14:18.563Z",
+   "reloaded": true
+  },
+  {
+   "name": "load",
+   "at": "2026-12-08T09:15:10.612Z",
+   "draftId": "2130229479218040832",
+   "segments": 5
+  },
+  {
+   "name": "verify",
+   "at": "2026-12-08T09:15:10.616Z",
+   "expected": 9,
+   "actual": 9,
+   "missing": 0,
+   "mismatched": 0,
+   "title_ok": true,
+   "cover_ok": true,
+   "observed_imgs": 2,
+   "expected_inline": 2
+  },
+  {
+   "name": "publish",
+   "at": "2026-12-08T09:15:18.255Z",
+   "postId": "2130229742234374535",
+   "postUrl": "https://x.com/ymtuanlive/status/2130229742234374535"
+  },
+  {
+   "name": "oembed",
+   "at": "2026-12-08T09:15:20.572Z",
+   "ok": true,
+   "type": "rich",
+   "author": "羊毛团 | Dibo",
+   "html_imgs": 0,
+   "html_len": 353
+  },
+  {
+   "name": "cleanup",
+   "at": "2026-12-08T09:15:28.014Z",
+   "deleted": true,
+   "oembed_after": {
+    "ok": false,
+    "http": 404
+   },
+   "verified_gone": true
+  }
+ ],
+ "finished_at": "2026-12-08T09:15:28.014Z",
+ "elapsed_ms": 78545,
+ "ok": true,
+ "postId": "2130229742234374535",
+ "postUrl": "https://x.com/ymtuanlive/status/2130229742234374535",
+ "verify": {
+  "expected": 9,
+  "actual": 9,
+  "missing": 0,
+  "mismatched": 0,
+  "title_ok": true,
+  "cover_ok": true,
+  "observed_imgs": 2,
+  "expected_inline": 2
+ },
+ "cleanup_verified": true,
+ "log": [
+  "09:14:09 step=tab {\"tabId\":\"71D725A8\"}",
+  "09:14:15 step=create {\"draftId\":\"2130229479218040832\",\"draftUrl\":\"https://x.com/compose/articles/edit/2130229479218040832\"}",
+  "09:14:18 step=hydrate {\"reloaded\":true}",
+  "09:14:18 标题：【验证10】【旧代码实测】虚拟机一键开机：这篇是发布链验证草稿",
+  "09:14:21 封面裁剪对话框已应用",
+  "09:14:21 封面 ✓ cover-21x9.png",
+  "09:14:23 [1/5] 📝 这篇是用羊毛团旧发布脚本实测的验证稿，用",
+  "09:14:26 [2/5] 🖼 fig01-home.png",
+  "09:14:34 [3/5] 📝 第二关是正文逐段粘贴。每贴一段，脚本在页",
+  "09:14:37 [4/5] 🖼 fig03-kernel-download.png",
+  "09:15:10 [5/5] 📝 列表第一项",
+  "09:15:10 清理：3 占位字符、3 空段落",
+  "09:15:10 step=load {\"draftId\":\"2130229479218040832\",\"segments\":5}",
+  "09:15:10 step=verify {\"expected\":9,\"actual\":9,\"missing\":0,\"mismatched\":0,\"title_ok\":true,\"cover_ok\":true,\"observed_imgs\":2,\"expected_inline\":2}",
+  "09:15:18 step=publish {\"postId\":\"2130229742234374535\",\"postUrl\":\"https://x.com/ymtuanlive/status/2130229742234374535\"}",
+  "09:15:20 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}",
+  "09:15:28 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}"
+ ]
+}
