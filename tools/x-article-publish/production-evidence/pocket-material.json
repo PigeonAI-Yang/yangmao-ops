@@ -1,0 +1,346 @@
+{
+ "title": "断网照样把 4.6 MB 图片压到 3.3 MB：免费开源本地工具箱 Pocket Tools 上手指南",
+ "blocks": [
+  {
+   "kind": "p",
+   "text": "每个人的浏览器书签里，大概都存过几个「在线压缩图片」「在线合并 PDF」「JSON 格式化」的小网站。平时应急确实方便，但用起来总有两件膈应的事：一是每次都要把自己的合同、发票、截图或代码传到不知道谁家的服务器上；二是满屏弹窗广告，压三张图就要你开月费会员。"
+  },
+  {
+   "kind": "p",
+   "text": "最近在开源社区逛到一个叫 Pocket Tools（pockettools.in）的 MIT 开源小工具集，把 63 个高频小工具拆成日常和开发两套网页应用，所有计算全在本地浏览器里跑，不接广告网络、不做用户追踪，页面预热过之后哪怕断了网也能直接打开干活。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 13,
+     "end": 25
+    },
+    {
+     "kind": "code",
+     "start": 26,
+     "end": 40
+    },
+    {
+     "kind": "strong",
+     "start": 56,
+     "end": 65
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "一、断网实测：4.6 MB 大图真能在本地压小吗"
+  },
+  {
+   "kind": "p",
+   "text": "光看官网写「本地处理、不上传」不算数，我把页面打开预热后，直接在浏览器切到离线模式，丢了一张 4.6 MB 的 PNG 图片进它的 Image Compressor + Converter 里试了一把：",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 47,
+     "end": 62
+    },
+    {
+     "kind": "code",
+     "start": 66,
+     "end": 94
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "结果很干脆：断网后页面照常干活，4.6 MB 直接压成 3.3 MB，省下 28.5%，结果行清清楚楚标着前后体积，右边直接给出 Compare（画质对比）和 Download（单张下载）按钮，也能批量打包成 ZIP。整个压缩过程都在断网的本地浏览器里完成，没往服务器传过文件，平时压个敏感截图、证件扫描件或者内部素材心里踏实不少。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 16,
+     "end": 43
+    },
+    {
+     "kind": "code",
+     "start": 65,
+     "end": 72
+    },
+    {
+     "kind": "code",
+     "start": 80,
+     "end": 88
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "二、63 个工具怎么分：日常 36 个 + 开发 27 个"
+  },
+  {
+   "kind": "p",
+   "text": "打开 pockettools.in，首页就两个大入口，按使用场景分得很利落：",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 3,
+     "end": 17
+    }
+   ]
+  },
+  {
+   "kind": "h3",
+   "text": "1. Pocket Everyday（36 个日常文件与效率工具）"
+  },
+  {
+   "kind": "p",
+   "text": "面向普通办公和日常琐事，顶部分了照片、文档、文本、金额数学、时间、安全等几个分类。高频常用的都在第一屏：图片压缩转换、批量重命名、社媒尺寸裁切、照片转 PDF、图片取色、文字水印、票据清晰化增强，还有 PDF 处理和字数统计。"
+  },
+  {
+   "kind": "p",
+   "text": "拿里面的 Word & Character Counter 试了一段中英混排文案，字符数、去空格字符数、段落数和阅读时间都是实时刷新，而且草稿会自动存在本地浏览器里：",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 5,
+     "end": 29
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "（顺便提个小观察：英文按空格分词所以 Words 显示 9，写中文时直接看右侧的 Characters 总字符数就行。）",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 19,
+     "end": 24
+    },
+    {
+     "kind": "code",
+     "start": 41,
+     "end": 51
+    }
+   ]
+  },
+  {
+   "kind": "h3",
+   "text": "2. Pocket Dev（27 个开发者小工具）"
+  },
+  {
+   "kind": "p",
+   "text": "程序员平时最常顺手搜的那批工具基本全齐了：色彩与 UI（OKLCH / P3 / Tailwind 调色板提取、WCAG 对比度检查）、格式化（JSON / HTML / CSS / SQL 等）、编解码与加密（Base64 / JWT / Hash）、时间戳、正则测试和 AI 数据辅助工具。"
+  },
+  {
+   "kind": "p",
+   "text": "我同样在离线状态下试了 JSON Formatter，故意塞了一段少引号的坏 JSON 进去，界面立刻在顶部报出精确的错误位置——position 40 (line 1 column 41)，不用把接口返回体贴去来历不明的在线 JSON 网站了：",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 12,
+     "end": 26
+    },
+    {
+     "kind": "code",
+     "start": 65,
+     "end": 95
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "Regex Tester 也顺手跑了一个例子：输入 \\b\\w{5,}\\b 搭配 gi 标志，中英混排的测试文本里实时高亮出 7 处匹配，下面同步给出每个匹配项和索引位置的 JSON 列表：",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 0,
+     "end": 12
+    },
+    {
+     "kind": "code",
+     "start": 26,
+     "end": 36
+    },
+    {
+     "kind": "code",
+     "start": 40,
+     "end": 42
+    },
+    {
+     "kind": "strong",
+     "start": 62,
+     "end": 67
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "63 个功能我也没挨个摸一遍（像 PDF 合并拆分、JWT 解码这些这轮没逐个试），日常高频这几个试下来都挺稳。"
+  },
+  {
+   "kind": "h2",
+   "text": "三、怎么装到桌面，以及 4 个提前知道的小细节"
+  },
+  {
+   "kind": "p",
+   "text": "两套应用都做成可安装的 PWA。平时如果懒得记网址，用 Chrome 或 Edge 打开 Pocket Everyday 或 Pocket Dev 后，点一下地址栏右侧的安装图标（或在浏览器菜单里选「安装应用」），就能放进桌面或开始菜单里当本地小软件开。"
+  },
+  {
+   "kind": "p",
+   "text": "不过在真的把它当「断网救急箱」之前，有四个小坑提前说清楚："
+  },
+  {
+   "kind": "ol",
+   "text": "离线不是一次把 63 个页面全缓存到本地",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 20
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "它只预缓存了应用外壳和部分核心资源，没提前点开过的独立工具页，断网后浏览器照样会报无法连接（比如我没提前打开过的字数统计独立页，断网时就打不开）。最省心的做法是趁联网时，把你平时最常用的三五个工具顺手各点一次。"
+  },
+  {
+   "kind": "ol",
+   "text": "图片输出格式要看浏览器脸色",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 13
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "图片压缩器界面里列了原格式、JPG、PNG、WebP、AVIF、HEIC/HEIF 等选项，但能不能导出 AVIF 或解码 HEIC 取决于你当前浏览器支不支持——比如我测试的 Chromium 里，输出下拉框的 AVIF 后面就直接标着 unsupported。日常压缩优先选原格式、JPEG 或 WebP 最稳。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 107,
+     "end": 111
+    },
+    {
+     "kind": "code",
+     "start": 120,
+     "end": 131
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "不接广告网络，但顶部有一条自营赞助栏",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 18
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "细心的同学在前面几张图里应该已经看到了，工具页顶部有一条浅灰色的 SPONSORED · Sponsor this tool · from $79/mo。官网说的「无广告网络、无追踪」指的是不挂 Google AdSense 这类带追踪脚本的第三方广告联盟，作者靠这条静态赞助位维持免费运营，不弹窗也不读你的数据，顺手点右边的叉号也能关掉。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 33,
+     "end": 76
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "个人维护的新项目，好在 MIT 开源可兜底",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 21
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "这工具在 Hacker News 上刚发出来时也就 4 赞 1 评，属于个人开发者维护的新站，没有大厂背书。好在完整源码都在 GitHub（github.com/infasmuhammed/Pocket-Tools），用的是标准 MIT 协议，仓库里还带了 Dockerfile——哪天就算官网不续费了，自己拉代码本地起一个也不费劲。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 70,
+     "end": 107
+    },
+    {
+     "kind": "strong",
+     "start": 115,
+     "end": 121
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "最后"
+  },
+  {
+   "kind": "p",
+   "text": "平时压缩几张截图、查一下 JSON 语法错误、顺手测个正则，其实根本犯不上买收费工具站会员，也没必要把公司文件传到陌生服务器。把 pockettools.in 放进书签，常用那几个工具先点开逛一圈，下次再碰到临时处理文件的小活，直接打开浏览器本地搞定就行。",
+   "marks": [
+    {
+     "kind": "code",
+     "start": 65,
+     "end": 79
+    }
+   ]
+  }
+ ],
+ "images": [
+  {
+   "after": 2,
+   "id": "6e5b0e8071f1111c6ce67ef61ea2a8294d943505c036d5853f83559119ac58d6",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/6e5b0e8071f1111c6ce67ef61ea2a8294d943505c036d5853f83559119ac58d6"
+  },
+  {
+   "after": 4,
+   "id": "7a9171d17722ae53bf23df1a883ea3a154335f7189f5669eaf75ab518d69d2ba",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/7a9171d17722ae53bf23df1a883ea3a154335f7189f5669eaf75ab518d69d2ba"
+  },
+  {
+   "after": 9,
+   "id": "39107526b21c5aa75204d632f297028d24d4fd345403af3089a6c2f2e9ecf20b",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/39107526b21c5aa75204d632f297028d24d4fd345403af3089a6c2f2e9ecf20b"
+  },
+  {
+   "after": 10,
+   "id": "ef4dd27f156ca5de07373f8b1688ceb2270b22cf4329ac45a93c8b2c91df59c8",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/ef4dd27f156ca5de07373f8b1688ceb2270b22cf4329ac45a93c8b2c91df59c8"
+  },
+  {
+   "after": 13,
+   "id": "54cb6f2e2c0a4c4e4d91cbf35e5eb4ec17a34926f4cdb9e5375c3b2ada07bebb",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/54cb6f2e2c0a4c4e4d91cbf35e5eb4ec17a34926f4cdb9e5375c3b2ada07bebb"
+  },
+  {
+   "after": 14,
+   "id": "cefa3b0dbfe81540e0c45d61e4e5055048c2e14c3d9b1f4a333d0bd48cfcd5c9",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/cefa3b0dbfe81540e0c45d61e4e5055048c2e14c3d9b1f4a333d0bd48cfcd5c9"
+  },
+  {
+   "after": 15,
+   "id": "4eb52df89c9f18d192d559294b35e76486ac06f2dfd01ae475b595e689f93f1a",
+   "mime": "image/png",
+   "href": "/api/days/2026-12-08/media/D-20261208-0001/4eb52df89c9f18d192d559294b35e76486ac06f2dfd01ae475b595e689f93f1a"
+  }
+ ],
+ "cover": {
+  "id": "252d3e9b950d6dd4396d6c80e382c7bce357890cca8c2525f0e49afee56fc0c0",
+  "mime": "image/png",
+  "href": "/api/days/2026-12-08/media/D-20261208-0001/252d3e9b950d6dd4396d6c80e382c7bce357890cca8c2525f0e49afee56fc0c0"
+ },
+ "markdown_stream": true,
+ "fact": "D-20261208-0001",
+ "rev": 1,
+ "day": "2026-12-08"
+}

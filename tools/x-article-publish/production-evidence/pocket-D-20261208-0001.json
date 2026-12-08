@@ -1,0 +1,106 @@
+{
+ "label": "note.md",
+ "mode": "production",
+ "started_at": "2026-12-08T09:20:10.161Z",
+ "steps": [
+  {
+   "name": "tab",
+   "at": "2026-12-08T09:20:10.189Z",
+   "tabId": "71D725A8"
+  },
+  {
+   "name": "create",
+   "at": "2026-12-08T09:20:16.233Z",
+   "draftId": "2130230992170323970",
+   "draftUrl": "https://x.com/compose/articles/edit/2130230992170323970"
+  },
+  {
+   "name": "hydrate",
+   "at": "2026-12-08T09:20:19.248Z",
+   "reloaded": true
+  },
+  {
+   "name": "load",
+   "at": "2026-12-08T09:22:04.967Z",
+   "draftId": "2130230992170323970",
+   "segments": 15
+  },
+  {
+   "name": "verify",
+   "at": "2026-12-08T09:22:04.977Z",
+   "expected": 29,
+   "actual": 29,
+   "missing": 0,
+   "mismatched": 0,
+   "title_ok": true,
+   "cover_ok": true,
+   "observed_imgs": 7,
+   "expected_inline": 7
+  },
+  {
+   "name": "publish",
+   "at": "2026-12-08T09:22:08.628Z",
+   "postId": "2130231463492907313",
+   "postUrl": "https://x.com/ymtuanlive/status/2130231463492907313"
+  },
+  {
+   "name": "oembed",
+   "at": "2026-12-08T09:22:10.499Z",
+   "ok": true,
+   "type": "rich",
+   "author": "羊毛团 | Dibo",
+   "html_imgs": 0,
+   "html_len": 353
+  },
+  {
+   "name": "ledger",
+   "at": "2026-12-08T09:22:10.607Z",
+   "fact": "D-20261208-0001",
+   "carrier": "x-article-publish-shell"
+  }
+ ],
+ "finished_at": "2026-12-08T09:22:10.607Z",
+ "elapsed_ms": 120447,
+ "ok": true,
+ "postId": "2130231463492907313",
+ "postUrl": "https://x.com/ymtuanlive/status/2130231463492907313",
+ "verify": {
+  "expected": 29,
+  "actual": 29,
+  "missing": 0,
+  "mismatched": 0,
+  "title_ok": true,
+  "cover_ok": true,
+  "observed_imgs": 7,
+  "expected_inline": 7
+ },
+ "log": [
+  "09:20:10 step=tab {\"tabId\":\"71D725A8\"}",
+  "09:20:16 step=create {\"draftId\":\"2130230992170323970\",\"draftUrl\":\"https://x.com/compose/articles/edit/2130230992170323970\"}",
+  "09:20:19 step=hydrate {\"reloaded\":true}",
+  "09:20:19 标题：断网照样把 4.6 MB 图片压到 3.3 MB：免费开源本地工具箱 Pocket Tools 上手指南",
+  "09:20:22 封面裁剪对话框已应用",
+  "09:20:22 封面 ✓ cover.png",
+  "09:20:25 [1/15] 📝 每个人的浏览器书签里，大概都存过几个「在",
+  "09:20:29 [2/15] 🖼 inline-after2-6e5b0e80.png",
+  "09:20:39 [3/15] 📝 一、断网实测：4.6 MB 大图真能在本",
+  "09:20:43 [4/15] 🖼 inline-after4-7a9171d1.png",
+  "09:20:54 [5/15] 📝 结果很干脆：断网后页面照常干活，4.6 ",
+  "09:20:59 [6/15] 🖼 inline-after9-39107526.png",
+  "09:21:09 [7/15] 📝 拿里面的 Word & Characte",
+  "09:21:14 [8/15] 🖼 inline-after10-ef4dd27f.png",
+  "09:21:25 [9/15] 📝 （顺便提个小观察：英文按空格分词所以 W",
+  "09:21:30 [10/15] 🖼 inline-after13-54cb6f2e.png",
+  "09:21:37 [11/15] 📝 我同样在离线状态下试了 JSON For",
+  "09:21:41 [12/15] 🖼 inline-after14-cefa3b0d.png",
+  "09:21:49 [13/15] 📝 Regex Tester 也顺手跑了一个",
+  "09:21:54 [14/15] 🖼 inline-after15-4eb52df8.png",
+  "09:22:04 [15/15] 📝 63 个功能我也没挨个摸一遍（像 PDF",
+  "09:22:04 清理：8 占位字符、8 空段落",
+  "09:22:04 step=load {\"draftId\":\"2130230992170323970\",\"segments\":15}",
+  "09:22:04 step=verify {\"expected\":29,\"actual\":29,\"missing\":0,\"mismatched\":0,\"title_ok\":true,\"cover_ok\":true,\"observed_imgs\":7,\"expected_inline\":7}",
+  "09:22:08 step=publish {\"postId\":\"2130231463492907313\",\"postUrl\":\"https://x.com/ymtuanlive/status/2130231463492907313\"}",
+  "09:22:10 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}",
+  "09:22:10 step=ledger {\"fact\":\"D-20261208-0001\",\"carrier\":\"x-article-publish-shell\"}"
+ ]
+}
