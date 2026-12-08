@@ -1,0 +1,15 @@
+@scope ([data-view=business]){
+ .business-card{padding:var(--card-inset-y) var(--card-inset-x)}
+ .business-card-head,.business-filter,.business-card-foot,.business-report,.business-note,
+ .business-card>.pager,.business-card .hbar,.business-card .tbl :is(th,td){padding-inline:var(--card-content-inset)}
+ .business-card-head{min-height:36px;padding-block:5px;border-bottom:1px solid var(--line)}
+ .business-card-head h2{display:flex;align-items:center;gap:6px;margin:0}
+ .business-card .tbl th{background:transparent}
+ .business-filter{min-height:32px;padding-block:3px;border-bottom:1px solid var(--line)}
+ .business-card .hbar{min-height:32px}
+ .business-card .hbar:last-child{border-bottom:0}
+ .business-note,.business-report,.business-card-foot{padding-block:6px}
+ .business-note,.business-report p{margin:0}
+ .business-report{display:grid;gap:4px}
+ .business-card-foot{border-top:1px solid var(--line)}
+}

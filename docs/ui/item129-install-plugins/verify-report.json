@@ -1,0 +1,280 @@
+{
+  "console_errors": [],
+  "page_errors": [],
+  "checks": [
+    {
+      "name": "向导扫描页渲染",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "扫描页显示缺失项",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无横向滚动[桌面/扫描]",
+      "ok": true,
+      "detail": "{\"sw\": 1280, \"cw\": 1280}"
+    },
+    {
+      "name": "无垂直溢出[桌面/扫描]",
+      "ok": true,
+      "detail": "rows-over=-350 pager-over=None"
+    },
+    {
+      "name": "扫描分组 tab 存在",
+      "ok": true,
+      "detail": "6 组"
+    },
+    {
+      "name": "浏览器步骤渲染",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "未安装浏览器标注",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "浏览器保存回读一致提示",
+      "ok": true,
+      "detail": "已保存并回读一致。登录与扩展配对请在对应浏览器里完成，工作台不复制 Cookie。"
+    },
+    {
+      "name": "Reader 步骤渲染",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Reader 配置回读一致",
+      "ok": true,
+      "detail": "配置已保存并回读一致。"
+    },
+    {
+      "name": "未启用时健康检查禁用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "未启用指引文案",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "完成页显示缺口清单",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "完成页不假成功",
+      "ok": true,
+      "detail": "1/3 项能力可用，2 项不可用或降级。缺口如下，消除后回到任一步骤重新核对。  扫描仍有的缺口（4） 缺失 Python 运行时：3.10.9 · 要求 >=3.11 · 实测 "
+    },
+    {
+      "name": "无横向滚动[桌面/完成]",
+      "ok": true,
+      "detail": "{\"sw\": 1280, \"cw\": 1280}"
+    },
+    {
+      "name": "管理清单两行",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无垂直溢出[桌面/管理]",
+      "ok": true,
+      "detail": "rows-over=-506 pager-over=None"
+    },
+    {
+      "name": "启用弹出确认",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "启用被依赖阻止并显示缺口",
+      "ok": true,
+      "detail": "未启用：缺依赖 python（observed 3.10.9）、browser:edge（edge 扩展配对未完成）。缺口消除后重新启用。"
+    },
+    {
+      "name": "无假成功文案",
+      "ok": true,
+      "detail": "未启用：缺依赖 python（observed 3.10.9）、browser:edge（edge 扩展配对未完成）。缺口消除后重新启用。"
+    },
+    {
+      "name": "阻止后行状态仍停用",
+      "ok": true,
+      "detail": "羊毛团 Reader › yangmao-reader \t0.2.0\t必装 Reader\t已停用\t缺依赖\t启用详情"
+    },
+    {
+      "name": "依赖补齐后启用成功",
+      "ok": true,
+      "detail": "羊毛团 Reader › yangmao-reader \t0.2.0\t必装 Reader\t已启用\t健康\t停用详情"
+    },
+    {
+      "name": "启用后健康检查可点",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "健康检查通过文案",
+      "ok": true,
+      "detail": "健康检查通过：可读取。版本 0.2.0，最近成功读取 2026/12/7 08:19:44。"
+    },
+    {
+      "name": "详情显示 Reader 健康",
+      "ok": true,
+      "detail": "羊毛团 Reader · 详情 × 插件 ID yangmao-reader 版本 0.2.0 类型 必装 Reader 状态 已启用 健康 入口 python"
+    },
+    {
+      "name": "required-reader 卸载禁用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "安装后出现在清单",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "坏 manifest 显示服务端原因",
+      "ok": true,
+      "detail": "接口返回 400：manifest 校验失败：schema_version 必须为整数 1"
+    },
+    {
+      "name": "能力表渲染",
+      "ok": true,
+      "detail": "4 行"
+    },
+    {
+      "name": "能力徽章与状态一致",
+      "ok": true,
+      "detail": "绿 3 红/琥珀 1"
+    },
+    {
+      "name": "无垂直溢出[桌面/能力]",
+      "ok": true,
+      "detail": "rows-over=-424 pager-over=None"
+    },
+    {
+      "name": "审计表渲染",
+      "ok": true,
+      "detail": "6 行"
+    },
+    {
+      "name": "审计含被阻止记录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "审计含中文原因",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无横向滚动[桌面/审计]",
+      "ok": true,
+      "detail": "{\"sw\": 1280, \"cw\": 1280}"
+    },
+    {
+      "name": "无垂直溢出[桌面/审计]",
+      "ok": true,
+      "detail": "rows-over=-406 pager-over=None"
+    },
+    {
+      "name": "Tab 聚焦有效",
+      "ok": true,
+      "detail": "A"
+    },
+    {
+      "name": "键盘可达多个控件",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无横向滚动[移动/扫描]",
+      "ok": true,
+      "detail": "{\"sw\": 390, \"cw\": 390}"
+    },
+    {
+      "name": "无垂直溢出[移动/扫描]",
+      "ok": true,
+      "detail": "rows-over=-155 pager-over=None"
+    },
+    {
+      "name": "移动扫描卡片渲染",
+      "ok": true,
+      "detail": "3 卡"
+    },
+    {
+      "name": "无横向滚动[移动/完成]",
+      "ok": true,
+      "detail": "{\"sw\": 390, \"cw\": 390}"
+    },
+    {
+      "name": "无横向滚动[移动/管理]",
+      "ok": true,
+      "detail": "{\"sw\": 390, \"cw\": 390}"
+    },
+    {
+      "name": "无垂直溢出[移动/管理]",
+      "ok": true,
+      "detail": "rows-over=-80 pager-over=None"
+    },
+    {
+      "name": "移动管理卡片渲染",
+      "ok": true,
+      "detail": "首页 3 卡，含翻页合计 3，翻页控件 False"
+    },
+    {
+      "name": "移动卡片全字段",
+      "ok": true,
+      "detail": "羊毛团 Reader 已启用 版本 0.2.0 类型 必装 Reader 健康 健康 插件 ID yangmao-reader 停用 详情与操作 ›"
+    },
+    {
+      "name": "无横向滚动[移动/能力]",
+      "ok": true,
+      "detail": "{\"sw\": 390, \"cw\": 390}"
+    },
+    {
+      "name": "无垂直溢出[移动/能力]",
+      "ok": true,
+      "detail": "rows-over=-188 pager-over=-147"
+    },
+    {
+      "name": "无横向滚动[移动/审计]",
+      "ok": true,
+      "detail": "{\"sw\": 390, \"cw\": 390}"
+    },
+    {
+      "name": "无垂直溢出[移动/审计]",
+      "ok": true,
+      "detail": "rows-over=-66 pager-over=-25"
+    }
+  ],
+  "screenshots": [
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d1-wizard-scan.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d2-wizard-scan-browser-group.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d3-wizard-browsers.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d4-wizard-browsers-saved.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d5-wizard-reader.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d6-wizard-reader-disabled.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d7-wizard-done.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d8-manage-list.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d9-enable-confirm.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d10-enable-blocked.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d11-enable-success.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d11b-reader-health-pass.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d12-detail-sheet.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d13-installed.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d14-install-400.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d15-capabilities.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\d16-audit.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\m1-wizard-scan.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\m2-wizard-done.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\m3-manage-cards.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\m4-capabilities.png",
+    "J:\\PigeonYang\\yangmao-ops\\docs\\ui\\item129-install-plugins\\m5-audit.png"
+  ]
+}
