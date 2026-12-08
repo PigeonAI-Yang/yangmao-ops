@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $binary = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Google/Chrome/Application/chrome.exe'
 $data = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Google/Chrome/User Data'
-$policy = @('--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling')
+$policy = @('--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling', '--disable-renderer-backgrounding')
 $startUrl = 'http://127.0.0.1:8774/browser-extension'
 
 function Read-Browser {

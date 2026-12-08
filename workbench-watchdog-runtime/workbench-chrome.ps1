@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $launchConfig = Join-Path $PSScriptRoot 'workbench-chrome-launch.json'
 $config = Get-Content -LiteralPath $launchConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-$policy = @('--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling')
+$policy = @('--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling', '--disable-renderer-backgrounding')
 $runtime = Join-Path (Split-Path $PSScriptRoot -Parent) 'state/runtime/workbench'
 $profileRoot = [IO.Path]::GetFullPath((Join-Path $runtime 'chrome-profiles'))
 $ownershipPath = Join-Path $runtime 'host/chrome-watchdog/launcher-owner.json'
