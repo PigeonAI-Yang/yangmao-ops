@@ -33,7 +33,20 @@
     const pureAsciiDomain=s=>typeof s==="string"&&s.length<=253&&s.includes(".")&&
       s.split(".").every(part=>part.length>=1&&part.length<=63&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(part))&&
       /^[A-Za-z]{2,}$/.test(s.split(".").at(-1));
-    const platformAutoLink=(label,href)=>pureAsciiDomain(label)&&href==="//"+label;
+    // X linkifies bare host text even inside code spans, and keeps any path the
+    // text carries (draw.io -> //draw.io, github.com/trending -> //github.com/trending).
+    // That decoration is the platform's own, not pasted content: accept href exactly
+    // "//"+label when the host is a pure ASCII public domain and the optional path
+    // is plain URL characters without query, fragment or trailing punctuation.
+    const bareHostPath=s=>{
+      if(typeof s!=="string"||s.length>253)return false;
+      const slash=s.indexOf("/");
+      const host=slash<0?s:s.slice(0,slash),path=slash<0?"":s.slice(slash+1);
+      if(!pureAsciiDomain(host))return false;
+      if(path&&(path.includes("..")||/[^A-Za-z0-9\-._~!$&'()*+,;=:@%/?]/.test(path)||/[.,;:!?)\]]$/.test(path)))return false;
+      return true;
+    };
+    const platformAutoLink=(label,href)=>bareHostPath(label)&&href==="//"+label;
     function bodyDifference(actual,expected,preview=false) {
       function project(blocks) {
         if(!Array.isArray(blocks))return null;
@@ -1493,11 +1506,19 @@
   const pureAsciiDomain=s=>typeof s==="string"&&s.length<=253&&s.includes(".")&&
     s.split(".").every(part=>part.length>=1&&part.length<=63&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(part))&&
     /^[A-Za-z]{2,}$/.test(s.split(".").at(-1));
-  // X's editor linkifies bare domain-looking text on paste. Such a link is the
-  // platform's own decoration, not pasted content: the href must be exactly
-  // "//"+label with no port, path, query or fragment, and the label a pure
-  // ASCII multi-label public domain equal to it.
-  const platformAutoLink=(label,href)=>pureAsciiDomain(label)&&href==="//"+label;
+  // X's editor linkifies bare domain-looking text on paste, even inside code
+  // spans, and keeps any path the text carries. Such a link is the platform's
+  // own decoration, not pasted content: the href must be exactly "//"+label and
+  // the label a pure ASCII public domain with an optional plain URL path.
+  const bareHostPath=s=>{
+    if(typeof s!=="string"||s.length>253)return false;
+    const slash=s.indexOf("/");
+    const host=slash<0?s:s.slice(0,slash),path=slash<0?"":s.slice(slash+1);
+    if(!pureAsciiDomain(host))return false;
+    if(path&&(path.includes("..")||/[^A-Za-z0-9\-._~!$&'()*+,;=:@%/?]/.test(path)||/[.,;:!?)\]]$/.test(path)))return false;
+    return true;
+  };
+  const platformAutoLink=(label,href)=>bareHostPath(label)&&href==="//"+label;
 const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="observed_at"));
   const base64=bytes=>{
     let out="";
@@ -2094,7 +2115,9 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
       const details=x=>({document_id:x?.readback?.documentId??null,readings:x?.reads??0,shape:x?.kind??null,
         blocks:x?.readback?.observed?.blocks.length??null,inline:x?.readback?.observed?.images.map(m=>m.after)??null,
         uploading:x?.readback?.stream_media?.uploading??null,dialogs:x?.readback?.dialogs_open??null,
-        slot:x?.readback?.slot_layout??null});
+        slot:x?.readback?.slot_layout??null,
+        ...(x?.readback?.observed?{difference:bodyDifference(x.readback.observed.blocks,material.blocks.slice(0,anchor))}:{}),
+        ...(x?.readback?.observed?.blocks?.length?{first_links:(x.readback.observed.blocks.slice(0,anchor).flatMap((b,bi)=>(b.marks||[]).filter(m=>m.kind==="link").map(m=>({block:bi+1,label:b.text.slice(m.start,m.end).slice(0,60),href:m.href}))))}:null)});
       const savedOnly=checkpoint.use_saved_only===true;
       if(savedOnly&&checkpoint.allow_missing_once!==false)fail("article_checkpoint_conflicting_authorization");
       if(!savedOnly&&typeof adapter.readCheckpointOriginal!=="function")fail("article_checkpoint_original_read_unavailable");
