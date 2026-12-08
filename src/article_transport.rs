@@ -192,7 +192,28 @@ pub(crate) fn plan_recheck(c:&Connection,day:&str,task:i64,actor:&str,operation:
         params![task,operation,action,actor,at],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
         .optional().map_err(sql)?;
     if matches!(action,"editor_snapshot"|"editor_snapshot_ordered")&&grant.is_some(){
-        return Err(no("原稿这类只读核对已登记过，保留原记录"));
+        // 装版推进后原快照证据已失效（内容、图片与装版台账都可能变化）。
+        // 仅在满足全部条件时允许按同一操作重登记一次新快照：
+        // 旧授权已消费（非在办、非未领取）、对应快照回执已结案，
+        // 且快照结案之后确有新的装版尝试——否则证据形状未变，重复登记没有依据。
+        if action=="editor_snapshot"{
+            if let Some((Some(n),false,_))=grant{
+                let progressed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs s
+                    JOIN article_transport_runs l ON l.task=s.task AND l.operation=s.operation AND l.action='layout'
+                    WHERE s.task=?1 AND s.operation=?2 AND s.action='editor_snapshot' AND s.attempt=?3
+                      AND s.finished_at IS NOT NULL AND l.finished_at IS NOT NULL
+                      AND julianday(l.finished_at)>julianday(s.finished_at))",
+                    params![task,operation,n],|r|r.get(0)).map_err(sql)?;
+                if !progressed{
+                    return Err(no("旧快照回执之后没有新的装版办理，证据形状未变，不再重派"));
+                }
+            }
+            // 授权未消费（从未派发、或派发后未结案即过期）不按「已登记」拒绝：
+            // 新鲜授权下方幂等返回，过期授权从未取得任何证据，必须允许重新签发，
+            // 否则授权一旦过期未领即成永久死锁。
+        }else{
+            return Err(no("原稿这类只读核对已登记过，保留原记录"));
+        }
     }
     if action=="editor_snapshot_ordered"{
         let original:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs
@@ -487,13 +508,29 @@ pub(crate) fn plan_saved_cover_finalize(c:&Connection,day:&str,task:i64,actor:&s
        crate::browser_work::article_workbench::bound_editor(c,task)?.as_deref()!=Some(editor){
         return Err(no("须在仍绑定的原稿上核对已存封面"));
     }
-    // 首次装版必须已停在封面持久化断点：正文与正文图已交付、封面上 CDN、
-    // 工作页归属齐全，且其后没有任何装版动作覆盖这个事实。
+    // 装版必须已停在封面持久化断点：正文与正文图已交付、封面上 CDN、
+    // 工作页归属齐全。断点可能出现在首棒，也可能出现在检查点续办棒
+    // （粘贴读回断点续办走到封面才死）。取最新一次封面持久化失败形状的回执——
+    // 其后若有走错路的检查点重试失败，并不改写草稿事实；草稿现状由快照核对负责，
+    // 快照必须晚于全部装版结案，封面身份必须与此回执逐字一致。
+    // 任何一次装版成功（登记过意图）都使续办失去意义，直接拒绝。
+    let any_intent:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs r
+        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.finished_at IS NOT NULL
+          AND json_extract(r.result,'$.intent_confirmed')=1)",
+        params![task,operation],|r|r.get(0)).map_err(sql)?;
+    if any_intent{
+        return Err(no("原稿装版已登记过提交意图，不能再沿已存封面续办"));
+    }
     let raw:Option<String>=c.query_row("SELECT result FROM article_transport_runs r
-        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.attempt=1 AND r.finished_at IS NOT NULL
+        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.finished_at IS NOT NULL
+          AND json_extract(r.result,'$.phase')='cover'
+          AND json_extract(r.result,'$.reason')='article_cover_persistence_unconfirmed'
+          AND r.attempt=(SELECT max(x.attempt) FROM article_transport_runs x WHERE x.task=r.task
+            AND x.operation=r.operation AND x.action='layout' AND x.finished_at IS NOT NULL
+            AND json_extract(x.result,'$.phase')='cover'
+            AND json_extract(x.result,'$.reason')='article_cover_persistence_unconfirmed')
           AND NOT EXISTS(SELECT 1 FROM article_transport_runs o WHERE o.task=r.task AND
-            (o.finished_at IS NULL OR json_extract(o.result,'$.status')='access_stop' OR
-             (o.action='layout' AND o.operation=r.operation AND o.attempt>1)))",
+            (o.finished_at IS NULL OR json_extract(o.result,'$.status')='access_stop'))",
         params![task,operation],|r|r.get(0)).optional().map_err(sql)?.flatten();
     let prior=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
     let media=&prior["evidence"]["media"];
@@ -507,18 +544,32 @@ pub(crate) fn plan_saved_cover_finalize(c:&Connection,day:&str,task:i64,actor:&s
     if prior["status"]!="not_completed"||prior["intent_confirmed"]!=false||prior["phase"]!="cover"||
        prior["reason"]!="article_cover_persistence_unconfirmed"||media["current"]!="cdn"||cover_id.is_empty()||
        prior["evidence"]["uploads_resolved"]!=true||working["owned"]!=true||working["retained"]!=true{
-        return Err(no("原稿首次装版未停在可核的封面持久化断点"));
+        return Err(no("原稿最新一次装版未停在可核的封面持久化断点"));
     }
     // 同一操作的只读核对必须证明：草稿正文标题逐字相符、审定正文图全部在位、
     // 装版台账恰好停在封面这一步（journal_cover_id 仍空、pending=cover），
-    // 且编辑器里那张封面就是首次回执上报的同一张 CDN 图。
-    let snap:Option<String>=c.query_row("SELECT result FROM article_transport_runs r
-        WHERE r.task=?1 AND r.operation=?2 AND r.action='editor_snapshot' AND r.attempt=1 AND r.finished_at IS NOT NULL
-          AND NOT EXISTS(SELECT 1 FROM article_transport_runs o WHERE o.task=r.task AND
-            (o.finished_at IS NULL OR json_extract(o.result,'$.status')='access_stop' OR
-             (o.action='editor_snapshot' AND o.operation=r.operation AND o.attempt>1)))",
-        params![task,operation],|r|r.get(0)).optional().map_err(sql)?.flatten();
-    let seen=snap.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
+    // 且编辑器里那张封面就是装版回执上报的同一张 CDN 图。
+    // 快照必须取最新一次已结的——续办推进后的装版台账只有新快照才看得见，
+    // 且快照结案时间必须晚于那次封面持久化失败，否则核对的是推进前的旧现场。
+    let snap:Option<(String,String)>=c.query_row("SELECT result,r.finished_at FROM article_transport_runs r
+        WHERE r.task=?1 AND r.operation=?2 AND r.action='editor_snapshot' AND r.finished_at IS NOT NULL
+          AND r.attempt=(SELECT max(attempt) FROM article_transport_runs x WHERE x.task=r.task
+            AND x.operation=r.operation AND x.action='editor_snapshot' AND x.finished_at IS NOT NULL)
+          AND NOT EXISTS(SELECT 1 FROM article_transport_runs o WHERE o.task=r.task AND o.finished_at IS NULL)",
+        params![task,operation],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
+    let Some((snap,snap_at))=snap else{
+        return Err(no("缺少草稿完整、图片在位且恰好停在封面的只读核对回执"));
+    };
+    let layout_finished:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs r
+        WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.finished_at IS NOT NULL
+          AND r.finished_at<=?3
+          AND r.attempt=(SELECT max(attempt) FROM article_transport_runs x WHERE x.task=r.task
+            AND x.operation=r.operation AND x.action='layout' AND x.finished_at IS NOT NULL))",
+        params![task,operation,snap_at],|r|r.get(0)).map_err(sql)?;
+    if !layout_finished{
+        return Err(no("只读核对先于最新装版结案，不能据旧现场核对已存封面"));
+    }
+    let seen:Value=serde_json::from_str(&snap).unwrap_or_default();
     let e=&seen["evidence"];
     let images=e["inline"].as_array();
     let inline_ok=images.is_some_and(|xs|xs.len()==pack.images.len()&&xs.iter().zip(&pack.images)
@@ -535,11 +586,34 @@ pub(crate) fn plan_saved_cover_finalize(c:&Connection,day:&str,task:i64,actor:&s
     let cover_sha=material["cover"].as_str().ok_or_else(||no("冻结封面缺失"))?;
     let now=chrono::Utc::now();
     let expires=(now+chrono::Duration::minutes(20)).to_rfc3339();
+    // 检查点续办走到封面才死的形状：同一操作已有一行粘贴断点授权。
+    // 该授权只有三种形态可以安全替换——已消费（尝试已结案，再发也走不通，
+    // 因为正文早已超出断点形状）、已过期、或孤儿化（对应在办已不存在）。
+    // 未消费的存活授权必须沿 renew 原路，不允许被 finalize 覆盖。
+    let stale:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes g
+        WHERE g.task=?1 AND g.operation=?2 AND g.anchor<>-1 AND (g.finished_at IS NOT NULL
+          OR g.attempt IS NOT NULL
+          OR julianday(g.expires_at)<=julianday('now'))
+        AND NOT EXISTS(SELECT 1 FROM article_transport_runs r WHERE r.task=g.task AND r.finished_at IS NULL))",
+        params![task,operation],|r|r.get(0)).map_err(sql)?;
+    if stale{
+        c.execute("DELETE FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND anchor<>-1",
+            params![task,operation]).map_err(sql)?;
+    }
+    // prior_attempt 必须等于已结的最大 layout 尝试号：derive 以 last 续派、领取记账按
+    // prior_attempt=attempt-1 原子核对。隔离验证恰好单棒装版（last=1）掩盖了硬编码 1 的偏差，
+    // 实战多棒续办的单会因此永远领不到授权。
+    let last_layout:i64=c.query_row("SELECT coalesce(max(attempt),0) FROM article_transport_runs
+        WHERE task=?1 AND operation=?2 AND action='layout' AND finished_at IS NOT NULL",
+        params![task,operation],|r|r.get(0)).map_err(sql)?;
+    if last_layout<1{
+        return Err(no("原稿尚无已结装版，不能核对已存封面"));
+    }
     if c.execute("INSERT OR IGNORE INTO article_stream_persisted_side_resumes(operation,task,day,actor,editor,revision,fingerprint,
         anchor,prior_attempt,source_sha,original_document,original_tab,original_window,expires_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,-1,1,?8,?9,?10,?11,?12)",
-        params![operation,task,day,actor,editor,pack.revision,pack.fingerprint,cover_sha,doc,tab,window,expires]).map_err(sql)?!=1{
-        return Err(no("已存封面的只读核对续办已经登记"));
+        VALUES(?1,?2,?3,?4,?5,?6,?7,-1,?13,?8,?9,?10,?11,?12)",
+        params![operation,task,day,actor,editor,pack.revision,pack.fingerprint,cover_sha,doc,tab,window,expires,last_layout]).map_err(sql)?!=1{
+        return Err(no("已存封面的只读核对续办已经登记，或断点授权仍在有效期内"));
     }
     crate::browser_work::event(c,task,"article-saved-cover-finalize-request",
       &json!({"operation":operation,"actor":actor,"after":-1,"expected_attempt":2,"editor":editor,"expires_at":expires}).to_string())
@@ -1449,8 +1523,13 @@ fn derive(tx:&Connection,at:&str,attempt_echo:bool,profile_readback:bool,public_
             job["packet"]["expires_at"]=json!(expires);
         }
         if matches!(action.as_str(),"editor_snapshot"|"editor_snapshot_ordered"){
-            let prior=if action=="editor_snapshot_ordered"&&job["packet"]["after_slot_repair_at"].is_string(){1}else{0};
-            if total!=prior||last!=prior||grant.is_none(){continue}
+            // editor_snapshot 允许重登记：授权行在领取时即写回 attempt（此后 grant.is_none()），
+            // 授权行本身就是唯一派发依据；total/last 的首发形状约束会把重登记的新授权
+            // 永久挡在派发之外。editor_snapshot_ordered 不可重登记，维持首发形状约束。
+            if action=="editor_snapshot_ordered"{
+                let prior=if job["packet"]["after_slot_repair_at"].is_string(){1}else{0};
+                if total!=prior||last!=prior||grant.is_none(){continue}
+            }else if grant.is_none(){continue}
         }
         if (total!=0&&grant.is_none()&&resume.is_none()&&picker.is_none()&&saved.is_none()&&checkpoint.is_none()) || (grant.is_some()&&(!attempt_echo||action=="observe_public"&&!public_identity_recheck)){continue}
         job["attempt"]=json!(last+1);

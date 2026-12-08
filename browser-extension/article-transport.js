@@ -328,7 +328,11 @@
       if(inventory&&(!snapshot||task!==487||action!=="editor_snapshot_ordered"||
          globalThis.YangmaoArticles?.editorModelInventory!=="article-editor-model-inventory-v1"||
          !Number.isFinite(Date.parse(packet.expires_at))))return;
-      if(snapshot&&(job.attempt!==(inventory?2:1)||job.manual_recheck!==true||packet.execution!=="editor_snapshot_read_only"||
+      // editor_snapshot 可重登记：授权由服务端 attempt 记账（第 2 次起 attempt=2,3,…），
+      // 领取只认服务端派发的合法整数尝试号；editor_snapshot_ordered 维持精确形状（inventory 固定 attempt=2、否则 1）。
+      if(snapshot&&((inventory?job.attempt!==2:
+         !(action==="editor_snapshot_ordered"?job.attempt===1:Number.isSafeInteger(job.attempt)&&job.attempt>=1))||
+         job.manual_recheck!==true||packet.execution!=="editor_snapshot_read_only"||
          globalThis.YangmaoArticles?.editorSnapshot!=="article-editor-read-only-v1"||
          action==="editor_snapshot_ordered"&&globalThis.YangmaoArticles?.editorSnapshotOrdered!=="article-editor-order-v1"))return;
       if(slotRepair&&(task!==487||job.attempt!==1||!Number.isFinite(Date.parse(packet.expires_at))||
