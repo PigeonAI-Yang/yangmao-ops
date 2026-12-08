@@ -263,8 +263,89 @@ pub(crate) fn admit_intent(tx: &Transaction<'_>, job: i64, now: DateTime<Utc>) -
                 .to_rfc3339()
         )));
     }
+    // Retried intent for the same job is one logical publish decision: a leftover row from a
+    // written-off attempt must not permanently block requeue (job 90, 2026-12-05). Keep the
+    // first timestamp so requeue never "refreshes" the record into an older window.
     tx.execute("INSERT INTO x_short_post_budget_decisions(job,account,intent_at,parameter_version,parameters)
-        VALUES(?1,?2,?3,?4,?5)",params![job,ACCOUNT,now.to_rfc3339(),version,
+        VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(job) DO NOTHING",params![job,ACCOUNT,now.to_rfc3339(),version,
         serde_json::to_string(&limits).map_err(anyhow::Error::from)?]).map_err(anyhow::Error::from)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw).unwrap().with_timezone(&Utc)
+    }
+
+    fn fixture() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE browser_extension_jobs(
+              id INTEGER PRIMARY KEY,day TEXT NOT NULL,task INTEGER NOT NULL,actor TEXT NOT NULL,rev INTEGER NOT NULL,
+              purpose TEXT NOT NULL,engine TEXT NOT NULL,package TEXT NOT NULL,state TEXT NOT NULL,
+              granted_at TEXT NOT NULL,deadline TEXT NOT NULL,claimed_at TEXT,intent_at TEXT,lease TEXT,receipt TEXT,
+              due_at TEXT);
+            CREATE TABLE draft_layouts(day TEXT NOT NULL,channel TEXT NOT NULL,fact TEXT NOT NULL,
+              rev INTEGER NOT NULL,body TEXT NOT NULL);
+            CREATE TABLE task_parameter_versions(
+              task TEXT NOT NULL, version INTEGER NOT NULL, saved_at TEXT NOT NULL, actor TEXT NOT NULL,
+              reason TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task,version));",
+        )
+        .unwrap();
+        schema(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,
+              granted_at,deadline,claimed_at) VALUES(90,'2026-12-05',1,'写手',4,'publish','x_short',
+              '{}','preparing','2026-12-05T11:30:00Z','2026-12-05T13:40:00Z','2026-12-05T12:20:00Z');")
+        .unwrap();
+        c
+    }
+
+    fn decisions(c: &Connection) -> Vec<(i64, String)> {
+        c.prepare("SELECT job,intent_at FROM x_short_post_budget_decisions ORDER BY job")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn admit_ok(tx: &Transaction<'_>, job: i64, now: DateTime<Utc>) {
+        assert!(admit_intent(tx, job, now).is_ok(), "admit_intent rejected");
+    }
+
+    #[test]
+    fn first_intent_records_decision() {
+        let mut c = fixture();
+        let tx = c.transaction().unwrap();
+        admit_ok(&tx, 90, at("2026-12-05T12:30:00Z"));
+        tx.commit().unwrap();
+        assert_eq!(decisions(&c), vec![(90, "2026-12-05T12:30:00+00:00".to_string())]);
+    }
+
+    // job 90 regression, 2026-12-05: writeoff+requeue clears the job row but not the decision
+    // row; the retried intent must admit instead of dying on the primary key, and must keep the
+    // first timestamp so a retry never refreshes the record.
+    #[test]
+    fn retried_intent_with_residue_decision_is_idempotent() {
+        let mut c = fixture();
+        let tx = c.transaction().unwrap();
+        admit_ok(&tx, 90, at("2026-12-05T12:30:00Z"));
+        tx.execute_batch("UPDATE browser_extension_jobs SET intent_at='2026-12-05T12:30:00Z' WHERE id=90")
+            .unwrap();
+        tx.commit().unwrap();
+        // writeoff + requeue: intent and claim cleared, back to preparing with a fresh claim
+        c.execute_batch(
+            "UPDATE browser_extension_jobs SET intent_at=NULL,claimed_at='2026-12-05T12:32:00Z' WHERE id=90",
+        )
+        .unwrap();
+        let tx = c.transaction().unwrap();
+        admit_ok(&tx, 90, at("2026-12-05T12:40:00Z"));
+        tx.commit().unwrap();
+        assert_eq!(decisions(&c), vec![(90, "2026-12-05T12:30:00+00:00".to_string())]);
+    }
 }

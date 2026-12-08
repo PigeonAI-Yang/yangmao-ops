@@ -1,6 +1,8 @@
 mod article_delivery;
+mod article_markdown;
 mod article_repair;
 mod article_transport;
+mod md5hex;
 mod x_post_metrics;
 mod daily_script;
 mod writing_source;
@@ -10,6 +12,9 @@ mod browser_work;
 mod browser_routing;
 mod extension_jobs;
 mod calendar;
+mod creative_plan;
+mod writer_intake_gate;
+mod intake_closeout;
 mod checks;
 mod external_task_results;
 mod x_thread;
@@ -34,6 +39,7 @@ mod w1_control;
 mod workbench_host;
 mod video_x;
 mod video_creator;
+mod video_delivery_lookup;
 mod prefill;
 mod process;
 mod public_read;
@@ -54,8 +60,9 @@ mod x_source;
 use anyhow::{bail, Context, Result};
 use axum::{
     body::Bytes,
-    extract::{Path as Route, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{Path as Route, Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -95,6 +102,54 @@ struct App {
     firefox_observer: Option<firefox_observer::Config>,
     observed_firefox: Arc<std::sync::Mutex<std::collections::HashMap<i64, firefox_observer::Observer>>>,
     shared_metrics: Arc<std::sync::Mutex<std::collections::HashMap<String, firefox_observer::SharedMetricsObserver>>>,
+    write_gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl App {
+    // 单写闸门：时钟线程等同步执行方用它在进入 Immediate 事务前排队。
+    // SQLite 本来就是单写者，闸门只是把 FIFO 抢锁换成 FIFO 排队，
+    // 并让等待不再发生在 tokio worker 线程上。
+    pub(crate) fn write_permit(&self) -> tokio::sync::SemaphorePermit<'_> {
+        match self.write_gate.blocking_acquire() {
+            Ok(permit) => permit,
+            Err(_) => panic!("写闸门不会关闭"),
+        }
+    }
+}
+
+// 8774 周期性全局冻结的根因修复（站长 2026-12-06 定性必修）：
+// rusqlite 是同步 API，过去直接在 axum handler（tokio worker 线程）里执行。
+// 写事务全部是 BEGIN IMMEDIATE，拿不到写锁的写者在 worker 上同步停等最长
+// busy_timeout 5 秒；时钟每秒七件套、扩展 30 秒轮询和人工写入叠加时，
+// worker 线程被停等占满，连零数据库的静态资产也冻结 4-6 秒。
+// 这道中间件把全部请求移到 spawn_blocking 中驱动——脱离 runtime worker，
+// 写者停等只发生在可扩容的 blocking 池里，worker 始终有空闲线程调度读与静态资产；
+// 写类请求（非 GET/HEAD/OPTIONS）额外经单写闸门串行，消除 SQLite 写-写抢锁停等，
+// database is locked 不应再出现。GET 中少量会落库观察记录的端点仍可能直写，
+// 属已知漏网类别，验收以压力窗口内 err.log 无 locked 为准，漏了再补。
+async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let read_only = matches!(request.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS);
+    let permit = if read_only {
+        None
+    } else {
+        match app.write_gate.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    };
+    let handle = tokio::runtime::Handle::current();
+    let driven = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        handle.block_on(next.run(request))
+    })
+    .await;
+    match driven {
+        Ok(response) => response,
+        Err(join) => {
+            eprintln!("请求驱动线程异常退出：{join}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn daily_database(db: &Path) -> bool {
@@ -151,8 +206,11 @@ fn connection(db: &Path) -> Result<Connection> {
     browser_routing::schema(&c)?;
     review::schema(&c)?;
     layout::schema(&c)?;
+    article_markdown::schema(&c)?;
     manual_x::schema(&c)?;
     calendar::schema(&c)?;
+    creative_plan::schema(&c)?;
+    intake_closeout::schema(&c)?;
     topics::schema(&c)?;
     handoff::schema(&c)?;
     morning_public::schema(&c)?;
@@ -417,6 +475,37 @@ async fn api_day(
             result["insights"]["last_completed_week"]=week;
         }
     }
+    // 写手取料硬闸：清单未落定的今天/未来业务日，候选一律清空并带原因码。
+    // 只动 candidates 数组本体；counts 保持真实计数，day 文档其他部分不受影响，
+    // 采集入台、清单填单与排期/复盘查询均不经过此闸。
+    {
+        let db = connection(&app.db)?;
+        let today = writer_intake_gate::beijing_today(chrono::Utc::now());
+        // 闸判读本身失败时不能把整个业务日接口打挂——按关闸处理（fail-closed），
+        // 只拦取料，day 文档其余部分照常可读。
+        let verdict = match writer_intake_gate::evaluate(&db, &date, &today) {
+            Ok(v) => v,
+            Err(error) => {
+                eprintln!("写手取料闸判读失败，按关闸处理：{error:#}");
+                writer_intake_gate::Verdict {
+                    blocked: true,
+                    detail: json!({
+                        "gate": "writer_intake_gate",
+                        "blocked": true,
+                        "scope": "blocked",
+                        "reason_code": "gate_read_failed",
+                        "reason": format!("取料闸判读失败，按关闸处理：{error:#}"),
+                    }),
+                }
+            }
+        };
+        if verdict.blocked {
+            if let Some(candidates) = result["candidates"].as_array_mut() {
+                candidates.clear();
+            }
+        }
+        result["material_intake"] = verdict.detail;
+    }
     result["daily"] = json!(app.daily);
     result["prefill_preview"] = json!(true);
     if app.daily {
@@ -438,7 +527,7 @@ async fn dates(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Valu
     same_host(&app, &h)?;
     let c = connection(&app.db)?;
     let read = || -> Result<Vec<String>> {
-        let mut q = c.prepare("SELECT day FROM snapshots UNION SELECT day FROM morning_jobs WHERE mode IN ('public','public_fixture','public_observation','x_observation','x_fixture','first_pass_round') UNION SELECT day FROM relationship_rounds WHERE kind='unfollow_review' UNION SELECT day FROM video_collection_jobs UNION SELECT day FROM w1_rounds UNION SELECT day FROM native_round_source_grants ORDER BY day DESC")?;
+        let mut q = c.prepare("SELECT day FROM snapshots UNION SELECT day FROM morning_jobs WHERE mode IN ('public','public_fixture','public_observation','x_observation','x_fixture','first_pass_round') UNION SELECT day FROM relationship_rounds WHERE kind='unfollow_review' UNION SELECT day FROM video_collection_jobs UNION SELECT day FROM w1_rounds UNION SELECT day FROM native_round_source_grants UNION SELECT business_day FROM plan_items ORDER BY day DESC")?;
         let days = q
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -505,6 +594,10 @@ async fn save_draft(
     };
     let req: Value = serde_json::from_slice(&body)
         .map_err(|_| invalid(StatusCode::BAD_REQUEST, "稿件格式错误"))?;
+    let plan_item_id = req.get("plan_item_id").and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty()).ok_or_else(|| invalid(StatusCode::CONFLICT, "plan_item_required：稿件必须绑定每日清单行"))?.to_owned();
+    let plan_item_version = req.get("plan_item_version").and_then(Value::as_i64)
+        .filter(|v| *v > 0).ok_or_else(|| invalid(StatusCode::CONFLICT, "plan_item_required：清单行版本无效"))?;
     let thread_body=(channel==x_thread::CHANNEL).then(||x_thread::draft_body(&req)).transpose()?;
     let short_layout=if let Some(ids)=req.get("attachment_ids") {
         if channel!="x"||req.get("layout").is_some(){
@@ -572,6 +665,7 @@ async fn save_draft(
                 "草稿已更新，请重新载入后再保存",
             ));
         }
+        creative_plan::bind_draft(&tx, &date, &fact, &channel, rev + 1, &plan_item_id, plan_item_version)?;
         if rev == 0 && !has_row {
             let source = writing_source::resolve(&tx,&app.docs,&date,&fact)?
                 .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "该业务日没有这张事实卡或候选"))?;
@@ -641,6 +735,10 @@ async fn mint_draft_slot(
     }
     let req: Value = serde_json::from_slice(&body)
         .map_err(|_| invalid(StatusCode::BAD_REQUEST, "请求格式错误"))?;
+    let plan_item_id = req.get("plan_item_id").and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty()).ok_or_else(|| invalid(StatusCode::CONFLICT, "plan_item_required：稿件必须绑定每日清单行"))?.to_owned();
+    let plan_item_version = req.get("plan_item_version").and_then(Value::as_i64)
+        .filter(|v| *v > 0).ok_or_else(|| invalid(StatusCode::CONFLICT, "plan_item_required：清单行版本无效"))?;
     let channel = req["channel"].as_str().unwrap_or("");
     let owner = channel_owner(channel)
         .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "未知渠道"))?;
@@ -681,6 +779,9 @@ async fn mint_draft_slot(
         ).map_err(anyhow::Error::from)?)
     };
     if let Some(key) = reuse {
+        // 复用空槽前先核清单绑定：槽是别人为别的选题铸的不能认领；
+        // 未绑定的存量空槽归本次认领它的清单行。绑定失败即整单拒绝。
+        creative_plan::bind_draft(&tx, &date, &key, channel, 0, &plan_item_id, plan_item_version)?;
         let snap: String = tx.query_row(
             "SELECT fact_snapshot FROM drafts WHERE day=?1 AND fact=?2 AND channel=?3",
             params![date, key, channel], |r| r.get(0)).map_err(anyhow::Error::from)?;
@@ -747,6 +848,7 @@ async fn mint_draft_slot(
         params![date, key, channel, owner, source.to_string(), source_day, source_key],
     )
     .map_err(anyhow::Error::from)?;
+    creative_plan::bind_draft(&tx, &date, &key, channel, 0, &plan_item_id, plan_item_version)?;
     let index = slot_index_of(&tx, &key)?;
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(json!({"key":key,"revision":0,"slot_index":index,"reused":false,
@@ -763,10 +865,13 @@ async fn index(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Response>
     // Only the new desktop document is embedded, by the local Tauri shell.
     let next_ui = html.windows(b"content=\"Yangmao Workbench Next\"".len())
         .any(|s| s == b"content=\"Yangmao Workbench Next\"");
+    // AG Grid（每日创作清单）的行虚拟化靠逐行 inline style 定位，CSP 不放行
+    // style-src 'unsafe-inline' 时表格在大数据量下塌行。样式来源受 default-src 'self'
+    // 约束，脚本仍无 inline 豁免，放宽面仅限 style。
     let csp = if next_ui {
-        "default-src 'self'; object-src 'none'; frame-ancestors http://tauri.localhost https://tauri.localhost http://devtauri.localhost https://devtauri.localhost; base-uri 'none'"
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors http://tauri.localhost https://tauri.localhost http://devtauri.localhost https://devtauri.localhost; base-uri 'none'"
     } else {
-        "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
     };
     Ok((
         [
@@ -893,7 +998,7 @@ async fn main() -> Result<()> {
     let date = opt(&args, "--date").unwrap_or("");
     let result=match args.first().map(String::as_str) {
         Some("w1-maintenance-freeze") => morning_w1::maintenance_freeze(&args,&db,&site,date)?,
-        Some("import") => put_snapshot(&connection(&db)?,date,import::snapshot(&site,&reader,date)?)?,
+        Some("import") => { let c=connection(&db)?; put_snapshot(&c,date,import::snapshot(&site,&reader,date,&c)?)? },
         Some("today"|"inbox"|"drafts"|"candidate") => {
             chrono::NaiveDate::parse_from_str(date,"%Y-%m-%d")?;
             let v=cli_api(port,"GET",&format!("/api/days/{date}"),"")?;
@@ -980,11 +1085,6 @@ async fn main() -> Result<()> {
         },
         Some("serve") => {
             let (db,site,reader,assets)=serve_paths(&args)?;
-            let isolated=args.iter().any(|a|a=="--isolated-api");
-            if isolated && (daily_database(&db) || !db.is_file() || opt(&args,"--db").is_none()
-                || args.iter().filter(|v|v.starts_with("--")).any(|v|!matches!(v.as_str(),"--isolated-api"|"--db"|"--port"|"--daily"|"--site"|"--reader"|"--assets"))) {
-                bail!("隔离验收只接受现有的非正式库副本和本地路径参数");
-            }
             let daily=args.iter().any(|arg|arg=="--daily") || daily_database(&db);
             let host_control=workbench_host::control(opt(&args,"--host-control"),&db)?;
             let _daily_lease=daily_database(&db).then(||workbench_host::hold_daily(&db)).transpose()
@@ -1006,7 +1106,7 @@ async fn main() -> Result<()> {
             let relation_clock=relationship_schedule::Clock::from_args(&args,daily_database(&db))?;
             let inherit=relation_clock.as_ref().and_then(relationship_schedule::Clock::managed_from);
             let legacy_test=relation_clock.filter(|_|inherit.is_none());
-            let task_clock=!isolated && legacy_test.is_none();
+            let task_clock=legacy_test.is_none();
             let video_clock=args.iter().any(|arg|arg=="--video-live-clock");
             let video_bili_chrome=args.iter().any(|arg|arg=="--video-bili-chrome");
             if video_bili_chrome && (!daily_database(&db) || !video_clock || !task_clock) {
@@ -1043,10 +1143,15 @@ async fn main() -> Result<()> {
             let app=Arc::new(App { db, assets,docs:site.join("docs/operations"),reader,port,daily,host_control:host_control.clone(),
                 task_clock, video_clock, video_bili_chrome, video_x_live, video_creator_live, growth_observer, relationship_legacy_baseline,
                 x_dispatch_fixture,x_short_live, w1,w1_busy:Arc::default(),forum_w2_native,round_source_busy:Arc::default(),
-                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default() });
+                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default(),
+                write_gate:Arc::new(tokio::sync::Semaphore::new(1)) });
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
                 .route("/api/workbench-host",get(workbench_host::read))
+                .route("/api/workbench-host/chrome-watchdog",get(workbench_host::browser_watchdog).put(workbench_host::set_browser_watchdog))
                 .route("/api/days",get(dates)).route("/api/days/:date",get(api_day))
+                .route("/api/days/:date/creative-plan",get(creative_plan::read).put(creative_plan::save))
+                .route("/api/days/:date/creative-plan/history/:revision",get(creative_plan::history))
+                .route("/api/days/:date/intake-closeout",get(intake_closeout::status).post(intake_closeout::confirm))
                 .route("/api/timeline",get(timeline::read))
                 .route("/api/social-overview",get(social_overview::read))
                 .route("/api/task-admin",get(task_admin::read))
@@ -1082,6 +1187,7 @@ async fn main() -> Result<()> {
                 .route("/api/role-work/open",get(work_handoffs::read_open))
                 .route("/api/days/:date/growth-observation",axum::routing::post(growth_observation::run))
                 .route("/api/days/:date/growth-observation/next",axum::routing::post(growth_observation::run_next))
+                .route("/api/relationship-unfollow-dispatch",axum::routing::post(relationship::unfollow_queue::serve))
                 .route("/api/relationship-follow-dispatch",axum::routing::post(relationship::follow_queue::serve))
                 .route("/api/days/:date/role-work",get(work_handoffs::read).post(work_handoffs::apply))
                 .route("/api/days/:date/morning-w1",get(morning_w1::read).post(morning_w1::apply))
@@ -1103,7 +1209,15 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/role-work/:id/x-dispatch",get(x_dispatch::read).post(x_dispatch::apply))
                 .route("/api/days/:date/role-work/:id/x-thread",get(x_thread::read).post(x_thread::apply))
                 .route("/api/browser-extension/jobs",get(extension_jobs::list).post(extension_jobs::apply))
+    .route("/api/browser-extension/health",get(extension_jobs::health))
+    .route("/api/browser-extension/postverify-policy",get(extension_jobs::postverify_policy_get).post(extension_jobs::postverify_policy_set))
                 .route("/browser-extension",get(extension_jobs::page))
+                .route("/browser-extension/reader-blank",get(|| async {
+                    ([
+                        (axum::http::header::CACHE_CONTROL, "no-store"),
+                        (axum::http::header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'"),
+                    ], axum::response::Html("<!doctype html><meta charset=utf-8><title></title>"))
+                }))
                 .route("/browser-extension/workbench.js",get(extension_jobs::page_script))
                 .route("/api/days/:date/role-work/:id/article-repair",get(article_repair::read).post(article_repair::apply))
                 .route("/api/article-transport",axum::routing::post(article_transport::apply)
@@ -1112,17 +1226,16 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/topics/:fact",get(topics::read).put(topics::save))
                 .route("/api/days/:date/topics/:fact/feedback",axum::routing::post(topics::feedback))
                 .route("/api/days/:date/drafts/:fact/:channel",axum::routing::put(save_draft))
+                .route("/api/days/:date/drafts/:fact/x_article/markdown",axum::routing::post(article_markdown::import)
+                    .layer(axum::extract::DefaultBodyLimit::max(article_markdown::MAX_REQUEST)))
                 .route("/api/days/:date/draft-slots",axum::routing::put(mint_draft_slot))
                 .route("/api/days/:date/drafts/:fact/:channel/workflow",get(review::read).post(review::apply))
                 .route("/api/days/:date/drafts/:fact/:channel/prefill/:rev",get(prefill::read))
                 .route("/api/days/:date/drafts/:fact/:channel/x-handoff/:rev",get(manual_x::read).post(manual_x::apply))
                 .route("/api/days/:date/drafts/:fact/:channel/receipts/:rev",get(review::receipt))
+                .layer(middleware::from_fn_with_state(app.clone(), blocking_write_gate))
                 .with_state(app.clone());
             let listener=tokio::net::TcpListener::bind(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST,port)).await?;
-            if isolated {
-                axum::serve(listener,router).await?;
-                return Ok(());
-            }
             let morning=args.iter().any(|arg|arg=="--morning-clock");
             let clock_db=app.db.clone();
             let closing=args.iter().any(|arg|arg=="--video-replay-clock");
@@ -1142,7 +1255,73 @@ async fn main() -> Result<()> {
             result?;
             return Ok(());
         }
-        _ => bail!("用法：yangmao-ops import|serve|today|candidate|inbox|drafts|morning [--date YYYY-MM-DD]"),
+        Some("plan-precheck") => {
+            // 写手班 precheck 探针：当日创作清单没有非撤题选题行时以退出码 2 拒绝，
+            // Orca 班表据此记 skipped_precheck。退出码语义：0=放行，2=确认关闸
+            // （与 HTTP 闸同一判定，含闸自身读取失败的 fail-closed），3=探针机械故障
+            // （数据库打不开等）——机械故障不能伪装成「已确认没有清单」，由 HTTP 闸兜底。
+            // --require-row-kind <kind>：改为「清单行存在」判据（不吃候选池的班次用，
+            // 如日报班）——当日清单里存在该类的非撤题行才放行。kind=daily 映射文体
+            // 「日报」（避免批处理文件携带非 ASCII 参数的编码坑），其他取值按文体原样匹配。
+            let precheck_day = if date.is_empty() {
+                writer_intake_gate::beijing_today(chrono::Utc::now())
+            } else {
+                chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
+                date.to_owned()
+            };
+            let today = writer_intake_gate::beijing_today(chrono::Utc::now());
+            let row_kind = args
+                .iter()
+                .position(|arg| arg == "--require-row-kind")
+                .and_then(|at| args.get(at + 1))
+                .map(|kind| if kind == "daily" { "日报".to_owned() } else { kind.clone() });
+            let verdict = (|| -> Result<writer_intake_gate::Verdict> {
+                // 只读打开：探针绝不创建文件/建表。路径写错或库不可读时必须走
+                // 机械故障（exit 3），否则会在空库上得出「没有清单」的假判读。
+                let c = Connection::open_with_flags(
+                    &db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                c.busy_timeout(std::time::Duration::from_secs(5))?;
+                if let Some(format) = row_kind.as_deref() {
+                    let count = writer_intake_gate::active_items_in_format(&c, &precheck_day, format)?;
+                    let count = count.unwrap_or(0);
+                    let blocked = count < 1;
+                    return Ok(writer_intake_gate::Verdict {
+                        blocked,
+                        detail: serde_json::json!({
+                            "gate": "plan_row_presence",
+                            "format": format,
+                            "day": precheck_day,
+                            "active_items": count,
+                            "blocked": blocked,
+                            "reason_code": if blocked { "plan_row_missing" } else { "" },
+                            "reason": if blocked {
+                                format!("当日创作清单没有非撤题的「{format}」行")
+                            } else {
+                                String::new()
+                            },
+                        }),
+                    });
+                }
+                writer_intake_gate::evaluate(&c, &precheck_day, &today)
+            })();
+            match verdict {
+                Ok(v) if !v.blocked => {
+                    println!("{}", serde_json::to_string(&v.detail)?);
+                    std::process::exit(0);
+                }
+                Ok(v) => {
+                    eprintln!("{}", serde_json::to_string(&v.detail)?);
+                    std::process::exit(2);
+                }
+                Err(error) => {
+                    eprintln!("取料闸自检机械故障：{error:#}");
+                    std::process::exit(3);
+                }
+            }
+        }
+        _ => bail!("用法：yangmao-ops import|serve|today|candidate|inbox|drafts|morning|plan-precheck [--date YYYY-MM-DD]"),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

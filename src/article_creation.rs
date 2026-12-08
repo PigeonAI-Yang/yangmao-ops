@@ -108,7 +108,16 @@ fn reuse(editor: String) -> Value {
 fn packet(v: &Value, execution: &str) -> Value {
     json!({"execution":execution,"home":HOME,"account":ACCOUNT,"operation":v["operation"],
         "revision":v["revision"],"fingerprint":v["fingerprint"],"title":v["title"],
-        "intent_at":v["intent_at"],"baseline":v["browser"]})
+        "intent_at":v["intent_at"],"baseline":v["browser"],"markdown_stream":v["markdown_stream"]})
+}
+
+fn baseline_failed_before_intent(c:&Connection,id:i64,operation:&str)->ApiResult<bool> {
+    c.query_row("SELECT count(*)=1 AND count(CASE WHEN action='create_draft' AND attempt=1
+        AND finished_at IS NOT NULL AND json_extract(result,'$.status')='not_completed'
+        AND json_extract(result,'$.reason')='article_creation_baseline_changed'
+        AND json_type(result,'$.intent_confirmed')='false' THEN 1 END)=1
+        FROM article_transport_runs WHERE task=?1 AND operation=?2",
+        params![id,operation],|r|r.get(0)).map_err(sql)
 }
 
 pub(super) fn plan(
@@ -117,6 +126,7 @@ pub(super) fn plan(
     id: i64,
     actor: &str,
     pack: &Pack,
+    after_baseline_change: Option<&str>,
 ) -> ApiResult<Value> {
     if let Some(editor) = super::bound_editor(c, id)? {
         return Ok(reuse(editor));
@@ -145,14 +155,32 @@ pub(super) fn plan(
             && v["revision"] == pack.revision
             && v["fingerprint"] == pack.fingerprint
         {
-            return Ok(packet(&v, "observe_create_home"));
+            if let Some(previous)=after_baseline_change {
+                if v["recovered_from"].as_str()==Some(previous) {
+                    return Ok(packet(&v,"observe_create_home"));
+                }
+                if v["operation"].as_str()!=Some(previous) || !v["recovered_from"].is_null()
+                    || !baseline_failed_before_intent(c,id,previous)? {
+                    return Err(no("原单没有可恢复的建稿前列表变更收据"));
+                }
+            } else {
+                return Ok(packet(&v, "observe_create_home"));
+            }
+        } else if after_baseline_change.is_some() {
+            return Err(no("稿版或办理人已变，不能续办原建稿动作"));
         }
+    } else if after_baseline_change.is_some() {
+        return Err(no("没有对应的原建稿动作"));
     }
     let operation: String = c
         .query_row("SELECT lower(hex(randomblob(24)))", [], |r| r.get(0))
         .map_err(sql)?;
-    let record = json!({"carrier":CARRIER,"operation":operation,"actor":actor,"day":day,"task":id,
-        "fact":pack.fact,"revision":pack.revision,"fingerprint":pack.fingerprint,"title":pack.title,"planned_at":Utc::now().to_rfc3339()});
+    let mut record = json!({"carrier":CARRIER,"operation":operation,"actor":actor,"day":day,"task":id,
+        "fact":pack.fact,"revision":pack.revision,"fingerprint":pack.fingerprint,"title":pack.title,
+        "markdown_stream":pack.markdown_stream,"planned_at":Utc::now().to_rfc3339()});
+    if let Some(previous)=after_baseline_change {
+        record["recovered_from"]=json!(previous);
+    }
     c.execute(
         "INSERT INTO firefox_draft_create_journal(task,baseline,stage) VALUES(?1,?2,'planned')
         ON CONFLICT(task) DO UPDATE SET baseline=excluded.baseline WHERE stage='planned'",

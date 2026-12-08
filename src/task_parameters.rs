@@ -15,6 +15,133 @@ use crate::{connection, invalid, same_host, ApiResult, App};
 pub(crate) mod short_post_budget;
 
 pub(crate) const FORUM_W2: &str = "morning_forum_w2";
+pub(crate) const FOLLOW: &str = "relationship_follow";
+
+fn default_request_min_interval_seconds() -> i64 { 8 }
+fn default_request_jitter_max_seconds() -> i64 { 7 }
+fn default_profile_min_gap_seconds() -> i64 { 6 }
+fn default_hourly_x_request_budget() -> usize { 300 }
+fn default_publish_hold_before_seconds() -> i64 { 300 }
+fn default_publish_hold_after_seconds() -> i64 { 60 }
+// 首页批次连续技术死亡（page_technical）指数退避的间隔上限（秒）。
+// 软刹车：连续 N 次技术死亡后间隔按 2^(N-1) 倍拉长，到这里封顶。
+// 冷却降速不硬撞——技术死亡不等于限流，但无节制 55-90 秒重试撞墙
+// 不符合站长口径（CEO msg_6eac2f3289c3 拍板，2026-12-07）。
+fn default_technical_retry_max_seconds() -> i64 { 1800 }
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Follow {
+    pub daily_limit: usize,
+    pub rolling_hour_limit: usize,
+    pub empty_discovery_min_seconds: i64,
+    pub empty_discovery_max_seconds: i64,
+    #[serde(default)]
+    pub action_pacing: FollowPacing,
+    #[serde(default = "default_request_min_interval_seconds")]
+    pub request_min_interval_seconds: i64,
+    #[serde(default = "default_request_jitter_max_seconds")]
+    pub request_jitter_max_seconds: i64,
+    #[serde(default = "default_profile_min_gap_seconds")]
+    pub profile_min_gap_seconds: i64,
+    #[serde(default = "default_hourly_x_request_budget")]
+    pub hourly_x_request_budget: usize,
+    // 发布车道避让窗:短帖/媒体发布单在 due_at 前后这段时间内,
+    // 增长车道(首页发现/采样/关注)一律不发新 offer、不放新领取,
+    // 在办批次照常收尾。发布执行要求独占受管浏览器标签焦点,
+    // 扫描开新标签会抢焦点杀死发布单(2026-12-06 job 93 实证)。
+    #[serde(default = "default_publish_hold_before_seconds")]
+    pub publish_hold_before_seconds: i64,
+    #[serde(default = "default_publish_hold_after_seconds")]
+    pub publish_hold_after_seconds: i64,
+    #[serde(default = "default_technical_retry_max_seconds")]
+    pub technical_retry_max_seconds: i64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FollowPacing {
+    pub group_min: i64,
+    pub group_max: i64,
+    pub between_actions_min_seconds: i64,
+    pub between_actions_max_seconds: i64,
+    pub between_groups_min_seconds: i64,
+    pub between_groups_max_seconds: i64,
+}
+
+impl Default for FollowPacing {
+    fn default() -> Self {
+        Self {group_min:4,group_max:6,between_actions_min_seconds:18,between_actions_max_seconds:45,
+            between_groups_min_seconds:90,between_groups_max_seconds:240}
+    }
+}
+
+impl FollowPacing {
+    fn valid(&self) -> bool {
+        fn ordered(low:i64, high:i64, ceiling:i64)->bool {
+            (1..=ceiling).contains(&low) && (low..=ceiling).contains(&high)
+        }
+        ordered(self.group_min,self.group_max,12)
+            && ordered(self.between_actions_min_seconds,self.between_actions_max_seconds,Follow::MAX_WAIT_SECONDS)
+            && ordered(self.between_groups_min_seconds,self.between_groups_max_seconds,Follow::MAX_WAIT_SECONDS)
+    }
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self {
+            daily_limit: 300,
+            rolling_hour_limit: 12,
+            empty_discovery_min_seconds: 55,
+            empty_discovery_max_seconds: 90,
+            action_pacing: FollowPacing::default(),
+            request_min_interval_seconds: default_request_min_interval_seconds(),
+            request_jitter_max_seconds: default_request_jitter_max_seconds(),
+            profile_min_gap_seconds: default_profile_min_gap_seconds(),
+            hourly_x_request_budget: default_hourly_x_request_budget(),
+            publish_hold_before_seconds: default_publish_hold_before_seconds(),
+            publish_hold_after_seconds: default_publish_hold_after_seconds(),
+            technical_retry_max_seconds: default_technical_retry_max_seconds(),
+        }
+    }
+}
+
+impl Follow {
+    const MAX_WAIT_SECONDS: i64 = 86_400;
+
+    fn ranges() -> Value {
+        let ceiling = Self::default();
+        json!({"daily_limit":[1,ceiling.daily_limit],"rolling_hour_limit":[1,ceiling.rolling_hour_limit],
+            "empty_discovery_min_seconds":[1,Self::MAX_WAIT_SECONDS],"empty_discovery_max_seconds":[1,Self::MAX_WAIT_SECONDS],
+            "action_pacing":{"group_min":[1,12],"group_max":[1,12],
+                "between_actions_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_actions_max_seconds":[1,Self::MAX_WAIT_SECONDS],
+                "between_groups_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_groups_max_seconds":[1,Self::MAX_WAIT_SECONDS]},
+            "request_min_interval_seconds":[1,60],"request_jitter_max_seconds":[0,60],
+            "profile_min_gap_seconds":[1,120],"hourly_x_request_budget":[1,300],
+            "publish_hold_before_seconds":[0,3600],"publish_hold_after_seconds":[0,3600],
+            "technical_retry_max_seconds":[60,Self::MAX_WAIT_SECONDS]})
+    }
+
+    fn valid(&self) -> bool {
+        let ceiling = Self::default();
+        (1..=ceiling.daily_limit).contains(&self.daily_limit)
+            && (1..=ceiling.rolling_hour_limit.min(self.daily_limit)).contains(&self.rolling_hour_limit)
+            && (1..=Self::MAX_WAIT_SECONDS).contains(&self.empty_discovery_min_seconds)
+            && (self.empty_discovery_min_seconds..=Self::MAX_WAIT_SECONDS).contains(&self.empty_discovery_max_seconds)
+            && self.action_pacing.valid()
+            && (1..=60).contains(&self.request_min_interval_seconds)
+            && (0..=60).contains(&self.request_jitter_max_seconds)
+            && (1..=120).contains(&self.profile_min_gap_seconds)
+            && (1..=300).contains(&self.hourly_x_request_budget)
+            && (0..=3600).contains(&self.publish_hold_before_seconds)
+            && (0..=3600).contains(&self.publish_hold_after_seconds)
+            && (60..=Self::MAX_WAIT_SECONDS).contains(&self.technical_retry_max_seconds)
+    }
+
+    pub(crate) fn valid_recorded_wait(seconds: i64) -> bool {
+        (1..=Self::MAX_WAIT_SECONDS).contains(&seconds)
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -57,14 +184,42 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
 
 type Version = (i64, String, String, String, String);
 
-fn current(c: &Connection, task: &str) -> Result<Option<Version>> {
-    Ok(c.query_row(
+fn current(c: &Connection, task: &str) -> rusqlite::Result<Option<Version>> {
+    c.query_row(
         "SELECT version,saved_at,actor,reason,body FROM task_parameter_versions
         WHERE task=?1 ORDER BY version DESC LIMIT 1",
         [task],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )
-    .optional()?)
+    .optional()
+}
+
+pub(crate) fn follow(c: &Connection) -> rusqlite::Result<(i64, Follow)> {
+    let Some((version, _, _, _, body)) = current(c, FOLLOW)? else {
+        return Ok((0, Follow::default()));
+    };
+    Ok((version, decode_follow(&body)?))
+}
+
+pub(crate) fn follow_at_version(c: &Connection, version: i64) -> rusqlite::Result<Follow> {
+    if version == 0 {
+        return Ok(Follow::default());
+    }
+    let body: String = c.query_row(
+        "SELECT body FROM task_parameter_versions WHERE task=?1 AND version=?2",
+        params![FOLLOW, version], |r| r.get(0),
+    )?;
+    decode_follow(&body)
+}
+
+fn decode_follow(body: &str) -> rusqlite::Result<Follow> {
+    let value: Follow = serde_json::from_str(body).map_err(|error|
+        rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,Box::new(error)))?;
+    if !value.valid() {
+        return Err(rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData,"已保存的关注运行参数无效"))));
+    }
+    Ok(value)
 }
 
 pub(crate) fn freeze_forum_w2(c: &Connection, day: &str) -> Result<()> {
@@ -102,6 +257,27 @@ fn show(c: &Connection, task: &str) -> Result<Value> {
             short_post_budget::Limits::ranges(),
             "next_submit_intent",
             "统筹",
+        )
+    } else if task == crate::writer_intake_gate::TASK {
+        (
+            json!(crate::writer_intake_gate::Config::default()),
+            json!({"min_active_items":[1,40]}),
+            "immediate",
+            "统筹",
+        )
+    } else if task == crate::intake_closeout::TASK {
+        (
+            json!(crate::intake_closeout::Config::default()),
+            json!({"applies_from":"YYYY-MM-DD","known_channels":"通道名数组，空数组=不冻结"}),
+            "immediate",
+            "统筹",
+        )
+    } else if task == FOLLOW {
+        (
+            json!(Follow::default()),
+            Follow::ranges(),
+            "next_follow_batch",
+            "采集",
         )
     } else {
         (
@@ -158,7 +334,10 @@ pub(crate) enum Action {
 }
 
 fn known(task: &str) -> ApiResult<()> {
-    if !matches!(task, FORUM_W2 | short_post_budget::TASK) {
+    if !matches!(
+        task,
+        FORUM_W2 | short_post_budget::TASK | FOLLOW | crate::writer_intake_gate::TASK | crate::intake_closeout::TASK
+    ) {
         return Err(invalid(StatusCode::NOT_FOUND, "该任务尚未接入运行参数"));
     }
     Ok(())
@@ -211,6 +390,7 @@ pub(crate) async fn put(
     {
         return Err(bad());
     }
+    let mut c = connection(&app.db)?;
     let body = if task == short_post_budget::TASK {
         let value: short_post_budget::Limits = input
             .map(serde_json::from_value)
@@ -219,6 +399,47 @@ pub(crate) async fn put(
             .unwrap_or_default();
         if !value.valid() {
             return Err(bad());
+        }
+        serde_json::to_string(&value)
+    } else if task == crate::writer_intake_gate::TASK {
+        let value: crate::writer_intake_gate::Config = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "适用起点须为 YYYY-MM-DD，最少有效选题行数须在 1–40",
+            ));
+        }
+        serde_json::to_string(&value)
+    } else if task == crate::intake_closeout::TASK {
+        let value: crate::intake_closeout::Config = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "适用起点须为 YYYY-MM-DD，通道名非空且不超过 64 字",
+            ));
+        }
+        serde_json::to_string(&value)
+    } else if task == FOLLOW {
+        let keep_pacing=input.as_ref().is_some_and(|raw|raw.get("action_pacing").is_none());
+        let mut value: Follow = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if keep_pacing {
+            value.action_pacing=follow(&c).map_err(anyhow::Error::from)?.1.action_pacing;
+        }
+        if !value.valid() {
+            return Err(invalid(StatusCode::BAD_REQUEST,
+                "关注日额度须在 1–300，小时额度须在 1–12 且不超过日额度；分组人数须在 1–12，等待须在 1–86400 秒，所有范围上下限须有序"));
         }
         serde_json::to_string(&value)
     } else {
@@ -233,11 +454,11 @@ pub(crate) async fn put(
         serde_json::to_string(&value)
     }
     .map_err(anyhow::Error::from)?;
-    let mut c = connection(&app.db)?;
+
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(anyhow::Error::from)?;
-    let prev = current(&tx, &task)?.map(|v| v.0).unwrap_or(0);
+    let prev = current(&tx, &task).map_err(anyhow::Error::from)?.map(|v| v.0).unwrap_or(0);
     if version != prev {
         return Err(invalid(
             StatusCode::CONFLICT,

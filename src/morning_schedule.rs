@@ -224,33 +224,38 @@ pub(crate) fn spawn(
                     let local=chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap());
                     let key=(local.date_naive(),local.time()>=chrono::NaiveTime::from_hms_opt(7,45,0).unwrap());
                     if w1_audit!=Some(key) {
-                        if let Err(e)=crate::morning_w1::record_missed(&app,w1_audit.is_none()) {
+                        if let Err(e)={let _write=app.write_permit();crate::morning_w1::record_missed(&app,w1_audit.is_none())} {
                             eprintln!("W1 离线班次：{e:#}");
                         }
                         w1_audit=Some(key);
                     }
-                    if let Err(err) = crate::task_admin::tick(&app) {
+                    // 每个写 tick 单独过单写闸门：闸门只串行写事务本身，
+                    // tick 之间无嵌套调用，blocking_acquire 不会自死锁。
+                    if let Err(err) = {let _write=app.write_permit();crate::task_admin::tick(&app)} {
                         eprintln!("工作台任务时钟：{err:#}");
                     }
-                    if let Err(err) = crate::x_dispatch::tick(&app) {
+                    if let Err(err) = {let _write=app.write_permit();crate::x_dispatch::tick(&app)} {
                         eprintln!("X 本机排期时钟：{err:#}");
                     }
-                    if let Err(err) = crate::extension_jobs::tick(&app) {
+                    if let Err(err) = {let _write=app.write_permit();crate::extension_jobs::tick(&app)} {
                         eprintln!("扩展短帖过窗结算：{err:#}");
                     }
-                    if let Err(err) = crate::relationship::follow_queue::tick(&app) {
+                    if let Err(err) = {let _write=app.write_permit();crate::relationship::follow_queue::tick(&app)} {
                         eprintln!("关注过窗结算：{err:#}");
                     }
-                    if let Err(err) = crate::morning_w1::tick(&app) {
+                    if let Err(err) = {let _write=app.write_permit();crate::relationship::unfollow_queue::tick(&app)} {
+                        eprintln!("取关过窗结算：{err:#}");
+                    }
+                    if let Err(err) = {let _write=app.write_permit();crate::morning_w1::tick(&app)} {
                         eprintln!("W1 官网来源：{err:#}");
                     }
-                    if let Err(err) = crate::morning_round::native::tick(&app) {
+                    if let Err(err) = {let _write=app.write_permit();crate::morning_round::native::tick(&app)} {
                         eprintln!("论坛/W2 原班：{err:#}");
                     }
-                    if let Err(err)=x_list_inbox.tick(&app){ eprintln!("X 名单原件收件：{err:#}"); }
+                    if let Err(err)={let _write=app.write_permit();x_list_inbox.tick(&app)}{ eprintln!("X 名单原件收件：{err:#}"); }
                 }
                 if morning {
-                    if let Err(err) = tick(&db) {
+                    if let Err(err) = {let _write=app.write_permit();tick(&db)} {
                         eprintln!("晨班时钟：{err:#}");
                     }
                 }
@@ -259,13 +264,13 @@ pub(crate) fn spawn(
                         at.elapsed() >= Duration::from_secs(10)
                     }) {
                         last_relationship = Some(std::time::Instant::now());
-                        if let Err(err) = crate::relationship_schedule::tick(&db, &app.reader, config) {
+                        if let Err(err) = {let _write=app.write_permit();crate::relationship_schedule::tick(&db, &app.reader, config)} {
                             eprintln!("关系日历：{err:#}");
                         }
                     }
                 }
                 if videos {
-                    if let Err(err) = crate::video_metrics::tick(&db) {
+                    if let Err(err) = {let _write=app.write_permit();crate::video_metrics::tick(&db)} {
                         eprintln!("视频归集：{err:#}");
                     }
                 }

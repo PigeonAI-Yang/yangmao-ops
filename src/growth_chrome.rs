@@ -12,7 +12,14 @@ use std::collections::BTreeSet;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Input {
     Status,
-    Next,
+    Next { #[serde(default)] home_refill: bool },
+    HomeClaim { run: i64, #[serde(default)] batch: Option<u64> },
+    HomeReset { run: i64, confirmed: bool, note: String },
+    HomeCheck { run: i64, lease: String, #[serde(default)] batch: Option<u64> },
+    HomeScan { run: i64, lease: String, viewport: u64, roots: Vec<HomeRoot> },
+    HomeFinish { run: i64, lease: String, reason: String, #[serde(default)] batch: Option<u64>,
+        #[serde(default)] stop_evidence: Value, #[serde(default)] request_issues:Vec<Value>,
+        #[serde(default)] opening:Value, #[serde(default)] pacing: Value },
     Authorize {
         source_url: String,
         approval_reference: String,
@@ -40,10 +47,18 @@ pub(super) enum Input {
         lease: String,
         thread: Value,
     },
+    ThreadPreview {
+        id: i64,
+        lease: String,
+        thread: Value,
+    },
     Complete {
         id: i64,
         lease: String,
         profiles: Map<String, Value>,
+        #[serde(default)] pacing: Value,
+        #[serde(default)]
+        request_issues:Vec<Value>,
     },
     ProfileProgress {
         id: i64,
@@ -56,7 +71,21 @@ pub(super) enum Input {
         reason: String,
         #[serde(default)]
         profiles: Map<String, Value>,
+        #[serde(default)] pacing: Value,
+        #[serde(default)]
+        stop_evidence: Value,
+        #[serde(default)]
+        reply_diagnostic: Value,
+        #[serde(default)]
+        request_issues:Vec<Value>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HomeRoot {
+    url: String,
+    text: String,
 }
 
 impl Input {
@@ -73,8 +102,83 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
        id INTEGER PRIMARY KEY, day TEXT NOT NULL, task_run INTEGER NOT NULL, policy_version INTEGER NOT NULL,
        source_id TEXT NOT NULL UNIQUE, source_url TEXT NOT NULL, authorizer TEXT NOT NULL,
        approval_reference TEXT NOT NULL, authorized_at TEXT NOT NULL, phase TEXT NOT NULL,
-       claimed_at TEXT, lease TEXT, thread TEXT, receipt TEXT);")?;
+       claimed_at TEXT, lease TEXT, thread TEXT, receipt TEXT);
+       CREATE TABLE IF NOT EXISTS growth_chrome_home(
+       day TEXT NOT NULL, task_run INTEGER NOT NULL, policy_version INTEGER NOT NULL,
+       phase TEXT NOT NULL, lease TEXT, started_at TEXT NOT NULL, receipt TEXT NOT NULL,
+       PRIMARY KEY(day,task_run));
+       CREATE TABLE IF NOT EXISTS growth_chrome_home_history(
+       day TEXT NOT NULL, task_run INTEGER NOT NULL, batch INTEGER NOT NULL,
+       receipt TEXT NOT NULL, PRIMARY KEY(day,task_run,batch));")?;
+    // 首页派单瞭望台（2a，CEO msg_6eac2f3289c3）：服务端每次评估是否发放
+    // 下一批时都记录结论。拒发不再是静默的 None——原因、细节与下次评估时间
+    // 持久落库，任何角色经状态接口可查。2026-12-07 batch 34 停摆 16 小时无人
+    // 发现的根子就是静默拒单，此表是那条缺口的修复。
+    c.execute_batch("CREATE TABLE IF NOT EXISTS growth_home_dispatch(
+        day TEXT NOT NULL, task_run INTEGER NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL,
+        next_eval_at TEXT, evaluated_at TEXT NOT NULL,
+        PRIMARY KEY(day,task_run))")?;
     Ok(())
+}
+
+fn request_pacing(c: &Connection) -> Result<Value> {
+    let (version, settings) = crate::task_parameters::follow(c)?;
+    Ok(json!({
+        "parameter_version": version,
+        "minimum_interval_seconds": settings.request_min_interval_seconds,
+        "jitter_max_seconds": settings.request_jitter_max_seconds,
+        "profile_min_gap_seconds": settings.profile_min_gap_seconds,
+        "hourly_x_request_budget": settings.hourly_x_request_budget
+    }))
+}
+
+// 发布车道避让:发布执行独占受管浏览器标签焦点(2026-12-06 job 93
+// 实证:编辑器就位校验要求标签 active,扫描开新标签抢走焦点即判死)。
+// 在发布单的 due 窗口及执行期,增长车道一律不发新 offer。闸只拦新
+// 派发——在办批次与已领取采样照常收尾,不做不可逆终结;窗口在
+// task_parameters(follow)集中配置,默认 due 前 300 秒至发回结论后
+// 60 秒(回执未落的按死线兜底)。
+fn publish_lane_hold(c: &Connection, now: DateTime<FixedOffset>) -> Result<Option<Value>> {
+    let (_, settings) = crate::task_parameters::follow(c)?;
+    let before = settings.publish_hold_before_seconds.max(0);
+    let after = settings.publish_hold_after_seconds.max(0);
+    if before == 0 && after == 0 {
+        return Ok(None);
+    }
+    let now_utc = now.with_timezone(&Utc).to_rfc3339();
+    // 三种情形都算发布占用窗口:
+    // 1) 排队待执行:due 前 before 秒起开始避让,直到死线;
+    // 2) 意图已提交:发后核验仍在进行,按 after+核验余量继续避让;
+    // 回执落库(receipt 非空)即视为浏览器侧活动结束,自然释放。
+    let verify_margin = after + 120;
+    let hit: Option<(i64, String, Option<String>)> = c.query_row(
+        "SELECT id,state,COALESCE(due_at,intent_at) FROM browser_extension_jobs
+        WHERE purpose='publish' AND receipt IS NULL AND (
+          (intent_at IS NULL AND state IN ('queued','preparing','unknown')
+             AND due_at IS NOT NULL
+             AND datetime(due_at)<=datetime(?1,'+'||?2||' seconds')
+             AND datetime(due_at,'+3600 seconds')>=datetime(?1))
+          OR
+          (intent_at IS NOT NULL AND datetime(intent_at,'+'||?3||' seconds')>=datetime(?1))
+        )
+        ORDER BY due_at LIMIT 1",
+        params![now_utc, before, verify_margin],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+    ).optional()?;
+    let Some((id, state, due)) = hit else { return Ok(None) };
+    let due_ref = due.clone().unwrap_or_else(|| now.to_rfc3339());
+    let due_at = DateTime::parse_from_rfc3339(&due_ref).unwrap_or(now);
+    Ok(Some(json!({
+        "status": "publish_lane_hold",
+        "publish_job": id,
+        "publish_state": state,
+        "publish_due_at": due,
+        "hold_before_seconds": before,
+        "hold_after_seconds": after,
+        "hold_until_at": (due_at.with_timezone(&Utc) + Duration::seconds(3600 + after)).to_rfc3339(),
+        "detail": "发布单窗口内增长车道暂停派发,在办批次不受影响"
+    })))
 }
 
 fn local_now() -> DateTime<FixedOffset> {
@@ -110,10 +214,38 @@ fn read(c: &Connection, day: &str) -> Result<Value> {
         Ok(json!({"id":id,"source_url":url,"phase":phase,"authorized_at":authorized,"claimed_at":claimed,
             "receipt":receipt,"same_round":consumed.map(|(state,assigned)|json!({"state":state,"assigned":assigned}))}))
     }).collect::<Result<Vec<_>>>()?;
+    let home = run.map(|(id,_)| home_row(c,day,id)).transpose()?.flatten();
+    let mut history=Vec::new();
+    if let Some((id,_))=run {
+        let mut q=c.prepare("SELECT batch,receipt FROM growth_chrome_home_history
+            WHERE day=?1 AND task_run=?2 ORDER BY batch DESC LIMIT 12")?;
+        for row in q.query_map(params![day,id],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?)))?{
+            let (batch,raw)=row?;
+            history.push(json!({"batch":batch,"receipt":serde_json::from_str::<Value>(&raw)?}));
+        }
+    }
+    let dispatch=match run {
+        Some((id,_))=>home_dispatch_row(c,day,id)?,
+        None=>None,
+    };
     Ok(
         json!({"status":"chrome_growth","business_day":day,"run_id":run.map(|(id,_)|id),
+        "request_pacing":request_pacing(c)?, "home_discovery":home.map(|(phase,_,_,_,receipt)|json!({"phase":phase,"batch":home_batch(&receipt),"receipt":receipt,"previous_batches":history})),
+        "home_dispatch":dispatch,
         "online_hold":held.and_then(|v|v.get("stop").cloned()),"samples":samples}),
     )
+}
+
+fn home_dispatch_row(c:&Connection,day:&str,run:i64)->Result<Option<Value>>{
+    let row=c.query_row("SELECT outcome,reason,detail,next_eval_at,evaluated_at FROM growth_home_dispatch
+        WHERE day=?1 AND task_run=?2",params![day,run],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).optional()?;
+    row.map(|(outcome,reason,detail,next_eval,evaluated)|{
+        let detail:Value=serde_json::from_str(&detail)?;
+        Ok(json!({"outcome":outcome,"reason":reason,"detail":detail,
+            "next_eval_at":next_eval,"evaluated_at":evaluated}))
+    }).transpose()
 }
 
 fn round(c: &Connection, day: &str) -> Result<Option<(i64, i64)>> {
@@ -152,10 +284,412 @@ fn source_url(url: &str) -> Option<(String, String)> {
     })
 }
 
+const HOME_URL: &str = "https://x.com/home";
+const HOME_ROOT_LIMIT: usize = 9;
+const HOME_VIEWPORT_LIMIT: u64 = 9; // Original 3 batches × 3 feed turns.
+type HomeRow = (String, Option<String>, i64, String, Value);
+
+fn home_row(c: &Connection, day: &str, run: i64) -> Result<Option<HomeRow>> {
+    let row = c.query_row("SELECT phase,lease,policy_version,started_at,receipt FROM growth_chrome_home
+        WHERE day=?1 AND task_run=?2",params![day,run],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get::<_,String>(4)?))).optional()?;
+    row.map(|(phase,lease,version,at,receipt)| Ok((phase,lease,version,at,serde_json::from_str(&receipt)?))).transpose()
+}
+
+fn home_batch(receipt:&Value)->u64{
+    receipt["batch"].as_u64().unwrap_or(1)
+}
+
+fn archived_home(c:&Connection,day:&str,run:i64,batch:u64)->Result<Value>{
+    let raw:String=c.query_row("SELECT receipt FROM growth_chrome_home_history
+        WHERE day=?1 AND task_run=?2 AND batch=?3",params![day,run,batch],|r|r.get(0))
+        .optional()?.context("没有该首页批次的原回执")?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn cleared_home_stop(c:&Connection,day:&str,run:i64,receipt:&Value)->Result<Option<i64>>{
+    if receipt["source"]!=HOME_URL{return Ok(None);}
+    let reason=receipt["reason"].as_str().unwrap_or("");
+    let explicit=receipt["stop_id"].as_i64();
+    // Batch 7 predates the direct stop ID in the home receipt.
+    let legacy=explicit.is_none() && day=="2026-11-30" && run==7 && home_batch(receipt)==7
+        && reason=="rate_limit";
+    let Some(id)=explicit.or_else(||legacy.then_some(4)) else{return Ok(None)};
+    let closed:Option<(String,String,String)>=c.query_row("SELECT s.at,s.evidence,json_extract(n.body,'$.request_category')
+        FROM firefox_effective_stops s JOIN firefox_account_stop_network n ON n.number=s.number
+        WHERE s.number=?1 AND s.account=?2 AND s.scope='x-follow' AND s.task=0
+        AND s.reason=?3 AND s.cleared_at IS NOT NULL AND length(trim(s.review))>0",
+        params![id,crate::relationship::ACCOUNT,reason],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let Some((at,evidence,category))=closed else{return Ok(None)};
+    if legacy{
+        let stopped=DateTime::parse_from_rfc3339(&at)?;
+        let same_time=receipt["finished_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|ended|(ended-stopped).num_milliseconds().abs()<=1000);
+        return Ok((same_time&&evidence=="Chrome 增长首页：rate_limit"&&category=="x_growth_sources").then_some(id));
+    }
+    Ok((category=="x_growth_home").then_some(id))
+}
+
+fn home_end_scope(reason:&str)->Option<&'static str>{
+    Some(match reason {
+        "root_limit"|"viewport_limit"|"feed_end"|"observation_window_elapsed"=>"read",
+        "loading"|"account_unconfirmed"|"page_unconfirmed"|"wrong_page"|"browser_tab_error"=>"page_technical",
+        "wrong_account"|"login"|"challenge"|"forbidden"|"rate_limit"|"account_stop"
+            |"subrequest_limited"|"rate_limit_unconfirmed"=>"access",
+        "round_closed"|"browser_changed"|"profile_reserved"|"original_tab_unconfirmed"=>"dispatch",
+        _=>return None,
+    })
+}
+
+// Badge counts do not own the home timeline. The same classification is
+// used for older receipts that saved the operation but called it unknown.
+// 续批判定是功能本位（站长 2026-12-07 裁定）：只问这个批次的读取动作
+// 本身干成了没有，不看 X 接口名。request_issues 只作日志留痕，不进判定——
+// 枚举接口名永远有漏网之鱼（2026-12-07 batch 34 实证：未豁免名单里的
+// useFetchProductSubscriptionsQuery 429 把整班首页扫描锁死 16 小时，
+// 且服务端没有任何运维恢复路径）。技术死亡（页面加载/解析失败）仍按
+// 可重试续批，真实读取受限由访问停点链路（access_stop）专门表达。
+// 下面这个函数只用于收据留痕的归类标注（把已知的非读取链轮询从 unknown
+// 标成 other_surface，便于排查时区分噪音与信号）；它不参与任何续批或
+// 停点判定，未识别的接口保持 unknown 原样，不影响功能语义。
+fn home_badge_count_issue(issue:&Value)->bool{
+    issue["surface"]=="home" && issue["scope"]=="subrequest" &&
+        matches!(issue["operation"].as_str(),
+            Some("ViewerBadgeCounts") | Some("useFetchProductSubscriptionsQuery")) &&
+        issue["http_status"]==429 &&
+        issue["network"]["request_type"]=="page_api"
+}
+
+fn stopped_home_can_continue(receipt:&Value)->bool{
+    receipt["source"]==HOME_URL
+        && receipt["reason"].as_str().and_then(home_end_scope)==Some("page_technical")
+        && receipt["platform_actions"].as_u64()==Some(0)
+        && receipt["queued_sources"].as_u64()==Some(0)
+        && ["stop_id","stop_evidence","visible_stop_notice"].iter().all(|key|receipt[*key].is_null())
+}
+
+// The terminal receipt can retire an empty, abandoned reader batch.
+// An old tab is never reopened by this transition: Chrome sweeps its own
+// ledger before polling, and a new batch has its own lease and reader key.
+fn abandoned_home_can_continue(receipt:&Value)->bool{
+    receipt["source"]==HOME_URL && receipt["status"]=="stopped"
+        && receipt["reason"]=="original_tab_unconfirmed" && receipt["end_scope"]=="dispatch"
+        && ["platform_actions","viewports","queued_sources"].iter()
+            .all(|key|receipt[*key].as_u64()==Some(0))
+        && ["seen","roots"].iter().all(|key|receipt[*key].as_array().is_some_and(Vec::is_empty))
+        && ["source_ids","consumed_source_ids","opening","request_issues"].iter()
+            .all(|key|receipt[*key].is_null()||receipt[*key].as_array().is_some_and(Vec::is_empty))
+        && ["stop_id","stop_evidence","visible_stop_notice"].iter().all(|key|receipt[*key].is_null())
+}
+
+fn home_opening(raw:&Value)->Vec<Value>{
+    let route=|value:&Value|value.as_str().filter(|v|matches!(*v,
+        "none"|"workbench"|"blank"|"x_home"|"x_login"|"x_challenge"|"x_other"|"browser_error"|"other")).map(str::to_owned);
+    raw.as_array().into_iter().flatten().take(16).filter_map(|event|{
+        let stage=event["stage"].as_str().filter(|s|matches!(*s,
+            "created"|"local_bound"|"navigation_dispatched"|"tab_updated"|"target_committed"
+                |"target_bound"|"probe"|"opening_conflict"|"opening_failed"))?;
+        let ms=event["elapsed_ms"].as_u64().filter(|ms|*ms<=120_000)?;
+        let document=event["document"].as_str().filter(|s|matches!(*s,"none"|"local"|"target"|"changed"));
+        let status=event["status"].as_str().filter(|s|matches!(*s,"loading"|"complete"));
+        Some(json!({"stage":stage,"elapsed_ms":ms,"route":route(&event["route"]),
+            "pending":route(&event["pending"]),"document":document,"status":status}))
+    }).collect()
+}
+
+// 首页派单判定的结构化结论。拒绝发放不再是静默的 None：每次评估都带着
+// 机器可读原因与细节持久落库（growth_home_dispatch），任何角色经状态接口
+// 可查——2026-12-07 batch 34 停摆 16 小时无人发现的根子就是静默拒单。
+enum HomeDecision {
+    Offer(u64),
+    Withheld(&'static str, Value),
+}
+
+fn withheld(reason:&'static str, detail:Value)->Result<Option<HomeDecision>> {
+    Ok(Some(HomeDecision::Withheld(reason, detail)))
+}
+
+// 连续技术死亡（page_technical）退避计数：最新批次必须是技术死亡，
+// 再从档案尾部向前数连续同型死亡的批次数。中途任何一批以正常读取收口
+// 或访问停点结束，连击即断。
+fn technical_streak(c:&Connection,day:&str,run:i64,current:&Value)->Result<u32>{
+    if current["end_scope"].as_str()!=Some("page_technical") {
+        return Ok(0);
+    }
+    let mut streak=1u32;
+    let mut q=c.prepare("SELECT json_extract(receipt,'$.end_scope') FROM growth_chrome_home_history
+        WHERE day=?1 AND task_run=?2 ORDER BY batch DESC LIMIT 32")?;
+    let rows=q.query_map(params![day,run],|r|r.get::<_,Option<String>>(0))?;
+    for row in rows {
+        if row?.as_deref()==Some("page_technical") { streak+=1; } else { break; }
+    }
+    Ok(streak)
+}
+
+fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>,
+    enabled:bool,now:DateTime<FixedOffset>)->Result<Option<HomeDecision>>{
+    use crate::relationship::follow_queue::{discovery_budget_available,next_action_time};
+    // The retired runner pauses before taking another group, including before a refill.
+    if let Some(at)=next_action_time(c)?.filter(|at|*at>now.with_timezone(&Utc)) {
+        return withheld("runner_paused", json!({"resume_at":at.to_rfc3339()}));
+    }
+    let Some((phase,lease,_,_,receipt))=home else {
+        if let Err(e)=home_preflight(c,app,day,run,now) {
+            return withheld("preflight", json!({"detail":e.to_string()}));
+        }
+        let budget=discovery_budget_available(c,&app.reader,now.with_timezone(&Utc))
+            .map_err(|e|anyhow::anyhow!("{}",e.1))?;
+        return Ok(Some(if budget { HomeDecision::Offer(1) }
+            else { HomeDecision::Withheld("discovery_budget", json!({"first_batch":true})) }));
+    };
+    if !enabled {
+        return withheld("refill_disabled", json!({"home_refill":false}));
+    }
+    if let Err(e)=home_preflight(c,app,day,run,now) {
+        return withheld("preflight", json!({"detail":e.to_string()}));
+    }
+    let technical_stop=phase=="stopped"&&stopped_home_can_continue(receipt);
+    let abandoned=phase=="stopped"&&lease.is_none()&&abandoned_home_can_continue(receipt);
+    let stop_cleared=phase=="access_stop"&&cleared_home_stop(c,day,run,receipt)?.is_some();
+    // 显式重置（2b）：操作员确认卡死后退休的批次构成续批前提，
+    // 与技术死亡/弃批同等可续，但重置事实留在收据 reset_* 字段可审计。
+    let operator_reset=phase=="stopped"&&receipt["reason"].as_str()==Some("operator_reset");
+    if phase!="completed"&&!technical_stop&&!abandoned&&!stop_cleared&&!operator_reset {
+        return withheld("phase_blocked", json!({"phase":phase,
+            "reason":receipt["reason"].clone(),"end_scope":receipt["end_scope"].clone(),
+            "batch":home_batch(receipt)}));
+    }
+    let busy:bool=c.query_row("SELECT EXISTS(
+        SELECT 1 FROM growth_chrome_samples WHERE day=?1 AND phase IN ('authorized','thread_pending','profiles_pending')
+        UNION ALL SELECT 1 FROM relationship_follow_queue WHERE day=?1 AND state IN ('queued','leased'))",[day],|r|r.get(0))?;
+    if busy {
+        return withheld("downstream_busy", json!({"batch":home_batch(receipt)}));
+    }
+    let Some(finished)=receipt["finished_at"].as_str() else {
+        return withheld("malformed_receipt", json!({"missing":"finished_at","batch":home_batch(receipt)}));
+    };
+    let last:String=c.query_row("SELECT t FROM (
+        SELECT ?3 AS t UNION ALL
+        SELECT json_extract(receipt,'$.finished_at') FROM growth_chrome_samples WHERE day=?1 AND task_run=?2
+        UNION ALL SELECT finished_at FROM relationship_follow_queue WHERE day=?1
+    ) WHERE julianday(t) IS NOT NULL ORDER BY julianday(t) DESC LIMIT 1",
+        params![day,run,finished],|r|r.get(0))?;
+    let gained_candidate:bool=c.query_row("SELECT EXISTS(
+        SELECT 1 FROM relationship_follow_queue q JOIN relationship_follow_auto a ON a.task=q.task
+        WHERE q.day=?1 AND julianday(q.authorized_at)>=julianday(?2))",
+        params![day,receipt["started_at"].as_str().context("上批首页缺开始时间")?],|r|r.get(0))?;
+    // The 55–90s range belongs to the retired empty hunt, not to writes.
+    // Old receipts are left untouched and use the upper end on this first transition.
+    let base_seconds=if gained_candidate&&!technical_stop {24}else{receipt["empty_discovery_wait_seconds"].as_i64()
+        .filter(|n|crate::task_parameters::Follow::valid_recorded_wait(*n))
+        .unwrap_or(crate::task_parameters::Follow::default().empty_discovery_max_seconds)};
+    // A repeated lost reader must not become a rapid loop opening windows.
+    let base_seconds=if abandoned&&receipt["recovered_abandoned_batch"].as_u64().is_some(){
+        base_seconds.max(600)
+    }else{base_seconds};
+    // 软刹车（CEO msg_6eac2f3289c3 拍板）：连续技术死亡按 2^(N-1) 倍拉长间隔、
+    // technical_retry_max_seconds 封顶——冷却降速不硬撞。间隔写回收据留痕，
+    // 历史收据里的既有值不受影响。
+    let (_,follow_settings)=crate::task_parameters::follow(c)?;
+    let mut seconds=base_seconds;
+    let mut streak=0u32;
+    if technical_stop {
+        streak=technical_streak(c,day,run,receipt)?;
+        // 封顶覆盖所有技术失败，包括首次（CTO 验收退回修正）：
+        // 首次失败受限于 cap，否则 cap<base 时第二次反而比第一次等得短。
+        let cap=follow_settings.technical_retry_max_seconds.max(60);
+        if streak>1 {
+            seconds=seconds.saturating_mul(1i64.checked_shl(streak.min(20)-1).unwrap_or(1<<19));
+        }
+        seconds=seconds.min(cap);
+    }
+    let next_at=DateTime::parse_from_rfc3339(&last)?+Duration::seconds(seconds);
+    if now<next_at&&!operator_reset {
+        return withheld("retry_wait", json!({"wait_seconds":seconds,"base_seconds":base_seconds,
+            "technical_streak":streak,"next_batch_at":next_at.to_rfc3339(),"batch":home_batch(receipt)}));
+    }
+    let budget=discovery_budget_available(c,&app.reader,now.with_timezone(&Utc))
+        .map_err(|e|anyhow::anyhow!("{}",e.1))?;
+    if !budget {
+        return withheld("discovery_budget", json!({"batch":home_batch(receipt)}));
+    }
+    Ok(Some(HomeDecision::Offer(home_batch(receipt)+1)))
+}
+
+// 每次派单评估后持久瞭望台行。同一原因持续时只刷新 evaluated_at（10 分钟
+// 粒度），原因变化立即换行——可查性优先，写放大受控。
+fn record_home_dispatch(c:&Connection,day:&str,run:i64,decision:&HomeDecision,
+    now:DateTime<FixedOffset>)->Result<()>{
+    let (outcome,reason,detail)=match decision {
+        HomeDecision::Offer(batch)=>("offer","",json!({"batch":batch})),
+        HomeDecision::Withheld(reason,detail)=>("withheld",*reason,detail.clone()),
+    };
+    let next_eval=detail["next_batch_at"].as_str().map(str::to_string);
+    let previous:Option<(String,String,String)>=c.query_row(
+        "SELECT outcome,reason,detail FROM growth_home_dispatch WHERE day=?1 AND task_run=?2",
+        params![day,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let stale=previous.as_ref().is_some_and(|(o,r,d)|{
+        *o==outcome && r==reason && d==&detail.to_string()
+    });
+    if stale {
+        // 同因持续：10 分钟粒度刷新评估时间，避免每 30 秒轮询都写库。
+        c.execute("UPDATE growth_home_dispatch SET evaluated_at=?3
+            WHERE day=?1 AND task_run=?2 AND evaluated_at<?4",
+            params![day,run,now.to_rfc3339(),(now-Duration::minutes(10)).to_rfc3339()])?;
+        return Ok(());
+    }
+    c.execute("INSERT INTO growth_home_dispatch VALUES(?1,?2,?3,?4,?5,?6,?7)
+        ON CONFLICT(day,task_run) DO UPDATE SET outcome=?3,reason=?4,detail=?5,next_eval_at=?6,evaluated_at=?7",
+        params![day,run,outcome,reason,detail.to_string(),next_eval,now.to_rfc3339()])?;
+    Ok(())
+}
+
+fn source_used(c: &Connection, post: &str) -> rusqlite::Result<bool> {
+    c.query_row("SELECT EXISTS(SELECT 1 FROM growth_browser_threads WHERE post_id=?1
+        UNION SELECT 1 FROM growth_chrome_samples WHERE source_id=?1
+        UNION SELECT 1 FROM growth_browser_observations WHERE json_extract(body,'$.thread') LIKE '%/status/'||?1
+        UNION SELECT 1 FROM relationship_rounds WHERE json_extract(body,'$.growth_evidence.thread') LIKE '%/status/'||?1)",
+        [post],|r|r.get(0))
+}
+
+fn home_preflight(c: &Connection, app: &App, day: &str, run: i64, now: DateTime<FixedOffset>) -> Result<()> {
+    active(c,day,run)?;
+    ensure!(!app.growth_observer && crate::browser_routing::effective_desktop(c,"x-follow")?.0=="chrome",
+        "本班未交给已配对 Chrome 自动读首页");
+    require_previous_consumed(c,app,day,now,None)?;
+    Ok(())
+}
+
+fn home_check(c: &Connection, app: &App, day: &str, run: i64, now: DateTime<FixedOffset>) -> Result<Option<String>> {
+    if day!=now.date_naive().to_string() || round(c,day)?.map(|r|r.0)!=Some(run) {
+        return Ok(Some("round_closed".into()));
+    }
+    if app.growth_observer || crate::browser_routing::effective_desktop(c,"x-follow")?.0!="chrome" {
+        return Ok(Some("browser_changed".into()));
+    }
+    Ok(guard(c)?.and_then(|v|v["status"].as_str().map(str::to_owned)))
+}
+
+fn growth_stop_network(raw:&Value, reason:&str, now:DateTime<FixedOffset>)->Value{
+    let expected=match reason {"rate_limit"=>429,"forbidden"=>403,"login"=>401,_=>return Value::Null};
+    if raw["http_status"].as_u64()!=Some(expected){return Value::Null;}
+    let net=&raw["network"];
+    let Some(kind)=net["request_type"].as_str().filter(|v|matches!(*v,"document"|"page_api")) else {
+        return Value::Null;
+    };
+    let Some(at)=net["observed_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
+        .filter(|at|*at<=now+Duration::seconds(5)) else {return Value::Null;};
+    let bound=|key:&str|match net[key]["state"].as_str(){
+        Some("not_seen")=>json!({"state":"not_seen"}),
+        Some("unconfirmed")=>json!({"state":"unconfirmed"}),
+        Some("observed")=>match net[key]["time"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
+            .filter(|t|*t>=at&&*t<=at+Duration::days(30)){
+                Some(time)=>json!({"state":"observed","time":time.to_rfc3339()}),
+                None=>json!({"state":"unconfirmed"}),
+            },
+        _=>json!({"state":"not_collected"}),
+    };
+    json!({"http_status":expected,"network":{"observed_at":at.to_rfc3339(),"request_type":kind,
+        "retry_after":bound("retry_after"),"reset":bound("reset")}})
+}
+
+fn visible_stop_notice(raw:&Value)->Option<&str>{
+    raw["visible_notice"].as_str().map(str::trim).filter(|s|!s.is_empty()&&s.chars().count()<=160)
+}
+
+fn stop_scope<'a>(reason:&'a str,raw:&Value,now:DateTime<FixedOffset>)->&'a str{
+    if reason!="rate_limit" || visible_stop_notice(raw).is_some(){return reason;}
+    let evidence=growth_stop_network(raw,reason,now);
+    match evidence["network"]["request_type"].as_str(){
+        Some("document")=>reason,
+        Some("page_api")=>"subrequest_limited",
+        _=>"rate_limit_unconfirmed",
+    }
+}
+
+fn scoped_request_issues(issues:&[Value],legacy:&Value,surface:&str,now:DateTime<FixedOffset>)->Vec<Value>{
+    let mut result=Vec::new();
+    let mut push=|raw:&Value,fallback:&str,from_old_stop:bool|{
+        let evidence=growth_stop_network(raw,"rate_limit",now);
+        if evidence["network"]["request_type"]!="page_api"{return;}
+        let observed_surface=raw["surface"].as_str()
+            .filter(|s|!from_old_stop&&matches!(*s,"home"|"thread"|"profile")).unwrap_or(fallback);
+        let operation=raw["operation"].as_str().filter(|s|!s.is_empty()&&s.len()<=64
+            &&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));
+        let relation=raw["relationship_to_read"].as_str()
+            .filter(|v|!from_old_stop&&operation.is_some()&&matches!(*v,"current_surface"|"other_surface"|"other_feed"))
+            .unwrap_or("unknown");
+        let mut entry=json!({"scope":"subrequest","surface":observed_surface,"operation":operation,
+            "relationship_to_read":relation,"http_status":429,"network":evidence["network"]});
+        if relation=="unknown"&&home_badge_count_issue(&entry) {
+            entry["relationship_to_read"]="other_surface".into();
+        }
+        if !result.contains(&entry){result.push(entry);}
+    };
+    for issue in issues.iter().take(12){push(issue,surface,false);}
+    push(legacy,surface,true);
+    result
+}
+
+fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt: Value,
+    reason: &str, now: DateTime<FixedOffset>, raw: &Value, request_issues:&[Value]) -> Result<Value> {
+    let reason=stop_scope(reason,raw,now);
+    let remote=matches!(reason,"login"|"challenge"|"forbidden"|"rate_limit");
+    let network=growth_stop_network(raw,reason,now);
+    if remote && account_guard(c,"x-follow")?.is_none() {
+        crate::browser_work::record_observed_stop(c,crate::relationship::ACCOUNT,0,reason,"x-follow",
+            "x_growth_home","Chrome 增长首页",&network)?;
+        receipt["stop_id"]=account_guard(c,"x-follow")?.and_then(|g|g["stop"]["id"].as_i64()).into();
+    }
+    if !network.is_null(){receipt["stop_evidence"]=network;}
+    if let Some(notice)=visible_stop_notice(raw){receipt["visible_stop_notice"]=json!(notice);}
+    let issues=scoped_request_issues(request_issues,raw,"home",now);
+    if !issues.is_empty(){receipt["request_issues"]=json!(issues);}
+    let captured=matches!(reason,"root_limit"|"viewport_limit"|"feed_end"|"observation_window_elapsed")
+        || (reason=="subrequest_limited"&&receipt["viewports"].as_u64().is_some_and(|n|n>0));
+    let mut queued=0;
+    let mut source_ids=Vec::new();
+    if captured {
+        for url in receipt["roots"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let (url,post)=source_url(url).context("首页原帖标识无效")?;
+            if source_used(c,&post)?{continue;}
+            queued+=c.execute("INSERT INTO growth_chrome_samples(day,task_run,policy_version,source_id,source_url,
+                authorizer,approval_reference,authorized_at,phase) VALUES(?1,?2,?3,?4,?5,'工作台关注班','原班首页自动发现',?6,'authorized')",
+                params![day,run,version,post,url,now.to_rfc3339()])?;
+            source_ids.push(c.last_insert_rowid());
+        }
+    }
+    if receipt["parameter_version"].is_i64() {
+        receipt["source_ids"]=json!(source_ids);
+        receipt["consumed_source_ids"]=json!([]);
+    }
+    let phase=if remote||reason=="account_stop" {"access_stop"}
+        else if captured {"completed"}
+        else {"stopped"};
+    receipt["status"]=json!(phase);
+    receipt["reason"]=json!(reason);
+    receipt["end_scope"]=json!(home_end_scope(reason));
+    receipt["queued_sources"]=json!(queued);
+    receipt["finished_at"]=json!(now.to_rfc3339());
+    if phase=="completed" || phase=="stopped"&&(stopped_home_can_continue(&receipt)||abandoned_home_can_continue(&receipt)) {
+        // Batches claimed before this release retain the historical default.
+        let settings:crate::task_parameters::Follow=receipt.get("parameters").cloned()
+            .map(serde_json::from_value).transpose()?.unwrap_or_default();
+        let min=settings.empty_discovery_min_seconds;
+        let width=settings.empty_discovery_max_seconds-min+1;
+        let seconds:i64=c.query_row("SELECT ?1 + ((random() % ?2) + ?2) % ?2",
+            params![min,width],|r|r.get(0))?;
+        receipt["empty_discovery_wait_seconds"]=json!(seconds);
+        receipt["empty_discovery_parameter_version"]=json!(receipt["parameter_version"].as_i64().unwrap_or(0));
+    }
+    c.execute("UPDATE growth_chrome_home SET phase=?3,lease=NULL,receipt=?4 WHERE day=?1 AND task_run=?2",
+        params![day,run,phase,receipt.to_string()])?;
+    Ok(receipt)
+}
+
 fn active(c: &Connection, day: &str, run: i64) -> Result<()> {
     ensure!(
         round(c, day)?.map(|r| r.0) == Some(run),
-        "当前不是已运行的原 09:30 关注班，或该班已关闭"
+        "当前业务日关注尚未启动，或该车道已关闭"
     );
     if let Some(stop) = guard(c)? {
         anyhow::bail!(
@@ -171,6 +705,7 @@ fn require_previous_consumed(
     app: &App,
     day: &str,
     now: DateTime<FixedOffset>,
+    next_source: Option<i64>,
 ) -> Result<()> {
     let input = crate::relationship_parity::load_dispatch_capture(&app.reader.join(".scratch"));
     if let Some((sha, raw)) = input.record() {
@@ -189,23 +724,21 @@ fn require_previous_consumed(
             let consumed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds
                 WHERE day=?1 AND kind='follow_candidate' AND json_extract(body,'$.growth_evidence.sha256')=?2)",
                 params![day,sha],|r|r.get(0))?;
-            ensure!(consumed, "前一份本班原件尚未被 09:30 班签收");
+            ensure!(consumed, "前一份原件尚未由本日关注运行入账");
             ensure!(
                 now >= observed + Duration::seconds(24),
                 "还未到前批的接续时间"
             );
-            let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_cases k JOIN role_work w ON w.id=k.task
-                WHERE k.account=?1 AND k.intent='follow_candidate' AND
-                ((w.request_key LIKE 'relationship:follow_candidate:%' AND w.state<>'received')
-                OR (SELECT outcome FROM relationship_observations WHERE task=k.task ORDER BY seq DESC LIMIT 1)='action_unknown'))",
-                [crate::relationship::ACCOUNT],|r|r.get(0))?;
-            ensure!(!open, "前批候选尚未签收或有未决办理，先回原单");
-            if let Some(reason) = crate::relationship_parity::legacy_follow_turn_block(
-                &app.reader.join(".scratch"),
-                now,
-            )? {
-                anyhow::bail!("原关注班接续条件未满足：{reason}");
-            }
+            let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue q
+                JOIN relationship_follow_auto a ON a.task=q.task
+                LEFT JOIN relationship_follow_rank p ON p.task=q.task
+                WHERE q.day=?1 AND q.state IN ('queued','leased')
+                AND NOT EXISTS(SELECT 1 FROM growth_chrome_home h
+                    JOIN json_each(h.receipt,'$.source_ids') member
+                    WHERE h.day=q.day AND h.task_run=p.home_run
+                    AND json_extract(h.receipt,'$.batch')=p.home_batch AND member.value=?2))",
+                params![day,next_source],|r|r.get(0))?;
+            ensure!(!open, "前批关注尚未完成办理");
         }
     } else {
         ensure!(
@@ -232,6 +765,16 @@ fn get(c: &Connection, day: &str, id: i64) -> Result<Job> {
         .optional()?.context("没有由原岗放行的本单采样")
 }
 
+const PROFILE_CHECK_TTL: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
+fn profile_check_cache() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (i64, std::time::Instant)>> {
+    use std::sync::{Mutex,OnceLock};
+    static CACHE:OnceLock<Mutex<std::collections::HashMap<String,(i64,std::time::Instant)>>> = OnceLock::new();
+    let mut cache=CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e|e.into_inner());
+    cache.retain(|_,(_,checked)|checked.elapsed()<PROFILE_CHECK_TTL);
+    cache
+}
+
 fn as_authors(
     c: &Connection,
     app: &App,
@@ -249,6 +792,7 @@ fn as_authors(
     for row in ids.query_map([crate::relationship::ACCOUNT], |r| r.get::<_, String>(0))? {
         skip.insert(row?);
     }
+    skip.extend(profile_check_cache().keys().cloned());
     let mut seen = BTreeSet::new();
     let authors = replies
         .iter()
@@ -264,6 +808,141 @@ fn as_authors(
         .take(3)
         .collect();
     Ok((authors, skip))
+}
+
+fn thread_observation<'a>(job: &Job, thread: &'a Value) -> Result<(&'a str, Vec<Value>)> {
+    ensure!(
+        thread["account"] == crate::relationship::ACCOUNT
+            && thread["sort"] == "latest_confirmed"
+            && thread["url"] == job.url,
+        "缺同账号、精确原帖或可见的最新排序证据"
+    );
+    let topic=thread["text"].as_str().filter(|s| !s.is_empty()&&s.chars().count()<=2000)
+        .context("缺原帖正文")?;
+    let raw=thread["replies"].as_array().context("缺当前可见回复")?;
+    ensure!(raw.len()<=60,"来源回复超出原可见范围");
+    let mut seen=BTreeSet::new();
+    let replies=raw.iter().map(|row| -> Result<Value> {
+        let (url,id)=source_url(row["url"].as_str().unwrap_or_default()).context("回复缺永久链接")?;
+        ensure!(url!=job.url&&seen.insert(id),"回复重复或等于原帖");
+        let text=row["text"].as_str().filter(|s|!s.is_empty()&&s.chars().count()<=2000)
+            .context("缺回复文本")?;
+        let verified=row["verified"].as_bool().context("缺认证观察结果")?;
+        Ok(json!({"url":url,"text":text,"verified":verified}))
+    }).collect::<Result<Vec<_>>>()?;
+    Ok((topic,replies))
+}
+
+fn reply_scan(thread:&Value,replies:usize)->Result<Option<Value>>{
+    let Some(scan)=thread.get("reply_scan") else {return Ok(None)};
+    let screens=scan["viewports"].as_u64().filter(|n|(1..=11).contains(n))
+        .context("缺实际回复屏数")?;
+    let empty=scan["empty_viewports"].as_u64().filter(|n|*n<=screens&&*n<=4)
+        .context("连续空屏数不合范围")?;
+    let reason=scan["reason"].as_str().context("缺回复采样结束理由")?;
+    ensure!(match reason {
+        "authors_ready"=>replies>=3,
+        "reply_limit"=>replies==60,
+        "consecutive_no_new"=>empty==4,
+        "viewport_limit"=>screens==11,
+        "scroll_no_movement"=>{
+            let scroll=&thread["reply_diagnostic"]["last_scroll"];
+            scroll["from"].as_f64().zip(scroll["to"].as_f64())
+                .is_some_and(|(from,to)|(to-from).abs()<1.0)
+        },
+        _=>false,
+    },"回复采样结束理由与本次观察不符");
+    Ok(Some(json!({"viewports":screens,"empty_viewports":empty,"reason":reason})))
+}
+
+fn reply_diagnostic(raw:&Value)->Value{
+    let Some(screens)=raw["viewports"].as_array().filter(|v|v.len()<=11)
+        else {return Value::Null;};
+    let read_count=|v:&Value|v.as_u64().filter(|n|*n<=u32::MAX as u64);
+    let offset=|v:&Value|v.as_f64().filter(|n|n.is_finite()&&n.abs()<=100_000_000.0);
+    let visibility=|v:&Value|v.as_str().filter(|s|matches!(*s,"visible"|"hidden")).map(str::to_owned);
+    let waiting=&raw["first_screen_wait"];
+    let wait_observation=|screen:&Value|{
+        let state=screen["state"].as_str().filter(|s|matches!(*s,"loading"|"not_mounted"|"ready"|"error"))?;
+        Some(json!({"state":state,"root_reply_count":read_count(&screen["root_reply_count"]),
+            "root_reply_label":screen["root_reply_label"].as_str().filter(|s|s.chars().count()<=100),
+            "mounted":read_count(&screen["mounted"]),"scoped_mounted":read_count(&screen["scoped_mounted"]),
+            "parsed":read_count(&screen["parsed"]),"scroll_y":offset(&screen["scroll_y"]),
+            "document_visibility":visibility(&screen["document_visibility"]),
+            "reply_region_busy":screen["reply_region_busy"].as_bool(),
+            "reply_region_error":screen["reply_region_error"].as_bool()}))
+    };
+    let first_screen_wait=wait_observation(&waiting["first"]).zip(wait_observation(&waiting["last"]))
+        .zip(waiting["elapsed_ms"].as_u64().filter(|n|*n<=90_000))
+        .map(|((first,last),elapsed_ms)|json!({"first":first,"last":last,"elapsed_ms":elapsed_ms}));
+    let sort=&raw["sort"];
+    let sort_control=|view:&Value|{
+        let counters=["root_controls","scoped_controls","outside_root_controls","unsupported_root_controls",
+            "unsupported_column_controls","native_triggers","generic_triggers","menus","linked_menus",
+            "choices","direct_choices","selected_latest_choices","active_sort_controls"];
+        let mut clean=Map::new();
+        for k in counters {
+            clean.insert(k.to_owned(),json!(read_count(&view[k])?));
+        }
+        for k in ["trigger_expanded","recency_requested"] {
+            clean.insert(k.to_owned(),json!(view[k].as_bool()));
+        }
+        clean.insert("surface_visibility".to_owned(),json!(visibility(&view["surface_visibility"])));
+        Some(Value::Object(clean))
+    };
+    let sort=sort_control(&sort["first"]).zip(sort_control(&sort["last"])).map(|(first,last)| {
+        let attempts=sort["attempts"].as_array().into_iter().flatten().take(6).filter_map(|a| {
+            let step=a["step"].as_str().filter(|s|matches!(*s,"open"|"latest"))?;
+            let result=a["result"].as_str().filter(|s|matches!(*s,
+                "sort_menu_requested"|"latest_requested"|"loading"|"latest_sort_unconfirmed"|
+                "sort_action_unconfirmed"|"thread"|"thread_unconfirmed"|"wrong_page"|
+                "page_unconfirmed"|"browser_tab_error"|"account_mismatch"|"account_unconfirmed"|
+                "subrequest_limited"|"login"|"challenge"|"forbidden"|"rate_limit"))?;
+            Some(json!({"step":step,"result":result,"same_document":a["same_document"].as_bool()}))
+        }).collect::<Vec<_>>();
+        json!({"first":first,"last":last,"attempts":attempts})
+    });
+    if screens.is_empty()&&first_screen_wait.is_none()&&sort.is_none(){return Value::Null;}
+    let viewports=screens.iter().map(|screen|{
+        let r=&screen["rejected"];
+        json!({"root_reply_count":read_count(&screen["root_reply_count"]),
+            "root_reply_label":screen["root_reply_label"].as_str().filter(|s|s.chars().count()<=100),
+            "scroll_y":offset(&screen["scroll_y"]),
+            "scrollable_ancestor":screen["scrollable_ancestor"].as_bool(),
+            "document_visibility":visibility(&screen["document_visibility"]),
+            "reply_region_busy":screen["reply_region_busy"].as_bool(),
+            "reply_region_error":screen["reply_region_error"].as_bool(),
+            "mounted":read_count(&screen["mounted"]),"rendered":read_count(&screen["rendered"]),
+            "scoped_mounted":read_count(&screen["scoped_mounted"]),
+            "scoped_rendered_in_view":read_count(&screen["scoped_rendered_in_view"]),
+            "parsed":read_count(&screen["parsed"]),
+            "rejected":{"author_header":read_count(&r["author_header"]),"permalink":read_count(&r["permalink"]),
+            "author_identity":read_count(&r["author_identity"]),"reply_text":read_count(&r["reply_text"]),
+            "excluded_context":read_count(&r["excluded_context"])}})
+    }).collect::<Vec<_>>();
+    let displayed=viewports.iter().filter_map(|v|v["root_reply_count"].as_u64()).max()
+        .or_else(||first_screen_wait.as_ref().and_then(|w|w["last"]["root_reply_count"].as_u64()));
+    let end=raw["end_reason"].as_str().filter(|r|
+        matches!(*r,"reply_limit"|"authors_ready"|"consecutive_no_new"|"viewport_limit"|"scroll_no_movement"
+            |"reply_region_error"|"reply_first_screen_timeout"));
+    let scroll=&raw["last_scroll"];
+    let motion=offset(&scroll["from"]).zip(offset(&scroll["to"]))
+        .map(|(from,to)|json!({"from":from,"to":to,"moved":(to-from).abs()>=1.0}));
+    let mut diagnostic=json!({"root_reply_count":displayed,"viewports":viewports,"end_reason":end,"last_scroll":motion});
+    if let Some(wait)=first_screen_wait{diagnostic["first_screen_wait"]=wait;}
+    if let Some(sort)=sort{diagnostic["sort"]=sort;}
+    diagnostic
+}
+
+fn explicit_zero_replies(diagnostic:&Value,scan:Option<&Value>)->bool {
+    let Some(viewports)=diagnostic["viewports"].as_array() else {return false;};
+    diagnostic["root_reply_count"]==0
+        && scan.and_then(|s|s["viewports"].as_u64())==Some(viewports.len() as u64)
+        && viewports.iter().all(|screen|{
+            screen["parsed"]==0 && screen["reply_region_busy"]!=true && screen["reply_region_error"]!=true
+            && ["author_header","permalink","author_identity","reply_text"]
+                .into_iter().all(|key|screen["rejected"][key]==0)
+        })
 }
 
 fn checked_profiles(
@@ -322,13 +1001,14 @@ fn checked_profiles(
             let at=DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
             if at>now || !(15..=20).contains(&id.len())||!id.bytes().all(|n|n.is_ascii_digit())||!seen.insert(id) {return None;}
             let reply=row["reply"].as_bool()?;
+            let repost=row["repost"].as_bool().unwrap_or(false);
             let peer=row["peer"].as_str().filter(|peer|(1..=15).contains(&peer.len())&&
-                peer.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));
-            Some(json!({"id":id,"timestamp":at,"reply":reply&&peer.is_some(),"peer":peer}))
+                peer.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')&&!repost);
+            Some(json!({"id":id,"timestamp":at,"reply":reply&&peer.is_some(),"peer":peer,"repost":repost}))
         }).take(policy.sample_limit).collect::<Vec<_>>();
         let activity_end = profile["activity_end"].as_str().filter(|v| {
             matches!(*v, "sample_limit" | "no_new_posts" | "scroll_limit" | "deadline"
-                | "document_changed" | "interrupted" | "scroll_unconfirmed")
+                | "document_changed" | "interrupted" | "scroll_unconfirmed" | "subrequest_limited")
         });
         checked.insert(
             author,
@@ -380,13 +1060,29 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
     let now = local_now();
     ensure!(
         day == now.date_naive().to_string()
-            || matches!(&input, Input::Check { .. } | Input::Stop { .. }),
+            || matches!(&input, Input::Check { .. } | Input::Stop { .. }
+                | Input::HomeCheck { .. } | Input::HomeFinish { .. }),
         "只能为当前北京时间业务日采样"
     );
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut profile_checks:Vec<(i64,Vec<String>)>=Vec::new();
     let value = match input {
         Input::Status => unreachable!(),
-        Input::Next => {
+        Input::Next { home_refill } => {
+            if let Some(stop)=guard(&tx)? {
+                return Ok(json!({"status":"growth_dispatch","business_day":day,"home":null,"job":null,"stop":stop}));
+            }
+            if let Some(hold)=publish_lane_hold(&tx,now)? {
+                return Ok(json!({"status":"growth_dispatch","business_day":day,"home":null,"job":null,"hold":hold,"request_pacing":request_pacing(&tx)?}));
+            }
+            let round = round(&tx,day)?;
+            let home = round.map(|(run,_)| run)
+                .map(|run| home_row(&tx,day,run)).transpose()?.flatten();
+            if let Some(((run,_),record))=round.zip(home.as_ref()).filter(|(_,r)|r.0=="observing") {
+                let batch=home_batch(&record.4);
+                let offer=(batch==1||home_refill).then(||json!({"run":run,"batch":batch}));
+                return Ok(json!({"status":"growth_dispatch","business_day":day,"home":offer,"request_pacing":request_pacing(&tx)?}));
+            }
             let pending: Option<(i64, String, i64)> = tx.query_row(
                 "SELECT id,phase,task_run FROM growth_chrome_samples WHERE day=?1
                  AND phase IN ('authorized','thread_pending','profiles_pending')
@@ -396,11 +1092,215 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             let job = match pending {
                 Some((id, phase, run))
                     if phase != "authorized" ||
-                        (round(&tx, day)?.map(|row| row.0) == Some(run) && guard(&tx)?.is_none()) =>
+                        (round.map(|row| row.0) == Some(run) && guard(&tx)?.is_none()
+                            && require_previous_consumed(&tx,app,day,now,Some(id)).is_ok()) =>
                     Some(json!({"id":id,"phase":phase})),
                 _ => None,
             };
-            json!({"status":"growth_dispatch","business_day":day,"job":job})
+            let offer_home=if let Some((run,_))=round.filter(|_|job.is_none()) {
+                match next_home_batch(&tx,app,day,run,home.as_ref(),home_refill,now)? {
+                    Some(decision)=>{
+                        // 扩展每 30 秒轮询一次：同因持续时 record 内部按 10 分钟
+                        // 粒度才刷新，原因变化或发放立即换行，写放大可控。
+                        record_home_dispatch(&tx,day,run,&decision,now)?;
+                        match decision {
+                            HomeDecision::Offer(batch)=>Some(json!({"run":run,"batch":batch})),
+                            HomeDecision::Withheld(..)=>None,
+                        }
+                    }
+                    None=>None,
+                }
+            } else { None };
+            json!({"status":"growth_dispatch","business_day":day,"job":job,"home":offer_home,"request_pacing":request_pacing(&tx)?})
+        }
+        Input::HomeReset { run, confirmed, note } => {
+            // 2b 显式重置（CEO msg_6eac2f3289c3）：卡死批次由人工确认后退休。
+            // 只对真正卡死的行生效——已收口/可续/活停点一律拒绝，活租约未陈旧
+            // 也拒绝；全程留痕在收据 reset_* 字段，绝不改写历史批次记录。
+            ensure!(confirmed, "显式重置必须 confirmed=true");
+            ensure!(!note.trim().is_empty(), "显式重置必须给注记");
+            ensure!(note.trim().chars().count() <= 500, "注记过长");
+            if let Some(stop) = guard(&tx)? {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"live_account_stop","stop":stop}));
+            }
+            let Some((phase,lease,_version,at,receipt)) = home_row(&tx,day,run)? else {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused","reason":"no_home_row"}));
+            };
+            let batch_no = home_batch(&receipt);
+            let started = DateTime::parse_from_rfc3339(at.as_str())?;
+            let fresh_lease = lease.is_some() && now - started < Duration::minutes(30);
+            let continued = phase=="completed"
+                || phase=="stopped" && (stopped_home_can_continue(&receipt) || abandoned_home_can_continue(&receipt)
+                    || receipt["reason"].as_str()==Some("operator_reset"));
+            let stop_cleared_now = phase=="access_stop" && cleared_home_stop(&tx,day,run,&receipt)?.is_some();
+            if continued || stop_cleared_now {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"reset_unneeded","phase":phase,"batch":batch_no,
+                    "detail":"批次已收口或可续，正常派发链会处理"}));
+            }
+            if phase=="access_stop" {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"live_stop_requires_review","batch":batch_no,
+                    "detail":"访问停点须走停点审查解除，不由重置绕过"}));
+            }
+            // wrong_account/login/challenge/rate_limit 等 access 终态是平台或账号层面的
+            // 真实受限信号（CTO msg_b17785ac91d3 退回修正）：重置它等于绕过停点审查
+            // 直接续扫，绝不放行；解除须走停点链路的既有审查。
+            if phase=="stopped" && (receipt["end_scope"].as_str()==Some("access")
+                || matches!(receipt["reason"].as_str(),Some("wrong_account"|"login"|"challenge"
+                    |"forbidden"|"rate_limit"|"account_stop"|"subrequest_limited"|"rate_limit_unconfirmed"))) {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"access_scope_requires_review","batch":batch_no,
+                    "receipt_reason":receipt["reason"].clone(),
+                    "detail":"access 类终态是访问受限证据，须走停点审查，不由重置绕过"}));
+            }
+            // 其余终态批次（page_technical 已由上面的可续检查拦住并拒为 reset_unneeded，
+            // round_closed/browser_changed 等是到期收口而非卡死）：批次本身已经结束，
+            // 没有在办工作被卡住，重置无事可救。重置只对仍在在办相位（observing）
+            // 且租约已过期/未领的真卡死批次生效。
+            if phase=="stopped" || phase=="completed" {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"terminal_not_resettable","phase":phase,"batch":batch_no,
+                    "receipt_reason":receipt["reason"].clone(),"end_scope":receipt["end_scope"].clone(),
+                    "detail":"批次已终态收口，没有在办工作被卡；正常派发链与停点审查各就其位"}));
+            }
+            // 未识别相位一律拒写（CTO rev2 复核补口）：正式路径只产生 observing/completed/
+            // stopped/access_stop 四种相位。出现任何其他值说明行来自非正式路径或数据异常，
+            // 重置这种行既无运维意义也可能掩盖数据问题——明确拒绝，不写行、不归档。
+            if phase!="observing" {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"unknown_phase","phase":phase,"batch":batch_no,
+                    "detail":"非正式路径相位，重置不予处理；行与归档保持原样"}));
+            }
+            if fresh_lease {
+                return Ok(json!({"status":"growth_dispatch","dispatch":"reset_refused",
+                    "reason":"lease_still_fresh","batch":batch_no,"started_at":at,
+                    "detail":"在办租约未满 30 分钟，先等自然收尾或过期"}));
+            }
+            // 退休当前行：归档只走领取时的既有路径一次落档（day+run+batch 主键唯一）。
+            // 原收据原文内嵌进重置收据的 reset_original_receipt，随之一并归档——
+            // 批次被卡时的完整现场与重置审计在同一档案行里可查，且不产生重复主键。
+            let mut next_receipt = receipt.clone();
+            next_receipt["reset_original_receipt"] = receipt.clone();
+            next_receipt["status"] = json!("stopped");
+            next_receipt["reason"] = json!("operator_reset");
+            next_receipt["end_scope"] = json!("operator_reset");
+            next_receipt["finished_at"] = json!(now.to_rfc3339());
+            next_receipt["reset_actor"] = json!(actor);
+            next_receipt["reset_note"] = json!(note.trim());
+            next_receipt["reset_at"] = json!(now.to_rfc3339());
+            next_receipt["reset_previous"] = json!({"phase":phase,"lease_present":lease.is_some(),
+                "reason":receipt["reason"],"end_scope":receipt["end_scope"]});
+            tx.execute("UPDATE growth_chrome_home SET phase='stopped',lease=NULL,receipt=?3 WHERE day=?1 AND task_run=?2",
+                params![day,run,next_receipt.to_string()])?;
+            json!({"status":"home_reset","batch":batch_no,"run":run,
+                "previous_phase":phase,"reset_at":now.to_rfc3339()})
+        }
+        Input::HomeClaim { run, batch } => {
+            let prior=home_row(&tx,day,run)?;
+            let requested=batch.unwrap_or(1);
+            let existing=prior.as_ref().filter(|r|home_batch(&r.4)==requested);
+            // 陈旧 offer 竞态闸:派发端已停发后,扩展仍可能拿着窗口前
+            // 领到的 offer 来认领;新领取一律在发布避让窗内拒绝。
+            // 已存在的在办批次(重入/恢复)不在此限,照常继续。
+            if existing.is_none() {
+                if let Some(hold)=publish_lane_hold(&tx,now)? {
+                    return Ok(json!({"status":"publish_lane_hold","dispatch":"hold","hold":hold}));
+                }
+            }
+            if let Some((phase,_,version,at,receipt))=existing {
+                if phase=="observing" && now-DateTime::parse_from_rfc3339(at)?>=Duration::minutes(2) {
+                    home_terminal(&tx,day,run,*version,receipt.clone(),"original_tab_unconfirmed",now,&Value::Null,&[])?
+                } else { json!({"status":phase,"dispatch":"already_claimed"}) }
+            } else {
+                ensure!(matches!(next_home_batch(&tx,app,day,run,prior.as_ref(),batch.is_some(),now)?,
+                        Some(HomeDecision::Offer(b)) if b==requested),
+                    "还不能领取该首页批次；原批次或原班条件已变");
+                let version=crate::growth_policy::active(&tx)?.0;
+                let (parameter_version,parameters)=crate::task_parameters::follow(&tx)?;
+                let in_flight: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM growth_chrome_samples
+                    WHERE day=?1 AND phase IN ('thread_pending','profiles_pending'))",[day],|r|r.get(0))?;
+                ensure!(!in_flight,"原班已有在办原帖");
+                let mut recovered_stop=None;
+                let mut recovered_abandoned=None;
+                if let Some((phase,lease,_,_,receipt))=prior {
+                    if phase=="stopped"&&lease.is_none()&&abandoned_home_can_continue(&receipt) {
+                        recovered_abandoned=Some(home_batch(&receipt));
+                    }
+                    if phase=="access_stop" { recovered_stop=cleared_home_stop(&tx,day,run,&receipt)?; }
+                    tx.execute("INSERT INTO growth_chrome_home_history VALUES(?1,?2,?3,?4)",
+                        params![day,run,home_batch(&receipt),receipt.to_string()])?;
+                }
+                let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0))?;
+                let mut receipt=json!({"status":"observing","business_day":day,"parent_run":run,"policy_version":version,
+                    "batch":requested,"source":HOME_URL,"started_at":now.to_rfc3339(),"viewports":0,"seen":[],"roots":[],
+                    "platform_actions":0,"resumed_after_stop":recovered_stop,
+                    "parameter_version":parameter_version,"parameters":parameters});
+                if let Some(old)=recovered_abandoned{receipt["recovered_abandoned_batch"]=json!(old);}
+                tx.execute("INSERT INTO growth_chrome_home VALUES(?1,?2,?3,'observing',?4,?5,?6)
+                    ON CONFLICT(day,task_run) DO UPDATE SET policy_version=excluded.policy_version,phase=excluded.phase,
+                    lease=excluded.lease,started_at=excluded.started_at,receipt=excluded.receipt",
+                    params![day,run,version,lease,now.to_rfc3339(),receipt.to_string()])?;
+                json!({"status":"home_claimed","lease":lease,"run":run,"batch":requested,"account":crate::relationship::ACCOUNT,"source_url":HOME_URL})
+            }
+        }
+        Input::HomeCheck { run, lease, batch } => {
+            let (phase,saved,_,_,receipt)=home_row(&tx,day,run)?.context("没有原班首页观察")?;
+            let requested=batch.unwrap_or(1);
+            if requested!=home_batch(&receipt){
+                let receipt=archived_home(&tx,day,run,requested)?;
+                return Ok(json!({"status":receipt["status"],"dispatch":"terminal","receipt":receipt}));
+            }
+            if phase=="observing" {
+                ensure!(saved.as_deref()==Some(&lease),"不是本班首页领取");
+                json!({"status":phase,"dispatch":home_check(&tx,app,day,run,now)?,"receipt":receipt})
+            } else { json!({"status":phase,"dispatch":"terminal","receipt":receipt}) }
+        }
+        Input::HomeScan { run, lease, viewport, roots } => {
+            let (phase,saved,version,_,mut receipt)=home_row(&tx,day,run)?.context("没有原班首页观察")?;
+            ensure!(phase=="observing"&&saved.as_deref()==Some(&lease),"不是本班首页领取");
+            ensure!(home_check(&tx,app,day,run,now)?.is_none(),"本班首页观察已暂停");
+            let read=receipt["viewports"].as_u64().unwrap_or(0);
+            if viewport>read {
+                ensure!(viewport==read+1&&viewport<=HOME_VIEWPORT_LIMIT&&roots.len()<=60,"超出原班可见首页观察范围");
+                let policy=crate::growth_policy::at_version(&tx,version)?;
+                let mut seen=receipt["seen"].as_array().cloned().unwrap_or_default();
+                let mut accepted=receipt["roots"].as_array().cloned().unwrap_or_default();
+                for root in roots {
+                    let Some((url,post))=source_url(&root.url) else { continue };
+                    let id=json!(post);
+                    if seen.contains(&id){continue;}
+                    seen.push(id);
+                    let body=root.text.trim();
+                    if accepted.len()<HOME_ROOT_LIMIT && !url.starts_with("https://x.com/ymtuanlive/")
+                        && !body.is_empty() && body.chars().count()<=2000
+                        && policy.matches_topic(body) && !source_used(&tx,&post)? {
+                        accepted.push(json!(url));
+                    }
+                }
+                receipt["viewports"]=json!(viewport);
+                receipt["seen"]=json!(seen);
+                receipt["roots"]=json!(accepted);
+                tx.execute("UPDATE growth_chrome_home SET receipt=?3 WHERE day=?1 AND task_run=?2",
+                    params![day,run,receipt.to_string()])?;
+            }
+            json!({"status":"observing","viewports":receipt["viewports"],"matching_sources":receipt["roots"].as_array().map_or(0,Vec::len)})
+        }
+        Input::HomeFinish { run, lease, reason, batch, stop_evidence, request_issues, opening, pacing } => {
+            let (phase,saved,version,_,mut receipt)=home_row(&tx,day,run)?.context("没有原班首页观察")?;
+            let requested=batch.unwrap_or(1);
+            if requested!=home_batch(&receipt){return archived_home(&tx,day,run,requested);}
+            if phase!="observing" { return Ok(receipt); }
+            ensure!(saved.as_deref()==Some(&lease),"不是本班首页领取");
+            ensure!(home_end_scope(&reason).is_some(),"首页观察结束原因无效");
+            receipt["request_pacing"]=pacing;
+            let opening=home_opening(&opening);
+            if !opening.is_empty(){receipt["opening"]=json!(opening);}
+            let blocked=home_check(&tx,app,day,run,now)?;
+            let reason=if matches!(reason.as_str(),"login"|"challenge"|"forbidden"|"rate_limit"){reason}
+                else {blocked.unwrap_or(reason)};
+            home_terminal(&tx,day,run,version,receipt,&reason,now,&stop_evidence,&request_issues)?
         }
 
         Input::Authorize {
@@ -415,16 +1315,14 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 "请记明这条原帖的来源或放行依据"
             );
             let (run, version) =
-                round(&tx, day)?.context("今天的 09:30 关注班尚未运行，或该班已关闭")?;
+                round(&tx, day)?.context("当前业务日关注尚未启动，或该车道已关闭")?;
             active(&tx, day, run)?;
-            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM growth_browser_threads WHERE post_id=?1
-                UNION SELECT 1 FROM growth_chrome_samples WHERE source_id=?1
-                UNION SELECT 1 FROM relationship_rounds WHERE json_extract(body,'$.growth_evidence.thread') LIKE '%/status/'||?1)",
-                [&post],|r|r.get(0))?;
-            ensure!(!exists, "同一原帖已有采样或已领取，不再重开");
+            ensure!(!source_used(&tx,&post)?, "同一原帖已有采样或已领取，不再重开");
+            let (parameter_version,_)=crate::task_parameters::follow(&tx)?;
             tx.execute("INSERT INTO growth_chrome_samples(day,task_run,policy_version,source_id,source_url,
-                authorizer,approval_reference,authorized_at,phase) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'authorized')",
-                params![day,run,version,post,url,actor,note,now.to_rfc3339()])?;
+                authorizer,approval_reference,authorized_at,phase,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'authorized',?9)",
+                params![day,run,version,post,url,actor,note,now.to_rfc3339(),
+                    json!({"parameter_version":parameter_version}).to_string()])?;
             json!({"status":"authorized","id":tx.last_insert_rowid(),"source_url":url,"run":run})
         }
         Input::Close { id } => {
@@ -452,8 +1350,13 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             if job.phase != "authorized" {
                 return Ok(json!({"status":"observation_already_claimed","phase":job.phase}));
             }
+            // 与首页批次同理:发布避让窗内不放新的采样领取(采样领取
+            // 会激活新标签,是抢焦点的直接来源)。
+            if let Some(hold)=publish_lane_hold(&tx,now)? {
+                return Ok(json!({"status":"publish_lane_hold","dispatch":"hold","hold":hold}));
+            }
             active(&tx, day, job.run)?;
-            require_previous_consumed(&tx, app, day, now)?;
+            require_previous_consumed(&tx, app, day, now,Some(id))?;
             let in_flight: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM growth_chrome_samples
                  WHERE day=?1 AND phase IN ('thread_pending','profiles_pending'))",
@@ -538,6 +1441,16 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 params![id,receipt.to_string()])?;
             receipt
         }
+        Input::ThreadPreview { id, lease, thread } => {
+            let job=get(&tx,day,id)?;
+            ensure!(job.lease.as_deref()==Some(&lease)&&job.phase=="thread_pending","原帖采样阶段已变化");
+            active(&tx,day,job.run)?;
+            let (topic,replies)=thread_observation(&job,&thread)?;
+            let policy=crate::growth_policy::at_version(&tx,job.version)?;
+            ensure!(policy.matches_topic(topic),"原帖正文未通过本班 AI 话题规则");
+            let (authors,_)=as_authors(&tx,app,topic,&replies,job.version,now)?;
+            json!({"status":"thread_pending","authors_ready":authors.len()==3})
+        }
         Input::Thread { id, lease, thread } => {
             let job = get(&tx, day, id)?;
             ensure!(
@@ -545,39 +1458,26 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 "原帖采样阶段已变化"
             );
             active(&tx, day, job.run)?;
-            ensure!(
-                thread["account"] == crate::relationship::ACCOUNT
-                    && thread["sort"] == "latest_confirmed"
-                    && thread["url"] == job.url,
-                "缺同账号、精确原帖或可见的最新排序证据"
-            );
-            let topic = thread["text"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.chars().count() <= 2000)
-                .context("缺原帖正文")?;
+            let (topic,replies)=thread_observation(&job,&thread)?;
             let policy = crate::growth_policy::at_version(&tx, job.version)?;
             ensure!(policy.matches_topic(topic), "原帖正文未通过本班 AI 话题规则");
-            let raw = thread["replies"].as_array().context("缺当前可见回复")?;
-            ensure!(raw.len() <= 60, "来源回复超出原可见范围");
-            let mut seen = BTreeSet::new();
-            let replies = raw
-                .iter()
-                .map(|r| -> Result<Value> {
-                    let (url, id) = source_url(r["url"].as_str().unwrap_or_default())
-                        .context("回复缺永久链接")?;
-                    ensure!(url != job.url && seen.insert(id), "回复重复或等于原帖");
-                    let text = r["text"]
-                        .as_str()
-                        .filter(|s| !s.is_empty() && s.chars().count() <= 2000)
-                        .context("缺回复文本")?;
-                    let verified = r["verified"].as_bool().context("缺认证观察结果")?;
-                    Ok(json!({"url":url,"text":text,"verified":verified}))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let scan=reply_scan(&thread,replies.len())?;
+            let diagnostic=reply_diagnostic(&thread["reply_diagnostic"]);
+            if replies.is_empty()&&!explicit_zero_replies(&diagnostic,scan.as_ref()){
+                let receipt=json!({"status":"stopped","reason":"replies_unconfirmed","thread":job.url,
+                    "parent_run":job.run,"reply_scan":scan,"reply_diagnostic":diagnostic,
+                    "reply_coverage":"unconfirmed","finished_at":now.to_rfc3339(),"platform_actions":0});
+                tx.execute("UPDATE growth_chrome_samples SET phase='stopped',receipt=?2,lease=NULL WHERE id=?1",
+                    params![id,receipt.to_string()])?;
+                tx.commit()?;
+                return Ok(receipt);
+            }
             let (authors, skip) = as_authors(&tx, app, topic, &replies, job.version, now)?;
-            let saved = json!({"url":job.url,"text":topic,"sort":"latest_confirmed","replies":replies,
+            let mut saved = json!({"url":job.url,"text":topic,"sort":"latest_confirmed","replies":replies,
                 "unverified_reply_context":thread["context_unconfirmed"].as_u64().unwrap_or(0),
+                "reply_diagnostic":diagnostic,"reply_coverage":if replies.is_empty(){"explicit_zero"}else{"sampled"},
                 "authors":authors,"exclusions":skip,"observed_at":now.to_rfc3339()});
+            if let Some(scan)=scan {saved["reply_scan"]=scan;}
             tx.execute(
                 "UPDATE growth_chrome_samples SET phase='profiles_pending',thread=?2 WHERE id=?1",
                 params![id, saved.to_string()],
@@ -591,7 +1491,9 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             let mut thread: Value =
                 serde_json::from_str(job.thread.as_deref().context("缺本单已核原帖")?)?;
             let mut recorded = recorded_profiles(&thread);
-            merge_profiles(&mut recorded, checked_profiles(&tx, &thread, job.version, profiles, now)?);
+            let incoming=checked_profiles(&tx,&thread,job.version,profiles,now)?;
+            profile_checks.push((id,incoming.keys().cloned().collect()));
+            merge_profiles(&mut recorded,incoming);
             thread["recorded_profiles"] = json!(recorded);
             tx.execute("UPDATE growth_chrome_samples SET thread=?2 WHERE id=?1",params![id,thread.to_string()])?;
             json!({"status":"profiles_pending","recorded_profiles":recorded})
@@ -600,6 +1502,7 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             id,
             lease,
             profiles,
+            pacing, request_issues,
         } => {
             let job = get(&tx, day, id)?;
             ensure!(
@@ -607,23 +1510,42 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 "原采样已结束或不是采样资料阶段"
             );
             active(&tx, day, job.run)?;
-            require_previous_consumed(&tx, app, day, now)?;
+            require_previous_consumed(&tx, app, day, now,Some(id))?;
             let thread: Value =
                 serde_json::from_str(job.thread.as_deref().context("缺本单已核原帖")?)?;
             let mut checked = recorded_profiles(&thread);
-            merge_profiles(&mut checked, checked_profiles(&tx, &thread, job.version, profiles, now)?);
+            let incoming=checked_profiles(&tx,&thread,job.version,profiles,now)?;
+            profile_checks.push((id,incoming.keys().cloned().collect()));
+            merge_profiles(&mut checked,incoming);
             let report = profile_report(&thread, &checked,
                 crate::growth_policy::at_version(&tx, job.version)?.min_samples);
             let captured = json!({"schema":"yangmao.growth.visible.v1","account":crate::relationship::ACCOUNT,
                 "observed_at":now.to_rfc3339(),"thread":{"url":job.url,"text":thread["text"],"sort":"latest_confirmed"},
                 "replies":thread["replies"],"profiles":checked,"batch_skip":{"queue_items":thread["exclusions"]},
-                "coverage":"bounded_visible_batch"});
+                "coverage":"bounded_visible_batch","follow_mode":"automatic_uid_policy"});
             let sha = persist(&tx, &app.reader, &captured)?;
-            let receipt = json!({"status":"captured","source":"workbench_chrome","parent_run":job.run,
+            let mut receipt = json!({"status":"captured","source":"workbench_chrome","parent_run":job.run,
                 "policy_version":job.version,"thread":job.url,"sha256":sha,"finished_at":now.to_rfc3339(),
                 "reply_count":thread["replies"].as_array().map_or(0,Vec::len),
                 "unverified_reply_context":thread["unverified_reply_context"],
-                "profile_count":report["read"],"profile_report":report,"business_day":day,"platform_actions":0});
+                "request_pacing":pacing, "profile_count":report["read"],"profile_report":report,"business_day":day,"platform_actions":0,
+                "follow_mode":"automatic_uid_policy","reply_scan":thread["reply_scan"],
+                "reply_diagnostic":thread["reply_diagnostic"],"reply_coverage":thread["reply_coverage"]});
+            let source_parameter:Option<i64>=tx.query_row("SELECT json_extract(receipt,'$.parameter_version')
+                FROM growth_chrome_samples WHERE id=?1",[id],|r|r.get(0))?;
+            if let Some(version)=source_parameter {
+                receipt["parameter_version"]=json!(version);
+            }
+            if let Some((_,_,_,_,home))=home_row(&tx,day,job.run)? {
+                // The same home record remains current until its original sources finish.
+                if home["source_ids"].as_array().is_some_and(|ids| ids.iter().any(|x|x.as_i64()==Some(id))) {
+                    receipt["parameter_version"]=home["parameter_version"].clone();
+                    receipt["home_batch"]=home["batch"].clone();
+                    receipt["source_sample"]=json!(id);
+                }
+            }
+            let issues=scoped_request_issues(&request_issues,&Value::Null,"profile",now);
+            if !issues.is_empty(){receipt["request_issues"]=json!(issues);}
             tx.execute("UPDATE growth_chrome_samples SET phase='captured',receipt=?2,lease=NULL WHERE id=?1",params![id,receipt.to_string()])?;
             tx.execute(
                 "INSERT INTO growth_browser_batches VALUES(?1,?2,?3,?4,?4,?5)",
@@ -637,46 +1559,55 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             )?;
             receipt
         }
-        Input::Stop { id, lease, reason, profiles } => {
+        Input::Stop { id, lease, reason, profiles, pacing, stop_evidence, reply_diagnostic: raw_diagnostic,request_issues } => {
             let job = get(&tx, day, id)?;
             ensure!(
                 job.lease.as_deref() == Some(&lease)
                     && matches!(job.phase.as_str(), "thread_pending" | "profiles_pending"),
                 "没有可结束的同一采样"
             );
+            let reason=stop_scope(&reason,&stop_evidence,now);
             let remote = matches!(
-                reason.as_str(),
+                reason,
                 "login" | "challenge" | "forbidden" | "rate_limit"
             );
             ensure!(
                 remote
                     || matches!(
-                        reason.as_str(),
+                        reason,
                         "wrong_page" | "wrong_account" | "topic_unconfirmed" | "operator_cancelled"
                             | "latest_sort_unconfirmed" | "thread_not_ready" | "browser_tab_error"
                             | "account_unconfirmed" | "page_unconfirmed" | "thread_unconfirmed"
-                            | "loading"
+                            | "loading" | "replies_unconfirmed" | "subrequest_limited" | "rate_limit_unconfirmed"
                             | "original_tab_unconfirmed" | "round_closed" | "existing_access_stop"
                     ),
                 "不识别的结束原因"
             );
+            let network=growth_stop_network(&stop_evidence,reason,now);
             if remote && account_guard(&tx, "x-follow")?.is_none() {
+                let category=match stop_evidence["surface"].as_str(){
+                    Some("profile")=>"x_growth_profile",Some("thread")=>"x_growth_thread",
+                    _ if job.phase=="profiles_pending"=>"x_growth_profile",
+                    _=>"x_growth_thread",
+                };
                 crate::browser_work::record_observed_stop(
                     &tx,
                     crate::relationship::ACCOUNT,
                     0,
-                    &reason,
+                    reason,
                     "x-follow",
-                    "x_growth_sources",
+                    category,
                     "Chrome 增长采样",
-                    &Value::Null,
+                    &network,
                 )?;
             }
             let phase = if remote || reason == "existing_access_stop" { "access_stop" } else { "stopped" };
             let thread = job.thread.as_deref().map(serde_json::from_str::<Value>).transpose()?;
             let (partial, report) = if let Some(thread) = thread {
                 let mut checked = recorded_profiles(&thread);
-                merge_profiles(&mut checked, checked_profiles(&tx, &thread, job.version, profiles, now)?);
+                let incoming=checked_profiles(&tx,&thread,job.version,profiles,now)?;
+                profile_checks.push((id,incoming.keys().cloned().collect()));
+                merge_profiles(&mut checked,incoming);
                 let report = profile_report(&thread, &checked,
                     crate::growth_policy::at_version(&tx, job.version)?.min_samples);
                 (json!(checked), report)
@@ -684,9 +1615,15 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 ensure!(profiles.is_empty(), "原帖未核，不能交回资料样本");
                 (Value::Null, Value::Null)
             };
-            let receipt = json!({"status":phase,"reason":reason,"parent_run":job.run,"thread":job.url,
-                "profile_report":report,"partial_profiles":partial,
+            let mut receipt = json!({"status":phase,"reason":reason,"parent_run":job.run,"thread":job.url,
+                "request_pacing":pacing, "profile_report":report,"partial_profiles":partial,
+                "reply_diagnostic":reply_diagnostic(&raw_diagnostic),"stop_evidence":network,
+                "reply_coverage":if reason=="replies_unconfirmed"{Some("unconfirmed")}else{None},
                 "finished_at":now.to_rfc3339(),"platform_actions":0});
+            let surface=if job.phase=="profiles_pending" {"profile"}else{"thread"};
+            let issues=scoped_request_issues(&request_issues,&stop_evidence,surface,now);
+            if !issues.is_empty(){receipt["request_issues"]=json!(issues);}
+            if let Some(notice)=visible_stop_notice(&stop_evidence){receipt["visible_stop_notice"]=json!(notice);}
             tx.execute(
                 "UPDATE growth_chrome_samples SET phase=?2,receipt=?3,lease=NULL WHERE id=?1",
                 params![id, phase, receipt.to_string()],
@@ -694,7 +1631,21 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             receipt
         }
     };
-    tx.commit()?;
+    if profile_checks.is_empty(){
+        tx.commit()?;
+    }else{
+        // A new claim waits for these committed checks before choosing authors.
+        let mut cache=profile_check_cache();
+        tx.commit()?;
+        let at=std::time::Instant::now();
+        for (sample, authors) in profile_checks {
+            for author in authors {
+                if cache.get(&author).is_none_or(|(previous,_)|*previous!=sample) {
+                    cache.insert(author,(sample,at));
+                }
+            }
+        }
+    }
     Ok(value)
 }
 
