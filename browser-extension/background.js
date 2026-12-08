@@ -18,9 +18,15 @@ const PROTOCOL = "account-home-v6";
 const VERSION = chrome.runtime.getManifest().version;
 // 运行时指纹:BUILD_ID 由部署脚本在换装时改写(UTC 时间戳+内容短摘要),
 // worker 每次直发调用自带它,服务端记录最新所见。换装验证只认这个
-// worker 自报值与候选期望值的逐字符相等——MV3 服务工作者对磁盘文件
-// 变更有分钟级缓存滞后,磁盘 SHA 不能证明运行中的是哪份代码。
-// BOOTED_AT 是本次 worker 启动时刻,供区分「同一 id 但换了实例」。
+// worker 自报值与候选期望值的逐字符相等。
+// 换装纪律(2026-12-09 实证立规):Chrome 对未打包扩展的 service worker 按
+// 文件名键控缓存——原地修改 background.js 后重启浏览器,worker 仍旧跑旧
+// 代码(实证:磁盘已是新版、manifest 版本号上报正确,BUILD_ID 恒报旧值,
+// 改名后才生效)。因此每次换装必须连 manifest.json 的 service_worker
+// 文件名戳一起换(如 background-sw-rNN.js),仅改 BUILD_ID 与重启无效。
+// 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
+// 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
+// 供区分「同一 id 但换了实例」。
 const BUILD_ID = "scanpin-20261208T1835Z-r18";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
