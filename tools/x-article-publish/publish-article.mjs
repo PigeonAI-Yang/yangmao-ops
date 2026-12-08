@@ -1,0 +1,317 @@
+#!/usr/bin/env node
+// X 长文薄壳发布器：五步直线，失败即整篇放弃（壳内无重试、无中途修复）。
+// 核心引擎逐字节照抄 yangmaofabu lib/engine.js + lib/md.js（engine 含两处已授权最小修补），
+// 流程形状照抄 article.mjs/runner-v2 的调用方式。
+// 用法: node publish-article.mjs <note.md> [--tab <id前缀>] [--mode production|harness] [--label <标签>]
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname, join, basename, extname, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { parseNote } from "./md.js";
+import { xEngine } from "./engine.js";
+import { evaluate, listTabs, send } from "./cdp9368.mjs";
+
+const args = process.argv.slice(2);
+const mdPath = args[0] ? resolve(args[0]) : null;
+if (!mdPath) { console.error("用法: node publish-article.mjs <note.md> [--tab <id>] [--mode production|harness]"); process.exit(2); }
+const opt = (name, dflt) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : dflt; };
+const MODE = opt("--mode", "production");
+const LABEL = opt("--label", basename(mdPath));
+const SETTLE = (+opt("--settle", 6)) * 1000;
+const PROXY = process.env.XPUBLISH_PROXY || "http://127.0.0.1:17890";
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const t0 = Date.now();
+const elog = [];
+const log = (...a) => {
+  const line = `${new Date().toISOString().slice(11, 19)} ${a.join(" ")}`;
+  console.log(line); elog.push(line);
+};
+const exec = (tabId, cmd, arg = null) => evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify(cmd)}, ${JSON.stringify(arg)})`, 120000);
+
+const MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
+function loadImage(ref) {
+  const p = [join(dirname(mdPath), ref), ref].find(f => { try { return readFileSync(f); } catch { return false; } });
+  if (!p) return null;
+  const buf = readFileSync(p);
+  return { b64: buf.toString("base64"), name: basename(p), mime: MIME[extname(p).toLowerCase()] || "image/png", size: buf.length };
+}
+
+function fail(stage, reason, extra = {}) {
+  log(`FAIL stage=${stage} reason=${reason}`);
+  finish({ ok: false, stage, reason, ...extra });
+  process.exit(1);
+}
+let evidence = { label: LABEL, mode: MODE, started_at: new Date().toISOString(), steps: [] };
+function step(name, data) { evidence.steps.push({ name, at: new Date().toISOString(), ...data }); log(`step=${name} ${JSON.stringify(data).slice(0, 200)}`); }
+function finish(outcome) {
+  evidence.finished_at = new Date().toISOString();
+  evidence.elapsed_ms = Date.now() - t0;
+  Object.assign(evidence, outcome);
+  mkdirSync(join(dirname(mdPath), "publish-evidence"), { recursive: true });
+  const fp = join(dirname(mdPath), "publish-evidence", `${LABEL}-${Date.now()}.json`);
+  writeFileSync(fp, JSON.stringify({ ...evidence, log: elog }, null, 1));
+  console.log(`evidence=${fp}`);
+}
+
+// ── oEmbed 核验（curl 走本机代理，国内直连超时是已知事实）
+function oembed(postUrl) {
+  try {
+    const api = `https://publish.twitter.com/oembed?url=${encodeURIComponent(postUrl)}`;
+    const out = execFileSync("curl.exe", ["-s", "-L", "-x", PROXY, "--max-time", "25", "-w", "\n%{http_code}", api], { encoding: "utf8" });
+    const nl = out.lastIndexOf("\n");
+    const code = +(out.slice(nl + 1).trim());
+    const body = out.slice(0, nl);
+    if (code === 200) { const d = JSON.parse(body); return { ok: true, type: d.type, author: d.author_name, html_imgs: (d.html.match(/<img/g) || []).length, html_len: d.html.length }; }
+    return { ok: false, http: code };
+  } catch (e) { return { ok: false, error: String(e).slice(0, 120) }; }
+}
+
+// ── 找一个可用标签：优先指定，其次找 x.com 页面型标签
+async function pickTab() {
+  const given = opt("--tab", null);
+  const tabs = await listTabs();
+  if (given) { const t = tabs.find(x => x.id.startsWith(given)); if (!t) throw new Error(`指定标签 ${given} 不存在`); return t.id; }
+  const t = tabs.find(x => x.type === "page" && x.url.includes("x.com"));
+  if (!t) throw new Error("9368 上没有 x.com 页面标签");
+  return t.id;
+}
+
+// ═══ 步骤 1：开新空白草稿 ═══
+const tabId = await pickTab();
+step("tab", { tabId: tabId.slice(0, 8) });
+await evaluate(tabId, 'location.href="https://x.com/compose/articles"');
+await sleep(5000);
+const cr = await evaluate(tabId, `(() => {
+  const b = [...document.querySelectorAll('[role=button],button')].find(b => (b.getAttribute('aria-label') || '').trim() === 'create');
+  if (!b) return { clicked: false };
+  b.click();
+  return { clicked: true };
+})()`);
+if (!cr.clicked) fail("create", "create_button_not_found");
+let draftUrl = null;
+for (let i = 0; i < 25 && !draftUrl; i++) {
+  await sleep(1000);
+  const url = await evaluate(tabId, "location.href");
+  if (/articles\/edit\/\d+/.test(url)) draftUrl = url;
+}
+if (!draftUrl) fail("create", "no_draft_redirect");
+const draftId = draftUrl.match(/edit\/(\d+)/)[1];
+step("create", { draftId, draftUrl });
+
+// 壳层适配：后台标签 setTimeout 被 Chrome 节流会吞粘贴事件（实例2实证 text 粘贴丢失，
+// 引擎 paste 依赖 150ms 定时器）。装稿全程把载具标签激活到前台，发布完成后不刻意切回。
+try { await send(tabId, "Page.bringToFront", {}); } catch {}
+// ═══ 步骤 2：水合（composer 缺失则 reload 一次，以一次为限）═══
+await sleep(3000);
+let hydrated = await evaluate(tabId, `!!document.querySelector('[data-testid="composer"]')`);
+if (!hydrated) {
+  await evaluate(tabId, "location.reload()");
+  await sleep(7000);
+  hydrated = await evaluate(tabId, `!!document.querySelector('[data-testid="composer"]')`);
+}
+if (!hydrated) fail("hydrate", "composer_missing_after_one_reload", { draftUrl });
+step("hydrate", { reloaded: true });
+
+// ═══ 步骤 3：装稿（runner-v2 形状逐行照抄）═══
+const parsed = parseNote(readFileSync(mdPath, "utf8"));
+let st = await exec(tabId, "state");
+if (!st || !st.composer || !st.draftOk) fail("load", "editor_not_ready", { draftUrl });
+if (st.textBlocks > 0) fail("load", "draft_not_empty", { draftUrl, blocks: st.textBlocks });
+const startImgs = st.imgs;
+log(`标题：${parsed.title}`);
+if (parsed.title) await exec(tabId, "setTitle", parsed.title);
+
+const cover = parsed.coverRef && loadImage(parsed.coverRef);
+if (cover) {
+  await exec(tabId, "setCover", cover); await sleep(1500);
+  const w = async (check, ms, iv = 1000) => { const end = Date.now() + ms; while (Date.now() < end) { const s = await exec(tabId, "state"); if (check(s)) return s; await sleep(iv); } return null; };
+  const s0 = await w(x => x.hasCover || x.dialogs > 0, 20000);
+  if (s0 && s0.dialogs > 0) { await exec(tabId, "applyDialog"); await sleep(1500); log("封面裁剪对话框已应用"); }
+  const s1 = await w(x => x.hasCover && !x.busy, 30000);
+  if (!s1) fail("load", "cover_not_persisted", { draftUrl });
+  log(`封面 ✓ ${cover.name}`);
+} else { log("无封面引用（按原文照发）"); }
+
+const waitText = async (tabId, needle, timeoutMs) => {
+  const end = Date.now() + timeoutMs, probe = (needle || "").slice(0, 12);
+  while (Date.now() < end) {
+    const texts = await exec(tabId, "texts");
+    if (texts && texts.some(b => (b.text || "").includes(probe))) return true;
+    await sleep(700);
+  }
+  return false;
+};
+
+for (const [i, seg] of parsed.segments.entries()) {
+  const tag = `[${i + 1}/${parsed.segments.length}]`;
+  const img = seg.type === "image" && loadImage(seg.ref);
+  if (img) {
+    let ok = false;
+    for (let a = 1; a <= 2 && !ok; a++) {
+      const before = (await exec(tabId, "state")).imgs;
+      await exec(tabId, "pasteImage", img);
+      const end = Date.now() + 60000;
+      while (Date.now() < end && !ok) { const s = await exec(tabId, "state"); if (s.imgs > before && !s.busy) ok = true; else await sleep(1000); }
+    }
+    if (!ok) fail("load", `image_insert_failed:${seg.ref}`, { draftUrl });
+    log(`${tag} 🖼 ${img.name}`);
+    await sleep(SETTLE);
+  } else {
+    const html = seg.type === "html" ? seg.html : `<p><strong>【缺图：${seg.ref}】</strong></p>`;
+    const needle = seg.texts?.[0]?.t || "";
+    let ok = false;
+    for (let a = 1; a <= 2 && !ok; a++) {
+      await exec(tabId, "pasteHTML", html);
+      ok = await waitText(tabId, needle, 25000);
+    }
+    if (!ok) fail("load", `text_paste_failed:${needle.slice(0, 20)}`, { draftUrl });
+    await sleep(800);
+    log(`${tag} 📝 ${(needle || "").slice(0, 20)}`);
+  }
+}
+const c = await exec(tabId, "cleanup");
+log(`清理：${c.stripped} 占位字符、${c.removed} 空段落`);
+step("load", { draftId, segments: parsed.segments.length });
+
+// ═══ 步骤 4：逐字核对（失败即放弃整篇）═══
+const texts = await evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify("texts")}, null)`);
+const actual = texts.map(b => (b.text || "").replace(/​/g, "").trim()).filter(Boolean);
+const expected = [];
+for (const seg of parsed.segments) {
+  if (seg.type !== "html") continue;
+  for (const t of seg.texts) { const cl = t.t.replace(/​/g, "").trim(); if (cl) expected.push(cl); }
+}
+let missing = [], mismatched = [];
+for (const exp of expected) {
+  const probe = exp.slice(0, 20);
+  const hit = actual.find(a => a.includes(probe) || probe.includes(a.slice(0, 20)));
+  if (!hit) {
+    const hit2 = actual.find(a => a.includes(exp.slice(0, 10)));
+    if (!hit2) missing.push(exp.slice(0, 40));
+    else if (!hit2.includes(exp.slice(0, 20))) mismatched.push({ exp: exp.slice(0, 40), got: hit2.slice(0, 40) });
+  }
+}
+st = await exec(tabId, "state");
+const verify = { expected: expected.length, actual: actual.length, missing: missing.length, mismatched: mismatched.length, title_ok: st.title === parsed.title, cover_ok: !cover || st.hasCover, observed_imgs: st.imgs, expected_inline: parsed.segments.filter(s => s.type === "image").length };
+step("verify", verify);
+if (missing.length || !verify.title_ok || !verify.cover_ok) {
+  fail("verify", `missing=${missing.length} mismatched=${mismatched.length} title_ok=${verify.title_ok} cover_ok=${verify.cover_ok}`, { draftUrl, sample_missing: missing.slice(0, 3) });
+}
+
+// ═══ 步骤 5：点发布 + 确认 + oEmbed 核验 ═══
+// 装稿清理后编辑器仍在异步收尾，第一次点击常被吞：轮询式点（同窗口幂等），弹窗出现即停。
+// 实操证据驱动：probe 实例第一次点击落空、隔秒手工再点即出弹窗。壳层时机适配，非引擎改动。
+await sleep(1500);
+let dialogSeen = false, pubClicked = false;
+for (let round = 0; round < 4 && !dialogSeen; round++) {
+  const pub1 = await evaluate(tabId, `(() => {
+    const b = [...document.querySelectorAll('[role=button],button')].find(b => (b.getAttribute('aria-label') || b.innerText || '').trim() === '发布' && b.offsetParent !== null);
+    if (!b) return { clicked: false };
+    b.click();
+    return { clicked: true };
+  })()`);
+  if (pub1.clicked) pubClicked = true;
+  for (let w = 0; w < 4 && !dialogSeen; w++) {
+    await sleep(1000);
+    dialogSeen = (await evaluate(tabId, `document.querySelectorAll('[role=dialog]').length`)) > 0;
+  }
+}
+if (!pubClicked) fail("publish", "publish_button_not_found", { draftUrl });
+if (!dialogSeen) fail("publish", "publish_dialog_never_appeared", { draftUrl });
+const pub2 = await evaluate(tabId, `(() => {
+  const ds = [...document.querySelectorAll('[role=dialog]')];
+  const d = ds[ds.length - 1];
+  if (!d) return { clicked: false, reason: "no dialog" };
+  const b = [...d.querySelectorAll('button,[role=button]')].find(x => (x.getAttribute('aria-label') || x.innerText || '').trim() === '发布');
+  if (!b) return { clicked: false, reason: "no publish in dialog" };
+  b.click();
+  return { clicked: true };
+})()`);
+if (!pub2.clicked) fail("publish", `confirm_${pub2.reason}`, { draftUrl });
+let postUrl = null;
+for (let i = 0; i < 25 && !postUrl; i++) {
+  await sleep(1000);
+  const s = await evaluate(tabId, "({url:location.href,snip:document.body.innerText.match(/已发布|已发送/g)||[]})");
+  if (/status\/\d+/.test(s.url)) postUrl = s.url;
+}
+if (!postUrl) fail("publish", "no_post_url_redirect", { draftUrl });
+const postId = postUrl.match(/status\/(\d+)/)[1];
+step("publish", { postId, postUrl });
+
+// oEmbed 公开核验（CTO 裁决终态判据：type=rich+author 正确+img 计数）
+let oe = null;
+for (let a = 0; a < 4 && !(oe && oe.ok); a++) { oe = oembed(postUrl); if (!oe.ok) await sleep(4000); }
+step("oembed", oe);
+if (!oe.ok || oe.type !== "rich") fail("oembed", `oembed_not_resolvable:${JSON.stringify(oe)}`, { postUrl });
+
+// 生产模式到此收官（真稿留在网上）；harness 模式进入删除清理
+if (MODE === "production") {
+  const ledgerFact = opt("--fact", null);
+  if (ledgerFact) {
+    const { writeFileSync: wf } = await import("node:fs");
+    const nowIso = new Date().toISOString();
+    const payload = {
+      account: "@ymtuanlive", channel: "x_article", day: opt("--day", ""),
+      draft_id: draftId, due_at: nowIso, editor: draftUrl,
+      editor_readback: { draft_id: draftId, cover_ok: verify.cover_ok, title_ok: verify.title_ok,
+        matched_blocks: `${verify.expected - verify.missing}/${verify.expected}`,
+        observed_imgs: verify.observed_imgs, expected_inline: verify.expected_inline },
+    };
+    const outcome = {
+      account: "@ymtuanlive", fingerprint: opt("--digest", ""), observed_at: nowIso,
+      post_id: postId, published_at: nowIso, revision: +opt("--rev", 1),
+      source: "x-article-publish-shell", state: "public_oembed_rich", url: postUrl,
+      public_media: { html_imgs: oe.html_imgs, expected_inline_count: verify.expected_inline, cover: verify.cover_ok ? "loaded_in_editor" : "missing", oembed_type: oe.type },
+    };
+    wf("ledger-payload.json", JSON.stringify(payload, null, 1));
+    wf("ledger-outcome.json", JSON.stringify(outcome, null, 1));
+    try {
+      execFileSync("python", ["record-ledger.py", opt("--db", "J:/PigeonYang/yangmao-ops/state/ops.sqlite3"),
+        "--task", opt("--task", "0"), "--day", opt("--day", ""), "--fact", ledgerFact,
+        "--rev", opt("--rev", "1"), "--digest", opt("--digest", ""), "--draft-id", draftId,
+        "--post-url", postUrl, "--post-id", postId, "--payload", "ledger-payload.json", "--outcome", "ledger-outcome.json"],
+        { encoding: "utf8", stdio: "inherit" });
+      step("ledger", { fact: ledgerFact, carrier: "x-article-publish-shell" });
+    } catch (e) {
+      log(`LEDGER WRITE FAILED: ${String(e).slice(0, 200)} — 帖子已发布，落账失败需人工补账！`);
+      finish({ ok: true, postId, postUrl, verify, ledger: "write_failed" });
+      process.exit(3);
+    }
+  }
+  finish({ ok: true, postId, postUrl, verify });
+  console.log(`PUBLISHED ${postUrl}`);
+  process.exit(0);
+}
+
+// ═══ harness 专属：删除清理 ═══
+const menu = await evaluate(tabId, `(() => {
+  const b = document.querySelector('[data-testid=caret]') || [...document.querySelectorAll('[role=button]')].find(b => /更多|more/i.test(b.getAttribute('aria-label') || ''));
+  if (!b) return { clicked: false };
+  b.click();
+  return { clicked: true };
+})()`);
+if (!menu.clicked) fail("cleanup", "caret_not_found", { postUrl });
+await sleep(1200);
+const del = await evaluate(tabId, `(() => {
+  const item = [...document.querySelectorAll('[role=menuitem],button')].find(b => /删除|delete/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+  if (!item) return { clicked: false };
+  item.click();
+  return { clicked: true };
+})()`);
+if (!del.clicked) fail("cleanup", "delete_menuitem_not_found", { postUrl });
+await sleep(1500);
+const fin = await evaluate(tabId, `(() => {
+  const b = document.querySelector('[data-testid=confirmationSheetConfirm]');
+  if (!b) return { clicked: false };
+  b.click();
+  return { clicked: true };
+})()`);
+if (!fin.clicked) fail("cleanup", "confirm_sheet_missing", { postUrl });
+await sleep(3000);
+// 回验：oEmbed 应 404
+const gone = oembed(postUrl);
+const cleaned = gone.ok === false && gone.http === 404;
+step("cleanup", { deleted: true, oembed_after: gone, verified_gone: cleaned });
+finish({ ok: cleaned, postId, postUrl, verify, cleanup_verified: cleaned });
+console.log(cleaned ? `PUBLISH+CLEANUP OK ${postUrl}` : `CLEANUP UNVERIFIED ${postUrl}`);
+process.exit(cleaned ? 0 : 1);

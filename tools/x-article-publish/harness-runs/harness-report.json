@@ -1,0 +1,92 @@
+[
+ {
+  "n": 1,
+  "ok": true,
+  "out": "live/status/2130226841688694840\"}\n09:03:49 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:03:57 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h1-1796720637628.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130226841688694840\n",
+  "elapsed_s": 59,
+  "post": "https://x.com/ymtuanlive/status/2130226841688694840",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h1-1796720637628.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 2,
+  "ok": true,
+  "out": "live/status/2130227190457364642\"}\n09:05:11 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:05:19 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h2-1796720719117.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130227190457364642\n",
+  "elapsed_s": 61,
+  "post": "https://x.com/ymtuanlive/status/2130227190457364642",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h2-1796720719117.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 3,
+  "ok": true,
+  "out": "live/status/2130227506670366885\"}\n09:06:27 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:06:35 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h3-1796720795308.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130227506670366885\n",
+  "elapsed_s": 56,
+  "post": "https://x.com/ymtuanlive/status/2130227506670366885",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h3-1796720795308.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 4,
+  "ok": true,
+  "out": "live/status/2130227815299817861\"}\n09:07:40 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:07:47 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h4-1796720867223.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130227815299817861\n",
+  "elapsed_s": 52,
+  "post": "https://x.com/ymtuanlive/status/2130227815299817861",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h4-1796720867223.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 5,
+  "ok": true,
+  "out": "live/status/2130228117968929249\"}\n09:08:51 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:08:59 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h5-1796720939313.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130228117968929249\n",
+  "elapsed_s": 52,
+  "post": "https://x.com/ymtuanlive/status/2130228117968929249",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h5-1796720939313.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 6,
+  "ok": true,
+  "out": "live/status/2130228415676686392\"}\n09:10:03 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:10:10 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h6-1796721010741.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130228415676686392\n",
+  "elapsed_s": 51,
+  "post": "https://x.com/ymtuanlive/status/2130228415676686392",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h6-1796721010741.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 7,
+  "ok": true,
+  "out": "live/status/2130228719163978048\"}\n09:11:15 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:11:23 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h7-1796721083025.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130228719163978048\n",
+  "elapsed_s": 52,
+  "post": "https://x.com/ymtuanlive/status/2130228719163978048",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h7-1796721083025.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 8,
+  "ok": true,
+  "out": "live/status/2130229025587200245\"}\n09:12:28 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:12:35 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h8-1796721155675.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130229025587200245\n",
+  "elapsed_s": 53,
+  "post": "https://x.com/ymtuanlive/status/2130229025587200245",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h8-1796721155675.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 9,
+  "ok": true,
+  "out": "live/status/2130229323248676962\"}\n09:13:41 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:13:49 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h9-1796721229325.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130229323248676962\n",
+  "elapsed_s": 54,
+  "post": "https://x.com/ymtuanlive/status/2130229323248676962",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h9-1796721229325.json",
+  "cleanup_unverified": false
+ },
+ {
+  "n": 10,
+  "ok": true,
+  "out": "ive/status/2130229742234374535\"}\n09:15:20 step=oembed {\"ok\":true,\"type\":\"rich\",\"author\":\"羊毛团 | Dibo\",\"html_imgs\":0,\"html_len\":353}\n09:15:28 step=cleanup {\"deleted\":true,\"oembed_after\":{\"ok\":false,\"http\":404},\"verified_gone\":true}\nevidence=J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h10-1796721328014.json\nPUBLISH+CLEANUP OK https://x.com/ymtuanlive/status/2130229742234374535\n",
+  "elapsed_s": 79,
+  "post": "https://x.com/ymtuanlive/status/2130229742234374535",
+  "evidence": "J:\\Users\\yangda01\\Temp\\xrebuild\\impl\\harness-runs\\publish-evidence\\h10-1796721328014.json",
+  "cleanup_unverified": false
+ }
+]
