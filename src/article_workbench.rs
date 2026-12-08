@@ -642,7 +642,7 @@ pub(crate) fn apply_transport(
             submission=json!({"slot_insert_granted":true});
         }
         Command::PlanLayoutResume { operation,revision,fingerprint,editor,expected_attempt,confirmed,allow_missing_once,use_saved_only } => {
-            if !confirmed || (allow_missing_once||use_saved_only&&expected_attempt<1)&&expected_attempt<8 || allow_missing_once&&use_saved_only || !(matches!(expected_attempt,1..=4|7)||expected_attempt>=8||use_saved_only&&expected_attempt>=3){return Err(no("续办须明确确认同一草稿的对应装版回执"));}
+            if !confirmed || (allow_missing_once||use_saved_only)&&expected_attempt<8 || allow_missing_once&&use_saved_only || !(matches!(expected_attempt,1..=4|7)||expected_attempt>=8){return Err(no("续办须明确确认同一草稿的对应装版回执"));}
             let current=active(&tx,id,&operation)?;
             let pack=article_delivery::package(&tx,day,id,actor)?;
             require_version(&pack,&current)?;
@@ -650,54 +650,9 @@ pub(crate) fn apply_transport(
                 return Err(no("原草稿或审定稿版变化，未登记装版续办"));
             }
             if expected_attempt==1{
-                // 首棒死在中间某图位的粘贴读回（不是末段封面形状）时，本单草稿已含
-                // 冻结前缀的一部分：普通续办要求从头装版会覆盖现场，检查点通道
-                // 才是精确续接。按形状分流——只有恰好停在某个正文图位的粘贴相位
-                // 才走检查点登记，其余形状维持原有续办语义。
-                let paste_midstream=tx.query_row("SELECT json_extract(r.result,'$.phase') FROM article_transport_runs r
-                    WHERE r.task=?1 AND r.operation=?2 AND r.action='layout' AND r.attempt=1 AND r.finished_at IS NOT NULL
-                      AND json_extract(r.result,'$.status')='not_completed'
-                      AND json_extract(r.result,'$.reason')='article_readback_unconfirmed'
-                      AND NOT EXISTS(SELECT 1 FROM article_transport_runs o WHERE o.task=r.task AND
-                        (o.finished_at IS NULL OR json_extract(o.result,'$.status')='access_stop'
-                         OR (o.action='layout' AND o.operation=r.operation AND o.attempt>1)))",
-                    params![id,operation],|r|r.get::<_,Option<String>>(0)).optional().map_err(sql)?.flatten()
-                    .and_then(|phase:String|phase.strip_prefix("stream_paste:").and_then(|n:&str|n.parse::<usize>().ok()))
-                    .filter(|n|*n<pack.blocks.len()&&pack.images.iter().any(|img|img.after==*n));
-                if paste_midstream.is_some(){
-                    crate::article_transport::plan_stream_checkpoint_resume(&tx,day,id,actor,&operation,&editor,&pack,1,false)?;
-                }else{
-                    crate::article_transport::plan_layout_resume(&tx,day,id,actor,&operation,&editor,&pack,use_saved_only)?;
-                }
-                        }else if expected_attempt==2&&use_saved_only
-                && !tx.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2)",
-                    params![id,operation],|r|r.get::<_,bool>(0)).map_err(sql)?{
-                // 第二棒的存档媒体/封面核对专属 lane。已存在已存侧授权的续办形状不属于这里——
-                // 它们的重领走下方按授权行路由的分支。
-                crate::article_transport::plan_saved_media_or_cover(&tx,day,id,actor,&operation,&editor,&pack)?;
-            }else if expected_attempt>=2&&use_saved_only
-                && tx.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND anchor<>-1)
-                    AND EXISTS(SELECT 1 FROM article_transport_runs r WHERE r.task=?1 AND r.operation=?2 AND r.action='layout'
-                      AND r.finished_at IS NOT NULL
-                      AND json_extract(r.result,'$.phase')='cover'
-                      AND json_extract(r.result,'$.reason')='article_cover_persistence_unconfirmed')",
-                    params![id,operation],|r|r.get::<_,bool>(0)).map_err(sql)?{
-                // 检查点续办已越过断点、停在封面持久化：正文与图超出断点形状，
-                // 断点授权再发也走不通，唯一正确的续办是沿已存封面的只读核对。
-                // finalize 车道内部负责安全替换已消费的断点授权。
-                crate::article_transport::plan_saved_cover_finalize(&tx,day,id,actor,&operation,&editor,&pack)?;
-            }else if expected_attempt==2&&use_saved_only
-                && tx.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND attempt=?3)",
-                    params![id,operation,expected_attempt],|r|r.get::<_,bool>(0)).map_err(sql)?{
-                crate::article_transport::renew_persisted_side_resume(&tx,day,id,actor,&operation,&editor,&pack,expected_attempt)?;
+                crate::article_transport::plan_layout_resume(&tx,day,id,actor,&operation,&editor,&pack)?;
             }else if expected_attempt==2{
                 crate::article_transport::plan_picker_resume(&tx,day,id,actor,&operation,&editor,&pack)?;
-            }else if use_saved_only && expected_attempt>=3 && tx.query_row("SELECT EXISTS(SELECT 1 FROM article_saved_media_readbacks WHERE task=?1 AND operation=?2)",params![id,operation],|r|r.get::<_,bool>(0)).map_err(sql)?{
-                crate::article_transport::renew_saved_media_readback(&tx,day,id,actor,&operation,&editor,&pack,expected_attempt)?;
-            }else if use_saved_only && expected_attempt>=3 && tx.query_row("SELECT EXISTS(SELECT 1 FROM article_stream_persisted_side_resumes WHERE task=?1 AND operation=?2 AND attempt=?3)",params![id,operation,expected_attempt],|r|r.get::<_,bool>(0)).map_err(sql)?{
-                crate::article_transport::renew_persisted_side_resume(&tx,day,id,actor,&operation,&editor,&pack,expected_attempt)?;
-            }else if use_saved_only&&expected_attempt<8{
-                return Err(no("没有已存媒体只读核对可续办"));
             }else if expected_attempt==3{
                 crate::article_transport::plan_picker_binding_recheck(&tx,day,id,actor,&operation,&editor,&pack)?;
             }else if expected_attempt==4{
@@ -1093,36 +1048,6 @@ fn normalized_visible(text:&str)->String{
     text.replace('\u{200b}',"").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(crate) fn literal_domain_link(label:&str,href:&str)->bool {
-    let Some(domain)=href.strip_prefix("//") else{return false};
-    if domain!=label || domain.len()>253 || !domain.contains('.') {return false}
-    let valid_part=|s:&str|!s.is_empty() && s.len()<=63 &&
-        s.as_bytes()[0].is_ascii_alphanumeric() && s.as_bytes()[s.len()-1].is_ascii_alphanumeric() &&
-        s.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-');
-    domain.split('.').all(valid_part) && domain.rsplit('.').next().is_some_and(|t|
-        t.len()>=2 && t.bytes().all(|b|b.is_ascii_alphabetic()))
-}
-
-#[cfg(test)]
-mod literal_domain_tests {
-    use super::*;
-    #[test] fn literal_autolink_preserves_destination() {
-        assert!(literal_domain_link("draw.io","//draw.io"));
-        for h in ["//draw.io/next","//draw.io?q=1","//draw.io#frag","//draw.io:81","//draw.io@other.com","//other.com","//t.co/abc"]{
-            assert!(!literal_domain_link("draw.io",h));
-        }
-        assert!(!literal_domain_link("bad..io","//bad..io"));
-        assert!(!literal_domain_link("127.0.0.1","//127.0.0.1"));
-        let expected=json!([{"kind":"p","text":"try draw.io"}]);
-        let seen=|href:&str|json!([{"kind":"p","text":"try draw.io","marks":[{"kind":"link","start":4,"end":11,"href":href}]}]);
-        for preview in [false,true]{
-            assert!(article_text_match(&seen("//draw.io"),&expected,preview).is_ok());
-            assert!(article_text_match(&seen("//draw.io?hidden=1"),&expected,preview).is_err());
-            assert!(article_text_match(&seen("//draw.io"),&seen("https://approved.example/"),preview).is_err());
-        }
-    }
-}
-
 // Both the frozen package and observations use UTF-16 offsets.
 fn normalized_links(block:&Value)->Option<Vec<(usize,String,String)>>{
     let text:Vec<u16>=block["text"].as_str()?.encode_utf16().collect();
@@ -1140,7 +1065,7 @@ fn normalized_links(block:&Value)->Option<Vec<(usize,String,String)>>{
         let prefix=normalized_visible(&before);
         let sep=!prefix.is_empty()&&(before.ends_with(char::is_whitespace)||raw_label.starts_with(char::is_whitespace));
         let href=mark["href"].as_str()?;
-        if !(href.starts_with("https://")||href.starts_with("http://")||literal_domain_link(&raw_label,href)){return None;}
+        if !(href.starts_with("https://")||href.starts_with("http://")){return None;}
         links.push((prefix.encode_utf16().count()+usize::from(sep),label,href.to_owned()));
     }
     links.sort();
@@ -1176,7 +1101,7 @@ fn visible_blocks_match(actual:&Value,expected:&Value)->Result<(),TextDifference
     if let Some((_,i))=wanted.iter().find(|(link,_)|!found.iter().any(|(a,_)|a==link)){
         return Err(("approved_link_missing_or_redirected",Some(*i)));
     }
-    if let Some((_,i))=found.iter().find(|(link,_)|!wanted.iter().any(|(a,_)|a==link)&&link.1!=link.2&&!literal_domain_link(&link.1,&link.2)){
+    if let Some((_,i))=found.iter().find(|(link,_)|!wanted.iter().any(|(a,_)|a==link)&&link.1!=link.2){
         return Err(("added_link_redirects",Some(*i)));
     }
     Ok(())
@@ -1204,7 +1129,7 @@ fn ordered_visible_blocks_match(actual:&Value,expected:&Value)->Result<(),TextDi
         if wanted.iter().any(|link|!found.contains(link)){
             return Err(("approved_link_missing_or_redirected",Some(*w_idx)));
         }
-        if found.iter().any(|link|!wanted.contains(link)&&link.1!=link.2&&!literal_domain_link(&link.1,&link.2)){
+        if found.iter().any(|link|!wanted.contains(link)&&link.1!=link.2){
             return Err(("added_link_redirects",Some(*a_idx)));
         }
     }
