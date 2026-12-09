@@ -667,6 +667,94 @@ function growthExplicitZero(diagnostic){
   });
 }
 
+// XHR 二期回复扫描：整帖扫描在 MAIN world 一次完成（growth-api.js 的
+// chromeGrowthApiScan），service worker 只做注入、结果核验与节奏。平台侧真相：
+// hidden 标签的首屏 hydration 照发（模板来源可靠）、回复区懒加载挂载才是被
+// 冻结的部分——DOM 扫描的旧死法（reply_first_screen_timeout 45s）与排序菜单
+// 确认链整段绕开。失败映射全部走既有的服务端结束原因，不新增语义：
+//   hook 缺失/模板超时/api 形状异常 → thread_unconfirmed
+//   凭证被拒（401/403 齐发）       → forbidden（服务端原本就按访问停点冻结）
+//   429 齐发                       → rate_limit
+// 排序证据是请求本身 rankingMode=Recency，api_scan 回执字段交给服务端校验。
+async function scanGrowthRepliesApi(job,args,save,before,preview){
+  const scan=job.replyScan;
+  const root=job.root;
+  const focalId=(job.source.match(/\/status\/(\d+)/)||[])[1];
+  if(!focalId)return {stop:"thread_unconfirmed"};
+  scan.api={fetches:0,errors:[]};
+  while(Date.now()<scan.deadline){
+    if(!await before())return null;
+    let entry;
+    try{
+      [entry]=await chrome.scripting.executeScript({target:{tabId:root.tab,frameIds:[0]},
+        world:"MAIN",func:chromeGrowthApiScan,args:[{focalTweetId:focalId}]});
+    }catch{
+      return {stop:"browser_tab_error"};
+    }
+    if(!entry||typeof entry.result!=="string")return {stop:"browser_tab_error"};
+    let result;
+    try{result=JSON.parse(entry.result);}catch{return {stop:"thread_unconfirmed"};}
+    scan.api.rounds=(scan.api.rounds||0)+1;
+    scan.api.last=result.status;
+    await save();
+    // document_start 钩抢在水合前安装是常态形状，但 X 可能经 SSR/预载内嵌数据而
+    // 不发 TweetDetail XHR——此时模板缺席不是终态证据，等下一轮（页面活动可能
+    // 补发）。模板形状损坏才是终态。
+    if(result.status==="hook_uninstalled"||result.status==="template_timeout"){
+      await waiting(growthRest(2500,4000));
+      continue;
+    }
+    if(result.status==="template_malformed")return {stop:"thread_unconfirmed"};
+    if(result.status==="credentials_unconfirmed"||result.status==="api_credentials_rejected")
+      return {stop:"forbidden"};
+    if(result.status==="rate_limit")return {stop:"rate_limit"};
+    if(result.status==="api_scan_unconfirmed")return {stop:"thread_unconfirmed"};
+    if(result.status!=="scanned")return {stop:"thread_unconfirmed"};
+    if(!result.root||typeof result.root.text!=="string"||!result.root.text)
+      return {stop:"thread_unconfirmed"};
+    scan.text=result.root.text;
+    scan.context=0;
+    scan.diags=result.diagnostics||{};
+    // order_violations 只作诊断信息：嵌套会话树的回复时间戳天然交错，
+    // 排序证明由合成请求的 rankingMode=Recency 构造本身承担，不靠时间戳比对。
+    const replies=(result.replies||[]).slice(0,60);
+    scan.collected=replies.length;
+    scan.reason=replies.length===0?"explicit_zero":replies.length>=60?"reply_limit":"first_screen_recency";
+    await save();
+    // 候选初筛预览与 DOM 时代同口径：够 3 个不同作者就提前问服务端。
+    const authors=new Set(replies.map(row=>new URL(row.url).pathname.split("/")[1].toLowerCase()));
+    if(authors.size>=3){
+      const previewPayload={
+        url:job.source,account:job.account,text:scan.text,sort:"latest_confirmed",
+        replies,context_unconfirmed:scan.context,
+      };
+      let plan;
+      try{plan=await preview(previewPayload);}
+      catch(error){
+        if(error.status===409&&error.message==="原帖正文未通过本班 AI 话题规则")return {stop:"topic_unconfirmed"};
+        throw error;
+      }
+      if(plan.status!=="thread_pending")throw Error("未收到本班回复初筛回执");
+      if(plan.authors_ready===true)scan.reason="authors_ready";
+      await save();
+    }
+    const evidence={url:job.source,account:job.account,text:scan.text,sort:"latest_confirmed",
+      replies,context_unconfirmed:scan.context,
+      api_scan:{
+        transport:"api_synthetic",
+        ranking_mode:"Recency",
+        fetches:Math.max(1,1+((scan.diags.fetch_errors||[]).length)),
+        entries_seen:scan.diags.entries_seen||0,
+        promoted_skipped:scan.diags.promoted||0,
+        unrelated_skipped:scan.diags.unrelated||0,
+        malformed_skipped:scan.diags.malformed||0,
+        reason:scan.reason,
+      }};
+    return {evidence};
+  }
+  return {stop:"thread_unconfirmed"};
+}
+
 async function scanGrowthReplies(job,args,first,save,before,preview){
   const scan=job.replyScan, root=job.root;
   const anchor=()=>({...args,threadAnchor:{href:scan.href,previous:scan.previous}});
@@ -1115,50 +1203,26 @@ async function chromeGrowthCommand(message,sender) {
     }
     if(!job.threadEvidence){
       if(!job.root?.tab)return finish("stop","original_tab_unconfirmed");
-      let thread;
-      const args={...expected,mode:"thread",path:new URL(job.source).pathname};
+      const surfaceArgs={...expected,mode:"surface",path:new URL(job.source).pathname};
+      const surfaceDeadline=Date.now()+15000;
+      let surface=null;
+      while(Date.now()<surfaceDeadline){
+        if(!await before())return interrupted;
+        const result=await growthProbe(job,job.root,surfaceArgs);
+        const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
+        if(stop)return finish("stop",stop);
+        if(result.status==="account_mismatch")return finish("stop","wrong_account");
+        if(result.status==="surface"){surface=result;break;}
+        if(result.status==="browser_tab_error")return finish("stop","browser_tab_error");
+        await waiting(450);
+      }
+      if(!surface)return finish("stop","wrong_page");
       if(!job.replyScan){
-        job.threadDeadline??=Date.now()+11000;
-        await save();
-        while(Date.now()<job.threadDeadline){
-          if(!await before())return interrupted;
-          const result=await growthProbe(job,job.root,args);
-          const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
-          if(result.document){job.root.document=result.document;job.root.seenUrl=result.seenUrl;}
-          if(stop)return finish("stop",stop);
-          if(result.status==="account_mismatch")return finish("stop","wrong_account");
-          if(result.status==="thread"){thread=result;break;}
-          if(!growthSettling.has(result.status))return finish("stop",
-            result.status==="browser_tab_error"?"browser_tab_error":"wrong_page");
-          const step=result.status==="latest_sort_unconfirmed"?result.sortReady:null;
-          if((step==="open"||step==="latest")&&!job.sort[step]&&job.root.document){
-            if(!await before())return interrupted;
-            job.sort[step]=true;await save();
-            const lateStop=growthNetworkStop(job);
-            if(lateStop)return finish("stop",lateStop);
-            if(growthReadAffected(job,job.root))return finish("stop","subrequest_limited");
-            // Bind the action to the document that advertised this precise sort control.
-            const action=await growthProbe(job,job.root,args,step);
-            if(job.sortDiagnostic&&job.sortDiagnostic.attempts.length<6)
-              job.sortDiagnostic.attempts.push({step,result:action.status,
-                same_document:!!action.document&&action.document===job.root.document});
-            if(growthStops.has(action.status))return finish("stop",action.status);
-            if(action.status==="account_mismatch")return finish("stop","wrong_account");
-            // Only these same-document readbacks prove that no control was clicked.
-            if(action.document===job.root.document&&
-               (action.status==="loading"||action.status==="latest_sort_unconfirmed"))delete job.sort[step];
-          }
-          job.lastThreadState=result.status;await save();
-          await waiting(400);
-        }
-        if(!thread)return finish("stop",job.lastThreadState||"thread_not_ready");
-        if(typeof thread.document!=="string"||growthUrl(thread.href)!==job.source||!thread.root?.text)
-          return finish("stop","thread_unconfirmed");
-        job.replyScan={document:thread.document,href:thread.href,text:thread.root.text,
-          context:thread.context_unconfirmed,replies:{},previous:[],viewports:0,empty:0,deadline:Date.now()+45000};
+        job.replyScan={document:null,href:job.source,text:"",context:0,replies:{},
+          deadline:Date.now()+75000};
         await save();
       }
-      const scanned=await scanGrowthReplies(job,args,thread,save,before,
+      const scanned=await scanGrowthRepliesApi(job,surfaceArgs,save,before,
         payload=>growthCall(day,"thread_preview",{...core,thread:payload}));
       if(!scanned)return interrupted;
       if(scanned.stop)return finish("stop",scanned.stop);

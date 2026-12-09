@@ -39,6 +39,11 @@ async function chromeGrowthVisible(expected) {
   if(!own||(!accountText&&(avatars.length!==1||!avatarLabels.length)))return out("account_unconfirmed");
   const column=one(document,'[data-testid="primaryColumn"]');
   if(!column)return out("page_unconfirmed");
+  // XHR 二期的轻量表面核验：只证明账号、页面与停点，不证明回复区水合与排序——
+  // 那两件事已由 api_scan 的证据域整体接管。原帖存在与否由 API 的 focal 条目证明。
+  if(expected.mode==="surface"){
+    return out("surface",{href:location.href,visibility:document.visibilityState});
+  }
   function profileRelationship(handle) {
     const feed='article,[data-testid="tweet"],[data-testid="UserCell"]';
     const identities=all(column,'[data-testid="UserName"]').filter(e=>!e.closest(feed));
