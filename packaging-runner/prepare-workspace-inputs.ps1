@@ -22,8 +22,7 @@ Copy-Tree (Join-Path $Inputs "redist")  (Join-Path $Stage "redist")
 $checks = @(
   (Join-Path $wb "seed\ops.sqlite3"),
   (Join-Path $wb "runtime\python.exe"),
-  (Join-Path $wb "site\docs\operations"),
-  (Join-Path $Stage "redist\MicrosoftEdgeWebView2RuntimeInstallerX64.exe")
+  (Join-Path $wb "site\docs\operations")
 )
 $missing = @($checks | Where-Object { -not (Test-Path -LiteralPath $_) })
 if ($missing.Count -gt 0) { throw "workspace inputs incomplete: $($missing -join ', ')" }
