@@ -1,4 +1,4 @@
-importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-chrome.js", "tab-ledger.js");
+importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
 // 就绪等待,真伪裁决全部在发后公开回读;该模块不再装载,文件保留作历史对照。
 importScripts("upload-bind.js");

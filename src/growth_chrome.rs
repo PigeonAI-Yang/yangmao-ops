@@ -855,6 +855,37 @@ fn reply_scan(thread:&Value,replies:usize)->Result<Option<Value>>{
     Ok(Some(json!({"viewports":screens,"empty_viewports":empty,"reason":reason})))
 }
 
+// XHR 二期 api_synthetic 回复采样的证据校验。证据形状由扩展在合成
+// Recency 请求后生成：排序事实由请求参数本身构成（ranking_mode 必须逐字
+// 是 Recency），回复条数与拉取/解析计数必须互相咬合，结束理由与候选规模
+// 一致。任何一格对不上都整单作废——这里没有「部分可信」。
+fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
+    let Some(scan)=thread.get("api_scan") else {return Ok(None)};
+    ensure!(scan["transport"].as_str()==Some("api_synthetic"),"缺合成传输声明");
+    ensure!(scan["ranking_mode"].as_str()==Some("Recency"),"缺 Recency 排序证据");
+    let fetches=scan["fetches"].as_u64().filter(|n|(1..=4).contains(n))
+        .context("合成拉取次数不合范围")?;
+    let entries_seen=scan["entries_seen"].as_u64().filter(|n|*n<=200)
+        .context("缺解析条目计数")?;
+    for key in ["promoted_skipped","unrelated_skipped","malformed_skipped"] {
+        scan[key].as_u64().filter(|n|*n<=200).with_context(||format!("缺{key}计数"))?;
+    }
+    let reason=scan["reason"].as_str().context("缺合成采样结束理由")?;
+    ensure!(match reason {
+        "first_screen_recency"=>replies>=1,
+        "authors_ready"=>replies>=3,
+        "reply_limit"=>replies==60,
+        "explicit_zero"=>replies==0,
+        _=>false,
+    },"合成采样结束理由与回复规模不符");
+    ensure!(entries_seen as usize>=replies||replies==0,"解析条目数小于回复数");
+    Ok(Some(json!({"transport":"api_synthetic","ranking_mode":"Recency",
+        "fetches":fetches,"entries_seen":entries_seen,"reason":reason,
+        "promoted_skipped":scan["promoted_skipped"].as_u64().unwrap_or(0),
+        "unrelated_skipped":scan["unrelated_skipped"].as_u64().unwrap_or(0),
+        "malformed_skipped":scan["malformed_skipped"].as_u64().unwrap_or(0)})))
+}
+
 fn reply_diagnostic(raw:&Value)->Value{
     let Some(screens)=raw["viewports"].as_array().filter(|v|v.len()<=11)
         else {return Value::Null;};
@@ -1461,23 +1492,28 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             let (topic,replies)=thread_observation(&job,&thread)?;
             let policy = crate::growth_policy::at_version(&tx, job.version)?;
             ensure!(policy.matches_topic(topic), "原帖正文未通过本班 AI 话题规则");
-            let scan=reply_scan(&thread,replies.len())?;
+            let api_evidence=api_scan_evidence(&thread,replies.len())?;
+            let scan=if api_evidence.is_some(){None}else{reply_scan(&thread,replies.len())?};
             let diagnostic=reply_diagnostic(&thread["reply_diagnostic"]);
-            if replies.is_empty()&&!explicit_zero_replies(&diagnostic,scan.as_ref()){
+            let api_explicit_zero=thread["api_scan"]["reason"].as_str()==Some("explicit_zero");
+            if replies.is_empty()&&!api_explicit_zero&&!explicit_zero_replies(&diagnostic,scan.as_ref()){
                 let receipt=json!({"status":"stopped","reason":"replies_unconfirmed","thread":job.url,
                     "parent_run":job.run,"reply_scan":scan,"reply_diagnostic":diagnostic,
+                    "api_scan":api_evidence,
                     "reply_coverage":"unconfirmed","finished_at":now.to_rfc3339(),"platform_actions":0});
                 tx.execute("UPDATE growth_chrome_samples SET phase='stopped',receipt=?2,lease=NULL WHERE id=?1",
                     params![id,receipt.to_string()])?;
                 tx.commit()?;
                 return Ok(receipt);
             }
+            ensure!(api_evidence.is_some()||scan.is_some(),"缺回复采样证据");
             let (authors, skip) = as_authors(&tx, app, topic, &replies, job.version, now)?;
             let mut saved = json!({"url":job.url,"text":topic,"sort":"latest_confirmed","replies":replies,
                 "unverified_reply_context":thread["context_unconfirmed"].as_u64().unwrap_or(0),
                 "reply_diagnostic":diagnostic,"reply_coverage":if replies.is_empty(){"explicit_zero"}else{"sampled"},
                 "authors":authors,"exclusions":skip,"observed_at":now.to_rfc3339()});
             if let Some(scan)=scan {saved["reply_scan"]=scan;}
+            if let Some(api)=&api_evidence {saved["api_scan"]=api.clone();}
             tx.execute(
                 "UPDATE growth_chrome_samples SET phase='profiles_pending',thread=?2 WHERE id=?1",
                 params![id, saved.to_string()],
@@ -1530,6 +1566,7 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 "unverified_reply_context":thread["unverified_reply_context"],
                 "request_pacing":pacing, "profile_count":report["read"],"profile_report":report,"business_day":day,"platform_actions":0,
                 "follow_mode":"automatic_uid_policy","reply_scan":thread["reply_scan"],
+                "api_scan":thread["api_scan"],
                 "reply_diagnostic":thread["reply_diagnostic"],"reply_coverage":thread["reply_coverage"]});
             let source_parameter:Option<i64>=tx.query_row("SELECT json_extract(receipt,'$.parameter_version')
                 FROM growth_chrome_samples WHERE id=?1",[id],|r|r.get(0))?;
