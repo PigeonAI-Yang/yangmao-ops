@@ -67,16 +67,32 @@ async function chromeGrowthVisible(expected) {
     }
     return {status:"uid_unconfirmed"};
   }
-  // Native smooth scrolling avoids the old instantaneous jump or synthetic
-  // wheel bursts. Keep overlap so a short window does not skip posts.
+  // 瞬时滚动：后台/遮挡标签里合成器停帧，smooth 动画根本不跑，400ms 后
+  // 瞎读 from==to 会把活的滚动误判成 feed_end（2026-12-09 生产 121/146 批
+  // 死于此）。instant 是同步位置写入不依赖帧，写入后立刻读回验证——
+  // 移动证据是 scrollY 的真实位移，不是动画假设。
   async function scrollViewport(low,high) {
     const ceiling=Math.max(1,Math.min(high,Math.floor(window.innerHeight*.84)));
     const floor=Math.min(low,ceiling);
     const pixels=floor+Math.floor(Math.random()*(ceiling-floor+1));
     const from=window.scrollY;
-    window.scrollBy({top:pixels,behavior:"smooth"});
+    window.scrollBy({top:pixels,behavior:"instant"});
+    // instant 写入是同步的，但布局递交有一帧以内的延迟余地；
+    // 短等后二次采样。两次都没动才是真的没动（到顶/到底/冻结）。
+    let to=window.scrollY;
+    if(Math.abs(to-from)<1){
+      await new Promise(resolve=>setTimeout(resolve,120));
+      to=window.scrollY;
+    }
+    if(Math.abs(to-from)<1){
+      // 第二次尝试：绝对定位写（个别文档 scrollBy 被平台拦时 scrollTo 仍生效）
+      window.scrollTo(0,from+pixels);
     await new Promise(resolve=>setTimeout(resolve,400));
-    return {from,to:window.scrollY,pixels};
+      to=window.scrollY;
+    }
+    const root=document.scrollingElement;
+    const bottom=root?Math.max(0,root.scrollHeight-root.clientHeight):null;
+    return {from,to,pixels,at_bottom:bottom!==null&&bottom-to<=2,scroll_height:root?root.scrollHeight:null};
   }
   function activityViewport() {
     const root=document.scrollingElement;

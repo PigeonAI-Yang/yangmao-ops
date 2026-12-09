@@ -119,6 +119,39 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
         outcome TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL,
         next_eval_at TEXT, evaluated_at TEXT NOT NULL,
         PRIMARY KEY(day,task_run))")?;
+    // 首页技术死亡连续告警（2026-12-09 修复 C，站长亲令）：连续 >=3 批
+    // page_technical 死亡即开一行 unresolved 告警，任何一批以非技术原因收口
+    // 自动 resolve。没有推送通道——可见面是状态接口的 growth_home_alerts 数组
+    // 与库行直读，值守哨兵与执行员巡检即消费端。2026-12-09 02:48-11:04 连死
+    // 八小时无人发现的缺口由这张表补齐。
+    c.execute_batch("CREATE TABLE IF NOT EXISTS growth_home_alerts(
+        id INTEGER PRIMARY KEY, day TEXT NOT NULL, task_run INTEGER NOT NULL,
+        kind TEXT NOT NULL, opened_at TEXT NOT NULL, detail TEXT NOT NULL,
+        resolved_at TEXT)")?;
+    Ok(())
+}
+
+// 告警开关唯一入口：只在批次终态转移时调用，不在派单评估里重复评估。
+// technical 死亡连击 >=3 开一次（同日同班同 kind 未 resolve 即不重复开），
+// 任何非技术死亡收口把未解决的告警 resolve——连击断裂即恢复。
+fn growth_home_alert_transition(c:&Connection,day:&str,run:i64,scope:Option<&str>,
+    streak:u32,reason:&str,now:DateTime<FixedOffset>)->Result<()>{
+    if scope==Some("page_technical")&&streak>=3 {
+        let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM growth_home_alerts
+            WHERE day=?1 AND task_run=?2 AND kind='technical_streak' AND resolved_at IS NULL)",
+            params![day,run],|r|r.get(0))?;
+        if !open {
+            c.execute("INSERT INTO growth_home_alerts(day,task_run,kind,opened_at,detail)
+                VALUES(?1,?2,'technical_streak',?3,?4)",
+                params![day,run,now.to_rfc3339(),
+                    json!({"streak":streak,"reason":reason,
+                        "note":"连续技术死亡：首页读取器连环卡死，需要人工或脚本勘查受管 Chrome 现场"}).to_string()])?;
+        }
+    } else {
+        c.execute("UPDATE growth_home_alerts SET resolved_at=?3
+            WHERE day=?1 AND task_run=?2 AND resolved_at IS NULL",
+            params![day,run,now.to_rfc3339()])?;
+    }
     Ok(())
 }
 
@@ -228,10 +261,29 @@ fn read(c: &Connection, day: &str) -> Result<Value> {
         Some((id,_))=>home_dispatch_row(c,day,id)?,
         None=>None,
     };
+    let alerts={
+        let mut rows=Vec::new();
+        if let Some((id,_))=run {
+            let mut q=c.prepare("SELECT id,kind,opened_at,detail,resolved_at FROM growth_home_alerts
+                WHERE day=?1 AND task_run=?2 ORDER BY id DESC LIMIT 10")?;
+            let mapped=q.query_map(params![day,id],|r|{
+                let detail:String=r.get(3)?;
+                Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                    detail,r.get::<_,Option<String>>(4)?))
+            })?;
+            for row in mapped {
+                let (id,kind,opened,detail,resolved)=row?;
+                rows.push(json!({"id":id,"kind":kind,"opened_at":opened,
+                    "detail":serde_json::from_str::<Value>(&detail)?,"resolved_at":resolved}));
+            }
+        }
+        rows
+    };
     Ok(
         json!({"status":"chrome_growth","business_day":day,"run_id":run.map(|(id,_)|id),
         "request_pacing":request_pacing(c)?, "home_discovery":home.map(|(phase,_,_,_,receipt)|json!({"phase":phase,"batch":home_batch(&receipt),"receipt":receipt,"previous_batches":history})),
         "home_dispatch":dispatch,
+        "home_alerts":alerts,
         "online_hold":held.and_then(|v|v.get("stop").cloned()),"samples":samples}),
     )
 }
@@ -670,6 +722,10 @@ fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt:
     receipt["end_scope"]=json!(home_end_scope(reason));
     receipt["queued_sources"]=json!(queued);
     receipt["finished_at"]=json!(now.to_rfc3339());
+    // 连续技术死亡告警：本批的技术连击数与档案合并计数（终态行尚未入档）。
+    let scope=home_end_scope(reason);
+    let streak=technical_streak(c,day,run,&receipt)?;
+    growth_home_alert_transition(c,day,run,scope,streak,&reason,now)?;
     if phase=="completed" || phase=="stopped"&&(stopped_home_can_continue(&receipt)||abandoned_home_can_continue(&receipt)) {
         // Batches claimed before this release retain the historical default.
         let settings:crate::task_parameters::Follow=receipt.get("parameters").cloned()
@@ -863,7 +919,10 @@ fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
     let Some(scan)=thread.get("api_scan") else {return Ok(None)};
     ensure!(scan["transport"].as_str()==Some("api_synthetic"),"缺合成传输声明");
     ensure!(scan["ranking_mode"].as_str()==Some("Recency"),"缺 Recency 排序证据");
-    let fetches=scan["fetches"].as_u64().filter(|n|(1..=4).contains(n))
+    // 2026-12-09 修复 B：合成扫描恢复分页（每页最多 3 次重试、最多 3 页），
+    // fetches 记真实网络尝试数上限放宽到 6；first_screen_recency 废弃——
+    // 「只取首屏就收工」从来不是正当结束理由，自然耗尽记 replies_exhausted。
+    let fetches=scan["fetches"].as_u64().filter(|n|(1..=6).contains(n))
         .context("合成拉取次数不合范围")?;
     let entries_seen=scan["entries_seen"].as_u64().filter(|n|*n<=200)
         .context("缺解析条目计数")?;
@@ -872,7 +931,7 @@ fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
     }
     let reason=scan["reason"].as_str().context("缺合成采样结束理由")?;
     ensure!(match reason {
-        "first_screen_recency"=>replies>=1,
+        "replies_exhausted"=>replies>=1,
         "authors_ready"=>replies>=3,
         "reply_limit"=>replies==60,
         "explicit_zero"=>replies==0,

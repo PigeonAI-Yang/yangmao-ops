@@ -91,7 +91,11 @@ impl Default for Follow {
     fn default() -> Self {
         Self {
             daily_limit: 300,
-            rolling_hour_limit: 12,
+            // 2026-12-09 修复 D（站长亲令）：12/h 意味着数学上限 288/天，
+            // 结构上低于 daily_limit=300 的目标。20/h 给 300 单留出约 33%
+            // 节奏余量（300 单摊 20 个活跃小时 ≈ 15/h）。上限独立常量 40
+            // 不随默认值走，避免下次调默认时悄无声息收紧合法范围。
+            rolling_hour_limit: 20,
             empty_discovery_min_seconds: 55,
             empty_discovery_max_seconds: 90,
             action_pacing: FollowPacing::default(),
@@ -108,10 +112,12 @@ impl Default for Follow {
 
 impl Follow {
     const MAX_WAIT_SECONDS: i64 = 86_400;
+    // 小时滚动窗口的硬上限（次/小时）：独立于默认值，调默认不改合法域。
+    const MAX_ROLLING_HOUR_LIMIT: usize = 40;
 
     fn ranges() -> Value {
         let ceiling = Self::default();
-        json!({"daily_limit":[1,ceiling.daily_limit],"rolling_hour_limit":[1,ceiling.rolling_hour_limit],
+        json!({"daily_limit":[1,ceiling.daily_limit],"rolling_hour_limit":[1,Self::MAX_ROLLING_HOUR_LIMIT],
             "empty_discovery_min_seconds":[1,Self::MAX_WAIT_SECONDS],"empty_discovery_max_seconds":[1,Self::MAX_WAIT_SECONDS],
             "action_pacing":{"group_min":[1,12],"group_max":[1,12],
                 "between_actions_min_seconds":[1,Self::MAX_WAIT_SECONDS],"between_actions_max_seconds":[1,Self::MAX_WAIT_SECONDS],
@@ -125,7 +131,7 @@ impl Follow {
     fn valid(&self) -> bool {
         let ceiling = Self::default();
         (1..=ceiling.daily_limit).contains(&self.daily_limit)
-            && (1..=ceiling.rolling_hour_limit.min(self.daily_limit)).contains(&self.rolling_hour_limit)
+            && (1..=Self::MAX_ROLLING_HOUR_LIMIT.min(self.daily_limit)).contains(&self.rolling_hour_limit)
             && (1..=Self::MAX_WAIT_SECONDS).contains(&self.empty_discovery_min_seconds)
             && (self.empty_discovery_min_seconds..=Self::MAX_WAIT_SECONDS).contains(&self.empty_discovery_max_seconds)
             && self.action_pacing.valid()
