@@ -717,6 +717,8 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
         malformed_skipped:scan.diags.malformed||0,
         reason:scan.reason,
       }};
+    if(Number.isSafeInteger(scan.diags.retry_attempts))
+      evidence.api_scan.retry_attempts=scan.diags.retry_attempts;
     if(Array.isArray(scan.diags.pages)&&scan.diags.pages.length){
       evidence.api_scan.pages=scan.diags.pages.slice(0,4).map(p=>({
         entries:p.entries,new_replies:p.new_replies}));
@@ -1487,7 +1489,11 @@ async function growthHome(day,run,batch,job){
       // seen 按帖 id 去重重叠扫描无损）。刷新后仍冻住的批次按
       // page_unconfirmed 技术死亡落账——冻结是技术故障不是读完，
       // 虚标 feed_end 会让连击告警永远闭嘴（02:48-11:04 静默八小时的病灶）。
-      if(advance.at_bottom){await finish("feed_end");return;}
+      // item 209 随访 2（CTO 必修）：零捕获批次的 feed_end 落账一律不许——
+      // 首屏水合全灭时 scrollHeight≈clientHeight，at_bottom 瞬满足，
+      // 这正是静默死亡最爱的隐身衣。seen>=1 才承认到底；零捕获批次无论
+      // at_bottom 真假都走重滚/刷新/技术死亡阶梯。
+      if(advance.at_bottom&&seen>=1){await finish("feed_end");return;}
       job.scrollStalls=(job.scrollStalls||0)+1;
       if(job.scrollStalls<=2){
         job.homeScrollReadyAt=Date.now()+growthRest(1000,1800);

@@ -938,8 +938,13 @@ fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
         _=>false,
     },"合成采样结束理由与回复规模不符");
     ensure!(entries_seen as usize>=replies||replies==0,"解析条目数小于回复数");
+    // item 209 随访 1：fetches 是「成功拿到几页证据」的咬合域（1..=6 不变），
+    // 重试是传输噪声不进咬合域——retry_attempts 可选有界透传，只作诊断。
+    let retry_attempts=scan["retry_attempts"].as_u64().unwrap_or(0);
+    ensure!(retry_attempts<=12,"重试计数越界");
     Ok(Some(json!({"transport":"api_synthetic","ranking_mode":"Recency",
         "fetches":fetches,"entries_seen":entries_seen,"reason":reason,
+        "retry_attempts":retry_attempts,
         "promoted_skipped":scan["promoted_skipped"].as_u64().unwrap_or(0),
         "unrelated_skipped":scan["unrelated_skipped"].as_u64().unwrap_or(0),
         "malformed_skipped":scan["malformed_skipped"].as_u64().unwrap_or(0)})))
