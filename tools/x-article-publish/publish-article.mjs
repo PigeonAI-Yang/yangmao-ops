@@ -98,9 +98,17 @@ if (REUSE) {
   await sleep(5000);
   const cr = await evaluate(tabId, `(() => {
     const b = [...document.querySelectorAll('[role=button],button')].find(b => (b.getAttribute('aria-label') || '').trim() === 'create');
-    if (!b) return { clicked: false };
-    b.click();
-    return { clicked: true };
+    if (b) { b.click(); return { clicked: true, via: "aria-create" }; }
+    // X 改版后空态创建入口：a[data-testid=empty_state_button_text]，href 指向自身，
+    // 需要完整鼠标事件序列触发 SPA 路由（裸 click 不触发）
+    const a = document.querySelector('a[data-testid="empty_state_button_text"]');
+    if (!a) return { clicked: false };
+    const r = a.getBoundingClientRect();
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      a.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 }));
+    }
+    return { clicked: true, via: "empty_state_button" };
   })()`);
   if (!cr.clicked) fail("create", "create_button_not_found");
   for (let i = 0; i < 25 && !draftUrl; i++) {
@@ -116,12 +124,16 @@ const draftId = draftUrl.match(/edit\/(\d+)/)[1];
 // 壳层适配：后台标签 setTimeout 被 Chrome 节流会吞粘贴事件（实例2实证 text 粘贴丢失，
 // 引擎 paste 依赖 150ms 定时器）。装稿全程把载具标签激活到前台，发布完成后不刻意切回。
 try { await send(tabId, "Page.bringToFront", {}); } catch {}
+// 壳层适配2：X 改版后文章编辑器路由在不可见/无焦点标签里永不挂载（实证 12-09：
+// visibilityState=hidden 时 composer 零挂载、无任何 xhr/异常；focus 模拟开启后 10 秒水合）。
+// Edge 窗口被遮挡时 bringToFront 无效，必须用 CDP 焦点模拟让页面自认为可见。
+try { await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch {}
 // ═══ 步骤 2：水合（composer 缺失则 reload 一次，以一次为限）═══
 await sleep(3000);
 let hydrated = await evaluate(tabId, `!!document.querySelector('[data-testid="composer"]')`);
 if (!hydrated) {
   await evaluate(tabId, "location.reload()");
-  await sleep(7000);
+  await sleep(10000);
   hydrated = await evaluate(tabId, `!!document.querySelector('[data-testid="composer"]')`);
 }
 if (!hydrated) fail("hydrate", "composer_missing_after_one_reload", { draftUrl });
