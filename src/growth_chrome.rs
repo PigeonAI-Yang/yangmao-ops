@@ -16,7 +16,8 @@ pub(super) enum Input {
     HomeClaim { run: i64, #[serde(default)] batch: Option<u64> },
     HomeReset { run: i64, confirmed: bool, note: String },
     HomeCheck { run: i64, lease: String, #[serde(default)] batch: Option<u64> },
-    HomeScan { run: i64, lease: String, viewport: u64, roots: Vec<HomeRoot> },
+    HomeScan { run: i64, lease: String, viewport: u64, roots: Vec<HomeRoot>,
+        #[serde(default)] shadow: Value },
     HomeFinish { run: i64, lease: String, reason: String, #[serde(default)] batch: Option<u64>,
         #[serde(default)] stop_evidence: Value, #[serde(default)] request_issues:Vec<Value>,
         #[serde(default)] opening:Value, #[serde(default)] pacing: Value },
@@ -128,6 +129,21 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
         id INTEGER PRIMARY KEY, day TEXT NOT NULL, task_run INTEGER NOT NULL,
         kind TEXT NOT NULL, opened_at TEXT NOT NULL, detail TEXT NOT NULL,
         resolved_at TEXT)")?;
+    // HomeTimeline B shadow 测产（CTO msg_ad51133263e2 决议一）：被动水合捕获的
+    // 分解统计逐 drain 落库。shadow 期 termination_reason 恒为
+    // passive_hydration_only（决议五），合成段落地后才出现其余终止原因。
+    // 测产口径四格：水合批次数、每批解析 entries、promoted 过滤后候选产出率、
+    // 候选入池成功率——入池=过滤通过且入库 growth_chrome_samples 的行数。
+    c.execute_batch("CREATE TABLE IF NOT EXISTS growth_chrome_home_shadow(
+        id INTEGER PRIMARY KEY, day TEXT NOT NULL, task_run INTEGER NOT NULL,
+        batch INTEGER NOT NULL, viewport INTEGER NOT NULL, termination_reason TEXT NOT NULL,
+        hydration_batches INTEGER NOT NULL, entries_total INTEGER NOT NULL,
+        post_entries INTEGER NOT NULL, promoted_skipped INTEGER NOT NULL,
+        malformed_skipped INTEGER NOT NULL, duplicate_skipped INTEGER NOT NULL,
+        candidates INTEGER NOT NULL, inserted INTEGER NOT NULL,
+        filtered_topic INTEGER NOT NULL, filtered_used INTEGER NOT NULL,
+        filtered_self INTEGER NOT NULL, filtered_empty INTEGER NOT NULL,
+        batches_detail TEXT, source_ids TEXT, collected_at TEXT NOT NULL)")?;
     Ok(())
 }
 
@@ -601,6 +617,100 @@ fn source_used(c: &Connection, post: &str) -> rusqlite::Result<bool> {
         UNION SELECT 1 FROM growth_browser_observations WHERE json_extract(body,'$.thread') LIKE '%/status/'||?1
         UNION SELECT 1 FROM relationship_rounds WHERE json_extract(body,'$.growth_evidence.thread') LIKE '%/status/'||?1)",
         [post],|r|r.get(0))
+}
+
+// HomeTimeline B shadow 测产处理（CTO msg_ad51133263e2 决议一）。
+// 输入形状：{"batches":[{op,status,bytes,entries,candidates:[{url,text}],...}],
+//           "template":{op,url,observed_at}|null}（扩展 drain 已对钩缺席/空缓冲
+// 返回 null 不上报；形状/容量异常的 drain 整体跳过并计 shadow_malformed_drain）。
+// 候选过滤与入池路径完全复用 DOM roots 同套（matches_topic+source_used+2000 字
+// +ymtuanlive 自帖排除）——决议一要的产出率测的正是同一条生产路径下的真实通过
+// 率。入池 authorizer='shadow-hydration'、approval_reference='passive_hydration_only'，
+// 与 DOM 路径（'工作台关注班'/'原班首页自动发现'）可分解对账。
+// 扫描时即时入库是刻意决策（决议一提前升级触发需要实时产出率，terminal 才入池
+// 会把测量延迟绑在批次寿命上）；批次 technical 死亡的 shadow 行是真实观察数据，
+// 不因批次失败作伪。
+fn process_home_shadow(c: &Connection, day: &str, run: i64, version: i64, batch: u64,
+    viewport: u64, shadow: &Value, policy: &crate::growth_policy::GrowthPolicy,
+    now: DateTime<FixedOffset>) -> Result<bool> {
+    let batches = shadow["batches"].as_array().cloned().unwrap_or_default();
+    if batches.is_empty() || batches.len() > 30 { return Ok(false) }
+    let mut hydration_batches = 0u64;
+    let mut entries_total = 0u64;
+    let mut post_entries = 0u64;
+    let mut promoted_skipped = 0u64;
+    let mut malformed_skipped = 0u64;
+    let mut duplicate_skipped = 0u64;
+    let mut candidate_count = 0u64;
+    let mut inserted = 0u64;
+    let mut filtered_topic = 0u64;
+    let mut filtered_used = 0u64;
+    let mut filtered_self = 0u64;
+    let mut filtered_empty = 0u64;
+    let mut source_ids: Vec<i64> = Vec::new();
+    let mut detail: Vec<Value> = Vec::new();
+    let mut drain_seen = BTreeSet::new();
+    let mut candidate_total = 0u64;
+    for batch in batches.iter() {
+        if !batch.is_object() { return Ok(false) }
+        hydration_batches += 1;
+        entries_total += batch["entries"].as_u64().unwrap_or(0);
+        post_entries += batch["post_entries"].as_u64().unwrap_or(0);
+        promoted_skipped += batch["promoted"].as_u64().unwrap_or(0);
+        malformed_skipped += batch["malformed"].as_u64().unwrap_or(0);
+        duplicate_skipped += batch["duplicates"].as_u64().unwrap_or(0);
+        let candidates = batch["candidates"].as_array().cloned().unwrap_or_default();
+        if candidates.len() > 80 { return Ok(false) }
+        let mut entry_detail = json!({
+            "op": batch["op"], "status": batch["status"], "bytes": batch["bytes"],
+            "entries": batch["entries"], "post_entries": batch["post_entries"],
+            "promoted": batch["promoted"], "malformed": batch["malformed"],
+            "duplicates": batch["duplicates"],
+        });
+        // CTO 签发硬条件 2（msg_1330bd3008fa）：parse_failed 骨架在 batches_detail
+        // 留痕，不加列；畸形计数沿用 batch["malformed"]=1 落 malformed_skipped。
+        if batch["parse_failed"].as_bool().unwrap_or(false) {
+            entry_detail["parse_failed"] = json!(true);
+        }
+        detail.push(entry_detail);
+        for candidate in candidates.iter().take(500usize.saturating_sub(candidate_total as usize)) {
+            candidate_total += 1;
+            let (Some(url), Some(text)) = (candidate["url"].as_str(), candidate["text"].as_str()) else {
+                malformed_skipped += 1;
+                continue;
+            };
+            let Some((url, post)) = source_url(url) else {
+                malformed_skipped += 1;
+                continue;
+            };
+            if !drain_seen.insert(post.clone()) { duplicate_skipped += 1; continue; }
+            candidate_count += 1;
+            let body = text.trim();
+            if url.starts_with("https://x.com/ymtuanlive/") { filtered_self += 1; continue; }
+            if body.is_empty() || body.chars().count() > 2000 { filtered_empty += 1; continue; }
+            if source_used(c, &post)? { filtered_used += 1; continue; }
+            if !policy.matches_topic(body) { filtered_topic += 1; continue; }
+            inserted += c.execute("INSERT INTO growth_chrome_samples(day,task_run,policy_version,source_id,source_url,
+                authorizer,approval_reference,authorized_at,phase) VALUES(?1,?2,?3,?4,?5,'shadow-hydration','passive_hydration_only',?6,'authorized')",
+                params![day,run,version,post,url,now.to_rfc3339()])? as u64;
+            source_ids.push(c.last_insert_rowid());
+        }
+    }
+    let template_url = shadow["template"]["url"].as_str().unwrap_or("");
+    if !template_url.is_empty() {
+        detail.push(json!({"template": template_url.chars().take(4000).collect::<String>(),
+            "template_op": shadow["template"]["op"], "template_observed_at": shadow["template"]["observed_at"]}));
+    }
+    c.execute("INSERT INTO growth_chrome_home_shadow(day,task_run,batch,viewport,termination_reason,
+        hydration_batches,entries_total,post_entries,promoted_skipped,malformed_skipped,duplicate_skipped,
+        candidates,inserted,filtered_topic,filtered_used,filtered_self,filtered_empty,batches_detail,source_ids,collected_at)
+        VALUES(?1,?2,?3,?4,'passive_hydration_only',?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        params![day,run,batch as i64,viewport as i64,hydration_batches as i64,entries_total as i64,
+            post_entries as i64,promoted_skipped as i64,malformed_skipped as i64,duplicate_skipped as i64,
+            candidate_count as i64,inserted as i64,filtered_topic as i64,filtered_used as i64,
+            filtered_self as i64,filtered_empty as i64,serde_json::to_string(&detail)?,
+            serde_json::to_string(&source_ids)?,now.to_rfc3339()])?;
+    Ok(true)
 }
 
 fn home_preflight(c: &Connection, app: &App, day: &str, run: i64, now: DateTime<FixedOffset>) -> Result<()> {
@@ -1352,11 +1462,39 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 json!({"status":phase,"dispatch":home_check(&tx,app,day,run,now)?,"receipt":receipt})
             } else { json!({"status":phase,"dispatch":"terminal","receipt":receipt}) }
         }
-        Input::HomeScan { run, lease, viewport, roots } => {
+        Input::HomeScan { run, lease, viewport, roots, shadow } => {
             let (phase,saved,version,_,mut receipt)=home_row(&tx,day,run)?.context("没有原班首页观察")?;
             ensure!(phase=="observing"&&saved.as_deref()==Some(&lease),"不是本班首页领取");
             ensure!(home_check(&tx,app,day,run,now)?.is_none(),"本班首页观察已暂停");
             let read=receipt["viewports"].as_u64().unwrap_or(0);
+            // shadow 测产处理独立于 viewport 推进：drain 随每次上报捎带，
+            // 形状/容量异常的 drain 整体跳过计数（shadow_malformed_drains），
+            // 绝不让旁路测量的输入瑕疵打断生产扫描上报。
+            if !shadow.is_null() {
+                let batch=home_batch(&receipt);
+                let mut malformed=receipt["shadow_malformed_drains"].as_u64().unwrap_or(0);
+                // savepoint 隔离：shadow 处理中途失败回滚本段，不留半截入库
+                // 数据污染测量（批次候选部分入库但统计行缺席的形状不可接受）。
+                let shadow_result=(||{
+                    tx.execute_batch("SAVEPOINT home_shadow")?;
+                    let outcome=crate::growth_policy::at_version(&tx,version)
+                        .and_then(|policy|process_home_shadow(&tx,day,run,version,batch,viewport,&shadow,&policy,now));
+                    match outcome {
+                        Ok(processed) => { tx.execute_batch("RELEASE home_shadow")?; Ok(processed) }
+                        Err(error) => {
+                            let _=tx.execute_batch("ROLLBACK TO home_shadow");
+                            let _=tx.execute_batch("RELEASE home_shadow");
+                            Err(error)
+                        }
+                    }
+                })();
+                match shadow_result {
+                    Ok(true) => receipt["shadow_drains"]=json!(receipt["shadow_drains"].as_u64().unwrap_or(0)+1),
+                    _ => { malformed+=1; receipt["shadow_malformed_drains"]=json!(malformed); }
+                }
+                tx.execute("UPDATE growth_chrome_home SET receipt=?3 WHERE day=?1 AND task_run=?2",
+                    params![day,run,receipt.to_string()])?;
+            }
             if viewport>read {
                 ensure!(viewport==read+1&&viewport<=HOME_VIEWPORT_LIMIT&&roots.len()<=60,"超出原班可见首页观察范围");
                 let policy=crate::growth_policy::at_version(&tx,version)?;
@@ -1752,4 +1890,199 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
 
 pub(super) fn apply(app: &App, day: &str, actor: &str, input: Input) -> ApiResult<Value> {
     apply_inner(app, day, actor, input).map_err(|e| invalid(StatusCode::CONFLICT, &e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{process_home_shadow, schema};
+    use chrono::{FixedOffset, Utc};
+    use rusqlite::Connection;
+    use serde_json::{json, Value};
+    use crate::growth_policy::GrowthPolicy;
+
+    fn shadow_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE growth_browser_threads(post_id TEXT PRIMARY KEY, day TEXT);
+            CREATE TABLE growth_browser_observations(id INTEGER PRIMARY KEY, body TEXT);
+            CREATE TABLE relationship_rounds(id INTEGER PRIMARY KEY, body TEXT);").unwrap();
+        schema(&db).unwrap();
+        db
+    }
+
+    fn now() -> chrono::DateTime<FixedOffset> {
+        Utc::now().with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap())
+    }
+
+    fn batch(candidates: Vec<Value>) -> Value {
+        json!({
+            "op": "HomeTimeline", "status": 200, "bytes": 350000, "entries": 37,
+            "post_entries": candidates.len(), "promoted": 2, "malformed": 1,
+            "duplicates": 0, "candidates": candidates,
+        })
+    }
+
+    fn candidate(post: &str, handle: &str, text: &str) -> Value {
+        json!({"url": format!("https://x.com/{}/status/{}", handle, post), "text": text})
+    }
+
+    fn shadow(batches: Vec<Value>) -> Value {
+        json!({"batches": batches, "template": null})
+    }
+
+    fn count_samples(db: &Connection) -> i64 {
+        db.query_row("SELECT COUNT(*) FROM growth_chrome_samples", [], |r| r.get(0)).unwrap()
+    }
+
+    fn shadow_row(db: &Connection) -> (i64, i64, i64, i64, i64, i64, i64, String) {
+        db.query_row("SELECT hydration_batches,entries_total,post_entries,candidates,inserted,
+            filtered_topic,filtered_used,termination_reason FROM growth_chrome_home_shadow LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap()
+    }
+
+    #[test]
+    fn happy_path_inserts_topic_candidates() {
+        let db = shadow_db();
+        let drain = shadow(vec![batch(vec![
+            candidate("1111111111111111", "alice", "这个 AI 模型真的越来越强"),
+            candidate("2222222222222222", "bob", "今天天气不错适合出门散步"),
+        ])]);
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(done);
+        assert_eq!(count_samples(&db), 1);
+        let row = shadow_row(&db);
+        assert_eq!(row.0, 1);
+        assert_eq!(row.1, 37);
+        assert_eq!(row.2, 2);
+        assert_eq!(row.3, 2, "candidates 计解析层去重后候选");
+        assert_eq!(row.4, 1, "只有话题匹配的入池");
+        assert_eq!(row.5, 1, "非话题进 filtered_topic");
+        assert_eq!(row.7, "passive_hydration_only");
+        let (authorizer, reference): (String, String) = db.query_row(
+            "SELECT authorizer, approval_reference FROM growth_chrome_samples", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(authorizer, "shadow-hydration");
+        assert_eq!(reference, "passive_hydration_only");
+    }
+
+    #[test]
+    fn self_post_and_used_and_duplicate_filtered() {
+        let db = shadow_db();
+        // 已使用：预置一条 samples 行占据 post 2222222222222222
+        db.execute("INSERT INTO growth_chrome_samples(day,task_run,policy_version,source_id,source_url,
+            authorizer,approval_reference,authorized_at,phase) VALUES('2026-12-09',1,0,'2222222222222222',
+            'https://x.com/bob/status/2222222222222222','工作台关注班','原班首页自动发现','t','authorized')", []).unwrap();
+        let drain = shadow(vec![batch(vec![
+            candidate("1111111111111111", "ymtuanlive", "自己的 AI 帖"),
+            candidate("2222222222222222", "bob", "AI 已使用帖"),
+            candidate("3333333333333333", "carol", "AI 新帖候选"),
+            candidate("3333333333333333", "carol", "AI 新帖候选"),
+        ])]);
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(done);
+        assert_eq!(count_samples(&db), 2, "预置 1 + 新入池 1");
+        let row = shadow_row(&db);
+        assert_eq!(row.4, 1, "inserted=1");
+        let fself: i64 = db.query_row("SELECT filtered_self FROM growth_chrome_home_shadow LIMIT 1", [], |r| r.get(0)).unwrap();
+        let fuse: i64 = row.6;
+        let fdupe: i64 = db.query_row("SELECT duplicate_skipped FROM growth_chrome_home_shadow LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(fself, 1);
+        assert_eq!(fuse, 1);
+        assert_eq!(fdupe, 1, "drain 内重复帖 id 被服务端再去重");
+    }
+
+    #[test]
+    fn empty_batches_rejected_as_malformed() {
+        let db = shadow_db();
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &json!({"batches": []}),
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(!done, "空 drain 整体跳过");
+        let rows: i64 = db.query_row("SELECT COUNT(*) FROM growth_chrome_home_shadow", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn malformed_candidate_shapes_skipped_not_fatal() {
+        let db = shadow_db();
+        let drain = shadow(vec![batch(vec![
+            json!({"url": "not-a-post-url", "text": "AI 坏形状"}),
+            json!({"text": "缺 url"}),
+            candidate("4444444444444444", "dave", "AI 正常候选"),
+        ])]);
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(done);
+        assert_eq!(count_samples(&db), 1);
+        let malformed: i64 = db.query_row("SELECT malformed_skipped FROM growth_chrome_home_shadow LIMIT 1",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(malformed, 2 + 1, "批次层 malformed 1 + 候选层坏形状 2");
+    }
+
+    #[test]
+    fn capacity_overflow_rejected() {
+        let db = shadow_db();
+        let mut big = Vec::new();
+        for i in 0..81 {
+            big.push(candidate(&format!("{:016}", 5000000000000000u64 + i), "eve", "AI"));
+        }
+        let drain = shadow(vec![batch(big)]);
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(!done, "单批 >80 候选整体跳过");
+    }
+
+    #[test]
+    fn template_url_recorded_in_detail() {
+        let db = shadow_db();
+        let mut drain = shadow(vec![batch(vec![candidate("6666666666666666", "fred", "AI")])]);
+        drain["template"] = json!({"op": "HomeTimeline", "url": "https://x.com/i/api/graphql/abc/HomeTimeline?variables=%7B%22cursor%22%3A%22x%22%7D", "observed_at": 1});
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(done);
+        let detail: String = db.query_row("SELECT batches_detail FROM growth_chrome_home_shadow LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(detail.contains("template"), "分页模板 URL 留档进 detail");
+    }
+
+    #[test]
+    fn parse_failed_marker_batch_recorded() {
+        // CTO 签发硬条件 2（msg_1330bd3008fa）：parse_failed 标记批次无候选
+        // entries=0 malformed=1，沿用既有畸形计数域落账，batches_detail 留骨架。
+        let db = shadow_db();
+        let marker = json!({
+            "op": "HomeTimeline", "status": 200, "bytes": 90000, "entries": 0,
+            "post_entries": 0, "promoted": 0, "malformed": 1, "duplicates": 0,
+            "parse_failed": true, "candidates": [],
+        });
+        let drain = shadow(vec![marker]);
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+            &GrowthPolicy::default(), now()).unwrap();
+        assert!(done, "parse_failed 标记批次是合法批次形状必须落账");
+        let (hyd, malformed, entries): (i64, i64, i64) = db.query_row(
+            "SELECT hydration_batches, malformed_skipped, entries_total FROM growth_chrome_home_shadow LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((hyd, malformed, entries), (1, 1, 0));
+        let detail: String = db.query_row("SELECT batches_detail FROM growth_chrome_home_shadow LIMIT 1",
+            [], |r| r.get(0)).unwrap();
+        assert!(detail.contains("\"parse_failed\":true"), "detail 留 parse_failed 骨架: {}", detail);
+        assert_eq!(count_samples(&db), 0, "标记批次零候选不入池");
+    }
+
+    #[test]
+    fn home_scan_input_deserializes_shadow() {
+        // 载荷形状即生产接线形状：shadow 随 home_scan 捎带；旧载荷无 shadow
+        // 字段也必须照常反序列化（换装窗口期扩展与服务端版本交错的兼容）。
+        let with: super::Input = serde_json::from_value(json!({
+            "action": "home_scan", "run": 1, "lease": "x", "viewport": 1,
+            "roots": [], "shadow": {"batches": [{"op": "HomeTimeline"}], "template": null},
+        })).unwrap();
+        if let super::Input::HomeScan { shadow, .. } = with {
+            assert!(shadow["batches"].is_array());
+        } else { panic!("variant mismatch") }
+        let without: super::Input = serde_json::from_value(json!({
+            "action": "home_scan", "run": 1, "lease": "x", "viewport": 1, "roots": [],
+        })).unwrap();
+        if let super::Input::HomeScan { shadow, .. } = without {
+            assert!(shadow.is_null());
+        } else { panic!("variant mismatch") }
+    }
 }

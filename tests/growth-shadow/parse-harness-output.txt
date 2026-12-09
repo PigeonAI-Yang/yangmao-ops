@@ -1,0 +1,15 @@
+PASS T1-parse-succeeds
+  entries=37 post_entries=61 promoted=4 malformed=0 cursors=2 conversations=27 candidates=61
+PASS T1-entries-37
+PASS T1-cursors-2
+PASS T1-promoted-filtered
+PASS T1-conversations
+PASS T1-candidates-shape
+PASS T1-candidates-nontrivial
+PASS T1-text-capped
+PASS T1-conversation-inner-parsed
+PASS T2-cross-batch-dedupe
+PASS T3-bad-json-null
+PASS T3-no-instructions-null
+PASS T4-no-body-retention
+RESULT: ALL PASS
