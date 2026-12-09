@@ -17,13 +17,115 @@
 const GROWTH_X_BEARER = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const GROWTH_GQL_MAX_ENTRIES = 48;
 const GROWTH_GQL_MAX_BODY = 400000;
+// HomeTimeline B shadow 测产（CTO msg_ad51133263e2 决议一）：被动解析既有水合
+// 捕获，零合成请求。内存税纪律不变——不持响应体，只在捕获当帧解析出候选摘要
+//（url+截断正文），整 body 随帧释放。缓冲容量有界：批次 30 条、候选累计 500、
+// 跨批次去重集 3000（超出按插入序淘汰最旧一半）。
+const GROWTH_SHADOW_MAX_BATCHES = 30;
+const GROWTH_SHADOW_MAX_CANDIDATES = 500;
+const GROWTH_SHADOW_MAX_BATCH_CANDIDATES = 80;
+const GROWTH_SHADOW_MAX_SEEN = 3000;
+
+function growthShadowParseEpoch(value) {
+  const ms = Date.parse(value || "");
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// 真实响应形状实证（2026-12-09 ht-full-body.json，357KB 真实水合响应）：
+// data.home.home_timeline_urt.instructions → TimelineAddEntries → entries。
+// entryId 四种：cursor-top/bottom-*（content 直接含 cursorType/value）、
+// tweet-*（itemContent.tweet_results.result）、promoted-tweet-*（itemContent
+// 有 promotedMetadata，过滤计数）、home-conversation-*（content.items 数组多帖）。
+function growthParseHomeEntries(entries, out) {
+  const collect = (itemContent) => {
+    if (!itemContent) return;
+    if (itemContent.promotedMetadata) { out.promoted++; return; }
+    const result = itemContent.tweet_results && itemContent.tweet_results.result;
+    if (!result) return;
+    const tweet = result.tweet || result;
+    if (!tweet.rest_id) { out.malformed++; return; }
+    const legacy = tweet.legacy || {};
+    const user = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
+    const screenName = user && user.core && user.core.screen_name;
+    const text = typeof legacy.full_text === "string" ? legacy.full_text : "";
+    if (!screenName || !text) { out.malformed++; return; }
+    if (out.seenIds.has(tweet.rest_id)) { out.duplicates++; return; }
+    out.seenIds.add(tweet.rest_id);
+    if (out.seenIds.size > GROWTH_SHADOW_MAX_SEEN) {
+      const drop = Math.floor(GROWTH_SHADOW_MAX_SEEN / 2);
+      let i = 0;
+      for (const id of out.seenIds) { if (i++ >= drop) break; out.seenIds.delete(id); }
+    }
+    if (out.candidates.length >= GROWTH_SHADOW_MAX_BATCH_CANDIDATES) { out.overflow++; return; }
+    out.postEntries++;
+    out.candidates.push({
+      url: "https://x.com/" + screenName + "/status/" + tweet.rest_id,
+      text: text.slice(0, 2000),
+    });
+  };
+  for (const entry of entries) {
+    const entryId = String(entry && entry.entryId || "");
+    const content = entry && entry.content || {};
+    if (entryId.startsWith("cursor-")) { out.cursors++; continue; }
+    if (entryId.startsWith("home-conversation-")) {
+      out.conversations++;
+      for (const item of (content.items || [])) {
+        collect(item && item.item && item.item.itemContent);
+      }
+      continue;
+    }
+    if (entryId.startsWith("tweet-") || entryId.startsWith("promoted-tweet-")) {
+      collect(content.itemContent);
+    }
+  }
+}
+
+function growthParseHomeTimelineBody(text, shadow) {
+  let data;
+  try { data = JSON.parse(text); } catch { return null; }
+  const instructions = data && data.data && data.data.home &&
+    data.data.home.home_timeline_urt && data.data.home.home_timeline_urt.instructions;
+  if (!Array.isArray(instructions)) return null;
+  const addEntries = instructions.find(i => i && i.type === "TimelineAddEntries");
+  if (!addEntries || !Array.isArray(addEntries.entries)) return null;
+  const out = {
+    seenIds: shadow.seenIds,
+    candidates: [],
+    promoted: 0,
+    malformed: 0,
+    duplicates: 0,
+    cursors: 0,
+    conversations: 0,
+    postEntries: 0,
+    overflow: 0,
+  };
+  growthParseHomeEntries(addEntries.entries, out);
+  return {
+    entries: addEntries.entries.length,
+    candidates: out.candidates,
+    promoted: out.promoted,
+    malformed: out.malformed,
+    duplicates: out.duplicates,
+    cursors: out.cursors,
+    conversations: out.conversations,
+    post_entries: out.postEntries,
+    overflow: out.overflow,
+  };
+}
 
 function growthInstallApiCapture() {
   if (window.__ymGqlHook && window.__ymGqlHook.version === 1) return;
   const entries = [];
+  const shadow = {
+    batches: [],
+    seenIds: new Set(),
+    candidateTotal: 0,
+    template: null,
+  };
   window.__ymGqlHook = {
     version: 1,
     entries,
+    shadow,
     installedAt: Date.now(),
     stat() {
       return {
@@ -31,6 +133,8 @@ function growthInstallApiCapture() {
         count: entries.length,
         ops: entries.map(e => e.op),
         tweetDetails: entries.filter(e => e.op === "TweetDetail").map(e => ({ status: e.status, bytes: e.bytes })),
+        shadowBatches: shadow.batches.length,
+        shadowCandidates: shadow.candidateTotal,
       };
     },
     template(focalTweetId) {
@@ -62,6 +166,76 @@ function growthInstallApiCapture() {
       observedAt: Date.now(),
     });
     if (entries.length > GROWTH_GQL_MAX_ENTRIES) entries.splice(0, entries.length - GROWTH_GQL_MAX_ENTRIES);
+    // shadow 测产捕获：HomeTimeline/HomeLatestTimeline 的水合响应在捕获当帧
+    // 解析（parse 完的 JSON 随帧回收，不持体），候选摘要进滚动缓冲。
+    // 带 cursor 变量的 GET 分页请求 URL 留档为合成段模板（CTO 决议二硬条件：
+    // 合成请求 variables/features 必须逐字段拷贝自真实捕获，只允许改 cursor）。
+    if ((op === "HomeTimeline" || op === "HomeLatestTimeline") && typeof text === "string") {
+      try {
+        const parsedUrl = new URL(url);
+        const variables = JSON.parse(parsedUrl.searchParams.get("variables") || "{}");
+        if (method === "xhr" || method === "fetch") {
+          if (typeof variables.cursor === "string" && variables.cursor) {
+            shadow.template = { op, url: String(url).slice(0, 4000), observed_at: Date.now() };
+          }
+        }
+      } catch { /* 模板留档失败不影响捕获 */ }
+      if (status === 200) {
+        let parseFailed = false;
+        try {
+          const parsed = growthParseHomeTimelineBody(text, shadow);
+          if (!parsed) parseFailed = true;
+          if (parsed) {
+            if (shadow.candidateTotal + parsed.candidates.length > GROWTH_SHADOW_MAX_CANDIDATES) {
+              parsed.candidates = parsed.candidates.slice(0, Math.max(0, GROWTH_SHADOW_MAX_CANDIDATES - shadow.candidateTotal));
+            }
+            shadow.candidateTotal += parsed.candidates.length;
+            shadow.batches.push({
+              op,
+              status,
+              bytes: text.length,
+              entries: parsed.entries,
+              post_entries: parsed.post_entries,
+              promoted: parsed.promoted,
+              malformed: parsed.malformed,
+              duplicates: parsed.duplicates,
+              cursors: parsed.cursors,
+              conversations: parsed.conversations,
+              overflow: parsed.overflow,
+              candidates: parsed.candidates,
+              collected_at: Date.now(),
+            });
+            if (shadow.batches.length > GROWTH_SHADOW_MAX_BATCHES) {
+              const dropped = shadow.batches.splice(0, shadow.batches.length - GROWTH_SHADOW_MAX_BATCHES);
+              for (const batch of dropped) shadow.candidateTotal -= (batch.candidates || []).length;
+            }
+          }
+        } catch {
+          // 解析抛异常同属形状漂移，按 parse_failed 落账（比 parsed==null 更严重的漂移）。
+          parseFailed = true;
+        }
+        if (parseFailed) {
+          // CTO 签发硬条件 2（msg_1330bd3008fa）：status 200 但形状不匹配时解析返回
+          // null，原形状什么都不 push——形状漂移完全不可见，测产窗中段发生即无声
+          // 毁窗。parse_failed 标记批次无候选、entries=0、malformed=1（沿用服务端
+          // 既有畸形计数域落账，不加列），batches_detail 留 parse_failed 骨架。
+          shadow.batches.push({
+            op, status, bytes: text.length, entries: 0, post_entries: 0,
+            promoted: 0, malformed: 1, duplicates: 0, cursors: 0, conversations: 0,
+            overflow: 0, parse_failed: true, candidates: [], collected_at: Date.now(),
+          });
+          if (shadow.batches.length > GROWTH_SHADOW_MAX_BATCHES) {
+            const dropped = shadow.batches.splice(0, shadow.batches.length - GROWTH_SHADOW_MAX_BATCHES);
+            for (const batch of dropped) shadow.candidateTotal -= (batch.candidates || []).length;
+          }
+        }
+      } else {
+        shadow.batches.push({ op, status, bytes: text.length, entries: 0, candidates: [], collected_at: Date.now() });
+        if (shadow.batches.length > GROWTH_SHADOW_MAX_BATCHES) {
+          shadow.batches.splice(0, shadow.batches.length - GROWTH_SHADOW_MAX_BATCHES);
+        }
+      }
+    }
   };
   const originalOpen = XMLHttpRequest.prototype.open;
   const originalSend = XMLHttpRequest.prototype.send;
@@ -319,6 +493,29 @@ async function chromeGrowthApiScan(options) {
 if (typeof globalThis !== "undefined") {
   globalThis.chromeGrowthApiScan = chromeGrowthApiScan;
   globalThis.growthInstallApiCapture = growthInstallApiCapture;
+}
+
+// shadow 测产 drain：service worker 在 MAIN world 注入执行，取走缓冲全部批次
+// 与最新分页模板。seenIds 跨 drain 保留（已交付的帖不因重复水合再交付），
+// candidateTotal 归零。hook 未装或 shadow 缺席返回结构化 status，绝不抛。
+function chromeGrowthHomeShadowDrain() {
+  const hook = window.__ymGqlHook;
+  if (!hook) return JSON.stringify({ status: "hook_uninstalled" });
+  const shadow = hook.shadow;
+  if (!shadow) return JSON.stringify({ status: "shadow_absent" });
+  const batches = shadow.batches.splice(0, shadow.batches.length);
+  const drained = {
+    status: "drained",
+    batches,
+    template: shadow.template || null,
+    candidate_total: shadow.candidateTotal,
+  };
+  shadow.candidateTotal = 0;
+  return JSON.stringify(drained);
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.chromeGrowthHomeShadowDrain = chromeGrowthHomeShadowDrain;
 }
 
 // 页面上下文身份：仅 x.com 文档里安装被动捕获钩。

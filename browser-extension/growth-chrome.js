@@ -629,6 +629,27 @@ function growthExplicitZero(diagnostic){
   });
 }
 
+// HomeTimeline B shadow drain 注入：从 MAIN world 捕获钩取走水合缓冲。
+// 返回结构化 drain 对象；钩未装/无 shadow/解析失败一律返回 null（本轮
+// shadow 增量跳过，不影响 home_scan 上报本身）。缓冲侧滚动有界，
+// 下轮 drain 会连同本轮的一起取走，数据不丢只迟到。
+async function drainGrowthHomeShadow(tabId){
+  let entry;
+  try{
+    [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},
+      world:"MAIN",func:chromeGrowthHomeShadowDrain,args:[]});
+  }catch{
+    return null;
+  }
+  if(!entry||typeof entry.result!=="string")return null;
+  try{
+    const drain=JSON.parse(entry.result);
+    if(drain&&drain.status==="drained"&&Array.isArray(drain.batches)&&drain.batches.length)
+      return {batches:drain.batches,template:drain.template||null};
+  }catch{/* 解析失败按 null 处理 */}
+  return null;
+}
+
 // XHR 二期回复扫描：整帖扫描在 MAIN world 一次完成（growth-api.js 的
 // chromeGrowthApiScan），service worker 只做注入、结果核验与节奏。平台侧真相：
 // hidden 标签的首屏 hydration 照发（模板来源可靠）、回复区懒加载挂载才是被
@@ -1462,7 +1483,12 @@ async function growthHome(day,run,batch,job){
       const viewport=seen+1;
       const roots=result.cards.slice(0,60).map(card=>({url:"https://x.com"+card.path,text:card.text}));
       if(!job.homeReadDispatched){job.homeReadDispatched=true;await save();}
-      const report=await growthCall(day,"home_scan",{...core,viewport,roots});
+      // HomeTimeline B shadow 测产（CTO msg_ad51133263e2 决议一）：每轮上报前
+      // 从 MAIN world 捕获钩 drain 水合缓冲，随 home_scan 载荷捎带给服务端入库。
+      // drain 失败只丢本轮 shadow 增量（候选仍在缓冲里下轮再取），绝不影响
+      // 既有 home_scan 生产路径——这正是「旁路测量不绑架生产」的形状。
+      const shadow=await drainGrowthHomeShadow(job.root.tab);
+      const report=await growthCall(day,"home_scan",{...core,viewport,roots,shadow});
       seen=report.viewports;
       if(report.matching_sources>=9){await finish("root_limit");return;}
       if(seen>=9){await finish("viewport_limit");return;}

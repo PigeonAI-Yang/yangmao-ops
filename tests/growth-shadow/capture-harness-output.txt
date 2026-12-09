@@ -1,0 +1,22 @@
+PASS T1-hook-installed
+PASS T2-shadow-batch-captured
+PASS T2-batch-entries-37
+PASS T2-batch-candidates
+PASS T2-batch-no-body
+PASS T3-other-op-ignored
+PASS T4-template-recorded
+PASS T5-drain-fn-exported
+PASS T5-drain-status
+PASS T5-drain-batches
+PASS T5-drain-total
+PASS T5-drain-template
+PASS T5-buffer-emptied
+PASS T5-second-drain-empty
+PASS T5-seen-retained
+PASS T6-hook-uninstalled
+PASS T6-shadow-absent
+PASS T7-shape-mismatch-marker
+PASS T7-marker-shape
+PASS T7-good-batch-after-marker
+PASS T8-bad-json-marker
+RESULT: ALL PASS
