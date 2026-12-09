@@ -9,6 +9,11 @@ const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
 if(tabLedger)tabLedger.sweep().catch(()=>{});
+// 冻结三件套之三:SW 崩溃/重启后重放 chrome.storage.session 里的在途单
+// 标记,按 unknown/execute_interrupted 落账(实现见下),防止孤儿单永远
+// 悬在服务端无人收尾。幂等:session 键落账成功即删,重启重复启动不会
+// 重复落账。注意此处函数声明提升,调用先于定义安全。
+recoverInterruptedJobs().catch(()=>{});
 
 const jobs = new Set();
 const stops = new Map();
@@ -27,7 +32,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "growfix-20261209T081559Z-r23";
+const BUILD_ID = "freeze-guard-20261209T125500Z-r24";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -76,6 +81,87 @@ async function verifyTuning(){
     }
     return out;
   }catch{return {...VERIFY_TUNING_DEFAULTS};}
+}
+
+// 冻结三件套之一(2026-12-09 站长亲令修复,实证根因=beforeunload 对话框
+// 冻结全实例 JS 面):executeScript 注入绝不能无限等——页面被 beforeunload
+// 模态/卡死帧冻结时注入 promise 永不 settle,catch 无效,车道单线程饿死。
+// 所有注入统一走这里:超时即按失败返回,由调用方按读取/写入语义判死或落
+// unknown;永不再允许「注入永悬」存在。
+function injectionBudget(phase){
+  // 写路径(可能已发生副作用的相)预算放宽,打字与上传是正常慢相;读路径
+  // 20 秒足够——读不出即页面已死,等再久也无意义。
+  if(phase==="upload")return 90*1000;
+  if(phase==="prepare_text"||phase==="open_native")return 60*1000;
+  return 20*1000;
+}
+async function runInjection(init,phase){
+  let timer=null;
+  try{
+    return await Promise.race([
+      init,
+      new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Object.assign(new Error("script_injection_timeout"),
+          {code:"script_injection_timeout",phase:typeof phase==="string"?phase:null,
+           budget_ms:injectionBudget(phase)})),injectionBudget(phase));
+      }),
+    ]);
+  }finally{
+    if(timer!==null)clearTimeout(timer);
+  }
+}
+function isInjectionTimeout(error){
+  return error?.code==="script_injection_timeout"||error?.message==="script_injection_timeout";
+}
+
+// 冻结三件套之三:SW 崩溃/重启的在途单孤儿回收。执行中的 job 入内存 jobs
+// 集,SW 一旦崩溃,内存集连同 execute() 调用帧一起死,服务端收据永远不
+// 到达,pollDue 恢复后也不敢认领(语义上它可能已发)。in-flight 标记入
+// chrome.storage.session(进程级,浏览器重启即自动消亡,正好匹配「SW 崩溃
+// 但浏览器活着」的孤儿窗口):SW 每次启动重放,把标记单按 unknown/
+// execute_interrupted 落账——写入型单崩溃后点击副作用不可能存在(JS 已死),
+// 最多上传已派发,落 unknown 人工核验是正确归宿。
+async function markInflight(jobId,lease){
+  try{
+    if(!Number.isSafeInteger(jobId)||typeof lease!=="string"||!lease)return;
+    await chrome.storage.session.set({["ym_inflight_"+jobId]:
+      {id:jobId,lease,at:new Date().toISOString()}});
+  }catch{}
+}
+async function clearInflight(jobId){
+  try{
+    if(!Number.isSafeInteger(jobId))return;
+    await chrome.storage.session.remove("ym_inflight_"+jobId);
+  }catch{}
+}
+async function recoverInterruptedJobs(){
+  try{
+    const all=await chrome.storage.session.get(null);
+    for(const [key,value] of Object.entries(all||{})){
+      if(!key.startsWith("ym_inflight_")||!value||typeof value!=="object")continue;
+      const jobId=value.id;
+      if(!Number.isSafeInteger(jobId)||typeof value.lease!=="string"||!value.lease){
+        await chrome.storage.session.remove(key).catch(()=>{});
+        continue;
+      }
+      // 死标记卫生:超过 24 小时的孤儿不再回放(服务端早已续批/核销,
+      // 再落账只会污染),直接清键。
+      const ageMs=Date.now()-Date.parse(value.at||0);
+      if(!Number.isFinite(ageMs)||ageMs>24*3600*1000){
+        await chrome.storage.session.remove(key).catch(()=>{});
+        continue;
+      }
+      try{
+        await directCall({action:"finish",id:jobId,lease:value.lease,state:"unknown",
+          receipt:{action:"finish",state:"unknown",reason:"execute_interrupted",
+            detail:"service worker restarted mid-execution; job outcome unverifiable, needs manual reconciliation",
+            inflight_since:value.at||null}});
+        await chrome.storage.session.remove(key).catch(()=>{});
+      }catch(error){
+        console.warn("[ym] in-flight replay failed",jobId,String(error?.message||error).slice(0,120));
+      }
+    }
+  }catch{}
 }
 
 async function workbenchCall(tabId,body){
@@ -1458,7 +1544,8 @@ async function dispatchBackspace(tabId){
 // for the per-character net-growth verification.
 async function composerRead(tabId,documentId,identity,phase="read_text"){
   const target=documentId?{tabId,documentIds:[documentId]}:{tabId};
-  const [entry]=await chrome.scripting.executeScript({target,func:inspect,args:[phase,identity]});
+  const [entry]=await runInjection(
+    chrome.scripting.executeScript({target,func:inspect,args:[phase,identity]}),phase);
   return entry?.result||{editor:false};
 }
 
@@ -1575,8 +1662,9 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url){
   try{
     const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&tab.url===url&&!tab.pendingUrl;
     if(!matches(await chrome.tabs.get(tabId)))return false;
-    const [entry]=await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
-      func:expected=>location.href===expected,args:[url]});
+    const [entry]=await runInjection(
+      chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
+        func:expected=>location.href===expected,args:[url]}),"read_text");
     if(entry?.documentId!==documentId||entry.result!==true||!matches(await chrome.tabs.get(tabId)))return false;
     await chrome.tabs.remove(tabId);
     return true;
@@ -1673,9 +1761,11 @@ async function closeEmptyShortFailure(ledger,original,key,possiblyDirty){
       tab.pendingUrl&&tab.pendingUrl!==tab.url)
       return {reason:"ownership_changed"};
     if(tab.url==="about:blank"&&!doc&&!possiblyDirty)return {state:"empty"};
-    const [probe]=await chrome.scripting.executeScript({target:doc?
-      {tabId:tab.id,documentIds:[doc]}:{tabId:tab.id,frameIds:[0]},
-      func:shortFailurePageState,args:[tab.url,possiblyDirty]}).catch(()=>[]);
+    const [probe]=await runInjection(
+      chrome.scripting.executeScript({target:doc?
+        {tabId:tab.id,documentIds:[doc]}:{tabId:tab.id,frameIds:[0]},
+        func:shortFailurePageState,args:[tab.url,possiblyDirty]}),
+      "read_text").catch(()=>[]);
     if(probe?.frameId!==0||!probe.documentId||doc&&probe.documentId!==doc)return {reason:"draft_state_unconfirmed"};
     return {documentId:probe.documentId,state:probe.result};
   };
@@ -1719,6 +1809,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     return {error:"每日只读回采命令不符"};
   let intent=job.purpose==="reconcile", tab=null, known=null, filedIntentAt=job.intent_at;
   const core={id:job.id,lease:job.lease,...dailyArgs};
+  // 冻结三件套之三:在途标记入 session——SW 一旦崩溃,内存 jobs 集与
+  // execute() 调用帧同灭,服务端收据永远缺席。重启时按 unknown/
+  // execute_interrupted 落账,防止孤儿单无人收尾(见文件头说明)。
+  void markInflight(job.id,job.lease);
   // 窄停点(单次子请求 429)随回执上交:只取最近四条,保留类别与平台恢复
   // 提示,供人工核验;它们不构成访问停点,服务端不会据此冻结任何通道。
   const narrowEvidence=()=>{
@@ -1743,7 +1837,14 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     const booking=send({action:"finish",...core,state,receipt:{gen:"postverify-r1",...receipt,trace,
       ...(daily&&tab?{reader_tab:{tab_id:tab.id,window_id:tab.windowId,document_id:publicDocument||dailyProfileDocument}}:{}),
       ...(narrow?{narrow_stops:narrow}:{}),...(composeNavigation?{compose_navigation:composeNavigation}:{}),
-      ...(composerInput?{composer_input:composerInput}:{})}});
+      ...(composerInput?{composer_input:composerInput}:{})}})
+      .then(booked=>{
+        // 服务端终态真实记账后清除在途标记——SW 重启重放依赖此键:
+        // 若 SW 在写入成功后崩溃,残余标记的重放会被服务端幂等链拦
+        // 下不覆写;若写入根本没发生,重放落 unknown 是正确归宿。
+        if(booked?.recorded===true)void clearInflight(job.id);
+        return booked;
+      },error=>{throw error;});
     if(!daily)return booking;
     dailyFinish=booking.then(booked=>{
       dailyTerminal=booked?.recorded===true&&booked.id===job.id&&booked.state===state&&state!=="access_stop";
@@ -1887,7 +1988,21 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           ||(deletePhase?publicDocument:null)
           ||(!["hint","public","published_profile"].includes(phase)&&!deletePhase?reuse?.document_id||composeDocument:null);
         const target=fixed?{tabId:tab.id,documentIds:[fixed]}:{tabId:tab.id,frameIds:[0]};
-        const [entry]=await chrome.scripting.executeScript({target,func:inspect,args:[phase,input]});
+        let entry;
+        try{
+          const injected=await runInjection(
+            chrome.scripting.executeScript({target,func:inspect,args:[phase,input]}),phase);
+          [entry]=injected;
+        }catch(error){
+          if(isInjectionTimeout(error)){
+            // 注入永悬已被拦截:页面/实例 JS 面冻结(或文档已死)。读路径
+            // 与写路径统一按「注入不可达」返回;上层依据相位语义决定
+            // not_submitted/unknown——写相位(act/upload/open_native 等)
+            // 的 view 失败本来就走 unknown 分支,不会假阴性。
+            return {reason:"script_injection_timeout",stage:phase,budget_ms:injectionBudget(phase)};
+          }
+          throw error;
+        }
         if(fixed&&(entry?.frameId!==0||entry.documentId!==fixed))return {reason:"composer_document_changed"};
         if(["open_native","composer","bind_composer_document"].includes(phase)&&entry?.frameId===0&&entry.result)
           return {...entry.result,documentId:entry.documentId};
@@ -1925,6 +2040,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         value=await view(phase,input);
         if(value.exception)lastException=value.exception;
         if(value.reason==="page_script_exception")return value;
+        // 冻结三件套:注入超时说明页面/实例 JS 面已死,重试注进去
+        // 同样永悬——立即返回不再烧执行窗,由上层按相位语义判死或落
+        // unknown。
+        if(value.reason==="script_injection_timeout")return value;
         if(value.stop||predicate(value))return value;
       }
       return {...value,exception:value.exception||lastException};
@@ -1935,6 +2054,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         await waiting(500);
         value=await view("composer");
         if(value.reason==="page_script_exception")return value;
+        if(value.reason==="script_injection_timeout")return value;
         if(value.stop)return value;
         if(["wrong_account","composer_ambiguous","editor_changed_after_text_input"].includes(value.reason))return value;
         const signature=key(value);
@@ -2017,6 +2137,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             let value=await view("composer");
             if(value.exception)lastException=value.exception;
             if(value.reason==="page_script_exception"||value.stop)return value;
+            if(value.reason==="script_injection_timeout")return value;
             const doc=value.documentId;
             if(doc&&targetDocument&&doc!==targetDocument)
               return {reason:"composer_document_changed",diagnostics:{...value.diagnostics,replaced_again:true}};
@@ -2370,6 +2491,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           const value=await view("published_profile",{...expected,intentAt:sent.intent_at});
           if(value.scan)lastScan=value.scan;
           if(value.reason==="page_script_exception"||value.stop)return {halt:value};
+          // 冻结三件套:注入超时=渲染面已死,扫描重试无意义,立即终止
+          // 并落 unknown(此相在提交之后,点击副作用可能已发生)。
+          if(value.reason==="script_injection_timeout")return {halt:value};
           if(value.reason==="profile_post_ambiguous")return {halt:{...value,ambiguous:true}};
           const link=originalLink(value.candidate_url,expected.account)?value.candidate_url:null;
           reads=link&&link===prior?reads+1:link?1:0;
@@ -2637,6 +2761,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       detail:String(error.message).slice(0,180),stack:String(error.stack||"").slice(0,600)});}catch{}
     return {state:intent?"unknown":null,error:error.message};
   }finally{
+    // 在途标记兜底清除:正常结案已在 finish() 服务端记账后清除;
+    // 抛错/拒绝路径(finish 写入失败、claim 后早期 return)走到这里,
+    // 此时 execute() 已终结,标记若残留只会造成 SW 下次重启的误重放。
+    // 注意这与崩溃场景不冲突——崩溃时 SW 根本走不到 finally,标记
+    // 如实残留,正是重启重放要救的孤儿。
+    void clearInflight(job.id);
     composeOpening?.dispose();
     // 网络取证收尾:调试器会话绝不带出本单。响应体在结案前已按
     // 需提取(collectBodies),这里只负责断开,不补取证。
