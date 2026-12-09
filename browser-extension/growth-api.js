@@ -137,11 +137,16 @@ async function chromeGrowthApiScan(options) {
   // 「回传游标的第二页恒为空」的旧设计结论由生产证据终审——终止原因逐页落诊断：
   // 若游标确为死路，每帖将在第二页零新回复即停，pages 诊断留证，不空转。
   const fetchErrors = [];
-  let networkAttempts = 0;
+  // item 209 随访 1（CTO 定法一）：fetches 只记成功页的真实拉取数——它是
+  // 「扫描实际拿到几页证据」的语义，与服务端校验域（1..=6）咬合；重试
+  // 是传输噪声不是证据，单列 retry_attempts 诊断不进咬合域。否则劣化
+  // 网络下越诚实的重试越被 409 拒收，数据损失恰发生在最该保的路径。
+  let successFetches = 0;
+  let retryAttempts = 0;
   const fetchPage = async (url) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await sleeping(1200 * attempt);
-      networkAttempts++;
+      if (attempt) retryAttempts++;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 20000);
       try {
@@ -151,6 +156,7 @@ async function chromeGrowthApiScan(options) {
           signal: controller.signal,
         });
         if (response.status === 200) {
+          successFetches++;
           return await response.json();
         }
         fetchErrors.push({ attempt, http_status: response.status });
@@ -299,7 +305,8 @@ async function chromeGrowthApiScan(options) {
       malformed,
       order_violations: orderViolations,
       entries_seen: entriesSeen,
-      fetches: networkAttempts,
+      fetches: successFetches,
+      retry_attempts: retryAttempts,
       pages,
       pagination_end: paginationEnd,
       fetch_errors: fetchErrors,
