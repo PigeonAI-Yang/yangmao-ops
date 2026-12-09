@@ -1,4 +1,4 @@
-importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-chrome.js", "tab-ledger.js");
+importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
 // 就绪等待,真伪裁决全部在发后公开回读;该模块不再装载,文件保留作历史对照。
 importScripts("upload-bind.js");
@@ -27,7 +27,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "scanpin-20261208T1835Z-r18";
+const BUILD_ID = "apixhr-20261209T1600Z-r19";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
