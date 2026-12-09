@@ -35,7 +35,7 @@ function growthInstallApiCapture() {
     },
     template(focalTweetId) {
       for (const e of entries) {
-        if (e.op !== "TweetDetail" || e.status !== 200 || !e.body) continue;
+        if (e.op !== "TweetDetail" || e.status !== 200) continue;
         try {
           const vars = JSON.parse(new URL(e.url).searchParams.get("variables") || "{}");
           if (String(vars.focalTweetId) === String(focalTweetId)) return { url: e.url };
