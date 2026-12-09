@@ -27,7 +27,7 @@
     "https://www.reddit.com/*"
   ],
   "background": {
-    "service_worker": "background-sw.js"
+    "service_worker": "background-sw-r19.js"
   },
   "content_scripts": [
     {
