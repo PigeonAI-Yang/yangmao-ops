@@ -681,7 +681,12 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
     // 排序证明由合成请求的 rankingMode=Recency 构造本身承担，不靠时间戳比对。
     const replies=(result.replies||[]).slice(0,60);
     scan.collected=replies.length;
-    scan.reason=replies.length===0?"explicit_zero":replies.length>=60?"reply_limit":"first_screen_recency";
+    // 结束理由由分页终止证据（pagination_end）推导，不再以 first_screen_recency
+    // 当默认收工借口：多页拉取后自然耗尽是 replies_exhausted；游标缺失/死路
+    // 也如实记为耗尽类——深度的唯一裁决者是页诊断，不是借口名。
+    const pend=scan.diags.pagination_end;
+    scan.reason=replies.length===0?"explicit_zero":replies.length>=60?"reply_limit":"replies_exhausted";
+    scan.paginationEnd=pend||null;
     await save();
     // 候选初筛预览与 DOM 时代同口径：够 3 个不同作者就提前问服务端。
     const authors=new Set(replies.map(row=>new URL(row.url).pathname.split("/")[1].toLowerCase()));
@@ -705,13 +710,18 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
       api_scan:{
         transport:"api_synthetic",
         ranking_mode:"Recency",
-        fetches:Math.max(1,1+((scan.diags.fetch_errors||[]).length)),
+        fetches:Math.max(1,scan.diags.fetches||1),
         entries_seen:scan.diags.entries_seen||0,
         promoted_skipped:scan.diags.promoted||0,
         unrelated_skipped:scan.diags.unrelated||0,
         malformed_skipped:scan.diags.malformed||0,
         reason:scan.reason,
       }};
+    if(Array.isArray(scan.diags.pages)&&scan.diags.pages.length){
+      evidence.api_scan.pages=scan.diags.pages.slice(0,4).map(p=>({
+        entries:p.entries,new_replies:p.new_replies}));
+      if(scan.paginationEnd)evidence.api_scan.pagination_end=scan.paginationEnd;
+    }
     return {evidence};
   }
   return {stop:"thread_unconfirmed"};
@@ -1422,8 +1432,28 @@ async function growthHome(day,run,batch,job){
     if(result.status==="account_mismatch"){await finish("wrong_account");return;}
     if(result.status!=="home"||!job.root.document){
       if(!growthSettling.has(result.status)){await finish(result.status==="browser_tab_error"?"browser_tab_error":"wrong_page");return;}
+      // 技术失败自救（2026-12-09 修复 C）：页面持续停在 loading/account_unconfirmed/
+      // page_unconfirmed 且零捕获时，每批最多两次重载自救——这类状态多为单页水合
+      // 卡死，reload 是成本最低、证据最直接的恢复动作。首次自救把期限重新放满并
+      // 追加 15 秒覆盖重载水合；两次都救不回来才按既有期限技术死亡落账，
+      // 服务端按连续技术死亡开告警（growth_home_alerts）。
+      job.settleTicks=(job.settleTicks||0)+1;
+      if(!seen&&!reloading&&(job.selfHealReloads||0)<2
+        &&["loading","account_unconfirmed","page_unconfirmed"].includes(result.status)
+        &&job.settleTicks>=20
+        &&Date.now()-(job.selfHealAt||0)>10000){
+        job.selfHealReloads=(job.selfHealReloads||0)+1;
+        job.selfHealAt=Date.now();
+        if(job.selfHealReloads===1)job.deadline=Date.now()+43000;
+        job.lastState=null;
+        await save();
+        await chrome.tabs.reload(job.root.tab).catch(()=>{});
+        continue;
+      }
       job.lastState=result.status;await save();await waiting(400);continue;
     }
+    // 到达 home 态即清零沉淀计数，自救只针对持续无法水合的批次。
+    job.settleTicks=0;
     // A viewport received by SQLite must not be counted twice when a local
     // reply is lost. Its next scroll is recorded separately before touching the page.
     if(seen<1||job.scrolledThrough===seen){
@@ -1449,7 +1479,33 @@ async function growthHome(day,run,batch,job){
     if(advanceStop){await finish(advanceStop);return;}
     if(advance.status==="subrequest_limited"){await finish(advance.status);return;}
     if(advance.status!=="home_scroll_requested"){await finish("page_unconfirmed");return;}
-    if(advance.from===advance.to){await finish("feed_end");return;}
+    if(advance.from===advance.to){
+      // 2026-12-09 修复 A 配套：位置写入没动不等于到顶——只有探针证实已在
+      // 文档底部（at_bottom）才是真的 feed_end。未到底却不动说明渲染管线
+      // 冻结，先重滚两次（间隔 1-1.8s），再刷新页面自救一次（期限放满
+      // 30 秒覆盖水合，已捕获批次的数据在服务端收据里不受重载影响、
+      // seen 按帖 id 去重重叠扫描无损）。刷新后仍冻住的批次按
+      // page_unconfirmed 技术死亡落账——冻结是技术故障不是读完，
+      // 虚标 feed_end 会让连击告警永远闭嘴（02:48-11:04 静默八小时的病灶）。
+      if(advance.at_bottom){await finish("feed_end");return;}
+      job.scrollStalls=(job.scrollStalls||0)+1;
+      if(job.scrollStalls<=2){
+        job.homeScrollReadyAt=Date.now()+growthRest(1000,1800);
+        await save();
+        continue;
+      }
+      if(!job.scrollReloaded&&job.root.tab){
+        job.scrollReloaded=true;
+        job.scrollStalls=0;
+        job.lastState=null;
+        job.deadline=Math.max(job.deadline,Date.now()+30000);
+        await save();
+        await chrome.tabs.reload(job.root.tab).catch(()=>{});
+        continue;
+      }
+      await finish("page_unconfirmed");return;
+    }
+    job.scrollStalls=0;
     job.scrolledThrough=seen;
     job.homeScrollReadyAt=Date.now()+growthRest(800,1300);
     await save();

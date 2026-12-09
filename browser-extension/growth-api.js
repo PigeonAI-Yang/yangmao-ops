@@ -11,8 +11,8 @@
 // - TweetDetail 首屏 hydration XHR 在 hidden 标签照样发出（水合病灶只挡懒加载挂载与滚动分页）；
 // - TweetDetail 响应体含全部回复字段（rest_id/full_text/screen_name/is_blue_verified/created_at）；
 // - rankingMode=Recency 是纯 API 参数，排序证据由合成请求本身构成，强于 DOM 菜单确认链；
-// - 平台分页游标是死路（回传游标的第二页恒为空），单帖只取首页 recency 回复，
-//   深度杠杆在过帖速率而非单帖啃深。
+// - 分页沿 Bottom 游标最多三页，终止原因逐页落诊断（cursor_dead_end/page_limit 等），
+//   游标是否死路由生产证据终审，不再预设结论。
 
 const GROWTH_X_BEARER = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const GROWTH_GQL_MAX_ENTRIES = 48;
@@ -133,30 +133,37 @@ async function chromeGrowthApiScan(options) {
     "x-twitter-active-user": "yes",
     "x-twitter-auth-type": "OAuth2Session",
   };
+  // 分页化（2026-12-09 修复 B）：首屏之外沿 TimelineTimelineCursor(Bottom) 继续拉取。
+  // 「回传游标的第二页恒为空」的旧设计结论由生产证据终审——终止原因逐页落诊断：
+  // 若游标确为死路，每帖将在第二页零新回复即停，pages 诊断留证，不空转。
   const fetchErrors = [];
-  let payload = null;
-  for (let attempt = 0; attempt < 3 && !payload; attempt++) {
-    if (attempt) await sleeping(1200 * attempt);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
-    try {
-      const response = await fetch(base.toString(), {
-        credentials: "include",
-        headers,
-        signal: controller.signal,
-      });
-      if (response.status === 200) {
-        payload = await response.json();
-      } else {
+  let networkAttempts = 0;
+  const fetchPage = async (url) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await sleeping(1200 * attempt);
+      networkAttempts++;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      try {
+        const response = await fetch(url, {
+          credentials: "include",
+          headers,
+          signal: controller.signal,
+        });
+        if (response.status === 200) {
+          return await response.json();
+        }
         fetchErrors.push({ attempt, http_status: response.status });
+      } catch (error) {
+        fetchErrors.push({ attempt, error: error && error.name === "AbortError" ? "timeout" : "network" });
+      } finally {
+        clearTimeout(timer);
       }
-    } catch (error) {
-      fetchErrors.push({ attempt, error: error && error.name === "AbortError" ? "timeout" : "network" });
-    } finally {
-      clearTimeout(timer);
     }
-  }
-  if (!payload) {
+    return null;
+  };
+  const first = await fetchPage(base.toString());
+  if (!first) {
     const statuses = fetchErrors.map(e => e.http_status).filter(Number.isSafeInteger);
     if (statuses.length && statuses.every(s => s === 401 || s === 403))
       return out("api_credentials_rejected", { fetch_errors: fetchErrors });
@@ -164,10 +171,10 @@ async function chromeGrowthApiScan(options) {
       return out("rate_limit", { fetch_errors: fetchErrors });
     return out("api_scan_unconfirmed", { fetch_errors: fetchErrors });
   }
-  const instructions = payload?.data?.threaded_conversation_with_injections_v2?.instructions;
-  if (!Array.isArray(instructions)) return out("api_scan_unconfirmed", { shape: "no_instructions" });
-  const addEntries = instructions.find(i => i.type === "TimelineAddEntries");
-  if (!addEntries || !Array.isArray(addEntries.entries)) return out("api_scan_unconfirmed", { shape: "no_add_entries" });
+  const firstInstructions = first?.data?.threaded_conversation_with_injections_v2?.instructions;
+  if (!Array.isArray(firstInstructions)) return out("api_scan_unconfirmed", { shape: "no_instructions" });
+  const firstEntries = firstInstructions.find(i => i.type === "TimelineAddEntries");
+  if (!firstEntries || !Array.isArray(firstEntries.entries)) return out("api_scan_unconfirmed", { shape: "no_add_entries" });
   const parseEpoch = value => {
     const ms = Date.parse(value || "");
     return Number.isFinite(ms) ? ms : null;
@@ -180,55 +187,108 @@ async function chromeGrowthApiScan(options) {
   let malformed = 0;
   let orderViolations = 0;
   let lastEpoch = null;
-  for (const entry of addEntries.entries) {
-    const entryId = String(entry.entryId || "");
-    const content = entry.content || {};
-    const collect = (itemContent, hostEntryId) => {
-      if (!itemContent) return;
-      const result = itemContent.tweet_results && itemContent.tweet_results.result;
-      if (!result) return;
-      const tweet = result.tweet || result;
-      if (!tweet.rest_id) return;
-      if (itemContent.promotedMetadata) { promoted++; return; }
-      const legacy = tweet.legacy || {};
-      const user = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
-      const screenName = user && user.core && user.core.screen_name;
-      const text = typeof legacy.full_text === "string" ? legacy.full_text : "";
-      const epoch = parseEpoch(legacy.created_at);
-      if (String(tweet.rest_id) === focalId) {
-        root = {
-          text: text.slice(0, 2000),
-          created_at: legacy.created_at || null,
-        };
-        return;
+  const collect = (itemContent) => {
+    if (!itemContent) return;
+    const result = itemContent.tweet_results && itemContent.tweet_results.result;
+    if (!result) return;
+    const tweet = result.tweet || result;
+    if (!tweet.rest_id) return;
+    if (itemContent.promotedMetadata) { promoted++; return; }
+    const legacy = tweet.legacy || {};
+    const user = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
+    const screenName = user && user.core && user.core.screen_name;
+    const text = typeof legacy.full_text === "string" ? legacy.full_text : "";
+    const epoch = parseEpoch(legacy.created_at);
+    if (String(tweet.rest_id) === focalId) {
+      root = {
+        text: text.slice(0, 2000),
+        created_at: legacy.created_at || null,
+      };
+      return;
+    }
+    if (!screenName || !text || text.length > 2000) { malformed++; return; }
+    if (seen.has(tweet.rest_id)) return;
+    seen.add(tweet.rest_id);
+    if (epoch !== null && lastEpoch !== null && epoch > lastEpoch) orderViolations++;
+    if (epoch !== null) lastEpoch = epoch;
+    replies.push({
+      url: "https://x.com/" + screenName + "/status/" + tweet.rest_id,
+      text,
+      verified: user.is_blue_verified === true,
+      epoch,
+    });
+  };
+  const parseEntries = (entries) => {
+    for (const entry of entries) {
+      const entryId = String(entry.entryId || "");
+      const content = entry.content || {};
+      if (entryId.startsWith("tweet-" + focalId)) {
+        collect(content.itemContent);
+        continue;
       }
-      if (!screenName || !text || text.length > 2000) { malformed++; return; }
-      if (seen.has(tweet.rest_id)) return;
-      seen.add(tweet.rest_id);
-      if (epoch !== null && lastEpoch !== null && epoch > lastEpoch) orderViolations++;
-      if (epoch !== null) lastEpoch = epoch;
-      replies.push({
-        url: "https://x.com/" + screenName + "/status/" + tweet.rest_id,
-        text,
-        verified: user.is_blue_verified === true,
-        epoch,
-      });
+      if (entryId.startsWith("tweetdetailrelatedtweets")) { unrelated++; continue; }
+      if (entryId.startsWith("conversationthread")) {
+        for (const item of (content.items || [])) {
+          collect(item.item && item.item.itemContent);
+        }
+        continue;
+      }
+      if (entryId.startsWith("tweet-")) collect(content.itemContent);
+    }
+  };
+  const bottomCursorOf = (instructions) => {
+    let cursor = null;
+    const walk = (node, depth) => {
+      if (!node || typeof node !== "object" || depth > 8) return;
+      if (node.cursorType === "Bottom" && typeof node.value === "string") cursor = node.value;
+      for (const value of Object.values(node)) {
+        if (value && typeof value === "object") walk(value, depth + 1);
+      }
     };
-    if (entryId.startsWith("tweet-" + focalId)) {
-      collect(content.itemContent, entryId);
-      continue;
+    walk(instructions, 0);
+    return cursor;
+  };
+  const pageUrl = (cursor) => {
+    const url = new URL(base.toString());
+    const vars = JSON.parse(url.searchParams.get("variables") || "{}");
+    if (cursor) vars.cursor = cursor; else delete vars.cursor;
+    url.searchParams.set("variables", JSON.stringify(vars));
+    return url.toString();
+  };
+  // 分页主循环：最多三页（含首屏）。去重靠 seen——平台回传重复或空页时
+  // 新回复增量为零即停，绝不沿游标空转。服务端校验域 entries_seen<=200
+  // 约束下，累计条目到 150 提前收束。
+  const pages = [];
+  let entriesSeen = 0;
+  let paginationEnd = null;
+  let payload = first;
+  for (let pageIndex = 0; pageIndex < 3; pageIndex++) {
+    const instructions = payload?.data?.threaded_conversation_with_injections_v2?.instructions;
+    const addEntries = Array.isArray(instructions)
+      ? instructions.find(i => i.type === "TimelineAddEntries")
+      : null;
+    if (!addEntries || !Array.isArray(addEntries.entries)) {
+      paginationEnd = "page_shape_unconfirmed";
+      break;
     }
-    if (entryId.startsWith("tweetdetailrelatedtweets")) { unrelated++; continue; }
-    if (entryId.startsWith("conversationthread")) {
-      for (const item of (content.items || [])) {
-        collect(item.item && item.item.itemContent, entryId);
-      }
-      continue;
-    }
-    // 顶层独立条目（非模块）:仅当它是该帖会话链上的推文才计；
-    // 游标、加载位等结构性条目自然落空。
-    if (entryId.startsWith("tweet-")) collect(content.itemContent, entryId);
+    const before = replies.length;
+    parseEntries(addEntries.entries);
+    entriesSeen += addEntries.entries.length;
+    const pageReplies = replies.length - before;
+    pages.push({ entries: addEntries.entries.length, new_replies: pageReplies });
+    if (replies.length >= 60) { paginationEnd = "reply_limit"; break; }
+    const cursor = bottomCursorOf(instructions);
+    if (!cursor) { paginationEnd = "cursor_absent"; break; }
+    if (entriesSeen >= 150) { paginationEnd = "entries_cap"; break; }
+    if (pageIndex >= 2) { paginationEnd = "page_limit"; break; }
+    // 首屏零新回复也沿游标试一次——recency 首屏为空不等于无回复；
+    // 但后续页零新增立即停（死游标实证）。
+    if (pageReplies === 0 && pageIndex > 0) { paginationEnd = "cursor_dead_end"; break; }
+    const next = await fetchPage(pageUrl(cursor));
+    if (!next) { paginationEnd = "page_fetch_failed"; break; }
+    payload = next;
   }
+  if (!paginationEnd) paginationEnd = replies.length ? "replies_exhausted" : "cursor_absent";
   const stripped = replies.map(({ epoch, ...rest }) => rest);
   return out("scanned", {
     root,
@@ -238,7 +298,10 @@ async function chromeGrowthApiScan(options) {
       unrelated,
       malformed,
       order_violations: orderViolations,
-      entries_seen: addEntries.entries.length,
+      entries_seen: entriesSeen,
+      fetches: networkAttempts,
+      pages,
+      pagination_end: paginationEnd,
       fetch_errors: fetchErrors,
       document_visibility: document.visibilityState,
     },
