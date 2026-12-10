@@ -4,18 +4,59 @@ const vm = require("vm");
 // r26 mutation 取证 harness:从真实 background.js 抽取 createUploadCapture,
 // 以合成 CDP 事件驱动,验证裁定 A/B/C 的证据形状;附静态结构断言验证
 // finish 链、挂接点与 finally 时序。测的是真代码,不是抄写副本。
-const src = fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/background.js", "utf8");
+// 行尾归一:工作树编辑器可能写 CRLF,静态断言按逻辑行匹配,行尾不是测量对象。
+const src = fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/background.js", "utf8").replace(/\r\n/g, "\n");
 function extract(name) {
-  const start = src.indexOf("function " + name);
+  // async function 优先:从 "function" 起切会丢 async 关键字,await 直接语法炸。
+  let start = src.indexOf("async function " + name);
+  if (start < 0) start = src.indexOf("function " + name);
   if (start < 0) throw new Error("missing " + name);
-  let depth = 0, i = src.indexOf("{", start);
+  // 函数体起点 = 圆括号深度归零处的第一个花括号——参数解构
+  // {stopCheck=...} 发生在参数表圆括号内,不能误当函数体。
+  let paren = 0, bodyStart = -1;
+  for (let k = start; k < src.length; k++) {
+    const ch = src[k];
+    if (ch === "(") paren++;
+    else if (ch === ")") paren--;
+    else if (ch === "{" && paren === 0) { bodyStart = k; break; }
+  }
+  if (bodyStart < 0) throw new Error("body brace not found for " + name);
+  let depth = 0, i = bodyStart;
   for (; i < src.length; i++) {
     if (src[i] === "{") depth++;
     else if (src[i] === "}") { depth--; if (!depth) break; }
   }
   return src.slice(start, i + 1);
 }
+// 仲裁器是 const IIFE 不是 function 声明,按标记切片(尾部 `})();` 首次出现即终)。
+function extractArbiter() {
+  const start = src.indexOf("const debuggerSessions=(()=>{");
+  if (start < 0) throw new Error("missing debuggerSessions arbiter");
+  const end = src.indexOf("})();", start);
+  if (end < 0) throw new Error("arbiter terminator missing");
+  return src.slice(start, end + "})();".length);
+}
+// const 表(SPECIAL_KEYS/ASCII_KEYS)用同一括号配对器按声明切片。
+function extractConst(name) {
+  const start = src.indexOf("const " + name);
+  if (start < 0) throw new Error("missing const " + name);
+  let depth = 0, i = src.indexOf("{", start);
+  for (; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") { depth--; if (!depth) break; }
+  }
+  // 扩展到语句终止分号再切(IIFE 尾巴还有 )() )
+  let j = i + 1;
+  while (j < src.length && src[j] !== ";") j++;
+  return src.slice(start, j + 1);
+}
+const asciiKeys = extractConst("ASCII_KEYS");
+const specialKeys = extractConst("SPECIAL_KEYS");
+const dbgCmdPiece = extract("debuggerCommand");
+const arbiterPiece = extractArbiter();
 const piece = extract("createUploadCapture");
+const dispatchPiece = extract("dispatchCharacter");
+const typePiece = extract("typeComposerBody");
 
 const results = [];
 function check(name, cond, detail) {
@@ -24,14 +65,32 @@ function check(name, cond, detail) {
 
 function makeEnv(bodiesById) {
   const listeners = [];
-  const calls = { getResponseBody: 0 };
+  const calls = { getResponseBody: 0, attach: 0, detach: 0 };
+  // 单会话执法:与真实 Chrome 一致——每扩展每标签只允许一个 debugger
+  // 会话,重复 attach 与无会话 detach 都抛错。这是互斥事故的复现面,
+  // 仲裁器的全部测试都在这道执法下跑。
+  let attached = false;
   const chrome = {
     debugger: {
-      async attach() { },
-      async detach() { },
+      async attach() {
+        calls.attach++;
+        if (attached) throw new Error("Another debugger is already attached to the tab");
+        attached = true;
+        (calls.log = calls.log || []).push("attach");
+      },
+      async detach() {
+        calls.detach++;
+        if (!attached) throw new Error("Cannot detach, no session is attached");
+        attached = false;
+        (calls.log = calls.log || []).push("detach");
+      },
       onEvent: { addListener(fn) { listeners.push(fn); }, removeListener(fn) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } },
       async sendCommand(target, method, params) {
         if (method === "Network.enable") return {};
+        if (method.startsWith("Input.")) {
+          calls.input = calls.input || [];
+          calls.input.push(method + (params && params.text ? ":" + params.text : ":" + (params && params.type || "")));
+        }
         if (method === "Network.getResponseBody") {
           calls.getResponseBody++;
           const hit = bodiesById[params.requestId];
@@ -43,6 +102,7 @@ function makeEnv(bodiesById) {
       },
     },
   };
+  chrome.tabs = { update: async () => ({}) };
   const fire = (tabId, method, params) => {
     for (const fn of listeners.slice()) fn({ tabId }, method, params);
   };
@@ -59,8 +119,23 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
     atob: (s) => Buffer.from(s, "base64").toString("binary"),
   };
   vm.createContext(sandbox);
-  vm.runInContext(piece, sandbox, { filename: "r26-extract.js" });
+  // 同一上下文一次求值:const/let 不进全局对象但共享词法环境,
+  // 仲裁器/键表/dispatch 链全部真实联动,不是抄写副本。
+  vm.runInContext(
+    [asciiKeys, specialKeys, dbgCmdPiece, arbiterPiece, piece, dispatchPiece, typePiece].join("\n"),
+    sandbox, { filename: "r26-extract.js" });
   const createUploadCapture = vm.runInContext("createUploadCapture", sandbox);
+  const typeComposerBody = vm.runInContext("typeComposerBody", sandbox);
+  const debuggerSessions = vm.runInContext("debuggerSessions", sandbox);
+  // typeComposerBody 的页内依赖以桩供给:文本回读逐字记账,
+  // 焦态恒健康(焦点丢失路径不是本 harness 的测量对象)。
+  vm.runInContext(`
+    globalThis.expectComposerText = async (tabId, want) => {
+      (globalThis.__verifyWants = globalThis.__verifyWants || []).push(want);
+      return { ok: true };
+    };
+    globalThis.composerRead = async () => ({ editor: true, focused: true, text: "" });
+  `, sandbox);
 
   // ---- T1: 200 成功形态全字段 ----
   {
@@ -316,6 +391,105 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
     await cap.detach();
   }
 
+  // ---- T14: 合成并发——capture 在场时输入通道完整走通(CTO 方案四硬门槛) ----
+  {
+    const env = makeEnv({ "cm1": { body: JSON.stringify({ data: { create_tweet: { id: "9" } } }), base64Encoded: false } });
+    sandbox.chrome = env.chrome;
+    vm.runInContext("globalThis.__verifyWants=[]", sandbox);
+    // 输入进行到第一条 Input 命令时,注入一条 CreateTweet mutation 网络事件——
+    // 真实发布中二者天然交织,这一格证会话共享期事件流无断档。
+    let firedMidInput = false;
+    const rawSend = env.chrome.debugger.sendCommand;
+    env.chrome.debugger.sendCommand = async (target, method, params) => {
+      const out = await rawSend(target, method, params);
+      if (!firedMidInput && method.startsWith("Input.")) {
+        firedMidInput = true;
+        env.fire(99, "Network.requestWillBeSent", { requestId: "cm1", type: "XHR", wallTime: 2, request: { url: GQL, postData: "variables={mid_input:1}" } });
+        env.fire(99, "Network.responseReceived", { requestId: "cm1", response: { url: GQL, status: 200 } });
+        env.fire(99, "Network.loadingFinished", { requestId: "cm1" });
+      }
+      return out;
+    };
+    const cap = createUploadCapture();
+    await cap.attach(99);
+    check("T14: exactly one attach after capture", env.calls.attach === 1, String(env.calls.attach));
+    // 混合文本:ASCII 走 keyDown+text,CJK 走 insertText——生产双路径全覆盖。
+    const r = await typeComposerBody(99, "ab\u6d4b", { documentId: "d1", identity: {} });
+    check("T14: input channel completes through shared session", r && r.textSent === true, JSON.stringify(r));
+    check("T14: still exactly one attach after input", env.calls.attach === 1, String(env.calls.attach));
+    check("T14: no detach while capture owns session", env.calls.detach === 0, String(env.calls.detach));
+    check("T14: per-character verify sequence intact",
+      JSON.stringify(vm.runInContext("globalThis.__verifyWants", sandbox)) === JSON.stringify(["", "a", "ab", "ab\u6d4b"]),
+      JSON.stringify(vm.runInContext("globalThis.__verifyWants", sandbox)));
+    check("T14: input commands dispatched on shared session", (env.calls.input || []).length === 5, JSON.stringify(env.calls.input));
+    const ev = await cap.mutationEvidence();
+    check("T14: network evidence continuous during input (no gap)", ev.seen === true && ev.mutations[0].response_status === 200, JSON.stringify(ev.seen));
+    check("T14: mid-input mutation body extracted", typeof ev.mutations[0].response_body === "string" && ev.mutations[0].response_body.includes("create_tweet"));
+    await cap.detach();
+    check("T14: exactly one detach after all owners release", env.calls.detach === 1, String(env.calls.detach));
+    check("T14: arbiter ledger empty after full closeout", Object.keys(debuggerSessions.snapshot()).length === 0);
+  }
+
+  // ---- T15: 所有权纪律——单方 release 不误杀会话,异常路径不泄漏计数 ----
+  {
+    const env = makeEnv({ "t15": { body: "{}", base64Encoded: false } });
+    sandbox.chrome = env.chrome;
+    // 正向序:capture 先入
+    await debuggerSessions.acquire(88, "capture");
+    await debuggerSessions.acquire(88, "input");
+    check("T15: two owners one attach", env.calls.attach === 1, String(env.calls.attach));
+    await debuggerSessions.release(88, "input");
+    check("T15: input release with capture present keeps session", env.calls.detach === 0, String(env.calls.detach));
+    check("T15: session survives sole-owner handoff", debuggerSessions.attached(88) === true);
+    await debuggerSessions.release(88, "capture");
+    check("T15: final owner release detaches exactly once", env.calls.detach === 1, String(env.calls.detach));
+    check("T15: ledger empty after closeout", debuggerSessions.attached(88) === false);
+    // 计数形状:同一 owner 重复 acquire 计数累加,需对应次数 release
+    await debuggerSessions.acquire(88, "capture");
+    await debuggerSessions.acquire(88, "capture");
+    check("T15: refcounted re-acquire no new attach", env.calls.attach === 2, String(env.calls.attach));
+    await debuggerSessions.release(88, "capture");
+    check("T15: partial release keeps session", env.calls.detach === 1, String(env.calls.detach));
+    await debuggerSessions.release(88, "capture");
+    check("T15: refcount drain detaches", env.calls.detach === 2, String(env.calls.detach));
+    // 异常路径:输入通道抛错时 finally 的 release 必须不泄漏计数——
+    // 用真实 typeComposerBody 驱动:让 verify 永远失败逼异常提前返回。
+    vm.runInContext("globalThis.expectComposerText = async () => ({ ok: false, reason: 'text_mismatch' });", sandbox);
+    // 生产真实形状:capture 持会话时输入进场。先补 capture 所有权,
+    // 再逼输入通道异常提前返回——release 不得误杀 capture 的会话。
+    await debuggerSessions.acquire(88, "capture");
+    const before = env.calls.detach;
+    const rf = await typeComposerBody(88, "x", { documentId: "d1", identity: {} });
+    check("T15: failing input path returns honestly", rf && rf.textSent !== true, JSON.stringify(rf).slice(0, 120));
+    check("T15: exceptional exit releases input ownership", env.calls.detach === before, String(env.calls.detach - before) + " extra detaches (expect 0 extra while capture owns)");
+    check("T15: no leaked input owner after exception", !((debuggerSessions.snapshot()[88] || []).includes("input")), JSON.stringify(debuggerSessions.snapshot()));
+    await debuggerSessions.release(88, "capture");
+    check("T15: capture drain detaches cleanly", debuggerSessions.attached(88) === false);
+    // 恢复 verify 桩
+    vm.runInContext("globalThis.expectComposerText = async (tabId, want) => { (globalThis.__verifyWants = globalThis.__verifyWants || []).push(want); return { ok: true }; };", sandbox);
+  }
+
+  // ---- T16: 反向序——输入先在场,capture 后 acquire 不重复 attach ----
+  {
+    const env = makeEnv({ "t16": { body: "{}", base64Encoded: false } });
+    sandbox.chrome = env.chrome;
+    await debuggerSessions.acquire(77, "input");
+    check("T16: input-first attach once", env.calls.attach === 1);
+    const cap = createUploadCapture();
+    await cap.attach(77);
+    check("T16: capture acquire reuses existing session", env.calls.attach === 1, String(env.calls.attach));
+    env.fire(77, "Network.requestWillBeSent", { requestId: "t16", request: { url: GQL, postData: "x" } });
+    env.fire(77, "Network.responseReceived", { requestId: "t16", response: { url: GQL, status: 200 } });
+    env.fire(77, "Network.loadingFinished", { requestId: "t16" });
+    const ev = await cap.mutationEvidence();
+    check("T16: capture functional on reverse-order session", ev.seen === true);
+    await debuggerSessions.release(77, "input");
+    check("T16: input release keeps capture session", env.calls.detach === 0);
+    await cap.detach();
+    check("T16: capture release detaches exactly once", env.calls.detach === 1, String(env.calls.detach));
+    check("T16: ownership log shape attach-then-detach once each", JSON.stringify((env.calls.log || [])) === JSON.stringify(["attach", "detach"]), JSON.stringify(env.calls.log));
+  }
+
   // ---- 静态结构断言(裁定 A/C 的接线形状) ----
   const attachIdx = src.indexOf('capture=createUploadCapture();\n      mark("capture_created");\n      try{await capture.attach(tab.id);}\n      catch(error){\n        capture=null;\n        mark("capture_attach_failed"');
   const reuseIdx = src.indexOf('if(reuse){\n        const observed=await view("observe_prepared"');
@@ -331,6 +505,19 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
   const detachIdx = src.indexOf("if(capture){try{await capture.detach();}catch{}capture=null;}", finIdx);
   check("S6: finally 先等 finishPromise 再 detach", finIdx > 0 && detachIdx > finIdx);
   check("S7: BUILD_ID 已换 r26 戳", src.includes('const BUILD_ID = "mutationevidence-20261210T114500Z-r26"'));
+  // S8(CTO 方案四规格第 4 条):仲裁器模块之外零裸 attach/detach——裸调用是
+  // 互斥事故的复辟通道。仲裁器内部的两行是合法唯一出入点。
+  {
+    const arbStart = src.indexOf("const debuggerSessions=(()=>{");
+    const arbEnd = src.indexOf("})();", arbStart) + "})();".length;
+    const stripped = src.slice(0, arbStart) + src.slice(arbEnd);
+    const bare = stripped.match(/chrome\.debugger\.(attach|detach)\s*\(/g) || [];
+    check("S8: no bare chrome.debugger.attach/detach outside arbiter", bare.length === 0, JSON.stringify(bare.slice(0, 3)));
+  }
+  check("S9: capture attach routed through arbiter", src.includes('await debuggerSessions.acquire(tabId,"capture")'));
+  check("S10: input path routed through arbiter", src.includes('await debuggerSessions.acquire(tabId,"input")'));
+  check("S11: input finally releases via arbiter", src.includes('try{await debuggerSessions.release(tabId,"input");}catch{}'));
+  check("S12: capture detach releases via arbiter", src.includes('try{await debuggerSessions.release(state.tabId,"capture");}catch{}'));
 
   // ---- 样例输出(报告用) ----
   const demo = makeEnv({ "demo1": { body: JSON.stringify({ data: { create_tweet: { tweet_results: { result: { rest_id: "2130999999999999999" } } } }, rate_limit: { remaining: 47 } }), base64Encoded: false } });
