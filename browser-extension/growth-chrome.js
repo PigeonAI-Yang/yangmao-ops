@@ -1437,13 +1437,19 @@ async function growthHome(day,run,batch,job){
   const initial=await before();
   if(!initial)return;
   let seen=initial.receipt?.viewports||0;
+  // item 244 DOM 滚动路径退役（CTO msg_8816041706e0 捆绑批次）：scroll advance 循环、
+  // DOM roots 扫描注入与 roots 上报字段整体退役。hidden 标签下滚动分页已被测产数据
+  // 双重证明物理不可能（hidden 探针 30 轮 scrollHeight 钉死+54/54 批 entries_total
+  // 恒 37），供给全量由 shadow 水合捕获接管。批次新形状：探针确认 home 态一次、
+  // drain shadow 一次、viewport=1/roots=[] 单次上报即收口——水合内容是标签本次加载
+  // 的静态面，重复 drain 只产重复样本。hydration 失效探测自救阶梯（settling 计数+
+  // 每批最多两次 reload）、settling 状态机、shadow drain 捎带与告警链全部保留；
+  // 服务端 roots 处理路径不动，空 roots 在其既有校验域内（len<=60）。
   while(Date.now()<job.deadline){
-    const ready=(job.homeScrollReadyAt||0)-Date.now();
-    if(ready>0){await waiting(Math.min(ready,job.deadline-Date.now()));continue;}
     const current=await before();
     if(!current)return;
     seen=current.receipt?.viewports||0;
-    if(seen>=9){await finish("viewport_limit");return;}
+    if(seen>=1){await finish("observation_window_elapsed");return;}
     const result=await growthProbe(job,job.root,{...args,homeMayRebind:seen===0});
     if(result.document){
       if(job.root.document&&job.root.document!==result.document){await finish("wrong_page");return;}
@@ -1455,7 +1461,7 @@ async function growthHome(day,run,batch,job){
     if(result.status==="account_mismatch"){await finish("wrong_account");return;}
     if(result.status!=="home"||!job.root.document){
       if(!growthSettling.has(result.status)){await finish(result.status==="browser_tab_error"?"browser_tab_error":"wrong_page");return;}
-      // 技术失败自救（2026-12-09 修复 C）：页面持续停在 loading/account_unconfirmed/
+      // 技术失败自救阶梯（保留）：页面持续停在 loading/account_unconfirmed/
       // page_unconfirmed 且零捕获时，每批最多两次重载自救——这类状态多为单页水合
       // 卡死，reload 是成本最低、证据最直接的恢复动作。首次自救把期限重新放满并
       // 追加 15 秒覆盖重载水合；两次都救不回来才按既有期限技术死亡落账，
@@ -1477,70 +1483,15 @@ async function growthHome(day,run,batch,job){
     }
     // 到达 home 态即清零沉淀计数，自救只针对持续无法水合的批次。
     job.settleTicks=0;
-    // A viewport received by SQLite must not be counted twice when a local
-    // reply is lost. Its next scroll is recorded separately before touching the page.
-    if(seen<1||job.scrolledThrough===seen){
-      const viewport=seen+1;
-      const roots=result.cards.slice(0,60).map(card=>({url:"https://x.com"+card.path,text:card.text}));
-      if(!job.homeReadDispatched){job.homeReadDispatched=true;await save();}
-      // HomeTimeline B shadow 测产（CTO msg_ad51133263e2 决议一）：每轮上报前
-      // 从 MAIN world 捕获钩 drain 水合缓冲，随 home_scan 载荷捎带给服务端入库。
-      // drain 失败只丢本轮 shadow 增量（候选仍在缓冲里下轮再取），绝不影响
-      // 既有 home_scan 生产路径——这正是「旁路测量不绑架生产」的形状。
-      const shadow=await drainGrowthHomeShadow(job.root.tab);
-      const report=await growthCall(day,"home_scan",{...core,viewport,roots,shadow});
-      seen=report.viewports;
-      if(report.matching_sources>=9){await finish("root_limit");return;}
-      if(seen>=9){await finish("viewport_limit");return;}
-    }
-    if(growthReadAffected(job,job.root)){await finish("subrequest_limited");return;}
-    if(job.scrollRequested===seen&&job.scrolledThrough!==seen){
-      await finish("observation_window_elapsed");return;
-    }
-    if(!await before())return;
-    job.scrollRequested=seen;await save();
-    const lateStop=growthNetworkStop(job);
-    if(lateStop){await finish(lateStop);return;}
-    if(growthReadAffected(job,job.root)){await finish("subrequest_limited");return;}
-    const advance=await growthProbe(job,job.root,args,"home_scroll");
-    const advanceStop=growthNetworkStop(job)||(growthStops.has(advance.status)?advance.status:null);
-    if(advanceStop){await finish(advanceStop);return;}
-    if(advance.status==="subrequest_limited"){await finish(advance.status);return;}
-    if(advance.status!=="home_scroll_requested"){await finish("page_unconfirmed");return;}
-    if(advance.from===advance.to){
-      // 2026-12-09 修复 A 配套：位置写入没动不等于到顶——只有探针证实已在
-      // 文档底部（at_bottom）才是真的 feed_end。未到底却不动说明渲染管线
-      // 冻结，先重滚两次（间隔 1-1.8s），再刷新页面自救一次（期限放满
-      // 30 秒覆盖水合，已捕获批次的数据在服务端收据里不受重载影响、
-      // seen 按帖 id 去重重叠扫描无损）。刷新后仍冻住的批次按
-      // page_unconfirmed 技术死亡落账——冻结是技术故障不是读完，
-      // 虚标 feed_end 会让连击告警永远闭嘴（02:48-11:04 静默八小时的病灶）。
-      // item 209 随访 2（CTO 必修）：零捕获批次的 feed_end 落账一律不许——
-      // 首屏水合全灭时 scrollHeight≈clientHeight，at_bottom 瞬满足，
-      // 这正是静默死亡最爱的隐身衣。seen>=1 才承认到底；零捕获批次无论
-      // at_bottom 真假都走重滚/刷新/技术死亡阶梯。
-      if(advance.at_bottom&&seen>=1){await finish("feed_end");return;}
-      job.scrollStalls=(job.scrollStalls||0)+1;
-      if(job.scrollStalls<=2){
-        job.homeScrollReadyAt=Date.now()+growthRest(1000,1800);
-        await save();
-        continue;
-      }
-      if(!job.scrollReloaded&&job.root.tab){
-        job.scrollReloaded=true;
-        job.scrollStalls=0;
-        job.lastState=null;
-        job.deadline=Math.max(job.deadline,Date.now()+30000);
-        await save();
-        await chrome.tabs.reload(job.root.tab).catch(()=>{});
-        continue;
-      }
-      await finish("page_unconfirmed");return;
-    }
-    job.scrollStalls=0;
-    job.scrolledThrough=seen;
-    job.homeScrollReadyAt=Date.now()+growthRest(800,1300);
-    await save();
+    // 单次 drain+单次上报：roots 恒为空数组（DOM 扫描注入已退役，服务端 roots
+    // 处理路径不动、空数组在其既有校验域内），viewport 恒为 1。上报成功后批次
+    // 立即收口，不再滚动、不再等待观察窗——批次节奏由服务端既有下游消费
+    // 条件（busy/间隔）控制，与退役前生产实测节奏同形。
+    if(!job.homeReadDispatched){job.homeReadDispatched=true;await save();}
+    const shadow=await drainGrowthHomeShadow(job.root.tab);
+    const report=await growthCall(day,"home_scan",{...core,viewport:1,roots:[],shadow});
+    seen=report.viewports;
+    await finish("observation_window_elapsed");return;
   }
   await finish(growthReadAffected(job,job.root)?"subrequest_limited":
     seen>0?"observation_window_elapsed":["account_unconfirmed","loading"].includes(job.lastState)?job.lastState:"page_unconfirmed");

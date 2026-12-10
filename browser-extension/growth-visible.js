@@ -185,6 +185,21 @@ async function chromeGrowthVisible(expected) {
   }
   const mounted=[...column.querySelectorAll("article")].filter(a=>!a.parentElement.closest("article"));
   const rendered=mounted.filter(visible);
+  // item 244 DOM 滚动路径退役（CTO msg_8816041706e0 捆绑批次）：home 批的供给
+  // 已由 shadow 水合捕获全量接管（54/54 批 entries_total 恒 37 证实 hidden 滚动
+  // 分页物理不可能），DOM 卡片提取与视口过滤不再承担任何生产职责。检测锚从
+  // 渲染卡片切到 selected_feed 标签+article 挂载计数——前者证明身在 home 时间线，
+  // 后者证明首屏水合已递交；两格都有界、冻结面无关（selected_feed 在渲染冻结时
+  // 仍可靠，正是 hidden 形态下唯一诚实的在页证据）。
+  if(expected.mode==="home"){
+    const selection=all(column,'[role="tab"][aria-selected="true"]').map(name)
+      .flatMap(label=>/^(?:For you|为你推荐|為你推薦)$/i.test(label)?["for_you"]:
+        /^(?:Following|正在关注|正在關注|关注中|關注中)$/i.test(label)?["following"]:[]);
+    const selectedFeed=selection.length===1?selection[0]:null;
+    if(!selectedFeed)return out("page_unconfirmed");
+    if(!mounted.length||!rendered.length)return out("loading");
+    return out("home",{selected_feed:selectedFeed,article_count:mounted.length});
+  }
   if(expected.mode==="profile"){
     const handle=expected.handle;
     const relation=profileRelationship(handle);
@@ -240,22 +255,6 @@ async function chromeGrowthVisible(expected) {
       pinned:context.some(s=>/^(Pinned|置顶|已置顶|已置頂)$/i.test(s)),
       repost:context.some(s=>/\breposted$|转发了|轉發了|已转发|已轉發/i.test(s)),peer}];
   });
-  if(expected.mode==="home"){
-    const selection=all(column,'[role="tab"][aria-selected="true"]').map(name)
-      .flatMap(label=>/^(?:For you|为你推荐|為你推薦)$/i.test(label)?["for_you"]:
-        /^(?:Following|正在关注|正在關注|关注中|關注中)$/i.test(label)?["following"]:[]);
-    const selectedFeed=selection.length===1?selection[0]:null;
-    const viewport=cards.filter(c=>{
-      const bounds=articleByPath.get(c.path)?.getBoundingClientRect();
-      return bounds&&bounds.bottom>0&&bounds.top<window.innerHeight;
-    });
-    if(expected.sortStep==="home_scroll"){
-      if(!viewport.length)return out("loading");
-      return out("home_scroll_requested",await scrollViewport(480,760));
-    }
-    return viewport.length?out("home",{cards:viewport.filter(c=>!c.repost&&!c.pinned&&!c.peer),
-      selected_feed:selectedFeed}):out("loading");
-  }
   if(expected.mode==="thread"){
     const roots=cards.filter(c=>c.path.toLowerCase()===expected.path);
     const anchor=expected.threadAnchor;
