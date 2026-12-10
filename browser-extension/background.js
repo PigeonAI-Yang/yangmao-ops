@@ -1522,7 +1522,12 @@ function createUploadCapture(){
         if(!state.attached)break;
         let entry;
         try{
-          const body=await chrome.debugger.sendCommand({tabId:state.tabId},"Network.getResponseBody",{requestId});
+          // 预算闸(CTO 验收盘点拦路缺陷一):getResponseBody 永悬是生产实证过的
+          // 形态(冻结三件套的存在即证明),5s 未回按超时落错——提取方向安全
+          // 可弃,绝不允许单请求吊死整个结案链。
+          const body=await Promise.race([
+            chrome.debugger.sendCommand({tabId:state.tabId},"Network.getResponseBody",{requestId}),
+            new Promise((_,rej)=>setTimeout(()=>rej(new Error("getResponseBody_timeout_5s")),5000))]);
           if(typeof body?.body==="string"&&body.body.length<=CFG.response_body_bytes)
             entry={requestId,body:body.body,base64:body.base64Encoded===true};
           else entry={requestId,error:typeof body?.body==="string"?"body_too_large":"body_missing"};
@@ -1543,7 +1548,15 @@ function createUploadCapture(){
     // 阻塞结案。上限每单 4 条 mutation,超出截断并计数留痕。
     async mutationEvidence(){
       try{
-        const bodies=await this.collectBodies();
+        // 总预算闸(CTO 验收盘点拦路缺陷一):整链 12s 硬顶——超时落
+        // budget_exceeded 字段照常结案,宁丢证据不丢结案。逐请求已有 5s
+        // 预算,此处护的是多请求串行累积与 collectBodies 之外的意外悬停。
+        const bodies=await Promise.race([
+          this.collectBodies(),
+          new Promise(res=>setTimeout(()=>res("__budget__"),12000))]);
+        if(bodies==="__budget__"){
+          return {seen:null,mutations:[],error:"budget_exceeded_12s"};
+        }
         const bodyById=new Map(bodies.map(b=>[b.requestId,b]));
         const postById=new Map(state.createTweetPosts.map(p=>[p.requestId,p]));
         const ids=[];
@@ -1559,7 +1572,9 @@ function createUploadCapture(){
           const ev=state.graphqlEvents.get(requestId)||null;
           const post=postById.get(requestId)||null;
           const entry={seen:true,request_id:requestId,
-            request_post_head:post?post.post.slice(0,2048):null,
+            // 尺寸收敛(CTO 验收盘点拦路缺陷二):诊断主体在请求前段,
+            // 1000 字节足以容纳 variables 头部与正文哈希指纹区。
+            request_post_head:post?post.post.slice(0,1000):null,
             response_status:ev?ev.status:null,
             error_code:ev?ev.error_code:null};
           const cached=bodyById.get(requestId);
@@ -1567,7 +1582,9 @@ function createUploadCapture(){
             if(typeof cached.body==="string"){
               try{
                 const text=cached.base64?atob(cached.body):cached.body;
-                entry.response_body=text.slice(0,4096);
+                // 尺寸收敛:X 错误页/拒绝回执的诊断主体(errors 数组
+                // 与 code/message)在前 2500 字节内,后段是模板填充。
+                entry.response_body=text.slice(0,2500);
               }catch(decodeError){
                 entry.response_body=null;
                 entry.body_error=("decode_failed:"+String(decodeError?.message||decodeError)).slice(0,120);
