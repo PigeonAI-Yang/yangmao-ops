@@ -1005,7 +1005,12 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             tx.execute("UPDATE browser_extension_jobs SET state='unknown',intent_at=?2 WHERE id=?1",params![id,at]).map_err(db)?;
         }else if action=="finish"{
             let result=field(&v,"state")?; let r=&v["receipt"];
-            if !r.is_object()||r.to_string().len()>12000{return Err(no("回执格式错误"))}
+            // receipt cap 48000(r26 验收盘点拦路缺陷二,CTO 裁 A):mutation_evidence
+            // 取证层单条 mutation 约 4KB(收敛后 post<=1000+body<=2500+字段开销),
+            // 顶格 4 条约 16KB,叠加既有回执主体(实测峰值 3.5KB)与窄停/trace,
+            // 12000 会被正常取证形态顶破——拒收即饿死链。receipt 仅落库存档,
+            // 无校验依赖该上限的具体值。
+            if !r.is_object()||r.to_string().len()>48000{return Err(no("回执格式错误"))}
             if !matches!(state.as_str(),"preparing"|"unknown"){return Err(no("已有终态"))}
             // 迁移单只结它自己:回读链接必须与原已存 receipt 里的 permalink 一致,
             // 不能用同账号的其他 URL 代替。publish 单不受此限——它的链接首次在对账

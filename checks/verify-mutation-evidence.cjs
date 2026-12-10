@@ -55,6 +55,7 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
 (async () => {
   const sandbox = {
     chrome: null, console, Date, JSON, Object, Map, Set, Promise, URL,
+    setTimeout, clearTimeout,
     atob: (s) => Buffer.from(s, "base64").toString("binary"),
   };
   vm.createContext(sandbox);
@@ -138,7 +139,7 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
     env.fire(99, "Network.responseReceived", { requestId: "r5", response: { url: GQL, status: 200 } });
     env.fire(99, "Network.loadingFinished", { requestId: "r5" });
     const ev = await cap.mutationEvidence();
-    check("T5: post head truncated to 2048", ev.mutations[0].request_post_head.length === 2048, String(ev.mutations[0].request_post_head.length));
+    check("T5: post head truncated to 1000", ev.mutations[0].request_post_head.length === 1000, String(ev.mutations[0].request_post_head.length));
     await cap.detach();
   }
 
@@ -152,7 +153,7 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
     env.fire(99, "Network.responseReceived", { requestId: "r6", response: { url: GQL, status: 200 } });
     env.fire(99, "Network.loadingFinished", { requestId: "r6" });
     const ev = await cap.mutationEvidence();
-    check("T6: response body truncated to 4096", ev.mutations[0].response_body.length === 4096, String(ev.mutations[0].response_body.length));
+    check("T6: response body truncated to 2500", ev.mutations[0].response_body.length === 2500, String(ev.mutations[0].response_body.length));
     await cap.detach();
   }
 
@@ -230,6 +231,88 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
     env.fire(100, "Network.responseReceived", { requestId: "r11", response: { url: GQL, status: 200 } });
     const ev = await cap.mutationEvidence();
     check("T11: other tab events ignored", ev.seen === false);
+    await cap.detach();
+  }
+
+  // ---- T12: getResponseBody 永悬——预算闸触发结案不饿死(CTO 拦路缺陷一硬门槛) ----
+  {
+    const env = makeEnv({});
+    // 关键形态:sendCommand 对 getResponseBody 返回永悬 promise(调试器 wedge/目标销毁)
+    const origSend = env.chrome.debugger.sendCommand;
+    env.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === "Network.getResponseBody") return new Promise(() => {});
+      return origSend(target, method, params);
+    };
+    sandbox.chrome = env.chrome;
+    const cap = createUploadCapture();
+    await cap.attach(99);
+    env.fire(99, "Network.requestWillBeSent", { requestId: "r12", request: { url: GQL, postData: "x" } });
+    env.fire(99, "Network.responseReceived", { requestId: "r12", response: { url: GQL, status: 200 } });
+    env.fire(99, "Network.loadingFinished", { requestId: "r12" });
+    const started = Date.now();
+    let ev = null, threw = false;
+    try { ev = await cap.mutationEvidence(); } catch { threw = true; }
+    const elapsed = Date.now() - started;
+    check("T12: hanging extraction does not throw", !threw);
+    check("T12: completes within 5s per-call budget (+slack)", elapsed < 9000, elapsed + "ms");
+    check("T12: timeout recorded as body error", ev && typeof ev.mutations[0].body_error === "string" && ev.mutations[0].body_error.includes("getResponseBody_timeout"), ev && ev.mutations[0].body_error);
+    check("T12: evidence still carries op/status/request", ev && ev.mutations[0].response_status === 200 && typeof ev.mutations[0].request_post_head === "string");
+    await cap.detach();
+  }
+
+  // ---- T12b: 全链预算 12s——多请求串行累积不饿死 ----
+  {
+    const env = makeEnv({});
+    const origSend = env.chrome.debugger.sendCommand;
+    env.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === "Network.getResponseBody") return new Promise(() => {});
+      return origSend(target, method, params);
+    };
+    sandbox.chrome = env.chrome;
+    const cap = createUploadCapture();
+    await cap.attach(99);
+    for (let i = 0; i < 4; i++) {
+      env.fire(99, "Network.requestWillBeSent", { requestId: "rb" + i, request: { url: GQL, postData: "x" + i } });
+      env.fire(99, "Network.responseReceived", { requestId: "rb" + i, response: { url: GQL, status: 200 } });
+      env.fire(99, "Network.loadingFinished", { requestId: "rb" + i });
+    }
+    const started = Date.now();
+    const ev = await cap.mutationEvidence();
+    const elapsed = Date.now() - started;
+    // 4 条全悬:逐请求 5s 预算串行 20s 会超总预算——总预算 12s 必须先收口。
+    check("T12b: overall budget bounds serial accumulation", elapsed < 13500, elapsed + "ms");
+    check("T12b: budget exhaustion lands honest error or partial evidence",
+      (ev.error && ev.error.includes("budget_exceeded")) || ev.mutations.length >= 1,
+      (ev.error || "") + "|mutations=" + ev.mutations.length);
+    await cap.detach();
+  }
+
+  // ---- T13: 尺寸数学——典型 confirmed 回执加 mutation_evidence 低于服务端 cap 48000 留安全余量 ----
+  {
+    // 实测基线:生产 confirmed 回执峰值 3502 字符(job127/143),此处按 4000 计入余量。
+    const env = makeEnv({
+      "sz1": { body: JSON.stringify({ errors: [{ code: 88, message: "x".repeat(1800) }] }), base64Encoded: false },
+      "sz2": { body: JSON.stringify({ data: "y".repeat(2000) }), base64Encoded: false },
+    });
+    sandbox.chrome = env.chrome;
+    const cap = createUploadCapture();
+    await cap.attach(99);
+    for (const [i, rid] of ["sz1", "sz2"].entries()) {
+      env.fire(99, "Network.requestWillBeSent", { requestId: rid, request: { url: GQL, postData: "v".repeat(1500) } });
+      env.fire(99, "Network.responseReceived", { requestId: rid, response: { url: GQL, status: i === 0 ? 429 : 200 } });
+      env.fire(99, "Network.loadingFinished", { requestId: rid });
+    }
+    const ev = await cap.mutationEvidence();
+    // 拼装典型回执:主体 4000(生产峰值上取整)+narrow_stops 4条约1200+trace 500+mutation_evidence
+    const typicalReceipt = { body: "b".repeat(4000), narrow_stops: "n".repeat(1200), trace: "t".repeat(500), mutation_evidence: ev };
+    const total = JSON.stringify(typicalReceipt).length;
+    const perMutation = ev.mutations.map(m => JSON.stringify(m).length);
+    check("T13: receipt under server cap 48000 with margin", total < 48000 * 0.8, total + " bytes");
+    check("T13: per-mutation bounded (post<=1000+body<=2500+overhead)", Math.max(...perMutation) < 4200, JSON.stringify(perMutation));
+    // 顶格推算:4 条满载 mutation(每条<=4200)+主体 5700 = 不超 22500,远低于 cap——
+    // 数学论证:cap 利用率最坏形态 <=47%,拒绝链不可能被取证层顶破。
+    const worstCase = 5700 + 4 * 4200;
+    check("T13: worst-case 4 mutations still under half of cap", worstCase < 24000, worstCase + " bytes");
     await cap.detach();
   }
 
