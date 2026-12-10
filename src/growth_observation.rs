@@ -685,6 +685,8 @@ pub(crate) struct ReadCase {
     approved_observed_at: Option<String>,
     #[serde(default)]
     stop_evidence: Value,
+    ruling_ref: Option<String>,
+    note: Option<String>,
 }
 
 pub(crate) fn safe_follow_request(raw:&Value)->Value{
@@ -720,7 +722,7 @@ pub(crate) fn safe_follow_request(raw:&Value)->Value{
 enum CaseAction { #[default] Observe, ApproveUnfollow, PrepareHuman, Reconcile, ReportStop,
     FollowContext, PrepareFollow, ObserveFollow, ReconcileFollow, FollowStop, AuthorizeChromeFollow, BeginChromeFollow,
     ScheduleChromeFollow, CancelScheduleChromeFollow, NightReviewContext, ObserveNightReview,
-    NightExecutionContext, BeginChromeUnfollow, ConfirmChromeUnfollow, NightReviewStop }
+    NightExecutionContext, BeginChromeUnfollow, ConfirmChromeUnfollow, NightReviewStop, WriteoffFollow }
 
 pub(crate) async fn run_case(
     State(app): State<Arc<App>>,
@@ -789,6 +791,10 @@ pub(crate) async fn run_case(
                 input.approved_observed_at.as_deref().unwrap_or_default())?,
             CaseAction::ConfirmChromeUnfollow=>crate::relationship::check_chrome_unfollow_confirmation(&mut c,&app.reader,&day,task,actor,
                 input.browser_evidence.ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺取关确认窗对应的当前关系"))?)?,
+            CaseAction::WriteoffFollow=>crate::relationship::writeoff_follow(&mut c,task,actor,
+                input.reason.as_deref().ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺作废原因"))?,
+                input.ruling_ref.as_deref().ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺裁处引用"))?,
+                input.note.as_deref())?,
             CaseAction::ReportStop|CaseAction::FollowStop|CaseAction::NightReviewStop=>{
                 let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
                 crate::relationship::claim_role(&tx,&day,task,actor,false)?;

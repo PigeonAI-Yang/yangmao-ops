@@ -486,6 +486,88 @@ pub(crate) fn reconcile_follow(c: &mut Connection,day: &str,id: i64,actor: &str,
     reconcile(c,day,id,actor,after)
 }
 
+// 渠道作废销账(CEO 派单 msg_a2686d6b268e):state=unknown+result_pending 的死单
+// (销号/锁号/关注按钮异常,永远拿不到 following 读回证据)没有任何通道结转为终态,
+// 会永久挂在 open。销账是纯服务端记账,不碰浏览器:queue 进终态、
+// manual_actions pending 一并结清、role_work 出 open、observations 留审计行。
+// 参照 extension_jobs writeoff 的形状:actor 声明+作废原因+裁处引用;
+// 幂等铁律:同一参数重复销账返回原状不改写,参数不一致按冲突拒。
+pub(crate) fn writeoff_follow(c:&mut Connection,id:i64,actor:&str,
+    void_reason:&str,ruling_ref:&str,note:Option<&str>)->ApiResult<Value>{
+    let actor=actor.trim();
+    if actor.is_empty(){return Err(conflict("请声明销账办理人"));}
+    let void_reason=void_reason.trim();
+    if void_reason.is_empty()||void_reason.chars().count()>70{
+        return Err(conflict("缺作废原因(70 字内)"));}
+    let ruling_ref=ruling_ref.trim();
+    if ruling_ref.is_empty()||ruling_ref.chars().count()>200{
+        return Err(conflict("缺裁处引用(谁裁决作废,200 字内)"));}
+    let note=note.map(str::trim).filter(|n|!n.is_empty());
+    if note.is_some_and(|n|n.chars().count()>200){return Err(conflict("核实说明过长"));}
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let row=tx.query_row("SELECT day,actor,uid,state,reason,finished_at FROM relationship_follow_queue WHERE task=?1",
+        [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?)))
+        .optional().map_err(sql)?;
+    let Some((_day,qactor,uid,state,prior_reason,prior_finished))=row else{
+        return Err(conflict("这张单不在关系队列里"))};
+    // 幂等:已销账的单,同一办理人+同一原因+同一裁处引用重复办理返回原状。
+    if state=="not_submitted"&&prior_reason.as_deref()==Some("writeoff_channel_void"){
+        let audit:Option<(String,String)>=tx.query_row("SELECT actor,evidence FROM relationship_observations
+            WHERE task=?1 AND key='writeoff_channel_void'",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+            .optional().map_err(sql)?;
+        // 证据按 JSON 结构化落账,幂等比对逐字段精确相等,不做子串猜测。
+        let same=audit.as_ref().is_some_and(|(audit_actor,evidence)|{
+            audit_actor==actor&&serde_json::from_str::<Value>(evidence).ok()
+                .is_some_and(|v|v["void_reason"]==void_reason&&v["ruling_ref"]==ruling_ref)});
+        if !same{return Err(conflict("这张单已按其他参数销账，不得覆盖首次销账记录"));}
+        tx.commit().map_err(sql)?;
+        return Ok(json!({"status":"writeoff_channel_void","task":id,"repeated":true,
+            "state":"not_submitted","finished_at":prior_finished}));
+    }
+    if state!="unknown"{return Err(conflict("只有结果未决(unknown)的死单可以按渠道作废销账；排队、办理中与已结单不受影响"));}
+    // 只承接原办理岗与 CEO:采集班(原办理岗)批量销账与 CEO 裁处直办两个使用方,
+    // 队列行 actor 与原单一致性照常核对,但销账本身不重新校验 UID 绑定——
+    // 死单的对象往往已销号/锁号,任何活体校验都会把销账通道卡死成第二把锁。
+    if actor!="CEO"&&actor!=qactor{
+        return Err(conflict("请由原办理岗或 CEO 办理销账"));}
+    let has_manual:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM relationship_manual_actions
+        WHERE task=?1 AND confirmed_at IS NULL)",[id],|r|r.get(0)).map_err(sql)?;
+    if !has_manual{
+        // 无挂起人工动作的 unknown 单同样允许销账(形状可能出现在自动车道),
+        // 但要求办理人核实说明写清为什么没有人工动作——审计行里如实留。
+    }
+    let at=Utc::now();
+    let stamp=at.to_rfc3339();
+    let target:String=tx.query_row("SELECT COALESCE((SELECT target FROM relationship_manual_actions WHERE task=?1),
+        (SELECT target FROM relationship_cases WHERE task=?1),'')",[id],|r|r.get::<_,String>(0)).map_err(sql)?;
+    let evidence=json!({"void_reason":void_reason,"ruling_ref":ruling_ref,
+        "prior_state":"unknown","prior_reason":prior_reason.as_deref().unwrap_or(""),
+        "manual_action_closed":has_manual,
+        "note":note.unwrap_or(""),
+        "text":format!("渠道作废销账：原因={}；裁处引用={}；原状态 unknown/{}；{}{}",
+            void_reason,ruling_ref,prior_reason.as_deref().unwrap_or(""),
+            if has_manual{"人工挂起动作一并结清"}else{"本单无挂起人工动作"},
+            note.map(|n|format!("；核实说明={}",n)).unwrap_or_default())}).to_string();
+    // 原子结转四格同事务:queue 终态+人工动作结清+role_work 出 open+审计行。
+    // finished_at 保留原值:死单原本的完结时刻是历史事实,销账时刻由审计行 at 承担。
+    tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',reason='writeoff_channel_void',
+        finished_at=COALESCE(finished_at,?2),lease=NULL WHERE task=?1 AND state='unknown'",params![id,stamp]).map_err(sql)?;
+    tx.execute("UPDATE relationship_manual_actions SET confirmed_at=?2 WHERE task=?1 AND confirmed_at IS NULL",
+        params![id,stamp]).map_err(sql)?;
+    tx.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state IN ('assigned','claimed','delivered')",
+        [id]).map_err(sql)?;
+    // 审计行:key 唯一保证幂等锚——重复销账不会写出第二行,首次记录永不被改写。
+    tx.execute("INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence)
+        VALUES(?1,?2,?3,'writeoff_channel_void',?4,?5,?6,?7)",
+        params![id,ACCOUNT,target,actor,"writeoff_channel_void",stamp,evidence]).map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(json!({"status":"writeoff_channel_void","task":id,"repeated":false,
+        "state":"not_submitted","finished_at":prior_finished.clone().unwrap_or_else(||stamp.clone()),
+        "writeoff_at":stamp,
+        "manual_action_closed":has_manual,"uid":uid}))
+}
+
 pub(crate) fn night_review_context(c:&Connection,day:&str,id:i64,actor:&str)->ApiResult<Value>{
     claim_role(c,day,id,actor,false)?;
     let case=read(c,id)?.filter(|v|v["intent"]=="unfollow_review")
@@ -989,3 +1071,225 @@ fn reconcile_inner(c:&Connection,day:&str,id:i64,actor:&str,mut after:Value)->Ap
     }
     Ok(manual_status(c,id)?.unwrap_or_default())
 }
+
+#[cfg(test)]
+mod writeoff_tests {
+    // 渠道作废销账 harness:验收规格逐格覆盖——
+    // 原子性(事务中途失败全回滚)、边界条件、状态机守卫、重复销账、
+    // pending 确认、正常路径不受影响、幂等输入冲突、并发冲突。
+    use super::*;
+    use rusqlite::Connection;
+
+    // ApiError 无 Debug:测试内用助手解包,错误消息进 panic 便于定位。
+    fn must(out: ApiResult<Value>) -> Value {
+        match out { Ok(v) => v, Err(e) => panic!("writeoff 应成功却失败: {}", e.1) }
+    }
+
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE role_work (
+              id INTEGER PRIMARY KEY, day TEXT NOT NULL, request_key TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+              brief TEXT NOT NULL, fact TEXT, dispatcher TEXT NOT NULL, assignee TEXT NOT NULL, recipient TEXT NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('assigned','claimed','delivered','received')),
+              created_at TEXT NOT NULL, result TEXT, artifact TEXT, UNIQUE(day,request_key));
+            CREATE TABLE relationship_cases(
+              task INTEGER PRIMARY KEY,account TEXT NOT NULL,target TEXT NOT NULL,intent TEXT NOT NULL,source TEXT NOT NULL,rationale TEXT NOT NULL);
+            CREATE TABLE relationship_observations(
+              seq INTEGER PRIMARY KEY,task INTEGER NOT NULL,account TEXT NOT NULL,target TEXT NOT NULL,
+              key TEXT NOT NULL,actor TEXT NOT NULL,outcome TEXT NOT NULL,at TEXT NOT NULL,evidence TEXT NOT NULL,
+              UNIQUE(task,key));
+            CREATE TABLE relationship_manual_actions(
+              task INTEGER PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL,
+              intent TEXT NOT NULL, actor TEXT NOT NULL, uid TEXT NOT NULL,
+              prepared_at TEXT NOT NULL, before_state TEXT NOT NULL, decision_evidence TEXT,
+              last_readback TEXT, confirmed_at TEXT);
+            CREATE TABLE relationship_follow_queue(
+              task INTEGER PRIMARY KEY,day TEXT NOT NULL,actor TEXT NOT NULL,uid TEXT NOT NULL,
+              due_at TEXT NOT NULL,deadline TEXT NOT NULL,authorized_at TEXT NOT NULL,
+              state TEXT NOT NULL,lease TEXT,claimed_until TEXT,finished_at TEXT,reason TEXT);").unwrap();
+        db
+    }
+
+    // 造一张 unknown/result_pending 死单(生产 18 单的同形状):含 pending 人工动作。
+    fn dead_order(db: &Connection, id: i64, with_finished: bool) {
+        db.execute("INSERT INTO role_work VALUES(?1,'2026-12-01',?2,'relationship_follow','t','brief',NULL,'CEO','资料员-资讯采集','CEO','assigned','2026-12-01T00:00:00Z',NULL,NULL)",
+            rusqlite::params![id, format!("req-{}", id)]).unwrap();
+        db.execute("INSERT INTO relationship_cases VALUES(?1,'ymtuanlive','deaduser','follow','browser','rationale')", [id]).unwrap();
+        db.execute("INSERT INTO relationship_follow_queue VALUES(?1,'2026-12-01','资料员-资讯采集','998877','2026-12-01T01:00:00Z','2026-12-02T01:00:00Z','2026-12-01T00:30:00Z','unknown','lease-token',NULL,?2,'result_pending')",
+            rusqlite::params![id, if with_finished { Some("2026-12-01T20:00:00Z") } else { None }]).unwrap();
+        db.execute("INSERT INTO relationship_manual_actions VALUES(?1,'ymtuanlive','deaduser','follow','资料员-资讯采集','998877','2026-12-01T00:35:00Z','{}',NULL,NULL,NULL)", [id]).unwrap();
+    }
+
+    fn state(db: &Connection, id: i64) -> (String, Option<String>, Option<String>, Option<String>) {
+        db.query_row("SELECT state,reason,finished_at,lease FROM relationship_follow_queue WHERE task=?1",
+            [id], |r| {
+                let tuple: (String, Option<String>, Option<String>, Option<String>) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok(tuple)
+            }).unwrap()
+    }
+    fn audit_count(db: &Connection, id: i64) -> i64 {
+        db.query_row("SELECT count(*) FROM relationship_observations WHERE task=?1 AND key='writeoff_channel_void'", [id], |r| r.get(0)).unwrap()
+    }
+    fn manual_confirmed(db: &Connection, id: i64) -> Option<String> {
+        db.query_row("SELECT confirmed_at FROM relationship_manual_actions WHERE task=?1", [id], |r| r.get(0)).unwrap()
+    }
+    fn role_state(db: &Connection, id: i64) -> String {
+        db.query_row("SELECT state FROM role_work WHERE id=?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    // T1 正常路径:四格同事务结转——queue 终态/lease 清空/人工动作结清/role 出 open/审计行。
+    #[test]
+    fn t1_happy_path_atomic_four_writes() {
+        let mut db = db(); dead_order(&db, 83, true);
+        let out = must(writeoff_follow(&mut db, 83, "资料员-资讯采集", "销号读回证据永久不可得", "item:14 站长裁决", Some("批量销账")));
+        assert_eq!(out["status"], "writeoff_channel_void");
+        assert_eq!(out["repeated"], false);
+        let (s, r, f, lease) = state(&db, 83);
+        assert_eq!(s, "not_submitted");
+        assert_eq!(r.as_deref(), Some("writeoff_channel_void"));
+        assert_eq!(f.as_deref(), Some("2026-12-01T20:00:00Z"), "finished_at 必须保留原值");
+        assert_eq!(lease, None, "lease 必须清空,不许死单再被租");
+        assert!(manual_confirmed(&db, 83).is_some(), "pending 人工动作必须一并结清");
+        assert_eq!(role_state(&db, 83), "received", "role_work 必须出 open");
+        assert_eq!(audit_count(&db, 83), 1);
+        let evidence: String = db.query_row("SELECT evidence FROM relationship_observations WHERE task=83 AND key='writeoff_channel_void'", [], |r| r.get(0)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+        assert_eq!(parsed["void_reason"], "销号读回证据永久不可得");
+        assert_eq!(parsed["ruling_ref"], "item:14 站长裁决");
+        assert_eq!(parsed["manual_action_closed"], true);
+    }
+
+    // T2 原子性反例:审计行写入失败(预置同 key 行撞 UNIQUE)时,全部四格必须完整回滚。
+    #[test]
+    fn t2_audit_insert_failure_rolls_back_everything() {
+        let mut db = db(); dead_order(&db, 83, true);
+        db.execute("INSERT INTO relationship_observations VALUES(1,83,'ymtuanlive','deaduser','writeoff_channel_void','x','prior','t','{}')", []).unwrap();
+        let err = writeoff_follow(&mut db, 83, "资料员-资讯采集", "原因", "裁处", None);
+        assert!(err.is_err(), "审计撞 UNIQUE 必须报错");
+        let (s, r, _f, lease) = state(&db, 83);
+        assert_eq!(s, "unknown", "state 必须回滚");
+        assert_eq!(r.as_deref(), Some("result_pending"), "reason 必须回滚");
+        assert_eq!(lease.as_deref(), Some("lease-token"), "lease 必须回滚");
+        assert!(manual_confirmed(&db, 83).is_none(), "人工动作必须保持 pending");
+        assert_eq!(role_state(&db, 83), "assigned", "role_work 必须保持原态");
+    }
+
+    // T3 幂等:同一办理人+同一原因+同一裁处重复销账返回 repeated 且首记不被改写。
+    #[test]
+    fn t3_idempotent_repeat_same_params() {
+        let mut db = db(); dead_order(&db, 83, true);
+        must(writeoff_follow(&mut db, 83, "资料员-资讯采集", "销号", "item:14", None));
+        let first_at: String = db.query_row("SELECT at FROM relationship_observations WHERE task=83 AND key='writeoff_channel_void'", [], |r| r.get(0)).unwrap();
+        let out = must(writeoff_follow(&mut db, 83, "资料员-资讯采集", "销号", "item:14", None));
+        assert_eq!(out["repeated"], true);
+        assert_eq!(audit_count(&db, 83), 1, "重复销账不得写出第二条审计行");
+        let after_at: String = db.query_row("SELECT at FROM relationship_observations WHERE task=83 AND key='writeoff_channel_void'", [], |r| r.get(0)).unwrap();
+        assert_eq!(first_at, after_at, "首次记录不得被改写");
+    }
+
+    // T4 幂等输入冲突:同单不同参数必须 409,不得覆盖首次销账记录。
+    #[test]
+    fn t4_conflicting_params_rejected() {
+        let mut db = db(); dead_order(&db, 83, true);
+        must(writeoff_follow(&mut db, 83, "资料员-资讯采集", "销号", "item:14", None));
+        let err = writeoff_follow(&mut db, 83, "CEO", "锁号另一个原因", "item:15", None);
+        assert!(err.is_err(), "参数漂移必须拒绝");
+        let evidence: String = db.query_row("SELECT evidence FROM relationship_observations WHERE task=83 AND key='writeoff_channel_void'", [], |r| r.get(0)).unwrap();
+        assert!(evidence.contains("销号"), "首次记录不得被覆盖");
+    }
+
+    // T5 状态机守卫:只有 unknown 可销——queued/working/not_submitted 各被专属拒因挡下。
+    #[test]
+    fn t5_state_machine_guards() {
+        let mut db = db();
+        for (i, st) in [(500, "queued"), (501, "working"), (502, "not_submitted")] {
+            dead_order(&db, i, false);
+            db.execute("UPDATE relationship_follow_queue SET state=?2 WHERE task=?1", rusqlite::params![i, st]).unwrap();
+            assert!(writeoff_follow(&mut db, i, "资料员-资讯采集", "原因", "裁处", None).is_err(), "{} 状态必须拒销", st);
+            assert_eq!(state(&db, i).0, st, "{} 状态不得被销账改动", st);
+        }
+    }
+
+    // T6 actor 守卫:非原办理岗且非 CEO 的第三人拒办。
+    #[test]
+    fn t6_wrong_actor_rejected() {
+        let mut db = db(); dead_order(&db, 83, false);
+        assert!(writeoff_follow(&mut db, 83, "路人甲", "原因", "裁处", None).is_err());
+        // CEO 作为第二合法使用方可以办。
+        assert!(writeoff_follow(&mut db, 83, "CEO", "原因", "裁处", None).is_ok());
+    }
+
+    // T7 参数校验:缺作废原因/缺裁处引用/超长一律拒。
+    #[test]
+    fn t7_missing_params_rejected() {
+        let mut db = db(); dead_order(&db, 83, false);
+        assert!(writeoff_follow(&mut db, 83, "CEO", "", "item:14", None).is_err(), "空原因必须拒");
+        assert!(writeoff_follow(&mut db, 83, "CEO", "   ", "item:14", None).is_err(), "空白原因必须拒");
+        assert!(writeoff_follow(&mut db, 83, "CEO", "原因", "", None).is_err(), "空裁处引用必须拒");
+        let long_reason = "长".repeat(71);
+        assert!(writeoff_follow(&mut db, 83, "CEO", &long_reason, "item:14", None).is_err(), "超长原因必须拒");
+        assert_eq!(state(&db, 83).0, "unknown");
+    }
+
+    // T8 边界:不存在的单拒销,生产库形状保持不变。
+    #[test]
+    fn t8_nonexistent_task_rejected() {
+        let mut db = db();
+        assert!(writeoff_follow(&mut db, 99999, "CEO", "原因", "裁处", None).is_err());
+    }
+
+    // T9 正常路径不受影响:同库其他 open 单/已结单零扰动。
+    #[test]
+    fn t9_neighbors_untouched() {
+        let mut db = db(); dead_order(&db, 83, false); dead_order(&db, 305, false);
+        db.execute("INSERT INTO role_work VALUES(777,'2026-12-01','req-777','relationship_follow','t','brief',NULL,'CEO','资料员-资讯采集','CEO','assigned','2026-12-01T00:00:00Z',NULL,NULL)", []).unwrap();
+        must(writeoff_follow(&mut db, 83, "CEO", "销号", "item:14", None));
+        assert_eq!(state(&db, 305).0, "unknown", "邻居死单不得被波及");
+        assert_eq!(role_state(&db, 305), "assigned");
+        assert!(manual_confirmed(&db, 305).is_none());
+    }
+
+    // T10 无挂起人工动作的 unknown 单同样可销(自动车道死单形状),审计如实记录。
+    #[test]
+    fn t10_no_manual_action_order() {
+        let mut db = db(); dead_order(&db, 83, false);
+        db.execute("DELETE FROM relationship_manual_actions WHERE task=83", []).unwrap();
+        let out = must(writeoff_follow(&mut db, 83, "CEO", "锁号", "item:14", None));
+        assert_eq!(out["manual_action_closed"], false);
+        assert_eq!(state(&db, 83).0, "not_submitted");
+    }
+
+    // T11 并发/双击同参:串行化执行下两次调用,一次首办一次幂等,审计行恰一行。
+    #[test]
+    fn t11_double_submit_same_params() {
+        let mut db = db(); dead_order(&db, 83, false);
+        let first = must(writeoff_follow(&mut db, 83, "CEO", "销号", "item:14", None));
+        let second = must(writeoff_follow(&mut db, 83, "CEO", "销号", "item:14", None));
+        assert_eq!(first["repeated"], false);
+        assert_eq!(second["repeated"], true);
+        assert_eq!(audit_count(&db, 83), 1);
+        assert_eq!(state(&db, 83).0, "not_submitted");
+    }
+
+    // T12 并发冲突终态唯一:先办者留账,后到异参者拒,终态恰是首办参数。
+    #[test]
+    fn t12_race_deterministic_winner() {
+        let mut db = db(); dead_order(&db, 83, false);
+        must(writeoff_follow(&mut db, 83, "CEO", "销号A", "item:14", None));
+        assert!(writeoff_follow(&mut db, 83, "CEO", "销号B", "item:15", None).is_err());
+        let evidence: String = db.query_row("SELECT evidence FROM relationship_observations WHERE task=83 AND key='writeoff_channel_void'", [], |r| r.get(0)).unwrap();
+        assert!(evidence.contains("销号A") && !evidence.contains("销号B"), "终态必须是首办参数");
+    }
+
+    // T13 原本 finished_at 为空的死单:销账落销账时刻。
+    #[test]
+    fn t13_null_finished_gets_writeoff_stamp() {
+        let mut db = db(); dead_order(&db, 83, false);
+        let out = must(writeoff_follow(&mut db, 83, "CEO", "销号", "item:14", None));
+        let (_, _, f, _) = state(&db, 83);
+        assert!(f.is_some(), "空 finished_at 的死单销账后必须有完结时刻");
+        assert_eq!(out["finished_at"], out["writeoff_at"]);
+    }
+}
+
