@@ -32,7 +32,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "shadow213-20261209T151500Z-r25";
+const BUILD_ID = "mutationevidence-20261210T114500Z-r26";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -1371,7 +1371,11 @@ function createUploadCapture(){
     graphql_re:/^https:\/\/(?:x\.com|api\.x\.com|twitter\.com)\/i\/api\/graphql\//,
   };
   const state={tabId:null,attached:false,enabled:false,requests:[],
-    bodies:new Map(),bodyRequests:new Set(),createTweetPosts:[],firstInitAt:null,responses:[]};
+    bodies:new Map(),bodyRequests:new Set(),createTweetPosts:[],firstInitAt:null,responses:[],
+    // mutation 取证(r26):graphqlEvents 按 requestId 记全状态与失败码,
+    // collectedBodies 缓存提取结果——同一 requestId 只提取一次的既有
+    // 语义不变,缓存使 mutationEvidence() 可以复用 postverify 已读的体。
+    graphqlEvents:new Map(),collectedBodies:new Map()};
   const onEvent=(source,method,params)=>{
     if(!state.enabled||source.tabId!==state.tabId)return;
     if(method==="Network.requestWillBeSent"){
@@ -1399,24 +1403,40 @@ function createUploadCapture(){
       }else if(CFG.graphql_re.test(url)&&/(CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)){
         state.requests.push({kind:"graphql",url,requestId:params.requestId,
           type:params.type||"",wallTime:params.wallTime||0});
+        // mutation 取证:op 名与请求时刻此刻落位——loadingFailed 形态没有
+        // responseReceived,op/url 只能从请求侧取,补记是判决链的完整前提。
+        const op=(url.match(/\/(CreateTweet|TweetDetail|TweetResultByRestId)(?:[?/]|$)/)||[])[1]||null;
+        state.graphqlEvents.set(params.requestId,{op,url:url.slice(0,200),at:Date.now(),
+          status:null,error_code:null});
         if(/CreateTweet/.test(url)&&typeof params.request?.postData==="string")
           state.createTweetPosts.push({requestId:params.requestId,post:params.request.postData.slice(0,8192)});
       }
     }else if(method==="Network.responseReceived"){
       const url=params?.response?.url||"";
-      if(CFG.graphql_re.test(url)&&/(CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)&&params.response.status===200)
+      if(CFG.graphql_re.test(url)&&/(CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)){
+        // mutation 取证(r26):非 200 响应同样进 body 提取名单——服务端
+        // 拒绝(429/403/5xx)的响应体正是「服务端拒绝且有回执」的证据,
+        // 只录 200 会把三态判决的第三态变成不可证。
         state.bodyRequests.add(params.requestId);
+        const ge=state.graphqlEvents.get(params.requestId);
+        if(ge)ge.status=params.response.status;
+      }
       // 上传响应状态逐条留底(诊断):上传管道是否活着、X 是否回了
       // 非 2xx,只凭请求列表看不出来。条数与请求同量级,无体积问题。
       if(CFG.upload_url_re.test(url)){
         if(!state.responses)state.responses=[];
         state.responses.push({kind:"upload",url:url.slice(0,240),status:params.response.status,requestId:params.requestId});
       }
-    }else if(method==="Network.loadingFinished"||method==="Network.loadingFailed"){
-      // 完成后才取 body;loadingFailed 的请求没有可用 body,记录但不提取。
+    }else if(method==="Network.loadingFinished"){
       if(state.bodyRequests.has(params.requestId)){
         state.bodies.set(params.requestId,{pending:true});
       }
+    }else if(method==="Network.loadingFailed"){
+      // 失败没有可用 body,不提取(与既有注释语义一致,此前两处合并
+      // 分支挂了提取标记但永远读不到,现拆开后行为对齐注释);错误码
+      // 逐字落账——net::ERR_* 是「客户端未完成请求」的判决字段。
+      const ge=state.graphqlEvents.get(params.requestId);
+      if(ge)ge.error_code=(params.errorText||"unknown").slice(0,160);
     }
   };
   return {
@@ -1493,19 +1513,81 @@ function createUploadCapture(){
     async collectBodies(){
       const out=[];
       for(const requestId of state.bodies.keys()){
+        // 缓存语义不变于「每个 requestId 只试一次」:首轮提取的结果
+        // (含错误)原样复用,后续 collectBodies/mutationEvidence 不再重试。
+        if(state.collectedBodies.has(requestId)){
+          out.push(state.collectedBodies.get(requestId));
+          continue;
+        }
         if(!state.attached)break;
+        let entry;
         try{
           const body=await chrome.debugger.sendCommand({tabId:state.tabId},"Network.getResponseBody",{requestId});
           if(typeof body?.body==="string"&&body.body.length<=CFG.response_body_bytes)
-            out.push({requestId,body:body.body,base64:body.base64Encoded===true});
-          else out.push({requestId,error:typeof body?.body==="string"?"body_too_large":"body_missing"});
+            entry={requestId,body:body.body,base64:body.base64Encoded===true};
+          else entry={requestId,error:typeof body?.body==="string"?"body_too_large":"body_missing"};
         }catch(error){
-          out.push({requestId,error:String(error?.message||error).slice(0,120)});
+          entry={requestId,error:String(error?.message||error).slice(0,120)};
         }
+        state.collectedBodies.set(requestId,entry);
+        out.push(entry);
       }
       return out;
     },
     createTweetPosts(){return state.createTweetPosts.slice();},
+    // mutation 取证导出(r26 裁定 C):CreateTweet 逐条判决三态证据。
+    // seen:false=观察窗内根本没有 mutation(客户端未提交);
+    // seen:true+200+合法 JSON=服务端明确收下(吞帖坐实的服务端责任);
+    // seen:true+非 200 或错误码=服务端拒绝或传输中断且有回执。
+    // 提取必须异常安全:任何一步拿不到如实记 error 字段,绝不抛出
+    // 阻塞结案。上限每单 4 条 mutation,超出截断并计数留痕。
+    async mutationEvidence(){
+      try{
+        const bodies=await this.collectBodies();
+        const bodyById=new Map(bodies.map(b=>[b.requestId,b]));
+        const postById=new Map(state.createTweetPosts.map(p=>[p.requestId,p]));
+        const ids=[];
+        for(const id of state.graphqlEvents.keys()){
+          const ev=state.graphqlEvents.get(id);
+          if(ev.op==="CreateTweet"&&!ids.includes(id))ids.push(id);
+        }
+        for(const p of state.createTweetPosts){
+          if(!ids.includes(p.requestId))ids.push(p.requestId);
+        }
+        const capped=ids.slice(0,4);
+        const mutations=capped.map(requestId=>{
+          const ev=state.graphqlEvents.get(requestId)||null;
+          const post=postById.get(requestId)||null;
+          const entry={seen:true,request_id:requestId,
+            request_post_head:post?post.post.slice(0,2048):null,
+            response_status:ev?ev.status:null,
+            error_code:ev?ev.error_code:null};
+          const cached=bodyById.get(requestId);
+          if(cached){
+            if(typeof cached.body==="string"){
+              try{
+                const text=cached.base64?atob(cached.body):cached.body;
+                entry.response_body=text.slice(0,4096);
+              }catch(decodeError){
+                entry.response_body=null;
+                entry.body_error=("decode_failed:"+String(decodeError?.message||decodeError)).slice(0,120);
+              }
+            }else{
+              entry.response_body=null;
+              entry.body_error=(cached.error||"body_unavailable").slice(0,120);
+            }
+          }else{
+            entry.response_body=null;
+            entry.body_error="not_collected";
+          }
+          return entry;
+        });
+        return {seen:ids.length>0,mutations,
+          truncated:ids.length>4?ids.length-4:0};
+      }catch(error){
+        return {seen:null,mutations:[],error:String(error?.message||error).slice(0,160)};
+      }
+    },
   };
 }
 // One character or key as a real input event, mirroring Playwright's
@@ -1831,13 +1913,26 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   const trace=[];
   const mark=(step,extra)=>{try{trace.push({step,at:Date.now(),...(extra||{})});}catch{}};
   mark("execute_enter");
+  // finish 链(r26 裁定 C):发送前按序提取 mutation_evidence——CreateTweet
+  // 响应在点击后数秒内完成,结案时刻体已在调试器缓存,提取时机充分;
+  // 提取异常安全(拿不到记 error 字段),绝不阻塞结案。finishPromise
+  // 由 finally 在断开取证前等待——否则结案返回即 detach,提取必然失败。
+  let finishPromise=null;
   const finish=(state,receipt)=>{
     outcomeState=state;
     const narrow=narrowEvidence();
-    const booking=send({action:"finish",...core,state,receipt:{gen:"postverify-r1",...receipt,trace,
-      ...(daily&&tab?{reader_tab:{tab_id:tab.id,window_id:tab.windowId,document_id:publicDocument||dailyProfileDocument}}:{}),
-      ...(narrow?{narrow_stops:narrow}:{}),...(composeNavigation?{compose_navigation:composeNavigation}:{}),
-      ...(composerInput?{composer_input:composerInput}:{})}})
+    const booking=(async()=>{
+      let mutationEvidenceField=null;
+      if(capture){
+        try{mutationEvidenceField=await capture.mutationEvidence();}
+        catch(error){mutationEvidenceField={seen:null,mutations:[],error:String(error?.message||error).slice(0,160)};}
+      }
+      return send({action:"finish",...core,state,receipt:{gen:"postverify-r1",...receipt,trace,
+        ...(daily&&tab?{reader_tab:{tab_id:tab.id,window_id:tab.windowId,document_id:publicDocument||dailyProfileDocument}}:{}),
+        ...(mutationEvidenceField?{mutation_evidence:mutationEvidenceField}:{}),
+        ...(narrow?{narrow_stops:narrow}:{}),...(composeNavigation?{compose_navigation:composeNavigation}:{}),
+        ...(composerInput?{composer_input:composerInput}:{})}});
+    })()
       .then(booked=>{
         // 服务端终态真实记账后清除在途标记——SW 重启重放依赖此键:
         // 若 SW 在写入成功后崩溃,残余标记的重放会被服务端幂等链拦
@@ -1845,6 +1940,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         if(booked?.recorded===true)void clearInflight(job.id);
         return booked;
       },error=>{throw error;});
+    finishPromise=booking;
     if(!daily)return booking;
     dailyFinish=booking.then(booked=>{
       dailyTerminal=booked?.recorded===true&&booked.id===job.id&&booked.state===state&&state!=="access_stop";
@@ -2065,6 +2161,19 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       return value;
     }
     if(job.purpose!=="reconcile"){
+      // mutation 取证挂接(r26 裁定 A):发布路径一律挂取证,先于任何
+      // 上传/输入动作;对账路径只读历史,稍后按需挂(挂不上不拦)。
+      // 挂不上=没有证据,绝不降级成无取证提交,按既有
+      // upload_capture_unavailable 语义硬停 not_submitted。
+      capture=createUploadCapture();
+      mark("capture_created");
+      try{await capture.attach(tab.id);}
+      catch(error){
+        capture=null;
+        mark("capture_attach_failed",{err:String(error?.message||error).slice(0,120)});
+        return finish("not_submitted",{reason:"upload_capture_unavailable",stage:"capture_attach",
+          detail:String(error?.message||error).slice(0,160)});
+      }
       if(reuse){
         const observed=await view("observe_prepared",{...expected,reuse:true});
         if(observed.stop)return finish("access_stop",observed.stop);
@@ -2283,15 +2392,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       // 提交,如实停在未提交。
       let orderedTimeline=null;
       if(isOrdered&&!reuse){
-        capture=createUploadCapture();
-        mark("capture_created");
-        try{await capture.attach(tab.id);}
-        catch(error){
-          capture=null;
-          mark("capture_attach_failed",{err:String(error?.message||error).slice(0,120)});
-          return finish("not_submitted",{reason:"upload_capture_unavailable",stage:"image_upload",
-            detail:String(error?.message||error).slice(0,160)});
-        }
+        // 取证已在 publish 公共段全量挂上(r26 裁定 A),此处不再重挂;
+        // capture 一定在场——缺席时公共段已硬停,走不到这里。
         possibleDraftEdit=true;
         // 执行阶段时间线(诊断):挂取证/注入/终态由 worker 侧记录,
         // 首次附件出现、首个 INIT 在观察循环里以捕获时间戳落位。
@@ -2768,8 +2870,17 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     // 如实残留,正是重启重放要救的孤儿。
     void clearInflight(job.id);
     composeOpening?.dispose();
+    // finish 落账链先行(r26):结案返回后 finish 的异步链还在提取
+    // mutation_evidence 与发送——先等它走完(有界),再断开取证会话,
+    // 否则 detach 抢在 Network.getResponseBody 前,证据必然取空。
+    if(finishPromise){
+      try{
+        await Promise.race([finishPromise.catch(()=>null),
+          new Promise(resolve=>setTimeout(resolve,15000))]);
+      }catch{}
+    }
     // 网络取证收尾:调试器会话绝不带出本单。响应体在结案前已按
-    // 需提取(collectBodies),这里只负责断开,不补取证。
+    // 需提取(collectBodies/mutationEvidence),这里只负责断开,不补取证。
     if(capture){try{await capture.detach();}catch{}capture=null;}
     if(tab){
       stops.delete(tab.id);

@@ -783,8 +783,14 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         tx.execute("UPDATE short_schedule_authorizations SET state='authorized'
             WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
             params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
-        let receipt=json!({"reason":"writeoff_not_on_platform","prior_reason":prior_receipt.as_deref()
-                .and_then(|s|serde_json::from_str::<Value>(s).ok()).and_then(|r|r["reason"].as_str().map(str::to_owned)),
+        // 销账合并留底(r26 裁定 E):机器原始回执整体并入
+        // prior_machine_receipt 而不是覆写——mutation_evidence/trace/诊断
+        // 字段是吞帖判决的原始证物,销账只是结转,绝不销毁证据。
+        let prior_machine:Option<Value>=prior_receipt.as_deref()
+            .and_then(|s|serde_json::from_str::<Value>(s).ok());
+        let prior_reason=prior_machine.as_ref().and_then(|r|r["reason"].as_str().map(str::to_owned));
+        let receipt=json!({"reason":"writeoff_not_on_platform","prior_reason":prior_reason,
+            "prior_machine_receipt":prior_machine,
             "writeoff_at":at,"actor":actor,"confirmation":confirmation,"note":note,
             "prior_intent_at":intent});
         tx.execute("UPDATE browser_extension_jobs SET state='not_submitted',receipt=?2 WHERE id=?1",
