@@ -807,6 +807,33 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
         check("T21d: extraction failure does not block (no derived or nulls)", ev.seen === true && ev.mutations.length === 1 && (!ev.mutations[0].derived || ev.mutations[0].derived.tweet_rest_id === null), JSON.stringify(ev.mutations[0].derived || null));
         await cap.detach().catch(() => {});
       }
+      // T21e 承重格(CTO msg_40cea695e17f 裁定第四条):库内 job139 真实
+      // 2500 字节原文逐字驱动——这不是合成数据,是生产真字节。真实形状下
+      // 帖 ID 不以直属 rest_id 出现(它在 edit_control.edit_tweet_ids[0] 与
+      // legacy.conversation_id_str),而 user/媒体噪声 ID 反而以标准 rest_id
+      // 早早出现;v6 严格 rest_id 深扫在此必交白卷,v7 优先级链必须命中。
+      // fixture 原文从 ops 库 job139 receipt 逐字拷贝,不许手敲转写。
+      {
+        const fixturePath = require("path").join(__dirname, "fixtures", "job139-createnotetweet-body.txt");
+        const real = fs.readFileSync(fixturePath, "utf8");
+        check("T21e: fixture is verbatim 2500 bytes", real.length === 2500, "len=" + real.length);
+        check("T21e: fixture carries edit_tweet_ids anchor", real.includes(String.fromCharCode(34) + "edit_tweet_ids" + String.fromCharCode(34) + ":[\"2131105898869469693\"]"), "anchor check");
+        const env = makeEnv({ "e21": { body: real, base64Encoded: false } });
+        sandbox.chrome = env.chrome;
+        const cap = createUploadCapture();
+        await cap.attach(95);
+        const u5 = "https://x.com/i/api/graphql/qe21/CreateNoteTweet";
+        env.fire(95, "Network.requestWillBeSent", { requestId: "e21", type: "XHR", wallTime: 1, request: { url: u5 } });
+        env.fire(95, "Network.responseReceived", { requestId: "e21", response: { url: u5, status: 200 } });
+        env.fire(95, "Network.loadingFinished", { requestId: "e21" });
+        await new Promise(r => setTimeout(r, 60));
+        const ev = await cap.mutationEvidence();
+        const dv = ev.mutations[0] && ev.mutations[0].derived;
+        check("T21e: tweet_rest_id correct from real bytes (priority chain)", dv && dv.tweet_rest_id === "2131105898869469693", JSON.stringify(dv));
+        check("T21e: noise user rest_id not selected", dv && dv.tweet_rest_id !== "2123188284193165663", JSON.stringify(dv));
+        check("T21e: noise media banner id not selected", dv && dv.tweet_rest_id !== "1697491318547927040", JSON.stringify(dv));
+        await cap.detach().catch(() => {});
+      }
     }
   }
 
