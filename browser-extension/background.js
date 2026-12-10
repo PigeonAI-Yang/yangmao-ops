@@ -1362,30 +1362,47 @@ async function debuggerCommand(tabId,method,params){
 // 收场不误杀另一方。全文件除本模块内部不得再出现裸 attach/detach。
 const debuggerSessions=(()=>{
   const sessions=new Map();
+  // 并发纪律:每标签一条串行队列——acquire 的 await attach
+  // 与 release 的 await detach 都是让度点,同 tick 双方进场会在
+  // 查表与记账之间互相踩过(第二方看不到尚未落账的
+  // 会话而重复 attach 报 already attached、或 detach 后计数被复活的
+  // acquire 续在死会话上)。串行化把「查表→动作→记账」
+  // 锁成原子段,这是所有权记账精确性的承重前提。
+  const tails=new Map();
+  const run=(tabId,work)=>{
+    const prev=tails.get(tabId)||Promise.resolve();
+    const cur=prev.then(work,work);
+    tails.set(tabId,cur.catch(()=>{}));
+    return cur;
+  };
   return {
-    async acquire(tabId,owner){
-      let s=sessions.get(tabId);
-      if(!s){
-        s={owners:new Map()};
-        // attach 抛错即无会话:不记账不残留,调用方按原错误硬停。
-        await chrome.debugger.attach({tabId},"1.3");
-        sessions.set(tabId,s);
-      }
-      s.owners.set(owner,(s.owners.get(owner)||0)+1);
-      return true;
+    acquire(tabId,owner){
+      return run(tabId,async()=>{
+        let s=sessions.get(tabId);
+        if(!s){
+          s={owners:new Map()};
+          // attach 抛错即无会话:不记账不残留,调用方按原错误硬停。
+          await chrome.debugger.attach({tabId},"1.3");
+          sessions.set(tabId,s);
+        }
+        s.owners.set(owner,(s.owners.get(owner)||0)+1);
+        return true;
+      });
     },
-    async release(tabId,owner){
-      const s=sessions.get(tabId);
-      if(!s)return false;
-      const n=s.owners.get(owner)||0;
-      if(n<=0)return false;
-      if(n===1)s.owners.delete(owner);
-      else s.owners.set(owner,n-1);
-      if(s.owners.size===0){
-        sessions.delete(tabId);
-        try{await chrome.debugger.detach({tabId});}catch{}
-      }
-      return true;
+    release(tabId,owner){
+      return run(tabId,async()=>{
+        const s=sessions.get(tabId);
+        if(!s)return false;
+        const n=s.owners.get(owner)||0;
+        if(n<=0)return false;
+        if(n===1)s.owners.delete(owner);
+        else s.owners.set(owner,n-1);
+        if(s.owners.size===0){
+          sessions.delete(tabId);
+          try{await chrome.debugger.detach({tabId});}catch{}
+        }
+        return true;
+      });
     },
     attached(tabId){return sessions.has(tabId);},
     // 审计形状:回执可逐字核对谁在持会话,owners 逐字登记调用方名。

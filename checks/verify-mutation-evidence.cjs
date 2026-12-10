@@ -490,6 +490,41 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
     check("T16: ownership log shape attach-then-detach once each", JSON.stringify((env.calls.log || [])) === JSON.stringify(["attach", "detach"]), JSON.stringify(env.calls.log));
   }
 
+  // ---- T17: 并发閴缝串行化——同 tick 双方 acquire 不得重复 attach(CTO 终审尾巴一硬门槛) ----
+  {
+    const env = makeEnv({});
+    sandbox.chrome = env.chrome;
+    // 同 tick 并发:两个 acquire 在同一个 microtask 批出发,
+    // 第一个进入 await attach 让度时第二个立刻查表——
+    // 若无串行化,第二方看不到尚未落账的会话会重复 attach
+    // 撒 already attached 硬停。串行化后必须依次完成、attach 恒 1。
+    const r = await Promise.allSettled([
+      debuggerSessions.acquire(66, "capture"),
+      debuggerSessions.acquire(66, "input"),
+    ]);
+    check("T17: concurrent same-tick acquires both succeed", r.every(x => x.status === "fulfilled"), JSON.stringify(r.map(x => x.status)));
+    check("T17: exactly one attach under concurrency", env.calls.attach === 1, String(env.calls.attach));
+    check("T17: both owners registered", (debuggerSessions.snapshot()[66] || []).sort().join(",") === "capture,input", JSON.stringify(debuggerSessions.snapshot()));
+    // 反向并发閴缝:acquire 与 release 同 tick——release 不得抢在
+    // acquire 记账前把会话 detach 掉。先铺一个 capture 持有者,再同 tick
+    // 发 input 的 acquire+release。
+    await debuggerSessions.acquire(66, "input"); // input x2
+    const detachBefore = env.calls.detach;
+    const r2 = await Promise.allSettled([
+      debuggerSessions.acquire(66, "input"),
+      (async () => { await Promise.resolve(); return debuggerSessions.release(66, "input"); })(),
+    ]);
+    check("T17: interleaved acquire/release settle without error", r2.every(x => x.status === "fulfilled"));
+    check("T17: no detach while owners remain", env.calls.detach === detachBefore, String(env.calls.detach));
+    // 收尾清账
+    while (debuggerSessions.attached(66)) {
+      const owners = debuggerSessions.snapshot()[66] || [];
+      if (!owners.length) break;
+      await debuggerSessions.release(66, owners[0].replace(/x\d+$/, ""));
+    }
+    check("T17: ledger drains to detach exactly once total", env.calls.detach === 1, String(env.calls.detach));
+  }
+
   // ---- 静态结构断言(裁定 A/C 的接线形状) ----
   const attachIdx = src.indexOf('capture=createUploadCapture();\n      mark("capture_created");\n      try{await capture.attach(tab.id);}\n      catch(error){\n        capture=null;\n        mark("capture_attach_failed"');
   const reuseIdx = src.indexOf('if(reuse){\n        const observed=await view("observe_prepared"');
