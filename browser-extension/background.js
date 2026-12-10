@@ -1351,6 +1351,53 @@ async function debuggerCommand(tabId,method,params){
   return await chrome.debugger.sendCommand({tabId},method,params);
 }
 
+// ===== chrome.debugger 单会话仲裁器(2026-12-10 CTO 方案四裁定) =====
+// 机理:chrome.debugger 的会话归属是每扩展每标签一个,不是每调用方
+// 一个。同一扩展内 sendCommand 不要求调用代码自己是 attach 者——
+// capture 挂上会话之后,输入通道的 Input.dispatchKeyEvent/insertText
+// 本来就能直接在这条会话上跑。输入与取证从来不是天然互斥,互斥是
+// 「两处各自裸 attach/裸 detach」的实现形状造出来的(2026-12-10
+// job140/132/133 input_debugger_unavailable 三连死实证)。修法:所有权
+// 记账——attach/detach 各只发生一次,计数归零才真 detach,任何一方
+// 收场不误杀另一方。全文件除本模块内部不得再出现裸 attach/detach。
+const debuggerSessions=(()=>{
+  const sessions=new Map();
+  return {
+    async acquire(tabId,owner){
+      let s=sessions.get(tabId);
+      if(!s){
+        s={owners:new Map()};
+        // attach 抛错即无会话:不记账不残留,调用方按原错误硬停。
+        await chrome.debugger.attach({tabId},"1.3");
+        sessions.set(tabId,s);
+      }
+      s.owners.set(owner,(s.owners.get(owner)||0)+1);
+      return true;
+    },
+    async release(tabId,owner){
+      const s=sessions.get(tabId);
+      if(!s)return false;
+      const n=s.owners.get(owner)||0;
+      if(n<=0)return false;
+      if(n===1)s.owners.delete(owner);
+      else s.owners.set(owner,n-1);
+      if(s.owners.size===0){
+        sessions.delete(tabId);
+        try{await chrome.debugger.detach({tabId});}catch{}
+      }
+      return true;
+    },
+    attached(tabId){return sessions.has(tabId);},
+    // 审计形状:回执可逐字核对谁在持会话,owners 逐字登记调用方名。
+    snapshot(){
+      const out={};
+      for(const[tabId,s]of sessions)
+        out[tabId]=[...s.owners.entries()].map(([o,n])=>n>1?o+"x"+n:o);
+      return out;
+    }
+  };
+})();
+
 // ===== 有序多图上传网络取证(2026-12-05 新链核心) =====
 // 替代已死的节点连续性链:实测 X 预览瓷砖永远不升级 pbs 媒体 ID,
 // 唯一可证明字节↔媒体 ID 绑定的通道是上传协议本身——FINALIZE 请求
@@ -1443,17 +1490,32 @@ function createUploadCapture(){
     get attached(){return state.attached;},
     async attach(tabId){
       state.tabId=tabId;
-      await chrome.debugger.attach({tabId},"1.3");
-      state.attached=true;
-      chrome.debugger.onEvent.addListener(onEvent);
-      await chrome.debugger.sendCommand({tabId},"Network.enable",{});
-      state.enabled=true;
+      // 会话经仲裁器共享:输入通道可能已在持,attach 最多发生一次。
+      // Network.enable 失败即取证残废,连会话一并归还按失败上报,
+      // 绝不留下「会话在而监听废」的半截形态。
+      let owned=false;
+      try{
+        await debuggerSessions.acquire(tabId,"capture");
+        owned=true;
+        chrome.debugger.onEvent.addListener(onEvent);
+        state.listenerOn=true;
+        await chrome.debugger.sendCommand({tabId},"Network.enable",{});
+        state.attached=true;
+        state.enabled=true;
+      }catch(error){
+        if(state.listenerOn){chrome.debugger.onEvent.removeListener(onEvent);state.listenerOn=false;}
+        if(owned)await debuggerSessions.release(tabId,"capture");
+        state.attached=false;state.enabled=false;
+        throw error;
+      }
     },
     async detach(){
       state.enabled=false;
-      chrome.debugger.onEvent.removeListener(onEvent);
+      if(state.listenerOn){chrome.debugger.onEvent.removeListener(onEvent);state.listenerOn=false;}
       if(state.attached){
-        try{await chrome.debugger.detach({tabId:state.tabId});}catch{}
+        // 只归还自己那份所有权:输入或其他持有人在场时会话存活,
+        // 计数归零才由仲裁器真 detach 一次。
+        try{await debuggerSessions.release(state.tabId,"capture");}catch{}
         state.attached=false;
       }
     },
@@ -1693,7 +1755,9 @@ async function expectComposerText(tabId,want,documentId,identity){
 // the approved text, typed accurately, nothing else.
 // stopCheck() returns a recorded access stop, if any; input halts on it.
 async function typeComposerBody(tabId,body,{stopCheck=()=>null,documentId,identity}){
-  await chrome.debugger.attach({tabId},"1.3");
+  // 会话经仲裁器共享:取证 capture 通常已在持,计数加一即可;
+  // sendCommand 不要求调用方自己是 attach 者,这是会话共享的合法性基础。
+  await debuggerSessions.acquire(tabId,"input");
   try{
     const chars=[...body];
     let typed="";
@@ -1748,7 +1812,8 @@ async function typeComposerBody(tabId,body,{stopCheck=()=>null,documentId,identi
     if(stopped)return {stop:stopped,typed};
     return {textSent:true,chars:chars.length};
   }finally{
-    try{await chrome.debugger.detach({tabId});}catch{}
+    // 只归还自己那份,异常路径也不泄漏计数;capture 在场会话存活。
+    try{await debuggerSessions.release(tabId,"input");}catch{}
   }
 }
 
