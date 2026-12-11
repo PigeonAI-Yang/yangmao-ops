@@ -491,6 +491,7 @@ async function run(grant,adapter){
     count:posts.length,
     posts,
     note:"engagement numbers are as rendered; treat as approximate",
+    shift:win.shift||"morning",
     morning:{
       date:win.date,
       start:win.start,

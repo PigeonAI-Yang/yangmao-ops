@@ -20,6 +20,9 @@ pub(crate) mod native;
 #[path = "x_list_handoff.rs"]
 pub(crate) mod x_lists;
 
+#[path = "x_list_shadow.rs"]
+pub(crate) mod x_shadow;
+
 struct Source(&'static str, &'static str, &'static str);
 pub(crate) fn manual_browser_sources(lane:&str)->Vec<(&'static str,&'static str)>{
     if lane!="x-intake"{return vec![];}

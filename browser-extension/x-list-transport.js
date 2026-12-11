@@ -1,6 +1,10 @@
 (() => {
   const origin = "http://127.0.0.1:8774";
   const endpoint = origin + "/api/x-list-intake";
+  // 影子车道（item 250 双跑对照）：同一个执行机、同一 protocol，服务端按
+  // 班次自动授单落 x_list_shadow_jobs 表族，权威车道的供给地位不受影响。
+  // 扩展分不清也不需要分清 job 出自哪个家族——协议与 lease 语义完全一致。
+  const shadowEndpoint = origin + "/api/x-list-intake-shadow";
   const newLocalEntry = () => origin + "/browser-extension/reader-blank#ym-list-" + crypto.randomUUID();
   const forbidden = {login:"x_login_required",challenge:"x_captcha_required",forbidden:"x_forbidden",rate_limit:"x_safety_cooldown"};
   const accessReasons = new Set([...Object.values(forbidden),"x_access_stop","x_account_mismatch","x_list_request_denied"]);
@@ -28,6 +32,19 @@
   }
 
   function create({engine, pairingToken, stops, inspect, waiting, reloading, tabLedger}) {
+    // 窗口纪律（RFC v2.1 格 5.3）：lane 窗口必须 normal 态+屏外坐标。
+    // minimized 在引擎层物理死亡（io/scroll/raf 全冻结，抗冻结参数无效）；
+    // 屏外不属于遮挡语义——它不进入与其他窗口的覆盖关系，渲染照常。
+    // 坐标取显示器矩形并集的右缘之外；读数不可用时退到 2600 兼容单屏。
+    async function offscreenGeometry() {
+      let right = 2600, bottom = 1600;
+      try {
+        const displays = await chrome.system.display.getInfo();
+        right = Math.max(...displays.map(d => d.bounds.left + d.bounds.width));
+        bottom = Math.max(...displays.map(d => d.bounds.top + d.bounds.height));
+      } catch {}
+      return { left: right + 400, top: Math.max(0, Math.floor(bottom / 2) - 400), width: 1024, height: 800 };
+    }
     let busy = false;
     let sourcePage = null;
     function claimSourcePage(sender) {
@@ -38,8 +55,8 @@
       return true;
     }
 
-    async function call(token, body) {
-      const response = await fetch(endpoint, {method:"POST", signal:AbortSignal.timeout(8000), headers:{
+    async function call(token, body, ep) {
+      const response = await fetch(ep || endpoint, {method:"POST", signal:AbortSignal.timeout(8000), headers:{
         "Content-Type":"application/json", "X-YM-Extension-Pairing":token,
       }, body:JSON.stringify(body)});
       if (!response.ok) throw new Error("list_intake_http_" + response.status);
@@ -47,6 +64,7 @@
     }
 
     async function run(token, job) {
+      const ep = job.endpointHint || endpoint;
       const packet = job.packet;
       const lease = job.lease;
       const deadline = Date.parse(job.deadline);
@@ -76,7 +94,9 @@
         if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
-        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+        const geo=await offscreenGeometry();
+        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,
+          state:"normal",left:geo.left,top:geo.top,width:geo.width,height:geo.height});
         if (!win||win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
         windowId = win.id;
         if(!await tabLedger.registerListWindow(waitingPage,windowId))
@@ -142,13 +162,13 @@
                 if(tabLedger)await tabLedger.annotate(id,{document_id:localDocumentId},owner).catch(()=>{});
               }
               if (view.result === "visible") {
-                if (reported) await call(token,{action:"visibility",id:job.id,lease,phase,status:"resumed"});
+                if (reported) await call(token,{action:"visibility",id:job.id,lease,phase,status:"resumed"},ep);
                 guardStop();
                 return view.documentId;
               }
             }
             if (!reported) {
-              await call(token,{action:"visibility",id:job.id,lease,phase,status:"waiting"});
+              await call(token,{action:"visibility",id:job.id,lease,phase,status:"waiting"},ep);
               reported = true;
             }
             await waiting(5000);
@@ -271,7 +291,7 @@
       // 回执未知都保留。只移除自身 tab，最后一页由 Chrome 自然收窗。
       let settled=false, receipt=null, receiptFailure=null;
       try {
-        const result = await call(token,{action:"finish",id:job.id,lease,...finish});
+        const result = await call(token,{action:"finish",id:job.id,lease,...finish},ep);
         settled = result?.ok===true && !result.idempotent;
         receipt = settled ? result.receipt : null;
       } catch(error) {
@@ -336,10 +356,18 @@
         if (!token || !tabLedger) return;
         const previous=await tabLedger.settleListBeforeClaim();
         if(previous.held.length||reloading())return;
-        const next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
+        let next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
+        // 权威车道优先；空档才轮到影子车道——对照期权威供给地位唯一，
+        // 影子只是陪跑，绝不抢占权威单的执行位。
+        let family = endpoint;
+        if (!Number.isSafeInteger(next.job?.id)) {
+          next = await call(token,{action:"next"},shadowEndpoint);
+          if (Number.isSafeInteger(next.job?.id)) family = shadowEndpoint;
+        }
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"});
+        const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"},family);
+        if (claimed.job?.id===id) claimed.job.endpointHint=family;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           await run(token,claimed.job);
         }

@@ -253,6 +253,7 @@ pub(crate) fn spawn(
                         eprintln!("论坛/W2 原班：{err:#}");
                     }
                     if let Err(err)={let _write=app.write_permit();x_list_inbox.tick(&app)}{ eprintln!("X 名单原件收件：{err:#}"); }
+                    if let Err(err)={let _write=app.write_permit();crate::morning_round::x_shadow::tick(&app)}{ eprintln!("X 名单影子车道授单：{err:#}"); }
                 }
                 if morning {
                     if let Err(err) = {let _write=app.write_permit();tick(&db)} {
