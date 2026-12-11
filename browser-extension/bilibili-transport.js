@@ -44,7 +44,7 @@
           if (!decision.allowed) {
             result = decision.stop ?? {status:"capture_not_authorized"};
           } else {
-            workWindow = await chrome.windows.create({type:"normal", url:waitingPage, focused:false, incognito:false, ...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
+            workWindow = await chrome.windows.create({type:"normal", url:waitingPage, focused:false, incognito:false});
             if (workWindow.incognito || !Number.isSafeInteger(workWindow.id)) throw Error("bilibili_window_unconfirmed");
             const initial=await waitForEntry(workWindow.id,waitingPage,tabId=>{entryTab=tabId;});
             if(!initial)throw Error("bilibili_entry_unconfirmed");

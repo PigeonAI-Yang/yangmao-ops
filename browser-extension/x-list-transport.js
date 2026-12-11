@@ -76,7 +76,7 @@
         if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
-        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
+        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
         if (!win||win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
         windowId = win.id;
         if(!await tabLedger.registerListWindow(waitingPage,windowId))
