@@ -1,6 +1,6 @@
 # RFC v2：采集与长文装版扩展化迁移（item 250 重写版）
 
-- 状态：送审稿（2026-12-11）
+- 状态：送审稿 v2.1（2026-12-12，P0 四格实测收官后修订——格 b/c/d/e 实证结论入稿，窗口策略定型 normal 态+屏外坐标，linux.do 阴性车道 2 顺延）
 - 前史：RFC v1（rfc-browser-routing-control-plane.md，CDP 多 browser context 架构）经 CTO msg_bae26d387ba7 裁决作废——两端物理封锁实证：(a) Chrome M136+ 封杀默认 user-data-dir 的 --remote-debugging-port（命令行带参零监听，生产实机复现）；(b) App-Bound 加密 cookie（v20 前缀密文）解密绑定原始 profile 路径，字节拷贝到任何非默认路径即不可解、Chrome 静默丢 auth_token/ct0 只剩 guest（三格实验链在案）。cookie 登录态物理不可移植 + 默认目录 CDP 物理不可用 = CDP 架构两头堵死。
 - 方向（站主 2026-12-11 拍板，CTO 同信批准）：采集三车道与长文装版从 CDP 收编进浏览器扩展。「核心操作逻辑没区别，只是适配」在 lane 排单/心跳/kill-chain/取证链四层成立——这层资产全套可迁移。
 - 冻结纪律：本 RFC 送审前零生产改动；实施走独立工作树（J:/PigeonYang/yangmao-ops-item250-ext，branch item250-extension-migration）。
@@ -29,7 +29,7 @@
 | 站点 | 现状登录态 | 扩展化后 | 续期纪律 |
 |---|---|---|---|
 | x.com | 在案（default profile 原生字节，今晨回滚救回实机验证） | cookie 自然继承，零迁移动作 | 登录墙检测命中即告警停抓+落 access_stop，人工重登；不发明自动续期（X 风控敏感面，CTO 既定裁决） |
-| linux.do | 待核（同 default profile 应有注册登录——需 P0 实机复核，见格 9） | 同上 | 同上 |
+| linux.do | **阴性（P0 格 c 实机复核 2026-12-12，证据 J:/Users/yangda01/Temp/p0-gridc-evidence.json）：受管 Chrome 未登录 linux.do**——页面完整渲染但头部为「登录」按钮无用户头像/通知铃铛，google one-tap 弹窗佐证无 discourse 会话 cookie。车道 2 迁移序列按 CTO 裁决顺延（不阻塞车道 1），登录动作需人工在受管 Chrome 完成一次后复核 | cookie 自然继承（人工登录后） | 登录墙检测命中即告警停抓，人工重登 |
 | v2ex | 无需登录（公开版可匿名读，现役 forum-read 即以匿名形态工作） | 无需动作 | 无 |
 
 ### 1.3 登录失效的检测形状
@@ -73,11 +73,15 @@ infobar「正在调试」横幅：chrome.debugger attach 期间浏览器顶部�
 2. 视觉面归零：发布 lane 窗口按格 5 纪律最小化或屏外运行，横幅用户不可见；
 3. 风险面评估：横幅只是 UI 提示，X 页面无法读取本标签是否被调试（无此 API）；debugger 自身的可检测性等价于格 2.2 的时序侧信道，风险评估同。
 
-SW 休眠对会话存活的影响（新变量，如实回答）：MV3 service worker 空闲约 30 秒可被回收。回收时——
-- (a) chrome.debugger 会话不因 SW 死亡自动 detach：会话属于浏览器层面的扩展-标签绑定，SW 重生后 sendCommand 继续可用（12-10 通宵浸泡期 boot 密集重生期间 mutation 捕获连续的实证支持此判读，但需在 P0 实测计划中专格复验）；
-- (b) 在飞 execute() 的 JS 调用栈随 SW 死亡蒸发——这正是 job174 终验（b）利用的机理。
+SW 休眠对会话存活的影响（P0 格 a 实测定稿，2026-12-12，证据 J:/Users/yangda01/Temp/p0-grids345-evidence.json + swdeath-pings.log，探针=swdeath-probe-ext 经 CDP Extensions.loadUnpacked 装入 throwaway Chrome 158）：
+- (a) MV3 SW 空闲约 30 秒死亡实测确认（boot 02:57:33 → respawn 02:58:03，间隔恰 30 秒）；
+- (b) chrome.debugger 会话不因 SW 死亡自动 detach 实测确认——多个死亡/重生周期内零 detach 事件，会话属浏览器层面的扩展-标签绑定，与 SW 生命周期解耦；
+- (c) 重生后 SW 可重新 attach+sendCommand(Network.enable) 成功（netenabled ping 实证），会话通道在重生后功能完整；
+- (d) 内存态 lane 状态随 SW 死亡蒸发（respawn 后 attached 计数归零）——**lane 状态机的设计铁律：可恢复状态必须落 storage，内存只作缓存**；
+- (e) 生产 SW 实际上从不死亡：chrome.alarms.create(POLL,{periodInMinutes:0.5}) 每 ~30 秒触发 reportTelemetry+pollDue 链，生产实测心跳平均间隔 14.1s/14.6s 连续 4 小时/2.8 小时零间隙（seen_count 990/717）。SW 休眠在当前生产形状下是非事件，采集 lane 复用同一 alarm 编排即继承免疫；
+- (f) 在飞 execute() 的 JS 调用栈随 SW 死亡蒸发（job174 终验（b）机理）——但因 (e)，该路径只在 SW 被外部击杀时触发，正是 item 235 硬化的覆盖域。
 
-后果与对策：采集 lane 单次执行预计 1-5 分钟，必须保证 SW 在飞期间存活。现役发布车道已面对并解决同一问题——execute() 期间持续的 executeScript/sendCommand 调用链本身构成 extension API 活动，每次调用重置空闲计时器；x-lists.js 在产运行证明该节奏足以维持存活（批量提取每批一次 executeScript，间隔秒级）。兜底：执行期加 25 秒 chrome.runtime.getPlatformInfo no-op 心跳（成本为零的公认保活手法），进 lane runtime 共享件。P0 实测：构造 90 秒静止窗口观察 SW 是否死亡、debugger 会话是否存活、重生后 sendCommand 是否可用——三格实测数据进 RFC 定稿附录，不许带推断上线。
+后果与对策（修订后）：采集 lane 执行期存活由 alarm 编排天然保证，无需新增 no-op 心跳；lane 状态机按 (d) 设计为 storage 持久+内存缓存；attach 幂等重获取可接受（(c) 实证）。
 
 ## 格 3：写入面——长文装版与短帖发布的输入方法
 
@@ -95,7 +99,7 @@ SW 休眠对会话存活的影响（新变量，如实回答）：MV3 service wo
 
 现状：x-article-publish 是 Node 脚本，CDP 驱动，调度上游是服务端编排+薄壳适配。目标：调度上游不变（服务端 plan_create/schedule/attempt 编排链不动），执行基质从 CDP 脚本换成扩展 lanes。articles.js 的 14 个动作已经覆盖装版全流程（create_draft/reconcile_create/observe_draft/editor_snapshot/editor_slot_repair/layout/private_preview/reopen_draft/submit_due/observe_public 等），迁移工作是把服务端薄壳的命令协议逐动作映射到扩展 lane 消息——这层映射就是适配本身，核心操作逻辑（编辑器状态机驱动、逐 slot 校验、私读核验）零改动。
 
-风险如实申报：articles.js 的输入路径是否全部走 debugger 逐字通道、还是部分走 executeScript 粘贴，需在实施第一步逐行盘点（12-08 薄壳移植时 Page.bringToFront 防后台节流吞粘贴的记录提示存在 executeScript 粘贴路径）。粘贴路径在 hidden/最小化窗口的可靠性必须进 P0 实测，必要时统一收敛到 debugger 输入通道。
+输入路径逐行盘点（P0 格 d 已收官，2026-12-12，证据 J:/Users/yangda01/Temp/p0-grids345-evidence.json）：articles.js 的主输入通道是**页内合成 paste 事件**（executeScript 注入：DataTransfer 构建片段 + editor.dispatchEvent(new ClipboardEvent("paste",...))），标题走合成 InputEvent，短帖发布车道的 composer 才走 CDP Input.dispatchKeyEvent/insertText 可信键盘通道——两条车道输入路径本来就不同形，这不是缺陷是分层：长文正文量级（数千字多块）逐字键入不可行，paste 语义才是正确通道；React contenteditable 接受合成 paste 事件（生产实证：X Articles 首篇 diagram-design 全链装版成功即走此路），手术类 repair 路径按 CTO 原生树实证要求原生焦点核实后的选区粘贴、禁止合成 Range。窗口可见性维度结论：合成 paste/InputEvent 在页内 JS 派发，不经过 OS 剪贴板、不依赖 OS 焦点、不依赖窗口可见性——hidden/屏外窗口的可靠性问题是空集；唯一可见性敏感环节是水合（格 5.3 已由屏外 normal 态覆盖）。12-08 薄壳时代的 Page.bringToFront 防吞粘贴记录属 CDP 时代的后台节流语义，在扩展 executeScript 注入路径下不成立（注入直接在目标页执行，无跨进程粘贴环节）。**结论：输入路径零改造需求，迁移只需映射调度协议**。
 
 ## 格 4：lane 模型——编排、协议与 SW 生命周期
 
@@ -120,13 +124,18 @@ SW 休眠对会话存活的影响（新变量，如实回答）：MV3 service wo
 
 CDP 版 RFC 的 lane-attach（服务端权威注册表+sentinel 契约）整个废弃——browser context 不再需要，lane 边界由扩展内部的 lane 状态机+各自 tab 组承载，不需要 Chrome 层的存储隔离。理由：全部 lane 共享同一批站点、同一登录态，隔离本来就没有收益——CDP 版需要 context 是因为它是多实例合并的妥协方案，扩展架构下这个妥协对象不存在了。
 
-## 格 5：窗口纪律——每 lane 一窗口、用完即关、最小化运行
+## 格 5：窗口纪律——每 lane 一窗口、用完即关、normal 态+屏外坐标运行
 
 这是站主三条血泪指令的根治层（各类任务都得有自己的窗口、用完要关、不许开空白浏览器丢着），逐条落进架构：
 
 1. 每 lane 独立窗口：chrome.windows.create 按 lane 建窗，窗口内 tab 属于该 lane 的执行单元。
 2. 用完即关：job 终态落账即 chrome.windows.remove 整窗。只有两类长存窗口：(a) 维护页（若开）；(b) 用户手工开的标签。扩展开的窗口带 lane 标记（session storage 或首 tab URL 锚），重启后孤儿窗口由 SW 启动时扫描回收。静止状态=零 lane 窗口——这是与 CDP 时代的根本区别：CDP 需要常驻浏览器实例挂调试端口，扩展架构下浏览器可以只留一个空窗甚至零窗口运行（SW 是事件驱动的，不依赖任何页面存在）。
-3. 最小化运行：lane 窗口创建即 minimized。渲染冻结问题用现役抗冻结三参（disable-backgrounding-occluded-windows 等，已在启动参数在产）+ P0 实测验证：hidden/最小化下首屏水合 XHR 照样发出（12-09 probe 链实证），懒加载与滚动分页在 hidden 下不可靠——X 名单采集的滚动依赖必须在 P0 实测验证最小化窗口的滚动水合是否存活，若不存活则 lane 窗口策略调整为 normal 状态但位置移出主屏工作区而非 minimized，如实二选一。
+3. normal 态+屏外坐标运行（P0 格 b 实测定稿，2026-12-12 证据 J:/Users/yangda01/Temp/p0-gridb-evidence.json，CTO msg_0022844d6f98 裁决钉入）：
+   一、lane 窗口必须 normal 态+屏外坐标（推荐坐标系：正象限超出主屏右缘，如 x=2600+，与 12-11 扫描器救活位一致）；
+   二、minimized 一律禁止——它在引擎层物理死亡：实测最小化窗口在有无抗冻结参数下 IO/滚动/rAF 全部完全冻结（vis=hidden，增量 io+0/sc+0/raf+0~1/60s），抗冻结参数救不了它；
+   三、屏外坐标必须保证不与任何可视显示器区域相交（多显示器环境按虚拟屏幕并集计算，实现时枚举显示器边界取并集外坐标）。
+   机理如实记录（CTO 修正的表述，不许写错误类比）：屏外窗口不是被遮挡的窗口——它根本不进入与其他窗口的覆盖关系，Chrome 遮挡检测计算的是窗口矩形交集，屏外矩形交集为零，所以它既不被遮挡也不被节流（实测 vis=visible、raf+7223/io+42/scroll+85 满帧存活）；真正会被 Chrome 节流的是「被其他窗口完全盖住」，两者是不同的物理状态。
+   外推台阶如实钉死：合成页验证的是引擎行为，X 自家 JS 是否另有 visibility 门控属未验证假设——车道 1 首跑双跑对照自然覆盖这一格，若实测发现 X 层有附加门控则如实中断上报，不得用「引擎已证」外推遮掩平台层差异。
 4. 压窗：window-keeper 实证不在役，从零设计且可能不需要——窗口用完即关后压窗的对象不存在了。唯一残留场景是执行中的窗口被用户看到，评估为可接受（执行窗以分钟计、最小化或屏外）。
 
 ## 格 6：迁移序列——逐车道、双跑对照、回退点
@@ -179,11 +188,12 @@ CTO 已裁必修（msg_b9dbfab5d271 格三）：readback 路径改为「derived.
 ## 格 9：冻结纪律与逐车道验收格
 
 1. 送审前零生产改动——本 RFC 及工作树内一切工件在 CTO 签发前不进生产。
-2. P0 实测矩阵（第一车道开工前完成，全部落机器可读证据）：
-   a. SW 静止 90 秒死亡/重生/debugger 会话存活三格（格 2.3）；
-   b. 最小化窗口 X 名单页滚动水合存活判定（格 5.3）；
-   c. linux.do 登录态在 default profile 的实机复核（格 1.2）；
-   d. articles.js 输入路径逐行盘点报告（格 3.2）。
+2. P0 实测矩阵（**四格全部收官，2026-12-12**，机器可读证据在 J:/Users/yangda01/Temp/p0-gridb-evidence.json、p0-gridc-evidence.json、p0-grids345-evidence.json、swdeath-pings.log）：
+   a. ✅ SW 静止死亡/重生/debugger 会话存活——实测定稿见格 2.3（死亡 30s 确认、会话存活、重生可用、内存蒸发、生产 alarm 免疫）；
+   b. ✅ 最小化窗口滚动水合判定——**minimized 引擎层物理死亡，lane 窗口策略定型 normal 态+屏外坐标**，见格 5.3；
+   c. ✅ linux.do 登录态实机复核——**阴性（未登录）**，车道 2 顺延不阻塞车道 1，见格 1.2；
+   d. ✅ articles.js 输入路径逐行盘点——主通道=页内合成 paste 事件，可见性维度空集，零改造需求，见格 3.2；
+   e. ✅ 派发准点率实测（格 4.2 顺带收官）：生产 24 单 claimed-due 滞后中位数 +11.0s、23/24 在 24s 内，与单一 30s alarm 时钟吻合——采集 lane 继承同一时钟无回归，若业务要求更严准点率需缩短 poll 周期或事件驱动唤醒（当前无此需求）。
 3. 逐车道验收格按格 6.1 表执行，每格实机证据，CTO 审签后切换。
 4. 中断即实报，不补位；任何 rollback 触发条件（input_debugger_unavailable/attach 系错误/finish 拒收）沿用现役纪律。
 
