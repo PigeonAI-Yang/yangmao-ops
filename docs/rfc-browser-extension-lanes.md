@@ -78,9 +78,6 @@ SW 休眠对会话存活的影响（新变量，如实回答）：MV3 service wo
 - (b) 在飞 execute() 的 JS 调用栈随 SW 死亡蒸发——这正是 job174 终验（b）利用的机理。
 
 后果与对策：采集 lane 单次执行预计 1-5 分钟，必须保证 SW 在飞期间存活。现役发布车道已面对并解决同一问题——execute() 期间持续的 executeScript/sendCommand 调用链本身构成 extension API 活动，每次调用重置空闲计时器；x-lists.js 在产运行证明该节奏足以维持存活（批量提取每批一次 executeScript，间隔秒级）。兜底：执行期加 25 秒 chrome.runtime.getPlatformInfo no-op 心跳（成本为零的公认保活手法），进 lane runtime 共享件。P0 实测：构造 90 秒静止窗口观察 SW 是否死亡、debugger 会话是否存活、重生后 sendCommand 是否可用——三格实测数据进 RFC 定稿附录，不许带推断上线。
-- (b) 在飞 execute() 的 JS 调用栈随 SW 死亡蒸发——这正是 job174 终验（b）利用的机理。
-
-后果与对策：采集 lane 单次执行预计 1-5 分钟，必须保证 SW 在飞期间存活。现役发布车道已面对并解决同一问题——execute() 期间持续的 executeScript/sendCommand 调用链本身构成 extension API 活动，每次调用重置空闲计时器；x-lists.js 在产运行证明该节奏足以维持存活（批量提取每批一次 executeScript，间隔秒级）。兜底：执行期加 25 秒 chrome.runtime.getPlatformInfo no-op 心跳（成本为零的公认保活手法），进 lane runtime 共享件。P0 实测：构造 90 秒静止窗口观察 SW 是否死亡、debugger 会话是否存活、重生后 sendCommand 是否可用——三格实测数据进 RFC 定稿附录，不许带推断上线。
 
 ## 格 3：写入面——长文装版与短帖发布的输入方法
 
@@ -105,6 +102,8 @@ SW 休眠对会话存活的影响（新变量，如实回答）：MV3 service wo
 ### 4.1 协议沿用 x_list_intake 范式，不重发明
 
 每 lane 一组服务端授单协议，形状照抄 x_list_intake（生产实证）：reserve/grant/next/claim/visibility/finish/continue/revoke；服务端是唯一业务时钟（授单/到点/串行节奏/过窗结算），扩展只按单张指令执行并交回原件/回执。lane 间并发=服务端调度决策，扩展侧 lane 状态机互相独立，共享件只有 debuggerSessions 仲裁器与 tab 管理器。
+
+供单机制自动化（12-05 断供死因的对因修复，CTO 签发入范围）：服务端按班次自动授单替代原岗逐日人工签交。硬性形状要求一格：自动授单的班次节奏必须与写手班/日报班的业务窗口联动配置化——授单逻辑读业务窗口状态而不是只按时刻表跑，业务窗口关闭时不授单。12-05 那 6 单 undelivered 正是「窗口关了单照到」的形状，修复必须让二者联动而不是简单把人工动作自动化。
 
 | lane | 协议族 | 并发形状 |
 |---|---|---|
@@ -136,7 +135,7 @@ CDP 版 RFC 的 lane-attach（服务端权威注册表+sentinel 契约）整个�
 
 | 序 | 车道 | 内容 | 验收格（每格实机证据） | 回退点 |
 |---|---|---|---|---|
-| 1 | x-capture | 再激活 x_list_intake 覆盖六名单全日三班+供单机制改服务端自动授单（修复 12-05 断供死因），退役 pyaireader X 路径 | 首单再激活实机验证（名单页渲染/提取/原件落盘/边界证据）+连续三批与 CDP 旧路径双跑对照，条目重合率不低于 95% 且边界证据等价；access stop 判据逐字一致 | pyaireader 脚本冻结不删，配置切回即恢复 |
+| 1 | x-capture | 再激活 x_list_intake 覆盖六名单全日三班+供单机制改服务端自动授单（修复 12-05 断供死因），退役 pyaireader X 路径 | 首单再激活实机验证（名单页渲染/提取/原件落盘/边界证据）+与 CDP 旧路径双跑对照不少于连续三个完整班次（晨/午/晚各一），条目重合率不低于 95% 且边界证据等价；access stop 判据逐字一致 | pyaireader 脚本冻结不删，配置切回即恢复 |
 | 2 | forum-capture | forum lane 模块新建，退役 playwright forum-read | linux.do 登录态实机验证+三论坛各一批原件与旧路径双跑对照 | 同上 |
 | 3 | article-publish | 薄壳命令协议映射扩展 lane，退役 CDP 输入路径 | 一篇真实长文全链（建稿/装版/私读/提交/公开核验）端到端，与现役薄壳产物逐格比对 | 薄壳脚本冻结不删 |
 
