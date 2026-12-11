@@ -2247,7 +2247,17 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   const trace=[];
   // item 235 进步心跳:每次 mark 同步刷新 jobs 条目的 last_progress_at。
   // 慢重扫每拍有 mark 永不误杀;生死判据是进步而非耗时。
-  const mark=(step,extra)=>{try{jobsProgress(job.id,step);trace.push({step,at:Date.now(),...(extra||{})});}catch{}};
+  // 高频循环打点折叠(CTO msg_ee16bc344c94 粒度硬前置的配套):循环内
+  // 每拍 mark 若逐条进 trace,5-8 分钟重扫会产生数百条同型条目,把
+  // 48000 字节回执帽下的后续证据挤出去。连续同 step 合并为一条并计
+  // count、刷新 at 与 extra——心跳语义与最新读数全保留,体积有界。
+  const mark=(step,extra)=>{try{
+    jobsProgress(job.id,step);
+    const at=Date.now();
+    const last=trace[trace.length-1];
+    if(last&&last.step===step){last.at=at;last.count=(last.count||1)+1;if(extra)Object.assign(last,extra);}
+    else trace.push({step,at,...(extra||{})});
+  }catch{}};
   mark("execute_enter");
   // finish 链(r26 裁定 C):发送前按序提取 mutation_evidence——CreateTweet
   // 响应在点击后数秒内完成,结案时刻体已在调试器缓存,提取时机充分;
@@ -2565,6 +2575,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             iterations++;
             await waiting(500);
             value=await view("identity");
+            // 同型暴露(与 composer 挂载同构,一并覆盖):身份探测
+            // 等待循环也是 deadline 级长窗,每拍必须有脉搏。
+            mark("identity_wait_poll",{iteration:iterations});
             if(value.exception)lastException=value.exception;
             if(value.reason==="page_script_exception"||value.stop)return value;
             if(value.proofReady||value.reason==="wrong_account")return value;
@@ -2604,6 +2617,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             iterations++;
             await waiting(500);
             let value=await view("composer");
+            // 进步心跳粒度(CTO msg_ee16bc344c94):composer 挂载轮询
+            // 每拍打点——执行窗可达 deadline 级,等待过程必须有脉搏。
+            mark("composer_mount_poll",{iteration:iterations});
             if(value.exception)lastException=value.exception;
             if(value.reason==="page_script_exception"||value.stop)return value;
             if(value.reason==="script_injection_timeout")return value;
@@ -2696,6 +2712,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         for(let round=0;round<40;round++){
           if(checked())return {stop:checked()};
           const obs=await view("composer");
+          // 进步心跳粒度(CTO msg_ee16bc344c94):附件上传等待循环每拍。
+          mark("upload_wait_round",{round});
           if(obs.stop)return obs;
           if(obs.reason==="page_script_exception")return obs;
           const counts=capture?capture.uploadCounts():null;
@@ -2932,6 +2950,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             const stopBefore=checked();
             if(stopBefore)return {ok:false,stop:stopBefore};
             attempts++;
+            // 进步心跳粒度(CTO msg_ee16bc344c94):重载尝试循环内部
+            // 打点,settle 等待(最长 settle_ms×尝试数)不再形成心跳真空。
+            mark("profile_reload_attempt",{attempt:attempts,of:maxAttempts});
             try{
               await chrome.tabs.reload(tab.id);
             }catch(apiError){
@@ -2940,6 +2961,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             const settleUntil=Date.now()+tuning.settle_ms;
             for(;;){
               await waiting(400);
+              mark("profile_reload_settle",{attempt:attempts});
               const stopDuring=checked();
               if(stopDuring)return {ok:false,stop:stopDuring};
               const live=await chrome.tabs.get(tab.id).catch(()=>null);
@@ -2979,6 +3001,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           if(checked()){halted={stop:checked()};break;}
           await waiting(500);
           const r=await scanRound();
+          // 进步心跳(CTO msg_ee16bc344c94 粒度硬前置):每轮扫描结束
+          // 即 mark——慢网络下重扫合法跑 5-8 分钟,循环内不打点会被
+          // 看门狗在第五分钟当悬挂误杀。判据是进步不是耗时。
+          mark("profile_rescan_round",{round});
           if(r.halt){halted=r.halt;break;}
           if(r.matched){found={candidate_url:prior};break;}
           if(round%RESCAN_RELOAD_EVERY===0&&round<SCAN_ROUNDS){
@@ -3099,6 +3125,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       let verdict=null,tweetMedia=null,lastRead=null;
       for(let round=1;round<=VERIFY_ROUNDS;round++){
         if(checked())return finish("access_stop",checked());
+        // 发后核验轮循环同属长窗(until 有界重试叠加受控重载),
+        // 每轮打点——不在 CTO 四格清单内但同型暴露,一并覆盖。
+        mark("verify_round",{round});
         // 每轮读数必须等到正文+瓷砖真实渲染完成:重载后的 settle 循环只看
         // 文档 load,而 X 是 SPA,瓷砖在 load 之后才进 DOM。单次 view 在渲染
         // 途中采样会拿到读数 0/不全,把它喂给裁决就是冤案。until 有界重试
