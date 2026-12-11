@@ -56,12 +56,15 @@ function makeWorld({ nextAuth, nextShadow }) {
       create: async (args) => {
         createdWindows.push(args);
         win.tabs.length = 0;
+        win.left = args.left; win.top = args.top;
+        win.width = args.width; win.height = args.height; win.state = args.state || "normal";
         tab.windowId = win.id;
         tab.url = args.url;
         tab.pendingUrl = undefined;
         win.tabs.push({ ...tab });
         return win;
       },
+      get: async (id) => (id === win.id ? { ...win } : null),
     },
     tabs: {
       query: async () => win.tabs.map(t => ({ ...t })),
@@ -214,12 +217,17 @@ function stubCaptureEngine() {
       inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
     try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
     const w = world.createdWindows[0];
-    // display union: left 0..3640, bottom 1440 -> left must be > 3640
+    // display union: left 0..3640, bottom 1440; slot0=右下角 800x600 -> left 2816 top 776
+    // r29 修订：屏外被 chrome.windows 硬拒（"50% within visible screen space"），
+    // 合法位置钳回完全可见——断言完全落在并集内且不重叠角落才是正确纪律。
     check("S3.create-state-normal", w && w.state === "normal", w && w.state);
-    check("S3.offscreen-left", w && w.left > 3640, w && String(w.left));
+    check("S3.corner-slot0-left", w && w.left === 2816, w && String(w.left));
+    check("S3.corner-slot0-top", w && w.top === 776, w && String(w.top));
+    check("S3.inside-union", w && w.left + w.width <= 3640 && w.top + w.height <= 1440,
+      w && `${w.left}+${w.width} ${w.top}+${w.height}`);
     check("S3.not-focused", w && w.focused === false);
     check("S3.not-incognito", w && w.incognito === false);
-    check("S3.explicit-size", w && w.width > 0 && w.height > 0);
+    check("S3.explicit-size", w && w.width === 800 && w.height === 600, w && `${w.width}x${w.height}`);
   }
 
   // ---- S4: geometry fallback when display info unavailable ----
@@ -233,7 +241,7 @@ function stubCaptureEngine() {
       inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
     try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
     const w = world.createdWindows[0];
-    check("S4.fallback-left", w && w.left === 3000, w && String(w.left));
+    check("S4.fallback-left", w && w.left === 1096 && w.top === 416, w && `${w.left},${w.top}`);
   }
 
   // ---- S5: artifact shift echo in x-lists.js capture output ----

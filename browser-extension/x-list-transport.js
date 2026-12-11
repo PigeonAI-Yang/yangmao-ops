@@ -32,18 +32,34 @@
   }
 
   function create({engine, pairingToken, stops, inspect, waiting, reloading, tabLedger}) {
-    // 窗口纪律（RFC v2.1 格 5.3）：lane 窗口必须 normal 态+屏外坐标。
-    // minimized 在引擎层物理死亡（io/scroll/raf 全冻结，抗冻结参数无效）；
-    // 屏外不属于遮挡语义——它不进入与其他窗口的覆盖关系，渲染照常。
-    // 坐标取显示器矩形并集的右缘之外；读数不可用时退到 2600 兼容单屏。
-    async function offscreenGeometry() {
-      let right = 2600, bottom = 1600;
+    // 窗口纪律（RFC v2.1 格 5.3 修订，r29 实证改写）：lane 窗口 normal 态+屏内角落小窗。
+    // 屏外坐标路线物理证死：chrome.windows.create 与 update 双双硬性拒收「50% within
+    // visible screen space」之外的 bounds（r29 探针逐字实证），合法位置还会被钳回完全可见——
+    // 扩展 API 层不存在任何到达屏外的通道，RFC 原稿的屏外方案作废。
+    // minimized 在引擎层物理死亡（io/scroll/raf 全冻结，抗冻结参数无效），同样禁止。
+    // 定案=CTO 预选 (a) 改良形：屏内角落小窗+不抢焦点+用完即关。屏内渲染零节流已由
+    // visibility 探针平台级实证（恒 visible/rAF 满帧/遮挡不节流），水合风险为零；
+    // 受管 Chrome 整机为工作台专用、用户日常在 Edge，「用户可见」实际暴露面接近零。
+    // 多 lane 窗口按槽位错开四角防互相覆盖；显示读数不可用时退 1920x1080 单屏。
+    async function laneWindowGeometry(slot) {
+      let vw = 1920, vh = 1080, ox = 0, oy = 0;
       try {
         const displays = await chrome.system.display.getInfo();
-        right = Math.max(...displays.map(d => d.bounds.left + d.bounds.width));
-        bottom = Math.max(...displays.map(d => d.bounds.top + d.bounds.height));
+        const left = Math.min(...displays.map(d => d.bounds.left));
+        const top = Math.min(...displays.map(d => d.bounds.top));
+        const right = Math.max(...displays.map(d => d.bounds.left + d.bounds.width));
+        const bottom = Math.max(...displays.map(d => d.bounds.top + d.bounds.height));
+        vw = right - left; vh = bottom - top; ox = left; oy = top;
       } catch {}
-      return { left: right + 400, top: Math.max(0, Math.floor(bottom / 2) - 400), width: 1024, height: 800 };
+      const width = 800, height = 600;
+      const slots = [
+        { left: ox + vw - width - 24, top: oy + vh - height - 64 },
+        { left: ox + vw - width - 24, top: oy + 24 },
+        { left: ox + 24, top: oy + vh - height - 64 },
+        { left: ox + 24, top: oy + 24 },
+      ];
+      const at = slots[Math.abs(slot || 0) % slots.length];
+      return { left: Math.round(at.left), top: Math.round(at.top), width, height };
     }
     let busy = false;
     let sourcePage = null;
@@ -94,10 +110,17 @@
         if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
-        const geo=await offscreenGeometry();
+        const geo=await laneWindowGeometry(0);
         const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,
           state:"normal",left:geo.left,top:geo.top,width:geo.width,height:geo.height});
         if (!win||win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
+        // 回读落点断言（钳位容忍）：合法请求也可能被系统微调，偏差超容差即熔断，
+        // 窗口纪律失效属升级事项，不带着错误几何跑采集。
+        const rb = await chrome.windows.get(win.id);
+        if (!rb || rb.state !== "normal" || Math.abs((rb.left??0)-geo.left) > 96 || Math.abs((rb.top??0)-geo.top) > 96) {
+          try { await chrome.windows.remove(win.id); } catch {}
+          throw new Error("list_intake_window_geometry_rejected");
+        }
         windowId = win.id;
         if(!await tabLedger.registerListWindow(waitingPage,windowId))
           throw new Error("list_intake_window_ownership_unconfirmed");
