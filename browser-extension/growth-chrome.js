@@ -60,7 +60,8 @@ async function growthManagedWindow(job){
     if(job.windowId!=null)throw Error("growth_reader_window_changed");
     const marker=growthMarker();
     await ledger.reserveGrowth({key:"reader-window",marker,role:"anchor"});
-    const opened=await chrome.windows.create({type:"normal",url:marker,focused:false,incognito:false});
+    const scanGeometry=globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.scanWindowGeometry().catch(()=>({})):{};
+    const opened=await chrome.windows.create({type:"normal",url:marker,focused:false,incognito:false,...scanGeometry});
     if(opened.incognito||!Number.isSafeInteger(opened.id))throw Error("growth_reader_window_unconfirmed");
     const [tab,...other]=await chrome.tabs.query({windowId:opened.id});
     if(other.length||!await ledger.attachGrowth(marker,tab))throw Error("growth_reader_anchor_unconfirmed");
@@ -68,6 +69,10 @@ async function growthManagedWindow(job){
   }
   if(job.windowId!=null&&(job.windowId!==anchor.windowId||job.anchorTab!==anchor.id))
     throw Error("growth_reader_window_changed");
+  // 窗口几何纪律：复用即断言——扫描器窗被完全遮挡或漂移出车道即挪回。
+  // 完全遮挡下水合不发生（2026-12-11 实证），此断言是批次能否水合的前置。
+  if(globalThis.YangmaoWindowGeometry)
+    await globalThis.YangmaoWindowGeometry.assertScannerWindow(anchor.windowId).catch(()=>null);
   job.windowId=anchor.windowId;
   job.anchorTab=anchor.id;
   const proof=await ledger.verifyMine(anchor.id);
@@ -414,7 +419,7 @@ async function growthTab(job,reader,expected,save,before) {
     job.windowRequested=true;
     await save();
     if(!await before()||growthNetworkStop(job))return;
-    const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+    const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
     if(win.incognito||!Number.isSafeInteger(win.id))throw Error("growth_window_unconfirmed");
     job.windowId=win.id;
     await save();
@@ -1471,6 +1476,10 @@ async function growthHome(day,run,batch,job){
         &&["loading","account_unconfirmed","page_unconfirmed"].includes(result.status)
         &&job.settleTicks>=20
         &&Date.now()-(job.selfHealAt||0)>10000){
+        // 自救先查几何：持续 loading 的第一疑因是窗口被完全遮挡（遮挡门控
+        // 实证根因），遮挡时 reload 无效而挪窗可救。每批最多随自救阶梯触发。
+        if(globalThis.YangmaoWindowGeometry)
+          await globalThis.YangmaoWindowGeometry.assertScannerWindow(job.windowId).catch(()=>null);
         job.selfHealReloads=(job.selfHealReloads||0)+1;
         job.selfHealAt=Date.now();
         if(job.selfHealReloads===1)job.deadline=Date.now()+43000;
