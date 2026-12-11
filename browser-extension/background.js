@@ -1439,7 +1439,12 @@ function createUploadCapture(){
     // mutation 取证(r26):graphqlEvents 按 requestId 记全状态与失败码,
     // collectedBodies 缓存提取结果——同一 requestId 只提取一次的既有
     // 语义不变,缓存使 mutationEvidence() 可以复用 postverify 已读的体。
-    graphqlEvents:new Map(),collectedBodies:new Map()};
+    // 全谱 tails(debugw75v3 仪器增强,CTO msg_374493164a15 裁定):凡
+    // graphql_re 命中的 URL 不论 op 名是否白名单一律记录尾段——只录
+    // 白名单时「零流量」与「流量全是陌生 op」不可区分,这是取证层
+    // 「看不见」与「没发生」结构性混淆的根源。上限 40 条超出计数。
+    graphqlEvents:new Map(),collectedBodies:new Map(),
+    graphqlTails:[],graphqlTailsTruncated:0,graphqlTailById:new Map()};
   const onEvent=(source,method,params)=>{
     if(!state.enabled||source.tabId!==state.tabId)return;
     if(method==="Network.requestWillBeSent"){
@@ -1464,20 +1469,44 @@ function createUploadCapture(){
             state.finalizeEvents.push({media_id:mediaId,at:Date.now()});
           }
         }
-      }else if(CFG.graphql_re.test(url)&&/(CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)){
+      }else if(CFG.graphql_re.test(url)&&/(CreateNoteTweet|CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)){
         state.requests.push({kind:"graphql",url,requestId:params.requestId,
           type:params.type||"",wallTime:params.wallTime||0});
         // mutation 取证:op 名与请求时刻此刻落位——loadingFailed 形态没有
         // responseReceived,op/url 只能从请求侧取,补记是判决链的完整前提。
-        const op=(url.match(/\/(CreateTweet|TweetDetail|TweetResultByRestId)(?:[?/]|$)/)||[])[1]||null;
+        const op=(url.match(/\/(CreateNoteTweet|CreateTweet|TweetDetail|TweetResultByRestId)(?:[?/]|$)/)||[])[1]||null;
         state.graphqlEvents.set(params.requestId,{op,url:url.slice(0,200),at:Date.now(),
           status:null,error_code:null});
-        if(/CreateTweet/.test(url)&&typeof params.request?.postData==="string")
+        if(/Create(?:Note)?Tweet/.test(url)&&typeof params.request?.postData==="string")
           state.createTweetPosts.push({requestId:params.requestId,post:params.request.postData.slice(0,8192)});
+      }
+      // 全谱 tails(v3):graphql 域内任何 op 都记录尾段,白名单内外同权。
+      // 只剥路径两段(queryId/opName),查询参数一律丢弃不取证。
+      if(CFG.graphql_re.test(url)){
+        try{
+          const segments=new URL(url).pathname.replace(/^\/+|\/+$/g,"").split("/");
+          const gi=segments.indexOf("graphql");
+          const tail={query_id:segments[gi+1]||null,op_name:segments[gi+2]||null,
+            request_id:params.requestId,type:params.type||"",at:Date.now(),
+            status:null,error_code:null};
+          state.graphqlTailById.set(params.requestId,tail);
+          // 反淘汰硬化(v4,CTO msg_55b257587d11 裁定):写类 op(Create/Update/Delete
+          // 前缀)是判决链的承重证据,永不因 40 格上限被挤掉;挤满时优先淘汰
+          // 队首的非写类读侧条目,读侧全写类时(极端)才计入截断。
+          const isWriteOp=/^(Create|Update|Delete)/.test(tail.op_name||"");
+          if(state.graphqlTails.length<40)state.graphqlTails.push(tail);
+          else if(isWriteOp){
+            const idx=state.graphqlTails.findIndex(t=>!/^(Create|Update|Delete)/.test(t.op_name||""));
+            if(idx>=0){state.graphqlTails.splice(idx,1);state.graphqlTails.push(tail);state.graphqlTailsTruncated++;}
+            else state.graphqlTailsTruncated++;
+          }else state.graphqlTailsTruncated++;
+        }catch{}
       }
     }else if(method==="Network.responseReceived"){
       const url=params?.response?.url||"";
-      if(CFG.graphql_re.test(url)&&/(CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)){
+      const tailHit=state.graphqlTailById.get(params.requestId);
+      if(tailHit)tailHit.status=params?.response?.status??null;
+      if(CFG.graphql_re.test(url)&&/(CreateNoteTweet|CreateTweet|TweetDetail|TweetResultByRestId)/.test(url)){
         // mutation 取证(r26):非 200 响应同样进 body 提取名单——服务端
         // 拒绝(429/403/5xx)的响应体正是「服务端拒绝且有回执」的证据,
         // 只录 200 会把三态判决的第三态变成不可证。
@@ -1494,6 +1523,37 @@ function createUploadCapture(){
     }else if(method==="Network.loadingFinished"){
       if(state.bodyRequests.has(params.requestId)){
         state.bodies.set(params.requestId,{pending:true});
+        // eager 提取(v5,CTO msg_170ffe73b82d 裁定):CDP 资源句柄只在内存驻留
+        // 窗口内有效,finish 结案时惰性读取在生产节奏必撞 eviction(job137
+        // 实证 No resource with given identifier found)。loadingFinished 即刻
+        // 提取并缓存,mutationEvidence() 导出只读缓存不重取;失败/超时按
+        // 原语义落 error 字段。fire-and-forget 不阻塞事件回调,5s 预算闸与
+        // collectBodies 逐请求闸同形同构。
+        if(!state.collectedBodies.has(params.requestId)){
+          const rid=params.requestId;
+          // 在飞 promise 落账:collectBodies/mutationEvidence 导出时必须等它
+          // 收尾而不是并发重取——重取既浪费也违反「每 requestId 只试一次」
+          // 缓存语义,eager 的全部意义就是这个缓存命中率。
+          if(!state.eagerPending)state.eagerPending=new Map();
+          const task=(async()=>{
+            let entry;
+            try{
+              const body=await Promise.race([
+                chrome.debugger.sendCommand({tabId:state.tabId},"Network.getResponseBody",{requestId:rid}),
+                new Promise((_,rej)=>setTimeout(()=>rej(new Error("getResponseBody_timeout_5s")),5000))]);
+              if(typeof body?.body==="string"&&body.body.length<=CFG.response_body_bytes)
+                entry={requestId:rid,body:body.body,base64:body.base64Encoded===true};
+              else entry={requestId:rid,error:typeof body?.body==="string"?"body_too_large":"body_missing"};
+            }catch(error){
+              entry={requestId:rid,error:String(error?.message||error).slice(0,120)};
+            }
+            // eager 只填空缺,若 collectBodies 已在别处先行落地则尊重先至缓存。
+            if(!state.collectedBodies.has(rid))state.collectedBodies.set(rid,entry);
+            return entry;
+          })();
+          state.eagerPending.set(rid,task);
+          task.catch(()=>{}).finally(()=>{if(state.eagerPending.get(rid)===task)state.eagerPending.delete(rid);});
+        }
       }
     }else if(method==="Network.loadingFailed"){
       // 失败没有可用 body,不提取(与既有注释语义一致,此前两处合并
@@ -1501,6 +1561,8 @@ function createUploadCapture(){
       // 逐字落账——net::ERR_* 是「客户端未完成请求」的判决字段。
       const ge=state.graphqlEvents.get(params.requestId);
       if(ge)ge.error_code=(params.errorText||"unknown").slice(0,160);
+      const tailFail=state.graphqlTailById.get(params.requestId);
+      if(tailFail)tailFail.error_code=(params.errorText||"unknown").slice(0,120);
     }
   };
   return {
@@ -1598,6 +1660,15 @@ function createUploadCapture(){
           out.push(state.collectedBodies.get(requestId));
           continue;
         }
+        // eager 在飞则等它收尾(v5):eager 的时机紧贴 loadingFinished 是
+        // 抗 eviction 的唯一窗口,导出时并发重取多半已晚,等它就绪命中率高。
+        if(state.eagerPending&&state.eagerPending.has(requestId)){
+          try{await state.eagerPending.get(requestId);}catch{}
+          if(state.collectedBodies.has(requestId)){
+            out.push(state.collectedBodies.get(requestId));
+            continue;
+          }
+        }
         if(!state.attached)break;
         let entry;
         try{
@@ -1641,7 +1712,7 @@ function createUploadCapture(){
         const ids=[];
         for(const id of state.graphqlEvents.keys()){
           const ev=state.graphqlEvents.get(id);
-          if(ev.op==="CreateTweet"&&!ids.includes(id))ids.push(id);
+          if((ev.op==="CreateTweet"||ev.op==="CreateNoteTweet")&&!ids.includes(id))ids.push(id);
         }
         for(const p of state.createTweetPosts){
           if(!ids.includes(p.requestId))ids.push(p.requestId);
@@ -1664,6 +1735,106 @@ function createUploadCapture(){
                 // 尺寸收敛:X 错误页/拒绝回执的诊断主体(errors 数组
                 // 与 code/message)在前 2500 字节内,后段是模板填充。
                 entry.response_body=text.slice(0,2500);
+                // derived 深扫(v6,CTO msg_5b6a228aa9cc 裁定):对内存里的完整
+                // body(非 2500 截断副本)提取判决字段——tweet 自身 rest_id、
+                // 写侧 rate_limit 余量、errors 数组 code 列表。JSON 解析优先,
+                // 正则兜底必须锚定 tweet_results.result 路径,user 对象里同名
+                // rest_id 是已知噪声源(job139 实证两条噪声 ID),抓第一个匹配
+                // 即误取。提取失败落 null 不阻塞结案。
+                const derived={tweet_rest_id:null,rate_limit_remaining:null,error_codes:null};
+                // v7 优先级链(CTO msg_40cea695e17f 补强裁定):job139 真实字节实证——
+                // 帖自身 ID 不以直属 rest_id 形态出现在窗口前段,而以
+                // edit_control.edit_tweet_ids[0](偏移 2057)与 legacy.conversation_id_str
+                // (偏移 2374)存在;user/媒体噪声 ID 反而以标准 rest_id 早早出现。
+                // 提取改优先级链且全部锚定 tweet_results.result 对象内部不许出界:
+                // edit_tweet_ids[0] > conversation_id_str > 直属 rest_id 深扫 > legacy.id_str,
+                // 全失败仍落 null 不阻塞结案。
+                try{
+                  const parsed=JSON.parse(text);
+                  const tr=parsed?.data?.notetweet_create?.tweet_results?.result
+                    ||parsed?.data?.create_tweet?.tweet_results?.result||null;
+                  // 节点链:tweet_results.result 本体优先,NoteTweet 包装形态下
+                  // 真实帖对象可能在 .tweet 子层,同优先级链逐节点尝试。
+                  const nodes=[tr,tr?.tweet].filter(n=>n&&typeof n==="object");
+                  for(const n of nodes){
+                    if(derived.tweet_rest_id)break;
+                    if(Array.isArray(n.edit_control?.edit_tweet_ids)&&typeof n.edit_control.edit_tweet_ids[0]==="string")
+                      derived.tweet_rest_id=n.edit_control.edit_tweet_ids[0];
+                    else if(typeof n.legacy?.conversation_id_str==="string")
+                      derived.tweet_rest_id=n.legacy.conversation_id_str;
+                    else if(typeof n.rest_id==="string")derived.tweet_rest_id=n.rest_id;
+                    else if(typeof n.legacy?.id_str==="string")derived.tweet_rest_id=n.legacy.id_str;
+                  }
+                  const rl=parsed?.rate_limit?.remaining;
+                  if(typeof rl==="number")derived.rate_limit_remaining=rl;
+                  if(Array.isArray(parsed?.errors)){
+                    const codes=parsed.errors.map(e=>e?.code).filter(c=>c!==undefined&&c!==null);
+                    if(codes.length)derived.error_codes=codes.slice(0,8);
+                  }
+                }catch{}
+                if(derived.tweet_rest_id===null){
+                  // 截断 body 兜底(JSON.parse 必失败):锚定 tweet_results 后的窗口段
+                  // 按同一优先级链在窗口内搜——窗口外(user_results 等)的 rest_id 一律不取。
+                  const anchor=text.indexOf("tweet_results");
+                  if(anchor>=0){
+                    const win=text.slice(anchor,anchor+4000);
+                    // 首选 edit_control.edit_tweet_ids[0]:语义即本帖原始 ID(edit 链首元素),
+                    // 无噪声混淆可能,job139 实证在窗口早期。
+                    const editHit=win.match(/"edit_tweet_ids"\s*:\s*\[\s*"(\d+)"/);
+                    if(editHit){
+                      derived.tweet_rest_id=editHit[1];
+                    }else{
+                      // 次选 legacy.conversation_id_str:同在窗口早期实证。
+                      const convHit=win.match(/"conversation_id_str"\s*:\s*"(\d+)"/);
+                      if(convHit){
+                        derived.tweet_rest_id=convHit[1];
+                      }else{
+                        // 三选直属层 rest_id 深度扫描(原 v6 兜底保留):括号配平扫描——
+                        // tweet_results 后第一个 result 键的直属对象段内搜 rest_id,
+                        // 嵌套子块(user_results 噪声)被深度计数天然隔离。
+                        const keyHit=win.match(/"result"\s*:\s*/);
+                        if(keyHit){
+                          const open=win.indexOf(String.fromCharCode(123),keyHit.index+keyHit[0].length);
+                          if(open>=0){
+                            let depth=0,end=-1;
+                            for(let k=open;k<win.length;k++){
+                              const ch=win[k];
+                              if(ch===String.fromCharCode(123))depth++;
+                              else if(ch===String.fromCharCode(125)){depth--;if(!depth){end=k;break;}}
+                            }
+                            if(end<0)end=win.length-1; // 截断 body 无收尾括号:扫到窗口尾,尽力而为
+                            if(end>open){
+                              // 只取直属层(depth==1)的 rest_id:嵌套子块里的同名
+                              // 键是 user 侧噪声,直属层键序不保证但深度保证。
+                              let d2=0;
+                              for(let k=open+1;k<end;k++){
+                                const ch=win[k];
+                                if(ch===String.fromCharCode(123))d2++;
+                                else if(ch===String.fromCharCode(125))d2--;
+                                else if(d2===0&&win.startsWith(String.fromCharCode(34)+"rest_id"+String.fromCharCode(34),k)){
+                                  const tail=win.slice(k);
+                                  const rid=tail.match(/"rest_id"\s*:\s*"(\d+)"/);
+                                  if(rid){derived.tweet_rest_id=rid[1];break;}
+                                }
+                              }
+                            }
+                          }
+                        }
+                        // 四选 legacy.id_str 兜底:legacy 键锚后 2000 字节段内首个 id_str。
+                        if(derived.tweet_rest_id===null){
+                          const legacyIdx=win.indexOf(String.fromCharCode(34)+"legacy"+String.fromCharCode(34));
+                          if(legacyIdx>=0){
+                            const seg=win.slice(legacyIdx,legacyIdx+2000);
+                            const idHit=seg.match(/"id_str"\s*:\s*"(\d+)"/);
+                            if(idHit)derived.tweet_rest_id=idHit[1];
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                if(derived.tweet_rest_id!==null||derived.rate_limit_remaining!==null||derived.error_codes!==null)
+                  entry.derived=derived;
               }catch(decodeError){
                 entry.response_body=null;
                 entry.body_error=("decode_failed:"+String(decodeError?.message||decodeError)).slice(0,120);
@@ -1679,7 +1850,15 @@ function createUploadCapture(){
           return entry;
         });
         return {seen:ids.length>0,mutations,
-          truncated:ids.length>4?ids.length-4:0};
+          truncated:ids.length>4?ids.length-4:0,
+          // 全谱 tail 样本(v3):graphql 域全部 op 的尾段观察,服务
+          // 「端点改名 vs 整体不可见」的判别读法——tails 出现陌生 op
+          // 而白名单缺席=改名实锤;tails 连 TweetDetail 都零记录而
+          // 上传事件照常=GraphQL 流量整体不可见。不影响三态判决字段。
+          graphql_tail_sample:{tails:state.graphqlTails.map(t=>({
+            query_id:t.query_id,op_name:t.op_name,request_id:t.request_id,
+            type:t.type,at:t.at,status:t.status,error_code:t.error_code})),
+            truncated:state.graphqlTailsTruncated}};
       }catch(error){
         return {seen:null,mutations:[],error:String(error?.message||error).slice(0,160)};
       }
