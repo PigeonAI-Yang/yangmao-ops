@@ -28,7 +28,7 @@
      * 多标签共存或超时不能证明归属时中止并保持窗口原状:url 不可见不是
      * 空白证据,也不关整窗。与名单/只读回读已验通道同一形状。 */
     async function openProvenWindow(tag) {
-      const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
+      const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
       if(win?.incognito||!Number.isSafeInteger(win?.id))throw Error(tag+"_window_unconfirmed");
       const windowId=win.id;
       let tab=null,pageDocument=null,lastShape=null;
@@ -433,7 +433,7 @@
             (action==="reopen_draft"||action==="private_preview")?packet.editor+"/preview":packet.editor);
           if(action==="observe_public"&&!/^https:\/\/x\.com\/ymtuanlive\/status\/[1-9]\d{14,19}$/.test(initial))
             throw Error("article_public_url_invalid");
-          win=await chrome.windows.create({type:"normal",url:initial,focused:false,incognito:false,...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
+          win=await chrome.windows.create({type:"normal",url:initial,focused:false,incognito:false});
           const t=win?.tabs?.length===1?win.tabs[0]:null;
           if(!win||win.incognito||!t||t.incognito||t.windowId!==win.id||!Number.isSafeInteger(t.id))
             throw Error("article_transport_tab_unconfirmed");
@@ -598,7 +598,7 @@
           }
           let proof=null, probeTab=null, probeWindow=null, probeDoc=null;
           try{
-            const w=await chrome.windows.create({type:"normal",url,focused:false,incognito:false,...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
+            const w=await chrome.windows.create({type:"normal",url,focused:false,incognito:false});
             const t=w?.tabs?.length===1?w.tabs[0]:null;
             if(t&&!w.incognito&&!t.incognito&&t.windowId===w.id&&Number.isSafeInteger(t.id)){
               probeTab=t.id;probeWindow=w.id;
