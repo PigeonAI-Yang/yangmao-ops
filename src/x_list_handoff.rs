@@ -29,7 +29,7 @@ const INTAKE_GAP_SECONDS:i64=30;
 // 运营截止。代价如实记录：领单后浏览器死掉的单,最坏要到业务日结束才自动
 // 结算释放串行位；其间由操作岗用 revoke 人工判定放行——这与旧班的人工
 // 监督同构,是判断不是规则。
-fn business_day(now:&chrono::DateTime<chrono::Utc>)->String{
+pub(crate) fn business_day(now:&chrono::DateTime<chrono::Utc>)->String{
     // 北京时间减去七个半小时落到自然日,就是当前业务日:
     // 07:30 之前属于昨天的班,07:30 起属于今天的班。
     let shifted=*now-chrono::Duration::minutes(450);
@@ -171,7 +171,7 @@ fn prior_attempts(c:&Connection,id:i64)->anyhow::Result<Vec<Value>>{
 // 所以车道持有到业务日结束,由服务端在 next/claim/grant 一体执行。
 // 429 不预设升级:有网络证据时主文档级才算账户级,分页等子请求 429 只是本单
 // 的停止理由;没有证据按瞬时分页对待,绝不把瞬时 429 升到全账号。
-fn stop_scope(reason:&str,network_evidence:&Value)->&'static str{
+pub(crate) fn stop_scope(reason:&str,network_evidence:&Value)->&'static str{
     match reason{
         // 已实见的登录墙、页面挑战、访问拒绝、账号不符都是同一 Chrome 账户级
         // 问题：名单页直接看见登录身份与本单账号不同时,派下一列读出来的也是
@@ -297,7 +297,7 @@ fn shift_evidence(app:&App,day:&str,list:&str)->Value{
 // 扩展只负责读页面并按原格式回交。窗口规则沿用旧班：until 是最早未达
 // 边界，daily_start 比它晚一天，end 是当天 07:30；漏采日回补的阶梯由
 // 服务端在授单时写进 history_gaps_before_read，扩展不参与推断。
-fn intake_packet(day:&str,list:&super::Source,start:&str,end:&str,receipt:Option<&str>)->Value{
+pub(crate) fn intake_packet(day:&str,list:&super::Source,start:&str,end:&str,receipt:Option<&str>)->Value{
     let start_day=&start[..10];
     let end_day=&end[..10];
     let daily_start=if start_day==end_day{

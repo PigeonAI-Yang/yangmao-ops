@@ -199,6 +199,7 @@ fn connection(db: &Path) -> Result<Connection> {
     x_dispatch::schema(&c)?;
     extension_jobs::schema(&c)?;
     morning_round::x_lists::intake_schema(&c)?;
+    morning_round::x_shadow::shadow_schema(&c)?;
     x_thread::schema(&c)?;
     article_repair::schema(&c)?;
     article_transport::schema(&c)?;
@@ -1193,6 +1194,8 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/morning-w1",get(morning_w1::read).post(morning_w1::apply))
                 .route("/api/days/:date/morning-x-lists",get(morning_round::x_lists::read).post(morning_round::x_lists::receive))
     .route("/api/x-list-intake",axum::routing::post(morning_round::x_lists::intake_apply)
+        .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
+                .route("/api/x-list-intake-shadow",axum::routing::post(morning_round::x_shadow::shadow_apply)
         .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
                 .route("/api/days/:date/x-list-intake",get(morning_round::x_lists::intake_read))
                 .route("/api/x-post-metrics",axum::routing::post(x_post_metrics::apply))

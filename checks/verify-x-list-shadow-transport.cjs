@@ -1,0 +1,283 @@
+// item 250 lane 1: x-list-transport changed-surface harness.
+// Verifies endpoint routing (authoritative preference + shadow fallback),
+// offscreen window geometry discipline, and packet echo invariants.
+// Chrome APIs are fully scripted fakes; YangmaoLists capture engine stubbed.
+const fs = require("fs");
+const path = require("path");
+const transportSrc = fs.readFileSync(
+  path.join(__dirname, "..", "browser-extension", "x-list-transport.js"), "utf8");
+const xlistsSrc = fs.readFileSync(
+  path.join(__dirname, "..", "browser-extension", "x-lists.js"), "utf8");
+
+globalThis.__ymHarnessJobs = {};
+const AUTH = "http://127.0.0.1:8774/api/x-list-intake";
+const SHADOW = "http://127.0.0.1:8774/api/x-list-intake-shadow";
+
+let pass = 0, fail = 0;
+const results = [];
+function check(name, cond, extra) {
+  if (cond) { pass++; results.push(`PASS ${name}`); }
+  else { fail++; results.push(`FAIL ${name}${extra ? " :: " + extra : ""}`); }
+}
+
+// ---------- shared chrome/server fake ----------
+function makeWorld({ nextAuth, nextShadow }) {
+  const calls = [];          // {url, action, body}
+  const createdWindows = []; // windows.create args
+  const tab = { id: 901, incognito: false, pinned: false, windowId: null,
+    url: "", pendingUrl: undefined, status: "complete" };
+  const win = { id: 77, incognito: false, tabs: [] };
+  let navigated = false;
+
+  const server = (url, action, body) => {
+    if (action === "next") {
+      const job = url === AUTH ? nextAuth.shift() : nextShadow.shift();
+      return { ok: true, job: job || null };
+    }
+    if (action === "claim") {
+      // echo the job the poll cycle claimed; server ties lease to id
+      const job = globalThis.__ymHarnessJobs[body.id];
+      return { ok: true, job };
+    }
+    if (action === "finish") {
+      return { ok: true, receipt: { file: `${body.id}-capture.json`,
+        source_sha256: "a".repeat(64), stop_scope: null, stop: null } };
+    }
+    return { ok: true };
+  };
+
+
+  globalThis.chrome = {
+    system: { display: { getInfo: async () => ([
+      { bounds: { left: 0, top: 0, width: 1920, height: 1080 } },
+      { bounds: { left: 1920, top: 0, width: 1720, height: 1440 } },
+    ]) } },
+    windows: {
+      create: async (args) => {
+        createdWindows.push(args);
+        win.tabs.length = 0;
+        tab.windowId = win.id;
+        tab.url = args.url;
+        tab.pendingUrl = undefined;
+        win.tabs.push({ ...tab });
+        return win;
+      },
+    },
+    tabs: {
+      query: async () => win.tabs.map(t => ({ ...t })),
+      get: async (id) => {
+        if (id !== tab.id) throw new Error("unknown tab");
+        // after navigation the document is the list page
+        return { ...tab, windowId: win.id,
+          url: navigated ? "https://x.com/i/lists/123456" : tab.url,
+          pendingUrl: undefined, status: "complete" };
+      },
+      update: async (id, { url }) => { navigated = true; tab.url = url; return { ...tab }; },
+    },
+    scripting: {
+      executeScript: async ({ target, func, args }) => {
+        const body = String(func);
+        const documentId = target.documentIds ? target.documentIds[0] : "doc-1";
+        if (body.includes("document.visibilityState")) {
+          return [{ frameId: 0, documentId, result: "visible", error: null }];
+        }
+        if (body.includes("location.href===url")) {
+          return [{ frameId: 0, documentId, result: true, error: null }];
+        }
+        if (func === world.inspect) {
+          return [{ frameId: 0, documentId, result: { proofReady: true }, error: null }];
+        }
+        // scroll/evalIn capture helpers: benign pass-through
+        return [{ frameId: 0, documentId, result: { pass: true }, error: null }];
+      },
+    },
+  };
+
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, action: body.action, body });
+    return { ok: true, status: 200, json: async () => server(url, body.action, body) };
+  };
+
+  const world = {
+    calls, createdWindows,
+    inspect: function harnessInspect() { throw new Error("never runs in page"); },
+  };
+  return world;
+}
+
+function makeLedger() {
+  const events = [];
+  const wrap = (name) => async (...a) => { events.push(name); return true; };
+  return {
+    events,
+    reserveList: wrap("reserveList"),
+    registerListWindow: wrap("registerListWindow"),
+    attachList: wrap("attachList"),
+    use: wrap("use"),
+    annotate: wrap("annotate"),
+    issueList: wrap("issueList"),
+    release: wrap("release"),
+    settleList: wrap("settleList"),
+    closeReceivedList: async () => { events.push("closeReceivedList"); return { closed: true }; },
+    closeOwned: async () => { events.push("closeOwned"); return { closed: true }; },
+    listOpeningFailed: wrap("listOpeningFailed"),
+    settleListBeforeClaim: async () => ({ held: [] }),
+    retain: wrap("retain"),
+  };
+}
+
+function makeJob(id, shift) {
+  const intId = typeof id === "number" ? id : Math.abs([...String(id)].reduce((h,c)=>h*31+c.charCodeAt(0)|0,7)) % 100000 + 100;
+  const deadline = new Date(Date.now() + 3600e3).toISOString();
+  const job = {
+    id: intId, lease: "lease-" + id, deadline,
+    packet: {
+      readonly: true, account: "@ymtuanlive",
+      list_id: "123456", list_url: "https://x.com/i/lists/123456",
+      window: { date: "2026-12-12", start: "2026-12-11T23:30:00Z", end: deadline,
+        shift: shift || "morning", previous_receipt: null, history_gaps_before_read: [] },
+      shift: shift || "morning",
+    },
+  };
+  globalThis.__ymHarnessJobs[intId] = JSON.parse(JSON.stringify(job));
+  return job;
+}
+
+function loadTransport() {
+  // fresh module evaluation each scenario
+  delete globalThis.YangmaoListTransport;
+  eval(transportSrc);
+  return globalThis.YangmaoListTransport;
+}
+
+function stubCaptureEngine() {
+  globalThis.YangmaoLists = {
+    run: async (args, helpers) => {
+      await helpers.navigate(args.tabId, args.packet.list_url);
+      return {
+        count: 3,
+        boundary: { stop_reason: "coverage_window_met", network_stop_evidence: null },
+        window: args.packet.window,
+      };
+    },
+  };
+}
+
+(async () => {
+  // ---- S1: authoritative job exists -> shadow endpoint never touched ----
+  {
+    const world = makeWorld({ nextAuth: [makeJob("auth-1")], nextShadow: [] });
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    const shadowCalls = world.calls.filter(c => c.url === SHADOW);
+    const authNext = world.calls.filter(c => c.url === AUTH && c.action === "next");
+    const finishCalls = world.calls.filter(c => c.action === "finish");
+    check("S1.authoritative-next-polled", authNext.length === 1);
+    check("S1.shadow-never-called", shadowCalls.length === 0, JSON.stringify(shadowCalls));
+    check("S1.finish-to-authoritative", finishCalls.length === 1 && finishCalls[0].url === AUTH,
+      finishCalls.map(c => c.url).join(","));
+    check("S1.capture-outcome", finishCalls[0] && finishCalls[0].body.outcome === "capture");
+  }
+
+  // ---- S2: authoritative empty -> shadow fallback, all routed to shadow ----
+  {
+    const world = makeWorld({ nextAuth: [null], nextShadow: [makeJob("shad-1", "midday")] });
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    const authActions = world.calls.filter(c => c.url === AUTH).map(c => c.action);
+    const shadowClaims = world.calls.filter(c => c.url === SHADOW && c.action === "claim");
+    const shadowFinish = world.calls.filter(c => c.url === SHADOW && c.action === "finish");
+    check("S2.authoritative-next-only", authActions.length === 1 && authActions[0] === "next",
+      authActions.join(","));
+    check("S2.shadow-claim", shadowClaims.length === 1 && Number.isSafeInteger(shadowClaims[0].body.id));
+    check("S2.shadow-finish", shadowFinish.length === 1 && shadowFinish[0].body.outcome === "capture",
+      JSON.stringify(shadowFinish[0] && shadowFinish[0].body));
+    check("S2.no-crosspost-finish", !world.calls.some(c => c.url === AUTH && c.action === "finish"));
+  }
+
+  // ---- S3: window discipline: normal state, offscreen beyond union right edge ----
+  {
+    const world = makeWorld({ nextAuth: [null], nextShadow: [makeJob("shad-2", "evening")] });
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    const w = world.createdWindows[0];
+    // display union: left 0..3640, bottom 1440 -> left must be > 3640
+    check("S3.create-state-normal", w && w.state === "normal", w && w.state);
+    check("S3.offscreen-left", w && w.left > 3640, w && String(w.left));
+    check("S3.not-focused", w && w.focused === false);
+    check("S3.not-incognito", w && w.incognito === false);
+    check("S3.explicit-size", w && w.width > 0 && w.height > 0);
+  }
+
+  // ---- S4: geometry fallback when display info unavailable ----
+  {
+    const world = makeWorld({ nextAuth: [null], nextShadow: [makeJob("shad-3")] });
+    globalThis.chrome.system.display.getInfo = async () => { throw new Error("no display api"); };
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    const w = world.createdWindows[0];
+    check("S4.fallback-left", w && w.left === 3000, w && String(w.left));
+  }
+
+  // ---- S5: artifact shift echo in x-lists.js capture output ----
+  {
+    const echoIdx = xlistsSrc.indexOf('shift:win.shift||"morning"');
+    const artifactIdx = xlistsSrc.indexOf("morning:{");
+    check("S5.shift-echo-present", echoIdx > 0 && artifactIdx > echoIdx);
+    check("S5.win-shift-source", /const win=packet\.window\|\|\{\}/.test(xlistsSrc));
+  }
+
+  // ---- S6: shadow job packet carries window.shift (server contract) ----
+  {
+    const world = makeWorld({ nextAuth: [null], nextShadow: [makeJob("shad-4", "midday")] });
+    let seenShift = null;
+    globalThis.YangmaoLists = {
+      run: async (args, helpers) => {
+        seenShift = args.packet.window.shift;
+        await helpers.navigate(args.tabId, args.packet.list_url);
+        return { count: 1, boundary: { stop_reason: "coverage_window_met" }, window: args.packet.window };
+      },
+    };
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    check("S6.window-shift-propagated", seenShift === "midday", String(seenShift));
+  }
+
+  // ---- S7: empty everywhere -> no claim/finish at all ----
+  {
+    const world = makeWorld({ nextAuth: [null], nextShadow: [null] });
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    check("S7.no-claim", !world.calls.some(c => c.action === "claim"));
+    check("S7.no-window-created", world.createdWindows.length === 0);
+  }
+
+  console.log(results.join("\n"));
+  if(process.env.DEBUG_FINISH){for(const c of (globalThis.__allCalls||[])) console.log("CALL",c.url,c.action,JSON.stringify(c.body).slice(0,240));}
+  console.log(`total: ${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error("harness error:", e); process.exit(2); });
