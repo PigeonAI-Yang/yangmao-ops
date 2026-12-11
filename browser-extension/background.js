@@ -2861,7 +2861,18 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
               const stopDuring=checked();
               if(stopDuring)return {ok:false,stop:stopDuring};
               const live=await chrome.tabs.get(tab.id).catch(()=>null);
-              if(live&&live.status==="complete"&&!live.pendingUrl)return {ok:true};
+              if(live?.pendingUrl)continue;
+              // Readiness is DOM hydration: the scan itself only reads mounted
+              // articles, so any mounted article proves the scan can see. The
+              // load event is not consulted—slow trailing resources hold it
+              // back indefinitely while the timeline is already readable.
+              try{
+                const [probe]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},
+                  injectImmediately:true,
+                  func:()=>document.querySelector('article[data-testid="tweet"]')?1:0});
+                if(probe?.frameId===0&&probe.result===1)return {ok:true};
+                if(probe?.frameId===0&&probe.result===0&&live&&live.status==="complete")return {ok:true};
+              }catch{}
               if(Date.now()>settleUntil)break;
             }
           }
