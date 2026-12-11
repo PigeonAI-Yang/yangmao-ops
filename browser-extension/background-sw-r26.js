@@ -1,4 +1,4 @@
-importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
+importScripts("geometry.js", "x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
 // 就绪等待,真伪裁决全部在发后公开回读;该模块不再装载,文件保留作历史对照。
 importScripts("upload-bind.js");
@@ -14,6 +14,8 @@ if(tabLedger)tabLedger.sweep().catch(()=>{});
 // 悬在服务端无人收尾。幂等:session 键落账成功即删,重启重复启动不会
 // 重复落账。注意此处函数声明提升,调用先于定义安全。
 recoverInterruptedJobs().catch(()=>{});
+// 窗口几何纪律：SW 每次启动/唤醒先扫一遍（低频幂等，无动作零成本）。
+if(globalThis.YangmaoWindowGeometry)globalThis.YangmaoWindowGeometry.sweepGeometry().catch(()=>{});
 
 const jobs = new Set();
 const stops = new Map();
@@ -2292,7 +2294,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // Reserve an empty tab first so the initial response can be observed.
         if(windowId===null){
           // Use the created window's first tab as the job tab. A second tab would leave the first window open after cleanup.
-          const win=await chrome.windows.create({type:"normal",url:"about:blank",focused:!daily,incognito:false});
+          const win=await chrome.windows.create({type:"normal",url:"about:blank",focused:!daily,incognito:false,...(globalThis.YangmaoWindowGeometry?await globalThis.YangmaoWindowGeometry.workWindowGeometry().catch(()=>({})):{})});
           const first=win.tabs?.[0];
           if(win.incognito||!Number.isSafeInteger(win.id)||!Number.isSafeInteger(first?.id)||first.windowId!==win.id||win.tabs.length!==1)throw Error("short_new_window_unconfirmed");
           tab=first; windowId=win.id;
@@ -3371,5 +3373,6 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void pollScheduledFollow().catch(()=>{}).then(()=>pollPendingFollowReadback()).catch(()=>{});
   void pollScheduledUnfollow().catch(()=>{});
   void pollGrowthObservation().catch(()=>{});
+  if(globalThis.YangmaoWindowGeometry)void globalThis.YangmaoWindowGeometry.sweepGeometry().catch(()=>{});
 });
 
