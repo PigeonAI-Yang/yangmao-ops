@@ -851,9 +851,11 @@ const GQL_TD = "https://x.com/i/api/graphql/def456/TweetDetail?x=1";
   const finIdx = src.indexOf("if(finishPromise){");
   const detachIdx = src.indexOf("if(capture){try{await capture.detach();}catch{}capture=null;}", finIdx);
   check("S6: finally 先等 finishPromise 再 detach", finIdx > 0 && detachIdx > finIdx);
-  // S7:r26 基座戳——允许变体后缀(r26-debugw75vN),变体换戳是 CTO 换装
-  // 纪律的要求,基座不变即可证明字节血统源于已签发 r26。
-  check("S7: BUILD_ID 已换 r26 基座戳", /const BUILD_ID = "mutationevidence-20261210T114500Z-r26[-"]/.test(src));
+  // S7(2026-12-12 修订,CTO msg_603f754f4a32 换代纪律):原断言锚定 r26
+  // 基座戳,r27/r28 换戳后永久陈旧失效。换代后断言改为戳形状合约:
+  // BUILD_ID 必须存在且符合「批次名-UTC时间戳-rN」换装纪律格式,
+  // 具体戳内容随批次演进,血统验证由 git 链与换装回执承担。
+  check("S7: BUILD_ID 换装纪律戳形状在场", /const BUILD_ID = "[a-z0-9]+-\d{8}T\d{6}Z-r\d+/.test(src));
   // S8(CTO 方案四规格第 4 条):仲裁器模块之外零裸 attach/detach——裸调用是
   // 互斥事故的复辟通道。仲裁器内部的两行是合法唯一出入点。
   {

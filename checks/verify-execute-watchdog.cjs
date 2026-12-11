@@ -236,6 +236,18 @@ async function tick(sandbox) {
     !/[^a-zA-Z]jobs\.add\(/.test(src), "");
   check("S6 pollDue 首行闸保持 jobs.size 语义",
     /async function pollDue\(\)\{\s*\n?\s*if\(jobs\.size\)return;/.test(src), "");
+  // CTO msg_ee16bc344c94 粒度硬前置:mark 必须下沉到循环内部——粗粒度
+  // 阶段打点会让健康但慢的重扫在第五分钟被看门狗误杀(误杀确定性,
+  // 不是风险)。S7 抽查承重循环体的打点存在性。
+  const rescanBody = src.slice(src.indexOf("for(let round=1;round<=SCAN_ROUNDS"), src.indexOf("for(let round=1;round<=SCAN_ROUNDS") + 2000);
+  check("S7a rescan 循环体内存在 mark 调用(粒度硬前置)",
+    /mark\("profile_rescan_round"/.test(rescanBody), "");
+  check("S7b reloadAndSettle 尝试循环打点",
+    /mark\("profile_reload_attempt"/.test(src), "");
+  check("S7c composer 挂载轮询打点", /mark\("composer_mount_poll"/.test(src), "");
+  check("S7d 附件上传等待循环打点", /mark\("upload_wait_round"/.test(src), "");
+  check("S7e 高频同型 mark 折叠机制在场(回执帽保护)",
+    /last\.step===step/.test(src) && /last\.count/.test(src), "");
 
   Date.now = realNow;
 
