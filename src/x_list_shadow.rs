@@ -67,6 +67,17 @@ fn event(tx:&Connection,kind:&str,detail:&Value)->anyhow::Result<()>{
     Ok(())
 }
 
+// 拒授事件去重（CTO msg_a307de0d7745 机械规格）：同一 (reason,shift,business_day)
+// 三元组在日级别只落一行——tick 高频无害，事件落账必须有转移语义不是心跳语义。
+// 实现=以 detail 全等匹配当日已落行；原因状态翻转（detail 变化）天然放行为新行。
+fn event_once_daily(tx:&Connection,kind:&str,detail:&Value,day:&str)->anyhow::Result<()>{
+    let already:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM x_list_shadow_events WHERE kind=?1 AND detail=?2 AND substr(at,1,10)=?3)",
+        params![kind,detail.to_string(),day],|r|r.get(0)).unwrap_or(false);
+    if !already{event(tx,kind,detail)?}
+    Ok(())
+}
+
 fn lane_hold(tx:&Connection,at:&str)->anyhow::Result<Option<Value>>{
     let row=tx.query_row("SELECT day,hold_until,reason,job_id,set_at FROM x_list_shadow_lane
         WHERE cleared IS NULL AND julianday(hold_until)>julianday(?1) ORDER BY set_at DESC LIMIT 1",
@@ -181,7 +192,8 @@ pub(crate) fn tick(app:&App)->anyhow::Result<()>{
     settle_expired(&tx,&at)?;
     if !config_enabled(&tx)?{tx.commit()?;return Ok(());}
     if !crate::task_admin::dispatch_enabled(&tx,"x-intake")?{
-        event(&tx,"grant_skipped",&json!({"reason":"x-intake channel disabled"}))?;
+        let day0=business_day(&now);
+        event_once_daily(&tx,"grant_skipped",&json!({"reason":"x-intake channel disabled"}),&day0)?;
         tx.commit()?;return Ok(());
     }
     if lane_hold(&tx,&at)?.is_some(){tx.commit()?;return Ok(());}
@@ -198,7 +210,7 @@ pub(crate) fn tick(app:&App)->anyhow::Result<()>{
         if now<shift_utc{continue}
         // 业务窗口门：晨班覆盖件在收口确认后不再授（业务窗口对写班已关）。
         if spec.name=="morning"&&closeout{
-            event(&tx,"grant_skipped",&json!({"shift":"morning","day":day,"reason":"business_window_closed_closeout_confirmed"}))?;
+            event_once_daily(&tx,"grant_skipped",&json!({"shift":"morning","day":day,"reason":"business_window_closed_closeout_confirmed"}),&day)?;
             continue
         }
         let end=shift_dt.to_rfc3339();
