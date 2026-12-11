@@ -44,7 +44,8 @@ if (!$PSBoundParameters.ContainsKey('HealthTimeoutSeconds')) { $HealthTimeoutSec
 $health = Invoke-WebRequest -Uri $startUrl -TimeoutSec $HealthTimeoutSeconds
 if ($health.StatusCode -ne 200) { throw 'The workbench extension maintenance page is unavailable.' }
 $info = [Diagnostics.ProcessStartInfo]::new($binary)
-foreach ($arg in @("--profile-directory=$($current.profile)") + $policy + @('--new-window',$startUrl)) {
+# 2026-12-11 站长严令:拉起浏览器不得再打开扩展维护页或任何多余页面,启动不传 URL。
+foreach ($arg in @("--profile-directory=$($current.profile)") + $policy) {
     $info.ArgumentList.Add($arg)
 }
 [Diagnostics.Process]::Start($info).Dispose()

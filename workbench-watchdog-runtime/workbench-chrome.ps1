@@ -140,8 +140,40 @@ if ($config.fixture_extension) {
 }
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 New-Item -ItemType Directory -Path (Split-Path $ownershipPath -Parent) -Force | Out-Null
+# 2026-12-11 站长严令治理「恢复未正常关闭的窗口」弹窗:拉起前把崩溃标记改写为正常退出。
+# Chrome 依 Default\Preferences 的 profile.exit_type/session.exit_type 与 Local State 的
+# exited_cleanly 决定是否弹恢复气泡;taskkill/崩溃后它们停留在 Crashed/false,弹窗必定出现
+# 且无人可点,自动化车道因此残废。看门狗拉起时机唯一(浏览器全灭后才进这里),改写无竞争。
+try {
+    $prefPath = Join-Path (Join-Path $data 'Default') 'Preferences'
+    if (Test-Path -LiteralPath $prefPath -PathType Leaf) {
+        $prefJson = Get-Content -LiteralPath $prefPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $dirty = $false
+        if ($prefJson.profile -and $prefJson.profile.PSObject.Properties['exit_type'] -and $prefJson.profile.exit_type -ne 'Normal') {
+            $prefJson.profile.exit_type = 'Normal'; $dirty = $true
+        }
+        if ($prefJson.session -and $prefJson.session.PSObject.Properties['exit_type'] -and $prefJson.session.exit_type -ne 'Normal') {
+            $prefJson.session.exit_type = 'Normal'; $dirty = $true
+        }
+        if ($dirty) {
+            $prefOut = $prefJson | ConvertTo-Json -Depth 100 -Compress
+            [IO.File]::WriteAllText($prefPath, $prefOut, [Text.UTF8Encoding]::new($false))
+        }
+    }
+    $localStatePath = Join-Path $data 'Local State'
+    if (Test-Path -LiteralPath $localStatePath -PathType Leaf) {
+        $stateJson = Get-Content -LiteralPath $localStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($stateJson.PSObject.Properties['exited_cleanly'] -and $stateJson.exited_cleanly -ne $true) {
+            $stateJson.exited_cleanly = $true
+            $stateOut = $stateJson | ConvertTo-Json -Depth 100 -Compress
+            [IO.File]::WriteAllText($localStatePath, $stateOut, [Text.UTF8Encoding]::new($false))
+        }
+    }
+} catch { Write-Verbose "exit-state patch skipped: $($_.Exception.Message)" }
 $info = [Diagnostics.ProcessStartInfo]::new($binary)
-foreach ($arg in $argsForChrome + @('--new-window',$startUrl.AbsoluteUri)) { $info.ArgumentList.Add($arg) }
+# 2026-12-11 站长严令:拉起浏览器不得再打开扩展维护页或任何多余页面(该页自述"本页关闭不影响")。
+# 维护页健康检查保留在上面 Invoke-WebRequest,仅作存活探针;启动不传任何 URL,Chrome 按用户自己的启动设置恢复窗口。
+foreach ($arg in $argsForChrome) { $info.ArgumentList.Add($arg) }
 $launched = [Diagnostics.Process]::Start($info)
 try {
     $receipt = @{pid=$launched.Id; started_utc_ticks=$launched.StartTime.ToUniversalTime().Ticks.ToString();
