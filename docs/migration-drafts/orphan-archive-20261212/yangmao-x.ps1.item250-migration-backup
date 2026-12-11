@@ -1,0 +1,163 @@
+# Read a Yangmao List through its persistent Edge profile and pyaireader's normal guard.
+param(
+    [ValidateSet('status','list','coverage')][string]$Action='status',
+    [string]$ListId,
+    [string]$MorningDate = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd'),
+    [switch]$Sample
+)
+$ErrorActionPreference='Stop'
+$receiptTool = Join-Path $PSScriptRoot 'yangmao-x-morning.py'
+function Confirm-MorningListOwner {
+    $ownerJson = & python -X utf8 -B $receiptTool owner $MorningDate $ListId
+    if ($LASTEXITCODE) { throw 'Cannot verify morning List ownership; legacy reader was not opened.' }
+    $owner = $ownerJson | ConvertFrom-Json
+    if ($owner.legacy_may_dispatch -ne $true) { throw $owner.reason }
+}
+if ($Action -eq 'coverage') {
+    & python -X utf8 -B $receiptTool coverage $ListId
+    exit $LASTEXITCODE
+}
+if ($Action -eq 'list' -and $ListId -notmatch '^\d{15,20}$') { throw 'A numeric X List ID is required.' }
+if ($Action -eq 'list' -and !$Sample) {
+    $windowJson = & python -X utf8 -B $receiptTool window $MorningDate $ListId
+    if ($LASTEXITCODE) { throw 'Cannot determine the morning List boundary.' }
+    $window = $windowJson | ConvertFrom-Json -DateKind String
+    if ($window.completed_receipt) {
+        $cached = Get-Content -LiteralPath $window.completed_receipt -Encoding utf8 -Raw
+        $cached
+        $cachedStop = ($cached | ConvertFrom-Json).boundary.stop_reason
+        if ($cachedStop -match '^x_(login_required|captcha_required|forbidden|safety_cooldown|hourly_request_budget_exhausted)') {
+            throw "X access stop remains recorded: $cachedStop; receipt: $($window.completed_receipt)"
+        }
+        return
+    }
+    Confirm-MorningListOwner
+}
+# item 250 迁移(冻结期工件,生效随 P3):X 采集 lane 迁入受管 Chrome 单实例的
+# x-intake browser context。实例由保活看门狗统一拉起并持有 9368 调试端口,
+# 脚本 attach-or-fail,绝不自拉浏览器;lane context 由 pyaireader 按 sentinel 契约
+# find-or-create(PYAIREADER_BROWSER_LANE=x-intake)。
+$port=9368
+$endpoint="http://127.0.0.1:$port"
+$lock = $null
+$ownsLock = $false
+$old=@{}
+$edgeProcess = $null
+try {
+if ($Action -eq 'list') {
+    $lock = [System.Threading.Mutex]::new($false, 'Global\Yangmao-X-Intake-9368')
+    try { $ownsLock = $lock.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $ownsLock = $true }
+    if (!$ownsLock) { throw 'Another Yangmao List is running. Let it finish before opening this List.' }
+    Start-Sleep -Seconds 30
+    if (!$Sample) { Confirm-MorningListOwner }
+}
+$listeners=@(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+$launch = $null
+if (!$listeners.Count) {
+    throw "Managed Chrome is not listening on $port; the workbench watchdog owns browser lifecycle. Refusing to self-launch (item 250 lane migration)."
+}
+if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') { throw 'Unexpected listener; refusing to attach.' }
+$edge=Get-CimInstance Win32_Process -Filter "ProcessId=$($listeners[0].OwningProcess)"
+# 归属校验:监听者必须是受管 Chrome(默认 user-data-dir 的 chrome.exe,带远程调试端口)。
+$managedDirArg=[regex]::Escape('yangmao-workbench\chrome-profile')
+if ($edge.Name -ne 'chrome.exe' -or $edge.CommandLine -notmatch "yangmao-workbench\\chrome-profile" -or $edge.CommandLine -match '\\.pyaireader\\') { throw 'Listener does not belong to the managed workbench Chrome.' }
+$settings=@{PYAIREADER_BROWSER_PROVIDER='edge_cdp_profile'; PYAIREADER_BROWSER_CDP=$endpoint; PYAIREADER_EDGE_CDP_PROFILE_ENDPOINT=$endpoint; PYAIREADER_BROWSER_LANE='x-intake'}
+    foreach ($key in $settings.Keys) { $old[$key]=[Environment]::GetEnvironmentVariable($key); [Environment]::SetEnvironmentVariable($key,$settings[$key]) }
+    if ($Action -eq 'status') { & pyaireader browser-status --provider edge_cdp_profile --pretty }
+    else {
+        $edgeStartedAt = $null
+        if (!$Sample) {
+            try {
+                $edgeProcess = [System.Diagnostics.Process]::GetProcessById($listeners[0].OwningProcess)
+                # Keep the original process handle while reading so PID reuse or
+                # a disappeared listener cannot obscure Edge's exit status.
+                $null = $edgeProcess.SafeHandle
+                $edgeStartedAt = $edgeProcess.StartTime.ToUniversalTime().ToString('o')
+            } catch { Write-Verbose "Could not open Edge lifecycle evidence: $($_.Exception.Message)" }
+        }
+        $attachedAt = [DateTimeOffset]::UtcNow.ToString('o')
+        $argsForList = @('x-list-posts', "https://x.com/i/lists/$ListId", '--guarded', '--pretty')
+        if (!$Sample) { $argsForList += @('--until', $window.start, '--daily-until', $window.daily_start) }
+        # Capture pyaireader output at byte level and decode UTF-8 ourselves.
+        # 2026-12-06: native & capture corrupted multibyte post text on this
+        # machine in console-less runs (ConvertFrom-Json broke inside
+        # posts[N].text even though the raw bytes were valid UTF-8 JSON), so
+        # the PowerShell decode layer is taken out of the loop entirely.
+        $capturePsi = [System.Diagnostics.ProcessStartInfo]::new()
+        $capturePsi.FileName = 'pyaireader.cmd'
+        foreach ($arg in $argsForList) { [void]$capturePsi.ArgumentList.Add($arg) }
+        $capturePsi.UseShellExecute = $false
+        $capturePsi.RedirectStandardOutput = $true
+        # 2026-12-07 增量落盘（CTO 裁定口径）：run 专用 checkpoint 文件，
+        # 扫描中途被杀可打捞残骸、mtime 停滞可区分死活；缺席时采集行为零变化。
+        $checkpointPath = Join-Path $env:TEMP ("yangmao-x-ckpt-" + $ListId + "-" + [DateTimeOffset]::UtcNow.ToString('HHmmss') + ".json")
+        $capturePsi.EnvironmentVariables['PYAIREADER_X_LIST_CHECKPOINT'] = $checkpointPath
+        # stderr stays unredirected on purpose: async error draining
+        # deadlocked a real collection once (2026-12-06), and pyaireader
+        # diagnostics belong on our own stderr stream anyway.
+        $capturePsi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        # 2026-12-06 spool capture: stream stdout to a durable file while it
+        # arrives. Three boundary scans died tonight in the print() epilogue
+        # the moment a timeout killed the pwsh parent (EINVAL on the orphaned
+        # pipe), losing fully collected receipts; with a spool the bytes are
+        # already on disk even if the process tree dies mid-print.
+        $spoolPath = Join-Path $env:TEMP ("yangmao-x-spool-" + $ListId + "-" + [DateTimeOffset]::UtcNow.ToString('HHmmss') + ".json")
+        $captureProc = [System.Diagnostics.Process]::Start($capturePsi)
+        $spool = [System.IO.File]::Open($spoolPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+        $spoolCopy = $captureProc.StandardOutput.BaseStream.CopyToAsync($spool)
+        $captureProc.WaitForExit()
+        $captureExit = $captureProc.ExitCode
+        try { $spoolCopy.Wait() } catch {}
+        $spool.Flush(); $spool.Dispose()
+        $captureProc.Dispose()
+        $rawText = [System.IO.File]::ReadAllText($spoolPath, [System.Text.Encoding]::UTF8)
+        $global:LASTEXITCODE = 0
+        if ($captureExit) { throw "pyaireader exited with $captureExit" }
+        $raw = $rawText -split "`r`n|`n", -1
+        $result = $rawText | ConvertFrom-Json -DateKind String
+        if ($Sample) {
+            $raw
+            if (!$result.success -or $result.count -lt 1 -or $result.count -ne @($result.posts).Count) { throw 'No verified List post records.' }
+        } else {
+            $after=@(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+            $edgeState = 'unavailable'
+            $edgeExitCode = $null
+            if ($edgeStartedAt) {
+                try {
+                    if ($edgeProcess.HasExited) {
+                        $edgeState = 'exited'
+                        $edgeExitCode = $edgeProcess.ExitCode
+                    } else { $edgeState = 'running' }
+                } catch { Write-Verbose "Could not read Edge lifecycle evidence: $($_.Exception.Message)" }
+            }
+            $lifecycle=[ordered]@{
+                endpoint=$endpoint; profile='lane:x-intake'; launcher_pid=$null
+                listener_pid_start=$listeners[0].OwningProcess; listener_pids_end=@($after | ForEach-Object OwningProcess)
+                listener_parent_pid=$edge.ParentProcessId; listener_session_id=$edge.SessionId
+                listener_started_at=$edgeStartedAt; listener_process_state_end=$edgeState; listener_exit_code=$edgeExitCode
+                checked_before=$attachedAt; checked_after=[DateTimeOffset]::UtcNow.ToString('o')
+                start_process_still_present=if ($edgeState -eq 'unavailable') {
+                    [bool](Get-Process -Id $listeners[0].OwningProcess -ErrorAction SilentlyContinue)
+                } else { $edgeState -eq 'running' }
+            }
+            $result | Add-Member -NotePropertyName browser_lifecycle -NotePropertyValue $lifecycle -Force
+            $archivePath = ($result | ConvertTo-Json -Depth 100) | & python -X utf8 -B $receiptTool save $MorningDate $ListId
+            $saveExit = $LASTEXITCODE
+            if ($saveExit -notin 0,2,3) { throw 'Could not archive the morning List receipt.' }
+            Write-Verbose "Morning receipt: $archivePath"
+            Get-Content -LiteralPath $archivePath -Encoding utf8
+            if ($saveExit -eq 2) { throw "Incomplete morning List read: $($result.boundary.stop_reason); receipt: $archivePath" }
+            if ($saveExit -eq 3) { throw "X access stop: $($result.boundary.stop_reason); receipt: $archivePath" }
+        }
+    }
+    if ($LASTEXITCODE) { throw "pyaireader exited with $LASTEXITCODE" }
+} finally {
+    if ($null -ne $edgeProcess) { $edgeProcess.Dispose() }
+    foreach ($key in $old.Keys) {
+        if ($null -eq $old[$key]) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($key,$old[$key]) }
+    }
+    if ($ownsLock) { $lock.ReleaseMutex() }
+    if ($null -ne $lock) { $lock.Dispose() }
+}
