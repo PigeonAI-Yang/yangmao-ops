@@ -192,13 +192,15 @@ function growthHomeRoute(url){
   }catch{return "other";}
 }
 
-function recordHomeOpening(job,stage,tab,document="none"){
+function recordHomeOpening(job,stage,tab,document="none",documentId){
   const trace=job.openingTrace;
   if(!trace)return;
   const event={stage,elapsed_ms:Math.max(0,Date.now()-job.openingAt),route:growthHomeRoute(tab?.url),
     pending:growthHomeRoute(tab?.pendingUrl),document,status:tab?.status};
+  if(typeof documentId==="string")event.document_id=documentId;
+  else if(documentId&&typeof documentId==="object")Object.assign(event,documentId);
   const before=trace.at(-1);
-  if(before&&["stage","route","pending","document","status"].every(key=>before[key]===event[key]))return;
+  if(before&&["stage","route","pending","document","status","restarts"].every(key=>before[key]===event[key]))return;
   if(trace.length===16)trace.splice(8,1);
   trace.push(event);
 }
@@ -218,7 +220,7 @@ function trackGrowthOpening(job,reader,tab,expected){
       if(!witness.conflict&&growthOpenings.get(tab.id)===witness&&view?.frameId===0&&
          view.result===true&&typeof view.documentId==="string"){
         witness.bound=view.documentId;
-        recordHomeOpening(job,"target_bound",live,"target");
+        recordHomeOpening(job,"target_bound",live,"target",view.documentId);
       }
     }).catch(()=>{}).finally(()=>{witness.settled=true;});
   };
@@ -236,10 +238,24 @@ function trackGrowthOpening(job,reader,tab,expected){
       return;
     }
     if(live.pendingUrl&&live.pendingUrl!==expected){witness.conflict=true;return;}
-    if(witness.committed&&live.url===expected&&
+    if(witness.committed&&live.url===expected&&!live.pendingUrl&&
        (!change.url||change.url===expected)&&(change.status==="loading"||change.url===expected)){
-      // tabs.onUpdated can report loading again for the already committed page.
+      // Same-URL load restarts are how X and the browser recover a stalled load:
+      // the SPA connectivity watchdog reloads the document and the network stack
+      // retries slow resources. They are recovery events, not hostile navigation,
+      // regardless of whether the document id changes. Only pure navigation
+      // semantics stay hostile: a different URL, a pendingUrl drift, a window or
+      // incognito mismatch. Restarts are capped so a genuine crash or reload loop
+      // still dies; updates within 1.5s count as one restart because Chrome can
+      // emit the url and the loading status of a single reload separately.
       witness.loadEpoch=(witness.loadEpoch||0)+1;
+      const now=Date.now();
+      witness.restarts=(witness.restarts||[]).filter(at=>now-at<90000);
+      if(!witness.restarts.length||now-witness.restarts[witness.restarts.length-1]>1500){
+        witness.restarts.push(now);
+        recordHomeOpening(job,"load_restart",live,witness.bound?"target":"none",{restarts:witness.restarts.length});
+      }
+      if(witness.restarts.length>6){witness.conflict=true;return;}
       witness.capture(live);
       return;
     }
@@ -252,7 +268,7 @@ function trackGrowthOpening(job,reader,tab,expected){
     if(change.url){
       if((witness.trace&&reader.localDocument||reader.ledgerManaged)&&!witness.committed&&change.url===reader.waitUrl&&
          live.url===reader.waitUrl&&live.pendingUrl===expected&&change.status!=="loading")return;
-      if(witness.bound&&growthUrl(change.url)===growthUrl(expected)&&!live.pendingUrl&&
+      if(witness.committed&&!live.pendingUrl&&growthUrl(change.url)===growthUrl(expected)&&
          change.status!=="loading")return;
       if(change.url!==expected||witness.committed){witness.conflict=true;return;}
       witness.committed=true;
@@ -290,9 +306,9 @@ async function probeGrowthDocument(tabId,url,bound,ms){
 }
 
 function growthOpeningReadOnly(job,read,args,sortStep){
-  if(sortStep||!read.owned||read.openingReloadUsed)return false;
+  if(sortStep||!read.owned)return false;
   if(args.mode==="home")
-    return !!args.homeMayRebind&&!job.homeReadDispatched&&job.scrollRequested==null&&!job.homeReloadUsed&&
+    return !!args.homeMayRebind&&!job.homeReadDispatched&&job.scrollRequested==null&&
       Date.now()<job.deadline;
   if(args.mode==="thread"){
     const scan=job.replyScan;
@@ -341,8 +357,6 @@ async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
       recordHomeOpening(job,"opening_conflict",live,"changed");
       return "wrong_page";
     }
-    if(args.mode==="home")job.homeReloadUsed=true;
-    read.openingReloadUsed=true;
     witness.bound=current;
     read.openedDocument=current;
     read.document=current;
@@ -352,7 +366,7 @@ async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
       delete job.replyScan.firstWait;
     }
     if(args.mode==="profile"&&read.activity)delete read.activity;
-    recordHomeOpening(job,"target_bound",live,"target");
+    recordHomeOpening(job,"target_bound",live,"target",current);
   }
   witness.checkedEpoch=epoch;
   return "ready";
@@ -536,10 +550,14 @@ async function growthSelectReader(job,read){
 }
 
 function scheduleGrowthDocumentCheck(job,read,tab,witness,args,sortStep){
-  if(!read.ledgerManaged||!witness?.committed||witness.conflict||witness.probeRecheckUsed||
+  // The recheck re-arms whenever the load epoch moves on: a same-URL restart
+  // rebuilds the document, so a recheck consumed inside the previous document
+  // must not leave the new one unverifiable.
+  if(!read.ledgerManaged||!witness?.committed||witness.conflict||
+     (witness.probeRecheckEpoch!=null&&(witness.loadEpoch||0)<=witness.probeRecheckEpoch)||
      tab.url!==witness.expected||tab.pendingUrl||!growthOpeningReadOnly(job,read,args,sortStep))return false;
-  witness.probeRecheckUsed=true;
   witness.loadEpoch=(witness.loadEpoch||0)+1;
+  witness.probeRecheckEpoch=witness.loadEpoch;
   return true;
 }
 
@@ -558,7 +576,11 @@ async function growthProbe(job,read,args,sortStep) {
   const threadRead=args.mode==="thread";
   const homeRead=args.mode==="home";
   const rechecking=!!witness?.loadEpoch;
-  if(tab.pendingUrl||!threadRead&&!homeRead&&!rechecking&&tab.status!=="complete")return {status:"loading"};
+  // Readiness is the DOM verdict inside the visible probes, not the load event:
+  // slow trailing resources keep tab.status at loading while the timeline is
+  // already mounted and readable. A page that never hydrates still dies on the
+  // batch deadline; waiting on the load event only added blindness.
+  if(tab.pendingUrl)return {status:"loading"};
   if(!tab.url||tab.url==="about:blank"||tab.url===read.waitUrl)
     return {status:read.navRequested?"loading":"original_tab_unconfirmed"};
   if(!tab.url.startsWith("https://x.com/"))return {status:"wrong_page"};

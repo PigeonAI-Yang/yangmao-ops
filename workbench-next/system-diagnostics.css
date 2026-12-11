@@ -20,4 +20,14 @@
  .diag-detail dd{margin:0}
  .diag-detail table{width:100%;border-collapse:collapse}
  .diag-detail table :is(th,td){padding:5px 8px;text-align:start;border-bottom:1px solid var(--line)}
+ .wh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;padding:0 8px 8px}
+ .wh-card{align-self:start}
+ .wh-card thead th{text-align:start;font-size:1.02em;padding:6px 8px}
+ .wh-card th[scope=row]{width:38%;color:var(--muted);font-weight:500}
+ .wh-badge{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;font-size:.85em;font-weight:600}
+ .wh-ok{background:color-mix(in srgb,#34c759 18%,transparent);color:#1f7a38}
+ .wh-warn{background:color-mix(in srgb,#ff9f0a 20%,transparent);color:#8a5a00}
+ .wh-bad{background:color-mix(in srgb,#ff3b30 18%,transparent);color:#a6261d}
+ .wh-note{margin:4px 8px 2px;font-size:.92em}
+ .wh-error{margin:6px 8px;color:#a6261d}
 }

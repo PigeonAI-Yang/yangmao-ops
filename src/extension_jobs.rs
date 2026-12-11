@@ -1195,6 +1195,122 @@ pub(crate) async fn postverify_policy_set(State(app):State<Arc<App>>,h:HeaderMap
     Ok(Json(json!({"policy":next,"prior_policy":prior,"updated_at":at,"updated_by":actor})))
 }
 
+// ===== item 264：设置页诊断区「各窗口健康」只读聚合 =====
+// 口径纪律（2026-12-11 血泪）：增长扫描批的供给真相以 growth_chrome_home_shadow
+// （entries_total/candidates/inserted）为准，主批回执的 seen 空数组不等于断供。
+// 本端点纯库实读，不触碰浏览器与扩展，不产生活动副作用。
+fn parse_rfc3339(s:&str)->Option<DateTime<Utc>>{
+    DateTime::parse_from_rfc3339(s).map(|v|v.with_timezone(&Utc)).ok()
+}
+fn minutes_since(now:&DateTime<Utc>,s:&str)->Option<i64>{
+    parse_rfc3339(s).map(|t|(*now-t).num_minutes())
+}
+pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
+    same_host(&app,&h)?;
+    let c=connection(&app.db)?;
+    let now=Utc::now();
+    let now_s=now.to_rfc3339();
+
+    // ---- 发帖窗口：扩展心跳 + 队列形状 + 近 24h 结局分布 ----
+    let rt:Option<Value>=c.query_row("SELECT build_id,booted_at,last_seen_at,seen_count
+        FROM browser_extension_runtime ORDER BY last_seen_at DESC LIMIT 1",[],|r|Ok(json!({
+        "build_id":r.get::<_,String>(0)?,"booted_at":r.get::<_,String>(1)?,
+        "last_seen_at":r.get::<_,String>(2)?,"seen_count":r.get::<_,i64>(3)?}))).optional().map_err(db)?;
+    let hb_min=rt.as_ref().and_then(|v|minutes_since(&now,v["last_seen_at"].as_str().unwrap_or("")));
+    let posting_queued:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state='queued'",[],|r|r.get(0)).unwrap_or(0);
+    let posting_inflight:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state IN ('claimed','running','executing')",[],|r|r.get(0)).unwrap_or(0);
+    let posting_next_due:Option<String>=c.query_row("SELECT MIN(due_at) FROM browser_extension_jobs WHERE state='queued' AND due_at IS NOT NULL",[],|r|r.get(0)).optional().map_err(db)?.flatten();
+    // 近 24h 结局分布（按 receipt 落账时刻近似：finished 行在库内无独立时间列，用 due_at 窗口取样本）
+    let day_cutoff=(now-chrono::Duration::hours(24)).to_rfc3339();
+    let mut outcome_counts:serde_json::Map<String,Value>=serde_json::Map::new();
+    {
+        let mut q=c.prepare("SELECT state,COUNT(*) FROM browser_extension_jobs WHERE due_at>=?1 AND state IN ('confirmed','unknown','not_submitted','failed','writeoff') GROUP BY state").map_err(db)?;
+        let rows=q.query_map(params![day_cutoff],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+        for (s,n) in rows{ outcome_counts.insert(s,json!(n)); }
+    }
+    let posting_status=if hb_min.map_or(true,|m|m>15) { "bad" }
+        else if posting_inflight>2 { "warn" } else { "ok" };
+    let posting=json!({
+        "status":posting_status,
+        "heartbeat_age_min":hb_min,
+        "build_id":rt.as_ref().and_then(|v|v["build_id"].as_str().map(str::to_string)),
+        "last_seen_at":rt.as_ref().and_then(|v|v["last_seen_at"].as_str().map(str::to_string)),
+        "queued":posting_queued,"inflight":posting_inflight,"next_due_at":posting_next_due,
+        "outcomes_24h":Value::Object(outcome_counts),
+    });
+
+    // ---- 关注取关：扫描批新鲜度 + shadow 供给 + 打开中告警 + 关注队列 ----
+    let last_batch:Option<(String,String)>=c.query_row("SELECT started_at,receipt FROM growth_chrome_home
+        ORDER BY started_at DESC LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(db)?;
+    let (batch_at,batch_phase,batch_end_scope)=if let Some((at,receipt))=&last_batch{
+        let v:Value=serde_json::from_str(receipt).unwrap_or(json!({}));
+        (Some(at.clone()),Some(v["batch"].as_i64().map(|n|n.to_string()).unwrap_or_default()),
+         Some(v["end_scope"].as_str().unwrap_or("").to_string()))
+    }else{(None,None,None)};
+    let scan_age_min=batch_at.as_deref().and_then(|s|minutes_since(&now,s));
+    let last_shadow:Option<Value>=c.query_row("SELECT entries_total,candidates,inserted,collected_at,termination_reason
+        FROM growth_chrome_home_shadow ORDER BY collected_at DESC LIMIT 1",[],|r|Ok(json!({
+        "entries_total":r.get::<_,i64>(0)?,"candidates":r.get::<_,i64>(1)?,"inserted":r.get::<_,i64>(2)?,
+        "collected_at":r.get::<_,String>(3)?,"termination_reason":r.get::<_,String>(4)?}))).optional().map_err(db)?;
+    let open_alerts:i64=c.query_row("SELECT COUNT(*) FROM growth_home_alerts WHERE resolved_at IS NULL",[],|r|r.get(0)).unwrap_or(0);
+    let follow_open:i64=c.query_row("SELECT COUNT(*) FROM relationship_follow_queue WHERE state IN ('queued','unknown')",[],|r|r.get(0)).unwrap_or(0);
+    let follow_confirmed_24h:i64=c.query_row("SELECT COUNT(*) FROM relationship_follow_queue WHERE state='confirmed' AND finished_at>=?1",
+        params![day_cutoff],|r|r.get(0)).unwrap_or(0);
+    let attention_status=if scan_age_min.map_or(true,|m|m>90) { "bad" }
+        else if open_alerts>0 { "warn" } else { "ok" };
+    let attention=json!({
+        "status":attention_status,
+        "last_scan_at":batch_at,"scan_age_min":scan_age_min,
+        "last_batch":batch_phase,"end_scope":batch_end_scope,
+        "supply_entries":last_shadow.as_ref().and_then(|v|v["entries_total"].as_i64()),
+        "supply_candidates":last_shadow.as_ref().and_then(|v|v["candidates"].as_i64()),
+        "supply_inserted":last_shadow.as_ref().and_then(|v|v["inserted"].as_i64()),
+        "supply_at":last_shadow.as_ref().and_then(|v|v["collected_at"].as_str().map(str::to_string)),
+        "open_alerts":open_alerts,"follow_open":follow_open,"follow_confirmed_24h":follow_confirmed_24h,
+    });
+
+    // ---- 采集窗口（X 名单）：x_list_intake 队列近态 + lane 持有闸 ----
+    let intake_latest:Option<Value>=c.query_row("SELECT state,granted_at,claimed_at FROM x_list_intake_jobs
+        ORDER BY COALESCE(claimed_at,granted_at) DESC LIMIT 1",[],|r|Ok(json!({
+        "state":r.get::<_,String>(0)?,"granted_at":r.get::<_,Option<String>>(1)?,
+        "claimed_at":r.get::<_,Option<String>>(2)?}))).optional().map_err(db)?;
+    let intake_counts:std::collections::HashMap<String,i64>={
+        let mut m=std::collections::HashMap::new();
+        if let Ok(mut q)=c.prepare("SELECT state,COUNT(*) FROM x_list_intake_jobs WHERE granted_at>=?1 GROUP BY state"){
+            if let Ok(rows)=q.query_map(params![day_cutoff],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))){
+                for row in rows.flatten(){ m.insert(row.0,row.1); }
+            }
+        }
+        m
+    };
+    let lane_hold:Option<Value>=c.query_row("SELECT hold_until,reason FROM x_list_intake_lane
+        ORDER BY rowid DESC LIMIT 1",[],|r|Ok(json!({
+        "hold_until":r.get::<_,Option<String>>(0)?,"reason":r.get::<_,Option<String>>(1)?}))).optional().map_err(db)?;
+    let intake_latest_at=intake_latest.as_ref()
+        .and_then(|v|v["claimed_at"].as_str().or_else(||v["granted_at"].as_str()).map(str::to_string));
+    let intake_age_min=intake_latest_at.as_deref().and_then(|s|minutes_since(&now,s));
+    let intake_done_24h=intake_counts.get("confirmed").copied().unwrap_or(0)
+        +intake_counts.get("completed").copied().unwrap_or(0)
+        +intake_counts.get("done").copied().unwrap_or(0);
+    let collection_status=if intake_age_min.map_or(true,|m|m>60*26) { "warn" }
+        else { "ok" };
+    let collection=json!({
+        "status":collection_status,
+        "latest_state":intake_latest.as_ref().and_then(|v|v["state"].as_str().map(str::to_string)),
+        "latest_at":intake_latest_at,"latest_age_min":intake_age_min,
+        "done_24h":intake_done_24h,
+        "states_24h":intake_counts,
+        "lane_hold_until":lane_hold.as_ref().and_then(|v|v["hold_until"].as_str().map(str::to_string)),
+        "lane_hold_reason":lane_hold.as_ref().and_then(|v|v["reason"].as_str().map(str::to_string)),
+    });
+
+    Ok(Json(json!({
+        "readonly":true,"now":now_s,
+        "posting":posting,"attention":attention,"collection":collection,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ordered_session_ids, ordered_upload_evidence};

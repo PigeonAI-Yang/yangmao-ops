@@ -22,9 +22,11 @@ def main(raw, dest):
             if digest(data) != css_rule["base_css_sha256"]:
                 raise ValueError("Vite CSS changed: review the existing release-only CSS adjustments")
             rules = data.split(b"}")
-            for start, end, fragments in reversed(css_rule["css_edits"]):
+            for start, end, fragments in reversed(css_rule.get("css_edits", [])):
                 rules[start:end] = [v.encode() for v in fragments]
             data = b"}".join(rules)
+            for fragment in css_rule.get("css_append", []):
+                data += b"\n" + fragment.strip().encode() + b"}"
             if digest(data) != css_rule["css_sha256"]:
                 raise ValueError("Unexpected release CSS")
         final = name if ext == "svg" else f"index-{digest(data)[:16]}.{ext}"

@@ -847,6 +847,15 @@ fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt:
         receipt["empty_discovery_wait_seconds"]=json!(seconds);
         receipt["empty_discovery_parameter_version"]=json!(receipt["parameter_version"].as_i64().unwrap_or(0));
     }
+    let shadow_batch=home_batch(&receipt);
+    if let Ok((entries,candidates,inserted,malformed))=c.query_row(
+        "SELECT COALESCE(SUM(entries_total),0),COALESCE(SUM(candidates),0),COALESCE(SUM(inserted),0),COALESCE(SUM(malformed_skipped),0)
+         FROM growth_chrome_home_shadow WHERE day=?1 AND task_run=?2 AND batch=?3",
+        params![day,run,shadow_batch as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))) {
+        receipt["shadow"]=json!({"batch":shadow_batch,"entries_total":entries,"candidates":candidates,
+            "inserted":inserted,"malformed_skipped":malformed,
+            "note":"seen 字段是 DOM 滚动时代遗留口径,恒为空数组不代表断供;真实供给以本 shadow 段为准"});
+    }
     c.execute("UPDATE growth_chrome_home SET phase=?3,lease=NULL,receipt=?4 WHERE day=?1 AND task_run=?2",
         params![day,run,phase,receipt.to_string()])?;
     Ok(receipt)
