@@ -1,7 +1,7 @@
 import React,{useState} from "react";
 import type {FrameProps} from "../ui/main";
 import {DiagnosticView,statusLabel,type RunDetail,type TaskAdminIndex,type TaskRun} from "../ui/task-admin";
-import {bjTime,Pager,Sheet,useRead} from "./controls";
+import {bjTime,bjDay,Pager,Sheet,useRead} from "./controls";
 import {collectionDiagnostics} from "./process-events";
 import "./system-diagnostics.css";
 
@@ -50,13 +50,81 @@ function RunHistory({date}:Pick<Props,"date">){
  </section>
 }
 
+// item 264：各窗口健康。口径与服务端 window-health 一致——供给以 shadow
+// （entries/candidates/inserted）为准，绝不把扫描批主回执的空 seen 读成断供。
+type WindowHealth={
+ now?:string;
+ posting?:{status?:string;heartbeat_age_min?:number|null;build_id?:string;last_seen_at?:string;queued?:number;inflight?:number;next_due_at?:string;outcomes_24h?:Record<string,number>};
+ attention?:{status?:string;last_scan_at?:string;scan_age_min?:number|null;last_batch?:string;supply_entries?:number|null;supply_candidates?:number|null;supply_inserted?:number|null;supply_at?:string;open_alerts?:number;follow_open?:number;follow_confirmed_24h?:number};
+ collection?:{status?:string;latest_state?:string;latest_at?:string;latest_age_min?:number|null;done_24h?:number;states_24h?:Record<string,number>;lane_hold_until?:string;lane_hold_reason?:string};
+};
+const healthLabel:Record<string,string>={ok:"正常",warn:"留意",bad:"异常"};
+function healthBadge(status?:string){
+ const key=status||"warn";
+ return <strong className={"wh-badge wh-"+key}>{healthLabel[key]||"未知"}</strong>;
+}
+function age(min?:number|null){
+ if(min==null)return "无记录";
+ if(min<1)return "刚刚";
+ if(min<60)return min+" 分钟前";
+ return Math.round(min/60)+" 小时前";
+}
+function row(label:string,value:React.ReactNode){return <tr><th scope="row">{label}</th><td>{value}</td></tr>}
+
+function Windows(){
+ const [refresh,setRefresh]=useState(0);
+ const read=useRead<WindowHealth>("/api/browser-extension/window-health",refresh);
+ const h=read.data;
+ const p=h?.posting,a=h?.attention,c=h?.collection;
+ const outcomes=Object.entries(p?.outcomes_24h||{}).filter(([,n])=>n>0);
+ const states=Object.entries(c?.states_24h||{}).filter(([,n])=>n>0);
+ return <section className="group diag-list wh" aria-label="各窗口健康">
+ <div className="diag-toolbar"><h2>各窗口健康</h2>
+ <small className="dim">{h?.now?bjDay(h.now)+" "+bjTime(h.now):"读取中…"}</small>
+ <button className="link-button" onClick={()=>setRefresh(v=>v+1)}>刷新</button></div>
+ {read.error&&<p role="alert" className="wh-error">读取失败：{read.error}</p>}
+ {!h&&!read.error&&<p role="status">正在读取各窗口状态…</p>}
+ {h&&<div className="wh-grid">
+ <table className="diag-table wh-card" aria-label="发帖窗口">
+ <thead><tr><th scope="col" colSpan={2}>发帖窗口 {healthBadge(p?.status)}</th></tr></thead>
+ <tbody>
+ {row("扩展心跳",p?.heartbeat_age_min!=null?age(p.heartbeat_age_min):"读不到")}
+ {row("在飞 / 排队",(p?.inflight??0)+" 在飞 · "+(p?.queued??0)+" 排队")}
+ {row("下一单",p?.next_due_at?bjTime(p.next_due_at):"—")}
+ {row("近 24 小时结局",outcomes.length?outcomes.map(([s,n])=>s+"×"+n).join("，"):"—")}
+ {row("版本",p?.build_id?(p.build_id.length>26?"…"+p.build_id.slice(-25):p.build_id):"—")}
+ </tbody></table>
+ <table className="diag-table wh-card" aria-label="关注取关窗口">
+ <thead><tr><th scope="col" colSpan={2}>关注取关 {healthBadge(a?.status)}</th></tr></thead>
+ <tbody>
+ {row("上次扫描",a?.scan_age_min!=null?age(a.scan_age_min):"无记录")}
+ {row("扫描供给",(a?.supply_entries!=null)?a.supply_entries+" 帖 · "+(a.supply_candidates??0)+" 候选 · 新入 "+(a.supply_inserted??0):"—")}
+ {row("供给时刻",a?.supply_at?bjTime(a.supply_at):"—")}
+ {row("打开中告警",a?.open_alerts?a.open_alerts+" 条":"无")}
+ {row("关注队列",(a?.follow_open??0)+" 待办 · 24h 成功 "+(a?.follow_confirmed_24h??0))}
+ </tbody></table>
+ <table className="diag-table wh-card" aria-label="采集窗口">
+ <thead><tr><th scope="col" colSpan={2}>采集窗口（X 名单） {healthBadge(c?.status)}</th></tr></thead>
+ <tbody>
+ {row("最近一单",c?.latest_age_min!=null?age(c.latest_age_min):"无记录")}
+ {row("单子状态",c?.latest_state||"—")}
+ {row("近 24 小时完成",c?.done_24h!=null?c.done_24h+" 单":"—")}
+ {row("24h 状态分布",states.length?states.map(([s,n])=>s+"×"+n).join("，"):"—")}
+ {row("占用闸",c?.lane_hold_until?"占用至 "+bjTime(c.lane_hold_until)+(c?.lane_hold_reason?"（"+c.lane_hold_reason+"）":""):"空闲")}
+ </tbody></table>
+ </div>}
+ {h&&<p className="wh-note dim">说明：扫描「供给」取自逐帖实测数量（shadow 口径）。空数组不等于断供——12-11 曾用旧字段误判，此页已按修正后的口径展示。</p>}
+ </section>
+}
+
 export function SystemDiagnostics(props:Props){
- const [section,select]=useState(new URLSearchParams(location.search).get("section")==="collection"?"collection":"tasks");
+ const initial=()=>{const s=new URLSearchParams(location.search).get("section");return s==="collection"||s==="windows"?s:"tasks"};
+ const [section,select]=useState(initial);
  function change(value:string){
   select(value);const url=new URL(location.href);url.searchParams.set("section",value);url.searchParams.delete("run");window.history.replaceState(null,"",url);
  }
  return <div className="diagnostics">
-  <div className="tabs" role="group" aria-label="诊断类型">{[["tasks","任务班次"],["collection","采集来源与缺口"]].map(([key,label])=><button className="tab" key={key} aria-pressed={section===key} onClick={()=>change(key)}>{label}</button>)}</div>
-  {section==="collection"?<Collection key={props.date} {...props}/>:<RunHistory date={props.date}/>}
+  <div className="tabs" role="group" aria-label="诊断类型">{[["tasks","任务班次"],["collection","采集来源与缺口"],["windows","各窗口健康"]].map(([key,label])=><button className="tab" key={key} aria-pressed={section===key} onClick={()=>change(key)}>{label}</button>)}</div>
+  {section==="collection"?<Collection key={props.date} {...props}/>:section==="windows"?<Windows/>:<RunHistory date={props.date}/>}
  </div>
 }

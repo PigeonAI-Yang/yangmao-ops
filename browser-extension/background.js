@@ -32,7 +32,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "mutationevidence-20261210T114500Z-r26";
+const BUILD_ID = "wrongpagefix-20261211T120000Z-r27";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -2861,7 +2861,18 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
               const stopDuring=checked();
               if(stopDuring)return {ok:false,stop:stopDuring};
               const live=await chrome.tabs.get(tab.id).catch(()=>null);
-              if(live&&live.status==="complete"&&!live.pendingUrl)return {ok:true};
+              if(live?.pendingUrl)continue;
+              // Readiness is DOM hydration: the scan itself only reads mounted
+              // articles, so any mounted article proves the scan can see. The
+              // load event is not consulted—slow trailing resources hold it
+              // back indefinitely while the timeline is already readable.
+              try{
+                const [probe]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},
+                  injectImmediately:true,
+                  func:()=>document.querySelector('article[data-testid="tweet"]')?1:0});
+                if(probe?.frameId===0&&probe.result===1)return {ok:true};
+                if(probe?.frameId===0&&probe.result===0&&live&&live.status==="complete")return {ok:true};
+              }catch{}
               if(Date.now()>settleUntil)break;
             }
           }
