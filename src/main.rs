@@ -1210,6 +1210,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/role-work/:id/x-thread",get(x_thread::read).post(x_thread::apply))
                 .route("/api/browser-extension/jobs",get(extension_jobs::list).post(extension_jobs::apply))
     .route("/api/browser-extension/health",get(extension_jobs::health))
+        .route("/api/browser-extension/window-health",get(extension_jobs::window_health))
     .route("/api/browser-extension/postverify-policy",get(extension_jobs::postverify_policy_get).post(extension_jobs::postverify_policy_set))
                 .route("/browser-extension",get(extension_jobs::page))
                 .route("/browser-extension/reader-blank",get(|| async {
