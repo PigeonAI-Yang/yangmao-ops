@@ -15,7 +15,63 @@ if(tabLedger)tabLedger.sweep().catch(()=>{});
 // 重复落账。注意此处函数声明提升,调用先于定义安全。
 recoverInterruptedJobs().catch(()=>{});
 
-const jobs = new Set();
+// item 235 硬化：jobs 由纯内存 Set 升格为带元数据的 Map。原罪是 execute()
+// 内部任何永不 resolve 的 await 会让 jobs.size 永久非零,pollDue 首行闸把
+// 整条发布车道静默掐死——无告警、无自愈、无观测面(12-10 CTO 设计评审
+// 裁定三件套:进步心跳看门狗+finish 单发令牌+车道观测面)。
+// 生死判据是进步而非耗时:lastProgress 停滞超 5 分钟判悬挂,慢重扫每拍
+// 有 mark 永不误杀。条目在 watchdog 强制结案后保留到 execute 自己收尾,
+// 僵尸 continuation 再调 finish 直接丢弃(见 execute 内 finish 单发令牌)。
+// finishSealed 是墓碑集:看门狗结案成功的单即刻封口——即便条目随后
+// 释放(车道闸门重开),僵尸 continuation 迟到的 finish 也永远被丢弃,
+// 不会把已落账的 unknown 重新竞争。lastZombie 把最近一次僵尸丢弃
+// 暴露在遥测里,落注记不靠运气。
+const finishSealed = new Set();
+let lastZombie = null;
+const jobs = new Map(); // id -> {entered_at,last_progress_at,last_mark,lease,finish,force_closing,finishUsed}
+const JOBS_STALL_MS = 5*60*1000;
+function jobsTrack(id){
+  if(!jobs.has(id))jobs.set(id,{entered_at:Date.now(),last_progress_at:Date.now(),last_mark:null,
+    lease:null,finish:null,force_closing:false,finishUsed:false});
+}
+function jobsProgress(id,step){
+  const entry=jobs.get(id);
+  if(entry){entry.last_progress_at=Date.now();entry.last_mark=step||entry.last_mark;}
+}
+function jobsTelemetry(){
+  return [...jobs.entries()].map(([id,entry])=>({id,
+    entered_at:new Date(entry.entered_at).toISOString(),
+    last_progress_at:new Date(entry.last_progress_at).toISOString(),
+    last_mark:entry.last_mark,age_ms:Date.now()-entry.entered_at,
+    stall_ms:Date.now()-entry.last_progress_at,
+    ...(entry.zombie_finish_at?{zombie_finish_at:new Date(entry.zombie_finish_at).toISOString()}:{}),
+    ...(entry.force_closing?{force_closing:true}:{})}));
+}
+// 看门狗一拍:超龄悬挂单强制按 unknown(execute_watchdog_stall) 结案。
+// force_closing 防止逐拍重复;结案失败不删除条目,下一拍重试——阻塞重试
+// 优于永久掐死车道。结案后条目仍由 execute 自己的 finally 删除。
+async function jobsWatchdog(){
+  const now=Date.now();
+  for(const [id,entry] of [...jobs.entries()]){
+    if(entry.force_closing||!entry.finish||!entry.lease)continue;
+    if(now-entry.last_progress_at<JOBS_STALL_MS)continue;
+    entry.force_closing=true;
+    try{
+      await entry.finish("unknown",{reason:"execute_watchdog_stall",
+        last_mark:entry.last_mark,
+        stall_ms:now-entry.last_progress_at,
+        note:"进步心跳停滞超时,看门狗强制结案;僵尸 continuation 若苏醒再 finish 会被单发令牌丢弃"});
+      // 结案写盘成功:封口+释放条目——车道闸门(pollDue 的 jobs.size
+      // 检查)随之重开,一条悬挂单不再永久掐死发布车道。僵尸帧仍在
+      // 内存里(JS 无法杀死 promise),但它的 finish 已被墓碑拦截。
+      finishSealed.add(id);
+      if(finishSealed.size>200){const oldest=finishSealed.values().next().value;finishSealed.delete(oldest);}
+      jobs.delete(id);
+    }catch(error){
+      entry.force_closing=false;
+    }
+  }
+}
 const stops = new Map();
 const ORIGIN = "http://127.0.0.1:8774";
 const WORKBENCH = "http://127.0.0.1:8774/browser-extension";
@@ -2189,14 +2245,34 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   // 却连续缺席;没有轨迹就无法分辨「跑的不是这份代码」与「路径分叉」。
   // 打点本身不改变任何行为分支。
   const trace=[];
-  const mark=(step,extra)=>{try{trace.push({step,at:Date.now(),...(extra||{})});}catch{}};
+  // item 235 进步心跳:每次 mark 同步刷新 jobs 条目的 last_progress_at。
+  // 慢重扫每拍有 mark 永不误杀;生死判据是进步而非耗时。
+  const mark=(step,extra)=>{try{jobsProgress(job.id,step);trace.push({step,at:Date.now(),...(extra||{})});}catch{}};
   mark("execute_enter");
   // finish 链(r26 裁定 C):发送前按序提取 mutation_evidence——CreateTweet
   // 响应在点击后数秒内完成,结案时刻体已在调试器缓存,提取时机充分;
   // 提取异常安全(拿不到记 error 字段),绝不阻塞结案。finishPromise
   // 由 finally 在断开取证前等待——否则结案返回即 detach,提取必然失败。
   let finishPromise=null;
+  // item 235 finish 单发令牌:首次调用唯一生效。看门狗强制结案后,
+  // 僵尸 continuation 若苏醒再调 finish 直接丢弃(不调 send、不覆写),
+  // 避免 unknown 落账被迟到帧重新竞争。完成帧按原样 set 旗标。
   const finish=(state,receipt)=>{
+    if(finishSealed.has(job.id)){
+      lastZombie={id:job.id,state,at:Date.now()};
+      trace.push({at:new Date().toISOString(),step:"finish_discarded_zombie",state,via:"sealed"});
+      return Promise.resolve({discarded:true});
+    }
+    const trackedEntry=jobs.get(job.id);
+    if(trackedEntry){
+      if(trackedEntry.finishUsed){
+        trackedEntry.zombie_finish_at=Date.now();
+        lastZombie={id:job.id,state,at:Date.now()};
+        trace.push({at:new Date().toISOString(),step:"finish_discarded_zombie",state});
+        return Promise.resolve({discarded:true});
+      }
+      trackedEntry.finishUsed=true;
+    }
     outcomeState=state;
     const narrow=narrowEvidence();
     const booking=(async()=>{
@@ -2226,6 +2302,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     });
     return dailyFinish;
   };
+  // item 235 看门狗注册:租约与 finish 闭包交给 jobs 条目——从此刻起
+  // 本 execute 若悬挂,看门狗能在 5 分钟停滞后强制结案,不再靠人工。
+  {
+    const watchdogEntry=jobs.get(job.id);
+    if(watchdogEntry){watchdogEntry.lease=job.lease;watchdogEntry.finish=finish;}
+  }
   try{
     const params=job.browser;
     if(params?.origin!=="https://x.com"||params.start_url!==params.origin+"/home"||
@@ -3272,7 +3354,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
       respond({error:"请填写原账号的精确原帖永久链接"});return;
     }
     if(reloading||jobs.has(message.id)){respond({error:"原单正在办理，请等待回执"});return;}
-    jobs.add(message.id);
+    jobsTrack(message.id);
     (async()=>{
       if(!await pairingToken())throw Error("请先在原工作台配对当前浏览器");
       // A business-page message can only enter the existing reconcile path.
@@ -3311,7 +3393,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
   if(reloading){respond({error:"扩展正在重载"});return;}
   if(message.permalink&&!originalLink(message.permalink)){respond({error:"请输入本单账号的原帖永久链接。"});return;}
   if(jobs.has(message.id)){respond({error:"这一张单正在办理。"});return;}
-  jobs.add(message.id);
+  jobsTrack(message.id);
   const action=execute(message,sender.tab);
   action.then(respond,error=>respond({error:error.message})).finally(()=>jobs.delete(message.id));
   return true;
@@ -3333,7 +3415,10 @@ let lastPollNote=null;
 let lastTelemetryNote = null;
 async function reportTelemetry(){
   try{
-    await directCall({action:"telemetry"});
+    // item 235 车道观测面:随心跳带 jobs 明细,悬挂单从此在服务端
+    // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
+    // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
+    await directCall({action:"telemetry",jobs:jobsTelemetry()});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
@@ -3352,7 +3437,7 @@ async function pollDue(){
   lastPollNote={at:new Date().toISOString(),error:null};
   const target=answer?.job||null;
   if(!target||!Number.isSafeInteger(target.id))return;
-  jobs.add(target.id);
+  jobsTrack(target.id);
   execute({id:target.id,permalink:null},null)
     .catch(()=>{}).finally(()=>jobs.delete(target.id));
 }
@@ -3362,7 +3447,7 @@ const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabL
   inlineMentionReadback:true,
   async readback(id,metricsReconcile){
     if(jobs.has(id))return {error:"原发布单正在办理"};
-    jobs.add(id);
+    jobsTrack(id);
     try{return await execute({id},null,true,metricsReconcile);}
     finally{jobs.delete(id);}
   }});
@@ -3372,6 +3457,7 @@ void reportTelemetry();
 chrome.alarms.onAlarm.addListener(alarm=>{
   if(alarm.name!==POLL)return;
   void reportTelemetry();
+  void jobsWatchdog().catch(()=>{});
   void pollDue();
   void listTransport.poll().catch(()=>{});
   void articleTransport.poll().catch(()=>{});
