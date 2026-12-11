@@ -72,7 +72,7 @@ async function pickTab() {
   const tabs = await listTabs();
   if (given) { const t = tabs.find(x => x.id.startsWith(given)); if (!t) throw new Error(`指定标签 ${given} 不存在`); return t.id; }
   const t = tabs.find(x => x.type === "page" && x.url.includes("x.com"));
-  if (!t) throw new Error("9368 上没有 x.com 页面标签");
+  if (!t) throw new Error("xpublish(9371) 上没有 x.com 页面标签");
   return t.id;
 }
 
