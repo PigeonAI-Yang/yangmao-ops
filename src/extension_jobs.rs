@@ -1144,6 +1144,16 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             if auto.is_none()||stored=="confirmed" {
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
             }
+            // unknown 闭环(item 275, 站长 12-12 亲裁):有提交意图但结局未决的发布单,
+            // 同事务自动下单读页面核验——捕到 mutation id 走单帖直读,
+            // 否则扫账号主页找指纹。核验自身失败不拖死本单的落账,
+            // 事件照留,下一轮手工/自动再排。
+            if stored=="unknown" && purpose=="publish" && intent.is_some() {
+                if let Err(e)=crate::x_read_scan::auto_order_for_unknown(&tx,id,&p,r,&at) {
+                    tx.execute("INSERT INTO x_read_scan_events(at,job_id,kind,data) VALUES(?1,NULL,'auto_order_error',?2)",
+                        rusqlite::params![at,json!({"publish_job_id":id,"error":e.to_string()}).to_string()]).ok();
+                }
+            }
             if let Some(key)=auto {
                 crate::x_post_metrics::settle_short_check(&tx,key,id,result,r,&at)?;
             }
