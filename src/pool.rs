@@ -59,13 +59,36 @@ fn write_role() -> bool {
     WRITE_ROLE.with(|w| w.get())
 }
 
+// 池化初战生产事故实证（2026-12-13 凌晨）：r2d2 新建连接不走 connection()
+// 的初始化路径，busy_timeout 默认 0——写者一遇竞争立即 SQLITE_BUSY 报错、
+// 风暴式重试把读池连带打穿，32 次 locked 错误集中在启动后 3 分钟。
+// 池连接必须自带与直连等价的初始化。外键是连接级设置，writefix2 的"进程内
+// 一次"DDL 优化对它不适用。
+fn init_connection(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // 内存化韧性（magpie 读盘风暴 27MB/s/4000IOPS 打满 J 盘队列的实证）：
+    // mmap 让热页常驻内存绕开被污染的 OS 页缓存竞争；cache_size 负值=KiB。
+    // synchronous=NORMAL 在 WAL 下无损坏风险（SQLite 官方保证），断电最多
+    // 丢最后几个已提交事务——Litestream 生产配置同款，换取 fsync 次数减半。
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-131072;
+         PRAGMA mmap_size=1073741824;",
+    )
+}
+
 fn build_pool(db: &Path, size: u32) -> Result<Pool> {
-    let manager = SqliteConnectionManager::file(db);
+    let manager = SqliteConnectionManager::file(db).with_init(init_connection);
     Pool::builder()
         .max_size(size)
         // 连接永生是 checkpoint starvation 药方的承重墙：空闲回收会把
         // "最后连接关闭删 WAL"事件重新放出来，绝不设置 idle_timeout/max_lifetime。
-        .connection_timeout(Duration::from_secs(5))
+        // 排队上限 30 秒（2026-12-13 生产事故实证）：风暴窗口内查询被慢盘拖到
+        // 数秒时，5 秒超时会批量触发回退直连、重新制造"每次调用新建物理连接"
+        // 的原始病灶。30 秒宁可让请求排队，也不放大风暴。
+        .connection_timeout(Duration::from_secs(30))
         .build(manager)
         .with_context(|| format!("连接池初始化失败 {}", db.display()))
 }
@@ -107,9 +130,11 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
         let pools = match reg.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let read = build_pool(db, 4)?;
+                // 读池 8（原 4）：PocketBase 的读池是 CPUx2，本机并发抓取代理+
+                // 工作台 UI+遥测上报同时打读端点，4 条在慢盘窗口内必然耗尽。
+                let read = build_pool(db, 8)?;
                 let write = build_pool(db, 1)?;
-                eprintln!("[pool] init {} read=4 write=1", key.display());
+                eprintln!("[pool] init {} read=8 write=1", key.display());
                 e.insert(Pools { read, write })
             }
         };
@@ -121,8 +146,8 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
         Err(err) => {
             POOL_FALLBACKS.fetch_add(1, AtomicOrdering2::Relaxed);
             eprintln!("[pool] checkout 失败回退直连 {}：{err:#}", db.display());
-            let c = Connection::open(db)?;
-            c.busy_timeout(Duration::from_secs(5))?;
+            let mut c = Connection::open(db)?;
+            init_connection(&mut c)?;
             Ok(Conn::Direct(c))
         }
     }
