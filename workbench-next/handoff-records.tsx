@@ -36,7 +36,6 @@ export function WriterRecords({day,date,error,tab}:{day:Day|null|undefined;date:
         {r.candidate_ids?.map(id=><a key={id} href={route("write",date,{candidate:id})}>{id}</a>)}</div>
     </article>)}
     {!daily&&<section className="panel" aria-label="工作台收到的事实版本"><h2>工作台收到的事实版本</h2>
-      <p>首见和证据更新记录的是工作台收到的版本。不能据此确认写手已读或签收。</p>
       {(day?.material_handoff||[]).map(r=><article key={r.fact+":"+r.digest}>
         <h3>{r.title}</h3><p>{r.fact} · {r.status} · 快照 {r.snapshot_revision} · <time dateTime={r.first_seen_at}>{r.first_seen_at}</time></p>
         {r.summary&&<p>{r.summary}</p>}<p>SHA-256 <code>{r.digest}</code></p>

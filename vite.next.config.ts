@@ -8,7 +8,7 @@ export default defineConfig({
   plugins:[{
     name:"isolate-business-styles", enforce:"pre",
     transform(css,id){
-      if (/\/ui\/[^?]+\.css$/.test(id.replaceAll("\\","/")))
+      if (/\/ui\/[^?]+\.css$/.test(id.replaceAll("\\","/")) && !/\/ui\/short-queue\.css$/.test(id.replaceAll("\\","/")))
         return {code:"@scope (.business-content) {\n"+css.replace(/:root\b/g,":scope")+"\n}",map:null};
     },
     configureServer(server){
