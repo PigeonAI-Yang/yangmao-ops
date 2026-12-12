@@ -1,0 +1,96 @@
+/* 统一表格组件样式（data-table.css）：工作台所有表格的唯一视觉来源。
+   站主裁定内建：一律左对齐、横纵格线俱全、宽度贴合容器不横向滚动、
+   表头固定（分页而非滚动）、不使用折叠式交互。
+   类名一律 dt-/data-table 前缀，不受全局 .tbl 首列缩进补丁影响；
+   单元格编辑器浮层沿用 cp-edpop 系列类（见文件末段）。 */
+
+/* ---- 容器 ---- */
+.data-table-host{display:flex;flex-direction:column;min-width:0;min-height:0}
+.dt-body{flex:1 1 auto;min-height:0;position:relative}
+.dt-body .tbl.data-table{flex:none}
+.dt-pagerbar{flex:none;height:30px;border-top:1px solid var(--line)}
+.dt-pagerbar .pager{border-top:0;height:100%;min-height:0}
+.dt-pagerbar .pager:empty{display:none}
+
+/* ---- 桌面表格 ---- */
+.tbl.data-table{border-collapse:collapse;width:100%;table-layout:fixed}
+.tbl.data-table th,.tbl.data-table td{text-align:left;padding:2px 6px;min-width:0;vertical-align:middle}
+.tbl.data-table th:first-child,.tbl.data-table td:first-child{padding-left:12px}
+.tbl.data-table th:last-child,.tbl.data-table td:last-child{padding-right:12px;text-align:left}
+.tbl.data-table th{height:28px;color:var(--muted);background:var(--th-bg);font-weight:550;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tbl.data-table td{height:34px;border-top:1px solid var(--line);font-size:13px;overflow:hidden}
+/* 纵向格线：除首列外每列左边线，与横向 border-top 交成完整网格。 */
+.tbl.data-table tbody td+td{border-left:1px solid var(--line)}
+.tbl.data-table thead th+th{border-left:1px solid var(--line)}
+/* 表头与网格的分隔略重，读得出「表头固定不动」的边界。 */
+.tbl.data-table thead th{border-bottom:1px solid var(--frame)}
+.tbl.data-table tbody tr:hover td{background:var(--hover)}
+.tbl.data-table tbody tr:nth-child(even) td{background:var(--zebra)}
+.tbl.data-table tbody tr:nth-child(even):hover td{background:var(--hover)}
+.tbl.data-table tr.dt-empty td{color:var(--muted);text-align:left;height:34px}
+.tbl.data-table td.editable{cursor:text}
+/* 文本省略单元格：长内容单行截断，展开时由页面切换 .wrap。 */
+.tbl.data-table .dt-text{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 创作清单长文本默认两行钳制（站主 12-08 验收方向）：单行省略藏掉绝大多数业务信息，
+   两行可读性质变；行高由实测回流喂给翻页装帧，装不下自动翻页。 */
+.tbl.data-table .cp-text{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal}
+.tbl.data-table .dt-text.wrap{white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+.tbl.data-table .cp-text.wrap{-webkit-line-clamp:6}
+.tbl.data-table td a{white-space:nowrap}
+
+/* ---- 列宽探针：离屏隐藏渲染，table-layout:auto 量出每列内容自然宽度。
+   仅服务测量，不占布局、不可见、不吃交互。 ---- */
+.dt-probe{position:absolute;left:-10000px;top:0;visibility:hidden;pointer-events:none}
+.dt-probe .tbl.data-table{table-layout:auto;width:max-content}
+.dt-probe .tbl.data-table th,.dt-probe .tbl.data-table td{white-space:nowrap}
+
+/* ---- 移动端缝线卡片（两列网格，宽字段独占整行） ----
+   缝线网格：行底色即缝线色，格子间隙露出 1px 横纵线——比边框拼合更可靠，
+   不存在被裁切或透明度过低看不见的问题。格底色不透，缝线才显。 */
+@media(max-width:720px){
+.tbl.data-table colgroup,.tbl.data-table thead{display:none}
+.tbl.data-table,.tbl.data-table tbody{display:block;width:100%}
+.tbl.data-table tbody tr{display:grid;grid-template-columns:1fr 1fr;gap:1px;height:auto;padding:0;background:var(--line);border-top:1px solid var(--line)}
+.tbl.data-table tbody tr:first-child{border-top:0}
+.tbl.data-table td{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:center;align-content:center;gap:2px 6px;min-width:0;height:auto;min-height:30px;padding:4px 8px;border-top:0;border-left:0;overflow:hidden;background:var(--panel);text-align:left}
+/* 宽格强制整行起点：缺 grid-column-start 时 auto-placement 会在原位留洞。 */
+.tbl.data-table td.dt-wide{grid-column:1 / -1;grid-column-start:1}
+/* 奇数格收尾的孤格拉通整行——半格留白读作残缺。 */
+.tbl.data-table tbody tr td:last-child:nth-child(odd){grid-column:1 / -1}
+.tbl.data-table td::before{content:attr(data-th);grid-column:1;grid-row:1;color:var(--muted);font-size:10.5px;line-height:1.3;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.tbl.data-table td>*{grid-column:2;min-width:0;justify-self:start;max-width:100%}
+.tbl.data-table tbody td:first-child{padding-left:8px}
+.tbl.data-table tbody td:last-child{padding-right:8px;text-align:left}
+.tbl.data-table td .dt-text,.tbl.data-table td .cp-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;text-align:left}
+.tbl.data-table tr.dt-empty{display:block;background:var(--panel)}
+.tbl.data-table tr.dt-empty td{display:block;text-align:left;padding:8px}
+.tbl.data-table td input{justify-self:stretch}
+}
+
+/* ---- 单元格编辑器浮层（cp-edpop 系列，与 cell-editors.tsx 配套） ---- */
+.cp-edpop{position:fixed;z-index:40;min-width:230px;max-width:min(430px,calc(100vw - 16px));overflow:auto;padding:8px;border:1px solid var(--frame);border-radius:8px;background:var(--panel);box-shadow:0 8px 28px rgba(0,0,0,.18)}
+.cp-edit-input{width:100%;box-sizing:border-box;font:inherit;color:var(--ink);background:var(--input-bg);border:1px solid var(--input-frame);border-radius:5px;padding:4px 7px}
+.cp-edit-input:focus{outline:2px solid var(--accent);outline-offset:-2px}
+.cp-edpop-list{min-width:150px;outline:none;display:flex;flex-direction:column;gap:1px}
+.cp-edpop:has(.cp-edpop-list.slim){min-width:0;width:172px}
+.cp-opt{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:5px 10px;border:0;border-radius:5px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.cp-opt:hover,.cp-opt.active{background:var(--hover)}
+.cp-opt.sel{font-weight:600}
+.cp-opt-mark{margin-left:auto;color:var(--muted);font-size:11px;font-weight:400}
+.cp-edit-error{margin:6px 0 0;color:var(--red);font-size:12px;line-height:1.4}
+.cp-edit-warn{margin:6px 0 0;color:var(--amber);font-size:12px;line-height:1.4}
+.cp-edit-hint{margin:5px 0 0;color:var(--muted);font-size:11px;line-height:1.4}
+.cp-tokens{display:flex;flex-wrap:wrap;gap:4px;align-items:center;padding:3px;border:1px solid var(--input-frame);border-radius:5px;background:var(--input-bg)}
+.cp-tokens:focus-within{outline:2px solid var(--accent);outline-offset:-2px}
+.cp-token{display:inline-flex;align-items:center;gap:3px;padding:0 3px 0 7px;border-radius:9px;font-size:11.5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--chip-bg);color:var(--ink)}
+.cp-token.bad{color:var(--red);background:var(--red-bg)}
+.cp-token button{border:0;background:transparent;color:inherit;cursor:pointer;padding:0 3px;font-size:13px;line-height:1;opacity:.6}
+.cp-token button:hover{opacity:1}
+.cp-token-input{flex:1;min-width:110px;border:0;background:transparent;padding:2px 4px}
+.cp-token-input:focus{outline:none}
+/* 枚举值药丸：红/琥珀/灰三档语义色，由页面 toneOf 决定；invalid 标历史非法值。 */
+.cp-chip{display:inline-block;padding:0 6px;border-radius:10px;font-size:11px;font-weight:550;line-height:17px;white-space:nowrap;background:var(--chip-bg);color:var(--ink)}
+.cp-chip.red{color:var(--red);background:var(--red-bg)}
+.cp-chip.amber{color:var(--amber);background:var(--amber-bg)}
+.cp-chip.invalid{color:var(--amber);background:var(--amber-bg);border:1px dashed var(--amber)}
+.cp-chip-format{font-weight:550;color:var(--muted)}

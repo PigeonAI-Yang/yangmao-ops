@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useState} from "react";
-import {useOverview,seriesKeyOf,type Platform,type MetricPoint,type SocialOverview} from "../ui/social-overview";
-import {Pager,useRead} from "./controls";
+import {useOverview,seriesKeyOf,type Platform,type MetricPoint} from "../ui/social-overview";
+import {Pager} from "./controls";
 import {CREATOR_GROUPS,fillStudio} from "../ui/platform-detail";
 import {Trend,type Point} from "./trend";
 import {Icon} from "./icons";
@@ -39,42 +39,23 @@ function chartGroups(p:Platform){
   }
   return Array.from(pool,([key,s])=>({key,...s,points:s.points.sort((a,b)=>a.time-b.time).slice(-3)}))
 }
-function Details({p,theme,days,date,from,refresh}:{p:Platform;theme:string;days:number;date:string;from?:string;refresh:number}){
+function Details({p,theme,days,setDays}:{p:Platform;theme:string;days:number;setDays:(d:number)=>void}){
   const [full,open]=useState(false);
-  const dayMs=86400000,periodStart=stamp(null,from||date)-(from?0:(days-1)*dayMs);
-  const current=useMemo(()=>chartGroups(p),[p]),[key,select]=useState("");
-  const needsHistory=days<90&&p.integration!=="not_integrated"&&!current.some(s=>!s.work&&s.points.length>=2);
-  const archive=useRead<SocialOverview>(needsHistory?"/api/social-overview?"+new URLSearchParams({date,days:"90"}):"",refresh);
-  const older=archive.data?.platforms.find(x=>x.id===p.id);
-  const groups=useMemo(()=>{
-    if(!older)return current;
-    const recent=new Map(current.map(s=>[s.key,s]));
-    const accounts=chartGroups(older).filter(s=>!s.work).flatMap(s=>{
-      const sample=recent.get(s.key);
-      if(sample && sample.points.length>=2)return [];
-      const before=s.points.filter(pt=>pt.time<periodStart);
-      if(!before.length)return [];
-      recent.delete(s.key);
-      return [{...s,points:[...before,...sample?.points||[]].slice(-3)}];
-    });
-    return [...accounts,...recent.values()];
-  },[current,older,periodStart]);
+  const groups=useMemo(()=>chartGroups(p),[p]),[key,select]=useState("");
   const series=groups.find(s=>s.key===key)||groups[0],sum=summarize(p);
   const [n,setPage]=useState(0);
   const runs=[...(p.runs||[])].sort((a,b)=>stamp(b.finished_at||b.started_at,b.day)-stamp(a.finished_at||a.started_at,a.day)),pages=Math.ceil(runs.length/3),page=Math.max(0,Math.min(n,pages-1));
   const last=series?.points.at(-1);
-  const past=!!last&&last.time<periodStart;
-  const end=Math.max(periodStart+60000,last?.time??0,Math.min(Date.now(),stamp(null,date)+dayMs-1));
-  const graph=<Trend name={series?.label||p.name+"指标"} points={series?.points||[]} start={Math.min(periodStart,series?.points[0].time??periodStart)} end={end} theme={theme}/>;
+  const graph=series&&series.points.length>1?<Trend name={series.label} points={series.points} theme={theme}/>:null;
   const previous=series?.points.at(-2);
   const formatValue=(v:number)=>v.toLocaleString("zh-CN",{maximumFractionDigits:6});
   const accountUrl=p.account?.url;
   useEffect(()=>{if(!full)return;const k=(e:KeyboardEvent)=>{if(e.key==="Escape")open(false)};addEventListener("keydown",k);return ()=>removeEventListener("keydown",k)},[full]);
-  if(full)return <FullView p={p} sum={sum} close={()=>open(false)} groups={groups} series={series} select={select} graph={graph} last={last} past={past} previous={previous} formatValue={formatValue} accountUrl={accountUrl}/>;
+  if(full)return <FullView p={p} sum={sum} days={days} setDays={setDays} close={()=>open(false)} groups={groups} series={series} select={select} graph={graph} last={last} previous={previous} formatValue={formatValue} accountUrl={accountUrl}/>;
   return <section className="group platform-inspector" style={brandVars(p.id)} aria-label={p.name+" 检查详情"}>
     <header className="platform-heading">
-      <Tile id={p.id}/><div className="platform-name"><h2>{p.name}</h2>
-      <button className="link-button" aria-expanded={false} onClick={()=>open(true)}>平台数据 <Icon name="right"/></button></div>
+      <Tile id={p.id}/><h2>{p.name}</h2>
+      <button className="link-button" aria-expanded={false} onClick={()=>open(true)}>平台数据 <Icon name="right"/></button>
       <p className="stamp">{sum.number?<><span>平台最近采样</span><time>{sum.latest}</time></>:sum.state}</p>
     </header>
     <section className="metric-block" aria-label="指标与趋势">
@@ -86,23 +67,22 @@ function Details({p,theme,days,date,from,refresh}:{p:Platform;theme:string;days:
           {series.work&&<small className="metric-work">作品 {series.work}</small>}
         </div>
         <dl className="metric-stats">
-          <div className="stat-main"><dt className={past?undefined:"sr-only"}>{past?"区间外 · 最后采样值":"当前值"}</dt><dd className="current-value"><strong>{formatValue(last.value)}</strong>{series.unit&&<span>{series.unit}</span>}</dd></div>
+          <div className="stat-main"><dt className="sr-only">当前值</dt><dd className="current-value"><strong>{formatValue(last.value)}</strong>{series.unit&&<span>{series.unit}</span>}</dd></div>
           {previous&&<div title={"上次采样 "+previous.label}><dt>较上次</dt><dd><span className="delta" data-dir={last.value>previous.value?"up":last.value<previous.value?"down":"flat"}>{last.value>previous.value?"▲ ":last.value<previous.value?"▼ ":""}{(last.value>=previous.value?"+":"−")+formatValue(Math.abs(last.value-previous.value))}</span><small>上次 {formatValue(previous.value)}{series.unit&&" "+series.unit}</small></dd></div>}
-          <div><dt>采样时间</dt><dd><time>{last.label}</time></dd></div>
+          <div><dt>本指标采样</dt><dd><time>{last.label}</time></dd></div>
         </dl>
+        <div className="metric-trend">{graph||<p className="social-empty">所选时段仅一次采样，暂无趋势。</p>}</div>
       </>:<p className="social-empty">{sum.state==="未接入"?"平台尚未接入，暂无指标。":"所选时段暂无指标读数。"}</p>}
-      <div className="metric-trend">{graph}</div>
-      {archive.error&&<p className="social-empty" role="status">历史采样暂未读到。</p>}
     </section>
     <section className="run-block" aria-label="工作记录">
-      <header className="page-inline-tools"><h3>工作记录</h3>{accountUrl&&/^https?:\/\//i.test(accountUrl)&&<a href={accountUrl} target="_blank" rel="noreferrer">查看账号 ↗</a>}</header>
+      <header><h3>工作记录</h3>{accountUrl&&/^https?:\/\//i.test(accountUrl)&&<a href={accountUrl} target="_blank" rel="noreferrer">查看账号 ↗</a>}</header>
       {runs.length?<><ul>{runs.slice(page*3,(page+1)*3).map(r=><li key={r.id}><time>{when(r.finished_at||r.started_at,r.day)}</time><span className="run-id" title={r.id}>{r.work_id||r.id}</span>{(()=>{const s=states[r.result||""]||states[r.state||""]||r.result||r.state||"—";return <span className="run-state" data-tone={tone[s]||"none"}>{s}</span>})()}</li>)}</ul>
         <Pager n={page} count={pages} go={setPage} label="工作记录"/></>:<p className="social-empty">本时段没有班次记录。</p>}
     </section>
   </section>
 }
 const creatorText:Record<string,[string,string]>={observed:["后台有样本","ok"],no_samples:["后台无样本","warn"],not_integrated:["后台未接入","warn"]};
-function FullView({p,sum,close,groups,series,select,graph,last,past,previous,formatValue,accountUrl}:any){
+function FullView({p,sum,days,setDays,close,groups,series,select,graph,last,previous,formatValue,accountUrl}:any){
   const [tab,setTab]=useState(0);
   const sets:Array<[string,string]>=CREATOR_GROUPS[p.id]||CREATOR_GROUPS.x,group=sets[Math.min(tab,sets.length-1)];
   const integrated=p.integration!=="not_integrated";
@@ -114,6 +94,7 @@ function FullView({p,sum,close,groups,series,select,graph,last,past,previous,for
     <header className="platform-heading full-heading">
       <button className="back-button" onClick={close}><Icon name="left"/>返回</button>
       <Tile id={p.id}/><h2>{p.name} 平台数据</h2>
+      <div className="tabs" role="group" aria-label="统计时段">{[7,30,90].map(d=><button className="tab" key={d} aria-pressed={days===d} onClick={()=>setDays(d)}>{d} 天</button>)}</div>
       <p className="stamp">{sum.number?<><span>平台最近采样</span><time>{sum.latest}</time></>:sum.state}</p>
     </header>
     <div className="full-body">
@@ -126,10 +107,10 @@ function FullView({p,sum,close,groups,series,select,graph,last,past,previous,for
               </select>
               <p className="current-value"><strong>{formatValue(last.value)}</strong>{series.unit&&<span>{series.unit}</span>}{dir&&<span className="delta" data-dir={dir}>{dir==="up"?"▲ ":dir==="down"?"▼ ":""}{(last.value>=previous.value?"+":"−")+formatValue(Math.abs(last.value-previous.value))}</span>}</p>
             </div>
-            <p className="stamp"><Icon name="clock"/><span>{past?"区间外 · 最后采样":"本指标采样"}</span><time>{last.label}</time></p>
+            <p className="stamp"><Icon name="clock"/><span>本指标采样</span><time>{last.label}</time></p>
           </header>
+          <div className="metric-trend">{graph||<p className="social-empty">所选时段仅一次采样，暂无趋势。</p>}</div>
         </>:<p className="social-empty">所选时段暂无指标读数。</p>}
-        <div className="metric-trend">{graph}</div>
       </section>
       <aside className="full-facts" aria-label="账号概况">
         <h3>账号概况</h3>
@@ -160,16 +141,12 @@ export function Social({date,theme}:{date:string;theme:string}){
   const [short,compact]=useState(()=>matchMedia("(max-height:700px)").matches),[n,go]=useState<number|null>(null);
   useEffect(()=>{const mq=matchMedia("(max-height:700px)"),sync=()=>compact(mq.matches);mq.addEventListener("change",sync);return ()=>mq.removeEventListener("change",sync)},[]);
   const list=data?.platforms||[],size=short?5:7,count=Math.ceil(list.length/size),pg=Math.min(n??Math.max(0,Math.floor(list.findIndex(p=>p.id===selected)/size)),Math.max(0,count-1)),rows=list.slice(pg*size,pg*size+size),active=rows.find(p=>p.id===selected)||rows[0];
-  return <div className="view" data-view="social"><header className="social-toolbar page-inline-tools">
-    <div className="tabs" role="group" aria-label="统计时段">{[7,30,90].map(d=><button className="tab" key={d} aria-pressed={days===d} onClick={()=>setDays(d)}>{d} 天</button>)}</div>
-    <p>{data?.range?data.range.from+" 至 "+data.range.to:"截至 "+date+" · 近 "+days+" 天"}</p>
-    <button className="link-button" disabled={loading} onClick={()=>reload(n=>n+1)}><Icon name="refresh"/>{loading?"读取中…":"刷新数据"}</button>
-  </header>
+  return <div className="view" data-view="social"><header className="social-toolbar"><div><h1 className="view-title">社媒总览</h1><p>{data?.range?data.range.from+" 至 "+data.range.to:"截至 "+date+" · 近 "+days+" 天"}</p></div><button className="button" disabled={loading} onClick={()=>reload(n=>n+1)}><Icon name="refresh"/>{loading?"读取中…":"刷新数据"}</button></header>
     {error?<p role="alert">{error}</p>:!data?<p role="status">正在读取平台记录…</p>:<div className="platform-split">
       <section className="group platform-directory" aria-label="平台列表"><header><h2>平台</h2><span>{list.length} 个</span></header>
         <ul>{rows.map(p=>{const s=summarize(p);return <li key={p.id}><button type="button" className="platform-row" aria-pressed={p===active} aria-label={"查看"+p.name+"详情"} onClick={()=>setSelected(p.id)}>
           <Tile id={p.id}/><span className="platform-label"><strong>{p.name}</strong>{!!s.number&&<small>{s.latest} · {s.number} 条读数</small>}</span><span className="platform-state">{s.state}</span></button></li>})}</ul>
         {!list.length&&<p className="social-empty">所选时段没有平台记录。</p>}
         <Pager n={pg} count={count} go={go} label="平台"/></section>
-      {active&&<Details key={active.id} p={active} theme={theme} days={days} date={data.range?.to||date} from={data.range?.from} refresh={refresh}/>}</div>}</div>
+      {active&&<Details key={active.id} p={active} theme={theme} days={days} setDays={setDays}/>}</div>}</div>
 }

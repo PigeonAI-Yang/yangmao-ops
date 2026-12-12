@@ -137,6 +137,8 @@ export type QueueStatus =
   | "access_stopped"           // 平台停点（登录/核查/拒绝/限流）
   | "not_submitted"            // 未投出（过窗未提交等），终态
   | "published"                // 已发有原帖（扩展通道已证实）
+  | "published_deleted"        // 发出后经发后核验不符已删除（可重新排队）
+  | "delete_failed"            // 核验不符且删除失败——错内容可能仍在线，禁止自动重发
   | "migration"                // 迁移试投（migration_short），不代表发布单已入队/已发布
   | "unknown";
 
@@ -180,6 +182,10 @@ function jobStatus(job: ExtensionJob, now: number): QueueStatus {
       return "access_stopped";
     case "not_submitted":
       return "not_submitted";
+    case "published_deleted":
+      return "published_deleted";
+    case "published_unverified_delete_failed":
+      return "delete_failed";
     case "prepared":
       return "prepared";
     case "queued": {
@@ -252,7 +258,6 @@ export async function composeShortQueue(
     if (!t.fact) continue;
     tasksByFact.set(t.fact, [...(tasksByFact.get(t.fact) || []), t.id]);
   }
-
   /* 2) 扩展通道总览 */
   let summary: JobsSummary | null = null;
   try {
@@ -260,7 +265,6 @@ export async function composeShortQueue(
   } catch (e) {
     warnings.push(`扩展通道队列读取失败（${(e as Error).message}）：是否已入队未知，核实前不要据此重新安排或重发。`);
   }
-
   const jobsForDay = (summary?.jobs || []).filter(j => j.day === date);
   const terminalAll = (summary?.terminal || []).map(j => ({...j, terminal: true}));
   const terminalForDay = terminalAll.filter(j => j.day === date);
@@ -328,7 +332,6 @@ export async function composeShortQueue(
       taskHref: `/?date=${date}&view=work&task=${job.task}`,
     });
   }
-
   /* 4) B：未被在途 job 覆盖的 grantable——已签收就绪/已放行未入队。
    * 例外：already_granted=true 而对应 job 已到终态（不在在途段）时，该可放行单
    * 已被本次入队消耗——它的队列事实由终态 job 行承担。再显示一行「待放行」
@@ -366,7 +369,6 @@ export async function composeShortQueue(
       taskHref: `/?date=${date}&view=work&task=${grant.task}`,
     });
   }
-
   /* 5) C：纯草稿行——未交付签收的 x 短帖草稿，人工链路放行层 */
   const draftsWithPackage = new Set(grantableForDay.map(g => JSON.stringify([taskFacts.get(g.task),g.revision])));
   const draftRows = drafts.filter(d => !draftsWithPackage.has(JSON.stringify([d.fact,d.revision])));
@@ -422,7 +424,6 @@ export async function composeShortQueue(
       taskHref: uniqueTask !== undefined ? `/?date=${date}&view=work&task=${uniqueTask}` : undefined,
     });
   }
-
   /* 6) 他日在途 job：只读列出（跨日队列记录区）。unknown 在途不能藏；
    * 他日终态属于那一业务日的历史，不堆进本日面板。 */
   for (const job of (summary?.jobs || []).filter(j => j.day !== date)) {
@@ -440,7 +441,6 @@ export async function composeShortQueue(
       taskHref: `/?date=${job.day}&view=work&task=${job.task}`,
     });
   }
-
   return {rows, warnings, tasks};
 }
 
@@ -463,6 +463,8 @@ export const statusLabel: Record<QueueStatus, string> = {
   access_stopped: "平台停点",
   not_submitted: "未投出",
   published: "已发有原帖",
+  published_deleted: "已发出后删除（核验不符）",
+  delete_failed: "核验不符，删除失败——禁止重发",
   migration: "迁移试投",
   unknown: "状态待核",
 };
@@ -477,6 +479,8 @@ export const ACTIONABLE: QueueStatus[] = [
   "not_submitted",
   "access_stopped",
   "awaiting_reconciliation",
+  "published_deleted",
+  "delete_failed",
   "unknown",
 ];
 export const IN_QUEUE: QueueStatus[] = ["queued_scheduled", "queued_due", "preparing", "intent"];
@@ -541,6 +545,16 @@ export function statusDetail(row: QueueRow): string {
       case "not_submitted": {
         const reason = typeof receipt?.reason === "string" ? notSubmittedReasons[receipt.reason] || receipt.reason : "未投出";
         return `${frozen}${reason} · ${job.intent_at?"有提交意图，沿原单对账，不得重发":"不会自动补发；授权退回后可在原稿版放行新时刻"}`;
+      }
+      case "published_deleted": {
+        // 发后核验不符已删除闭环:授权已退回,可以走新授权重新排队;
+        // 原帖已不存在,permalink 只是审计证据。
+        const reason = typeof receipt?.reason === "string" ? receipt.reason.replace(/^postverify_/, "核验不符：") : "发后核验不符";
+        return `${frozen}${reason} · 原帖已删除,不会自动补发;重新排队须走新授权与新预算`;
+      }
+      case "delete_failed": {
+        const failStep = typeof receipt?.fail_step === "string" ? receipt.fail_step : "未知环节";
+        return `${frozen}发后核验不符且删除失败（${failStep}）· 错误内容可能仍在线,绝不自动重发——必须先人工处置原帖`;
       }
       case "preparing":
         return `${frozen}浏览器已领取 ${beijingMinute(job.claimed_at)}，正在准备（核对账号与稿件）`;

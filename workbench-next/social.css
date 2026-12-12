@@ -31,8 +31,7 @@
  /* Inspector: identity band, hero figure, trend, work log. */
  .platform-inspector{container-type:inline-size;overflow:hidden}
  .platform-heading,.metric-block,.run-block{padding-inline:var(--gutter)}
- .platform-heading{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:0 14px;padding-block:18px 16px;border-bottom:1px solid var(--line)}
- .platform-name{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+ .platform-heading{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 14px;padding-block:18px 16px;border-bottom:1px solid var(--line)}
  .platform-heading .brand-tile{--s:46px;grid-row:1/3}
  .platform-heading h2{margin:0;font-size:calc(var(--t-heading)*1.5);font-weight:700;letter-spacing:-.01em;line-height:1.2}
  .platform-heading>.stamp{grid-column:2}
@@ -84,17 +83,19 @@
  /* Platform data expands in place over the whole view. */
  .platform-split:has(.is-full){grid-template-columns:minmax(0,1fr)}
  .platform-split:has(.is-full) .platform-directory{display:none}
- .full-heading{grid-template-columns:auto auto minmax(0,1fr);position:sticky;top:0;z-index:1;background:var(--panel)}
+ .full-heading{grid-template-columns:auto auto minmax(0,1fr) auto;position:sticky;top:0;z-index:1;background:var(--panel)}
  .full-heading .back-button{grid-row:1/3;display:inline-flex;align-items:center;gap:3px;min-height:28px;padding:0 10px 0 6px;border:1px solid var(--frame);border-radius:6px;background:var(--btn-bg);color:var(--ink);font:inherit;font-size:var(--t-meta);font-weight:600;cursor:pointer}
  .full-heading .back-button:hover{background:var(--hover)}
  .full-heading .back-button .i{width:16px;height:16px}
  .full-heading .brand-tile{grid-row:1/3}
  .full-heading>.stamp{grid-column:3}
+ .full-heading .tabs{grid-column:4;grid-row:1/3}
  .full-body{padding:18px var(--gutter) 22px}
  /* Full platform view: fills the content area exactly at 1024×600, 1130×842 and 1440×900. */
  :scope:has(.is-full){height:calc(100dvh - var(--top) - 1px);overflow:hidden;display:flex;flex-direction:column}
  :scope:has(.is-full) .platform-split{flex:1;min-height:0;align-items:stretch}
  .is-full{display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}
+ .full-heading .tabs{grid-column:4;grid-row:1/3}
  .full-body{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(220px,24vw,280px);grid-template-rows:minmax(0,1fr) auto;gap:12px;padding:12px var(--gutter) var(--gutter)}
  .full-trend,.full-facts,.full-studio{border:1px solid var(--frame);border-radius:8px;min-width:0;min-height:0}
  .full-trend{display:grid;grid-template-rows:auto minmax(0,1fr);padding:12px 16px 8px}

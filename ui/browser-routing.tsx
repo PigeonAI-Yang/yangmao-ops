@@ -1,4 +1,5 @@
 import React, {useEffect, useMemo, useState} from "react";
+import {DataTable} from "../workbench-next/data-table";
 
 /*
  * 浏览器与窗口分配设置（前端）
@@ -390,22 +391,21 @@ function DesktopSettingsPanel({
         <p className="dim">只是「已发出打开请求」的回执，不代表已登录账号或已看到编辑框；已核对的账号与编辑框以具名回读为准。</p>
         {(desktop.recent_open_requests || []).length === 0 && <p className="dim">还没有打开请求。</p>}
         {(desktop.recent_open_requests || []).length > 0 && (
-          <table className="br-openstable">
-            <thead>
-              <tr><th>时间</th><th>业务</th><th>浏览器</th><th>请求状态</th><th>账号/页面核实</th></tr>
-            </thead>
-            <tbody>
-              {desktop.recent_open_requests.map(req => (
-                <tr key={req.id}>
-                  <td>{new Date(req.requested_at).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false})}</td>
-                  <td>{laneLabels[req.lane] || req.lane}{req.task ? ` · 单 #${req.task}` : ""}</td>
-                  <td>{ENGINE_LABEL[req.engine] || req.engine}</td>
-                  <td>{stateLabel(req.state)}</td>
-                  <td>{req.account_verified || req.page_verified ? "有已核回读" : "未核实"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <DataTable label="最近打开请求" data={desktop.recent_open_requests} rowKey={r=>String(r.id)}
+            cols={[
+              {key:"time",label:"时间",weight:5},
+              {key:"lane",label:"业务",weight:4},
+              {key:"engine",label:"浏览器",weight:3},
+              {key:"state",label:"请求状态",weight:4},
+              {key:"verify",label:"账号/页面核实",weight:4},
+            ]}
+            cell={(req,k)=>{
+              if(k.key==="time")return new Date(req.requested_at).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
+              if(k.key==="lane")return <>{laneLabels[req.lane] || req.lane}{req.task ? ` · 单 #${req.task}` : ""}</>;
+              if(k.key==="engine")return ENGINE_LABEL[req.engine] || req.engine;
+              if(k.key==="state")return stateLabel(req.state);
+              return req.account_verified || req.page_verified ? "有已核回读" : "未核实";
+            }}/>
         )}
       </div>
     </section>
