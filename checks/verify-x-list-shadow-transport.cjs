@@ -284,6 +284,33 @@ function stubCaptureEngine() {
     check("S7.no-window-created", world.createdWindows.length === 0);
   }
 
+  // ---- S8: real L-shaped monitor layout regression (production shadow job4/5/6/7) ----
+  {
+    // production machine layout 2026-12-12: primary 0,0-3440,1440; secondary 653,1440-2573,2520.
+    // union bbox bottom-right (3416,2456) is inside NO monitor — r29 failed here.
+    // note: S4 left a permanent throwing override on the SAME chrome object; restore a real one first.
+    const world = makeWorld({ nextAuth: [null], nextShadow: [makeJob("shad-5", "midday")] });
+    globalThis.chrome.system.display.getInfo = async () => ([
+      { bounds: { left: 0, top: 0, width: 3440, height: 1440 }, isPrimary: true },
+      { bounds: { left: 653, top: 1440, width: 1920, height: 1080 }, isPrimary: false },
+    ]);
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    const w = world.createdWindows[0];
+    // secondary-first ordering: slot0 = secondary bottom-right corner 800x600
+    check("S8.lshape-slot0-left", w && w.left === 653 + 1920 - 800 - 24, w && String(w.left));
+    check("S8.lshape-slot0-top", w && w.top === 1440 + 1080 - 600 - 64, w && String(w.top));
+    // window must be fully inside secondary monitor rect
+    check("S8.inside-secondary", w && w.left >= 653 && w.top >= 1440 && w.left + w.width <= 2573 && w.top + w.height <= 2520,
+      w && `${w.left},${w.top},${w.width},${w.height}`);
+    // must NOT be the old union-corner position that failed in production
+    check("S8.not-union-corner", w && !(w.left === 3416 && w.top === 2456));
+  }
+
   console.log(results.join("\n"));
   if(process.env.DEBUG_FINISH){for(const c of (globalThis.__allCalls||[])) console.log("CALL",c.url,c.action,JSON.stringify(c.body).slice(0,240));}
   console.log(`total: ${pass} passed, ${fail} failed`);
