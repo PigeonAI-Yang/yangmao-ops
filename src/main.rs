@@ -30,6 +30,7 @@ mod import;
 mod insights;
 mod jobs;
 mod layout;
+mod pool;
 mod manual_x;
 mod morning_public;
 mod morning_round;
@@ -64,7 +65,7 @@ use anyhow::{bail, Context, Result};
 use axum::{
     body::Bytes,
     extract::{Path as Route, Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -105,19 +106,6 @@ struct App {
     firefox_observer: Option<firefox_observer::Config>,
     observed_firefox: Arc<std::sync::Mutex<std::collections::HashMap<i64, firefox_observer::Observer>>>,
     shared_metrics: Arc<std::sync::Mutex<std::collections::HashMap<String, firefox_observer::SharedMetricsObserver>>>,
-    write_gate: Arc<tokio::sync::Semaphore>,
-}
-
-impl App {
-    // 单写闸门：时钟线程等同步执行方用它在进入 Immediate 事务前排队。
-    // SQLite 本来就是单写者，闸门只是把 FIFO 抢锁换成 FIFO 排队，
-    // 并让等待不再发生在 tokio worker 线程上。
-    pub(crate) fn write_permit(&self) -> tokio::sync::SemaphorePermit<'_> {
-        match self.write_gate.blocking_acquire() {
-            Ok(permit) => permit,
-            Err(_) => panic!("写闸门不会关闭"),
-        }
-    }
 }
 
 // 8774 周期性全局冻结的根因修复（站长 2026-12-06 定性必修）：
@@ -131,18 +119,13 @@ impl App {
 // database is locked 不应再出现。GET 中少量会落库观察记录的端点仍可能直写，
 // 属已知漏网类别，验收以压力窗口内 err.log 无 locked 为准，漏了再补。
 async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let read_only = matches!(request.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS);
-    let permit = if read_only {
-        None
-    } else {
-        match app.write_gate.clone().acquire_owned().await {
-            Ok(permit) => Some(permit),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    };
+    // 2026-12-12 v2：单写信号量删除——写池=1 即序列化机制（PocketBase 同型），
+    // 中间件持闸等连接/tick 持连接等闸的跨层死锁形状随之消除。spawn_blocking
+    // 卸载保留：rusqlite 同步 API 不许占 tokio worker，与健康无关的读端点
+    // 在写者停等时仍可调度。
+    let _ = &app;
     let handle = tokio::runtime::Handle::current();
     let driven = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         handle.block_on(next.run(request))
     })
     .await;
@@ -167,13 +150,15 @@ fn daily_database(db: &Path) -> bool {
 // 纯遥测，不改任何行为；api_day 按请求记增量，分钟级速率由外部对时戳归并。
 static CONN_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn connection(db: &Path) -> Result<Connection> {
+fn connection(db: &Path) -> Result<pool::Conn> {
     if let Some(dir) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    let c = Connection::open(db)?;
-    c.busy_timeout(std::time::Duration::from_secs(15))?;
+    // v2 池化（A 格）：写角色线程（时钟）走写池 max1，其余走读池 max4，
+    // 连接永生——"最后连接关闭删 WAL"的 checkpoint starvation 循环物理消失。
+    let c = pool::connect(db)?;
     CONN_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
     // 2026-12-12 写锁风暴修复：schema DDL（CREATE/ALTER/PRAGMA）只在进程内首次
     // 连接时执行一次。此前每次连接——包括纯读端点——都重放全部 DDL 批次，
     // DDL 需要写锁，读端点因此挤进写者队伍，与 r29 影子 tick 的慢盘 IO 事务
@@ -589,7 +574,7 @@ async fn evidence(
     same_host(&app, &h)?;
     valid_day(&date)?;
     let missing = || invalid(StatusCode::NOT_FOUND, "原件未保存或已移走");
-    let path = day(&connection(&app.db)?,&date)?
+    let path = day(&*(connection(&app.db)?),&date)?
         .and_then(|value|value["evidence"][&id].as_str().map(PathBuf::from))
         .or_else(||import::archived_pool_evidence(&app.docs,&date,&id))
         .ok_or_else(missing)?;
@@ -1074,14 +1059,14 @@ async fn main() -> Result<()> {
         Some("browser-work") => {
             match args.get(1).map(String::as_str) {
                 Some("discover")=>browser_routing::discover(),
-                Some("routing")=>browser_routing::read(&connection(&db)?)?,
-                Some("set-route")=>browser_routing::set(&mut connection(&db)?,&args)?,
-                Some("verify-tabs")=>browser_routing::plan_fixture(&connection(&db)?,&db,&args)?,
-                Some("configure")=>browser_work::configure(&connection(&db)?,
+                Some("routing")=>browser_routing::read(&*(connection(&db)?))?,
+                Some("set-route")=>browser_routing::set(&mut *(connection(&db)?),&args)?,
+                Some("verify-tabs")=>browser_routing::plan_fixture(&*(connection(&db)?),&db,&args)?,
+                Some("configure")=>browser_work::configure(&*(connection(&db)?),
                     opt(&args,"--lane").context("需要业务名称")?,
                     Path::new(opt(&args,"--profile").context("需要持久 Firefox 配置路径")?),
                     opt(&args,"--account").context("需要预期账号")?)?,
-                Some("acknowledge-stop")=>browser_work::acknowledge(&connection(&db)?,
+                Some("acknowledge-stop")=>browser_work::acknowledge(&*(connection(&db)?),
                     opt(&args,"--stop").context("需要原停点编号")?.parse()?,
                     opt(&args,"--receipt").context("需要人工恢复回执")?)?,
                 _=>{
@@ -1122,7 +1107,7 @@ async fn main() -> Result<()> {
             Some("probe-bili")=>video_metrics::bili_probe(&db,&args)?,
             Some("capture-bili")=>video_metrics::capture_bili(&db,&args,date)?,
             Some("schedule")=>video_metrics::register(&db,&site,&args,date)?,
-            Some("status")=>{chrono::NaiveDate::parse_from_str(date,"%Y-%m-%d")?;video_metrics::view(&connection(&db)?,date)?},
+            Some("status")=>{chrono::NaiveDate::parse_from_str(date,"%Y-%m-%d")?;video_metrics::view(&*(connection(&db)?),date)?},
             _=>bail!("需要 video-collection schedule、status、probe-bili 或 capture-bili"),
         },
         Some("x-worker") => {
@@ -1145,10 +1130,10 @@ async fn main() -> Result<()> {
             connection(&db)?;
             if args.iter().any(|arg|arg=="--simulation-clock") {
                 let clock_db=db.clone();
-                std::thread::Builder::new().name("simulation-clock".into()).spawn(move || loop {
+                std::thread::Builder::new().name("simulation-clock".into()).spawn(move || {crate::pool::enter_write_role();loop {
                     if let Err(e)=calendar::tick(&clock_db) {eprintln!("本地模拟排期扫描失败：{e:#}");}
                     std::thread::sleep(std::time::Duration::from_secs(3));
-                })?;
+                }})?;
             }
             let firefox_observer=opt(&args,"--firefox-observer")
                 .map(|exe|firefox_observer::Config::new(exe,opt(&args,"--firefox-fixture-origin"),daily_database(&db)))
@@ -1193,8 +1178,7 @@ async fn main() -> Result<()> {
             let app=Arc::new(App { db, assets,docs:site.join("docs/operations"),reader,port,daily,host_control:host_control.clone(),
                 task_clock, video_clock, video_bili_chrome, video_x_live, video_creator_live, growth_observer, relationship_legacy_baseline,
                 x_dispatch_fixture,x_short_live, w1,w1_busy:Arc::default(),forum_w2_native,round_source_busy:Arc::default(),
-                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default(),
-                write_gate:Arc::new(tokio::sync::Semaphore::new(1)) });
+                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default() });
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
                 .route("/api/workbench-host",get(workbench_host::read))
                 .route("/api/workbench-host/chrome-watchdog",get(workbench_host::browser_watchdog).put(workbench_host::set_browser_watchdog))
@@ -1299,6 +1283,14 @@ async fn main() -> Result<()> {
             let lock=task_clock.then(||task_admin::start(&clock_db,inherit)).transpose()?;
             let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (clock_lifetime,clock_done)=tokio::sync::oneshot::channel();
+            {
+    let custodian_db = app.db.clone();
+    let custodian_stop = stop.clone();
+    if let Err(err) = std::thread::Builder::new().name("checkpoint-custodian".into())
+        .spawn(move || pool::checkpoint_custodian(custodian_db, custodian_stop)) {
+        eprintln!("checkpoint custodian 启动失败（不阻断服务，WAL 纪律退化）：{err:#}");
+    }
+}
             let clock=morning_schedule::spawn(app,clock_db,morning,legacy_test,closing,lock,stop.clone(),clock_lifetime)?;
             println!("http://127.0.0.1:{port}");
             let shutdown=stop.clone();

@@ -230,7 +230,7 @@ pub async fn read(
     h: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let (key, rev) = key(input, &app, &h)?;
-    Ok(Json(state(&connection(&app.db)?, &key, rev)?))
+    Ok(Json(state(&*(connection(&app.db)?), &key, rev)?))
 }
 
 pub(crate) fn events(c: &Connection) -> anyhow::Result<Vec<Value>> {

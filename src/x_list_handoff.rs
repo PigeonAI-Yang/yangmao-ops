@@ -919,14 +919,14 @@ impl LocalInbox {
         signature.sort();
         let current=(day.clone(),signature);
         if self.signature.as_ref()==Some(&current){return Ok(());}
-        if !current.1.is_empty(){project(&crate::connection(&app.db)?,app,&day,true)?;}
+        if !current.1.is_empty(){project(&*(crate::connection(&app.db)?),app,&day,true)?;}
         self.signature=Some(current);Ok(())
     }
 }
 
 pub(crate) async fn read(State(app):State<Arc<App>>,Path(day):Path<String>,h:HeaderMap)->ApiResult<Json<Value>>{
     crate::same_host(&app,&h)?; crate::valid_day(&day)?;
-    let v=tokio::task::spawn_blocking(move||project(&crate::connection(&app.db)?,&app,&day,false)).await
+    let v=tokio::task::spawn_blocking(move||project(&*(crate::connection(&app.db)?),&app,&day,false)).await
         .map_err(anyhow::Error::from)??;
     Ok(Json(v))
 }
@@ -937,7 +937,7 @@ pub(crate) async fn receive(State(app):State<Arc<App>>,Path(day):Path<String>,h:
     crate::same_host(&app,&h)?;crate::valid_day(&day)?;
     if req.actor!="采集"{return Err(crate::invalid(StatusCode::FORBIDDEN,"由原采集岗签收名单材料"));}
     let v=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
-        project(&crate::connection(&app.db)?,&app,&day,true)
+        project(&*(crate::connection(&app.db)?),&app,&day,true)
     }).await.map_err(anyhow::Error::from)??;
     Ok(Json(v))
 }

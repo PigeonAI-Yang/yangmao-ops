@@ -209,7 +209,7 @@ fn view(c: &Connection) -> Result<Value> {
 }
 pub(crate) async fn read(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
-    Ok(Json(view(&connection(&app.db)?)?))
+    Ok(Json(view(&*(connection(&app.db)?))?))
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

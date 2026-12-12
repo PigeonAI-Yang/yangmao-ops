@@ -58,7 +58,7 @@ pub async fn read(
     same_host(&app, &h)?;
     valid_day(&day)?;
     Ok(Json(snapshot(
-        &connection(&app.db)?,
+        &*(connection(&app.db)?),
         &app.docs,
         &day,
         &fact,

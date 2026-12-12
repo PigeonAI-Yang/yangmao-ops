@@ -291,6 +291,7 @@ pub(super) fn launch(app:&App,id:i64,day:String,due:DateTime<FixedOffset>)->Resu
         return settle(&c,id,&stamp(Utc::now()),"failed","site_mismatch",json!({"summary":"原权益目录所属项目不符；未发请求"}));
     }
     if let Err(e)=std::thread::Builder::new().name("yangmao-offers-worker".into()).spawn(move||{
+        crate::pool::enter_write_role();
         let (status,reason,value)=job(&db,&site,id,&day,due,&started).unwrap_or_else(|e|("failed","offers_stopped",json!({
             "summary":"权益扫描未完成；已落盘来源留在原目录，不重试本班","reason":format!("{e:#}")})));
         if let Err(e)=connection(&db).and_then(|c|settle(&c,id,&stamp(Utc::now()),status,reason,value)){

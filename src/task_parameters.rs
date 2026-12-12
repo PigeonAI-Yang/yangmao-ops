@@ -378,7 +378,7 @@ pub(crate) async fn get(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &headers)?;
     known(&task)?;
-    Ok(Json(show(&connection(&app.db)?, &task)?))
+    Ok(Json(show(&*(connection(&app.db)?), &task)?))
 }
 
 pub(crate) async fn put(

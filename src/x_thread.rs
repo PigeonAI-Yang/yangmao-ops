@@ -301,7 +301,7 @@ pub(crate) async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    Ok(Json(read_view(&connection(&app.db)?, &day, task)?))
+    Ok(Json(read_view(&*(connection(&app.db)?), &day, task)?))
 }
 
 #[derive(Deserialize)]

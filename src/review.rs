@@ -128,7 +128,7 @@ pub async fn read(
     h: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     validate(&app, &h, &key)?;
-    Ok(Json(view(&connection(&app.db)?, &key)?))
+    Ok(Json(view(&*(connection(&app.db)?), &key)?))
 }
 
 pub(crate) fn draft_version(db: &Connection, key: &Key, rev: i64) -> ApiResult<(String, String, bool)> {

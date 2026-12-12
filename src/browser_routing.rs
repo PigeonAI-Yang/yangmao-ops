@@ -505,7 +505,7 @@ pub(crate) fn plan_fixture(c: &Connection, db: &Path, args: &[String]) -> Result
 
 pub(crate) async fn view(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
-    Ok(Json(read_for_app(&connection(&app.db)?,&app)?))
+    Ok(Json(read_for_app(&*(connection(&app.db)?),&app)?))
 }
 
 #[derive(serde::Deserialize)]
@@ -594,7 +594,7 @@ pub(crate) struct DesktopPreference {scope:String,engine:Option<String>}
 
 pub(crate) async fn desktop(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
     same_host(&app,&h)?;
-    Ok(Json(desktop_settings(&connection(&app.db)?)?))
+    Ok(Json(desktop_settings(&*(connection(&app.db)?))?))
 }
 pub(crate) async fn set_desktop(State(app):State<Arc<App>>,h:HeaderMap,Json(input):Json<DesktopPreference>)->ApiResult<Json<Value>>{
     same_host(&app,&h)?;
