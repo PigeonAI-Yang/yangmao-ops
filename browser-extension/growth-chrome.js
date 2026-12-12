@@ -111,6 +111,48 @@ function growthReaders(job) {
 }
 
 const growthSurface=(job,read)=>growthUrl(read.url)==="https://x.com/home"?"home":read===job.root?"thread":"profile";
+
+// 首页批次水合重试配置（站长 2026-12-12 裁定，CEO msg_3e348c9ad588/msg_a4e56cb572bb）：
+// 渲染不出来就刷新页面重试，判死只允许出现在刷新重试全部用尽之后。
+// 数值是 fallback 常量，服务端 parameters（Follow 体系，随 home_check 收据下发）
+// 同名字段优先；三格都以秒记，语义对齐服务端存储。
+const growthHomeHydrationDefaults={hydration_grace_seconds:30,hydration_retries:3,hydration_load_cap_seconds:45};
+function growthHomeRetryConfig(receipt){
+  const params=receipt&&typeof receipt==="object"?receipt.parameters:null;
+  const pick=(key,fallback,min,max)=>{
+    const v=params&&Number.isFinite(Number(params[key]))?Number(params[key]):fallback;
+    return Math.max(min,Math.min(max,v));
+  };
+  return {
+    graceMs:pick("hydration_grace_seconds",growthHomeHydrationDefaults.hydration_grace_seconds,5,300)*1000,
+    retries:Math.round(pick("hydration_retries",growthHomeHydrationDefaults.hydration_retries,0,10)),
+    loadCapMs:pick("hydration_load_cap_seconds",growthHomeHydrationDefaults.hydration_load_cap_seconds,15,600)*1000,
+  };
+}
+// 判死证据收集（与 x 列表可见停点同规）：水合重试用尽时读页面可见文本与结构
+// 计数，落进 stopNotice.visible_notice 走 visible_stop_notice 通道（服务端 160 字截断）。
+async function growthHomeDeathEvidence(job,status){
+  const fallback=text=>{
+    job.stopNotice={reason:status,surface:"home",text};
+  };
+  try{
+    const [entry]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
+      injectImmediately:true,func:()=>{
+        const body=document.body?document.body.innerText.replace(/\s+/g," ").trim():"";
+        const articles=document.querySelectorAll("article").length;
+        const main=document.querySelector("main");
+        return {text:(main&&main.innerText?main.innerText.replace(/\s+/g," ").trim():body).slice(0,140),
+          articles,readyState:document.readyState,url:location.href};
+      }});
+    if(entry?.frameId===0&&entry.result&&typeof entry.result.text==="string"){
+      const r=entry.result;
+      job.stopNotice={reason:status,surface:"home",
+        text:(r.text||"").slice(0,140)||`页面无可见文本(articles=${r.articles},readyState=${r.readyState})`};
+      return;
+    }
+  }catch{}
+  fallback("页面证据读取失败（脚本注入不可达）");
+}
 const growthIsNarrow=event=>event?.http_status===429&&event.network?.request_type==="page_api";
 const growthNarrow=read=>{
   const evidence=stops.get(read?.tab);
@@ -1411,7 +1453,7 @@ async function growthHome(day,run,batch,job){
     if(packet.status!=="home_claimed"||packet.run!==run||packet.batch!==batch||packet.source_url!==url||
       packet.account!=="@ymtuanlive"||!(/^[a-f0-9]{48}$/.test(packet.lease)))return;
     job={root:{url,tab:null},readers:{},windowId:null,readerWindow:true,
-      lease:packet.lease,deadline:Date.now()+28000,openingAt:Date.now(),openingTrace:[],homeDocumentProtocol:1,readerKey:key,
+      lease:packet.lease,deadline:Date.now()+600000,openingAt:Date.now(),openingTrace:[],homeDocumentProtocol:1,readerKey:key,
       requestPacing:await YangmaoXRequestPacer.config(),pacingTrace:[]};
     open=true;
     await save();
@@ -1464,14 +1506,18 @@ async function growthHome(day,run,batch,job){
   // 双重证明物理不可能（hidden 探针 30 轮 scrollHeight 钉死+54/54 批 entries_total
   // 恒 37），供给全量由 shadow 水合捕获接管。批次新形状：探针确认 home 态一次、
   // drain shadow 一次、viewport=1/roots=[] 单次上报即收口——水合内容是标签本次加载
-  // 的静态面，重复 drain 只产重复样本。hydration 失效探测自救阶梯（settling 计数+
-  // 每批最多两次 reload）、settling 状态机、shadow drain 捎带与告警链全部保留；
-  // 服务端 roots 处理路径不动，空 roots 在其既有校验域内（len<=60）。
+  // 的静态面，重复 drain 只产重复样本。水合失败处置按站长 2026-12-12 升级裁定
+  // （CEO msg_a4e56cb572bb）：渲染不出来就刷新页面重试，一次加载失败判死的形状
+  // 永久不许——每次加载 complete 后给可配置水合宽限（默认 30 秒，页面水合判定以
+  // DOM 出帖为准而非时序猜测），complete 迟迟不到也有加载帽（默认 45 秒）兜底；
+  // 超时自动 reload 重来，重试次数可配置（默认 3 次），全部用尽才按技术死亡落账
+  // 并附页面可见文本证据。服务端 roots 处理路径不动，空 roots 在其既有校验域内。
   while(Date.now()<job.deadline){
     const current=await before();
     if(!current)return;
     seen=current.receipt?.viewports||0;
     if(seen>=1){await finish("observation_window_elapsed");return;}
+    if(!job.homeRetryCfg){job.homeRetryCfg=growthHomeRetryConfig(current.receipt);await save();}
     const result=await growthProbe(job,job.root,{...args,homeMayRebind:seen===0});
     if(result.document){
       if(job.root.document&&job.root.document!==result.document){await finish("wrong_page");return;}
@@ -1483,52 +1529,40 @@ async function growthHome(day,run,batch,job){
     if(result.status==="account_mismatch"){await finish("wrong_account");return;}
     if(result.status!=="home"||!job.root.document){
       if(!growthSettling.has(result.status)){await finish(result.status==="browser_tab_error"?"browser_tab_error":"wrong_page");return;}
-      // 技术失败自救阶梯（保留）：页面持续停在 loading/account_unconfirmed/
-      // page_unconfirmed 且零捕获时，每批最多两次重载自救——这类状态多为单页水合
-      // 卡死，reload 是成本最低、证据最直接的恢复动作。首次自救把期限重新放满并
-      // 追加 15 秒覆盖重载水合；两次都救不回来才按既有期限技术死亡落账，
-      // 服务端按连续技术死亡开告警（growth_home_alerts）。
-      job.settleTicks=(job.settleTicks||0)+1;
-      if(!seen&&!reloading&&(job.selfHealReloads||0)<2
-        &&["loading","account_unconfirmed","page_unconfirmed"].includes(result.status)
-        &&job.settleTicks>=20
-        &&Date.now()-(job.selfHealAt||0)>10000){
-        job.selfHealReloads=(job.selfHealReloads||0)+1;
-        job.selfHealAt=Date.now();
-        if(job.selfHealReloads===1)job.deadline=Date.now()+43000;
+      // 水合宽限计时：complete 后的时间用 hydration_grace 宽限计，complete 迟迟
+      // 不到（慢加载/挂起）用 load_cap 计。complete 时刻只记一次——SPA 自己重取
+      // 资源导致的 status 反复不重置宽限起点，否则宽限永远用不完。
+      if(!job.homeAttemptStartedAt){job.homeAttemptStartedAt=Date.now();await save();}
+      const settleTab=await chrome.tabs.get(job.root.tab).catch(()=>null);
+      if(settleTab&&settleTab.status==="complete"&&!settleTab.pendingUrl&&!job.homeLoadCompletedAt){
+        job.homeLoadCompletedAt=Date.now();await save();
+      }
+      const settleBudget=job.homeLoadCompletedAt?job.homeRetryCfg.graceMs:job.homeRetryCfg.loadCapMs;
+      const settleSince=job.homeLoadCompletedAt||job.homeAttemptStartedAt;
+      if(!seen&&!reloading&&Date.now()-settleSince>=settleBudget){
+        const deathStatus=["account_unconfirmed","loading","page_unconfirmed"].includes(result.status)?
+          result.status:"loading";
+        if((job.homeHydrationRefreshes||0)>=job.homeRetryCfg.retries){
+          // 重试全部用尽才判死，且必须带页面可见文本证据（站长两令合并口径）。
+          await growthHomeDeathEvidence(job,deathStatus);
+          recordHomeOpening(job,"hydration_retries_exhausted",settleTab,"none",
+            {refreshes:job.homeHydrationRefreshes,grace_ms:job.homeRetryCfg.graceMs});
+          await finish(deathStatus);
+          return;
+        }
+        job.homeHydrationRefreshes=(job.homeHydrationRefreshes||0)+1;
+        recordHomeOpening(job,"hydration_refresh",settleTab,"none",
+          {refresh:job.homeHydrationRefreshes,of:job.homeRetryCfg.retries+1,
+            timed_out:job.homeLoadCompletedAt?"hydration_grace":"load_cap"});
+        job.homeAttemptStartedAt=Date.now();
+        job.homeLoadCompletedAt=0;
         job.lastState=null;
         await save();
         await chrome.tabs.reload(job.root.tab).catch(()=>{});
         continue;
       }
-      // 链内自愈第三层（站长 2026-12-12 死命令）：两次 reload 救不回时，不得直接按
-      // 期限死账——先强制重新导航 x.com/home 一次再判。reload 复用的是同一文档的
-      // 资源管线，而 12-12 batch27 实证水合死锁正卡在这一层（导航成功、document 绑
-      // 定成功、页面资源加载完成，但应用态永不进入 home，opening 迹线在案）；一次
-      // 全新导航重建整条管线，成本低于一批死亡+退避重试的整周期。witness 的
-      // load-restart 机制把这次更新识别为恢复事件并自动重绑新 document，不需要
-      // 手工重置绑定。仅一次：再救不回说明病灶不在本 tab 资源层，按既有期限
-      // 技术死亡落账交给服务端连续告警链裁决，不在单批内无限挣扎。
-      if(!seen&&!reloading&&(job.selfHealReloads||0)>=2&&!job.selfHealRenavigated
-        &&["loading","account_unconfirmed","page_unconfirmed"].includes(result.status)
-        &&job.settleTicks>=20
-        &&Date.now()-(job.selfHealAt||0)>10000){
-        const liveTab=await chrome.tabs.get(job.root.tab).catch(()=>null);
-        if(liveTab&&!liveTab.incognito&&liveTab.windowId===job.windowId){
-          job.selfHealRenavigated=true;
-          job.selfHealAt=Date.now();
-          job.deadline=Date.now()+43000;
-          job.lastState=null;
-          recordHomeOpening(job,"self_heal_renavigate",liveTab,"none",{reloads:job.selfHealReloads});
-          await save();
-          await chrome.tabs.update(job.root.tab,{url}).catch(()=>{});
-          continue;
-        }
-      }
       job.lastState=result.status;await save();await waiting(400);continue;
     }
-    // 到达 home 态即清零沉淀计数，自救只针对持续无法水合的批次。
-    job.settleTicks=0;
     // 单次 drain+单次上报：roots 恒为空数组（DOM 扫描注入已退役，服务端 roots
     // 处理路径不动、空数组在其既有校验域内），viewport 恒为 1。上报成功后批次
     // 立即收口，不再滚动、不再等待观察窗——批次节奏由服务端既有下游消费
