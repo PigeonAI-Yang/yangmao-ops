@@ -58,7 +58,9 @@ function makeHarnessWorld(opts) {
   const sandbox = {
     console, Date, JSON, Object, Array, Map, Set, Promise, Number, Math,
     reloading: false,
-    waiting: async () => { },
+    // 必须真实耗时:重新导航会把期限放满+43s,零耗时等待在 deadline 前会把微任务
+    // 循环打到内存耗尽(真实浏览器里 waiting 是 400ms 实体等待,不存在该问题)。
+    waiting: () => new Promise(r => setTimeout(r, 5)),
     growthStops: new Set(["login", "challenge", "forbidden", "rate_limit"]),
     growthSettling: new Set(["loading", "account_unconfirmed", "page_unconfirmed",
       "profile_unconfirmed", "uid_unconfirmed", "thread_unconfirmed", "latest_sort_unconfirmed"]),
@@ -89,7 +91,11 @@ function makeHarnessWorld(opts) {
     },
     chrome: {
       windows: { async getLastFocused() { return { type: "normal", id: 7, incognito: false }; } },
-      tabs: { async reload() { calls.reloads++; } },
+      tabs: {
+        async reload() { calls.reloads++; },
+        async get() { return { id: 1, windowId: 7, incognito: false, url: "https://x.com/home", status: "complete" }; },
+        async update(tabId, props) { calls.renavigations = (calls.renavigations || 0) + 1; calls.lastRenavigateUrl = props && props.url; },
+      },
       storage: { session: { async set(obj) { Object.assign(calls.session, obj); } } },
     },
   };
@@ -159,6 +165,26 @@ function mkJob(overrides = {}) {
     await w.growthHome("2026-12-10", 5, 1, mkJob());
     check("H6 wrong_page 落账", w.calls.finish[0] === "wrong_page", JSON.stringify(w.calls.finish));
     check("H6 零上报", w.calls.scan.length === 0);
+  }
+  // H7: 站长 12-12 死命令——两次 reload 耗尽后必须强制重新导航 x.com/home 一次再判死，
+  //     而不是直接期限死账。selfHealReloads=2 起始+持续 loading：第一格触发重新导航。
+  {
+    const w = makeHarnessWorld({ probeScript: [], probeIdle: "loading" });
+    const job = mkJob({ settleTicks: 19, selfHealReloads: 2, deadline: Date.now() + 60 });
+    await w.growthHome("2026-12-10", 5, 1, job);
+    check("H7 重新导航恰好一次", w.calls.renavigations === 1, "renav=" + w.calls.renavigations);
+    check("H7 重新导航目标是 x.com/home", w.calls.lastRenavigateUrl === "https://x.com/home",
+      String(w.calls.lastRenavigateUrl));
+    check("H7 重新导航后技术死亡落账 loading", w.calls.finish[0] === "loading", JSON.stringify(w.calls.finish));
+    check("H7 零上报", w.calls.scan.length === 0);
+  }
+  // H8: 重新导航救回——导航后 probe 转 home，批次正常单次上报收口，不再死账。
+  {
+    const w = makeHarnessWorld({ probeScript: ["loading", "home"], probeIdle: "loading" });
+    const job = mkJob({ settleTicks: 19, selfHealReloads: 2, deadline: Date.now() + 3000 });
+    await w.growthHome("2026-12-10", 5, 1, job);
+    check("H8 重新导航后救回上报一次", w.calls.scan.length === 1, "scan=" + w.calls.scan.length);
+    check("H8 收口 observation_window_elapsed", w.calls.finish[0] === "observation_window_elapsed");
   }
 
   // ---------- 视觉层：真实 chromeGrowthVisible + 最小 DOM 替身 ----------
