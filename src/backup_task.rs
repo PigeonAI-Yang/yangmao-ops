@@ -204,9 +204,10 @@ pub(super) fn launch(app:&App,id:i64,day:String,policy:Policy)->Result<()> {
     let db=app.db.clone();
     let site=match registered_site(app) {
         Ok(site)=>site,
-        Err(error)=>return run_result(&connection(&app.db)?,id,"failed","backup_preflight",json!({"step":"scope","summary":"备份源目录未通过登记核对","reason":format!("{error:#}")})),
+        Err(error)=>return run_result(&*(connection(&app.db)?),id,"failed","backup_preflight",json!({"step":"scope","summary":"备份源目录未通过登记核对","reason":format!("{error:#}")})),
     };
     if let Err(e)=std::thread::Builder::new().name("yangmao-backup-worker".into()).spawn(move||{
+        crate::pool::enter_write_role();
         let result=snapshot::run(&db,&site,id,&day,&policy,|phase,body|{
             let c=connection(&db)?;
             event(&c,id,&stamp(Utc::now()),phase,body)

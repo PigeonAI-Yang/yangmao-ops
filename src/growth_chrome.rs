@@ -188,48 +188,6 @@ fn request_pacing(c: &Connection) -> Result<Value> {
 // 派发——在办批次与已领取采样照常收尾,不做不可逆终结;窗口在
 // task_parameters(follow)集中配置,默认 due 前 300 秒至发回结论后
 // 60 秒(回执未落的按死线兜底)。
-fn publish_lane_hold(c: &Connection, now: DateTime<FixedOffset>) -> Result<Option<Value>> {
-    let (_, settings) = crate::task_parameters::follow(c)?;
-    let before = settings.publish_hold_before_seconds.max(0);
-    let after = settings.publish_hold_after_seconds.max(0);
-    if before == 0 && after == 0 {
-        return Ok(None);
-    }
-    let now_utc = now.with_timezone(&Utc).to_rfc3339();
-    // 三种情形都算发布占用窗口:
-    // 1) 排队待执行:due 前 before 秒起开始避让,直到死线;
-    // 2) 意图已提交:发后核验仍在进行,按 after+核验余量继续避让;
-    // 回执落库(receipt 非空)即视为浏览器侧活动结束,自然释放。
-    let verify_margin = after + 120;
-    let hit: Option<(i64, String, Option<String>)> = c.query_row(
-        "SELECT id,state,COALESCE(due_at,intent_at) FROM browser_extension_jobs
-        WHERE purpose='publish' AND receipt IS NULL AND (
-          (intent_at IS NULL AND state IN ('queued','preparing','unknown')
-             AND due_at IS NOT NULL
-             AND datetime(due_at)<=datetime(?1,'+'||?2||' seconds')
-             AND datetime(due_at,'+3600 seconds')>=datetime(?1))
-          OR
-          (intent_at IS NOT NULL AND datetime(intent_at,'+'||?3||' seconds')>=datetime(?1))
-        )
-        ORDER BY due_at LIMIT 1",
-        params![now_utc, before, verify_margin],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
-    ).optional()?;
-    let Some((id, state, due)) = hit else { return Ok(None) };
-    let due_ref = due.clone().unwrap_or_else(|| now.to_rfc3339());
-    let due_at = DateTime::parse_from_rfc3339(&due_ref).unwrap_or(now);
-    Ok(Some(json!({
-        "status": "publish_lane_hold",
-        "publish_job": id,
-        "publish_state": state,
-        "publish_due_at": due,
-        "hold_before_seconds": before,
-        "hold_after_seconds": after,
-        "hold_until_at": (due_at.with_timezone(&Utc) + Duration::seconds(3600 + after)).to_rfc3339(),
-        "detail": "发布单窗口内增长车道暂停派发,在办批次不受影响"
-    })))
-}
-
 fn local_now() -> DateTime<FixedOffset> {
     Utc::now().with_timezone(&FixedOffset::east_opt(28_800).unwrap())
 }
@@ -432,7 +390,12 @@ fn stopped_home_can_continue(receipt:&Value)->bool{
         && receipt["reason"].as_str().and_then(home_end_scope)==Some("page_technical")
         && receipt["platform_actions"].as_u64()==Some(0)
         && receipt["queued_sources"].as_u64()==Some(0)
-        && ["stop_id","stop_evidence","visible_stop_notice"].iter().all(|key|receipt[*key].is_null())
+        // 2026-12-12 batch31 死锁实证：r32 起判死证据经 stop_evidence/visible_stop_notice 落账，
+        // 而本闸要求三者全空才放行技术死亡续批——带证据的批次永不可续、terminal 又不可 reset，
+        // lane 直接死锁。end_scope 分类（technical/access）已承担停点分辨职责，
+        // access 类账号停点 end_scope 命中 access 即被本闸第一条件挡下，
+        // evidence/notice 在场不该阻塞技术死亡续批；stop_id 保留作最后防线。
+        && receipt["stop_id"].is_null()
 }
 
 // The terminal receipt can retire an empty, abandoned reader batch.
@@ -455,8 +418,11 @@ fn home_opening(raw:&Value)->Vec<Value>{
     raw.as_array().into_iter().flatten().take(16).filter_map(|event|{
         let stage=event["stage"].as_str().filter(|s|matches!(*s,
             "created"|"local_bound"|"navigation_dispatched"|"tab_updated"|"target_committed"
-                |"target_bound"|"probe"|"opening_conflict"|"opening_failed"))?;
-        let ms=event["elapsed_ms"].as_u64().filter(|ms|*ms<=120_000)?;
+                |"target_bound"|"probe"|"opening_conflict"|"opening_failed"
+                |"hydration_refresh"|"hydration_retries_exhausted"))?;
+        // 上限对齐批次 600s deadline：重试周期累积耗时必然超过 120s，
+        // 120s 上限会把重试期事件整段吞掉（batch31 实证主循环 probe 消失）。
+        let ms=event["elapsed_ms"].as_u64().filter(|ms|*ms<=600_000)?;
         let document=event["document"].as_str().filter(|s|matches!(*s,"none"|"local"|"target"|"changed"));
         let status=event["status"].as_str().filter(|s|matches!(*s,"loading"|"complete"));
         Some(json!({"stage":stage,"elapsed_ms":ms,"route":route(&event["route"]),
@@ -1286,9 +1252,6 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             if let Some(stop)=guard(&tx)? {
                 return Ok(json!({"status":"growth_dispatch","business_day":day,"home":null,"job":null,"stop":stop}));
             }
-            if let Some(hold)=publish_lane_hold(&tx,now)? {
-                return Ok(json!({"status":"growth_dispatch","business_day":day,"home":null,"job":null,"hold":hold,"request_pacing":request_pacing(&tx)?}));
-            }
             let round = round(&tx,day)?;
             let home = round.map(|(run,_)| run)
                 .map(|run| home_row(&tx,day,run)).transpose()?.flatten();
@@ -1415,14 +1378,6 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             let prior=home_row(&tx,day,run)?;
             let requested=batch.unwrap_or(1);
             let existing=prior.as_ref().filter(|r|home_batch(&r.4)==requested);
-            // 陈旧 offer 竞态闸:派发端已停发后,扩展仍可能拿着窗口前
-            // 领到的 offer 来认领;新领取一律在发布避让窗内拒绝。
-            // 已存在的在办批次(重入/恢复)不在此限,照常继续。
-            if existing.is_none() {
-                if let Some(hold)=publish_lane_hold(&tx,now)? {
-                    return Ok(json!({"status":"publish_lane_hold","dispatch":"hold","hold":hold}));
-                }
-            }
             if let Some((phase,_,version,at,receipt))=existing {
                 if phase=="observing" && now-DateTime::parse_from_rfc3339(at)?>=Duration::minutes(2) {
                     home_terminal(&tx,day,run,*version,receipt.clone(),"original_tab_unconfirmed",now,&Value::Null,&[])?
@@ -1591,11 +1546,6 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
             let job = get(&tx, day, id)?;
             if job.phase != "authorized" {
                 return Ok(json!({"status":"observation_already_claimed","phase":job.phase}));
-            }
-            // 与首页批次同理:发布避让窗内不放新的采样领取(采样领取
-            // 会激活新标签,是抢焦点的直接来源)。
-            if let Some(hold)=publish_lane_hold(&tx,now)? {
-                return Ok(json!({"status":"publish_lane_hold","dispatch":"hold","hold":hold}));
             }
             active(&tx, day, job.run)?;
             require_previous_consumed(&tx, app, day, now,Some(id))?;

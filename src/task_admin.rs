@@ -2054,7 +2054,7 @@ pub(crate) async fn config_history(
     h: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
-    Ok(Json(json!(changes(&connection(&app.db)?, task(&id)?)?)))
+    Ok(Json(json!(changes(&*(connection(&app.db)?), task(&id)?)?)))
 }
 pub(crate) async fn detail(
     State(app): State<Arc<App>>,

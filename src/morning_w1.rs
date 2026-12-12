@@ -1237,7 +1237,7 @@ pub async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    Ok(Json(view(&connection(&app.db)?, &app.docs, &day)?))
+    Ok(Json(view(&*(connection(&app.db)?), &app.docs, &day)?))
 }
 pub async fn apply(
     State(app): State<Arc<App>>,

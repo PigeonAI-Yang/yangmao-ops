@@ -281,7 +281,7 @@ pub async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    Ok(Json(view(&connection(&app.db)?, &day)?))
+    Ok(Json(view(&*(connection(&app.db)?), &day)?))
 }
 
 pub(crate) async fn read_open(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Value>> {
@@ -375,7 +375,7 @@ pub async fn apply(
     if !app.daily {
         return Err(invalid(StatusCode::FORBIDDEN, "请在日常工作台派领新任务"));
     }
-    Ok(Json(apply_local(&mut connection(&app.db)?, &app.reader, &app.docs, &day, action)?))
+    Ok(Json(apply_local(&mut *(connection(&app.db)?), &app.reader, &app.docs, &day, action)?))
 }
 
 fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &std::path::Path, day: &str, action: Action) -> ApiResult<Value> {

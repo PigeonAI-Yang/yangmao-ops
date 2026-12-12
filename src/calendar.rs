@@ -70,7 +70,7 @@ pub async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &headers)?;
     valid_day(&day)?;
-    Ok(Json(view(&connection(&app.db)?, &day)?))
+    Ok(Json(view(&*(connection(&app.db)?), &day)?))
 }
 
 #[derive(Deserialize)]

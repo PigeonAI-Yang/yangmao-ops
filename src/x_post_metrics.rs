@@ -307,7 +307,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
     let action_field = v["action"].as_str().unwrap_or("");
     if action_field=="reader_cleanup_status" {
         crate::extension_jobs::require_paired(&app,&h)?;
-        return Ok(Json(reader_cleanup_status(&crate::connection(&app.db)?,&v)?));
+        return Ok(Json(reader_cleanup_status(&*(crate::connection(&app.db)?),&v)?));
     }
     if EXTENSION_ACTIONS.contains(&action_field) {
         crate::extension_jobs::host_or_paired(&app, &h)?;

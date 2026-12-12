@@ -531,12 +531,17 @@ pub(crate) fn settle_expired(tx:&Connection,at:&str)->ApiResult<()>{
 // operations-clock 周期结算入口:每秒一次,独立事务。返回本次终结的单数,
 // 供日志观察;没有过窗单时是一个廉价的空查询。
 pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
+    // 无活不写（item 273 v2 C 格）：先只读判有没有到期单，零活直接返回，
+    // 不进写事务。时钟每秒一轮，健康期 99% 的轮次都落空，跳过即消灭
+    // 每秒一次的空 BEGIN IMMEDIATE。有一秒内新到期的单由事务内复查兜住，
+    // 最坏晚一秒结算，与 tick 节拍同精度。
     let mut c=connection(&app.db)?;
-    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let at=Utc::now().to_rfc3339();
-    let before:usize=tx.query_row("SELECT COUNT(*) FROM browser_extension_jobs
+    let before:usize=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs
         WHERE intent_at IS NULL AND receipt IS NULL AND state IN ('queued','preparing')
         AND julianday(deadline)<=julianday(?1)",[&at],|r|r.get(0))?;
+    if before==0 {return Ok(0);}
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     settle_expired(&tx,&at)?;
     tx.commit()?;
     Ok(before)

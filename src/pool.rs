@@ -1,0 +1,204 @@
+// 2026-12-12 8774 根治批（item 273 方案 v2，站长批准动工）：连接池化层。
+//
+// 病灶（docs/issue.md）：原 connection() 每次调用新建物理连接，operations-clock
+// 每秒一轮、一轮最多 11 个 tick、每 tick 第一行开新连接+BEGIN IMMEDIATE，健康
+// 空闲期实测 215 次/分钟连接开闭。每次"最后连接关闭"触发 SQLite 全量
+// checkpoint+删 WAL，而读者永远钉着导致 checkpoint 走不完，WAL 生灭轮回叠加
+// 写锁 convoy 自激雪崩——health 都超时而锁文件空闲。
+//
+// 外部对照（附录二）：PocketBase 双池（读 CPUx2/写 1）、Rails 池默认 5、
+// SQLite 官方 9.3 节 checkpoint starvation 药方=持久化连接+手动 checkpoint。
+//
+// 设计：双池按 db 路径注册——读池 4、写池 1。写池=1 即序列化机制（PocketBase
+// 同型），取代被删除的 write_gate 全局信号量，消除"中间件持闸等连接/tick 持
+// 连接等闸"的跨层死锁形状。排队上限 r2d2 connection_timeout=5s，故障显式化。
+//
+// 写角色路由：时钟线程经 enter_write_role() 标记 thread-local，其线程内全部
+// connection() 走写池。HTTP worker 线程不复用（spawn_blocking 跨请求），因此
+// 不存在 TLS 串味。HTTP 写端点未迁移期间走读池，由 SQLite 锁+busy_timeout 串行，
+// 与写池化前行为等价，不劣化。
+use anyhow::{Context, Result};
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::Connection;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering as AtomicOrdering2;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+// 真实物理连接打开次数之外的对照观测：池化后 checkout 成功不应伴随物理开闭。
+// POOL_FALLBACKS 统计回退直连次数，正常生产应为 0。
+pub(crate) static POOL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+type Pool = r2d2::Pool<SqliteConnectionManager>;
+type Pooled = r2d2::PooledConnection<SqliteConnectionManager>;
+
+pub(crate) struct Pools {
+    read: Pool,
+    write: Pool,
+}
+
+fn registry() -> &'static Mutex<HashMap<PathBuf, Pools>> {
+    static REG: OnceLock<Mutex<HashMap<PathBuf, Pools>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static WRITE_ROLE: Cell<bool> = const { Cell::new(false) };
+}
+
+// 时钟线程入口调用一次。此后本线程所有 connection() 走写池。
+pub(crate) fn enter_write_role() {
+    WRITE_ROLE.with(|w| w.set(true));
+}
+
+fn write_role() -> bool {
+    WRITE_ROLE.with(|w| w.get())
+}
+
+fn build_pool(db: &Path, size: u32) -> Result<Pool> {
+    let manager = SqliteConnectionManager::file(db);
+    Pool::builder()
+        .max_size(size)
+        // 连接永生是 checkpoint starvation 药方的承重墙：空闲回收会把
+        // "最后连接关闭删 WAL"事件重新放出来，绝不设置 idle_timeout/max_lifetime。
+        .connection_timeout(Duration::from_secs(5))
+        .build(manager)
+        .with_context(|| format!("连接池初始化失败 {}", db.display()))
+}
+
+// 池化连接门脸：对调用方保持与 rusqlite::Connection 相同的使用形状，
+// Deref 直通，154 个调用点零改动。
+pub(crate) enum Conn {
+    Pooled(Pooled),
+    Direct(Connection),
+}
+
+impl Deref for Conn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Conn::Pooled(p) => p,
+            Conn::Direct(c) => c,
+        }
+    }
+}
+
+impl DerefMut for Conn {
+    fn deref_mut(&mut self) -> &mut Connection {
+        match self {
+            Conn::Pooled(p) => p,
+            Conn::Direct(c) => c,
+        }
+    }
+}
+
+// 从池取一条连接。写角色线程走写池（max 1），其余走读池（max 4）。
+// 取池失败（排队 5 秒超时等）回退直连并记日志——行为退化为池化前的
+// 新建连接，不因池化本身引入新故障域。
+pub(crate) fn connect(db: &Path) -> Result<Conn> {
+    let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
+    let as_writer = write_role();
+    let pooled = {
+        let mut reg = registry().lock().unwrap();
+        let pools = match reg.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let read = build_pool(db, 4)?;
+                let write = build_pool(db, 1)?;
+                eprintln!("[pool] init {} read=4 write=1", key.display());
+                e.insert(Pools { read, write })
+            }
+        };
+        let pool = if as_writer { &pools.write } else { &pools.read };
+        pool.get()
+    };
+    match pooled {
+        Ok(p) => Ok(Conn::Pooled(p)),
+        Err(err) => {
+            POOL_FALLBACKS.fetch_add(1, AtomicOrdering2::Relaxed);
+            eprintln!("[pool] checkout 失败回退直连 {}：{err:#}", db.display());
+            let c = Connection::open(db)?;
+            c.busy_timeout(Duration::from_secs(5))?;
+            Ok(Conn::Direct(c))
+        }
+    }
+}
+
+// checkpoint 纪律（B 格）：每分钟 PASSIVE 推线；连续饥饿（重置不可得）超过
+// 30 分钟升级 RESTART；WAL 超过 100MB 且持续饥饿 5 分钟以上才用 TRUNCATE 兜底。
+// 注：用 wal_checkpoint 而非 wal_checkpoint2——后者在实测的 SQLite
+// 构建中返回空行（2026-12-12 python 3.45.1 与本仓 bundled 实跑均空），
+// 而 PASSIVE 本来就不等待，v2 的"非阻塞变体"区分对本用途无意义。
+// wal_autocheckpoint 保持默认 1000 页——提交点被动 checkpoint 是免费推线力，
+// 不照抄 Litestream 的 =0（那是复制场景专用，附录二格4更正）。
+pub(crate) fn checkpoint_custodian(db: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    let mut starving_since: Option<std::time::Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let outcome = (|| -> Result<()> {
+            let conn = connect(&db)?;
+            let wal_path = wal_sidecar(&db);
+            let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            let (busy, log_frames, ckpt_frames) = {
+                let mut q = conn.prepare("PRAGMA wal_checkpoint(PASSIVE)")?;
+                let row = q.query_row([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                })?;
+                row
+            };
+            if busy == 0 && log_frames == ckpt_frames {
+                if starving_since.is_some() {
+                    eprintln!("[ckpt] 饥饿解除 wal={log_frames}");
+                }
+                starving_since = None;
+            } else {
+                let since = starving_since.get_or_insert_with(std::time::Instant::now);
+                let starving_min = since.elapsed().as_secs() / 60;
+                eprintln!(
+                    "[ckpt] passive busy={busy} wal={log_frames} ckpt={ckpt_frames} 饥饿{starving_min}分钟 wal_bytes={wal_len}"
+                );
+                if wal_len > 100 * 1024 * 1024 && starving_min >= 5 {
+                    let r3 = {
+                        let mut q3 = conn.prepare("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                        q3.query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(2)?)))
+                    };
+                    eprintln!("[ckpt] 兜底 TRUNCATE(>100MB) 结果 {r3:?}");
+                    if matches!(r3, Ok((0, _))) {
+                        starving_since = None;
+                        return Ok(());
+                    }
+                }
+                if starving_min >= 30 {
+                    // RESTART 只多等重置尾巴。官方警告其阻塞写者；此处饥饿已持续
+                    // 半小时，WAL 读放大代价高于一次可控的写者等待。
+                    let r2 = {
+                        let mut q2 = conn.prepare("PRAGMA wal_checkpoint(RESTART)")?;
+                        q2.query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(2)?)))
+                    };
+                    eprintln!("[ckpt] 升级 RESTART 结果 {r2:?}");
+                    if matches!(r2, Ok((0, _))) {
+                        starving_since = None;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = outcome {
+            eprintln!("[ckpt] custodian 异常：{err:#}");
+        }
+    }
+}
+
+fn wal_sidecar(db: &Path) -> PathBuf {
+    let mut s = db.as_os_str().to_os_string();
+    s.push("-wal");
+    PathBuf::from(s)
+}
