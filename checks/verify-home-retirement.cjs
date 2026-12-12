@@ -31,17 +31,24 @@ function check(name, cond, detail) {
   const loopBody = chromeSrc.slice(loopStart);
   check("S4 上报形状 viewport:1/roots 空数组/shadow 捎带",
     loopBody.includes('growthCall(day,"home_scan",{...core,viewport:1,roots:[],shadow})'));
-  check("S5 hydration 自救阶梯保留", loopBody.includes("selfHealReloads") &&
-    loopBody.includes("chrome.tabs.reload") && loopBody.includes("settleTicks>=20"));
-  check("S6 settling 状态机保留", loopBody.includes("growthSettling.has(result.status)") &&
-    loopBody.includes("job.settleTicks=0"));
+  check("S5 水合重试尝试制在场（站长 12-12 裁定：判死仅限重试用尽后）",
+    loopBody.includes("homeHydrationRefreshes") && loopBody.includes("chrome.tabs.reload") &&
+    loopBody.includes("hydration_retries_exhausted") && loopBody.includes("growthHomeDeathEvidence") &&
+    !loopBody.includes("selfHealReloads") && !loopBody.includes("selfHealRenavigated") &&
+    !loopBody.includes("settleTicks"));
+  check("S6 settling 状态机保留", loopBody.includes("growthSettling.has(result.status)"));
+  check("S6b 重试配置走服务端 parameters+fallback 常量",
+    chromeSrc.includes("hydration_grace_seconds") && chromeSrc.includes("hydration_retries") &&
+    chromeSrc.includes("hydration_load_cap_seconds") && chromeSrc.includes("growthHomeRetryConfig"));
   check("S7 scrollViewport 在 thread/profile 路径保留（退役按域 scoped）",
     (visibleSrc.match(/scrollViewport\(/g) || []).length >= 3);
 }
 
 // ---------- 行为层：提取真实 growthHome ----------
 function extract(src, name) {
-  const start = src.indexOf("async function " + name);
+  const candidates = ["async function " + name + "(", "function " + name + "("];
+  const starts = candidates.map(c => src.indexOf(c)).filter(x => x >= 0);
+  const start = starts.length ? Math.min(...starts) : -1;
   if (start < 0) throw new Error("missing " + name);
   let depth = 0, i = src.indexOf("{", start);
   for (; i < src.length; i++) {
@@ -51,16 +58,26 @@ function extract(src, name) {
   return src.slice(start, i + 1);
 }
 const homeFn = extract(chromeSrc, "growthHome");
+const deathFn = extract(chromeSrc, "growthHomeDeathEvidence");
+const defaultsIdx = chromeSrc.indexOf("const growthHomeHydrationDefaults");
+const defaultsDecl = chromeSrc.slice(defaultsIdx, chromeSrc.indexOf("\n", defaultsIdx) + 1);
+const retryCfgFn = extract(chromeSrc, "growthHomeRetryConfig");
 
 function makeHarnessWorld(opts) {
   const probeScript = opts.probeScript || [];
-  const calls = { probe: [], scan: [], finish: [], check: [], reloads: 0, session: {} };
+  const calls = { probe: [], scan: [], finish: [], check: [], reloads: 0, session: {}, trace: [] };
+  // 虚拟时钟：重试超时（默认 30s 宽限/45s 加载帽）不可能用真实时间驱动。
+  // waiting(ms) 按请求时长推进虚拟钟，真实只睡 2ms——一次尝试（约 40 tick）
+  // 在亚秒级真实时间里走完全部 30s 宽限，timeout 场景可实测。
+  let virtualNow = opts.virtualStart !== undefined ? opts.virtualStart : Date.now();
+  class VDate extends Date {
+    constructor(...a) { super(...(a.length ? a : [virtualNow])); }
+    static now() { return virtualNow; }
+  }
   const sandbox = {
-    console, Date, JSON, Object, Array, Map, Set, Promise, Number, Math,
+    console, Date: VDate, JSON, Object, Array, Map, Set, Promise, Number, Math,
     reloading: false,
-    // 必须真实耗时:重新导航会把期限放满+43s,零耗时等待在 deadline 前会把微任务
-    // 循环打到内存耗尽(真实浏览器里 waiting 是 400ms 实体等待,不存在该问题)。
-    waiting: () => new Promise(r => setTimeout(r, 5)),
+    waiting: (ms = 400) => { virtualNow += ms; return new Promise(r => setTimeout(r, 2)); },
     growthStops: new Set(["login", "challenge", "forbidden", "rate_limit"]),
     growthSettling: new Set(["loading", "account_unconfirmed", "page_unconfirmed",
       "profile_unconfirmed", "uid_unconfirmed", "thread_unconfirmed", "latest_sort_unconfirmed"]),
@@ -71,12 +88,13 @@ function makeHarnessWorld(opts) {
     rememberGrowthStop: (job, reason) => ({ reason }),
     growthRequestIssues: () => [],
     growthCleanup: async () => { },
-    recordHomeOpening: () => { },
     growthTab: async (job, root) => { root.tab = 1; return null; },
+    recordHomeOpening: (job, stage) => { calls.trace.push(stage); },
     drainGrowthHomeShadow: async () => opts.shadow === undefined ? { batches: [{ entries_total: 37 }], template: null } : opts.shadow,
     growthProbe: async (job, root, args, sortStep) => {
       calls.probe.push({ mode: args.mode, sortStep });
-      const next = probeScript.length ? probeScript.shift() : (opts.probeIdle || "loading");
+      const next = probeScript.length ? probeScript.shift() :
+        (opts.probeFn ? opts.probeFn(calls) : (opts.probeIdle || "loading"));
       return typeof next === "string" ? { status: next, document: "doc1", seenUrl: "https://x.com/home", selected_feed: "for_you" } : next;
     },
     growthCall: async (day, kind, payload) => {
@@ -84,7 +102,10 @@ function makeHarnessWorld(opts) {
         status: "home_claimed", run: opts.run || 5, batch: opts.batch || 1,
         source_url: "https://x.com/home", account: "@ymtuanlive", lease: "a".repeat(48),
       };
-      if (kind === "home_check") { calls.check.push(payload); return { receipt: { viewports: opts.viewports || 0 } }; }
+      if (kind === "home_check") {
+        calls.check.push(payload);
+        return { receipt: { viewports: opts.viewports || 0, parameters: opts.parameters || {} } };
+      }
       if (kind === "home_scan") { calls.scan.push(JSON.parse(JSON.stringify(payload))); return { viewports: 1, matching_sources: 0 }; }
       if (kind === "home_finish") { calls.finish.push(payload.reason); return { status: "stopped" }; }
       throw new Error("unexpected growthCall " + kind);
@@ -93,21 +114,33 @@ function makeHarnessWorld(opts) {
       windows: { async getLastFocused() { return { type: "normal", id: 7, incognito: false }; } },
       tabs: {
         async reload() { calls.reloads++; },
-        async get() { return { id: 1, windowId: 7, incognito: false, url: "https://x.com/home", status: "complete" }; },
+        async get() {
+          return { id: 1, windowId: 7, incognito: false, url: "https://x.com/home",
+            status: opts.tabStatus || "complete" };
+        },
         async update(tabId, props) { calls.renavigations = (calls.renavigations || 0) + 1; calls.lastRenavigateUrl = props && props.url; },
+      },
+      scripting: {
+        async executeScript() {
+          calls.evidenceReads = (calls.evidenceReads || 0) + 1;
+          return [{ frameId: 0, documentId: "doc1",
+            result: opts.deathEvidence === undefined ?
+              { text: "页面可见文本样本", articles: 0, readyState: "complete", url: "https://x.com/home" } :
+              opts.deathEvidence }];
+        },
       },
       storage: { session: { async set(obj) { Object.assign(calls.session, obj); } } },
     },
   };
   vm.createContext(sandbox);
-  vm.runInContext(homeFn, sandbox, { filename: "growthHome-extract.js" });
+  vm.runInContext(defaultsDecl + "\n" + retryCfgFn + "\n" + deathFn + "\n" + homeFn, sandbox, { filename: "growthHome-extract.js" });
   return { sandbox, calls, growthHome: vm.runInContext("growthHome", sandbox) };
 }
 
 function mkJob(overrides = {}) {
   return Object.assign({
     root: { url: "https://x.com/home", tab: 1 }, readers: {}, windowId: 7, readerWindow: true,
-    lease: "a".repeat(48), deadline: Date.now() + 5000, openingAt: Date.now(), openingTrace: [],
+    lease: "a".repeat(48), deadline: Date.now() + 300000, openingAt: Date.now(), openingTrace: [],
     homeDocumentProtocol: 1, readerKey: "k", requestPacing: {}, pacingTrace: [],
   }, overrides);
 }
@@ -134,30 +167,35 @@ function mkJob(overrides = {}) {
     check("H2 续办批零 scan", w.calls.scan.length === 0);
     check("H2 续办批收口 observation_window_elapsed", w.calls.finish[0] === "observation_window_elapsed");
   }
-  // H3: 持续 loading+自救耗尽——按技术死亡落账，零上报
+  // H3: 持续 loading、重试 3 次全部用尽——判死落账 loading+证据读取+迹线留痕，零上报。
   {
     const w = makeHarnessWorld({ probeScript: [], probeIdle: "loading" });
-    const job = mkJob({ settleTicks: 19, selfHealReloads: 2, deadline: Date.now() + 60 });
-    await w.growthHome("2026-12-10", 5, 1, job);
-    check("H3 技术死亡零上报", w.calls.scan.length === 0);
-    check("H3 技术死亡落账 loading", w.calls.finish[0] === "loading", JSON.stringify(w.calls.finish));
-    check("H3 自救耗尽后不再 reload", w.calls.reloads === 0, "reloads=" + w.calls.reloads);
+    await w.growthHome("2026-12-10", 5, 1, mkJob());
+    check("H3 判死零上报", w.calls.scan.length === 0);
+    check("H3 判死落账 loading", w.calls.finish[0] === "loading", JSON.stringify(w.calls.finish));
+    check("H3 刷新恰好 3 次（retries 用尽）", w.calls.reloads === 3, "reloads=" + w.calls.reloads);
+    check("H3 证据读取至少一次", (w.calls.evidenceReads || 0) >= 1, "evidenceReads=" + w.calls.evidenceReads);
+    check("H3 hydration_refresh 迹线 3 条", w.calls.trace.filter(t => t === "hydration_refresh").length === 3,
+      JSON.stringify(w.calls.trace));
+    check("H3 retries_exhausted 迹线一条", w.calls.trace.includes("hydration_retries_exhausted"));
   }
-  // H4: hydration 失效自救阶梯——settleTicks 到阈值 reload 一次，救回后正常收口
+  // H4: 站长验收格——首次加载水合失败，自动刷新后救回出帖，批次正常收口而非阵亡。
   {
-    const w = makeHarnessWorld({ probeScript: ["loading", "home"] });
-    const job = mkJob({ settleTicks: 19, deadline: Date.now() + 3000 });
-    await w.growthHome("2026-12-10", 5, 1, job);
-    check("H4 自救 reload 恰好一次", w.calls.reloads === 1, "reloads=" + w.calls.reloads);
-    check("H4 救回后正常单次上报", w.calls.scan.length === 1);
-    check("H4 救回后收口 observation_window_elapsed", w.calls.finish[0] === "observation_window_elapsed");
+    const w = makeHarnessWorld({
+      probeFn: calls => calls.reloads >= 1 ? "home" : "loading",
+    });
+    await w.growthHome("2026-12-10", 5, 1, mkJob());
+    check("H4 首次失败后自动刷新恰好一次", w.calls.reloads === 1, "reloads=" + w.calls.reloads);
+    check("H4 救回后正常单次上报", w.calls.scan.length === 1, "scan=" + w.calls.scan.length);
+    check("H4 救回收口 observation_window_elapsed", w.calls.finish[0] === "observation_window_elapsed");
+    check("H4 救回路径无判死迹线", !w.calls.trace.includes("hydration_retries_exhausted"));
   }
-  // H5: forbidden 停点直通落账，零上报零滚动
+  // H5: forbidden 停点直通落账，零上报零刷新
   {
     const w = makeHarnessWorld({ probeScript: ["forbidden"] });
     await w.growthHome("2026-12-10", 5, 1, mkJob());
     check("H5 forbidden 直通", w.calls.finish[0] === "forbidden", JSON.stringify(w.calls.finish));
-    check("H5 零上报", w.calls.scan.length === 0);
+    check("H5 零上报零刷新", w.calls.scan.length === 0 && w.calls.reloads === 0);
   }
   // H6: 非 settling 异常页——wrong_page 落账
   {
@@ -166,25 +204,39 @@ function mkJob(overrides = {}) {
     check("H6 wrong_page 落账", w.calls.finish[0] === "wrong_page", JSON.stringify(w.calls.finish));
     check("H6 零上报", w.calls.scan.length === 0);
   }
-  // H7: 站长 12-12 死命令——两次 reload 耗尽后必须强制重新导航 x.com/home 一次再判死，
-  //     而不是直接期限死账。selfHealReloads=2 起始+持续 loading：第一格触发重新导航。
+  // H7: account_unconfirmed 同受刷新重试保护——账号确认失败不许一次探测判死。
   {
-    const w = makeHarnessWorld({ probeScript: [], probeIdle: "loading" });
-    const job = mkJob({ settleTicks: 19, selfHealReloads: 2, deadline: Date.now() + 60 });
-    await w.growthHome("2026-12-10", 5, 1, job);
-    check("H7 重新导航恰好一次", w.calls.renavigations === 1, "renav=" + w.calls.renavigations);
-    check("H7 重新导航目标是 x.com/home", w.calls.lastRenavigateUrl === "https://x.com/home",
-      String(w.calls.lastRenavigateUrl));
-    check("H7 重新导航后技术死亡落账 loading", w.calls.finish[0] === "loading", JSON.stringify(w.calls.finish));
+    const w = makeHarnessWorld({ probeScript: [], probeIdle: "account_unconfirmed" });
+    await w.growthHome("2026-12-10", 5, 1, mkJob());
+    check("H7 account_unconfirmed 刷新 3 次后才判死", w.calls.reloads === 3, "reloads=" + w.calls.reloads);
+    check("H7 判死落账 account_unconfirmed", w.calls.finish[0] === "account_unconfirmed",
+      JSON.stringify(w.calls.finish));
     check("H7 零上报", w.calls.scan.length === 0);
   }
-  // H8: 重新导航救回——导航后 probe 转 home，批次正常单次上报收口，不再死账。
+  // H8: 服务端 parameters 可配置生效——retries=1 时只刷一次即判死。
   {
-    const w = makeHarnessWorld({ probeScript: ["loading", "home"], probeIdle: "loading" });
-    const job = mkJob({ settleTicks: 19, selfHealReloads: 2, deadline: Date.now() + 3000 });
+    const w = makeHarnessWorld({ probeScript: [], probeIdle: "loading",
+      parameters: { hydration_retries: 1 } });
+    await w.growthHome("2026-12-10", 5, 1, mkJob());
+    check("H8 retries=1 配置生效刷新恰好一次", w.calls.reloads === 1, "reloads=" + w.calls.reloads);
+    check("H8 判死落账 loading", w.calls.finish[0] === "loading");
+  }
+  // H9: 服务端宽限可配置生效——grace 1s 时第一次超时远早于 30s 默认（虚拟钟断言）。
+  {
+    const w = makeHarnessWorld({ probeScript: [], probeIdle: "loading",
+      parameters: { hydration_grace_seconds: 1, hydration_retries: 1 } });
+    const job = mkJob();
     await w.growthHome("2026-12-10", 5, 1, job);
-    check("H8 重新导航后救回上报一次", w.calls.scan.length === 1, "scan=" + w.calls.scan.length);
-    check("H8 收口 observation_window_elapsed", w.calls.finish[0] === "observation_window_elapsed");
+    check("H9 grace=1s 配置生效判死", w.calls.finish[0] === "loading");
+    check("H9 刷新一次（retries=1）", w.calls.reloads === 1, "reloads=" + w.calls.reloads);
+  }
+  // H10: 页面停在 loading 不 complete——走 load_cap 而不是 grace，也会刷新重试。
+  {
+    const w = makeHarnessWorld({ probeScript: [], probeIdle: "loading", tabStatus: "loading",
+      parameters: { hydration_retries: 1 } });
+    await w.growthHome("2026-12-10", 5, 1, mkJob());
+    check("H10 不 complete 也刷新重试（load_cap 兜底）", w.calls.reloads === 1, "reloads=" + w.calls.reloads);
+    check("H10 判死落账 loading", w.calls.finish[0] === "loading", JSON.stringify(w.calls.finish));
   }
 
   // ---------- 视觉层：真实 chromeGrowthVisible + 最小 DOM 替身 ----------

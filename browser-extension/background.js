@@ -5,6 +5,8 @@ importScripts("upload-bind.js");
 importScripts("x-post-metrics-transport.js");
 importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
+importScripts("x-read-scan.js");
+importScripts("x-read-transport.js");
 const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
@@ -88,7 +90,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "lanegeomfix-20261211T221800Z-r29";
+const BUILD_ID = "hydrationretry-20261212T100800Z-r32";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -3481,6 +3483,7 @@ const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabL
     finally{jobs.delete(id);}
   }});
 const biliTransport = YangmaoBiliTransport.create({engine,pairingToken,reloading:()=>reloading});
+const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
 chrome.alarms.create(POLL,{periodInMinutes:0.5});
 void reportTelemetry();
 chrome.alarms.onAlarm.addListener(alarm=>{
@@ -3491,6 +3494,7 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void listTransport.poll().catch(()=>{});
   void articleTransport.poll().catch(()=>{});
   void biliTransport.poll().catch(()=>{});
+  void readScanTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});

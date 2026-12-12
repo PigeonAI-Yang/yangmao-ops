@@ -56,7 +56,21 @@ pub(crate) struct Follow {
     pub publish_hold_after_seconds: i64,
     #[serde(default = "default_technical_retry_max_seconds")]
     pub technical_retry_max_seconds: i64,
+    // 首页批次水合重试（站长 2026-12-12 升级裁定，CEO msg_a4e56cb572bb）：
+    // 渲染不出来就刷新页面重试，判死只允许出现在重试用尽之后。
+    // grace=页面 load complete 后给水合的宽限；load_cap=complete 迟迟不到的
+    // 加载帽（慢加载 19-20s 实证下必须覆盖）；retries=刷新重试次数。
+    #[serde(default = "default_hydration_grace_seconds")]
+    pub hydration_grace_seconds: i64,
+    #[serde(default = "default_hydration_retries")]
+    pub hydration_retries: i64,
+    #[serde(default = "default_hydration_load_cap_seconds")]
+    pub hydration_load_cap_seconds: i64,
 }
+
+fn default_hydration_grace_seconds() -> i64 { 30 }
+fn default_hydration_retries() -> i64 { 3 }
+fn default_hydration_load_cap_seconds() -> i64 { 45 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +120,9 @@ impl Default for Follow {
             publish_hold_before_seconds: default_publish_hold_before_seconds(),
             publish_hold_after_seconds: default_publish_hold_after_seconds(),
             technical_retry_max_seconds: default_technical_retry_max_seconds(),
+            hydration_grace_seconds: default_hydration_grace_seconds(),
+            hydration_retries: default_hydration_retries(),
+            hydration_load_cap_seconds: default_hydration_load_cap_seconds(),
         }
     }
 }
@@ -125,7 +142,9 @@ impl Follow {
             "request_min_interval_seconds":[1,60],"request_jitter_max_seconds":[0,60],
             "profile_min_gap_seconds":[1,120],"hourly_x_request_budget":[1,300],
             "publish_hold_before_seconds":[0,3600],"publish_hold_after_seconds":[0,3600],
-            "technical_retry_max_seconds":[60,Self::MAX_WAIT_SECONDS]})
+            "technical_retry_max_seconds":[60,Self::MAX_WAIT_SECONDS],
+            "hydration_grace_seconds":[5,300],"hydration_retries":[0,10],
+            "hydration_load_cap_seconds":[15,600]})
     }
 
     fn valid(&self) -> bool {
@@ -142,6 +161,9 @@ impl Follow {
             && (0..=3600).contains(&self.publish_hold_before_seconds)
             && (0..=3600).contains(&self.publish_hold_after_seconds)
             && (60..=Self::MAX_WAIT_SECONDS).contains(&self.technical_retry_max_seconds)
+            && (5..=300).contains(&self.hydration_grace_seconds)
+            && (0..=10).contains(&self.hydration_retries)
+            && (15..=600).contains(&self.hydration_load_cap_seconds)
     }
 
     pub(crate) fn valid_recorded_wait(seconds: i64) -> bool {
