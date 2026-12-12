@@ -70,11 +70,21 @@ fn event(tx:&Connection,kind:&str,detail:&Value)->anyhow::Result<()>{
 // 拒授事件去重（CTO msg_a307de0d7745 机械规格）：同一 (reason,shift,business_day)
 // 三元组在日级别只落一行——tick 高频无害，事件落账必须有转移语义不是心跳语义。
 // 实现=以 detail 全等匹配当日已落行；原因状态翻转（detail 变化）天然放行为新行。
+// 拒授事件去重按「业务日三元组」落键而非 UTC 日历日——12-12 事故实证：
+// substr(at,1,10) 是 UTC 日期，与北京时间 00:00-08:00 业务日错位，导致去重
+// 键每 tick 失配、事件表每秒一行的假阴性。实现=把业务日并入 detail（值已
+// 在者不改写），键全等匹配 detail 本身，三元组天然随 day 字段迭代。
 fn event_once_daily(tx:&Connection,kind:&str,detail:&Value,day:&str)->anyhow::Result<()>{
+    let mut keyed=detail.clone();
+    if let Some(obj)=keyed.as_object_mut(){
+        if !obj.contains_key("day"){
+            obj.insert("day".into(),serde_json::Value::String(day.into()));
+        }
+    }
     let already:bool=tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM x_list_shadow_events WHERE kind=?1 AND detail=?2 AND substr(at,1,10)=?3)",
-        params![kind,detail.to_string(),day],|r|r.get(0)).unwrap_or(false);
-    if !already{event(tx,kind,detail)?}
+        "SELECT EXISTS(SELECT 1 FROM x_list_shadow_events WHERE kind=?1 AND detail=?2)",
+        params![kind,keyed.to_string()],|r|r.get(0)).unwrap_or(false);
+    if !already{event(tx,kind,&keyed)?}
     Ok(())
 }
 
@@ -97,13 +107,48 @@ fn record_account_hold(tx:&Connection,day:&str,job:i64,reason:&str,at:&str)->any
     Ok(())
 }
 
+// 租约最长寿命：领取后 60 分钟无交件即判孤儿租约到期。上限依据——影子单
+// 采集窗口 24h 翻页在实测中最久约十分钟级，可见性等待与间隔闸有独立计
+// 时，60 分钟数倍于一切合法在办形状；超过即意味着执行帧死亡（SW 重启、
+// 浏览器崩溃），租约里已没有任何活物。
+const CLAIM_LEASE_SECONDS:i64=60*60;
+
 fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
+    // 孤儿租约回收（CTO msg_4d6b6448616c 派单形状）：领取死亡后无善终的
+    // claimed/capturing 单若只靠 deadline 结算，会把串行闸卡死数小时——
+    // job3（2026-12-12 实证）领取后执行机死、deadline 在 13.5 小时后，
+    // busy 闸整晚拒领后续单。租约过期即结算，状态转移必落事件。
+    // 截止时间在 Rust 侧算：SQLite 修饰符不支持 "-3600 seconds" 复合写法，
+    // 参数化复合修饰符会让 julianday 返回 NULL，孤儿查询永远匹配零行。
+    let cutoff=(chrono::DateTime::parse_from_rfc3339(at)?-chrono::Duration::seconds(CLAIM_LEASE_SECONDS)).to_rfc3339();
+    let mut orphan_st=tx.prepare("SELECT id,state,lease,claimed_at,visibility_wait FROM x_list_shadow_jobs
+        WHERE state IN ('claimed','capturing') AND claimed_at IS NOT NULL
+        AND julianday(claimed_at)<=julianday(?1)")?;
+    let orphans=orphan_st.query_map(params![cutoff],
+        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
+            r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut settled=0;
+    for (id,state,lease,claimed,wait) in orphans{
+        let wait=wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
+        let receipt=json!({"outcome":"interrupted","reason":"claim_orphaned_no_receipt",
+            "visibility_wait":wait,"settled_at":at,"claimed_at":claimed,
+            "lease_evidence":lease.map(|s|format!("{s:.8}")),
+            "note":"租约到期无交件：执行帧死亡（SW 重启/实例中断）后无善终，按孤儿租约回收结案；对照缺口如实记账，不重授"});
+        let n=tx.execute("UPDATE x_list_shadow_jobs SET state='undelivered',receipt=?2,finished_at=?3
+            WHERE id=?1 AND state IN ('claimed','capturing')",
+            params![id,receipt.to_string(),at])?;
+        settled+=n;
+        if n>0{
+            event(tx,"lease_reclaimed",&json!({"job_id":id,"prior_state":state,
+                "reason":"claim_orphaned_no_receipt"}))?;
+        }
+    }
     let mut st=tx.prepare("SELECT id,state,lease,claimed_at,visibility_wait FROM x_list_shadow_jobs
         WHERE state IN ('queued','claimed','capturing') AND julianday(deadline)<=julianday(?1)")?;
     let rows=st.query_map([at],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
         r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut settled=0;
     for (id,state,lease,claimed,wait) in rows{
         let wait=wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
         let reason=if state=="queued"{"window_closed_before_claim"}
@@ -117,6 +162,8 @@ fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
             WHERE id=?1 AND state IN ('queued','claimed','capturing')",
             params![id,receipt.to_string(),at])?;
     }
+    // 返回值为两段结算的合计（孤儿租约回收+到期结算），此前内层
+    // `let mut settled=0` 遮蔽孤儿段计数导致返回值漏算孤儿结案。
     Ok(settled as u64)
 }
 
@@ -187,61 +234,77 @@ const SHIFTS:[ShiftSpec;3]=[
 // next/claim 的串行条件自然排序，绝不并发。每一次授与跳都留事件。
 pub(crate) fn tick(app:&App)->anyhow::Result<()>{
     let mut c=crate::connection(&app.db)?;
-    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
-    settle_expired(&tx,&at)?;
-    if !config_enabled(&tx)?{tx.commit()?;return Ok(());}
-    if !crate::task_admin::dispatch_enabled(&tx,"x-intake")?{
+    // 两阶段结构（2026-12-12 写锁风暴修复）：写锁持窗内只允许毫秒级 SQL。
+    // 文件系统扫描（shadow_ledger 读 raw-shadow 目录逐文件解析，j: 盘饱和时
+    // 单遍可达数秒）必须在事务外完成——8774 急诊实证：tick 把慢盘 IO 夹在
+    // BEGIN IMMEDIATE 与 COMMIT 之间，写锁被长时间占用，全部服务端写者堵成
+    // busy_timeout 队列，API 端点批量 500。阶段一只读预计算，阶段二短事务落账。
+    struct Cand{shift:&'static str,list_id:String,packet:Value,start:String,end:String,deadline:String,due:String}
+    let mut cands:Vec<Cand>=Vec::new();
+    let mut skip_events:Vec<(String,String)>=Vec::new(); // (detail_json, business_day)
+    let gated_out=config_enabled(&c)?&&crate::task_admin::dispatch_enabled(&c,"x-intake")?
+        &&lane_hold(&c,&at)?.is_none();
+    if config_enabled(&c)?&&!crate::task_admin::dispatch_enabled(&c,"x-intake")?{
         let day0=business_day(&now);
-        event_once_daily(&tx,"grant_skipped",&json!({"reason":"x-intake channel disabled"}),&day0)?;
-        tx.commit()?;return Ok(());
+        skip_events.push((json!({"reason":"x-intake channel disabled"}).to_string(),day0));
     }
-    if lane_hold(&tx,&at)?.is_some(){tx.commit()?;return Ok(());}
-    let day=business_day(&now);
-    let date=chrono::NaiveDate::parse_from_str(&day,"%Y-%m-%d")?;
-    let closeout=closeout_confirmed(&tx,&day)?;
-    for spec in SHIFTS.iter(){
-        let t=config_get(&tx,spec.hour_key)?.unwrap_or_else(||spec.default_time.into());
-        let depth=config_get(&tx,"light_depth_hours")?.and_then(|v|v.parse::<i64>().ok()).unwrap_or(LIGHT_DEPTH_HOURS);
-        let shift_dt=chrono::NaiveTime::parse_from_str(&t,"%H:%M").ok()
-            .and_then(|time|date.and_time(time).and_local_timezone(beijing()).single());
-        let Some(shift_dt)=shift_dt else{continue};
-        let shift_utc=shift_dt.with_timezone(&chrono::Utc);
-        if now<shift_utc{continue}
-        // 业务窗口门：晨班覆盖件在收口确认后不再授（业务窗口对写班已关）。
-        if spec.name=="morning"&&closeout{
-            event_once_daily(&tx,"grant_skipped",&json!({"shift":"morning","day":day,"reason":"business_window_closed_closeout_confirmed"}),&day)?;
-            continue
-        }
-        let end=shift_dt.to_rfc3339();
-        let deadline_dt=shift_utc+chrono::Duration::hours(24);
-        if now>=deadline_dt{continue}
-        for list in QUEUE.iter().filter(|s|s.1=="x").take(spec.lists){
-            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_list_shadow_jobs WHERE day=?1 AND list_id=?2 AND shift=?3)",
-                params![day,list.0,spec.name],|r|r.get(0))?;
-            if exists{continue}
-            let (start,receipt)=if spec.name=="morning"{
-                let (proven,receipt)=shadow_ledger(app,&day,list.0)?;
-                // 无证明时的回退深度如实偏离权威车道：权威负供给责任，断供时
-                // 回补 7 天是业务义务；影子只进对照不进消费，回补 7 天买不到
-                // 任何对照价值，反而独占串行执行机数小时挤掉权威单。影子无证明
-                // 时回退 24h——与权威连续供单后的常态晨窗同量级，对照可对齐。
-                (proven.unwrap_or_else(||(shift_dt-chrono::Duration::hours(24)).to_rfc3339()),receipt)
-            }else{
-                let start_dt=shift_dt-chrono::Duration::hours(if depth>0{depth}else{LIGHT_DEPTH_HOURS});
-                (start_dt.to_rfc3339(),None)
-            };
-            let mut packet=intake_packet(&day,list,&start,&end,receipt.as_deref());
-            packet["window"]["shift"]=json!(spec.name);
-            let deadline=deadline_dt.to_rfc3339();
-            let due=now.to_rfc3339();
-            let changed=tx.execute("INSERT OR IGNORE INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline)
-                VALUES(?1,?2,?3,'server-clock',?4,'queued',?5,?6,?7)",
-                params![day,list.0,spec.name,packet.to_string(),at,due,deadline])?;
-            if changed==1{
-                event(&tx,"granted",&json!({"job_id":tx.last_insert_rowid(),"list_id":list.0,
-                    "shift":spec.name,"day":day,"start":start,"end":end,"due_at":due}))?;
+    if gated_out{
+        let day=business_day(&now);
+        let date=chrono::NaiveDate::parse_from_str(&day,"%Y-%m-%d")?;
+        let closeout=closeout_confirmed(&c,&day)?;
+        for spec in SHIFTS.iter(){
+            let t=config_get(&c,spec.hour_key)?.unwrap_or_else(||spec.default_time.into());
+            let depth=config_get(&c,"light_depth_hours")?.and_then(|v|v.parse::<i64>().ok()).unwrap_or(LIGHT_DEPTH_HOURS);
+            let shift_dt=chrono::NaiveTime::parse_from_str(&t,"%H:%M").ok()
+                .and_then(|time|date.and_time(time).and_local_timezone(beijing()).single());
+            let Some(shift_dt)=shift_dt else{continue};
+            let shift_utc=shift_dt.with_timezone(&chrono::Utc);
+            if now<shift_utc{continue}
+            // 业务窗口门：晨班覆盖件在收口确认后不再授（业务窗口对写班已关）。
+            if spec.name=="morning"&&closeout{
+                skip_events.push((json!({"shift":"morning","day":day,"reason":"business_window_closed_closeout_confirmed"}).to_string(),day.clone()));
+                continue
             }
+            let end=shift_dt.to_rfc3339();
+            let deadline_dt=shift_utc+chrono::Duration::hours(24);
+            if now>=deadline_dt{continue}
+            for list in QUEUE.iter().filter(|s|s.1=="x").take(spec.lists){
+                let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM x_list_shadow_jobs WHERE day=?1 AND list_id=?2 AND shift=?3)",
+                    params![day,list.0,spec.name],|r|r.get(0))?;
+                if exists{continue}
+                let (start,receipt)=if spec.name=="morning"{
+                    let (proven,receipt)=shadow_ledger(app,&day,list.0)?;
+                    // 无证明时的回退深度如实偏离权威车道：权威负供给责任，断供时
+                    // 回补 7 天是业务义务；影子只进对照不进消费，回补 7 天买不到
+                    // 任何对照价值，反而独占串行执行机数小时挤掉权威单。影子无证明
+                    // 时回退 24h——与权威连续供单后的常态晨窗同量级，对照可对齐。
+                    (proven.unwrap_or_else(||(shift_dt-chrono::Duration::hours(24)).to_rfc3339()),receipt)
+                }else{
+                    let start_dt=shift_dt-chrono::Duration::hours(if depth>0{depth}else{LIGHT_DEPTH_HOURS});
+                    (start_dt.to_rfc3339(),None)
+                };
+                let mut packet=intake_packet(&day,list,&start,&end,receipt.as_deref());
+                packet["window"]["shift"]=json!(spec.name);
+                cands.push(Cand{shift:spec.name,list_id:list.0.to_string(),packet,
+                    start,end:end.clone(),deadline:deadline_dt.to_rfc3339(),due:now.to_rfc3339()});
+            }
+        }
+    }
+    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    settle_expired(&tx,&at)?;
+    for (detail,biz_day) in &skip_events{
+        let v:Value=serde_json::from_str(detail).unwrap_or_else(|_|json!({"reason":"unknown"}));
+        event_once_daily(&tx,"grant_skipped",&v,biz_day)?;
+    }
+    for cand in &cands{
+        let day=business_day(&now);
+        let changed=tx.execute("INSERT OR IGNORE INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline)
+            VALUES(?1,?2,?3,'server-clock',?4,'queued',?5,?6,?7)",
+            params![day,cand.list_id,cand.shift,cand.packet.to_string(),at,cand.due,cand.deadline])?;
+        if changed==1{
+            event(&tx,"granted",&json!({"job_id":tx.last_insert_rowid(),"list_id":cand.list_id,
+                "shift":cand.shift,"day":day,"start":cand.start,"end":cand.end,"due_at":cand.due}))?;
         }
     }
     tx.commit()?;
@@ -555,5 +618,66 @@ mod tests{
         assert!(names.contains(&"x_list_shadow_lane".to_string()));
         assert!(names.contains(&"x_list_shadow_config".to_string()));
         assert!(names.iter().all(|n|n.starts_with("x_list_shadow")),"影子表族必须全部带 shadow 前缀");
+    }
+    #[test]
+    fn grant_skipped_dedup_uses_business_day_triple(){
+        // 12-12 事故回归：UTC 日期与北京时间业务日在 00:00-08:00 错位，
+        // 去重键必须跟随三元组里的业务日而不是 at 的 UTC 日历日。
+        let c=rusqlite::Connection::open_in_memory().unwrap();
+        super::shadow_schema(&c).unwrap();
+        let detail=serde_json::json!({"shift":"morning","day":"2026-12-12","reason":"business_window_closed_closeout_confirmed"});
+        for _ in 0..5{
+            super::event_once_daily(&c,"grant_skipped",&detail,"2026-12-12").unwrap();
+        }
+        let count:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events WHERE kind='grant_skipped'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,1,"同一 (reason,shift,business_day) 三元组只落一行，重复 tick 不得刷行");
+        // 状态翻转（原因变化）必须放行为新行
+        let flipped=serde_json::json!({"shift":"morning","day":"2026-12-12","reason":"x-intake channel disabled"});
+        super::event_once_daily(&c,"grant_skipped",&flipped,"2026-12-12").unwrap();
+        let count:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events WHERE kind='grant_skipped'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,2,"原因翻转必须允许新行");
+        // 业务日迭代必须放行为新行（昨日的闸不能压住今天的）
+        let next_day=serde_json::json!({"shift":"morning","day":"2026-12-13","reason":"business_window_closed_closeout_confirmed"});
+        super::event_once_daily(&c,"grant_skipped",&next_day,"2026-12-13").unwrap();
+        let count:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events WHERE kind='grant_skipped'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,3,"业务日翻转必须允许新行");
+    }
+    #[test]
+    fn orphaned_claim_reclaimed_after_lease_ttl(){
+        // job3 事故回归：领取死亡无善终的单必须在租约寿命到期后结算，
+        // 不得等到 deadline 卡死串行闸数小时。
+        let c=rusqlite::Connection::open_in_memory().unwrap();
+        super::shadow_schema(&c).unwrap();
+        c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline,claimed_at,lease)
+            VALUES('2026-12-12','l1','midday','server-clock','{}','claimed','2026-12-11T21:30:00+00:00','2026-12-11T21:30:00+00:00','2026-12-13T12:30:00+00:00','2026-12-11T22:42:09+00:00','abc')",[]).unwrap();
+        // 领取后 30 分钟：仍在租约寿命内，不得结算
+        let n=super::settle_expired(&c,"2026-12-11T23:12:00+00:00").unwrap();
+        assert_eq!(n,0);
+        let state:String=c.query_row("SELECT state FROM x_list_shadow_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(state,"claimed");
+        // 领取后 61 分钟：租约到期，结算为 undelivered+interrupted
+        let n=super::settle_expired(&c,"2026-12-11T23:43:10+00:00").unwrap();
+        assert_eq!(n,1);
+        let (state,receipt):(String,String)=c.query_row("SELECT state,receipt FROM x_list_shadow_jobs WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state,"undelivered");
+        assert!(receipt.contains("claim_orphaned_no_receipt"),"孤儿租约结案必须带中断原因: {receipt}");
+        assert!(receipt.contains("interrupted"));
+        let events:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events WHERE kind='lease_reclaimed'",[],|r|r.get(0)).unwrap();
+        assert_eq!(events,1,"孤儿结算必须落事件");
+        // 二次调用幂等：已结算不再重复
+        let n=super::settle_expired(&c,"2026-12-11T23:44:00+00:00").unwrap();
+        assert_eq!(n,0);
+    }
+    #[test]
+    fn fresh_claim_not_reclaimed(){
+        // 在办单（capturing 且领取未满 60 分钟）绝不可被租约回收误杀
+        let c=rusqlite::Connection::open_in_memory().unwrap();
+        super::shadow_schema(&c).unwrap();
+        c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline,claimed_at,lease)
+            VALUES('2026-12-12','l1','midday','server-clock','{}','capturing','2026-12-11T21:30:00+00:00','2026-12-11T21:30:00+00:00','2026-12-13T12:30:00+00:00','2026-12-11T23:00:00+00:00','abc')",[]).unwrap();
+        let n=super::settle_expired(&c,"2026-12-11T23:30:00+00:00").unwrap();
+        assert_eq!(n,0,"在办单未满租约寿命不得结算");
+        let state:String=c.query_row("SELECT state FROM x_list_shadow_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(state,"capturing");
     }
 }

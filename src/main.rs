@@ -165,7 +165,19 @@ fn connection(db: &Path) -> Result<Connection> {
         fs::create_dir_all(dir)?;
     }
     let c = Connection::open(db)?;
-    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.busy_timeout(std::time::Duration::from_secs(15))?;
+    // 2026-12-12 写锁风暴修复：schema DDL（CREATE/ALTER/PRAGMA）只在进程内首次
+    // 连接时执行一次。此前每次连接——包括纯读端点——都重放全部 DDL 批次，
+    // DDL 需要写锁，读端点因此挤进写者队伍，与 r29 影子 tick 的慢盘 IO 事务
+    // 叠加后 API 批量 500（busy_timeout 打满）。schema 变更必随部署重启生效，
+    // 进程内一次执行与原语义等价。失败时重试下一次连接（不放行半成品）。
+    use std::sync::{Mutex, OnceLock};
+    static SCHEMA_DONE: OnceLock<Mutex<std::collections::BTreeSet<std::path::PathBuf>>> = OnceLock::new();
+    let schema_done = SCHEMA_DONE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
+    let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
+    if schema_done.lock().unwrap().contains(&key) {
+        return Ok(c);
+    }
     c.execute_batch("PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS snapshots(day TEXT PRIMARY KEY, body TEXT NOT NULL, rev INTEGER NOT NULL);
@@ -228,6 +240,7 @@ fn connection(db: &Path) -> Result<Connection> {
     video_metrics::schema(&c)?;
     video_x::schema(&c)?;
     task_admin::schema(&c)?;
+    schema_done.lock().unwrap().insert(key);
     Ok(c)
 }
 
