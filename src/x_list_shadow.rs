@@ -310,6 +310,96 @@ pub(crate) fn tick(app:&App)->anyhow::Result<()>{
     tx.commit()?;
     Ok(())
 }
+// finish+capture 的事务外准备（写锁纪律见 shadow_apply 头注释）。
+// 返回 Ok(None) 表示本单应由事务内既有路径处理（非交回状态/幂等/迟到）——
+// 此时没做任何写盘,不存在孤儿文件。返回 Ok(Some) 时原件已落 raw-shadow
+// 隔离区且全部身份校验通过,事务内只剩一次毫秒级 UPDATE。
+struct CaptureReady{
+    job_id:i64,
+    name:String,
+    receipt:Value,
+    cap_scope:String,
+    cap_reason:String,
+}
+fn prepare_capture_finish(app:&App,c:&rusqlite::Connection,v:&Value,at:&str,now:&chrono::DateTime<chrono::Utc>)->ApiResult<Option<CaptureReady>>{
+    let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+    let lease=v["lease"].as_str().unwrap_or("");
+    let row:Option<(String,String,String,String,String,Option<String>)>=c.query_row("SELECT day,list_id,shift,state,package,visibility_wait
+        FROM x_list_shadow_jobs WHERE id=?1 AND lease=?2",params![id,lease],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|e|anyhow::Error::from(e))?;
+    let Some((day,list_id,shift,state,package,visibility_wait))=row else{return Ok(None)};
+    if state!="claimed"&&state!="capturing"{return Ok(None)}
+    let visibility_wait=visibility_wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
+    let capture=&v["capture"];
+    if capture.is_null()||capture["posts"].as_array().is_none(){
+        return Err(no("原件格式不符"));
+    }
+    let packet:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
+    let pwin=&packet["window"];
+    let want_url=format!("https://x.com/i/lists/{list_id}");
+    let mut mismatches=Vec::new();
+    if capture["list_url"].as_str()!=Some(want_url.as_str()){
+        mismatches.push(format!("list_url: 单={want_url} 件={}",capture["list_url"].as_str().unwrap_or("缺")));
+    }
+    if capture["morning"]["date"].as_str()!=Some(day.as_str()){
+        mismatches.push(format!("morning.date: 单={day} 件={}",capture["morning"]["date"].as_str().unwrap_or("缺")));
+    }
+    for (key,label) in [("start","morning.start"),("daily_start","morning.daily_start"),("end","morning.end")]{
+        let want=pwin[key].as_str().unwrap_or("");
+        if capture["morning"][key].as_str()!=Some(want){
+            mismatches.push(format!("{label}: 单={want} 件={}",capture["morning"][key].as_str().unwrap_or("缺")));
+        }
+    }
+    if capture["boundary"]["until"].as_str()!=pwin["start"].as_str(){
+        mismatches.push(format!("boundary.until: 单={} 件={}",
+            pwin["start"].as_str().unwrap_or("缺"),capture["boundary"]["until"].as_str().unwrap_or("缺")));
+    }
+    if !mismatches.is_empty(){
+        return Err(no(&format!("捕获账与本单冻结身份不符，未落盘：{}",mismatches.join("；"))));
+    }
+    let pretty=serde_json::to_vec_pretty(capture).map_err(anyhow::Error::from)?;
+    if pretty.len()>16*1024*1024{return Err(no("原件超过 16 MiB，未落盘"))}
+    let sha_full=super::digest(&pretty);
+    let sha=&sha_full[..8];
+    let name=format!("{day}-list-{list_id}-{shift}-{}-{sha}.json",now.format("%H%M%S"));
+    // 影子原件只进 raw-shadow/——消费链（import.rs 按权威表
+    // file_name 与 raw/ 对账）物理上看不见这批文件。
+    let root=app.docs.join("sources/x/raw-shadow");
+    fs::create_dir_all(&root).map_err(anyhow::Error::from)?;
+    let canon_root=root.canonicalize().map_err(anyhow::Error::from)?;
+    if !canon_root.starts_with(app.docs.canonicalize().map_err(anyhow::Error::from)?){
+        return Err(no("名单材料目录不在已登记来源内"));
+    }
+    let path=canon_root.join(&name);
+    let tmp=canon_root.join(format!(".{name}.tmp"));
+    if path.try_exists().map_err(anyhow::Error::from)?{
+        let (existing,_)=archived(&canon_root,&path)?;
+        if existing!=pretty{return Err(no("同名名单原件已存在，保留原件，未覆盖"));}
+    }else{
+        fs::write(&tmp,&pretty).map_err(anyhow::Error::from)?;
+        fs::rename(&tmp,&path).map_err(anyhow::Error::from)?;
+    }
+    // 覆盖证明只对 morning 班求值——轻班深度封顶不构成 24h
+    // 覆盖证据，这是形状决定的不是缺陷。
+    let (window_count,complete)=if shift=="morning"{
+        let cutoff=format!("{day}T07:30:00+08:00");
+        let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
+        crate::window::inspect_x(&parsed,&day,&cutoff,&list_id)
+            .map(|(posts,done)|(posts.len(),done)).unwrap_or((0,false))
+    }else{
+        let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
+        (parsed["posts"].as_array().map(|a|a.len()).unwrap_or(0),false)
+    };
+    let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
+    let cap_reason=parsed["boundary"]["stop_reason"].as_str().unwrap_or("unknown").to_string();
+    let cap_scope=stop_scope(&cap_reason,&parsed["boundary"]["network_stop_evidence"]).to_string();
+    let receipt=json!({"file":name,"source_sha256":sha_full,
+        "window_count":window_count,"boundary_reached":complete,
+        "stop":parsed["boundary"]["stop_reason"].clone(),
+        "stop_scope":cap_scope,"received_at":at,"visibility_wait":visibility_wait});
+    Ok(Some(CaptureReady{job_id:id,name,receipt,cap_scope,cap_reason}))
+}
+
 pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Json<Value>>{
     const EXTENSION_ACTIONS:[&str;4]=["next","claim","visibility","finish"];
     let action_field=v["action"].as_str().unwrap_or("");
@@ -319,9 +409,23 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
         crate::same_host(&app,&h)?;
     }
     let mut c=crate::connection(&app.db)?;
-    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
-    settle_expired(&tx,&at)?;
+    // 写锁纪律（2026-12-12 写端死锁根治批第二回合）：BEGIN IMMEDIATE 从开启
+    // 那一刻起独占 SQLite 写锁，届满结算与正式业务拆成独立短事务各自毫秒级
+    // 提交。finish+capture 的校验/序列化/写盘/解析全部在事务外完成——12-12
+    // 上午三次写端死亡的共同形状就是慢盘 IO 被夹进写事务（原件可达 16MiB）。
+    {
+        let stx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;
+        let _sm=crate::tx_meter::TxMeter::enter("x_list_shadow.settle");
+        settle_expired(&stx,&at)?;
+        stx.commit().map_err(|e|anyhow::Error::from(e))?;
+        _sm.committed();
+    }
+    let prep=if action_field=="finish"&&v["outcome"].as_str()==Some("capture"){
+        prepare_capture_finish(&app,&c,&v,&at,&now)?
+    }else{None};
+    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;
+    let _m=crate::tx_meter::TxMeter::enter("x_list_shadow.apply");
     let action=v["action"].as_str().unwrap_or("");
     let response=match action{
         "configure"=>{
@@ -433,7 +537,7 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let row:Option<(String,String,String,String,String,Option<String>)>=tx.query_row("SELECT day,list_id,shift,state,package,visibility_wait
                 FROM x_list_shadow_jobs WHERE id=?1 AND lease=?2",params![id,lease],
                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|e|anyhow::Error::from(e))?;
-            let Some((day,list_id,shift,state,package,visibility_wait))=row else{return Err(no("采集单或租约不符"))};
+            let Some((day,_list_id,_shift,state,_package,visibility_wait))=row else{return Err(no("采集单或租约不符"))};
             let visibility_wait=visibility_wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
             if state=="received"{
                 let receipt:Option<String>=tx.query_row("SELECT receipt FROM x_list_shadow_jobs WHERE id=?1",
@@ -455,80 +559,20 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let outcome=v["outcome"].as_str().unwrap_or("");
             match outcome{
                 "capture"=>{
-                    let capture=&v["capture"];
-                    if capture.is_null()||capture["posts"].as_array().is_none(){
-                        return Err(no("原件格式不符"))
-                    }
-                    let packet:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
-                    let pwin=&packet["window"];
-                    let want_url=format!("https://x.com/i/lists/{list_id}");
-                    let mut mismatches=Vec::new();
-                    if capture["list_url"].as_str()!=Some(want_url.as_str()){
-                        mismatches.push(format!("list_url: 单={want_url} 件={}",capture["list_url"].as_str().unwrap_or("缺")));
-                    }
-                    if capture["morning"]["date"].as_str()!=Some(day.as_str()){
-                        mismatches.push(format!("morning.date: 单={day} 件={}",capture["morning"]["date"].as_str().unwrap_or("缺")));
-                    }
-                    for (key,label) in [("start","morning.start"),("daily_start","morning.daily_start"),("end","morning.end")]{
-                        let want=pwin[key].as_str().unwrap_or("");
-                        if capture["morning"][key].as_str()!=Some(want){
-                            mismatches.push(format!("{label}: 单={want} 件={}",capture["morning"][key].as_str().unwrap_or("缺")));
-                        }
-                    }
-                    if capture["boundary"]["until"].as_str()!=pwin["start"].as_str(){
-                        mismatches.push(format!("boundary.until: 单={} 件={}",
-                            pwin["start"].as_str().unwrap_or("缺"),capture["boundary"]["until"].as_str().unwrap_or("缺")));
-                    }
-                    if !mismatches.is_empty(){
-                        return Err(no(&format!("捕获账与本单冻结身份不符，未落盘：{}",mismatches.join("；"))))
-                    }
-                    let pretty=serde_json::to_vec_pretty(capture).map_err(anyhow::Error::from)?;
-                    if pretty.len()>16*1024*1024{return Err(no("原件超过 16 MiB，未落盘"))}
-                    let sha_full=super::digest(&pretty);
-                    let sha=&sha_full[..8];
-                    let name=format!("{day}-list-{list_id}-{shift}-{}-{sha}.json",now.format("%H%M%S"));
-                    // 影子原件只进 raw-shadow/——消费链（import.rs 按权威表
-                    // file_name 与 raw/ 对账）物理上看不见这批文件。
-                    let root=app.docs.join("sources/x/raw-shadow");
-                    fs::create_dir_all(&root).map_err(anyhow::Error::from)?;
-                    let canon_root=root.canonicalize().map_err(anyhow::Error::from)?;
-                    if !canon_root.starts_with(app.docs.canonicalize().map_err(anyhow::Error::from)?){
-                        return Err(no("名单材料目录不在已登记来源内"))
-                    }
-                    let path=canon_root.join(&name);
-                    let tmp=canon_root.join(format!(".{name}.tmp"));
-                    if path.try_exists().map_err(anyhow::Error::from)?{
-                        let (existing,_)=archived(&canon_root,&path)?;
-                        if existing!=pretty{return Err(no("同名名单原件已存在，保留原件，未覆盖"));}
-                    }else{
-                        fs::write(&tmp,&pretty).map_err(anyhow::Error::from)?;
-                        fs::rename(&tmp,&path).map_err(anyhow::Error::from)?;
-                    }
-                    // 覆盖证明只对 morning 班求值——轻班深度封顶不构成 24h
-                    // 覆盖证据，这是形状决定的不是缺陷。
-                    let (window_count,complete)=if shift=="morning"{
-                        let cutoff=format!("{day}T07:30:00+08:00");
-                        let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
-                        crate::window::inspect_x(&parsed,&day,&cutoff,&list_id)
-                            .map(|(posts,done)|(posts.len(),done)).unwrap_or((0,false))
-                    }else{
-                        let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
-                        (parsed["posts"].as_array().map(|a|a.len()).unwrap_or(0),false)
-                    };
-                    let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
-                    let cap_reason=parsed["boundary"]["stop_reason"].as_str().unwrap_or("unknown");
-                    let cap_scope=stop_scope(cap_reason,&parsed["boundary"]["network_stop_evidence"]);
-                    let receipt=json!({"file":name,"source_sha256":sha_full,
-                        "window_count":window_count,"boundary_reached":complete,
-                        "stop":parsed["boundary"]["stop_reason"].clone(),
-                        "stop_scope":cap_scope,"received_at":at,"visibility_wait":visibility_wait});
+                    // 校验/序列化/写盘/解析已在事务外由 prepare_capture_finish 完成,
+                    // 写锁持窗内只剩一次 UPDATE 与可选的车道持有登记（毫秒级）。
+                    // 竞态说明：若在准备完成后本单被并发撤销/结算,下方状态检查会让
+                    // 流程按迟到/终结分支收场,已写盘的文件成为 raw-shadow 隔离区里
+                    // 无引用的孤儿——它不进消费链,可人工清理,不构成污染。
+                    let Some(ready)=prep else{return Err(no("捕获准备缺失"))};
+                    if ready.job_id!=id{return Err(no("捕获准备与单不符"))}
                     tx.execute("UPDATE x_list_shadow_jobs SET state='received',receipt=?2,file_name=?3,finished_at=?4
-                        WHERE id=?1",params![id,receipt.to_string(),name,at])
+                        WHERE id=?1",params![id,ready.receipt.to_string(),ready.name,at])
                         .map_err(|e|anyhow::Error::from(e))?;
-                    if cap_scope=="account"{
-                        record_account_hold(&tx,&day,id,cap_reason,&at)?;
+                    if ready.cap_scope=="account"{
+                        record_account_hold(&tx,&day,id,&ready.cap_reason,&at)?;
                     }
-                    json!({"ok":true,"receipt":receipt})
+                    json!({"ok":true,"receipt":ready.receipt})
                 },
                 "failed"|"stop"=>{
                     let reason=v["reason"].as_str().unwrap_or("unknown");
