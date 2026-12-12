@@ -7,6 +7,7 @@ mod x_post_metrics;
 mod daily_script;
 mod writing_source;
 mod writer_assets;
+mod tx_meter;
 mod x_dispatch;
 mod browser_work;
 mod browser_routing;
@@ -1227,6 +1228,7 @@ async fn main() -> Result<()> {
                 .route("/api/browser-extension/jobs",get(extension_jobs::list).post(extension_jobs::apply))
     .route("/api/browser-extension/health",get(extension_jobs::health))
         .route("/api/browser-extension/window-health",get(extension_jobs::window_health))
+    .route("/api/browser-extension/tx-active",get(|| async { axum::Json(crate::tx_meter::active_snapshot()) }))
     .route("/api/browser-extension/postverify-policy",get(extension_jobs::postverify_policy_get).post(extension_jobs::postverify_policy_set))
                 .route("/browser-extension",get(extension_jobs::page))
                 .route("/browser-extension/reader-blank",get(|| async {
