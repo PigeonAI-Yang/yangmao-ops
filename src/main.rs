@@ -3,6 +3,7 @@ mod article_markdown;
 mod article_repair;
 mod article_transport;
 mod md5hex;
+mod serve_singleton;
 mod x_post_metrics;
 mod daily_script;
 mod writing_source;
@@ -56,6 +57,7 @@ mod video_metrics;
 mod window;
 mod work_handoffs;
 mod x_edge;
+mod x_read_scan;
 mod x_source;
 
 use anyhow::{bail, Context, Result};
@@ -161,12 +163,17 @@ fn daily_database(db: &Path) -> bool {
     identity(db).zip(identity(&daily)).is_some_and(|(active, expected)| active == expected)
 }
 
+// 连接开闭频率计数：SQL 级探针的定罪钥匙（发作期连接风暴假设）。
+// 纯遥测，不改任何行为；api_day 按请求记增量，分钟级速率由外部对时戳归并。
+static CONN_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn connection(db: &Path) -> Result<Connection> {
     if let Some(dir) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
     let c = Connection::open(db)?;
     c.busy_timeout(std::time::Duration::from_secs(15))?;
+    CONN_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // 2026-12-12 写锁风暴修复：schema DDL（CREATE/ALTER/PRAGMA）只在进程内首次
     // 连接时执行一次。此前每次连接——包括纯读端点——都重放全部 DDL 批次，
     // DDL 需要写锁，读端点因此挤进写者队伍，与 r29 影子 tick 的慢盘 IO 事务
@@ -213,6 +220,7 @@ fn connection(db: &Path) -> Result<Connection> {
     extension_jobs::schema(&c)?;
     morning_round::x_lists::intake_schema(&c)?;
     morning_round::x_shadow::shadow_schema(&c)?;
+    x_read_scan::schema(&c)?;
     x_thread::schema(&c)?;
     article_repair::schema(&c)?;
     article_transport::schema(&c)?;
@@ -263,12 +271,16 @@ fn put_snapshot(c: &Connection, date: &str, source: Value) -> Result<Value> {
 }
 
 fn day(c: &Connection, date: &str) -> Result<Option<Value>> {
+    let dp = std::time::Instant::now();
+    macro_rules! dseg { ($name:literal) => { eprintln!("[dayprobe] {} seg {} {}ms", date, $name, dp.elapsed().as_millis()) } }
     let result = c
         .query_row("SELECT body,rev FROM snapshots WHERE day=?1", [date], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })
         .optional()?;
+    dseg!("snapshots");
     let job = jobs::view(c, date)?;
+    dseg!("jobs_view");
     let (mut v, rev) = match result {
         Some((raw, rev)) => (serde_json::from_str::<Value>(&raw)?, rev),
         None if morning_x::is_x(&job["mode"]) => (
@@ -316,11 +328,14 @@ fn day(c: &Connection, date: &str) -> Result<Option<Value>> {
         None => return Ok(None),
     };
     v["revision"] = json!(rev);
+    dseg!("pre_match_end");
     v["drafts"] = json!(drafts(c, date)?);
+    dseg!("drafts");
     writing_source::inbox(&mut v,date);
     v["material_handoff"] = json!(handoff::read(c, date)?);
     v["relationship_inbox"] = json!(relationship_schedule::inbox(c, date)?);
     v["video_metrics"] = video_metrics::view(c,date)?;
+    dseg!("mid_enrich");
     for j in v["video_metrics"]["jobs"].as_array().cloned().unwrap_or_default() {
         let gaps:Vec<_>=j["result"]["gaps"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !gaps.is_empty() {
@@ -338,8 +353,10 @@ fn day(c: &Connection, date: &str) -> Result<Option<Value>> {
     material.extend(morning_round::materials(c,date)?);
     material.extend(morning_w1::materials(c,date)?);
     v["native_material"] = json!(material);
+    dseg!("materials");
     morning_w1::inbox(c,date,&mut v)?;
     morning_round::native::inbox(c,date,&mut v)?;
+    dseg!("inboxes_done");
     Ok(Some(v))
 }
 
@@ -464,9 +481,15 @@ fn valid_day(date: &str) -> ApiResult<()> {
 }
 fn get_day(app: &App, date: &str) -> ApiResult<Value> {
     valid_day(date)?;
-    let mut view=day(&connection(&app.db)?, date)?
+    let t1=std::time::Instant::now();
+    let conn=connection(&app.db)?;
+    eprintln!("[dayprobe] {} conn_open {}ms", date, t1.elapsed().as_millis());
+    let mut view=day(&conn, date)?
         .ok_or_else(||invalid(StatusCode::NOT_FOUND,"该业务日尚未导入"))?;
+    eprintln!("[dayprobe] {} day_read {}ms", date, t1.elapsed().as_millis());
+    drop(conn);
     daily_script::inbox(&app.docs,date,&mut view);
+    eprintln!("[dayprobe] {} inbox {}ms", date, t1.elapsed().as_millis());
     Ok(view)
 }
 
@@ -475,10 +498,15 @@ async fn api_day(
     Route(date): Route<String>,
     h: HeaderMap,
 ) -> ApiResult<Json<Value>> {
+    let t0=std::time::Instant::now();
+    eprintln!("[dayprobe] {} enter", date);
     same_host(&app, &h)?;
+    eprintln!("[dayprobe] {} auth {}ms", date, t0.elapsed().as_millis());
     let mut result = get_day(&app, &date)?;
+    eprintln!("[dayprobe] {} get_day {}ms conn_opens {}", date, t0.elapsed().as_millis(), CONN_OPENS.load(std::sync::atomic::Ordering::Relaxed));
     if result["insights"].is_object() {
         let db=connection(&app.db)?;
+        eprintln!("[dayprobe] {} before_week {}ms", date, t0.elapsed().as_millis());
         match insights::week(&app.docs,&db,&date) {
             Ok(week)=>result["insights"]["current_week"]=week,
             Err(e)=>{
@@ -489,6 +517,7 @@ async fn api_day(
         if let Ok(week)=insights::last_completed_week(&app.docs,&db,&date) {
             result["insights"]["last_completed_week"]=week;
         }
+        eprintln!("[dayprobe] {} after_weeks {}ms", date, t0.elapsed().as_millis());
     }
     // 写手取料硬闸：清单未落定的今天/未来业务日，候选一律清空并带原因码。
     // 只动 candidates 数组本体；counts 保持真实计数，day 文档其他部分不受影响，
@@ -520,12 +549,14 @@ async fn api_day(
             }
         }
         result["material_intake"] = verdict.detail;
+        eprintln!("[dayprobe] {} after_gate {}ms", date, t0.elapsed().as_millis());
     }
     result["daily"] = json!(app.daily);
     result["prefill_preview"] = json!(true);
     if app.daily {
         result["execution"] = json!({"sources":"只读原采集档案，工作台未接管完整晨采",
             "publishing":"自动发帖未接管","interactions":"互动只读","schedule":"旧排期只读"});
+        eprintln!("[dayprobe] {} before_legacy {}ms", date, t0.elapsed().as_millis());
         match import::legacy_schedule(&app.reader) {
             Ok(mut schedule) if schedule["status"] == "loaded" => {
                 schedule["read_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -1100,6 +1131,10 @@ async fn main() -> Result<()> {
         },
         Some("serve") => {
             let (db,site,reader,assets)=serve_paths(&args)?;
+            // 机器级单例锁（站长 12-12 亲令）：拿到 mutex 之前不做任何初始化——
+            // hold_daily 文件锁曾被 zombie 3612 实例绕过（双实例同握生产库半天），
+            // 命名互斥体是内核对象句柄，进程死亡即释放，无文件锁的语义缺口。
+            let _singleton=serve_singleton::acquire(&db)?;
             let daily=args.iter().any(|arg|arg=="--daily") || daily_database(&db);
             let host_control=workbench_host::control(opt(&args,"--host-control"),&db)?;
             let _daily_lease=daily_database(&db).then(||workbench_host::hold_daily(&db)).transpose()
@@ -1211,6 +1246,8 @@ async fn main() -> Result<()> {
         .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
                 .route("/api/x-list-intake-shadow",axum::routing::post(morning_round::x_shadow::shadow_apply)
         .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
+                .route("/api/x-read-scan",axum::routing::post(x_read_scan::apply)
+        .layer(axum::extract::DefaultBodyLimit::max(8*1024*1024)))
                 .route("/api/days/:date/x-list-intake",get(morning_round::x_lists::intake_read))
                 .route("/api/x-post-metrics",axum::routing::post(x_post_metrics::apply))
                 .route("/api/days/:date/x-post-metrics",get(x_post_metrics::read))

@@ -230,12 +230,16 @@ fn text_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn ledger(path: &Path, query: &str) -> Result<Value> {
+    let t=std::time::Instant::now();
     if !path.is_file() {
         return Ok(json!({"status":"missing","source": path_string(path),"items":[]}));
     }
+    eprintln!("[ledgerprobe] is_file ok {}ms", t.elapsed().as_millis());
     let con = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    eprintln!("[ledgerprobe] open {}ms", t.elapsed().as_millis());
     con.busy_timeout(std::time::Duration::from_secs(2))?;
     let mut stmt = con.prepare(query)?;
+    eprintln!("[ledgerprobe] prepare {}ms", t.elapsed().as_millis());
     let rows = stmt
         .query_map([], |r| {
             let value = |n| r.get::<_, Option<String>>(n);
@@ -245,6 +249,7 @@ fn ledger(path: &Path, query: &str) -> Result<Value> {
             )
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    eprintln!("[ledgerprobe] collect done {}ms", t.elapsed().as_millis());
     Ok(json!({"status":"loaded","source":path_string(path),"limit":50,"items":rows}))
 }
 

@@ -61,6 +61,18 @@ function Host-Inputs {
 
 function Host-Run {
     New-Item -Path $hostDir -ItemType Directory -Force | Out-Null
+    # 站长 12-12 亲令：supervisor 层机器级单例。命名互斥体是内核对象，进程死亡即释放，
+    # 覆盖手工拉起/计划任务/任何未来调用路径——host.lock 文件锁今日实证被双 supervisor 绕过。
+    $mutexKey = 'Global\yangmao-workbench-host-' + [BitConverter]::ToString(
+        [Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($Config.ToLowerInvariant()))
+    ).Replace('-','').Substring(0,16).ToLowerInvariant()
+    $createdNew = $false
+    $mutex = New-Object System.Threading.Mutex($false, $mutexKey, [ref]$createdNew)
+    if (!$createdNew) {
+        $mutex.Dispose()
+        Write-Host "单例冲突: workbench-host supervisor 已在运行，本实例退出"
+        return
+    }
     try {
         $lease = [IO.File]::Open((Join-Path $hostDir 'host.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     } catch [IO.IOException] { return }
@@ -119,7 +131,7 @@ function Host-Run {
             if ($childStart -and ([DateTime]::UtcNow - $childStart).TotalMinutes -ge 2) { $delay=5 }
             else { $delay = [Math]::Min(60, $delay * 2) }
         }
-    } finally { $lease.Dispose() }
+    } finally { $lease.Dispose(); $mutex.Dispose() }
 }
 
 switch ($Action) {
