@@ -35,18 +35,8 @@ html[data-desktop] .top{padding-right:126px}
 [data-view=jobs] .entry{min-width:0;overflow:hidden}.issue-row .entry strong{flex:none}
 [data-view=jobs] .job-fields dd{overflow-wrap:anywhere;max-height:5em;overflow:auto}
 [data-view=jobs],[data-view=business]{overflow:auto}
-[data-view=jobs]{--jobs-pager:39px;flex:1}
-[data-view=jobs]>.section{flex:none}
-[data-view=jobs] .job-columns>:is(.group,.panel){align-self:start}
-[data-view=jobs] .section .pager{height:var(--jobs-pager)}
-[data-view=jobs]:not([data-measuring]) [data-off-page]{display:none}
-[data-view=jobs][data-measuring]{overflow:hidden}
-[data-view=jobs][data-measuring] .pager{display:none}
-@media(min-width:561px){
- [data-view=jobs][data-measuring] .job-columns>.panel{display:none}
-}
 
-.app-body>main>.view:not([data-view=timeline]):not([data-view=write]){overflow:auto;overscroll-behavior:contain}
+.app-body>main>.view:not([data-view=timeline]):not([data-view=write]):not([data-view=creative-plan]){overflow:auto;overscroll-behavior:contain}
 
 .writer-dialog .pdt,.writer-dialog .pdt-studio{display:grid;gap:10px}
 .writer-dialog .pdt-heading,.writer-dialog .studio-seg{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
@@ -54,10 +44,29 @@ html[data-desktop] .top{padding-right:126px}
 .writer-dialog .studio-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
 .writer-dialog .studio-item{display:grid;gap:4px;border-block-end:1px solid var(--line);padding-block:8px}
 
-[data-view=today] .data-group th:nth-child(2){width:120px}
-[data-view=today] .data-group th:nth-child(3){width:66px}
-[data-view=today] .data-group th:nth-child(4){width:64px}
-[data-view=today] .data-group .tbl :is(th,td):not(:first-child){white-space:nowrap}
+/* 今天页高度治理（站主 2026-12-09 裁定）：页面整体不允许高度方向内部滚动，
+   两张卡各有保底高度；内容超出卡片可用高度由表格自身翻页消化，谁也不挤占谁。
+   机制：.view 钉死与 main 等高并 overflow clip（阻断溢出链路），section 沿 flex
+   链 minmax 收缩，表格 fillHeight 按卡片实测高度分页。 */
+.app-body>main>.view[data-view=today]{height:100%;box-sizing:border-box;overflow:clip;overscroll-behavior:contain}
+[data-view=today]>.section{min-height:0}
+[data-view=today]>.section:first-child{flex:1 1 0}
+[data-view=today]>.section:nth-child(2){flex:0 1 auto}
+[data-view=today] .section>.group{flex:1;min-height:0;display:flex;flex-direction:column}
+[data-view=today] .section>.group>.data-table-host{flex:1;min-height:0}
+/* 保底高度：当日回执卡至少装得下 3 行回执（表头 28+3×40+翻页条 30+边框≈192），
+   待办卡至少 3 行（28+3×34+30+2≈164）。视口实在不够时两卡同步压缩，由媒体查询降保底。 */
+[data-view=today]>.section:first-child .data-table-host{min-height:164px}
+/* 回执保底按最不利行高计：表头 28+翻页条 30+缝隙 4+3×45=197，取 200 保 3 行。
+   站主口径是「至少能展示 3-5 个条目」，这个保底在任何视口高度下不让步。 */
+[data-view=today]>.section:nth-child(2) .data-table-host{min-height:200px}
+@media(max-height:760px){
+[data-view=today]>.section:first-child .data-table-host{min-height:130px}
+}
+
+[data-view=today] .data-group .tbl{table-layout:auto}
+[data-view=today] .tbl th:first-child{width:100%}
+[data-view=today] .tbl :is(th,td):not(:first-child){white-space:nowrap}
 [data-view=today] .cell-title .chip{flex:none}
 [data-view=today] .cell-title .ellipsis{width:0;flex:1 1 0%;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 [data-view=write] .item-two .entry>.ellipsis{align-self:stretch}
@@ -69,16 +78,96 @@ html[data-desktop] .top{padding-right:126px}
  --frame:rgba(0,0,0,.09);--input-frame:rgba(0,0,0,.13);--line:rgba(0,0,0,.06);
  --ink:#1d1d1f;--muted:#6e6e73;--faint:#8e8e93;
  --accent:#2c2c2e;--link:#3a3a3c;
- --hover:rgba(0,0,0,.035);--selected:rgba(0,0,0,.065);--sel-row:rgba(0,0,0,.055);--sel-item:rgba(0,0,0,.07);--tab-on:rgba(0,0,0,.07);--chip-bg:rgba(0,0,0,.05);
+ --hover:rgba(0,0,0,.035);--zebra:rgba(0,0,0,.016);--selected:rgba(0,0,0,.065);--sel-row:rgba(0,0,0,.055);--sel-item:rgba(0,0,0,.07);--tab-on:rgba(0,0,0,.07);--chip-bg:rgba(0,0,0,.05);
  --green:#1b7f3a;--green-bg:rgba(27,127,58,.10);--amber:#a85800;--amber-bg:rgba(168,88,0,.10);--red:#c81e2b;--red-bg:rgba(200,30,43,.10);--blue-bg:rgba(0,0,0,.06);--chip-blue:#3a3a3c;
  --chart-bar:#48484a;--prog-bg:rgba(0,0,0,.07);--prog-bg2:rgba(0,0,0,.07);
 }
+/* 站主 2026-12-06 裁定：表格宽度贴合容器、禁止任何滚动，可用高度不够时按实测
+   高度翻页，表头固定不随页移动；不使用折叠式交互，配额判定区常显表式布局。
+   详见 docs/ui/workbench-ia-20261201.md 文首裁定节。 */
+.app-body>main>.view[data-view=creative-plan]{overflow:hidden}
+.creative-plan{display:flex;flex-direction:column;gap:9px;min-height:0;height:100%;padding:10px 14px;box-sizing:border-box}
+.creative-plan .view-title{display:flex;justify-content:space-between;align-items:center;margin:0;flex:none}
+.creative-plan .view-title h1{margin:0}
+.creative-plan-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex:none}
+.creative-plan-toolbar input{width:120px}
+
+.creative-plan-body{display:flex;gap:12px;flex:1;min-height:0;position:relative}
+.creative-grid{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--frame);border-radius:10px;background:var(--panel)}
+
+
+.cp-action{display:inline-flex;align-items:center;height:22px;padding:0 9px;border:1px solid var(--input-frame);border-radius:6px;background:var(--btn-bg);color:var(--ink);font-size:11.5px;font-weight:550;cursor:pointer;white-space:nowrap;transition:color 140ms ease,border-color 140ms ease,background-color 140ms ease}
+.cp-action:hover{color:var(--red);border-color:var(--red);background:var(--red-bg)}
+.cp-action:active{transform:translateY(.5px)}
+
+.cp-state{padding:1px 7px;border-radius:10px;border:1px solid var(--line);white-space:nowrap}
+.cp-state.ok{border-color:#3a9e62;color:#2c7a4b}
+.cp-state.warn{border-color:#c98811;color:#a96f08}
+.cp-state.dim{opacity:.6}
+.cp-notice{padding:2px 8px}
+.cp-schedule{display:inline-flex;gap:4px;align-items:center;max-width:100%}
+.cp-schedule input{font:inherit;padding:1px 2px;width:100%;min-width:0;max-width:118px;font-size:12px;color:var(--ink);background:var(--input-bg);border:1px solid var(--input-frame);border-radius:4px}
+.cp-scheduled{display:flex;flex-direction:column;line-height:1.25}
+
+/* 配额判定区：常显表式布局，不用折叠；字段为列、单行值，标题带含保存按钮。 */
+.cp-quota{flex:none;border:1px solid var(--frame);border-radius:8px;background:var(--panel);overflow:hidden}
+.cp-quota-strip{display:flex;align-items:center;gap:10px;padding:3px 10px;border-bottom:1px solid var(--line);font-size:12px}
+.cp-quota-strip>strong{flex:none}
+.cp-quota-strip .cp-state{color:#c98811}
+.cp-quota-strip .button{margin-left:auto;flex:none}
+.cp-quota-table{border-collapse:collapse;width:100%;table-layout:fixed}
+.cp-quota-table col.qp-num{width:72px}
+.cp-quota-table col.qp-tgt{width:92px}
+.cp-quota-table th,.cp-quota-table td{text-align:left;padding:1px 8px;vertical-align:middle}
+.cp-quota-table thead th{height:24px;color:var(--muted);background:var(--th-bg);font-weight:550;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cp-quota-table tbody td{height:26px;border-top:1px solid var(--line);border-left:1px solid var(--line)}
+.cp-quota-table tbody td:first-child{border-left:0}
+.cp-quota-table input{width:100%;box-sizing:border-box;font:inherit;font-size:12px;color:var(--ink);background:transparent;border:1px solid transparent;border-radius:4px;padding:1px 4px}
+.cp-quota-table input:hover{border-color:var(--input-frame)}
+.cp-quota-table input:focus{background:var(--input-bg);border-color:var(--input-frame);outline:2px solid var(--accent);outline-offset:-2px}
+.cp-low input{border-color:#c98811}
+/* 窄屏配额区：数值格两列紧凑排列（站主裁定不白吃纵向高度），备注独占整行。 */
+@media(max-width:720px){
+.cp-quota-strip{padding:3px 8px;gap:6px;font-size:11px}
+.cp-quota-table thead{display:none}
+.cp-quota-table,.cp-quota-table tbody{display:block;width:100%}
+.cp-quota-table colgroup{display:none}
+/* 与清单卡同款缝线网格；标签列定宽、值列对齐，覆盖全局 .tbl 的 :first-child/:last-child 补丁。 */
+.cp-quota-table tbody tr{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}
+.cp-quota-table tbody td{display:grid;grid-template-columns:66px minmax(0,1fr);align-items:center;gap:6px;height:auto;min-height:28px;padding:3px 8px;border:0;margin:0;background:var(--panel);text-align:left}
+.cp-quota-table tbody td[data-th="备注"]{grid-column:1 / -1}
+.cp-quota-table tbody td::before{content:attr(data-th);grid-column:1;grid-row:1;color:var(--muted);font-size:10.5px;line-height:1.3;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.cp-quota-table.tbl tbody td:first-child{padding-left:8px}
+.cp-quota-table.tbl tbody td:last-child{padding-right:8px;text-align:left}
+.cp-quota-table tbody td input{grid-column:2;width:100%;min-width:0;justify-self:stretch}
+.cp-quota-table input[inputmode=numeric]{max-width:none}
+}
+
+.cp-conflicts{border:1px solid #c98811;background:color-mix(in srgb,#c98811 8%,transparent);border-radius:8px;padding:8px 12px;margin:4px 0;flex:none}
+.cp-conflict{margin:6px 0}
+.cp-conflict table{border-collapse:collapse;margin:6px 0;font-size:12px}
+.cp-conflict th,.cp-conflict td{border:1px solid var(--line);padding:2px 8px;text-align:left;max-width:340px;overflow:hidden;text-overflow:ellipsis}
+.cp-conflict-actions{display:flex;gap:8px;margin:6px 0 2px}
+
+/* 侧栏详情浮于网格之上，不再挤压列宽。 */
+.cp-side{position:absolute;right:0;top:0;bottom:0;z-index:5;box-shadow:-6px 0 18px rgba(0,0,0,.18)}
+.cp-side{width:320px;flex:none;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:10px 14px;font-size:13px}
+.cp-side header{display:flex;justify-content:space-between;align-items:center}
+.cp-side h2{font-size:15px;margin:4px 0}
+.cp-side dl{margin:8px 0}
+.cp-side dt{font-weight:600;margin-top:8px}
+.cp-side dd{margin:2px 0 0}
+.cp-side code{font-size:11px;word-break:break-all}
+.cp-evidence{margin:2px 0;padding-left:16px;max-height:180px;overflow:auto}
+.cp-evidence li{margin:3px 0}
+.cp-mat{margin-right:8px}
+.cp-metrics{display:block;white-space:pre-wrap;max-height:100px;overflow:auto}
 :scope[data-theme=dark]{
  --rail-bg:#161618;--canvas:#1c1c1e;--panel:#242426;--th-bg:#2a2a2d;--btn-bg:#2c2c2e;--input-bg:#1f1f22;
  --frame:rgba(255,255,255,.10);--input-frame:rgba(255,255,255,.14);--line:rgba(255,255,255,.07);
  --ink:#f5f5f7;--muted:#a1a1a6;--faint:#6e6e73;
  --accent:#e5e5ea;--link:#d1d1d6;
- --hover:rgba(255,255,255,.055);--selected:rgba(255,255,255,.11);--sel-row:rgba(255,255,255,.095);--sel-item:rgba(255,255,255,.11);--tab-on:rgba(255,255,255,.12);--chip-bg:rgba(255,255,255,.08);
+ --hover:rgba(255,255,255,.055);--zebra:rgba(255,255,255,.028);--selected:rgba(255,255,255,.11);--sel-row:rgba(255,255,255,.095);--sel-item:rgba(255,255,255,.11);--tab-on:rgba(255,255,255,.12);--chip-bg:rgba(255,255,255,.08);
  --green:#32d74b;--green-bg:rgba(50,215,75,.16);--amber:#ff9f0a;--amber-bg:rgba(255,159,10,.16);--red:#ff453a;--red-bg:rgba(255,69,58,.16);--blue-bg:rgba(255,255,255,.10);--chip-blue:#d1d1d6;
  --chart-bar:#aeaeb2;--prog-bg:rgba(255,255,255,.10);--prog-bg2:rgba(255,255,255,.10);
 }
@@ -114,34 +203,20 @@ html[data-desktop] .top{padding-right:126px}
 .switch[aria-checked=true]::after{background:var(--canvas)}
 .tbl tr.selected{background:linear-gradient(90deg,transparent 0,transparent 11px,var(--sel-row) 11px,var(--sel-row) calc(100% - 11px),transparent calc(100% - 11px))}
 [data-view=jobs] .job-columns tr.selected td::before{background:var(--sel-row)}
-[data-view=jobs] .job-columns .tbl :is(th,td):last-child{text-align:right;padding-inline:var(--card-content-inset);text-overflow:clip}
-[data-view=jobs] .job-columns .tbl td:last-child .link-button{justify-content:flex-end}
+[data-view=jobs] .job-columns .tbl :is(th,td):last-child{text-align:left;padding-inline:4px 16px;text-overflow:clip}
 .frozen-strip,.draft-slots .slot[aria-pressed=true]{background:var(--selected);color:var(--link)}
 .dialog-title{background:var(--rail-bg)}
 .hbar .track{background:var(--chip-bg);border-radius:4px}
 .hbar .fill{background:var(--chart-bar);border-radius:4px}
 .screen :is(a,button,input,select,textarea,summary):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .screen button:active:not(:disabled){filter:brightness(.92)}
-.view h1.view-title,.ledger-title{display:none}
-.view>.bar:has(>h1.view-title)>.controls{margin-inline-start:auto}
-.view .page-inline-tools{display:flex;justify-content:flex-start;align-items:center;flex-wrap:wrap;gap:6px 12px}
-.view .page-inline-tools>.controls,.view .page-inline-tools>.button,.view .page-inline-tools>.link-button{margin-inline:0}
-[data-view=schedule] .schedule-tools.page-inline-tools{display:flex}
-[data-view=schedule] .schedule-tools .controls{border:0;background:none;padding:0;min-height:0;justify-content:flex-start}
-[data-view=work] .work-tools.page-inline-tools>.controls{gap:4px}
-[data-view=settings] .settings-heading>.settings-anchors{margin-inline-start:0}
-[data-view=social] .social-toolbar p{margin-top:0}
+.view h1.view-title{font-size:calc(var(--t-heading)*1.47);line-height:1.3;font-weight:650;letter-spacing:-.025em}
 .pager button.icon-button{min-width:30px;min-height:28px}
-[data-view=today]{--today-pager:36px;flex:1;gap:18px}
-[data-view=today]>.section{flex:none}
-[data-view=today]:not([data-measuring])>.section:first-child{flex:1 0 auto}
-[data-view=today] .data-group{display:flex;flex:1;flex-direction:column}
-[data-view=today] .data-group>.pager{margin-top:auto}
-[data-view=today] .group>.pager{height:var(--today-pager);flex:none}
-[data-view=today]:not([data-measuring]) tr[data-off-page]{display:none}
-[data-view=today][data-measuring] .pager{display:none}
-[data-view=today][data-measuring]{overflow:hidden}
+[data-view=today]{gap:18px}
+.duty-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px}
 .queue-count,.task-origin{color:var(--muted);font-size:var(--t-meta);font-variant-numeric:tabular-nums}
+.duty-reference{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;min-height:28px;border:1px solid var(--frame);border-radius:6px;background:var(--btn-bg);color:var(--ink)}
+.duty-reference:hover{background:var(--hover)}
 [data-view=today] .head{justify-content:flex-start;gap:8px}
 [data-view=today] .head h2{font-size:calc(var(--t-heading)*1.13);line-height:1.4}
 [data-view=today] .queue-count{padding-inline-start:8px;border-inline-start:1px solid var(--frame)}
@@ -151,34 +226,10 @@ html[data-desktop] .top{padding-right:126px}
 [data-view=today] .today-cell h3{font-size:var(--t-body);margin-bottom:5px}
 [data-view=today] .event{padding-inline:0}
 [data-view=today] .today-grid .event a{color:var(--link)}
-[data-view=today] .receipt-time{width:11%}
-[data-view=today] .receipt-kind{width:16%}
-[data-view=today] :is(.receipt-action,.data-group th:last-child){width:12%}
-[data-view=today] .receipt-table th{background:transparent}
-[data-view=today] .receipt-table td:first-child{font-variant-numeric:tabular-nums}
-[data-view=today] .receipt-table :is(th,td):not(:nth-child(3)){white-space:nowrap}
-.receipt-record{display:flex;align-items:baseline;gap:.5em;min-width:0}
-.receipt-record>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.receipt-record>small{flex:none;color:var(--muted);font-size:var(--t-meta)}
-.receipt-table+.intake{border-top:1px solid var(--line)}
-@media(min-width:701px) and (max-width:1040px){
- [data-view=today] :is(.receipt-action,.data-group th:last-child){width:100px}
-}
-@media(max-width:700px){
- [data-view=today] .receipt-time{width:4.3em}
- [data-view=today] .receipt-kind{width:4.8em}
- [data-view=today] :is(.receipt-action,.data-group th:last-child){width:90px}
- [data-view=today] .data-group th:nth-child(2){width:85px}
- [data-view=today] .data-group th:nth-child(3),[data-view=today] .data-group th:nth-child(4){width:48px}
- .receipt-record{display:block}.receipt-record>span{display:-webkit-box;white-space:normal;overflow-wrap:anywhere;-webkit-line-clamp:2;-webkit-box-orient:vertical}
-}
-[data-view=today] :is(.intake,.pager){min-height:36px}
-[data-view=today] .intake{padding-inline:19px}
+[data-view=today] .intake{min-height:36px;padding-inline:14px}
 @media(max-height:660px){
  [data-view=today]{gap:12px}
  [data-view=today] .tbl td{height:34px}
  [data-view=today] .today-cell:nth-child(n){padding-block:6px}
 }
 }
-.axis-undated{align-self:flex-start;max-width:100%}
-.axis-evidence{list-style:none;padding:0;margin:0}.axis-evidence li{padding-block:4px;overflow-wrap:anywhere}

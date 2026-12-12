@@ -272,12 +272,19 @@ export function Insights({date,data,followups=[]}:{date:string;data?:InsightsDat
     <section><h2>X 内容观察</h2>
       <p>{data.x.account} {data.x.observed_day} · {data.x.n_24h} 条有约 24 小时同口径读数
         {!data.x.comparison_ready&&" · 样本不足，不做表现排序"} {detail(date,data.x.evidence)}</p>
-      {data.x.comparison_ready && <table><caption>{data.x.comparison_basis}</caption>
-        <thead><tr><th>稿件</th><th>观察时长</th><th>展示量</th><th>链接点击量</th></tr></thead>
-        <tbody>{data.x.samples.filter(r=>r.comparable_24h).map(r=><tr key={r.url}>
-          <td>{r.title}</td><td>{r.age_minutes} 分钟</td>
-          <td>{r.metrics?.展示量 ?? "未取得"}</td><td>{r.metrics?.链接点击量 ?? "未取得"}</td>
-        </tr>)}</tbody></table>}
+      {data.x.comparison_ready && <DataTable label="X 内容观察" data={data.x.samples.filter(r=>r.comparable_24h)} rowKey={r=>r.url}
+        cols={[
+          {key:"title",label:"稿件",weight:8,long:true},
+          {key:"age",label:"观察时长",weight:3},
+          {key:"imp",label:"展示量",weight:3},
+          {key:"clicks",label:"链接点击量",weight:3},
+        ]}
+        cell={(r,k)=>{
+          if(k.key==="title")return <span className="dt-text" title={r.title}>{r.title}</span>;
+          if(k.key==="age")return r.age_minutes+" 分钟";
+          if(k.key==="imp")return r.metrics?.["展示量"] ?? "未取得";
+          return r.metrics?.["链接点击量"] ?? "未取得";
+        }}/>}
       {data.x.samples.map((r,i)=><article key={i}>{r.url?.startsWith("https://x.com/")?<a href={r.url} target="_blank" rel="noreferrer">{r.title} ↗</a>:<span>{r.title}</span>}
         <p>{localTime(r.observed_at)} · {r.age_minutes==null?"缺发布时间，无法确认观察时长":`${r.age_minutes} 分钟`}</p>
         <small>{Object.entries(r.metrics||{}).map(([k,v])=>`${k}：${v??"未取得"}`).join(" · ")}</small></article>)}

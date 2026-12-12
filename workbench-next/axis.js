@@ -6,8 +6,8 @@ export function mountAxis(root, range, endDay){
  const weekly=range==="周",levels=weekly?[360,720,1440]:[15,30,60];
  const paper=list.closest(".chrono-paper"),slider=root.querySelector("input[type=range]"),controls=slider.parentElement,fitButton=controls.querySelector("button");
  const times=stops.map(el=>Number(el.dataset.minute));
- const start=weekly?endDay-7*1440:Math.floor(times.at(-1)/levels[0])*levels[0];
- const end=weekly?endDay:Math.ceil(times[0]/levels[0])*levels[0],span=Math.max(levels[0],end-start);
+ const start=weekly?endDay-7*1440:Math.floor(times[0]/levels[0])*levels[0];
+ const end=weekly?endDay:Math.ceil(times.at(-1)/levels[0])*levels[0],span=Math.max(levels[0],end-start);
  let current,fitDensity,minDensity,maxDensity,tween=0,gesture=null,dragging=false;
  function measure(){
    const available=Math.max(1,scroller.clientHeight-(scroller.clientHeight<=480?22:40)-48);
@@ -24,13 +24,13 @@ export function mountAxis(root, range, endDay){
    const single=matchMedia("(max-width:740px)").matches;
    const step=levels.find(n=>n*density>=72)??levels.at(-1);
    list.style.height=(span*density)+"px";
-   stops.forEach((el,i)=>{el.style.top=(end-times[i]-(weekly?1440:0))*density+"px";if(weekly)el.style.height=1440*density+"px";});
+   stops.forEach((el,i)=>{el.style.top=((times[i]-start)*density)+"px";if(weekly)el.style.height=1440*density+"px";});
    const ticks=document.createDocumentFragment();
-   for(let t=Math.floor(end/step)*step;t>=start;t-=step){
-     if(weekly&&t===start)break;
+   for(let t=Math.ceil(start/step)*step;t<=end;t+=step){
+     if(weekly&&t===end)break;
      const mid=t%1440,clock=String(Math.floor(mid/60)).padStart(2,"0")+":"+String(mid%60).padStart(2,"0");
-     const label=weekly&&mid===0?new Date((t-1440)*60000).toISOString().slice(5,10).replace("-","/"):!weekly&&t===1440?"24:00":clock;
-     const tick=document.createElement("span");tick.className="chrono-tick";tick.style.top=(end-t)*density+"px";
+     const label=weekly&&mid===0?new Date(t*60000).toISOString().slice(5,10).replace("-","/"):clock;
+     const tick=document.createElement("span");tick.className="chrono-tick";tick.style.top=(t-start)*density+"px";
      tick.textContent=label;ticks.append(tick);
    }
    list.previousElementSibling.replaceChildren(ticks);

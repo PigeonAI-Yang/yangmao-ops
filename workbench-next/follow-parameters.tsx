@@ -41,11 +41,11 @@ export function FollowParameters(){
    edit(false);refresh(v=>v+1);say(restore?"已恢复默认值。":"已保存，下一批关注生效。");
   }catch(err){say((err as Error).message)}finally{wait(false)}
  }
- return <section className="rel-config"><div className="head rel-config-head page-inline-tools"><div className="rel-title"><h2>关注运行参数</h2>{data&&<small className="dim">版本 {data.latest.version}</small>}</div>
+ return <section className="rel-config"><div className="head rel-config-head"><div className="rel-title"><h2>关注运行参数</h2>{data&&<small className="dim">版本 {data.latest.version}</small>}</div>
  {data&&!editing&&<button type="button" className="link-button" onClick={()=>{say("");edit(true)}}>编辑参数</button>}</div>
  {error&&<p role="alert">{error} <button type="button" className="link-button" onClick={()=>refresh(v=>v+1)}>重新读取</button></p>}{!data&&!error&&<p role="status">正在读取参数…</p>}
  {data&&<form key={data.latest.version+"-"+rev} onSubmit={submit}><fieldset disabled={busy}>
- <table className="rel-grid rel-param-table" aria-label="关注运行参数"><colgroup><col/><col/><col/></colgroup>
+ <table className="tbl data-table rel-param-table" aria-label="关注运行参数"><colgroup><col/><col/><col/></colgroup>
  <thead><tr>{["类别","参数",editing?"修改值":"当前设置"].map(t=><th key={t} scope="col">{t}</th>)}</tr></thead>
  {groups.map(group=><tbody key={group.label}>{group.rows.map(([label,unit,...fields],i)=>{
   const values=group.nested?data.latest.parameters.action_pacing:data.latest.parameters;
@@ -54,7 +54,7 @@ export function FollowParameters(){
    return <React.Fragment key={key}>{j>0&&<span aria-hidden="true">–</span>}<input aria-label={fullLabel} title={fullLabel} type="number" name={key} defaultValue={values[key] as number} min={range[0]} max={range[1]} required/></React.Fragment>}):
    <span className="rel-number">{fields.map(([key])=>String(values[key])).join("–")}</span>}<span className="rel-unit">{unit}</span>
   </div></td></tr>})}</tbody>)}</table>
- {editing&&<><p className="dim">变更从下一批生效；已开始的批次沿用原参数，账号用量不会重置。</p>
+ {editing&&<>
  <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80}/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
  <div className="controls"><button className="button" type="submit">保存关注参数</button><button className="button" type="button" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</button><button className="link-button rel-restore" type="submit" value="restore_defaults">恢复默认值</button></div></>}
  </fieldset></form>}
