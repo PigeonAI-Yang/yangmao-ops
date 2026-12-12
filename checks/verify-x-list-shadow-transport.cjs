@@ -217,12 +217,12 @@ function stubCaptureEngine() {
       inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
     try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
     const w = world.createdWindows[0];
-    // display union: left 0..3640, bottom 1440; slot0=右下角 800x600 -> left 2816 top 776
+    // per-display-center rule: mock lacks isPrimary so first display wins; slot0=右下角 800x600 -> left 2816 top 776
     // r29 修订：屏外被 chrome.windows 硬拒（"50% within visible screen space"），
     // 合法位置钳回完全可见——断言完全落在并集内且不重叠角落才是正确纪律。
     check("S3.create-state-normal", w && w.state === "normal", w && w.state);
-    check("S3.corner-slot0-left", w && w.left === 2816, w && String(w.left));
-    check("S3.corner-slot0-top", w && w.top === 776, w && String(w.top));
+    check("S3.corner-slot0-left", w && w.left === 1096, w && String(w.left));
+    check("S3.corner-slot0-top", w && w.top === 416, w && String(w.top));
     check("S3.inside-union", w && w.left + w.width <= 3640 && w.top + w.height <= 1440,
       w && `${w.left}+${w.width} ${w.top}+${w.height}`);
     check("S3.not-focused", w && w.focused === false);

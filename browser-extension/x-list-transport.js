@@ -42,23 +42,47 @@
     // 受管 Chrome 整机为工作台专用、用户日常在 Edge，「用户可见」实际暴露面接近零。
     // 多 lane 窗口按槽位错开四角防互相覆盖；显示读数不可用时退 1920x1080 单屏。
     async function laneWindowGeometry(slot) {
-      let vw = 1920, vh = 1080, ox = 0, oy = 0;
-      try {
-        const displays = await chrome.system.display.getInfo();
-        const left = Math.min(...displays.map(d => d.bounds.left));
-        const top = Math.min(...displays.map(d => d.bounds.top));
-        const right = Math.max(...displays.map(d => d.bounds.left + d.bounds.width));
-        const bottom = Math.max(...displays.map(d => d.bounds.top + d.bounds.height));
-        vw = right - left; vh = bottom - top; ox = left; oy = top;
-      } catch {}
+      // 2026-12-12 修正：槽位落点必须真实落在某块显示器内，不能用包围盒
+      // 并集的极值角——本机显示器是 L 形布局（主屏 0,0-3440,1440 + 副屏
+      // 653,1440-2573,2520），并集右下角 (3416,2456) 在物理上不存在于
+      // 任何显示器，chrome.windows.create 按「50% within visible screen
+      // space」校验拒收（shadow job4/5/6 三连失败实证）。新规则：逐显示器
+      // 枚举四角候选，窗口中心必须落在该显示器矩形内才可用；首槽优先用
+      // 副屏（用户主屏焦点暴露面最小），全部失败退主屏右下。
       const width = 800, height = 600;
-      const slots = [
-        { left: ox + vw - width - 24, top: oy + vh - height - 64 },
-        { left: ox + vw - width - 24, top: oy + 24 },
-        { left: ox + 24, top: oy + vh - height - 64 },
-        { left: ox + 24, top: oy + 24 },
-      ];
-      const at = slots[Math.abs(slot || 0) % slots.length];
+      function cornerCandidates(d, vw, vh) {
+        const { left, top } = d.bounds, w = d.bounds.width, h = d.bounds.height;
+        return [
+          { left: left + w - vw - 24, top: top + h - vh - 64, screen: d },
+          { left: left + w - vw - 24, top: top + 24, screen: d },
+          { left: left + 24, top: top + h - vh - 64, screen: d },
+          { left: left + 24, top: top + 24, screen: d },
+        ].filter(c => {
+          const cx = c.left + vw / 2, cy = c.top + vh / 2;
+          return cx >= left + 20 && cx <= left + w - 20 && cy >= top + 20 && cy <= top + h - 20;
+        });
+      }
+      let displays = [];
+      try {
+        displays = await chrome.system.display.getInfo();
+      } catch {}
+      const pool = [];
+      if (displays.length) {
+        // 副屏优先（暴露面小），主屏兜底；显示器按是否主屏排序，副屏在前。
+        const ordered = [...displays].sort((a, b) => (a.isPrimary ? 1 : 0) - (b.isPrimary ? 1 : 0));
+        for (const d of ordered) for (const c of cornerCandidates(d, width, height)) pool.push(c);
+      }
+      if (!pool.length) {
+        // 显示读数不可用时退 1920x1080 单屏四角——单屏必然矩形，极值角合法。
+        const vw = 1920, vh = 1080;
+        for (const c of [
+          { left: vw - width - 24, top: vh - height - 64 },
+          { left: vw - width - 24, top: 24 },
+          { left: 24, top: vh - height - 64 },
+          { left: 24, top: 24 },
+        ]) pool.push(c);
+      }
+      const at = pool[slot % pool.length];
       return { left: Math.round(at.left), top: Math.round(at.top), width, height };
     }
     let busy = false;
