@@ -13,8 +13,9 @@
  *   - 「稿件与交接」：回到原稿版（含登记交接、放行排期的 XHandoff 流程）；
  *   - 「去发布单 #N」：跳到新任务页的对应发稿交接任务卡（领取、签收、后续办理）。
  */
-import React, {useEffect, useLayoutEffect, useRef, useState} from "react";
+import React, {useEffect, useRef, useState} from "react";
 import {ShortReconcile, ShortWriteoff} from "./short-reconcile";
+import {DataTable} from "../workbench-next/data-table";
 import {
   ACTIONABLE,
   DONE,
@@ -44,8 +45,9 @@ const filterSet: Record<Filter, QueueStatus[] | null> = {
 };
 
 function statusClass(status: QueueStatus): string {
+  if (status === "delete_failed") return "sq-status--alarm";
   if (status === "published" || status === "manual_published") return "sq-status--good";
-  if (status === "authorized_elapsed" || status === "not_submitted" || status === "access_stopped" || status === "awaiting_reconciliation")
+  if (status === "authorized_elapsed" || status === "not_submitted" || status === "access_stopped" || status === "awaiting_reconciliation" || status === "published_deleted")
     return "sq-status--bad";
   if (IN_QUEUE.includes(status)) return "sq-status--info";
   if (status === "manual_scheduled" || status === "migration") return "sq-status--neutral";
@@ -55,12 +57,14 @@ function statusClass(status: QueueStatus): string {
 function sortKey(row: QueueRow): number {
   // 紧急优先：放行已过期 > 待核/停点 > 未投出 > 待放行/未入队 > 队列接管中 > 人工排期 > 已发 > 迁移试投 > 其余
   const rank: Record<QueueStatus, number> = {
+    delete_failed: -1,
     authorized_elapsed: 0,
     queue_unverified: 0,
     access_stopped: 1,
     awaiting_reconciliation: 1,
     reconcile_manual_schedule: 1,
     not_submitted: 2,
+    published_deleted: 2,
     unknown: 2,
     prepared: 3,
     authorized_unqueued: 3,
@@ -100,8 +104,14 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
       } catch (e) {
         if (active) setProblem((e as Error).message);
       } finally {
+        const rerun = !active;
         loadingRef.current = false;
         if (active) setLoading(false);
+        // 重启竞态修正（item 160）：本 run 被卸载后仍占着 loadingRef 直到完成，
+        // 其间新 run 的首次 refresh 会被去重挡掉且无人兜底，队列页卡死在
+        // 「正在读取队列状态…」最长 30 秒。完成后若自己已失效，用最新 effect
+        // 的 refresh 补跑一次（refreshQueue.current 在 cleanup 中已切换到新 run）。
+        if (rerun && refreshQueue.current) void refreshQueue.current();
       }
     }
     refreshQueue.current=refresh;
@@ -121,63 +131,31 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
   const current = sorted.filter(r => !r.orphan);
   const orphans = sorted.filter(r => r.orphan);
   const visible = filterSet[filter] ? current.filter(r => filterSet[filter]!.includes(r.status)) : current;
-  // 行级分页：不内部滚动（站主要求）。量面板与第一行实高决定每页几行，
-  // 筛选变化自动回到第一页；行数不足一页时不显示翻页条。
-  const panelRef = useRef<HTMLElement>(null);
-  const tableWrapRef = useRef<HTMLDivElement>(null);
-  const firstRowRef = useRef<HTMLTableRowElement>(null);
-  const [rowH, setRowH] = useState(0);
-  const [wrapH, setWrapH] = useState(0);
-  const [qpage, setQpage] = useState(0);
-  // 表格可用高与行高：每次渲染后量（数据到达/筛选变化/布局移动都会重渲染），
-  // 值不变不 setState，幂等无环。可用高不能量容器自身（父链 overflow:hidden 只裁不约束，
-  // 内容会把面板撑到自然全高），量「分页视口底缘 − 表格顶缘 − 翻页条余量」；
-  // 无分页视口（预览页等）退化用视窗高度估算。
-  useLayoutEffect(() => {
-    const el = tableWrapRef.current;
-    if (el) {
-      const host = el.closest(".pagefit");
-      let v: number;
-      if (host) {
-        // 布局偏移（offsetTop 链不受 strip 平移影响；transform 祖先即 offsetParent，
-        // 走到 strip 为止,strip 紧贴视口顶,即相对视口的自然偏移）。
-        let off = 0;
-        let node: HTMLElement | null = el;
-        while (node && node !== host) {
-          off += node.offsetTop;
-          node = node.offsetParent as HTMLElement | null;
-        }
-        v = Math.max(140, host.clientHeight - off - 44);
-      } else {
-        v = Math.max(140, Math.floor(window.innerHeight - el.getBoundingClientRect().top) - 44);
-      }
-      setWrapH(prev => (Math.abs(v - prev) > 1 ? v : prev));
-    }
-    const h = firstRowRef.current?.offsetHeight || 0;
-    if (h) setRowH(prev => (Math.abs(h - prev) > 1 ? h : prev));
-  });
-  useEffect(() => { setQpage(0); }, [filter, visible.length]);
-  const rh = rowH || 72;
-  const perPage = Math.max(1, Math.floor(((wrapH || 480) - 34) / rh));
-  const pageCount = Math.max(1, Math.ceil(visible.length / perPage));
-  const pg = Math.min(qpage, pageCount - 1);
-  const pageRows = visible.slice(pg * perPage, pg * perPage + perPage);
-  const counts = {
+    const counts = {
     actionable: current.filter(r => ACTIONABLE.includes(r.status)).length,
     queued: current.filter(r => IN_QUEUE.includes(r.status)).length,
     done: current.filter(r => DONE.includes(r.status)).length,
   };
 
-  return <section className="short-queue" aria-label="X 短帖批量队列" ref={panelRef as React.RefObject<HTMLElement>}>
+  return <section className="short-queue" aria-label="X 短帖批量队列">
     <div className="ops-title">
       <h2>X 短帖队列 <small>· 本业务日 {current.length} 篇{orphans.length ? ` · 另有 ${orphans.length} 条跨日在途记录` : ""}</small></h2>
     </div>
-    <p className="dim">
-      放行 ≠ 入队 ≠ 提交 ≠ 证实，四层分行核对；「已定时」指扩展通道队列接管后到点自动提交，
-      人工 X 原生排期单独标注。数据每 30 秒按真实后台状态刷新，不从目标时间猜测已定时。
-    </p>
     {warnings.map((w, i) => <p key={i} className="dim" role="note">{w}</p>)}
     {problem && <p role="alert">{problem}</p>}
+    {/* 核验不符且删除失败是高危终态:错误内容可能仍在线。告警不受行筛选
+        影响,只要本日队列里有这类单就置顶响亮提示,附 permalink、失败环节
+        与禁止自动重发的处置要求(2026-12-05 CTO 验收闸门)。 */}
+    {rows.filter(r => r.job?.state === "published_unverified_delete_failed").map(r => {
+      const rc = r.job?.receipt as {permalink?: string; fail_step?: string; reason?: string} | null;
+      return <div key={`alert-${r.key}`} className="sq-delete-failed" role="alert">
+
+        <strong>⚠ 错误内容可能仍在线，禁止自动重发：</strong>
+        {r.title}（{r.fact || `任务 #${r.publishTaskId}`}）发后核验不符，删除失败于「{rc?.fail_step || "未知环节"}」。
+        {rc?.permalink && <a href={rc.permalink} target="_blank" rel="noreferrer"> 在线原帖 ↗</a>}
+        必须先人工处置原帖并销账核实，工作台绝不自动重发这一版。
+      </div>;
+    })}
     {rows.length > 0 && <div className="tabs sq-filters" role="group" aria-label="按办理状态筛选">
       {(Object.keys(filterLabel) as Filter[]).map(f => (
         <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>
@@ -188,57 +166,55 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
     {loading && rows.length === 0 && <p className="dim">正在读取队列状态…</p>}
     {!loading && rows.length === 0 && !problem &&
       <p className="dim">本业务日还没有已保存的 X 短帖草稿。</p>}
-    {visible.length > 0 && <div ref={tableWrapRef} className="sq-tablewrap">
-      <table className="sq-table">
-      <thead>
-        <tr><th>稿件</th><th>状态</th><th>放行目标</th><th>队列/排期</th><th>实发</th><th>办理</th></tr>
-      </thead>
-      <tbody>
-        {pageRows.map((row, rowIdx) => {
-          const receipt = row.handoff?.receipt;
-          const gateTarget = row.grantable?.schedule_authorization?.target_at || receipt?.schedule_authorization?.target_at;
-          const queueAt = row.job?.due_at || receipt?.planned_at;
-          const jobReceipt = row.job?.receipt as {permalink?: string; published_at?: string} | null;
-          const confirmed = row.job?.state === "confirmed";
-          const publishedAt = confirmed && typeof jobReceipt?.published_at === "string" ? jobReceipt.published_at : receipt?.published_at;
-          const postUrl = confirmed && typeof jobReceipt?.permalink === "string" ? jobReceipt.permalink : receipt?.url;
-          return <tr key={row.key} ref={rowIdx === 0 ? firstRowRef : undefined} className={`sq-row sq-row--${row.status}`}>
-            <td className="sq-title">
-              <strong>{row.title}</strong>
-              <small className="dim"> {row.fact ? `${row.fact} · ` : ""}{row.revision > 0 ? `第 ${row.revision} 版` : row.migration ? "迁移对账" : "冻结版次待核"}</small>
-              <div className="sq-detail dim">{statusDetail(row)}</div>
-            </td>
-            <td><span className={`sq-status ${statusClass(row.status)}`}>{statusLabel[row.status]}</span></td>
-            <td className="sq-time">{beijingMinute(gateTarget)}</td>
-            <td className="sq-time">{beijingMinute(queueAt)}</td>
-            <td className="sq-time">
-              {beijingMinute(publishedAt)}
-              {postUrl && <div><a href={postUrl} target="_blank" rel="noreferrer">原帖 ↗</a></div>}
-            </td>
-            <td className="sq-actions">
-              {location.origin==="http://127.0.0.1:8774"&&row.job?.state==="unknown"&&row.job.intent_at&&row.job.purpose==="publish"&&
-                <ShortReconcile id={row.job.id} knownUrl={jobReceipt?.permalink} onSettled={()=>void refreshQueue.current?.()} />}
-              {location.origin==="http://127.0.0.1:8774"&&row.job?.state==="unknown"&&row.job.intent_at&&row.job.purpose==="publish"&&
-                <ShortWriteoff id={row.job.id} onSettled={()=>void refreshQueue.current?.()} />}
-              {row.handoffHref && <a href={row.handoffHref}>稿件与交接</a>}
-              {row.job && row.job.purpose === "publish" && row.revision === 0 &&
-                <span className="dim sq-multitask">冻结旧版原文暂不可读（历史版读口未接），请从发布单核对</span>}
-              {row.taskHref && <a href={row.taskHref}>去发布单 #{row.publishTaskId}</a>}
-              {!row.taskHref && (row.publishTaskMatches || 0) > 1 &&
-                <span className="dim sq-multitask">多张发布单共用此稿，请在下方任务列表确认原单</span>}
-            </td>
-          </tr>;
-        })}
-      </tbody>
-    </table>
+    {visible.length > 0 && <div className="sq-tablewrap">
+      <DataTable label="X 短帖队列" data={visible} rowKey={row=>row.key} resetKey={filter+"|"+date} fillHeight={true}
+      cols={[
+        {key:"title",label:"稿件",weight:10,long:true},
+        {key:"status",label:"状态",weight:4},
+        {key:"gate",label:"放行目标",weight:4},
+        {key:"queue",label:"队列/排期",weight:4},
+        {key:"published",label:"实发",weight:4},
+        {key:"actions",label:"办理",weight:7,long:true},
+      ]}
+      rowClass={row=>`sq-row sq-row--${row.status}`}
+      cell={(row, c) => {
+        const receipt = row.handoff?.receipt;
+        const gateTarget = row.grantable?.schedule_authorization?.target_at || receipt?.schedule_authorization?.target_at;
+        const queueAt = row.job?.due_at || receipt?.planned_at;
+        const jobReceipt = row.job?.receipt as {permalink?: string; published_at?: string} | null;
+        const confirmed = row.job?.state === "confirmed";
+        const publishedAt = confirmed && typeof jobReceipt?.published_at === "string" ? jobReceipt.published_at : receipt?.published_at;
+        // 删除两态的 permalink 是审计/处置入口(已删除的打不开、删除失败的
+        // 必须能点开人工处置),与已证实原帖同一栏位呈现。
+        const jobState = row.job?.state;
+        const postUrl = (confirmed || jobState === "published_deleted" || jobState === "published_unverified_delete_failed")
+          && typeof jobReceipt?.permalink === "string" ? jobReceipt.permalink : receipt?.url;
+        if (c.key === "title") return <span className="sq-title">
+          <strong>{row.title}</strong>
+          <small className="dim"> {row.fact ? `${row.fact} · ` : ""}{row.revision > 0 ? `第 ${row.revision} 版` : row.migration ? "迁移对账" : "冻结版次待核"}</small>
+          <div className="sq-detail dim">{statusDetail(row)}</div>
+        </span>;
+        if (c.key === "status") return <span className={`sq-status ${statusClass(row.status)}`}>{statusLabel[row.status]}</span>;
+        if (c.key === "gate") return beijingMinute(gateTarget);
+        if (c.key === "queue") return beijingMinute(queueAt);
+        if (c.key === "published") return <>
+          {beijingMinute(publishedAt)}
+          {postUrl && <div><a href={postUrl} target="_blank" rel="noreferrer">{jobState === "published_deleted" ? "原帖（已删）↗" : jobState === "published_unverified_delete_failed" ? "⚠ 在线原帖 ↗" : "原帖 ↗"}</a></div>}
+        </>;
+        return <span className="sq-actions">
+          {location.origin==="http://127.0.0.1:8774"&&row.job?.state==="unknown"&&row.job.intent_at&&row.job.purpose==="publish"&&
+            <ShortReconcile id={row.job.id} knownUrl={jobReceipt?.permalink} onSettled={()=>void refreshQueue.current?.()} />}
+          {location.origin==="http://127.0.0.1:8774"&&row.job?.state==="unknown"&&row.job.intent_at&&row.job.purpose==="publish"&&
+            <ShortWriteoff id={row.job.id} onSettled={()=>void refreshQueue.current?.()} />}
+          {row.handoffHref && <a href={row.handoffHref}>稿件与交接</a>}
+          {row.job && row.job.purpose === "publish" && row.revision === 0 &&
+            <span className="dim sq-multitask">冻结旧版原文暂不可读（历史版读口未接），请从发布单核对</span>}
+          {row.taskHref && <a href={row.taskHref}>去发布单 #{row.publishTaskId}</a>}
+          {!row.taskHref && (row.publishTaskMatches || 0) > 1 &&
+            <span className="dim sq-multitask">多张发布单共用此稿，请在下方任务列表确认原单</span>}
+        </span>;
+      }}/>
     </div>}
-    {visible.length > 0 && pageCount > 1 && (
-      <div className="sq-pagenav" aria-label="队列分页">
-        <button type="button" disabled={pg <= 0} onClick={() => setQpage(pg - 1)}>上一页</button>
-        <span>{pg + 1} / {pageCount} · 共 {visible.length} 篇</span>
-        <button type="button" disabled={pg >= pageCount - 1} onClick={() => setQpage(pg + 1)}>下一页</button>
-      </div>
-    )}
     {visible.length === 0 && rows.length > 0 && <p className="dim">该状态下没有稿件。</p>}
     {orphans.length > 0 && (
       <div className="sq-orphans" aria-label="跨日在途记录">
@@ -247,32 +223,30 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
           以下队列单属于其他业务日但仍在途（含已提交未证实的 unknown），在途单不能被窗口吞掉，
           此处只读核对；终态历史请切换到对应业务日查看。
         </p>
-        <table className="sq-table">
-          <thead>
-            <tr><th>队列单</th><th>状态</th><th>到点</th><th>实发/结果</th><th>核对</th></tr>
-          </thead>
-          <tbody>
-            {orphans.map(row => {
-              const jobReceipt = row.job?.receipt as {permalink?: string; published_at?: string} | null;
-              const publishedAt = row.job?.state === "confirmed" && typeof jobReceipt?.published_at === "string" ? jobReceipt.published_at : null;
-              return <tr key={row.key} className={`sq-row sq-row--${row.status}`}>
-                <td className="sq-title">
-                  <strong>{row.title}</strong>
-                  <div className="sq-detail dim">{statusDetail(row)}</div>
-                </td>
-                <td><span className={`sq-status ${statusClass(row.status)}`}>{statusLabel[row.status]}</span></td>
-                <td className="sq-time">{beijingMinute(row.job?.due_at)}</td>
-                <td className="sq-time">
-                  {beijingMinute(publishedAt)}
-                  {publishedAt && typeof jobReceipt?.permalink === "string" && <div><a href={jobReceipt.permalink} target="_blank" rel="noreferrer">原帖 ↗</a></div>}
-                </td>
-                <td className="sq-actions">
-                  {row.taskHref && <a href={row.taskHref}>发布单 #{row.publishTaskId}</a>}
-                </td>
-              </tr>;
-            })}
-          </tbody>
-        </table>
+        <DataTable label="跨日在途记录" data={orphans} rowKey={row=>row.key}
+          cols={[
+            {key:"title",label:"队列单",weight:10,long:true},
+            {key:"status",label:"状态",weight:4},
+            {key:"due",label:"到点",weight:4},
+            {key:"published",label:"实发/结果",weight:4},
+            {key:"check",label:"核对",weight:4},
+          ]}
+          rowClass={row=>`sq-row sq-row--${row.status}`}
+          cell={(row, c) => {
+            const jobReceipt = row.job?.receipt as {permalink?: string; published_at?: string} | null;
+            const publishedAt = row.job?.state === "confirmed" && typeof jobReceipt?.published_at === "string" ? jobReceipt.published_at : null;
+            if (c.key === "title") return <span className="sq-title">
+              <strong>{row.title}</strong>
+              <div className="sq-detail dim">{statusDetail(row)}</div>
+            </span>;
+            if (c.key === "status") return <span className={`sq-status ${statusClass(row.status)}`}>{statusLabel[row.status]}</span>;
+            if (c.key === "due") return beijingMinute(row.job?.due_at);
+            if (c.key === "published") return <>
+              {beijingMinute(publishedAt)}
+              {publishedAt && typeof jobReceipt?.permalink === "string" && <div><a href={jobReceipt.permalink} target="_blank" rel="noreferrer">原帖 ↗</a></div>}
+            </>;
+            return row.taskHref ? <a href={row.taskHref}>发布单 #{row.publishTaskId}</a> : "\u2014";
+          }}/>
       </div>
     )}
   </section>;

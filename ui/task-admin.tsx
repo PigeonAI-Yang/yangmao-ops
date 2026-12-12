@@ -1,4 +1,5 @@
 import React, {useEffect, useMemo, useRef, useState} from "react";
+import {DataTable} from "../workbench-next/data-table";
 import {GrowthPolicyPanel} from "./growth-policy";
 import {GrowthChrome} from "./growth-chrome";
 import {XListIntake} from "./x-list-intake";
@@ -1115,30 +1116,25 @@ export function DiagnosticView({detail, loading, error}: {detail?: RunDetail; lo
             {scanResult?.legacy_scan_exists === true && " · 今日原目录已有采集记录（只代表原作业存在记录，不算本台采集）"}
           </p>
           {sources.length > 0 && (
-            <table className="ta-source-table">
-              <thead>
-                <tr><th>入口</th><th>状态</th><th>HTTP</th><th>已请求</th><th>目录写回</th></tr>
-              </thead>
-              <tbody>
-                {sources.map((source, index) => (
-                  <tr key={source.id || index}>
-                    <td>
-                      {source.url
-                        ? <a href={source.url} target="_blank" rel="noreferrer">{source.id || source.url}</a>
-                        : (source.id || "未登记入口")}
-                    </td>
-                    <td>{sourceStatusLabel[source.status || ""] || source.status || "未知"}</td>
-                    <td>{typeof source.http_status === "number" ? source.http_status : "—"}</td>
-                    <td>{source.request_sent === true ? "是" : source.request_sent === false ? "否" : "—"}</td>
-                    <td>
-                      {source.counts && Object.keys(source.counts).length > 0
-                        ? Object.entries(source.counts).map(([key, value]) => `${key} ${value}`).join(" · ")
-                        : <span className="dim">无实际目录写回</span>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <DataTable label="采集入口" data={sources} rowKey={(source) => source.id || source.url || "?"}
+              cols={[
+                {key:"entry",label:"入口",weight:7,long:true},
+                {key:"status",label:"状态",weight:4},
+                {key:"http",label:"HTTP",weight:2},
+                {key:"sent",label:"已请求",weight:2},
+                {key:"writeback",label:"目录写回",weight:6,long:true},
+              ]}
+              cell={(source, col) => {
+                if (col.key === "entry") return source.url
+                  ? <a href={source.url} target="_blank" rel="noreferrer">{source.id || source.url}</a>
+                  : (source.id || "未登记入口");
+                if (col.key === "status") return sourceStatusLabel[source.status || ""] || source.status || "未知";
+                if (col.key === "http") return typeof source.http_status === "number" ? source.http_status : "\u2014";
+                if (col.key === "sent") return source.request_sent === true ? "是" : source.request_sent === false ? "否" : "\u2014";
+                return source.counts && Object.keys(source.counts).length > 0
+                  ? Object.entries(source.counts).map(([k, v]) => `${k}: ${v}`).join(" · ")
+                  : "\u2014";
+              }}/>
           )}
         </div>
       )}

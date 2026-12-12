@@ -1,6 +1,5 @@
 /* Visual rules from the approved offline workbench. */
 @scope (:root) to (.business-content) {
-:scope{--card-inset-y:4px;--card-inset-x:12px;--card-content-inset:8px}
 :scope{--rail-bg:#f1f1f4;--input-bg:#fcfcfd;--input-frame:#dddfe7;--th-bg:#fafafd;--btn-bg:#fcfcfe;--sel-row:#e8e9f6;--sel-item:#ebeaf5;--tab-on:#ecedf5;--chip-bg:#eeeff3;color-scheme:light;--canvas:#f2f2f5;--panel:#fff;--frame:#dfe0e7;--line:#eeedf2;--ink:#23242a;--muted:#676b78;--faint:#7c808c;--selected:#eeeef6;--hover:#f5f5f9;--link:#4d54a7;--green:#107448;--green-bg:#ebf4ee;--amber:#815a14;--amber-bg:#faf1dc;--red:#923c49;--red-bg:#f8e9ec;--blue-bg:#ebedf9;--nav:165px;--top:39px;--row:30px;font:13px/1.42 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0;overflow:hidden;background:var(--canvas);color:var(--ink)}
@@ -238,17 +237,6 @@ main{padding:12px 11px 12px 17px}
 [data-view=today] .tbl td{height:33px}
 [data-view=today] .disclosure{min-height:36px}
 [data-view=work]{gap:10px}
-@media(min-width:561px){
- [data-view=work]{flex:1}
- [data-view=work]>.bar{flex:none}
- [data-view=work]>.columns{flex:1;align-items:stretch;grid-template-rows:minmax(0,1fr)}
- .work-list,.work-inspector{display:flex;flex-direction:column;min-height:0}
- .work-list>.list{flex:1;min-height:0;overflow:auto}
- .work-list>.work-tools,.work-list>.pager,.work-inspector>.head{flex:none}
- .work-inspector>.compact-detail{display:flex;flex:1;min-height:0;flex-direction:column;overflow:auto}
- .work-inspector>.compact-detail>*{flex:none}
- .work-inspector .inspector-foot{margin-top:auto}
-}
 .work-columns{grid-template-columns:minmax(0,1.81fr) minmax(0,1fr);gap:9px}
 .work-tools{display:flex;align-items:center;justify-content:space-between;gap:4px;min-height:46px;padding:5px 10px;border-bottom:1px solid var(--line)}
 .work-tools .tabs{gap:6px}
@@ -333,7 +321,8 @@ main{padding:12px 11px 12px 17px}
 .social-head h2{display:flex;align-items:center;gap:7px}
 [data-view=social] .tbl td{height:44px}
 [data-view=social] .activity-head{padding-top:5px;border-top:1px solid var(--line)}
-[data-view=business] .two{grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start}
+.business-shifts .group{border:0;border-radius:0}
+[data-view=business] .two{grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:stretch}
 [data-view=business] .hbar{min-height:26px;border-bottom:1px solid var(--line)}
 [data-view=business] .hbars{gap:0}
 [data-view=business] .hbar .track{height:9px}
@@ -412,8 +401,8 @@ small,.top-right,.nav-group>p,.item .entry small,.work-title small,.event .dim,.
 [data-view=jobs] .job-columns tr.selected{background:none}
 [data-view=jobs] .job-columns tr.selected td{position:relative;isolation:isolate}
 [data-view=jobs] .job-columns tr.selected td::before{content:"";position:absolute;inset:5px 0;z-index:-1;pointer-events:none;background:light-dark(#eceefd,var(--sel-row))}
-[data-view=jobs] .job-columns tr.selected td:first-child::before{border-radius:5px 0 0 5px}
-[data-view=jobs] .job-columns tr.selected td:last-child::before{border-radius:0 5px 5px 0}
+[data-view=jobs] .job-columns tr.selected td:first-child::before{left:10px;border-radius:5px 0 0 5px}
+[data-view=jobs] .job-columns tr.selected td:last-child::before{right:10px;border-radius:0 5px 5px 0}
 /* Reference geometry: mockup-measured sizes apply at all window sizes; small heights only compress, never switch proportion. */
 [data-view=today] .section:first-child{gap:10px}
 [data-view=today] .section:nth-child(2){gap:13px}
@@ -491,19 +480,27 @@ small,.top-right,.nav-group>p,.item .entry small,.work-title small,.event .dim,.
 .today-grid .event a{color:var(--muted)}
 .today-row-key{height:13px;border-left:1px solid light-dark(#c9ccd6,var(--frame));margin-inline:14px 0}
 .data-group>.tbl th{background:transparent}
-[data-view=today]>.section>.group{padding:var(--card-inset-y) var(--card-inset-x)}
+[data-view=today] .section:nth-child(2)>.group{padding:0 12px}
+[data-view=today] .section:nth-child(2)>.group .pager{border-top:1px solid var(--line);padding-right:2px}
 [data-view=today] .disclosure>span{gap:12px}
 [data-view=today] .disclosure>span small{margin-left:10px}
+[data-view=business] .video-hbars>.head{margin-bottom:6px;min-height:41px;border-bottom:1px solid var(--line)}
+[data-view=business] .video-hbars .bar{min-height:24px;border-bottom:1px solid var(--line)}
 [data-view=business] .hbar{grid-template-columns:minmax(132px,.95fr) minmax(0,1fr) 48px}
 [data-view=business] .hbar>strong{text-align:right;font-weight:var(--w-body)}
 [data-view=business] .hbar .track{background:light-dark(#ebebf3,var(--chip-bg));border-radius:1px}
 [data-view=business] .hbar .fill{background:var(--chart-bar,#a8aaba)}
+[data-view=business] .insights-pane>.head{min-height:41px;border-bottom:1px solid var(--line);margin-bottom:8px}
+[data-view=business] .insights-pane{display:flex;flex-direction:column}
+[data-view=business] .insights-pane>.link-button{margin-top:auto;align-self:flex-start}
 [data-view=settings]>.group .pager{justify-content:flex-end}
 @media(min-width:1061px) and (min-height:661px){
+ [data-view=today] .section:nth-child(2) .pager{height:31px}
  [data-view=today] .intake{min-height:45px}
  [data-view=write] .writing{grid-template-columns:minmax(140px,217fr) minmax(0,470fr) minmax(140px,238fr)}
  [data-view=social]>.ctrl-row{min-height:31px}
  [data-view=business]>.ctrl-row{min-height:31px}
+ [data-view=business] .business-shifts .pane-heading{min-height:43px}
  [data-view=business] .two{margin-top:13px;grid-template-columns:minmax(0,1.98fr) minmax(0,1fr)}
  [data-view=jobs] .section:first-child>.group{margin-top:7px}
  [data-view=jobs]{gap:22px}
@@ -521,11 +518,13 @@ small,.top-right,.nav-group>p,.item .entry small,.work-title small,.event .dim,.
 .top-right .titlebar-pin{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;color:light-dark(#747684,var(--muted))}
 @media(max-width:800px){.top-right .titlebar-pin{display:none}}
 
+.business-shifts .tbl th,.business-shifts .tbl td{padding-left:19px}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .ctrl-row{justify-content:flex-end;min-height:30px}
 [data-view=business] .ctrl-row{justify-content:flex-start}
 .cell-title>.i:first-child{width:17px;height:17px}
 .status-link .link-button{border-radius:4px;color:var(--green);background:var(--green-bg);padding:2px 5px;min-height:0;font-size:var(--t-meta);line-height:var(--lh-meta);font-weight:var(--w-selected)}
+@media(max-width:800px){.business-shifts .tbl th,.business-shifts .tbl td{padding-left:6px}}
 
 
 /* Theme: dark palette override */
@@ -638,7 +637,9 @@ main{overflow:auto}
 .schedule-tools>.controls{justify-content:space-between}
 .schedule-tools .tab{min-width:63px}
 .schedule-tools .tab[aria-pressed=true]{background:var(--panel);box-shadow:0 1px 3px var(--frame)}
-[data-view=schedule] .pane-heading{padding-inline:var(--card-content-inset);border-bottom:1px solid var(--line)}
+[data-view=schedule] .group{padding-inline:12px}
+[data-view=schedule] .pane-heading{margin-inline:-12px;padding-inline:14px;background:var(--th-bg)}
+[data-view=schedule] .tbl th,[data-view=schedule] .tbl td{padding-inline:9px}
 [data-view=schedule] .tbl th{background:transparent}
 [data-view=schedule] .group:last-child .pager{height:36px}
 [data-view=inbox]>.bar .tab{min-height:33px}
@@ -658,6 +659,8 @@ main{overflow:auto}
 [data-view=social] .tbl tbody tr{cursor:pointer}
 [data-view=social] .tbl tbody tr:not(.selected):hover{background:var(--hover)}
 [data-view=social] .tbl th:last-child,[data-view=social] .tbl td:last-child{text-align:right}
+[data-view=business] .business-shifts>.group{margin-inline:12px}
+[data-view=business] .business-shifts .tbl th,[data-view=business] .business-shifts .tbl td{padding-left:8px}
 main:has(>[data-view=timeline]){overflow:clip}
 [data-view=timeline]{--axis-ink:var(--link);--branch:clamp(23px,3vw,46px);height:100%;gap:12px}
 .timeframe{flex:none;align-self:stretch;padding:6px 10px;background:var(--panel);border:1px solid var(--frame);border-radius:8px}
@@ -735,6 +738,7 @@ main:has(>[data-view=timeline]){overflow:clip}
 [data-view=jobs] .job-panel-head{min-height:34px}
 [data-view=jobs] .job-fields>div{min-height:30px}
 [data-view=jobs] .job-columns .work-tools{min-height:39px}
+[data-view=jobs] .job-columns .panel{align-self:stretch}
 [data-view=ledger]>.tabs{margin-top:0}
 .ledger-tools>.controls{gap:12px}
 .ledger-date-wrap>.chev{pointer-events:none}
@@ -770,28 +774,4 @@ main:has(>[data-view=timeline]){overflow:clip}
 
 @media(max-width:800px){.nav-group a,.nav-foot a{gap:0}.window-chrome{display:none}}
 @media(max-width:560px){[data-view=write] .writing{grid-template-columns:1fr}[data-view=schedule] .schedule-tools{grid-template-columns:1fr}.schedule-tools .tab{min-width:0}.ledger-tools>.controls{flex-wrap:wrap}[data-view=settings] .settings-global{display:flex;flex-wrap:wrap}}
-
-[data-view=write] .writing>:is(.group,.panel),
-[data-view=work] :is(.work-list,.work-inspector),
-[data-view=schedule]>.group,
-[data-view=inbox]>.columns>:is(.group,.panel),
-[data-view=jobs] :is(.jobs-issues>.group,.job-columns>.group,.job-columns>.panel),
-[data-view=ledger]>.group,
-[data-view=settings]>:is(.panel,.group){padding:var(--card-inset-y) var(--card-inset-x)}
-
-:is([data-view=schedule]> .group,[data-view=ledger]> .group,[data-view=settings]> .group,[data-view=jobs] .job-columns>.group)
- :is(.tbl th,.tbl td,.pane-heading,.pager){padding-inline:var(--card-content-inset)}
-[data-view=settings]>.panel>:is(h2,.pref-row,.dim),[data-view=work] .work-inspector>:is(.head,.compact-detail),
-[data-view=inbox] .inbox-detail>:is(.head,.controls){padding-inline:var(--card-content-inset)}
-
-[data-view=write] .writing>.group>:is(.list,.stack-head){padding-inline:0}
-[data-view=write] .attach-fact{padding-inline:0}
-[data-view=work] .work-list>.list,[data-view=inbox]>.columns>.group>.list,[data-view=jobs] .jobs-issues>.group>.list{padding-inline:0}
-[data-view=work] .work-list :is(.work-tools,.work-row,.pager),
-[data-view=inbox]>.columns>.group :is(.inbox-row,.pager),
-[data-view=jobs] :is(.jobs-issues [data-act=job-issue],.jobs-issues .pager,.job-columns .work-tools,.job-columns .panel>.head,.job-columns .panel>.compact-detail){padding-inline:var(--card-content-inset)}
-[data-view=inbox] .inbox-detail .inbox-desc{margin:6px 0;padding:6px var(--card-content-inset) 0}
-[data-view=jobs] .jobs-issues .issue-row .entry{flex:1;min-width:0}
-[data-view=jobs] .jobs-issues .issue-row .entry strong{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-[data-view=jobs] .jobs-issues .issue-row .end{flex:none}
 }

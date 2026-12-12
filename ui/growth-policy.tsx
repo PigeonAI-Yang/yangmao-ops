@@ -321,7 +321,7 @@ export function GrowthPolicyPanel({preview, initialData, collapsible=true}: {pre
             <React.Fragment key={group}>{left}{right}</React.Fragment>
           )}</div> : <section aria-label="判定条件">
             <h3 className="gp-section-title">判定条件</h3>
-            <table className="rel-grid gp-conditions" aria-label="判定条件">
+            <table className="tbl data-table gp-conditions" aria-label="判定条件">
               <colgroup><col/><col/><col/></colgroup>
               <thead><tr><th scope="col">类别</th><th colSpan={2}>条件与设置</th></tr></thead>
               <tbody>{conditions.map(([group,left,right]) => <tr key={group}>

@@ -1,14 +1,7 @@
 {
- "base_css_sha256": "dcf83da331b44487fc724da61e44997469dcba284fd37f0899e9f559a8d13992",
- "css_sha256": "f427d85fe8bc46ebe00698198ca2f3d79da86d586b339bb350d4397207f3904a",
- "css_edits": [],
- "css_append": [
-  ".rel-platform{justify-content:space-between;flex-wrap:wrap",
-  ".rel-status{padding:4px 12px",
-  ".rel-list{padding:0 14px;font-size:calc(var(--t-meta) - 1px);line-height:1.45",
-  ".rel-parameters{padding-inline:14px;font-size:calc(var(--t-meta) - 1px);line-height:1.4",
-  ".diag-list{padding:0 12px 8px",
-  ".diag-toolbar>button{margin-inline-start:auto"
- ],
- "note": "2026-12-12 regeneration for item 264 window-health deploy. Positional edits retired: most of the original d638f6f delta is absorbed upstream in current source; verification of exact positions across builds was impossible, and production evidence showed the effective production delta = these six padding overrides. They are replayed by append (cascade order preserves override semantics)."
+  "base_css_sha256": "fe06e64a33618bc31794a60d8055a71c5f6fcc36ad8125c7e925e2c850ff0d08",
+  "css_sha256": "fe06e64a33618bc31794a60d8055a71c5f6fcc36ad8125c7e925e2c850ff0d08",
+  "css_edits": [],
+  "css_append": [],
+  "note": "2026-12-12 rebased for creative-plan restore release (CTO msg_158dcdc08437): candidate css index-DO7Cw6ta already absorbs all six release padding appends upstream (verified fragment-in-candidate match), so the release delta is empty. base == final == candidate sha. Prior rule backed up as .bak-20261212."
 }

@@ -1,4 +1,5 @@
 export const glyphs: Record<string,string> = {
+ table:'<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/><path d="M15 3v18"/>',
  image:'<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
  pin:'<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
  bulb:'<path d="M12 2.5a6.5 6.5 0 0 0-3.7 11.8c.8.7 1.2 1.7 1.2 2.7h5c0-1 .4-2 1.2-2.7A6.5 6.5 0 0 0 12 2.5Z"/><path d="M9.5 20h5"/><path d="M10.5 22.5h3"/>',
