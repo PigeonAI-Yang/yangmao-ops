@@ -1501,6 +1501,30 @@ async function growthHome(day,run,batch,job){
         await chrome.tabs.reload(job.root.tab).catch(()=>{});
         continue;
       }
+      // 链内自愈第三层（站长 2026-12-12 死命令）：两次 reload 救不回时，不得直接按
+      // 期限死账——先强制重新导航 x.com/home 一次再判。reload 复用的是同一文档的
+      // 资源管线，而 12-12 batch27 实证水合死锁正卡在这一层（导航成功、document 绑
+      // 定成功、页面资源加载完成，但应用态永不进入 home，opening 迹线在案）；一次
+      // 全新导航重建整条管线，成本低于一批死亡+退避重试的整周期。witness 的
+      // load-restart 机制把这次更新识别为恢复事件并自动重绑新 document，不需要
+      // 手工重置绑定。仅一次：再救不回说明病灶不在本 tab 资源层，按既有期限
+      // 技术死亡落账交给服务端连续告警链裁决，不在单批内无限挣扎。
+      if(!seen&&!reloading&&(job.selfHealReloads||0)>=2&&!job.selfHealRenavigated
+        &&["loading","account_unconfirmed","page_unconfirmed"].includes(result.status)
+        &&job.settleTicks>=20
+        &&Date.now()-(job.selfHealAt||0)>10000){
+        const liveTab=await chrome.tabs.get(job.root.tab).catch(()=>null);
+        if(liveTab&&!liveTab.incognito&&liveTab.windowId===job.windowId){
+          job.selfHealRenavigated=true;
+          job.selfHealAt=Date.now();
+          job.deadline=Date.now()+43000;
+          job.lastState=null;
+          recordHomeOpening(job,"self_heal_renavigate",liveTab,"none",{reloads:job.selfHealReloads});
+          await save();
+          await chrome.tabs.update(job.root.tab,{url}).catch(()=>{});
+          continue;
+        }
+      }
       job.lastState=result.status;await save();await waiting(400);continue;
     }
     // 到达 home 态即清零沉淀计数，自救只针对持续无法水合的批次。
