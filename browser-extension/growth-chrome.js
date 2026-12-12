@@ -207,8 +207,16 @@ function rememberGrowthStop(job,reason){
   const notice=job.stopNotice?.reason===reason?job.stopNotice:null;
   if(observed?.event.network)
     job.stopEvidence={reason,surface:observed.surface,http_status:observed.event.http_status,network:observed.event.network};
-  if(notice)job.stopEvidence={...(job.stopEvidence?.reason===reason?job.stopEvidence:{}),
-    reason,surface:notice.surface,visible_notice:notice.text};
+  if(notice){
+    // page_technical 判死证据（慢水合重试用尽后的页面可见文本）不进 visible_notice——
+    // 服务端把 visible_notice 当访问停点证据原样落 receipt.visible_stop_notice，
+    // 而续批闸要求该字段为空才放行技术死亡续批，二者合并即死锁（batch31 实证）。
+    // 证据仍留 stop_evidence.page_evidence 供审计；access 类真实停点维持原通道。
+    const key=["loading","account_unconfirmed","page_unconfirmed"].includes(reason)?
+      "page_evidence":"visible_notice";
+    job.stopEvidence={...(job.stopEvidence?.reason===reason?job.stopEvidence:{}),
+      reason,surface:notice.surface,[key]:notice.text};
+  }
   return job.stopEvidence?.reason===reason?job.stopEvidence:undefined;
 }
 
@@ -242,7 +250,8 @@ function recordHomeOpening(job,stage,tab,document="none",documentId){
   if(typeof documentId==="string")event.document_id=documentId;
   else if(documentId&&typeof documentId==="object")Object.assign(event,documentId);
   const before=trace.at(-1);
-  if(before&&["stage","route","pending","document","status","restarts"].every(key=>before[key]===event[key]))return;
+  if(before&&!["hydration_refresh","hydration_retries_exhausted"].includes(event.stage)&&
+     ["stage","route","pending","document","status","restarts"].every(key=>before[key]===event[key]))return;
   if(trace.length===16)trace.splice(8,1);
   trace.push(event);
 }
@@ -526,6 +535,12 @@ async function growthTab(job,reader,expected,save,before) {
   recordHomeOpening(job,"navigation_dispatched",navigationFrom,reader.localDocument?"local":"none");
   const select=managed&&growthHomeRoute(expected)!=="x_home"&&await growthMaySelectDedicatedReader(job,reader);
   if(growthNetworkStop(job))return;
+  // 后台 tab 冷导航渲染冻结实证（batch1-6 连死，12-13 凌晨对照实验）：程序发起的
+  // chrome.tabs.update 在窗口内非活动 tab 上导航时渲染不产帧，load 挂起 95 秒+；
+  // 同一窗口内一旦 tab 被激活（手动点/键盘输入/程序 activate）即解冻，水合 7-12 秒出帖。
+  // 健康时代所有扫描导航恰好都发生在活动 tab 上所以从未踩中。激活的是本 lane 自有 tab，
+  // 只影响本窗口内前台页，不抢夺其他窗口焦点（与 profile 读者的既有 select 路径同规）。
+  if(managed&&!select)await chrome.tabs.update(tab.id,{active:true}).catch(()=>{});
   await chrome.tabs.update(tab.id,{url:expected,...(select?{active:true}:{})});
 }
 
@@ -1540,8 +1555,10 @@ async function growthHome(day,run,batch,job){
       const settleBudget=job.homeLoadCompletedAt?job.homeRetryCfg.graceMs:job.homeRetryCfg.loadCapMs;
       const settleSince=job.homeLoadCompletedAt||job.homeAttemptStartedAt;
       if(!seen&&!reloading&&Date.now()-settleSince>=settleBudget){
-        const deathStatus=["account_unconfirmed","loading","page_unconfirmed"].includes(result.status)?
-          result.status:"loading";
+        // 重试用尽终态统一 loading（水合超时）：account_unconfirmed 是慢水合期对
+        // 正常页的误报形状（batch31 实证：页面已完整水合仍误报），不许作为判死理由
+        // 落账——宁可批批超时重试也不许把正常页面判死（CEO msg_0de5ac2c3361 授权口径）。
+        const deathStatus="loading";
         if((job.homeHydrationRefreshes||0)>=job.homeRetryCfg.retries){
           // 重试全部用尽才判死，且必须带页面可见文本证据（站长两令合并口径）。
           await growthHomeDeathEvidence(job,deathStatus);
@@ -1558,6 +1575,8 @@ async function growthHome(day,run,batch,job){
         job.homeLoadCompletedAt=0;
         job.lastState=null;
         await save();
+        // 冻结 tab 上 reload 同样不产帧——先激活再刷新（同一冻结机制，见导航处注释）。
+        await chrome.tabs.update(job.root.tab,{active:true}).catch(()=>{});
         await chrome.tabs.reload(job.root.tab).catch(()=>{});
         continue;
       }
@@ -1574,5 +1593,5 @@ async function growthHome(day,run,batch,job){
     await finish("observation_window_elapsed");return;
   }
   await finish(growthReadAffected(job,job.root)?"subrequest_limited":
-    seen>0?"observation_window_elapsed":["account_unconfirmed","loading"].includes(job.lastState)?job.lastState:"page_unconfirmed");
+    seen>0?"observation_window_elapsed":"loading");
 }

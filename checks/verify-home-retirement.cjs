@@ -209,7 +209,9 @@ function mkJob(overrides = {}) {
     const w = makeHarnessWorld({ probeScript: [], probeIdle: "account_unconfirmed" });
     await w.growthHome("2026-12-10", 5, 1, mkJob());
     check("H7 account_unconfirmed 刷新 3 次后才判死", w.calls.reloads === 3, "reloads=" + w.calls.reloads);
-    check("H7 判死落账 account_unconfirmed", w.calls.finish[0] === "account_unconfirmed",
+    // CEO msg_0de5ac2c3361 授权口径：account_unconfirmed 系慢水合期误报形状，
+    // 重试用尽统一按 loading 技术超时落账，不许拿正常页面判死。
+    check("H7 判死落账 loading（account 误报不再判死）", w.calls.finish[0] === "loading",
       JSON.stringify(w.calls.finish));
     check("H7 零上报", w.calls.scan.length === 0);
   }
