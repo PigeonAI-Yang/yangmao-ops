@@ -524,11 +524,18 @@ pub async fn apply(
             let due =
                 DateTime::parse_from_rfc3339(&at).map_err(|_| conflict("填写带时区的目标时刻"))?;
             let hash = review::approved_fingerprint(&tx, &key, rev)?;
+            // 2026-12-14 文案级修复（CEO 记账缺陷）：目标时刻已过期的真实原因
+            // 此前被统一的授权文案吞掉，重排操作者看到的是误导性提示。
+            // 时刻校验前置并独立报错；其余授权形状保持原合并判定不变。
+            if due <= now {
+                return Err(conflict(
+                    "目标时刻已过期：重排请选一个将来的时刻",
+                ));
+            }
             if key.2 != "x"
                 || receipt["approved_fingerprint"] != hash
                 || receipt["planned_at"].is_string()
                 || receipt["post_id"].is_string()
-                || due <= now
                 || !evidence_text(&evidence)
                 || actor.trim().is_empty()
             {
@@ -804,9 +811,11 @@ pub async fn apply(
                     tx.execute("UPDATE short_schedule_authorizations SET state='confirmed',platform_evidence=?4
                         WHERE day=?1 AND fact=?2 AND rev=?3",params![key.0,key.1,rev,evidence.trim()]).map_err(err)?;
                 }
-            } else if due <= now
-                || receipt["approved_fingerprint"] != review::approved_fingerprint(&tx, &key, rev)?
-            {
+            } else if due <= now {
+                // 2026-12-14 文案级修复：时刻过期与指纹不匹配拆开，
+                // 不再让重排者把过期误读成授权缺失
+                return Err(conflict("目标时刻已过期：重排请选一个将来的时刻"));
+            } else if receipt["approved_fingerprint"] != review::approved_fingerprint(&tx, &key, rev)? {
                 return Err(conflict("请登记已审核版本尚未执行的排期"));
             }
             tx.execute("UPDATE manual_x_handoffs SET planned_at=?5 WHERE day=?1 AND fact=?2 AND channel=?3 AND rev=?4",
