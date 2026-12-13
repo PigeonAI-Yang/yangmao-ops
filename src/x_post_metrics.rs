@@ -28,7 +28,22 @@ pub(crate) fn schema(c: &Connection) -> anyhow::Result<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS x_post_metrics_unique
           ON x_post_metrics_jobs(post_job, target_at);
         CREATE INDEX IF NOT EXISTS x_post_metrics_active
-          ON x_post_metrics_jobs(state, deadline);",
+          ON x_post_metrics_jobs(state, deadline);
+        CREATE VIEW IF NOT EXISTS x_daily_access_holds AS
+          SELECT m.id,m.post_job,j.task,j.intent_at,m.receipt
+          FROM browser_extension_jobs j JOIN x_post_metrics_jobs m ON m.post_job=j.id
+          WHERE j.state='unknown' AND j.purpose='publish' AND j.engine='chrome'
+            AND json_extract(m.packet,'$.daily_reconcile.intent')=j.intent_at
+            AND (json_extract(m.receipt,'$.outcome') IN ('access_stop','stop')
+              OR json_extract(m.receipt,'$.readback.read_status')='access_restricted'
+              OR json_extract(m.receipt,'$.readback.http_status') IN (401,403,429)
+              OR EXISTS(SELECT 1 FROM json_each(m.receipt,'$.readback.narrow_stops') n
+                  WHERE json_extract(n.value,'$.http_status') IN (401,403,429)))
+            AND NOT EXISTS(SELECT 1 FROM firefox_effective_stops f
+              WHERE f.account='@ymtuanlive' AND f.task=j.task AND f.cleared_at IS NOT NULL
+                AND length(trim(f.review))>0 AND (f.scope='x-daily:'||m.id OR
+                  (f.scope='x-short' AND json_extract(m.receipt,'$.outcome')='access_stop'
+                   AND julianday(f.cleared_at)>=julianday(coalesce(m.finished_at,m.granted_at)))));",
     )?;
     Ok(())
 }
@@ -130,6 +145,21 @@ fn freeze_packet(post: &Value) -> Value {
 
 const ACCOUNT: &str = "@ymtuanlive";
 
+fn valid_impressions(capture:&Value)->bool {
+    let metrics = &capture["metrics"];
+    let impressions = &metrics["impressions"];
+    let detail = &metrics["author_analytics"]["impressions"];
+    let backend = format!("{}/analytics",capture["permalink"].as_str().unwrap_or(""));
+    let impressions_ok = impressions.as_u64().is_some()
+        && metrics["impressions_source"]=="analytics_detail_page"
+        && detail["source"]=="analytics_detail_page" && detail["count"]==*impressions
+        && capture["evidence"]["backend_url"]==backend
+        && metrics["impressions_unavailable"].is_null();
+    let impressions_absent_ok = impressions.is_null() && metrics["impressions_source"].is_null() && detail.is_null()
+        && metrics["impressions_unavailable"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
+    impressions_ok || impressions_absent_ok
+}
+
 fn daily_blocked(tx: &Connection) -> ApiResult<bool> {
     Ok(crate::browser_work::held_for(tx, ACCOUNT, "x-short")?.is_some()
         || crate::browser_work::held_for(tx, ACCOUNT, "x-metrics")?.is_some())
@@ -160,8 +190,8 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
             json_set(m.packet,'$.resume_of',m.id,'$.repair','inline_mention_markup')
             ELSE json_set(m.packet,'$.resume_of',m.id) END,'queued',?4,?2,?1
         FROM x_post_metrics_jobs m JOIN browser_extension_jobs j ON j.id=m.post_job
-        WHERE substr(m.target_at,1,10)=?3 AND m.state='failed'
-          AND ((NOT ?5 AND json_type(m.packet,'$.retry_of')='integer' AND json_type(m.packet,'$.resume_of') IS NULL
+        WHERE date(m.target_at,'+8 hours')=?3 AND m.state='failed'
+          AND ((NOT ?5 AND json_type(m.packet,'$.resume_of') IS NULL
             AND json_extract(m.receipt,'$.outcome')='failed' AND json_extract(m.receipt,'$.reason')='publicDocument is not defined')
           OR (?5 AND json_type(m.packet,'$.repair') IS NULL AND json_extract(m.receipt,'$.outcome')='unknown'
             AND json_extract(m.receipt,'$.readback.reason')='original_body_layout_unconfirmed'
@@ -172,10 +202,14 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
               WHERE json_extract(e.value,'$.visible') IS NOT 1 OR json_extract(e.value,'$.loaded') IS NOT 1)))
           AND j.purpose='publish' AND j.engine='chrome' AND j.state='unknown'
           AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent')
+          AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=j.id)
+          AND NOT EXISTS(SELECT 1 FROM x_post_metrics_jobs active WHERE active.post_job=j.id
+            AND active.state IN ('queued','claimed','reading')
+            AND json_extract(active.packet,'$.daily_reconcile.intent')=j.intent_at)
           AND NOT EXISTS(SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id
             AND e.kind='writeoff' AND json_extract(e.body,'$.prior_intent_at')=j.intent_at)
           AND NOT EXISTS(SELECT 1 FROM x_post_metrics_jobs other WHERE other.post_job=j.id
-              AND substr(other.target_at,1,10)=?3 AND json_extract(other.packet,'$.daily_reconcile.intent')=j.intent_at
+              AND date(other.target_at,'+8 hours')=?3 AND json_extract(other.packet,'$.daily_reconcile.intent')=j.intent_at
               AND (other.id>m.id OR (NOT ?5 AND (other.state<>'failed' OR json_extract(other.receipt,'$.outcome') IS NOT 'failed'
                    OR json_extract(other.receipt,'$.reason') IS NOT 'publicDocument is not defined'))))",
         params![at,deadline,day,target,now_supports_mention]).map_err(|e|anyhow::Error::from(e).into())
@@ -193,12 +227,30 @@ fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>)
         WHERE m.state='queued' AND json_type(m.packet,'$.daily_reconcile')='object'
         AND NOT EXISTS(SELECT 1 FROM browser_extension_jobs j WHERE j.id=m.post_job AND j.state='unknown'
             AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent'))",[&at]).map_err(anyhow::Error::from)?;
-    // The existing metrics dispatch loop makes one read-only offer per intent and Beijing day.
+    // Old narrow stops have no number for the existing manual acknowledgement
+    // command. Bind each to the specific read attempt, never to the whole account.
+    let mut pending=tx.prepare("SELECT h.id,h.task,h.receipt FROM x_daily_access_holds h
+        WHERE NOT EXISTS(SELECT 1 FROM firefox_account_stop_scopes s WHERE s.scope='x-daily:'||h.id)")
+        .map_err(anyhow::Error::from)?;
+    let holds=pending.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))
+        .map_err(anyhow::Error::from)?.collect::<Result<Vec<_>,_>>().map_err(anyhow::Error::from)?;
+    for (id,task,raw) in holds {
+        let receipt:Value=serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
+        let read=&receipt["readback"];
+        let event=read["narrow_stops"].as_array().and_then(|a|a.iter().find(|n|
+            matches!(n["http_status"].as_u64(),Some(401|403|429)))).unwrap_or(read);
+        let reason=match event["http_status"].as_u64(){
+            Some(401)=>"login",Some(403)=>"forbidden",Some(429)=>"rate_limit",_=>"access_stop"
+        };
+        crate::browser_work::record_observed_stop(tx,ACCOUNT,task,reason,&format!("x-daily:{id}"),
+            "daily_readback",&format!("每日对账 #{id}"),event)?;
+    }
     // Never arm a job that is still finishing its original submission or was written off.
     tx.execute("INSERT OR IGNORE INTO x_post_metrics_jobs
         (post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
         SELECT j.id,'','','每日回采',json_object('post_job',j.id,'daily_reconcile',json_object('intent',j.intent_at)),
-            'queued',?1,?3,?2
+            'queued',CASE WHEN EXISTS(SELECT 1 FROM x_post_metrics_jobs m
+                WHERE m.post_job=j.id AND m.target_at=?1) THEN ?2 ELSE ?1 END,?3,?2
         FROM browser_extension_jobs j
         WHERE j.purpose='publish' AND j.engine='chrome' AND j.state='unknown'
           AND julianday(j.intent_at)<=julianday(?2,'-60 seconds')
@@ -208,26 +260,13 @@ fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>)
           AND NOT EXISTS (SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id
             AND e.kind='writeoff' AND json_extract(e.body,'$.prior_intent_at')=j.intent_at)
           AND NOT EXISTS (SELECT 1 FROM x_post_metrics_jobs m WHERE m.post_job=j.id
-            AND json_type(m.packet,'$.daily_reconcile')='object' AND m.state IN ('queued','claimed','reading')
-            AND julianday(m.deadline)>julianday(?2))",params![target,at,deadline])
+            AND json_extract(m.packet,'$.daily_reconcile.intent')=j.intent_at
+            AND (date(m.target_at,'+8 hours')=date(?1,'+8 hours')
+              OR date(m.claimed_at,'+8 hours')=date(?1,'+8 hours')
+              OR (m.state IN ('queued','claimed','reading') AND julianday(m.deadline)>julianday(?2))))
+          AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=j.id)",
+        params![target,at,deadline])
         .map_err(anyhow::Error::from)?;
-    // Re-offer the one locally failed v0.3.111 batch through this same daily lane.
-    // Its first receipt stays immutable, and an access stop never qualifies here.
-    if !reader_ready(tx,now,112)? { return Ok(()) }
-    let retry_target=format!("{today}T00:00:01+08:00");
-    tx.execute("INSERT OR IGNORE INTO x_post_metrics_jobs
-        (post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
-        SELECT j.id,'','','每日回采',json_set(m.packet,'$.retry_of',m.id),'queued',?1,?3,?2
-        FROM x_post_metrics_jobs m JOIN browser_extension_jobs j ON j.id=m.post_job
-        WHERE m.target_at=?4 AND m.state='failed' AND json_extract(m.receipt,'$.outcome')='failed'
-          AND json_extract(m.receipt,'$.reason')='publicDocument is not defined'
-          AND j.state='unknown' AND j.purpose='publish' AND j.engine='chrome'
-          AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent')
-          AND NOT EXISTS(SELECT 1 FROM x_post_metrics_jobs other WHERE other.post_job=j.id
-              AND json_extract(other.packet,'$.retry_of')=m.id)
-          AND NOT EXISTS(SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id
-            AND e.kind='writeoff' AND json_extract(e.body,'$.prior_intent_at')=j.intent_at)",
-        params![retry_target,at,deadline,target]).map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -238,7 +277,8 @@ pub(crate) fn automatic_short_claim(tx: &Connection, short: i64, request: &Value
     if lease.is_empty() { return Err(no("缺每日只读租约")) }
     tx.query_row("SELECT j.id,json_extract(j.packet,'$.daily_reconcile.intent'),j.deadline
         FROM x_post_metrics_jobs j WHERE id=?1 AND lease=?2 AND post_job=?3 AND state=?4
-          AND json_type(j.packet,'$.daily_reconcile.intent')='text' AND julianday(j.deadline)>julianday(?5)",
+          AND json_type(j.packet,'$.daily_reconcile.intent')='text' AND julianday(j.deadline)>julianday(?5)
+          AND (?4='reading' OR NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=j.post_job))",
         params![key,lease,short,expected_state,at],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
         .optional().map_err(anyhow::Error::from)?.ok_or_else(||no("每日只读单、状态或租约不符"))
 }
@@ -409,7 +449,9 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                     tx.query_row(
                         "SELECT id FROM x_post_metrics_jobs WHERE state='queued' AND julianday(target_at)<=julianday(?1) AND julianday(deadline)>julianday(?1)
                          AND (json_type(packet,'$.lookup') IS NOT 'object' OR ?2)
-                         AND (json_type(packet,'$.daily_reconcile') IS NOT 'object' OR (?3 AND NOT EXISTS(
+                         AND (json_type(packet,'$.daily_reconcile') IS NOT 'object' OR (?3
+                            AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=x_post_metrics_jobs.post_job)
+                            AND NOT EXISTS(
                             SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=x_post_metrics_jobs.post_job
                             AND e.kind='manual_public_readback' AND julianday(e.at)>julianday(?1,'-2 minutes'))))
                          AND ((json_type(packet,'$.retry_of') IS NULL AND json_type(packet,'$.resume_of') IS NULL) OR ?4)
@@ -454,6 +496,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                 let available:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_jobs j JOIN x_post_metrics_jobs m
                     ON m.post_job=j.id WHERE m.id=?1 AND j.state='unknown' AND j.purpose='publish'
                     AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent')
+                    AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=j.id)
                     AND NOT EXISTS(SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id
                         AND e.kind='manual_public_readback' AND julianday(e.at)>julianday(?2,'-2 minutes')))",
                     params![id,at],|r|r.get(0)).map_err(anyhow::Error::from)?;
@@ -543,12 +586,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                     // 读到作者可见入口时入账,并标明来源;读不到必须带原因,绝不
                     // 允许只给公开栏数字却标成后台。
                     let metrics = &capture["metrics"];
-                    let impressions = &metrics["impressions"];
-                    let impressions_ok = impressions.as_i64().is_some()
-                        && metrics["impressions_source"].as_str().map(|s| s.starts_with("analytics")).unwrap_or(false);
-                    let impressions_absent_ok = impressions.is_null()
-                        && metrics["impressions_unavailable"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
-                    if !impressions_ok && !impressions_absent_ok {
+                    if !valid_impressions(capture) {
                         return Err(no("曝光指标必须要么带来源的后台读数,要么带缺失原因"));
                     }
                     let receipt = json!({
@@ -614,4 +652,85 @@ pub(crate) async fn read(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> 
         rows.push(json!({"post": post, "runs": runs}));
     }
     Ok(Json(json!({"posts": rows})))
+}
+
+#[cfg(test)]
+#[test]
+fn daily_once_per_publish_intent_and_beijing_day() {
+    let c=Connection::open_in_memory().unwrap();
+    crate::browser_work::schema(&c).unwrap();
+    c.execute_batch("CREATE TABLE IF NOT EXISTS role_work(id INTEGER,day TEXT);
+        CREATE TABLE browser_extension_preparation_events(job INTEGER,kind TEXT,body TEXT);
+        CREATE TABLE article_transport_driver(id INTEGER,version TEXT,last_seen_at TEXT);
+        CREATE TABLE browser_extension_jobs(id INTEGER,purpose TEXT,engine TEXT,state TEXT,
+            intent_at TEXT,deadline TEXT,receipt TEXT,package TEXT,task INTEGER);
+        INSERT INTO browser_extension_jobs VALUES(209,'publish','chrome','unknown',
+          '2026-12-12T08:57:04Z','2026-12-12T09:00:00Z','{}',json_object('body','原稿'),41);").unwrap();
+    schema(&c).unwrap();
+    let start="2026-12-12T13:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    let count=||c.query_row("SELECT count(*) FROM x_post_metrics_jobs",[],|r|r.get::<_,i64>(0)).unwrap();
+    let offer=|hours,expected|{
+        let now=start+chrono::Duration::hours(hours);
+        settle_expired(&c,&now.to_rfc3339()).unwrap_or_else(|e|panic!("{}",e.1));
+        queue_daily_short_checks(&c,now).unwrap_or_else(|e|panic!("{}",e.1));
+        assert_eq!(count(),expected,"hour {hours}");
+    };
+    offer(0,1);
+    offer(2,1); // expired without delivery, still the same day
+    offer(3,2); // 00:00 Beijing
+    settle_short_check(&c,2,209,"unknown",&json!({"read_status":"incomplete"}),
+        "2026-12-12T16:01:00Z").unwrap_or_else(|e|panic!("{}",e.1));
+    offer(4,2);
+    offer(26,2);
+    offer(27,3);
+    settle_short_check(&c,3,209,"unknown",&json!({"reason":"profile_post_not_verified",
+        "narrow_stops":[{"http_status":429,"reason":"rate_limit"}]}),
+        "2026-12-13T16:01:00Z").unwrap_or_else(|e|panic!("{}",e.1));
+    offer(51,3);
+    offer(75,3);
+    let stop=c.query_row("SELECT number FROM firefox_account_stop_scopes WHERE scope='x-daily:3'",[],
+        |r|r.get::<_,i64>(0)).unwrap();
+    crate::browser_work::acknowledge(&c,stop,"人工核查已恢复").unwrap();
+    offer(75,4);
+    settle_short_check(&c,4,209,"access_stop",&json!({"reason":"rate_limit","http_status":429}),
+        "2026-12-15T16:01:00Z").unwrap_or_else(|e|panic!("{}",e.1));
+    offer(99,4);
+    c.execute("UPDATE browser_extension_jobs SET intent_at='2026-12-16T15:00:00Z'",[]).unwrap();
+    offer(99,5);
+    settle_short_check(&c,5,209,"unknown",&json!({}),"2026-12-16T16:02:00Z")
+        .unwrap_or_else(|e|panic!("{}",e.1));
+    c.execute("UPDATE browser_extension_jobs SET intent_at='2026-12-16T16:03:00Z'",[]).unwrap();
+    offer(122,6);
+    offer(123,6); // prior day's offer still active
+    offer(124,7);
+    let repair_time=start+chrono::Duration::hours(125);
+    c.execute("INSERT INTO article_transport_driver VALUES(1,'0.3.142',?1)",[repair_time.to_rfc3339()]).unwrap();
+    c.execute("UPDATE x_post_metrics_jobs SET state='failed',
+        receipt=json_object('outcome','failed','reason','publicDocument is not defined') WHERE id=7",[]).unwrap();
+    offer(125,7);
+    let resume=||resume_daily_after_worker_failure(&c,repair_time,false).unwrap_or_else(|e|panic!("{}",e.1));
+    assert_eq!(resume(),1);
+    assert_eq!(resume(),0);
+    offer(125,8);
+    assert_eq!(c.query_row("SELECT state||receipt FROM browser_extension_jobs",[],|r|r.get::<_,String>(0)).unwrap(),"unknown{}");
+}
+
+#[cfg(test)]
+#[test]
+fn impressions_require_matching_backend_evidence() {
+    let mut capture=json!({"permalink":"https://x.com/ymtuanlive/status/2132131114697298129",
+        "evidence":{"backend_url":"https://x.com/ymtuanlive/status/2132131114697298129/analytics"},
+        "metrics":{"views":{"count":139},"impressions":null,"impressions_unavailable":"impressions_not_observed"}});
+    assert!(valid_impressions(&capture));
+    capture["metrics"]["impressions_unavailable"]=Value::Null;
+    assert!(!valid_impressions(&capture));
+    capture["metrics"]["impressions"]=json!(139);
+    capture["metrics"]["impressions_source"]=json!("analytics_detail_page");
+    assert!(!valid_impressions(&capture));
+    capture["metrics"]["author_analytics"]=json!({"impressions":{"count":0,"source":"analytics_detail_page"}});
+    assert!(!valid_impressions(&capture));
+    capture["metrics"]["impressions"]=json!(0);
+    assert!(valid_impressions(&capture));
+    capture["evidence"]["backend_url"]=Value::Null;
+    assert!(!valid_impressions(&capture));
 }
