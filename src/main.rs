@@ -114,21 +114,58 @@ struct App {
 // busy_timeout 5 秒；时钟每秒七件套、扩展 30 秒轮询和人工写入叠加时，
 // worker 线程被停等占满，连零数据库的静态资产也冻结 4-6 秒。
 // 这道中间件把全部请求移到 spawn_blocking 中驱动——脱离 runtime worker，
-// 写者停等只发生在可扩容的 blocking 池里，worker 始终有空闲线程调度读与静态资产；
-// 写类请求（非 GET/HEAD/OPTIONS）额外经单写闸门串行，消除 SQLite 写-写抢锁停等，
-// database is locked 不应再出现。GET 中少量会落库观察记录的端点仍可能直写，
-// 属已知漏网类别，验收以压力窗口内 err.log 无 locked 为准，漏了再补。
+// 写者停等只发生在可扩容的 blocking 池里，worker 始终有空闲线程调度读与静态资产。
+//
+// 2026-12-13 v4 写闸门恢复（8774 写 stall 复发根治，CEO msg_e457d0640ecf）：
+// v2 删除单写闸门的理由是「写池=1 即序列化机制」，但该论证只在写者也走写池时
+// 成立——实际 HTTP 写端点全部走读池（池层注释自承），写-写竞争直接在 SQLite
+// 锁层发生：N 个写请求各占一条读池连接在 busy_timeout 里旋转 5 秒，读池 8 条
+// 被写排队抽干，读请求 checkout 30 秒超时——这就是 12-13 上午 deliver/authorize
+// 500+读端点全挂、而 SQLite 直读 0.01 秒正常的结构机理（病在池层不在 SQLite）。
+// 闸门恢复但改变形状消除原跨层死锁：许可在 spawn_blocking 之前获取（等闸不占
+// blocking 线程、更不占数据库连接），时钟线程永不进此中间件（写池=1 序列化
+// 时钟），两组串行器之间只剩 SQLite busy_timeout 兜底，无锁序倒置环。
+static WRITE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    // 2026-12-12 v2：单写信号量删除——写池=1 即序列化机制（PocketBase 同型），
-    // 中间件持闸等连接/tick 持连接等闸的跨层死锁形状随之消除。spawn_blocking
-    // 卸载保留：rusqlite 同步 API 不许占 tokio worker，与健康无关的读端点
-    // 在写者停等时仍可调度。
     let _ = &app;
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let is_write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    // 写请求：先拿闸门许可再进 spawn_blocking。等闸期间不占 blocking 线程、
+    // 不持任何数据库连接——读池从此不可能被写排队抽干。
+    let mut permit = if is_write {
+        crate::tx_meter::GATE_WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let wait_start = std::time::Instant::now();
+        let acquired = WRITE_GATE.acquire().await;
+        crate::tx_meter::GATE_WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let waited_ms = wait_start.elapsed().as_millis();
+        match acquired {
+            Ok(p) => {
+                if waited_ms >= 2000 {
+                    crate::tx_meter::record_slow(format!("http_write.gate_wait {} {}", method, path), waited_ms);
+                }
+                crate::tx_meter::gate_take(format!("{} {}", method, path));
+                Some(p)
+            }
+            Err(_) => None, // 信号量永闭才有，实际不可达
+        }
+    } else {
+        None
+    };
+    let hold_start = std::time::Instant::now();
     let handle = tokio::runtime::Handle::current();
     let driven = tokio::task::spawn_blocking(move || {
         handle.block_on(next.run(request))
     })
     .await;
+    if permit.take().is_some() {
+        crate::tx_meter::gate_release();
+        let held_ms = hold_start.elapsed().as_millis();
+        if held_ms >= 2000 {
+            crate::tx_meter::record_slow(format!("http_write.gate_hold {} {}", method, path), held_ms);
+        }
+    }
     match driven {
         Ok(response) => response,
         Err(join) => {

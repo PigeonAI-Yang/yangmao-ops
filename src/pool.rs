@@ -119,12 +119,15 @@ impl DerefMut for Conn {
     }
 }
 
-// 从池取一条连接。写角色线程走写池（max 1），其余走读池（max 4）。
-// 取池失败（排队 5 秒超时等）回退直连并记日志——行为退化为池化前的
+// 从池取一条连接。写角色线程走写池（max 1），其余走读池（max 8）。
+// 取池失败（排队 30 秒超时等）回退直连并记日志——行为退化为池化前的
 // 新建连接，不因池化本身引入新故障域。
+// 2026-12-13 v4：checkout 排队耗时纳入慢日志遥测——stall 窗口内是谁在
+// 排队、排多久，事后直接读 tx-slow.log 可证，不再靠猜。
 pub(crate) fn connect(db: &Path) -> Result<Conn> {
     let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
     let as_writer = write_role();
+    let checkout_start = std::time::Instant::now();
     let pooled = {
         let mut reg = registry().lock().unwrap();
         let pools = match reg.entry(key.clone()) {
@@ -141,6 +144,11 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
         let pool = if as_writer { &pools.write } else { &pools.read };
         pool.get()
     };
+    let checkout_ms = checkout_start.elapsed().as_millis();
+    if checkout_ms >= 2000 {
+        let lane = if as_writer { "write" } else { "read" };
+        crate::tx_meter::record_slow(format!("pool.checkout.{lane}"), checkout_ms);
+    }
     match pooled {
         Ok(p) => Ok(Conn::Pooled(p)),
         Err(err) => {
