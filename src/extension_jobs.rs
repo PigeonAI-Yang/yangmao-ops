@@ -1396,7 +1396,7 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
 #[cfg(test)]
 mod tests {
     use super::{ordered_session_ids, ordered_upload_evidence};
-    use super::{postverify_policy, effective_weak_policy};
+    use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -1593,5 +1593,39 @@ mod tests {
             json!({"position":2,"id":ia,"mime":"image/png","bytes":la,"href":"h2"}),
         ];
         assert!(ordered_upload_evidence(&db, "2026-12-05", "F-1", &pos, &pr));
+    }
+
+    #[test]
+    fn receipt_cap_trims_diagnostics_not_business_keys() {
+        // P0-2:最坏载荷必须进帽——诊断数据分层裁剪,业务锚点与裁剪标注保留。
+        let mut r = json!({
+            "state":"unknown","reason":"profile_post_not_verified","stage":"published_profile",
+            "body":"正文","trace":(0..800).map(|i|json!({"step":"profile_rescan_round","round":i,
+                "articles_seen":25-i%20,"at":1700000000000i64})).collect::<Vec<_>>(),
+            "scan":{"marks":[{"via":"time"}],"posts":(0..30).map(|i|json!({"text":"x".repeat(900),"idx":i})).collect::<Vec<_>>()},
+            "mutation_evidence":{"mutations":(0..5).map(|i|json!({"body":"y".repeat(3000),"request_post_head":"h".repeat(1200),"idx":i})).collect::<Vec<_>>()}
+        });
+        assert!(r.to_string().len() > RECEIPT_CAP);
+        cap_receipt_diagnostics(&mut r);
+        assert!(r.to_string().len() <= RECEIPT_CAP, "len={}", r.to_string().len());
+        // 业务锚点不动
+        assert_eq!(r["reason"], json!("profile_post_not_verified"));
+        assert_eq!(r["stage"], json!("published_profile"));
+        // 裁剪如实标注
+        assert_eq!(r["receipt_cap_mutation_trimmed"], json!(true));
+        assert!(r["trace_trimmed_middle"].as_u64().unwrap_or(0) > 0);
+        // trace 两端保留
+        let trace = r["trace"].as_array().unwrap();
+        assert_eq!(trace[0]["step"], json!("profile_rescan_round"));
+        assert!(trace.len() <= 32);
+    }
+
+    #[test]
+    fn receipt_cap_small_receipt_untouched() {
+        let mut r = json!({"state":"unknown","reason":"x","trace":[{"step":"a"}]});
+        let before = r.to_string();
+        cap_receipt_diagnostics(&mut r);
+        assert_eq!(r.to_string(), before);
+        assert!(r["trace_trimmed_middle"].is_null());
     }
 }
