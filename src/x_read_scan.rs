@@ -494,5 +494,54 @@ mod tests {
         let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=45", [], |r| r.get(0)).unwrap();
         assert!(!receipt.contains("first_finish"));
     }
+
+    // finish→落库→status_verify 链的裁剪安全性(CTO 12-13 二次评审裁):
+    // 超帽回执若唯一 tweet_rest_id 长在末条 mutation 上,裁剪不得把它
+    // 弄丢——否则 auto_order 退化到 timeline_scan 甚至指纹不足不下单,
+    // 快速核验通道被裁剪亲手掐死。这里走真实 finish 链同源函数组合:
+    // cap_receipt_diagnostics 裁剪后交 auto_order_for_unknown 下单。
+    #[test]
+    fn capped_receipt_keeps_last_mutation_rest_id_for_status_verify() {
+        let c = memdb();
+        schema(&c).unwrap();
+        // 构造最坏载荷:5 条 mutation 每条带超长诊断文本,rest_id 只长
+        // 在末条(第 5 条)上;扫描 posts 与 trace 同步顶格,总字节超帽。
+        let mutations: Vec<Value> = (0..5).map(|i| {
+            let mut m = json!({
+                "endpoint":"CreateNoteTweet","query_id":"seOZkIS8AysCGfPo6yYPVA",
+                "body":"x".repeat(3000),"request_post_head":"h".repeat(1400),
+                "response_body":"r".repeat(3000)
+            });
+            if i == 4 { m["derived"] = json!({"tweet_rest_id":"2130000000000000123"}); }
+            m
+        }).collect();
+        let receipt = json!({
+            "state":"unknown","reason":"profile_post_not_verified","stage":"published_profile",
+            "body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz",
+            "trace":(0..300).map(|i|json!({"step":"profile_rescan_round","round":i,"at":1i64})).collect::<Vec<_>>(),
+            "scan":{"marks":[],"posts":(0..20).map(|i|json!({"text":"y".repeat(800),"idx":i})).collect::<Vec<_>>()},
+            "mutation_evidence":{"mutations":mutations}
+        });
+        assert!(receipt.to_string().len() > 48000, "len={}", receipt.to_string().len());
+        // finish 链同源裁剪
+        let mut capped = receipt.clone();
+        crate::extension_jobs::cap_receipt_diagnostics(&mut capped);
+        // 极端结构超载时硬错兜底仍在——此时必须裁得进帽。
+        assert!(capped.to_string().len() <= 48000, "len={}", capped.to_string().len());
+        // 条目全保:5 条 mutation 一条不少,rest_id 在末条活着。
+        let ms = capped["mutation_evidence"]["mutations"].as_array().unwrap();
+        assert_eq!(ms.len(), 5, "mutation 条目不得被裁剪丢弃");
+        assert_eq!(ms[4]["derived"]["tweet_rest_id"], json!("2130000000000000123"));
+        assert_eq!(ms[0]["endpoint"], json!("CreateNoteTweet"), "结构化判定字段不动");
+        // 落库→status_verify:auto_order 从裁剪后回执提出 rest_id,下 status_verify 单。
+        let package = json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7});
+        let scan_id = auto_order_for_unknown(&c, 42, &package, &capped, "2026-12-13T13:01:00Z").unwrap();
+        assert!(scan_id.is_some(), "必须能下单");
+        let packet: String = c.query_row(
+            "SELECT packet FROM x_read_scan_jobs WHERE id=?1", [scan_id.unwrap()], |r| r.get(0)).unwrap();
+        let pv: Value = serde_json::from_str(&packet).unwrap();
+        assert_eq!(pv["kind"], json!("status_verify"), "快速通道不许退化成 timeline_scan");
+        assert_eq!(pv["url"], json!("https://x.com/ymtuanlive/status/2130000000000000123"));
+    }
 }
 
