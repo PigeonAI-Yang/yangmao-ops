@@ -1,4 +1,4 @@
-﻿# 羊毛团运营工作台
+# 羊毛团运营工作台
 
 > **前端设计唯一真相源：[docs/ui/workbench-ia-20261201.md](docs/ui/workbench-ia-20261201.md)**（站主 2026-12-01 确立）。工作台的一切前端布局与设计改动以该文档为准；站主认可的改动若与之矛盾，须在同一交付中先修正该文档再实施。
 
@@ -277,5 +277,5 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 3. 结构性能力变化（新通道、新管线）升中版本；破坏性变更升大版本。
 4. 对外发行流水线（packaging-runner 安装包体系）当前冻结搁置，与本版本体系无关；若恢复，其公开版本号独立演进。
 
-当前版本：**v0.1.6**（2026-12-13）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.1.7**（2026-12-13）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
 
