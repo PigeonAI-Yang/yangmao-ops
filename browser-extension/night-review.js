@@ -157,7 +157,11 @@ async function nightTrackLimited(caseKey,stop){
 }
 
 function nightEvidence(h,seen,signal=null){
-  const {status,badge,...browser}=seen.result;
+  // account_controls 是上报 evidence 的页面诊断快照，不属于浏览器读回契约
+  // （服务端 FollowBrowserRead deny_unknown_fields，r36 把它带进去导致 extractor
+  // 层纯文本拒答、8 单全灭 handler_interrupted——v0.1.10 回归实证）。此处剥除，
+  // 快照内容不丢：它随 execution_trace 落库。
+  const {status,badge,account_controls,...browser}=seen.result;
   return {browser:{...browser,tab_id:h.binding.tab_id,document_id:seen.entry.documentId},
     badge,profile_signal:signal};
 }
@@ -388,13 +392,29 @@ async function pollScheduledUnfollow(){
     const window=await chrome.windows.getLastFocused({windowTypes:["normal"]}).catch(()=>null);
     if(window?.incognito||!Number.isSafeInteger(window?.id)||window.id<0)return;
     const call=async (action,fields={})=>{
-      const response=await fetch(ORIGIN+"/api/relationship-unfollow-dispatch",{method:"POST",cache:"no-store",signal:AbortSignal.timeout(8000),
-        headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
-        body:JSON.stringify({action,...fields})});
-      const result=await response.json();
+      // 传输失败/应答非 JSON（如 axum extractor 层纯文本拒答）不是业务结论：
+      // 服务端状态未变，必须当可重试未知态分类，而不是让 handler_interrupted
+      // 一锤终态（v0.1.10 八单全灭实证）。只有拿到了服务端结构化 JSON 错误
+      // 的拒答才是已知拒绝。
+      let response,result;
+      try{
+        response=await fetch(ORIGIN+"/api/relationship-unfollow-dispatch",{method:"POST",cache:"no-store",signal:AbortSignal.timeout(8000),
+          headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
+          body:JSON.stringify({action,...fields})});
+        result=await response.json();
+      }catch(cause){
+        const error=Error("服务端应答不可读或非 JSON："+(cause?.message||cause));
+        error.serverReplyUnknown=true;
+        throw error;
+      }
       if(!response.ok){
-        const error=Error(result?.error||"原取关班未受理");
-        if(typeof result?.error==="string")error.workbenchStatus=response.status;
+        if(typeof result?.error==="string"){
+          const error=Error(result.error||"原取关班未受理");
+          error.workbenchStatus=response.status;
+          throw error;
+        }
+        const error=Error("服务端拒答无结构化错误（HTTP "+response.status+"）");
+        error.serverReplyUnknown=true;
         throw error;
       }
       return result;
@@ -418,6 +438,7 @@ async function pollScheduledUnfollow(){
   }catch(error){
     detail=String(error?.message||error).slice(0,200);
     if(error?.workbenchStatus)reason="workbench_rejected";
+    if(error?.serverReplyUnknown)reason="server_reply_unknown";
   }finally{
     try{
       if(run){

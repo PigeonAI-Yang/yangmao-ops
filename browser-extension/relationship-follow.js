@@ -349,6 +349,15 @@ async function relationFollowCall(message, action, extras = {}) {
   return result;
 }
 
+// 服务端 browser_evidence（FollowBrowserRead）契约是 deny_unknown_fields：
+// 读回结果里的 account_controls 诊断快照绝不能随证据上行，否则请求在 extractor
+// 层就被纯文本拒答（r36 回归实证：8 单 handler_interrupted）。诊断不丢——
+// execution_trace 走另一条通道落库。所有上报体都必须经过这个收口点。
+function browserEvidence(read,tabId,documentId){
+  const {status,account_controls,...evidence}=read||{};
+  return {...evidence,tab_id:tabId,document_id:documentId};
+}
+
 function relationFollowRead(expected,dispatch,night,captureAccountControls=false) {
   const actual = e => e.isConnected && e.getClientRects().length &&
     !e.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(e).visibility==="visible";
@@ -542,8 +551,8 @@ async function relationFollowCommand(message, sender) {
       return await relationFollowCall(message,"follow_stop",last);
     }
     if(result.status!=="observed")return {status:result.status};
-    const {status,...read}=result;
-    const browser_evidence={...read,tab_id:tab.id,document_id:entry.documentId};
+    const read=result;
+    const browser_evidence=browserEvidence(read,tab.id,entry.documentId);
     if(message.command==="focus"){
       const before=context.action.before;
       if(before.browser.document_id!==entry.documentId||read.viewer_relationship!=="not_following"||
@@ -680,11 +689,10 @@ async function submitObservedFollow(message,tab,entry,context,browser_evidence,b
       if(after&&!same){mark(stage,"original_document_changed");continue;}
       mark(stage,"readback_window_elapsed");
       if(same&&observed?.status==="observed"&&observed.viewer_relationship==="following"){
-        const {status,...evidence}=observed;
         stage="save_readback";
         mark(stage,"workbench_readback_unconfirmed");
         const outcome=await relationFollowCall(message,"reconcile_follow",
-          {browser_evidence:{...evidence,tab_id:tab.id,document_id:entry.documentId}});
+          {browser_evidence:browserEvidence(observed,tab.id,entry.documentId)});
         if(outcome.status==="confirmed")mark("confirmed","confirmed");
         else mark(stage,"workbench_not_confirmed");
         return outcome;
@@ -774,9 +782,8 @@ async function pollScheduledFollow(){
         if(trace)trace.code="already_following";
         reason="already_following";return;
       }
-      const {status,...read}=seen;
       const result=await submitObservedFollow(message,tab,entry,job,
-        {...read,tab_id:tab.id,document_id:entry.documentId},
+        browserEvidence(seen,tab.id,entry.documentId),
         browser_evidence=>call({action:"begin",...scope,browser_evidence}),
         job.automatic===true?()=>call({action:"permit",...scope}):undefined,trace,
         click=>call({action:"click_observed",...scope,click}));
@@ -882,9 +889,8 @@ async function pollPendingFollowReadback(){
     if(result?.status!=="observed"||entry?.documentId!==documentId){
       reason=safe(result?.status)?result.status:"original_document_unconfirmed";return;
     }
-    const {status,...actual}=result;
     reason="relationship_observed";
-    browser_evidence={...actual,tab_id:original.tab_id,document_id:documentId};
+    browser_evidence=browserEvidence(result,original.tab_id,documentId);
   }finally{
     try{
       if(ticket&&call){

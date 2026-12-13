@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.11] - 2026-12-13
+
+取关 lane 契约回归修复批（v0.1.10 引入的回归，CEO 复测 msg_280bea69bcba 实证：回插 8 单全灭 handler_interrupted，无一越过 open_profile 阶段）。根因经生产端点实测钉死：r36 扩展把 account_controls 诊断快照混进了浏览器读回证据上行体，服务端 FollowBrowserRead 契约 deny_unknown_fields，axum extractor 层纯文本拒答（unknown field `account_controls`，HTTP 422 逐字复现）——observe 请求根本没进业务 handler，扩展 response.json() 崩溃后 handler_interrupted 一锤终态。
+
+### 修复
+
+- 契约修复（扩展侧，病灶所在）：account_controls 是随 execution_trace 落库的页面诊断快照，不属于浏览器读回证据契约。nightEvidence 与 relationship-follow.js 全部四处证据构造点统一收口到 browserEvidence() 助手剥除 status/account_controls；诊断内容不丢，仍随 execution_trace 落库。非枚举属性的取巧方案经核实不可行——chrome.scripting.executeScript 结果跨边界按 JSON 序列化，非枚举键不会传到 service worker，证据链会静默断裂
+- 应答不可读不再一锤终态（扩展侧）：取关 lane call() 的传输失败/非 JSON 应答（extractor 纯文本拒答属此类）打上 serverReplyUnknown 标记并归类为新结案原因 server_reply_unknown——服务端状态未变、重试安全。区分边界：拿到服务端结构化 JSON 错误的拒答（workbench_rejected）照旧终态，那是业务结论
+- 服务端 retryable_unconfirmed 纳入 server_reply_unknown（重试配额与 deadline 窗约束不变），测试矩阵补充：server_reply_unknown 可重试、workbench_rejected 与 handler_interrupted 维持终态，107/107 全绿
+
+### 验证（CEO 要求的端到端复现）
+
+- 按扩展逐字节形状构造 observe 请求对生产端点实测：r36 形状（含 account_controls）HTTP 422 纯文本拒答，报文逐字「unknown field `account_controls`, expected one of `account`, `profile_url`, `uid`…」；r37 形状（剥除后）HTTP 403 返回结构化 JSON（过 extractor 进业务层，探针用无效令牌所以停在鉴权，无任何状态写入）——契约修复实证有效
+
+### 边界声明
+
+- 扩展版本 0.3.133→0.3.134，SW 文件 background-sw-r36.js→background-sw-r37.js，BUILD_ID contractfix-20261213T061000Z-r37
+- 部署顺序铁律：服务端 exe 先于扩展换装（server_reply_unknown 需服务端认账才入重试链；旧扩展 r36 在新服务端下行为不变）
+- 8 单 handler_interrupted 终态死单不可自动重入队，补取关由 CEO 回插处置
+
 ## [0.1.10] - 2026-12-13
 
 取关资格闸链锚定+交互期重试+探针证据保鲜批（v0.1.9 三修验收通过后 CEO 同法实测查出的三个新事实，验收回执 msg_fd442e80ad99）。背景：v0.1.9 验收四条全过，但连带查出资格闸对非原初轮次入队的单永远不通——重试重入队尚沿用原 task 可撞中 rounds 条目，补队新单的 id 永远不会出现在任何 rounds JSON 里，CEO 回插 10 单全灭 decision_not_eligible。
