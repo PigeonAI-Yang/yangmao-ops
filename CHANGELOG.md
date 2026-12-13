@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.8] - 2026-12-13
+
+SQLITE_BUSY 应用层重试批（v4 池层放大根治后的单写残余形态收口）。隔离验证：外部写锁 8 秒期间，写请求首次 busy_timeout 失败 500 后被中间件克隆重试，锁释放瞬间落闸成功——HTTP 视角从「busy 即 500 人工重试」变成「busy 自动延迟成功」。
+
+### 修复
+
+- HTTP 写请求 SQLITE_BUSY 自动重试（v5 批核心）：任何 AppError 响应体带 [sqlite-busy] 哨兵（锁型错误经 anyhow 链归一识别 rusqlite DatabaseBusy/DatabaseLocked，含 BUSY_SNAPSHOT）时，中间件缓冲请求体重放，最多 3 次、600ms 起步线性退避。安全性论证：SQLITE_BUSY 意味着事务未提交（SQLite 锁冲突在 BEGIN/COMMIT 边界报出，中间语句执行结果随连接回滚），重放不产生部分重复写；busy_timeout 5 秒先吸收短碰撞，重试只兜超时 remnant。写请求从此在磁盘/对手抖动下不再裸 500——CEO 10:43 prepare 单事务持闸 8.1 秒撞 500 的形态消除
+- GATE_WAITING 计数 RAII 修复：acquire 的 await 被客户端断连 drop 时计数永久泄漏（虚高的 waiting 指标），改 guard 模式 drop 自动归还
+- busy_retry 遥测落账用闸门等待实耗（原合成假值）；重试事件即写池纪律外碰撞的证据，留账供归因
+
+### 已愈确认（非本批代码变更）
+
+- XHR 二期死代码早愈实证：e2f075c 修复已在在产扩展 r34 内，12-13 凌晨起近 30 批回复扫描 100% captured/api_synthetic、fetches 2-3、authors_ready 多次 25-60 回复——捕获链生产实证恢复，该缺陷案以生产证据销账
+
 ## [0.1.7] - 2026-12-13
 
 8774 写路径卡死根治批（CEO msg_e457d0640ecf，12-13 上午两次复发后立项）。隔离验证：外部 SQLite 写锁 6 秒期间读端点 24/24 毫秒级、并发写串行落闸、遥测三件套（gate_wait/gate_hold/pool.checkout）全部落账。
