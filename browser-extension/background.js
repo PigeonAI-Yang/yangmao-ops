@@ -93,7 +93,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "closeoutfix-20261213T154500Z-r42";
+const BUILD_ID = "metrics-readback-20261214-r45";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -286,8 +286,8 @@ const YangmaoXRequestPacer = globalThis.YangmaoXRequestPacer || (()=>{
       let waitMs=0;
       if(events.length>=cfg.hourly_x_request_budget){
         waitMs=Math.max(0,events[events.length-cfg.hourly_x_request_budget]+3600000-now);
-        
-        
+
+
       }
       const current=Date.now();
       const last=Number.isFinite(stored.last_request_at)?stored.last_request_at:0;
@@ -358,6 +358,76 @@ const YangmaoFocusRecovery = globalThis.YangmaoFocusRecovery || (()=>{
   return {defaults,config,reactivate};
 })();
 globalThis.YangmaoFocusRecovery=YangmaoFocusRecovery;
+// 被动网络记账簿(item:X 指标链诊断,CTO msg_b41ead993ba5 批准方向):
+// 按 tabId 记录 x.com 请求的操作名、起止、HTTP 状态与网络异常,不存
+// 令牌、不存正文、不拦截任何请求。记账对象只覆盖已在 stops 台账登记
+// 的业务标签(stops.set 是各传输层开工前的既有注册点),与停点分级
+// 侦听器并存互不干扰。用途:诊断「分析面板容器空渲染」等平台交互
+// 病灶——面板没出内容时,从这里回答「分析接口到底发没发请求、拿到
+// 什么状态、是不是永远 pending」。
+const YangmaoNetLedger = (() => {
+  const CAP = 120;
+  const tabs = new Map(); // tabId -> events[]
+  const pending = new Map(); // requestId -> {tabId,entry}
+  const opOf = url => {
+    try {
+      const u = new URL(url);
+      const m = /^\/i\/(?:api\/)?graphql\/[^/]+\/([A-Za-z0-9_-]{2,80})/.exec(u.pathname) ||
+                /^\/graphql\/[^/]+\/([A-Za-z0-9_-]{2,80})/.exec(u.pathname);
+      return m ? m[1] : null;
+    } catch { return null; }
+  };
+  const pathOf = url => {
+    try { return new URL(url).pathname.slice(0, 120); } catch { return null; }
+  };
+  const record = (tabId, entry) => {
+    if (!stops.has(tabId)) return;
+    const list = tabs.get(tabId) || [];
+    list.push(entry);
+    if (list.length > CAP) list.splice(0, list.length - CAP);
+    tabs.set(tabId, list);
+  };
+  chrome.webRequest.onBeforeRequest.addListener(info => {
+    if (info.tabId < 0 || !stops.has(info.tabId)) return;
+    pending.set(info.requestId, {
+      tabId: info.tabId,
+      entry: {
+        path: pathOf(info.url), op: opOf(info.url), type: info.type,
+        started_at: new Date(info.timeStamp).toISOString(),
+        status: null, ended_at: null, error: null,
+      },
+    });
+    if (pending.size > 500) {
+      // 泄漏兜底:清掉最老的一半(长会话网页请求量大,正常路径每条都会闭幕)。
+      const keys = [...pending.keys()].slice(0, 250);
+      for (const k of keys) pending.delete(k);
+    }
+  }, { urls: ["https://x.com/*"] });
+  chrome.webRequest.onHeadersReceived.addListener(info => {
+    const p = pending.get(info.requestId);
+    if (p && p.tabId === info.tabId) {
+      p.entry.status = info.statusCode;
+      p.entry.ended_at = new Date(info.timeStamp).toISOString();
+      record(info.tabId, p.entry);
+      pending.delete(info.requestId);
+    }
+  }, { urls: ["https://x.com/*"] });
+  chrome.webRequest.onErrorOccurred.addListener(info => {
+    const p = pending.get(info.requestId);
+    if (p && p.tabId === info.tabId) {
+      p.entry.error = String(info.error || "unknown").slice(0, 80);
+      p.entry.ended_at = new Date(info.timeStamp).toISOString();
+      record(info.tabId, p.entry);
+      pending.delete(info.requestId);
+    }
+  }, { urls: ["https://x.com/*"] });
+  return {
+    snapshot(tabId) { return (tabs.get(tabId) || []).slice(); },
+    clear(tabId) { tabs.delete(tabId); },
+  };
+})();
+globalThis.YangmaoNetLedger = YangmaoNetLedger;
+
 const originalLink = (value,account) => {
   if(typeof value!=="string")return false;
   const match=/^https:\/\/x\.com\/([A-Za-z0-9_]{1,15})\/status\/[1-9]\d{14,19}$/.exec(value);
@@ -740,16 +810,18 @@ async function inspect(phase, expected) {
            !handles(author).includes(expected.account)){mark("author");return [];}
         const copies=inRow('[data-testid="tweetText"]');
         if(copies.length!==1){mark("text_missing");return [];}
+        let eligibleClock=false;
         const clocks=inRow('time[datetime]').flatMap(clock=>{
           const permalink=clock.closest('a[href]')?.href;
           if(!permalink?.startsWith(profileURL+'/status/')||!/^[1-9]\d{14,19}$/.test(permalink.slice(profileURL.length+8))||
              direct&&permalink!==expected.permalink)return [];
           const published=Date.parse(clock.dateTime);
+          if(Number.isFinite(published))eligibleClock=true;
           if(!Number.isFinite(published)||published<intentSecond-(direct?5000:0)||published>Date.now()+5000)return [];
           if(expected.latestAt&&published>Date.parse(expected.latestAt)+5000)return [];
           return [{permalink,published_at:clock.dateTime}];
         });
-        if(clocks.length!==1){mark("time");return [];}
+        if(clocks.length!==1){mark(expected.daily&&(!eligibleClock||clocks.length>1)?"time_missing":"time");return [];}
         const more=inRow(moreSelector);
         if(!direct){
           const visibleBody=normalized(copies[0].innerText||"");
@@ -842,6 +914,7 @@ async function inspect(phase, expected) {
     }
     const normal=matchesPost(all);
     if(normal.length===1&&normal[0].media_verified)return normal[0];
+    if(expected.daily&&normal.length===1)readbackReason="original_media_unconfirmed";
     const shown=dialogs();
     const leaves=shown.filter(root=>!shown.some(other=>other!==root&&root.contains(other)));
     const prompt=leaves.length===1?leaves[0]:null;
@@ -2308,13 +2381,13 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   // 冻结三件套之三:在途标记入 session——SW 一旦崩溃,内存 jobs 集与
   // execute() 调用帧同灭,服务端收据永远缺席。重启时按 unknown/
   // execute_interrupted 落账,防止孤儿单无人收尾(见文件头说明)。
-  void markInflight(job.id,job.lease);
+  if(!daily)void markInflight(job.id,job.lease);
   // 窄停点(单次子请求 429)随回执上交:只取最近四条,保留类别与平台恢复
-  // 提示,供人工核验;它们不构成访问停点,服务端不会据此冻结任何通道。
+  // 提示,供人工核验。每日只读单在发现受限时立即停止并单独标记。
   const narrowEvidence=()=>{
     const entries=tab==null?null:stops.get(tab.id)?.narrow;
     if(!entries?.length)return null;
-    return entries.slice(-4).map(e=>({reason:e.reason,http_status:e.http_status,network:e.network}));
+    return entries.slice(-4).map(e=>({reason:e.reason,http_status:e.http_status,endpoint:e.endpoint??null,network:e.network}));
   };
   let outcomeState=null, composeOpening=null, composeDocument=null, composeNavigation=null, composerInput=null, possibleDraftEdit=false;
   // durableTerminal:本单终态回执被服务端真实记账(recorded===true)。
@@ -2358,6 +2431,13 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   // 僵尸 continuation 若苏醒再调 finish 直接丢弃(不调 send、不覆写),
   // 避免 unknown 落账被迟到帧重新竞争。完成帧按原样 set 旗标。
   const finish=(state,receipt)=>{
+    if(daily){
+      const entry=stops.get(tab?.id);
+      const stop=entry?.reason?entry:entry?.narrow?.find(e=>[401,403,429].includes(e.http_status));
+      if(stop){state="access_stop";receipt={...receipt,...stop};}
+      receipt={...receipt,read_status:state==="access_stop"?"access_restricted":
+        state==="confirmed"?"confirmed":receipt.reason==="profile_scan_no_match"?"not_matched":"incomplete"};
+    }
     if(finishSealed.has(job.id)){
       lastZombie={id:job.id,state,at:Date.now()};
       trace.push({at:new Date().toISOString(),step:"finish_discarded_zombie",state,via:"sealed"});
@@ -2395,7 +2475,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 回收的前提——证据全部进了数据库,浏览器里的页面不再是唯一
         // 副本。幂等拒答(discarded/terminal_refusal)不算:那个结局
         // 说明写账链没走通,标签照旧保留。
-        if(booked?.recorded===true){void clearInflight(job.id);durableTerminal=true;}
+        if(booked?.recorded===true){if(!daily)void clearInflight(job.id);durableTerminal=true;}
         return booked;
       },error=>{
         // 「已有终态」是服务端幂等终局护栏的正常应答,不是故障:本单已被
@@ -2508,13 +2588,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(job.purpose!=="reconcile")await send({action:"bind_tab",...core,tab_id:tab.id,version:VERSION});
     // 只有主文档级停点(带 reason 的顶层条目)冻结本单;narrow-only 条目
     // 是受影响步骤的证据,不停止输入、编辑或本地操作。
-    let dailySurface=null;
     const checked=()=>{
       const entry=stops.get(tab.id);
-      if(daily&&entry?.narrow){
-        const hit=entry.narrow.find(e=>[401,403,429].includes(e.http_status)&&
-          (e.endpoint===dailySurface||
-           (dailySurface?.includes("/status/")?/\/TweetDetail$/:/\/(?:UserTweets|UserTweetsAndReplies)$/).test(e.endpoint||"")));
+      if(daily){
+        const hit=entry?.narrow?.find(e=>[401,403,429].includes(e.http_status));
         if(hit)return hit;
       }
       return entry?.reason?entry:null;
@@ -3213,28 +3290,32 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       known=job.permalink;
       if(daily&&!known){
         const profileURL=expected.origin+"/"+expected.account.slice(1);
-        dailySurface=new URL(profileURL).pathname;
         if(checked())return finish("access_stop",checked());
         await chrome.tabs.update(tab.id,{url:profileURL});
         if(tabLedger)await tabLedger.annotate(tab.id,{url:profileURL}).catch(()=>{});
         const profileExpected={...expected,intentAt:filedIntentAt};
-        let observed={};
+        let observed={},complete=true;
+        const pages=[];
         for(let page=0;page<6;page++){
           observed=await until("published_profile",x=>x.candidate_url||x.reason==="profile_post_ambiguous",
             profileExpected,page===0?12:4);
           if(observed.stop)return finish("access_stop",observed.stop);
+          const rows=observed.scan||[];
+          pages.push({articles:observed.articles_seen??null,scan:rows,reason:observed.reason});
+          complete=complete&&observed.reason==="profile_post_not_verified"&&rows.length>0&&
+            rows.length===observed.articles_seen&&rows.every(r=>["body","time"].includes(r.via));
           if(observed.reason==="profile_post_ambiguous")break;
           if(originalLink(observed.candidate_url,expected.account)){known=observed.candidate_url;break;}
           if(page===5)break;
           const move=await view("published_profile_scroll",profileExpected);
           if(move.stop)return finish("access_stop",move.stop);
-          if(!move.moved)break;
+          if(!move.moved){if(move.reason)complete=false;break;}
         }
-        if(!known)return finish("unknown",{reason:observed.reason||"profile_post_not_verified",stage:"published_profile",scan:observed.scan});
+        if(!known)return finish("unknown",{reason:complete?"profile_scan_no_match":observed.reason||"profile_read_unconfirmed",
+          stage:"published_profile",scan:observed.scan,pages});
       }
     }
     if(!originalLink(known,expected.account))return finish("unknown",{reason:"permalink_unconfirmed"});
-    if(daily)dailySurface=new URL(known).pathname;
     if(checked())return finish("access_stop",{...checked(),permalink:known});
     if((await chrome.tabs.get(tab.id)).url!==known){
       // 原帖导航前先挂网络取证:TweetDetail 的响应体只在这次导航
@@ -3442,7 +3523,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     // 此时 execute() 已终结,标记若残留只会造成 SW 下次重启的误重放。
     // 注意这与崩溃场景不冲突——崩溃时 SW 根本走不到 finally,标记
     // 如实残留,正是重启重放要救的孤儿。
-    void clearInflight(job.id);
+    if(!daily)void clearInflight(job.id);
     composeOpening?.dispose();
     // finish 落账链先行(r26):结案返回后 finish 的异步链还在提取
     // mutation_evidence 与发送——先等它走完(有界),再断开取证会话,
@@ -3670,4 +3751,3 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void pollScheduledUnfollow().catch(()=>{});
   void pollGrowthObservation().catch(()=>{});
 });
-

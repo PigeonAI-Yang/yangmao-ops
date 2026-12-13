@@ -154,7 +154,7 @@
       return raw.identity_source==="creator_self_space_redirect"?{...raw,self_space:selfSpace}:raw;
     };
     const observed=(raw,url)=>({...raw,backend_url:url,observed_at:new Date().toISOString(),engine:"chrome"});
-    let ownedTab=null; let publicRead={status:"not_read"};
+    let ownedTab=null;
     async function publicPage(tab){
       if(!await adapter.publicAllowed?.())return {status:"public_permission_unavailable"};
       const url="https://www.bilibili.com/video/"+want.work_id+"/";
@@ -167,7 +167,7 @@
     function result(workList,analysis) {
       const status=workList.status;
       const stopped=STOP.has(status)?workList:STOP.has(analysis?.status)?analysis:null;
-      return {...savedSurface(workList),public_surface:publicRead,engine:"chrome",self_space:selfSpace,analysis:savedSurface(analysis),
+      return {...savedSurface(workList),public_surface:{status:"not_read"},engine:"chrome",self_space:selfSpace,analysis:savedSurface(analysis),
         access_stop:stopped?{status:stopped.status,http_status:[401,403,429].includes(stopped.http_status)?stopped.http_status:null}:null};
     }
     const absent=(why)=>({status:"analysis_not_attempted",reason:why});
@@ -179,10 +179,6 @@
       const tab=await adapter.reserve(packet);
       if(!Number.isSafeInteger(tab)||tab<0)return stopEarly({status:"chrome_tab_unavailable"});
       ownedTab=tab;
-      if(want.work_id&&!packet.manual_supplement){
-        publicRead=await publicPage(tab);
-        if(STOP.has(publicRead.status))return stopEarly(publicRead);
-      }
       const guardBeforeList=await admit();
       if(guardBeforeList)return stopEarly(guardBeforeList);
       const first=await opened(tab,LIST);
@@ -192,6 +188,19 @@
       list=await readCreator(tab,doc,args);
       if(STOP.has(list.status))return stopEarly(observed(list,LIST));
       if(list.status==="account_mismatch")return stopEarly(observed(list,LIST));
+      // Scheduled jobs can use the existing bound avatar popover. A hover
+      // is not identity evidence: re-read the UID on this same document.
+      if(!packet.identity_protocol&&SLOTS.has(packet.slot)&&list.status==="account_unconfirmed"&&list.may_hover_avatar){
+        const menu=await readCreator(tab,doc,{...args,action:"avatar_hover_once"});
+        if(menu.status!=="account_unconfirmed")return stopEarly(observed(menu,LIST));
+        if(menu.menu_action==="dispatched"){
+          for(let i=0;i<6&&list.status==="account_unconfirmed";i++){
+            await new Promise(resolve=>setTimeout(resolve,250));
+            list=await readCreator(tab,doc,args);
+          }
+          if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
+        }
+      }
       if(["bili-self-space-v1","bili-creator-row-v1","bili-ready-row-v1"].includes(packet.identity_protocol)||list.status==="account_unconfirmed"){
         if(typeof adapter.openSelfSpace!=="function")return stopEarly(observed(list,LIST));
         let point=null;
@@ -202,16 +211,19 @@
             (list.diagnostic?.creator_avatar_controls??0)>1)break;
           point=await read(tab,doc,args,boundSelfAvatarPoint);
           if(point?.status)return stopEarly(observed(point,LIST));
-          if(point?.href===SPACE||n===20)break;
+          if(point?.href===SPACE||n===20||
+             (!packet.identity_protocol&&list.uid===want.account&&IDENTITY.has(list.identity_source)))break;
           await new Promise(resolve=>setTimeout(resolve,500));
           list=await readCreator(tab,doc,args);
         }
         if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
-        selfSpace=point?.href===SPACE?await adapter.openSelfSpace(tab,doc,want.account,point):
-          {status:"control_unconfirmed",creator_url:LIST};
-        if(selfSpace.stop)return stopEarly({...list,...selfSpace.stop});
-        if(selfSpace.status!=="matched")return stopEarly({...list,status:selfSpace.status==="mismatch"?"account_mismatch":"account_unconfirmed"});
-        list=await readCreator(tab,doc,args);
+        if(packet.identity_protocol||list.uid!==want.account||!IDENTITY.has(list.identity_source)){
+          selfSpace=point?.href===SPACE?await adapter.openSelfSpace(tab,doc,want.account,point):
+            {status:"control_unconfirmed",creator_url:LIST};
+          if(selfSpace.stop)return stopEarly({...list,...selfSpace.stop});
+          if(selfSpace.status!=="matched")return stopEarly({...list,status:selfSpace.status==="mismatch"?"account_mismatch":"account_unconfirmed"});
+          list=await readCreator(tab,doc,args);
+        }
         for(let n=0;n<20&&["work_unconfirmed","metric_unconfirmed"].includes(list.status);n++){
           // Wait for the current document's list to render; never navigate again.
           await new Promise(resolve=>setTimeout(resolve,500));
@@ -261,7 +273,7 @@
     }
     }
     const r=await creator();
-    if(!packet.target.work_id && ownedTab!=null && want.work_id && !r.access_stop && ["observed","metric_unconfirmed"].includes(r.status)){
+    if(!packet.manual_supplement && ownedTab!=null && want.work_id && r.uid===want.account && IDENTITY.has(r.identity_source) && !r.access_stop && ["observed","metric_unconfirmed"].includes(r.status)){
       try{r.public_surface=await publicPage(ownedTab);}catch{r.public_surface={status:"public_read_unavailable"}}
       if(STOP.has(r.public_surface.status))r.access_stop=r.public_surface;
     }
@@ -280,6 +292,13 @@
       return found;
     }
     const delay=()=>new Promise(resolve=>setTimeout(resolve,250));
+    async function probe(request){
+      let timer;
+      try{
+        return await Promise.race([chrome.scripting.executeScript(request),
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("reader_injection_timeout")),8000);})]);
+      }finally{clearTimeout(timer);}
+    }
     async function observe(id,expected,prior,doc) {
       const stop=await hooks.stopForTab(id);
       if(stop)return {stop};
@@ -294,9 +313,10 @@
       if(info.pendingUrl||info.status!=="complete")return {pending:true,route_stage:"target_document_loading"};
       let reply;
       try{
-        [reply]=await chrome.scripting.executeScript({target:doc?{tabId:id,documentIds:[doc]}:{tabId:id,frameIds:[0]},
+        [reply]=await probe({target:doc?{tabId:id,documentIds:[doc]}:{tabId:id,frameIds:[0]},
           injectImmediately:true,func:()=>({url:location.href,top:window===window.top,ready:document.readyState})});
-      }catch{
+      }catch(error){
+        if(error.message==="reader_injection_timeout")return {route_stage:"reader_injection_unavailable"};
         const stop=await hooks.stopForTab(id);
         return stop?{stop}:doc?{route_stage:"reader_document_unreachable"}:{pending:true,route_stage:"target_document_unreachable"};
       }
@@ -321,7 +341,7 @@
     const current=(id,expected,doc)=>settled(id,expected,null,doc);
     async function evaluate(id,doc,func,args) {
       await tab(id);
-      const [reply]=await chrome.scripting.executeScript({target:{tabId:id,documentIds:[doc]},func,args:[args]});
+      const [reply]=await probe({target:{tabId:id,documentIds:[doc]},func,args:[args]});
       return {document_id:reply?.documentId,value:reply?.result};
     }
     return {
