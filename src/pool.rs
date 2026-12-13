@@ -79,8 +79,42 @@ fn init_connection(conn: &mut Connection) -> rusqlite::Result<()> {
     )
 }
 
+// 写泳道借出打点（2026-12-13 看门狗第三目）：写池 max=1，连接被借出的
+// 时长即时钟写事务的最长可能持窗。借出超龄=时钟写卡死的确证——比等待
+// 事务计量更快，也覆盖无计量的 autocommit 写。写池=1 序列化借出，同一
+// 时刻至多一个借用者，覆盖写不构成代际错乱；借出归还在 Drop 处清零。
+static WRITE_LANE_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+pub(crate) fn write_lane_checkout_age_ms() -> Option<u128> {
+    WRITE_LANE_SINCE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|since| since.elapsed().as_millis()))
+}
+
+fn write_lane_mark() {
+    if let Ok(mut g) = WRITE_LANE_SINCE.lock() {
+        *g = Some(std::time::Instant::now());
+    }
+}
+
+fn write_lane_clear() {
+    if let Ok(mut g) = WRITE_LANE_SINCE.lock() {
+        *g = None;
+    }
+}
+
 fn build_pool(db: &Path, size: u32) -> Result<Pool> {
-    let manager = SqliteConnectionManager::file(db).with_init(init_connection);
+    // 池连接创建即注册 interrupt 句柄（看门狗死刑执行名单）。对空闲连接
+    // interrupt 是 no-op，注册零行为代价；句柄由看门狗侧 Arc 持有，
+    // 连接销毁后调用空转无害。
+    let db_owned = db.to_path_buf();
+    let init = move |conn: &mut Connection| {
+        init_connection(conn)?;
+        crate::tx_watchdog::register(&db_owned, conn);
+        Ok(())
+    };
+    let manager = SqliteConnectionManager::file(db).with_init(init);
     Pool::builder()
         .max_size(size)
         // 连接永生是 checkpoint starvation 药方的承重墙：空闲回收会把
@@ -95,17 +129,19 @@ fn build_pool(db: &Path, size: u32) -> Result<Pool> {
 
 // 池化连接门脸：对调用方保持与 rusqlite::Connection 相同的使用形状，
 // Deref 直通，154 个调用点零改动。
+// 第二个载荷（bool）=是否写泳道借出：写泳道借出在看门狗有超龄打点义务，
+// Drop 时清零，归还先于打点消失，借出超龄语义=卡死而非慢。
 pub(crate) enum Conn {
-    Pooled(Pooled),
-    Direct(Connection),
+    Pooled(Pooled, bool),
+    Direct(Connection, bool),
 }
 
 impl Deref for Conn {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         match self {
-            Conn::Pooled(p) => p,
-            Conn::Direct(c) => c,
+            Conn::Pooled(p, _) => p,
+            Conn::Direct(c, _) => c,
         }
     }
 }
@@ -113,8 +149,20 @@ impl Deref for Conn {
 impl DerefMut for Conn {
     fn deref_mut(&mut self) -> &mut Connection {
         match self {
-            Conn::Pooled(p) => p,
-            Conn::Direct(c) => c,
+            Conn::Pooled(p, _) => p,
+            Conn::Direct(c, _) => c,
+        }
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        let write_lane = match self {
+            Conn::Pooled(_, w) => *w,
+            Conn::Direct(_, w) => *w,
+        };
+        if write_lane {
+            write_lane_clear();
         }
     }
 }
@@ -150,13 +198,22 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
         crate::tx_meter::record_slow(format!("pool.checkout.{lane}"), checkout_ms);
     }
     match pooled {
-        Ok(p) => Ok(Conn::Pooled(p)),
+        Ok(p) => {
+            if as_writer {
+                write_lane_mark();
+            }
+            Ok(Conn::Pooled(p, as_writer))
+        }
         Err(err) => {
             POOL_FALLBACKS.fetch_add(1, AtomicOrdering2::Relaxed);
             eprintln!("[pool] checkout 失败回退直连 {}：{err:#}", db.display());
             let mut c = Connection::open(db)?;
             init_connection(&mut c)?;
-            Ok(Conn::Direct(c))
+            crate::tx_watchdog::register(&key, &c);
+            if as_writer {
+                write_lane_mark();
+            }
+            Ok(Conn::Direct(c, as_writer))
         }
     }
 }

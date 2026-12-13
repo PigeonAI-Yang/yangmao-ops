@@ -67,6 +67,14 @@ pub(crate) fn gate_held_ms() -> Option<u128> {
         .and_then(|g| g.as_ref().map(|(_, since)| since.elapsed().as_millis()))
 }
 
+// 看门狗第二目：在册计量事务中最老者的已持毫秒。无在册事务返回 None。
+pub(crate) fn oldest_active_age_ms() -> Option<u128> {
+    active()
+        .lock()
+        .ok()
+        .and_then(|map| map.values().map(|(_, since, _)| since.elapsed().as_millis()).max())
+}
+
 fn sender() -> &'static std::sync::mpsc::Sender<SlowRecord> {
     static TX: OnceLock<std::sync::mpsc::Sender<SlowRecord>> = OnceLock::new();
     TX.get_or_init(|| {

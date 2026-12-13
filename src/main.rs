@@ -9,6 +9,7 @@ mod daily_script;
 mod writing_source;
 mod writer_assets;
 mod tx_meter;
+mod tx_watchdog;
 mod x_dispatch;
 mod browser_work;
 mod browser_routing;
@@ -79,6 +80,7 @@ use std::{
     net::{SocketAddrV4, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 #[derive(Clone)]
@@ -128,7 +130,7 @@ struct App {
 static WRITE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let _ = &app;
+    let watchdog_db = app.db.clone();
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let is_write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
@@ -164,6 +166,17 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     };
     let hold_start = std::time::Instant::now();
     let handle = tokio::runtime::Handle::current();
+    // 读请求路径：不进死亡线（读不写锁、不存在写事务卡死形状），行为同原。
+    if !is_write {
+        let driven = tokio::task::spawn_blocking(move || handle.block_on(next.run(request))).await;
+        return match driven {
+            Ok(response) => response,
+            Err(join) => {
+                eprintln!("请求驱动线程异常退出：{join}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+    }
     // SQLITE_BUSY 应用层重试（2026-12-13 根治批续）：闸门只串行化 HTTP 写
     // 之间，时钟线程写不经过此闸——两组写者在 SQLite 锁层碰撞，碰撞失败
     // 形状是 SQLITE_BUSY（含 WAL 快照冲突 BUSY_SNAPSHOT，busy_timeout 对该
@@ -171,11 +184,35 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     // 事务回滚，不存在部分提交），整请求重放安全。该重试只兜底 busy 失败，
     // 其他错误原样返回。请求体缓冲一次供重放——非幂等写（paper 型）在
     // busy 下未落库，重放不产生重复副作用。
-    let driven = if is_write {
+    // 写请求墙钟死亡线（2026-12-13 item 273 方向 A 验收格一）：到点未完结
+    // 即宣判失败——闸门释放、客户端拿明确 500，spawn_blocking 上的执行
+    // 现场遗弃。这是根治「单写事务卡死拖死全部写」的承重墙：SQLite 层
+    // interrupt 无法打断 busy-timeout 旋转（3.45 pager/wal 锁重试循环无
+    // interrupt 检查，实测实证），操作系统层 IO 卡死同样不可中断——唯一
+    // 能确定性交付的语义是请求级死亡线。死亡线后该请求不再参与 busy
+    // 重放（循环已随 timeout 销毁），杜绝僵尸重写放大。
+    // 已知尾巴（审计随验收回执落）：死亡线杀的是响应不是事务——若孤儿
+    // 现场恢复后自己完成提交，客户端看到的是假失败。SQLITE_INTERRUPT/
+    // BUSY 的失败都在提交前（自动回滚保证），但 syscall 级卡死无此保证。
+    // 客户端重试依赖端点幂等形状（finish/intent 均天然幂等）兜底。
+    let deadline = Duration::from_millis(
+        std::env::var("YMA_TX_DEADLINE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|ms| *ms >= 500)
+            .unwrap_or(20_000),
+    );
+    let drive_start = std::time::Instant::now();
+    let drive_method = method.clone();
+    let drive_path = path.clone();
+    let write_drive = async move {
         let (parts, body) = request.into_parts();
         let body_bytes = match axum::body::to_bytes(body, 24 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Ok(b) => Some(b),
+            Err(_) => None,
+        };
+        let Some(body_bytes) = body_bytes else {
+            return Ok((StatusCode::PAYLOAD_TOO_LARGE, axum::body::Body::empty()).into_response());
         };
         const MAX_BUSY_RETRIES: u32 = 3;
         let mut attempt: u32 = 0;
@@ -197,7 +234,7 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
                             attempt += 1;
                             // held_ms 实耗=从首次进闸到此刻（含失败尝试的 busy_timeout
                             // 旋转），合成值不可比。record_slow 无阈值必落。
-                            crate::tx_meter::record_slow(format!("http_write.busy_retry {} {}", method, path), hold_start.elapsed().as_millis());
+                            crate::tx_meter::record_slow(format!("http_write.busy_retry {} {}", drive_method, drive_path), hold_start.elapsed().as_millis());
                             tokio::time::sleep(std::time::Duration::from_millis(600 * attempt as u64)).await;
                             continue;
                         }
@@ -209,8 +246,24 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
                 Err(join) => break Err(join),
             }
         }
-    } else {
-        tokio::task::spawn_blocking(move || handle.block_on(next.run(request))).await
+    };
+    let driven = match tokio::time::timeout(deadline, write_drive).await {
+        Ok(d) => d,
+        Err(_) => {
+            // 死亡线触发：尽最大可能杀凶手（覆盖执行中语句可中断的
+            // 形态；busy 旋转与 syscall 卡死杀不动，但闸门已解放）。
+            crate::tx_watchdog::interrupt_all_pub(&watchdog_db);
+            crate::tx_meter::record_slow(
+                format!("http_write.deadline_kill {} {}", method, path),
+                drive_start.elapsed().as_millis(),
+            );
+            if permit.take().is_some() {
+                crate::tx_meter::gate_release();
+            }
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                "error": format!("本地记录写入超时，已放弃执行（{}ms 死亡线）", deadline.as_millis()),
+            }))).into_response();
+        }
     };
     if permit.take().is_some() {
         crate::tx_meter::gate_release();
@@ -1399,6 +1452,9 @@ async fn main() -> Result<()> {
         .spawn(move || pool::checkpoint_custodian(custodian_db, custodian_stop)) {
         eprintln!("checkpoint custodian 启动失败（不阻断服务，WAL 纪律退化）：{err:#}");
     }
+    // 写事务死亡线看门狗（item 273 方向 A）：单写事务卡死不再拖死全站——
+    // 20 秒死亡线，SQLite interrupt 强杀，凶手事务自动回滚、闸门立即释放。
+    tx_watchdog::spawn(app.db.clone(), stop.clone());
 }
             let clock=morning_schedule::spawn(app,clock_db,morning,legacy_test,closing,lock,stop.clone(),clock_lifetime)?;
             println!("http://127.0.0.1:{port}");
