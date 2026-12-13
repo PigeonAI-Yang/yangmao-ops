@@ -307,6 +307,17 @@ async function nightReviewCommand(message,sender,run){
     if(!pacing||writeStop())return {status:"not_submitted",reason:"pacing_or_access_wait"};
     const pacedStop=nightStop(tabId);
     if(pacedStop)return report(pacedStop);
+    // pacing 至少 8-15 秒，而 begin 的同读核验只接受 12 秒内的新鲜读：
+    // pacing 前那次 plan 读上行必死（实测 4195：观察完成到 begin 间隔 23.8 秒，
+    // same_read 新鲜度条件系统性不成立，是整批没有一单能过 begin 的结构性原因）。
+    // 在 pacing 之后、begin 之前重读一次页面——纯 DOM 读不产生 X 写请求、不占
+    // pacing 预算；读不到观察态说明页面在 pacing 期间变了，直接按可重试失败上报
+    // 而不是拿陈旧证据撞 contract。begin 前移（pacing 前登记）被否：pacing 流产
+    // 会留下未配对的意图行，反而制造死锁。
+    seen=await read("plan",proofEnd);
+    const reStop=nightStop(tabId,seen.result);
+    if(reStop)return report(reStop);
+    if(seen.result?.status!=="observed")return {status:seen.result?.status||"unfollow_control_unconfirmed"};
     why="pending_reconciliation";
     intentAttempted=true;
     let permit;
