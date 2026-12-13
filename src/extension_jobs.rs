@@ -218,9 +218,13 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
 // 已在扩展侧做过一次,这里只兜底极端长度）。
 const RECEIPT_CAP: usize = 48000;
 
-fn cap_receipt_diagnostics(r: &mut Value) {
+pub(crate) fn cap_receipt_diagnostics(r: &mut Value) {
     if !r.is_object() || r.to_string().len() <= RECEIPT_CAP { return; }
-    // 第一层:mutation 取证长文串逐条截断,最多保留 2 条 mutation。
+    // 第一层:mutation 取证长文串逐条截断,条目本身永不丢——
+    // derived.tweet_rest_id 可能只长在末条上(CTO 12-13 二次评审裁),
+    // 删条目等于把 status_verify 快速通道的身份凭证一起裁掉。
+    // 只缩诊断文本,每条的结构化 ID/判定字段(derived/request_uri/query_id/
+    // endpoint/seen 家族)逐字节保留。
     if let Some(ms) = r["mutation_evidence"]["mutations"].as_array_mut() {
         let mut clipped = false;
         for m in ms.iter_mut() {
@@ -234,7 +238,6 @@ fn cap_receipt_diagnostics(r: &mut Value) {
                 }
             }
         }
-        if ms.len() > 2 { ms.truncate(2); clipped = true; }
         if clipped { r["receipt_cap_mutation_trimmed"] = json!(true); }
     }
     if r.to_string().len() <= RECEIPT_CAP { return; }
@@ -255,7 +258,25 @@ fn cap_receipt_diagnostics(r: &mut Value) {
         }
     }
     if r.to_string().len() <= RECEIPT_CAP { return; }
-    // 第三层:trace 中段丢弃,保留前 8 条与后 24 条(两端是时序判据)。
+    // 第三层:mutation 长文串再降档(400→160 字符)。条目仍全保——
+    // 它们是逐条独立的结构事实,诊断文本的可读性可以为体量让步。
+    if let Some(ms) = r["mutation_evidence"]["mutations"].as_array_mut() {
+        let mut clipped = false;
+        for m in ms.iter_mut() {
+            for key in ["body", "post", "request_post_head", "response_body"] {
+                if let Some(s) = m[key].as_str() {
+                    if s.chars().count() > 160 {
+                        let kept: String = s.chars().take(160).collect();
+                        m[key] = json!(format!("{kept}\u{2026}[receipt_cap_clipped_hard]"));
+                        clipped = true;
+                    }
+                }
+            }
+        }
+        if clipped { r["receipt_cap_mutation_trimmed"] = json!(true); }
+    }
+    if r.to_string().len() <= RECEIPT_CAP { return; }
+    // 第四层:trace 中段丢弃,保留前 8 条与后 24 条(两端是时序判据)。
     if let Some(arr) = r["trace"].as_array_mut() {
         if arr.len() > 32 {
             let head: Vec<Value> = arr.iter().take(8).cloned().collect();

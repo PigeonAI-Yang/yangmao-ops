@@ -93,7 +93,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "tabretention-20261213T133000Z-r40";
+const BUILD_ID = "roundfix-20261213T150500Z-r41";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -2150,12 +2150,17 @@ function watchShortCompose(tabId,windowId,home,compose){
 // A closed business receipt does not say the editor can be discarded.
 // Probe the owned document without focusing it, reading draft text into the
 // worker, or triggering beforeunload. Any unproven dirty state stays open.
-function shortFailurePageState(url,possiblyDirty){
+function shortFailurePageState(url,possiblyDirty,expectedAccount){
   if(location.href!==url||document.readyState!=="complete")return "uncertain";
   // profile 页纳入关闭评估(12-13 留尸废除):回执落库后个人主页本身
   // 没有未保存内容——它只有平台已发布的公开帖。脏检查只适用于
   // home/compose 这两个能开出撰写器的页面。
-  const profilePage=/^https:\/\/x\.com\/[a-z0-9_]{1,15}\/?$/i.test(url);
+  // 二次评审裁(CTO 12-13):「任意个人主页」正则把 x.com/home 也认成
+  // 个人页——home 是撰写主场,脏页与模态保护被这条提前返回亲手跳过。
+  // 只认精确的预期账号主页(裸用户名或带结尾斜杠),其他用户主页不享受
+  // 宽松待遇。
+  const handle=typeof expectedAccount==="string"?expectedAccount.replace(/^@/,"").replace(/[.*+?^${}()|[\]\\]/g,"\\$&"):"";
+  const profilePage=Boolean(handle)&&new RegExp("^https://x\\.com/"+handle+"/?$","i").test(url);
   if(!/^https:\/\/x\.com\/(?:home|compose\/post)$/.test(url)&&!profilePage)return "uncertain";
   const visible=e=>e.getClientRects().length>0&&!e.closest('[hidden],[aria-hidden="true"]');
   const editor=Array.from(document.querySelectorAll(
@@ -2171,11 +2176,14 @@ function shortFailurePageState(url,possiblyDirty){
        e.querySelector('img,video,canvas,[role="progressbar"]')))return "has_draft";
   if(Array.from(document.querySelectorAll('input[type="file"]')).some(e=>e.files?.length&&
       !e.closest('article,[data-testid="tweet"]')))return "has_draft";
+  // 模态与人工接管保护优先于任何宽松返回(二次评审裁):页面上挂着
+  // 不含撰写器的弹窗/模态时永远不确定——那是用户或平台的交互现场,
+  // 关标签等于抢走。对 home/compose 与 profile 页一视同仁。
+  if(Array.from(document.querySelectorAll('[role="alertdialog"],[aria-modal="true"]'))
+      .some(e=>visible(e)&&!activeEditor.some(field=>e.contains(field))))return "uncertain";
   if(possiblyDirty&&!profilePage)return "uncertain";
   if(profilePage)return "empty";
   if(url.endsWith("/compose/post")&&activeEditor.length!==1)return "uncertain";
-  if(Array.from(document.querySelectorAll('[role="alertdialog"],[aria-modal="true"]'))
-      .some(e=>visible(e)&&!activeEditor.some(field=>e.contains(field))))return "uncertain";
   return "empty";
 }
 function shortCleanupDeadline(){
@@ -2183,7 +2191,7 @@ function shortCleanupDeadline(){
   const timeout=new Promise(resolve=>{timer=setTimeout(()=>{expired=true;resolve({reason:"close_timeout"});},2500);});
   return {timeout,expired:()=>expired,stop:()=>clearTimeout(timer)};
 }
-async function closeEmptyShortFailure(ledger,original,key,possiblyDirty){
+async function closeEmptyShortFailure(ledger,original,key,possiblyDirty,expectedAccount){
   const deadline=shortCleanupDeadline();
   const scope={expectedLane:"short",expectedKey:String(key)};
   const read=async(tab,doc)=>{
@@ -2194,7 +2202,7 @@ async function closeEmptyShortFailure(ledger,original,key,possiblyDirty){
     const [probe]=await runInjection(
       chrome.scripting.executeScript({target:doc?
         {tabId:tab.id,documentIds:[doc]}:{tabId:tab.id,frameIds:[0]},
-        func:shortFailurePageState,args:[tab.url,possiblyDirty]}),
+        func:shortFailurePageState,args:[tab.url,possiblyDirty,expectedAccount]}),
       "read_text").catch(()=>[]);
     if(probe?.frameId!==0||!probe.documentId||doc&&probe.documentId!==doc)return {reason:"draft_state_unconfirmed"};
     return {documentId:probe.documentId,state:probe.result};
@@ -2971,6 +2979,18 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 唯一候选跨轮观察:有一致候选但轮次不足或末轮页面未证实时,
         // 候选照样随回执落账供人工只读核对;绝不会被当成 permalink 使用。
         let lastCandidate=null,consistentReads=0,lastScan=null,reloads=0,reload_rounds=[];
+        // 逐轮有界扫描档案(P0-2,CTO 12-13 二次评审裁):trace 折叠把连续
+        // 同型打点合并成一条末轮快照,跨轮轨迹全丢——8 轮 reload 风暴把
+        // DOM 越刷越瞎的过程在 trace 里只剩最后一帧。这里按轮各存一行
+        // (articles/候选地址/判定 reads/一致性/重载结局),不写进 mark 的
+        // 折叠区。轮数受 SCAN_ROUNDS 天然有界,超界(防御)丢中段留两端。
+        const roundsLog=[];
+        let roundsOverflow=0;
+        const roundsPush=rec=>{
+          // 轮数受 SCAN_ROUNDS 天然有界(个位数),48 是纯防御上限:
+          // 超界只计数不落行,保持档案有界。
+          if(roundsLog.length<48)roundsLog.push(rec);else roundsOverflow++;
+        };
         // 受控重渲染(#24 实证根因):个人主页是 SPA,发帖后主页立即可见,
         // 但扫描若持续读同一文档,SPA 不会主动重渲染首屏——逐轮读到的全是
         // intent 之前的旧帖,reads 永远为 0。修复:扫描中周期性用
@@ -3032,6 +3052,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         let profileScanDocument=null;
         const scanRound=async()=>{
           const value=await view("published_profile",{...expected,intentAt:sent.intent_at});
+          // 无扫描不复用上一轮(CTO 12-13 二次评审裁):view 抛异常或
+          // 返回缺 scan 时,上轮数据作废,本轮如实记 null——否则 8 轮
+          // 全是第 8 轮的幽灵重播,reload 风暴的诊断价值归零。
+          lastScan=null;
           if(value.scan)lastScan={articles_seen:Number.isSafeInteger(value.articles_seen)?value.articles_seen:null,
             marks:value.scan};
           // 文档重绑(12-13 回收缺陷配套):重扫导航与整页 reload 后,撰写期
@@ -3068,8 +3092,16 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           mark("profile_rescan_round",{round,
             articles_seen:Number.isFinite(lastScan?.articles_seen)?lastScan.articles_seen:null,
             candidate:prior?1:0,consistent:consistentReads});
-          if(r.halt){halted=r.halt;break;}
-          if(r.matched){found={candidate_url:prior};break;}
+          // 判定用计数是 reads(跨轮连续同链计数),不是 consistentReads
+          // (reload 清零边界内计数)——两个量一起如实落档案,不再只留其一。
+          const roundRec={round,at:Date.now(),
+            articles_seen:Number.isFinite(lastScan?.articles_seen)?lastScan.articles_seen:null,
+            scan_present:Boolean(lastScan),
+            candidate_url:prior||null,reads,consistent:consistentReads,
+            halt:r.halt?String(r.halt.reason||r.halt.stop?.reason||"halt").slice(0,80):null,
+            matched:r.matched===true,reload:null};
+          if(r.halt){roundsPush(roundRec);halted=r.halt;break;}
+          if(r.matched){roundsPush(roundRec);found={candidate_url:prior};break;}
           if(round%RESCAN_RELOAD_EVERY===0&&round<SCAN_ROUNDS){
             reloads++;reload_rounds.push(round);
             // 重载即新一轮渲染:计数清零,候选若在重载前后同一地址,
@@ -3080,21 +3112,25 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             // 停点走 access_stop 不计时序失败;API 抛错(profile_reload_error)
             // 与页面超时(profile_reload_incomplete)分开记录,不混淆根因。
             mark("profile_reload_done",{round,reloads});
-            if(settled.stop){halted={stop:settled.stop};break;}
-            if(settled.apiError){halted={reason:"profile_reload_error",stage:"published_profile",exception:settled.apiError};break;}
-            if(!settled.ok){halted={reason:"profile_reload_incomplete",stage:"published_profile"};break;}
+            if(settled.stop){roundRec.reload={outcome:"access_stop"};roundsPush(roundRec);halted={stop:settled.stop};break;}
+            if(settled.apiError){roundRec.reload={outcome:"api_error"};roundsPush(roundRec);halted={reason:"profile_reload_error",stage:"published_profile",exception:settled.apiError};break;}
+            if(!settled.ok){roundRec.reload={outcome:"incomplete"};roundsPush(roundRec);halted={reason:"profile_reload_incomplete",stage:"published_profile"};break;}
+            roundRec.reload={outcome:"ok"};
           }
+          roundsPush(roundRec);
         }
         if(halted&&halted.stop)return finish("access_stop",halted.stop);
         if(halted)return finish("unknown",{reason:halted.reason||"profile_post_not_verified",
           stage:"published_profile",exception:halted.exception,
           candidate_url:lastCandidate,candidate_consistent_reads:consistentReads,
           scan:lastScan||halted.scan||null,hint_observed:false,
+          rounds_detail:{log:roundsLog,overflow:roundsOverflow},
           profile_rescan:{reloads,rounds:reload_rounds}});
         if(!found)return finish("unknown",{
           reason:"profile_post_not_verified",stage:"published_profile",
           candidate_url:lastCandidate,candidate_consistent_reads:consistentReads,
           scan:lastScan||null,hint_observed:false,
+          rounds_detail:{log:roundsLog,overflow:roundsOverflow},
           profile_rescan:{reloads,rounds:reload_rounds}});
         known=found.candidate_url;
         mark("profile_rescan_found",{reloads,rounds:reload_rounds.length});
@@ -3380,7 +3416,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           if(job.reuse_tab){
             await tabLedger.retain(tab.id,"short_editor_returned_to_operator","continuation",scope).catch(()=>{});
           }else{
-            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit);
+            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit,expected.account);
             if(closed.reason==="already_gone")await tabLedger.unregister(tab.id).catch(()=>{});
             else if(!closed.closed)await tabLedger.retain(tab.id,
               "short_"+(closed.reason||"close_unconfirmed"),"evidence",scope).catch(()=>{});
@@ -3400,7 +3436,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           // 标签仍是唯一证据副本。
           const recyclable=outcomeState==="unknown"&&intent===true&&durableTerminal;
           if(recyclable&&!job.reuse_tab){
-            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit);
+            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit,expected.account);
             if(closed.closed||closed.reason==="already_gone"){
               await tabLedger.unregister(tab.id).catch(()=>{});
             }else{
@@ -3583,11 +3619,12 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void postMetrics.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});
-  // 僵尸 in_progress 收割(P2,CTO 12-13 评审裁):超龄无引用的在办登记
-  // 每半小时扫一拍。只动本版换装后新登记的行(换装时刻截断),12-13
-  // 存量尸体一律不自动碰——它们等站主清扫裁决。
-  if(tabLedger&&tabLedger.sweepZombieInProgress&&!reloading)
-    void tabLedger.sweepZombieInProgress({sinceMs:Date.parse("2026-12-13T13:30:00Z")}).catch(()=>{});
+  // 僵尸 in_progress 自动收割本批禁用(CTO 12-13 二次评审裁):全车道
+  // 仅凭内存 refs+时间关闭的危险已证实——SW 重启丢引用后,在途写单
+  // 的 refs 归零,可能被误关;写死的构建时截断也早于实际换装时刻,
+  // 会把换装前产生的行误纳入。函数保留在台账里供显式调用,重新启用
+  // 需要:逐车道白名单+在途租约核实+真实换装边界注入,三件套齐才开。
+  // 12-13 存量尸体照旧不自动碰,等站主清扫裁决。
   void pollScheduledFollow().catch(()=>{}).then(()=>pollPendingFollowReadback()).catch(()=>{});
   void pollScheduledUnfollow().catch(()=>{});
   void pollGrowthObservation().catch(()=>{});
