@@ -93,7 +93,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "roundfix-20261213T150500Z-r41";
+const BUILD_ID = "closeoutfix-20261213T154500Z-r42";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -2234,6 +2234,64 @@ async function closeEmptyShortFailure(ledger,original,key,possiblyDirty,expected
   finally{deadline.stop();}
 }
 
+// 短帖收尾的关闭/保留裁决与执行(12-13 三次评审配套提取):
+// 从 execute 的 finally 块原样提出为模块级函数——参数全显式传入,
+// 不接受闭包穿透。原实现的闭包依赖在 finally 里读 try 内 const
+// 声明的 expected,直接 ReferenceError,关页函数根本没执行,
+// 已落库 unknown 与未提交两条收尾路全死——这是确定性收尾异常。
+// state 字段:intent(是否落了提交意图)、durableTerminal(终态回执已
+// 持久化)、outcomeState、possibleDraftEdit、account(核验过的账号,
+// 缺失时保守处理——profile 页宽松面失效,只剩 home/compose 常规核验)。
+async function closeoutShortTab(ledger,tab,job,state){
+  const keepAsEvidence=state.intent===true;
+  const keepAsContinuation=state.outcomeState==="prepared";
+  if(state.outcomeState!=="confirmed"&&!keepAsEvidence&&!keepAsContinuation){
+    await ledger.release(tab.id).catch(()=>{});
+    const scope={expectedLane:"short",expectedKey:String(job.id)};
+    if(job.reuse_tab){
+      await ledger.retain(tab.id,"short_editor_returned_to_operator","continuation",scope).catch(()=>{});
+      return {disposition:"retain_continuation"};
+    }
+    const closed=await closeEmptyShortFailure(ledger,tab,job.id,state.possibleDraftEdit,state.account||null);
+    if(closed.reason==="already_gone")await ledger.unregister(tab.id).catch(()=>{});
+    else if(!closed.closed)await ledger.retain(tab.id,
+      "short_"+(closed.reason||"close_unconfirmed"),"evidence",scope).catch(()=>{});
+    return {disposition:"closeout_plain",closed};
+  }
+  if(state.outcomeState!=="confirmed"&&(keepAsEvidence||keepAsContinuation)){
+    await ledger.release(tab.id).catch(()=>{});
+    // 留尸废除(P1,CTO 12-13 评审裁):落库成功的 unknown 不再是
+    // 「留标签当证据」——证据(trace/mutation/扫描诊断)全部进了
+    // 数据库,标签留在浏览器只是纯内存成本。12-13 事故里 16 个
+    // 冤案单被兜底改判 confirmed 后无任何路径回头关标签,堆积
+    // 到 explorer 内存溢出。新结案:回执持久化成功即回收,仅限
+    // 归属与文档精确匹配、无草稿、无人接管的标签;核验不过照旧
+    // 保留(那时页面可能已经有人为内容,绝不能误关)。
+    // access_stop 保留——停点现场是平台停点的物证,台账审计处置。
+    // continuation(预填续用)保留——那是操作者可见的预填草稿页。
+    // 未落库的(inflight 重放前 SW 死亡/写账失败)照旧保留:那个
+    // 标签仍是唯一证据副本。
+    const recyclable=state.outcomeState==="unknown"&&state.intent===true&&state.durableTerminal;
+    if(recyclable&&!job.reuse_tab){
+      const closed=await closeEmptyShortFailure(ledger,tab,job.id,state.possibleDraftEdit,state.account||null);
+      if(closed.closed||closed.reason==="already_gone"){
+        await ledger.unregister(tab.id).catch(()=>{});
+      }else{
+        await ledger.retain(tab.id,"short_unknown_close_unconfirmed","evidence",
+          {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+      }
+      return {disposition:"closeout_recyclable",closed};
+    }
+    const reason=recyclable&&job.reuse_tab?"short_unknown_editor_returned_to_operator":
+      state.outcomeState?`short_${state.outcomeState}`:"interrupted_before_finish";
+    const cls=keepAsContinuation?"continuation":"evidence";
+    await ledger.retain(tab.id,reason,cls).catch(()=>{});
+    return {disposition:"retain",reason};
+  }
+  await ledger.release(tab.id).catch(()=>{});
+  return {disposition:"release_confirmed"};
+}
+
 async function execute(message,workbench,pairedReadback=false,daily=null){
   const browser=engine();
   if(!browser)throw Error("这是 Chrome / Edge 扩展");
@@ -2265,6 +2323,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   let durableTerminal=false;
   let publicDocument=null, dailyProfileDocument=null, dailyOwnTab=false, dailyFinish=null, dailyTerminal=false;
   let capture=null;
+  // closeoutAccount(12-13 三次评审修复):收尾关闭要传给页内核验的
+  // 核验过的账号。expected 是 try 内 const,finally 作用域读不到它
+  // (ReferenceError 曾把两条收尾路确定性打死)——在 execute 顶层
+  // 声明,try 内构造好 expected 后赋值。异常早退时保持 null,页内
+  // 核验按缺失保守处理(profile 宽松面失效,只剩 home/compose)。
+  let closeoutAccount=null;
   // 运行时轨迹(纯观测,2026-12-05 部署后取证):按阶段打点,随终态回执
   // 上交。为什么需要它:18:29 换装后两轮实测的 receipt 与旧世代形状
   // 无法区分——诊断字段 ordered_diag 按源码语义必出现在超时结算路径,
@@ -2389,7 +2453,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       }
     };
     const imageMeta=media?{sha:media.sha,width:media.width,height:media.height}:null;
-    const expected={account:params.account,origin:params.origin,startURL:params.start_url,composePath:params.compose_path,
+    closeoutAccount=params.account||null;    const expected={account:params.account,origin:params.origin,startURL:params.start_url,composePath:params.compose_path,
       nonce:crypto.randomUUID(),body:p.body,media:imageMeta,expectsImage:Boolean(p.media?.id),
       ...(daily?{daily:true,latestAt:job.latest_publication_at}:{}),
       ...(isOrdered?{orderedSha:orderedApproved.map(o=>o.id),orderedCount:p.images.length}:{})};
@@ -2985,11 +3049,17 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // (articles/候选地址/判定 reads/一致性/重载结局),不写进 mark 的
         // 折叠区。轮数受 SCAN_ROUNDS 天然有界,超界(防御)丢中段留两端。
         const roundsLog=[];
-        let roundsOverflow=0;
+        // 有界保留首尾+溢出计数(CTO 12-13 三次评审裁):scan_rounds 默认
+        // 96 上限 480,不是个小数——定长截断会把后 48 轮全丢,而 reload
+        // 风暴的退化轨迹恰恰在后段。策略:首 12 行原样(进入相是时序
+        // 判据),末 24 行滚动保留(结案相必全),中段丢弃如实计数。
+        const ROUNDS_HEAD=12,ROUNDS_TAIL=24;
+        let roundsDropped=0;
         const roundsPush=rec=>{
-          // 轮数受 SCAN_ROUNDS 天然有界(个位数),48 是纯防御上限:
-          // 超界只计数不落行,保持档案有界。
-          if(roundsLog.length<48)roundsLog.push(rec);else roundsOverflow++;
+          if(roundsLog.length<ROUNDS_HEAD+ROUNDS_TAIL){roundsLog.push(rec);return;}
+          roundsLog.splice(ROUNDS_HEAD,1);
+          roundsLog.push(rec);
+          roundsDropped++;
         };
         // 受控重渲染(#24 实证根因):个人主页是 SPA,发帖后主页立即可见,
         // 但扫描若持续读同一文档,SPA 不会主动重渲染首屏——逐轮读到的全是
@@ -3119,18 +3189,22 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           }
           roundsPush(roundRec);
         }
-        if(halted&&halted.stop)return finish("access_stop",halted.stop);
+        // 停点结案也须带上逐轮档案(CTO 12-13 三次评审裁):access_stop
+        // 直接返回时,此前轮次已记的 reload.outcome 不许丢。档案随
+        // 回执顶层附带,不动停点对象自身的语义字段。
+        if(halted&&halted.stop)return finish("access_stop",{...halted.stop,
+          rounds_detail:{log:roundsLog,dropped_middle:roundsDropped}});
         if(halted)return finish("unknown",{reason:halted.reason||"profile_post_not_verified",
           stage:"published_profile",exception:halted.exception,
           candidate_url:lastCandidate,candidate_consistent_reads:consistentReads,
           scan:lastScan||halted.scan||null,hint_observed:false,
-          rounds_detail:{log:roundsLog,overflow:roundsOverflow},
+          rounds_detail:{log:roundsLog,dropped_middle:roundsDropped},
           profile_rescan:{reloads,rounds:reload_rounds}});
         if(!found)return finish("unknown",{
           reason:"profile_post_not_verified",stage:"published_profile",
           candidate_url:lastCandidate,candidate_consistent_reads:consistentReads,
           scan:lastScan||null,hint_observed:false,
-          rounds_detail:{log:roundsLog,overflow:roundsOverflow},
+          rounds_detail:{log:roundsLog,dropped_middle:roundsDropped},
           profile_rescan:{reloads,rounds:reload_rounds}});
         known=found.candidate_url;
         mark("profile_rescan_found",{reloads,rounds:reload_rounds.length});
@@ -3395,8 +3469,6 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 前的停点与中断都没有继续办理或取证用途,留下只会重新堆积。
         // 归属地址只来自业务导航的逐步登记,绝不拿标签当前任意位置
         // 当证据——操作者中途导航走的页面核验不过,自动解除登记交还。
-        const keepAsEvidence=intent===true;
-        const keepAsContinuation=outcomeState==="prepared";
         if(daily){
           await dailyFinish?.catch(()=>{});
           const owner={expectedLane:"short",expectedKey:String(job.id),confirmedGone:true};
@@ -3410,45 +3482,14 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           if(cleanup)void tabLedger.closeTerminal(tab.id,cleanup,"automatic").catch(()=>{});
           else if(dailyOwnTab&&outcomeState==="access_stop")
             await tabLedger.retain(tab.id,"daily_readback_access_evidence","evidence",owner).catch(()=>{});
-        }else if(outcomeState!=="confirmed"&&!keepAsEvidence&&!keepAsContinuation){
-          await tabLedger.release(tab.id).catch(()=>{});
-          const scope={expectedLane:"short",expectedKey:String(job.id)};
-          if(job.reuse_tab){
-            await tabLedger.retain(tab.id,"short_editor_returned_to_operator","continuation",scope).catch(()=>{});
-          }else{
-            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit,expected.account);
-            if(closed.reason==="already_gone")await tabLedger.unregister(tab.id).catch(()=>{});
-            else if(!closed.closed)await tabLedger.retain(tab.id,
-              "short_"+(closed.reason||"close_unconfirmed"),"evidence",scope).catch(()=>{});
-          }
-        }else if(outcomeState!=="confirmed"&&(keepAsEvidence||keepAsContinuation)){
-          await tabLedger.release(tab.id).catch(()=>{});
-          // 留尸废除(P1,CTO 12-13 评审裁):落库成功的 unknown 不再是
-          // 「留标签当证据」——证据(trace/mutation/扫描诊断)全部进了
-          // 数据库,标签留在浏览器只是纯内存成本。12-13 事故里 16 个
-          // 冤案单被兜底改判 confirmed 后无任何路径回头关标签,堆积
-          // 到 explorer 内存溢出。新结案:回执持久化成功即回收,仅限
-          // 归属与文档精确匹配、无草稿、无人接管的标签;核验不过照旧
-          // 保留(那时页面可能已经有人为内容,绝不能误关)。
-          // access_stop 保留——停点现场是平台停点的物证,台账审计处置。
-          // continuation(预填续用)保留——那是操作者可见的预填草稿页。
-          // 未落库的(inflight 重放前 SW 死亡/写账失败)照旧保留:那个
-          // 标签仍是唯一证据副本。
-          const recyclable=outcomeState==="unknown"&&intent===true&&durableTerminal;
-          if(recyclable&&!job.reuse_tab){
-            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit,expected.account);
-            if(closed.closed||closed.reason==="already_gone"){
-              await tabLedger.unregister(tab.id).catch(()=>{});
-            }else{
-              await tabLedger.retain(tab.id,"short_unknown_close_unconfirmed","evidence",
-                {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
-            }
-          }else{
-            const reason=recyclable&&job.reuse_tab?"short_unknown_editor_returned_to_operator":
-              outcomeState?`short_${outcomeState}`:"interrupted_before_finish";
-            const cls=keepAsContinuation?"continuation":"evidence";
-            await tabLedger.retain(tab.id,reason,cls).catch(()=>{});
-          }
+        }else if(outcomeState!=="confirmed"){
+          // 收尾走模块级 closeoutShortTab(12-13 三次评审配套提取)——
+          // 原内联实现在这里读 try 内 const 声明的 expected,finally
+          // 作用域根本看不到它,ReferenceError 确定性打死已落库 unknown
+          // 与未提交两条收尾路,关页函数从未执行。账号由 execute 顶层
+          // 局部变量供应,缺失时 null 保守处理(profile 宽松面自动失效)。
+          await closeoutShortTab(tabLedger,tab,job,{intent,durableTerminal,outcomeState,
+            possibleDraftEdit,account:closeoutAccount}).catch(()=>{});
         }else await tabLedger.release(tab.id).catch(()=>{});
       }
     }
