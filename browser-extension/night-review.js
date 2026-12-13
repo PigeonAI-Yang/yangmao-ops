@@ -121,7 +121,9 @@ async function nightPage(h,ctx,stage,expires){
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
   if(stage&&!b.document_id)return {result:{status:"document_unconfirmed"}};
   const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
-    func:relationFollowRead,args:[ctx,null,{stage:stage||null,expires:expires||null}]}).catch(()=>[]);
+    // captureAccountControls 常开（站主 12-13 亲批三修单）：失败时 DOM 现场
+    // （控件存在性/可见性/可见域）随 finish 落库，不再写死 false。
+    func:relationFollowRead,args:[ctx,null,{stage:stage||null,expires:expires||null},true]}).catch(()=>[]);
   if(entry?.frameId!==0||typeof entry.documentId!=="string"||
      b.document_id&&entry.documentId!==b.document_id)return {result:{status:"document_unconfirmed"}};
   if(!b.document_id&&matching){
@@ -186,6 +188,11 @@ async function nightReviewCommand(message,sender,run){
   if(run)run.handle=h;
   const b=h.binding, tabId=b.tab_id;
   try{
+    // 取关 lane execution_trace（与关注 lane 同构，站主 12-13 亲批三修单）：
+    // 阶段、耗时、末次探针与 DOM 控件现场随 finish 落库，失败单不许 NULL 证据。
+    const trace=run?run.trace:null;
+    const mark=(stage,code)=>{if(trace){trace.stage=stage;trace.code=code;}};
+    mark("open_profile","not_observed");
     if(!h.referenced||!b.ledger_opened_at)return {status:"tab_ownership_unconfirmed"};
     const expectedDoc=execute&&!automatic?ctx.browser:reconciling?ctx.original_browser:null;
     if(expectedDoc&&(expectedDoc.tab_id!==tabId||expectedDoc.document_id!==b.document_id))
@@ -201,7 +208,14 @@ async function nightReviewCommand(message,sender,run){
         .includes(followOperation(e)))||null;
     const read=async(stage,expires)=>{
       if(nightStop(tabId,null))return {result:{status:"blocked_before_next_step"}};
-      return nightPage(h,ctx,stage,expires);
+      const page=await nightPage(h,ctx,stage,expires);
+      if(trace){
+        trace.checks=(trace.checks||0)+1;
+        trace.last_probe=page?.result?.status||"no_result";
+        if(page?.result?.account_controls)trace.account_controls=page.result.account_controls;
+        if(stage)trace.stage=stage;
+      }
+      return page;
     };
     if((!execute||automatic)&&!reconciling&&h.blankReady){
       stops.set(tabId,null);
@@ -213,7 +227,11 @@ async function nightReviewCommand(message,sender,run){
       watch?.start();
       await navigateFollowTab(h,6000);
     }
-    const until=Date.now()+9000;
+    // 激活修复后水合需 7-12 秒（r34 扫描线实证区间），观察窗从 9 秒加长到
+    // 22 秒；首轮超时仍为 loading/document_unconfirmed 时按三修单退避重导
+    // 航一轮再上报，导航失败不再一锤定终态。
+    const until=Date.now()+22000;
+    let renavigated=false;
     do{
       seen=await read();
       const pause=nightStop(tabId,seen.result);
@@ -237,6 +255,15 @@ async function nightReviewCommand(message,sender,run){
       if(seen.result?.status==="observed"&&(!watch||signal||data?.stop||seen.result.badge))break;
       if(["wrong_account","wrong_uid","wrong_page"].includes(seen.result?.status)||execute&&!automatic||reconciling)break;
       await waiting(400);
+      if(run&&!renavigated&&["loading","document_unconfirmed"].includes(seen.result?.status)&&Date.now()>until-8000){
+        renavigated=true;
+        if(trace){trace.stage="retry_navigation";trace.retried_navigation=true;}
+        // navigateFollowTab 对已在途/已绑定文档的一次性守卫会让二次调用空转，
+        // 这里退避重导航的对象只能是尚无文档绑定的新开页（requeue 结案即关标签，
+        // 自动链路不再认领尸体页），重置 blankReady 让同 URL 重导航真实发出。
+        if(!h.binding.document_id)h.blankReady=true;
+        await navigateFollowTab(h,6000).catch(()=>{});
+      }
     }while(Date.now()<until);
     if(seen?.result?.status!=="observed"){
       close=!execute&&!reconciling;
@@ -354,6 +381,7 @@ async function pollScheduledUnfollow(){
   unfollowDispatchBusy=true;
   let run=null,key=null;
   let reason="handler_interrupted",detail=null;
+  const started=Date.now();
   try{
     const token=await pairingToken();
     if(!token)return;
@@ -375,6 +403,7 @@ async function pollScheduledUnfollow(){
     if(!job||!Number.isSafeInteger(job.task)||job.task<1||typeof job.day!=="string"||
       !/^[0-9a-f]{48}$/.test(job.lease))return;
     run={job,issues:[],stop:null,handle:null,
+      trace:{stage:"claim",code:"not_started",checks:0},
       send:(action,fields)=>call(action,{task:job.task,lease:job.lease,...fields})};
     const local=job.day+":"+job.task;
     if(nightReviewJobs.has(local)){reason="case_already_open";return;}
@@ -392,10 +421,19 @@ async function pollScheduledUnfollow(){
   }finally{
     try{
       if(run){
+        if(run.trace){
+          run.trace.code=run.trace.code==="not_started"?reason:run.trace.code;
+          run.trace.final_reason=reason;
+          if(detail)run.trace.detail=String(detail).slice(0,200);
+          run.trace.elapsed_ms=Math.max(0,Date.now()-started);
+        }
         const final=await run.send("finish",{reason,detail,request_issues:run.issues,
+          execution_trace:run.trace,
           ...(run.stop?{stop:run.stop}:{}),
           ...(run.targetRequestStop?{target_request_stop:run.targetRequestStop}:{})}).catch(()=>null);
-        const close=["confirmed","not_submitted","access_stop"].includes(final?.status);
+        // requeue（服务端重入队）结案同样关闭工作标签：证据已随 finish 落库,
+        // 退避窗口不需要页面活性,重试到点走全新导航。留尸体页反而回到冻结病理。
+        const close=["confirmed","not_submitted","access_stop","requeued"].includes(final?.status);
         await finishFollowTab(run.handle,close,final?reason:"finish_unconfirmed").catch(()=>null);
       }
     }finally{

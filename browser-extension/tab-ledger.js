@@ -551,6 +551,27 @@
     return {removed};
   }
 
+  // 存量 evidence 孤儿一次清扫（站主 12-13 亲批三修单）：历史「留标签当证据」
+  // 的尸体在台账审计确认无人引用后关闭并记录回执。证据早已进数据库,
+  // 浏览器不留尸体。关闭走 closeOwned 完整归属核验;核验不过且标签已不在
+  // 本台账主张内（漂移/消失）的按 closeOwned 自身语义解除登记。
+  async function sweepEvidenceOrphans() {
+    const store = await read();
+    const results=[];
+    for (const [k,e] of Object.entries(store)) {
+      const tabId = Number(k);
+      if(!Number.isSafeInteger(tabId)||e.retention!=="evidence"||closing.has(k)||refs.get(k)>0)continue;
+      if(e.lane!=="x-follow"&&e.lane!=="x-unfollow")continue;
+      closing.add(k);
+      try{
+        const outcome=await closeOwned(tabId,{expectedLane:e.lane,expectedKey:e.key});
+        results.push({tab_id:tabId,lane:e.lane,key:e.key,outcome:outcome.closed===true?"closed":outcome.reason||"unconfirmed"});
+      }finally{ closing.delete(k); }
+    }
+    if(results.length)await noteCleanup(0,{lane:"inventory",key:"evidence_orphans"},"swept:"+results.length,"startup").catch(()=>{});
+    return results;
+  }
+
   // The list lane uses the persistent ledger as a one-window reservation.
   const listLane="x-list";
   const listKey=marker=>"list-opening:"+marker;
@@ -705,6 +726,6 @@
 
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
     settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
-    audit, sweep,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
+    audit, sweep, sweepEvidenceOrphans,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();

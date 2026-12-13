@@ -28,6 +28,13 @@ pub(super) fn schema(c:&Connection)->anyhow::Result<()> {
     );
     CREATE INDEX IF NOT EXISTS relationship_unfollow_due ON relationship_unfollow_queue(state,due_at,task);
     CREATE INDEX IF NOT EXISTS relationship_unfollow_episode ON relationship_unfollow_queue(original_observation);")?;
+    // retry_count marks how many times a transiently failed job was requeued.
+    // SQLite predates ALTER TABLE ADD COLUMN IF NOT EXISTS, so check pragma first.
+    let columns=c.prepare("PRAGMA table_info(relationship_unfollow_queue)")?
+        .query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;
+    if !columns.iter().any(|n|n=="retry_count"){
+        c.execute("ALTER TABLE relationship_unfollow_queue ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",[])?;
+    }
     Ok(())
 }
 
@@ -118,15 +125,31 @@ pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,no
 
 fn settle(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<()>{
     let at=now.to_rfc3339();
-    c.execute("UPDATE relationship_unfollow_queue AS q SET
-        state=CASE WHEN a.confirmed_at IS NOT NULL THEN 'confirmed' WHEN a.task IS NOT NULL THEN 'unknown' ELSE 'not_submitted' END,
-        reason=CASE WHEN a.confirmed_at IS NOT NULL THEN 'relationship_readback_confirmed'
-            WHEN a.task IS NOT NULL THEN 'result_pending'
-            WHEN q.claimed_at IS NULL THEN 'expired_before_claim' ELSE 'lease_expired_without_intent' END,
-        finished_at=?1,lease=NULL
-        FROM relationship_unfollow_queue due LEFT JOIN relationship_manual_actions a ON due.task=a.task
-        WHERE q.task=due.task AND ((q.state='queued' AND julianday(q.deadline)<=julianday(?1)) OR
-          (q.state='leased' AND julianday(q.claimed_until)<=julianday(?1)))",[&at])?;
+    // 逐行判定：租约超时且无平台事实的死单在三修单口径下走有限重试（重入队），
+    // 而非一锤 not_submitted。过 deadline 未领取的单维持原终态。
+    struct Due{task:i64,claimed:bool,confirmed:bool,acted:bool}
+    let due_rows={
+        let mut rows=c.prepare("SELECT due.task,due.claimed_at IS NOT NULL,
+            a.confirmed_at IS NOT NULL,a.task IS NOT NULL
+            FROM relationship_unfollow_queue due LEFT JOIN relationship_manual_actions a ON due.task=a.task
+            WHERE (due.state='queued' AND julianday(due.deadline)<=julianday(?1)) OR
+              (due.state='leased' AND julianday(due.claimed_until)<=julianday(?1))")?;
+        let collected=rows.query_map([&at],|r|Ok(Due{task:r.get(0)?,claimed:r.get(1)?,confirmed:r.get(2)?,acted:r.get(3)?}))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+    for row in &due_rows{
+        if !row.confirmed&&!row.acted&&row.claimed
+            &&requeue_instead(c,row.task,"lease_expired_without_intent",None,None,now)? {
+            continue;
+        }
+        let (state,reason)=if row.confirmed{("confirmed","relationship_readback_confirmed")}
+            else if row.acted{("unknown","result_pending")}
+            else if !row.claimed{("not_submitted","expired_before_claim")}
+            else{("not_submitted","lease_expired_without_intent")};
+        c.execute("UPDATE relationship_unfollow_queue SET state=?2,reason=?3,finished_at=?4,lease=NULL WHERE task=?1",
+            params![row.task,state,reason,at])?;
+    }
     c.execute("UPDATE role_work AS w SET state='received' WHERE w.state IN ('assigned','claimed')
         AND EXISTS(SELECT 1 FROM relationship_unfollow_queue q WHERE q.task=w.id AND q.finished_at=?1
             AND q.state IN ('confirmed','not_submitted','access_stop'))",[&at])?;
@@ -157,7 +180,8 @@ pub(crate) enum Command {
     Readback{task:i64,lease:String,night_read:NightRead},
     Finish{task:i64,lease:String,reason:String,#[serde(default)] detail:Option<String>,
         #[serde(default)] request_issues:Vec<Value>,#[serde(default)] stop:Option<Stop>,
-        #[serde(default)] target_request_stop:Option<Value>},
+        #[serde(default)] target_request_stop:Option<Value>,
+        #[serde(default)] execution_trace:Option<Value>},
 }
 
 #[derive(Deserialize)]
@@ -230,14 +254,82 @@ fn same_read(job:&Job,before:&Value,input:&FollowBrowserRead,now:DateTime<Utc>)-
 
 fn close(c:&Connection,id:i64,state:&str,reason:&str,detail:Option<&str>,issues:&[Value],now:DateTime<Utc>)->rusqlite::Result<()>{
     let at=now.to_rfc3339();
+    // 重试链的证据必须保留：终态落账时把本attempt的issues缀在既有证据之后,
+    // 单次attempt无新证据时不清空重试阶段已落库的现场。
+    let evidence=accumulate_evidence(c,id,issues)?;
     c.execute("UPDATE relationship_unfollow_queue SET state=?2,reason=?3,detail=?4,request_evidence=?5,
         finished_at=?6,lease=NULL WHERE task=?1 AND state IN ('queued','leased')",
-        params![id,state,reason,detail,(!issues.is_empty()).then(||json!(issues).to_string()),at])?;
+        params![id,state,reason,detail,evidence,at])?;
     if state!="unknown" {
         c.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state IN ('assigned','claimed')",[id])?;
     }
     c.execute("INSERT OR IGNORE INTO role_work_events VALUES(?1,'auto_unfollow_finish',?2,?3)",params![id,ACTOR,at])?;
     Ok(())
+}
+
+// Concatenate previously stored evidence entries with this attempt's issues.
+// Both sides are JSON arrays of the same shape; the trace object travels as one entry.
+fn accumulate_evidence(c:&Connection,id:i64,issues:&[Value])->rusqlite::Result<Option<String>>{
+    let prior:Option<String>=c.query_row("SELECT request_evidence FROM relationship_unfollow_queue WHERE task=?1",
+        [id],|r|r.get(0)).optional()?.flatten();
+    let mut all:Vec<Value>=prior.as_deref()
+        .and_then(|v|serde_json::from_str::<Vec<Value>>(v).ok()).unwrap_or_default();
+    if all.is_empty()&&issues.is_empty(){
+        return Ok(prior);
+    }
+    all.extend(issues.iter().cloned());
+    Ok(Some(json!(all).to_string()))
+}
+
+// 站主 12-13 亲批三修单改动二：冻结/水合类失败不再一单定终身。以下 reason
+// 全是「页面或账号没读出来」型失败，不是平台给出的业务事实,重试安全。
+fn retryable_unconfirmed(reason:&str)->bool{
+    matches!(reason,"account_unconfirmed"|"profile_unconfirmed"|"document_unconfirmed"|
+        "uid_unconfirmed"|"lease_expired_without_intent")
+}
+
+// retry_count 0,1 -> backoff 5,10 minutes; at/above the cap the job is terminal.
+const MAX_UNFOLLOW_RETRIES:i64=2;
+
+// Requeue a transiently failed job instead of writing a terminal state, when it
+// has retry budget left and its deadline can still cover the backoff plus a
+// fresh lease. Returns true when the row was requeued.
+fn requeue_instead(c:&Connection,id:i64,reason:&str,last_detail:Option<&str>,evidence:Option<&str>,
+    now:DateTime<Utc>)->rusqlite::Result<bool>{
+    let row=c.query_row("SELECT retry_count,deadline,request_evidence FROM relationship_unfollow_queue WHERE task=?1",
+        [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
+    let Some((retries,deadline,prior_evidence))=row else{return Ok(false);};
+    if retries>=MAX_UNFOLLOW_RETRIES{return Ok(false);}
+    let backoff_minutes=(retries+1)*5;
+    let deadline=match DateTime::parse_from_rfc3339(&deadline){
+        Ok(d)=>d.with_timezone(&Utc),
+        Err(_)=>return Ok(false),
+    };
+    // The deadline must cover the backoff, a fresh lease (75s) and a margin.
+    if deadline-now<=Duration::minutes(backoff_minutes+3){return Ok(false);}
+    let due=(now+Duration::minutes(backoff_minutes)).to_rfc3339();
+    let detail=format!("retry_after:{reason}{}",last_detail.map(|d|format!("; prior:{d}")).unwrap_or_default());
+    // 本attempt证据缀在既有证据之后而非覆盖；未携带新证据时保留现场。
+    let merged=match evidence {
+        Some(new)=>{
+            let mut all:Vec<Value>=prior_evidence.as_deref()
+                .and_then(|v|serde_json::from_str::<Vec<Value>>(v).ok()).unwrap_or_default();
+            if let Ok(new_entries)=serde_json::from_str::<Vec<Value>>(new){
+                all.extend(new_entries);
+            }
+            Some(json!(all).to_string())
+        }
+        None=>prior_evidence,
+    };
+    let changed=c.execute("UPDATE relationship_unfollow_queue SET state='queued',lease=NULL,claimed_at=NULL,
+        claimed_until=NULL,navigation_at=NULL,finished_at=NULL,retry_count=retry_count+1,
+        due_at=?2,reason=NULL,detail=?3,request_evidence=COALESCE(?4,request_evidence)
+        WHERE task=?1 AND state IN ('queued','leased')",
+        params![id,due,detail.chars().take(240).collect::<String>(),merged])?;
+    if changed>0 {
+        c.execute("UPDATE role_work SET state='assigned' WHERE id=?1 AND state='claimed'",[id])?;
+    }
+    Ok(changed>0)
 }
 
 fn next(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
@@ -379,7 +471,7 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
             let read=night_observation(&j.context(),task,ACTOR,night_read)?;
             reconcile_inner(&tx,&j.day,task,ROLE,read)?
         }
-        Command::Finish{task,lease,reason,detail,request_issues,stop,target_request_stop}=>{
+        Command::Finish{task,lease,reason,detail,request_issues,stop,target_request_stop,execution_trace}=>{
             let j=leased(&tx,task,&lease)?;
             if let Some(evidence)=target_request_stop {
                 record_target_request_stop(&tx,&j,&evidence)?;
@@ -406,11 +498,124 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
             let action=manual_status(&tx,task)?;
             let state=if action.as_ref().is_some_and(|v|v["status"]=="confirmed"){"confirmed"}
                 else if action.is_some(){"unknown"}else if reason=="access_stop"{"access_stop"}else{"not_submitted"};
+            // execution_trace（与关注 lane 同构，三修单）：阶段/耗时/末次探针与
+            // DOM 控件现场随证据落库，失败单不许 NULL 证据。trace 作为证据数组
+            // 的末元素入列,与 issues 同穴。
+            if let Some(read)=execution_trace.as_ref(){
+                issues.push(json!({"execution_trace":read}));
+            }
+            let evidence=(!issues.is_empty()).then(||json!(issues).to_string());
             let detail=detail.map(|v|v.chars().take(240).collect::<String>());
-            close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
-            json!({"status":state})
+            // 冻结/水合类失败不再一锤终态：重试配额内且 deadline 覆盖退避窗时
+            // 重入队,超限或窗口不够才落 not_submitted。已产生平台事实的 action
+            // 单绝不重入队,走原终态对账。
+            if state=="not_submitted"&&action.is_none()&&retryable_unconfirmed(&reason){
+                if requeue_instead(&tx,task,&reason,detail.as_deref(),evidence.as_deref(),now).map_err(sql)?{
+                    // fall through to the commit below; returning early here would roll back.
+                    json!({"status":"requeued","retry":true})
+                }else{
+                    close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
+                    json!({"status":state})
+                }
+            }else{
+                close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
+                json!({"status":state})
+            }
         }
     };
     tx.commit().map_err(sql)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{requeue_instead, retryable_unconfirmed, schema};
+    use chrono::{Duration, Utc};
+    use rusqlite::Connection;
+
+    fn test_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT NOT NULL,state TEXT NOT NULL);
+            CREATE TABLE role_work_events(task_id INTEGER NOT NULL,action TEXT NOT NULL,actor TEXT NOT NULL,at TEXT NOT NULL,
+                PRIMARY KEY(task_id,action));
+            CREATE TABLE relationship_cases(task INTEGER PRIMARY KEY);").unwrap();
+        schema(&db).unwrap();
+        db.execute_batch("CREATE TABLE relationship_manual_actions(task INTEGER PRIMARY KEY,confirmed_at TEXT);").unwrap();
+        db
+    }
+
+    // One leased job whose deadline is a full hour out.
+    fn seed(db:&Connection, task:i64, state:&str) {
+        let now=Utc::now();
+        let deadline=(now+Duration::hours(1)).to_rfc3339();
+        db.execute_batch(&format!("INSERT INTO role_work(id,day,state) VALUES({task},'2026-12-13','claimed');
+            INSERT INTO relationship_cases(task) VALUES({task});
+            INSERT INTO relationship_unfollow_queue(task,original_task,original_observation,uid,target,due_at,deadline,
+                created_at,state,lease,claimed_at,claimed_until) VALUES({task},1,1,'11','someone',
+                '{t0}','{deadline}','{t0}','{state}','lease48hex','{t0}','{t0}');",
+            t0=now.to_rfc3339(), deadline=deadline, task=task, state=state)).unwrap();
+    }
+
+    fn queue_row(db:&Connection, task:i64) -> (String,Option<String>,i64,String) {
+        db.query_row("SELECT state,detail,retry_count,due_at FROM relationship_unfollow_queue WHERE task=?1",
+            [task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+    }
+
+    #[test]
+    fn transient_failure_requeues_with_backoff() {
+        let db=test_db();
+        seed(&db,7,"leased");
+        assert!(requeue_instead(&db,7,"account_unconfirmed",None,None,Utc::now()).unwrap());
+        let (state,detail,retries,due)=queue_row(&db,7);
+        assert_eq!(state,"queued");
+        assert_eq!(retries,1);
+        assert!(detail.unwrap().contains("retry_after:account_unconfirmed"));
+        // backoff is at least 4 minutes out, lease cleared for the next claim.
+        assert!(due>=(Utc::now()+Duration::minutes(4)).to_rfc3339());
+        let lease:Option<String>=db.query_row("SELECT lease FROM relationship_unfollow_queue WHERE task=7",[],|r|r.get(0)).unwrap();
+        assert!(lease.is_none());
+        let role:String=db.query_row("SELECT state FROM role_work WHERE id=7",[],|r|r.get(0)).unwrap();
+        assert_eq!(role,"assigned");
+    }
+
+    #[test]
+    fn retry_cap_terminal() {
+        let db=test_db();
+        seed(&db,8,"leased");
+        db.execute("UPDATE relationship_unfollow_queue SET retry_count=2 WHERE task=8",[]).unwrap();
+        assert!(!requeue_instead(&db,8,"account_unconfirmed",None,None,Utc::now()).unwrap());
+        let (state,_,retries,_)=queue_row(&db,8);
+        assert_eq!(state,"leased");
+        assert_eq!(retries,2);
+    }
+
+    #[test]
+    fn deadline_window_refuses_requeue() {
+        let db=test_db();
+        seed(&db,9,"leased");
+        // deadline barely covers the backoff: requeue would die inside its new lease.
+        db.execute("UPDATE relationship_unfollow_queue SET deadline=?1 WHERE task=9",
+            [(Utc::now()+Duration::minutes(6)).to_rfc3339()]).unwrap();
+        assert!(!requeue_instead(&db,9,"account_unconfirmed",None,None,Utc::now()).unwrap());
+    }
+
+    #[test]
+    fn evidence_preserved_across_requeue() {
+        let db=test_db();
+        seed(&db,10,"leased");
+        let evidence="[{\"execution_trace\":{\"stage\":\"observe\"}}]";
+        assert!(requeue_instead(&db,10,"profile_unconfirmed",Some("hydration stall"),Some(evidence),Utc::now()).unwrap());
+        let stored:String=db.query_row("SELECT request_evidence FROM relationship_unfollow_queue WHERE task=10",[],|r|r.get(0)).unwrap();
+        assert_eq!(stored,evidence);
+    }
+
+    #[test]
+    fn retryable_reasons_are_exactly_the_unconfirmed_family() {
+        for r in ["account_unconfirmed","profile_unconfirmed","document_unconfirmed","uid_unconfirmed","lease_expired_without_intent"]{
+            assert!(retryable_unconfirmed(r),"{r} should retry");
+        }
+        for r in ["access_stop","wrong_account","wrong_uid","relation_changed_before_action","already_not_following","expired_before_claim"]{
+            assert!(!retryable_unconfirmed(r),"{r} must stay terminal");
+        }
+    }
 }
