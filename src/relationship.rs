@@ -891,15 +891,32 @@ fn preflight(c: &Connection, reader: &Path, id: i64, readback: &Value) -> ApiRes
             params![ACCOUNT,target,episode["followed_at"].as_str()],|r|r.get(0)).map_err(sql)?;
         if !still_same || changed { return Err(conflict("原关注、宽限或未决状态已变化，先对账")); }
     } else {
-        let original:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds r, json_each(r.body,'$.assigned') item
-            JOIN relationship_observations o ON o.seq=json_extract(item.value,'$.original_observation')
-            JOIN relationship_manual_actions a ON a.task=o.task AND a.confirmed_at IS NOT NULL
-            WHERE r.kind='unfollow_review' AND json_extract(item.value,'$.task')=?1
-              AND a.uid=?2 AND o.account=?3 AND o.target=?4 AND o.outcome='followed_manually'
-              AND julianday(o.at)<=julianday('now','-24 hours')
-              AND NOT EXISTS(SELECT 1 FROM relationship_observations n WHERE n.account=o.account AND n.target=o.target AND n.seq>o.seq
-                AND n.outcome IN ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown')))",
-            params![id,uid,ACCOUNT,target],|r|r.get(0)).map_err(sql)?;
+        // 资格锚在原关注事实链而非「本轮 rounds 条目里有本单 id」：重试重入队
+        // 沿用原 task 尚可撞中 rounds 条目，补队新单的 id 永远不会出现在任何
+        // rounds JSON 里——按 id 校验等于把一切非原初轮次的办理判死（CEO 12-13
+        // 验收实证：回插 10 单全灭 decision_not_eligible）。队列单的
+        // original_task/original_observation 即原关注证据链指针，直接以链校验；
+        // 非队列单（旧手工通道）保留原 rounds 成员校验。
+        let original:bool=if let Some((origin_task,origin_seq))=unfollow_queue::origin_chain(c,id).map_err(sql)? {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_observations o
+                JOIN relationship_manual_actions a ON a.task=o.task AND a.confirmed_at IS NOT NULL
+                WHERE o.seq=?1 AND o.task=?2 AND a.uid=?3 AND a.intent='follow_candidate'
+                  AND o.account=?4 AND o.target=?5 AND o.outcome='followed_manually'
+                  AND julianday(o.at)<=julianday('now','-24 hours')
+                  AND NOT EXISTS(SELECT 1 FROM relationship_observations n WHERE n.account=o.account AND n.target=o.target AND n.seq>o.seq
+                    AND n.outcome IN ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown')))",
+                params![origin_seq,origin_task,uid,ACCOUNT,target],|r|r.get(0)).map_err(sql)?
+        } else {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds r, json_each(r.body,'$.assigned') item
+                JOIN relationship_observations o ON o.seq=json_extract(item.value,'$.original_observation')
+                JOIN relationship_manual_actions a ON a.task=o.task AND a.confirmed_at IS NOT NULL
+                WHERE r.kind='unfollow_review' AND json_extract(item.value,'$.task')=?1
+                  AND a.uid=?2 AND o.account=?3 AND o.target=?4 AND o.outcome='followed_manually'
+                  AND julianday(o.at)<=julianday('now','-24 hours')
+                  AND NOT EXISTS(SELECT 1 FROM relationship_observations n WHERE n.account=o.account AND n.target=o.target AND n.seq>o.seq
+                    AND n.outcome IN ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown')))",
+                params![id,uid,ACCOUNT,target],|r|r.get(0)).map_err(sql)?
+        };
         if !original { return Err(conflict("缺同 UID 的原关注回执、到期证据，或已有较新关系记录")); }
     }
     let negative=c.query_row("SELECT seq,task,outcome,evidence,at FROM relationship_observations
