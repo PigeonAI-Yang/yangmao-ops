@@ -572,6 +572,48 @@
     return results;
   }
 
+  // 僵尸 in_progress 收割(P2,CTO 12-13 评审裁):挂了几个小时无人认领的
+  // 「在办」登记——业务早已死亡或中断,引用计数为零,标签却永远按在办
+  // 保留。12-13 事故实证:一个 x-list 开窗登记卡死 15 小时,把整个列表
+  // 车道独占锁死(全 lane 单行预约制);growth-read 僵尸 24 小时+。
+  // 收割边界(逐条硬前置,任一不符即跳过):
+  //   - retention 仍是 in_progress:evidence/continuation 不归本收割管;
+  //   - continuation/terminal 车一律排除:它们是人工处置面;
+  //   - 无活动引用、无在途关闭;
+  //   - opened_at 与 last_seen_at 都老于 minAgeMs(默认 2 小时);
+  //   - opened_at 新于 sinceMs(换装时刻):只动本版后新产生的登记,
+  //     存量历史尸体等站主清扫裁决,绝不自动碰;
+  //   - 关闭走 closeOwned 完整归属核验——标签漂移、被人接管、文档
+  //     灭失的,核验不过自然关不掉,登记按 closeOwned 语义解除或保留。
+  // 收割由告警循环驱动,自身限频(半小时一拍),被杀的 SW 下一拍续办。
+  let zombieSweepLast=0;
+  async function sweepZombieInProgress({minAgeMs=2*60*60*1000, sinceMs=0, intervalMs=30*60*1000}={}) {
+    const now=Date.now();
+    if(now-zombieSweepLast<intervalMs)return {skipped:"interval"};
+    zombieSweepLast=now;
+    const store=await read();
+    const results=[];
+    for(const [k,e] of Object.entries(store)){
+      const tabId=Number(k);
+      if(!Number.isSafeInteger(tabId)||e.retention!=="in_progress")continue;
+      if(e.terminal_reader||e.terminal_cleanup||e.reader_attempt)continue;
+      if(closing.has(k)||(refs.get(k)||0)>0)continue;
+      const openedMs=Date.parse(e.opened_at||"");
+      const seenMs=Date.parse(e.last_seen_at||e.opened_at||"");
+      if(!Number.isFinite(openedMs)||!Number.isFinite(seenMs))continue;
+      if(sinceMs&&openedMs<sinceMs)continue;
+      if(now-openedMs<minAgeMs||now-seenMs<minAgeMs)continue;
+      closing.add(k);
+      try{
+        const outcome=await closeOwned(tabId,{expectedLane:e.lane,expectedKey:e.key,confirmedGone:true});
+        results.push({tab_id:tabId,lane:e.lane,key:e.key,
+          outcome:outcome.closed===true?"closed":outcome.reason||"unconfirmed"});
+      }finally{closing.delete(k);}
+    }
+    if(results.length)await noteCleanup(0,{lane:"inventory",key:"zombie_in_progress"},"swept:"+results.length,"automatic").catch(()=>{});
+    return {swept:results.length,results};
+  }
+
   // The list lane uses the persistent ledger as a one-window reservation.
   const listLane="x-list";
   const listKey=marker=>"list-opening:"+marker;
@@ -726,6 +768,6 @@
 
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
     settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
-    audit, sweep, sweepEvidenceOrphans,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
+    audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();

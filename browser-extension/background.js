@@ -93,7 +93,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "terminalswallow-20261213T062028Z-r39";
+const BUILD_ID = "tabretention-20261213T133000Z-r40";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -832,9 +832,13 @@ async function inspect(phase, expected) {
       // 行级诊断:逐行标记作者/时间/折叠/正文核对的失败点随回执上交,
       // 「主页候选何处失败」可分辨,不再只有一个 not_verified。
       const scan=[];
+      // 渲染面规模(12-13 失明事故诊断):本轮 DOM 里的帖子总数。reload
+      // 风暴若把页面越刷越瞎,这个数跨轮退化就是铁证;它不进扫描裁决,
+      // 只随回执诊断落库。
+      const articlesSeen=document.querySelectorAll(tweet).length;
       const urls=[...new Set(matchesPost(all,scan).map(post=>post.candidate_url))];
-      if(urls.length>1)return {reason:"profile_post_ambiguous",scan};
-      return urls.length===1?{candidate_url:urls[0],scan}:{reason:"profile_post_not_verified",scan};
+      if(urls.length>1)return {reason:"profile_post_ambiguous",scan,articles_seen:articlesSeen};
+      return urls.length===1?{candidate_url:urls[0],scan,articles_seen:articlesSeen}:{reason:"profile_post_not_verified",scan,articles_seen:articlesSeen};
     }
     const normal=matchesPost(all);
     if(normal.length===1&&normal[0].media_verified)return normal[0];
@@ -2148,7 +2152,11 @@ function watchShortCompose(tabId,windowId,home,compose){
 // worker, or triggering beforeunload. Any unproven dirty state stays open.
 function shortFailurePageState(url,possiblyDirty){
   if(location.href!==url||document.readyState!=="complete")return "uncertain";
-  if(!/^https:\/\/x\.com\/(?:home|compose\/post)$/.test(url))return "uncertain";
+  // profile 页纳入关闭评估(12-13 留尸废除):回执落库后个人主页本身
+  // 没有未保存内容——它只有平台已发布的公开帖。脏检查只适用于
+  // home/compose 这两个能开出撰写器的页面。
+  const profilePage=/^https:\/\/x\.com\/[a-z0-9_]{1,15}\/?$/i.test(url);
+  if(!/^https:\/\/x\.com\/(?:home|compose\/post)$/.test(url)&&!profilePage)return "uncertain";
   const visible=e=>e.getClientRects().length>0&&!e.closest('[hidden],[aria-hidden="true"]');
   const editor=Array.from(document.querySelectorAll(
     '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
@@ -2163,7 +2171,8 @@ function shortFailurePageState(url,possiblyDirty){
        e.querySelector('img,video,canvas,[role="progressbar"]')))return "has_draft";
   if(Array.from(document.querySelectorAll('input[type="file"]')).some(e=>e.files?.length&&
       !e.closest('article,[data-testid="tweet"]')))return "has_draft";
-  if(possiblyDirty)return "uncertain";
+  if(possiblyDirty&&!profilePage)return "uncertain";
+  if(profilePage)return "empty";
   if(url.endsWith("/compose/post")&&activeEditor.length!==1)return "uncertain";
   if(Array.from(document.querySelectorAll('[role="alertdialog"],[aria-modal="true"]'))
       .some(e=>visible(e)&&!activeEditor.some(field=>e.contains(field))))return "uncertain";
@@ -2242,6 +2251,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     return entries.slice(-4).map(e=>({reason:e.reason,http_status:e.http_status,network:e.network}));
   };
   let outcomeState=null, composeOpening=null, composeDocument=null, composeNavigation=null, composerInput=null, possibleDraftEdit=false;
+  // durableTerminal:本单终态回执被服务端真实记账(recorded===true)。
+  // 收尾是否回收 unknown 留尸标签的唯一事实依据——落库成功的证据在
+  // 数据库里,标签不再是孤本(12-13 留尸废除,CTO 评审裁)。
+  let durableTerminal=false;
   let publicDocument=null, dailyProfileDocument=null, dailyOwnTab=false, dailyFinish=null, dailyTerminal=false;
   let capture=null;
   // 运行时轨迹(纯观测,2026-12-05 部署后取证):按阶段打点,随终态回执
@@ -2306,7 +2319,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 服务端终态真实记账后清除在途标记——SW 重启重放依赖此键:
         // 若 SW 在写入成功后崩溃,残余标记的重放会被服务端幂等链拦
         // 下不覆写;若写入根本没发生,重放落 unknown 是正确归宿。
-        if(booked?.recorded===true)void clearInflight(job.id);
+        // durableTerminal(12-13 留尸废除):终态已持久化是本单标签可以
+        // 回收的前提——证据全部进了数据库,浏览器里的页面不再是唯一
+        // 副本。幂等拒答(discarded/terminal_refusal)不算:那个结局
+        // 说明写账链没走通,标签照旧保留。
+        if(booked?.recorded===true){void clearInflight(job.id);durableTerminal=true;}
         return booked;
       },error=>{
         // 「已有终态」是服务端幂等终局护栏的正常应答,不是故障:本单已被
@@ -2504,7 +2521,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
         }
         if(phase==="prepare_text"&&entry?.result?.focused)return {...entry.result,documentId:entry.documentId};
-        return entry?.result||{reason:"script_result_missing",phase};
+        // 文档身份随结果透传(12-13 回收缺陷配套):published_profile 扫描
+        // 需要它向台账重绑——整页 reload 后撰写期文档已灭失,不带上
+        // documentId 上层没有任何重绑依据。元数据进结果对象不进业务
+        // 语义,相位判定只看原有键。
+        return entry?.result?{...entry.result,documentId:entry.documentId}:{reason:"script_result_missing",phase};
       }catch(error){
         return {reason:"script_dispatch_exception",exception:{
           phase,name:String(error?.name||"Error").slice(0,80),message:String(error?.message||error).slice(0,220)
@@ -2919,8 +2940,17 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       if(hinted.stop)return finish("access_stop",hinted.stop);
       known=hinted.permalink;
       if(known)mark("permalink_hint");
-      if(!known&&(hinted.reason||hinted.exception))return finish("unknown",{reason:hinted.reason||"permalink_unconfirmed",
-        stage:"hint",exception:hinted.exception});
+      if(!known&&(hinted.reason||hinted.exception)){
+        // hint 早死诊断(P0-2,12-13 失明事故):这条路径跳过整个重扫直接
+        // 结案——从点击到 unknown 往往不足 30 秒,是「失明」嫌疑路径之一。
+        // 结案前的探测细节必须随 trace 落库,否则事后无法分辨「hint 阶段
+        // 注入异常」与「扫描 96 轮真看不见」。
+        mark("hint_early_exit",{reason:hinted.reason||"permalink_unconfirmed",
+          exception:typeof hinted.exception==="string"?hinted.exception.slice(0,160):null,
+          ms_since_intent:Number.isFinite(Date.parse(sent.intent_at))?Date.now()-Date.parse(sent.intent_at):null});
+        return finish("unknown",{reason:hinted.reason||"permalink_unconfirmed",
+          stage:"hint",exception:hinted.exception});
+      }
       if(!known&&Number.isFinite(Date.parse(sent.intent_at))){
         if(checked())return finish("access_stop",checked());
         // 回读重导航(#24 实证根因):个人主页是 SPA,发帖后主页立即可见,
@@ -2932,6 +2962,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         const profileURL=expected.origin+"/"+expected.account.slice(1);
         mark("profile_rescan_enter");
         await chrome.tabs.update(tab.id,{url:profileURL});
+        // 归属跟随导航(12-13 台账堆积事故配套修复):重扫把标签从撰写页
+        // 重导航到个人主页,登记地址不跟随的话,收尾关闭与审计核验全部
+        // 按 url_drifted 失败——标签永远关不掉,只能留尸。业务导航的每一步
+        // 都必须向台账登记,这是归属精确制的既有纪律。
+        if(tabLedger)await tabLedger.annotate(tab.id,{url:profileURL}).catch(()=>{});
         let prior=null,reads=0;
         // 唯一候选跨轮观察:有一致候选但轮次不足或末轮页面未证实时,
         // 候选照样随回执落账供人工只读核对;绝不会被当成 permalink 使用。
@@ -2994,9 +3029,20 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           }
           return {ok:false};
         };
+        let profileScanDocument=null;
         const scanRound=async()=>{
           const value=await view("published_profile",{...expected,intentAt:sent.intent_at});
-          if(value.scan)lastScan=value.scan;
+          if(value.scan)lastScan={articles_seen:Number.isSafeInteger(value.articles_seen)?value.articles_seen:null,
+            marks:value.scan};
+          // 文档重绑(12-13 回收缺陷配套):重扫导航与整页 reload 后,撰写期
+          // 绑定的文档早已灭失——台账不重绑的话收尾关闭必死 document_unreachable,
+          // 落库成功的 unknown 照旧留尸。成功注入本身就是「这个文档此刻
+          // 停在个人主页」的证明,随扫描逐轮幂等重绑。
+          if(tabLedger&&typeof value.documentId==="string"&&value.documentId!==profileScanDocument){
+            profileScanDocument=value.documentId;
+            void tabLedger.annotate(tab.id,{url:profileURL,document_id:value.documentId},
+              {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+          }
           if(value.reason==="page_script_exception"||value.stop)return {halt:value};
           // 冻结三件套:注入超时=渲染面已死,扫描重试无意义,立即终止
           // 并落 unknown(此相在提交之后,点击副作用可能已发生)。
@@ -3016,7 +3062,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           // 进步心跳(CTO msg_ee16bc344c94 粒度硬前置):每轮扫描结束
           // 即 mark——慢网络下重扫合法跑 5-8 分钟,循环内不打点会被
           // 看门狗在第五分钟当悬挂误杀。判据是进步不是耗时。
-          mark("profile_rescan_round",{round});
+          // 逐轮诊断(P0-2,12-13 失明事故):行数(渲染面是否退化)、候选与
+          // 一致性计数随每轮落库——reload 风暴是否把页面越刷越瞎,靠
+          // articles_seen 跨轮轨迹一锤定音,不用再猜。
+          mark("profile_rescan_round",{round,
+            articles_seen:Number.isFinite(lastScan?.articles_seen)?lastScan.articles_seen:null,
+            candidate:prior?1:0,consistent:consistentReads});
           if(r.halt){halted=r.halt;break;}
           if(r.matched){found={candidate_url:prior};break;}
           if(round%RESCAN_RELOAD_EVERY===0&&round<SCAN_ROUNDS){
@@ -3028,6 +3079,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             // 复核修订(CTO 12-07):停点、API 抛错、页面载不完三路分流——
             // 停点走 access_stop 不计时序失败;API 抛错(profile_reload_error)
             // 与页面超时(profile_reload_incomplete)分开记录,不混淆根因。
+            mark("profile_reload_done",{round,reloads});
             if(settled.stop){halted={stop:settled.stop};break;}
             if(settled.apiError){halted={reason:"profile_reload_error",stage:"published_profile",exception:settled.apiError};break;}
             if(!settled.ok){halted={reason:"profile_reload_incomplete",stage:"published_profile"};break;}
@@ -3335,9 +3387,32 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           }
         }else if(outcomeState!=="confirmed"&&(keepAsEvidence||keepAsContinuation)){
           await tabLedger.release(tab.id).catch(()=>{});
-          const reason=outcomeState?`short_${outcomeState}`:"interrupted_before_finish";
-          const cls=keepAsContinuation?"continuation":"evidence";
-          await tabLedger.retain(tab.id,reason,cls).catch(()=>{});
+          // 留尸废除(P1,CTO 12-13 评审裁):落库成功的 unknown 不再是
+          // 「留标签当证据」——证据(trace/mutation/扫描诊断)全部进了
+          // 数据库,标签留在浏览器只是纯内存成本。12-13 事故里 16 个
+          // 冤案单被兜底改判 confirmed 后无任何路径回头关标签,堆积
+          // 到 explorer 内存溢出。新结案:回执持久化成功即回收,仅限
+          // 归属与文档精确匹配、无草稿、无人接管的标签;核验不过照旧
+          // 保留(那时页面可能已经有人为内容,绝不能误关)。
+          // access_stop 保留——停点现场是平台停点的物证,台账审计处置。
+          // continuation(预填续用)保留——那是操作者可见的预填草稿页。
+          // 未落库的(inflight 重放前 SW 死亡/写账失败)照旧保留:那个
+          // 标签仍是唯一证据副本。
+          const recyclable=outcomeState==="unknown"&&intent===true&&durableTerminal;
+          if(recyclable&&!job.reuse_tab){
+            const closed=await closeEmptyShortFailure(tabLedger,tab,job.id,possibleDraftEdit);
+            if(closed.closed||closed.reason==="already_gone"){
+              await tabLedger.unregister(tab.id).catch(()=>{});
+            }else{
+              await tabLedger.retain(tab.id,"short_unknown_close_unconfirmed","evidence",
+                {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+            }
+          }else{
+            const reason=recyclable&&job.reuse_tab?"short_unknown_editor_returned_to_operator":
+              outcomeState?`short_${outcomeState}`:"interrupted_before_finish";
+            const cls=keepAsContinuation?"continuation":"evidence";
+            await tabLedger.retain(tab.id,reason,cls).catch(()=>{});
+          }
         }else await tabLedger.release(tab.id).catch(()=>{});
       }
     }
@@ -3508,6 +3583,11 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void postMetrics.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});
+  // 僵尸 in_progress 收割(P2,CTO 12-13 评审裁):超龄无引用的在办登记
+  // 每半小时扫一拍。只动本版换装后新登记的行(换装时刻截断),12-13
+  // 存量尸体一律不自动碰——它们等站主清扫裁决。
+  if(tabLedger&&tabLedger.sweepZombieInProgress&&!reloading)
+    void tabLedger.sweepZombieInProgress({sinceMs:Date.parse("2026-12-13T13:30:00Z")}).catch(()=>{});
   void pollScheduledFollow().catch(()=>{}).then(()=>pollPendingFollowReadback()).catch(()=>{});
   void pollScheduledUnfollow().catch(()=>{});
   void pollGrowthObservation().catch(()=>{});

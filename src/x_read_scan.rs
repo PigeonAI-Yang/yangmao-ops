@@ -246,7 +246,7 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
     let row: Option<(String, String, String, Option<String>, String)> = tx.query_row(
         "SELECT state,package,day,intent_at,COALESCE(receipt,'') FROM browser_extension_jobs WHERE id=?1",
         [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)) ).optional()?;
-    let Some((state, package, day, intent, _prior)) = row else {
+    let Some((state, package, day, intent, prior)) = row else {
         return Ok(json!({"publish_job_id": pub_id, "settled": false, "reason": "publish_job_missing"}));
     };
     if state != "unknown" {
@@ -322,7 +322,20 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
     // 落账: confirmed + 授权闭环与 finish confirmed 同构。
     let permalink = url;
     let published_at = cand["posted_at"].as_str().unwrap_or(at);
-    let receipt = json!({
+    // 证据湮灭止血（P0-1，CTO 12-13 评审裁）：结算改判 confirmed 不得覆盖
+    // 原始失败回执——首版 finish 回执原样并入 first_finish,失败原因、trace、
+    // mutation 取证从此可回读。重复结算不嵌套不覆盖:首版里已有 first_finish
+    // 说明这不是本单的第一次终局改写,保持原样。解析失败保留原文,绝不让
+    // 诊断增强自己成为证据破坏者。
+    let first_finish = match serde_json::from_str::<Value>(&prior) {
+        Ok(v) if v.is_object() => {
+            if v.get("first_finish").is_some() { v.get("first_finish").cloned() }
+            else { Some(v.clone()) }
+        }
+        _ if !prior.is_empty() => Some(json!({"unparsed_prior": prior.clone()})),
+        _ => None,
+    };
+    let mut receipt = json!({
         "state": "confirmed",
         "permalink": permalink,
         "published_at": published_at,
@@ -335,6 +348,9 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
             "fingerprint": fingerprint},
         "settled_at": at,
     });
+    if let Some(ff) = first_finish {
+        receipt["first_finish"] = ff;
+    }
     tx.execute("UPDATE browser_extension_jobs SET state='confirmed',receipt=?2 WHERE id=?1 AND state='unknown'",
         params![pub_id, receipt.to_string()])?;
     tx.execute("UPDATE short_schedule_authorizations SET state='confirmed',platform_evidence=?4
@@ -393,3 +409,90 @@ pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Val
         "publish_job_id": pub_id, "packet": packet}))?;
     Ok(Some(id))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memdb() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE browser_extension_jobs(
+            id INTEGER PRIMARY KEY, state TEXT, package TEXT, day TEXT,
+            intent_at TEXT, receipt TEXT, granted_at TEXT, due_at TEXT
+        )").unwrap();
+        c.execute_batch("CREATE TABLE short_schedule_authorizations(
+            day TEXT, fact TEXT, rev INTEGER, state TEXT, platform_evidence TEXT, role_task INTEGER
+        )").unwrap();
+        c
+    }
+
+    fn insert_unknown(c: &Connection, id: i64, prior: &str) {
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt)
+            VALUES(?1,'unknown',?2,'2026-12-13','2026-12-13T13:00:00Z',?3)",
+            params![id, json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7}).to_string(), prior]).unwrap();
+    }
+
+    fn settle_scan(c: &Connection, id: i64) -> Value {
+        let scan = json!({"posts":[{"author":"ymtuanlive",
+            "url":"https://x.com/ymtuanlive/status/1999999999999999999",
+            "text":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz 后续内容","posted_at":"2026-12-13T13:00:05Z","image_count":0}]});
+        let packet = json!({"kind":"timeline_scan"});
+        settle_publish_verify(c, id, &scan, &packet, "2026-12-13T13:02:00Z").unwrap()
+    }
+
+    #[test]
+    fn settle_preserves_first_finish_receipt() {
+        let c = memdb();
+        let prior = json!({"gen":"postverify-r1","reason":"profile_post_not_verified","stage":"published_profile",
+            "trace":[{"step":"execute_enter"},{"step":"hint_early_exit"}],
+            "mutation_evidence":{"mutations":[]},"scan":{"marks":[{"via":"time"}]}}).to_string();
+        insert_unknown(&c, 42, &prior);
+        let out = settle_scan(&c, 42);
+        assert_eq!(out["settled"], json!(true), "{out}");
+        let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=42", [], |r| r.get(0)).unwrap();
+        let v: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(v["state"], json!("confirmed"));
+        assert_eq!(v["settled_by"], json!("read_scan_verify"));
+        assert_eq!(v["first_finish"]["reason"], json!("profile_post_not_verified"));
+        assert_eq!(v["first_finish"]["trace"][1]["step"], json!("hint_early_exit"));
+        assert!(v["first_finish"]["mutation_evidence"].is_object());
+        assert!(v["first_finish"]["first_finish"].is_null(), "不得嵌套 first_finish");
+    }
+
+    #[test]
+    fn settle_does_not_nest_first_finish_on_repeat() {
+        let c = memdb();
+        let first = json!({"reason":"permalink_unconfirmed","trace":[]}).to_string();
+        let prior = json!({"state":"confirmed","settled_by":"read_scan_verify","first_finish":serde_json::from_str::<Value>(&first).unwrap()}).to_string();
+        insert_unknown(&c, 43, &prior);
+        let out = settle_scan(&c, 43);
+        assert_eq!(out["settled"], json!(true), "{out}");
+        let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=43", [], |r| r.get(0)).unwrap();
+        let v: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(v["first_finish"]["reason"], json!("permalink_unconfirmed"));
+        assert!(v["first_finish"]["first_finish"].is_null());
+    }
+
+    #[test]
+    fn settle_unparsed_prior_kept_as_raw_string() {
+        let c = memdb();
+        insert_unknown(&c, 44, "{broken json");
+        let out = settle_scan(&c, 44);
+        assert_eq!(out["settled"], json!(true), "{out}");
+        let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=44", [], |r| r.get(0)).unwrap();
+        let v: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(v["first_finish"]["unparsed_prior"], json!("{broken json"));
+    }
+
+    #[test]
+    fn settle_confirmed_state_not_overwritten() {
+        let c = memdb();
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt)
+            VALUES(45,'confirmed','{}','2026-12-13','2026-12-13T13:00:00Z','{\"state\":\"confirmed\"}')", []).unwrap();
+        let out = settle_scan(&c, 45);
+        assert_eq!(out["settled"], json!(false));
+        let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=45", [], |r| r.get(0)).unwrap();
+        assert!(!receipt.contains("first_finish"));
+    }
+}
+
