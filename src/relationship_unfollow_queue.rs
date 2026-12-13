@@ -1,4 +1,4 @@
-use super::{claim_role, conflict, execution, manual_status, night_observation, preflight,
+use super::{at_or_before, claim_role, conflict, execution, manual_status, night_observation, preflight,
     prepare_inner, reconcile_inner, save_observation, sql, FollowBrowserRead, NightRead, ACCOUNT};
 use crate::{ApiResult, App};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
@@ -438,10 +438,23 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
             let j=leased(&tx,task,&lease)?;
             let navigated:bool=tx.query_row("SELECT navigation_at IS NOT NULL FROM relationship_unfollow_queue WHERE task=?1",
                 [task],|r|r.get(0)).map_err(sql)?;
-            if !navigated || manual_status(&tx,task)?.is_some() || crate::growth_observation::case_readback(&tx,task)?.is_some(){
+            if !navigated || manual_status(&tx,task)?.is_some(){
                 return Err(conflict("原单已有观察或意图，不重复写入"));
             }
             let v=night_observation(&j.context(),task,ACTOR,night_read)?;
+            // 重试续办（continuation）：首轮观察落库后退避重试，第二轮必然带着
+            // 原观察回来。幂等闸的本意是防同一轮重复登记，而不是拒绝重试轮的
+            // 新鲜观察——否则全部重试单在第二轮 Observe 必死（4194 实证
+            // workbench_rejected 终态）。续办判定：无意图（上方已拦）且已有
+            // 观察时，新观察必须严格晚于原观察才允许覆盖；相等或更旧一律拒，
+            // 防旧证据冒充。evidence_valid_until 派生自 before.observed_at，
+            // 覆盖为新鲜观察后时间窗随之更新，这是续办语义的要求而非放宽。
+            if let Some(prior)=crate::growth_observation::case_readback(&tx,task)? {
+                if prior["observed_at"].is_string() && !prior["observed_at"].is_null() &&
+                    at_or_before(&v["observed_at"],&prior["observed_at"]){
+                    return Err(conflict("已有相同或更新的取关观察，保留原证据"));
+                }
+            }
             save_observation(&tx,&j.day,task,ACTOR,&v,"night-chrome")?;
             v
         }

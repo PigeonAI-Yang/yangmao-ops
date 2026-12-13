@@ -671,7 +671,7 @@ fn valid_browser_document(id:&str)->bool {
             if matches!(i,8|13|18|23) {*n==b'-'} else {n.is_ascii_hexdigit()}))
 }
 
-fn at_or_before(a:&Value,b:&Value)->bool {
+pub(crate) fn at_or_before(a:&Value,b:&Value)->bool {
     a.as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok())
         .zip(b.as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()))
         .is_some_and(|(a,b)|a<=b)
