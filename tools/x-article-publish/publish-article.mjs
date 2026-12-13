@@ -66,14 +66,43 @@ function oembed(postUrl) {
   } catch (e) { return { ok: false, error: String(e).slice(0, 120) }; }
 }
 
-// ── 找一个可用标签：优先指定，其次找 x.com 页面型标签
+// ── 找一个可用标签：优先指定，其次找 x.com 页面型标签，找不到就自己开一个
+// 2026-12-14 自闭环修复（CEO handoff msg_6ae326e4fd9d）：cdp9368.mjs 懒拉起
+// 只开 about:blank，冷启动后人工补开 x.com 标签才能跑（pub-01 实证）。
+// 修复 = pickTab 找不到 x.com 标签时自己 Target.createTarget 开一个并等水合，
+// 水合判定沿用 r42/v0.1.15 的形状：readyState 非 loading 且 SPA root 已挂载。
 async function pickTab() {
   const given = opt("--tab", null);
   const tabs = await listTabs();
   if (given) { const t = tabs.find(x => x.id.startsWith(given)); if (!t) throw new Error(`指定标签 ${given} 不存在`); return t.id; }
   const t = tabs.find(x => x.type === "page" && x.url.includes("x.com"));
-  if (!t) throw new Error("xpublish(9371) 上没有 x.com 页面标签");
-  return t.id;
+  if (t) return t.id;
+  // 冷启动自闭环：自己开一个 x.com 标签并等水合，不再要求人工预开
+  // 用 /json/new HTTP 端点而不是 Target.createTarget——后者要浏览器级 WebSocket，
+  // cdp9368.mjs 只暴露标签级。/json/new 是采集车道实证的同一形状（memory 12-11）。
+  let created = null;
+  try {
+    const r = await fetch(`http://127.0.0.1:${process.env.XPUBLISH_CDP_PORT || 9371}/json/new?${encodeURIComponent("https://x.com/compose/articles")}`, { method: "PUT" });
+    if (r.ok) created = await r.json();
+  } catch { /* fallthrough */ }
+  if (!created || !created.id) throw new Error("xpublish(9371) 上没有 x.com 页面标签且自动开标签失败");
+  const newId = created.id;
+  // x.com 服务器重定向期 evaluate 会撞 Execution context was destroyed
+  //（实测 2026-12-14 复现），外壳重试到导航落定再进轮询。
+  let hydrated = false;
+  for (let attempt = 0; attempt < 20 && !hydrated; attempt++) {
+    hydrated = await evaluate(newId, `(async () => {
+      const end = Date.now() + 8000;
+      while (Date.now() < end) {
+        if (document.readyState !== "loading" && document.querySelector("#react-root")) return true;
+        await new Promise(r => setTimeout(r, 500));
+      }
+      return document.readyState !== "loading" && !!document.querySelector("#react-root");
+    })()`).catch(() => false);
+    if (!hydrated) await sleep(800);
+  }
+  if (!hydrated) throw new Error("xpublish(9371) 自动开 x.com 标签后水合超时");
+  return newId;
 }
 
 // ═══ 步骤 1：开新空白草稿（或 --reuse 复用既有草稿）═══
