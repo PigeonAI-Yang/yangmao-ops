@@ -93,7 +93,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "planreread-20261213T055700Z-r38";
+const BUILD_ID = "terminalswallow-20261213T062028Z-r39";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -2308,7 +2308,14 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 下不覆写;若写入根本没发生,重放落 unknown 是正确归宿。
         if(booked?.recorded===true)void clearInflight(job.id);
         return booked;
-      },error=>{throw error;});
+      },error=>{
+        // 「已有终态」是服务端幂等终局护栏的正常应答,不是故障:本单已被
+        // 原结账、看门狗结案或人工核销,重复 finish 不可能改变账本。抛给
+        // 上层只会在 chrome://extensions 累积无害噪音条目,还会让看门狗
+        // 每拍重试同一具尸体。按已丢弃吞掉,语义与僵尸单发令牌一致。
+        if(/已有终态/.test(String(error?.message||"")))return {discarded:true,terminal_refusal:true};
+        throw error;
+      });
     finishPromise=booking;
     if(!daily)return booking;
     dailyFinish=booking.then(booked=>{
