@@ -967,8 +967,13 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         // 全局策略(站长 2026-12-06 裁决):逐单留痕之外,全局 weak_pass
         // 对全部对账单生效;全局 strict 时逐单留痕授权依然有效。
         if weak_policy.is_none(){weak_policy=effective_weak_policy(&tx,id)?;}
-        let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?;
-        tx.execute("UPDATE browser_extension_jobs SET lease=?2 WHERE id=?1",params![id,lease]).map_err(db)?;
+        let lease=if auto.is_some(){
+            field(&v["metrics_reconcile"],"lease")?.to_owned()
+        }else{
+            let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?;
+            tx.execute("UPDATE browser_extension_jobs SET lease=?2 WHERE id=?1",params![id,lease]).map_err(db)?;
+            lease
+        };
         let mut job=json!({"id":id,"lease":lease,"purpose":"reconcile","browser":browser_params("reconcile"),"package":package,"permalink":url,"intent_at":intent,
             "ordered_proven_ids":ordered_proven_ids,"readback_deadline":auto.as_ref().map(|(_,_,deadline)|deadline),
             "latest_publication_at":if auto.is_some(){Some(latest)}else{None}});
@@ -976,8 +981,12 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         json!({"job":job})
     }else{
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?; let lease=field(&v,"lease")?;
+        let daily_finish=if action=="finish" && v["metrics_reconcile"].is_object() {
+            if field(&v["metrics_reconcile"],"lease")?!=lease{return Err(no("每日只读租约不符"))}
+            Some(crate::x_post_metrics::automatic_short_claim(&tx,id,&v["metrics_reconcile"],&at,"reading")?)
+        }else{None};
         let (state,purpose,package,deadline,day,task,actor,intent,receipt_stored):(String,String,String,String,String,i64,String,Option<String>,Option<String>)=tx.query_row(
-            "SELECT state,purpose,package,deadline,day,task,actor,intent_at,receipt FROM browser_extension_jobs WHERE id=?1 AND lease=?2",params![id,lease],
+            "SELECT state,purpose,package,deadline,day,task,actor,intent_at,receipt FROM browser_extension_jobs WHERE id=?1 AND (?3 OR lease=?2)",params![id,lease,daily_finish.is_some()],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(db)?.ok_or_else(||no("该扩展未领取此任务"))?;
         let p:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
         if action=="bind_tab"{
@@ -1111,8 +1120,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let stored_permalink=receipt_stored.as_deref()
                 .and_then(|s|serde_json::from_str::<Value>(s).ok())
                 .and_then(|r0|r0["permalink"].as_str().map(str::to_owned));
-            let auto=if v["metrics_reconcile"].is_object(){
-                let (key,wanted,_)=crate::x_post_metrics::automatic_short_claim(&tx,id,&v["metrics_reconcile"],&at,"reading")?;
+            let auto=if let Some((key,wanted,_))=daily_finish{
                 if state!="unknown"||purpose!="publish"||intent.as_deref()!=Some(wanted.as_str())
                     || !matches!(result,"confirmed"|"unknown"|"access_stop") {
                     return Err(no("每日回读不能改变原发布意图"))
@@ -1241,7 +1249,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             // 同事务自动下单读页面核验——捕到 mutation id 走单帖直读,
             // 否则扫账号主页找指纹。核验自身失败不拖死本单的落账,
             // 事件照留,下一轮手工/自动再排。
-            if stored=="unknown" && purpose=="publish" && intent.is_some() {
+            if auto.is_none() && result=="unknown" && purpose=="publish" && intent.is_some() {
                 if let Err(e)=crate::x_read_scan::auto_order_for_unknown(&tx,id,&p,r,&at) {
                     tx.execute("INSERT INTO x_read_scan_events(at,job_id,kind,data) VALUES(?1,NULL,'auto_order_error',?2)",
                         rusqlite::params![at,json!({"publish_job_id":id,"error":e.to_string()}).to_string()]).ok();
