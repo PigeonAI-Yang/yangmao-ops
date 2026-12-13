@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.16] - 2026-12-13
+
+写层 stall 根治批（item 273 方向 A，CEO 批准动工）。病灶实证（12-13 全天三次复发，time 实测钉死）：单个写事务在 SQLite 锁内卡死后，写闸门持窗 8 分钟以上隐形（tx-slow 只记完成的持窗，在飞事务是遥测盲区），排队写者 gate_wait 连环顶格 8000ms，读池被连坐拖死；J 盘 IO 拥塞（magpie 扫盘放大器）拉长事务执行时间使偶发转高频。进程重启是此前唯一解法。
+
+### 修复
+
+- HTTP 写请求墙钟死亡线 20 秒（YMA_TX_DEADLINE_MS 可调）：写通道响应到点未完结即宣判，客户端拿明确 500「本地记录写入超时，已放弃执行」——闸门立即释放、busy 重放链随 timeout 销毁、spawn_blocking 现场遗弃。sqlite3_interrupt 实测无法打断 busy-timeout 旋转（SQLite 3.45 pager/wal 锁重试循环无 interrupt 检查，sqlite3.c 66595/60625 行），syscall 级 IO 卡死同样不可中断，请求级死亡线是唯一确定性语义。
+- interrupt 看门狗后台线程：连接池创建即注册 interrupt 句柄，每秒扫描三目（写闸持窗/计量事务/写泳道借出超龄，任一越过死亡线）即全库 interrupt——对执行中语句形态的真凶确杀（VDBE 逐指令检查 SQLITE_INTERRUPT，显式事务自动回滚），对空闲连接 no-op 零误伤。watchdog.interrupt 落 tx-slow.log。
+- 复现验收（外部持写锁 8 秒/死亡线 3 秒压单）：首个写者 3.0s 明确 500、排队写者 6.0s 明确 500、锁释后写者 7.1s 成功、读全程 10/10 存活、全部 20 秒内完结——顶格连环爆仓形态消失。cargo test 107/107。
+
+### 边界声明
+
+- 死亡线杀的是响应不是事务：孤儿现场若在 syscall 卡死后自己恢复完成提交，客户端看到的是假失败。端点幂等形状兜底（finish/intent 状态机天然幂等、x-handoff revision 乐观锁、unfollow 链 original_task 锚定），幂等审计明细随验收回执落。
+- 每次死亡线触发烧掉一条池连接（孤儿持有不还），池容量单调损耗；进程重启从被迫变从容（stall 不再拖死全站）。方向 B（IO 源头治理/magpie 降权或迁库）CEO 裁降为观察项。
+- 扩展零改动；纯服务端批次。
 ## [0.1.15] - 2026-12-13
 
 xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 装版首轮 51 对 33 丢 17 段+两轮 create_button_not_found 速败，窗口还原前台后一轮全绿——同族病第三条受害通道）。
