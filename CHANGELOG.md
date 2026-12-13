@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.18] - 2026-12-13
+
+发帖核验失明止血与标签堆积根治批（12-13 晚事故，CTO 三轮评审裁）：16 个发帖核验冤案单按旧设计永久留尸标签，受管 Chrome 堆到 59 进程/11.5GB 致站主 explorer 内存溢出；兜底改判时覆盖写回执湮灭全部第一手证据。服务端+扩展联合批次。
+
+### 修复
+
+- P0-1 证据湮灭止血（服务端）：兜底改判 confirmed 时首版 finish 回执原样并入 first_finish 键（解析失败保留原文，重复结算不嵌套不覆盖），顶层 confirmed/permalink/settled_by 兼容不动。trace/mutation/失败原因全部可回读。
+- P0-2a 回执裁剪条目保全（服务端）：mutation 条目永不丢——derived.tweet_rest_id 可能只长在末条，删条目等于掐死 status_verify 快速核验通道。只缩诊断文本（400 再降 160 字符），条目与结构化判定字段逐字节保留。finish 落库读回至 status_verify 链库内往返测试。
+- P0-2b 逐轮扫描档案（扩展）：rounds_detail.log 按轮各存一行（articles_seen/候选地址/判定 reads+consistent/重载结局四态分流），首 12 行原样+末 24 行滚动+中段丢弃计数。trace 折叠只存末轮快照、view 无 scan 时复用上一轮幽灵数据两个失明诊断障碍清除——下一单真实失败即可实锤 reload 风暴自残 vs hint 早死。
+- P1 留尸废除（扩展）：回执落库成功即回收标签（unknown+intent+durableTerminal 三闸，归属/文档/草稿/模态核验不过照旧保留），个人主页纳入关闭评估但只认精确的预期账号主页（原正则把 x.com/home 误认个人页跳过脏页保护），模态/人工接管检查前移。未落库照旧留尸（唯一证据副本）。
+- 收尾作用域灾难根治（扩展）：execute 收尾原在 finally 读 try 内 const 的 expected，ReferenceError 确定性打死两条收尾路——留尸废除从未真正执行。提取模块级 closeoutShortTab 参数全显式零闭包穿透，账号由 execute 顶层供应缺失保守处理。
+- P2 僵尸收割器禁用自动接线：全车道仅凭内存 refs+时间关闭的危险已证实（SW 重启丢引用后在途写单可被误关），函数保留供显式调用，重启用需逐车道白名单+在途租约核实+真实换装边界注入。
+
+### 验证
+
+- cargo test 114/114；closeout 收尾 harness 7/7（驱动真实函数链非仅页内函数）；pagestate 负例 harness 13/13；zombie 收割 harness 7/7；node --check 双过；扩展与 background.js 逐字节一致。
+
+### 边界声明
+
+- 未验证在产自动关页（等首个真实结案）；未判定核验失明主因（等下一单真实失败的 rounds_detail）；存量尸体另案清扫（item 293，站主+CTO 裁决链）。
+- 扩展 0.3.139/background-sw-r42.js BUILD_ID=closeoutfix-20261213T154500Z-r42。
+
 ## [0.1.17] - 2026-12-13
 
 跨班告警解消缺陷修复+回执超限分层裁剪批（item 294 归实施队列+P0-2 CTO 12-13 评审裁他人在途归并）。
