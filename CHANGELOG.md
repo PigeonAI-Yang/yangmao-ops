@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.7] - 2026-12-13
+
+8774 写路径卡死根治批（CEO msg_e457d0640ecf，12-13 上午两次复发后立项）。隔离验证：外部 SQLite 写锁 6 秒期间读端点 24/24 毫秒级、并发写串行落闸、遥测三件套（gate_wait/gate_hold/pool.checkout）全部落账。
+
+### 修复
+
+- HTTP 写闸门恢复（中间件层）：v2 删除单写闸门的论证「写池=1 即序列化」只在写者走写池时成立，实际 HTTP 写端点全部走读池，N 个写请求各占一条读池连接在 busy_timeout 里旋转抽干读池，读请求连连接都拿不到——12-13 上午 deliver/authorize 500+读端点全挂、SQLite 直读 0.01 秒正常的结构机理（病在池层不在 SQLite）。恢复后许可在 spawn_blocking 之前获取：等闸不占 blocking 线程、不持数据库连接，读池从此不可能被写排队抽干；时钟线程永不进中间件（写池=1 序列化），无 v2 删除前的跨层死锁形状
+- 慢事务遥测扩面：HTTP 写请求的闸门等待/持闸超时（>=2 秒）与池 checkout 排队耗时全部落 tx-slow.log，stall 复发时谁持闸、谁排队、持多久直接可读；TxMeter 支持动态事务名
+- 诊断端点 /api/browser-extension/tx-active 追加 write_gate 伪条目（held_ms+waiting），数组形状不变老消费者兼容
+- tx-slow.log 路径支持 YMA_TX_SLOW_LOG 环境变量覆盖（隔离验证不污染生产取证）
+
+### 运维（非代码）
+
+- magpie IO 降权持久化：计划任务 Yangmao-Magpie-IO-Guard 每 3 分钟给 magpie 进程及子进程打低 IO 优先级（NtSetInformationProcess class33=1），守护脚本落 state/runtime/magpie-io-guard/。背景：magpie 主进程实测持续读盘 94MB/s（累计 613GB），优先级正常级，是 8774 间歇慢盘的环境放大器
+
 ## [0.1.6] - 2026-12-13
 
 版本记账批次：本版本相对 v0.1.5 零行为变化，内容为版本体系补齐与发版流程标准化（站主 12-13 批准）。
