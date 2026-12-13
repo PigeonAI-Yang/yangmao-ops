@@ -528,6 +528,13 @@ mod tests {
         crate::extension_jobs::cap_receipt_diagnostics(&mut capped);
         // 极端结构超载时硬错兜底仍在——此时必须裁得进帽。
         assert!(capped.to_string().len() <= 48000, "len={}", capped.to_string().len());
+        // 落库往返:finish 处理器把裁剪后回执 r.to_string() 写库,
+        // 下游消费端从库里读回再 parse——序列化往返不许丢任何内容。
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt)
+            VALUES(42,'unknown','{}','2026-12-13','2026-12-13T13:00:00Z',?1)",
+            params![capped.to_string()]).unwrap();
+        let stored: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=42", [], |r| r.get(0)).unwrap();
+        let capped: Value = serde_json::from_str(&stored).unwrap();
         // 条目全保:5 条 mutation 一条不少,rest_id 在末条活着。
         let ms = capped["mutation_evidence"]["mutations"].as_array().unwrap();
         assert_eq!(ms.len(), 5, "mutation 条目不得被裁剪丢弃");
