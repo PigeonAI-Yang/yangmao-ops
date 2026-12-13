@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.10] - 2026-12-13
+
+取关资格闸链锚定+交互期重试+探针证据保鲜批（v0.1.9 三修验收通过后 CEO 同法实测查出的三个新事实，验收回执 msg_fd442e80ad99）。背景：v0.1.9 验收四条全过，但连带查出资格闸对非原初轮次入队的单永远不通——重试重入队尚沿用原 task 可撞中 rounds 条目，补队新单的 id 永远不会出现在任何 rounds JSON 里，CEO 回插 10 单全灭 decision_not_eligible。
+
+### 修复
+
+- preflight 资格校验改锚原关注事实链：队列单按 original_task/original_observation 指针对账（同 UID 确认回执+followed_manually 观察满 24 小时+无更新关系记录），不再要求「rounds 条目里 json_extract(task)=本单 id」；非队列单（旧手工通道）保留原 rounds 成员校验。重试与补队路径从此可办，今晚 00:06 自然批首办路径不受影响（原已合规）
+- unfollow_control_unconfirmed 纳入有限重试族：它发生在意图登记之前、不携带平台事实，属交互期技术型失败（水合不全或控件实验形态），与真业务终态 already_not_following/relation_changed_before_action 严格区分——后者维持一锤终态不重试
+- account_controls 探针快照改挂全部关键返回路径（observed/unfollow_control_unconfirmed 及关注 lane 成功路径）：execution_trace 逐读覆盖机制下，结案证据即为末次探针的真实 DOM 现场，不再残留水合期全零的早期捕获——修复前实证：followback_confirmed 成功单的 trace 里 account_controls 全零且 status 恒 account_unconfirmed，与肉眼所见的完整账号菜单脱节
+- Rust 测试 +1（origin_chain 队列行锚定），108/108 全绿
+
+### 边界声明
+
+- 扩展版本 0.3.132→0.3.133，SW 文件 background-sw-r35.js→background-sw-r36.js，BUILD_ID eligibilityfix-20261213T053000Z-r36
+- 重试配额不变（上限 2 次，退避 5/10 分钟）；unfollow_control_unconfirmed 与既有五类共享配额与 deadline 窗约束
+
 ## [0.1.9] - 2026-12-13
 
 取关/关注线三修批（CEO handoff msg_d9a97c4bec9a，站长 12-13 亲批修复单）。背景：取关线 12-13 凌晨 349/349 全灭、关注线日间 17 单 browser_receipt_missing；CEO 对照实验钉死根因——后台冷导航标签水合冻结（25 单不干预全死 account_unconfirmed，3 单人工激活标签全部越过死点）。
