@@ -11,6 +11,9 @@ const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
 if(tabLedger)tabLedger.sweep().catch(()=>{});
+// 存量 evidence 孤儿一次清扫（12-13 三修单）：台账审计确认无人引用的历史
+// evidence 滞留标签关闭并记录回执。证据进数据库,浏览器不留尸体。
+if(tabLedger&&tabLedger.sweepEvidenceOrphans)tabLedger.sweepEvidenceOrphans().catch(()=>{});
 // 冻结三件套之三:SW 崩溃/重启后重放 chrome.storage.session 里的在途单
 // 标记,按 unknown/execute_interrupted 落账(实现见下),防止孤儿单永远
 // 悬在服务端无人收尾。幂等:session 键落账成功即删,重启重复启动不会
@@ -90,7 +93,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "tabactivate-20261212T180500Z-r34";
+const BUILD_ID = "unfollowretry-20261213T044300Z-r35";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;

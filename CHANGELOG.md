@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.9] - 2026-12-13
+
+取关/关注线三修批（CEO handoff msg_d9a97c4bec9a，站长 12-13 亲批修复单）。背景：取关线 12-13 凌晨 349/349 全灭、关注线日间 17 单 browser_receipt_missing；CEO 对照实验钉死根因——后台冷导航标签水合冻结（25 单不干预全死 account_unconfirmed，3 单人工激活标签全部越过死点）。
+
+### 修复
+
+- 共享导航激活（取关/关注两 lane 共用函数一次通吃）：navigateFollowTab 冷导航前 chrome.tabs.update(tabId,{active:true}) 激活工作标签，水合需要渲染帧产出的冻结形状消除；navigate 前记录用户前台标签，finishFollowTab 结案关闭工作标签时先归还原前台再关，避免 Chrome 默认激活邻位二次跳闪，用户自己切走的不抢回
+- 失败不再一锤终态（服务端 relationship_unfollow_queue）：account_unconfirmed/profile_unconfirmed/document_unconfirmed/uid_unconfirmed 及租约超时 lease_expired_without_intent 五类失败，重试配额内（上限 2 次，退避 5/10 分钟）且 deadline 覆盖退避窗时自动重入队（retry_count 列经 PRAGMA 容错迁移），超限或窗口不够才落 not_submitted；已产生平台事实（manual action）的单绝不重入队，走原终态对账。重试链证据缀合累积不被终态覆盖
+- 证据落库（取关 lane）：captureAccountControls 从写死 false 改常开，失败时 DOM 现场（控件存在性/可见性/可见域/document_visibility）随 finish 落库；补与关注 lane 同构的 execution_trace（阶段/耗时/末次探针/控件现场/重导航标记），服务端 Finish 接纳并入 request_evidence 证据数组末位
+- 标签即关（站长 12-06 资源铁律）：finishFollowTab 废除「留标签当证据」行为，retention 恒为 continuation；tab-ledger 补 sweepEvidenceOrphans 启动清扫——存量 evidence 滞留标签经台账审计确认无人引用后 closeOwned 归属核验关闭并记录清理回执，证据进数据库浏览器不留尸体
+- 扩展侧退避重导航（改动二的扩展半）：取关 lane 观察窗 9→22 秒（激活后水合需 7-12 秒实证区间），首轮超时仍为 loading/document_unconfirmed 时退避重导航一轮再上报
+- Rust 测试 +5（重入队回退退避/上限终态/deadline 窗口拒重试/证据跨重试保留/retryable 枚举精确），106/106 全绿
+
+### 边界声明
+
+- 关注 lane 服务端 Finish 重试未纳入本批：browser_receipt_missing 根治在修复单边界外（等 execution_trace 上线后下一例自然捕获再定）；关注 lane 的导航激活与前台归还已通过共享函数生效
+- 扩展版本 0.3.131→0.3.132，SW 文件 background-sw-r34.js→background-sw-r35.js（Chrome unpacked SW 按文件名键控缓存实证纪律），BUILD_ID unfollowretry-20261213T044300Z-r35
+
 ## [0.1.8] - 2026-12-13
 
 SQLITE_BUSY 应用层重试批（v4 池层放大根治后的单写残余形态收口）。隔离验证：外部写锁 8 秒期间，写请求首次 busy_timeout 失败 500 后被中间件克隆重试，锁释放瞬间落闸成功——HTTP 视角从「busy 即 500 人工重试」变成「busy 自动延迟成功」。

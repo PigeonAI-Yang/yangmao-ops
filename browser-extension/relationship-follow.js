@@ -177,6 +177,14 @@ async function navigateFollowTab(h,waitMs){
     await saveFollowTab(h);
     if(lost||stops.get(tabId)?.reason)return;
     dispatched=true;
+    // 后台冷导航渲染冻结根治（12-13 CEO 对照实验：25 单后台导航全灭于
+    // account_unconfirmed，3 单人工激活全越过死点；扫描线 r34 同法实证）：
+    // 导航前激活工作标签保证水合，结案时归还用户原前台标签。
+    if(b.foreground_tab_id==null){
+      const [foreground]=await chrome.tabs.query({windowId:b.window_id,active:true}).catch(()=>[]);
+      if(foreground&&foreground.id!==tabId&&!foreground.incognito)b.foreground_tab_id=foreground.id;
+    }
+    await chrome.tabs.update(tabId,{active:true}).catch(()=>{});
     await chrome.tabs.update(tabId,{url});
     const until=Date.now()+waitMs;
     while(!lost&&Date.now()<until){
@@ -268,6 +276,19 @@ async function finishFollowTab(h,close,reason){
   if(!h)return null;
   const b=h.binding;
   const tabId=b.tab_id;
+  // 结案归还用户前台（站主 12-06 资源铁律配套：不得打断用户正在前台操作的标签）。
+  // 仅在结案（close）路径执行；工作标签若已不是活动页（用户自己切走了）不抢回。
+  // 顺序:先激活原标签再关工作标签,避免 Chrome 默认激活邻位造成二次跳闪。
+  const restoreForeground=async()=>{
+    if(!close||!Number.isSafeInteger(b.foreground_tab_id))return;
+    try{
+      const live=await chrome.tabs.get(tabId).catch(()=>null);
+      if(!live||live.active!==true)return;
+      const fg=await chrome.tabs.get(b.foreground_tab_id).catch(()=>null);
+      if(fg&&!fg.incognito&&fg.windowId===b.window_id)await chrome.tabs.update(b.foreground_tab_id,{active:true}).catch(()=>{});
+    }finally{ b.foreground_tab_id=null; }
+  };
+  await restoreForeground();
   if(h.referenced){
     await h.ledger.release(tabId);
     h.referenced=false;
@@ -293,7 +314,9 @@ async function finishFollowTab(h,close,reason){
   if(!sameFollowTab(h,check)&&!blank)return record(check?.mine?"owner_changed":check?.reason||"ownership_unconfirmed");
   if(!close||check.tab.pendingUrl||(!b.document_id&&!b.navigationIssued&&!blank)){
     const state=await record(close?"document_or_navigation_unconfirmed":"retained");
-    await h.ledger.retain(tabId,reason,reason==="awaiting_operation"?"continuation":"evidence");
+    // 证据进数据库（captureAccountControls 常开+execution_trace），浏览器不留尸体:
+    // 非结案保留一律 continuation（对账续办或人工接手），evidence 滞留形态废除。
+    await h.ledger.retain(tabId,reason,"continuation");
     return state;
   }
   const closed=await h.ledger.closeOwned(tabId,{expectedLane:h.lane,expectedKey:h.caseKey}).catch(()=>null);
@@ -302,7 +325,7 @@ async function finishFollowTab(h,close,reason){
     // original binding on failure, including references held by other work.
     const state=await record(closed?.reason||"close_unconfirmed");
     const stillMine=await h.ledger.verifyMine(tabId);
-    if(sameFollowTab(h,stillMine))await h.ledger.retain(tabId,closed?.reason||"close_unconfirmed");
+    if(sameFollowTab(h,stillMine))await h.ledger.retain(tabId,closed?.reason||"close_unconfirmed","continuation");
     return state;
   }
   await chrome.storage.session.remove(h.key);
