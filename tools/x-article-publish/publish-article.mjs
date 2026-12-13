@@ -95,7 +95,20 @@ if (REUSE) {
   step("create", { draftId: draftUrl.match(/edit\/(\d+)/)[1], draftUrl, reused: true });
 } else {
   await evaluate(tabId, 'location.href="https://x.com/compose/articles"');
-  await sleep(5000);
+  // 水合轮询替代固定 sleep(5000)：后台/冷启动标签渲染被节流时 5 秒不够,
+  // create 按钮还没挂载就点击必然 create_button_not_found(pub-02 实证)。
+  // 最多等 15 秒,元素一出现即继续;evaluate 恒 awaitPromise,async IIFE 直接可写。
+  const hydratedCreate = await evaluate(tabId, `(async () => {
+    const end = Date.now() + 15000;
+    while (Date.now() < end) {
+      const b = [...document.querySelectorAll('[role=button],button')].find(x => (x.getAttribute('aria-label') || '').trim() === 'create');
+      const a = document.querySelector('a[data-testid="empty_state_button_text"]');
+      if (b || a) return true;
+      await new Promise(r => setTimeout(r, 500));
+    }
+    return false;
+  })()`);
+  if (!hydratedCreate) fail("create", "create_button_not_found_hydration_timeout");
   const cr = await evaluate(tabId, `(() => {
     const b = [...document.querySelectorAll('[role=button],button')].find(b => (b.getAttribute('aria-label') || '').trim() === 'create');
     if (b) { b.click(); return { clicked: true, via: "aria-create" }; }
