@@ -266,3 +266,16 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 
 运行参数用 `GET /api/task-admin/morning_forum_w2/parameters` 查看最新版本、范围和历史；同一路径 `PUT` 接受 `{"action":"save","expected_version":0,"actor":"实际办理人","reason":"依据","parameters":{"request_interval_seconds":4,"reddit_topic_limit":3,"forum_page_limit":96,"forum_topic_limit":140}}`。恢复默认将 action 改为 `restore_defaults` 并省略 parameters。开班冻结值和版本，修改仅影响下一次未冻结的业务日。参数不能扩大单节点预算、解除访问停点或改变交接归属。
 
+## 版本与发布
+
+本仓库采用语义化版本，版本真源为根 `Cargo.toml` 的 `package.version`（`package.json` 与 `desktop/Cargo.toml` 同步位次），配置见 `.releaserc.yml`。浏览器扩展有独立版本序列（`browser-extension/manifest.json`，当前 0.3.x 线），与主版本号各自演进、互不联动。
+
+发布流程遵循 [docs/versioning-discipline.md](docs/versioning-discipline.md)：
+
+1. 每次生产换装（服务端 exe 或扩展 SW 字节上线）递增补丁版本：同步更新版本文件与 `CHANGELOG.md` 顶部段落（按 conventional commit 类型归节：新功能/修复/文档/重构/性能优化），打 annotated tag（`v` 前缀）推送私服 origin。
+2. 日志条目写清什么修复、为什么、对应在产证据（exe sha256 前缀、扩展 BUILD_ID 戳、验证结论）。
+3. 结构性能力变化（新通道、新管线）升中版本；破坏性变更升大版本。
+4. 对外发行流水线（packaging-runner 安装包体系）当前冻结搁置，与本版本体系无关；若恢复，其公开版本号独立演进。
+
+当前版本：**v0.1.6**（2026-12-13）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
+
