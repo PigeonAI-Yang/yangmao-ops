@@ -294,7 +294,11 @@ fn accumulate_evidence(c:&Connection,id:i64,issues:&[Value])->rusqlite::Result<O
 // 全是「页面或账号没读出来」型失败，不是平台给出的业务事实,重试安全。
 fn retryable_unconfirmed(reason:&str)->bool{
     matches!(reason,"account_unconfirmed"|"profile_unconfirmed"|"document_unconfirmed"|
-        "uid_unconfirmed"|"lease_expired_without_intent"|"unfollow_control_unconfirmed")
+        "uid_unconfirmed"|"lease_expired_without_intent"|"unfollow_control_unconfirmed"|
+        // 服务端应答不可读/非 JSON（网络断、extractor 纯文本拒答）：请求未进
+        // 业务层，服务端状态未变，重试安全。区别于 workbench_rejected——那是服务端
+        // 给出了结构化业务拒绝，照旧终态。
+        "server_reply_unknown")
 }
 
 // retry_count 0,1 -> backoff 5,10 minutes; at/above the cap the job is terminal.
@@ -621,10 +625,10 @@ mod tests {
     #[test]
     fn retryable_reasons_are_exactly_the_unconfirmed_family() {
         for r in ["account_unconfirmed","profile_unconfirmed","document_unconfirmed","uid_unconfirmed",
-            "lease_expired_without_intent","unfollow_control_unconfirmed"]{
+            "lease_expired_without_intent","unfollow_control_unconfirmed","server_reply_unknown"]{
             assert!(retryable_unconfirmed(r),"{r} should retry");
         }
-        for r in ["access_stop","wrong_account","wrong_uid","relation_changed_before_action","already_not_following","expired_before_claim"]{
+        for r in ["access_stop","wrong_account","wrong_uid","relation_changed_before_action","already_not_following","expired_before_claim","workbench_rejected","handler_interrupted"]{
             assert!(!retryable_unconfirmed(r),"{r} must stay terminal");
         }
     }

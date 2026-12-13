@@ -277,5 +277,5 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 3. 结构性能力变化（新通道、新管线）升中版本；破坏性变更升大版本。
 4. 对外发行流水线（packaging-runner 安装包体系）当前冻结搁置，与本版本体系无关；若恢复，其公开版本号独立演进。
 
-当前版本：**v0.1.10**（2026-12-13）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.1.11**（2026-12-13）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
 
