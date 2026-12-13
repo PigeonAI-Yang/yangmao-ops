@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.12] - 2026-12-13
+
+取关 begin 同读新鲜度结构性死锁修复批（CEO 第三轮实测回执 msg_d15b7bba12c9：4195 死于 decision_not_eligible「原单已登记意图，或当前文档、对象及关系不一致」，疑为误拦）。实证钉死：4195 的 四项身份因子（manual_actions 空、source=workbench_chrome_night_review、observer、uid/profile 一致）全部成立，唯一 false 的因子是新鲜度——观察保存于 05:45:52.78Z，finish 落于 05:46:16.55Z，间隔 23.8 秒，而 same_read 只接受 12 秒内的读。根因是结构性时序矛盾：pacing 最小间隔 8 秒加 0-7 秒抖动，排在 begin 之前，同读新鲜度上限 12 秒——pacing 一生效（几乎每个单），没有任何单能过 begin。与 CEO「至今没有一单完成过真正的取关点击」完全吻合。
+
+### 修复
+
+- pacing 通过后、begin 上行之前重读一次页面，用新鲜读构造 browser_evidence（纯 DOM 读，不产生 X 写请求、不占 pacing 预算）；读不到观察态说明页面在 pacing 期间变化，直接按可重试失败上报而不是拿陈旧证据撞 contract。begin 前移方案（pacing 前登记意图）经权衡被否：pacing 流产会留下未配对的意图行，制造另一类死锁；重读方案不新增任何账本形态，same_read 全部四条守卫原样保留零放宽
+- 服务端零改动（新鲜度窗口与身份核验语义不动）；本次为扩展侧单点修复
+
+### 验证
+
+- 生产库实证锚点：4195 evidence（execution_trace）显示 plan 阶段 observed 探针非零、elapsed 43.8 秒——pacing+control_open 消耗的时间轴与时序矛盾定量吻合；修复后 begin 上行读距上行时刻小于 2 秒，12 秒窗内必过
+- node --check 语法核验通过；端到端实证待 CEO 回插单复测（契约探针技巧无法模拟完整会话）
+
+### 边界声明
+
+- 扩展版本 0.3.134→0.3.135，SW 文件 background-sw-r37.js→background-sw-r38.js，BUILD_ID planreread-20261213T055700Z-r38
+- 死线：今晚 00:06 北京（16:06Z）自然批 349 单为首验；4195 等死单由 CEO 回插重办
+- axum JSON 错误体加固（extractor 拒答改 JSON 形状）属独立加固项，CEO 明示不进本单
 ## [0.1.11] - 2026-12-13
 
 取关 lane 契约回归修复批（v0.1.10 引入的回归，CEO 复测 msg_280bea69bcba 实证：回插 8 单全灭 handler_interrupted，无一越过 open_profile 阶段）。根因经生产端点实测钉死：r36 扩展把 account_controls 诊断快照混进了浏览器读回证据上行体，服务端 FollowBrowserRead 契约 deny_unknown_fields，axum extractor 层纯文本拒答（unknown field `account_controls`，HTTP 422 逐字复现）——observe 请求根本没进业务 handler，扩展 response.json() 崩溃后 handler_interrupted 一锤终态。
