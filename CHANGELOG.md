@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.15] - 2026-12-13
+
+xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 装版首轮 51 对 33 丢 17 段+两轮 create_button_not_found 速败，窗口还原前台后一轮全绿——同族病第三条受害通道）。
+
+### 修复
+
+- cdp9368.mjs 懒拉起去除 `--start-minimized`：窗口级最小化优先于标签级 bringToFront 与焦点模拟，渲染节流重导致导航后水合失败（create 按钮永不渲染）；发布车道是独立实例不受共享纪律窗口约束，抗冻结三参保留兜底
+- publish-article.mjs 导航后固定 sleep(5000) 改水合轮询：等 create 按钮或 empty_state 锚点出现再动手，上限 15 秒，超时明确报 create_button_not_found_hydration_timeout 而非盲目点击
+- 离线仿真验证：无按钮场景正确超时返回 false（1531ms/1500ms 上限），注入按钮场景 0ms 立即通过
+
+### 边界声明
+
+- xpublish(9371) 实例今晚 21:45 北京按 item 290 拆除（站主令），本批是拆除窗口前的过渡修复；拆除后长文发布链暂停至扩展车道迁移收官（item 250 系列）
+- 服务端与扩展零改动；本批只影响下一次懒拉起冷启动与下一次装版运行，不触碰在跑实例
 ## [0.1.14] - 2026-12-13
 
 扩展「已有终态」无害噪音吞没修复批（站主实机目击 chrome://extensions 错误按钮，排查实证：Uncaught (in promise) Error: refused: 已有终态，源自 r34 时代背景字节）。根因：服务端幂等终局护栏对重复 finish 的正常拒答（本单已结账/核销/看门狗结案）被上层 rethrow，在扩展错误页累积无害噪音条目，还喂看门狗每拍重试同一具尸体。
