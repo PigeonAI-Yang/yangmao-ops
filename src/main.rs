@@ -132,13 +132,22 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let is_write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    // 等闸计数 RAII 守卫：acquire().await 期间客户端断开/超时导致本 future
+    // 被 drop 时，fetch_sub 永远执行不到，计数只增不减（2026-12-13 生产实证
+    // waiting 恒=5 而闸门空闲）。守卫在 drop 时自动归还计数，泄漏路径封死。
+    struct GateWaitingGuard;
+    impl Drop for GateWaitingGuard {
+        fn drop(&mut self) {
+            crate::tx_meter::GATE_WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // 写请求：先拿闸门许可再进 spawn_blocking。等闸期间不占 blocking 线程、
     // 不持任何数据库连接——读池从此不可能被写排队抽干。
     let mut permit = if is_write {
         crate::tx_meter::GATE_WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _waiting_guard = GateWaitingGuard;
         let wait_start = std::time::Instant::now();
         let acquired = WRITE_GATE.acquire().await;
-        crate::tx_meter::GATE_WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let waited_ms = wait_start.elapsed().as_millis();
         match acquired {
             Ok(p) => {
@@ -155,10 +164,54 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     };
     let hold_start = std::time::Instant::now();
     let handle = tokio::runtime::Handle::current();
-    let driven = tokio::task::spawn_blocking(move || {
-        handle.block_on(next.run(request))
-    })
-    .await;
+    // SQLITE_BUSY 应用层重试（2026-12-13 根治批续）：闸门只串行化 HTTP 写
+    // 之间，时钟线程写不经过此闸——两组写者在 SQLite 锁层碰撞，碰撞失败
+    // 形状是 SQLITE_BUSY（含 WAL 快照冲突 BUSY_SNAPSHOT，busy_timeout 对该
+    // 变体不重试直接报错）。busy 语义=事务未提交（冲突语句前已写的行随
+    // 事务回滚，不存在部分提交），整请求重放安全。该重试只兜底 busy 失败，
+    // 其他错误原样返回。请求体缓冲一次供重放——非幂等写（paper 型）在
+    // busy 下未落库，重放不产生重复副作用。
+    let driven = if is_write {
+        let (parts, body) = request.into_parts();
+        let body_bytes = match axum::body::to_bytes(body, 24 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+        const MAX_BUSY_RETRIES: u32 = 3;
+        let mut attempt: u32 = 0;
+        loop {
+            let req = Request::from_parts(parts.clone(), axum::body::Body::from(body_bytes.clone()));
+            let next_clone = next.clone();
+            let h = handle.clone();
+            let result = tokio::task::spawn_blocking(move || h.block_on(next_clone.run(req))).await;
+            // busy 判定需要读响应体：500 + 错误体含 rusqlite busy 哨兵
+            // （哨兵在 From<anyhow::Error> for ApiError 转换处写入）。
+            match result {
+                Ok(resp) => {
+                    if resp.status() == StatusCode::INTERNAL_SERVER_ERROR {
+                        let (rparts, rbody) = resp.into_parts();
+                        let rbytes = axum::body::to_bytes(rbody, 64 * 1024).await.unwrap_or_default();
+                        let text = String::from_utf8_lossy(&rbytes);
+                        let busy = text.contains("sqlite-busy");
+                        if busy && attempt < MAX_BUSY_RETRIES {
+                            attempt += 1;
+                            // held_ms 实耗=从首次进闸到此刻（含失败尝试的 busy_timeout
+                            // 旋转），合成值不可比。record_slow 无阈值必落。
+                            crate::tx_meter::record_slow(format!("http_write.busy_retry {} {}", method, path), hold_start.elapsed().as_millis());
+                            tokio::time::sleep(std::time::Duration::from_millis(600 * attempt as u64)).await;
+                            continue;
+                        }
+                        // 非 busy 或重试耗尽：原样重建响应返回
+                        break Ok(Response::from_parts(rparts, axum::body::Body::from(rbytes)));
+                    }
+                    break Ok(resp);
+                }
+                Err(join) => break Err(join),
+            }
+        }
+    } else {
+        tokio::task::spawn_blocking(move || handle.block_on(next.run(request))).await
+    };
     if permit.take().is_some() {
         crate::tx_meter::gate_release();
         let held_ms = hold_start.elapsed().as_millis();
@@ -464,10 +517,29 @@ impl IntoResponse for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         eprintln!("{e:#}");
-        Self(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "本地记录读取或写入失败".to_owned(),
-        )
+        // sqlite-busy 哨兵（2026-12-13）：写闸门中间件按此标记决定是否重放
+        // 请求。只对 rusqlite 锁竞争错误附加，其余错误文案保持原样——客户端
+        // 看到的中文消息不变，哨兵以方括号附尾不影响人读。
+        let busy = e.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(f, _)) if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+            )
+        });
+        if busy {
+            Self(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "本地记录读取或写入失败[sqlite-busy]".to_owned(),
+            )
+        } else {
+            Self(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "本地记录读取或写入失败".to_owned(),
+            )
+        }
     }
 }
 impl From<ApiError> for anyhow::Error {
