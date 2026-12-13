@@ -1,0 +1,36 @@
+# .releaserc.yml - yangmao-ops 版本与发布配置（v0.1.6 起）
+# 服务版本体系的配置；发行流水线（对外安装包）当前冻结，不适用本文件。
+
+version:
+  file: Cargo.toml
+  path: package.version
+
+# 同步版本位次的附属版本文件（与工作台壳版本保持一致）
+sync_version_files:
+  - file: package.json
+    path: $.version
+  - file: desktop/Cargo.toml
+    path: package.version
+
+changelog:
+  files:
+    - path: CHANGELOG.md
+      lang: zh
+  sections:
+    feat: 新功能
+    fix: 修复
+    docs: 文档
+    refactor: 重构
+    perf: 性能优化
+    test: null
+    chore: null
+
+commit:
+  message: "chore: release v{version}"
+
+tag:
+  prefix: v
+  sign: false
+
+include:
+  - docs/versioning-discipline.md
