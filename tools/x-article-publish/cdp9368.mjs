@@ -21,7 +21,10 @@ async function reachable() {
 }
 
 // 懒拉起(照采集车道按需启动形状):实例不在就自己启动,不等人工/守护。
-// --start-minimized + 抗冻结三参,后台活性由引擎的 focus 模拟兜底(原设计)。
+// 2026-12-13 实证修正:--start-minimized 长期最小化让窗口级最小化优先于
+// 标签级 bringToFront 与焦点模拟——渲染节流重,导航后水合失败(create 按钮
+// 永不渲染,pub-02 三连败实证)。发布车道是独立实例不受共享纪律窗口约束,
+// 去掉最小化启动,抗冻结三参保留兜底。
 let launching = null;
 async function ensureBrowser() {
   if (await reachable()) return;
@@ -29,7 +32,7 @@ async function ensureBrowser() {
     launching = (async () => {
       const args = [
         `--user-data-dir=${PROFILE_DIR}`,
-        "--start-minimized", "--no-first-run", "--no-default-browser-check",
+        "--no-first-run", "--no-default-browser-check",
         "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
         `--remote-debugging-port=${PORT}`, "--remote-allow-origins=*", "about:blank",
