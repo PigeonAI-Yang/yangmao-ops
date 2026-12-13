@@ -387,12 +387,14 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   const accountLabels=night?[accountText,...avatarLabels]:[accountText,sw?.getAttribute("aria-label")||"",...avatarLabels];
   const handles=[...avatars.map(a=>a.handle),...accountLabels.flatMap(s=>
     (s.match(/@[A-Za-z0-9_]{1,15}\b/g)||[]).map(h=>h.toLowerCase()))];
-  function accountFailure(status) {
-    if(!captureAccountControls)return {status};
+  // account_controls 快照在 capture 常开后不再只是失败附录：trace 逐读覆盖，
+  // 只有每条返回路径都携带新鲜快照，结案证据才是末次探针的真实 DOM 现场——
+  // 否则成功单会留着水合期全零的早期捕获（CEO 12-13 验收实证脱节）。
+  function accountControlsSnapshot(status) {
     const swNodes=[...document.querySelectorAll(switcherSelector)];
     const profileNodes=[...document.querySelectorAll(profileSelector)];
     const limited=n=>Math.min(32,n);
-    return {status,account_controls:{
+    return {
       status,document_visibility:document.visibilityState,
       switcher_dom:limited(swNodes.length),switcher_visible:limited(swNodes.filter(actual).length),
       switcher_inert:limited(swNodes.filter(e=>e.closest('[inert]')).length),
@@ -402,8 +404,16 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       switcher_accessible_label_present:Boolean(sw?.getAttribute("aria-label")?.trim()),
       named_avatars:limited(avatars.length),avatar_labels:limited(avatarLabels.length),
       account_markers:limited(handles.length)
-    }};
+    };
   }
+  function accountFailure(status) {
+    if(!captureAccountControls)return {status};
+    return {status,account_controls:accountControlsSnapshot(status)};
+  }
+  const withControls=(result)=>{
+    if(captureAccountControls)result.account_controls=accountControlsSnapshot(result.status);
+    return result;
+  };
   if (handles.some(s=>s!==expected.account)||profile&&profile.href.toLowerCase()!=="https://x.com/"+expected.account.slice(1))
     return accountFailure("wrong_account");
   const avatarMatches=!night&&avatars.length===1&&avatars[0].handle===expected.account&&
@@ -450,8 +460,8 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
         /^(?:Protected (?:account|posts|Tweets)|受保护的(?:账号|帖子|推文)|已保护的(?:账号|帖子|推文))$/i.test(e.getAttribute("aria-label")||""));
       if(protectedProfile||badges.length&&!badge||all(column,'[aria-busy="true"]').length)
         return {status:"profile_unconfirmed"};
-      const measured={status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid:match[1],
-        viewer_relationship:match[2]==="follow"?"not_following":"following",observed_at:new Date().toISOString(),badge};
+      const measured=withControls({status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid:match[1],
+        viewer_relationship:match[2]==="follow"?"not_following":"following",observed_at:new Date().toISOString(),badge});
       if(!night.stage)return measured;
       if(badge||match[2]!=="unfollow"||!Number.isFinite(Date.parse(night.expires))||Date.now()>=Date.parse(night.expires))
         return {status:"relation_changed_before_action"};
@@ -460,7 +470,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
         const named=[text(nodes[0]),nodes[0].getAttribute("aria-label")||""].some(v=>{
           const m=label.exec(v);return m&&(!m[1]||m[1].toLowerCase()===expected.target);
         });
-        if(!named)return {status:"unfollow_control_unconfirmed"};
+        if(!named)return withControls({status:"unfollow_control_unconfirmed"});
         if(night.stage==="plan")return measured;
         nodes[0].click();
         return {status:"control_opened"};
@@ -479,8 +489,8 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       nodes[0].click();
       return {status:"follow_clicked_once",clicked_at:new Date().toISOString()};
     }
-    return {status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid:match[1],
-      viewer_relationship:match[2]==="follow"?"not_following":"following",observed_at:new Date().toISOString()};
+    return withControls({status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid:match[1],
+      viewer_relationship:match[2]==="follow"?"not_following":"following",observed_at:new Date().toISOString()});
   }
   return {status:"uid_unconfirmed"};
 }

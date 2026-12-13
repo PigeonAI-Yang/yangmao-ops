@@ -52,6 +52,15 @@ pub(crate) fn active(c:&Connection,id:i64)->rusqlite::Result<bool>{
         [id],|r|r.get(0))
 }
 
+// The (original_task, original_observation) follow-fact chain pointer carried by
+// a queued unfollow case, or None for cases that never entered the queue. The
+// preflight eligibility gate anchors on this chain rather than on the case id
+// appearing in any round body, so re-injected and requeued jobs stay eligible.
+pub(crate) fn origin_chain(c:&Connection,id:i64)->rusqlite::Result<Option<(i64,i64)>>{
+    c.query_row("SELECT original_task,original_observation FROM relationship_unfollow_queue WHERE task=?1",
+        [id],|r|Ok((r.get(0)?,r.get(1)?))).optional()
+}
+
 pub(crate) fn terminal_episode(c:&Connection,seq:i64)->rusqlite::Result<bool> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue WHERE original_observation=?1
         AND reason='already_not_following' AND state='not_submitted')",
@@ -285,7 +294,7 @@ fn accumulate_evidence(c:&Connection,id:i64,issues:&[Value])->rusqlite::Result<O
 // 全是「页面或账号没读出来」型失败，不是平台给出的业务事实,重试安全。
 fn retryable_unconfirmed(reason:&str)->bool{
     matches!(reason,"account_unconfirmed"|"profile_unconfirmed"|"document_unconfirmed"|
-        "uid_unconfirmed"|"lease_expired_without_intent")
+        "uid_unconfirmed"|"lease_expired_without_intent"|"unfollow_control_unconfirmed")
 }
 
 // retry_count 0,1 -> backoff 5,10 minutes; at/above the cap the job is terminal.
@@ -529,7 +538,7 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
 
 #[cfg(test)]
 mod tests {
-    use super::{requeue_instead, retryable_unconfirmed, schema};
+    use super::{origin_chain, requeue_instead, retryable_unconfirmed, schema};
     use chrono::{Duration, Utc};
     use rusqlite::Connection;
 
@@ -611,11 +620,21 @@ mod tests {
 
     #[test]
     fn retryable_reasons_are_exactly_the_unconfirmed_family() {
-        for r in ["account_unconfirmed","profile_unconfirmed","document_unconfirmed","uid_unconfirmed","lease_expired_without_intent"]{
+        for r in ["account_unconfirmed","profile_unconfirmed","document_unconfirmed","uid_unconfirmed",
+            "lease_expired_without_intent","unfollow_control_unconfirmed"]{
             assert!(retryable_unconfirmed(r),"{r} should retry");
         }
         for r in ["access_stop","wrong_account","wrong_uid","relation_changed_before_action","already_not_following","expired_before_claim"]{
             assert!(!retryable_unconfirmed(r),"{r} must stay terminal");
         }
+    }
+
+    #[test]
+    fn origin_chain_follows_queue_rows_only() {
+        let db=test_db();
+        seed(&db,11,"leased");
+        // seed() writes original_task=1, original_observation=1.
+        assert_eq!(origin_chain(&db,11).unwrap(),Some((1,1)));
+        assert_eq!(origin_chain(&db,99).unwrap(),None);
     }
 }
