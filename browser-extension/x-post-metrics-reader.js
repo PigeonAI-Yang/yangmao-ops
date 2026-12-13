@@ -145,8 +145,23 @@
     const panels=[...document.querySelectorAll('[role=dialog]')].filter(visible);
     const sheet=panels.find(el=>!panels.some(other=>other!==el&&el.contains(other)) &&
       /^(帖子分析|貼文分析|postanalytics)$/i.test((el.querySelector('h1,h2,[role=heading]')?.innerText||"").replace(/\s/g,"")));
-    if(!sheet)return {reason:"analytics_loading"};
-    const labels={impressions:["展示量","Impressions"], engagements:["参与","Engagements"],
+    if(!sheet){
+      // 失败取证:抓不到面板时把页面实况如实带回,供诊断现网形态。
+      const headings=[...document.querySelectorAll('h1,h2,[role=heading]')].filter(visible).slice(0,12).map(el=>({tag:el.tagName.toLowerCase(),text:(el.innerText||"").trim().slice(0,60),in_dialog:!!el.closest('[role=dialog]')}));
+      const bodyText=(document.body?.innerText||"");
+      return {reason:"analytics_loading",detail:{
+        url:location.href.slice(0,160),
+        dialog_count:panels.length,
+        iframe_count:document.querySelectorAll("iframe").length,
+        visibility:document.visibilityState,
+        dialogs:panels.slice(0,5).map(el=>({heading:(el.querySelector('h1,h2,[role=heading]')?.innerText||"").trim().slice(0,60),text_len:(el.innerText||"").length})),
+        headings,
+        has_placeholder:/此帖子尚无分析数据|no analytics data|尚無分析/i.test(bodyText),
+        has_sheet_words:/展示量|Impressions|帖子分析|貼文分析/i.test(bodyText),
+        main_excerpt:((document.querySelector('main')?.innerText)||"").replace(/\s+/g," ").slice(0,300)
+      }};
+    }
+    const labels={impressions:["展示量","曝光量","曝光次數","Impressions"], engagements:["参与","Engagements"],
       detail_expands:["详情展开","Detail expands"], profile_visits:["个人资料访问量","Profile visits"],
       quotes:["引用次数","Quotes","Quote posts"]};
     const numbers={};
@@ -168,7 +183,7 @@
         break;
       }
     }
-    return {backend_url:location.href,numbers,detail_state:Object.keys(numbers).length?"observed":"analytics_loading"};
+    return {backend_url:location.href,numbers,detail_state:numbers.impressions?"observed":"analytics_loading"};
   }
 
   function openAnalytics(packet){

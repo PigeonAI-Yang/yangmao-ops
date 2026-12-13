@@ -22,6 +22,14 @@
       return response.json();
     }
 
+    async function boundedProbe(request){
+      let timer;
+      try{
+        return await Promise.race([request,new Promise((_,reject)=>{
+          timer=setTimeout(()=>reject(Error("reader_probe_timeout")),8000);
+        })]);
+      }finally{clearTimeout(timer);}
+    }
     async function poll() {
       if (engine() !== "chrome" || polling || reloading()) return;
       polling = true;
@@ -36,6 +44,10 @@
         const {job} = await call(token, {action:"claim",manual_supplement:true,identity_protocol:"bili-ready-row-v1"});
         if (!job || !Number.isSafeInteger(job.task_run) || typeof job.lease !== "string") return;
         const binding = {task_run:job.task_run, lease:job.lease};
+        const stage=(phase,extra={})=>boundedProbe(chrome.storage.local.set({
+          ["ym_bili_last_"+(job.manual_supplement?"manual":job.slot)]:{task_run:job.task_run,phase,at:Date.now(),...extra}
+        })).catch(()=>{});
+        await stage("claimed");
         let result;
         const waitingPage=entryPage+"#bili-reader-"+job.task_run;
         try {
@@ -46,7 +58,7 @@
           } else {
             workWindow = await chrome.windows.create({type:"normal", url:waitingPage, focused:false, incognito:false});
             if (workWindow.incognito || !Number.isSafeInteger(workWindow.id)) throw Error("bilibili_window_unconfirmed");
-            const initial=await waitForEntry(workWindow.id,waitingPage,tabId=>{entryTab=tabId;});
+            const initial=await boundedProbe(waitForEntry(workWindow.id,waitingPage,tabId=>{entryTab=tabId;}));
             if(!initial)throw Error("bilibili_entry_unconfirmed");
             await ledger.open(initial.id,{lane:"bilibili-metrics",key:job.task_run,url:waitingPage,
               windowId:workWindow.id,documentId:initial.document,retention:"in_progress"});
@@ -61,7 +73,7 @@
               checkpoint:(_, list) => call(token, {action:"checkpoint", ...binding, result:list})});
             const read = {...adapter,navigate:async (id,url)=>{
               if(id!==ownedTab)return {route_stage:"reader_tab_unowned"};
-              const before=await ledger.verifyMine(id);
+              const before=await boundedProbe(ledger.verifyMine(id));
               if(!sameOwner(before,owned,workWindow.id)||before.tab.pendingUrl)return {route_stage:"reader_anchor_unconfirmed"};
               const observed=await adapter.navigate(id,url);
               if(observed?.url!==url||typeof observed.document_id!=="string"||observed.stop)return observed;
@@ -75,10 +87,11 @@
               await ledger.annotate(id,{url,document_id:observed.document_id});
               owned.url=url;
               owned.document=observed.document_id;
-              const after=await ledger.verifyMine(id);
+              const after=await boundedProbe(ledger.verifyMine(id));
               if(!sameOwner(after,owned,workWindow.id))return {route_stage:"reader_target_ledger_unconfirmed"};
               return confirmed;
             }};
+            await stage("capture");
             result = await api.capture(job, read);
           }
         } catch (error) {
@@ -86,14 +99,31 @@
         }
         const stop=()=>networkStop?.status||result.access_stop?.status||
           (["login","login_required","forbidden","rate_limit","challenge","verification_required","access_stop"].includes(result.status)?result.status:null);
-        const lifecycle=await finishTab(ledger,{windowId:workWindow?.id,entryTab,ownedTab,waitingPage,owned,stop});
+        await stage("cleanup",{status:result.status});
+        // A stalled ledger/document check must not swallow the business receipt.
+        let timer,lifecycle,expired=false;
+        try{
+          lifecycle=await Promise.race([
+            finishTab(ledger,{windowId:workWindow?.id,entryTab,ownedTab,waitingPage,owned,stop:()=>expired?"timeout":stop()}),
+            new Promise(resolve=>{timer=setTimeout(()=>resolve({disposition:"close_unconfirmed",
+              binding:owned?(owned.url===waitingPage?"entry_document":"backend_document"):"entry_address",tab_id:ownedTab??entryTab,window_id:workWindow?.id}),8000);})
+          ]);
+        }finally{expired=true;clearTimeout(timer);}
         cleaned=true;
         if(networkStop&&!result.access_stop){
           if(result.status==="observed"){
             if(result.analysis?.status!=="observed")result.analysis=networkStop;
           }else result={...result,...networkStop};
         }
-        await call(token, {action:"finish", ...binding, result:{...result,tab_lifecycle:lifecycle}});
+        await stage("finish",{status:result.status});
+        try{
+          await call(token, {action:"finish", ...binding, result:{...result,tab_lifecycle:lifecycle}});
+          await stage("recorded",{status:result.status});
+        }catch(error){
+          await stage("finish_failed",{status:result.status,
+            error:/^bilibili_transport_http_\d+$/.test(error.message)?error.message:"transport_unavailable"});
+          throw error;
+        }
       } finally {
         if(!cleaned&&owned&&Number.isSafeInteger(ownedTab)){
           try{await ledger.release(ownedTab);await ledger.retain(ownedTab,"capture_finish_unconfirmed");}catch{}
@@ -139,7 +169,9 @@
           return done("ownership_unconfirmed");
         }
         if(stop()){await ledger.retain(id,stop());return done("access_stop_retained",stop());}
-        const closed=await ledger.closeOwned(id,{expectedLane:"bilibili-metrics",expectedKey:owned.key});
+        const closed=await ledger.closeOwned(id,{expectedLane:"bilibili-metrics",expectedKey:owned.key,
+          expectedDocumentId:owned.document,strictTab:true,mayClose:async tab=>
+            !stop()&&!tab.pinned&&!tab.pendingUrl&&tab.groupId<0&&!(await chrome.windows.get(windowId)).focused&&!stop()});
         if(closed?.closed&&!(await get()))return gone("closed");
         if(await get())await ledger.retain(id,"close_unconfirmed");
         return done("close_unconfirmed");
