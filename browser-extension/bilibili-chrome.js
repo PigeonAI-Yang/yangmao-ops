@@ -188,27 +188,30 @@
       list=await readCreator(tab,doc,args);
       if(STOP.has(list.status))return stopEarly(observed(list,LIST));
       if(list.status==="account_mismatch")return stopEarly(observed(list,LIST));
-      // Scheduled jobs can use the existing bound avatar popover. A hover
-      // is not identity evidence: re-read the UID on this same document.
-      if(!packet.identity_protocol&&SLOTS.has(packet.slot)&&list.status==="account_unconfirmed"&&list.may_hover_avatar){
-        const menu=await readCreator(tab,doc,{...args,action:"avatar_hover_once"});
-        if(menu.status!=="account_unconfirmed")return stopEarly(observed(menu,LIST));
-        if(menu.menu_action==="dispatched"){
-          for(let i=0;i<6&&list.status==="account_unconfirmed";i++){
-            await new Promise(resolve=>setTimeout(resolve,250));
-            list=await readCreator(tab,doc,args);
-          }
-          if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
-        }
-      }
       if(["bili-self-space-v1","bili-creator-row-v1","bili-ready-row-v1"].includes(packet.identity_protocol)||list.status==="account_unconfirmed"){
         if(typeof adapter.openSelfSpace!=="function")return stopEarly(observed(list,LIST));
-        let point=null;
+        let point=null,hoverAttempted=false;
         // A completed top-level navigation can precede the SPA header mount.
         // Only re-read the already owned, document-pinned page; never re-open it.
         for(let n=0;n<=20;n++){
           if(STOP.has(list.status)||list.status==="account_mismatch"||
             (list.diagnostic?.creator_avatar_controls??0)>1)break;
+          // The bound popover may mount after the first document read.
+          // Scheduled and manual reads share the same single identity probe.
+          if(!packet.identity_protocol&&!hoverAttempted&&list.status==="account_unconfirmed"&&list.may_hover_avatar){
+            hoverAttempted=true;
+            const menu=await readCreator(tab,doc,{...args,action:"avatar_hover_once"});
+            if(menu.status!=="account_unconfirmed")return stopEarly(observed(menu,LIST));
+            if(menu.menu_action==="dispatched"){
+              for(let i=0;i<6&&list.status==="account_unconfirmed";i++){
+                await new Promise(resolve=>setTimeout(resolve,250));
+                list=await readCreator(tab,doc,args);
+              }
+              if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
+              if(list.uid===want.account&&IDENTITY.has(list.identity_source))break;
+              if(list.status!=="account_unconfirmed"||(list.diagnostic?.creator_avatar_controls??0)>1)break;
+            }
+          }
           point=await read(tab,doc,args,boundSelfAvatarPoint);
           if(point?.status)return stopEarly(observed(point,LIST));
           if(point?.href===SPACE||n===20||
