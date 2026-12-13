@@ -209,6 +209,66 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
     }
     Ok(())
 }
+// 回执硬限 48000 字节的超限处置（P0-2，CTO 12-13 评审裁）：重扫诊断增强后
+// 最坏载荷可能顶破帽线——拒收等于饿死链，与 r26 加帽的初衷相悖。处置改为
+// 分层裁剪诊断数据，业务锚点（state/permalink/published_at/body/reason/stage/
+// checks）一律不动，溢出只裁诊断并在回执里如实标注，recorded 必须仍是 true。
+// 裁剪次序：mutation_evidence 长文串 → 扫描 posts/entries 大数组 → trace 中段。
+// trace 头尾保留：进入/结案两端是时序判据，中段同型循环条目可弃（折叠计数
+// 已在扩展侧做过一次,这里只兜底极端长度）。
+const RECEIPT_CAP: usize = 48000;
+
+fn cap_receipt_diagnostics(r: &mut Value) {
+    if !r.is_object() || r.to_string().len() <= RECEIPT_CAP { return; }
+    // 第一层:mutation 取证长文串逐条截断,最多保留 2 条 mutation。
+    if let Some(ms) = r["mutation_evidence"]["mutations"].as_array_mut() {
+        let mut clipped = false;
+        for m in ms.iter_mut() {
+            for key in ["body", "post", "request_post_head", "response_body"] {
+                if let Some(s) = m[key].as_str() {
+                    if s.chars().count() > 400 {
+                        let kept: String = s.chars().take(400).collect();
+                        m[key] = json!(format!("{kept}\u{2026}[receipt_cap_clipped]"));
+                        clipped = true;
+                    }
+                }
+            }
+        }
+        if ms.len() > 2 { ms.truncate(2); clipped = true; }
+        if clipped { r["receipt_cap_mutation_trimmed"] = json!(true); }
+    }
+    if r.to_string().len() <= RECEIPT_CAP { return; }
+    // 第二层:扫描 posts/entries 大数组只留前 2 条,文本逐条截断。
+    for key in ["posts", "entries"] {
+        if let Some(arr) = r["scan"][key].as_array_mut() {
+            // 裁剪计数先落本地变量——arr 借用活着期间不能再写 r["scan"]。
+            let dropped = if arr.len() > 2 { let d = arr.len() - 2; arr.truncate(2); Some(d) } else { None };
+            for item in arr.iter_mut() {
+                if let Some(s) = item["text"].as_str() {
+                    if s.chars().count() > 240 {
+                        let kept: String = s.chars().take(240).collect();
+                        item["text"] = json!(format!("{kept}\u{2026}[receipt_cap_clipped]"));
+                    }
+                }
+            }
+            if let Some(d) = dropped { r["scan"]["receipt_cap_dropped"] = json!(d); }
+        }
+    }
+    if r.to_string().len() <= RECEIPT_CAP { return; }
+    // 第三层:trace 中段丢弃,保留前 8 条与后 24 条(两端是时序判据)。
+    if let Some(arr) = r["trace"].as_array_mut() {
+        if arr.len() > 32 {
+            let head: Vec<Value> = arr.iter().take(8).cloned().collect();
+            let tail: Vec<Value> = arr.iter().skip(arr.len().saturating_sub(24)).cloned().collect();
+            let dropped = arr.len() - head.len() - tail.len();
+            let mut merged = head;
+            merged.extend(tail);
+            *arr = merged;
+            r["trace_trimmed_middle"] = json!(dropped);
+        }
+    }
+}
+
 fn pairing_token(c:&Connection)->ApiResult<Option<String>>{
     c.query_row("SELECT token FROM browser_extension_pairing WHERE id=1",[],|r|r.get(0)).optional().map_err(db)
 }
@@ -1015,7 +1075,14 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             // 顶格 4 条约 16KB,叠加既有回执主体(实测峰值 3.5KB)与窄停/trace,
             // 12000 会被正常取证形态顶破——拒收即饿死链。receipt 仅落库存档,
             // 无校验依赖该上限的具体值。
-            if !r.is_object()||r.to_string().len()>48000{return Err(no("回执格式错误"))}
+            if !r.is_object(){return Err(no("回执格式错误"))}
+            // 超限不再拒收（P0-2，CTO 12-13 评审裁）：按分层序裁剪诊断数据
+            // 兜底进帽,业务锚点不动,裁剪在回执里如实标注。最坏载荷必须
+            // recorded=true——拒收饿死链的教训已付过一次。
+            let mut r_trimmed=r.clone();
+            cap_receipt_diagnostics(&mut r_trimmed);
+            let r=&r_trimmed;
+            if r.to_string().len()>RECEIPT_CAP{return Err(no("回执超出存档上限"))}
             if !matches!(state.as_str(),"preparing"|"unknown"){return Err(no("已有终态"))}
             // 迁移单只结它自己:回读链接必须与原已存 receipt 里的 permalink 一致,
             // 不能用同账号的其他 URL 代替。publish 单不受此限——它的链接首次在对账

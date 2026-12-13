@@ -154,8 +154,8 @@ fn growth_home_alert_transition(c:&Connection,day:&str,run:i64,scope:Option<&str
     streak:u32,reason:&str,now:DateTime<FixedOffset>)->Result<()>{
     if scope==Some("page_technical")&&streak>=3 {
         let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM growth_home_alerts
-            WHERE day=?1 AND task_run=?2 AND kind='technical_streak' AND resolved_at IS NULL)",
-            params![day,run],|r|r.get(0))?;
+            WHERE kind='technical_streak' AND resolved_at IS NULL)",
+            [],|r|r.get(0))?;
         if !open {
             c.execute("INSERT INTO growth_home_alerts(day,task_run,kind,opened_at,detail)
                 VALUES(?1,?2,'technical_streak',?3,?4)",
@@ -164,9 +164,13 @@ fn growth_home_alert_transition(c:&Connection,day:&str,run:i64,scope:Option<&str
                         "note":"连续技术死亡：首页读取器连环卡死，需要人工或脚本勘查受管 Chrome 现场"}).to_string()])?;
         }
     } else {
-        c.execute("UPDATE growth_home_alerts SET resolved_at=?3
-            WHERE day=?1 AND task_run=?2 AND resolved_at IS NULL",
-            params![day,run,now.to_rfc3339()])?;
+        // 解消不受日/班束缚（item 294）：告警语义是「读取器车道当前是否处于
+        // 技术死亡连击中」，连击断裂=车道恢复=未解告警一律关张，无论它开在哪一班。
+        // 原实现按 day+task_run 绑定解消，跨班后旧告警成永久孤儿（rowid 7 实证：
+        // 12-12 15:16 开，41+ 干净批触达不到）；同病还导致开闸按班重复放行。
+        c.execute("UPDATE growth_home_alerts SET resolved_at=?1
+            WHERE kind='technical_streak' AND resolved_at IS NULL",
+            params![now.to_rfc3339()])?;
     }
     Ok(())
 }
