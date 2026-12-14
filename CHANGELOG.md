@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.20] - 2026-12-14
+
+关注派单「一枪毙命」根治批（CEO 急件）：10:44 run 95 派单事务被事务看门狗 sqlite3_interrupt 散射强杀（sqlite OperationInterrupted），落 failed 终态后当天整条关注链永久关门——扫描锚定只认 success/partial/empty、waiting 之外不重开、连续班同日不立新行，下午至晚间零扫描零候选，全天只关注 59 人。
+
+### 修复
+
+- 派单失败终态分类（服务端，本批核心）：relationship_dispatch 的 OperationInterrupted/DatabaseBusy/DatabaseLocked 不再落 failed（Busy/Locked 原落不重启的 timeout 等同死亡），归进 waiting（reason=relationship_dispatch_interrupted）可重开通道；回执如实写明本轮未写新关系单、已确认成果保留在原班、下一巡检自动重跑。其余 sqlite/非 sqlite 错误维持 failed 终态语义不动。
+- 中断重试接续（服务端）：waiting 原班重开时以当前捕获走 growth_update 通道重新评估（事件标注 interrupted_dispatch_retry），绕开 run_managed 的 prior_slot 短路——不喂捕获的话自动模式 resume 会落 skipped 终态，链照样死。重跑 merge 语义保住既有 partial 成果，growth_target_already_dispatched 去重保证不重复派单；捕获缺失时按 incomplete 证据如实落 partial，不加派、不覆盖已派行。
+
+### 验证
+
+- cargo test 133/133（新增 3 例：interrupt/busy/locked 三分类矩阵、非中断类维持 failed 终态、端到端中断重跑——被中断原班一次巡检内回到 partial、71 号既有派单成果保留、重跑命中去重零新增派单、事件标注 interrupted_dispatch_retry）。
+
+### 边界声明
+
+- 未动看门狗散射机制、扫描锚定白名单与扩展任何文件；写拥堵专项另案。候选产能恢复依赖在台捕获，capture 缺失时原班如实落 partial 待料，链条不再因存储事故死亡。
+- 生产实证（扫描复活、run 95 原班重开）随换装后首个巡检周期可见，由 CEO 侧对账确认。
+
 ## [0.1.19] - 2026-12-14
 
 access_stop 无意图单重排死锁根治批（CEO msg_b68dda360b6f 派修急件）+ v0.1.18 后在产批次归并记账。
