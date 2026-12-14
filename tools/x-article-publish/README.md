@@ -36,11 +36,36 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 outcome(oEmbed rich+img 计数)。发布后不做公开逐字回读——编辑器只读核对是正文完整性最高证据
 （CTO 裁决 msg_076c8cacdd29），oEmbed type=rich+author 正确即公开判据终态。
 
+## 封面核验规矩（B-014，2026-12-14 起强制执行）
+
+事故：外挂大合集装版 verify 报 cover_ok=true，发布后文章在网无封面——前端编辑器
+「移除照片」按钮只证明客户端本地选中过图片，服务端保存失败时它照样存在。
+规矩两条，都在 publish-article.mjs 里硬执行（cover-verify.mjs）：
+
+1. 装期：cover_ok 只认服务端持久化证据。装稿完成后整页 reload 编辑器再读 state，
+   reload 抹掉全部前端本地态，还能看到的封面只可能来自服务端草稿。读不到 =
+   cover_not_persisted_server_side，整篇放弃、非零退出，绝不带病发布。
+2. 发布后：必须实读在网文章页首图——twitterArticleReadView 内
+   pbs.twimg.com/media/ 图片出现在 twitter-article-title 之前即封面在网。
+   读不到封面（missing_live）或页面核验不了（unverifiable）：台账照写保幂等闸、
+   钩帖停发、退出码 7 交人工走「编辑文章」补封面（URL 不变，12-14 实证通道）。
+   绝不许拿真稿实跑去试故障路径——故障场景用 harness-cover/ 离线仿真验证。
+
 ## 验收 harness（harness10.mjs）
 
 连续 10 篇测试草稿全自动发布零人工：发布+oEmbed rich+删除清理全绿才算通过。
 任何「发布成功但 oEmbed 失败」或「删稿失败」立即中止剩余篇目（硬止损）。
 证据逐篇落账 harness-runs/。
+
+## 封面故障离线仿真（harness-cover/）
+
+B-014 验收专用，全程零真实 X 请求：node 模块加载钩子把 cdp9368.mjs 换成
+前端/服务端双状态机的 mock（服务端保存失败时前端按钮照样在，复刻事故机制），
+curl/oEmbed 走 child_process shim。三个场景：
+persist_fail（服务端封面保存失败 → 必须 verify 阶段非零退出、且绝不发布）、
+persist_ok（持久化成功 → 发布+在网实读+清理全链 exit 0）、
+live_drop（草稿有封面但发布出去掉了 → 发布后实读必须抓住、非零退出）。
+跑法：`node harness-cover/run.mjs`，证据落 harness-cover/evidence/。
 
 ## 壳层适配清单（非引擎改动，实操证据驱动）
 

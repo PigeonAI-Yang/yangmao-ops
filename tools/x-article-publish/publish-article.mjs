@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseNote } from "./md.js";
 import { xEngine } from "./engine.js";
 import { evaluate, listTabs, send } from "./cdp9368.mjs";
+import { editorServerReadback, readLiveCover } from "./cover-verify.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -240,11 +241,15 @@ const draftId = draftUrl.match(/edit\/(\d+)/)[1];
 
 // 壳层适配：后台标签 setTimeout 被 Chrome 节流会吞粘贴事件（实例2实证 text 粘贴丢失，
 // 引擎 paste 依赖 150ms 定时器）。装稿全程把载具标签激活到前台，发布完成后不刻意切回。
-try { await send(tabId, "Page.bringToFront", {}); } catch {}
 // 壳层适配2：X 改版后文章编辑器路由在不可见/无焦点标签里永不挂载（实证 12-09：
 // visibilityState=hidden 时 composer 零挂载、无任何 xhr/异常；focus 模拟开启后 10 秒水合）。
 // Edge 窗口被遮挡时 bringToFront 无效，必须用 CDP 焦点模拟让页面自认为可见。
-try { await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch {}
+// B-014：reload 后焦点模拟不保证存活，抽成函数供封面持久化回读在每次 reload 后重补。
+const reactivateTab = async () => {
+  try { await send(tabId, "Page.bringToFront", {}); } catch {}
+  try { await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch {}
+};
+await reactivateTab();
 // ═══ 步骤 2：水合（composer 缺失则 reload 一次，以一次为限）═══
 await sleep(3000);
 let hydrated = await evaluate(tabId, `!!document.querySelector('[data-testid="composer"]')`);
@@ -263,6 +268,9 @@ if (!st || !st.composer || !st.draftOk) fail("load", "editor_not_ready", { draft
 if (!REUSE && st.textBlocks > 0) fail("load", "draft_not_empty", { draftUrl, blocks: st.textBlocks });
 const startImgs = st.imgs;
 const cover = parsed.coverRef && loadImage(parsed.coverRef);
+// B-014 顺带堵死同源静默降级：稿件声明了封面但文件读不出来时，旧链静默按无封面发，
+// verify 因 !cover 恒报 cover_ok=true——这也是误报。声明了封面就必须装得上。
+if (parsed.coverRef && !cover) fail("load", `cover_file_unreadable:${parsed.coverRef}`, { draftUrl });
 if (!REUSE) {
 log(`标题：${parsed.title}`);
 if (parsed.title) await exec(tabId, "setTitle", parsed.title);
@@ -322,6 +330,25 @@ step("load", { draftId, segments: parsed.segments.length });
   step("load", { draftId, reused: true, skipped: true });
 }
 
+// ═══ 步骤 3.5：封面服务端持久化回读（B-014 修复核心）═══
+// 旧链的 cover 判据只看前端 React state（「移除照片」按钮存在即当真），而事故实证
+// 前端按钮在服务端保存失败时照样存在——按钮只证明客户端本地选中过图片。
+// 修复：装稿完成后整页 reload 编辑器再读。reload 抹掉一切前端本地态，
+// 还能看到的封面只可能来自服务端草稿持久化。读不到封面=保存失败，整篇放弃，
+// 绝不允许带着这个误报走进发布。每次 reload 后重补前台激活/焦点模拟，
+// 隔 6 秒重试一次是为宽容服务端自动保存的落地延迟，不是绕判据。
+let serverReadback = null;
+if (cover) {
+  serverReadback = await editorServerReadback({ tabId, evaluateFn: evaluate, execFn: exec, reactivateFn: reactivateTab, expectCover: true });
+  step("cover_server_readback", { ok: serverReadback.ok, tries: serverReadback.tries });
+  if (!serverReadback.ok) {
+    const rb = serverReadback.tries[serverReadback.tries.length - 1] || {};
+    fail("verify", `cover_not_persisted_server_side: 编辑器整页 reload 回读 ${serverReadback.tries.length} 次服务端草稿均无封面（hydrated=${rb.hydrated}）——封面从未保存到服务端，前端「移除照片」按钮是本地假象`, { draftUrl, readback_tries: serverReadback.tries });
+  }
+  st = serverReadback.state;
+  log(`封面服务端持久化 ✓（reload 回读 ${serverReadback.tries.length} 次命中）`);
+}
+
 // ═══ 步骤 4：逐字核对（失败即放弃整篇）═══
 const texts = await evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify("texts")}, null)`);
 const actual = texts.map(b => (b.text || "").replace(/​/g, "").trim()).filter(Boolean);
@@ -341,7 +368,9 @@ for (const exp of expected) {
   }
 }
 st = await exec(tabId, "state");
-const verify = { expected: expected.length, actual: actual.length, missing: missing.length, mismatched: mismatched.length, title_ok: st.title === parsed.title, cover_ok: !cover || st.hasCover, observed_imgs: st.imgs, expected_inline: parsed.segments.filter(s => s.type === "image").length };
+// B-014：cover_ok 只认步骤 3.5 的服务端 reload 回读证据，绝不回退到前端 st.hasCover——
+// 那一行就是事故误报本体。带封面的稿子走到这里 serverReadback 必已成立（否则上面已 fail）。
+const verify = { expected: expected.length, actual: actual.length, missing: missing.length, mismatched: mismatched.length, title_ok: st.title === parsed.title, cover_ok: cover ? !!(serverReadback && serverReadback.ok && serverReadback.state && serverReadback.state.hasCover) : true, cover_evidence: cover ? "server_reload_readback" : "no_cover", observed_imgs: st.imgs, expected_inline: parsed.segments.filter(s => s.type === "image").length };
 step("verify", verify);
 if (missing.length || !verify.title_ok || !verify.cover_ok) {
   fail("verify", `missing=${missing.length} mismatched=${mismatched.length} title_ok=${verify.title_ok} cover_ok=${verify.cover_ok}`, { draftUrl, sample_missing: missing.slice(0, 3) });
@@ -393,13 +422,36 @@ for (let a = 0; a < 4 && !(oe && oe.ok); a++) { oe = oembed(postUrl); if (!oe.ok
 step("oembed", oe);
 if (!oe.ok || oe.type !== "rich") fail("oembed", `oembed_not_resolvable:${JSON.stringify(oe)}`, { postUrl });
 
+// ═══ 步骤 5.5：发布后封面在网实读核验（B-014 新规矩）═══
+// 规矩：发布后封面核验必须实读在网页面首图，不采信装期前端编辑器态。
+// 判据来自 2026-12-14 修复后文章的在网 DOM 实读：twitterArticleReadView 内
+// pbs.twimg.com/media/ 图片出现在 twitter-article-title 之前即封面在网；
+// 正文内嵌图全在标题之后，干扰不进来。三种结局分两档定罪：
+//   coverBeforeTitle=false 且 readView 已渲染 → missing_live，封面确实不在网（缺陷）；
+//   readView 一直读不到 → unverifiable，核验本身没完成，同样不许当成功。
+// 两档都不让生产链按成功收官：台账照写（保住发前幂等闸，防重跑双发），
+// 钩帖停发（不给缺陷文章引流），退出码 7 交人工走「编辑文章」补封面通道。
+let liveCover = null;
+let coverDefect = null;
+if (cover) {
+  liveCover = await readLiveCover(evaluate, tabId);
+  step("live_cover", liveCover);
+  if (!liveCover.confirmed) {
+    coverDefect = liveCover.readView ? "missing_live" : "unverifiable";
+    log(`封面在网实读未通过（${coverDefect}）：readView=${!!liveCover.readView} coverBeforeTitle=${!!liveCover.coverBeforeTitle} mediaCount=${liveCover.mediaCount ?? "n/a"}——文章已发出但封面核验不成立，需人工走编辑文章通道补封面`);
+  } else {
+    log(`封面在网实读 ✓ ${liveCover.coverUrl}`);
+  }
+}
+
 // ═══ 串帖：长文发布后自动配发 quote 引流钩帖（站主 12-14 令启用）═══
 // 钩帖文案默认取 note.md 同目录 quote-copy.txt，--quote-copy <path> 可覆盖，
-// --no-quote 整段关闭。钩帖发不发不影响长文已成立的落账与退出码：
-// 长文成功恒 exit 0，钩帖成败只进证据与标准输出。quote-post.mjs 自带发前
+// --no-quote 整段关闭。钩帖成败不反向影响长文已成立的落账；但 B-014 起
+// 封面在网核验未通过时钩帖整段暂停（不给缺陷文章引流）。quote-post.mjs 自带发前
 // 幂等闸（主页已有同文案钩帖直接返回既有链接），重复出库不会双发。
 const runQuote = async (articleUrl) => {
   if (args.includes("--no-quote")) { log("串帖：--no-quote 明示关闭，跳过"); return { ran: false, disabled: true }; }
+  if (coverDefect) { log(`串帖：封面核验未通过（${coverDefect}），暂停配发钩帖——先修封面再引流`); return { ran: false, held_for_cover_defect: coverDefect }; }
   const qPath = opt("--quote-copy", null) ? resolve(opt("--quote-copy")) : join(dirname(mdPath), "quote-copy.txt");
   if (!existsSync(qPath)) { log(`串帖：未找到钩帖文案 ${qPath}，跳过`); return { ran: false, missing_copy: qPath }; }
   log(`串帖：配发钩帖，文案 ${qPath}`);
@@ -426,13 +478,17 @@ if (MODE === "production") {
       draft_id: draftId, due_at: nowIso, editor: draftUrl,
       editor_readback: { draft_id: draftId, cover_ok: verify.cover_ok, title_ok: verify.title_ok,
         matched_blocks: `${verify.expected - verify.missing}/${verify.expected}`,
-        observed_imgs: verify.observed_imgs, expected_inline: verify.expected_inline },
+        observed_imgs: verify.observed_imgs, expected_inline: verify.expected_inline,
+        cover_evidence: verify.cover_evidence, server_readback_tries: serverReadback ? serverReadback.tries.length : 0 },
     };
     const outcome = {
       account: "@ymtuanlive", fingerprint: opt("--digest", ""), observed_at: nowIso,
       post_id: postId, published_at: nowIso, revision: +opt("--rev", 1),
       source: "x-article-publish-shell", state: "public_oembed_rich", url: postUrl,
-      public_media: { html_imgs: oe.html_imgs, expected_inline_count: verify.expected_inline, cover: verify.cover_ok ? "loaded_in_editor" : "missing", oembed_type: oe.type },
+      public_media: { html_imgs: oe.html_imgs, expected_inline_count: verify.expected_inline,
+        cover: !cover ? "none" : liveCover && liveCover.confirmed ? "live_verified" : coverDefect || "unverifiable",
+        cover_url_live: liveCover && liveCover.coverUrl || null,
+        cover_evidence: cover ? "live_page_dom_read" : "no_cover", oembed_type: oe.type },
       quote: quoteResult && quoteResult.ran ? { quote_url: quoteResult.quoteUrl, exit: quoteResult.exit, dedup: !!quoteResult.preflight_dedup } : { skipped: true, reason: quoteResult && quoteResult.missing_copy ? "copy_missing" : "disabled" },
     };
     wf("ledger-payload.json", JSON.stringify(payload, null, 1));
@@ -449,6 +505,15 @@ if (MODE === "production") {
       finish({ ok: true, postId, postUrl, verify, ledger: "write_failed" });
       process.exit(3);
     }
+  }
+  // B-014：封面在网核验不成立时绝不能按成功收官。台账已落（幂等闸保住，重跑不会双发），
+  // 退出码 7 把「文章在网但封面缺失/未证实」这个事实显式交给人工：
+  // 处置路径 = X 编辑器「编辑文章」补封面重新发布（URL 不变，12-14 实证），不是重跑本链。
+  if (coverDefect) {
+    log(`PUBLISHED WITH COVER DEFECT ${postUrl} defect=${coverDefect} — 人工补封面通道：编辑文章 → 换封面 → 重新发布`);
+    finish({ ok: false, postId, postUrl, verify, live_cover: liveCover, cover_defect: coverDefect, quote: quoteResult, ledger: ledgerFact ? "written" : "no_fact" });
+    console.log(`PUBLISHED COVER-DEFECT ${postUrl}`);
+    process.exit(7);
   }
   finish({ ok: true, postId, postUrl, verify, quote: quoteResult });
   console.log(`PUBLISHED ${postUrl}${quoteResult && quoteResult.quoteUrl ? " QUOTED " + quoteResult.quoteUrl : ""}`);
@@ -495,7 +560,9 @@ if (quoteResult && quoteResult.quoteUrl && !quoteResult.preflight_dedup) {
 }
 const articleCleanup = await deleteOne(postUrl, "article");
 step("cleanup", { deleted: true, oembed_after: articleCleanup.gone, verified_gone: articleCleanup.verified });
-const allClean = articleCleanup.verified && (!quoteCleanup || quoteCleanup.verified);
-finish({ ok: allClean, postId, postUrl, verify, cleanup_verified: articleCleanup.verified, quote_cleanup: quoteCleanup });
-console.log(allClean ? `PUBLISH+CLEANUP OK ${postUrl}` : `CLEANUP UNVERIFIED ${postUrl}`);
+// B-014：harness 同样执行封面在网实读规矩——封面核验不成立时整链判失败，
+// 不许靠「反正删掉了」把缺陷洗绿。
+const allClean = articleCleanup.verified && (!quoteCleanup || quoteCleanup.verified) && !coverDefect;
+finish({ ok: allClean, postId, postUrl, verify, live_cover: liveCover, cover_defect: coverDefect, cleanup_verified: articleCleanup.verified, quote_cleanup: quoteCleanup });
+console.log(allClean ? `PUBLISH+CLEANUP OK ${postUrl}` : coverDefect ? `COVER DEFECT ${coverDefect} ${postUrl}` : `CLEANUP UNVERIFIED ${postUrl}`);
 process.exit(allClean ? 0 : 1);
