@@ -3,13 +3,15 @@
 // 核心引擎逐字节照抄 yangmaofabu lib/engine.js + lib/md.js（engine 含两处已授权最小修补），
 // 流程形状照抄 article.mjs/runner-v2 的调用方式。
 // 用法: node publish-article.mjs <note.md> [--tab <id前缀>] [--mode production|harness] [--label <标签>]
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname, join, basename, extname, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { parseNote } from "./md.js";
 import { xEngine } from "./engine.js";
 import { evaluate, listTabs, send } from "./cdp9368.mjs";
 
+const HERE = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const mdPath = args[0] ? resolve(args[0]) : null;
 if (!mdPath) { console.error("用法: node publish-article.mjs <note.md> [--tab <id>] [--mode production|harness]"); process.exit(2); }
@@ -391,8 +393,30 @@ for (let a = 0; a < 4 && !(oe && oe.ok); a++) { oe = oembed(postUrl); if (!oe.ok
 step("oembed", oe);
 if (!oe.ok || oe.type !== "rich") fail("oembed", `oembed_not_resolvable:${JSON.stringify(oe)}`, { postUrl });
 
+// ═══ 串帖：长文发布后自动配发 quote 引流钩帖（站主 12-14 令启用）═══
+// 钩帖文案默认取 note.md 同目录 quote-copy.txt，--quote-copy <path> 可覆盖，
+// --no-quote 整段关闭。钩帖发不发不影响长文已成立的落账与退出码：
+// 长文成功恒 exit 0，钩帖成败只进证据与标准输出。quote-post.mjs 自带发前
+// 幂等闸（主页已有同文案钩帖直接返回既有链接），重复出库不会双发。
+const runQuote = async (articleUrl) => {
+  if (args.includes("--no-quote")) { log("串帖：--no-quote 明示关闭，跳过"); return { ran: false, disabled: true }; }
+  const qPath = opt("--quote-copy", null) ? resolve(opt("--quote-copy")) : join(dirname(mdPath), "quote-copy.txt");
+  if (!existsSync(qPath)) { log(`串帖：未找到钩帖文案 ${qPath}，跳过`); return { ran: false, missing_copy: qPath }; }
+  log(`串帖：配发钩帖，文案 ${qPath}`);
+  const r = spawnSync(process.execPath, [join(HERE, "quote-post.mjs"), "--url", articleUrl, "--text", qPath], { encoding: "utf8", timeout: 420000 });
+  const out = `${r.stdout || ""}\n${r.stderr || ""}`;
+  const m = out.match(/(?:QUOTE POSTED|ALREADY QUOTED) (\S+)/);
+  const quoteUrl = m ? m[1] : null;
+  const result = { ran: true, exit: r.status, error: r.error ? String(r.error).slice(0, 120) : null, quoteUrl, tail: out.trim().split("\n").slice(-6).join(" | ").slice(0, 500) };
+  step("quote", result);
+  if (quoteUrl) log(`串帖：钩帖在网 ${quoteUrl}${r.status === 0 && /ALREADY QUOTED/.test(out) ? "（幂等闸命中既有帖）" : ""}`);
+  else log(`串帖：钩帖未确认发出（exit=${r.status}${r.error ? " " + r.error : ""}）——长文不受影响，钩帖可单独补跑 quote-post.mjs`);
+  return result;
+};
+
 // 生产模式到此收官（真稿留在网上）；harness 模式进入删除清理
 if (MODE === "production") {
+  const quoteResult = await runQuote(postUrl);
   const ledgerFact = opt("--fact", null);
   if (ledgerFact) {
     const { writeFileSync: wf } = await import("node:fs");
@@ -409,6 +433,7 @@ if (MODE === "production") {
       post_id: postId, published_at: nowIso, revision: +opt("--rev", 1),
       source: "x-article-publish-shell", state: "public_oembed_rich", url: postUrl,
       public_media: { html_imgs: oe.html_imgs, expected_inline_count: verify.expected_inline, cover: verify.cover_ok ? "loaded_in_editor" : "missing", oembed_type: oe.type },
+      quote: quoteResult && quoteResult.ran ? { quote_url: quoteResult.quoteUrl, exit: quoteResult.exit, dedup: !!quoteResult.preflight_dedup } : { skipped: true, reason: quoteResult && quoteResult.missing_copy ? "copy_missing" : "disabled" },
     };
     wf("ledger-payload.json", JSON.stringify(payload, null, 1));
     wf("ledger-outcome.json", JSON.stringify(outcome, null, 1));
@@ -425,40 +450,52 @@ if (MODE === "production") {
       process.exit(3);
     }
   }
-  finish({ ok: true, postId, postUrl, verify });
-  console.log(`PUBLISHED ${postUrl}`);
+  finish({ ok: true, postId, postUrl, verify, quote: quoteResult });
+  console.log(`PUBLISHED ${postUrl}${quoteResult && quoteResult.quoteUrl ? " QUOTED " + quoteResult.quoteUrl : ""}`);
   process.exit(0);
 }
 
-// ═══ harness 专属：删除清理 ═══
-const menu = await evaluate(tabId, `(() => {
+// ═══ harness 专属：先串帖再删除清理（长文+钩帖双双核验后双双删除）═══
+const quoteResult = await runQuote(postUrl);
+const deleteOne = async (url, label) => {
+  await evaluate(tabId, `location.href=${JSON.stringify(url)}`);
+  await sleep(5000);
+  const menu = await evaluate(tabId, `(() => {
   const b = document.querySelector('[data-testid=caret]') || [...document.querySelectorAll('[role=button]')].find(b => /更多|more/i.test(b.getAttribute('aria-label') || ''));
   if (!b) return { clicked: false };
   b.click();
   return { clicked: true };
 })()`);
-if (!menu.clicked) fail("cleanup", "caret_not_found", { postUrl });
-await sleep(1200);
-const del = await evaluate(tabId, `(() => {
+  if (!menu.clicked) fail("cleanup", `${label}_caret_not_found`, { postUrl });
+  await sleep(1200);
+  const del = await evaluate(tabId, `(() => {
   const item = [...document.querySelectorAll('[role=menuitem],button')].find(b => /删除|delete/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
   if (!item) return { clicked: false };
   item.click();
   return { clicked: true };
 })()`);
-if (!del.clicked) fail("cleanup", "delete_menuitem_not_found", { postUrl });
-await sleep(1500);
-const fin = await evaluate(tabId, `(() => {
+  if (!del.clicked) fail("cleanup", `${label}_delete_menuitem_not_found`, { postUrl });
+  await sleep(1500);
+  const fin = await evaluate(tabId, `(() => {
   const b = document.querySelector('[data-testid=confirmationSheetConfirm]');
   if (!b) return { clicked: false };
   b.click();
   return { clicked: true };
 })()`);
-if (!fin.clicked) fail("cleanup", "confirm_sheet_missing", { postUrl });
-await sleep(3000);
-// 回验：oEmbed 应 404
-const gone = oembed(postUrl);
-const cleaned = gone.ok === false && gone.http === 404;
-step("cleanup", { deleted: true, oembed_after: gone, verified_gone: cleaned });
-finish({ ok: cleaned, postId, postUrl, verify, cleanup_verified: cleaned });
-console.log(cleaned ? `PUBLISH+CLEANUP OK ${postUrl}` : `CLEANUP UNVERIFIED ${postUrl}`);
-process.exit(cleaned ? 0 : 1);
+  if (!fin.clicked) fail("cleanup", `${label}_confirm_sheet_missing`, { postUrl });
+  await sleep(3000);
+  const gone = oembed(url);
+  return { url, gone, verified: gone.ok === false && gone.http === 404 };
+};
+// 先删钩帖再删长文（钩帖删了引用卡自然消失，顺序反过来长文先没时钩帖变残文更难看）
+let quoteCleanup = null;
+if (quoteResult && quoteResult.quoteUrl && !quoteResult.preflight_dedup) {
+  quoteCleanup = await deleteOne(quoteResult.quoteUrl, "quote");
+  step("quote_cleanup", quoteCleanup);
+}
+const articleCleanup = await deleteOne(postUrl, "article");
+step("cleanup", { deleted: true, oembed_after: articleCleanup.gone, verified_gone: articleCleanup.verified });
+const allClean = articleCleanup.verified && (!quoteCleanup || quoteCleanup.verified);
+finish({ ok: allClean, postId, postUrl, verify, cleanup_verified: articleCleanup.verified, quote_cleanup: quoteCleanup });
+console.log(allClean ? `PUBLISH+CLEANUP OK ${postUrl}` : `CLEANUP UNVERIFIED ${postUrl}`);
+process.exit(allClean ? 0 : 1);
