@@ -24,6 +24,23 @@ fn db(e:rusqlite::Error)->ApiError { anyhow::Error::from(e).into() }
 #[derive(PartialEq,Clone,Copy)]
 enum MediaShape{PureText,SingleV1,OrderedV2}
 
+// 终态幂等豁免的存执核验(item 297 实证 266-268,站长退回意见 12-14 收窄):
+// 豁免只在四条同时成立时生效——原单已是 confirmed 终态、该确认确实出自
+// read_scan_verify 扫描确认路径、已存回执的 permalink 是有效同链接、
+// 已存回执带发布时刻。意图逐字一致性由调用点在每日意图闸内另行核验,
+// 这个函数只认存执事实本身,不满足任何一条即不豁免、走原终态拒绝。
+// 手工对账、重放确认、其他落账路径的 confirmed 不在豁免范围——那个
+// 结局只能照常待核,不能借豁免误放重复 finish。
+fn scan_preconfirmed_evidence(state:&str,daily_finish:bool,receipt_stored:Option<&str>)->bool{
+    if !daily_finish||state!="confirmed"{return false;}
+    let Some(stored)=receipt_stored.and_then(|s|serde_json::from_str::<Value>(s).ok())else{return false;};
+    if stored["settled_by"].as_str()!=Some("read_scan_verify"){return false;}
+    let url=stored["permalink"].as_str().unwrap_or("");
+    if !status_url(url){return false;}
+    let published=stored["published_at"].as_str().unwrap_or("");
+    !published.is_empty()&&time(published).is_ok()
+}
+
 fn media_shape(p:&Value)->MediaShape{
     if p["schema"].as_str()==Some(crate::article_delivery::SHORT_MEDIA_SCHEMA)
         && p["images"].is_array(){return MediaShape::OrderedV2}
@@ -1113,7 +1130,14 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             cap_receipt_diagnostics(&mut r_trimmed);
             let r=&r_trimmed;
             if r.to_string().len()>RECEIPT_CAP{return Err(no("回执超出存档上限"))}
-            if !matches!(state.as_str(),"preparing"|"unknown"){return Err(no("已有终态"))}
+            // 终态幂等豁免（item 297 实证 266-268）：每日只读对账领取后，
+            // 同一原帖的独立 read_scan_verify 可以先于回读落账 confirmed。
+            // 那个 confirmed 是系统合法确认路径，不是冲突——回读交回时不再
+            // 拒绝,而是沿用原确认只结算自己的回采单,绝不覆写原发布回执。
+            // 意图不符(异意图确认/核销/人工改判)照旧走已有终态拒绝,
+            // 由每日只读租约和意图精确匹配两道闸独立守住。
+            let scan_preconfirmed = scan_preconfirmed_evidence(&state,daily_finish.is_some(),receipt_stored.as_deref());
+            if !scan_preconfirmed && !matches!(state.as_str(),"preparing"|"unknown"){return Err(no("已有终态"))}
             // 迁移单只结它自己:回读链接必须与原已存 receipt 里的 permalink 一致,
             // 不能用同账号的其他 URL 代替。publish 单不受此限——它的链接首次在对账
             // 时由办理人明确指定,本处核验作者与正文。
@@ -1121,7 +1145,11 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 .and_then(|s|serde_json::from_str::<Value>(s).ok())
                 .and_then(|r0|r0["permalink"].as_str().map(str::to_owned));
             let auto=if let Some((key,wanted,_))=daily_finish{
-                if state!="unknown"||purpose!="publish"||intent.as_deref()!=Some(wanted.as_str())
+                // 预确认豁免只认「同一原帖、同一意图、publish 单」三件事:
+                // 异意图(意图时间不符)、非发布目的或结局形状异常照旧拒绝。
+                // 每日回读交回的 confirmed 仍须过下方 permalink/时间/归属/正文
+                // 与库内已确认回执逐字一致的全部核验——核验不过拒绝,绝不误判。
+                if !(state=="unknown"||scan_preconfirmed)||purpose!="publish"||intent.as_deref()!=Some(wanted.as_str())
                     || !matches!(result,"confirmed"|"unknown"|"access_stop") {
                     return Err(no("每日回读不能改变原发布意图"))
                 }
@@ -1135,6 +1163,18 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                             AND json_extract(receipt,'$.permalink')=?2)",params![id,url],|r|r.get::<_,bool>(0)).map_err(db)? {
                         return Err(no("原帖链接、时间或归属与该发布意图不符"))
                     }
+                    if scan_preconfirmed{
+                        let stored=receipt_stored.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok());
+                        // 回读确认必须与扫描确认逐字同一链接、同一发布时刻——
+                        // 证据链闭环在扫描确认上,任何偏差按误读拒绝,绝不豁免放行。
+                        let same_link=stored.as_ref().and_then(|v|v["permalink"].as_str())==Some(url);
+                        let scan_published=stored.as_ref().and_then(|v|v["published_at"].as_str())
+                            .and_then(|p|time(p).ok());
+                        let same_moment=scan_published.is_some_and(|t|t==published);
+                        if !same_link||!same_moment{
+                            return Err(no("回读与扫描确认的链接或发布时刻不符"))
+                        }
+                    }
                 }
                 Some(key)
             }else{None};
@@ -1145,7 +1185,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 // 迁移单(intent 已存、permalink 已记)只允许走到只读对账落账,
                 // 且回读链接必须是原已存的那条,不能用同账号其他 URL 代替;
                 // claim/intent 对它依旧封闭,不领取、不重开。
-                "confirmed" if intent.is_some() && (purpose=="publish"||purpose=="migration_short") &&
+                "confirmed" if !scan_preconfirmed && intent.is_some() && (purpose=="publish"||purpose=="migration_short") &&
                     (purpose!="migration_short" || stored_permalink.as_deref()==r["permalink"].as_str()) &&
                     r["body"]==p["body"] && r["account"]==ACCOUNT &&
                     (match media_shape(&p){
@@ -1207,7 +1247,12 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                             WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
                             params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
                     }
-                }, "unknown" if intent.is_some()=>{},
+                },
+                // 预确认豁免下的 confirmed 落账:形状、归属、链接、时刻的核验全部
+                // 已在上方每日意图闸内完成(与扫描确认逐字一致),落回执与改原单
+                // 两步本身就被豁免跳过。这里只要吸收合法通路,绝不进 catch-all 拒绝。
+                "confirmed" if scan_preconfirmed =>{},
+                "unknown" if intent.is_some()=>{},
                 "prepared" if purpose=="prepare_only" && intent.is_none()=>{},
                 "access_stop"=>{
                     let reason=field(r,"reason")?;
@@ -1242,7 +1287,10 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 _=>return Err(no("回执与已存意图或原稿不符"))
             }
             let stored=if result=="access_stop" && intent.is_some(){"unknown"}else{result};
-            if auto.is_none()||stored=="confirmed" {
+            // 预确认豁免下原发布单已是合法终态:回执与状态一个字都不动,
+            // 授权闭合 UPDATE 有 state='extension_dispatch' 守卫天然幂等。
+            // 每日对账的结局只落在 x_post_metrics_jobs 自己的回采单上。
+            if !scan_preconfirmed&&(auto.is_none()||stored=="confirmed") {
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
             }
             // unknown 闭环(item 275, 站长 12-12 亲裁):有提交意图但结局未决的发布单,
@@ -1426,6 +1474,7 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
 mod tests {
     use super::{ordered_session_ids, ordered_upload_evidence};
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
+    use super::scan_preconfirmed_evidence;
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -1656,5 +1705,34 @@ mod tests {
         cap_receipt_diagnostics(&mut r);
         assert_eq!(r.to_string(), before);
         assert!(r["trace_trimmed_middle"].is_null());
+    }
+
+
+    #[test]
+    fn scan_preconfirmed_exemption_requires_scan_evidence() {
+        let scan=json!({"settled_by":"read_scan_verify",
+            "permalink":"https://x.com/ymtuanlive/status/2132256902713315577",
+            "published_at":"2026-12-13T23:30:35.000Z"}).to_string();
+        assert!(scan_preconfirmed_evidence("confirmed",true,Some(&scan)));
+        // 非 confirmed 终态一律不豁免
+        for state in ["preparing","unknown","not_submitted","published_deleted",
+            "published_unverified_delete_failed","failed","access_stop"] {
+            assert!(!scan_preconfirmed_evidence(state,true,Some(&scan)),"{state} 不得豁免");
+        }
+        assert!(!scan_preconfirmed_evidence("confirmed",false,Some(&scan)),"非每日单不豁免");
+        // 确认来源不是扫描的不豁免:手工对账、原 finish 落账都不在豁免范围
+        for by in ["manual_reconcile","first_finish","",""] {
+            let other=json!({"settled_by":by,"permalink":"https://x.com/ymtuanlive/status/2132256902713315577",
+                "published_at":"2026-12-13T23:30:35.000Z"}).to_string();
+            assert!(!scan_preconfirmed_evidence("confirmed",true,Some(&other)),"{by} 来源不豁免");
+        }
+        // 无有效同链接或无发布时刻的不豁免
+        let bad_url=json!({"settled_by":"read_scan_verify","permalink":"https://x.com/other/status/2132256902713315577",
+            "published_at":"2026-12-13T23:30:35.000Z"}).to_string();
+        assert!(!scan_preconfirmed_evidence("confirmed",true,Some(&bad_url)));
+        let no_time=json!({"settled_by":"read_scan_verify","permalink":"https://x.com/ymtuanlive/status/2132256902713315577"}).to_string();
+        assert!(!scan_preconfirmed_evidence("confirmed",true,Some(&no_time)));
+        assert!(!scan_preconfirmed_evidence("confirmed",true,None),"无存执不豁免");
+        assert!(!scan_preconfirmed_evidence("confirmed",true,Some("not json")),"坏存执不豁免");
     }
 }

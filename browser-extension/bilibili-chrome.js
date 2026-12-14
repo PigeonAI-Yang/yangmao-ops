@@ -5,7 +5,7 @@
   const BV=/^BV[a-zA-Z0-9]{10}$/;
   const SLOTS=new Set(["scheduled-bili-evening","scheduled-bili-late"]);
   const STOP=new Set(["login","login_required","forbidden","rate_limit","challenge","verification_required","access_stop"]);
-  const IDENTITY=new Set(["creator_self_space_redirect","creator_avatar_space_link","creator_avatar_popover_space_link",
+  const IDENTITY=new Set(["creator_own_work_list_bv_match","creator_self_space_redirect","creator_avatar_space_link","creator_avatar_popover_space_link",
     "creator_avatar_popover_space_value","creator_avatar_uid_attribute",
     "creator_avatar_panel_uid_attribute","creator_runtime_uid",
     "current_account_menu_space_link"]);
