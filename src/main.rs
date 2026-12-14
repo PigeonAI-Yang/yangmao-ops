@@ -282,11 +282,19 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
 }
 
 fn daily_database(db: &Path) -> bool {
+    // 测试豁免(站长 12-14 裁定):cfg(test) 下不校验路径同一性——测试夹具库
+    // 在临时独立路径,不再依赖「库必须在 manifest state 目录」这个巧合,
+    // 也保证主仓跑 cargo test 绝不触碰在产 state/ops.sqlite3。
+    #[cfg(test)]
+    { let _ = db; return true; }
+    #[cfg(not(test))]
+    {
     fn identity(path: &Path) -> Option<PathBuf> {
         path.canonicalize().ok().or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
     }
     let daily = Path::new(env!("CARGO_MANIFEST_DIR")).join("state/ops.sqlite3");
     identity(db).zip(identity(&daily)).is_some_and(|(active, expected)| active == expected)
+    }
 }
 
 // 连接开闭频率计数：SQL 级探针的定罪钥匙（发作期连接风暴假设）。
@@ -1565,4 +1573,250 @@ async fn main() -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+// ===== 真实 finish 入口定向测试(item 297,站长退回意见 12-14 二轮)=====
+// 原测试直调 settle_short_check 绕过实际拒绝点,原发布回执不变是必然。
+// 本组测试走与生产完全相同的 apply(State,HeaderMap,Json) 入口:领用、
+// 租约、意图、每日单核验、预确认证据、终态拒绝全部沿真实代码路径。
+// 夹具库在临时独立路径(tempdir/ym-ops-test-<pid>/ops.sqlite3),
+// daily_database 在 cfg(test) 下豁免路径校验——任何人在主仓跑 cargo test
+// 都绝不触碰在产 state/ops.sqlite3,这是数据完整性底线。
+#[cfg(test)]
+mod finish_entry_tests {
+    use super::*;
+    use axum::http::header::HeaderValue;
+    use std::sync::Mutex;
+
+    static DB_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_db() -> PathBuf {
+        std::env::temp_dir().join(format!("ym-ops-test-{}", std::process::id())).join("ops.sqlite3")
+    }
+
+    fn test_app() -> Arc<App> {
+        Arc::new(App {
+            db: test_db(), assets: PathBuf::from("assets"), docs: PathBuf::from("docs"),
+            reader: PathBuf::from("reader"), port: 8774, daily: true,
+            host_control: None, task_clock: false, video_clock: false,
+            video_bili_chrome: false, video_x_live: false, video_creator_live: false,
+            growth_observer: false, relationship_legacy_baseline: false,
+            x_dispatch_fixture: false, x_short_live: false,
+            w1: morning_w1::Execution::Disabled,
+            w1_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            forum_w2_native: false,
+            round_source_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            firefox_observer: None,
+            observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        })
+    }
+
+    fn host_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8774"));
+        h
+    }
+
+    // 种子:一条 confirm 终态(或指定状态)的发布单 + 一条 reading 中的每日回采对账单。
+    // 生产语义:finish 要求 metrics_reconcile 租约与浏览器单租约是同一枚(捆绑发放),
+    // 种子照实统一;task 按 base 错开避开 (day,task,rev,purpose) 唯一索引。
+    fn seed_pair(db: &Path, base: i64, job_state: &str, scan_evidence: bool, intent: &str) {
+        let c = connection(db).unwrap();
+        c.execute("DELETE FROM browser_extension_jobs WHERE id=?1", [base]).unwrap();
+        c.execute("DELETE FROM x_post_metrics_jobs WHERE id=?1 OR post_job=?2", rusqlite::params![base + 100000, base]).unwrap();
+        let permalink = format!("https://x.com/ymtuanlive/status/213000000000000{}", base % 900 + 100);
+        let stored = if scan_evidence {
+            serde_json::json!({"settled_by":"read_scan_verify","permalink":permalink,
+                "published_at":intent,"scan":"automatic_thread"}).to_string()
+        } else {
+            serde_json::json!({"settled_by":"manual_confirm","permalink":permalink,"published_at":intent}).to_string()
+        };
+        let deadline = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let lease = format!("lease-{}", base);
+        c.execute(
+            "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,claimed_at,intent_at,lease,receipt)
+             VALUES(?1,'2026-12-14',?2,'writer',1,'publish','chrome',?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![base, base,
+                serde_json::json!({"body":"定向测试稿 body","fact":"t1","revision":1,"fingerprint":"fp","source_task":base}).to_string(),
+                job_state, deadline, deadline.clone(), deadline.clone(), intent, lease, stored]
+        ).unwrap();
+        let target = (chrono::Utc::now() + chrono::Duration::milliseconds(base % 997)).to_rfc3339();
+        c.execute(
+            "INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,claimed_at,lease)
+             VALUES(?1,?2,'','','每日回采',?3,'reading',?4,?5,?4,?4,?6)",
+            rusqlite::params![base + 100000, base,
+                serde_json::json!({"post_job":base,"daily_reconcile":{"intent":intent}}).to_string(),
+                target, (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(), lease]
+        ).unwrap();
+    }
+
+    fn finish_payload(base: i64, result: &str, receipt: Value) -> Value {
+        let lease = format!("lease-{}", base);
+        serde_json::json!({
+            "action": "finish", "id": base, "lease": lease,
+            "metrics_reconcile": {"id": base + 100000, "lease": lease},
+            "state": result, "receipt": receipt
+        })
+    }
+
+    fn scan_readback(intent: &str, base: i64) -> Value {
+        serde_json::json!({
+            "permalink": format!("https://x.com/ymtuanlive/status/213000000000000{}", base % 900 + 100),
+            "published_at": intent, "body": "定向测试稿 body", "account": "@ymtuanlive",
+            "image_count": 0
+        })
+    }
+
+    async fn apply_once(app: &Arc<App>, payload: Value) -> ApiResult<Json<Value>> {
+        extension_jobs::apply(axum::extract::State(app.clone()), host_headers(), axum::Json(payload)).await
+    }
+
+    fn err_text(out: &ApiResult<Json<Value>>) -> String {
+        match out { Err(e) => e.1.clone(), Ok(_) => String::new() }
+    }
+
+    // 主用例:扫描预确认的 finish 走真实入口 recorded=true,原发布回执
+    // 逐字节不变、状态不动、授权闭合不受影响;每日单落 received/reconciled。
+    // 修复前同一调用在「已有终态」处拒收(prefix-run-evidence.txt 留档)。
+    #[tokio::test]
+    async fn finish_entry_scan_preconfirmed_settles_without_touching_original() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let base = 9101i64;
+        let intent = chrono::Utc::now().to_rfc3339();
+        seed_pair(&app.db, base, "confirmed", true, &intent);
+        let out = apply_once(&app, finish_payload(base, "confirmed", scan_readback(&intent, base))).await;
+        assert!(out.is_ok(), "扫描预确认的 finish 必须走通实际入口,错={}", err_text(&out));
+        let v = out.map_err(|e| e.1).unwrap().0;
+        assert_eq!(v["recorded"], serde_json::json!(true));
+        let c = connection(&app.db).unwrap();
+        let (state, receipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM browser_extension_jobs WHERE id=?1", [base], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(state, "confirmed", "原发布单状态一个字不动");
+        assert!(receipt.contains("\"settled_by\":\"read_scan_verify\""), "原回执必须仍是扫描确认那份");
+        assert!(!receipt.contains("定向测试稿 body"), "回读内容绝不覆写进原回执");
+        let (mstate, mreceipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM x_post_metrics_jobs WHERE id=?1", [base + 100000], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(mstate, "received");
+        assert!(mreceipt.contains("\"outcome\":\"reconciled\""));
+        let armed: i64 = c.query_row(
+            "SELECT count(*) FROM x_post_metrics_jobs WHERE post_job=?1 AND json_type(packet,'$.daily_reconcile') IS NULL", [base], |r| r.get(0)).unwrap();
+        assert_eq!(armed, 1, "同一对账武装指标单只派一条");
+        let reconcile_of: i64 = c.query_row(
+            "SELECT json_extract(packet,'$.reconcile_of') FROM x_post_metrics_jobs WHERE post_job=?1 AND json_type(packet,'$.daily_reconcile') IS NULL",
+            [base], |r| r.get(0)).unwrap();
+        assert_eq!(reconcile_of, base + 100000);
+    }
+
+    // 修复前行为的保留证据:confirmed 但确认来源不是 read_scan_verify
+    // (手工/重放)时,豁免四条件缺一,照样走原「已有终态」拒绝路径。
+    #[tokio::test]
+    async fn finish_entry_manual_source_confirmed_still_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let base = 9201i64;
+        let intent = chrono::Utc::now().to_rfc3339();
+        seed_pair(&app.db, base, "confirmed", false, &intent);
+        let out = apply_once(&app, finish_payload(base, "confirmed", scan_readback(&intent, base))).await;
+        assert!(err_text(&out).contains("已有终态"), "非扫描来源的 confirmed 必须照旧拒绝,得到={}", err_text(&out));
+    }
+
+    // 异链接:回读与扫描确认不逐字一致必须拒绝,绝不豁免放行。
+    #[tokio::test]
+    async fn finish_entry_mismatched_link_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let base = 9301i64;
+        let intent = chrono::Utc::now().to_rfc3339();
+        seed_pair(&app.db, base, "confirmed", true, &intent);
+        let mut rb = scan_readback(&intent, base);
+        rb["permalink"] = serde_json::json!("https://x.com/ymtuanlive/status/213999999999999999");
+        let out = apply_once(&app, finish_payload(base, "confirmed", rb)).await;
+        let err = err_text(&out);
+        assert!(err.contains("不符"), "异链接必须拒绝,得到={err}");
+    }
+
+    // 异时刻:回读发布时刻与扫描确认时刻不同,拒绝。
+    #[tokio::test]
+    async fn finish_entry_mismatched_moment_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let base = 9401i64;
+        let intent = chrono::Utc::now().to_rfc3339();
+        seed_pair(&app.db, base, "confirmed", true, &intent);
+        let mut rb = scan_readback(&intent, base);
+        rb["published_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+        let out = apply_once(&app, finish_payload(base, "confirmed", rb)).await;
+        assert!(out.is_err(), "异时刻必须拒绝");
+    }
+
+    // 受限结局如实落账(266-268 实证教训):结局保留 access_stop/failed,
+    // 同一意图已被 read_scan_verify 独立核实的事实单独记录来源,绝不虚构回读成功。
+    #[tokio::test]
+    async fn finish_entry_access_stop_records_independent_confirmation_honestly() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let base = 9501i64;
+        let intent = chrono::Utc::now().to_rfc3339();
+        seed_pair(&app.db, base, "confirmed", true, &intent);
+        let rb = serde_json::json!({"reason":"rate_limit"});
+        let out = apply_once(&app, finish_payload(base, "access_stop", rb)).await;
+        assert!(out.is_ok(), "受限结局必须如实落账,错={}", err_text(&out));
+        let c = connection(&app.db).unwrap();
+        let (mstate, mreceipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM x_post_metrics_jobs WHERE id=?1", [base + 100000], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(mstate, "failed", "受限结局如实 failed,绝不虚构 reconciled");
+        let parsed: Value = serde_json::from_str(&mreceipt).unwrap();
+        assert_eq!(parsed["outcome"], serde_json::json!("access_stop"), "结局原样保留");
+        let indep = &parsed["independent_confirmation"];
+        assert_eq!(indep["source"], serde_json::json!("read_scan_verify"),
+            "同一意图的独立核实必须单独记录来源");
+        assert!(indep["permalink"].as_str().unwrap().contains("213000000000000"), "链接引自扫描确认存执");
+    }
+
+    // 终身去重撤销的实证(直测结算层,幂等语义的最小单元):
+    // 同一 reconcile key 幂等不重复派单;历史失败或其他 key 不压制新对账。
+    #[test]
+    fn settle_dedupe_scoped_to_same_reconcile() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let mut conn = connection(&app.db).unwrap();
+        let tx = conn.transaction().unwrap();
+        let base = 9701i64;
+        let at = chrono::Utc::now().to_rfc3339();
+        let url = format!("https://x.com/ymtuanlive/status/213000000000000{}", base % 900 + 100);
+        tx.execute("DELETE FROM x_post_metrics_jobs WHERE post_job=?1", [base]).unwrap();
+        // target_at 逐次错开一秒:(post_job,target_at) 唯一索引是生产结构,
+        // 两条每日对账单同一秒本来就不可能并存,错开即真实形态。
+        for (i, extra) in [100000i64, 100001].iter().enumerate() {
+            let tat = (chrono::Utc::now() + chrono::Duration::seconds(i as i64)).to_rfc3339();
+            tx.execute(
+                "INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
+                 VALUES(?1,?2,'','','每日回采',?3,'reading',?4,?4,?4)",
+                rusqlite::params![base + extra, base,
+                    serde_json::json!({"post_job":base,"daily_reconcile":{"intent":at}}).to_string(), tat]
+            ).unwrap();
+        }
+        let rb = serde_json::json!({"permalink": url, "published_at": at});
+        let count_armed = |tx: &Connection| -> i64 {
+            tx.query_row("SELECT count(*) FROM x_post_metrics_jobs WHERE post_job=?1 AND json_type(packet,'$.daily_reconcile') IS NULL",
+                [base], |r| r.get(0)).unwrap()
+        };
+        settle_one(&tx, base + 100000, base, &rb, &at);
+        assert_eq!(count_armed(&tx), 1, "首次确认武装一条指标单");
+        settle_one(&tx, base + 100000, base, &rb, &at);
+        assert_eq!(count_armed(&tx), 1, "同 reconcile 幂等不重复派单");
+        tx.execute("UPDATE x_post_metrics_jobs SET state='failed' WHERE post_job=?1 AND json_type(packet,'$.daily_reconcile') IS NULL", [base]).unwrap();
+        // 另一次对账有自己的结算时刻(生产里 target_at=结算时刻,两次对账
+        // 时刻字符串必然不同);历史失败行不占幂等名额,新对账必须照常武装。
+        let at2 = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+        settle_one(&tx, base + 100001, base, &rb, &at2);
+        assert_eq!(count_armed(&tx), 2, "历史失败单不得压制新对账的回采武装");
+        tx.rollback().unwrap();
+    }
+
+    fn settle_one(tx: &Connection, key: i64, short: i64, rb: &Value, at: &str) {
+        crate::x_post_metrics::settle_short_check(tx, key, short, "confirmed", rb, at).map_err(|e| e.1).unwrap();
+    }
 }

@@ -286,20 +286,43 @@ pub(crate) fn automatic_short_claim(tx: &Connection, short: i64, request: &Value
 pub(crate) fn settle_short_check(tx:&Connection, key:i64, short:i64, result:&str,
     readback:&Value, at:&str) -> ApiResult<()> {
     let confirmed=result=="confirmed";
-    let receipt=json!({"outcome":if confirmed {"reconciled"}else{result},
+    let mut receipt=json!({"outcome":if confirmed {"reconciled"}else{result},
         "captured_at":at,"post_job":short,"readback":readback});
+    if !confirmed {
+        // 同一意图已被 read_scan_verify 独立核实时,如实单独记录该来源;
+        // 未命中/受限的结局原样保留,绝不虚构回读成功。链接时刻引自扫描
+        // 确认存执本身,不是回读推断。
+        let stored:Option<String>=tx.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=?1 AND state='confirmed'
+            AND json_extract(receipt,'$.settled_by')='read_scan_verify'",[short],|r|r.get(0)).optional().map_err(anyhow::Error::from)?.flatten();
+        if let Some(scan)=stored.and_then(|s|serde_json::from_str::<Value>(&s).ok()){
+            receipt["independent_confirmation"]=json!({"source":"read_scan_verify",
+                "permalink":scan["permalink"],"published_at":scan["published_at"],
+                "note":"原发布单已由扫描确认路径独立落账 confirmed;每日回读未命中或受限,结局如实保留"});
+        }
+    }
     let url=readback["permalink"].as_str().filter(|_|confirmed).unwrap_or("");
     let status=parse_permalink(url,ACCOUNT).unwrap_or_default();
     tx.execute("UPDATE x_post_metrics_jobs SET state=?2,receipt=?3,finished_at=?4,lease=NULL,permalink=?5,status_id=?6
         WHERE id=?1",params![key,if confirmed{"received"}else{"failed"},receipt.to_string(),at,url,status])
         .map_err(anyhow::Error::from)?;
     if confirmed {
-        let deadline=(chrono::DateTime::parse_from_rfc3339(at).map_err(anyhow::Error::from)?
-            + chrono::Duration::hours(2)).to_rfc3339();
-        let packet=freeze_packet(&json!({"job":short,"permalink":url,"status_id":status}));
-        tx.execute("INSERT OR IGNORE INTO x_post_metrics_jobs(post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
-            VALUES(?1,?2,?3,'每日回采',?4,'queued',?5,?6,?5)",params![short,url,status,packet.to_string(),at,deadline])
-            .map_err(anyhow::Error::from)?;
+        // 指标回采授单幂等收窄到同一对账(reconcile key,站长 12-14 退回意见):
+        // 终身去重撤销——历史失败或其他时段的单绝不压制新回采;
+        // 只有本对账已武装且该单未失败/未交付中断时才不重复派单。
+        // 武装包内 reconcile_of 记每日对账单号,是同一对账幂等的唯一判据。
+        let already:i64=tx.query_row("SELECT count(*) FROM x_post_metrics_jobs
+            WHERE post_job=?1 AND json_type(packet,'$.daily_reconcile') IS NULL
+              AND json_extract(packet,'$.reconcile_of')=?2 AND state<>'failed' AND state<>'undelivered'",
+            params![short,key],|r|r.get(0)).map_err(anyhow::Error::from)?;
+        if already==0 {
+            let deadline=(chrono::DateTime::parse_from_rfc3339(at).map_err(anyhow::Error::from)?
+                + chrono::Duration::hours(2)).to_rfc3339();
+            let mut packet=freeze_packet(&json!({"job":short,"permalink":url,"status_id":status}));
+            packet["reconcile_of"]=json!(key);
+            tx.execute("INSERT OR IGNORE INTO x_post_metrics_jobs(post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
+                VALUES(?1,?2,?3,'每日回采',?4,'queued',?5,?6,?5)",params![short,url,status,packet.to_string(),at,deadline])
+                .map_err(anyhow::Error::from)?;
+        }
     }
     Ok(())
 }
@@ -632,6 +655,19 @@ fn settle_expired(tx: &Connection, at: &str) -> ApiResult<()> {
            AND receipt IS NULL AND julianday(deadline)<=julianday(?1)",
         [at],
     ).map_err(|e| anyhow::Error::from(e))?;
+    // claimed 掉线回收(站长 12-14 裁定,item 269 实证):claimed 表示执行端
+    // 刚领走还没开始读,正常秒级推进到 reading;超 15 分钟仍停在 claimed
+    // 即执行端已死,转 undelivered 释放单飞串行位——269 死单占坑两小时
+    // 阻塞 270 的教训。reading 与其它状态一个字不动:reading 是执行端
+    // 明确在推进,慢读保护窗仍由 deadline 单独守。
+    tx.execute(
+        "UPDATE x_post_metrics_jobs SET state='undelivered',
+          receipt=json_object('at',?1,'outcome','undelivered','reason','claimed_dropout_reclaimed'),
+          lease=NULL
+         WHERE state='claimed' AND receipt IS NULL AND claimed_at IS NOT NULL
+           AND julianday(claimed_at)<=julianday(?1,'-15 minutes')",
+        [at],
+    ).map_err(|e| anyhow::Error::from(e))?;
     Ok(())
 }
 
@@ -717,6 +753,58 @@ fn daily_once_per_publish_intent_and_beijing_day() {
 
 #[cfg(test)]
 #[test]
+fn daily_settlement_after_scan_preconfirmation() {
+    // item 297 实证 266-268:read_scan_verify 先把原单落 confirmed 之后,
+    // 每日 finish 交回 confirmed 读数——结算只吃回读证据、结 received,
+    // 原发布回执一行不动(settle_short_check 本来就不写 browser_extension_jobs,
+    // 覆写豁免在 extension_jobs finish 处理器内由 scan_preconfirmed 守)。
+    // 同一 confirmed 的指标授单 INSERT OR IGNORE 幂等,不重复派采集。
+    let c=Connection::open_in_memory().unwrap();
+    crate::browser_work::schema(&c).unwrap();
+    c.execute_batch("CREATE TABLE browser_extension_jobs(id INTEGER,purpose TEXT,engine TEXT,state TEXT,
+        intent_at TEXT,deadline TEXT,receipt TEXT,package TEXT,task INTEGER);
+        INSERT INTO browser_extension_jobs VALUES(258,'publish','chrome','confirmed',
+          '2026-12-13T23:30:31Z','2026-12-14T00:30:00Z',
+          json_object('state','confirmed','settled_by','read_scan_verify','permalink','https://x.com/ymtuanlive/status/2132256902713315577'),
+          json_object('body','x'),41);").unwrap();
+    schema(&c).unwrap();
+    c.execute("INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
+        VALUES(266,258,'','','每日回采',json_object('post_job',258,'daily_reconcile',json_object('intent','2026-12-13T23:30:31Z')),
+          'reading','2026-12-14T00:00:00+08:00','2026-12-14T01:31:00Z','2026-12-13T23:31:39Z')",[]).unwrap();
+    let readback=json!({"permalink":"https://x.com/ymtuanlive/status/2132256902713315577",
+        "read_status":"confirmed","published_at":"2026-12-13T23:30:35Z"});
+    settle_short_check(&c,266,258,"confirmed",&readback,"2026-12-13T23:31:54Z").unwrap_or_else(|e|panic!("{}",e.1));
+    let (state,receipt):(String,String)=c.query_row("SELECT state,receipt FROM x_post_metrics_jobs WHERE id=266",[],
+        |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(state,"received");
+    let v:Value=serde_json::from_str(&receipt).unwrap();
+    assert_eq!(v["outcome"],json!("reconciled"));
+    assert_eq!(v["readback"]["permalink"],json!("https://x.com/ymtuanlive/status/2132256902713315577"));
+    // 原发布回执保持扫描确认的原样,一个字未动
+    let stored:String=c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=258",[],|r|r.get(0)).unwrap();
+    let sv:Value=serde_json::from_str(&stored).unwrap();
+    assert_eq!(sv["settled_by"],json!("read_scan_verify"));
+    assert!(sv.get("readback").is_none(),"回读证据不得覆写进原发布回执");
+    // 指标授单幂等:同一 post_job+target_at 唯一键,重复结算不重复派单
+    let first:i64=c.query_row("SELECT count(*) FROM x_post_metrics_jobs WHERE post_job=258
+        AND json_type(packet,'$.daily_reconcile') IS NULL",[],|r|r.get(0)).unwrap();
+    assert_eq!(first,1);
+    settle_short_check(&c,266,258,"confirmed",&readback,"2026-12-13T23:31:55Z").unwrap_or_else(|e|panic!("{}",e.1));
+    let second:i64=c.query_row("SELECT count(*) FROM x_post_metrics_jobs WHERE post_job=258
+        AND json_type(packet,'$.daily_reconcile') IS NULL",[],|r|r.get(0)).unwrap();
+    assert_eq!(second,1,"重复结算不得重复派指标采集");
+    // 受限/未命中结局如实落 failed 且不派单
+    settle_short_check(&c,266,258,"unknown",&json!({"read_status":"incomplete"}),"2026-12-13T23:32:00Z")
+        .unwrap_or_else(|e|panic!("{}",e.1));
+    let state2:String=c.query_row("SELECT state FROM x_post_metrics_jobs WHERE id=266",[],|r|r.get(0)).unwrap();
+    assert_eq!(state2,"failed");
+    let third:i64=c.query_row("SELECT count(*) FROM x_post_metrics_jobs WHERE post_job=258
+        AND json_type(packet,'$.daily_reconcile') IS NULL",[],|r|r.get(0)).unwrap();
+    assert_eq!(third,1);
+}
+
+#[cfg(test)]
+#[test]
 fn impressions_require_matching_backend_evidence() {
     let mut capture=json!({"permalink":"https://x.com/ymtuanlive/status/2132131114697298129",
         "evidence":{"backend_url":"https://x.com/ymtuanlive/status/2132131114697298129/analytics"},
@@ -733,4 +821,46 @@ fn impressions_require_matching_backend_evidence() {
     assert!(valid_impressions(&capture));
     capture["evidence"]["backend_url"]=Value::Null;
     assert!(!valid_impressions(&capture));
+}
+
+
+// claimed 掉线回收定向测试(站长 12-14 裁定同批实施):
+// 死 claimed 超 15 分钟即回收、不再以单飞闸阻塞下一单领取;
+// 年轻 claimed 不误回收;reading 状态绝不被这条新规触碰。
+#[cfg(test)]
+#[test]
+fn claimed_dropout_reclaim_releases_single_flight_but_spares_young_claims() {
+    let c = Connection::open_in_memory().unwrap();
+    schema(&c).unwrap();
+    let now = "2026-12-14T12:00:00Z";
+    // 死 claimed:18 分钟前领走,无任何推进
+    c.execute(
+        "INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,claimed_at,lease)
+         VALUES(1,900,'','','每日回采','{}','claimed',?1,?2,?1,?3,'lease-dead')",
+        rusqlite::params!["2026-12-14T11:00:00Z","2026-12-14T13:00:00Z","2026-12-14T11:42:00Z"]
+    ).unwrap();
+    // 年轻 claimed:5 分钟前领走,正在正常推进
+    c.execute(
+        "INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,claimed_at,lease)
+         VALUES(2,901,'','','每日回采','{}','claimed',?1,?2,?1,?3,'lease-young')",
+        rusqlite::params!["2026-12-14T11:00:00Z","2026-12-14T13:00:00Z","2026-12-14T11:55:00Z"]
+    ).unwrap();
+    // reading 中的老单:claimed_at 同样 18 分钟前,但状态是 reading,绝不可误回收
+    c.execute(
+        "INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,claimed_at,lease)
+         VALUES(3,902,'','','每日回采','{}','reading',?1,?2,?1,?3,'lease-reading')",
+        rusqlite::params!["2026-12-14T11:00:00Z","2026-12-14T13:00:00Z","2026-12-14T11:42:00Z"]
+    ).unwrap();
+    settle_expired(&c, now).unwrap_or_else(|e| panic!("{}", e.1));
+    let state = |id: i64| c.query_row("SELECT state FROM x_post_metrics_jobs WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(state(1), "undelivered", "死 claimed 必须回收释放串行位");
+    assert_eq!(state(2), "claimed", "年轻 claimed 不得误回收");
+    assert_eq!(state(3), "reading", "reading 一个字不动");
+    let reason: String = c.query_row("SELECT json_extract(receipt,'$.reason') FROM x_post_metrics_jobs WHERE id=1", [], |r| r.get(0)).unwrap();
+    assert_eq!(reason, "claimed_dropout_reclaimed");
+    // 单飞闸实证:年轻 claimed 仍在窗内,闸照常工作——回收只针对掉线死单。
+    let busy: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1) AND state='claimed')",
+        [now], |r| r.get(0)).unwrap();
+    assert!(busy, "年轻 claimed 仍在窗内,单飞闸照常工作——回收只针对掉线死单");
 }

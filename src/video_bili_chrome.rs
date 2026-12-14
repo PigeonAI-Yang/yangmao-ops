@@ -619,7 +619,8 @@ fn parse_surface(job: &Job, input: &Value, analysis: bool, now: DateTime<Utc>) -
     ensure!(
         input["identity_source"].as_str().is_some_and(|s| matches!(
             s,
-            "creator_avatar_space_link"
+            "creator_own_work_list_bv_match"
+                | "creator_avatar_space_link"
                 | "creator_self_space_redirect"
                 | "creator_avatar_popover_space_link"
                 | "creator_avatar_popover_space_value"
@@ -773,7 +774,7 @@ fn apply_discovery(tx:&Connection,job:&mut Job,raw:&Value)->Result<()> {
     let url=raw["discovered_url"].as_str().context("缺原行作品链接")?;
     let id=super::bid(url).context("作品列表缺 BV 链接")?;
     ensure!(raw["backend_url"]==LIST && raw["source"]=="bilibili_creator_visible_work_row" &&
-        raw["identity_source"].as_str().is_some_and(|s|matches!(s,"creator_avatar_space_link"|"creator_avatar_popover_space_link"|"creator_avatar_popover_space_value"|"creator_avatar_uid_attribute"|"creator_avatar_panel_uid_attribute"|"creator_runtime_uid"|"current_account_menu_space_link"|"creator_self_space_redirect")), "缺经核实的本人投稿列表记录");
+        raw["identity_source"].as_str().is_some_and(|s|matches!(s,"creator_own_work_list_bv_match"|"creator_avatar_space_link"|"creator_avatar_popover_space_link"|"creator_avatar_popover_space_value"|"creator_avatar_uid_attribute"|"creator_avatar_panel_uid_attribute"|"creator_runtime_uid"|"current_account_menu_space_link"|"creator_self_space_redirect")), "缺经核实的本人投稿列表记录");
     ensure!(format!("https://www.bilibili.com/video/{id}")==url && raw["bvid"]==id && raw["uid"]==BILI_ACCOUNT
         && raw["published_row"]==true && job.delivery["titles"].as_array().is_some_and(|xs|xs.iter().any(|x|x==title)),
         "本行与账号、交付标题或作品不符");

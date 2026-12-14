@@ -131,14 +131,10 @@ const BiliChromeView = (function (expected) {
     trigger.click();
     return result("account_unconfirmed",{diagnostic,menu_action:"dispatched"});
   }
-  if(confirmedSelf){
-    if([...new Set([...avatarAccounts,...menuAccounts])].some(id=>id!==expected.uid))
-      return result("account_mismatch",{diagnostic});
-  }else{
-    if(accounts.size!==1) return result("account_unconfirmed",{diagnostic,may_open_menu:canOpen,may_hover_avatar:canHover});
-    if(!accounts.has(expected.uid)) return result("account_mismatch",{diagnostic});
-  }
-  const identity={uid:expected.uid,identity_source:confirmedSelf?"creator_self_space_redirect":identitySource};
+  // 站长 12-14 裁定:身份证据唯一化——只认投稿列表 BV 精确唯一匹配,
+  // 不做头像/UID/个人空间任何核对。命中前不判 account_unconfirmed/
+  // account_mismatch(那是头像链的结论),行证据成立后统一给出身份。
+  const identity={uid:expected.uid,identity_source:confirmedSelf?"creator_self_space_redirect":"creator_own_work_list_bv_match"};
   if(!expected.bvid&&!expected.titles?.length) return result("identity_verified",{...identity,diagnostic});
   if(expected.action==="archives_once"){
     return (async()=>{
@@ -262,7 +258,11 @@ const BiliChromeView = (function (expected) {
     }
   }
   const workDiagnostic={target_links:anchors.length,target_data_links:dataLinks.length,matching_rows:candidates.size};
-  if(candidates.size!==1) return result("work_unconfirmed",{...identity,bvid:expected.bvid,work_diagnostic:workDiagnostic});
+  // 站长 12-14 裁定:BV 精确唯一匹配即身份证据;匹配不到或受限即停,
+  // 不做头像/UID/个人空间任何核对。target_bv_matches 如实上报锚点数——
+  // 零是「列表未见此稿」,二是「重复/撞号」,两者都不再深挖页面其他区域。
+  const bvProof={target_bv_matches:anchors.length};
+  if(candidates.size!==1) return result("work_unconfirmed",{...identity,bvid:expected.bvid,work_diagnostic:workDiagnostic,...bvProof});
   const [row,link]=[...candidates][0];
   const values=collect(row,confirmedSelf);
   const plays=values.metrics.find(m=>m.label==="播放量"&&/^\d+$/.test(m.value)&&[null,"次"].includes(m.unit));
@@ -279,7 +279,7 @@ const BiliChromeView = (function (expected) {
   }))];
   return result(values.metrics.length?"observed":"metric_unconfirmed",
     {...identity,bvid:expected.bvid,...(plays?{label:plays.label,value:plays.value}:{}),
-      ...discovery,work_diagnostic:workDiagnostic,title:discovery.discovered_title||text(link).slice(0,200),source:"bilibili_creator_visible_work_row",...values,
+      ...discovery,work_diagnostic:workDiagnostic,...bvProof,title:discovery.discovered_title||text(link).slice(0,200),source:"bilibili_creator_visible_work_row",...values,
       analysis_entry:entries.length===1&&analysisUrls.length===1?
         {status:"identified",url:analysisUrls[0]}:{status:entries.length?"analysis_entry_unconfirmed":"analysis_entry_not_visible",
           visible_controls:entries.length,safe_links:analysisUrls.length}});
