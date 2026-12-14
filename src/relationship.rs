@@ -137,10 +137,16 @@ pub fn same(c: &Connection, id: i64, draft: Option<&Draft>) -> ApiResult<bool> {
 }
 
 pub(crate) fn has_conflict(c: &Connection, day: &str, d: &Draft) -> rusqlite::Result<bool> {
+    // 超龄死单豁免(unf349 死单压死重扫修复):取关队列里 deadline 已过、且不在
+    // queued/leased 活跃态的行(典型是 unknown/result_pending 死单)不再视为在办,
+    // 其未收口的 role_work 状态与挂起人工动作不再压制同对象重扫。行级未结观察
+    // (action_unknown)与没有队列行的人工单照旧压制,语义不变。
     c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_cases x JOIN role_work w ON w.id=x.task
         WHERE account=?1 AND target=?2 AND (w.day=?3 AND x.intent=?4 OR
-          x.intent<>'nightly_audit' AND ?4<>'nightly_audit' AND (w.state<>'received' OR
-              EXISTS(SELECT 1 FROM relationship_manual_actions a WHERE a.task=x.task AND a.confirmed_at IS NULL) OR
+          x.intent<>'nightly_audit' AND ?4<>'nightly_audit' AND ((w.state<>'received' OR
+              EXISTS(SELECT 1 FROM relationship_manual_actions a WHERE a.task=x.task AND a.confirmed_at IS NULL))
+              AND NOT EXISTS(SELECT 1 FROM relationship_unfollow_queue dead WHERE dead.task=x.task
+                  AND dead.state NOT IN ('queued','leased') AND julianday(dead.deadline)<julianday('now')) OR
               (SELECT outcome FROM relationship_observations o WHERE o.task=x.task
                 AND outcome IN ('action_unknown','followed_manually','unfollowed_manually','no_action')
                 ORDER BY seq DESC LIMIT 1)='action_unknown')))",
