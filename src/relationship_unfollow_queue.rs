@@ -223,11 +223,16 @@ impl Job {
         if origin(c,&self.origin.target,Some(self.origin.task),Some(self.origin.observation)).map_err(sql)?.as_ref()!=Some(&self.origin) {
             return Err(conflict("原关注流水或 UID 已变化"));
         }
+        // 超龄死单的挂起人工动作不再拦截新单(unf349 修复):与扫描播种闸 has_conflict
+        // 同一豁免形状——原属取关队列行已过 deadline 且非活跃态的动作视为死单遗物,
+        // 否则旧 unknown 单的存在本身就会让每一张重扫新单在领单即死,修复形同虚设。
         let changed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_observations
             WHERE account=?1 AND target=?2 AND seq>?3 AND outcome IN
               ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown'))
             OR EXISTS(SELECT 1 FROM relationship_manual_actions a WHERE a.task<>?4 AND a.account=?1
-              AND a.confirmed_at IS NULL AND (a.uid=?5 OR a.target=?2))",
+              AND a.confirmed_at IS NULL AND (a.uid=?5 OR a.target=?2)
+              AND NOT EXISTS(SELECT 1 FROM relationship_unfollow_queue dead WHERE dead.task=a.task
+                  AND dead.state NOT IN ('queued','leased') AND julianday(dead.deadline)<julianday('now')))",
             params![ACCOUNT,self.origin.target,self.origin.observation,self.task,self.origin.uid],|r|r.get(0)).map_err(sql)?;
         if changed{return Err(conflict("本对象的原关注周期或未决已变化"));}
         Ok(())
@@ -555,7 +560,7 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
 
 #[cfg(test)]
 mod tests {
-    use super::{origin_chain, requeue_instead, retryable_unconfirmed, schema};
+    use super::{origin_chain, requeue_instead, retryable_unconfirmed, schema, Job, Origin};
     use chrono::{Duration, Utc};
     use rusqlite::Connection;
 
@@ -564,9 +569,12 @@ mod tests {
         db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT NOT NULL,state TEXT NOT NULL);
             CREATE TABLE role_work_events(task_id INTEGER NOT NULL,action TEXT NOT NULL,actor TEXT NOT NULL,at TEXT NOT NULL,
                 PRIMARY KEY(task_id,action));
-            CREATE TABLE relationship_cases(task INTEGER PRIMARY KEY);").unwrap();
+            CREATE TABLE relationship_cases(task INTEGER PRIMARY KEY,account TEXT,target TEXT,intent TEXT,source TEXT,rationale TEXT);
+            CREATE TABLE relationship_observations(seq INTEGER PRIMARY KEY,task INTEGER,account TEXT,target TEXT,
+                key TEXT,actor TEXT,outcome TEXT,at TEXT,evidence TEXT);").unwrap();
         schema(&db).unwrap();
-        db.execute_batch("CREATE TABLE relationship_manual_actions(task INTEGER PRIMARY KEY,confirmed_at TEXT);").unwrap();
+        db.execute_batch("CREATE TABLE relationship_manual_actions(task INTEGER PRIMARY KEY,account TEXT,target TEXT,
+            intent TEXT,uid TEXT,confirmed_at TEXT);").unwrap();
         db
     }
 
@@ -653,5 +661,86 @@ mod tests {
         // seed() writes original_task=1, original_observation=1.
         assert_eq!(origin_chain(&db,11).unwrap(),Some((1,1)));
         assert_eq!(origin_chain(&db,99).unwrap(),None);
+    }
+
+    // unf349 死单压死重扫回归:unknown/result_pending 死单(deadline 已过、非活跃态)
+    // 不得再压制同对象重扫,也不得让重扫新单领单即死;活跃行与无队列行的挂起
+    // 动作照旧拦截,语义不动。
+    fn dead_case(db:&Connection, task:i64, target:&str, deadline:&str) {
+        db.execute_batch(&format!(
+            "INSERT INTO role_work(id,day,state) VALUES({task},'2026-12-13','claimed');
+            INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+                VALUES({task},'@ymtuanlive','{target}','unfollow_review','https://x.com/{target}','r');
+            INSERT INTO relationship_manual_actions(task,account,target,intent,uid,confirmed_at)
+                VALUES({task},'@ymtuanlive','{target}','unfollow_review','998877',NULL);
+            INSERT INTO relationship_unfollow_queue(task,original_task,original_observation,uid,target,
+                due_at,deadline,created_at,state) VALUES({task},1,1,'998877','{target}',
+                '2026-12-13T16:00:00+00:00','{deadline}','2026-12-13T16:00:00+00:00','unknown');",
+            task=task, target=target, deadline=deadline)).unwrap();
+    }
+
+    fn review_draft(target:&str) -> crate::relationship::Draft {
+        crate::relationship::Draft{intent:"unfollow_review".into(),target:target.into(),
+            source:format!("https://x.com/{target}"),rationale:"r".into()}
+    }
+
+    // 原关注流水链(origin 判定的第一格),verify_origin 测试共用。
+    fn seed_follow_origin(db:&Connection) {
+        db.execute_batch("INSERT INTO relationship_observations(seq,task,account,target,key,actor,outcome,at,evidence)
+                VALUES(1,1,'@ymtuanlive','shitunote','workbench:chrome-follow','采集','followed_manually','2026-12-09T12:31:58Z','e');
+            INSERT INTO relationship_manual_actions(task,account,target,intent,uid,confirmed_at)
+                VALUES(1,'@ymtuanlive','shitunote','follow_candidate','11','2026-12-09T12:32:00Z');").unwrap();
+    }
+
+    fn probe_job(task:i64) -> Job {
+        Job{task,day:"2026-12-14".into(),origin:Origin{observation:1,task:1,uid:"11".into(),target:"shitunote".into()},
+            due:"2026-12-14T16:00:00+00:00".into(),until:"2026-12-15T16:00:00+00:00".into()}
+    }
+
+    #[test]
+    fn aged_dead_row_no_longer_blocks_rescan() {
+        let db=test_db();
+        dead_case(&db,4373,"shitunote","2026-12-14T16:00:00+00:00");
+        assert!(!crate::relationship::has_conflict(&db,"2026-12-14",&review_draft("shitunote")).unwrap(),
+            "deadline 已过的 unknown 死单不得压制重扫");
+    }
+
+    #[test]
+    fn live_unknown_row_still_blocks_rescan() {
+        let db=test_db();
+        let future=(Utc::now()+Duration::hours(20)).to_rfc3339();
+        dead_case(&db,4373,"shitunote",&future);
+        assert!(crate::relationship::has_conflict(&db,"2026-12-14",&review_draft("shitunote")).unwrap(),
+            "deadline 未过的 unknown 单仍在办,必须压制重扫");
+    }
+
+    #[test]
+    fn pending_action_without_queue_row_still_blocks() {
+        let db=test_db();
+        db.execute_batch("INSERT INTO role_work(id,day,state) VALUES(4373,'2026-12-13','claimed');
+            INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+                VALUES(4373,'@ymtuanlive','shitunote','unfollow_review','https://x.com/shitunote','r');
+            INSERT INTO relationship_manual_actions(task,account,target,intent,uid,confirmed_at)
+                VALUES(4373,'@ymtuanlive','shitunote','unfollow_review','998877',NULL);").unwrap();
+        assert!(crate::relationship::has_conflict(&db,"2026-12-14",&review_draft("shitunote")).unwrap(),
+            "无队列行的挂起人工动作不在豁免范围,必须压制");
+    }
+
+    #[test]
+    fn verify_origin_ignores_dead_row_pending_action() {
+        let db=test_db();
+        seed_follow_origin(&db);
+        dead_case(&db,4373,"shitunote","2026-12-14T16:00:00+00:00");
+        probe_job(5300).verify_origin(&db).unwrap_or_else(|e|panic!("死单遗物不得拦新单: {}",e.1));
+    }
+
+    #[test]
+    fn verify_origin_still_rejects_live_pending_action() {
+        let db=test_db();
+        seed_follow_origin(&db);
+        let future=(Utc::now()+Duration::hours(20)).to_rfc3339();
+        dead_case(&db,4373,"shitunote",&future);
+        assert!(probe_job(5300).verify_origin(&db).is_err(),
+            "deadline 未过的挂起动作必须拦截新单");
     }
 }
