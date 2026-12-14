@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.19] - 2026-12-14
+
+access_stop 无意图单重排死锁根治批（CEO msg_b68dda360b6f 派修急件）+ v0.1.18 后在产批次归并记账。
+
+### 修复
+
+- access_stop 无意图单重排出口（服务端，本批核心）：领取即中和的 access_stop 单从未投出、授权当时已退回，但 enqueue_publish 对它没有任何重排出口——writeoff 只收 unknown+intent、ChangeUnusedSchedule 拒终态、系统级无路，日报 D-0013（job284）与 x13（job269）两单因此锁死。新增出口：state=access_stop 且 intent_at IS NULL 且回执引用停点已销或基表行不存在（孤儿引用，fixture 污染清理后形态）且当前车道无存活停点时，按 not_submitted 同单重排同路办理（regrants 台账留痕+prior_receipt 保全+reschedule 事件）；引用停点仍存活或有提交意图维持原拒因只能对账。五用例测试：孤儿引用放行/已销放行/存活引用拒/车道存活停点拒/有意图拒。cargo test 130/130。
+- item297 每日对账结算竞态+B站 BV 身份裁定+claimed 掉线回收（dff7f81，站主授权实测批）与扩展 0.3.144/background-sw-r47 随装（7bfbdbf）：13:34 已在产换装（exe sha256 前缀 6DD6D2ED），本条记账归并。
+- publish-article 冷启动自闭环（bf7bd6f）：找不到 x.com 标签时自动开 compose/articles+水合重试外壳，冷启动三连实测；重排目标时刻过期 409 文案拆分如实报因。
+- publish-article 发前幂等闸（73414a9）：pub-01 双帖事故根治——建稿前读 x_local_dispatch，digest 一致+帖在网拒发报已发链接，配套授权删帖器 delete-post.mjs（a0398de，oEmbed 回验 404）。
+- 串帖自动化（5ceb364+4fa5326 站主 12-14 令）：publish-article production/harness 成功后自动配发 quote 钩帖，钩帖成败不影响长文落账退出码；quote-post /quotes 页幂等闸秒级命中防双发，harness 双发删验证通过。
+- mint 复用槽择优绑定（a228214）：合集铸槽撞已绑他行空槽死锁根治。
+- B 站核验链三项（fa01789/2701277/ddd0f2d）：每日回采按北京时间和提交意图去重、核验独立窗口归属、手动补采与定时班共用头像浮层核验。
+
+### 验证
+
+- cargo test 130/130（含新增 access_stop 五判据）；release 构建通过；job284 重排验收（rescheduled=true 且状态回 queued）换装后由 CEO 执行。
+
+### 边界声明
+
+- 未验证真存活停点下的生产拒绝路径（测试库内五判据已覆盖，生产暂无存活 x-short 停点）；x13（job269）与日报（job284）的业务重排补发由 CEO 侧办理。
+
 ## [0.1.18] - 2026-12-13
 
 发帖核验失明止血与标签堆积根治批（12-13 晚事故，CTO 三轮评审裁）：16 个发帖核验冤案单按旧设计永久留尸标签，受管 Chrome 堆到 59 进程/11.5GB 致站主 explorer 内存溢出；兜底改判时覆盖写回执湮灭全部第一手证据。服务端+扩展联合批次。

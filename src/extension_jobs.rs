@@ -556,6 +556,9 @@ fn resume_target(c:&Connection,id:i64)->ApiResult<Value>{
 // 1. 在途或已有提交意图——不允许重排,有意图只能对账;
 // 2. 过窗未提交的终态——这是人工改期后的同单重排:更新同一行到点/截止/
 //    包,回到 queued,原过窗回执原样保留在 receipt,谁都不能把它当新单;
+//    access_stop 无意图单同路:领取即中和的单从未投出(授权当时已退回),
+//    其回执引用的停点已消或不存在(孤儿引用)时按同一原则重排——这是
+//    恢复已死单的唯一出口,否则每次假停点都会把被扣单永久变尸;
 // 3. 其他终态(confirmed/access_stop/prepared)——不重复办理。
 // 任何未实际安排的分支都必须报错,绝不能在消费授权后静默吞掉。
 // 原业务页的原子放行与 /browser-extension 的 grant 走同一个入队核心。
@@ -575,20 +578,28 @@ pub(crate) fn enqueue_publish(tx:&Connection,day:&str,task:i64,actor:&str,p:&Val
             // 人工销账保留原提交意图作为防重证据，但已核实平台未发出，允许同单重排。
             tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events
                 WHERE job=?1 AND kind='writeoff')",[id],|r|r.get::<_,bool>(0)).map_err(db)?) =>{
-            // 同单重排先把旧窗口、旧状态和旧回执原样存入重排台账,
-            // 再清当前尝试的 receipt 与准备状态——否则 settle_expired 只认
-            // receipt IS NULL,重排后的单浏览器没开时永远不会过窗结算。
-            let prior=tx.query_row("SELECT deadline,state,receipt FROM browser_extension_jobs WHERE id=?1",
-                [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(db)?;
-            tx.execute("INSERT INTO browser_extension_regrants(job,actor,granted_at,prior_deadline,deadline,prior_state,prior_receipt)
-                VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![id,actor,at,prior.0,until.to_rfc3339(),prior.1,prior.2]).map_err(db)?;
-            tx.execute("UPDATE browser_extension_jobs SET state='queued',granted_at=?2,deadline=?3,due_at=?4,
-                package=?5,engine=?6,actor=?7,claimed_at=NULL,lease=NULL,receipt=NULL,intent_at=NULL WHERE id=?1",
-                params![id,at,until.to_rfc3339(),due.to_rfc3339(),p.to_string(),engine,actor]).map_err(db)?;
-            tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(?1,'reschedule','',?2,?3)",
-                params![id,at,json!({"actor":actor,"due_at":due.to_rfc3339(),"deadline":until.to_rfc3339()}).to_string()]).map_err(db)?;
-            Ok(json!({"job_id":id,"rescheduled":true}))
+            regrant_reschedule(tx,id,actor,p,engine,due,until,at)
+        },
+        Some((id,state,intent)) if state=="access_stop" && intent.is_none() =>{
+            // access_stop 无意图单的重排出口:领取即中和的单从未投出,
+            // 消费掉的授权当时已退回 authorized,稿件合法该发。
+            // 判据从严——回执引用的停点已销或基表行已不存在(孤儿引用,
+            // 例如测试 fixture 污染清理后),且当前车道无存活停点;
+            // 引用停点仍存活或有提交意图的单维持原拒因,只能对账。
+            let receipt:Option<String>=tx.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=?1",
+                [id],|r|r.get(0)).map_err(db)?;
+            let hold_id=receipt.as_deref()
+                .and_then(|s|serde_json::from_str::<Value>(s).ok())
+                .and_then(|r|r["hold"]["id"].as_i64());
+            let referenced_alive:bool=match hold_id{
+                Some(n)=>tx.query_row("SELECT EXISTS(SELECT 1 FROM firefox_account_stops WHERE number=?1 AND cleared_at IS NULL)",
+                    [n],|r|r.get::<_,bool>(0)).map_err(db)?,
+                None=>false,
+            };
+            if referenced_alive || browser_work::held_for(tx,ACCOUNT,"x-short")?.is_some(){
+                return Err(no("本单已有停点或预填终态,请按原回执办理"));
+            }
+            regrant_reschedule(tx,id,actor,p,engine,due,until,at)
         },
         Some((_,state,intent))=>{
             Err(no(if intent.is_some(){"本单已有提交意图,只能对账,不能重排"}
@@ -597,6 +608,23 @@ pub(crate) fn enqueue_publish(tx:&Connection,day:&str,task:i64,actor:&str,p:&Val
                 else{"本单已有停点或预填终态,请按原回执办理"}))
         },
     }
+}
+// 同单重排先把旧窗口、旧状态和旧回执原样存入重排台账,
+// 再清当前尝试的 receipt 与准备状态——否则 settle_expired 只认
+// receipt IS NULL,重排后的单浏览器没开时永远不会过窗结算。
+fn regrant_reschedule(tx:&Connection,id:i64,actor:&str,p:&Value,engine:&str,
+    due:DateTime<Utc>,until:DateTime<Utc>,at:&str)->ApiResult<Value>{
+    let prior=tx.query_row("SELECT deadline,state,receipt FROM browser_extension_jobs WHERE id=?1",
+        [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(db)?;
+    tx.execute("INSERT INTO browser_extension_regrants(job,actor,granted_at,prior_deadline,deadline,prior_state,prior_receipt)
+        VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![id,actor,at,prior.0,until.to_rfc3339(),prior.1,prior.2]).map_err(db)?;
+    tx.execute("UPDATE browser_extension_jobs SET state='queued',granted_at=?2,deadline=?3,due_at=?4,
+        package=?5,engine=?6,actor=?7,claimed_at=NULL,lease=NULL,receipt=NULL,intent_at=NULL WHERE id=?1",
+        params![id,at,until.to_rfc3339(),due.to_rfc3339(),p.to_string(),engine,actor]).map_err(db)?;
+    tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(?1,'reschedule','',?2,?3)",
+        params![id,at,json!({"actor":actor,"due_at":due.to_rfc3339(),"deadline":until.to_rfc3339()}).to_string()]).map_err(db)?;
+    Ok(json!({"job_id":id,"rescheduled":true}))
 }
 // 过窗结算:窗口已过且从未产生提交意图的单,稿件不可能已投出——单落到
 // not_submitted 终态,消费掉的放行授权退回 authorized。有 intent 的单
@@ -1478,6 +1506,91 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
+
+    // access_stop 无意图单重排出口（job284/269 死锁根治）：判据三格——
+    // 引用停点孤儿且车道无存活停点放行、引用停点仍存活拒、有提交意图拒。
+    fn stop_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        super::schema(&db).unwrap();
+        crate::browser_work::schema(&db).unwrap();
+        // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，夹具只需列存在。
+        db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        db
+    }
+
+    fn access_stop_job(db: &Connection, receipt: &str) {
+        db.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,receipt,due_at)
+            VALUES('2026-12-14',4874,'tester',3,'publish','chrome','{\"revision\":3}','access_stop','2026-12-14T02:24:40+00:00','2026-12-14T06:20:00+00:00',?1,'2026-12-14T05:20:00+00:00')",
+            rusqlite::params![receipt]).unwrap();
+    }
+
+    fn reenqueue(db: &Connection) -> Result<Value, crate::ApiError> {
+        super::enqueue_publish(db, "2026-12-14", 4874, "tester", &json!({"revision":3}), "chrome",
+            "publish", chrono::DateTime::parse_from_rfc3339("2026-12-14T08:00:00+00:00").unwrap().with_timezone(&chrono::Utc),
+            chrono::DateTime::parse_from_rfc3339("2026-12-14T09:00:00+00:00").unwrap().with_timezone(&chrono::Utc),
+            "2026-12-14T07:00:00+00:00")
+    }
+
+    #[test]
+    fn access_stop_orphaned_stop_reschedules() {
+        let db = stop_db();
+        // 引用停点 id 34 在基表中不存在（fixture 污染清理后的孤儿引用）。
+        access_stop_job(&db, "{\"hold\":{\"id\":34},\"reason\":\"当前配置、审定版本或平台停点已变\"}");
+        let out = reenqueue(&db).ok().expect("孤儿引用必须放行");
+        assert_eq!(out["rescheduled"], json!(true));
+        let (state, intent): (String, Option<String>) = db.query_row(
+            "SELECT state,intent_at FROM browser_extension_jobs WHERE task=4874", [],
+            |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(state, "queued");
+        assert!(intent.is_none());
+        // 重排留痕：原终态与原回执进入 regrants 台账，事件簿有 reschedule。
+        let (prior_state, prior_receipt): (String, Option<String>) = db.query_row(
+            "SELECT prior_state,prior_receipt FROM browser_extension_regrants WHERE job=(SELECT id FROM browser_extension_jobs WHERE task=4874)", [],
+            |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(prior_state, "access_stop");
+        assert!(prior_receipt.unwrap().contains("\"id\":34"));
+        let has_event: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events WHERE kind='reschedule')", [],
+            |r| r.get(0)).unwrap();
+        assert!(has_event);
+    }
+
+    #[test]
+    fn access_stop_cleared_stop_reschedules() {
+        let db = stop_db();
+        db.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at,cleared_at)
+            VALUES(34,'@ymtuanlive',9501,'rate_limit','e','2026-12-14T05:16:56+00:00','2026-12-14T06:00:00+00:00')", []).unwrap();
+        access_stop_job(&db, "{\"hold\":{\"id\":34}}");
+        assert_eq!(reenqueue(&db).ok().expect("已销停点必须放行")["rescheduled"], json!(true));
+    }
+
+    #[test]
+    fn access_stop_alive_stop_refuses() {
+        let db = stop_db();
+        db.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at)
+            VALUES(34,'@ymtuanlive',9501,'rate_limit','e','2026-12-14T05:16:56+00:00')", []).unwrap();
+        access_stop_job(&db, "{\"hold\":{\"id\":34}}");
+        assert!(reenqueue(&db).is_err(), "引用停点仍存活必须拒");
+    }
+
+    #[test]
+    fn access_stop_active_lane_hold_refuses() {
+        let db = stop_db();
+        // 引用停点孤儿，但车道上有另一个存活 x-short 停点。
+        db.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at)
+            VALUES(40,'@ymtuanlive',9501,'rate_limit','e','2026-12-14T06:30:00+00:00')", []).unwrap();
+        db.execute("INSERT INTO firefox_account_stop_scopes VALUES(40,'x-short')", []).unwrap();
+        access_stop_job(&db, "{\"hold\":{\"id\":34}}");
+        assert!(reenqueue(&db).is_err(), "车道存活停点必须拒");
+    }
+
+    #[test]
+    fn access_stop_with_intent_refuses() {
+        let db = stop_db();
+        access_stop_job(&db, "{\"hold\":{\"id\":34}}");
+        db.execute("UPDATE browser_extension_jobs SET intent_at='2026-12-14T05:30:00+00:00' WHERE task=4874", []).unwrap();
+        assert!(reenqueue(&db).is_err(), "有提交意图只能对账");
+    }
 
     fn policy_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
