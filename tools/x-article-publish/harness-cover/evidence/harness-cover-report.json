@@ -1,0 +1,199 @@
+{
+ "at": "2026-12-14T13:04:50.510Z",
+ "checks": [
+  {
+   "name": "persist_fail: 非零退出",
+   "pass": true,
+   "detail": "exit=1"
+  },
+  {
+   "name": "persist_fail: 死在 verify 阶段",
+   "pass": true,
+   "detail": "stage=verify"
+  },
+  {
+   "name": "persist_fail: 失败原因指名服务端未持久化",
+   "pass": true,
+   "detail": "cover_not_persisted_server_side: 编辑器整页 reload 回读 3 次服务端草稿均无封面（hydrated=true）——封面从未保存到服务端，前端「移除照片」按钮是本地假象"
+  },
+  {
+   "name": "persist_fail: reload 回读确曾多次尝试",
+   "pass": true,
+   "detail": "tries=3"
+  },
+  {
+   "name": "persist_fail: 从未走到发布（事故核心：不许带病发帖）",
+   "pass": true,
+   "detail": "steps=tab,create,hydrate,load,cover_server_readback"
+  },
+  {
+   "name": "persist_ok: 退出码 0",
+   "pass": true,
+   "detail": "exit=0"
+  },
+  {
+   "name": "persist_ok: 装期 reload 回读拿到服务端封面证据",
+   "pass": true,
+   "detail": "tries=1"
+  },
+  {
+   "name": "persist_ok: verify.cover_ok=true 且证据类型为 server_reload_readback",
+   "pass": true,
+   "detail": "{\"expected\":3,\"actual\":3,\"missing\":0,\"mismatched\":0,\"title_ok\":true,\"cover_ok\":true,\"cover_evidence\":\"server_reload_readback\",\"observed_imgs\":1,\"expected_inline\":1}"
+  },
+  {
+   "name": "persist_ok: 发布后实读在网封面确认",
+   "pass": true,
+   "detail": "coverUrl=https://pbs.twimg.com/media/MOCKCOVER?format=jpg&name=small"
+  },
+  {
+   "name": "persist_ok: 全链收官（发布+清理删除验证）",
+   "pass": true,
+   "detail": "steps=tab,create,hydrate,load,cover_server_readback,verify,publish,oembed,live_cover,cleanup"
+  },
+  {
+   "name": "live_drop: 非零退出",
+   "pass": true,
+   "detail": "exit=1"
+  },
+  {
+   "name": "live_drop: 走完了发布（装期证据齐全，装期闸不该误伤）",
+   "pass": true,
+   "detail": "steps=tab,create,hydrate,load,cover_server_readback,verify,publish,oembed,live_cover,cleanup"
+  },
+  {
+   "name": "live_drop: 发布后实读抓到封面缺失",
+   "pass": true,
+   "detail": "confirmed=false"
+  },
+  {
+   "name": "live_drop: 定罪为 missing_live",
+   "pass": true,
+   "detail": "missing_live"
+  },
+  {
+   "name": "live_drop: 终态 ok=false（不许靠删稿洗绿）",
+   "pass": true,
+   "detail": "ok=false"
+  },
+  {
+   "name": "live_drop_prod: 退出码 7（封面缺陷专用）",
+   "pass": true,
+   "detail": "exit=7"
+  },
+  {
+   "name": "live_drop_prod: 终态 ok=false 且定罪 missing_live",
+   "pass": true,
+   "detail": "ok=false defect=missing_live"
+  },
+  {
+   "name": "live_drop_prod: 台账照写保住幂等闸（post 已落账，重跑会被发前闸拒发）",
+   "pass": true,
+   "detail": "{\"state\":\"published\",\"post\":\"2132429999999999002\",\"carrier\":\"x-article-publish-shell\"}"
+  },
+  {
+   "name": "live_drop_prod: 台账 outcome 如实记录封面缺陷 missing_live",
+   "pass": true,
+   "detail": "outcome.public_media.cover=missing_live"
+  },
+  {
+   "name": "unreadable_cover: 非零退出",
+   "pass": true,
+   "detail": "exit=1"
+  },
+  {
+   "name": "unreadable_cover: 死在 load 阶段且指名封面文件 unreadable",
+   "pass": true,
+   "detail": "load/cover_file_unreadable:images/cover-21x9.png"
+  },
+  {
+   "name": "unreadable_cover: 从未发布",
+   "pass": true,
+   "detail": ""
+  }
+ ],
+ "allPass": true,
+ "scenarios": [
+  {
+   "name": "persist_fail",
+   "exit": 1,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "cover_server_readback"
+   ],
+   "ok": false,
+   "stage": "verify",
+   "cover_defect": null
+  },
+  {
+   "name": "persist_ok",
+   "exit": 0,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "cover_server_readback",
+    "verify",
+    "publish",
+    "oembed",
+    "live_cover",
+    "cleanup"
+   ],
+   "ok": true,
+   "cover_defect": null
+  },
+  {
+   "name": "live_drop",
+   "exit": 1,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "cover_server_readback",
+    "verify",
+    "publish",
+    "oembed",
+    "live_cover",
+    "cleanup"
+   ],
+   "ok": false,
+   "cover_defect": "missing_live"
+  },
+  {
+   "name": "live_drop_prod",
+   "exit": 7,
+   "evidence_steps": [
+    "preflight",
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "cover_server_readback",
+    "verify",
+    "publish",
+    "oembed",
+    "live_cover",
+    "ledger"
+   ],
+   "ok": false,
+   "cover_defect": "missing_live"
+  },
+  {
+   "name": "unreadable_cover",
+   "exit": 1,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate"
+   ],
+   "ok": false,
+   "stage": "load",
+   "cover_defect": null
+  }
+ ]
+}
