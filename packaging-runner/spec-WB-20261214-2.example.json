@@ -1,0 +1,22 @@
+{
+  "schema": "workbench.release-demand.v1",
+  "batch": "WB-20261214-2",
+  "expires_at": "2026-12-16T00:00:00Z",
+  "github_proxy": "http://127.0.0.1:17890",
+  "requests": [
+    {
+      "id": "OWNER-pr11-release-hardening",
+      "pr": 11,
+      "kind": "fix",
+      "note": "修复发行流水线自身：原子发布钉住 tag、draft 资产权威核验防半成品接管、同名草稿续办不重复铸稿、untagged 占位替换防御、装机矩阵硬闸、展示授权增补通道",
+      "request_ref": "站主 2026-12-14 命令：发版全链零人工自动化，本批次为 auto-release 工具链实战首考"
+    },
+    {
+      "id": "OWNER-pr12-private-release-read",
+      "pr": 12,
+      "kind": "fix",
+      "note": "修复私有仓下发版资产读取全灭：latest.json/历史回执/安装包改走 gh API 资产端点认证读取，修复 urllib 重定向读流停摆；不修则回退彩排步结构性撞墙",
+      "request_ref": "WB-20261214-1 批次 rollback-rehearsal 步 HTTP 404 实证 + faulthandler 停摆栈实证，批次作废重铸"
+    }
+  ]
+}
