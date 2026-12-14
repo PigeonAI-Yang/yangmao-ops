@@ -66,6 +66,29 @@ function oembed(postUrl) {
   } catch (e) { return { ok: false, error: String(e).slice(0, 120) }; }
 }
 
+// ── 发前幂等闸（CEO handoff msg_be74c8b58f93 / 更正 msg_f6fffb7a7327）：
+// 2026-12-14 pub-01 双帖事故实证——重跑同一 note/fact 时链上没有任何一道闸查
+// 台账，同 task 3525 连发两遍逐字重复帖。修复=生产模式在开草稿之前先读
+// x_local_dispatch：同 (day,fact,channel) 已有 post 非空的行，再经 oEmbed 验活，
+// 已发且在网即拒绝重发并报出已发链接（退出码 4，不发帖不开草稿）。
+// 语义分层：digest 一致=纯重跑必须拒；digest/rev 不一致=改稿续发是正当路径，
+// 但旧帖仍在网时必须人工明示（--force-preflight）才放行，防止误把旧稿当新稿双挂；
+// oEmbed 404=帖已被删（job254/正本删除类正当场景），放行并如实记账；
+// oEmbed 不可判（429/网络错）=宁停不错发，退出码 6 交人工。
+const LEDGER_DB = opt("--db", "J:/PigeonYang/yangmao-ops/state/ops.sqlite3");
+function ledgerRead(fact, day) {
+  try {
+    const py = "import sqlite3,json,sys;" +
+      "c=sqlite3.connect(r'file:'+sys.argv[1].replace('\\\\','/')+'?mode=ro',uri=True);" +
+      "r=c.execute('select task,post,digest,rev,state,carrier,updated from x_local_dispatch where day=? and fact=? and channel=\\'x_article\\'',(sys.argv[2],sys.argv[3])).fetchone();" +
+      "print(json.dumps({'task':r[0],'post':r[1],'digest':r[2],'rev':r[3],'state':r[4],'carrier':r[5],'updated':r[6]} if r else None))";
+    const out = execFileSync("python", ["-X", "utf8", "-c", py, LEDGER_DB, day, fact], { encoding: "utf8" });
+    return JSON.parse(out.trim());
+  } catch (e) {
+    return { error: String(e).slice(0, 160) };
+  }
+}
+
 // ── 找一个可用标签：优先指定，其次找 x.com 页面型标签，找不到就自己开一个
 // 2026-12-14 自闭环修复（CEO handoff msg_6ae326e4fd9d）：cdp9368.mjs 懒拉起
 // 只开 about:blank，冷启动后人工补开 x.com 标签才能跑（pub-01 实证）。
@@ -107,6 +130,56 @@ async function pickTab() {
 
 // ═══ 步骤 1：开新空白草稿（或 --reuse 复用既有草稿）═══
 const REUSE = opt("--reuse", null);
+// 发前闸放在 pickTab/建稿之前：拒单不该付出打开草稿的代价（事故当天第二对帖
+// 就是重跑直接走到 publish 才发现）。harness 模式跳过（harness 本来就不落账、
+// 发了立刻删）；--reuse 复用既有草稿的场景通常是人工续作，同样跳过。
+if (MODE === "production" && opt("--fact", null) && !REUSE) {
+  const fact = opt("--fact");
+  const day = opt("--day", "");
+  const digest = opt("--digest", "");
+  const row = ledgerRead(fact, day);
+  if (row && row.error) {
+    // 台账读不出来时是继续还是停：读库失败属环境问题不是业务证据，
+    // 但闸存在的意义就是防止盲发——读不到账就盲发等于闸失效。停。
+    log(`PREFLIGHT BLOCKED ledger_read_error: ${row.error}`);
+    finish({ ok: false, stage: "preflight", reason: "ledger_read_error", detail: row.error });
+    process.exit(6);
+  }
+  if (row && row.post) {
+    const priorUrl = `https://x.com/ymtuanlive/status/${row.post}`;
+    let alive = null, oeErr = null;
+    for (let a = 0; a < 3 && alive === null; a++) {
+      const oe = oembed(priorUrl);
+      if (oe.ok && oe.type === "rich") alive = true;
+      else if (oe.http === 404) alive = false;
+      else { oeErr = oe; await sleep(3000); }
+    }
+    step("preflight", { fact, day, prior_post: row.post, prior_digest: row.digest, this_digest: digest, alive, ledger_updated: row.updated });
+    if (alive === null) {
+      log(`PREFLIGHT BLOCKED oembed_indeterminate: 台账记录 ${priorUrl}，oEmbed 三次都不可判（${JSON.stringify(oeErr).slice(0, 140)}）——不能证实旧帖已删，绝不盲发。人工核查后在网则无需重发，已删则加 --force-preflight 重跑。`);
+      finish({ ok: false, stage: "preflight", reason: "oembed_indeterminate", existingPost: priorUrl });
+      process.exit(6);
+    }
+    if (alive) {
+      if (digest && row.digest && row.digest === digest) {
+        log(`PREFLIGHT REFUSED already_published: 同一 fact+day+digest 已在网 ${priorUrl}（台账 updated=${row.updated}）——这是纯重跑，拒发。`);
+        finish({ ok: false, stage: "preflight", reason: "already_published", existingPost: priorUrl, ledgerTask: row.task });
+        console.log(`ALREADY PUBLISHED ${priorUrl}`);
+        process.exit(4);
+      }
+      if (!opt("--force-preflight", null) && !args.includes("--force-preflight")) {
+        log(`PREFLIGHT BLOCKED prior_revision_alive: 台账已有 ${priorUrl} 在网但 digest 不一致（台账=${(row.digest || "").slice(0, 12)} 本次=${digest.slice(0, 12)}）——若这是有意的改版续发，先人工确认旧帖处置（删除或保留双挂），再加 --force-preflight 重跑。`);
+        finish({ ok: false, stage: "preflight", reason: "prior_revision_alive", existingPost: priorUrl, ledgerTask: row.task });
+        process.exit(5);
+      }
+      log(`PREFLIGHT forced: 旧帖 ${priorUrl} 在网且 digest 不一致，--force-preflight 明示放行，照发新 revision。`);
+    } else {
+      log(`PREFLIGHT pass: 台账记录 ${priorUrl} 经 oEmbed 三次确认已不在网（删除/隐藏），重发属正当补发，放行。`);
+    }
+  } else {
+    step("preflight", { fact, day, clean: true });
+  }
+}
 const tabId = await pickTab();
 step("tab", { tabId: tabId.slice(0, 8) });
 if (REUSE) {
