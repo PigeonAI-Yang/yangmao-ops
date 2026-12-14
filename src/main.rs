@@ -951,17 +951,42 @@ async fn mint_draft_slot(
     // 幂等：同来源同渠道已有零版本空槽时复用它。用 COALESCE 让存量旧稿
     // （两列 NULL）也按 day/fact 参与同一分组，语义一致；不过旧稿必有版本，
     // 所以实际上只命中铸造的槽。
-    let reuse: Option<String> = tx
-        .query_row(
-            "SELECT d.fact FROM drafts d WHERE d.day=?1 AND d.channel=?2
-            AND COALESCE(d.source_day,?1)=?3 AND COALESCE(d.source_key,d.fact)=?4
-            AND NOT EXISTS(SELECT 1 FROM draft_versions v WHERE v.day=d.day AND v.fact=d.fact AND v.channel=d.channel)
-            ORDER BY d.rowid LIMIT 1",
-            params![date, channel, source_day, source_key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(anyhow::Error::from)?;
+    // 复用候选按 rowid 枚举全部零版本空槽逐个试绑（2026-12-14 合集 mint 死锁
+    // 修复）：原实现只取第一个空槽，单帖链若为同一张卡铸过多个已绑他行的
+    // 空槽，复用路径必撞「已绑定另一条清单选题」且任何参数组合都过不去。
+    // 改为择优：绑得上即复用；撞他行绑定（409 专属文案）跳过试下一个；
+    // 其余绑定错误（清单行版本失效、撤题、渠道不匹配）与槽无关，照样整单
+    // 拒绝。全部空槽都绑不上则落到下方新槽路径——与零版本槽不存在时一致。
+    let reuse_candidates: Vec<String> = {
+        let mut st = tx
+            .prepare(
+                "SELECT d.fact FROM drafts d WHERE d.day=?1 AND d.channel=?2
+                AND COALESCE(d.source_day,?1)=?3 AND COALESCE(d.source_key,d.fact)=?4
+                AND NOT EXISTS(SELECT 1 FROM draft_versions v WHERE v.day=d.day AND v.fact=d.fact AND v.channel=d.channel)
+                ORDER BY d.rowid",
+            )
+            .map_err(anyhow::Error::from)?;
+        let rows = st
+            .query_map(params![date, channel, source_day, source_key], |r| r.get(0))
+            .map_err(anyhow::Error::from)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(anyhow::Error::from)?;
+        rows
+    };
+    let mut reuse: Option<String> = None;
+    let mut skipped_conflicting: u32 = 0;
+    for candidate in reuse_candidates {
+        match creative_plan::bind_draft(&tx, &date, &candidate, channel, 0, &plan_item_id, plan_item_version) {
+            Ok(()) => {
+                reuse = Some(candidate);
+                break;
+            }
+            Err(e) if e.0 == StatusCode::CONFLICT && e.1.contains("已绑定另一条清单选题") => {
+                skipped_conflicting += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let slot_index_of = |tx: &rusqlite::Transaction, key: &str| -> ApiResult<i64> {
         Ok(tx.query_row(
             "SELECT COUNT(*) FROM drafts d WHERE d.day=?1 AND d.channel=?2
@@ -973,14 +998,15 @@ async fn mint_draft_slot(
     };
     if let Some(key) = reuse {
         // 复用空槽前先核清单绑定：槽是别人为别的选题铸的不能认领；
-        // 未绑定的存量空槽归本次认领它的清单行。绑定失败即整单拒绝。
-        creative_plan::bind_draft(&tx, &date, &key, channel, 0, &plan_item_id, plan_item_version)?;
+        // 未绑定的存量空槽归本次认领它的清单行。绑定已在上面的择优循环里
+        // 完成（试绑成功即留下绑定行），此处不再重复绑。
         let snap: String = tx.query_row(
             "SELECT fact_snapshot FROM drafts WHERE day=?1 AND fact=?2 AND channel=?3",
             params![date, key, channel], |r| r.get(0)).map_err(anyhow::Error::from)?;
         let index = slot_index_of(&tx, &key)?;
         tx.commit().map_err(anyhow::Error::from)?;
         return Ok(Json(json!({"key":key,"revision":0,"slot_index":index,"reused":true,
+            "skipped_conflicting_slots":skipped_conflicting,
             "slot_source":{"source_day":source_day,"source_key":source_key},
             "source":serde_json::from_str::<Value>(&snap).map_err(anyhow::Error::from)?})));
     }
@@ -1045,6 +1071,7 @@ async fn mint_draft_slot(
     let index = slot_index_of(&tx, &key)?;
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(json!({"key":key,"revision":0,"slot_index":index,"reused":false,
+        "skipped_conflicting_slots":skipped_conflicting,
         "slot_source":{"source_day":source_day,"source_key":source_key},"source":source})))
 }
 async fn index(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Response> {
