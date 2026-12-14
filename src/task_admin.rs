@@ -511,6 +511,39 @@ fn event(c: &Connection, id: i64, when: &str, phase: &str, body: Value) -> Resul
     Ok(())
 }
 
+// 派单事务失败的终态分类（2026-12-14 一枪毙命修复）：
+// OperationInterrupted/Busy/Locked 是本轮本地存储事故——写看门狗散射或锁等待
+// 超时的代价，归进 waiting 可重开通道，下一巡检以 interrupted_dispatch_retry
+// 重跑同一班次；本轮 savepoint 已回滚，历史已提交轮次与既有队列单不受影响。
+// 其余错误维持 failed 终态语义不变。
+fn dispatch_failure(error: &anyhow::Error) -> (&'static str, &'static str, Value) {
+    let db_error = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+        .and_then(|e| e.sqlite_error_code());
+    let retryable = matches!(
+        db_error,
+        Some(rusqlite::ErrorCode::OperationInterrupted
+            | rusqlite::ErrorCode::DatabaseBusy
+            | rusqlite::ErrorCode::DatabaseLocked)
+    );
+    if retryable {
+        (
+            "waiting",
+            "relationship_dispatch_interrupted",
+            json!({"step":"relationship_dispatch","summary":
+            "本地派单事务被中断，本轮未写入新关系单；已确认成果保留在原班回执，下一巡检自动重跑同一班次","sqlite_code":db_error.map(|e|format!("{e:?}"))}),
+        )
+    } else {
+        (
+            "failed",
+            "relationship_executor_error",
+            json!({"step":"relationship_dispatch","summary":
+            "本地派单事务未完成，未写入新关系单；不会自动重复执行","sqlite_code":db_error.map(|e|format!("{e:?}"))}),
+        )
+    }
+}
+
 pub(crate) fn start(db: &Path, inherit_from: Option<NaiveDate>) -> Result<File> {
     let lock = OpenOptions::new()
         .read(true)
@@ -1226,6 +1259,19 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                     }
                 }
             }
+            // 中断重试：waiting(relationship_dispatch_interrupted) 的原班必须
+            // 用当前捕获重新评估。不重跑的话，自动模式 resume 会命中
+            // run_managed 的 prior_slot 短路而落 skipped 终态，链照样死。
+            // growth_update 通道天然绕过该短路，merge 语义保住已派成果；
+            // 捕获缺失时按 incomplete 证据如实落 partial，不加派、不覆盖已派行。
+            let retry_interrupted = t.relationship == Some("follow_candidate")
+                && status == "waiting"
+                && reason == "relationship_dispatch_interrupted";
+            if retry_interrupted && growth_update.is_none() {
+                growth_update = Some(
+                    crate::relationship_parity::load_dispatch_capture(&app.reader.join(".scratch")),
+                );
+            }
             let increment: Option<(i64, i64)> = if t.relationship == Some("follow_candidate")
                 && !growth_evidence
                 && reason != "growth_source_missing"
@@ -1273,8 +1319,13 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                 [id],
             )?;
             let event_info = if let Some(input) = &growth_update {
-                json!({"trigger":"growth_capture_changed","capture_sha256":input.sha,
-                    "previous_status":status,"same_run":true,"config":config_json(&cfg),"owner":t.owner,"timezone":TZ})
+                if retry_interrupted {
+                    json!({"trigger":"interrupted_dispatch_retry","capture_sha256":input.sha,
+                        "previous_reason":reason,"previous_status":status,"same_run":true,"config":config_json(&cfg),"owner":t.owner,"timezone":TZ})
+                } else {
+                    json!({"trigger":"growth_capture_changed","capture_sha256":input.sha,
+                        "previous_status":status,"same_run":true,"config":config_json(&cfg),"owner":t.owner,"timezone":TZ})
+                }
             } else if let Some((current, previous)) = increment {
                 json!({"trigger":"new_snapshot","previous_revision":previous,"snapshot_revision":current,
                     "previous_status":status,"same_run":true,"config":config_json(&cfg),"owner":t.owner,"timezone":TZ})
@@ -1448,19 +1499,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
             Err(error) => {
                 save.rollback()?;
                 drop(save);
-                let db_error = error
-                    .downcast_ref::<rusqlite::Error>()
-                    .and_then(|e| e.sqlite_error_code());
-                let timed_out = matches!(
-                    db_error,
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                );
-                (
-                    if timed_out { "timeout" } else { "failed" },
-                    "relationship_executor_error",
-                    json!({"step":"relationship_dispatch","summary":
-                    "本地派单事务未完成，未写入新关系单；不会自动重复执行","sqlite_code":db_error.map(|e|format!("{e:?}"))}),
-                )
+                dispatch_failure(&error)
             }
         };
         finish(&tx, id, &stamp(Utc::now()), status, reason, body)?;
@@ -2242,4 +2281,178 @@ pub(crate) async fn apply(
     }
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(describe(&c, t, true, now)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sqlite_error(raw: i32) -> anyhow::Error {
+        anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(raw),
+            Some("定向测试合成错误".into()),
+        ))
+    }
+
+    // 一枪毙命修复的分类矩阵：中断/锁等待必须进 waiting 可重开通道，
+    // 其余 sqlite 错误与非 sqlite 错误维持 failed 终态，一个都不许错位。
+    #[test]
+    fn dispatch_failure_classifies_retryable_storage_faults() {
+        for (raw, name) in [
+            (rusqlite::ffi::SQLITE_INTERRUPT, "SQLITE_INTERRUPT"),
+            (rusqlite::ffi::SQLITE_BUSY, "SQLITE_BUSY"),
+            (rusqlite::ffi::SQLITE_LOCKED, "SQLITE_LOCKED"),
+        ] {
+            let error = sqlite_error(raw).context("包裹一层上下文模拟生产错误链");
+            let (status, reason, body) = dispatch_failure(&error);
+            assert_eq!(status, "waiting", "{name} 必须归进 waiting 可重开通道");
+            assert_eq!(reason, "relationship_dispatch_interrupted");
+            assert!(
+                body["summary"].as_str().unwrap().contains("自动重跑"),
+                "中断语义必须如实写明自动重跑：{}",
+                body["summary"]
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_failure_keeps_terminal_semantics_for_real_errors() {
+        let constraint = sqlite_error(rusqlite::ffi::SQLITE_CONSTRAINT);
+        let (status, reason, _) = dispatch_failure(&constraint);
+        assert_eq!((status, reason), ("failed", "relationship_executor_error"),
+            "约束类真实错误维持 failed 终态");
+        let io = anyhow::anyhow!("磁盘读取失败");
+        let (status, reason, _) = dispatch_failure(&io);
+        assert_eq!((status, reason), ("failed", "relationship_executor_error"),
+            "非 sqlite 错误维持 failed 终态");
+    }
+
+    fn fixture_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("ym-dispatch-retry-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scratch = root.join("reader").join(".scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        (root, scratch)
+    }
+
+    fn fixture_app(root: &Path) -> Arc<crate::App> {
+        Arc::new(crate::App {
+            db: root.join("ops.sqlite3"),
+            assets: root.join("assets"),
+            docs: root.join("docs"),
+            reader: root.join("reader"),
+            port: 8774,
+            daily: true,
+            host_control: None,
+            task_clock: false,
+            video_clock: false,
+            video_bili_chrome: false,
+            video_x_live: false,
+            video_creator_live: false,
+            growth_observer: false,
+            relationship_legacy_baseline: false,
+            x_dispatch_fixture: false,
+            x_short_live: false,
+            w1: crate::morning_w1::Execution::Disabled,
+            w1_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            forum_w2_native: false,
+            round_source_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            firefox_observer: None,
+            observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        })
+    }
+
+    // 端到端证明：被中断的原班（waiting/relationship_dispatch_interrupted）
+    // 下一巡检自动重跑同一 run，既有 partial 成果不丢且绝不重复派单。
+    // 场景按 run 95 实案建模：原班已有 71 号 aliceu 派单回执（中断前提交），
+    // 当前捕获重新送来同一候选 aliceu——重跑必须命中 growth_target_already_dispatched
+    // 去重、合并原成果收 partial，而不是 previous_slot 短路落 skipped 终态。
+    #[test]
+    fn interrupted_dispatch_reopens_same_run_and_preserves_partial_results() {
+        let (root, scratch) = fixture_dirs("reopen");
+        let app = fixture_app(&root);
+        // 1) 排除底账最小骨架：legacy_skip 需要的两张表，空表=无人被排除。
+        let legacy = rusqlite::Connection::open(scratch.join("x_executor.sqlite3")).unwrap();
+        legacy.execute_batch(
+            "CREATE TABLE follow_action(button_id TEXT,handle TEXT,pressed_at REAL,verdict TEXT);
+             CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);",
+        ).unwrap();
+        drop(legacy);
+        // 2) 当前捕获：同一候选 aliceu 合格（high），时间取今天避免跨日 invalid。
+        let today = Utc::now().with_timezone(&beijing()).date_naive().to_string();
+        // 采样时刻必须不晚于 now 且落在同一北京业务日：取 now-5min 与
+        // 北京午夜的较大者，午夜后几分钟跑测试也不会越界。
+        let midnight = format!("{today}T00:00:00+08:00");
+        let now_minus = (Utc::now() - Duration::minutes(5)).with_timezone(&beijing()).to_rfc3339();
+        let reply_at = if now_minus > midnight { now_minus } else { midnight };
+        let rows: Vec<Value> = (0..6)
+            .map(|i| json!({"id":format!("{}", 3000 + i),"reply":true,
+                "peer":format!("peer{}", i % 3),"timestamp":reply_at}))
+            .collect();
+        let capture = json!({"schema":"yangmao.growth.visible.v1","account":"@ymtuanlive",
+            "observed_at":reply_at,
+            "thread":{"sort":"latest_confirmed","url":"https://x.com/fixture/status/2126300000000000000","text":"AI 工具新模型"},
+            "replies":[{"url":"https://x.com/aliceu/status/2126300000000000001","verified":true,"text":"不错"}],
+            "profiles":{"aliceu":{"state":"verified_follow_control","already_followed":false,
+                "uid":"9876543210","rows":rows}}});
+        std::fs::write(
+            scratch.join("workbench-growth-capture.json"),
+            serde_json::to_string(&capture).unwrap(),
+        ).unwrap();
+        // 3) 种子库：连续班配置 + 中断落账的原班 + 中断前已提交的 71 号派单回执。
+        let c = crate::connection(&app.db).unwrap();
+        c.execute("INSERT INTO task_configs VALUES('relationship_follow',1,'09:30',NULL,1,'2026-01-01T00:00:00+08:00')", []).unwrap();
+        let due = format!("{today}T00:00:00+08:00");
+        c.execute("INSERT INTO task_runs(task,slot_day,business_day,due,version,enabled,status,started,finished,reason,body)
+            VALUES('relationship_follow',?1,?1,?2,1,1,'waiting',?2,?2,'relationship_dispatch_interrupted','{}')",
+            params![today, due]).unwrap();
+        let run: i64 = c.query_row("SELECT id FROM task_runs WHERE task='relationship_follow'", [], |r| r.get(0)).unwrap();
+        let prior_body = json!({"state":"growth_assigned_partial","growth_evidence":{"sha256":"prior-sha"},
+            "strategy_version":0,
+            "assigned":[{"task":71,"target":"aliceu","uid":"9876543210","source":"https://x.com/fixture/status/2126300000000000000"}]});
+        c.execute("INSERT INTO relationship_rounds(day,kind,due,snapshot_rev,state,body)
+            VALUES(?1,'follow_candidate',?2,0,'growth_assigned_partial',?3)",
+            params![today, due, prior_body.to_string()]).unwrap();
+        drop(c);
+        // 4) 一次巡检：原班必须自动重跑。
+        tick(&app).expect("巡检不得失败");
+        let c = crate::connection(&app.db).unwrap();
+        let (status, reason, body): (String, String, String) = c.query_row(
+            "SELECT status,reason,body FROM task_runs WHERE id=?1", [run],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(status, "partial", "同一 run 必须重跑完成回 partial（扫描锚定白名单复活），得到 {status}");
+        assert_eq!(reason, "growth_assigned_partial");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["counts"]["assigned"], json!(1), "既有派单成果必须保留在回执计数里");
+        // 5) 原班回执行：71 号 aliceu 成果还在，且被去重拦下没有二次派单。
+        let round_body: String = c.query_row(
+            "SELECT body FROM relationship_rounds WHERE day=?1 AND kind='follow_candidate'", [&today], |r| r.get(0)).unwrap();
+        let round: Value = serde_json::from_str(&round_body).unwrap();
+        assert_eq!(round["state"], json!("growth_assigned_partial"));
+        assert_eq!(round["assigned"].as_array().unwrap().len(), 1, "合并后 aliceu 只出现一次");
+        assert_eq!(round["assigned"][0]["task"], json!(71), "71 号既有派单成果不丢");
+        let deduped = round["skipped"].as_array().unwrap().iter()
+            .filter(|row| row["target"] == "aliceu")
+            .map(|row| row["reason"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(deduped, vec!["growth_target_already_dispatched"],
+            "重跑命中既有成果必须走去重通道而不是重复派单");
+        // 6) 绝不二次派单：aliceu 不得新增任何关系单。
+        let cases: i64 = c.query_row(
+            "SELECT count(*) FROM relationship_cases WHERE target='aliceu'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cases, 0, "中断重试不得重复派单");
+        let work: i64 = c.query_row("SELECT count(*) FROM role_work", [], |r| r.get(0)).unwrap();
+        assert_eq!(work, 0, "中断重试不得新增派单行");
+        // 7) 重开事件如实标注中断重试触发器。
+        let triggers: Vec<String> = {
+            let mut q = c.prepare("SELECT json_extract(body,'$.trigger') FROM task_run_events WHERE run=?1").unwrap();
+            q.query_map([run], |r| r.get::<_, Option<String>>(0)).unwrap()
+                .filter_map(|row| row.ok().flatten()).collect()
+        };
+        assert!(triggers.iter().any(|t| t == "interrupted_dispatch_retry"),
+            "重开事件必须标注 interrupted_dispatch_retry，实得 {triggers:?}");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
