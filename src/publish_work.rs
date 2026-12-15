@@ -1355,7 +1355,10 @@ fn classify_terminal(
     let terminal_now = terminal_visible
         || !obs.replay
         || prepared_terminal_time.is_some_and(|at| at <= obs.at)
-        || (matches!(raw_state, "not_submitted" | "preparing" | "queued")
+        // not_submitted 本身就是已被时钟结算的终态：收尾事实写在行上，
+        // 不需要再用截止时间是否已过来推断。
+        || raw_state == "not_submitted"
+        || (matches!(raw_state, "preparing" | "queued")
             && intent_dt.is_none()
             && deadline_dt.is_some_and(|at| at <= obs.at));
 
@@ -3398,26 +3401,35 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
                     //  1. 这次尝试确实没被领过（有 claimed_at 就是领过了，绝不算未领）；
                     //  2. 这次尝试到观测时刻仍未收尾（执行单仍是 queued/preparing 形态，
                     //     说明只是刚过截止、还没被结算）；
-                    //  3. 没有后续版本接替它。
+                    //  3. 这次尝试就是当前有效尝试（未被新版接替）。
                     // 已被结算成 not_submitted 的历史单只单列，不与当前业务混算。
                     let claimed = pubv["times"]["claimed_at"].as_str().is_some_and(|v| !v.is_empty());
                     let deadline_passed = pubv["times"]["deadline_at"]
                         .as_str()
                         .and_then(parse_time)
                         .is_some_and(|at| at <= obs.at);
-                    let still_open = pubv["attempts"].as_array().is_some_and(|list| {
-                        list.iter().any(|a| {
-                            a["current"] == json!(true)
-                                && matches!(
-                                    a["observed_status"].as_str(),
-                                    Some("queued") | Some("preparing")
-                                )
-                        })
+                    // 当前有效尝试：未被新版接替的那一次。旧版被替代只是历史，
+                    // 不能用来排除当前这次真实到期未领的超期。
+                    let current_attempt = pubv["attempts"].as_array().and_then(|list| {
+                        list.iter()
+                            .find(|a| {
+                                a["current"] == json!(true) && a["status"] != json!("superseded")
+                            })
                     });
-                    let superseded = pubv["attempts"]
-                        .as_array()
-                        .is_some_and(|list| list.iter().any(|a| a["status"] == json!("superseded")));
-                    if !claimed && deadline_passed && !superseded {
+                    // 当前这次尝试仍未收尾（执行单还是 queued/preparing），
+                    // 只是刚过截止、还没被时钟结算。
+                    let still_open = current_attempt.is_some_and(|a| {
+                        matches!(
+                            a["observed_status"].as_str(),
+                            Some("queued") | Some("preparing")
+                        )
+                    });
+                    // 当前这次尝试自身被新版接替：它不是当前有效尝试。
+                    let current_superseded = pubv["attempts"].as_array().is_some_and(|list| {
+                        list.iter()
+                            .any(|a| a["current"] == json!(true) && a["status"] == json!("superseded"))
+                    });
+                    if !claimed && deadline_passed && !current_superseded {
                         if still_open {
                             // 当前这次尝试仍未收尾，只是刚过截止：当前逾期待领异常。
                             due_unclaimed += 1;
@@ -3426,11 +3438,16 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
                                 pubv["work_order"]["id"].clone(),
                             );
                         } else {
-                            // 已被时钟结算过的历史终态：单列，不与当前业务混算。
-                            historical_expired_unclaimed += 1;
-                            historical_expired_unclaimed_tasks.push(
-                                pubv["work_order"]["id"].clone(),
-                            );
+                            // 已被时钟结算过的终态。只有收尾原因确实是过期类，
+                            // 才算「未领就过期」；因其他原因失败的终态单
+                            // （撤销、销账、账号未确认等）不是未领过期，不计。
+                            let reason = pubv["reason"].as_str().unwrap_or("");
+                            if reason.starts_with("expired_") {
+                                historical_expired_unclaimed += 1;
+                                historical_expired_unclaimed_tasks.push(
+                                    pubv["work_order"]["id"].clone(),
+                                );
+                            }
                         }
                     }
                 }

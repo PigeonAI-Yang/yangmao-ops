@@ -789,3 +789,13 @@ main:has(>[data-view=timeline]){overflow:clip}
 .pub-attempts ol{margin:6px 0 0;padding-left:18px}
 .pub-attempts li{line-height:1.5}
 .pub-conflicts p{margin:2px 0}
+
+/* 今天页「待办原单」的跨日统计口径说明 */
+.today-open-summary {
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+.today-open-summary b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
