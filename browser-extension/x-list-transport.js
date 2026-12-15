@@ -132,7 +132,7 @@
         }
         assertWindow();
         const family=ep===shadowEndpoint?"shadow":"authority";
-        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url,family))
+        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url,family,lease))
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
         const geo=await laneWindowGeometry(0);
@@ -427,7 +427,6 @@
         const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"},family);
         if (claimed.job?.id===id) claimed.job.endpointHint=family;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
-          await tabLedger.bindListClaim(id,claimed.job.lease).catch(()=>{});
           await run(token,claimed.job);
         }
       } finally {
