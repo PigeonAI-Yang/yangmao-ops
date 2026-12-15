@@ -169,8 +169,9 @@ async function navigateFollowTab(h,waitMs){
       const [foreground]=await chrome.tabs.query({windowId:b.window_id,active:true}).catch(()=>[]);
       if(foreground&&foreground.id!==tabId&&!foreground.incognito)b.foreground_tab_id=foreground.id;
     }
-    ledger.noteSelfActivation?.(tabId,b.window_id,1500);
-    await chrome.tabs.update(tabId,{active:true}).catch(()=>{});
+    const cancel=ledger.noteSelfActivation?.(tabId,b.window_id,1500);
+    try{await chrome.tabs.update(tabId,{active:true});}
+    catch{cancel?.();}
     await chrome.tabs.update(tabId,{url});
     const until=Date.now()+waitMs;
     while(!lost&&Date.now()<until){
@@ -282,7 +283,11 @@ async function finishFollowTab(h,close,reason){
       const live=await chrome.tabs.get(tabId).catch(()=>null);
       if(!live||live.active!==true)return;
       const fg=await chrome.tabs.get(b.foreground_tab_id).catch(()=>null);
-      if(fg&&!fg.incognito&&fg.windowId===b.window_id)await chrome.tabs.update(b.foreground_tab_id,{active:true}).catch(()=>{});
+      if(!fg||fg.incognito||fg.windowId!==b.window_id||fg.active)return;
+      // Another task may still own the page we are returning to.
+      const cancel=h.ledger?.noteSelfActivation?.(fg.id,b.window_id,1500);
+      try{await chrome.tabs.update(fg.id,{active:true});}
+      catch{cancel?.();}
     }finally{ b.foreground_tab_id=null; }
   };
   await restoreForeground();

@@ -67,10 +67,13 @@
 
   function noteSelfActivation(tabId, windowId, ms = 2000) {
     if (!Number.isSafeInteger(tabId)) return;
-    selfActivation.set(keyOf(tabId), {
+    const key=keyOf(tabId);
+    const note={
       windowId: Number.isSafeInteger(windowId) ? windowId : null,
       until: Date.now() + Math.max(50, Math.min(10000, Number(ms) || 2000)),
-    });
+    };
+    selfActivation.set(key,note);
+    return ()=>{if(selfActivation.get(key)===note)selfActivation.delete(key);};
   }
 
   function isSelfActivation(tabId, windowId) {
@@ -80,6 +83,8 @@
       selfActivation.delete(key);
       return false;
     }
+    // One update accounts for one activation, never a subsequent human selection.
+    selfActivation.delete(key);
     return true;
   }
 
