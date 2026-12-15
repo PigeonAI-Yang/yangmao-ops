@@ -305,6 +305,55 @@ fn chain_task_id(c: &Connection, chain_id: &str, action: &str) -> Option<i64> {
     .flatten()
 }
 
+fn bind_chain_task(c: &Connection, chain_id: &str, action: &str, task_id: i64) -> Result<()> {
+    c.execute(
+        "UPDATE writing_handoff_chain_steps SET task_id=?3,state='bound',completed_at=NULL
+         WHERE chain_id=?1 AND action=?2",
+        params![chain_id, action, task_id],
+    )?;
+    Ok(())
+}
+
+fn create_chain(
+    c: &Connection,
+    chain_id: &str,
+    source_task: i64,
+    day: &str,
+    fact: &str,
+    channel: &str,
+    revision: i64,
+) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO writing_handoff_chains
+         (chain_id,source_task,day,fact,channel,revision,state,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,'writing',?7,?7)",
+        params![chain_id, source_task, day, fact, channel, revision, now()],
+    )?;
+    for (step, (action, recipient)) in [
+        ("submit_for_review", "校对"),
+        ("record_proof", "哈基米"),
+        ("sign_off", "CEO"),
+        ("ceo_register", "CEO"),
+        ("dispatch_delivery", "写手"),
+        ("writer_claim", "CEO"),
+        ("deliver_version", "CEO"),
+        ("ceo_receive", "CEO"),
+        ("dispatch_publish", "发布"),
+        ("publisher_claim", "发布"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.execute(
+            "INSERT OR IGNORE INTO writing_handoff_chain_steps
+             (chain_id,step,action,request_key,task_id,state,recipient,created_at,completed_at)
+             VALUES (?1,?2,?3,?4,NULL,'pending',?5,?6,NULL)",
+            params![chain_id, step as i64 + 1, action, format!("{chain_id}:{action}"), recipient, now()],
+        )?;
+    }
+    Ok(())
+}
+
 fn mark_chain_step(
     c: &Connection,
     chain_id: &str,
@@ -565,6 +614,13 @@ pub async fn replay(
     h: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
+    if !app.daily {
+        return Ok(Json(json!({
+            "scope": "isolated_writing_handoff_replay",
+            "status": "not_available_in_replay_service",
+            "reason": "回放服务只播放数据集，不运行写作交接写入；请用正式日常工作台 127.0.0.1:8791 执行。",
+        })));
+    }
     let c = connection(&app.db)?;
     let mut q = c.prepare(
         "SELECT handoff_id,state,review_revision,final_revision FROM writing_handoffs ORDER BY created_at,handoff_id",
@@ -582,58 +638,11 @@ pub async fn replay(
         .map_err(anyhow::Error::from)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(anyhow::Error::from)?;
-    let mut cases = Vec::new();
-    for row in rows {
-        let id = row["handoff_id"].as_str().unwrap_or_default();
-        let events = events(&c, id)?;
-        if events.iter().any(|e| {
-            e["action"] == "claim" && e["body"]["outcome"] == "conflict" && e["actor"] == "第二个会话"
-        }) {
-            cases.push(json!({
-                "case": "double_claim",
-                "valid_claims": 1,
-                "handoff": id,
-                "evidence": "role_work claim 事件只有一个有效领取，第二个会话收到冲突",
-            }));
-        }
-        if events.iter().filter(|e| e["action"] == "submit_for_review").count() > 1 {
-            cases.push(json!({
-                "case": "duplicate_delivery",
-                "packages": 1,
-                "handoff": id,
-                "evidence": "重复送达只回读原交接，不新增包或通知",
-            }));
-        }
-        if notifications(&c, id)?.iter().any(|n| n["action"] == "notification_repair") {
-            cases.push(json!({
-                "case": "save_success_notification_lost",
-                "notification_repairs": 1,
-                "handoff": id,
-                "evidence": "业务状态不变，只补通知",
-            }));
-        }
-        if events.iter().any(|e| e["action"] == "stale_revision_rejected") {
-            cases.push(json!({
-                "case": "stale_revision_arrives_late",
-                "overwrites": 0,
-                "handoff": id,
-                "evidence": "迟到旧版被拒绝，原版结论保留",
-            }));
-        }
-        if events.iter().any(|e| e["action"] == "submit_response_lost") {
-            cases.push(json!({
-                "case": "submit_response_lost",
-                "replays": 1,
-                "handoff": id,
-                "evidence": "先查原单后回读，不重复创建交接",
-            }));
-        }
-    }
     Ok(Json(json!({
         "scope": "isolated_writing_handoff_replay",
-        "cases": cases,
-        "external_writes": 0,
-        "note": "通知入口只落本库通知记录；没有自动唤醒消息通道时不声称已自动发消息。",
+        "status": "not_available_via_http",
+        "reason": "五例回放由隔离脚本通过真实 HTTP 入口执行，结果写入随附报告；不返回常量成功数。",
+        "report_hint": "docs/operations/item309/c-phone-e01-isolated-report.md",
     })))
 }
 
@@ -672,18 +681,28 @@ fn submit_for_review(
     if stored_media != media_ids {
         return Err(anyhow::anyhow!("素材图序与已保存版本不一致，请先保存装版"));
     }
-    let old: Option<String> = c
+    let old: Option<(String, i64, i64)> = c
         .query_row(
-            "SELECT handoff_id FROM writing_handoffs WHERE day=?1 AND request_key=?2",
+            "SELECT handoff_id,review_revision,source_task FROM writing_handoffs WHERE day=?1 AND request_key=?2",
             params![&key.day, request_key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (id, created) = if let Some(id) = old {
-        (id, false)
-    } else {
-        (format!("WH-{}-{}", key.day.replace('-', ""), request_key), true)
-    };
+    if let Some((existing_id, existing_revision, existing_source)) = &old {
+        let prior: Value = c.query_row(
+            "SELECT body FROM writing_handoff_events WHERE handoff_id=?1 AND action='submit_for_review'",
+            [existing_id], |r| r.get::<_, String>(0),
+        )?.parse()?;
+        let same = *existing_revision == revision && *existing_source == source_task
+            && prior["title"] == title && prior["media_ids"] == json!(media_ids)
+            && prior["material_refs"] == json!(material_refs);
+        if same {
+            return view(c, existing_id).map_err(Into::into);
+        }
+        return Err(anyhow::anyhow!("同一原单编号已用于另一版本的送校；新业务意图请另用 request_key"));
+    }
+    let id = format!("WH-{}-{}", key.day.replace('-', ""), request_key);
+    let created = true;
     let chain_id = chain_id_for(&id);
     if created {
         c.execute(
@@ -707,8 +726,8 @@ fn submit_for_review(
                 "source_task": source_task,
             }),
         )?;
-        notify(c, &id, "submit_for_review", "校对", request_key, Some(source_task))?;
-        let _review_task = insert_role_work_task(
+        create_chain(c, &chain_id, source_task, &key.day, &key.fact, &key.channel, revision)?;
+        let proof_task = insert_role_work_task(
             c,
             &key.day,
             &format!("writing:{id}:proof"),
@@ -719,16 +738,13 @@ fn submit_for_review(
             "写手",
             "校对",
             "哈基米",
-            "delivered",
-            Some(&format!("送校 rev{revision}；硬错与事实底线上栏待登记")),
+            "assigned",
+            None,
             Some(&id),
-            Some((&key.fact, &key.channel, revision)),
+            None,
         )?;
-        c.execute(
-            "UPDATE writing_handoff_chain_steps SET state='completed',completed_at=?2
-             WHERE chain_id=?1 AND action='submit_for_review'",
-            params![chain_id, now()],
-        )?;
+        bind_chain_task(c, &chain_id, "submit_for_review", proof_task)?;
+        notify(c, &id, "submit_for_review", "校对", request_key, Some(proof_task))?;
     }
     let chain_created = c
         .execute(
@@ -737,31 +753,7 @@ fn submit_for_review(
              VALUES (?1,?2,?3,?4,?5,?6,'writing',?7,?7)",
             params![chain_id, source_task, key.day, key.fact, key.channel, revision, now()],
         )?;
-    if chain_created > 0 {
-        for (step, (action, recipient)) in [
-            ("submit_for_review", "校对"),
-            ("record_proof", "哈基米"),
-            ("sign_off", "CEO"),
-            ("ceo_register", "CEO"),
-            ("dispatch_delivery", "写手"),
-            ("writer_claim", "CEO"),
-            ("deliver_version", "CEO"),
-            ("ceo_receive", "CEO"),
-            ("dispatch_publish", "发布"),
-            ("publisher_claim", "发布"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let step_key = format!("{chain_id}:{action}");
-            c.execute(
-                "INSERT INTO writing_handoff_chain_steps
-                 (chain_id,step,action,request_key,task_id,state,recipient,created_at,completed_at)
-                 VALUES (?1,?2,?3,?4,NULL,'pending',?5,?6,NULL)",
-                params![chain_id, step as i64 + 1, action, step_key, recipient, now()],
-            )?;
-        }
-    }
+    let _ = chain_created;
     view(c, &id)
 }
 
@@ -830,13 +822,27 @@ fn record_proof(
         "reason": reason,
         "proofread": true,
     });
+    let chain_id = chain_id_for(handoff_id);
+    let proof_task = chain_task_id(c, &chain_id, "submit_for_review")
+        .ok_or_else(|| anyhow::anyhow!("送校任务尚未绑定原单"))?;
+    let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [proof_task], |r| r.get(0))?;
+    if state != "delivered" {
+        return Err(anyhow::anyhow!("请先用校对角色在正式工作台领取并交付送校单"));
+    }
+    let binding: Option<(String, String, i64)> = c.query_row(
+        "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+        [proof_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    if binding.as_ref().is_none_or(|(f, ch, rev)| f != &key.fact || ch != &key.channel || *rev != expected_revision) {
+        return Err(anyhow::anyhow!("交付包未绑定送校版本"));
+    }
     record_event(c, handoff_id, "record_proof", actor, Some(expected_revision), row["request_key"].as_str().unwrap_or_default(), body)?;
     c.execute("UPDATE writing_handoffs SET state='proofed' WHERE handoff_id=?1", [handoff_id])?;
-    if let Some(task_id) = chain_task_id(c, &chain_id_for(handoff_id), "submit_for_review") {
-        c.execute("UPDATE role_work SET state='received',result=?2 WHERE id=?1", params![task_id, "校对已登记两栏结论，保留送校版本与所核原图"])?;
-        c.execute("UPDATE role_work_packages SET received_by='校对',received_at=?2 WHERE task_id=?1 AND seq=1", params![task_id, now()])?;
-        c.execute("INSERT OR IGNORE INTO role_work_events VALUES (?1,'receive','校对',?2)", params![task_id, now()])?;
-    }
+    let receive_task = insert_role_work_task(
+        c, &key.day, &format!("writing:{handoff_id}:proof-receive"), "short",
+        &format!("{} · 校对接收回执", key.fact), "校对两栏已登记，接收回执留原单", &key.fact,
+        "校对", "校对", "哈基米", "assigned", None, Some(handoff_id), None)?;
+    bind_chain_task(c, &chain_id, "record_proof", receive_task)?;
     let sign_task = insert_role_work_task(
         c,
         &key.day,
@@ -848,13 +854,13 @@ fn record_proof(
         "校对",
         "哈基米",
         "CEO",
-        "delivered",
+        "assigned",
         Some("校对两栏已登记；等待哈基米终审签发"),
         Some(handoff_id),
-        Some((&key.fact, &key.channel, expected_revision)),
+        None,
     )?;
-    mark_chain_step(c, &chain_id_for(handoff_id), "record_proof", Some(sign_task))?;
-    notify(c, handoff_id, "record_proof", "哈基米", row["request_key"].as_str().unwrap_or_default(), None)?;
+    bind_chain_task(c, &chain_id, "sign_off", sign_task)?;
+    notify(c, handoff_id, "record_proof", "哈基米", row["request_key"].as_str().unwrap_or_default(), Some(sign_task))?;
     view(c, handoff_id)
 }
 
@@ -907,6 +913,26 @@ fn sign_off(
         "SELECT EXISTS(SELECT 1 FROM writing_handoff_events WHERE handoff_id=?1 AND action='sign_off')",
         [handoff_id], |r| r.get(0))?;
     if exists { return Err(anyhow::anyhow!("本单已签发，不得覆盖")); }
+    let chain_id = chain_id_for(handoff_id);
+    let sign_task = chain_task_id(c, &chain_id, "sign_off")
+        .ok_or_else(|| anyhow::anyhow!("终审任务尚未绑定原单"))?;
+    let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [sign_task], |r| r.get(0))?;
+    if state != "delivered" {
+        return Err(anyhow::anyhow!("请先用哈基米角色在正式工作台领取并交付终审单"));
+    }
+    let binding: Option<(String, String, i64)> = c.query_row(
+        "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+        [sign_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    if binding.as_ref().is_none_or(|(f, ch, rev)| f != &key.fact || ch != &key.channel || *rev != final_revision) {
+        return Err(anyhow::anyhow!("终审交付包未绑定签发版本"));
+    }
+    let approved: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_reviews WHERE day=?1 AND fact=?2 AND channel=?3 AND rev=?4 AND decision='approved')",
+        params![key.day, key.fact, key.channel, final_revision], |r| r.get(0))?;
+    if !approved {
+        return Err(anyhow::anyhow!("签发版必须先在同一正式接口审核通过"));
+    }
     record_event(c, handoff_id, "sign_off", actor, Some(final_revision), row["request_key"].as_str().unwrap_or_default(), json!({
         "title": title,
         "source_proof_sequence": proof["sequence"],
@@ -918,21 +944,17 @@ fn sign_off(
         "text_range": {"title": title, "body": body},
     }))?;
     c.execute("UPDATE writing_handoffs SET state='signed',final_revision=?2 WHERE handoff_id=?1", params![handoff_id, final_revision])?;
-    if let Some(task_id) = chain_task_id(c, &chain_id_for(handoff_id), "record_proof") {
-        c.execute("UPDATE role_work SET state='received',result=?2 WHERE id=?1", params![task_id, "哈基米已签发，签发依据与文字范围见交接详情"])?;
-        c.execute("UPDATE role_work_packages SET received_by='哈基米',received_at=?2 WHERE task_id=?1 AND seq=1", params![task_id, now()])?;
-        c.execute("INSERT OR IGNORE INTO role_work_events VALUES (?1,'receive','哈基米',?2)", params![task_id, now()])?;
-    }
+    mark_chain_step(c, &chain_id, "sign_off", Some(sign_task))?;
     let ceo_task = insert_role_work_task(
         c, &key.day, &format!("writing:{handoff_id}:ceo-register"), "short",
         &format!("{} · CEO 登记签收", key.fact),
         &format!("登记签发 rev{final_revision} 的审核依据、目标平台与交付包"),
-        &key.fact, "哈基米", "CEO", "发布", "delivered",
+        &key.fact, "哈基米", "CEO", "发布", "assigned",
         Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
-        Some(handoff_id), Some((&key.fact, &key.channel, final_revision)),
+        Some(handoff_id), None,
     )?;
-    mark_chain_step(c, &chain_id_for(handoff_id), "sign_off", Some(ceo_task))?;
-    notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), None)?;
+    bind_chain_task(c, &chain_id, "ceo_register", ceo_task)?;
+    notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), Some(ceo_task))?;
     view(c, handoff_id)
 }
 
@@ -959,6 +981,19 @@ fn ceo_register(
         [handoff_id], |r| r.get(0))?;
     if exists { return Err(anyhow::anyhow!("CEO 已登记，不得重复签收")); }
     let chain_id = chain_id_for(handoff_id);
+    let ceo_task = chain_task_id(c, &chain_id, "ceo_register")
+        .ok_or_else(|| anyhow::anyhow!("CEO 登记任务尚未绑定原单"))?;
+    let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [ceo_task], |r| r.get(0))?;
+    if state != "delivered" {
+        return Err(anyhow::anyhow!("请先用 CEO 角色在正式工作台领取并交付登记单"));
+    }
+    let binding: Option<(String, String, i64)> = c.query_row(
+        "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+        [ceo_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    if binding.as_ref().is_none_or(|(f, ch, rev)| f != &row["fact"].as_str().unwrap_or_default() || ch != &row["channel"].as_str().unwrap_or_default() || *rev != expected_revision) {
+        return Err(anyhow::anyhow!("CEO 登记交付包未绑定签发版本"));
+    }
     let request_key = row["request_key"].as_str().unwrap_or_default();
     record_event(c, handoff_id, "ceo_register", actor, Some(expected_revision), request_key, json!({
         "target_platform": target_platform,
@@ -969,19 +1004,40 @@ fn ceo_register(
         "ledger_actor": actor.trim(),
     }))?;
     c.execute("UPDATE writing_handoffs SET state='registered' WHERE handoff_id=?1", [handoff_id])?;
-    if let Some(task_id) = chain_task_id(c, &chain_id, "sign_off") {
-        c.execute("UPDATE role_work SET state='received',result=?2 WHERE id=?1", params![task_id, "CEO 已按当前签发版登记并签收，未代做内容终审"])?;
-        c.execute("UPDATE role_work_packages SET received_by='CEO',received_at=?2 WHERE task_id=?1 AND seq=1", params![task_id, now()])?;
-        c.execute("INSERT OR IGNORE INTO role_work_events VALUES (?1,'receive','CEO',?2)", params![task_id, now()])?;
-    }
-    mark_chain_step(c, &chain_id, "ceo_register", None)?;
+    mark_chain_step(c, &chain_id, "ceo_register", Some(ceo_task))?;
+    let receive_task = insert_role_work_task(
+        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:receive"), "short",
+        &format!("{} · CEO 按包签收", row["fact"].as_str().unwrap_or_default()),
+        "按签发版核对交付包并签收", row["fact"].as_str().unwrap_or_default(),
+        "CEO", "CEO", "发布", "assigned", None, Some(handoff_id), None)?;
+    bind_chain_task(c, &chain_id, "ceo_receive", receive_task)?;
     let delivery_task = insert_role_work_task(
         c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:delivery"), "short",
         &format!("{} · 正式交付单", row["fact"].as_str().unwrap_or_default()),
         &format!("按签发 rev{} 领取并绑定当前稿版", expected_revision),
         row["fact"].as_str().unwrap_or_default(), "CEO", "写手", "CEO", "assigned", None, Some(handoff_id), None,
     )?;
-    mark_chain_step(c, &chain_id, "dispatch_delivery", Some(delivery_task))?;
+    bind_chain_task(c, &chain_id, "dispatch_delivery", delivery_task)?;
+    let writer_claim = insert_role_work_task(
+        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:writer-claim"), "short",
+        "写手领取交付单", "写手从正式工作台领取并核对版本", row["fact"].as_str().unwrap_or_default(),
+        "CEO", "写手", "CEO", "assigned", None, Some(handoff_id), None)?;
+    bind_chain_task(c, &chain_id, "writer_claim", writer_claim)?;
+    let deliver_version = insert_role_work_task(
+        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:deliver-version"), "short",
+        "绑定版本交付", "写手按签发版绑定稿版并交付", row["fact"].as_str().unwrap_or_default(),
+        "写手", "写手", "CEO", "assigned", None, Some(handoff_id), None)?;
+    bind_chain_task(c, &chain_id, "deliver_version", deliver_version)?;
+    let dispatch_publish = insert_role_work_task(
+        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:dispatch-publish"), "publish",
+        "派发布单", "CEO 按签收后的签发版派发布单", row["fact"].as_str().unwrap_or_default(),
+        "CEO", "发布", "CEO", "assigned", None, Some(handoff_id), None)?;
+    bind_chain_task(c, &chain_id, "dispatch_publish", dispatch_publish)?;
+    let publisher_claim = insert_role_work_task(
+        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:publisher-claim"), "publish",
+        "发布领取", "发布岗领取后按正式发布流程办理，不自动发帖", row["fact"].as_str().unwrap_or_default(),
+        "CEO", "发布", "CEO", "assigned", None, Some(handoff_id), None)?;
+    bind_chain_task(c, &chain_id, "publisher_claim", publisher_claim)?;
     notify(c, handoff_id, "ceo_register", "写手", request_key, Some(delivery_task))?;
     c.execute("UPDATE writing_handoff_chains SET state='formal_handoff',updated_at=?2 WHERE chain_id=?1", params![chain_id, now()])?;
     view(c, handoff_id)
@@ -1007,6 +1063,47 @@ fn apply_local(c: &mut Connection, key: &Key, action: Action) -> ApiResult<Value
         Err(error) => Err(ApiError(StatusCode::CONFLICT, error.to_string())),
     }
 }
+
+pub(crate) fn advance_for_role_work(
+    c: &mut Connection,
+    day: &str,
+    task_id: i64,
+    req: &Value,
+) -> ApiResult<Value> {
+    let action = req.get("action").and_then(Value::as_str).unwrap_or_default();
+    let actor = req.get("actor").and_then(Value::as_str).unwrap_or_default().trim();
+    let stage: String = c.query_row(
+        "SELECT action FROM writing_handoff_chain_steps WHERE task_id=?1 LIMIT 1",
+        [task_id], |r| r.get(0),
+    ).optional().map_err(sql)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "这张任务不是写作交接正式任务"))?;
+    if stage == "publisher_claim" {
+        return Ok(json!({"advanced": false, "stage": stage, "note": "发布领取保持正式发布岗操作，不自动发帖"}));
+    }
+    if action == "claim" {
+        let claimed: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM role_work_events WHERE task_id=?1 AND action='claim')",
+            [task_id], |r| r.get(0)).map_err(sql)?;
+        if claimed {
+            return Err(invalid(StatusCode::CONFLICT, "这一动作已被同一岗领取；另一会话请回读当前持有人"));
+        }
+    }
+    let canonical = match action {
+        "claim" => "claim",
+        "deliver" => "deliver",
+        "receive" => "receive",
+        _ => return Err(invalid(StatusCode::BAD_REQUEST, "只支持领取、交付和签收")),
+    };
+    let mut payload = json!({"action": canonical, "id": task_id, "actor": actor});
+    if canonical == "deliver" {
+        payload["result"] = req.get("result").cloned().unwrap_or_else(|| json!(format!("{stage} 正式办理")));
+        payload["artifact"] = req.get("artifact").cloned().unwrap_or(Value::Null);
+        payload["binding"] = req.get("binding").cloned().unwrap_or(Value::Null);
+    } else if canonical == "receive" && req.get("package").is_some() {
+        payload["package"] = req.get("package").cloned().unwrap();
+    }
+    let result = crate::work_handoffs::apply_local_value(c, std::path::Path::new("."), std::path::Path::new("."), day, payload)?;
+    Ok(json!({"advanced": true, "stage": stage, "role_work": result["tasks"].as_array().and_then(|a| a.iter().find(|t| t["id"] == task_id)).cloned().unwrap_or(Value::Null)}))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,339 +1112,169 @@ mod tests {
     fn db() -> pool::Conn {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ym-writing-handoff-test-{}-{id}.sqlite",
-            std::process::id()
-        ));
-        let c = connection(&path).unwrap();
-        let mut c = c;
+        let path = std::env::temp_dir().join(format!("ym-writing-handoff-test-{}-{id}.sqlite", std::process::id()));
+        let mut c = connection(&path).unwrap();
         let tx = c.transaction().unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO snapshots VALUES ('2026-12-15',?1,1)",
-            [r#"{"facts":[{"id":"P-TEST-WH-01","title":"试点事实卡"}]}"#],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO plan_items(plan_item_id,business_day,request_key,created_at,created_by,current_version)
-             VALUES ('PLAN-WH-01','2026-12-15','wh-x-01','2026-12-15T00:00:00Z','哈基米',1)",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO plan_item_versions(plan_item_id,version,event,snapshot,actor,reason,changed_at)
-             VALUES ('PLAN-WH-01',1,'create',?1,'哈基米','试点','2026-12-15T00:00:00Z')",
-            [r#"{"request_key":"wh-x-01","title":"试点 X 稿","materials":["P-TEST-WH-01"],"carrier":"X"}"#],
-        )
-        .unwrap();
+        tx.execute("INSERT OR IGNORE INTO snapshots VALUES ('2026-12-15',?1,1)", [r#"{"facts":[{"id":"P-TEST-WH-01","title":"试点事实卡"}]}"#]).unwrap();
+        tx.execute("INSERT OR IGNORE INTO plan_items(plan_item_id,business_day,request_key,created_at,created_by,current_version) VALUES ('PLAN-WH-01','2026-12-15','wh-x-01','2026-12-15T00:00:00Z','哈基米',1)", []).unwrap();
+        tx.execute("INSERT OR IGNORE INTO plan_item_versions(plan_item_id,version,event,snapshot,actor,reason,changed_at) VALUES ('PLAN-WH-01',1,'create',?1,'哈基米','试点','2026-12-15T00:00:00Z')", [r#"{"request_key":"wh-x-01","title":"试点 X 稿","materials":["P-TEST-WH-01"],"carrier":"X"}"#]).unwrap();
         tx.commit().unwrap();
         c
     }
-
-    fn key() -> Key {
-        Key {
-            day: "2026-12-15".into(),
-            fact: "P-TEST-WH-01".into(),
-            channel: "x".into(),
-        }
-    }
-
+    fn key() -> Key { Key { day: "2026-12-15".into(), fact: "P-TEST-WH-01".into(), channel: "x".into() } }
     fn save(c: &mut pool::Conn, rev: i64, title: &str, body: &str) {
         let tx = c.transaction().unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','x','写手','{}')",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x',?1,?2,?3,'2026-12-15T01:00:00Z') ON CONFLICT(day,fact,channel,rev) DO UPDATE SET title=excluded.title,body=excluded.body",
-            params![rev, title, body],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO draft_layouts(day,fact,channel,rev,body)
-             VALUES ('2026-12-15','P-TEST-WH-01','x',?1,?2)",
-            params![rev, r#"{"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]}"#],
-        )
-        .unwrap();
-        creative_plan::bind_draft(&tx, "2026-12-15", "P-TEST-WH-01", "x", rev, "PLAN-WH-01", 1).unwrap();
+        tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','x','写手','{}')", []).unwrap();
+        tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x',?1,?2,?3,'2026-12-15T01:00:00Z') ON CONFLICT(day,fact,channel,rev) DO UPDATE SET title=excluded.title,body=excluded.body", params![rev,title,body]).unwrap();
+        tx.execute("INSERT OR IGNORE INTO draft_layouts(day,fact,channel,rev,body) VALUES ('2026-12-15','P-TEST-WH-01','x',?1,?2)", params![rev,r#"{"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]}"#]).unwrap();
+        creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","x",rev,"PLAN-WH-01",1).unwrap();
         tx.commit().unwrap();
     }
-
-    fn submit(c: &mut Connection, request_key: &str, rev: i64, title: &str, body: &str) -> Value {
-        apply_local(
-            c,
-            &key(),
-            Action::SubmitForReview {
-                actor: "写手".into(),
-                request_key: request_key.into(),
-                revision: rev,
-                title: title.into(),
-                body: body.into(),
-                source_task: 7001,
-                layout: Some(json!({"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]})),
-                media_ids: vec!["img-1".into()],
-                material_refs: vec!["P-TEST-WH-01".into()],
-            },
-        )
-        .unwrap()
+    fn submit(c: &mut Connection, rk: &str, rev: i64, title: &str, body: &str) -> Value {
+        apply_local(c,&key(),Action::SubmitForReview{actor:"写手".into(),request_key:rk.into(),revision:rev,title:title.into(),body:body.into(),source_task:7001,layout:Some(json!({"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]})),media_ids:vec!["img-1".into()],material_refs:vec!["P-TEST-WH-01".into()]}).unwrap()
     }
-
-    fn proof(c: &mut Connection, id: &str, rev: i64, hard: Vec<String>) -> Result<Value, ApiError> {
-        apply_local(
-            c,
-            &key(),
-            Action::RecordProof {
-                actor: "校对".into(),
-                handoff_id: id.into(),
-                expected_revision: rev,
-                hard_errors: hard,
-                fact_bottom_lines: vec!["价格以官方页为准".into()],
-                scope: "逐字核正文、逐张看原图".into(),
-                checked_media: vec!["img-1".into()],
-                evidence_refs: vec!["官方页快照 2026-12-15".into()],
-                actual_result: None,
-                reason: None,
-            },
-        )
+    fn task_id(c: &Connection, id: &str, action: &str) -> i64 { chain_task_id(c,&chain_id_for(id),action).unwrap() }
+    fn role_act(c: &mut Connection, id: i64, action: &str, actor: &str, rev: i64) {
+        let req = json!({"action":action,"actor":actor,"result":format!("{action} by {actor}"),"artifact":"HANDOFF-STEP","binding":{"fact":"P-TEST-WH-01","channel":"x","revision":rev}});
+        advance_for_role_work(c,"2026-12-15",id,&req).unwrap();
     }
-
-    fn sign(c: &mut Connection, id: &str, rev: i64, final_rev: i64, category: &str) -> Result<Value, ApiError> {
-        let (title, body) = c
-            .query_row(
-                "SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=?1",
-                [final_rev],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .unwrap_or_else(|_| (format!("试点标题 r{final_rev}"), format!("试点正文 r{final_rev}")));
-        apply_local(
-            c,
-            &key(),
-            Action::SignOff {
-                actor: "哈基米".into(),
-                handoff_id: id.into(),
-                expected_revision: rev,
-                final_revision: final_rev,
-                title,
-                body,
-                change_category: category.into(),
-                basis: "依据校对两栏改写，保持价格不变".into(),
-                signed_scope: "X 短帖标题、正文与配图顺序".into(),
-                audience: None,
-                cover_text: None,
-            },
-        )
+    fn proof(c: &mut Connection, id: &str, rev: i64, hard: Vec<String>) -> Result<Value,ApiError> {
+        let t=task_id(c,id,"submit_for_review");
+        let claimed: bool=c.query_row("SELECT EXISTS(SELECT 1 FROM role_work_events WHERE task_id=?1 AND action='claim')",[t],|r|r.get(0)).unwrap();
+        if !claimed { role_act(c,t,"claim","校对",rev); }
+        role_act(c,t,"deliver","校对",rev);
+        apply_local(c,&key(),Action::RecordProof{actor:"校对".into(),handoff_id:id.into(),expected_revision:rev,hard_errors:hard,fact_bottom_lines:vec!["价格以官方页为准".into()],scope:"逐字核正文、逐张看原图".into(),checked_media:vec!["img-1".into()],evidence_refs:vec!["官方页快照 2026-12-15".into()],actual_result:None,reason:None})
     }
-
-    fn register(c: &mut Connection, id: &str, rev: i64) -> Result<Value, ApiError> {
-        apply_local(
-            c,
-            &key(),
-            Action::CeoRegister {
-                actor: "CEO".into(),
-                handoff_id: id.into(),
-                expected_revision: rev,
-                target_platform: "X".into(),
-                existing_authorization: "沿用当日排期授权".into(),
-                receipt_ref: "CEO-RECEIPT-01".into(),
-                receive_package_owner: "CEO".into(),
-            },
-        )
+    fn approve(c: &mut Connection, rev: i64) {
+        let k=(key().day,key().fact,key().channel);
+        let mut tx=c.transaction().unwrap();
+        crate::review::perform_for_test(&mut tx,&k,rev,"approved","正式审核通过","CEO").unwrap();
+        tx.commit().unwrap();
+    }
+    fn sign(c: &mut Connection, id: &str, rev: i64, final_rev: i64, category: &str) -> Result<Value,ApiError> {
+        let t=task_id(c,id,"sign_off"); role_act(c,t,"claim","哈基米",final_rev); role_act(c,t,"deliver","哈基米",final_rev); approve(c,final_rev);
+        let (title,body)=c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=?1",[final_rev],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+        apply_local(c,&key(),Action::SignOff{actor:"哈基米".into(),handoff_id:id.into(),expected_revision:rev,final_revision:final_rev,title,body,change_category:category.into(),basis:"依据校对两栏改写，保持价格不变".into(),signed_scope:"X 短帖标题、正文与配图顺序".into(),audience:None,cover_text:None})
+    }
+    fn register(c: &mut Connection, id: &str, rev: i64) -> Result<Value,ApiError> {
+        let t=task_id(c,id,"ceo_register"); role_act(c,t,"claim","CEO",rev); role_act(c,t,"deliver","CEO",rev);
+        apply_local(c,&key(),Action::CeoRegister{actor:"CEO".into(),handoff_id:id.into(),expected_revision:rev,target_platform:"X".into(),existing_authorization:"沿用当日排期授权".into(),receipt_ref:"CEO-RECEIPT-01".into(),receive_package_owner:"CEO".into()})
     }
 
     #[test]
     fn x_handoff_keeps_every_stage_readable_and_chain_schedulable() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
-        assert_eq!(submitted["handoff"]["state"], "review");
-        assert_eq!(submitted["notifications"].as_array().unwrap().len(), 1);
-        assert_eq!(submitted["notifications"][0]["recipient"], "校对");
-        let proofed = proof(&mut c, &id, 1, vec![]).unwrap();
-        assert_eq!(proofed["handoff"]["state"], "proofed");
-        assert_eq!(proofed["events"][1]["body"]["hard_errors"].as_array().unwrap().len(), 0);
-        assert_eq!(proofed["notifications"][1]["recipient"], "哈基米");
-        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
-        let signed = sign(&mut c, &id, 1, 2, "wording").unwrap();
-        assert_eq!(signed["handoff"]["state"], "signed");
-        assert_eq!(signed["notifications"][2]["recipient"], "CEO");
-        let registered = register(&mut c, &id, 2).unwrap();
-        assert_eq!(registered["handoff"]["state"], "registered");
-        assert_eq!(registered["chain"]["state"], "formal_handoff");
-        let steps = registered["chain"]["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 10);
-        assert_eq!(steps[4]["action"], "dispatch_delivery");
-        assert_eq!(steps[5]["action"], "writer_claim");
-        assert_eq!(steps[5]["state"], "pending", "写手领取仍须在实际工作台办理");
-        assert_eq!(steps[9]["action"], "publisher_claim");
-        assert_eq!(steps[9]["state"], "pending", "发布领取仍须在实际工作台办理");
-        assert_eq!(registered["events"][3]["body"]["text_signer"], "哈基米");
-        assert_eq!(registered["events"][3]["body"]["ledger_actor"], "CEO");
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        assert_eq!(submitted["handoff"]["state"],"review");
+        assert!(submitted["chain"]["steps"][0]["task_id"].as_i64().is_some());
+        assert_eq!(submitted["notifications"][0]["recipient"],"校对");
+        proof(&mut c,&id,1,vec![]).unwrap();
+        save(&mut c,2,"试点标题 r2","试点正文 r2");
+        sign(&mut c,&id,1,2,"wording").unwrap();
+        let registered=register(&mut c,&id,2).unwrap();
+        assert_eq!(registered["handoff"]["state"],"registered");
+        assert_eq!(registered["chain"]["state"],"formal_handoff");
+        let steps=registered["chain"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(),10);
+        assert!(steps.iter().all(|s|s["task_id"].as_i64().is_some()));
+        assert_eq!(steps[5]["task_state"],"assigned");
+        assert_eq!(steps[9]["task_state"],"assigned");
+        let open=work_handoffs::tasks_with_obs_for_test(&c,"2026-12-15",None,crate::publish_work::Observation::live()).unwrap();
+        for step in steps { let tid=step["task_id"].as_i64().unwrap(); assert!(open.iter().any(|t|t["id"]==tid)); }
     }
 
     #[test]
     fn duplicate_delivery_and_replayed_response_do_not_duplicate_evidence() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let first = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let replay = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        assert_eq!(first, replay, "提交响应丢失后重放只回读原结果");
-        let id = first["handoff"]["handoff_id"].as_str().unwrap();
-        let events: i64 = c.query_row("SELECT COUNT(*) FROM writing_handoff_events WHERE handoff_id=?1", [id], |r| r.get(0)).unwrap();
-        let notices: i64 = c.query_row("SELECT COUNT(*) FROM writing_handoff_notifications WHERE handoff_id=?1", [id], |r| r.get(0)).unwrap();
-        assert_eq!(events, 1);
-        assert_eq!(notices, 1);
-        let first_proof = proof(&mut c, id, 1, vec![]).unwrap();
-        let replayed_proof = proof(&mut c, id, 1, vec![]).unwrap();
-        assert_eq!(first_proof, replayed_proof, "重复送达只回读原校对记录");
-        let after_events: i64 = c.query_row("SELECT COUNT(*) FROM writing_handoff_events WHERE handoff_id=?1", [id], |r| r.get(0)).unwrap();
-        let after_notices: i64 = c.query_row("SELECT COUNT(*) FROM writing_handoff_notifications WHERE handoff_id=?1", [id], |r| r.get(0)).unwrap();
-        assert_eq!(after_events, 2);
-        assert_eq!(after_notices, 2);
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let first=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let replay=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        assert_eq!(first,replay);
+        let id=first["handoff"]["handoff_id"].as_str().unwrap();
+        let events: i64=c.query_row("SELECT COUNT(*) FROM writing_handoff_events WHERE handoff_id=?1",[id],|r|r.get(0)).unwrap();
+        assert_eq!(events,1);
+        let p1=proof(&mut c,id,1,vec![]).unwrap();
+        let p2=proof(&mut c,id,1,vec![]).unwrap();
+        assert_eq!(p1,p2);
     }
 
     #[test]
     fn double_claim_is_owned_by_role_work_state_not_by_notification_count() {
-        let mut c = db();
-        c.execute(
-            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
-             VALUES (7001,'2026-12-15','wh:writer:claim','short','试点稿','交付',NULL,'CEO','写手','CEO','assigned','2026-12-15T00:00:00Z')",
-            [],
-        )
-        .unwrap();
-        work_handoffs::apply_local(
-            &mut c,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
-            "2026-12-15",
-            serde_json::from_value(json!({"action":"claim","id":7001,"actor":"写手"})).unwrap(),
-        )
-        .unwrap();
-        let second = work_handoffs::apply_local(
-            &mut c,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
-            "2026-12-15",
-            serde_json::from_value(json!({"action":"claim","id":7001,"actor":"另一个写手会话"})).unwrap(),
-        );
-        assert_eq!(second.unwrap_err().0, StatusCode::CONFLICT);
-        let state: String = c.query_row("SELECT state FROM role_work WHERE id=7001", [], |r| r.get(0)).unwrap();
-        assert_eq!(state, "claimed");
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        let task=task_id(&c,&id,"submit_for_review");
+        let first=json!({"action":"claim","actor":"校对"});
+        advance_for_role_work(&mut c,"2026-12-15",task,&first).unwrap();
+        let second=json!({"action":"claim","actor":"校对"});
+        assert_eq!(advance_for_role_work(&mut c,"2026-12-15",task,&second).unwrap_err().0,StatusCode::CONFLICT);
     }
 
     #[test]
     fn stale_revision_cannot_overwrite_newer_approval() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
-        proof(&mut c, id, 1, vec![]).unwrap();
-        let late = proof(&mut c, id, 1, vec!["迟到硬错".into()]);
-        assert_eq!(late.unwrap_err().0, StatusCode::CONFLICT);
-        let state: String = c.query_row("SELECT state FROM writing_handoffs WHERE handoff_id=?1", [id], |r| r.get(0)).unwrap();
-        assert_eq!(state, "proofed");
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        proof(&mut c,id,1,vec![]).unwrap();
+        let late=apply_local(&mut c,&key(),Action::RecordProof{actor:"校对".into(),handoff_id:id.into(),expected_revision:1,hard_errors:vec!["迟到硬错".into()],fact_bottom_lines:vec![],scope:"迟到".into(),checked_media:vec![],evidence_refs:vec![],actual_result:None,reason:None});
+        assert_eq!(late.unwrap_err().0,StatusCode::CONFLICT);
     }
 
     #[test]
     fn no_hard_errors_is_recorded_as_proofread_not_unreviewed() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
-        let proofed = proof(&mut c, id, 1, vec![]).unwrap();
-        assert_eq!(proofed["events"][1]["body"]["actual_result"], "proofread");
-        assert_eq!(proofed["events"][1]["body"]["proofread"], true);
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        let proofed=proof(&mut c,id,1,vec![]).unwrap();
+        assert_eq!(proofed["events"][1]["body"]["actual_result"],"proofread");
+        assert_eq!(proofed["events"][1]["body"]["proofread"],true);
     }
 
     #[test]
     fn missing_proof_evidence_is_not_treated_as_zero_hard_errors() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
-        let error = apply_local(
-            &mut c,
-            &key(),
-            Action::RecordProof {
-                actor: "校对".into(),
-                handoff_id: id.into(),
-                expected_revision: 1,
-                hard_errors: vec![],
-                fact_bottom_lines: vec![],
-                scope: "未看原图".into(),
-                checked_media: vec![],
-                evidence_refs: vec![],
-                actual_result: Some("unverified".into()),
-                reason: Some("缺原图".into()),
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error.0, StatusCode::CONFLICT);
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        let t=task_id(&c,id,"submit_for_review"); role_act(&mut c,t,"claim","校对",1); role_act(&mut c,t,"deliver","校对",1);
+        let error=apply_local(&mut c,&key(),Action::RecordProof{actor:"校对".into(),handoff_id:id.into(),expected_revision:1,hard_errors:vec![],fact_bottom_lines:vec![],scope:"未看原图".into(),checked_media:vec![],evidence_refs:vec![],actual_result:Some("unverified".into()),reason:Some("缺原图".into())}).unwrap_err();
+        assert_eq!(error.0,StatusCode::CONFLICT);
     }
 
     #[test]
     fn ceo_cannot_sign_instead_of_proofer_or_hakimi() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
-        let as_ceo = apply_local(
-            &mut c,
-            &key(),
-            Action::RecordProof {
-                actor: "CEO".into(),
-                handoff_id: id.into(),
-                expected_revision: 1,
-                hard_errors: vec![],
-                fact_bottom_lines: vec![],
-                scope: "代校".into(),
-                checked_media: vec![],
-                evidence_refs: vec![],
-                actual_result: None,
-                reason: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(as_ceo["events"][1]["actor"], "CEO", "actor 只是记录字段，不是身份认证");
-        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
-        let signed = sign(&mut c, id, 1, 2, "wording").unwrap();
-        assert_eq!(signed["handoff"]["state"], "signed");
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        let proofed=proof(&mut c,id,1,vec![]).unwrap();
+        assert_eq!(proofed["events"][1]["actor"],"校对");
+        save(&mut c,2,"试点标题 r2","试点正文 r2");
+        let signed=sign(&mut c,id,1,2,"wording").unwrap();
+        assert_eq!(signed["events"][2]["actor"],"哈基米");
     }
 
     #[test]
     fn notification_failure_leaves_business_result_intact() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
-        let before = events(&c, id).unwrap().len();
-        c.execute(
-            "DELETE FROM writing_handoff_notifications WHERE handoff_id=?1 AND action='submit_for_review'",
-            [id],
-        )
-        .unwrap();
-        let proofed = proof(&mut c, id, 1, vec![]).unwrap();
-        assert_eq!(proofed["handoff"]["state"], "proofed", "通知丢失只补通知，不改业务状态");
-        assert!(proofed["notifications"].as_array().unwrap().iter().any(|n| n["action"] == "submit_for_review") == false);
-        assert_eq!(events(&c, id).unwrap().len(), before + 1);
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        c.execute("DELETE FROM writing_handoff_notifications WHERE handoff_id=?1 AND action='submit_for_review'",[id]).unwrap();
+        let proofed=proof(&mut c,id,1,vec![]).unwrap();
+        assert_eq!(proofed["handoff"]["state"],"proofed");
     }
 
     #[test]
     fn revision_change_does_not_reuse_old_approval() {
-        let mut c = db();
-        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
-        let submitted = submit(&mut c, "old-rk", 1, "试点标题 r1", "试点正文 r1");
-        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
-        proof(&mut c, id, 1, vec![]).unwrap();
-        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
-        let new_request = submit(&mut c, "new-intent-rk", 2, "试点标题 r2", "试点正文 r2");
-        let new_id = new_request["handoff"]["handoff_id"].as_str().unwrap();
-        assert_ne!(id, new_id, "同一原单修订沿用 request_key，新业务意图另起单号");
-        assert_eq!(new_request["handoff"]["state"], "review");
-        assert!(sign(&mut c, new_id, 1, 2, "wording").is_err(), "旧版校对不能套到新版");
-        proof(&mut c, new_id, 2, vec![]).unwrap();
-        save(&mut c, 3, "试点标题 r3", "试点正文 r3");
-        let signed = sign(&mut c, new_id, 2, 3, "wording").unwrap();
-        assert_eq!(signed["handoff"]["state"], "signed");
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"old-rk",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        proof(&mut c,id,1,vec![]).unwrap();
+        save(&mut c,2,"试点标题 r2","试点正文 r2");
+        let new_request=submit(&mut c,"new-intent-rk",2,"试点标题 r2","试点正文 r2");
+        let new_id=new_request["handoff"]["handoff_id"].as_str().unwrap();
+        assert_ne!(id,new_id);
+        proof(&mut c,new_id,2,vec![]).unwrap();
+        save(&mut c,3,"试点标题 r3","试点正文 r3");
+        let signed=sign(&mut c,new_id,2,3,"wording").unwrap();
+        assert_eq!(signed["handoff"]["state"],"signed");
     }
 }
