@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.21] - 2026-12-15
+
+取关重扫死锁根治批（站长亲令补取关收官，CEO msg_77d0adc6d61f 授权换装）+ B-014 封面误报修复记账。
+
+### 修复
+
+- 超龄取关死单不再压死候选重扫与领单（服务端，本批核心，24e12d7）：12-13 全灭批 349 对象中死单终态（unknown）的 role_work 永远卡 claimed、人工动作行永不确认，has_conflict 把这三对象永久视为在办、00:06 候选扫描永远跳过；更深一层，即使扫描放行，verify_origin 在领单时检查同对象未结人工动作，死单遗物让每张重扫新单领单即死（not_submitted/original_relationship_changed），整条「超 24 小时未回关自动重扫」机制对死过一遍的对象事实上不存在。修复为超龄死单豁免：取关队列里 deadline 已过且非 queued/leased 活跃态的行，其未收口状态与挂起动作不再压制重扫（has_conflict）也不再拦截新单（verify_origin）；action_unknown 观察格、无队列行的人工单、同日同 intent 照旧压制，语义未动。cargo test 138/138（新增 5 例：死单不压、活单照压、无队列行动作照压、verify_origin 两侧各一）。
+- B-014 封面装版 cover_ok 误报根治（00fd15f，CEO 派修）：封面装版服务端持久化回读+发布后在网实读双闸，cover_ok 标志位不再单独作数；本条随批记账，实证归发布链验收。
+
+### 验证
+
+- cargo test 138/138 全绿；三对象（shitunote/tangxc9ke/zxcb7788）回插重排与领单实证随本次换装执行。
+
+### 边界声明
+
+- 死单遗物本身（4373/4408/4630 的 unknown 行+挂起人工动作+卡 claimed 的 role_work）未动，销账走正式裁处不在本批；unknown 产线源头（对账不回的 browser 流程）未根治，归 item 297/274。
+
 ## [0.1.20] - 2026-12-14
 
 关注派单「一枪毙命」根治批（CEO 急件）：10:44 run 95 派单事务被事务看门狗 sqlite3_interrupt 散射强杀（sqlite OperationInterrupted），落 failed 终态后当天整条关注链永久关门——扫描锚定只认 success/partial/empty、waiting 之外不重开、连续班同日不立新行，下午至晚间零扫描零候选，全天只关注 59 人。
