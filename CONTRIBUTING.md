@@ -29,7 +29,7 @@
 GitHub 检查固定使用 Rust 1.93.1、Node 22.x；在别的版本上先记录实际环境。
 
 ```powershell
-cargo test --locked --bin yangmao-ops
+cargo test --locked --bin yangmao-ops -- --skip x_source::tests::november_28_first_list_boundaries --skip external_task_results::tests::github_stars_replays_real_start_append_and_completion_when_requested --skip video_metrics::automatic_bili_target::original_receipt_serves_late_and_following_day
 cargo build --locked --bin yangmao-ops
 npm ci --ignore-scripts --no-audit --no-fund
 npm run build:next
@@ -44,7 +44,7 @@ files=(browser-extension/*.js)
 for file in "${files[@]}"; do node --check "$file"; done
 ```
 
-CI 会对两条依赖仓库外材料的测试使用 `--skip`：`x_source::tests::november_28_first_list_boundaries` 依赖 `../yangmao-web` 的固定语料；`external_task_results::tests::github_stars_replays_real_start_append_and_completion_when_requested` 需要 `YANGMAO_GITHUB_REPLAY_OUTPUT` 和外部交接、备份、站点产物。本机有语料时可以运行完整套件；后者没有环境变量时会自行早退，检查结果时应按“未运行”记录，不能当成已通过。PR 里要写明它们是没有运行、还是在本机实际运行并通过。
+CI 会对三条依赖仓库外材料的测试使用 `--skip`：`x_source::tests::november_28_first_list_boundaries` 依赖 `../yangmao-web` 的固定语料；`external_task_results::tests::github_stars_replays_real_start_append_and_completion_when_requested` 需要 `YANGMAO_GITHUB_REPLAY_OUTPUT` 和外部交接、备份、站点产物；`video_metrics::automatic_bili_target::original_receipt_serves_late_and_following_day` 读取本机 `G:/Yangmao-Media/video` 下的发布记录。本机有这些材料时可以运行完整套件；后者没有环境变量时会自行早退，检查结果时应按“未运行”记录，不能当成已通过。PR 里要写明它们是没有运行、还是在本机实际运行并通过。
 
 本机与 GitHub 的差异要写进 PR：本机可能使用 Windows、Node 24 或已有缓存，GitHub 使用对应 runner 和全新环境。
 
