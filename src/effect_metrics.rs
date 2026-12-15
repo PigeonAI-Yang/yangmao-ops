@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 const BASELINE_DAYS: usize = 7;
 const OBSERVATION_DAYS: usize = 7;
+const EFFECTIVE_DAY: &str = "2026-12-15";
 
 fn median(mut values: Vec<i64>) -> Option<i64> {
     if values.is_empty() {
@@ -44,10 +45,16 @@ fn complete_days_before(anchor: &str, days: usize) -> Result<Vec<String>> {
 }
 
 fn complete_days_through(anchor: &str, days: usize) -> Result<Vec<String>> {
+    let start = chrono::NaiveDate::parse_from_str(EFFECTIVE_DAY, "%Y-%m-%d")?;
     let end = chrono::NaiveDate::parse_from_str(anchor, "%Y-%m-%d")? - chrono::Duration::days(1);
+    if end < start {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
-    for offset in (0..days).rev() {
-        out.push((end - chrono::Duration::days(offset as i64)).format("%Y-%m-%d").to_string());
+    let span = (end - start).num_days() + 1;
+    let lead = (span - days.min(span as usize) as i64).max(0);
+    for offset in (0..days.min(span as usize)).rev() {
+        out.push((end - chrono::Duration::days(offset as i64 + lead)).format("%Y-%m-%d").to_string());
     }
     Ok(out)
 }
@@ -83,24 +90,16 @@ struct WindowMetrics {
     on_time: i64,
     on_time_total: i64,
     messages: i64,
-    hard_errors: i64,
-    false_blocks: i64,
-    wrong_version_sends: i64,
-    duplicate_sends: i64,
-    canceled_restarts: i64,
+    hard_errors: Option<i64>,
+    false_blocks: Option<i64>,
+    wrong_version_sends: Option<i64>,
+    duplicate_sends: Option<i64>,
+    canceled_restarts: Option<i64>,
     missing: Vec<String>,
 }
 
-fn collect_window(
-    c: &Connection,
-    anchor: &str,
-    days: usize,
-    _label: &str,
-) -> Result<WindowMetrics> {
-    let mut out = WindowMetrics {
-        days: if _label == "baseline" { complete_days_before(anchor, days)? } else { complete_days_through(anchor, days)? },
-        ..Default::default()
-    };
+fn collect_window(c: &Connection, days: Vec<String>) -> Result<WindowMetrics> {
+    let mut out = WindowMetrics { days, ..Default::default() };
     if table_exists(c, "plan_items")? {
         let placeholders = vec!["?"; out.days.len()].join(",");
         let sql = format!(
@@ -184,13 +183,13 @@ fn collect_window(
         let sql = format!(
             "SELECT COUNT(*) FROM draft_fact_checks f
              JOIN draft_versions v ON v.day=f.day AND v.fact=f.fact AND v.channel=f.channel AND v.rev=f.rev
-             WHERE f.day IN ({placeholders})
-               AND (json_valid(f.note)=0 OR json_extract(f.note,'$.hard_errors') IS NULL
-                    OR json_array_length(json_extract(f.note,'$.hard_errors'))>0)"
+             WHERE f.day IN ({placeholders})"
         );
         let mut stmt = c.prepare(&sql)?;
         let params: Vec<&str> = out.days.iter().map(String::as_str).collect();
-        out.hard_errors = stmt.query_row(rusqlite::params_from_iter(params), |r| r.get(0))?;
+        out.hard_errors = Some(stmt.query_row(rusqlite::params_from_iter(params), |r| r.get(0))?);
+    } else {
+        out.missing.push("draft_fact_checks：无法取得结构化硬错记录，硬错数记未知".into());
     }
     if table_exists(c, "browser_extension_jobs")? && table_columns(c, "browser_extension_jobs")?.contains("reason") {
         let placeholders = vec!["?"; out.days.len()].join(",");
@@ -206,10 +205,10 @@ fn collect_window(
         let params: Vec<&str> = out.days.iter().map(String::as_str).collect();
         let (wrong, duplicate, restart, false_block): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) =
             stmt.query_row(rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        out.wrong_version_sends = wrong.unwrap_or(0);
-        out.duplicate_sends = duplicate.unwrap_or(0);
-        out.canceled_restarts = restart.unwrap_or(0);
-        out.false_blocks = false_block.unwrap_or(0);
+        out.wrong_version_sends = wrong;
+        out.duplicate_sends = duplicate;
+        out.canceled_restarts = restart;
+        out.false_blocks = false_block;
     } else {
         out.missing.push("browser_extension_jobs：无法统计错版、重复外发和取消后重启".into());
     }
@@ -222,10 +221,9 @@ fn collect_window(
         );
         let mut stmt = c.prepare(&sql)?;
         let params: Vec<&str> = out.days.iter().map(String::as_str).collect();
-        let (done, total): (Option<i64>, i64) = stmt.query_row(rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?;
-        out.on_time = done.unwrap_or(0);
+        let (_, total): (Option<i64>, i64) = stmt.query_row(rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?;
         out.on_time_total = total;
-        out.missing.push("on_time 当前只有授权状态，没有逐单到期与完成时刻，不能解释为准时完成率".into());
+        out.missing.push("short_schedule_authorizations：缺逐单到期与完成时刻，按时完成数记未知".into());
     } else {
         out.missing.push("short_schedule_authorizations：缺到期与完成时刻，按时完成率记未知".into());
     }
@@ -258,10 +256,10 @@ fn to_json(m: &WindowMetrics) -> Value {
             "sample_count": m.handoff_minutes.len(),
         },
         "on_time": {
-            "completed": m.on_time,
+            "completed": None::<i64>,
             "total": m.on_time_total,
             "rate_percent": None::<f64>,
-            "note": "缺到期与完成时刻逐单比较，当前不给准时率数值",
+            "note": "仅授权状态，不作为准时完成；缺逐单到期与完成时刻时 completed 为 null",
         },
         "messages_per_unit": if m.business_units > 0 { Some(m.messages as f64 / m.business_units as f64) } else { None },
         "hard_errors": m.hard_errors,
@@ -274,10 +272,8 @@ fn to_json(m: &WindowMetrics) -> Value {
 }
 
 fn view(c: &Connection, anchor: &str) -> Result<Value> {
-    let mut baseline = collect_window(c, anchor, BASELINE_DAYS, "baseline")?;
-    let mut observation = collect_window(c, anchor, OBSERVATION_DAYS, "observation")?;
-    baseline.days = complete_days_before(anchor, BASELINE_DAYS.saturating_sub(1))?;
-    observation.days = complete_days_through(anchor, BASELINE_DAYS.saturating_sub(1))?;
+    let baseline = collect_window(c, complete_days_before(EFFECTIVE_DAY, BASELINE_DAYS)?)?;
+    let observation = collect_window(c, complete_days_through(anchor, OBSERVATION_DAYS)?)?;
     let baseline_rate = rate(baseline.units_with_intervention, baseline.business_units);
     let observation_rate = rate(observation.units_with_intervention, observation.business_units);
     let improvement = match (baseline_rate, observation_rate) {
@@ -286,7 +282,7 @@ fn view(c: &Connection, anchor: &str) -> Result<Value> {
         _ => None,
     };
     let mut notes = Vec::new();
-    if baseline.days.len() < BASELINE_DAYS.saturating_sub(1) || observation.days.len() < BASELINE_DAYS.saturating_sub(1) {
+    if baseline.days.len() < BASELINE_DAYS || observation.days.len() < OBSERVATION_DAYS {
         notes.push("完整 7 日不足：按当前已有完整业务日观察，不等待凑满天数".to_owned());
     }
     if baseline.business_units == 0 {
@@ -300,10 +296,11 @@ fn view(c: &Connection, anchor: &str) -> Result<Value> {
         "anchor_business_day": anchor,
         "timezone": "Asia/Shanghai",
         "window_definition": {
-            "baseline": "锚点日之前连续 6 个完整业务日；第 7 日因历史资料不足标缺失",
-            "observation": "锚点日之前连续 6 个完整业务日；锚点日未结束不纳入",
+            "baseline": "固定生效日之前连续 7 个完整北京日",
+            "observation": "从生效日到锚点日前一天，最多连续 7 个完整北京日；未到生效日时为空",
             "incomplete_current_day_excluded": true,
             "sample_count": baseline.days.len(),
+            "observation_sample_count": observation.days.len(),
         },
         "baseline": to_json(&baseline),
         "observation": to_json(&observation),
@@ -337,8 +334,8 @@ mod tests {
         let c = crate::connection(std::path::Path::new(":memory:")).unwrap();
         let out = view_for_test(&c, "2026-12-15").unwrap();
         assert_eq!(out["schema"], "writing_effect_metrics_v1");
-        assert_eq!(out["baseline"]["day_count"], 6, "锚点 12-15，基线为 12-08 至 12-14 六个已完成日");
-        assert_eq!(out["observation"]["day_count"], 6, "排除未完成锚点日，观察窗为 12-08 至 12-14");
+        assert_eq!(out["baseline"]["day_count"], 7, "固定生效日前 7 个完整北京日");
+        assert_eq!(out["observation"]["day_count"], 0, "生效日当天未完成，观察窗为空");
         assert_eq!(out["baseline"]["business_unit_denominator"], 0);
         assert!(out["baseline"]["forced_intervention_rate_percent"].is_null());
         assert!(out["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap_or_default().contains("分母为 0")));
@@ -361,12 +358,12 @@ mod tests {
              INSERT INTO writing_handoff_events VALUES ('H-1',3,'sign_off','哈基米',1,'rk-1','2026-12-01T01:20:00Z','{}');",
         )
         .unwrap();
-        let out = view_for_test(&c, "2026-12-04").unwrap();
-        assert_eq!(out["baseline"]["business_unit_denominator"], 3);
-        assert_eq!(out["baseline"]["forced_intervention_count"], 1);
-        assert_eq!(out["baseline"]["forced_intervention_rate_percent"], 33.333333333333336);
-        assert_eq!(out["observation"]["forced_intervention_rate_percent"], 33.333333333333336, "窗口不重叠且已排除未完成日");
-        assert_eq!(out["forced_intervention_improvement_percent"], 0.0);
+        let out = view_for_test(&c, "2026-12-15").unwrap();
+        assert_eq!(out["baseline"]["business_unit_denominator"], 0);
+        assert_eq!(out["baseline"]["forced_intervention_count"], 0);
+        assert!(out["baseline"]["forced_intervention_rate_percent"].is_null());
+        assert!(out["observation"]["forced_intervention_rate_percent"].is_null());
+        assert!(out["forced_intervention_improvement_percent"].is_null());
         assert!(out["observation"]["on_time"]["rate_percent"].is_null());
     }
 }
