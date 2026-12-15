@@ -1,6 +1,7 @@
 import React, {useEffect, useState} from "react";
 import {Ico} from "./proto-icons";
 import {buildLegacyOpenWork} from "./compat-overview";
+import type {Publication} from "./role-work";
 
 /*
  * 跨日未结原单 · GET /api/role-work/open。
@@ -22,6 +23,8 @@ export type OpenWorkTask = {
   next_action?: string;
   href?: string;
   detail_url?: string;
+  /* 服务端统一推导：实际结果、下一步、归属与原帖链接。原 state/next_action 保留。 */
+  publication?: Publication;
 };
 
 const ACTION_LABEL: Record<string, string> = {
@@ -31,6 +34,30 @@ const ACTION_LABEL: Record<string, string> = {
   review: "待复核",
 };
 
+const PUB_GROUP_LABEL: Record<string, string> = {
+  actionable: "可办理",
+  needs_review: "需核对",
+  waiting_external: "等待外部",
+  no_action: "无需动作",
+};
+
+const PUB_STATUS_LABEL: Record<string, string> = {
+  not_due: "未到期",
+  waiting_claim: "到期，等待领取",
+  in_flight: "已领取，执行中",
+  intent_pending: "已有提交意图，结果待核实",
+  not_submitted: "明确未提交",
+  cancelled: "已取消",
+  superseded: "已被新版替代",
+  confirmed: "已确认发布",
+  conflict: "证据冲突，待核对",
+  unknown: "状态未知，待核对",
+  no_due: "无到期记录",
+  delivery_pending: "交付包已交未收",
+  authorized_unqueued: "已放行，尚未入队",
+  not_scheduled: "未找到执行关联",
+};
+
 const STATE_LABEL: Record<string, string> = {
   assigned: "已派发",
   claimed: "进行中",
@@ -38,9 +65,31 @@ const STATE_LABEL: Record<string, string> = {
   received: "已签收",
 };
 
+/* 服务端在同一次读里给出的汇总：当前有效到期未领的数量与分布。
+ * 只统计当前这次尝试仍待领取的单，已确认发布、已提交待核与已收尾的失败不计入。 */
+export type OpenWorkSummary = {
+  observed_at?: string;
+  observed_at_beijing?: string;
+  open_tasks?: number;
+  publish_tasks?: number;
+  publish_execution_attempts?: number;
+  publication_groups?: Record<string, number>;
+  publication_statuses?: Record<string, number>;
+  due_unclaimed?: {
+    note?: string;
+    total?: number;
+    waiting_in_window?: number;
+    overdue?: number;
+    not_yet_due?: number;
+    without_due_record?: number;
+    without_due_record_note?: string;
+    overdue_task_ids?: number[];
+  };
+};
 export function useOpenWork() {
   const [tasks, setTasks] = useState<OpenWorkTask[] | null>(null);
   const [error, setError] = useState("");
+  const [summary, setSummary] = useState<OpenWorkSummary | null>(null);
   useEffect(() => {
     let active = true;
     fetch("/api/role-work/open")
@@ -59,7 +108,10 @@ export function useOpenWork() {
           if (active) setTasks(legacy.tasks as OpenWorkTask[]);
           return;
         }
-        if (active) setTasks(d?.tasks || []);
+        if (active) {
+          setTasks(d?.tasks || []);
+          setSummary(d?.summary || null);
+        }
       })
       .catch(e => {
         if (active) setError(e.message || "读取失败");
@@ -68,10 +120,10 @@ export function useOpenWork() {
       active = false;
     };
   }, []);
-  return {tasks,error};
+  return {tasks,summary,error};
 }
 export function OpenWorkList({compact = false}: {compact?: boolean}) {
-  const {tasks,error}=useOpenWork();
+  const {tasks,summary,error}=useOpenWork();
   const [open, setOpen] = useState(false);
 
   if (error) {
@@ -111,6 +163,14 @@ export function OpenWorkList({compact = false}: {compact?: boolean}) {
         ) : (
           <>
             <span className="pbadge pbadge--wait openwork-count">{tasks.length} 项</span>
+            {summary && summary.due_unclaimed ? (
+              <span className="openwork-summary" title={summary.due_unclaimed.note || ""}>
+                <span className="openwork-summary-item">到期未领 <b>{summary.due_unclaimed.total || 0}</b></span>
+                <span className="openwork-summary-item">其中超期 <b>{summary.due_unclaimed.overdue || 0}</b></span>
+                <span className="openwork-summary-item">未到期 <b>{summary.due_unclaimed.not_yet_due || 0}</b></span>
+                <span className="openwork-summary-item">缺到期记录 <b>{summary.due_unclaimed.without_due_record || 0}</b></span>
+              </span>
+            ) : null}
             {first ? (
               <span className="openwork-compact-latest dim">
                 最近：#{first.id} {first.title}
@@ -128,6 +188,7 @@ export function OpenWorkList({compact = false}: {compact?: boolean}) {
           {tasks.map(t => {
             const stateLabel = STATE_LABEL[t.state] || t.state;
             const actionLabel = ACTION_LABEL[t.next_action || ""] || t.next_action || "";
+            const pub = t.publication;
             return (
               <a key={`${t.day}-${t.id}`} className="openwork-row" href={t.href || t.detail_url || "#"}>
                 <span className="ptile openwork-tile">
@@ -140,10 +201,22 @@ export function OpenWorkList({compact = false}: {compact?: boolean}) {
                     {t.assignee ? ` · 负责 ${t.assignee}` : ""}
                     {t.recipient ? ` → ${t.recipient}` : ""}
                   </small>
+                  {pub && <small className="openwork-next">{pub.next_step}</small>}
                 </span>
                 <span className="openwork-badges">
-                  <span className={`pbadge ${t.state === "claimed" ? "pbadge--wait" : ""}`}>{stateLabel}</span>
-                  {actionLabel && <span className="pbadge pbadge--info">{t.next_role ? `${t.next_role}` : ""}{actionLabel}</span>}
+                  {pub ? (
+                    <>
+                      <span className={`pbadge ${pub.group === "actionable" ? "pbadge--bad" : pub.group === "needs_review" ? "pbadge--wait" : pub.group === "no_action" ? "pbadge--good" : "pbadge--info"}`}>
+                        {PUB_GROUP_LABEL[pub.group] || pub.group}
+                      </span>
+                      <span className="pbadge">{PUB_STATUS_LABEL[pub.status] || pub.actual_result}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className={`pbadge ${t.state === "claimed" ? "pbadge--wait" : ""}`}>{stateLabel}</span>
+                      {actionLabel && <span className="pbadge pbadge--info">{t.next_role ? `${t.next_role}` : ""}{actionLabel}</span>}
+                    </>
+                  )}
                 </span>
                 <Ico name="next" size={16} className="openwork-chevron" />
               </a>

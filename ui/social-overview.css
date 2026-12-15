@@ -833,3 +833,33 @@
 .sov-footnote {
   flex: none;
 }
+
+.openwork-copy small.openwork-next {
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.openwork-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12.5px;
+}
+
+.openwork-summary-item {
+  color: var(--muted, #666);
+  white-space: nowrap;
+}
+
+.openwork-summary-item b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}

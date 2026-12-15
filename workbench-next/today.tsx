@@ -7,10 +7,13 @@ import {bjDay,bjTime,route,useRead} from "./controls";
 import {DataTable} from "./data-table";
 
 type Props=Pick<FrameProps,"date"|"day"|"dates"|"notImported"|"error">;
-type Task={id:number;title:string;events:{action:string;actor:string;at:string}[]};
+type Task={id:number;title:string;next_role?:string;assignee?:string;next_action?:string;
+  events:{action:string;actor:string;at:string}[];
+  /* 发布单的服务端统一推导：实际结果与归属照它显示，不在前端另立判断。 */
+  publication?:{actual_result:string;owner?:string|null;group_label:string;status:string}};
 export function Today({date,day,notImported,error}:Props){
  const tl=useRead<DaySlice[]>("/api/timeline"),roles=useRead<{tasks:Task[]}>("/api/days/"+date+"/role-work");
- const {tasks,error:openError}=useOpenWork();
+ const {tasks,summary,error:openError}=useOpenWork();
  const pubs=tl.data?.find(d=>d.date===date)?.publications?.filter(p=>!!p.url);
  const posts=[...pubs||[]].sort((a,b)=>(b.published_at||"").localeCompare(a.published_at||""));
  const ds=[...day?.drafts||[]].filter(d=>d.revision>0&&bjDay(d.saved_at)===date).sort((a,b)=>b.saved_at.localeCompare(a.saved_at));
@@ -32,7 +35,7 @@ export function Today({date,day,notImported,error}:Props){
   interaction?receipt(bjTime(interaction.at),"增长",[interaction.kind,interaction.topic].filter(Boolean).join(" · "),route("ledger",date,{tab:"interaction"}),"流水"):receipt("\u2014","增长",dayStatus||"暂无可核记录"),
  ];
  return <div className="view" data-view="today">
- <section className="section"><div className="head"><h2>待办原单</h2>{tasks&&!openError&&<span className="queue-count">{pending.length} 项</span>}</div><div className="group data-group"><DataTable label="待办" data={pending} rowKey={t=>t.id} resetKey={date} fillHeight={true}
+ <section className="section"><div className="head"><h2>待办原单</h2>{tasks&&!openError&&<span className="queue-count">{pending.length} 项</span>}</div>{summary&&summary.due_unclaimed&&<p className="dim today-open-summary">跨日未结原单统计（观测时刻 {summary.observed_at_beijing||"—"}）：到期未领 <b>{summary.due_unclaimed.total||0}</b>，其中超期 <b>{summary.due_unclaimed.overdue||0}</b>，未到期 <b>{summary.due_unclaimed.not_yet_due||0}</b>，缺到期记录 <b>{summary.due_unclaimed.without_due_record||0}</b>。{summary.due_unclaimed.historical_expired_unclaimed?`另有历史已终结的未领过期单 ${summary.due_unclaimed.historical_expired_unclaimed} 张，不计入当前待领。`:""}</p>}<div className="group data-group"><DataTable label="待办" data={pending} rowKey={t=>t.id} resetKey={date} fillHeight={true}
     cols={[
       {key:"title",label:"事项",weight:12,long:true},
       {key:"origin",label:"原业务日",weight:4},
@@ -43,8 +46,8 @@ export function Today({date,day,notImported,error}:Props){
     cell={(t,c)=>{
       if(c.key==="title")return <span className="dt-text" title={t.title}>{t.title}</span>;
       if(c.key==="origin")return <span className="task-origin"><time dateTime={t.day} title={t.day}>{t.day.slice(0,4)===date.slice(0,4)?t.day.slice(5):t.day}</time> · {t.day===date?"本日":"结转"}</span>;
-      if(c.key==="owner")return t.next_role||t.assignee||"\u2014";
-      if(c.key==="next")return {claim:"领取",deliver:"交付",receive:"签收",review:"复核"}[t.next_action||""]||t.next_action||"\u2014";
+      if(c.key==="owner")return t.publication ? (t.publication.owner||"—") : (t.next_role||t.assignee||"—");
+      if(c.key==="next")return t.publication?.actual_result||{claim:"领取",deliver:"交付",receive:"签收",review:"复核"}[t.next_action||""]||t.next_action||"\u2014";
       return <a className="link-button" href={route("work",t.day,{task:String(t.id)})}>原单 #{t.id} ›</a>;
     }}
     emptyText={openError||(!tasks?"正在读取待办…":"没有读到当前未结原单。")}/></div></section>

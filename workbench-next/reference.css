@@ -775,3 +775,27 @@ main:has(>[data-view=timeline]){overflow:clip}
 @media(max-width:800px){.nav-group a,.nav-foot a{gap:0}.window-chrome{display:none}}
 @media(max-width:560px){[data-view=write] .writing{grid-template-columns:1fr}[data-view=schedule] .schedule-tools{grid-template-columns:1fr}.schedule-tools .tab{min-width:0}.ledger-tools>.controls{flex-wrap:wrap}[data-view=settings] .settings-global{display:flex;flex-wrap:wrap}}
 }
+
+/* ===== 发布单统一推导（item 309 B 阶段）===== */
+.pub-result{display:grid;gap:6px;margin:8px 0 10px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.pub-result p{margin:0}
+.pub-result-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pub-next{line-height:1.45}
+.pub-times{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:2px 10px;margin:0}
+.pub-times>div{display:grid;grid-template-columns:68px 1fr;gap:6px;align-items:baseline}
+.pub-times dt{color:var(--muted);font-size:var(--t-meta)}
+.pub-times dd{margin:0;font-size:var(--t-meta);font-variant-numeric:tabular-nums}
+.pub-attempts,.pub-evidence{font-size:var(--t-meta)}
+.pub-attempts ol{margin:6px 0 0;padding-left:18px}
+.pub-attempts li{line-height:1.5}
+.pub-conflicts p{margin:2px 0}
+
+/* 今天页「待办原单」的跨日统计口径说明 */
+.today-open-summary {
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+.today-open-summary b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
