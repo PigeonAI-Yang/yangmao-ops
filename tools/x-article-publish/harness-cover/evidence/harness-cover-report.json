@@ -1,55 +1,130 @@
 {
- "at": "2026-12-14T13:04:50.510Z",
+ "at": "2026-12-15T07:54:18.786Z",
  "checks": [
   {
-   "name": "persist_fail: 非零退出",
-   "pass": true,
-   "detail": "exit=1"
-  },
-  {
-   "name": "persist_fail: 死在 verify 阶段",
-   "pass": true,
-   "detail": "stage=verify"
-  },
-  {
-   "name": "persist_fail: 失败原因指名服务端未持久化",
-   "pass": true,
-   "detail": "cover_not_persisted_server_side: 编辑器整页 reload 回读 3 次服务端草稿均无封面（hydrated=true）——封面从未保存到服务端，前端「移除照片」按钮是本地假象"
-  },
-  {
-   "name": "persist_fail: reload 回读确曾多次尝试",
-   "pass": true,
-   "detail": "tries=3"
-  },
-  {
-   "name": "persist_fail: 从未走到发布（事故核心：不许带病发帖）",
-   "pass": true,
-   "detail": "steps=tab,create,hydrate,load,cover_server_readback"
-  },
-  {
-   "name": "persist_ok: 退出码 0",
+   "name": "P1 persist_ok: 退出码 0",
    "pass": true,
    "detail": "exit=0"
   },
   {
-   "name": "persist_ok: 装期 reload 回读拿到服务端封面证据",
+   "name": "P1 persist_ok: 客户端早筛先跑且通过",
+   "pass": true,
+   "detail": "{\"name\":\"client_verify\",\"at\":\"2026-12-15T07:49:59.234Z\",\"expected\":3,\"actual\":3,\"missing\":0,\"mismatched\":0,\"title_ok\":tr"
+  },
+  {
+   "name": "P1 persist_ok: 探针一轮命中（服务端即刻齐全不该重试）",
    "pass": true,
    "detail": "tries=1"
   },
   {
-   "name": "persist_ok: verify.cover_ok=true 且证据类型为 server_reload_readback",
+   "name": "P1 persist_ok: verify.cover_ok=true 且证据类型 server_probe_readback",
    "pass": true,
-   "detail": "{\"expected\":3,\"actual\":3,\"missing\":0,\"mismatched\":0,\"title_ok\":true,\"cover_ok\":true,\"cover_evidence\":\"server_reload_readback\",\"observed_imgs\":1,\"expected_inline\":1}"
+   "detail": "{\"expected\":3,\"actual\":3,\"missing\":0,\"mismatched\":0,\"client_verify\":{\"expected\":3,\"actual\":3,\"missing\":0,\"mismatched\":0,\"title_ok\":true},\"server_probe_tries\":1,\"title_ok\":true,\"cover_ok\":true,\"cover_e"
   },
   {
-   "name": "persist_ok: 发布后实读在网封面确认",
+   "name": "P1 persist_ok: 发布后实读在网封面确认",
    "pass": true,
    "detail": "coverUrl=https://pbs.twimg.com/media/MOCKCOVER?format=jpg&name=small"
   },
   {
-   "name": "persist_ok: 全链收官（发布+清理删除验证）",
+   "name": "P1 persist_ok: 全链收官（发布+清理删除验证）",
    "pass": true,
-   "detail": "steps=tab,create,hydrate,load,cover_server_readback,verify,publish,oembed,live_cover,cleanup"
+   "detail": "steps=tab,create,hydrate,load,client_verify,server_probe_readback,verify,publish,oembed,live_cover,cleanup"
+  },
+  {
+   "name": "P1 persist_ok: 编辑标签装稿完成后零 reload（核心回归）",
+   "pass": true,
+   "detail": "reloads=0"
+  },
+  {
+   "name": "P1 persist_ok: 探针标签无残留（开几个关几个）",
+   "pass": true,
+   "detail": "opens=1 leaks=0"
+  },
+  {
+   "name": "P2 lag: 退出码 0（滞后不是失败，重试后应通过）",
+   "pass": true,
+   "detail": "exit=0"
+  },
+  {
+   "name": "P2 lag: 探针重试后命中（tries>=2 且前几轮有 missing）",
+   "pass": true,
+   "detail": "[{\"attempt\":1,\"hydrated\":true,\"hasCover\":false,\"textBlocks\":0,\"imgs\":0,\"missing\":3,\"mismatched\":0,\"title_ok\":false},{\"attempt\":2,\"hydrated\":true,\"hasCover\":false,\"textBlocks\":0,\"imgs\":0,\"missing\":3,\"m"
+  },
+  {
+   "name": "P2 lag: 编辑标签装稿完成后零 reload（pub-02 核心回归断言）",
+   "pass": true,
+   "detail": "editorReloadsPostLoad=0 reload日志=[]"
+  },
+  {
+   "name": "P2 lag: 探针标签无残留",
+   "pass": true,
+   "detail": "leaks=0"
+  },
+  {
+   "name": "P2 lag: 走到了发布",
+   "pass": true,
+   "detail": "steps=tab,create,hydrate,load,client_verify,server_probe_readback,verify,publish,oembed,live_cover,cleanup"
+  },
+  {
+   "name": "P3 persist_fail: 非零退出",
+   "pass": true,
+   "detail": "exit=1"
+  },
+  {
+   "name": "P3 persist_fail: 死在 verify 阶段",
+   "pass": true,
+   "detail": "stage=verify"
+  },
+  {
+   "name": "P3 persist_fail: 失败原因以 content_not_persisted_server_side 开头",
+   "pass": true,
+   "detail": "content_not_persisted_server_side: 服务端探针 4 轮水合回读草稿均未齐全（hydrated=true missing=3 m"
+  },
+  {
+   "name": "P3 persist_fail: 探针确实打满 4 轮且轮轮 missing",
+   "pass": true,
+   "detail": "tries=4"
+  },
+  {
+   "name": "P3 persist_fail: 从未走到发布（不许带病发帖）",
+   "pass": true,
+   "detail": "steps=tab,create,hydrate,load,client_verify,server_probe_readback"
+  },
+  {
+   "name": "P3 persist_fail: 编辑标签零 reload（失败不再销毁草稿）",
+   "pass": true,
+   "detail": "reloads=0"
+  },
+  {
+   "name": "P3 persist_fail: 探针标签无残留",
+   "pass": true,
+   "detail": "leaks=0"
+  },
+  {
+   "name": "P4 partial_fail: 非零退出",
+   "pass": true,
+   "detail": "exit=1"
+  },
+  {
+   "name": "P4 partial_fail: 死在 verify 阶段且以 content_not_persisted_server_side 开头",
+   "pass": true,
+   "detail": "verify/content_not_persisted_server_side: 服务端探针 4 轮水合回读草稿均未齐全（hydra"
+  },
+  {
+   "name": "P4 partial_fail: 探针轮轮文本齐全但 hasCover=false（B-014 事故签名复刻）",
+   "pass": true,
+   "detail": "[{\"attempt\":1,\"hydrated\":true,\"hasCover\":false,\"textBlocks\":3,\"imgs\":1,\"missing\":0,\"mismatched\":0,\"title_ok\":true},{\"attempt\":2,\"hydrated\":true,\"hasCover\":false,\"textBlocks\":3,\"imgs\":1,\"missing\":0,\"mi"
+  },
+  {
+   "name": "P4 partial_fail: 从未走到发布",
+   "pass": true,
+   "detail": "steps=tab,create,hydrate,load,client_verify,server_probe_readback"
+  },
+  {
+   "name": "P4 partial_fail: 编辑标签零 reload",
+   "pass": true,
+   "detail": "reloads=0"
   },
   {
    "name": "live_drop: 非零退出",
@@ -57,9 +132,9 @@
    "detail": "exit=1"
   },
   {
-   "name": "live_drop: 走完了发布（装期证据齐全，装期闸不该误伤）",
+   "name": "live_drop: 走完了发布（装期探针证据齐全，装期闸不该误伤）",
    "pass": true,
-   "detail": "steps=tab,create,hydrate,load,cover_server_readback,verify,publish,oembed,live_cover,cleanup"
+   "detail": "steps=tab,create,hydrate,load,client_verify,server_probe_readback,verify,publish,oembed,live_cover,cleanup"
   },
   {
    "name": "live_drop: 发布后实读抓到封面缺失",
@@ -115,20 +190,6 @@
  "allPass": true,
  "scenarios": [
   {
-   "name": "persist_fail",
-   "exit": 1,
-   "evidence_steps": [
-    "tab",
-    "create",
-    "hydrate",
-    "load",
-    "cover_server_readback"
-   ],
-   "ok": false,
-   "stage": "verify",
-   "cover_defect": null
-  },
-  {
    "name": "persist_ok",
    "exit": 0,
    "evidence_steps": [
@@ -136,7 +197,8 @@
     "create",
     "hydrate",
     "load",
-    "cover_server_readback",
+    "client_verify",
+    "server_probe_readback",
     "verify",
     "publish",
     "oembed",
@@ -147,6 +209,55 @@
    "cover_defect": null
   },
   {
+   "name": "lag",
+   "exit": 0,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "client_verify",
+    "server_probe_readback",
+    "verify",
+    "publish",
+    "oembed",
+    "live_cover",
+    "cleanup"
+   ],
+   "ok": true,
+   "cover_defect": null
+  },
+  {
+   "name": "persist_fail",
+   "exit": 1,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "client_verify",
+    "server_probe_readback"
+   ],
+   "ok": false,
+   "stage": "verify",
+   "cover_defect": null
+  },
+  {
+   "name": "partial_fail",
+   "exit": 1,
+   "evidence_steps": [
+    "tab",
+    "create",
+    "hydrate",
+    "load",
+    "client_verify",
+    "server_probe_readback"
+   ],
+   "ok": false,
+   "stage": "verify",
+   "cover_defect": null
+  },
+  {
    "name": "live_drop",
    "exit": 1,
    "evidence_steps": [
@@ -154,7 +265,8 @@
     "create",
     "hydrate",
     "load",
-    "cover_server_readback",
+    "client_verify",
+    "server_probe_readback",
     "verify",
     "publish",
     "oembed",
@@ -173,7 +285,8 @@
     "create",
     "hydrate",
     "load",
-    "cover_server_readback",
+    "client_verify",
+    "server_probe_readback",
     "verify",
     "publish",
     "oembed",
