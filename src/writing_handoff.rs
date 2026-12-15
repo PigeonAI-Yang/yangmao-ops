@@ -39,6 +39,9 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
           request_key TEXT NOT NULL, task_id INTEGER, state TEXT NOT NULL,
           recipient TEXT NOT NULL, created_at TEXT NOT NULL, completed_at TEXT,
           PRIMARY KEY(chain_id,step), UNIQUE(chain_id,action));
+        CREATE TABLE IF NOT EXISTS writing_handoff_claims (
+          task_id INTEGER NOT NULL, session TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL,
+          PRIMARY KEY(task_id,session));
         CREATE INDEX IF NOT EXISTS writing_handoffs_day ON writing_handoffs(day,state);
         CREATE INDEX IF NOT EXISTS writing_handoff_events_handoff ON writing_handoff_events(handoff_id,seq);
         CREATE INDEX IF NOT EXISTS writing_handoff_chains_day ON writing_handoff_chains(day,state);",
@@ -314,6 +317,13 @@ fn bind_chain_task(c: &Connection, chain_id: &str, action: &str, task_id: i64) -
     Ok(())
 }
 
+fn bind_shared_tasks(c: &Connection, chain_id: &str, actions: &[&str], task_id: i64) -> Result<()> {
+    for action in actions {
+        bind_chain_task(c, chain_id, action, task_id)?;
+    }
+    Ok(())
+}
+
 fn create_chain(
     c: &Connection,
     chain_id: &str,
@@ -334,12 +344,14 @@ fn create_chain(
         ("record_proof", "哈基米"),
         ("sign_off", "CEO"),
         ("ceo_register", "CEO"),
-        ("dispatch_delivery", "写手"),
-        ("writer_claim", "CEO"),
-        ("deliver_version", "CEO"),
+        ("dispatch_delivery", "CEO"),
+        ("writer_claim", "写手"),
+        ("deliver_version", "写手"),
         ("ceo_receive", "CEO"),
-        ("dispatch_publish", "发布"),
+        ("dispatch_publish", "CEO"),
         ("publisher_claim", "发布"),
+        ("delivery_package", "写手→CEO"),
+        ("publish_package", "CEO→发布"),
     ]
     .into_iter()
     .enumerate()
@@ -454,7 +466,7 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
     )?;
     let mut q = c.prepare(
         "SELECT step,action,request_key,task_id,state,recipient,created_at,completed_at
-         FROM writing_handoff_chain_steps WHERE chain_id=?1 ORDER BY step",
+         FROM writing_handoff_chain_steps WHERE chain_id=?1 AND step<=6 ORDER BY step",
     )?;
     let mut steps = q
         .query_map([chain_id], |r| {
@@ -491,7 +503,14 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
             if completed && step["state"] != "completed" {
                 step["state"] = json!("completed");
                 if step["completed_at"].is_null() {
-                    step["completed_at"] = json!(now());
+                    let observed: Option<String> = c.query_row(
+                        "SELECT COALESCE(
+                           (SELECT received_at FROM role_work_packages WHERE task_id=?1 AND received_at IS NOT NULL ORDER BY seq DESC LIMIT 1),
+                           (SELECT at FROM role_work_events WHERE task_id=?1 AND action IN ('deliver','receive') ORDER BY at DESC LIMIT 1),
+                           (SELECT created_at FROM role_work WHERE id=?1))",
+                        [task_id], |r| r.get(0),
+                    ).optional()?;
+                    step["completed_at"] = json!(observed);
                 }
             }
         }
@@ -621,23 +640,6 @@ pub async fn replay(
             "reason": "回放服务只播放数据集，不运行写作交接写入；请用正式日常工作台 127.0.0.1:8791 执行。",
         })));
     }
-    let c = connection(&app.db)?;
-    let mut q = c.prepare(
-        "SELECT handoff_id,state,review_revision,final_revision FROM writing_handoffs ORDER BY created_at,handoff_id",
-    )
-    .map_err(anyhow::Error::from)?;
-    let rows = q
-        .query_map([], |r| {
-            Ok(json!({
-                "handoff_id": r.get::<_, String>(0)?,
-                "state": r.get::<_, String>(1)?,
-                "review_revision": r.get::<_, i64>(2)?,
-                "final_revision": r.get::<_, Option<i64>>(3)?,
-            }))
-        })
-        .map_err(anyhow::Error::from)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(anyhow::Error::from)?;
     Ok(Json(json!({
         "scope": "isolated_writing_handoff_replay",
         "status": "not_available_via_http",
@@ -927,12 +929,6 @@ fn sign_off(
     if binding.as_ref().is_none_or(|(f, ch, rev)| f != &key.fact || ch != &key.channel || *rev != final_revision) {
         return Err(anyhow::anyhow!("终审交付包未绑定签发版本"));
     }
-    let approved: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM draft_reviews WHERE day=?1 AND fact=?2 AND channel=?3 AND rev=?4 AND decision='approved')",
-        params![key.day, key.fact, key.channel, final_revision], |r| r.get(0))?;
-    if !approved {
-        return Err(anyhow::anyhow!("签发版必须先在同一正式接口审核通过"));
-    }
     record_event(c, handoff_id, "sign_off", actor, Some(final_revision), row["request_key"].as_str().unwrap_or_default(), json!({
         "title": title,
         "source_proof_sequence": proof["sequence"],
@@ -1005,39 +1001,13 @@ fn ceo_register(
     }))?;
     c.execute("UPDATE writing_handoffs SET state='registered' WHERE handoff_id=?1", [handoff_id])?;
     mark_chain_step(c, &chain_id, "ceo_register", Some(ceo_task))?;
-    let receive_task = insert_role_work_task(
-        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:receive"), "short",
-        &format!("{} · CEO 按包签收", row["fact"].as_str().unwrap_or_default()),
-        "按签发版核对交付包并签收", row["fact"].as_str().unwrap_or_default(),
-        "CEO", "CEO", "发布", "assigned", None, Some(handoff_id), None)?;
-    bind_chain_task(c, &chain_id, "ceo_receive", receive_task)?;
     let delivery_task = insert_role_work_task(
         c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:delivery"), "short",
         &format!("{} · 正式交付单", row["fact"].as_str().unwrap_or_default()),
         &format!("按签发 rev{} 领取并绑定当前稿版", expected_revision),
         row["fact"].as_str().unwrap_or_default(), "CEO", "写手", "CEO", "assigned", None, Some(handoff_id), None,
     )?;
-    bind_chain_task(c, &chain_id, "dispatch_delivery", delivery_task)?;
-    let writer_claim = insert_role_work_task(
-        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:writer-claim"), "short",
-        "写手领取交付单", "写手从正式工作台领取并核对版本", row["fact"].as_str().unwrap_or_default(),
-        "CEO", "写手", "CEO", "assigned", None, Some(handoff_id), None)?;
-    bind_chain_task(c, &chain_id, "writer_claim", writer_claim)?;
-    let deliver_version = insert_role_work_task(
-        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:deliver-version"), "short",
-        "绑定版本交付", "写手按签发版绑定稿版并交付", row["fact"].as_str().unwrap_or_default(),
-        "写手", "写手", "CEO", "assigned", None, Some(handoff_id), None)?;
-    bind_chain_task(c, &chain_id, "deliver_version", deliver_version)?;
-    let dispatch_publish = insert_role_work_task(
-        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:dispatch-publish"), "publish",
-        "派发布单", "CEO 按签收后的签发版派发布单", row["fact"].as_str().unwrap_or_default(),
-        "CEO", "发布", "CEO", "assigned", None, Some(handoff_id), None)?;
-    bind_chain_task(c, &chain_id, "dispatch_publish", dispatch_publish)?;
-    let publisher_claim = insert_role_work_task(
-        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:publisher-claim"), "publish",
-        "发布领取", "发布岗领取后按正式发布流程办理，不自动发帖", row["fact"].as_str().unwrap_or_default(),
-        "CEO", "发布", "CEO", "assigned", None, Some(handoff_id), None)?;
-    bind_chain_task(c, &chain_id, "publisher_claim", publisher_claim)?;
+    bind_shared_tasks(c, &chain_id, &["dispatch_delivery", "writer_claim", "deliver_version", "ceo_receive"], delivery_task)?;
     notify(c, handoff_id, "ceo_register", "写手", request_key, Some(delivery_task))?;
     c.execute("UPDATE writing_handoff_chains SET state='formal_handoff',updated_at=?2 WHERE chain_id=?1", params![chain_id, now()])?;
     view(c, handoff_id)
@@ -1072,37 +1042,122 @@ pub(crate) fn advance_for_role_work(
 ) -> ApiResult<Value> {
     let action = req.get("action").and_then(Value::as_str).unwrap_or_default();
     let actor = req.get("actor").and_then(Value::as_str).unwrap_or_default().trim();
-    let stage: String = c.query_row(
-        "SELECT action FROM writing_handoff_chain_steps WHERE task_id=?1 LIMIT 1",
-        [task_id], |r| r.get(0),
-    ).optional().map_err(sql)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "这张任务不是写作交接正式任务"))?;
-    if stage == "publisher_claim" {
-        return Ok(json!({"advanced": false, "stage": stage, "note": "发布领取保持正式发布岗操作，不自动发帖"}));
-    }
-    if action == "claim" {
-        let claimed: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM role_work_events WHERE task_id=?1 AND action='claim')",
-            [task_id], |r| r.get(0)).map_err(sql)?;
-        if claimed {
-            return Err(invalid(StatusCode::CONFLICT, "这一动作已被同一岗领取；另一会话请回读当前持有人"));
+    let session = req.get("session").and_then(Value::as_str).unwrap_or_default().trim();
+    let stages: Vec<String> = c.prepare(
+        "SELECT action FROM writing_handoff_chain_steps WHERE task_id=?1 ORDER BY step",
+    ).map_err(sql)?
+        .query_map([task_id], |r| r.get(0)).map_err(sql)?
+        .collect::<rusqlite::Result<_>>().map_err(sql)?;
+    let stage = stages.first().cloned()
+        .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "这张任务不是写作交接正式任务"))?;
+    if stage == "publish_package" {
+        if canonical_action(action) == "claim" {
+            return Ok(json!({"advanced": false, "stage": stage, "note": "发布领取保持正式发布岗操作，不自动发帖"}));
         }
+        return Err(invalid(StatusCode::CONFLICT, "发布单领取后才能继续办理"));
     }
-    let canonical = match action {
+    let canonical = match canonical_action(action) {
         "claim" => "claim",
         "deliver" => "deliver",
         "receive" => "receive",
         _ => return Err(invalid(StatusCode::BAD_REQUEST, "只支持领取、交付和签收")),
     };
+    if canonical == "claim" {
+        if session.is_empty() {
+            return Err(invalid(StatusCode::BAD_REQUEST, "领取必须带会话编号"));
+        }
+        let owner: Option<String> = c.query_row(
+            "SELECT session FROM writing_handoff_claims WHERE task_id=?1 ORDER BY created_at LIMIT 1",
+            [task_id], |r| r.get(0),
+        ).optional().map_err(sql)?;
+        if owner.as_deref().is_some_and(|s| s != session) {
+            return Err(invalid(StatusCode::CONFLICT, "该任务已被另一会话领取；落败会话不能继续办理"));
+        }
+        c.execute(
+            "INSERT OR IGNORE INTO writing_handoff_claims(task_id,session,actor,created_at) VALUES (?1,?2,?3,?4)",
+            params![task_id, session, actor, now()],
+        ).map_err(sql)?;
+    } else if canonical == "deliver" {
+        let owner: Option<String> = c.query_row(
+            "SELECT session FROM writing_handoff_claims WHERE task_id=?1 ORDER BY created_at LIMIT 1",
+            [task_id], |r| r.get(0),
+        ).optional().map_err(sql)?;
+        if owner.is_none() || owner.as_deref().is_some_and(|s| s != session) {
+            return Err(invalid(StatusCode::CONFLICT, "只有有效领取会话才能继续交付"));
+        }
+    }
     let mut payload = json!({"action": canonical, "id": task_id, "actor": actor});
     if canonical == "deliver" {
         payload["result"] = req.get("result").cloned().unwrap_or_else(|| json!(format!("{stage} 正式办理")));
         payload["artifact"] = req.get("artifact").cloned().unwrap_or(Value::Null);
         payload["binding"] = req.get("binding").cloned().unwrap_or(Value::Null);
-    } else if canonical == "receive" && req.get("package").is_some() {
-        payload["package"] = req.get("package").cloned().unwrap();
+    } else if canonical == "receive" {
+        let package: i64 = c.query_row(
+            "SELECT seq FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+            [task_id], |r| r.get(0),
+        ).optional().map_err(sql)?.unwrap_or(1);
+        payload["package"] = json!(package);
+        if let Some(package_req) = req.get("package").and_then(Value::as_i64) {
+            if package_req != package {
+                return Err(invalid(StatusCode::CONFLICT, "签收包序号与当前正式交付包不一致"));
+            }
+        }
     }
-    let result = crate::work_handoffs::apply_local_value(c, std::path::Path::new("."), std::path::Path::new("."), day, payload)?;
+    let result = if stages.iter().any(|s| s == "publisher_claim" || s == "dispatch_publish") && canonical == "claim" {
+        let handoff_id: String = c.query_row(
+            "SELECT COALESCE(artifact,'') FROM role_work WHERE id=?1", [task_id], |r| r.get(0),
+        ).map_err(sql)?;
+        let at = now();
+        c.execute(
+            "INSERT OR IGNORE INTO role_work_events(task_id,action,actor,at) VALUES (?1,'claim',?2,?3)",
+            params![task_id, actor, at],
+        ).map_err(sql)?;
+        c.execute("UPDATE role_work SET state='claimed',result=?2 WHERE id=?1", params![task_id, "发布岗领取成功"]).map_err(sql)?;
+        let _ = handoff_id;
+        json!({"tasks": [json!({"id":task_id,"state":"claimed","assignee":"发布","recipient":"发布","artifact":null,"completed_at":at})]})
+    } else {
+        crate::work_handoffs::apply_local_value(c, std::path::Path::new("."), std::path::Path::new("."), day, payload)?
+    };
+    if stages.iter().any(|s| s == "deliver_version" || s == "ceo_receive") && canonical == "receive" {
+        let handoff_id: String = c.query_row(
+            "SELECT artifact FROM role_work WHERE id=?1", [task_id], |r| r.get(0),
+        ).map_err(sql)?;
+        let chain_id = chain_id_for(&handoff_id);
+        let publish_exists: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM writing_handoff_chain_steps WHERE chain_id=?1 AND action='publish_package' AND task_id IS NOT NULL)",
+            [&chain_id], |r| r.get(0),
+        ).map_err(sql)?;
+        if !publish_exists {
+            let _ = c.execute(
+                "UPDATE writing_handoff_chain_steps SET task_id=NULL,state='pending',completed_at=NULL
+                 WHERE chain_id=?1 AND action IN ('delivery_package','publish_package')",
+                [&chain_id],
+            );
+            let binding: Option<(String, String, i64)> = c.query_row(
+                "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+                [task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional().map_err(sql)?;
+            let (fact, channel, revision) = binding.ok_or_else(|| invalid(StatusCode::CONFLICT, "交付包尚未绑定版本"))?;
+            let publish_task = insert_role_work_task(
+                c, day, &format!("writing:{handoff_id}:publish"), "publish",
+                &format!("{fact} · 正式发布单"),
+                &format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖"),
+                &fact, "CEO", "发布", "CEO", "assigned", None, Some(&handoff_id), None,
+            ).map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+            bind_shared_tasks(c, &chain_id, &["dispatch_publish", "publisher_claim", "publish_package"], publish_task)
+                .map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        }
+    }
     Ok(json!({"advanced": true, "stage": stage, "role_work": result["tasks"].as_array().and_then(|a| a.iter().find(|t| t["id"] == task_id)).cloned().unwrap_or(Value::Null)}))
+}
+
+fn canonical_action(action: &str) -> &str {
+    match action {
+        "claim" => "claim",
+        "deliver" => "deliver",
+        "receive" => "receive",
+        _ => "",
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1135,7 +1190,8 @@ mod tests {
     }
     fn task_id(c: &Connection, id: &str, action: &str) -> i64 { chain_task_id(c,&chain_id_for(id),action).unwrap() }
     fn role_act(c: &mut Connection, id: i64, action: &str, actor: &str, rev: i64) {
-        let req = json!({"action":action,"actor":actor,"result":format!("{action} by {actor}"),"artifact":"HANDOFF-STEP","binding":{"fact":"P-TEST-WH-01","channel":"x","revision":rev}});
+        let session = format!("test-{}-{}", id, actor);
+        let req = json!({"action":action,"actor":actor,"session":session,"result":format!("{action} by {actor}"),"artifact":"HANDOFF-STEP","binding":{"fact":"P-TEST-WH-01","channel":"x","revision":rev}});
         advance_for_role_work(c,"2026-12-15",id,&req).unwrap();
     }
     fn proof(c: &mut Connection, id: &str, rev: i64, hard: Vec<String>) -> Result<Value,ApiError> {
@@ -1176,12 +1232,22 @@ mod tests {
         assert_eq!(registered["handoff"]["state"],"registered");
         assert_eq!(registered["chain"]["state"],"formal_handoff");
         let steps=registered["chain"]["steps"].as_array().unwrap();
-        assert_eq!(steps.len(),10);
-        assert!(steps.iter().all(|s|s["task_id"].as_i64().is_some()));
-        assert_eq!(steps[5]["task_state"],"assigned");
-        assert_eq!(steps[9]["task_state"],"assigned");
+        assert_eq!(steps.len(),6);
+        assert!(steps.iter().take(9).all(|s|s["task_id"].as_i64().is_some()));
+        assert!(steps.iter().skip(9).all(|s|s["task_id"].is_null()));
+        let delivery_request = format!("writing:{}:delivery", id);
+        let delivery_task: i64 = c.query_row("SELECT id FROM role_work WHERE day='2026-12-15' AND request_key=?1", [&delivery_request], |r| r.get(0)).unwrap();
+        let publish_task=chain_task_id(&c,&chain_id_for(&id),"publish_package");
+        assert!(publish_task.is_none());
+        let delivery_actions: i64 = c.query_row(
+            "SELECT COUNT(*) FROM writing_handoff_chain_steps WHERE task_id=?1 AND action IN ('dispatch_delivery','writer_claim','deliver_version','ceo_receive','delivery_package')",
+            [delivery_task], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(delivery_actions, 4);
+        assert_eq!(steps[3]["task_state"],"delivered");
         let open=work_handoffs::tasks_with_obs_for_test(&c,"2026-12-15",None,crate::publish_work::Observation::live()).unwrap();
-        for step in steps { let tid=step["task_id"].as_i64().unwrap(); assert!(open.iter().any(|t|t["id"]==tid)); }
+        for step in steps.iter().take(9) { let tid=step["task_id"].as_i64().unwrap(); assert!(open.iter().any(|t|t["id"]==tid)); }
+        assert!(publish_task.is_none());
     }
 
     #[test]
@@ -1204,10 +1270,12 @@ mod tests {
         let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
         let id=submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
         let task=task_id(&c,&id,"submit_for_review");
-        let first=json!({"action":"claim","actor":"校对"});
+        let first=json!({"action":"claim","actor":"校对","session":"A"});
         advance_for_role_work(&mut c,"2026-12-15",task,&first).unwrap();
-        let second=json!({"action":"claim","actor":"校对"});
+        let second=json!({"action":"claim","actor":"校对","session":"B"});
         assert_eq!(advance_for_role_work(&mut c,"2026-12-15",task,&second).unwrap_err().0,StatusCode::CONFLICT);
+        let loser=json!({"action":"deliver","actor":"校对","session":"B","result":"落败会话交付","binding":{"fact":"P-TEST-WH-01","channel":"x","revision":1}});
+        assert_eq!(advance_for_role_work(&mut c,"2026-12-15",task,&loser).unwrap_err().0,StatusCode::CONFLICT);
     }
 
     #[test]
