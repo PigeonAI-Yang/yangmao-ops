@@ -510,17 +510,32 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // 六步状态始终回读正式 role_work 任务，不从通知或本模块自称完成。
+    let handoff_id: String = chain_id.trim_start_matches("writing:").to_owned();
+    // 前四步时间取本原单的业务事件；后六步状态与事件时间回读正式 role_work 任务。
     for step in &mut steps {
-        let Some(task_id) = step["task_id"].as_i64() else {
+        let action = step["action"].as_str().unwrap_or_default().to_owned();
+        if matches!(action.as_str(), "submit_for_review" | "record_proof" | "sign_off" | "ceo_register") {
+            let observed: Option<(String, String)> = c.query_row(
+                "SELECT at,actor FROM writing_handoff_events WHERE handoff_id=?1 AND action=?2",
+                params![handoff_id, action], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            step["business_event"] = json!(action);
+            step["event_at"] = json!(observed.as_ref().map(|v| v.0.clone()));
+            step["event_actor"] = json!(observed.as_ref().map(|v| v.1.clone()));
+            if let Some((at, actor)) = observed {
+                step["state"] = json!("completed");
+                step["completed_at"] = json!(at);
+                step["event_actor"] = json!(actor);
+            }
             continue;
-        };
+        }
+        let Some(task_id) = step["task_id"].as_i64() else { continue };
         let state: Option<String> = c
             .query_row("SELECT state FROM role_work WHERE id=?1", [task_id], |r| r.get(0))
             .optional()?;
         if let Some(state) = state {
             step["task_state"] = json!(state);
-            let required_event = match step["action"].as_str().unwrap_or_default() {
+            let required_event = match action.as_str() {
                 "dispatch_delivery" | "dispatch_publish" => Some("assign"),
                 "writer_claim" | "publisher_claim" => Some("claim"),
                 "deliver_version" => Some("deliver"),
@@ -1017,14 +1032,14 @@ fn ceo_register(
     let chain_id = chain_id_for(handoff_id);
     let ceo_task = chain_task_id(c, &chain_id, "ceo_register")
         .ok_or_else(|| anyhow::anyhow!("CEO 登记任务尚未绑定原单"))?;
-    let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [ceo_task], |r| r.get(0))?;
-    if !matches!(state.as_str(), "delivered" | "received") {
-        return Err(anyhow::anyhow!("请先用 CEO 角色在正式工作台领取并交付登记单"));
-    }
-    let binding: Option<(String, String, i64)> = c.query_row(
-        "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
-        [ceo_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let package: Option<(String, String, i64, Option<String>)> = c.query_row(
+        "SELECT fact,channel,rev,received_at FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+        [ceo_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?;
+    if package.as_ref().is_none_or(|(_, _, _, received_at)| received_at.is_none()) {
+        return Err(anyhow::anyhow!("请先由指定接收人在正式工作台按实际包签收登记单"));
+    }
+    let binding = package.map(|(fact, channel, rev, _)| (fact, channel, rev));
     if binding.as_ref().is_none_or(|(f, ch, rev)| f != &row["fact"].as_str().unwrap_or_default() || ch != &row["channel"].as_str().unwrap_or_default() || *rev != expected_revision) {
         return Err(anyhow::anyhow!("CEO 登记交付包未绑定签发版本"));
     }
@@ -1243,6 +1258,10 @@ mod tests {
         let req = json!({"action":action,"actor":actor,"session":session,"result":format!("{action} by {actor}"),"artifact":"HANDOFF-STEP","binding":{"fact":"P-TEST-WH-01","channel":"x","revision":rev}});
         advance_for_role_work(c,"2026-12-15",id,&req).unwrap();
     }
+    fn role_act_receive(c: &mut Connection, id: i64, actor: &str, package: i64) {
+        let req = json!({"action":"receive","actor":actor,"session":format!("test-{}-{}", id, actor),"package":package});
+        advance_for_role_work(c,"2026-12-15",id,&req).unwrap();
+    }
     fn proof(c: &mut Connection, id: &str, rev: i64, hard: Vec<String>) -> Result<Value,ApiError> {
         let t=task_id(c,id,"submit_for_review");
         let state: String=c.query_row("SELECT state FROM role_work WHERE id=?1",[t],|r|r.get(0)).unwrap();
@@ -1273,6 +1292,7 @@ mod tests {
         if state == "assigned" { role_act(c,t,"claim","CEO",rev); }
         let state: String=c.query_row("SELECT state FROM role_work WHERE id=?1",[t],|r|r.get(0)).unwrap();
         if state == "claimed" { role_act(c,t,"deliver","CEO",rev); }
+        role_act_receive(c,t,"发布",1);
         apply_local(c,&key(),Action::CeoRegister{actor:"CEO".into(),handoff_id:id.into(),expected_revision:rev,target_platform:"X".into(),existing_authorization:"沿用当日排期授权".into(),receipt_ref:"CEO-RECEIPT-01".into(),receive_package_owner:"CEO".into()})
     }
 
@@ -1310,7 +1330,8 @@ mod tests {
             [delivery_task], |r| r.get(0),
         ).unwrap();
         assert_eq!(delivery_actions, 5);
-        assert_eq!(steps[3]["task_state"],"delivered");
+        assert_eq!(steps[3]["state"],"completed");
+        assert!(steps[3]["completed_at"].as_str().is_some());
         let open=work_handoffs::tasks_with_obs_for_test(&c,"2026-12-15",None,crate::publish_work::Observation::live()).unwrap();
         for step in steps { if let Some(tid)=step["task_id"].as_i64() { assert!(open.iter().any(|t|t["id"]==tid)); } }
         assert!(publish_task.is_none());
