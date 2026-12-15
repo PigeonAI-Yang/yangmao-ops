@@ -10,7 +10,7 @@
   const closing = new Set();
   let cleanupBusy = false, recovering = false, recoverCursor=0, receiptWrite = Promise.resolve();
   const GROWTH_LANE = "x-growth-read";
-  const MANAGED_VERSION = "tabfix-r48";
+  const MANAGED_VERSION = "tabfix-r49";
   const workerRunFallback = "worker-" + crypto.randomUUID();
   const selfActivation = new Map();
   const growthReservationKey = marker => "growth-reservation:" + marker;
@@ -864,6 +864,40 @@
     };
   }
 
+  // A dedicated temporary window may be removed only after its last managed
+  // tab is gone and the window still contains exactly that tab or nothing.
+  // A focused window or any unregistered page is released to the operator
+  // untouched. The one exception is the still-blank anchor Chrome leaves
+  // behind after the last owned tab is removed.
+  async function closeManagedWindowIfIdle(windowId, {expectedLane, expectedKey, tabId = null, expectedUrl = null, mayClose, allowStaleAnchor = false} = {}) {
+    if (!Number.isSafeInteger(windowId) || windowId < 0) return {closed:false, reason:"invalid_window"};
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    if (!win || win.incognito) return {closed:false, reason:"window_in_use"};
+    const tabs = await chrome.tabs.query({windowId}).catch(() => null);
+    if (!tabs || tabs.length > 1) return {closed:false, reason:"window_in_use"};
+    if (mayClose && !await mayClose(win, tabs)) return {closed:false, reason:"window_in_use"};
+    const expectedTabId = Number.isSafeInteger(tabId) ? tabId : null;
+    if (tabs.length === 1) {
+      const only = tabs[0];
+      const remaining = (await read())[keyOf(only.id)];
+      if (win.focused && !(only.url === "about:blank" && !only.pendingUrl &&
+          only.id === expectedTabId && !remaining)) return {closed:false, reason:"window_in_use"};
+      if (only.incognito || only.pinned || expectedTabId === null ||
+          (expectedUrl && only.id === expectedTabId &&
+            only.url !== expectedUrl && only.pendingUrl !== expectedUrl) ||
+          (!remaining && !allowStaleAnchor && expectedTabId !== null && only.id !== expectedTabId) ||
+          (remaining && managed(remaining) && only.id !== expectedTabId &&
+            (expectedLane && remaining.lane !== expectedLane ||
+              expectedKey != null && remaining.key !== String(expectedKey))))
+        return {closed:false, reason:"window_in_use"};
+    }
+    try {
+      await chrome.windows.remove(windowId);
+      return {closed:true, reason:"window_closed"};
+    } catch (error) {
+      return {closed:false, reason:"window_close_failed", error:String(error?.message || error).slice(0,160)};
+    }
+  }
   function recoverTemporary(lane) {
     if (typeof lane !== "string" || !lane)
       return Promise.resolve(recoverTemporaryLane(lane));
@@ -1256,13 +1290,22 @@
       }
       if(receivedList(e)){
         const result=await closeReceivedList(id,e.key);
-        if(result.closed)continue;
+        if(result.closed){
+          await closeManagedWindowIfIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+            .catch(()=>null);
+          continue;
+        }
         hold(k,e,result.reason);continue;
       }
       const discard=e.list?.cleanup==="eligible"||exclusiveLocal;
       if(discard&&e.document_id){
         const result=await closeOwned(id,closeOptions(e));
-        if(result.closed)continue;
+        if(result.closed){
+          if(e.list?.issued===false)
+            await closeManagedWindowIfIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+              .catch(()=>null);
+          continue;
+        }
         hold(k,e,result.reason);continue;
       }
       hold(k,e,"keep_for_evidence");
@@ -1276,7 +1319,7 @@
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
     settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
     reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
-    cleanupTemporary,recoverTemporary,noteSelfActivation,
+    cleanupTemporary,recoverTemporary,noteSelfActivation,closeManagedWindowIfIdle,
     audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();
