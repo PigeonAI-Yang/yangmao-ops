@@ -8,7 +8,8 @@
 const fs = require("fs");
 const vm = require("vm");
 
-const src = fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/background.js", "utf8");
+const SRC_PATH = process.argv[2] || require("path").join(__dirname, "..", "browser-extension", "background.js");
+const src = fs.readFileSync(SRC_PATH, "utf8");
 const start = src.indexOf("function shortFailurePageState(");
 const end = src.indexOf("async function execute(message,workbench");
 if (start < 0 || end < 0) { console.error("extract failed"); process.exit(1); }
@@ -21,6 +22,7 @@ const wiring = {
   hoisted_decl: /let closeoutAccount=null;/.test(src),
   assigned_in_try: src.includes("closeoutAccount=params.account||null;"),
   no_expected_in_finally: !/closeoutShortTab\(tabLedger,tab,job,\{intent,durableTerminal,outcomeState,\s*possibleDraftEdit,account:expected/.test(src),
+  confirmed_close_failure_releases_ownership: /if\(!closed&&tabLedger\)await closeoutShortTab\(tabLedger,tab,job,\{intent:true,durableTerminal:true,outcomeState:"confirmed"/.test(src),
 };
 
 function makeEl(text) {
@@ -145,6 +147,41 @@ async function check(name, fn) {
       intent: true, durableTerminal: true, outcomeState: "confirmed",
       possibleDraftEdit: false, account: "@ymtuanlive" });
     return out.disposition === "release_confirmed" && l.calls.release === 1 && l.calls.closeOwned === 0;
+  });
+
+  await check("C6b_confirmed_close_failure_still_releases_ownership", async () => {
+    const w = makeWorld({ href: PROFILE, editors: [], modals: [] });
+    const l = makeLedger(PROFILE);
+    const out = await w.api.closeoutShortTab(l, l.tab, { id: 42 }, {
+      intent: true, durableTerminal: true, outcomeState: "confirmed",
+      possibleDraftEdit: false, account: "@ymtuanlive" });
+    return out.disposition === "release_confirmed" && l.calls.release === 1 && l.calls.closeOwned === 0;
+  });
+
+  await check("C8_profile_post_not_verified_uses_actual_url_document_and_draft_state", async () => {
+    // 307 first_finish: unknown/profile_post_not_verified on the account
+    // profile page, not on a status page. The status URL arrived later from
+    // read_scan_verify; it must not be invented as the page closeout URL.
+    const URL307 = "https://x.com/ymtuanlive";
+    const w = makeWorld({ href: URL307, editors: [], modals: [] });
+    const l = makeLedger(URL307);
+    l.verifyMine = async () => ({ mine: true,
+      entry: { lane: "short", key: "307", document_id: "doc307" }, tab: l.tab });
+    const out = await w.api.closeoutShortTab(l, l.tab, { id: 307 }, {
+      intent: true, durableTerminal: true, outcomeState: "unknown",
+      possibleDraftEdit: false, account: "@ymtuanlive" });
+    return out.disposition === "closeout_recyclable" && out.closed.closed === true
+      && w.probe.invoked >= 1 && l.calls.closeOwned === 1 && l.calls.unregister === 1;
+  });
+
+  await check("C9_uncertain_draft_never_released_or_closed", async () => {
+    const w = makeWorld({ href: "https://x.com/home", editors: [makeEl("用户写了字")], modals: [] });
+    const l = makeLedger("https://x.com/home");
+    const out = await w.api.closeoutShortTab(l, l.tab, { id: 298 }, {
+      intent: true, durableTerminal: true, outcomeState: "unknown",
+      possibleDraftEdit: true, account: "@ymtuanlive" });
+    return out.closed?.closed !== true && l.calls.closeOwned === 0
+      && l.calls.retain.some(r => r.reason === "short_unknown_close_unconfirmed");
   });
 
   // C7 脏页(home 有撰写内容)即便落库 unknown 也不关——草稿保护贯穿收尾路
