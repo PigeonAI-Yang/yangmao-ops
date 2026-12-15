@@ -8,14 +8,14 @@
 
 - `POST /api/days/:date/drafts/:fact/:channel/writing-handoff` 串起送校、校对两栏、哈基米终审签发、CEO 登记和正式六步交接；服务按同一原单、版本、动作和接收岗去重，校对不签发、CEO 不代审，签发后只生成正式工作台待办与通知，不自动放行或发布。
 - `GET /api/days/:date/writing-handoff`、`GET /api/writing-handoff/:id` 回读交接事件、通知对象、版本关系和六步链；岗位待办与详情通过 `writing_handoff` 字段显示同一份链，后续步骤按正式 `role_work` 状态回读。
-- `GET /api/effect-metrics` 用固定生效日之前 7 个完整北京日作基线，观察窗从生效日到昨天最多 7 日；不足 7 日不等待，看不到的人工纠错、误拦、错版、重复外发、取消后重启和按时完成记 `null`，分母为零时改善率记 `null`。
+- `GET /api/effect-metrics` 未确认正式启用时观察窗保持为空、分母与改善率记 `null`；历史参考窗口按固定日期回读，不冒充上线效果。看不到的人工纠错、误拦、错版、重复外发、取消后重启和按时完成记 `null`。
 
 ### 验证
 
 - 9 项写作交接定向测试与 2 项效果统计定向测试通过，覆盖五类异常回放、零硬错与未核区分、旧版迟到不覆盖、无证据不补历史及版本意图区分。
-- 同分支修订：后段四个动作共用一张正式交付单，CEO 按实际包签收后才派一张发布单，后两动作共用该发布单；前序未完成不生成下游可办任务。哈基米先签发、CEO 后登记，校对不签发、CEO 不代审，岗位动作只由真实角色在正式接口领取/交付/签收；`GET /api/role-work/open`、日列表和详情附交接链。
-- 隔离 HTTP 全流程实测写入 `state/verification/item309-c-e01-20261215/`：脚本 `checks/prepare-item309-isolated.py`、`checks/run-item309-isolated-server.ps1`、`checks/item309-isolated-http.ps1`，结果 `isolated-report.json`；同岗双会话的落败会话领取和继续交付均实测 409，重复送达、通知丢失、旧版迟到、提交响应丢失和同键不同载荷均通过真实入口逐例断言，不写死成功计数。
-- E01 固定生效日 2026-12-15；基线为 12-08 至 12-14 七个完整北京日，观察窗当前为空、样本 0、改善率 `null`。真实脱敏基线 `effect-metrics.json` 记录业务单分母、缺失项和未知指标，不再把 confirmed 当成按时完成，也不按硬错关键词误计零硬错。
+- 同分支修订：十二个业务动作回读完整链；前四个动作共用送校单，中间四个动作共用交付单，最后两个动作共用发布单，不另造校对回执。哈基米先签发、CEO 后登记，校对不签发、CEO 不代审；岗位动作由正式 `role_work` 接口在现有事务内验证日期、角色、版本与会话后办理，签收按请求包号拒绝过期包。
+- 隔离 HTTP 全流程实测写入 `state/verification/item309-c-e01-20261215/`：脚本 `checks/prepare-item309-isolated.py`、`checks/run-item309-isolated-server.ps1`、`checks/item309-isolated-http.ps1`，结果 `isolated-report.json`；逐步断言待办、事件、包数、通知数、持有人和版本，双领取、重复送达、通知丢失补发、旧版迟到、响应丢失及同键不同载荷均由真实请求触发。
+- E01 `effect-metrics.json` 保持启用未知：观察窗空、样本 0、改善率 `null`；`production-baseline.json` 以生产库 `mode=ro` 聚合给出 12-08 至 12-14 的 192 个 X 最新稿及逐日分母，只作历史参考，不冒充正式基线。
 
 ## [0.1.23] - 2026-12-15
 
