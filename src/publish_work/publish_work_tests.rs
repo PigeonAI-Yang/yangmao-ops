@@ -818,6 +818,153 @@ fn no_action_publications_have_no_pending_owner() {
 }
 
 #[test]
+fn superseded_old_revision_does_not_hide_new_revision_overdue_unclaimed() {
+    // 旧版被新版替代，不该把当前这次真实到期未领的超期一起排除：
+    // 旧版 r2 未提交作废，新版 r3 到点未领且已过截止 —— r3 是当前逾期未领。
+    let c = db();
+    let day = "2026-12-15";
+    let fact = "P-20261215-77";
+    let publish_task = 4770;
+    let source_task = 4771;
+    c.execute(
+        "INSERT INTO role_work VALUES (?1,?2,'publish:77','publish','X 短帖发布 77','交付',?3,'CEO','CEO','采集','claimed',?4,NULL,NULL)",
+        rusqlite::params![publish_task, day, fact, format!("{day}T02:00:00+00:00")],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO role_work VALUES (?1,?2,'short:77','short','X 短帖 77','交付',?3,'写手','写手','CEO','received',?4,NULL,NULL)",
+        rusqlite::params![source_task, day, fact, format!("{day}T01:00:00+00:00")],
+    )
+    .unwrap();
+    for (seq, rev) in [(1i64, 2i64), (2, 3)] {
+        c.execute(
+            "INSERT INTO role_work_packages VALUES (?1,?2,?3,?4,'x',?5,'正文','稿',?6,'CEO',?7)",
+            rusqlite::params![
+                source_task,
+                seq,
+                day,
+                fact,
+                rev,
+                format!("{day}T01:30:00+00:00"),
+                format!("{day}T01:40:00+00:00")
+            ],
+        )
+        .unwrap();
+        seed_draft(&c, day, fact, "x", rev, true);
+    }
+    // 旧版 r2：未提交（被新版接替）。
+    c.execute(
+        "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,
+            claimed_at,intent_at,lease,receipt,due_at) VALUES (477,?1,?2,'CEO',2,'publish','chrome',?3,'not_submitted',
+            ?4,?5,NULL,NULL,NULL,?6,?7)",
+        rusqlite::params![
+            day,
+            publish_task,
+            json!({"fact":fact,"revision":2,"source_task":source_task,"package":1,"fingerprint":"d2"}).to_string(),
+            format!("{day}T02:00:00+00:00"),
+            format!("{day}T04:00:00+00:00"),
+            json!({"reason":"schedule_withdrawn"}).to_string(),
+            format!("{day}T03:00:00+00:00")
+        ],
+    )
+    .unwrap();
+    // 新版 r3：到点未领、已过截止、仍未被结算（执行单仍是 queued 形态）。
+    c.execute(
+        "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,
+            claimed_at,intent_at,lease,receipt,due_at) VALUES (478,?1,?2,'CEO',3,'publish','chrome',?3,'queued',
+            ?4,?5,NULL,NULL,NULL,NULL,?6)",
+        rusqlite::params![
+            day,
+            publish_task,
+            json!({"fact":fact,"revision":3,"source_task":source_task,"package":2,"fingerprint":"d3"}).to_string(),
+            format!("{day}T02:30:00+00:00"),
+            format!("{day}T03:30:00+00:00"),
+            format!("{day}T03:00:00+00:00")
+        ],
+    )
+    .unwrap();
+    // 两个版本各自的排期授权齐备，避免把校验失败误当业务冲突。
+    for rev in [2i64, 3] {
+        c.execute(
+            "INSERT INTO short_schedule_authorizations VALUES (?1,?2,?3,?4,?5,?6,'CEO',?7,'放行',?8,NULL)",
+            rusqlite::params![
+                day,
+                fact,
+                rev,
+                format!("d{rev}"),
+                source_task,
+                format!("{day}T03:00:00+00:00"),
+                format!("{day}T02:00:00+00:00"),
+                if rev == 2 { "withdrawn" } else { "extension_dispatch" }
+            ],
+        )
+        .unwrap();
+    }
+    let obs = Observation::fixed(
+        DateTime::parse_from_rfc3339("2026-12-15T03:41:42+00:00")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(&c, &mut rows, obs, None).unwrap();
+    let p = rows[0]["publication"].clone();
+    let attempts = p["attempts"].as_array().unwrap();
+    let old = attempts
+        .iter()
+        .find(|a| a["revision"] == json!(2))
+        .expect("rev2 attempt");
+    assert_eq!(old["status"], json!("superseded"), "旧版仍标为已被替代");
+    let s = summary(&rows, obs);
+    assert_eq!(
+        s["due_unclaimed"]["total"],
+        json!(1),
+        "旧版被替代不能把新版真实到期未领的超期一起排除：{}",
+        serde_json::to_string(&s["due_unclaimed"]).unwrap()
+    );
+    assert_eq!(s["due_unclaimed"]["overdue"], json!(1));
+    assert_eq!(s["due_unclaimed"]["historical_expired_unclaimed"], json!(0));
+}
+
+#[test]
+fn non_expired_terminal_failure_is_not_counted_as_historical_expired_unclaimed() {
+    // 因其他原因失败的终态单（撤销、销账等），即便过了截止也不是「未领过期」。
+    let c = db();
+    seed_publish(
+        &c,
+        "2026-11-29",
+        "C-20261129-1015",
+        1,
+        3,
+        "not_submitted",
+        "2026-11-29T21:18:00+00:00",
+        "2026-11-29T21:18:00+00:00",
+        "2026-11-29T22:18:00+00:00",
+        None,
+        None,
+        Some(&json!({"reason":"schedule_withdrawn"}).to_string()),
+        "withdrawn",
+        true,
+    );
+    let obs = Observation::fixed(
+        DateTime::parse_from_rfc3339("2026-12-15T03:41:42+00:00")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(&c, &mut rows, obs, None).unwrap();
+    let s = summary(&rows, obs);
+    assert_eq!(
+        s["due_unclaimed"]["historical_expired_unclaimed"],
+        json!(0),
+        "撤销类终态不是未领过期"
+    );
+    assert_eq!(s["due_unclaimed"]["total"], json!(0));
+    // 撤销类终态归在 cancelled，不在 not_submitted。
+    assert_eq!(s["publication_statuses"]["cancelled"], json!(1));
+    assert!(s["publication_statuses"]["not_submitted"].is_null());
+}
+
+#[test]
 fn confirmed_job_never_shows_waiting_publish() {
     // 4909 的真实形态：job 289 已 confirmed 且有 permalink，工单仍停 claimed。
     let c = db();
