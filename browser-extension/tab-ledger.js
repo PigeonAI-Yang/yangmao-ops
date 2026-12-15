@@ -10,7 +10,7 @@
   const closing = new Set();
   let cleanupBusy = false, recovering = false, recoverCursor=0, receiptWrite = Promise.resolve();
   const GROWTH_LANE = "x-growth-read";
-  const MANAGED_VERSION = "tabfix-r49";
+  const MANAGED_VERSION = "tabfix-r48";
   const workerRunFallback = "worker-" + crypto.randomUUID();
   const selfActivation = new Map();
   const growthReservationKey = marker => "growth-reservation:" + marker;
@@ -43,7 +43,10 @@
     await pending;
   }
   const keyOf = tabId => String(tabId);
-  const managed = entry => entry?.managed === MANAGED_VERSION;
+  // r49 inherits every proven r48 owner. The constant remains for pages
+  // created by this branch; older verified pages must not lose ownership
+  // merely because the worker version changed in the same browser profile.
+  const managed = entry => entry?.managed === "tabfix-r48" || entry?.managed === MANAGED_VERSION;
 
   async function browserRunId() {
     if (typeof chrome.storage.session?.get !== "function") return workerRunFallback;
@@ -540,7 +543,7 @@
 
   // 有归属核验的关闭。只在引用归零、归属核验通过时关闭;关闭失败
   // 或中途漂移都返回结果并保留台账记录,可追踪,绝不误关用户页。
-  async function closeOwned(tabId, {closeWindowIfSole = false, expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, strictTab=false} = {}) {
+  async function closeOwned(tabId, {expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, strictTab=false} = {}) {
     if (!Number.isSafeInteger(tabId)) return {closed:false, reason:"invalid_tab"};
     if ((refs.get(keyOf(tabId)) || 0) > 0) return {closed:false, reason:"active_references"};
     const sameOwner=(e,doc=expectedDocumentId)=>(!expectedLane||e?.lane===expectedLane&&e.key===expectedKey)&&
@@ -576,15 +579,6 @@
       }
       if(growthManaged&&entry.growth.role==="anchor"&&(await chrome.tabs.query({windowId:tab.windowId})).length!==1)
         return {closed:false,reason:"growth_window_in_use"};
-      if (closeWindowIfSole) {
-        const siblings = await chrome.tabs.query({windowId: tab.windowId});
-        const others = siblings.filter(t => t.id !== tabId);
-        if (others.length === 0 && Number.isSafeInteger(tab.windowId)) {
-          await chrome.windows.remove(tab.windowId);
-          await unregister(tabId);
-          return {closed:true, window_closed:true};
-        }
-      }
       if(documentId){
         const [last]=await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
           func:url=>location.href===url,args:[entry.url]});
@@ -864,39 +858,37 @@
     };
   }
 
-  // A dedicated temporary window may be removed only after its last managed
-  // tab is gone and the window still contains exactly that tab or nothing.
-  // A focused window or any unregistered page is released to the operator
-  // untouched. The one exception is the still-blank anchor Chrome leaves
-  // behind after the last owned tab is removed.
-  async function closeManagedWindowIfIdle(windowId, {expectedLane, expectedKey, tabId = null, expectedUrl = null, mayClose, allowStaleAnchor = false} = {}) {
-    if (!Number.isSafeInteger(windowId) || windowId < 0) return {closed:false, reason:"invalid_window"};
+  // After a per-page close, a dedicated window may need a short bounded wait
+  // for Chrome to remove the last tab and window. A query failure is not a
+  // removal; a still-present tab or window is never treated as idle.
+  async function waitForManagedWindowIdle(windowId, {expectedLane, expectedKey, tabId = null, expectedUrl = null, mayClose, attempts = 4, delayMs = 50} = {}) {
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    if (!Number.isSafeInteger(windowId) || windowId < 0) return {idle:false, reason:"invalid_window"};
     const win = await chrome.windows.get(windowId).catch(() => null);
-    if (!win || win.incognito) return {closed:false, reason:"window_in_use"};
-    const tabs = await chrome.tabs.query({windowId}).catch(() => null);
-    if (!tabs || tabs.length > 1) return {closed:false, reason:"window_in_use"};
-    if (mayClose && !await mayClose(win, tabs)) return {closed:false, reason:"window_in_use"};
+    if (!win) return {idle:true, reason:"window_gone"};
+    if (win.incognito) return {idle:false, reason:"window_in_use"};
     const expectedTabId = Number.isSafeInteger(tabId) ? tabId : null;
-    if (tabs.length === 1) {
+    for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+      const current = await chrome.windows.get(windowId).catch(() => null);
+      if (!current) return {idle:true, reason:"window_gone"};
+      const tabs = await chrome.tabs.query({windowId}).catch(() => null);
+      if (!tabs) return {idle:false, reason:"window_query_failed"};
+      if (!tabs.length) return {idle:true, reason:"window_empty"};
+      if (tabs.length > 1) return {idle:false, reason:"window_in_use"};
       const only = tabs[0];
+      if (only.incognito || only.pinned || current.incognito || current.focused ||
+          expectedTabId === null || only.id !== expectedTabId ||
+          (expectedUrl && only.url !== expectedUrl && only.pendingUrl !== expectedUrl))
+        return {idle:false, reason:"window_in_use"};
       const remaining = (await read())[keyOf(only.id)];
-      if (win.focused && !(only.url === "about:blank" && !only.pendingUrl &&
-          only.id === expectedTabId && !remaining)) return {closed:false, reason:"window_in_use"};
-      if (only.incognito || only.pinned || expectedTabId === null ||
-          (expectedUrl && only.id === expectedTabId &&
-            only.url !== expectedUrl && only.pendingUrl !== expectedUrl) ||
-          (!remaining && !allowStaleAnchor && expectedTabId !== null && only.id !== expectedTabId) ||
-          (remaining && managed(remaining) && only.id !== expectedTabId &&
-            (expectedLane && remaining.lane !== expectedLane ||
-              expectedKey != null && remaining.key !== String(expectedKey))))
-        return {closed:false, reason:"window_in_use"};
+      if (remaining && managed(remaining) &&
+          (expectedLane && remaining.lane !== expectedLane ||
+            expectedKey != null && remaining.key !== String(expectedKey)))
+        return {idle:false, reason:"window_in_use"};
+      if (mayClose && !await mayClose(current, tabs)) return {idle:false, reason:"window_in_use"};
+      if (attempt + 1 < Math.max(1, attempts)) await wait(delayMs);
     }
-    try {
-      await chrome.windows.remove(windowId);
-      return {closed:true, reason:"window_closed"};
-    } catch (error) {
-      return {closed:false, reason:"window_close_failed", error:String(error?.message || error).slice(0,160)};
-    }
+    return {idle:false, reason:"window_still_has_tab"};
   }
   function recoverTemporary(lane) {
     if (typeof lane !== "string" || !lane)
@@ -1319,7 +1311,7 @@
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
     settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
     reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
-    cleanupTemporary,recoverTemporary,noteSelfActivation,closeManagedWindowIfIdle,
+    cleanupTemporary,recoverTemporary,noteSelfActivation,waitForManagedWindowIdle,
     audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();

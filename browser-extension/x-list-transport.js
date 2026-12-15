@@ -135,7 +135,7 @@
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
         const geo=await laneWindowGeometry(0);
-        const win=await chrome.windows.create({type:"normal",url:"about:blank",focused:false,incognito:false,
+        const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false,
           state:"normal",left:geo.left,top:geo.top,width:geo.width,height:geo.height});
         if (!win||win.incognito || !Number.isSafeInteger(win.id)) throw new Error("normal_chrome_window_unavailable");
         // 回读落点断言（钳位容忍）：合法请求也可能被系统微调，偏差超容差即熔断，
@@ -146,10 +146,6 @@
           throw new Error("list_intake_window_geometry_rejected");
         }
         windowId = win.id;
-        const anchor=win.tabs?.length===1?win.tabs[0]:null;
-        if(!anchor||anchor.incognito||anchor.windowId!==windowId||!Number.isSafeInteger(anchor.id))
-          throw new Error("list_intake_tab_unavailable");
-        await chrome.tabs.update(anchor.id,{url:waitingPage});
         if(!await tabLedger.registerListWindow(waitingPage,windowId))
           throw new Error("list_intake_window_ownership_unconfirmed");
         const created=win.tabs;
@@ -158,6 +154,8 @@
         if (other.length || !tab || tab.incognito || tab.windowId!==windowId || !Number.isSafeInteger(tab.id)) {
           throw new Error("list_intake_tab_unavailable");
         }
+        if((tab.pendingUrl||tab.url)!==waitingPage)
+          throw new Error("list_intake_marker_unconfirmed");
         tabId = tab.id;
         stops.set(tabId, null);
         if(!await tabLedger.attachList(waitingPage,tab))throw new Error("list_intake_tab_reassigned");
@@ -394,8 +392,8 @@
             // Only the current registered owner may write its retention note.
             await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
           }
-          if(close?.closed && tabLedger.closeManagedWindowIfIdle)
-            await tabLedger.closeManagedWindowIfIdle(windowId,{...owner,tabId,expectedUrl:packet.list_url})
+          if(close?.closed && tabLedger.waitForManagedWindowIdle)
+            await tabLedger.waitForManagedWindowIdle(windowId,{...owner,tabId,expectedUrl:packet.list_url})
               .catch(()=>null);
         }
       }
