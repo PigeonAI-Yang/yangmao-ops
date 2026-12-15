@@ -10,7 +10,7 @@
   const closing = new Set();
   let cleanupBusy = false, recovering = false, recoverCursor=0, receiptWrite = Promise.resolve();
   const GROWTH_LANE = "x-growth-read";
-  const MANAGED_VERSION = "tabfix-r48";
+  const MANAGED_VERSION = "tabfix-r49";
   const workerRunFallback = "worker-" + crypto.randomUUID();
   const selfActivation = new Map();
   const growthReservationKey = marker => "growth-reservation:" + marker;
@@ -43,7 +43,10 @@
     await pending;
   }
   const keyOf = tabId => String(tabId);
-  const managed = entry => entry?.managed === MANAGED_VERSION;
+  // r49 inherits every proven r48 owner. The constant remains for pages
+  // created by this branch; older verified pages must not lose ownership
+  // merely because the worker version changed in the same browser profile.
+  const managed = entry => entry?.managed === MANAGED_VERSION || entry?.managed === "tabfix-r48";
 
   async function browserRunId() {
     if (typeof chrome.storage.session?.get !== "function") return workerRunFallback;
@@ -540,7 +543,7 @@
 
   // 有归属核验的关闭。只在引用归零、归属核验通过时关闭;关闭失败
   // 或中途漂移都返回结果并保留台账记录,可追踪,绝不误关用户页。
-  async function closeOwned(tabId, {closeWindowIfSole = false, expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, strictTab=false} = {}) {
+  async function closeOwned(tabId, {expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, strictTab=false} = {}) {
     if (!Number.isSafeInteger(tabId)) return {closed:false, reason:"invalid_tab"};
     if ((refs.get(keyOf(tabId)) || 0) > 0) return {closed:false, reason:"active_references"};
     const sameOwner=(e,doc=expectedDocumentId)=>(!expectedLane||e?.lane===expectedLane&&e.key===expectedKey)&&
@@ -576,15 +579,6 @@
       }
       if(growthManaged&&entry.growth.role==="anchor"&&(await chrome.tabs.query({windowId:tab.windowId})).length!==1)
         return {closed:false,reason:"growth_window_in_use"};
-      if (closeWindowIfSole) {
-        const siblings = await chrome.tabs.query({windowId: tab.windowId});
-        const others = siblings.filter(t => t.id !== tabId);
-        if (others.length === 0 && Number.isSafeInteger(tab.windowId)) {
-          await chrome.windows.remove(tab.windowId);
-          await unregister(tabId);
-          return {closed:true, window_closed:true};
-        }
-      }
       if(documentId){
         const [last]=await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
           func:url=>location.href===url,args:[entry.url]});
@@ -864,6 +858,42 @@
     };
   }
 
+  // After a per-page close, a dedicated window may need a short bounded wait
+  // for Chrome to remove the last tab and window. A query failure is not a
+  // removal; a still-present tab or window is never treated as idle.
+  async function waitForManagedWindowIdle(windowId, {expectedLane, expectedKey, tabId = null, expectedUrl = null, mayClose, attempts = 4, delayMs = 50} = {}) {
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    if (!Number.isSafeInteger(windowId) || windowId < 0) return {idle:false, reason:"invalid_window"};
+    let win = null, windowLookupFailed = false;
+    try { win = await chrome.windows.get(windowId); }
+    catch { windowLookupFailed = true; }
+    if (!win) return {idle:false, reason:windowLookupFailed ? "window_lookup_failed" : "window_gone"};
+    if (win.incognito) return {idle:false, reason:"window_in_use"};
+    const expectedTabId = Number.isSafeInteger(tabId) ? tabId : null;
+    for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+      let current = null;
+      try { current = await chrome.windows.get(windowId); }
+      catch { return {idle:false, reason:"window_lookup_failed"}; }
+      if (!current) return {idle:false, reason:"window_lookup_failed"};
+      const tabs = await chrome.tabs.query({windowId}).catch(() => null);
+      if (!tabs) return {idle:false, reason:"window_query_failed"};
+      if (!tabs.length) return {idle:true, reason:"window_empty"};
+      if (tabs.length > 1) return {idle:false, reason:"window_in_use"};
+      const only = tabs[0];
+      if (only.incognito || only.pinned || current.incognito || current.focused ||
+          expectedTabId === null || only.id !== expectedTabId ||
+          (expectedUrl && only.url !== expectedUrl && only.pendingUrl !== expectedUrl))
+        return {idle:false, reason:"window_in_use"};
+      const remaining = (await read())[keyOf(only.id)];
+      if (remaining && managed(remaining) &&
+          (expectedLane && remaining.lane !== expectedLane ||
+            expectedKey != null && remaining.key !== String(expectedKey)))
+        return {idle:false, reason:"window_in_use"};
+      if (mayClose && !await mayClose(current, tabs)) return {idle:false, reason:"window_in_use"};
+      if (attempt + 1 < Math.max(1, attempts)) await wait(delayMs);
+    }
+    return {idle:false, reason:"window_still_has_tab"};
+  }
   function recoverTemporary(lane) {
     if (typeof lane !== "string" || !lane)
       return Promise.resolve(recoverTemporaryLane(lane));
@@ -1125,14 +1155,16 @@
   const listLane="x-list";
   const listKey=marker=>"list-opening:"+marker;
   const listMarker=url=>typeof url==="string"&&url.startsWith("http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-");
-  async function reserveList(key,marker,target){
+  async function reserveList(key,marker,target,family="authority",lease=null){
     const store=await read();
     if(!listMarker(marker)||Object.values(store).some(e=>e.lane===listLane))return false;
     const k=listKey(marker);
     const previousWindows=(await chrome.windows.getAll({populate:false})).map(w=>w.id);
+    if(!["authority","shadow"].includes(family))return false;
+    if(lease!==null&&(typeof lease!=="string"||!lease))return false;
     store[k]={lane:listLane,key:String(key),url:marker,window_id:null,document_id:null,
       opened_at:new Date().toISOString(),retention:"in_progress",reason:"list_window_opening",
-      list:{marker,target,issued:false,cleanup:null,previousWindows}};
+      list:{marker,target,family,claimId:String(key),claimLease:lease,issued:false,cleanup:null,previousWindows}};
     try{await write();return true;}catch(error){delete store[k];throw error;}
   }
   async function registerListWindow(marker,windowId){
@@ -1205,7 +1237,8 @@
     }catch{return {closed:false,reason:"close_failed"};}
   }
 
-  async function settleListBeforeClaim(){
+  const shadowEndpointForLedger="http://127.0.0.1:8774/api/x-list-intake-shadow";
+  async function settleListBeforeClaim({call=null,token=null}={}){
     const store=await read();
     const held=[];
     const rows=()=>Object.entries(store).filter(([,e])=>e.lane===listLane);
@@ -1256,13 +1289,42 @@
       }
       if(receivedList(e)){
         const result=await closeReceivedList(id,e.key);
-        if(result.closed)continue;
+        if(result.closed){
+          await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+            .catch(()=>null);
+          continue;
+        }
         hold(k,e,result.reason);continue;
       }
       const discard=e.list?.cleanup==="eligible"||exclusiveLocal;
       if(discard&&e.document_id){
         const result=await closeOwned(id,closeOptions(e));
-        if(result.closed)continue;
+        if(result.closed){
+          if(e.list?.issued===false)
+            await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+              .catch(()=>null);
+          continue;
+        }
+        if(e.list?.family==="shadow"&&call&&token&&e.list.claimId&&e.list.claimLease&&
+           !["access_stop"].includes(String(e.reason||""))){
+          let terminal=null;
+          try{
+            terminal=await call(token,{action:"reader_terminal",id:Number(e.list.claimId),lease:e.list.claimLease},
+              shadowEndpointForLedger);
+          }catch{}
+          if(!terminal){hold(k,e,"shadow_terminal_lookup_failed");continue;}
+          if(terminal.confirmed===true&&e.document_id&&!(await chrome.tabs.query({windowId:e.window_id}))
+              .some(t=>t.id===id&&t.pinned)){
+            const orphanClose=await closeOwned(id,{...closeOptions(e),expectedDocumentId:e.document_id,confirmedGone:true});
+            if(orphanClose.closed){
+              await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+                .catch(()=>null);
+              continue;
+            }
+            hold(k,e,orphanClose.reason||"shadow_orphan_close_unconfirmed");continue;
+          }
+          hold(k,e,"shadow_terminal_unconfirmed");continue;
+        }
         hold(k,e,result.reason);continue;
       }
       hold(k,e,"keep_for_evidence");
@@ -1276,7 +1338,7 @@
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
     settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
     reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
-    cleanupTemporary,recoverTemporary,noteSelfActivation,
+    cleanupTemporary,recoverTemporary,noteSelfActivation,waitForManagedWindowIdle,
     audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();

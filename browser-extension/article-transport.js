@@ -789,6 +789,7 @@
               retained:true,owned:bound,reason};
           }
         }
+        let closedOwnTab=false;
         if((snapshot||slotRepair)&&tabId!==null&&win){
           const cleanup={tab_id:tabId,window_id:win.id,document_id:initialDocument,
             closed:false,window_gone:false,reason:"ownership_unconfirmed"};
@@ -803,6 +804,7 @@
                   await chrome.tabs.remove(tabId);
                   const rest=await chrome.windows.getAll({populate:true});
                   cleanup.closed=!rest.some(w=>w.tabs?.some(t=>t.id===tabId));
+                  closedOwnTab=cleanup.closed;
                   cleanup.window_gone=!rest.some(w=>w.id===win.id);
                   cleanup.reason=cleanup.closed?"closed_owned_tab":"tab_still_present";
                 }
@@ -818,9 +820,15 @@
             const current=await chrome.tabs.get(tabId).catch(()=>null);
             if(current&&!current.incognito&&current.windowId===win.id&&own.some(u=>
                u===waitingPage?current.url===u:
-               current.url===u||current.url.startsWith(u+"?")||current.url.startsWith(u+"#")))
-              await chrome.tabs.remove(tabId).catch(()=>{});
+               current.url===u||current.url.startsWith(u+"?")||current.url.startsWith(u+"#"))){
+              closedOwnTab=await chrome.tabs.remove(tabId).then(()=>true,()=>false);
+            }
           } catch {}
+        }
+        if(closedOwnTab && ownsWindow && win && Number.isSafeInteger(win.id)){
+          const ledger=globalThis.YangmaoTabLedger;
+          if(ledger?.waitForManagedWindowIdle)
+            await ledger.waitForManagedWindowIdle(win.id,{tabId,expectedUrl:packet.editor}).catch(()=>null);
         }
         if (tabId !== null) stops.delete(tabId);
       }

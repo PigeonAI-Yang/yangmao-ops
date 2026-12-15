@@ -133,7 +133,7 @@ async function nightPage(h,ctx,stage,expires){
     const live=await chrome.tabs.get(tab.id).catch(()=>null);
     if(origin?.documentId!==entry.documentId||origin.result!==true||live?.url!==tab.url||
        !await followOpeningReservation(h,live,ctx))return {result:{status:"document_unconfirmed"}};
-    if(owned?.entry?.managed==="tabfix-r48"){
+    if(["tabfix-r48","tabfix-r49"].includes(owned?.entry?.managed)){
       if(!await h.ledger.settleTemporary(tab.id,{url:tab.url,documentId:entry.documentId},
         {expectedLane:h.lane,expectedKey:h.caseKey}))
         return {result:{status:"document_unconfirmed"}};

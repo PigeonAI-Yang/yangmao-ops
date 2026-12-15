@@ -110,26 +110,35 @@ function makeWorld({ nextAuth, nextShadow }) {
 }
 
 function makeLedger() {
-  const events = [];
-  const wrap = (name) => async (...a) => { events.push(name); return true; };
+  const events=[];
+  const wrap=name=>async(...a)=>{events.push(name);return true;};
   return {
-    events,
-    reserveList: wrap("reserveList"),
-    registerListWindow: wrap("registerListWindow"),
-    attachList: wrap("attachList"),
-    use: wrap("use"),
-    annotate: wrap("annotate"),
-    issueList: wrap("issueList"),
-    release: wrap("release"),
-    settleList: wrap("settleList"),
-    closeReceivedList: async () => { events.push("closeReceivedList"); return { closed: true }; },
-    closeOwned: async () => { events.push("closeOwned"); return { closed: true }; },
-    listOpeningFailed: wrap("listOpeningFailed"),
-    settleListBeforeClaim: async () => ({ held: [] }),
-    retain: wrap("retain"),
+    events,reserveList:wrap("reserveList"),registerListWindow:wrap("registerListWindow"),
+    attachList:wrap("attachList"),use:wrap("use"),annotate:wrap("annotate"),
+    issueList:wrap("issueList"),release:wrap("release"),settleList:wrap("settleList"),
+    closeReceivedList:async()=>{events.push("closeReceivedList");return {closed:true};},
+    closeOwned:async()=>{events.push("closeOwned");return {closed:true};},
+    listOpeningFailed:wrap("listOpeningFailed"),
+    settleListBeforeClaim:async()=>({held:[]}),retain:wrap("retain"),
   };
 }
 
+function makeRealLedger() {
+  delete globalThis.YangmaoTabLedger;
+  const savedChrome=globalThis.chrome;
+  const ledgerSrc=fs.readFileSync(
+    path.join(__dirname,"..","browser-extension","tab-ledger.js"),"utf8");
+  globalThis.chrome={...savedChrome,
+    tabs:{...savedChrome.tabs,onActivated:{addListener:()=>{}}},
+    windows:{...savedChrome.windows,onFocusChanged:{addListener:()=>{}}},
+    storage:{local:{get:async()=>({ym_tab_ledger:globalThis.__ledgerStore||{}}),set:async o=>{globalThis.__ledgerStore=o.ym_tab_ledger||{};},remove:async()=>{globalThis.__ledgerStore={};}},
+      session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}},
+  };
+  eval(ledgerSrc);
+  globalThis.chrome=savedChrome;
+  const g=globalThis.YangmaoTabLedger;
+  return {api:g,snapshot:async()=>{await new Promise(r=>setTimeout(r,0));const raw=await chrome.storage.local.get("ym_tab_ledger");const s=(raw&&raw["ym_tab_ledger"])||{};return typeof s==="object"?s:{};}};
+}
 function makeJob(id, shift) {
   const intId = typeof id === "number" ? id : Math.abs([...String(id)].reduce((h,c)=>h*31+c.charCodeAt(0)|0,7)) % 100000 + 100;
   const deadline = new Date(Date.now() + 3600e3).toISOString();
@@ -207,6 +216,24 @@ function stubCaptureEngine() {
     check("S2.no-crosspost-finish", !world.calls.some(c => c.url === AUTH && c.action === "finish"));
   }
 
+  // ---- L1: real transport + real ledger: reservation binds lease at creation. ----
+  {
+    const world=makeWorld({nextAuth:[null],nextShadow:[makeJob("shad-real-1","morning"),makeJob("shad-real-2","midday")]});
+    globalThis.__ledgerStore={};
+    globalThis.chrome.storage={local:{get:async()=>({ym_tab_ledger:globalThis.__ledgerStore}),set:async o=>{globalThis.__ledgerStore=o.ym_tab_ledger||{};},remove:async()=>{globalThis.__ledgerStore={};}},session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}};
+    globalThis.chrome.windows.getAll=async()=>[];
+    stubCaptureEngine();
+    const t=loadTransport();
+    const ledger=makeRealLedger();
+    const lane=t.create({engine:()=>"chrome",pairingToken:async()=>"tok",stops:new Map(),
+      inspect:world.inspect,waiting:async()=>{},reloading:()=>{},tabLedger:ledger.api});
+    try{await lane.poll();}catch(e){results.push("L1POLLERR "+String(e&&e.stack||e).slice(0,300));}
+    const before=await ledger.snapshot();
+    const reservation=Object.values(before).find(e=>e.lane==="x-list");
+    check("L1.reservation_bound_during_poll",Boolean(reservation&&reservation.list?.claimLease==="lease-shad-real-1"&&reservation.list.claimId==="72084"));
+    const recentCalls=JSON.stringify(world.calls.slice(-1));
+    check("L1.no_full_lease_disclosed_outside_paired_call",!recentCalls.includes("\"detail\"")&&!recentCalls.includes("\"report\""));
+  }
   // ---- S3: window discipline: normal state, offscreen beyond union right edge ----
   {
     const world = makeWorld({ nextAuth: [null], nextShadow: [makeJob("shad-2", "evening")] });
