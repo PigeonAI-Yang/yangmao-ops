@@ -29,8 +29,8 @@
     async function run(token, job) {
       const packet=job.packet, key=String(job.id), lane="x-post-metrics";
       const deadline=Date.parse(job.deadline);
-      let tabId, doc, finish, reading, entryUrl, profileProof, held=false, pageStopped=false;
-      let created, registered=false, ownedUrl, changed=false;
+      let tabId, doc, finish, reading, entryUrl, profileProof, held=false;
+      let created, attached=false, ownedUrl, changed=false, reservation=null;
       let navigation=null;
       const focused=new Set();
       const focus=id=>{if(id>=0)focused.add(id);};
@@ -43,9 +43,9 @@
         guard();
         navigation=url;
         try{
+          if(!await tabLedger.beginTemporaryNavigation(tabId,url,owner))throw Error("metrics_owner_changed");
           await chrome.tabs.update(tabId,{url});
           ownedUrl=url;
-          if(!await tabLedger.annotate(tabId,{url},owner))throw Error("metrics_owner_changed");
         }finally{navigation=null;}
       }
       async function untouched(tab){
@@ -56,36 +56,45 @@
         return !changed&&!created.focused&&!focused.has(created.id)&&!win.focused&&!win.incognito&&
           tabs.length===1&&tabs[0].id===tabId;
       }
-      async function retain(reason){
-        if(registered)await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
-        const previous=await chrome.storage.local.get("ym_metrics_retained").catch(()=>({}));
-        const rows=Array.isArray(previous.ym_metrics_retained)?previous.ym_metrics_retained:[];
-        await chrome.storage.local.set({ym_metrics_retained:[{job:job.id,window_id:created?.id??null,
-          tab_id:tabId??null,reason,at:new Date().toISOString()},...rows].slice(0,40)}).catch(()=>{});
-      }
-      async function cleanup(settled){
-        if(!created)return;
-        if(held)await tabLedger.release(tabId);
-        if(!registered)return retain("metrics_anchor_unconfirmed");
-        if(pageStopped)return retain("metrics_access_evidence");
-        if(!settled?.ok)return retain("metrics_finish_unconfirmed");
-        if(created.focused||focused.has(created.id))return retain("metrics_window_taken_over");
-        if(changed)return retain("metrics_navigation_changed");
-        if(doc){
-          const token=await tabLedger.terminalRead(tabId,{lane,key,documentId:doc,receiptId:job.id});
-          if(!token)return retain("metrics_document_or_owner_changed");
-          const result=await tabLedger.closeTerminal(tabId,token,"automatic");
-          if(!result.closed)return retain(result.reason||"metrics_close_unconfirmed");
-          return;
+      async function cleanup(){
+        if(!created)return {closed:true,reason:"not_created"};
+        if(held)await tabLedger.release(tabId).catch(()=>{});
+        held=false;
+        if(!attached)return tabLedger.abandonTemporary(reservation?.token,{createdTabId:created.tabs?.[0]?.id??tabId});
+        const win=await chrome.windows.get(created.id).catch(()=>null);
+        const tabs=await chrome.tabs.query({windowId:created.id}).catch(()=>[]);
+        if(created.focused||focused.has(created.id)||win?.focused){
+          await tabLedger.unregister(tabId).catch(()=>{});
+          return {closed:false,released:true,reason:"metrics_window_taken_over"};
         }
-        // No reader document yet: the unique anchor or our one exact navigation
-        // must still be the sole untouched tab. Never close a whole window.
-        const check=await tabLedger.verifyMine(tabId);
-        if(!check.mine||check.entry.operator_seen||check.entry.lane!==lane||check.entry.key!==key||
-           !await untouched(check.tab))return retain(check.reason||"metrics_early_owner_unconfirmed");
-        const result=await tabLedger.closeOwned(tabId,{...owner,strictTab:true,confirmedGone:true,
-          mayClose:async tab=>await untouched(tab)&&!check.entry.operator_seen});
-        if(!result.closed)return retain(result.reason||"metrics_early_close_unconfirmed");
+        let live=tabs.find(t=>t.id===tabId)||await chrome.tabs.get(tabId).catch(()=>null);
+        for(let i=0;i<4&&tabs.length===1&&live?.pendingUrl;i++){
+          await delay();
+          live=await chrome.tabs.get(tabId).catch(()=>null);
+        }
+        if(live&&tabs.length===1&&tabs[0].id===tabId){
+          const check=await tabLedger.verifyMine(tabId).catch(()=>null);
+          if(!check?.mine&&["url_drifted","document_changed","document_unreachable","navigation_in_flight"].includes(check?.reason))
+            await tabLedger.adoptExclusiveNavigation(tabId,{url:live.url},owner).catch(()=>false);
+        }
+        return tabLedger.cleanupTemporary(tabId,{...owner,confirmedGone:true,retryClose:1,
+          mayClose:async()=>{
+            const now=await chrome.windows.get(created.id).catch(()=>null);
+            const current=await chrome.tabs.query({windowId:created.id}).catch(()=>[]);
+            return !created.focused&&!focused.has(created.id)&&!now?.focused&&
+              current.length===1&&current[0].id===tabId;
+          }});
+      }
+      async function noteFinishFailure(error){
+        try{
+          const stored=await chrome.storage.local.get("ym_metrics_retained");
+          const prior=Array.isArray(stored.ym_metrics_retained)?stored.ym_metrics_retained:[];
+          const row={job:job.id,post_job:job.post_job??null,tab_id:tabId??null,window_id:created?.id??null,
+            outcome:finish?.outcome||null,reason:"metrics_finish_unconfirmed",
+            detail:String(error?.message||error||"finish_unconfirmed").slice(0,160),
+            page_retained:false,at:new Date().toISOString()};
+          await chrome.storage.local.set({ym_metrics_retained:[row,...prior].slice(0,40)});
+        }catch{}
       }
       const delay=()=>new Promise(r=>setTimeout(r,500));
       async function ensureReader(){
@@ -124,7 +133,8 @@
             const [installed]=await chrome.scripting.executeScript({target:{tabId},files:["x-post-metrics-reader.js"]});
             if(!installed?.documentId)throw Error("metrics_reader_unavailable");
             doc=installed.documentId;
-            await tabLedger.annotate(tabId,{document_id:doc});
+            if(!await tabLedger.settleTemporary(tabId,{url:exact,documentId:doc},owner))
+              throw Error("metrics_owner_changed");
           }
           const [obs]=await chrome.scripting.executeScript({target:{tabId,documentIds:[doc]},
             func:(op,p,url)=>location.href===url?globalThis.YangmaoPostMetrics[op](p):{reason:"metrics_target_changed"},
@@ -163,7 +173,8 @@
         if(packet.readonly!==true||packet.account!=="@ymtuanlive"||(!lookup&&(!/^\d{15,20}$/.test(packet.status_id)||
            packet.permalink!=="https://x.com/ymtuanlive/status/"+packet.status_id))||!Number.isFinite(deadline))throw Error("metrics_packet_unconfirmed");
         const {area,left,top}=await corner();
-        entryUrl=ownedUrl="http://127.0.0.1:8774/browser-extension/reader-blank#metrics-"+crypto.randomUUID();
+        reservation=await tabLedger.reserveTemporary({lane,key,windowId:null});
+        entryUrl=ownedUrl=reservation.url;
         chrome.windows.onFocusChanged.addListener(focus);
         chrome.tabs.onUpdated.addListener(changedTab);
         created=await chrome.windows.create({type:"normal",state:"normal",width:800,height:600,left,top,
@@ -185,9 +196,10 @@
         if(!Number.isSafeInteger(tab?.id)||tab.id<0||tab.incognito||tab.windowId!==created.id||
            initial?.id!=null&&tab.id!==initial.id)throw Error("metrics_anchor_unconfirmed");
         tabId=tab.id;
-        registered=await tabLedger.open(tabId,{lane,key,url:entryUrl,windowId:created.id,terminalReader:true,preserveOwner:true,
-          readerAttempt:{id:job.id,post_job:job.post_job,claimed_at:job.claimed_at}});
-        if(!registered)throw Error("metrics_anchor_registration_failed");
+        const bound=await tabLedger.attachTemporary(reservation.token,tab,{windowId:created.id});
+        if(!bound?.ok)throw Error("metrics_anchor_registration_failed");
+        attached=true;
+        tabLedger.noteSelfActivation?.(tabId,created.id,5000);
         await tabLedger.use(tabId);held=true;
         // Register the stop observation before the first X navigation.
         stops.set(tabId,null);
@@ -226,8 +238,16 @@
           navigation=href;
           const start=await read("openAnalytics",packet.permalink,1);
           if(start.opened){
+            let atAnalytics=false;
+            for(let i=0;i<10&&!atAnalytics;i++){
+              const live=await chrome.tabs.get(tabId).catch(()=>null);
+              if(live?.url===href){atAnalytics=true;break;}
+              await delay();
+            }
+            if(!atAnalytics)throw Error("metrics_target_changed");
             ownedUrl=href;navigation=null;
-            await tabLedger.annotate(tabId,{url:href},owner);
+            if(!await tabLedger.settleTemporary(tabId,{url:href,documentId:doc},owner))
+              throw Error("metrics_owner_changed");
             const result=await read("readAnalyticsDetail",href,36,roundShots);
             guard("readAnalyticsDetail");
             const values=result.numbers||{};
@@ -251,7 +271,6 @@
         reading.metrics.quotes=reading.metrics.author_analytics?.quotes||{count:null,reason:"not_observed"};
         finish={outcome:"capture",capture:reading};
       }catch(e){
-        pageStopped=Boolean(e.stop);
         finish={outcome:e.stop?"stop":"failed",reason:String(e.message).slice(0,180),detail:e.stop||e.detail||null};
         if(reading?.metrics && reading.permalink===packet.permalink && reading.author===packet.account && (!profileProof||reading.evidence?.profile_match)){
           reading.metrics.impressions_unavailable=finish.reason;
@@ -261,19 +280,19 @@
           finish={outcome:"capture",capture:reading};
         }
       }finally{
-        let settled;
-        try{settled=await call(token,{action:"finish",id:job.id,lease:job.lease,...finish})}
+        try{
+          const settled=await call(token,{action:"finish",id:job.id,lease:job.lease,...finish});
+          if(settled?.ok===false)await noteFinishFailure(settled?.error||"finish_rejected");
+        }catch(error){await noteFinishFailure(error);}
+        if(tabId!==undefined){
+          stops.delete(tabId);
+          globalThis.YangmaoNetLedger?.clear(tabId);
+        }
+        try{await cleanup();}
+        catch{if(attached)await tabLedger.markCleanupPending(tabId,"metrics_cleanup_unconfirmed",owner).catch(()=>{});}
         finally{
-          if(tabId!==undefined){
-            stops.delete(tabId);
-            globalThis.YangmaoNetLedger?.clear(tabId);
-          }
-          try{await cleanup(settled);}
-          catch{await retain("metrics_cleanup_unconfirmed");}
-          finally{
-            chrome.windows.onFocusChanged.removeListener(focus);
-            chrome.tabs.onUpdated.removeListener(changedTab);
-          }
+          chrome.windows.onFocusChanged.removeListener(focus);
+          chrome.tabs.onUpdated.removeListener(changedTab);
         }
       }
     }
@@ -284,6 +303,10 @@
       try {
         const token = await pairingToken();
         if (!token) return;
+        if (tabLedger?.recoverTemporary) {
+          const recovery = await tabLedger.recoverTemporary("x-post-metrics").catch(()=>null);
+          if (!recovery || recovery.blocked) return;
+        }
         const capability={profile_lookup:true,daily_reconcile:typeof readback==="function",
           inline_mention_readback:inlineMentionReadback===true};
         const next = await call(token, { action: "next", ...capability });
