@@ -73,7 +73,9 @@ function UploadImage {
 $draftPath = "/api/days/$day/drafts/P-TEST-WH-01/x"
 $imageId = UploadImage
 $null = Call 'PUT' $draftPath @{ title = '脱敏试点标题 r1'; body = '脱敏试点正文 r1'; expected_revision = 0; plan_item_id = 'PLAN-WH-01'; plan_item_version = 1; owner = '写手'; layout = @{ cover = $null; images = @(@{ media = $imageId; after = 1; alt = '脱敏截图' }) } } 'writer-save-r1'
-$submitted = Call 'POST' "$draftPath/writing-handoff" @{ action = 'submit_for_review'; actor = '写手'; request_key = 'wh-x-01'; revision = 1; title = '脱敏试点标题 r1'; body = '脱敏试点正文 r1'; source_task = 7001; media_ids = @($imageId); material_refs = @('P-TEST-WH-01') } 'writer-submit'
+$submitPayload = @{ action = 'submit_for_review'; actor = '写手'; request_key = 'wh-x-01'; revision = 1; title = '脱敏试点标题 r1'; body = '脱敏试点正文 r1'; source_task = 7001; media_ids = @($imageId); material_refs = @('P-TEST-WH-01') }
+$submitted = Call 'POST' "$draftPath/writing-handoff" $submitPayload 'writer-submit'
+$responseLost = Call 'POST' "$draftPath/writing-handoff" $submitPayload 'response-lost-replay'
 $hid = $submitted.handoff.handoff_id
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-1'
 $proofTask = ($chain.chain.steps | Where-Object { $_.action -eq 'submit_for_review' -and $_.task_id } | Select-Object -First 1).task_id
@@ -109,17 +111,21 @@ $null = Call POST "/api/days/$day/role-work/$signTask/advance-writing" @{ action
 $null = Call POST "/api/days/$day/role-work/$signTask/advance-writing" @{ action = 'deliver'; actor = '哈基米'; session = 'HM-1'; result = '终审交付 r2'; artifact = 'WH-SIGN-2'; binding = @{ fact = 'P-TEST-WH-01'; channel = 'x'; revision = 2 } } 'sign-deliver'
 $null = Call POST "/api/days/$day/role-work/$signTask/advance-writing" @{ action = 'receive'; actor = 'CEO'; session = 'CEO-SIGN-RECEIVE'; package = 1 } 'sign-receive'
 $null = Call POST "$draftPath/writing-handoff" @{ action = 'sign_off'; actor = '哈基米'; handoff_id = $hid; expected_revision = 1; final_revision = 2; title = '脱敏试点标题 r2'; body = '脱敏试点正文 r2'; change_category = 'wording'; basis = '依据校对两栏改写'; signed_scope = 'X 短帖标题、正文与配图顺序' } 'sign-off'
+$ceoRegisterPayload = @{ action = 'ceo_register'; actor = 'CEO'; handoff_id = $hid; expected_revision = 2; target_platform = 'X'; existing_authorization = '脱敏授权'; receipt_ref = 'CEO-R-01'; receive_package_owner = 'CEO' }
+$early = Call 'POST' "$draftPath/writing-handoff" $ceoRegisterPayload 'ceo-register-before-actions'
 $null = Call POST "$draftPath/workflow" @{ action = 'approve'; revision = 2; note = '正式审核通过'; actor = 'CEO' } 'sign-approve'
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-3'
 $ceoTask = ($chain.chain.steps | Where-Object { $_.action -eq 'ceo_register' -and $_.task_id } | Select-Object -First 1).task_id
 $null = Call POST "/api/days/$day/role-work/$ceoTask/advance-writing" @{ action = 'claim'; actor = 'CEO'; session = 'CEO-1' } 'ceo-claim'
 $null = Call POST "/api/days/$day/role-work/$ceoTask/advance-writing" @{ action = 'deliver'; actor = 'CEO'; session = 'CEO-1'; result = 'CEO 登记交付 r2'; artifact = 'WH-CEO-2'; binding = @{ fact = 'P-TEST-WH-01'; channel = 'x'; revision = 2 } } 'ceo-deliver'
 $null = Call POST "/api/days/$day/role-work/$ceoTask/advance-writing" @{ action = 'receive'; actor = '发布'; session = 'PUB-REG-RECEIVE'; package = 1 } 'ceo-register-receive'
-$final = Call POST "$draftPath/writing-handoff" @{ action = 'ceo_register'; actor = 'CEO'; handoff_id = $hid; expected_revision = 2; target_platform = 'X'; existing_authorization = '脱敏授权'; receipt_ref = 'CEO-R-01'; receive_package_owner = 'CEO' } 'ceo-register'
+$final = Call 'POST' "$draftPath/writing-handoff" $ceoRegisterPayload 'ceo-register'
 ReadBack 'after-ceo-register'
-AssertOpen 'after-ceo-register' @(3,4)
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-4'
-$deliveryTask = ($chain.chain.steps | Where-Object { ($_.action -eq 'delivery_package' -or $_.action -eq 'dispatch_delivery' -or $_.action -eq 'writer_claim' -or $_.action -eq 'deliver_version' -or $_.action -eq 'ceo_receive') -and $_.task_id } | Select-Object -First 1).task_id
+$deliveryTask = ((ResponseOf 'after-ceo-register/open').tasks | Where-Object { $_.assignee -eq '写手' -and $_.state -eq 'assigned' } | Select-Object -First 1).id
+if (-not $deliveryTask) { Fail 'CEO 登记后没有生成写手交付单' }
+$afterRegisterIds = @((ResponseOf 'after-ceo-register/open').tasks | ForEach-Object { [int]$_.id } | Sort-Object)
+if (($afterRegisterIds -join ',') -ne ($deliveryTask.ToString())) { Fail "登记后待办为 $($afterRegisterIds -join ',')，期望只有交付单 $deliveryTask" }
 $beforePublish = Call 'GET' "/api/days/$day/role-work/$deliveryTask" $null 'before-publish-readback'
 $null = Call POST "/api/days/$day/role-work/$deliveryTask/advance-writing" @{ action = 'claim'; actor = '写手'; session = 'W-1' } 'delivery-claim'
 $null = Call POST "/api/days/$day/role-work/$deliveryTask/advance-writing" @{ action = 'deliver'; actor = '写手'; session = 'W-1'; result = '按 rev2 正式交付'; artifact = 'WH-DELIVERY-2'; binding = @{ fact = 'P-TEST-WH-01'; channel = 'x'; revision = 2 } } 'delivery-deliver'
@@ -130,20 +136,20 @@ Start-Sleep -Milliseconds 500
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-5'
 Start-Sleep -Milliseconds 200
 $allTasks = Call 'GET' "/api/days/$day/role-work" $null 'all-tasks-readback'
-$publishTask = ($allTasks.tasks | Where-Object { $_.assignee -eq '发布' -and $_.state -eq 'assigned' } | Select-Object -First 1).id
+$publishTask = ($allTasks.tasks | Where-Object { $_.kind -eq 'publish' -and $_.assignee -eq '发布' -and $_.state -eq 'assigned' } | Select-Object -First 1).id
 $null = Call POST "/api/days/$day/role-work/$publishTask/advance-writing" @{ action = 'claim'; actor = '发布'; session = 'PUB-1' } 'publish-claim'
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-6'
 $finalChain = $chain
 ReadBack 'final'
-$oldSubmitPayload = @{ action = 'submit_for_review'; actor = '写手'; request_key = 'wh-x-01'; revision = 1; title = '脱敏试点标题 r1'; body = '脱敏试点正文 r1'; source_task = 7001; media_ids = @($imageId); material_refs = @('P-TEST-WH-01') }
+$oldSubmitPayload = $submitPayload
 $null = Call 'POST' "$draftPath/writing-handoff" $oldSubmitPayload 'old-payload-same-key'
 $newIntentPayload = @{ action = 'submit_for_review'; actor = '写手'; request_key = 'wh-new-intent'; revision = 2; title = '脱敏试点标题 r2'; body = '脱敏试点正文 r2'; source_task = 7001; media_ids = @($imageId); material_refs = @('P-TEST-WH-01') }
 $newIntent = Call 'POST' "$draftPath/writing-handoff" $newIntentPayload 'new-intent-different-key'
 $null = Call 'POST' "$draftPath/writing-handoff" $oldSubmitPayload 'old-payload-after-new-intent'
 $lateProof = Call POST "/api/days/$day/role-work/$proofTask/advance-writing" @{ action = 'deliver'; actor = '校对'; session = 'B'; result = '旧版迟到'; artifact = 'WH-PROOF-LATE'; binding = @{ fact = 'P-TEST-WH-01'; channel = 'x'; revision = 1 } } 'stale-proof-deliver-late'
-$responseLost = Call 'POST' "$draftPath/writing-handoff" $oldSubmitPayload 'response-lost-replay'
 $assertions = [ordered]@{
   workflow = [ordered]@{
+    ceo_register_before_actions = 'ceo-register-before-actions'
     after_writer_submit = 'writer-submit'
     proof_claim_winner = 'proof-claim-B'; proof_receive = 'proof-receive'
     proof_claim_loser = 'proof-claim-A'
@@ -173,7 +179,7 @@ $assertions = [ordered]@{
     stale_revision_late = [ordered]@{ newer_save='writer-save-r2'; late_deliver='stale-proof-deliver-late'; expected_status=409 }
     submit_response_lost = [ordered]@{ initial='writer-submit'; replay='response-lost-replay'; expected_handoff_count=1 }
   }
-  final_open_task_ids = @(3,5)
+  final_open_task_ids = $finalOpenIds
   final_chain_actions = 12
 }
 $requiredEvents = @()
@@ -185,6 +191,7 @@ foreach ($section in @($assertions.workflow, $assertions.cases.duplicate_deliver
 foreach ($event in ($requiredEvents | Select-Object -Unique)) {
   if (-not (Ev $event)) { Fail "缺少必需事件 $event" }
 }
+AssertStatus 'ceo-register-before-actions' 409
 AssertStatus 'proof-claim-A' 409
 AssertStatus 'loser-deliver' 409
 AssertStatus 'proof-claim-B' 200
@@ -198,15 +205,20 @@ AssertStatus 'old-payload-same-key' 409
 AssertStatus 'new-intent-different-key' 200
 AssertStatus 'old-payload-after-new-intent' 409
 AssertStatus 'stale-proof-deliver-late' 409
-AssertStatus 'response-lost-replay' 409
+AssertStatus 'response-lost-replay' 200
 AssertPackageCount 'notification-before-delete' 0
 AssertNotificationCount 'notification-before-delete' $notifyBefore
 AssertNotificationCount 'notification-after-delete' $notifyDeleted
 AssertNotificationCount 'notification-after-repair' $notifyAfter
 if ($deleted -ne 1 -or $notifyDeleted -ne ($notifyBefore - 1) -or $notifyAfter -ne $notifyBefore) { Fail "通知数未按 N→N-1→N 恢复：N=$notifyBefore deleted=$notifyDeleted after=$notifyAfter rows=$deleted" }
 if ($newIntent.handoff.handoff_id -eq $hid) { Fail '不同意图复用了原交接单' }
+$expectedFailureLabels = @('proof-claim-A','loser-deliver','old-payload-same-key','old-payload-after-new-intent','stale-proof-deliver-late','ceo-register-before-actions')
+foreach ($event in ($script:events | Where-Object { $_.step -notin @('upload-image') })) {
+  $expected = $event.step -in $expectedFailureLabels
+  if (-not $expected -and $event.status -ne 200) { Fail "$($event.step) 非预期状态 $($event.status)" }
+}
 $finalOpenIds = @((ResponseOf 'final/open').tasks | ForEach-Object { [int]$_.id } | Sort-Object)
-if (($finalOpenIds -join ',') -ne '3,5') { Fail "最终待办为 $($finalOpenIds -join ',')，期望 3,5" }
+if (($finalOpenIds -join ',') -ne ($publishTask.ToString())) { Fail "发布领取后待办为 $($finalOpenIds -join ',')，期望只有发布单 $publishTask" }
 $report = [ordered]@{
   generated_at = (Get-Date).ToUniversalTime().ToString('o')
   base_url = $base

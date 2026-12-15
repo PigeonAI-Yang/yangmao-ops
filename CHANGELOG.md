@@ -13,8 +13,8 @@
 ### 验证
 
 - 9 项写作交接定向测试与 2 项效果统计定向测试通过，覆盖五类异常回放、零硬错与未核区分、旧版迟到不覆盖、无证据不补历史及版本意图区分。
-- 同分支修订：十二个业务动作回读完整链；前四个动作共用送校单，中间四个动作共用交付单，最后两个动作共用发布单，不另造校对回执。哈基米先签发、CEO 后登记，校对不签发、CEO 不代审；岗位动作由正式 `role_work` 接口在现有事务内验证日期、角色、版本与会话后办理，签收按请求包号拒绝过期包。
-- 隔离 HTTP 全流程实测写入 `state/verification/item309-c-e01-20261215/`：脚本 `checks/prepare-item309-isolated.py`、`checks/run-item309-isolated-server.ps1`、`checks/item309-isolated-http.ps1`，结果 `isolated-report.json`；逐步断言待办、事件、包数、通知数、持有人和版本，双领取、重复送达、通知丢失补发、旧版迟到、响应丢失及同键不同载荷均由真实请求触发。
+- 同分支修订：十二个业务动作回读完整链；送校、签发与 CEO 登记分别绑定各自任务。CEO 缺登记动作时拒绝且不派交付，正例按该任务自己的包签收后才生成写手交付单；写手交付签收后才派发布单，发布岗领取不自动放行。岗位动作由正式 `role_work` 接口在现有事务内验证日期、角色、版本与会话后办理，签收按请求包号拒绝过期包。
+- 隔离 HTTP 全流程实测写入 `state/verification/item309-c-e01-20261215/`：脚本 `checks/prepare-item309-isolated.py`、`checks/run-item309-isolated-server.ps1`、`checks/item309-isolated-http.ps1`，结果 `isolated-report.json`；逐事件断言预期状态，未列入失败名单的非 200 一律失败，缺事件也失败，并记录实际任务号、包数、通知数、持有人和版本。
 - E01 `effect-metrics.json` 保持启用未知：观察窗空、样本 0、改善率 `null`；`production-baseline.json` 以生产库 `mode=ro` 聚合给出 12-08 至 12-14 的 192 个 X 最新稿及逐日分母，只作历史参考，不冒充正式基线。
 
 ## [0.1.23] - 2026-12-15

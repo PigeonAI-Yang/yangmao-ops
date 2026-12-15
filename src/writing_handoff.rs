@@ -520,7 +520,26 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
             .optional()?;
         if let Some(state) = state {
             step["task_state"] = json!(state);
-            step["task_state"] = json!(state);
+            let required_event = match step["action"].as_str().unwrap_or_default() {
+                "dispatch_delivery" | "dispatch_publish" => Some("assign"),
+                "writer_claim" | "publisher_claim" => Some("claim"),
+                "deliver_version" => Some("deliver"),
+                "ceo_receive" => Some("receive"),
+                _ => None,
+            };
+            if let Some(event) = required_event {
+                let observed: Option<(String, String)> = c.query_row(
+                    "SELECT at,actor FROM role_work_events WHERE task_id=?1 AND action=?2 ORDER BY at DESC LIMIT 1",
+                    params![task_id, event], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional()?;
+                step["event"] = json!(event);
+                step["event_at"] = json!(observed.as_ref().map(|v| v.0.clone()));
+                step["event_actor"] = json!(observed.as_ref().map(|v| v.1.clone()));
+                if observed.is_some() {
+                    step["state"] = json!("completed");
+                    step["completed_at"] = json!(observed.map(|v| v.0));
+                }
+            }
         }
     }
     let mut view = row;
@@ -880,7 +899,7 @@ fn record_proof(
         Some(handoff_id),
         None,
     )?;
-    bind_shared_tasks(c, &chain_id, &["sign_off", "ceo_register"], sign_task)?;
+    bind_chain_task(c, &chain_id, "sign_off", sign_task)?;
     notify(c, handoff_id, "record_proof", "哈基米", row["request_key"].as_str().unwrap_or_default(), Some(sign_task))?;
     view(c, handoff_id)
 }
@@ -968,6 +987,7 @@ fn sign_off(
         Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
         Some(handoff_id), None,
     )?;
+    bind_chain_task(c, &chain_id, "ceo_register", ceo_task)?;
     notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), Some(ceo_task))?;
     view(c, handoff_id)
 }
@@ -1159,7 +1179,7 @@ pub(crate) fn advance_for_role_work(
         if !publish_exists {
             let _ = c.execute(
                 "UPDATE writing_handoff_chain_steps SET task_id=NULL,state='pending',completed_at=NULL
-                 WHERE chain_id=?1 AND action IN ('delivery_package','publish_package')",
+                 WHERE chain_id=?1 AND action='publish_package'",
                 [&chain_id],
             );
             let binding: Option<(String, String, i64)> = c.query_row(
