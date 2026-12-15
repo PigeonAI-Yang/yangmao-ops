@@ -34,6 +34,7 @@ const wiring = {
   assigned_in_try: src.includes("closeoutAccount=params.account||null;"),
   no_expected_in_finally: !/closeoutShortTab\(tabLedger,tab,job,\{intent,durableTerminal,outcomeState,\s*possibleDraftEdit,account:expected/.test(src),
   confirmed_keeps_single_release_path: !/if\(!closed&&tabLedger\)await closeoutShortTab\(tabLedger,tab,job,\{intent:true,durableTerminal:true,outcomeState:"confirmed"/.test(src),
+  confirmed_close_failure_retains_task: src.includes("short_confirmed_close_unconfirmed"),
   unknown_draft_protection_preserved: src.includes("short_unknown_close_unconfirmed")&&src.includes("draft_retained"),
   prepared_continuation_preserved: src.includes("short_editor_returned_to_operator"),
   manual_takeover_preserved: src.includes("operator_seen")&&src.includes("operator_takeover"),
@@ -86,7 +87,7 @@ function makeEditorNode({value="",visible=true,files=0,article=false}={}) {
 
 function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=false, pinned=false,
   groupAfterFailure=false, initialEditor="", failedEditor="", attachmentAfterFailure=false,
-  outsideAttachment=false, loadingRounds=0, documentId="doc1"}={}) {
+  outsideAttachment=false, loadingRounds=0, documentId="doc1", failFirstOnly=false}={}) {
   const tab={id:7,windowId:3,url:URL,incognito:false,pendingUrl:null,pinned,groupId:-1,
     editor:initialEditor,attachment:false,outsideAttachment};
   const calls={get:0,probe:0,remove:0,injected:[],outcomes:[]};
@@ -97,6 +98,7 @@ function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=fa
       remove:async()=>{
         calls.remove++;
         if(failBoth)throw new Error("transient_remove_failure");
+        if(failFirstOnly&&calls.remove>1){present=false;return true;}
         if(calls.remove===1&&failFirst){
           if(takeOverAfterFailure)tab.pinned=true;
           else if(groupAfterFailure)tab.groupId=7;
@@ -136,8 +138,8 @@ function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=fa
   sandbox.globalThis=sandbox;vm.createContext(sandbox);
   const clock={now:Date.now(),advance:0};
   const realDate=Date;
-  sandbox.Date=class extends realDate{constructor(...a){if(a.length)super(...a);else super(clock.now+clock.advance);}static now(){return clock.now+clock.advance;}static parse=realDate.parse;static UTC=realDate.UTC;};
-  sandbox.waiting=async ms=>{clock.advance+=ms;};
+  sandbox.Date=class extends realDate{constructor(...a){if(a.length)super(...a);else super(clock.now);}static now(){return clock.now;}static parse=realDate.parse;static UTC=realDate.UTC;};
+  sandbox.waiting=async ms=>{clock.now+=ms;};
   vm.runInContext(closeSpan+"\n;globalThis.__closeFinishedWorkTab=closeFinishedWorkTab;",sandbox);
   return {close:sandbox.__closeFinishedWorkTab,calls,isPresent:()=>present,tab,scope:{tab:{...tab}}};
 }
@@ -258,7 +260,7 @@ async function check(name, fn) {
   await check("C12_double_failure_keeps_page", async () => {
     const w=makeCloseWorld({failBoth:true});
     const closed=await w.close(7,3,"doc1",URL,w.scope);
-    return closed===false&&w.calls.remove>=1&&w.isPresent()===true;
+    return closed===false&&w.calls.remove===2&&w.isPresent()===true;
   });
 
   await check("C13_pinned_page_never_removed", async () => {
@@ -283,7 +285,8 @@ async function check(name, fn) {
   await check("C20_slow_loading_same_document_is_retried_then_closed", async () => {
     const w=makeCloseWorld({failFirst:false,loadingRounds:2});
     const closed=await w.close(7,3,"doc1",URL,w.scope);
-    return closed===true&&w.calls.remove===1&&w.calls.outcomes.filter(o=>o?.ready==="loading").length===2;
+    const loadingReads=w.calls.outcomes.filter(o=>(o&&o.ready)==="loading"||o==="loading").length;
+    return closed===true&&w.calls.remove===1&&loadingReads===2;
   });
 
   await check("C21_slow_loading_never_closes_different_document", async () => {
