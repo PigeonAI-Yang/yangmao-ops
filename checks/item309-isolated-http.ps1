@@ -118,6 +118,10 @@ $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-
 $ceoTask = ($chain.chain.steps | Where-Object { $_.action -eq 'ceo_register' -and $_.task_id } | Select-Object -First 1).task_id
 $null = Call POST "/api/days/$day/role-work/$ceoTask/advance-writing" @{ action = 'claim'; actor = 'CEO'; session = 'CEO-1' } 'ceo-claim'
 $null = Call POST "/api/days/$day/role-work/$ceoTask/advance-writing" @{ action = 'deliver'; actor = 'CEO'; session = 'CEO-1'; result = 'CEO 登记交付 r2'; artifact = 'WH-CEO-2'; binding = @{ fact = 'P-TEST-WH-01'; channel = 'x'; revision = 2 } } 'ceo-deliver'
+$earlyAfterDeliver = Call 'POST' "$draftPath/writing-handoff" $ceoRegisterPayload 'ceo-register-before-receive'
+$afterEarlyDeliver = Call 'GET' '/api/role-work/open' $null 'after-early-ceo-register/open'
+if (@($afterEarlyDeliver.tasks | Where-Object { $_.assignee -eq '写手' -and $_.state -eq 'assigned' }).Count -ne 0) { Fail '未签收登记包却已派发写手交付单' }
+if (-not (@($afterEarlyDeliver.tasks | Where-Object { $_.id -eq $ceoTask }).Count)) { Fail '提前登记后 CEO 登记任务消失' }
 $null = Call POST "/api/days/$day/role-work/$ceoTask/advance-writing" @{ action = 'receive'; actor = '发布'; session = 'PUB-REG-RECEIVE'; package = 1 } 'ceo-register-receive'
 $final = Call 'POST' "$draftPath/writing-handoff" $ceoRegisterPayload 'ceo-register'
 ReadBack 'after-ceo-register'
@@ -150,6 +154,7 @@ $lateProof = Call POST "/api/days/$day/role-work/$proofTask/advance-writing" @{ 
 $assertions = [ordered]@{
   workflow = [ordered]@{
     ceo_register_before_actions = 'ceo-register-before-actions'
+    ceo_register_before_receive = 'ceo-register-before-receive'
     after_writer_submit = 'writer-submit'
     proof_claim_winner = 'proof-claim-B'; proof_receive = 'proof-receive'
     proof_claim_loser = 'proof-claim-A'
@@ -192,6 +197,7 @@ foreach ($event in ($requiredEvents | Select-Object -Unique)) {
   if (-not (Ev $event)) { Fail "缺少必需事件 $event" }
 }
 AssertStatus 'ceo-register-before-actions' 409
+AssertStatus 'ceo-register-before-receive' 409
 AssertStatus 'proof-claim-A' 409
 AssertStatus 'loser-deliver' 409
 AssertStatus 'proof-claim-B' 200
@@ -212,10 +218,22 @@ AssertNotificationCount 'notification-after-delete' $notifyDeleted
 AssertNotificationCount 'notification-after-repair' $notifyAfter
 if ($deleted -ne 1 -or $notifyDeleted -ne ($notifyBefore - 1) -or $notifyAfter -ne $notifyBefore) { Fail "通知数未按 N→N-1→N 恢复：N=$notifyBefore deleted=$notifyDeleted after=$notifyAfter rows=$deleted" }
 if ($newIntent.handoff.handoff_id -eq $hid) { Fail '不同意图复用了原交接单' }
-$expectedFailureLabels = @('proof-claim-A','loser-deliver','old-payload-same-key','old-payload-after-new-intent','stale-proof-deliver-late','ceo-register-before-actions')
+$expectedFailureLabels = @('proof-claim-A','loser-deliver','old-payload-same-key','old-payload-after-new-intent','stale-proof-deliver-late','ceo-register-before-actions','ceo-register-before-receive')
 foreach ($event in ($script:events | Where-Object { $_.step -notin @('upload-image') })) {
   $expected = $event.step -in $expectedFailureLabels
   if (-not $expected -and $event.status -ne 200) { Fail "$($event.step) 非预期状态 $($event.status)" }
+}
+$eventTimePairs = [ordered]@{
+  submit_for_review = 'writer-submit'
+  record_proof = 'proof-record'
+  sign_off = 'sign-off'
+  ceo_register = 'ceo-register'
+}
+foreach ($pair in $eventTimePairs.GetEnumerator()) {
+  $eventAt = @((ResponseOf $pair.Value).events | Where-Object { $_.action -eq $pair.Key } | Select-Object -First 1 -ExpandProperty at)
+  if (-not $eventAt) { Fail "缺少 $($pair.Key) 业务事件时间" }
+  $step = @($finalChain.chain.steps | Where-Object { $_.business_event -eq $pair.Key } | Select-Object -First 1)
+  if (-not $step -or $step[0].completed_at -ne $eventAt[0]) { Fail "$($pair.Key) 回读时间 $($step[0].completed_at) 与事件时间 $($eventAt[0]) 不一致" }
 }
 $finalOpenIds = @((ResponseOf 'final/open').tasks | ForEach-Object { [int]$_.id } | Sort-Object)
 if (($finalOpenIds -join ',') -ne ($publishTask.ToString())) { Fail "发布领取后待办为 $($finalOpenIds -join ',')，期望只有发布单 $publishTask" }
