@@ -140,8 +140,8 @@ Start-Sleep -Milliseconds 500
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-5'
 Start-Sleep -Milliseconds 200
 $allTasks = Call 'GET' "/api/days/$day/role-work" $null 'all-tasks-readback'
-$publishTask = ($allTasks.tasks | Where-Object { $_.kind -eq 'publish' -and $_.assignee -eq '发布' -and $_.state -eq 'assigned' } | Select-Object -First 1).id
-$null = Call POST "/api/days/$day/role-work/$publishTask/advance-writing" @{ action = 'claim'; actor = '发布'; session = 'PUB-1' } 'publish-claim'
+$publishTask = ($allTasks.tasks | Where-Object { $_.kind -eq 'publish' -and $_.assignee -eq 'CEO' -and $_.state -eq 'assigned' } | Select-Object -First 1).id
+$null = Call POST "/api/days/$day/role-work/$publishTask/advance-writing" @{ action = 'claim'; actor = 'CEO'; session = 'PUB-1' } 'publish-claim'
 $chain = Call 'GET' "/api/days/$day/writing-handoff/$hid" $null 'chain-readback-6'
 $finalChain = $chain
 ReadBack 'final'

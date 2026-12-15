@@ -8,7 +8,7 @@ use std::sync::Arc;
 const BASELINE_DAYS: usize = 7;
 const OBSERVATION_DAYS: usize = 7;
 const REFERENCE_BASELINE_END: &str = "2026-12-14";
-const EFFECTIVE_DAY: Option<&str> = None;
+const EFFECTIVE_DAY: Option<&str> = Some("2026-12-16");
 
 fn median(mut values: Vec<i64>) -> Option<i64> {
     if values.is_empty() {
@@ -56,7 +56,7 @@ fn complete_days_through(anchor: &str, days: usize) -> Result<Vec<String>> {
     }
     let mut out = Vec::new();
     let span = (end - start).num_days() + 1;
-    let lead = (span - days.min(span as usize) as i64).max(0);
+    let lead = (span - days as i64).max(0);
     for offset in (0..days.min(span as usize)).rev() {
         out.push((end - chrono::Duration::days(offset as i64 + lead)).format("%Y-%m-%d").to_string());
     }
@@ -315,6 +315,7 @@ fn view(c: &Connection, anchor: &str) -> Result<Value> {
     Ok(json!({
         "schema": "writing_effect_metrics_v1",
         "anchor_business_day": anchor,
+        "effective_day": EFFECTIVE_DAY,
         "timezone": "Asia/Shanghai",
         "window_definition": {
             "baseline": "固定生效日之前连续 7 个完整北京日",
