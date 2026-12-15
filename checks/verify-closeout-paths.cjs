@@ -9,7 +9,8 @@ const fs = require("fs");
 const vm = require("vm");
 
 const SRC_PATH = process.argv[2] || require("path").join(__dirname, "..", "browser-extension", "background.js");
-const src = fs.readFileSync(SRC_PATH, "utf8");
+const src = fs.readFileSync(SRC_PATH, "utf8").replace(/\r\n/g, "\n");
+const URL = "https://x.com/ymtuanlive/status/9000000000000000";
 const start = src.indexOf("function shortFailurePageState(");
 const end = src.indexOf("async function execute(message,workbench");
 if (start < 0 || end < 0) { console.error("extract failed"); process.exit(1); }
@@ -18,6 +19,7 @@ const cfStart = src.indexOf("async function closeFinishedWorkTab(");
 const cfEnd = src.indexOf("function watchShortCompose(", cfStart);
 if (cfStart < 0 || cfEnd < 0) { console.error("closeFinishedWorkTab extract failed"); process.exit(1); }
 const closeSpan = src.slice(cfStart, cfEnd);
+
 const growthSrc = fs.readFileSync(require("path").join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
 const gcStart = growthSrc.indexOf("async function growthCleanup(job,save,key)");
 const gcNext = growthSrc.indexOf("\nasync function chromeGrowthCommand(", gcStart);
@@ -40,7 +42,7 @@ function makeEl(text) {
 }
 
 // scene: {href, editors, modals} 描述页内 DOM
-function makeWorld(scene) {
+function makeWorld(scene, closeSpanOverride = closeSpan) {
   const probe = { invoked: 0 };
   const document = {
     readyState: "complete",
@@ -61,46 +63,61 @@ function makeWorld(scene) {
     tabs: { get: async () => { throw new Error("No tab with id"); } },
   };
   const sandbox = {
-    chrome, console, Date, Number, Object, String, JSON, Math, Boolean,
+    chrome, console, Date, Number, Object, String, JSON, Math, Boolean, HTMLAnchorElement:function(){},HTMLButtonElement:function(){},
     Promise, Map, Set, Array, Error, RegExp, setTimeout, clearTimeout,
     document, location: { href: scene.href },
     runInjection: async p => await p,
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  vm.runInContext(span + "\n" + closeSpan +
+  vm.runInContext(span + "\n" + closeSpanOverride +
     "\n;globalThis.__api={closeoutShortTab,closeEmptyShortFailure,shortFailurePageState,closeFinishedWorkTab};", sandbox);
   return { api: sandbox.__api, probe, sandbox };
 }
 
-function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=false}={}) {
-  const tab={id:7,windowId:3,url:"https://x.com/ymtuanlive/status/9000000000000000",incognito:false,pendingUrl:null};
-  const calls={get:0,probe:0,remove:0};
+function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=false, pinned=false,
+  groupAfterFailure=false, draftAfterFailure=false, draftKind="filled"}={}) {
+  const tab={id:7,windowId:3,url:URL,incognito:false,pendingUrl:null,pinned,groupId:-1};
+  const calls={get:0,probe:0,remove:0,injected:[],outcomes:[]};
   let present=true;
   const chrome={
     tabs:{
       get:async()=>{calls.get++;if(!present)throw new Error("No tab with id: 7");return {...tab};},
       remove:async()=>{
         calls.remove++;
-        if((failFirst&&calls.remove===1)||failBoth)throw new Error("transient_remove_failure");
-        if(takeOverAfterFailure&&calls.remove===1){tab.url="https://x.com/other";return;}
+        if(failBoth)throw new Error("transient_remove_failure");
+        if(calls.remove===1&&failFirst){
+          if(takeOverAfterFailure)tab.pinned=true;
+          else if(groupAfterFailure)tab.groupId=7;
+          else if(draftAfterFailure)tab.draft=draftKind;
+          throw new Error("transient_remove_failure");
+        }
         present=false;
       },
     },
-    scripting:{executeScript:async({target,args})=>{
+    scripting:{executeScript:async({target,func,args})=>{
       calls.probe++;
-      if(takeOverAfterFailure&&calls.remove===1)return [{frameId:0,documentId:"doc1",result:false}];
-      return [{frameId:0,documentId:target.documentIds?.[0]||"doc1",result:args[0]===tab.url}];
+      calls.injected.push({func:func.name,args});
+      const sandbox={location:{href:tab.url},document:{
+        readyState:"complete",
+        querySelectorAll:selector=>selector.includes("tweetTextarea_0")&&tab.draft?[
+          {value:tab.draft==="filled"?"draft":"",textContent:"",getClientRects:()=>[{}],
+           closest:()=>null,matches:()=>false}]:[],
+        querySelector:()=>null,
+      }};
+      sandbox.globalThis=sandbox;vm.createContext(sandbox);
+      const result=vm.runInContext("("+func.toString()+")(..."+JSON.stringify(args)+")",sandbox);
+      calls.outcomes.push(result);
+      return [{frameId:0,documentId:target.documentIds?.[0]||"doc1",result}];
     }},
   };
   const sandbox={chrome,console,Date,Number,Object,String,JSON,Math,Boolean,Promise,Array,Error,RegExp,
     setTimeout,clearTimeout,location:{href:tab.url},document:{readyState:"complete"},
-    runInjection:async p=>await p,closeFinishedWorkTabSource:closeSpan};
+    runInjection:async p=>await p};
   sandbox.globalThis=sandbox;vm.createContext(sandbox);
   vm.runInContext(closeSpan+"\n;globalThis.__closeFinishedWorkTab=closeFinishedWorkTab;",sandbox);
-  return {close:sandbox.__closeFinishedWorkTab,calls,isPresent:()=>present,tab};
+  return {close:sandbox.__closeFinishedWorkTab,calls,isPresent:()=>present,tab,scope:{tab:{...tab}}};
 }
-
 function makeLedger(tabUrl) {
   const calls = { retain: [], unregister: 0, release: 0, closeOwned: 0 };
   const tab = { id: 7, url: tabUrl, windowId: 3, pinned: false, incognito: false };
@@ -205,22 +222,47 @@ async function check(name, fn) {
 
   await check("C10_remove_retry_after_transient_failure", async () => {
     const w=makeCloseWorld({failFirst:true});
-    const closed=await w.close(7,3,"doc1","https://x.com/ymtuanlive/status/9000000000000000");
-    return closed===true&&w.calls.remove===2&&w.isPresent()===false&&w.calls.get>=4&&w.calls.probe>=2;
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false&&w.calls.get>=5&&w.calls.probe>=2;
   });
 
-  await check("C11_takeover_after_failure_is_not_closed", async () => {
+  await check("C11_manual_page_after_failure_is_retained", async () => {
     const w=makeCloseWorld({failFirst:true,takeOverAfterFailure:true});
-    const closed=await w.close(7,3,"doc1","https://x.com/ymtuanlive/status/9000000000000000");
-    return closed===false&&w.calls.remove===1&&w.isPresent()===true;
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&w.tab.pinned===true;
   });
 
   await check("C12_double_failure_keeps_page", async () => {
     const w=makeCloseWorld({failBoth:true});
-    const closed=await w.close(7,3,"doc1","https://x.com/ymtuanlive/status/9000000000000000");
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
     return closed===false&&w.calls.remove===2&&w.isPresent()===true;
   });
 
+  await check("C13_pinned_page_never_removed", async () => {
+    const w=makeCloseWorld({failFirst:false,pinned:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===0&&w.isPresent()===true;
+  });
+
+  await check("C14_group_after_failure_is_retained", async () => {
+    const w=makeCloseWorld({failFirst:true,groupAfterFailure:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&w.tab.groupId===7;
+  });
+
+  await check("C15_filled_reply_after_failure_is_retained", async () => {
+    const w=makeCloseWorld({failFirst:true,draftAfterFailure:true,draftKind:"filled"});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&
+      w.calls.outcomes.some(v=>v==="has_draft"||v===false)&&w.calls.injected.some(c=>c.func==="editorState");
+  });
+
+  await check("C16_empty_reply_after_failure_is_removed", async () => {
+    const w=makeCloseWorld({failFirst:true,draftAfterFailure:true,draftKind:"empty"});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false&&
+      w.calls.injected.some(c=>c.func==="editorState");
+  });
   await check("G1_growth_pending_page_retries_on_next_cleanup", async () => {
     const events=[];
     let removeFails=true;
@@ -232,7 +274,11 @@ async function check(name, fn) {
         storage:{session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}}},
       waiting:async()=>{},setTimeout,clearTimeout};
     sandbox.globalThis=sandbox;vm.createContext(sandbox);
-    vm.runInContext("function growthReaders(job){return [job.root,...Object.values(job.readers||{})].filter(Boolean);}"+
+  vm.runInContext("const src="+JSON.stringify(src)+";"+
+    "const cfStart=src.indexOf('async function closeFinishedWorkTab(');"+
+    "const cfEnd=src.indexOf('\\nfunction watchShortCompose(',cfStart);"+
+    "const closeSpan=src.slice(cfStart,cfEnd);"+
+    "function growthReaders(job){return [job.root,...Object.values(job.readers||{})].filter(Boolean);}"+
       "\nfunction growthUrl(url){return typeof url==='string'?url:null;}"+
       "\nfunction releaseGrowthOpening(){}"+
       "\nfunction legacyHomeCleanupEligible(){return false;}"+
