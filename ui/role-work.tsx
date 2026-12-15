@@ -111,14 +111,19 @@ const pubStatusText:Record<string,string>={
   authorized_unqueued:"已放行，尚未入队",
   not_scheduled:"未找到执行关联",
 };
-const pubTimeRows:(p:Publication)=>[string,string|null,string|null][]=[
-  ["排期到期",p.times_beijing.due_at,p.times.due_at],
-  ["截止",p.times_beijing.deadline_at,p.times.deadline_at],
-  ["领取",p.times_beijing.claimed_at,p.times.claimed_at],
-  ["提交意图",p.times_beijing.intent_at,p.times.intent_at],
-  ["平台发布",p.times_beijing.published_at,p.times.published_at],
-  ["确认",p.times_beijing.confirmed_at,p.times.confirmed_at],
-];
+/* 关键时刻行：[中文标签, 北京时间, 原始 UTC]。
+ * 必须是真函数：写成「类型标注 + 数组字面量」会在模块加载时直接引用
+ * 还不存在的 p，导入即抛 ReferenceError，页面整块空白。 */
+function pubTimeRows(p:Publication):[string,string|null,string|null][]{
+  return [
+    ["排期到期",p.times_beijing.due_at,p.times.due_at],
+    ["截止",p.times_beijing.deadline_at,p.times.deadline_at],
+    ["领取",p.times_beijing.claimed_at,p.times.claimed_at],
+    ["提交意图",p.times_beijing.intent_at,p.times.intent_at],
+    ["平台发布",p.times_beijing.published_at,p.times.published_at],
+    ["确认",p.times_beijing.confirmed_at,p.times.confirmed_at],
+  ];
+}
 
 function PublicationView({p}:{p:Publication}){
   const attempts=p.attempts.filter(a=>a.status!=="superseded");
