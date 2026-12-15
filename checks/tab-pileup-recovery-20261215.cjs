@@ -1,0 +1,806 @@
+// Isolated 300-task simulation for the r48 temporary-page lifecycle.
+// Uses only an in-memory Chrome API stub and loopback API stub. It never
+// launches Chrome, visits X, touches ops.sqlite3, or performs a real write.
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const {randomUUID} = require("crypto");
+
+const ROOT = path.resolve(__dirname, "..");
+const EXT = path.join(ROOT, "browser-extension");
+
+class FakeClock {
+  constructor(){ this.now = Date.parse("2026-12-15T12:00:00+08:00"); this.timers = new Map(); this.seq = 0; }
+  setTimeout(fn, ms = 0){
+    const id = ++this.seq, delay = Math.max(0, Number(ms) || 0);
+    if(delay > 5000) { this.timers.set(id, {fn, ms: delay, long: true}); return id; }
+    const timer = {fn, ms: delay, long: false};
+    this.timers.set(id, timer);
+    queueMicrotask(() => {
+      if(this.timers.get(id) !== timer) return;
+      this.timers.delete(id);
+      this.now += delay;
+      fn();
+    });
+    return id;
+  }
+  clearTimeout(id){ this.timers.delete(id); }
+}
+
+class ChromeWorld {
+  constructor(clock){
+    this.clock = clock;
+    this.tabs = new Map();
+    this.windows = new Map();
+    this.local = {};
+    this.session = {};
+    this.nextTabId = 1000;
+    this.nextWindowId = 100;
+    this.nextDoc = 1;
+    this.listeners = {
+      tabUpdated: [], tabActivated: [], tabRemoved: [],
+      winFocus: [], winCreated: [], winRemoved: [], debugEvent: [],
+    };
+    this.debuggerAttached = new Map();
+    this.debugBodies = new Map();
+    this.netSeq = 0;
+    this.userClosed = [];
+    this.closedByExtension = [];
+    this.createdByExtension = 0;
+    this.peakManaged = 0;
+    this.lastFocusedWindowId = 1;
+    this.failNextUrlUpdate = false;
+    this.pageRead = () => ({status:"wrong_page"});
+    this.trackPeak = () => {
+      const store = this.local.ym_tab_ledger || {};
+      const ids = new Set();
+      for(const [k,e] of Object.entries(store)){
+        if(!e?.managed) continue;
+        if(/^\d+$/.test(k)) { if(this.tabs.has(Number(k))) ids.add(Number(k)); }
+        else if(k.startsWith("create:"))
+          for(const t of this.tabs.values()) if(!t.incognito && (t.url===e.url || t.pendingUrl===e.url)) ids.add(t.id);
+      }
+      this.peakManaged = Math.max(this.peakManaged, ids.size);
+      return ids.size;
+    };
+    this._seedUserPages();
+    this.chrome = this._api();
+  }
+
+  _seedUserPages(){
+    for(const [id,windowId,url] of [[1,1,"https://x.com/ymtuanlive/with_replies"],[2,1,"https://x.com/home"]]){
+      this.tabs.set(id, {id, windowId, url, active:id===1, incognito:false, pinned:false, groupId:-1,
+        status:"complete", documentId:`user-doc-${id}`, origin:"user"});
+    }
+    this.windows.set(1, {id:1, focused:true, incognito:false, type:"normal", state:"normal", width:1400, height:900,
+      left:0, top:0, tabs:["placeholder"]});
+  }
+
+  _api(){
+    const world=this;
+    const clone=v=>v===undefined?undefined:structuredClone(v);
+    const storageArea=store=>({
+      async get(key){
+        if(typeof key==="string")return {[key]:clone(store[key])};
+        if(Array.isArray(key))return Object.fromEntries(key.map(k=>[k,clone(store[k])]));
+        return clone(store);
+      },
+      async set(values){ Object.assign(store, clone(values)); world.trackPeak(); },
+      async remove(key){
+        for(const k of Array.isArray(key)?key:[key]) delete store[k];
+        world.trackPeak();
+      },
+    });
+    const emit=(name,...args)=>{
+      for(const fn of [...world.listeners[name]]) { try{fn(...args);}catch(error){world.listenerError=error;} }
+    };
+    const activate=tabId=>{
+      const tab=world.tabs.get(tabId); if(!tab)return;
+      for(const other of world.tabs.values()) if(other.windowId===tab.windowId) other.active=other.id===tabId;
+      emit("tabActivated",{tabId,windowId:tab.windowId});
+      world.trackPeak();
+    };
+    const focusWindow=windowId=>{
+      if(!world.windows.has(windowId))return;
+      world.lastFocusedWindowId=windowId;
+      for(const win of world.windows.values()) win.focused=win.id===windowId;
+      emit("winFocus",windowId);
+      world.trackPeak();
+    };
+    this.focusWindow=focusWindow;
+    this.activateTab=activate;
+    this.emit=emit;
+
+    const completeTab=(tab,url)=>{
+      tab.url=url;
+      tab.pendingUrl=undefined;
+      tab.status="complete";
+      tab.documentId=`doc-${world.nextDoc++}`;
+      tab.loaderId=`loader-${world.nextDoc}`;
+    };
+    this.completeTab=completeTab;
+
+    const debugNetwork=(tab)=>{
+      if(!world.debuggerAttached.has(tab.id))return;
+      const attached=world.debuggerAttached.get(tab.id);
+      if(!attached?.ctx?.target)return;
+      const ctx=attached.ctx;
+      const requestId=`r-${++world.netSeq}`;
+      const url=`https://api.x.com/1.1/graphql/q/UserByScreenName?variables=${encodeURIComponent(JSON.stringify({screen_name:ctx.target}))}`;
+      const common={tabId:tab.id,requestId,frameId:"frame",loaderId:tab.loaderId};
+      emit("debugEvent",{tabId:tab.id},"Network.requestWillBeSent",{...common,wallTime:world.clock.now/1000,
+        request:{url}});
+      emit("debugEvent",{tabId:tab.id},"Network.responseReceived",{...common,
+        response:{url,status:200,headers:{},fromDiskCache:false,fromServiceWorker:false,fromPrefetchCache:false}});
+      emit("debugEvent",{tabId:tab.id},"Network.loadingFinished",{...common,encodedDataLength:128});
+      world.debugBodies.set(requestId, JSON.stringify({data:{user:{result:{
+        __typename:"User",rest_id:ctx.uid,core:{screen_name:ctx.target},
+        legacy:{screen_name:ctx.target,followed_by:attached.followedBy===true},
+        relationship_perspectives:{followed_by:attached.followedBy===true}
+      }}}}));
+    };
+    this.debugNetwork=debugNetwork;
+
+    return {
+      storage:{local:storageArea(this.local),session:storageArea(this.session)},
+      system:{display:{getInfo:async()=>[{isPrimary:true,workArea:{left:0,top:0,width:1920,height:1080},
+        bounds:{left:0,top:0,width:1920,height:1080}}]}},
+      tabs:{
+        get:async id=>{
+          const tab=world.tabs.get(id);
+          if(!tab)throw Error(`No tab with id: ${id}`);
+          return {...tab};
+        },
+        query:async ({windowId,active}={})=>[...world.tabs.values()]
+          .filter(t=>(windowId==null||t.windowId===windowId)&&(active==null||t.active===active)).map(t=>({...t})),
+        create:async ({windowId,active=false,url})=>{
+          if(!world.windows.has(windowId))throw Error("window_missing");
+          const tab={id:world.nextTabId++,windowId,url:"",pendingUrl:url,active:false,incognito:false,pinned:false,
+            groupId:-1,status:"loading",origin:"extension"};
+          world.tabs.set(tab.id,tab);
+          world.createdByExtension++;
+          if(active)activate(tab.id);
+          world.completeTab(tab,url);
+          emit("tabUpdated",tab.id,{url,status:"complete"},{...tab});
+          world.trackPeak();
+          return {...tab};
+        },
+        update:async (id,change)=>{
+          const tab=world.tabs.get(id); if(!tab)throw Error(`No tab with id: ${id}`);
+          if(change.active)activate(id);
+          if(change.url!==undefined){
+            if(world.failNextUrlUpdate){world.failNextUrlUpdate=false;throw Error("navigation_failed");}
+            const from=tab.url;
+            tab.pendingUrl=change.url;
+            tab.status="loading";
+            world.completeTab(tab,change.url);
+            emit("tabUpdated",id,{url:change.url,status:"complete"},{...tab});
+            if(world.debuggerAttached.has(id) && /^https:\/\/x\.com\/[a-z0-9_]{1,15}$/i.test(change.url))
+              world.debugNetwork(tab);
+            if(from!==change.url) world.trackPeak();
+          }
+          world.trackPeak();
+          return {...tab};
+        },
+        remove:async id=>{
+          const tab=world.tabs.get(id); if(!tab)throw Error(`No tab with id: ${id}`);
+          if(tab.origin==="user")world.userClosed.push(id);
+          if(tab.origin==="extension")world.closedByExtension.push(id);
+          world.tabs.delete(id);
+          emit("tabRemoved",id,{windowId:tab.windowId,isWindowClosing:false});
+          const remaining=[...world.tabs.values()].filter(t=>t.windowId===tab.windowId);
+          if(!remaining.length){world.windows.delete(tab.windowId);emit("winRemoved",tab.windowId);}
+          world.trackPeak();
+        },
+        onUpdated:{addListener:fn=>world.listeners.tabUpdated.push(fn),
+          removeListener:fn=>{world.listeners.tabUpdated=world.listeners.tabUpdated.filter(x=>x!==fn);}},
+        onActivated:{addListener:fn=>world.listeners.tabActivated.push(fn),
+          removeListener:fn=>{world.listeners.tabActivated=world.listeners.tabActivated.filter(x=>x!==fn);}},
+        onRemoved:{addListener:fn=>world.listeners.tabRemoved.push(fn),
+          removeListener:fn=>{world.listeners.tabRemoved=world.listeners.tabRemoved.filter(x=>x!==fn);}},
+      },
+      windows:{
+        get:async id=>{
+          const win=world.windows.get(id); if(!win)throw Error("No window with id");
+          return {...win,tabs:undefined};
+        },
+        getLastFocused:async()=>{
+          const win=world.windows.get(world.lastFocusedWindowId)||[...world.windows.values()].find(w=>w.focused);
+          return win?{...win,tabs:undefined}:null;
+        },
+        getAll:async ({populate}={})=>[...world.windows.values()].map(w=>({...w,
+          tabs:populate?[...world.tabs.values()].filter(t=>t.windowId===w.id).map(t=>({...t})):undefined})),
+        create:async ({url,focused=false,width=800,height=600,left=0,top=0,state="normal",type="normal"})=>{
+          const id=world.nextWindowId++;
+          const tab={id:world.nextTabId++,windowId:id,url:"",pendingUrl:url,active:true,incognito:false,pinned:false,
+            groupId:-1,status:"loading",origin:"extension"};
+          const win={id,focused:false,incognito:false,type,state,width,height,left,top,tabs:[{...tab}]};
+          world.windows.set(id,win);world.tabs.set(tab.id,tab);world.createdByExtension++;
+          world.completeTab(tab,url);
+          emit("tabUpdated",tab.id,{url,status:"complete"},{...tab});
+          if(focused)focusWindow(id);
+          world.trackPeak();
+          return {...win,tabs:[{...tab}]};
+        },
+        remove:async id=>{
+          if(!world.windows.has(id))throw Error("No window with id");
+          for(const t of [...world.tabs.values()])if(t.windowId===id)world.tabs.delete(t.id);
+          world.windows.delete(id);world.trackPeak();
+        },
+        onFocusChanged:{addListener:fn=>world.listeners.winFocus.push(fn),
+          removeListener:fn=>{world.listeners.winFocus=world.listeners.winFocus.filter(x=>x!==fn);}},
+        onCreated:{addListener:fn=>world.listeners.winCreated.push(fn),removeListener:()=>{}},
+        onRemoved:{addListener:fn=>world.listeners.winRemoved.push(fn),removeListener:()=>{}},
+      },
+      scripting:{
+        executeScript:async ({target,files,func,args})=>{
+          const tab=world.tabs.get(target.tabId);
+          if(!tab)throw Error("No tab with id");
+          if(target.documentIds && !target.documentIds.includes(tab.documentId))
+            throw Error("No frame with id in document");
+          if(files?.includes("x-post-metrics-reader.js"))
+            return [{frameId:0,documentId:tab.documentId,result:null}];
+          let result;
+          if(args?.length===1 && typeof args[0]==="string") result=tab.url===args[0];
+          else if(args?.length===3 && typeof args[0]==="string" && args[1] && typeof args[1]==="object" && "status_id" in args[1])
+            result=world.metricsRead(tab,args[0],args[1],args[2]);
+          else result=world.pageRead(tab,args||[]);
+          return [{frameId:0,documentId:tab.documentId,result}];
+        },
+      },
+      debugger:{
+        attach:async ({tabId})=>{
+          const tab=world.tabs.get(tabId); if(!tab)throw Error("tab_missing");
+          world.debuggerAttached.set(tabId,{ctx:world.debugContext,tab});
+        },
+        detach:async ({tabId})=>{world.debuggerAttached.delete(tabId);},
+        sendCommand:async ({tabId},method,params)=>{
+          if(method==="Page.getFrameTree"){
+            const tab=world.tabs.get(tabId);
+            return {frameTree:{frame:{id:"frame",loaderId:tab.loaderId||"loader-0",url:tab.url}}};
+          }
+          if(method==="Network.enable")return {};
+          if(method==="Network.getResponseBody")
+            return {base64Encoded:false,body:world.debugBodies.get(params.requestId)||"{}"};
+          return {};
+        },
+        onEvent:{addListener:fn=>world.listeners.debugEvent.push(fn),
+          removeListener:fn=>{world.listeners.debugEvent=world.listeners.debugEvent.filter(x=>x!==fn);}},
+      },
+      alarms:{create:()=>{},onAlarm:{addListener:()=>{}}},
+      runtime:{getManifest:()=>({version:"0.3.145"}),id:"test-extension",onMessage:{addListener:()=>{}},
+        reload:()=>{world.reloaded=true;}},
+    };
+  }
+}
+
+function makeSandbox(world, clock, server, extra = {}){
+  class FakeDate extends Date {
+    constructor(...args){ if(args.length)super(...args); else super(clock.now); }
+    static now(){return clock.now;}
+    static parse=Date.parse; static UTC=Date.UTC;
+  }
+  const sandbox={
+    console, URL, URLSearchParams, AbortController, AbortSignal, structuredClone,
+    crypto:{randomUUID}, TextEncoder, TextDecoder,
+    Date:FakeDate, performance:{now:()=>clock.now},
+    setTimeout:(fn,ms)=>clock.setTimeout(fn,ms), clearTimeout:id=>clock.clearTimeout(id),
+    engine:()=> "chrome", reloading:false, ORIGIN:"http://127.0.0.1:8774",
+    stops:new Map(), waiting:async ms=>{clock.now+=Math.max(0,Number(ms)||0); await Promise.resolve();},
+    pairingToken:async()=> "test-pair-token",
+    YangmaoXRequestPacer:{consume:async(kind,cfg,extra)=>true},
+    YangmaoNetLedger:{snapshot:()=>[],clear:()=>{}},
+    chrome:world.chrome,
+    fetch:server.fetch,
+    ...extra,
+  };
+  sandbox.globalThis=sandbox;
+  vm.createContext(sandbox);
+  for(const file of ["tab-ledger.js","relationship-follow.js","night-review.js","x-post-metrics-transport.js"])
+    vm.runInContext(fs.readFileSync(path.join(EXT,file),"utf8"),sandbox,{filename:file});
+  sandbox.metricsTransport=sandbox.YangmaoPostMetricsTransport.create({
+    engine:()=> "chrome", pairingToken:async()=> "test-pair-token", reloading:()=>false,
+    tabLedger:sandbox.YangmaoTabLedger, stops:sandbox.stops, readback:null,
+  });
+  return sandbox;
+}
+
+function response(status, value, {dropJson=false}={}){
+  return {
+    ok:status>=200&&status<300, status,
+    json:async()=>{
+      if(dropJson)throw Error("signal timed out");
+      return structuredClone(value);
+    },
+  };
+}
+
+function makeJob(kind, i){
+  const day="2026-12-15", lease=`${String(i+1).padStart(48,"0")}`;
+  if(kind==="follow")return {task:6000+i,day,actor:"采集",target:`follow${i}`,uid:String(700000000000+i),
+    profile_url:`https://x.com/follow${i}`,account:"@ymtuanlive",lease,automatic:true,execution_trace_supported:true};
+  if(kind==="unfollow")return {task:7000+i,day,actor:"采集",target:`unfollow${i}`,uid:String(800000000000+i),
+    profile_url:`https://x.com/unfollow${i}`,account:"@ymtuanlive",lease,
+    status:"awaiting_browser_observation",review:true};
+  const statusId=String(9000000000000000+i);
+  return {id:8000+i,lease:`metrics-${i}`,claimed_at:new Date(Date.parse("2026-12-15T12:00:00+08:00")+i*1000).toISOString(),
+    deadline:new Date(Date.parse("2026-12-15T13:00:00+08:00")+i*1000).toISOString(),post_job:i+1,
+    packet:{readonly:true,account:"@ymtuanlive",status_id:statusId,permalink:`https://x.com/ymtuanlive/status/${statusId}`,
+      post_job:i+1}};
+}
+
+function scenario(kind, i){
+  if(kind==="follow")return ["success","success","success","success","success","already","already",
+    "before_click_lost","intent_reply_lost","after_click_lost"][i%10];
+  if(kind==="unfollow")return ["success","success","success","success","success","success","success","success","success",
+    "followback","followback","followback","followback","navigate_lost","navigate_lost",
+    "control_unconfirmed","control_unconfirmed","begin_lost","begin_lost","submit_lost"][i%20];
+  return i<6?"metrics_db_fail":(i%10===7?"metrics_user_takeover":"success");
+}
+
+function makeServer(world, clock){
+  const follow=Array.from({length:100},(_,i)=>({...makeJob("follow",i),scenario:scenario("follow",i)}));
+  const unfollow=Array.from({length:100},(_,i)=>({...makeJob("unfollow",i),scenario:scenario("unfollow",i)}));
+  const metricsJobs=Array.from({length:100},(_,i)=>({...makeJob("metrics",i),scenario:scenario("metrics",i)}));
+  const states=new Map();
+  const stats={followClicks:0,unfollowClicks:0,requests:{follow:0,unfollow:0,metrics:0},
+    actions:{follow:{},unfollow:{},metrics:{}},duplicateWrites:[],finishFailures:0};
+  let mq=0;
+  const keyOf=job=>`${job.task??job.id}`;
+  async function followDispatch(body){
+    stats.requests.follow++;
+    const action=body.action;
+    stats.actions.follow[action]=(stats.actions.follow[action]||0)+1;
+    if(action==="next"){
+      const job=follow.shift()||null;
+      if(job){states.set(keyOf(job),{job,action:null,confirmed:false,clicks:0});world.debugContext={target:job.target,uid:job.uid};}
+      return response(200,{job});
+    }
+    const state=states.get(String(body.task));
+    if(!state)return response(409,{error:"unknown_follow_job"});
+    if(action==="begin"){
+      if(state.job.scenario==="before_click_lost")throw Error("network down before begin");
+      state.action="pending";
+      if(state.job.scenario==="intent_reply_lost")return response(200,{ok:true},{dropJson:true});
+      return response(200,{status:"chrome_follow_once",execution_handoff:{mode:"chrome_follow_once",
+        task:state.job.task,business_day:state.job.day,actor:state.job.actor,account:state.job.account,
+        uid:state.job.uid,profile_url:state.job.profile_url,expected_before:"not_following",
+        browser:{tab_id:body.browser_evidence.tab_id,document_id:body.browser_evidence.document_id},
+        evidence_valid_until:new Date(clock.now+300000).toISOString()}});
+    }
+    if(action==="permit")return response(200,{allowed:true});
+    if(action==="click_observed"){state.clicked=body.click;return response(200,{ok:true});}
+    if(action==="finish"){
+      if(state.action==="pending"&&!state.confirmed)return response(200,{status:"unknown"});
+      if(state.confirmed)return response(200,{status:"confirmed",outcome:"confirmed"});
+      return response(200,{status:"not_submitted",outcome:"not_submitted"});
+    }
+    return response(400,{error:"unexpected_follow_action"});
+  }
+  async function reconcile(body,task){
+    const found=states.get(String(task));
+    if(!found)return response(409,{error:"unknown_reconcile"});
+    if(body.action==="reconcile_follow"){
+      if(found.job.scenario==="success"&&body.browser_evidence?.viewer_relationship==="following"){
+        found.confirmed=true;
+        return response(200,{status:"confirmed"});
+      }
+      return response(200,{status:"pending_reconciliation"});
+    }
+    return response(200,{status:"confirmed"});
+  }
+  async function unfollowDispatch(body){
+    stats.requests.unfollow++;
+    const action=body.action;
+    stats.actions.unfollow[action]=(stats.actions.unfollow[action]||0)+1;
+    if(action==="next"){
+      const job=unfollow.shift()||null;
+      if(job){states.set(keyOf(job),{job,action:null,confirmed:false,submitted:false,clicks:0});
+        world.debugContext={target:job.target,uid:job.uid};world.debuggerAttached.forEach(x=>x.ctx=world.debugContext);}
+      return response(200,{job});
+    }
+    const state=states.get(String(body.task));
+    if(!state)return response(409,{error:"unknown_unfollow_job"});
+    if(action==="navigate"){
+      if(state.job.scenario==="navigate_lost")return response(200,{allowed:true},{dropJson:true});
+      return response(200,{allowed:true});
+    }
+    if(action==="observe"){
+      if(state.job.scenario==="followback")
+        return response(200,{status:"observed",viewer_relationship:"following",followback:"confirmed",
+          profile_signal_at:new Date(clock.now).toISOString()});
+      return response(200,{status:"observed",viewer_relationship:"following",followback:"explicitly_not_seen",
+        profile_signal_at:new Date(clock.now).toISOString()});
+    }
+    if(action==="begin"){
+      if(state.job.scenario==="begin_lost"){state.action="pending";return response(200,{ok:true},{dropJson:true});}
+      state.action="pending";
+      return response(200,{status:"chrome_unfollow_round",execution_handoff:{intent_id:state.job.task,
+        uid:state.job.uid,account:state.job.account,target:state.job.target,
+        browser:{tab_id:body.browser_evidence.tab_id,document_id:body.browser_evidence.document_id},
+        evidence_valid_until:new Date(clock.now+300000).toISOString()}});
+    }
+    if(action==="confirm")return response(200,{status:"confirmation_allowed",intent_id:state.job.task});
+    if(action==="readback"){
+      if(state.submitted){state.confirmed=true;return response(200,{status:"confirmed"});}
+      return response(200,{status:"pending_reconciliation"});
+    }
+    if(action==="target_request_stop")return response(200,{status:"target_request_stop_recorded"});
+    if(action==="finish"){
+      state.finishReason=body.reason;state.finishDetail=body.detail;
+      if(state.job.scenario==="navigate_lost")return response(200,{status:"requeued",retry:true});
+      if(state.confirmed)return response(200,{status:"confirmed"});
+      if(state.action)return response(200,{status:"unknown"});
+      return response(200,{status:"not_submitted"});
+    }
+    return response(400,{error:"unexpected_unfollow_action"});
+  }
+  async function metricsDispatch(body){
+    stats.requests.metrics++;
+    stats.actions.metrics[body.action]=(stats.actions.metrics[body.action]||0)+1;
+    if(body.action==="next"){
+      if(mq>=metricsJobs.length)return response(200,{job:null});
+      return response(200,{job:{id:metricsJobs[mq].id}});
+    }
+    if(body.action==="claim"){
+      const job=metricsJobs[mq++];
+      if(!job||job.id!==body.id)return response(409,{error:"claim_mismatch"});
+      states.set(keyOf(job),{job});
+      return response(200,{job});
+    }
+    if(body.action==="finish"){
+      const state=states.get(String(body.id));
+      if(state?.job.scenario==="metrics_db_fail"){
+        stats.finishFailures++;
+        return {ok:false,status:500,json:async()=>{throw Error("local sqlite read/write failed");}};
+      }
+      return response(200,{ok:true});
+    }
+    if(body.action==="reader_cleanup_status")return response(200,{terminal:[]});
+    return response(400,{error:"unexpected_metrics_action"});
+  }
+  async function fetch(url, init={}){
+    const parsed=new URL(url);
+    if(parsed.origin!=="http://127.0.0.1:8774")throw Error("simulation refused non-loopback URL");
+    const body=init.body?JSON.parse(init.body):{};
+    if(parsed.pathname==="/api/relationship-follow-dispatch")return followDispatch(body);
+    const relation=/^\/api\/days\/\d{4}-\d{2}-\d{2}\/role-work\/(\d+)\/browser\/relationship$/.exec(parsed.pathname);
+    if(relation)return reconcile(body,Number(relation[1]));
+    if(parsed.pathname==="/api/relationship-unfollow-dispatch")return unfollowDispatch(body);
+    if(parsed.pathname==="/api/x-post-metrics")return metricsDispatch(body);
+    throw Error(`simulation refused unexpected endpoint ${parsed.pathname}`);
+  }
+  return {fetch,states,stats,follow,unfollow,metricsJobs,
+    remaining:()=>({follow:follow.length,unfollow:unfollow.length,metrics:metricsJobs.length-mq})};
+}
+
+function installPageReads(world, clock, server){
+  world.pageRead=(tab,args)=>{
+    if(args[0]&&typeof args[0]==="object"){ // relationFollowRead(ctx[, permit|dispatch[, night, capture]])
+      const ctx=args[0], dispatch=args[1], night=args[2];
+      const state=server.states.get(String(ctx.task??ctx.id));
+      const base={status:"observed",account:"@ymtuanlive",uid:ctx.uid,profile_url:ctx.profile_url,
+        viewer_relationship:"following",observed_at:new Date(clock.now).toISOString(),badge:false};
+      if(args.length===4&&args[3])base.account_controls={account_markers:1,status:"observed"};
+      if(dispatch){
+        if(dispatch.mode==="chrome_follow_once"&&state){
+          state.clicks=(state.clicks||0)+1;server.stats.followClicks++;
+          if(state.clicks>1)server.stats.duplicateWrites.push({lane:"follow",task:state.job.task});
+          state.clicked=true;
+          return {status:"follow_clicked_once",clicked_at:new Date(clock.now).toISOString()};
+        }
+      }
+      if(state?.job.task>=6000&&state.job.task<7000){
+        if(state.job.scenario==="already")return {...base,viewer_relationship:"following"};
+        if(state.clicked){
+          if(state.job.scenario==="after_click_lost")return {status:"document_unconfirmed"};
+          return {...base,viewer_relationship:"following"};
+        }
+        return {...base,viewer_relationship:"not_following"};
+      }
+      if(night){
+        const stage=night.stage;
+        if(!state)return base;
+        if(stage==="plan"&&state.job.scenario==="control_unconfirmed")
+          return {...base,status:"unfollow_control_unconfirmed"};
+        if(stage==="open")return {...base,status:"control_opened"};
+        if(stage==="submit"){
+          state.clicks=(state.clicks||0)+1;server.stats.unfollowClicks++;
+          if(state.clicks>1)server.stats.duplicateWrites.push({lane:"unfollow",task:state.job.task});
+          if(state.job.scenario==="submit_lost")return {status:"document_unconfirmed"};
+          state.submitted=true;
+          return {status:"confirmed_once"};
+        }
+        if(state.submitted)return {...base,viewer_relationship:"not_following"};
+        return base;
+      }
+      return base;
+    }
+    return {status:"wrong_page"};
+  };
+  world.metricsRead=(tab,method,packet,exact)=>{
+    const state=[...server.states.values()].find(s=>s.job.id>=8000&&s.job.packet?.status_id===packet.status_id);
+    if(method==="readPermalink"){
+      if(state?.job.scenario==="metrics_user_takeover"&&!state.taken){
+        state.taken=true;
+        state.takenWindowId=tab.windowId;
+        state.takenTabId=tab.id;
+        world.focusWindow(tab.windowId);
+      }
+      return {status:"observed",permalink:packet.permalink,author:"@ymtuanlive",
+        published_at:new Date(clock.now).toISOString(),
+        metrics:{analytics_href:null,likes:1,replies:0,reposts:0,views:10},
+        evidence:{}};
+    }
+    return {status:"observed",permalink:exact,author:"@ymtuanlive",metrics:{analytics_href:null},evidence:{}};
+  };
+}
+
+async function main(){
+  const clock=new FakeClock(), world=new ChromeWorld(clock), server=makeServer(world,clock);
+  world.metricsRead=()=>({status:"observed",permalink:"",metrics:{analytics_href:null},evidence:{}});
+  installPageReads(world,clock,server);
+  const sandbox=makeSandbox(world,clock,server);
+  const ledger=sandbox.YangmaoTabLedger;
+  const results=[];
+  const check=(name,pass,detail="")=>results.push({name,pass:Boolean(pass),detail});
+  const isolated=()=>{
+    const c=new FakeClock(), w=new ChromeWorld(c), s=makeServer(w,c);
+    installPageReads(w,c,s);
+    return {clock:c,world:w,server:s,sandbox:makeSandbox(w,c,s)};
+  };
+
+  for(let round=0;round<100;round++){
+    await Promise.all([
+      sandbox.pollScheduledFollow(),
+      sandbox.pollScheduledUnfollow(),
+      sandbox.metricsTransport.poll(),
+    ]);
+    world.trackPeak();
+  }
+  for(const lane of ["x-follow","x-unfollow","x-post-metrics"]){
+    const recovery=await ledger.recoverTemporary(lane);
+    if(recovery.anomalies.length)world.recoveryAnomalies=recovery.anomalies;
+  }
+  const audit=await ledger.audit();
+  const managedLeft=audit.rows.filter(r=>r.managed).length;
+  const pendingLeft=Object.keys(world.local.ym_tab_ledger||{}).filter(k=>k.startsWith("create:")).length;
+  const userTakeovers=[...server.states.values()].filter(s=>s.job.scenario==="metrics_user_takeover").length;
+  const takenStates=[...server.states.values()].filter(s=>s.taken===true);
+  const allScenariosCompleted=server.remaining().follow===0&&server.remaining().unfollow===0&&server.remaining().metrics===0;
+  const followStates=[...server.states.values()].filter(s=>s.job.task>=6000&&s.job.task<7000);
+  const unfollowStates=[...server.states.values()].filter(s=>s.job.task>=7000&&s.job.task<8000);
+  const followOk=followStates.filter(s=>s.job.scenario==="success").length===50&&
+    followStates.filter(s=>s.job.scenario==="success").every(s=>s.confirmed&&s.clicks===1)&&
+    followStates.filter(s=>s.job.scenario==="after_click_lost").every(s=>s.clicks===1&&!s.confirmed)&&
+    followStates.filter(s=>["before_click_lost","intent_reply_lost"].includes(s.job.scenario)).every(s=>!s.clicks);
+  const unfollowOk=unfollowStates.filter(s=>s.job.scenario==="success").length===45&&
+    unfollowStates.filter(s=>s.job.scenario==="success").every(s=>s.confirmed&&s.clicks===1)&&
+    unfollowStates.filter(s=>s.job.scenario==="submit_lost").every(s=>s.clicks===1&&!s.confirmed)&&
+    unfollowStates.filter(s=>["navigate_lost","control_unconfirmed","begin_lost"].includes(s.job.scenario)).every(s=>!s.clicks);
+  check("300 simulated tasks drained",allScenariosCompleted,JSON.stringify(server.remaining()));
+  check("all planned outcome branches reached",followOk&&unfollowOk,
+    JSON.stringify({followOk,unfollowOk}));
+  check("peak managed tabs <= 3 execution positions",world.peakManaged<=3,`peak=${world.peakManaged}`);
+  check("managed residual tabs == 0",managedLeft===0&&pendingLeft===0,`rows=${managedLeft} pending=${pendingLeft}`);
+  check("no user or takeover tab closed",world.userClosed.length===0,`closed=${world.userClosed.join(",")}`);
+  check("no duplicate follow/unfollow writes",server.stats.duplicateWrites.length===0,JSON.stringify(server.stats.duplicateWrites));
+  check("metrics finish failures still reclaimed",server.stats.finishFailures===6,`finishes=${server.stats.finishFailures}`);
+  const metricFailures=world.local.ym_metrics_retained||[];
+  check("metrics finish failures leave bounded diagnostic receipts without pages",
+    metricFailures.length===6&&metricFailures.every(r=>r.page_retained===false&&r.reason==="metrics_finish_unconfirmed")&&
+      metricFailures.map(r=>r.job).sort((a,b)=>a-b).join(",")==="8000,8001,8002,8003,8004,8005",
+    `receipts=${metricFailures.length}`);
+  check("user-takeover metrics pages preserved as user tabs",
+    userTakeovers===10&&takenStates.length===10&&takenStates.every(s=>world.tabs.has(s.takenTabId)),
+    `takeovers=${userTakeovers} taken=${takenStates.length} preserved=${takenStates.filter(s=>world.tabs.has(s.takenTabId)).length}`);
+  check("simulation used only loopback fake",server.stats.requests.follow>0&&server.stats.requests.unfollow>0&&server.stats.requests.metrics>0,
+    JSON.stringify(server.stats.requests));
+
+  // Targeted: exact failure before browser navigation (the 4944 path).
+  const before=world.tabs.size;
+  const h=await sandbox.openFollowTab("2026-12-15:49944",1,"https://x.com/blankcase","x-unfollow");
+  await sandbox.finishFollowTab(h,true,"server_reply_unknown");
+  check("blank page timeout before navigation reclaimed",world.tabs.size===before&&!world.tabs.has(h.binding.tab_id));
+
+  // Targeted: manual activation is never closed by automatic cleanup.
+  const manual=await sandbox.openFollowTab("2026-12-15:49945",1,"https://x.com/manualcase","x-follow");
+  const manualId=manual.binding.tab_id;
+  world.activateTab(manualId);
+  const manualResult=await sandbox.finishFollowTab(manual,true,"task_done");
+  check("manual takeover tab preserved",world.tabs.has(manualId)&&manualResult.status==="released",
+    JSON.stringify(manualResult));
+
+  // Targeted: same-browser worker restart reclaims a provably owned page.
+  const restart=await sandbox.openFollowTab("2026-12-15:49946",1,"https://x.com/restartcase","x-unfollow");
+  const restartId=restart.binding.tab_id;
+  const sandbox2=makeSandbox(world,clock,server);
+  const recovered=await sandbox2.YangmaoTabLedger.recoverTemporary("x-unfollow");
+  check("worker restart reclaims owned page",recovered.cleaned>=1&&!world.tabs.has(restartId),JSON.stringify(recovered));
+
+  // Targeted: late cleanup for an old handle cannot close a new task that reuses the numeric id.
+  const old=await sandbox.openFollowTab("2026-12-15:49947",1,"https://x.com/oldtask","x-follow");
+  const oldId=old.binding.tab_id;
+  await sandbox.finishFollowTab(old,true,"done");
+  const replacement=await sandbox.openFollowTab("2026-12-15:49948",1,"https://x.com/newtask","x-follow");
+  const replacementId=replacement.binding.tab_id;
+  // Force the theoretical numeric-id reuse after the old tab is gone.
+  const replacementTab=world.tabs.get(replacementId);
+  replacement.binding.tab_id=oldId;
+  replacementTab.id=oldId;
+  world.tabs.delete(replacementId);
+  world.tabs.set(oldId,replacementTab);
+  await ledger.open(oldId,{lane:"x-follow",key:"2026-12-15:49948",url:replacementTab.url,
+    windowId:replacementTab.windowId,retention:"in_progress",reason:"forced_reuse"});
+  const late=await sandbox.finishFollowTab(old,true,"late");
+  check("late cleanup cannot touch a different owner",world.tabs.has(oldId)&&late.closed!==true,
+    JSON.stringify(late));
+  await sandbox.finishFollowTab(replacement,true,"cleanup");
+
+  // Targeted: one server-authorized retry closes the first page before opening the next.
+  const clock2=new FakeClock(), world2=new ChromeWorld(clock2), server2=makeServer(world2,clock2);
+  installPageReads(world2,clock2,server2);
+  server2.follow.length=0;server2.unfollow.length=0;server2.metricsJobs.length=0;
+  const retryBase=makeJob("unfollow",0);
+  server2.unfollow.push({...retryBase,task:7999,lease:"a".repeat(48),scenario:"navigate_lost"});
+  const sandbox3=makeSandbox(world2,clock2,server2);
+  await sandbox3.pollScheduledUnfollow();
+  const firstAudit=await sandbox3.YangmaoTabLedger.audit();
+  const firstClean=firstAudit.rows.every(r=>!r.managed)&&[...world2.tabs.values()].every(t=>t.origin==="user");
+  server2.unfollow.push({...makeJob("unfollow",1),task:7999,lease:"b".repeat(48),scenario:"success"});
+  await sandbox3.pollScheduledUnfollow();
+  const retryState=server2.states.get("7999");
+  const retryAudit=await sandbox3.YangmaoTabLedger.audit();
+  check("single authorized retry reuses the serial position after closing old page",
+    firstClean&&retryState?.confirmed===true&&retryState?.clicks===1&&retryAudit.rows.every(r=>!r.managed)&&world2.peakManaged<=1,
+    JSON.stringify({firstClean,confirmed:retryState?.confirmed,clicks:retryState?.clicks,peak:world2.peakManaged,
+      actions:server2.stats.actions,state:retryState&&{scenario:retryState.job.scenario,action:retryState.action,
+        submitted:retryState.submitted,finishReason:retryState.finishReason,finishDetail:retryState.finishDetail}}));
+
+  const navEnv=isolated();
+  const navHandle=await navEnv.sandbox.openFollowTab("2026-12-15:50001",1,"https://x.com/navfail","x-follow");
+  const navTabId=navHandle.binding.tab_id;
+  navEnv.world.failNextUrlUpdate=true;
+  try{await navEnv.sandbox.navigateFollowTab(navHandle,10);}catch{}
+  const navClosed=await navEnv.sandbox.finishFollowTab(navHandle,true,"navigation_failed");
+  const navAudit=await navEnv.sandbox.YangmaoTabLedger.audit();
+  check("failed target navigation still closes its owned start page",
+    !navEnv.world.tabs.has(navTabId)&&navClosed.status==="closed"&&navAudit.rows.every(r=>!r.managed),
+    JSON.stringify(navClosed));
+
+  const earlyEnv=isolated();
+  const earlyHandle=await earlyEnv.sandbox.openFollowTab("2026-12-15:50002",1,"https://x.com/earlyclose","x-follow");
+  const earlyId=earlyHandle.binding.tab_id;
+  await earlyEnv.world.chrome.tabs.remove(earlyId);
+  const earlyResult=await earlyEnv.sandbox.finishFollowTab(earlyHandle,true,"user_closed");
+  const earlyAudit=await earlyEnv.sandbox.YangmaoTabLedger.audit();
+  check("user closing a temporary page counts as cleaned",
+    !earlyEnv.world.tabs.has(earlyId)&&earlyResult.status==="closed"&&earlyAudit.rows.every(r=>!r.managed),
+    JSON.stringify(earlyResult));
+
+  const creationEnv=isolated();
+  const creationLedger=creationEnv.sandbox.YangmaoTabLedger;
+  const reservation=await creationLedger.reserveTemporary({lane:"x-follow",key:"creation-crash",windowId:1,
+    sessionKey:"ym_follow:creation-crash"});
+  const orphan=await creationEnv.world.chrome.tabs.create({windowId:1,active:false,url:reservation.url});
+  const creationAfter=makeSandbox(creationEnv.world,creationEnv.clock,creationEnv.server);
+  const creationRecovery=await creationAfter.YangmaoTabLedger.recoverTemporary("x-follow");
+  check("crash between create and bind reclaimed by unique start marker",
+    creationRecovery.cleaned>=1&&!creationEnv.world.tabs.has(orphan.id)&&
+      !creationEnv.world.local.ym_tab_ledger[`create:${reservation.token}`],
+    JSON.stringify(creationRecovery));
+
+  const restartEnv=isolated();
+  const restartHandle=await restartEnv.sandbox.openFollowTab("2026-12-15:50003",1,"https://x.com/restarted","x-follow");
+  const restartTabId=restartHandle.binding.tab_id;
+  await restartEnv.sandbox.navigateFollowTab(restartHandle,10);
+  for(const k of Object.keys(restartEnv.world.session))delete restartEnv.world.session[k]; // browser restart clears session storage
+  const restartAfter=makeSandbox(restartEnv.world,restartEnv.clock,restartEnv.server);
+  const restartRecovery=await restartAfter.YangmaoTabLedger.recoverTemporary("x-follow");
+  check("browser restart does not trust old tab id for a navigated page",
+    restartRecovery.blocked&&restartEnv.world.tabs.has(restartTabId)&&
+      restartEnv.world.local.ym_tab_ledger[String(restartTabId)]?.recovery_blocked==="browser_restarted_ownership_unconfirmed",
+    JSON.stringify(restartRecovery));
+
+  const markerEnv=isolated();
+  const markerHandle=await markerEnv.sandbox.openFollowTab("2026-12-15:50004",1,"https://x.com/markerrestart","x-follow");
+  const markerId=markerHandle.binding.tab_id;
+  for(const k of Object.keys(markerEnv.world.session))delete markerEnv.world.session[k];
+  const markerAfter=makeSandbox(markerEnv.world,markerEnv.clock,markerEnv.server);
+  const markerRecovery=await markerAfter.YangmaoTabLedger.recoverTemporary("x-follow");
+  check("browser restart reclaims only an unambiguous unique marker page",
+    markerRecovery.cleaned>=1&&!markerEnv.world.tabs.has(markerId),
+    JSON.stringify(markerRecovery));
+
+  const slashEnv=isolated();
+  const slashHandle=await slashEnv.sandbox.openFollowTab("2026-12-15:50005",1,"https://x.com/slashcase","x-follow");
+  const slashId=slashHandle.binding.tab_id;
+  await slashEnv.sandbox.YangmaoTabLedger.beginTemporaryNavigation(slashId,"https://x.com/slashcase",
+    {expectedLane:"x-follow",expectedKey:"2026-12-15:50005"});
+  slashEnv.world.completeTab(slashEnv.world.tabs.get(slashId),"https://x.com/slashcase/");
+  const slashAfter=makeSandbox(slashEnv.world,slashEnv.clock,slashEnv.server);
+  const slashRecovery=await slashAfter.YangmaoTabLedger.recoverTemporary("x-follow");
+  check("navigated profile with browser-added trailing slash is still reclaimed after worker restart",
+    slashRecovery.cleaned>=1&&!slashEnv.world.tabs.has(slashId),JSON.stringify(slashRecovery));
+
+  const concurrentEnv=isolated();
+  const concurrentHandle=await concurrentEnv.sandbox.openFollowTab("2026-12-15:50006",1,"https://x.com/concurrent","x-follow");
+  const concurrentId=concurrentHandle.binding.tab_id;
+  const concurrentAfter=makeSandbox(concurrentEnv.world,concurrentEnv.clock,concurrentEnv.server);
+  const [recoveryA,recoveryB]=await Promise.all([
+    concurrentAfter.YangmaoTabLedger.recoverTemporary("x-follow"),
+    concurrentAfter.YangmaoTabLedger.recoverTemporary("x-follow"),
+  ]);
+  check("concurrent startup and poll recovery share one cleanup",
+    recoveryA===recoveryB&&recoveryA.cleaned===1&&recoveryA.anomalies.length===0&&
+      !concurrentEnv.world.tabs.has(concurrentId),JSON.stringify(recoveryA));
+
+  const takeoverEnv=isolated();
+  const takeoverReservation=await takeoverEnv.sandbox.YangmaoTabLedger.reserveTemporary(
+    {lane:"x-follow",key:"operator-marker",windowId:1,sessionKey:"ym_follow:operator-marker"});
+  const takeoverTab=await takeoverEnv.world.chrome.tabs.create(
+    {windowId:1,active:false,url:takeoverReservation.url});
+  takeoverEnv.world.activateTab(takeoverTab.id);
+  const takeoverRecovery=await takeoverEnv.sandbox.YangmaoTabLedger.recoverTemporary("x-follow");
+  check("operator clicking an unbound start page prevents recovery from closing it",
+    takeoverRecovery.released>=1&&takeoverEnv.world.tabs.has(takeoverTab.id)&&
+      !takeoverEnv.world.local.ym_tab_ledger[`create:${takeoverReservation.token}`],
+    JSON.stringify(takeoverRecovery));
+
+  const duplicateEnv=isolated();
+  const duplicateLedger=duplicateEnv.sandbox.YangmaoTabLedger;
+  const duplicateReservation=await duplicateLedger.reserveTemporary({lane:"x-follow",key:"duplicate-marker",windowId:1});
+  const dupA=await duplicateEnv.world.chrome.tabs.create({windowId:1,active:false,url:duplicateReservation.url});
+  const dupB=await duplicateEnv.world.chrome.tabs.create({windowId:1,active:false,url:duplicateReservation.url});
+  const duplicateRecovery=await duplicateLedger.recoverTemporary("x-follow");
+  check("ambiguous marker never closes either tab",
+    duplicateRecovery.blocked&&duplicateEnv.world.tabs.has(dupA.id)&&duplicateEnv.world.tabs.has(dupB.id),
+    JSON.stringify(duplicateRecovery));
+
+  const genericEnv=isolated();
+  const genericTab=await genericEnv.world.chrome.tabs.create({windowId:1,active:false,url:"https://x.com/generic"});
+  await genericEnv.sandbox.YangmaoTabLedger.open(genericTab.id,{lane:"short",key:"g1",url:"https://x.com/generic",
+    windowId:1,retention:"in_progress"});
+  const genericClosed=await genericEnv.sandbox.YangmaoTabLedger.closeOwned(genericTab.id,
+    {expectedLane:"short",expectedKey:"g1",confirmedGone:true});
+  check("existing non-temporary lane ownership close still works",
+    genericClosed.closed===true&&!genericEnv.world.tabs.has(genericTab.id),JSON.stringify(genericClosed));
+  const driftEnv=isolated();
+  const driftTab=await driftEnv.world.chrome.tabs.create({windowId:1,active:false,url:"https://x.com/user-page"});
+  await driftEnv.sandbox.YangmaoTabLedger.open(driftTab.id,{lane:"short",key:"g2",url:"https://x.com/expected",
+    windowId:1,retention:"in_progress"});
+  const driftResult=await driftEnv.sandbox.YangmaoTabLedger.closeOwned(driftTab.id,
+    {expectedLane:"short",expectedKey:"g2"});
+  check("drifted non-temporary page is never closed",
+    driftResult.closed===false&&driftEnv.world.tabs.has(driftTab.id),JSON.stringify(driftResult));
+
+  const failed=results.filter(r=>!r.pass);
+  const outcomes={follow:{},unfollow:{},metrics:{}};
+  for(const s of server.states.values()){
+    if(s.job.task>=6000&&s.job.task<7000){
+      const k=`${s.job.scenario}:${s.confirmed?"confirmed":s.clicked?"clicked":"not_submitted"}`;
+      outcomes.follow[k]=(outcomes.follow[k]||0)+1;
+    }else if(s.job.task>=7000&&s.job.task<8000){
+      const k=`${s.job.scenario}:${s.confirmed?"confirmed":s.submitted?"submitted":s.clicks?"clicked":"not_submitted"}`;
+      outcomes.unfollow[k]=(outcomes.unfollow[k]||0)+1;
+    }else if(s.job.id>=8000){
+      outcomes.metrics[s.job.scenario]=(outcomes.metrics[s.job.scenario]||0)+1;
+    }
+  }
+  const report={at:new Date().toISOString(),mode:"isolated in-memory Chrome + loopback API stubs; no real browser/db/network",
+    tasks:300,peak_managed:world.peakManaged,residual_managed:managedLeft,pending_reservations:pendingLeft,
+    user_tabs_closed:world.userClosed.length,duplicate_writes:server.stats.duplicateWrites.length,
+    metrics_finish_failures:server.stats.finishFailures,follow_clicks:server.stats.followClicks,
+    unfollow_clicks:server.stats.unfollowClicks,user_takeovers:userTakeovers,
+    actions:server.stats.actions,outcomes,results};
+  const out=path.join(ROOT,"state","verification","tab-pileup-20261215");
+  fs.mkdirSync(out,{recursive:true});
+  fs.writeFileSync(path.join(out,"isolated-report.json"),JSON.stringify(report,null,2));
+  for(const r of results)console.log(r.pass?"PASS":"FAIL",r.name,r.detail||"");
+  console.log("ACTIONS",JSON.stringify(server.stats.actions));
+  console.log("OUTCOMES",JSON.stringify(outcomes));
+  console.log(`\n${results.length-failed.length} pass, ${failed.length} fail; peak=${world.peakManaged}, residual=${managedLeft}`);
+  process.exit(failed.length?1:0);
+}
+
+main().catch(error=>{console.error(error);process.exit(1);});

@@ -10,14 +10,21 @@
   const closing = new Set();
   let cleanupBusy = false, recovering = false, recoverCursor=0, receiptWrite = Promise.resolve();
   const GROWTH_LANE = "x-growth-read";
+  const MANAGED_VERSION = "tabfix-r48";
+  const workerRunFallback = "worker-" + crypto.randomUUID();
+  const selfActivation = new Map();
   const growthReservationKey = marker => "growth-reservation:" + marker;
+  const creationKey = token => "create:" + token;
   // 在办引用的内存计数:同一标签被两个在办动作引用时,任一结束都不能
   // 导致关闭。service worker 终止会清内存,但那时动作上下文也不存在了,
   // 引用不再活跃,台账的 retention 记录保持原样。
   const refs = new Map();
   let loaded = null;
   let loading = null;
+  let writeTail = Promise.resolve();
   let workerBoot = Date.now();
+  let browserRunPromise = null;
+  const recoveryFlights = new Map();
 
   async function read() {
     if (!loaded) {
@@ -29,9 +36,276 @@
     return loaded;
   }
   async function write() {
-    await chrome.storage.local.set({[STORE_KEY]: loaded});
+    const snapshot = structuredClone(loaded);
+    const pending = writeTail.catch(() => {}).then(() =>
+      chrome.storage.local.set({[STORE_KEY]: snapshot}));
+    writeTail = pending;
+    await pending;
   }
   const keyOf = tabId => String(tabId);
+  const managed = entry => entry?.managed === MANAGED_VERSION;
+
+  async function browserRunId() {
+    if (typeof chrome.storage.session?.get !== "function") return workerRunFallback;
+    browserRunPromise ??= (async () => {
+      try {
+        const stored = await chrome.storage.session.get("ym_tab_browser_run");
+        if (typeof stored?.ym_tab_browser_run === "string" && stored.ym_tab_browser_run)
+          return stored.ym_tab_browser_run;
+        const id = crypto.randomUUID();
+        await chrome.storage.session.set({ym_tab_browser_run: id});
+        return id;
+      } catch {
+        return workerRunFallback;
+      }
+    })();
+    return browserRunPromise;
+  }
+
+  function noteSelfActivation(tabId, windowId, ms = 2000) {
+    if (!Number.isSafeInteger(tabId)) return;
+    selfActivation.set(keyOf(tabId), {
+      windowId: Number.isSafeInteger(windowId) ? windowId : null,
+      until: Date.now() + Math.max(50, Math.min(10000, Number(ms) || 2000)),
+    });
+  }
+
+  function isSelfActivation(tabId, windowId) {
+    const key = keyOf(tabId), note = selfActivation.get(key);
+    if (!note) return false;
+    if (note.windowId != null && note.windowId !== windowId || Date.now() > note.until) {
+      selfActivation.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  async function clearSessionKey(entry) {
+    if (typeof entry?.session_key !== "string" || !entry.session_key ||
+        typeof chrome.storage.session?.remove !== "function") return;
+    await chrome.storage.session.remove(entry.session_key).catch(() => {});
+  }
+
+  function normalizePageUrl(value) {
+    try {
+      const parsed = new URL(value);
+      if (parsed.origin === "https://x.com" && /^\/[A-Za-z0-9_]{1,15}\/$/.test(parsed.pathname) &&
+          !parsed.search && !parsed.hash)
+        parsed.pathname = parsed.pathname.slice(0, -1);
+      return parsed.href;
+    } catch { return value; }
+  }
+
+  function managedUrlMatches(entry, tab) {
+    if (!managed(entry))
+      return (!entry.url || tab?.url === entry.url) && (!tab?.pendingUrl || tab.pendingUrl === entry.url);
+    if (!tab || tab.incognito) return false;
+    if (entry.phase === "ready" || !entry.phase)
+      return tab.url === entry.url && (!tab.pendingUrl || tab.pendingUrl === entry.url);
+    const allowed = new Set([entry.url, entry.start_url, entry.pending_url, "about:blank", ""].filter(v => typeof v === "string"));
+    const comparable = new Set([...allowed].map(normalizePageUrl));
+    if (entry.phase === "navigating") allowed.add("chrome-error://chromewebdata/");
+    const matches = value => allowed.has(value) || comparable.has(normalizePageUrl(value));
+    if (tab.pendingUrl && !matches(tab.pendingUrl)) return false;
+    return matches(tab.url || "");
+  }
+
+  async function creationPageTakenOver(tab) {
+    if (!tab?.active) return false;
+    const win = await chrome.windows.get(tab.windowId).catch(() => null);
+    return win?.focused === true;
+  }
+
+  async function reserveTemporary({lane, key, windowId = null, sessionKey = null}) {
+    if (typeof lane !== "string" || !lane || key == null || key === "" ||
+        windowId != null && !Number.isSafeInteger(windowId)) throw Error("temporary_reservation_invalid");
+    const url = `http://127.0.0.1:8774/browser-extension/reader-blank#ym-${lane}-${crypto.randomUUID()}`;
+    const token = crypto.randomUUID(), store = await read(), k = creationKey(token);
+    const at = new Date().toISOString();
+    store[k] = {
+      lane, key: String(key), url, start_url: url, pending_url: null, phase: "starting",
+      document_id: null, window_id: windowId ?? null, opened_at: at, retention: "in_progress",
+      reason: "temporary_created", managed: MANAGED_VERSION, browser_run: await browserRunId(),
+      session_key: typeof sessionKey === "string" && sessionKey ? sessionKey : null,
+      last_seen_at: at,
+    };
+    try { await write(); } catch (error) { delete store[k]; throw error; }
+    return {token, url, opened_at: at};
+  }
+
+  async function attachTemporary(token, tab, {windowId = null} = {}) {
+    const store = await read(), k = creationKey(token), entry = store[k];
+    if (!entry || !managed(entry) || !tab || tab.incognito || !Number.isSafeInteger(tab.id) ||
+        !Number.isSafeInteger(tab.windowId) || entry.window_id != null && entry.window_id !== tab.windowId ||
+        windowId != null && tab.windowId !== windowId || store[keyOf(tab.id)] ||
+        entry.browser_run !== await browserRunId()) return {ok: false, reason: "creation_binding_unconfirmed"};
+    const urls = [tab.url, tab.pendingUrl].filter(u => typeof u === "string" && u);
+    const exact = urls.includes(entry.url);
+    if (!exact && !urls.every(u => u === "about:blank" || u === entry.url))
+      return {ok: false, reason: "creation_url_mismatch"};
+    entry.window_id = tab.windowId;
+    entry.tab_id = tab.id;
+    entry.last_seen_at = new Date().toISOString();
+    store[keyOf(tab.id)] = entry;
+    delete store[k];
+    await write();
+    return {ok: true, entry};
+  }
+
+  async function beginTemporaryNavigation(tabId, to, {expectedLane, expectedKey} = {}) {
+    const store = await read(), entry = store[keyOf(tabId)];
+    if (!managed(entry) || entry.operator_seen || typeof to !== "string" || !to ||
+        expectedLane && entry.lane !== expectedLane ||
+        expectedKey != null && entry.key !== String(expectedKey) ||
+        entry.browser_run !== await browserRunId()) return false;
+    entry.previous_url = entry.phase === "starting" ? entry.start_url : entry.url;
+    entry.pending_url = to;
+    entry.phase = "navigating";
+    entry.document_id = null;
+    entry.last_seen_at = new Date().toISOString();
+    await write();
+    return true;
+  }
+
+  async function settleTemporary(tabId, {url, documentId} = {}, {expectedLane, expectedKey} = {}) {
+    const store = await read(), entry = store[keyOf(tabId)];
+    if (!managed(entry) || entry.operator_seen || typeof url !== "string" || !url ||
+        typeof documentId !== "string" || !documentId ||
+        expectedLane && entry.lane !== expectedLane ||
+        expectedKey != null && entry.key !== String(expectedKey) ||
+        entry.browser_run !== await browserRunId()) return false;
+    if (entry.phase === "navigating" && normalizePageUrl(entry.pending_url) !== normalizePageUrl(url)) return false;
+    if (entry.phase === "ready" && entry.document_id !== documentId) return false;
+    const live = await chrome.tabs.get(tabId).catch(() => null);
+    if (!live || live.incognito || live.windowId !== entry.window_id || live.pendingUrl || live.url !== url) return false;
+    entry.url = url;
+    entry.document_id = documentId;
+    entry.phase = "ready";
+    delete entry.pending_url;
+    delete entry.previous_url;
+    entry.last_seen_at = new Date().toISOString();
+    await write();
+    return true;
+  }
+
+  // Only the metrics lane owns a dedicated, unfocused single-tab window.
+  // A redirect inside that still-exclusive window is the task's own page even
+  // when the destination changed (for example to X login/challenge or an
+  // error document). Keep the original window proof; never adopt a focused or
+  // multi-tab window.
+  async function adoptExclusiveNavigation(tabId, {url} = {}, {expectedLane, expectedKey} = {}) {
+    const store = await read(), entry = store[keyOf(tabId)];
+    if (!managed(entry) || entry.lane !== "x-post-metrics" || entry.operator_seen ||
+        typeof url !== "string" || !url ||
+        expectedLane && entry.lane !== expectedLane ||
+        expectedKey != null && entry.key !== String(expectedKey) ||
+        entry.browser_run !== await browserRunId()) return false;
+    const win = await chrome.windows.get(entry.window_id).catch(() => null);
+    const tabs = await chrome.tabs.query({windowId: entry.window_id}).catch(() => []);
+    const tab = tabs.length === 1 ? tabs[0] : null;
+    if (!win || win.focused || win.incognito || !tab || tab.id !== tabId || tab.windowId !== entry.window_id ||
+        !tab.active || tab.pinned || tab.incognito) return false;
+    entry.url = url;
+    entry.phase = "ready";
+    entry.document_id = null;
+    delete entry.pending_url;
+    delete entry.previous_url;
+    entry.last_seen_at = new Date().toISOString();
+    await write();
+    return true;
+  }
+
+  async function markCleanupPending(tabId, reason, {expectedLane, expectedKey} = {}) {
+    const store = await read(), entry = store[keyOf(tabId)];
+    if (!managed(entry) || expectedLane && entry.lane !== expectedLane ||
+        expectedKey != null && entry.key !== String(expectedKey)) return false;
+    entry.cleanup_pending = true;
+    entry.cleanup_reason = String(reason || "close_unconfirmed").slice(0, 160);
+    entry.last_cleanup_at = new Date().toISOString();
+    entry.last_seen_at = entry.last_cleanup_at;
+    await write();
+    return true;
+  }
+
+  async function abandonTemporary(token, {reason = "creation_failed", createdTabId = null} = {}) {
+    const store = await read(), k = creationKey(token), entry = store[k];
+    if (!entry || !managed(entry)) return {closed: true, reason: "reservation_absent"};
+    let tabs;
+    try { tabs = await chrome.tabs.query({}); }
+    catch { return {closed: false, reason: "tabs_unavailable"}; }
+    const matches = () => tabs.filter(t => !t.incognito && (t.url === entry.url || t.pendingUrl === entry.url) &&
+      (entry.window_id == null || t.windowId === entry.window_id));
+    const found = matches();
+    if (!found.length) {
+      if (Number.isSafeInteger(createdTabId) &&
+          entry.browser_run === await browserRunId() &&
+          Date.now() - Date.parse(entry.opened_at || "") < 10000) {
+        const created = await chrome.tabs.get(createdTabId).catch(() => null);
+        if (created && !created.incognito && created.windowId === entry.window_id &&
+            !(await read())[keyOf(createdTabId)] &&
+            ["", "about:blank", entry.url].includes(created.url || "") &&
+            (!created.pendingUrl || created.pendingUrl === entry.url)) {
+          try {
+            await chrome.tabs.remove(createdTabId);
+            delete store[k];
+            await write();
+            await clearSessionKey(entry);
+            await noteCleanup(createdTabId, entry, "closed_and_absent", "automatic").catch(() => {});
+            return {closed: true, reason: "creation_closed"};
+          } catch (error) {
+            entry.cleanup_pending = true;
+            entry.cleanup_reason = String(error?.message || error).slice(0, 160);
+            entry.last_seen_at = new Date().toISOString();
+            await write();
+            return {closed: false, reason: "close_failed"};
+          }
+        }
+      }
+      delete store[k];
+      await write();
+      await clearSessionKey(entry);
+      return {closed: true, reason: "creation_absent"};
+    }
+    if (found.length !== 1 || (await read())[keyOf(found[0].id)]) {
+      entry.recovery_blocked = found.length > 1 ? "ambiguous_creation" : "creation_owned_elsewhere";
+      entry.cleanup_pending = true;
+      entry.last_seen_at = new Date().toISOString();
+      await write();
+      return {closed: false, reason: entry.recovery_blocked};
+    }
+    const id = found[0].id;
+    if (await creationPageTakenOver(found[0])) {
+      delete store[k];
+      await write();
+      await clearSessionKey(entry);
+      return {closed: false, released: true, reason: "operator_takeover_creation"};
+    }
+    try {
+      try { tabs = await chrome.tabs.query({}); } catch {}
+      const again = tabs.filter(t => !t.incognito && (t.url === entry.url || t.pendingUrl === entry.url) &&
+        (entry.window_id == null || t.windowId === entry.window_id));
+      if (again.length !== 1 || again[0].id !== id || (await read())[keyOf(id)])
+        return {closed: false, reason: "creation_changed_during_close"};
+      if (await creationPageTakenOver(again[0])) {
+        delete store[k];
+        await write();
+        await clearSessionKey(entry);
+        return {closed: false, released: true, reason: "operator_takeover_creation"};
+      }
+      await chrome.tabs.remove(id);
+      delete store[k];
+      await write();
+      await clearSessionKey(entry);
+      await noteCleanup(id, entry, "closed_and_absent", "automatic").catch(() => {});
+      return {closed: true, reason: "creation_closed"};
+    } catch (error) {
+      entry.cleanup_pending = true;
+      entry.cleanup_reason = String(error?.message || error).slice(0, 160);
+      entry.last_seen_at = new Date().toISOString();
+      await write();
+      return {closed: false, reason: "close_failed"};
+    }
+  }
 
   async function growthEntries(){
     const store=await read();
@@ -179,10 +453,12 @@
       const tab = await chrome.tabs.get(tabId);
       if (!tab || tab.incognito) return {mine:false, reason:"incognito"};
       if (entry.window_id != null && tab.windowId !== entry.window_id) return {mine:false, reason:"window_changed"};
+      if (managed(entry) && !entry.document_id && entry.browser_run !== await browserRunId())
+        return {mine:false, reason:"browser_restarted"};
       if(entry.lane===GROWTH_LANE&&entry.growth)
         return await growthOwnership(entry,tab,store)?{mine:true,entry,tab}:{mine:false,reason:"growth_not_owned"};
-      if (entry.url && tab.url !== entry.url) return {mine:false, reason:"url_drifted"};
-      if (tab.pendingUrl && tab.pendingUrl !== entry.url) return {mine:false, reason:"navigation_in_flight"};
+      if (!managedUrlMatches(entry, tab))
+        return {mine:false, reason: tab.pendingUrl ? "navigation_in_flight" : "url_drifted"};
       if (entry.document_id) {
         try {
           const [probe] = await chrome.scripting.executeScript({target:{tabId, documentIds:[entry.document_id]},
@@ -253,11 +529,13 @@
   // 解除登记:漂移交还、人工处置或已关闭。不动浏览器里的任何东西。
   async function unregister(tabId) {
     const store = await read();
+    const entry = store[keyOf(tabId)];
     if (store[keyOf(tabId)]) {
       delete store[keyOf(tabId)];
       await write();
     }
     refs.delete(keyOf(tabId));
+    await clearSessionKey(entry);
   }
 
   // 有归属核验的关闭。只在引用归零、归属核验通过时关闭;关闭失败
@@ -265,8 +543,8 @@
   async function closeOwned(tabId, {closeWindowIfSole = false, expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, strictTab=false} = {}) {
     if (!Number.isSafeInteger(tabId)) return {closed:false, reason:"invalid_tab"};
     if ((refs.get(keyOf(tabId)) || 0) > 0) return {closed:false, reason:"active_references"};
-    const sameOwner=e=>(!expectedLane||e?.lane===expectedLane&&e.key===expectedKey)&&
-      (!expectedDocumentId||e?.document_id===expectedDocumentId);
+    const sameOwner=(e,doc=expectedDocumentId)=>(!expectedLane||e?.lane===expectedLane&&e.key===expectedKey)&&
+      (!doc||e?.document_id===doc);
     if(!sameOwner((await read())[keyOf(tabId)]))return {closed:false,reason:"owner_changed"};
     const check = await verifyMine(tabId);
     if(!sameOwner((await read())[keyOf(tabId)]))return {closed:false,reason:"owner_changed"};
@@ -281,21 +559,22 @@
       return {closed:false, reason:check.reason};
     }
     const {entry, tab} = check;
-    if(expectedLane&&(entry.lane!==expectedLane||entry.key!==expectedKey))
+    const documentId=expectedDocumentId || (managed(entry)?entry.document_id:null) || undefined;
+    if(expectedLane&&(entry.lane!==expectedLane||entry.key!==expectedKey)||!sameOwner(entry,documentId))
       return {closed:false,reason:"owner_changed"};
     // 关前最后一眼:URL 在注入核验与关闭之间不能再变——再核一次。
     try {
       const again = await chrome.tabs.get(tabId);
       const store=await read();
-      const managed=entry.lane===GROWTH_LANE&&entry.growth;
-      if(expectedDocumentId&&(store[keyOf(tabId)]!==entry||!sameOwner(entry)||!again||
+      const growthManaged=entry.lane===GROWTH_LANE&&entry.growth;
+      if(documentId&&(store[keyOf(tabId)]!==entry||!sameOwner(entry,documentId)||!again||
         again.windowId!==entry.window_id||again.incognito||again.pinned||(refs.get(keyOf(tabId))||0)>0))
         return {closed:false,reason:"changed_during_close"};
-      if (!again || (managed?store[keyOf(tabId)]!==entry||!await growthOwnership(entry,again,store):
-          again.url !== entry.url || (again.pendingUrl && again.pendingUrl !== entry.url))) {
+      if (!again || (growthManaged?store[keyOf(tabId)]!==entry||!await growthOwnership(entry,again,store):
+          !managedUrlMatches(entry,again))) {
         return {closed:false, reason:"changed_during_close"};
       }
-      if(managed&&entry.growth.role==="anchor"&&(await chrome.tabs.query({windowId:tab.windowId})).length!==1)
+      if(growthManaged&&entry.growth.role==="anchor"&&(await chrome.tabs.query({windowId:tab.windowId})).length!==1)
         return {closed:false,reason:"growth_window_in_use"};
       if (closeWindowIfSole) {
         const siblings = await chrome.tabs.query({windowId: tab.windowId});
@@ -306,24 +585,24 @@
           return {closed:true, window_closed:true};
         }
       }
-      if(expectedDocumentId){
-        const [last]=await chrome.scripting.executeScript({target:{tabId,documentIds:[expectedDocumentId]},
+      if(documentId){
+        const [last]=await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
           func:url=>location.href===url,args:[entry.url]});
-        if(last?.frameId!==0||last.documentId!==expectedDocumentId||last.result!==true)
+        if(last?.frameId!==0||last.documentId!==documentId||last.result!==true)
           return {closed:false,reason:"changed_during_close"};
         const atRemove=await chrome.tabs.get(tabId);
         if(atRemove.windowId!==entry.window_id||atRemove.incognito||atRemove.pinned||
-          atRemove.url!==entry.url||atRemove.pendingUrl&&atRemove.pendingUrl!==entry.url||
-          store[keyOf(tabId)]!==entry||!sameOwner(entry)||(refs.get(keyOf(tabId))||0)>0)
+          !managedUrlMatches(entry,atRemove)||
+          store[keyOf(tabId)]!==entry||!sameOwner(entry,documentId)||(refs.get(keyOf(tabId))||0)>0)
           return {closed:false,reason:"changed_during_close"};
       }
       if(mayClose){
         if(!await mayClose(again))return {closed:false,reason:"close_precondition_changed"};
         const live=await chrome.tabs.get(tabId);
-        if(!live||live.id!==tabId||live.windowId!==again.windowId||live.url!==again.url||
-          live.pinned||live.incognito||live.pendingUrl&&live.pendingUrl!==live.url||
+        if(!live||live.id!==tabId||live.windowId!==again.windowId||!managedUrlMatches(entry,live)||
+          live.pinned||live.incognito||
           strictTab&&(live.pendingUrl||live.groupId>=0||live.status!=="complete"||live.active!==again.active)||
-          !sameOwner(store[keyOf(tabId)])||store[keyOf(tabId)]!==entry||(refs.get(keyOf(tabId))||0)>0)
+          !sameOwner(store[keyOf(tabId)],documentId)||store[keyOf(tabId)]!==entry||(refs.get(keyOf(tabId))||0)>0)
           return {closed:false,reason:"close_precondition_changed"};
       }
       await chrome.tabs.remove(tabId);
@@ -336,7 +615,7 @@
             return {closed:false,reason:"close_unconfirmed"};
         }
       }
-      if(expectedDocumentId){
+      if(documentId){
         // A storage failure after tabs.remove does not make the page reappear.
         const cleared=await unregister(tabId).then(()=>true,()=>false);
         return {closed:true, window_closed:false,ledger_cleared:cleared};
@@ -364,6 +643,7 @@
       const tabId = Number(k);
       if(!Number.isSafeInteger(tabId))continue;
       if (!Number.isSafeInteger(tabId) || entry.lane !== lane || entry.key !== String(key)) continue;
+      if (managed(entry) && (entry.cleanup_pending || entry.operator_seen)) continue;
       if (url && entry.url !== url) continue;
       const check = await verifyMine(tabId);
       if (!check.mine) {
@@ -376,6 +656,221 @@
       return {tabId, entry, tab: check.tab};
     }
     return null;
+  }
+
+  // Close one temporary tab through the same ownership boundary on every
+  // outcome. A close failure only marks the page for close retry; it never
+  // sends the task back to poll or makes a browser write.
+  async function cleanupTemporary(tabId, {expectedLane, expectedKey, confirmedGone=true, mayClose, retryClose=1} = {}) {
+    if (!Number.isSafeInteger(tabId)) return {closed:false, reason:"invalid_tab"};
+    const k=keyOf(tabId);
+    if ((refs.get(k) || 0) > 0) return {closed:false, reason:"active_references"};
+    const attempt=async()=>{
+      const entry=(await read())[k];
+      if(!entry)return {closed:true,reason:"already_absent"};
+      if(!managed(entry))
+        return closeOwned(tabId,{expectedLane,expectedKey,confirmedGone,mayClose});
+      if(expectedLane&&entry.lane!==expectedLane||expectedKey!=null&&entry.key!==String(expectedKey))
+        return {closed:false,reason:"owner_changed"};
+      if(entry.operator_seen){
+        await unregister(tabId);
+        return {closed:false,released:true,reason:"operator_takeover"};
+      }
+      const check=await verifyMine(tabId);
+      if(!check.mine){
+        if(check.reason==="browser_restarted")return {closed:false,reason:"ownership_unconfirmed"};
+        if(check.reason==="tab_gone"){
+          await unregister(tabId);
+          return {closed:true,reason:"already_absent"};
+        }
+        if(["url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(check.reason)){
+          await unregister(tabId);
+          return {closed:false,released:true,reason:check.reason};
+        }
+        return {closed:false,reason:check.reason};
+      }
+      const result=await closeOwned(tabId,{expectedLane,expectedKey,
+        expectedDocumentId:check.entry.document_id||undefined,confirmedGone,mayClose});
+      if(result.closed){
+        await noteCleanup(tabId,check.entry,"closed_and_absent","automatic").catch(()=>{});
+        return {closed:true,reason:"closed_and_absent"};
+      }
+      if(result.reason==="tab_gone"){
+        await unregister(tabId);
+        return {closed:true,reason:"already_absent"};
+      }
+      if(["url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(result.reason)){
+        await unregister(tabId);
+        return {closed:false,released:true,reason:result.reason};
+      }
+      await markCleanupPending(tabId,result.reason||"close_unconfirmed",{expectedLane,expectedKey}).catch(()=>{});
+      return result;
+    };
+    let result=await attempt();
+    for(let i=0;i<Math.max(0,retryClose)&&!result.closed&&!result.released&&
+        ["close_failed","changed_during_close","tab_still_present","close_unconfirmed"].includes(result.reason);i++){
+      await new Promise(resolve=>setTimeout(resolve,80));
+      result=await attempt();
+    }
+    return result;
+  }
+
+  // Recover only pages created by this version. Historical pages and manual
+  // continuations are deliberately outside this recovery boundary.
+  async function recoverTemporaryLane(lane) {
+    if(typeof lane!=="string"||!lane)return {blocked:true,reason:"invalid_lane",cleaned:0,released:0,anomalies:[]};
+    const cleaned=[],released=[],anomalies=[];
+    let tabs;
+    try{tabs=await chrome.tabs.query({});}
+    catch{return {blocked:true,reason:"tabs_unavailable",cleaned:0,released:0,anomalies:[{lane,reason:"tabs_unavailable"}]};}
+    const store=await read();
+    for(const [k,entry] of Object.entries(store)){
+      if(!k.startsWith("create:")||!managed(entry)||entry.lane!==lane)continue;
+      const matches=tabs.filter(t=>!t.incognito&&(t.url===entry.url||t.pendingUrl===entry.url)&&
+        (entry.window_id==null||t.windowId===entry.window_id));
+      if(!matches.length){
+        delete store[k];await write();await clearSessionKey(entry);
+        cleaned.push({lane,key:entry.key,tab_id:entry.tab_id??null,result:"creation_absent"});
+        continue;
+      }
+      if(matches.length!==1||store[keyOf(matches[0].id)]){
+        entry.recovery_blocked=matches.length>1?"ambiguous_creation":"creation_owned_elsewhere";
+        entry.last_seen_at=new Date().toISOString();await write();
+        anomalies.push({lane,key:entry.key,tab_id:null,reason:entry.recovery_blocked});continue;
+      }
+      const target=matches[0];
+      if(await creationPageTakenOver(target)){
+        delete store[k];await write();await clearSessionKey(entry);
+        released.push({lane,key:entry.key,tab_id:target.id,result:"operator_takeover_creation"});
+        continue;
+      }
+      let again;
+      try{again=await chrome.tabs.query({});}catch{again=null;}
+      const same=again?.filter(t=>!t.incognito&&(t.url===entry.url||t.pendingUrl===entry.url)&&
+        (entry.window_id==null||t.windowId===entry.window_id))||[];
+      if(same.length!==1||same[0].id!==target.id||(await read())[keyOf(target.id)]){
+        anomalies.push({lane,key:entry.key,tab_id:target.id,reason:"creation_changed_during_close"});continue;
+      }
+      if(await creationPageTakenOver(same[0])){
+        delete store[k];await write();await clearSessionKey(entry);
+        released.push({lane,key:entry.key,tab_id:target.id,result:"operator_takeover_creation"});
+        continue;
+      }
+      try{
+        await chrome.tabs.remove(target.id);
+        delete store[k];await write();await clearSessionKey(entry);
+        await noteCleanup(target.id,entry,"closed_and_absent","startup").catch(()=>{});
+        cleaned.push({lane,key:entry.key,tab_id:target.id,result:"closed_and_absent"});
+      }catch(error){
+        entry.cleanup_pending=true;entry.cleanup_reason="close_failed";entry.last_seen_at=new Date().toISOString();
+        await write();
+        anomalies.push({lane,key:entry.key,tab_id:target.id,reason:"close_failed"});
+      }
+    }
+
+    const ids=Object.keys(await read()).filter(k=>Number.isSafeInteger(Number(k)));
+    for(const k of ids){
+      const entry=(await read())[k],id=Number(k);
+      if(!entry||!managed(entry)||entry.lane!==lane||(refs.get(k)||0)>0||closing.has(k))continue;
+      if(entry.retention!=="in_progress"&&!entry.cleanup_pending)continue;
+      if(entry.operator_seen){
+        await unregister(id);
+        released.push({lane,key:entry.key,tab_id:id,result:"operator_takeover"});continue;
+      }
+      let check=null;
+      if(entry.browser_run!==await browserRunId()){
+        if(entry.document_id){
+          check=await verifyMine(id);
+          if(!check.mine){
+            if(check.reason==="tab_gone"){
+              await unregister(id);
+              cleaned.push({lane,key:entry.key,tab_id:id,result:"tab_gone"});
+            }else{
+              entry.recovery_blocked="browser_restarted_ownership_unconfirmed";
+              entry.last_seen_at=new Date().toISOString();await write();
+              anomalies.push({lane,key:entry.key,tab_id:id,reason:entry.recovery_blocked});
+            }
+            continue;
+          }
+        }else{
+          const marker=entry.start_url||entry.url;
+          let current;
+          try{current=await chrome.tabs.query({});}catch{current=[];}
+          const matches=current.filter(t=>!t.incognito&&(t.url===marker||t.pendingUrl===marker)&&
+            (entry.window_id==null||t.windowId===entry.window_id));
+          const matchedOwner=matches.length===1?(await read())[keyOf(matches[0].id)]:null;
+          if(matches.length===1&&(!matchedOwner||matchedOwner.lane===entry.lane&&
+              matchedOwner.key===entry.key&&matchedOwner.managed===entry.managed)){
+            if(await creationPageTakenOver(matches[0])){
+              await unregister(id);
+              released.push({lane,key:entry.key,tab_id:id,result:"operator_takeover_creation"});
+              continue;
+            }
+            try{
+              await chrome.tabs.remove(matches[0].id);
+              await unregister(id);
+              cleaned.push({lane,key:entry.key,tab_id:matches[0].id,result:"marker_closed_after_restart"});
+              continue;
+            }catch{}
+          }
+          entry.recovery_blocked="browser_restarted_ownership_unconfirmed";
+          entry.last_seen_at=new Date().toISOString();await write();
+          anomalies.push({lane,key:entry.key,tab_id:id,reason:entry.recovery_blocked});continue;
+        }
+      }
+      if(!check)check=await verifyMine(id);
+      if(!check.mine){
+        if(["tab_gone","url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(check.reason)){
+          await unregister(id);
+          (check.reason==="tab_gone"?cleaned:released).push({lane,key:entry.key,tab_id:id,result:check.reason});
+          continue;
+        }
+        entry.recovery_blocked=check.reason;entry.last_seen_at=new Date().toISOString();await write();
+        anomalies.push({lane,key:entry.key,tab_id:id,reason:check.reason});continue;
+      }
+      if(entry.lane==="x-post-metrics"){
+        const win=await chrome.windows.get(check.tab.windowId).catch(()=>null);
+        if(win?.focused){
+          await unregister(id);
+          released.push({lane,key:entry.key,tab_id:id,result:"metrics_window_taken_over"});
+          continue;
+        }
+      }
+      closing.add(k);
+      let result=null;
+      try{result=await cleanupTemporary(id,{expectedLane:lane,expectedKey:entry.key,confirmedGone:true,retryClose:1});}
+      catch{result=null;}
+      finally{closing.delete(k);}
+      if(result?.closed){
+        cleaned.push({lane,key:entry.key,tab_id:id,result:result.reason||"closed_and_absent"});continue;
+      }
+      if(result?.released){
+        released.push({lane,key:entry.key,tab_id:id,result:result.reason||"released"});continue;
+      }
+      const current=(await read())[k];
+      if(current){
+        current.recovery_blocked=result?.reason||"close_unconfirmed";
+        current.last_seen_at=new Date().toISOString();await write();
+      }
+      anomalies.push({lane,key:entry.key,tab_id:id,reason:result?.reason||"close_unconfirmed"});
+    }
+    return {
+      blocked:anomalies.length>0,
+      cleaned:cleaned.length,
+      released:released.length,
+      completed:cleaned,
+      returned:released,
+      anomalies,
+    };
+  }
+
+  function recoverTemporary(lane) {
+    if (typeof lane !== "string" || !lane)
+      return Promise.resolve(recoverTemporaryLane(lane));
+    if (!recoveryFlights.has(lane))
+      recoveryFlights.set(lane, recoverTemporaryLane(lane)
+        .finally(() => recoveryFlights.delete(lane)));
+    return recoveryFlights.get(lane);
   }
 
   // Only an owning reader with a durably accepted finish may nominate its tab.
@@ -397,6 +892,8 @@
   const missing=error=>/^No tab with id\b/i.test(String(error?.message||error));
   function noteCleanup(tabId,e,result,actor) {
     const row={tab_id:tabId,window_id:e.window_id,lane:e.lane,key:e.key,actor,result,
+      opened_at:e.opened_at||null,managed:e.managed||null,last_reason:e.reason||null,
+      cleanup_reason:e.cleanup_reason||null,
       receipt_id:e.terminal_cleanup?.receipt_id??null,at:new Date().toISOString()};
     const writeNote=async()=>{
       const stored=await chrome.storage.local.get(CLOSED_KEY);
@@ -497,12 +994,16 @@
 
   async function markOperatorUse(tabId,windowId){
     const e=(await read())[keyOf(tabId)];
-    if(!e||(e.lane!=="short"&&!e.terminal_reader)||e.operator_seen||e.window_id!==windowId)return;
+    if(!e||(e.lane!=="short"&&!e.terminal_reader&&!managed(e))||e.operator_seen||e.window_id!==windowId)return;
     e.operator_seen=true;
     delete e.terminal_cleanup;
+    e.last_seen_at=new Date().toISOString();
     await write();
   }
-  chrome.tabs.onActivated.addListener(({tabId,windowId})=>void markOperatorUse(tabId,windowId).catch(()=>{}));
+  chrome.tabs.onActivated.addListener(({tabId,windowId})=>{
+    if(isSelfActivation(tabId,windowId))return;
+    void markOperatorUse(tabId,windowId).catch(()=>{});
+  });
   chrome.windows.onFocusChanged.addListener(windowId=>{
     if(windowId<0)return;
     void chrome.tabs.query({windowId,active:true}).then(tabs=>{
@@ -524,6 +1025,9 @@
         tab_id: reservedList?null:tabId, lane: entry.lane, key: entry.key, window_id:entry.window_id,
         retention: entry.retention, reason: entry.reason,
         opened_at: entry.opened_at, close_error: entry.close_error || null,
+        managed: entry.managed || null, cleanup_pending:entry.cleanup_pending===true,
+        cleanup_reason:entry.cleanup_reason || null, recovery_blocked:entry.recovery_blocked || null,
+        operator_seen:entry.operator_seen===true,
         live_state:live, eligibility, cleanup_id:eligibility==="eligible"?terminal.id:null,
         active_references: refs.get(k) || 0,
       });
@@ -771,6 +1275,8 @@
 
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
     settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
+    reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
+    cleanupTemporary,recoverTemporary,noteSelfActivation,
     audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();
