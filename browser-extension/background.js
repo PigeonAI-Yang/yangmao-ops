@@ -102,7 +102,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "item338-20261215-r50";
+const BUILD_ID = "claimread-20261216-r51";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -260,7 +260,8 @@ async function directCall(body,options={}){
   const headers={"Content-Type":"application/json"};
   const token=await pairingToken();
   if(token)headers["X-YM-Extension-Pairing"]=token;
-  const timeoutMs=body?.action==="intent"?Math.min(INTENT_RESPONSE_TIMEOUT_MS,Math.max(0,Number(options?.windowEnd)-Date.now())):8000;
+  const timeoutMs=body.action==="intent"?Math.min(INTENT_RESPONSE_TIMEOUT_MS,Math.max(0,Number(options?.windowEnd)-Date.now())):
+    body.action==="claim"||body.metrics_reconcile||body.action==="bind_tab"||body.action==="finish"?30000:8000;
   const r=await fetch(ORIGIN+"/api/browser-extension/jobs",{method:"POST",signal:AbortSignal.timeout(timeoutMs),
     headers,body:JSON.stringify(body)});
   let result;
@@ -272,6 +273,8 @@ async function directCall(body,options={}){
     const reason=typeof result?.error==="string"&&result.error?result.error:"工作台请求未完成";
     if(body?.action==="intent"&&[403,409].includes(r.status)&&typeof result?.error==="string"&&result.error.trim())throw Error("refused: "+reason.slice(0,180));
     if(body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);
+    if(r.status>=500&&(body.action==="claim"||body.action==="reconcile"&&body.metrics_reconcile))
+      throw Object.assign(Error("workbench_http_"+r.status),{localUnavailable:true});
     throw Error("refused: "+reason);
   }
   return result;
@@ -626,6 +629,7 @@ async function inspect(phase, expected) {
     const cardSelector='[data-testid="card.wrapper"],[data-testid="cardWrapper"]';
     const moreSelector='[data-testid="tweet-text-show-more-link"]';
     let readbackReason="original_post_not_verified";
+    let oldestPost=null;
     let emojiObservation=null, bodyDifference=null;
     const approvedLinks=[...new Set(expected.body.match(/https?:\/\/[^\s<>"'“”‘’，。；！？、）]+|(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}(?::\d+)?(?:\/[^\s<>"'“”‘’，。；！？、）]*)?(?![\w-])/gi)||[])];
     const webUrl=raw=>{
@@ -836,7 +840,10 @@ async function inspect(phase, expected) {
           if(!permalink?.startsWith(profileURL+'/status/')||!/^[1-9]\d{14,19}$/.test(permalink.slice(profileURL.length+8))||
              direct&&permalink!==expected.permalink)return [];
           const published=Date.parse(clock.dateTime);
-          if(Number.isFinite(published))eligibleClock=true;
+          if(Number.isFinite(published)){
+            eligibleClock=true;
+            if(!direct)oldestPost=Math.min(oldestPost??published,published);
+          }
           if(!Number.isFinite(published)||published<intentSecond-(direct?5000:0)||published>Date.now()+5000)return [];
           if(expected.latestAt&&published>Date.parse(expected.latestAt)+5000)return [];
           return [{permalink,published_at:clock.dateTime}];
@@ -889,7 +896,20 @@ async function inspect(phase, expected) {
           }
           return [];
         }
-        const imgs=inRow('[data-testid="tweetPhoto"] img').filter(img=>!img.closest(cardSelector));
+        // X can hide photo markup from the accessibility tree while still
+        // displaying it. Count rendered photo elements only on the matched post.
+        const photoSelector='[data-testid="tweetPhoto"] img';
+        const imgs=(expected.daily&&direct?Array.from(row.querySelectorAll(photoSelector))
+          .filter(img=>img.closest(tweet)===row&&rendered(img)&&!img.closest('[data-testid="quoteTweet"]')):inRow(photoSelector))
+          .filter(img=>!img.closest(cardSelector));
+        if(expected.daily&&direct&&(expected.expectsImage||expected.orderedCount)&&
+           (!imgs.length||imgs.some(img=>!img.complete||!img.naturalWidth))){
+          const photo=row.querySelector('[data-testid="tweetPhoto"]');
+          if(photo&&photo.closest(tweet)===row&&!photo.closest(cardSelector)){
+            const rect=photo.getBoundingClientRect();
+            if(rect.top>=innerHeight||rect.bottom<=0)photo.scrollIntoView({block:"center",behavior:"instant"});
+          }
+        }
         const image=imgs.length===1&&imgs[0].complete&&imgs[0].naturalWidth&&imgs[0].naturalHeight?imgs[0]:null;
         // 有序多图:按 DOM 顺序逐位采集实读事实(位置/加载/宽高比/媒体 ID)。
         // 这里只采集不裁决;顺序证明由 worker 用提交前已证明的 ID 链对照。
@@ -930,11 +950,12 @@ async function inspect(phase, expected) {
       const articlesSeen=document.querySelectorAll(tweet).length;
       const urls=[...new Set(matchesPost(all,scan).map(post=>post.candidate_url))];
       if(urls.length>1)return {reason:"profile_post_ambiguous",scan,articles_seen:articlesSeen};
-      return urls.length===1?{candidate_url:urls[0],scan,articles_seen:articlesSeen}:{reason:"profile_post_not_verified",scan,articles_seen:articlesSeen};
+      return urls.length===1?{candidate_url:urls[0],scan,articles_seen:articlesSeen}:{reason:"profile_post_not_verified",scan,articles_seen:articlesSeen,oldest:oldestPost};
     }
     const normal=matchesPost(all);
     if(normal.length===1&&normal[0].media_verified)return normal[0];
-    if(expected.daily&&normal.length===1)readbackReason="original_media_unconfirmed";
+    if(expected.daily&&normal.length===1)return {reason:"original_media_unconfirmed",
+      image_count:normal[0].image_count,image_loaded:normal[0].image_loaded,emoji_observation:emojiObservation,body_difference:bodyDifference};
     const shown=dialogs();
     const leaves=shown.filter(root=>!shown.some(other=>other!==root&&root.contains(other)));
     const prompt=leaves.length===1?leaves[0]:null;
@@ -2552,8 +2573,24 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   if(!browser)throw Error("这是 Chrome / Edge 扩展");
   const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directCall;
   const dailyArgs=daily?{metrics_reconcile:{id:daily.id,lease:daily.lease}}:{};
-  const {job}=await send({action:message.permalink||daily?"reconcile":"claim",id:message.id,permalink:message.permalink,engine:browser,...dailyArgs,
-    protocol:PROTOCOL,prepared_image_resume:true,ordered_media:true});
+  const request={action:message.permalink||daily?"reconcile":"claim",id:message.id,
+    permalink:message.permalink,engine:browser,...dailyArgs,
+    protocol:PROTOCOL,prepared_image_resume:true,ordered_media:true};
+  const directClaim=send===directCall&&request.action==="claim";
+  if(directClaim)request.claim_ticket=crypto.randomUUID().replaceAll("-","");
+  let answer;
+  try{answer=await send(request);}
+  catch(error){
+    // A lost reply is not a new grant. Only recover this invocation's unbound
+    // lease, or resume the same read-only metrics check. Never retry intent.
+    if(!directClaim&&!daily)throw error;
+    if(!error.localUnavailable&&!["TimeoutError","AbortError","TypeError"].includes(error.name))throw error;
+    if(jobs.get(message.id)?.force_closing||finishSealed.has(message.id))throw error;
+    answer=await send({...request,...(directClaim?{recover_only:true}:{resume_read:true})});
+  }
+  const job=answer?.job;
+  if(job&&(job.id!==message.id||!job.lease||daily&&job.lease!==daily.lease))
+    throw Error("claim_identity_mismatch");
   if(!job)return {error:"本单未领取。请刷新工作台查看状态。"};
   // 四个外层调用者已经 track；这里只补直接调用路径缺失的租约绑定。
   const trackedEntry=jobs.get(job.id);
@@ -2686,6 +2723,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(watchdogEntry){watchdogEntry.lease=job.lease;watchdogEntry.finish=finish;}
   }
   try{
+    if(job.purpose==="publish"&&Date.parse(job.deadline)<=Date.now())
+      return finish("not_submitted",{reason:"claim_reply_expired",stage:"claim"});
     const params=job.browser;
     if(params?.origin!=="https://x.com"||params.start_url!==params.origin+"/home"||
       params.compose_path!=="/compose/post"||!/^@[a-z0-9_]{1,15}$/.test(params.account)||
@@ -3428,7 +3467,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         const profileExpected={...expected,intentAt:filedIntentAt};
         let observed={},complete=true;
         const pages=[];
-        for(let page=0;page<6;page++){
+        // Older attempts can be far below the first few screens. Continue only
+        // while verified account timestamps move towards the target window.
+        let oldest=null,lastProgress=0;
+        for(let page=0;page<24;page++){
           observed=await until("published_profile",x=>x.candidate_url||x.reason==="profile_post_ambiguous",
             profileExpected,page===0?12:4);
           if(observed.stop)return finish("access_stop",observed.stop);
@@ -3438,13 +3480,21 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             rows.length===observed.articles_seen&&rows.every(r=>["body","time"].includes(r.via));
           if(observed.reason==="profile_post_ambiguous")break;
           if(originalLink(observed.candidate_url,expected.account)){known=observed.candidate_url;break;}
-          if(page===5)break;
+          if(Number.isFinite(observed.oldest)&&(oldest===null||observed.oldest<oldest)){
+            oldest=observed.oldest; lastProgress=page;
+          }
+          if(page>=5&&(oldest===null||oldest<=Date.parse(job.latest_publication_at)||page-lastProgress>=3))break;
+          if(page===23)break;
           const move=await view("published_profile_scroll",profileExpected);
           if(move.stop)return finish("access_stop",move.stop);
           if(!move.moved){if(move.reason)complete=false;break;}
         }
-        if(!known)return finish("unknown",{reason:complete?"profile_scan_no_match":observed.reason||"profile_read_unconfirmed",
-          stage:"published_profile",scan:observed.scan,pages});
+        if(!known){
+          const beforeTarget=oldest!==null&&oldest>Date.parse(job.latest_publication_at);
+          return finish("unknown",{reason:beforeTarget?"profile_window_not_reached":
+            complete?"profile_scan_no_match":observed.reason||"profile_read_unconfirmed",
+            stage:"published_profile",oldest_seen_ms:oldest,scan:observed.scan,pages});
+        }
       }
     }
     if(!originalLink(known,expected.account))return finish("unknown",{reason:"permalink_unconfirmed"});
@@ -3466,11 +3516,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       // 页面不会经过这里,也就不会被认作扩展的工作页。
       if(tabLedger)await tabLedger.annotate(tab.id,{url:known}).catch(()=>{});
     }
-    const publicPost=await until("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:filedIntentAt});
+    const publicPost=await until("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:filedIntentAt},daily?40:24);
     mark("public_readback",{media_verified:publicPost.media_verified===true,reason:publicPost.reason||null});
     if(publicPost.stop)return finish("access_stop",{...publicPost.stop,permalink:known});
     if(!publicPost.media_verified)return finish("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
-      stage:"public",exception:publicPost.exception,...(daily?{emoji_observation:publicPost.emoji_observation,body_difference:publicPost.body_difference}:{})});
+      stage:"public",exception:publicPost.exception,...(daily?{emoji_observation:publicPost.emoji_observation,body_difference:publicPost.body_difference,
+        image_count:publicPost.image_count,image_loaded:publicPost.image_loaded}:{})});
     if(isOrdered){
       // 发后核验两段式(2026-12-05 CTO 裁定):发前不设门禁,发出后用公开
       // 回读裁决真伪——永久链接数值 ID + 媒体数量 + extended_entities 逐位
@@ -3853,7 +3904,8 @@ async function pollDue(){
   if(!target||!Number.isSafeInteger(target.id))return;
   jobsTrack(target.id);
   execute({id:target.id,permalink:null},null)
-    .catch(()=>{}).finally(()=>jobs.delete(target.id));
+    .catch(error=>{lastPollNote={at:new Date().toISOString(),id:target.id,
+      error:String(error?.message||error).slice(0,160)};}).finally(()=>jobs.delete(target.id));
 }
 const listTransport = YangmaoListTransport.create({engine,pairingToken,stops,inspect,waiting,reloading:()=>reloading,tabLedger});
 const articleTransport = YangmaoArticleTransport.create({engine,version:VERSION,pairingToken,stops,waiting,reloading:()=>reloading});
