@@ -849,12 +849,17 @@ async function main(){
     return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
   });
   const sourcePaths={before:"browser-extension/background-sw-r48.js",after:"browser-extension/background-sw-r49.js"};
+  const beforeSource=fs.readFileSync(path.join(EXT,"background-sw-r48.js"),"utf8");
+  const afterSource=fs.readFileSync(path.join(EXT,"background-sw-r49.js"),"utf8");
+  const xListSource=fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8");
+  const confirmedCloseWiring='if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{';
   const sourceChecks={
-    before_terminal_refusal:!fs.readFileSync(path.join(EXT,"background-sw-r48.js"),"utf8")
-      .includes("durableTerminal:durableTerminal||terminalRefusal"),
-    after_terminal_refusal:fs.readFileSync(path.join(EXT,"background-sw-r49.js"),"utf8").includes("durableTerminal:durableTerminal||terminalRefusal"),
-    before_pending_capture_recovery:true,
-    after_pending_capture_recovery:fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8").includes("pendingCaptureRecovery"),
+    before_no_confirmed_close_failure_release:!beforeSource.includes(confirmedCloseWiring),
+    after_confirmed_close_failure_release:afterSource.includes(confirmedCloseWiring),
+    after_no_broad_terminal_refusal:!afterSource.includes("durableTerminal:durableTerminal||terminalRefusal"),
+    before_no_pending_capture_recovery:!beforeSource.includes("pendingCaptureRecovery"),
+    after_pending_capture_recovery:xListSource.includes("pendingCaptureRecovery"),
+    after_pending_reason_is_evidence_only:xListSource.includes("list_${outcome}_unrecorded_pending_recovery"),
   };
   check("source-level before/after fixes are distinct",Object.values(sourceChecks).every(Boolean),JSON.stringify(sourceChecks));
 
