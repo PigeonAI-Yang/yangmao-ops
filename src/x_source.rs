@@ -348,13 +348,6 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../yangmao-web/docs/operations/sources/x/raw/2026-11-28-list-2082851520417255750-morning-001117-1bffa1c0.json",
         );
-        if !path.exists() {
-            eprintln!(
-                "skip november_28_first_list_boundaries: external fixture not present at {}",
-                path.display()
-            );
-            return Ok(());
-        }
         let text = std::fs::read_to_string(path)?;
         let saved: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
         let posts: BTreeMap<_, _> = saved["posts"]
