@@ -1,7 +1,7 @@
 {
-  "base_css_sha256": "fe06e64a33618bc31794a60d8055a71c5f6fcc36ad8125c7e925e2c850ff0d08",
-  "css_sha256": "fe06e64a33618bc31794a60d8055a71c5f6fcc36ad8125c7e925e2c850ff0d08",
+  "base_css_sha256": "948f6a7e22bfc010b99e8ace564ccc42d3a7c93e11d15bc89f4808892a2d9e32",
+  "css_sha256": "948f6a7e22bfc010b99e8ace564ccc42d3a7c93e11d15bc89f4808892a2d9e32",
   "css_edits": [],
   "css_append": [],
-  "note": "2026-12-12 rebased for creative-plan restore release (CTO msg_158dcdc08437): candidate css index-DO7Cw6ta already absorbs all six release padding appends upstream (verified fragment-in-candidate match), so the release delta is empty. base == final == candidate sha. Prior rule backed up as .bak-20261212."
+  "note": "2026-12-15 rebased for item309 B 阶段发布单统一推导批（v0.1.23）：候选 CSS 已把本批新增的 31 条发布单推导与跨日汇总样式吸收进去，与在产 fe06e64a33618bc3 版逐规则比对为「新增 31 条、丢失 0 条」，既有规则一字未改，因此 release delta 仍为空。base == final == 候选 sha。前一个规则已备份为 .bak-20261215-item309。"
 }
