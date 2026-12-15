@@ -8,7 +8,7 @@
 
 - 330 / task 5524：r49 历史字节恢复不动；新候选按同一 URL、窗口、文档复核，只对同一文档尚未加载完成的情况给 6 秒有界等待，漂移立即停止，第一次移除瞬错后最多再核对一次，实际动手前复查截止。确认回执已落账但关闭未成功时，按任务号保留台账并写明 `short_confirmed_close_unconfirmed`；关闭成功的注销结果可核查。
 - 323 / task 5509：同号 `budget_wait:true,reasons:["article_dispatch_precedes"]` 先按合法等待处理，不再要求 `recorded`/`intent_at`；成功回执才核同 job、`recorded===true` 与合法 `intent_at`。已记录意图后过窗或改稿一律按 `unknown` 保留，不误报 `not_submitted`。
-- 直连 intent 的同一次请求等待上限为 20 秒工程初值，并受 `job.deadline` 钳制；桥接和直连都只把明确业务校验拒绝当未提交，5xx、断连、超时、响应丢失全按不确定零点击处理；不重发申请、不新增确认端点、不做事后查询授权点击。
+- 直连 intent 的同一次请求等待上限为 20 秒工程初值，并受 `job.deadline` 钳制；桥接和直连都只把带明确错误的 403、409 校验拒绝当未提交，5xx、断连、超时、响应丢失全按不确定零点击处理；不重发申请、不新增确认端点、不做事后查询授权点击。
 - 点击闸门改为生产共用函数：最后一次 `view(act)` 前重验时间窗、jobs 条目租约、`finishUsed`、`force_closing`、墓碑，以及同文档账号、正文和媒体状态；任一项不成立不调用 `view(act)`。
 - 取消 claim 前对 `job` 的提前引用和重复 `jobsTrack`；intent 专属截止在拿到 job 后才传入。等待若异单、夹带成功字段、执行被收尾或改稿，一律零点击；点击前最后一次 await 结束后重读真实 jobs 条目、租约、封口和窗口。
 - `confirmedCloseResult` 移至 execute 外层作用域；失败时按同任务归属核过再保留 `short_confirmed_close_unconfirmed`，成功时注销台账，二者都不重复 release。
@@ -17,7 +17,7 @@
 ### 验证
 
 - `checks/verify-closeout-paths.cjs` 22/22：C12 精确两次移除；慢加载与不同文档分列；confirmed 关闭失败保留原因接线断言。
-- `checks/tab-pileup-recovery-20261215.cjs` 50/50：测试改为调用生产共用意图闸门，直接记录 `view(act)` 与 intent 请求；覆盖同号 budget_wait→成功、9 秒成功、过窗、无响应、500、畸形回执、改稿、执行被收尾及复核途中超时；所有未授权路径零 `view(act)`、零重复申请。
+- `checks/tab-pileup-recovery-20261215.cjs` 56/56：测试串联实际提交意图判断和直连请求函数，模拟网络响应，直接记录 `view(act)` 与 intent 请求；覆盖同号 budget_wait→成功、9 秒成功、过窗、无响应、500、畸形回执、改稿、执行被收尾及复核途中超时；所有未授权路径零 `view(act)`、零重复申请。
 - 测试从 manifest 的 `background.service_worker` 读取候选并核对 BUILD_ID，不再硬编码 r49。四项扩展脚本语法检查通过。未运行本地全套、服务端测试、前端构建、打包、发布或部署。
 
 ## [0.1.24] - 2026-12-15

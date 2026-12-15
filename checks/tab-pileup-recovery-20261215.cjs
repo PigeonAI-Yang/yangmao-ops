@@ -826,7 +826,7 @@ async function main(){
   // what the production helper calls; it never computes a synthetic clickCount.
   async function intentGateScenario(name,{replies,expectOutcome,expectIntentCalls,
     composerChanged=false,deadlineMs=30000,closeExecution=false,closeDuringWait=false,
-    jobsEntry=null}){
+    jobsEntry=null,expireDuringCheck=false}){
     const clock=new FakeClock();
     clock.now=Date.parse("2026-12-15T15:00:00Z");
     clock.__deadline=clock.now+deadlineMs;
@@ -850,19 +850,25 @@ async function main(){
     const helperSrc=source.slice(helperStart,helperEnd);
     sandbox.__helperHash="production-helper";
     vm.runInContext(helperSrc+"\n;globalThis.__resolveIntentForAct=resolveIntentForAct;",sandbox,{filename:"intent-gate"});
-    const send=async body=>{
-      observed.intentCalls++;
-      const reply=observed.replies.shift();
-      if(reply&&reply.delayMs){clock.now+=Math.min(reply.delayMs,deadlineMs+1);observed.timeoutMs=20000;}
-      if(clock.now>=clock.__deadline)throw Error("signal timed out");
-      if(!reply||reply.drop)throw Error("signal timed out");
-      if(reply.status&&reply.status>=500)throw Error("intent_response_uncertain:"+reply.status);
-      if(reply.refused)throw Error("refused: business_validation");
-      return structuredClone(reply);
-    };
+    const trackedEntry=liveJobsEntry;
+    Object.assign(sandbox,{ORIGIN:"http://127.0.0.1:8774",BUILD_ID:"test",
+      VERSION:MANIFEST.version,BOOTED_AT:"test",chrome:{runtime:{getURL:()=>""}},
+      pairingToken:async()=>"token",fetch:async(url,init)=>{
+        observed.intentCalls++;
+        const reply=observed.replies.shift();
+        observed.timeoutMs=init.signal.timeoutMs;
+        const delay=reply?.delayMs||0;
+        if(!reply||reply.drop||delay>=observed.timeoutMs)throw Error("signal timed out");
+        clock.now+=delay;
+        const status=reply.status||200;
+        return {ok:status===200,status,json:async()=>structuredClone(reply)};
+      }});
+    const send=vm.runInContext(source.slice(source.indexOf("const INTENT_RESPONSE_TIMEOUT_MS="),
+      source.indexOf("const waiting =",source.indexOf("async function directCall(")))+"\ndirectCall",sandbox);
     const view=async phase=>{
       observed.views.push(phase);
       if(phase==="composer"){
+        if(expireDuringCheck)clock.now=clock.__deadline;
         if(closeDuringWait)liveJobsEntry={...liveJobsEntry,finishUsed:true};
         return {stop:null,ready:!composerChanged,account:"@ymtuanlive",body:"稿",previewSrc:"pic",attachmentCount:1};
       }
@@ -878,15 +884,16 @@ async function main(){
       orderedApproved:[],orderedTileFacts:[],buildOrderedEvidence:sandbox.buildOrderedEvidence,
       windowEnd:clock.now+deadlineMs,checked:sandbox.checked,view,waiting:sandbox.waiting,
       finish:sandbox.finish,job:{id:323,lease:"lease-323",deadline:new Date(clock.now+deadlineMs).toISOString()},
-      trackedEntry:{lease:"lease-323",finishUsed:false,force_closing:false},
+      trackedEntry,
       getJobsEntry:()=>liveJobsEntry,mark:sandbox.mark,
       finishSealed:sandbox.finishSealed,
       resolvedFinishSealed:sandbox.finishSealed});
     const actual=gate.outcome==="act"?"act":String(gate.value.receipt.reason||gate.value.receipt.detail||gate.value.receipt.state);
-    const expectedStatus=expectOutcome.startsWith("intent_response_uncertain")?"intent_response_uncertain":expectOutcome;
-    const actualStatus=actual.startsWith("intent_response_uncertain")?"intent_response_uncertain":actual;
+    const expectedStatus=expectOutcome;
+    const actualStatus=actual;
     const actViews=observed.views.filter(v=>v==="act").length;
     check(name,actualStatus===expectedStatus&&observed.intentCalls===expectIntentCalls&&
+      (!expectIntentCalls||observed.timeoutMs===Math.min(20000,deadlineMs))&&
       actViews===(expectOutcome==="act"?1:0),
       JSON.stringify({actual,expectOutcome,intentCalls:observed.intentCalls,views:observed.views,helperHash:sandbox.__helperHash}));
   }
@@ -903,66 +910,43 @@ async function main(){
     expectOutcome:"intent_answer_malformed",expectIntentCalls:1});
   await intentGateScenario("A execution closed during budget wait never clicks",{
     replies:[{id:323,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
-    closeDuringWait:true,expectOutcome:"execution_closed_before_click",expectIntentCalls:2});
+    closeDuringWait:true,expectOutcome:"execution_closed_during_budget_wait",expectIntentCalls:1});
   await intentGateScenario("A intent reply after 8s but inside 20s allows one act",{
     replies:[{delayMs:9000,id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
     expectOutcome:"act",expectIntentCalls:1});
-  await intentGateScenario("A intent over window deadline stays unknown with zero act",{
+  await intentGateScenario("A already expired job makes no intent request",{
     replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],deadlineMs:0,
     expectOutcome:"window_elapsed_waiting_budget",expectIntentCalls:0});
   await intentGateScenario("A intent no response stays uncertain with zero act",{
     replies:[{drop:true}],expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
+  await intentGateScenario("A explicit rejection is not a timeout",{
+    replies:[{status:409,error:"validation rejected"}],expectOutcome:"intent_refused",expectIntentCalls:1});
+  await intentGateScenario("A request timeout is not an explicit refusal",{
+    replies:[{status:408,error:"request timeout"}],expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
   await intentGateScenario("A intent 500 stays uncertain and never clicks",{
-    replies:[{status:500}],expectOutcome:"intent_response_uncertain:500",expectIntentCalls:1});
+    replies:[{status:500}],expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
   await intentGateScenario("A malformed recorded receipt never clicks",{
     replies:[{id:323}],expectOutcome:"intent_answer_malformed",expectIntentCalls:1});
   await intentGateScenario("A composer changed after intent never clicks",{
     replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],composerChanged:true,
     expectOutcome:"composer_changed_after_intent",expectIntentCalls:1});
-  await intentGateScenario("A closed execution after intent never clicks",{
-    replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],closeExecution:true,
-    expectOutcome:"execution_closed_before_click",expectIntentCalls:1});
+  await intentGateScenario("A closed execution never requests intent",{
+    replies:[],closeExecution:true,expectOutcome:"execution_closed_before_click",expectIntentCalls:0});
+  await intentGateScenario("A wrong lease never requests intent",{
+    replies:[],jobsEntry:{lease:"other-lease"},expectOutcome:"execution_closed_before_click",expectIntentCalls:0});
   await intentGateScenario("A deadline expires during preclick recheck never clicks",{
-    replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
-    jobsEntry:{lease:"other-lease"},expectOutcome:"execution_closed_before_click",expectIntentCalls:1});
+    replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:01Z"}],expireDuringCheck:true,
+    expectOutcome:"window_elapsed_before_click",expectIntentCalls:1});
+  await intentGateScenario("A job replaced during preclick recheck never clicks",{
+    replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:01Z"}],closeDuringWait:true,
+    expectOutcome:"execution_closed_before_click",expectIntentCalls:1});
+  await intentGateScenario("A budget wait missing job id never requests again",{
+    replies:[{budget_wait:true}],expectOutcome:"intent_answer_malformed",expectIntentCalls:1});
+  await intentGateScenario("A direct intent timeout is limited to remaining time",{
+    replies:[{delayMs:6000}],deadlineMs:5000,expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
+  await intentGateScenario("A direct intent timeout never repeats",{
+    replies:[{delayMs:21000}],expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
 
-  // Real directCall with a stubbed fetch: prove the 20s intent timeout and
-  // that a 500 is uncertainty, not a business refusal.
-  {
-    const source=fs.readFileSync(CANDIDATE,"utf8");
-    const constStart=source.indexOf("const INTENT_RESPONSE_TIMEOUT_MS=");
-    const callStart=source.indexOf("async function directCall(",constStart);
-    const callEnd=source.indexOf("\nconst waiting =",callStart);
-    if(constStart<0||callStart<0||callEnd<0)throw Error("directCall extract failed");
-    for(const scenario of [{name:"timeout",status:200,delayMs:30000,expect:"signal timed out",timeout:20000},
-                           {name:"500",status:500,delayMs:0,expect:"intent_response_uncertain:500",timeout:20000}]){
-      const observed={timeout:null,calls:0};
-      const fakeFetch=async(url,init)=>{
-        observed.calls++;
-        observed.timeout=init.signal&&init.signal.timeoutMs;
-        if(scenario.delayMs>=observed.timeout)throw Error("signal timed out");
-        return {ok:scenario.status>=200&&scenario.status<300,status:scenario.status,
-          json:async()=>({error:"server write deadline"})};
-      };
-      const AbortSignalStub=function(){};AbortSignalStub.timeout=ms=>({timeoutMs:ms});
-      const sandbox={console,Date,URL,URLSearchParams,AbortController,AbortSignal:AbortSignalStub,
-        structuredClone,TextEncoder,TextDecoder,fetch:fakeFetch,ORIGIN:"http://127.0.0.1:8774",
-        BUILD_ID:"test",VERSION:MANIFEST.version,BOOTED_AT:"test",
-        chrome:{runtime:{getURL:()=>""}},pairingToken:async()=>"token"};
-      sandbox.globalThis=sandbox;vm.createContext(sandbox);
-      vm.runInContext(source.slice(constStart,constStart+"const INTENT_RESPONSE_TIMEOUT_MS=20000;".length)+
-        source.slice(callStart,callEnd)+"\n;globalThis.__directCall=directCall;",sandbox,{filename:"directCall-real"});
-      let error=null;
-      try{await sandbox.__directCall({action:"intent",id:323,lease:"lease-323"},{windowEnd:Date.now()+30000});}
-      catch(e){error=String(e.message||e);}
-      check("A real directCall "+scenario.name+" uses 20s and stays uncertain",
-        observed.calls===1&&observed.timeout===scenario.timeout&&error===scenario.expect,
-        JSON.stringify({scenario,error,observed}));
-    }
-  }
-
-  // Execute entry regression for the TDZ bug: claim before job exists must not
-  // touch job, and a null claim returns without any further writes.
   {
     const source=fs.readFileSync(CANDIDATE,"utf8");
     const fnStart=source.indexOf("async function execute(");
@@ -991,13 +975,13 @@ async function main(){
 
     // Drive the real try-to-finally scope of execute. The harness supplies
     // only external dependencies after job/account/prepared state exist.
-    const fnStart2=fnStart, fnEnd2=fnEnd;
+    const resultDecl=executeSrc.match(/let confirmedCloseResult=null;/)[0];
     const bodyStart=executeSrc.indexOf("    const booked=await finish(\"confirmed\",publicPost);");
     const bodyEnd=executeSrc.indexOf("  }catch(error){",bodyStart);
     const finallyStart=executeSrc.indexOf("  }finally{",bodyEnd);
     const finallyEnd=executeSrc.lastIndexOf("}");
     if(bodyStart<0||bodyEnd<0||finallyStart<0||finallyEnd<0)throw Error("confirmed/finally extract failed");
-    for(const closeOk of [true,false]){
+    for(const [closeOk,mine] of [[true,true],[false,true],[false,false]]){
       const ledgerCalls=[];
       const harness={console,Date,JSON,Math,Object,String,Number,Boolean,Array,Error,RegExp,Promise,Map,Set,
         daily:false,reuse:false,job:{id:330,lease:"lease-330"},publicPost:{state:"confirmed"},
@@ -1012,9 +996,9 @@ async function main(){
           unregister:async(...a)=>{ledgerCalls.push(["unregister",...a]);if(!closeOk)throw Error("should not unregister");},
           release:async(...a)=>ledgerCalls.push(["release",...a]),
           retain:async(...a)=>ledgerCalls.push(["retain",...a]),
-          verifyMine:async()=>({mine:true,entry:{lane:"short",key:"330"},tab:{id:55,url:known,windowId:7,pinned:false,incognito:false}})}};
+          verifyMine:async()=>({mine,entry:{lane:"short",key:"330"},tab:{id:55,url:harness.known,windowId:7,pinned:false,incognito:false}})}};
       harness.globalThis=harness;vm.createContext(harness);
-      const scoped="async function confirmedFinally(){try{"+executeSrc.slice(bodyStart,bodyEnd)+
+      const scoped="async function confirmedFinally(){"+resultDecl+"try{"+executeSrc.slice(bodyStart,bodyEnd)+
         "return booked;"+executeSrc.slice(finallyStart,finallyEnd)+"}\n;globalThis.__confirmedFinally=confirmedFinally;";
       vm.runInContext(scoped,harness,{filename:"confirmed-finally"});
       let err=null,out=null;
@@ -1022,9 +1006,9 @@ async function main(){
       const retained=ledgerCalls.some(c=>c[0]==="retain"&&c[1]===55&&c[2]==="short_confirmed_close_unconfirmed");
       const released=ledgerCalls.filter(c=>c[0]==="release").length;
       const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55);
-      check("A confirmed finally close="+(closeOk?"success":"failure")+" has no scope error and truthful ledger",
+      check("A confirmed finally close="+(closeOk?"success":"failure")+" mine="+mine+" has no scope error and truthful ledger",
         !err&&out&&out.id===330&&released===1&&
-        (closeOk?(unregistered&&!retained):(!unregistered&&retained)),
+        (closeOk?(unregistered&&!retained):(!unregistered&&retained===mine)),
         JSON.stringify({closeOk,err,out,ledgerCalls}));
     }
   }
