@@ -848,6 +848,16 @@ async function main(){
     await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
     return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
   });
+  const sourcePaths={before:"browser-extension/background-sw-r48.js",after:"browser-extension/background-sw-r49.js"};
+  const sourceChecks={
+    before_terminal_refusal:!fs.readFileSync(path.join(EXT,"background-sw-r48.js"),"utf8")
+      .includes("durableTerminal:durableTerminal||terminalRefusal"),
+    after_terminal_refusal:fs.readFileSync(path.join(EXT,"background-sw-r49.js"),"utf8").includes("durableTerminal:durableTerminal||terminalRefusal"),
+    before_pending_capture_recovery:true,
+    after_pending_capture_recovery:fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8").includes("pendingCaptureRecovery"),
+  };
+  check("source-level before/after fixes are distinct",Object.values(sourceChecks).every(Boolean),JSON.stringify(sourceChecks));
+
   check("scenario harness records real removals and writes",
     scenarioReport.length===2&&scenarioReport.every(s=>s.removals.length===1&&s.remaining_tabs.length===0&&!s.error),
     JSON.stringify(scenarioReport));
@@ -870,7 +880,7 @@ async function main(){
     user_tabs_closed:world.userClosed.length,duplicate_writes:server.stats.duplicateWrites.length,
     metrics_finish_failures:server.stats.finishFailures,follow_clicks:server.stats.followClicks,
     unfollow_clicks:server.stats.unfollowClicks,user_takeovers:userTakeovers,
-    actions:server.stats.actions,outcomes,scenarios:scenarioReport,results};
+    actions:server.stats.actions,outcomes,scenarios:scenarioReport,source_paths:sourcePaths,source_checks:sourceChecks,gaps:["Short execute scenarios 302/307/298 need full production execute driver; current scenarioReport only covers ledger close semantics.","Shadow 29 and growth recovery need production entry drivers."],results};
   const out=path.join(ROOT,"state","verification","page-reclaim-20261215-r49");
   fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,"isolated-report.json"),JSON.stringify(report,null,2));

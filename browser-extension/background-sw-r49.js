@@ -2403,6 +2403,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   // 收尾是否回收 unknown 留尸标签的唯一事实依据——落库成功的证据在
   // 数据库里,标签不再是孤本(12-13 留尸废除,CTO 评审裁)。
   let durableTerminal=false;
+  // A terminal refusal is still durable evidence: the server answered that
+  // this attempt already reached a terminal state (including a sibling
+  // read_scan_verify confirmation). The local finish receipt may be discarded
+  // because it cannot overwrite that terminal state, but the browser page is
+  // no longer the only copy of the evidence.
+  let terminalRefusal=false;
   let publicDocument=null, dailyProfileDocument=null, dailyOwnTab=false, dailyFinish=null, dailyTerminal=false;
   let capture=null;
   // closeoutAccount(12-13 三次评审修复):收尾关闭要传给页内核验的
@@ -2491,7 +2497,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 原结账、看门狗结案或人工核销,重复 finish 不可能改变账本。抛给
         // 上层只会在 chrome://extensions 累积无害噪音条目,还会让看门狗
         // 每拍重试同一具尸体。按已丢弃吞掉,语义与僵尸单发令牌一致。
-        if(/已有终态/.test(String(error?.message||"")))return {discarded:true,terminal_refusal:true};
+        if(/已有终态/.test(String(error?.message||""))){
+          terminalRefusal=true;
+          return {discarded:true,terminal_refusal:true};
+        }
         throw error;
       });
     finishPromise=booking;
@@ -3578,7 +3587,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           // 作用域根本看不到它,ReferenceError 确定性打死已落库 unknown
           // 与未提交两条收尾路,关页函数从未执行。账号由 execute 顶层
           // 局部变量供应,缺失时 null 保守处理(profile 宽松面自动失效)。
-          await closeoutShortTab(tabLedger,tab,job,{intent,durableTerminal,outcomeState,
+          await closeoutShortTab(tabLedger,tab,job,{intent,durableTerminal:durableTerminal||terminalRefusal,outcomeState,
             possibleDraftEdit,account:closeoutAccount}).catch(()=>{});
         }else await tabLedger.release(tab.id).catch(()=>{});
       }
