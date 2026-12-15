@@ -610,6 +610,28 @@ async function main(){
   await sandbox.finishFollowTab(h,true,"server_reply_unknown");
   check("blank page timeout before navigation reclaimed",world.tabs.size===before&&!world.tabs.has(h.binding.tab_id));
 
+  // A second lane takes the foreground and returns it after the original activation expired.
+  for(const manualReturn of [false,true]){
+    const {world:w,clock:c,sandbox:s}=isolated();
+    const first=await s.openFollowTab("2026-12-16:5854",1,"https://x.com/first","x-follow");
+    await s.navigateFollowTab(first,4800);
+    const second=await s.openFollowTab("2026-12-15:5753",1,"https://x.com/second","x-unfollow");
+    await s.navigateFollowTab(second,4800);
+    c.now+=16000;
+    const a=first.binding.tab_id,b=second.binding.tab_id;
+    const switched=second.binding.foreground_tab_id===a&&w.tabs.get(b).active;
+    await s.finishFollowTab(second,true,"confirmed");
+    const restored=w.tabs.get(a)?.active;
+    if(manualReturn){
+      const other=await w.chrome.tabs.create({windowId:1,url:"https://x.com/home",active:true});
+      w.activateTab(a);
+    }
+    const out=await s.finishFollowTab(first,true,"confirmed");
+    check(manualReturn?"operator reselect after automatic restore stays open":"follow and unfollow both close after automatic restore",
+      switched&&restored&&!w.tabs.has(b)&&w.tabs.has(a)===manualReturn&&out.status===(manualReturn?"released":"closed"),
+      JSON.stringify({switched,restored,first:out.status,remaining:w.tabs.has(a)}));
+  }
+
   // Targeted: manual activation is never closed by automatic cleanup.
   const manual=await sandbox.openFollowTab("2026-12-15:49945",1,"https://x.com/manualcase","x-follow");
   const manualId=manual.binding.tab_id;
