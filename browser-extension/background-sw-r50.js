@@ -270,7 +270,7 @@ async function directCall(body,options={}){
   }
   if(!r.ok){
     const reason=typeof result?.error==="string"&&result.error?result.error:"工作台请求未完成";
-    if(body?.action==="intent"&&r.status>=400&&r.status<500)throw Error("refused: "+reason.slice(0,180));
+    if(body?.action==="intent"&&[403,409].includes(r.status)&&typeof result?.error==="string"&&result.error.trim())throw Error("refused: "+reason.slice(0,180));
     if(body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);
     throw Error("refused: "+reason);
   }
@@ -1361,6 +1361,8 @@ async function inspect(phase, expected) {
        expected.media?proof.imageSent&&proof.uploadedSha===expected.media.sha&&imageShape:attachments.length===0&&(!fullPage||!draftContaminated()))&&button&&
      !button.disabled&&button.getAttribute("aria-disabled")!=="true"&&(!fullPage||reachable(button));
   if(phase==="act"){
+    if(!Number.isFinite(expected.windowEnd)||Date.now()>=expected.windowEnd)
+      return {reason:"window_elapsed_before_click"};
     // 有图稿核对预览未在提交意图后改变;纯文字稿没有预览可核,以 ready 的
     // 零附件与正文一致为准。有序多图按位置对比提交意图那一刻的快照——
     // 节点键与渲染源逐位一致(blob 内容不可变,键不变即字节不变;pbs 源
@@ -2238,14 +2240,14 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
       if(Date.now()>=settleUntil)return false;
       await waiting(500);
     }
-    if(!ready)return false;
+    if(!ready||Date.now()>=settleUntil)return false;
     if(await gone())return true;
-    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
+    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null))||Date.now()>=settleUntil)return false;
     try{await chrome.tabs.remove(tabId);return true;}
     catch(error){
       // 第一次移除瞬错后只允许再核对一次；动手前重新查同文档、归属与窗口。
       if(await gone())return true;
-      if(Date.now()>=settleUntil||!await retryMine()||!await sameDocument())return false;
+      if(Date.now()>=settleUntil||!await sameDocument()||!await retryMine()||Date.now()>=settleUntil)return false;
       try{await chrome.tabs.remove(tabId);return true;}
       catch{return false;}
     }
@@ -2453,8 +2455,15 @@ async function closeoutShortTab(ledger,tab,job,state){
 async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evidence,
   orderedApproved,orderedTileFacts,buildOrderedEvidence,windowEnd,checked,view,waiting,
   finish,job,trackedEntry,finishSealed,getJobsEntry=()=>trackedEntry}){
+  const active=()=>{
+    const current=getJobsEntry();
+    return current && current===trackedEntry && current.lease===job.lease &&
+      !current.finishUsed && !current.force_closing && !finishSealed.has(job.id);
+  };
   let sent=null;
   for(;;){
+    if(!active())return {outcome:"finish",value:await finish("unknown",
+      {reason:"execution_closed_before_click",stage:"submit_intent"})};
     if(checked())return {outcome:"finish",value:await finish("access_stop",checked())};
     if(windowEnd!==null&&Date.now()>=windowEnd)
       return {outcome:"finish",value:await finish("not_submitted",
@@ -2463,7 +2472,7 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
     try{
       response=await send({action:"intent",...core,account:ready.account,account_binding:ready.accountBinding,
         body:ready.body,media_sha256:media?media.sha:null,tab_id:ready.tab_id,
-        document_id:ready.document_id,attachment_evidence:evidence});
+        document_id:ready.document_id,attachment_evidence:evidence},{windowEnd});
     }catch(error){
       const text=String(error?.message||error);
       if(text.startsWith("refused: "))
@@ -2476,30 +2485,28 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
     // recorded/intent_at 的畸形等待都按不确定处理，不能继续申请。
     if(response&&response.budget_wait===true){
       // 等待回执必须与本单同 id，且不能夹带 recorded/intent_at 成功字段。
-      if((response.id!==undefined&&response.id!==job.id)||
+      if(response.id!==job.id||
          response.recorded!==undefined||response.intent_at!==undefined)
         return {outcome:"finish",value:await finish("unknown",
           {reason:"intent_answer_malformed",stage:"submit_intent"})};
-      if(trackedEntry&&(trackedEntry.finishUsed||trackedEntry.force_closing||
-        finishSealed.has(job.id)))
+      if(!active())
         return {outcome:"finish",value:await finish("unknown",
           {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
       const still=await view("composer");
       if(still.stop)return {outcome:"finish",value:await finish("access_stop",still.stop)};
-      if(trackedEntry&&(trackedEntry.finishUsed||trackedEntry.force_closing||
-        finishSealed.has(job.id)))
+      if(!active())
         return {outcome:"finish",value:await finish("unknown",
           {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
-      if(!still.ready)return {outcome:"finish",value:await finish("unknown",
+      if(!still.ready)return {outcome:"finish",value:await finish("not_submitted",
         {reason:"composer_changed_during_budget_wait",stage:"submit_intent"})};
       // 多图在每次等待后重采瓷砖证据；单图/纯文沿用原 composer 复核。
       if(isOrdered){
         if(!Array.isArray(still.orderedTiles)||
            still.orderedTiles.length!==orderedApproved.length||
            !still.orderedTiles.every(t=>t.loaded)||still.uploadError)
-          return {outcome:"finish",value:await finish("unknown",
+          return {outcome:"finish",value:await finish("not_submitted",
             {reason:"ordered_tiles_changed_during_budget_wait",stage:"submit_intent"})};
-        orderedTileFacts=still.orderedTiles;
+        orderedTileFacts.splice(0,orderedTileFacts.length,...still.orderedTiles);
         evidence=buildOrderedEvidence();
       }
       await waiting(4000);
@@ -2515,12 +2522,8 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
   if(windowEnd!==null&&Date.now()>=windowEnd)
     return {outcome:"finish",value:await finish("unknown",
       {reason:"window_elapsed_after_intent",stage:"act",deadline:job.deadline,intent_at:sent.intent_at})};
-  // 最后一次 await 结束后从真实 jobs 表重读条目，不能用等待前的快照授权点击。
-  const execution=getJobsEntry();
-  if(finishSealed.has(job.id)||execution?.finishUsed||execution?.force_closing||
-     (execution&&execution.lease!==null&&execution.lease!==job.lease))
-    return {outcome:"finish",value:await finish("unknown",
-      {reason:"execution_closed_before_click",stage:"act",intent_at:sent.intent_at})};
+  if(!active())return {outcome:"finish",value:await finish("unknown",
+    {reason:"execution_closed_before_click",stage:"act",intent_at:sent.intent_at})};
   const fresh=await view("composer");
   if(fresh.stop)return {outcome:"finish",value:await finish("access_stop",fresh.stop)};
   const mediaChanged=Boolean(media)!==Boolean(fresh.previewSrc)||
@@ -2535,11 +2538,13 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
     return {outcome:"finish",value:await finish("unknown",
       {reason:"window_elapsed_before_click",stage:"act",deadline:job.deadline,intent_at:sent.intent_at})};
   const orderedSnapshot=isOrdered&&orderedTileFacts?orderedTileFacts.map(fact=>({key:fact.key,src:fact.src})):null;
-  const click=await view("act",{...expected,previewSrc:ready.previewSrc,orderedSnapshot});
+  if(!active())return {outcome:"finish",value:await finish("unknown",
+    {reason:"execution_closed_before_click",stage:"act",intent_at:sent.intent_at})};
+  const click=await view("act",{...expected,previewSrc:ready.previewSrc,orderedSnapshot,windowEnd});
   if(click.stop)return {outcome:"finish",value:await finish("access_stop",click.stop)};
   if(!click.clicked)return {outcome:"finish",value:await finish("unknown",
     {reason:click.reason||"click_unconfirmed",stage:"act",exception:click.exception})};
-  return {outcome:"act",intent:sent,click};
+  return {outcome:"act",intent:sent};
 }
 
 async function execute(message,workbench,pairedReadback=false,daily=null){
@@ -2553,7 +2558,6 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   // 四个外层调用者已经 track；这里只补直接调用路径缺失的租约绑定。
   const trackedEntry=jobs.get(job.id);
   if(trackedEntry&&!trackedEntry.lease)trackedEntry.lease=job.lease;
-  const directSend=body=>directCall(body,{windowEnd:Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null});
   if(daily&&(job.purpose!=="reconcile"||!Number.isFinite(Date.parse(job.intent_at))||
      !Number.isFinite(Date.parse(job.readback_deadline))||Date.now()>=Date.parse(job.readback_deadline)))
     return {error:"每日只读回采命令不符"};
@@ -2816,6 +2820,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         const target=fixed?{tabId:tab.id,documentIds:[fixed]}:{tabId:tab.id,frameIds:[0]};
         let entry;
         try{
+          if(phase==="act"&&(!trackedEntry||jobs.get(job.id)!==trackedEntry||
+             trackedEntry.lease!==job.lease||trackedEntry.finishUsed||trackedEntry.force_closing||
+             finishSealed.has(job.id)))return {reason:"execution_closed_before_click"};
           const injected=await runInjection(
             chrome.scripting.executeScript({target,func:inspect,args:[phase,input]}),phase);
           [entry]=injected;
@@ -3200,20 +3207,16 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       // 有装版记录无意图,过窗由业务时钟结算,不在浏览器重建定时队列。
       // 409 拒绝是服务端已读请求后的决定,事务在写入前被拦,意图确定未落盘,
       // 如实按 not_submitted 交回;网络层异常无法排除响应丢失,沿用 unknown。
-      let sent=null;
-       const windowEnd=Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null;
-       const gate=await resolveIntentForAct({send,core,expected,
-         ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id},
-         media,isOrdered,evidence,orderedApproved,orderedTileFacts,buildOrderedEvidence,
-         windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,
-         getJobsEntry:()=>jobs.get(job.id),mark});
-       if(gate.outcome==="finish")return gate.value;
-       sent=gate.intent;
-       filedIntentAt=sent.intent_at;
-      const orderedSnapshot=isOrdered&&orderedTileFacts?orderedTileFacts.map(fact=>({key:fact.key,src:fact.src})):null;
-      const click=gate.click;
-      if(click.stop)return finish("access_stop",click.stop);
-      if(!click.clicked)return finish("unknown",{reason:click.reason||"click_unconfirmed",stage:"act",exception:click.exception});
+      const windowEnd=Date.parse(job.deadline);
+      if(!Number.isFinite(windowEnd))return finish("not_submitted",{reason:"invalid_deadline",stage:"submit_intent"});
+      const gate=await resolveIntentForAct({send,core,expected,
+        ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id},
+        media,isOrdered,evidence,orderedApproved,orderedTileFacts,buildOrderedEvidence,
+        windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,
+        getJobsEntry:()=>jobs.get(job.id)});
+      if(gate.outcome==="finish")return gate.value;
+      const sent=gate.intent;
+      filedIntentAt=sent.intent_at;
       const hinted=await until("hint",x=>originalLink(x.permalink,expected.account),expected,16);
       if(hinted.stop)return finish("access_stop",hinted.stop);
       known=hinted.permalink;
@@ -3701,13 +3704,14 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           // 局部变量供应,缺失时 null 保守处理(profile 宽松面自动失效)。
           await closeoutShortTab(tabLedger,tab,job,{intent,durableTerminal,outcomeState,
             possibleDraftEdit,account:closeoutAccount}).catch(()=>{});
-        }else if(confirmedCloseResult){
+        }else{
           await tabLedger.release(tab.id).catch(()=>{});
-        }else if(tabLedger&&confirmedCloseResult!==true&&await tabLedger.verifyMine(tab.id,{expectedLane:"short",expectedKey:String(job.id)}).catch(()=>({mine:false}))){
-          await tabLedger.release(tab.id).catch(()=>{});
-          await tabLedger.retain(tab.id,"short_confirmed_close_unconfirmed","evidence",
-            {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
-        }else await tabLedger.release(tab.id).catch(()=>{});
+          if(confirmedCloseResult===false){
+            const owner=await tabLedger.verifyMine(tab.id).catch(()=>null);
+            if(owner?.mine===true)await tabLedger.retain(tab.id,"short_confirmed_close_unconfirmed","evidence",
+              {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+          }
+        }
       }
     }
   }
