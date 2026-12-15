@@ -84,8 +84,8 @@
             return !created.focused&&!focused.has(created.id)&&!now?.focused&&
               current.length===1&&current[0].id===tabId;
           }});
-        if(result?.closed && tabLedger.closeManagedWindowIfIdle)
-          await tabLedger.closeManagedWindowIfIdle(created.id,{...owner,tabId,mayClose:()=>!created.focused&&!focused.has(created.id)}).catch(()=>null);
+        if(result?.closed && tabLedger.waitForManagedWindowIdle)
+          await tabLedger.waitForManagedWindowIdle(created.id,{...owner,tabId,mayClose:()=>!created.focused&&!focused.has(created.id)}).catch(()=>null);
         return result;
       }
       async function noteFinishFailure(error){

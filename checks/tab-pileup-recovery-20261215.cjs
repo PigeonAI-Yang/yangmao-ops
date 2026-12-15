@@ -774,28 +774,27 @@ async function main(){
   check("drifted non-temporary page is never closed",
     driftResult.closed===false&&driftEnv.world.tabs.has(driftTab.id),JSON.stringify(driftResult));
 
-  // Dedicated windows are reclaimed only when their last owned page is gone.
+  // Window/idle verification is exercised against actual ledger closeOwned calls.
   const windowEnv=isolated();
   const win=await windowEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
   const ownedPage=await windowEnv.world.chrome.tabs.create({windowId:win.id,active:true,url:"https://x.com/ymtuanlive/status/9000000000000000"});
   await windowEnv.sandbox.YangmaoTabLedger.open(ownedPage.id,{lane:"x-post-metrics",key:"window-r49",
     url:ownedPage.url,windowId:win.id,retention:"in_progress",managed:"tabfix-r49"});
-  const busyWindow=await windowEnv.sandbox.YangmaoTabLedger.closeManagedWindowIfIdle(win.id,
+  const busyWindow=await windowEnv.sandbox.YangmaoTabLedger.waitForManagedWindowIdle(win.id,
     {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id});
-  check("occupied dedicated window is preserved",busyWindow.closed===false&&windowEnv.world.windows.has(win.id),
+  check("window remains in use while its managed tab is present",busyWindow.idle===false&&windowEnv.world.windows.has(win.id),
     JSON.stringify(busyWindow));
-  await windowEnv.world.chrome.tabs.remove(ownedPage.id);
-  const idleWindow=await windowEnv.sandbox.YangmaoTabLedger.closeManagedWindowIfIdle(win.id,
-    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id,mayClose:()=>true,allowStaleAnchor:true});
-  check("idle dedicated window is reclaimed after its last managed page",idleWindow.closed===true&&
-    !windowEnv.world.windows.has(win.id),JSON.stringify(idleWindow));
+  const idleWindow=await windowEnv.sandbox.YangmaoTabLedger.waitForManagedWindowIdle(win.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id,mayClose:()=>true});
+  check("in-use dedicated window is never reported idle",idleWindow.idle===false&&
+    windowEnv.world.windows.has(win.id)&&windowEnv.world.tabs.has(ownedPage.id),JSON.stringify(idleWindow));
 
   const manualWindowEnv=isolated();
   const manualWin=await manualWindowEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
   const manualPage=await manualWindowEnv.world.chrome.tabs.create({windowId:manualWin.id,active:true,url:"https://x.com/home"});
-  const preservedWindow=await manualWindowEnv.sandbox.YangmaoTabLedger.closeManagedWindowIfIdle(manualWin.id,
+  const preservedWindow=await manualWindowEnv.sandbox.YangmaoTabLedger.waitForManagedWindowIdle(manualWin.id,
     {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:99999});
-  check("unattributed manual page blocks whole-window close",preservedWindow.closed===false&&
+  check("unattributed manual page blocks whole-window close",preservedWindow.idle===false&&
     manualWindowEnv.world.windows.has(manualWin.id)&&manualWindowEnv.world.tabs.has(manualPage.id),
     JSON.stringify(preservedWindow));
 

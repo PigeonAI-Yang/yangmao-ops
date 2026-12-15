@@ -1141,13 +1141,23 @@ async function growthCleanup(job,save,key) {
     const removed=await chrome.tabs.remove(read.tab).then(()=>true,()=>false);
     if(removed){releaseGrowthOpening(job,read);read.cleanup="closed";await save();}
   }
-  if(growthReaders(job).every(read=>!read.owned||!read.tab||read.cleanup)){
-    for(const read of growthReaders(job))if(read.tab)stops.delete(read.tab);
-    if((job.readerWindow&&job.windowRequested&&!job.root?.tab)||
-       growthReaders(job).some(read=>read.cleanup==="ownership_unconfirmed")){
-      job.cleanupDone=true;await save();
-    } else await chrome.storage.session.remove(key);
+  if(!growthReaders(job).every(read=>!read.owned||!read.tab||read.cleanup))return;
+  for(const read of growthReaders(job))if(read.tab)stops.delete(read.tab);
+  const windowId=job.windowId;
+  if(Number.isSafeInteger(windowId)){
+    let retry=0;
+    while(retry++<3){
+      const win=await chrome.windows.get(windowId).catch(()=>null);
+      if(!win)break;
+      const tabs=await chrome.tabs.query({windowId}).catch(()=>null);
+      if(!tabs||tabs.length)break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
   }
+  if((job.readerWindow&&job.windowRequested&&!job.root?.tab)||
+     growthReaders(job).some(read=>read.cleanup==="ownership_unconfirmed")){
+    job.cleanupDone=true;await save();
+  } else await chrome.storage.session.remove(key);
 }
 
 async function chromeGrowthCommand(message,sender) {

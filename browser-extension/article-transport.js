@@ -827,8 +827,8 @@
         }
         if(closedOwnTab && ownsWindow && win && Number.isSafeInteger(win.id)){
           const ledger=globalThis.YangmaoTabLedger;
-          if(ledger?.closeManagedWindowIfIdle)
-            await ledger.closeManagedWindowIfIdle(win.id,{tabId,expectedUrl:packet.editor}).catch(()=>null);
+          if(ledger?.waitForManagedWindowIdle)
+            await ledger.waitForManagedWindowIdle(win.id,{tabId,expectedUrl:packet.editor}).catch(()=>null);
         }
         if (tabId !== null) stops.delete(tabId);
       }
