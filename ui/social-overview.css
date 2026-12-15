@@ -833,3 +833,11 @@
 .sov-footnote {
   flex: none;
 }
+
+.openwork-copy small.openwork-next {
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+  color: var(--ink);
+  line-height: 1.4;
+}

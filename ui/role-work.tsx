@@ -23,8 +23,38 @@ export type Task={
   state:string;result:string|null;artifact:string|null;events:{action:string;actor:string;at:string}[];
   relationship?:Relationship;
   related_draft?:{fact:string;channel:string;revision:number;source_task?:number;sequence?:number};
+  /* 发布单的服务端统一推导（item 309 B 阶段）：同一观测时刻、真实业务规则算出的
+     实际结果、下一步、归属、关键时刻与证据。原 state/next_action 等旧字段照旧保留，
+     前端只读展示这份推导，不自行改判。 */
+  publication?:Publication;
   packages:{sequence:number;fact:string;channel:string;revision:number;result:string;artifact:string|null;
     received_by:string|null;received_at:string|null;current:boolean;review:string|null;media_ids:string[]}[];
+};
+export type PublicationAttempt={
+  job_id:number|null;revision:number;attempt:number;current:boolean;status:string;actual_result:string;
+  detail:string|null;reason:string|null;blocked_reason:string|null;execution_source:string;
+  superseded_by_revision:number|null;permalink:string|null;
+  times:{granted_at:string|null;due_at:string|null;deadline_at:string|null;claimed_at:string|null;
+    intent_at:string|null;published_at:string|null;confirmed_at:string|null};
+  times_beijing:{granted_at:string|null;due_at:string|null;deadline_at:string|null;claimed_at:string|null;
+    intent_at:string|null;published_at:string|null;confirmed_at:string|null};
+};
+export type Publication={
+  schema:string;observed_at:string;observed_at_beijing:string;
+  group:string;group_label:string;status:string;actual_result:string;detail:string|null;
+  next_action:string;next_step:string;owner:string|null;owner_role:string|null;blocked_reason:string|null;
+  scope:string;draft:{fact:string|null;channel:string;channel_label:string;revision:number;review:string|null}|null;
+  times:{granted_at:string|null;due_at:string|null;deadline_at:string|null;claimed_at:string|null;
+    intent_at:string|null;published_at:string|null;confirmed_at:string|null};
+  times_beijing:{granted_at:string|null;due_at:string|null;deadline_at:string|null;claimed_at:string|null;
+    intent_at:string|null;published_at:string|null;confirmed_at:string|null};
+  permalink:string|null;reason:string|null;
+  work_order:{state:string;assignee:string;recipient:string;handoff:string;handoff_label:string;
+    handoff_owner:string|null;preserved_legacy_state:boolean};
+  pending_handoff:boolean;pending_handoff_label:string;pending_handoff_owner:string|null;
+  execution_count:number;attempts:PublicationAttempt[];
+  conflicts:{code:string;message:string;evidence:unknown}[];
+  evidence:{kind:string;detail:unknown}[];
 };
 type RelationshipRound={kind:string;state:string;due:string;checked_at:string;reason?:string;assigned:{task:number}[];skipped:{target:string}[]};
 type Data={tasks:Task[];relationship_rounds?:RelationshipRound[]};
@@ -55,6 +85,84 @@ const repairPending=(pending:string|null)=>{
   return `${pending} 结果待核`;
 };
 const shortSha=(value?:string)=>value?`${value.slice(0,10)}…`:"未记录";
+
+/* ---------- 发布单统一推导（item 309 B 阶段）----------
+ * 服务端在同一观测时刻按真实业务规则算出实际结果、下一步、归属、关键时刻、
+ * 证据与原帖链接。这里只读展示，不在前端另立一套判断，也不改写原工单状态。 */
+const pubGroupTone:Record<string,string>={
+  actionable:"pbadge--bad",
+  needs_review:"pbadge--wait",
+  waiting_external:"pbadge--info",
+  no_action:"pbadge--good",
+};
+const pubStatusText:Record<string,string>={
+  not_due:"未到期",
+  waiting_claim:"到期，等待领取",
+  in_flight:"已领取，执行中",
+  intent_pending:"已有提交意图，结果待核实",
+  not_submitted:"明确未提交",
+  cancelled:"已取消",
+  superseded:"已被新版替代",
+  confirmed:"已确认发布",
+  conflict:"证据冲突，待核对",
+  unknown:"状态未知，待核对",
+  no_due:"无到期记录",
+  delivery_pending:"交付包已交未收",
+  authorized_unqueued:"已放行，尚未入队",
+  not_scheduled:"未找到执行关联",
+};
+const pubTimeRows:(p:Publication)=>[string,string|null,string|null][]=[
+  ["排期到期",p.times_beijing.due_at,p.times.due_at],
+  ["截止",p.times_beijing.deadline_at,p.times.deadline_at],
+  ["领取",p.times_beijing.claimed_at,p.times.claimed_at],
+  ["提交意图",p.times_beijing.intent_at,p.times.intent_at],
+  ["平台发布",p.times_beijing.published_at,p.times.published_at],
+  ["确认",p.times_beijing.confirmed_at,p.times.confirmed_at],
+];
+
+function PublicationView({p}:{p:Publication}){
+  const attempts=p.attempts.filter(a=>a.status!=="superseded");
+  const superseded=p.attempts.filter(a=>a.status==="superseded");
+  return <div className="pub-result">
+    <p className="pub-result-head">
+      <span className={`pbadge ${pubGroupTone[p.group]||""}`}>{p.group_label}</span>
+      <strong>{pubStatusText[p.status]||p.actual_result}</strong>
+      {p.owner&&<span className="dim">归属 {p.owner}{p.owner_role?`（${p.owner_role}）`:""}</span>}
+    </p>
+    {p.detail&&<p>{p.detail}</p>}
+    <p className="pub-next">{p.next_step}</p>
+    {p.blocked_reason&&<p className="dim">阻塞原因：{p.blocked_reason}</p>}
+    {p.draft&&<p className="dim">稿版：{p.draft.fact} · {p.draft.channel_label} 第 {p.draft.revision} 版
+      {p.draft.review?` · ${p.draft.review==="approved"?"已审定":"已退回"}`:""}</p>}
+    {p.pending_handoff&&<p className="dim">实际待交接：{p.pending_handoff_label}
+      {p.pending_handoff_owner?`（${p.pending_handoff_owner}）`:""}</p>}
+    <dl className="pub-times">
+      {pubTimeRows(p).filter(([,b])=>b).map(([label,bj,raw])=>
+        <div key={label}><dt>{label}</dt><dd title={raw||undefined}>{bj}</dd></div>)}
+    </dl>
+    {p.permalink&&<p><a href={p.permalink} target="_blank" rel="noreferrer">打开原帖 ↗</a></p>}
+    {attempts.length>0&&<details className="pub-attempts">
+      <summary>执行记录（{p.execution_count} 次尝试）</summary>
+      <ol>{attempts.map(a=><li key={`${a.job_id}-${a.attempt}-${a.revision}`}>
+        第 {a.attempt} 次 · r{a.revision} · {a.actual_result}
+        {a.job_id?` · job ${a.job_id}`:""}
+        {a.blocked_reason?` · ${a.blocked_reason}`:""}
+        {a.times_beijing.published_at?` · 发布 ${a.times_beijing.published_at}`:""}
+        {a.times_beijing.confirmed_at?` · 确认 ${a.times_beijing.confirmed_at}`:""}
+        {a.permalink&&<a href={a.permalink} target="_blank" rel="noreferrer"> 原帖 ↗</a>}
+      </li>)}</ol>
+      {superseded.length>0&&<p className="dim">历史：{superseded.map(a=>`r${a.revision} ${a.actual_result}`).join("；")}</p>}
+    </details>}
+    {p.conflicts.length>0&&<div className="pub-conflicts">
+      {p.conflicts.map((c,i)=><p key={i} className="dim">冲突 {c.code}：{c.message}</p>)}
+    </div>}
+    {p.evidence.length>0&&<details className="pub-evidence">
+      <summary>证据位置（{p.evidence.length} 项）</summary>
+      <ul>{p.evidence.map((e,i)=><li key={i}>{e.kind}</li>)}</ul>
+    </details>}
+    <p className="dim">观测时刻 {p.observed_at_beijing} · 原工单状态 {p.work_order.state}（保留不变）</p>
+  </div>;
+}
 
 /* ---------- X 长文 · article_workbench（契约 ARTICLE-WORKBENCH.md，后端候选 3BFEFFFA） ----------
  * 长文办理挂在原发布单的 /browser 读口下，不另建入口。
@@ -1232,6 +1340,7 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
       <h3>#{t.id} · {t.title}</h3>
       <p className="dim">{kinds[t.kind]} · {states[t.state]} · {t.dispatcher} → {t.assignee} → {t.recipient}</p>
       <p>{t.brief}</p>
+      {t.publication&&<PublicationView p={t.publication}/>}
       {t.relationship&&<RelationshipDetail task={t} actor={actor} apply={act} date={date}
         refresh={async()=>{const v=await jsonRequest<Data>(endpoint);setTasks(v.tasks);setRounds(v.relationship_rounds||[])}}/>}
       {["article","publish"].includes(t.kind)&&t.state!=="assigned"&&[t.assignee,t.recipient].includes(actor.trim())&&

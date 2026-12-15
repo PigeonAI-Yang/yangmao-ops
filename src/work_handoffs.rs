@@ -201,11 +201,23 @@ fn tasks(c: &Connection, day: &str, id: Option<i64>) -> Result<Vec<Value>> {
     Ok(tasks)
 }
 
+fn view_with_obs(
+    c: &Connection,
+    day: &str,
+    obs: crate::publish_work::Observation,
+) -> Result<Value> {
+    let mut tasks = tasks(c, day, None)?;
+    crate::publish_work::attach_publication(c, &mut tasks, obs, Some(day))?;
+    Ok(json!({
+        "date": day,
+        "tasks": tasks,
+        "scope": "local_handoff_only",
+        "relationship_rounds": crate::relationship_schedule::view(c, day)?,
+    }))
+}
+
 fn view(c: &Connection, day: &str) -> Result<Value> {
-    Ok(
-        json!({"date":day,"tasks":tasks(c,day,None)?,"scope":"local_handoff_only",
-        "relationship_rounds":crate::relationship_schedule::view(c,day)?}),
-    )
+    view_with_obs(c, day, crate::publish_work::Observation::live())
 }
 
 struct Assignment<'a> {
@@ -281,33 +293,43 @@ pub async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    Ok(Json(view(&*(connection(&app.db)?), &day)?))
+    let obs = app.observation();
+    Ok(Json(view_with_obs(&*(connection(&app.db)?), &day, obs)?))
 }
 
 pub(crate) async fn read_open(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
+    let obs = app.observation();
     let c = Connection::open_with_flags(&app.db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
     let mut q = c
         .prepare(
-            "SELECT id,day,kind,title,assignee,recipient,state
+            "SELECT id,day,kind,title,assignee,recipient,state,fact
         FROM role_work WHERE state IN ('assigned','claimed','delivered') ORDER BY day,id",
         )
         .map_err(sql)?;
-    let rows=q.query_map([], |r| {
+    let mut rows=q.query_map([], |r| {
         let (id,day,kind,title,assignee,recipient,state)=(r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
             r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,
             r.get::<_,String>(5)?,r.get::<_,String>(6)?);
+        let fact=r.get::<_,Option<String>>(7)?;
         let (next_action,next_role)=match state.as_str() {
             "assigned" => ("claim",&assignee),
             "claimed" => ("deliver",&assignee),
             _ => ("receive",&recipient),
         };
-        Ok(json!({"id":id,"day":day,"kind":kind,"title":title,"state":state,
+        Ok(json!({"id":id,"day":day,"kind":kind,"title":title,"fact":fact,"state":state,
             "assignee":assignee,"recipient":recipient,"next_action":next_action,"next_role":next_role,
             "href":format!("/?date={day}&view=work&task={id}"),
             "detail_url":format!("/api/days/{day}/role-work/{id}")}))
     }).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
-    Ok(Json(json!({"scope":"local_handoff_only","tasks":rows})))
+    crate::publish_work::attach_publication(&c, &mut rows, obs, None)?;
+    let summary = crate::publish_work::summary(&rows, obs);
+    Ok(Json(json!({
+        "scope":"local_handoff_only",
+        "observed_at":obs.at.to_rfc3339(),
+        "summary":summary,
+        "tasks":rows,
+    })))
 }
 
 pub(crate) async fn read_one(
@@ -317,11 +339,13 @@ pub(crate) async fn read_one(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
+    let obs = app.observation();
     let c = Connection::open_with_flags(&app.db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
     let tx = c.unchecked_transaction().map_err(sql)?;
-    let task = tasks(&tx, &day, Some(id))?
+    let mut task = tasks(&tx, &day, Some(id))?
         .pop()
         .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "该业务日没有这张任务单"))?;
+    crate::publish_work::attach_publication(&tx, std::slice::from_mut(&mut task), obs, Some(&day))?;
     Ok(Json(
         json!({"date":day,"task":task,"scope":"local_handoff_only"}),
     ))
@@ -737,6 +761,7 @@ mod tests {
         let assignment = json!({"action":"assign","request_key":"task-1","kind":"interaction","title":"本地测试","brief":"交互动观察",
             "actor":"统筹","assignee":"写手","recipient":"发布","fact":"P-20261128-07"});
         let original = apply(&mut db, day, assignment.clone()).unwrap();
+        // 同一 request_key 重复派单必须返回同一业务结果。
         assert_eq!(apply(&mut db, day, assignment).unwrap(), original);
         let id = original["tasks"][0]["id"].as_i64().unwrap();
         assert_eq!(
