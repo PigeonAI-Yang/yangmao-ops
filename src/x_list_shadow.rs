@@ -401,7 +401,7 @@ fn prepare_capture_finish(app:&App,c:&rusqlite::Connection,v:&Value,at:&str,now:
 }
 
 pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Json<Value>>{
-    const EXTENSION_ACTIONS:[&str;4]=["next","claim","visibility","finish"];
+    const EXTENSION_ACTIONS:[&str;5]=["next","claim","visibility","finish","reader_terminal"];
     let action_field=v["action"].as_str().unwrap_or("");
     if EXTENSION_ACTIONS.contains(&action_field){
         crate::extension_jobs::host_or_paired(&app,&h)?;
@@ -456,6 +456,21 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             };
             json!({"config":cfg,"channel_enabled":crate::task_admin::dispatch_enabled(&tx,"x-intake")?,
                 "lane_hold":lane_hold(&tx,&at)?})
+        },
+        "reader_terminal"=>{
+            // Read-only paired-extension probe. No claim, settlement, replay or
+            // reschedule happens here; the caller may close a self-created page
+            // only when this exact lease is durably settled as an orphan.
+            let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+            let lease=v["lease"].as_str().filter(|s|s.len()==32).ok_or_else(||no("缺原单租约"))?;
+            let row:Option<(String,Option<String>)>=tx.query_row(
+                "SELECT state,receipt FROM x_list_shadow_jobs WHERE id=?1 AND lease=?2",
+                params![id,lease],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+            let Some((state,receipt))=row else{return Ok(Json(json!({"confirmed":false,"reason":"job_or_lease_mismatch"})))};
+            let receipt=receipt.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+            let orphan=state=="undelivered"&&receipt.as_ref().and_then(|r|r["outcome"].as_str())==Some("interrupted")&&
+                receipt.as_ref().and_then(|r|r["reason"].as_str())==Some("claim_orphaned_no_receipt");
+            json!({"confirmed":orphan,"state":state,"reason":if orphan{"claim_orphaned_no_receipt"}else{"not_confirmed_orphan"}})
         },
         "clear_hold"=>{
             let actor=v["actor"].as_str().unwrap_or("").trim().to_string();

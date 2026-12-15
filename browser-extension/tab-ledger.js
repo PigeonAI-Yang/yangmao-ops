@@ -1155,15 +1155,24 @@
   const listLane="x-list";
   const listKey=marker=>"list-opening:"+marker;
   const listMarker=url=>typeof url==="string"&&url.startsWith("http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-");
-  async function reserveList(key,marker,target){
+  async function reserveList(key,marker,target,family="authority"){
     const store=await read();
     if(!listMarker(marker)||Object.values(store).some(e=>e.lane===listLane))return false;
     const k=listKey(marker);
     const previousWindows=(await chrome.windows.getAll({populate:false})).map(w=>w.id);
+    if(!["authority","shadow"].includes(family))return false;
     store[k]={lane:listLane,key:String(key),url:marker,window_id:null,document_id:null,
       opened_at:new Date().toISOString(),retention:"in_progress",reason:"list_window_opening",
-      list:{marker,target,issued:false,cleanup:null,previousWindows}};
+      list:{marker,target,family,claimId:String(key),claimLease:null,issued:false,cleanup:null,previousWindows}};
     try{await write();return true;}catch(error){delete store[k];throw error;}
+  }
+  async function bindListClaim(key,lease){
+    const store=await read();
+    for(const e of Object.values(store)){
+      if(e?.lane!==listLane||e.list?.claimId!==String(key)||e.list?.claimLease!=null)continue;
+      e.list.claimLease=String(lease);await write();return true;
+    }
+    return false;
   }
   async function registerListWindow(marker,windowId){
     const store=await read(),e=store[listKey(marker)];
@@ -1235,7 +1244,8 @@
     }catch{return {closed:false,reason:"close_failed"};}
   }
 
-  async function settleListBeforeClaim(){
+  const shadowEndpointForLedger="http://127.0.0.1:8774/api/x-list-intake-shadow";
+  async function settleListBeforeClaim({call=null,token=null}={}){
     const store=await read();
     const held=[];
     const rows=()=>Object.entries(store).filter(([,e])=>e.lane===listLane);
@@ -1284,6 +1294,22 @@
             await annotate(id,{document_id:doc.documentId},closeOptions(e));
         }catch{}
       }
+      if(e.list?.family==="shadow"&&call&&token&&e.list.claimId&&e.list.claimLease){
+        let terminal=null;
+        try{
+          terminal=await call(token,{action:"reader_terminal",id:Number(e.list.claimId),lease:e.list.claimLease},
+            shadowEndpointForLedger);
+        }catch{}
+        if(!terminal){hold(k,e,"shadow_terminal_lookup_failed");continue;}
+        if(terminal.confirmed!==true){hold(k,e,"shadow_terminal_unconfirmed");continue;}
+        const result=await closeOwned(id,{...closeOptions(e),expectedDocumentId:e.document_id,confirmedGone:true});
+        if(result.closed){
+          await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+            .catch(()=>null);
+          continue;
+        }
+        hold(k,e,result.reason||"shadow_orphan_close_unconfirmed");continue;
+      }
       if(receivedList(e)){
         const result=await closeReceivedList(id,e.key);
         if(result.closed){
@@ -1313,7 +1339,7 @@
   }
 
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
-    settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
+    reserveList,bindListClaim,settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
     reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
     cleanupTemporary,recoverTemporary,noteSelfActivation,waitForManagedWindowIdle,
     audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,

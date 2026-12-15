@@ -2166,15 +2166,30 @@ async function typeComposerBody(tabId,body,{stopCheck=()=>null,documentId,identi
 async function closeFinishedWorkTab(tabId,windowId,documentId,url){
   if(!Number.isSafeInteger(tabId)||!Number.isSafeInteger(windowId)||typeof documentId!=="string"||!documentId||
      typeof url!=="string"||!url.startsWith("https://x.com/"))return false;
-  try{
-    const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&tab.url===url&&!tab.pendingUrl;
+  const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&tab.url===url&&!tab.pendingUrl;
+  const verify=async()=>{
     if(!matches(await chrome.tabs.get(tabId)))return false;
     const [entry]=await runInjection(
       chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
         func:expected=>location.href===expected,args:[url]}),"read_text");
-    if(entry?.documentId!==documentId||entry.result!==true||!matches(await chrome.tabs.get(tabId)))return false;
-    await chrome.tabs.remove(tabId);
-    return true;
+    return entry?.documentId===documentId&&entry.result===true&&matches(await chrome.tabs.get(tabId));
+  };
+  const gone=async()=>{
+    try{await chrome.tabs.get(tabId);return false;}
+    catch(error){return /^No tab with id\b/i.test(String(error?.message||error));}
+  };
+  try{
+    if(!await verify())return false;
+    try{await chrome.tabs.remove(tabId);return true;}
+    catch(error){
+      // A transient removal failure proves nothing about operator takeover.
+      // Re-read the exact document and page state once, retrying the remove
+      // only when the same self-created page is still provably ours.
+      if(await gone())return true;
+      if(!await verify())return false;
+      try{await chrome.tabs.remove(tabId);return true;}
+      catch{return false;}
+    }
   }catch{return false;}
 }
 
