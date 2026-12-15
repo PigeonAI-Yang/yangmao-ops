@@ -83,6 +83,7 @@ fn now() -> String {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    SubmitSaved { actor: String, revision: i64, material_refs: Vec<String> },
     SubmitForReview {
         actor: String,
         request_key: String,
@@ -348,9 +349,9 @@ fn create_chain(
         ("deliver_version", "写手"),
         ("ceo_receive", "CEO"),
         ("dispatch_publish", "CEO"),
-        ("publisher_claim", "发布"),
+        ("publisher_claim", "CEO"),
         ("delivery_package", "写手→CEO"),
-        ("publish_package", "CEO→发布"),
+        ("publish_package", "CEO→采集"),
     ]
     .into_iter()
     .enumerate()
@@ -942,8 +943,8 @@ fn sign_off(
     if row["state"] != "proofed" || row["review_revision"] != expected_revision {
         return Err(anyhow::anyhow!("校对状态或送校版本已变化，请回读原单"));
     }
-    if final_revision <= expected_revision {
-        return Err(anyhow::anyhow!("终审版必须高于送校版，修订须另存新版本"));
+    if final_revision < expected_revision {
+        return Err(anyhow::anyhow!("终审版不得早于送校版"));
     }
     if current_revision(c, key)? != final_revision {
         return Err(anyhow::anyhow!("终审稿不是当前最新版"));
@@ -952,6 +953,13 @@ fn sign_off(
     let (saved_title, saved_body, _) = crate::review::draft_version(c, &review_key, final_revision)?;
     if saved_title != title || saved_body != body {
         return Err(anyhow::anyhow!("终审正文与已保存版本不一致"));
+    }
+    if key.channel=="x" {
+        let layout=crate::layout::Layout::read(c,&key.day,&key.fact,&key.channel,final_revision)?;
+        let current=layout.media_ids().map(str::to_owned).collect::<Vec<_>>();
+        let prior=events(c,handoff_id)?.into_iter().find(|e|e["action"]=="submit_for_review")
+            .ok_or_else(||anyhow::anyhow!("缺送校图序"))?;
+        anyhow::ensure!(prior["body"]["media_ids"]==json!(current),"配图或顺序已变化，请重新送校");
     }
     let proof = events(c, handoff_id)?.into_iter().find(|e| e["action"] == "record_proof")
         .ok_or_else(|| anyhow::anyhow!("没有可追溯的校对记录，不能签发"))?;
@@ -1030,6 +1038,9 @@ fn ceo_register(
         [handoff_id], |r| r.get(0))?;
     if exists { return Err(anyhow::anyhow!("CEO 已登记，不得重复签收")); }
     let chain_id = chain_id_for(handoff_id);
+    let key=Key{day:row["day"].as_str().unwrap_or_default().into(),fact:row["fact"].as_str().unwrap_or_default().into(),channel:row["channel"].as_str().unwrap_or_default().into()};
+    anyhow::ensure!(current_revision(c,&key)?==expected_revision,"签发版本已过时");
+    crate::review::approved_fingerprint(c,&(key.day,key.fact,key.channel),expected_revision)?;
     let ceo_task = chain_task_id(c, &chain_id, "ceo_register")
         .ok_or_else(|| anyhow::anyhow!("CEO 登记任务尚未绑定原单"))?;
     let package: Option<(String, String, i64, Option<String>)> = c.query_row(
@@ -1079,7 +1090,42 @@ fn ceo_register(
 
 fn apply_local(c: &mut Connection, key: &Key, action: Action) -> ApiResult<Value> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let (actor,role,prior)=match &action{
+        Action::SubmitSaved{actor,..}|Action::SubmitForReview{actor,..}=>(actor,"写手",None),
+        Action::RecordProof{actor,handoff_id,..}=>(actor,"校对",Some(handoff_id)),
+        Action::SignOff{actor,handoff_id,..}=>(actor,"哈基米",Some(handoff_id)),
+        Action::CeoRegister{actor,handoff_id,..}=>(actor,"CEO",Some(handoff_id)),
+    };
+    if actor!=role{return Err(invalid(StatusCode::CONFLICT,"经办角色与当前步骤不符"))}
+    if let Some(id)=prior{
+        let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM writing_handoffs
+            WHERE handoff_id=?1 AND day=?2 AND fact=?3 AND channel=?4)",
+            params![id,key.day,key.fact,key.channel],|r|r.get(0)).map_err(sql)?;
+        if !matches{return Err(invalid(StatusCode::CONFLICT,"交接单与业务日、稿号或渠道不符"))}
+    }
     let result = match action {
+        Action::SubmitSaved{actor,revision,material_refs}=>{
+            if key.channel!="x"||key.day.as_str()<"2026-12-16"||material_refs.is_empty(){
+                return Err(invalid(StatusCode::CONFLICT,"仅限试点新短帖，需附材料引用"))
+            }
+            let (source,plan,ver):(i64,String,i64)=tx.query_row(
+                "SELECT p.rowid,p.plan_item_id,p.current_version FROM plan_items p
+                 JOIN plan_item_links l ON l.plan_item_id=p.plan_item_id AND l.plan_item_version=p.current_version
+                 JOIN plan_item_versions v ON v.plan_item_id=p.plan_item_id AND v.version=p.current_version
+                 WHERE l.business_day=?1 AND l.fact=?2 AND l.channel='x' AND l.revision=?3 AND v.event<>'withdraw'",
+                params![key.day,key.fact,revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?
+                .ok_or_else(||invalid(StatusCode::CONFLICT,"未找到同版本有效清单"))?;
+            let rk=format!("x-{}-{source}-{}-r{revision}",key.day,key.fact);
+            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM role_work WHERE day=?1 AND fact=?2 AND kind IN ('short','publish'))
+                AND NOT EXISTS(SELECT 1 FROM writing_handoffs WHERE request_key=?3)",params![key.day,key.fact,rk],|r|r.get(0)).map_err(sql)?;
+            if exists{return Err(invalid(StatusCode::CONFLICT,"已有在办交接或发布单，请回读原单，不重复派发"))}
+            let k=(key.day.clone(),key.fact.clone(),key.channel.clone());
+            let (title,body,_)=crate::review::draft_version(&tx,&k,revision)?;
+            let layout=crate::layout::Layout::read(&tx,&key.day,&key.fact,&key.channel,revision)?;
+            let media=layout.media_ids().map(str::to_owned).collect::<Vec<_>>();
+            let binding=json!({"plan_item_id":plan,"plan_item_version":ver});
+            submit_for_review(&tx,key,&actor,&rk,revision,&title,&body,source,Some(&binding),&media,&material_refs)
+        }
         Action::SubmitForReview { actor, request_key, revision, title, body, source_task, layout, media_ids, material_refs } =>
             submit_for_review(&tx, key, &actor, &request_key, revision, &title, &body, source_task, layout.as_ref(), &media_ids, &material_refs),
         Action::RecordProof { actor, handoff_id, expected_revision, hard_errors, fact_bottom_lines, scope, checked_media, evidence_refs, actual_result, reason, repair_notification_only } =>
@@ -1206,7 +1252,7 @@ pub(crate) fn advance_for_role_work(
                 c, day, &format!("writing:{handoff_id}:publish"), "publish",
                 &format!("{fact} · 正式发布单"),
                 &format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖"),
-                &fact, "CEO", "发布", "CEO", "assigned", None, Some(&handoff_id), None,
+                &fact, "CEO", "CEO", "采集", "assigned", None, Some(&handoff_id), None,
             ).map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
             bind_shared_tasks(c, &chain_id, &["dispatch_publish", "publisher_claim", "publish_package"], publish_task)
                 .map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
@@ -1335,6 +1381,13 @@ mod tests {
         let open=work_handoffs::tasks_with_obs_for_test(&c,"2026-12-15",None,crate::publish_work::Observation::live()).unwrap();
         for step in steps { if let Some(tid)=step["task_id"].as_i64() { assert!(open.iter().any(|t|t["id"]==tid)); } }
         assert!(publish_task.is_none());
+        role_act(&mut c,delivery_task,"claim","写手",2);
+        role_act(&mut c,delivery_task,"deliver","写手",2);
+        role_act_receive(&mut c,delivery_task,"CEO",1);
+        let publication=task_id(&c,&id,"publisher_claim");
+        role_act(&mut c,publication,"claim","CEO",2);
+        let binding=crate::article_delivery::signed_assignment(&c,"2026-12-15",publication,"CEO","x","short").unwrap().unwrap();
+        assert_eq!(binding.0,delivery_task);
     }
 
     #[test]

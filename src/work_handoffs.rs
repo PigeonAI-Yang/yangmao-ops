@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(crate) fn schema(c: &Connection) -> Result<()> {
+    crate::daily_production::schema(c)?;
     c.execute_batch("CREATE TABLE IF NOT EXISTS role_work (
         id INTEGER PRIMARY KEY, day TEXT NOT NULL, request_key TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
         brief TEXT NOT NULL, fact TEXT, dispatcher TEXT NOT NULL, assignee TEXT NOT NULL, recipient TEXT NOT NULL,
@@ -174,7 +175,8 @@ pub(crate) fn tasks_with_obs_for_test(
     obs: crate::publish_work::Observation,
 ) -> Result<Vec<Value>> {
     let mut q=c.prepare("SELECT id,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at,result,artifact
-        FROM role_work WHERE day=?1 AND (?2 IS NULL OR id=?2) ORDER BY id DESC")?;
+        FROM role_work WHERE day=?1 AND (?2 IS NULL OR id=?2)
+        AND id NOT IN (SELECT task FROM daily_production_tasks WHERE active=0) ORDER BY id DESC")?;
     let mut events = c.prepare(
         "SELECT action,actor,at FROM role_work_events WHERE task_id=?1 ORDER BY at,action",
     )?;
@@ -338,7 +340,8 @@ pub(crate) async fn read_open(State(app): State<Arc<App>>, h: HeaderMap) -> ApiR
     let mut q = c
         .prepare(
             "SELECT id,day,kind,title,assignee,recipient,state,fact
-        FROM role_work WHERE state IN ('assigned','claimed','delivered') AND (?1=0 OR created_at<=?2) ORDER BY day,id",
+        FROM role_work WHERE state IN ('assigned','claimed','delivered') AND (?1=0 OR created_at<=?2)
+        AND id NOT IN (SELECT task FROM daily_production_tasks WHERE active=0) ORDER BY day,id",
         )
         .map_err(sql)?;
     let mut rows=q.query_map(params![if obs.replay {1} else {0}, obs.at.to_rfc3339()], |r| {
@@ -451,6 +454,11 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
+    if let Action::Claim{id,..}|Action::Deliver{id,..}|Action::Receive{id,..}=&action {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM role_work WHERE id=?1 AND request_key LIKE 'writing:WH-%')",[id],|r|r.get::<_,bool>(0)).map_err(sql)?{
+            return Err(conflict("写作交接请使用原单 advance-writing，避免重复办理"));
+        }
+    }
     let result = apply_local_in_tx(&tx, reader, docs, day, action);
     match result {
         Ok(value) => {
@@ -669,6 +677,7 @@ pub(crate) fn apply_local_in_tx(
                 params![day,id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional().map_err(sql)?
                 .ok_or_else(||invalid(StatusCode::NOT_FOUND,"没有这条新任务"))?;
+            if row.5=="daily_video"{return Err(conflict("日报任务请通过 daily-production 按当前版本办理"));}
             if row.5=="interaction" && matches!(event,"claim"|"deliver")
                 && crate::relationship::unfollow_queue::active(&tx,id).map_err(sql)? {
                 return Err(conflict("这张到期复核由原零点班领取和回执，无需手工领取"));
