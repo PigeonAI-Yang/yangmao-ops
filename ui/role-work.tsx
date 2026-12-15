@@ -27,8 +27,15 @@ export type Task={
      实际结果、下一步、归属、关键时刻与证据。原 state/next_action 等旧字段照旧保留，
      前端只读展示这份推导，不自行改判。 */
   publication?:Publication;
+  writing_handoff?:WritingHandoff;
   packages:{sequence:number;fact:string;channel:string;revision:number;result:string;artifact:string|null;
     received_by:string|null;received_at:string|null;current:boolean;review:string|null;media_ids:string[]}[];
+};
+export type WritingHandoff={
+  chain_id:string;source_task:number;day:string;fact:string;channel:string;revision:number;
+  state:string;created_at:string;updated_at:string;
+  steps:{step:number;action:string;request_key:string;task_id:number|null;state:string;recipient:string;
+    created_at:string;completed_at:string|null;task_state?:string}[];
 };
 export type PublicationAttempt={
   job_id:number|null;revision:number;attempt:number;current:boolean;status:string;actual_result:string;
@@ -166,6 +173,34 @@ function PublicationView({p}:{p:Publication}){
       <ul>{p.evidence.map((e,i)=><li key={i}>{e.kind}</li>)}</ul>
     </details>}
     <p className="dim">观测时刻 {p.observed_at_beijing} · 原工单状态 {p.work_order.state}（保留不变）</p>
+  </div>;
+}
+
+const HANDOFF_STEP_TEXT:Record<string,string>={
+  submit_for_review:"送校",
+  record_proof:"校对两栏",
+  sign_off:"哈基米签发",
+  ceo_register:"CEO 登记",
+  dispatch_delivery:"派交付单",
+  writer_claim:"写手领取",
+  deliver_version:"绑定版本交付",
+  ceo_receive:"CEO 按包签收",
+  dispatch_publish:"派发布单",
+  publisher_claim:"发布领取",
+};
+
+function WritingHandoffView({h}:{h:WritingHandoff}){
+  const done=h.steps.filter(s=>s.state==="completed").length;
+  return <div className="previous-review writing-handoff">
+    <h3>写作交接 · 原单 #{h.source_task} · {h.fact} 第 {h.revision} 版</h3>
+    <p className="dim">当前 {h.state==="formal_handoff"?"正式六步交接中，等待岗位领取；不自动放行":h.state} · 完成 {done}/{h.steps.length}</p>
+    <ol>{h.steps.map(s=><li key={s.step}>
+      {HANDOFF_STEP_TEXT[s.action]||s.action} · {s.recipient}
+      {s.task_id?` · 原单 #${s.task_id}`:""}
+      {s.task_state?`（工作台 ${s.task_state}）`:""}
+      {s.state==="completed"?" · 已完成":" · 待该岗在实际工作台办理"}
+    </li>)}</ol>
+    <p className="dim">签发后只复用正式交接六步；这里不提供校对签发、CEO 代审或发布按钮。</p>
   </div>;
 }
 
@@ -1346,6 +1381,7 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
       <p className="dim">{kinds[t.kind]} · {states[t.state]} · {t.dispatcher} → {t.assignee} → {t.recipient}</p>
       <p>{t.brief}</p>
       {t.publication&&<PublicationView p={t.publication}/>}
+      {t.writing_handoff&&<WritingHandoffView h={t.writing_handoff}/>}
       {t.relationship&&<RelationshipDetail task={t} actor={actor} apply={act} date={date}
         refresh={async()=>{const v=await jsonRequest<Data>(endpoint);setTasks(v.tasks);setRounds(v.relationship_rounds||[])}}/>}
       {["article","publish"].includes(t.kind)&&t.state!=="assigned"&&[t.assignee,t.recipient].includes(actor.trim())&&

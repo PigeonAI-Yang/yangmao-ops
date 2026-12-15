@@ -352,6 +352,33 @@ fn perform(tx: &Transaction<'_>, key: &Key, request: Request, scheduled: bool) -
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn perform_for_test(
+    tx: &Transaction<'_>,
+    key: &Key,
+    rev: i64,
+    decision: &str,
+    note: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    let action = match decision {
+        "approved" => Action::Approve,
+        "changes_requested" => Action::RequestChanges,
+        _ => return Err(invalid(StatusCode::BAD_REQUEST, "未知审核动作")),
+    };
+    perform(
+        tx,
+        key,
+        Request {
+            action,
+            revision: rev,
+            note: note.to_owned(),
+            actor: actor.to_owned(),
+        },
+        false,
+    )
+}
+
 pub async fn apply(
     State(app): State<Arc<App>>,
     Path(key): Path<Key>,
