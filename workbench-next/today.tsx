@@ -46,7 +46,7 @@ export function Today({date,day,notImported,error}:Props){
     cell={(t,c)=>{
       if(c.key==="title")return <span className="dt-text" title={t.title}>{t.title}</span>;
       if(c.key==="origin")return <span className="task-origin"><time dateTime={t.day} title={t.day}>{t.day.slice(0,4)===date.slice(0,4)?t.day.slice(5):t.day}</time> · {t.day===date?"本日":"结转"}</span>;
-      if(c.key==="owner")return t.publication?.owner||t.next_role||t.assignee||"\u2014";
+      if(c.key==="owner")return t.publication?.owner||"\u2014";
       if(c.key==="next")return t.publication?.actual_result||{claim:"领取",deliver:"交付",receive:"签收",review:"复核"}[t.next_action||""]||t.next_action||"\u2014";
       return <a className="link-button" href={route("work",t.day,{task:String(t.id)})}>原单 #{t.id} ›</a>;
     }}
