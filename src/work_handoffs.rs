@@ -451,6 +451,23 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
+    let result = apply_local_in_tx(&tx, reader, docs, day, action);
+    match result {
+        Ok(value) => {
+            tx.commit().map_err(sql)?;
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn apply_local_in_tx(
+    tx: &Connection,
+    reader: &std::path::Path,
+    docs: &std::path::Path,
+    day: &str,
+    action: Action,
+) -> ApiResult<Value> {
     let exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)",
@@ -609,9 +626,7 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
             observation,
         } => {
             crate::relationship::record(&tx, reader, day, id, actor.trim(), &now, observation)?;
-            let out = view(&tx, day)?;
-            tx.commit().map_err(sql)?;
-            return Ok(out);
+            return Ok(view(&tx, day)?);
         }
         other => {
             let (id, actor, event, before, after, result, artifact, binding, expected_package) =
@@ -701,9 +716,7 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
                             prior,
                         )?;
                     }
-                    let out = view(&tx, day)?;
-                    tx.commit().map_err(sql)?;
-                    return Ok(out);
+                    return Ok(view(&tx, day)?);
                 }
                 if requires_draft(&row.5) && row.0 == "claimed" {
                     return Err(conflict("请把交付绑定到已保存的稿件版本"));
@@ -726,9 +739,7 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
                         )
                         .map_err(sql)?;
                     }
-                    let out = view(&tx, day)?;
-                    tx.commit().map_err(sql)?;
-                    return Ok(out);
+                    return Ok(view(&tx, day)?);
                 }
                 if requires_draft(&row.5) && row.0 == "delivered" {
                     return Err(conflict("历史交付未绑定稿版，请负责人先在原任务补交版本"));
@@ -779,9 +790,7 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
         params![event_id, event, actor, now],
     )
     .map_err(sql)?;
-    let out = view(&tx, day)?;
-    tx.commit().map_err(sql)?;
-    Ok(out)
+    Ok(view(&tx, day)?)
 }
 
 pub(crate) fn apply_local_value(

@@ -1,46 +1,29 @@
-# item 309 C 修订与 E01 隔离实测
+# item 309 C 修订隔离实测与 E01 基线参考
 
-生成时间：2026-12-15（北京时间）。本文件只记录最小脱敏样本、隔离库和正式 HTTP 服务入口的实测，不写生产，不发真实通知，不发布。
+生成时间：2026-12-15（北京时间）。隔离库只用最小脱敏样本；真实历史只经生产库 `mode=ro` 聚合，不导出正文，不写生产，不发真实通知或发布。
 
 ## 可复验入口
 
-1. 准备最小脱敏样本：`python -X utf8 checks/prepare-item309-isolated.py`
-2. 启动隔离服务：`powershell -File checks/run-item309-isolated-server.ps1`
-3. 执行全流程与五例回放：`powershell -File checks/item309-isolated-http.ps1`
-4. 隔离查看地址：`http://127.0.0.1:8791`
-5. 结果：`state/verification/item309-c-e01-20261215/isolated-report.json`、`effect-metrics.json`
+1. `python -X utf8 checks/prepare-item309-isolated.py`
+2. `powershell -File checks/run-item309-isolated-server.ps1`
+3. `powershell -File checks/item309-isolated-http.ps1`
+4. 隔离查看地址：`http://127.0.0.1:8791/?date=2026-12-15&view=work`
+5. 结果：`state/verification/item309-c-e01-20261215/isolated-report.json`、`effect-metrics.json`、`production-baseline.json`
 
-样本只含一个业务日、一条快照事实卡、一条清单行、一个写手稿槽和一张 1 像素 PNG。脚本不复制生产库，不连接生产库，不改真实业务。
+岗位操作：在待办列表按任务 ID 打开详情，按 `next_action` 和 `next_role` 办理。写手保存、送校、登记校对两栏、哈基米签发、CEO 登记都走现有写作交接接口；各岗领取、交付、签收走 `POST /api/days/:date/role-work/:id/advance-writing`，请求体带 `action`、`actor`、`session`，交付带 `binding`，签收带实际 `package`。发布单领取后止步，不排期、不发帖。
 
-## 全流程实测结果
+## 本轮实际结果
 
-- 交接单：`WH-20261215-wh-x-01`；链状态：`formal_handoff`。
-- 实际交付任务为 5，发布任务为 6，两张任务不同；CEO 签收前日列表只有交付任务，签收后才出现发布任务。
-- 写手保存 r1、送校、校对有效会话领取交付、校对两栏、写手保存 r2、哈基米领取交付、哈基米签发、CEO 领取交付与登记、写手领取交付、CEO 按包签收、发布岗领取均返回 200；止于发布岗领取，不执行排期或发布。
-- 每一步都从 `GET /api/role-work/open`、`GET /api/days/2026-12-15/role-work`、`GET /api/days/2026-12-15/writing-handoff/:id` 回读；待办对象、事件、包、版本、接收人和完成时刻都留在 `isolated-report.json` 的真实响应中。
+- 交接单 `WH-20261215-wh-x-01`，链状态 `formal_handoff`，十二个业务动作全部回读到真实 `task_id`、状态和事件时刻；前四个动作共用送校单，中间四个动作共用交付单，最后两个动作共用发布单，没有另造校对回执单。
+- 送校单领取、校对交付、哈基米接收、校对两栏、哈基米领取交付、CEO 接收、哈基米签发、CEO 领取交付、写手接收、CEO 登记、写手领取交付、CEO 签收、发布岗领取均从实际 HTTP 入口完成；最终待办只剩登记单和发布单，未执行排期发布。
+- 双领取：会话 B 先领取 200，会话 A 同岗领取 409，A 继续交付 409，B 交付 200。
+- 重复送达：正式交付第一次 200，同会话同包重复请求 200，交付包数保持 1；通知删除后重复请求仍 200，通知数前后相同，没有新包或新事件。
+- 旧版迟到：r2 保存成功后，旧版校对交付迟到返回 409，旧版没有覆盖新版。
+- 提交响应丢失：同一原单和请求键重放返回同一结果，只保留一张交接单。
+- 外部写入只包括隔离样本上传的一张 1 像素 PNG；真实发布、通知和排期外部动作次数均为 0。
 
-## 正式岗位 API
+## E01 口径
 
-- `PUT /api/days/:date/drafts/:fact/:channel`：保存写手稿版。
-- `POST /api/days/:date/drafts/:fact/:channel/writing-handoff`：送校、登记校对两栏、哈基米签发、CEO 登记。
-- `POST /api/days/:date/role-work/:id/advance-writing`：岗位领取、交付、签收，请求体带真实 `actor` 与 `session`。
-- `POST /api/days/:date/drafts/:fact/:channel/workflow`：正式审核签发版；签发发生在 CEO 登记之前。
-- 回读：`GET /api/role-work/open`、`GET /api/days/:date/role-work`、`GET /api/days/:date/role-work/:id`、`GET /api/days/:date/writing-handoff/:id`。
-
-## 五例回放观测
-
-- 双领取：会话 B 先领取 200，会话 A 同岗领取 409；落败会话 A 再提交交付仍 409，有效会话 B 交付 200。
-- 重复送达：交付任务领取后按真实包交付，再按真实包签收；签收包号由服务端读取，不靠脚本猜数。
-- 保存成功消息丢失：保存和送校请求实际返回 200；缺失通知只影响通知记录，不改变交接状态，不把通知缺失报成业务失败。
-- 旧版迟到：r2 另存成功后，旧 r1 同键重放被 409 拒绝；新意图使用不同 `request_key` 返回 200，生成独立交接单。
-- 提交响应丢失：同一原单和同一请求键重放返回同一结果，不生成第二张交接单。
-- 外部写入次数：0。真实领取、包数和通知对象见 `isolated-report.json`，脚本不输出固定成功数。
-
-## E01 真实脱敏基线
-
-- 固定生效日：2026-12-15。锚点当日未完成，观察窗为空、样本 0、改善率 `null`。
-- 基线：2026-12-08 至 2026-12-14 七个完整北京日，与观察窗不重叠。
-- 最小脱敏样本没有历史业务单，业务单分母为 0；被迫介入率与改善率均为 `null`，不把未观察记为 0。
-- 硬错计数为 0，仅来自校对记录的结构化硬错清单；不用 `note LIKE '%硬错%'` 误计。
-- 按时完成数为 `null`；只有授权状态不足以证明按时，必须比较到期与完成时刻。
-- 人工纠错、误拦、错版外发、重复外发和取消后重启均无可靠观测，全部为 `null`。
+- 正式生效日尚未启用，`effect-metrics.json` 的基线、观察窗、分母、改善率都是 `null`，不把合成样本当真实基线，也不硬写 2026-12-15 为生效日。
+- 只读生产聚合 `production-baseline.json` 给出参考分母：2026-12-08 至 2026-12-14 的 X 最新稿共 192，按日 6、10、22、36、36、43、39；同版审核 182，同版清单绑定 192，事实校对表匹配 0。事实表无记录不等于未校对，只标明不可据此计算硬错率。
+- 站长被迫纠正、误拦、错版外发、重复外发、取消后重启、按时完成均无可靠观测，记 `null`。

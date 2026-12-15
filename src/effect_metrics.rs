@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 const BASELINE_DAYS: usize = 7;
 const OBSERVATION_DAYS: usize = 7;
-const EFFECTIVE_DAY: &str = "2026-12-15";
+const REFERENCE_BASELINE_END: &str = "2026-12-14";
+const EFFECTIVE_DAY: Option<&str> = None;
 
 fn median(mut values: Vec<i64>) -> Option<i64> {
     if values.is_empty() {
@@ -45,7 +46,10 @@ fn complete_days_before(anchor: &str, days: usize) -> Result<Vec<String>> {
 }
 
 fn complete_days_through(anchor: &str, days: usize) -> Result<Vec<String>> {
-    let start = chrono::NaiveDate::parse_from_str(EFFECTIVE_DAY, "%Y-%m-%d")?;
+    let Some(effective_day) = EFFECTIVE_DAY else {
+        return Ok(Vec::new());
+    };
+    let start = chrono::NaiveDate::parse_from_str(effective_day, "%Y-%m-%d")?;
     let end = chrono::NaiveDate::parse_from_str(anchor, "%Y-%m-%d")? - chrono::Duration::days(1);
     if end < start {
         return Ok(Vec::new());
@@ -81,7 +85,7 @@ fn table_exists(c: &Connection, table: &str) -> Result<bool> {
 #[derive(Debug, Default)]
 struct WindowMetrics {
     days: Vec<String>,
-    business_units: i64,
+    business_units: Option<i64>,
     forced_interventions: i64,
     units_with_intervention: i64,
     traceable_handoffs: i64,
@@ -100,6 +104,10 @@ struct WindowMetrics {
 
 fn collect_window(c: &Connection, days: Vec<String>) -> Result<WindowMetrics> {
     let mut out = WindowMetrics { days, ..Default::default() };
+    if out.days.is_empty() {
+        out.missing.push("观察窗未生效：没有完整业务日样本".into());
+        return Ok(out);
+    }
     if table_exists(c, "plan_items")? {
         let placeholders = vec!["?"; out.days.len()].join(",");
         let sql = format!(
@@ -110,7 +118,7 @@ fn collect_window(c: &Connection, days: Vec<String>) -> Result<WindowMetrics> {
         );
         let mut stmt = c.prepare(&sql)?;
         let params: Vec<&str> = out.days.iter().map(String::as_str).collect();
-        out.business_units = stmt.query_row(rusqlite::params_from_iter(params), |r| r.get(0))?;
+        out.business_units = Some(stmt.query_row(rusqlite::params_from_iter(params), |r| r.get(0))?);
     } else {
         out.missing.push("plan_items：没有创作清单，业务单分母记未知".into());
     }
@@ -246,7 +254,10 @@ fn to_json(m: &WindowMetrics) -> Value {
         "day_count": m.days.len(),
         "business_unit_denominator": m.business_units,
         "forced_intervention_count": m.forced_interventions,
-        "forced_intervention_rate_percent": if m.forced_interventions > 0 { rate(m.units_with_intervention, m.business_units) } else { None },
+        "forced_intervention_rate_percent": match m.business_units {
+            Some(total) if m.forced_interventions > 0 => rate(m.units_with_intervention, total),
+            _ => None,
+        },
         "traceable_handoffs": m.traceable_handoffs,
         "all_handoffs": m.all_handoffs,
         "traceable_handoff_rate_percent": rate(m.traceable_handoffs, m.all_handoffs),
@@ -261,7 +272,10 @@ fn to_json(m: &WindowMetrics) -> Value {
             "rate_percent": None::<f64>,
             "note": "仅授权状态，不作为准时完成；缺逐单到期与完成时刻时 completed 为 null",
         },
-        "messages_per_unit": if m.business_units > 0 { Some(m.messages as f64 / m.business_units as f64) } else { None },
+        "messages_per_unit": match m.business_units {
+            Some(total) if total > 0 => Some(m.messages as f64 / total as f64),
+            _ => None,
+        },
         "hard_errors": m.hard_errors,
         "false_blocks": m.false_blocks,
         "wrong_version_sends": m.wrong_version_sends,
@@ -272,10 +286,14 @@ fn to_json(m: &WindowMetrics) -> Value {
 }
 
 fn view(c: &Connection, anchor: &str) -> Result<Value> {
-    let baseline = collect_window(c, complete_days_before(EFFECTIVE_DAY, BASELINE_DAYS)?)?;
+    let baseline_days = match EFFECTIVE_DAY {
+        Some(day) => complete_days_before(day, BASELINE_DAYS)?,
+        None => complete_days_before(REFERENCE_BASELINE_END, BASELINE_DAYS)?,
+    };
+    let baseline = collect_window(c, baseline_days)?;
     let observation = collect_window(c, complete_days_through(anchor, OBSERVATION_DAYS)?)?;
-    let baseline_rate = rate(baseline.units_with_intervention, baseline.business_units);
-    let observation_rate = rate(observation.units_with_intervention, observation.business_units);
+    let baseline_rate = baseline.business_units.and_then(|total| rate(baseline.units_with_intervention, total));
+    let observation_rate = observation.business_units.and_then(|total| rate(observation.units_with_intervention, total));
     let improvement = match (baseline_rate, observation_rate) {
         (Some(b), Some(o)) if b > 0.0 => Some((b - o) / b * 100.0),
         (Some(_), Some(o)) if o == 0.0 => Some(0.0),
@@ -285,8 +303,11 @@ fn view(c: &Connection, anchor: &str) -> Result<Value> {
     if baseline.days.len() < BASELINE_DAYS || observation.days.len() < OBSERVATION_DAYS {
         notes.push("完整 7 日不足：按当前已有完整业务日观察，不等待凑满天数".to_owned());
     }
-    if baseline.business_units == 0 {
+    if baseline.business_units == Some(0) {
         notes.push("基线业务单分母为 0：被迫介入率不适用".to_owned());
+    }
+    if baseline.business_units.is_none() {
+        notes.push("基线业务单分母未知：不把未启用样本写成 0".to_owned());
     }
     notes.extend(baseline.missing.clone());
     notes.extend(observation.missing.clone());
@@ -334,7 +355,7 @@ mod tests {
         let c = crate::connection(std::path::Path::new(":memory:")).unwrap();
         let out = view_for_test(&c, "2026-12-15").unwrap();
         assert_eq!(out["schema"], "writing_effect_metrics_v1");
-        assert_eq!(out["baseline"]["day_count"], 7, "固定生效日前 7 个完整北京日");
+        assert_eq!(out["baseline"]["day_count"], 7, "历史参考窗口按固定日期回读，但不视为正式生效");
         assert_eq!(out["observation"]["day_count"], 0, "生效日当天未完成，观察窗为空");
         assert_eq!(out["baseline"]["business_unit_denominator"], 0);
         assert!(out["baseline"]["forced_intervention_rate_percent"].is_null());
