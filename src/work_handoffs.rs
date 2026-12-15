@@ -167,7 +167,7 @@ fn deliver_package(
  * 只回放已经发生的事实：观测时刻之后才创建的单、之后才记的事件都不出现。
  * 事件覆盖不全（关注班自动收尾等不写 role_work_events），所以状态以库里当前
  * state 为准，只用可见事件判断「这张单在观测时刻还不存在」。 */
-fn tasks_with_obs(
+pub(crate) fn tasks_with_obs_for_test(
     c: &Connection,
     day: &str,
     id: Option<i64>,
@@ -225,7 +225,7 @@ fn view_with_obs(
     day: &str,
     obs: crate::publish_work::Observation,
 ) -> Result<Value> {
-    let mut tasks = tasks_with_obs(c, day, None, obs)?;
+    let mut tasks = tasks_with_obs_for_test(c, day, None, obs)?;
     crate::publish_work::attach_publication(c, &mut tasks, obs, Some(day))?;
     Ok(json!({
         "date": day,
@@ -316,6 +316,21 @@ pub async fn read(
     Ok(Json(view_with_obs(&*(connection(&app.db)?), &day, obs)?))
 }
 
+pub(crate) async fn advance_writing(
+    State(app): State<Arc<App>>,
+    Path((day, id)): Path<(String, i64)>,
+    h: HeaderMap,
+    axum::Json(req): axum::Json<Value>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    valid_day(&day)?;
+    if !app.daily {
+        return Err(invalid(StatusCode::FORBIDDEN, "写作交接须在正式日常工作台办理"));
+    }
+    let mut c = connection(&app.db)?;
+    let result = crate::writing_handoff::advance_for_role_work(&mut c, &day, id, &req)?;
+    Ok(Json(result))
+}
 pub(crate) async fn read_open(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     let obs = app.observation();
@@ -342,6 +357,7 @@ pub(crate) async fn read_open(State(app): State<Arc<App>>, h: HeaderMap) -> ApiR
             "detail_url":format!("/api/days/{day}/role-work/{id}")}))
     }).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
     crate::publish_work::attach_publication(&c, &mut rows, obs, None)?;
+    crate::writing_handoff::attach(&c, &mut rows)?;
     let summary = crate::publish_work::summary(&rows, obs);
     Ok(Json(json!({
         "scope":"local_handoff_only",
@@ -361,7 +377,7 @@ pub(crate) async fn read_one(
     let obs = app.observation();
     let c = Connection::open_with_flags(&app.db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
     let tx = c.unchecked_transaction().map_err(sql)?;
-    let mut task = tasks_with_obs(&tx, &day, Some(id), obs)?
+    let mut task = tasks_with_obs_for_test(&tx, &day, Some(id), obs)?
         .pop()
         .ok_or_else(|| {
             if obs.replay {
@@ -768,6 +784,18 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
     Ok(out)
 }
 
+pub(crate) fn apply_local_value(
+    c: &mut Connection,
+    reader: &std::path::Path,
+    docs: &std::path::Path,
+    day: &str,
+    action: Value,
+) -> ApiResult<Value> {
+    let action: Action = serde_json::from_value(action)
+        .map_err(|e| invalid(StatusCode::BAD_REQUEST, &format!("动作格式无效：{e}")))?;
+    apply_local(c, reader, docs, day, action)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,7 +929,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&chrono::Utc),
         );
-        let rows = tasks_with_obs(&db, day, None, obs).unwrap();
+        let rows = tasks_with_obs_for_test(&db, day, None, obs).unwrap();
         let ids: Vec<i64> = rows.iter().map(|t| t["id"].as_i64().unwrap()).collect();
         assert!(
             !ids.contains(&5519),
@@ -917,7 +945,7 @@ mod tests {
         assert_eq!(later["events"][0]["action"], json!("assign"));
 
         // 实时模式不受影响：观测之后建的单照旧出现。
-        let live = tasks_with_obs(
+        let live = tasks_with_obs_for_test(
             &db,
             day,
             None,

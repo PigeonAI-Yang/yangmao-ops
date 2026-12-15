@@ -13,6 +13,9 @@
 ### 验证
 
 - 9 项写作交接定向测试与 2 项效果统计定向测试通过，覆盖五类异常回放、零硬错与未核区分、旧版迟到不覆盖、无证据不补历史及版本意图区分。
+- 同分支修订：送校、校对、终审、CEO 登记和六步交接均绑定正式 `role_work` 原单，岗位动作由角色在正式接口领取/交付/签收；`GET /api/role-work/open`、日列表和详情附交接链。
+- 隔离 HTTP 全流程实测写入 `state/verification/item309-c-e01-20261215/`：脚本 `checks/prepare-item309-isolated.py`、`checks/run-item309-isolated-server.ps1`、`checks/item309-isolated-http.ps1`，结果 `isolated-report.json`；双领取第二会话实测 409，同键不同载荷实测 409，新意图另起交接单。
+- E01 改为锚点日前 6 个完整北京日，未完成锚点日不纳入；真实脱敏基线 `effect-metrics.json` 记录业务单分母、缺失项和未知指标，不再把 confirmed 当成按时完成，也不按硬错关键词误计零硬错。
 
 ## [0.1.23] - 2026-12-15
 
