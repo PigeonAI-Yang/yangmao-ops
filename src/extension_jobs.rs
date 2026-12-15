@@ -542,6 +542,44 @@ fn valid_extension_version(value:&str)->bool{
     nonzero
 }
 
+// The same live caller may recover a lost claim response once, before binding a tab.
+// Never mint a second lease or turn a recovery request into a fresh claim.
+fn claim_ticket(v:&Value)->ApiResult<Option<String>>{
+    let Some(raw)=v.get("claim_ticket") else{return Ok(None)};
+    let key=raw.as_str().filter(|k|k.len()==32&&k.bytes().all(|b|b.is_ascii_hexdigit()))
+        .ok_or_else(||no("领取凭据格式错误"))?;
+    Ok(Some(format!("{:x}",sha2::Sha256::digest(key.as_bytes()))))
+}
+
+fn recover_claim(tx:&Connection,id:i64,engine:&str,ticket:&str,at:&str)->ApiResult<Option<String>>{
+    let row:Option<(String,String)>=tx.query_row(
+        "SELECT j.lease,j.claimed_at FROM browser_extension_jobs j
+         WHERE j.id=?1 AND j.engine=?2 AND j.state='preparing' AND j.intent_at IS NULL
+         AND j.lease IS NOT NULL AND j.receipt IS NULL AND julianday(j.deadline)>julianday(?3)
+         AND julianday(j.claimed_at) BETWEEN julianday(?3,'-90 seconds') AND julianday(?3)
+         AND EXISTS(SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id
+             AND e.kind='claim_ticket' AND e.claimed_at=j.claimed_at AND json_extract(e.body,'$.hash')=?4)
+         AND NOT EXISTS(SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=j.id
+             AND e.claimed_at=j.claimed_at AND e.kind IN ('tab','claim_recovered'))",
+        params![id,engine,at,ticket],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
+    let Some((lease,claimed))=row else{return Ok(None)};
+    tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+        VALUES(?1,'claim_recovered',?2,?3,'{}')",params![id,claimed,at]).map_err(db)?;
+    Ok(Some(lease))
+}
+
+// A mutation id is only a navigation hint. The normal public-read and settlement
+// checks still bind the author, post, intent window, body and media.
+fn daily_link(receipt:&Value)->Option<String>{
+    if let Some(url)=receipt["permalink"].as_str().filter(|s|status_url(s)){return Some(url.to_owned())}
+    let mut ids=receipt["mutation_evidence"]["mutations"].as_array()?.iter()
+        .filter(|m|m["response_status"]==200)
+        .filter_map(|m|m["derived"]["tweet_rest_id"].as_str());
+    let id=ids.next()?;
+    if !(15..=20).contains(&id.len())||id.starts_with('0')||!id.bytes().all(|x|x.is_ascii_digit())||ids.any(|other|other!=id){return None}
+    Some(format!("https://x.com/ymtuanlive/status/{id}"))
+}
+
 fn job_tab(c:&Connection,id:i64,claimed:&str)->ApiResult<Option<(i64,String)>>{
     c.query_row("SELECT json_extract(body,'$.tab_id'),json_extract(body,'$.version')
         FROM browser_extension_preparation_events WHERE job=?1 AND kind='tab' AND claimed_at=?2 ORDER BY id DESC LIMIT 1",
@@ -839,11 +877,18 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         settle_expired(&tx,&at)?;
         let id=v["id"].as_i64().ok_or_else(||no("请从工作台明确选择一张单"))?;
         let article_first=crate::article_transport::article_precedes_short(&tx,now)?;
+        let ticket=claim_ticket(&v)?;
+        let recovering=v["recover_only"]==true;
+        let prior=if recovering{
+            recover_claim(&tx,id,engine,ticket.as_deref().ok_or_else(||no("缺本次领取凭据"))?,&at)?
+        }else{None};
+        if recovering&&prior.is_none(){return Err(no("无可恢复的本次领取"))}
         let row=tx.query_row("SELECT id,package,purpose,day,task,actor,deadline FROM browser_extension_jobs
-            WHERE state='queued' AND engine=?1 AND id=?2 AND claimed_at IS NULL AND lease IS NULL AND intent_at IS NULL
+            WHERE ((?5=0 AND state='queued' AND claimed_at IS NULL AND lease IS NULL)
+              OR (?5=1 AND state='preparing')) AND engine=?1 AND id=?2 AND intent_at IS NULL
             AND receipt IS NULL AND julianday(deadline)>julianday(?3)
             AND (due_at IS NULL OR julianday(due_at)<=julianday(?3))
-            AND (?4=0 OR purpose<>'publish')",params![engine,id,at,article_first],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
+            AND (?4=0 OR purpose<>'publish')",params![engine,id,at,article_first,recovering],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
                 r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).optional().map_err(db)?;
         if let Some((id,package,purpose,day,task,actor,deadline))=row{
             let p:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
@@ -853,7 +898,11 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             // 有序多图在领取前被能力拦下时单原样保持 queued——它不是
             // 「不能办理」的终态,只是这个客户端办不了。
             let shape_blocked=media_shape(&p)==MediaShape::OrderedV2&&v["ordered_media"].as_bool()!=Some(true);
-            if !shape_blocked&&(hold.is_some() || !active_role(&tx,&day,task,&actor)? || browser_routing::effective_desktop(&tx,"x-short")?.0!=engine || current_short_fingerprint(&tx,&day,task,&actor).as_ref()!=Some(&p["fingerprint"])){
+            let blocked=hold.is_some() || !active_role(&tx,&day,task,&actor)?
+                || browser_routing::effective_desktop(&tx,"x-short")?.0!=engine
+                || current_short_fingerprint(&tx,&day,task,&actor).as_ref()!=Some(&p["fingerprint"]);
+            if recovering && (shape_blocked||blocked){return Err(no("领取恢复条件已变化"))}
+            if !shape_blocked&&blocked{
                 let state=if hold.is_some(){"access_stop"}else{"not_submitted"};
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,state,json!({"reason":"当前配置、审定版本或平台停点已变","hold":hold}).to_string()]).map_err(db)?;
                 // 领取即中和的单从未投出且永不会有提交意图:授权退回,与
@@ -867,10 +916,16 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             }else if shape_blocked{
                 json!({"job":null,"upgrade_required":"ordered_media"})
             }else{
-                let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?;
+                let lease=match prior{Some(existing)=>existing,None=>tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?};
                 let reuse=resume_target(&tx,id)?;
                 if !reuse.is_null()&&v["prepared_image_resume"]!=true{return Err(no("请用支持原标签接续的扩展版本"));}
-                tx.execute("UPDATE browser_extension_jobs SET state='preparing',claimed_at=?2,lease=?3 WHERE id=?1",params![id,at,lease]).map_err(db)?;
+                if !recovering{
+                    tx.execute("UPDATE browser_extension_jobs SET state='preparing',claimed_at=?2,lease=?3 WHERE id=?1",params![id,at,lease]).map_err(db)?;
+                    if let Some(hash)=ticket{
+                        tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+                            VALUES(?1,'claim_ticket',?2,?2,?3)",params![id,at,json!({"hash":hash}).to_string()]).map_err(db)?;
+                    }
+                }
                 // 发后核验策略随单下发:执行端按服务端记录的策略裁决,
                 // 弱核验落账可指回服务端策略行而非客户端自报。
                 let mut job=json!({"id":id,"lease":lease,"purpose":purpose,"browser":browser_params("compose"),"package":p,"reuse_tab":reuse,
@@ -936,7 +991,10 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             if field(&v,"engine")?!="chrome"||browser_work::held_for(&tx,ACCOUNT,"x-metrics")?.is_some(){
                 return Err(no("每日回读通道不可用"))
             }
-            Some(crate::x_post_metrics::automatic_short_claim(&tx,id,&v["metrics_reconcile"],&at,"claimed")?)
+            let expected=if v["resume_read"]==true && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE id=?1 AND state='reading')",
+                [v["metrics_reconcile"]["id"].as_i64()],|r|r.get::<_,bool>(0)).map_err(db)?{"reading"}else{"claimed"};
+            Some(crate::x_post_metrics::automatic_short_claim(&tx,id,&v["metrics_reconcile"],&at,expected)?)
         }else{None};
         let supplied=v["permalink"].as_str();
         if auto.is_none()&&!supplied.is_some_and(status_url){return Err(no("只能回读该账号原帖永久链接"));}
@@ -949,10 +1007,14 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).optional().map_err(db)?
             .ok_or_else(||no("原单不在待对账状态，或提交回读仍在进行"))?;
         let recorded=receipt.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok());
+        let recovered_url=recorded.as_ref().and_then(daily_link);
         let url=if let Some((key,wanted,_))=&auto {
             if purpose!="publish"||wanted!=&intent{return Err(no("每日回读不是当前原发布意图"))}
-            tx.execute("UPDATE x_post_metrics_jobs SET state='reading' WHERE id=?1",[key]).map_err(db)?;
-            recorded.as_ref().and_then(|r|r["permalink"].as_str()).filter(|url|status_url(url))
+            if tx.execute("UPDATE x_post_metrics_jobs SET state='reading' WHERE id=?1 AND NOT EXISTS(
+                SELECT 1 FROM x_daily_access_holds WHERE post_job=?2)",params![key,id]).map_err(db)?!=1{
+                return Err(no("每日回读仍有访问停点"))
+            }
+            recovered_url.as_deref()
         }else{
             let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE post_job=?1
                 AND json_type(packet,'$.daily_reconcile')='object' AND state IN ('claimed','reading')
@@ -1516,6 +1578,37 @@ mod tests {
         // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，夹具只需列存在。
         db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
         db
+    }
+
+    #[test]
+    fn short_recovery_is_single_use_and_never_reissues_a_bound_job(){
+        let c=stop_db();
+        access_stop_job(&c,"{}");
+        let stamp="2026-12-14T02:25:00Z";
+        c.execute("UPDATE browser_extension_jobs SET state='preparing',lease='original',claimed_at=?1,receipt=NULL",[stamp]).unwrap();
+        c.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+            VALUES(1,'claim_ticket',?1,?1,?2)",rusqlite::params![stamp,json!({"hash":"k"}).to_string()]).unwrap();
+        let recover=|key,at|super::recover_claim(&c,1,"chrome",key,at).unwrap();
+        assert_eq!(recover("wrong",stamp),None);
+        assert_eq!(recover("k","2026-12-14T02:27:00Z"),None);
+        c.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(1,'tab',?1,?1,'{}')",[stamp]).unwrap();
+        assert_eq!(recover("k",stamp),None);
+        c.execute("DELETE FROM browser_extension_preparation_events WHERE kind='tab'",[]).unwrap();
+        assert_eq!(recover("k",stamp).as_deref(),Some("original"));
+        assert_eq!(recover("k",stamp),None);
+    }
+
+    #[test]
+    fn daily_link_only_uses_an_unambiguous_success(){
+        let mutation=|id:&str|json!({"response_status":200,"derived":{"tweet_rest_id":id}});
+        let mut r=json!({"mutation_evidence":{"mutations":[mutation("2131247823077446015")]}});
+        assert_eq!(super::daily_link(&r).unwrap(),"https://x.com/ymtuanlive/status/2131247823077446015");
+        r["mutation_evidence"]["mutations"][0]["response_status"]=json!(500);
+        assert_eq!(super::daily_link(&r),None);
+        r["mutation_evidence"]["mutations"]=json!([mutation("2131247823077446015"),mutation("2131266732782481725")]);
+        assert_eq!(super::daily_link(&r),None);
+        r["permalink"]=json!("https://x.com/ymtuanlive/status/2131247823077446015");
+        assert_eq!(super::daily_link(&r).as_deref(),r["permalink"].as_str());
     }
 
     fn access_stop_job(db: &Connection, receipt: &str) {

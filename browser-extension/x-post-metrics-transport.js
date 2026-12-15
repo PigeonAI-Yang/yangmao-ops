@@ -20,7 +20,7 @@
     let busy = false;
 
     async function call(token, body) {
-      const response = await fetch(endpoint, { method: "POST", signal: AbortSignal.timeout(8000),
+      const response = await fetch(endpoint, { method: "POST", signal: AbortSignal.timeout(["claim","finish"].includes(body.action)?30000:8000),
         headers: { "Content-Type": "application/json", "X-YM-Extension-Pairing": token }, body: JSON.stringify(body) });
       if (!response.ok) throw Error(`x_post_metrics_http_${response.status}`);
       return response.json();
