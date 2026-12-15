@@ -3520,9 +3520,6 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
       const closed=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known);
       if(closed&&tabLedger)await tabLedger.unregister(tab.id).catch(()=>{});
-      if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{
-        intent:true,durableTerminal:true,outcomeState:"confirmed",
-        possibleDraftEdit,account:closeoutAccount}).catch(()=>{});
     }
     return booked;
   }catch(error){
