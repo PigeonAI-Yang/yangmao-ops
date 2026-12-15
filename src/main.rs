@@ -59,6 +59,8 @@ mod topics;
 mod video_metrics;
 mod window;
 mod work_handoffs;
+mod writing_handoff;
+mod effect_metrics;
 mod x_edge;
 mod x_read_scan;
 mod x_source;
@@ -389,6 +391,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     morning_schedule::schema(&c)?;
     morning_x::schema(&c)?;
     work_handoffs::schema(&c)?;
+    writing_handoff::schema(&c)?;
     relationship::schema(&c)?;
     relationship_schedule::schema(&c)?;
     growth_policy::schema(&c)?;
@@ -580,6 +583,7 @@ fn drafts(c: &Connection, date: &str) -> Result<Vec<Value>> {
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -1452,6 +1456,7 @@ async fn main() -> Result<()> {
                 .route("/api/relationship-unfollow-dispatch",axum::routing::post(relationship::unfollow_queue::serve))
                 .route("/api/relationship-follow-dispatch",axum::routing::post(relationship::follow_queue::serve))
                 .route("/api/days/:date/role-work",get(work_handoffs::read).post(work_handoffs::apply))
+                .route("/api/days/:date/role-work/:id/advance-writing",axum::routing::post(work_handoffs::advance_writing))
                 .route("/api/days/:date/morning-w1",get(morning_w1::read).post(morning_w1::apply))
                 .route("/api/days/:date/morning-x-lists",get(morning_round::x_lists::read).post(morning_round::x_lists::receive))
     .route("/api/x-list-intake",axum::routing::post(morning_round::x_lists::intake_apply)
@@ -1465,6 +1470,10 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/x-post-metrics",get(x_post_metrics::read))
                 .route("/api/days/:date/morning-round",get(morning_round::native::route))
                 .route("/api/days/:date/role-work/:id",get(work_handoffs::read_one))
+                .route("/api/days/:date/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
+                .route("/api/days/:date/writing-handoff/:id",get(writing_handoff::read_one))
+                .route("/api/effect-metrics",get(effect_metrics::read))
+                .route("/api/writing-handoff/replay",get(writing_handoff::replay).post(writing_handoff::replay))
                 .route("/api/days/:date/relationship-parity",get(relationship_parity::read))
                 .route("/api/days/:date/role-work/:id/browser",get(browser_work::read).post(browser_work::apply))
                 .route("/api/days/:date/role-work/:id/browser/draft",axum::routing::post(browser_work::draft))
@@ -1494,6 +1503,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/topics/:fact",get(topics::read).put(topics::save))
                 .route("/api/days/:date/topics/:fact/feedback",axum::routing::post(topics::feedback))
                 .route("/api/days/:date/drafts/:fact/:channel",axum::routing::put(save_draft))
+                .route("/api/days/:date/drafts/:fact/:channel/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
                 .route("/api/days/:date/drafts/:fact/x_article/markdown",axum::routing::post(article_markdown::import)
                     .layer(axum::extract::DefaultBodyLimit::max(article_markdown::MAX_REQUEST)))
                 .route("/api/days/:date/draft-slots",axum::routing::put(mint_draft_slot))

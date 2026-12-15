@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+写作交接 C 阶段与效果统计基线（item 309 修订；隔离实现，未上线）。
+
+### 新功能
+
+- `POST /api/days/:date/drafts/:fact/:channel/writing-handoff` 串起送校、校对两栏、哈基米终审签发、CEO 登记和正式六步交接；服务按同一原单、版本、动作和接收岗去重，校对不签发、CEO 不代审，签发后只生成正式工作台待办与通知，不自动放行或发布。
+- `GET /api/days/:date/writing-handoff`、`GET /api/writing-handoff/:id` 回读交接事件、通知对象、版本关系和六步链；岗位待办与详情通过 `writing_handoff` 字段显示同一份链，后续步骤按正式 `role_work` 状态回读。
+- `GET /api/effect-metrics` 未确认正式启用时观察窗保持为空、分母与改善率记 `null`；历史参考窗口按固定日期回读，不冒充上线效果。看不到的人工纠错、误拦、错版、重复外发、取消后重启和按时完成记 `null`。
+
+### 验证
+
+- 9 项写作交接定向测试与 2 项效果统计定向测试通过，覆盖五类异常回放、零硬错与未核区分、旧版迟到不覆盖、无证据不补历史及版本意图区分。
+- 同分支修订：十二个业务动作回读完整链；送校、签发与 CEO 登记分别绑定各自任务。CEO 缺登记动作或自身包未签收时拒绝且不派交付，正例按该任务自己的包签收后才生成写手交付单；写手交付签收后才派发布单，发布岗领取不自动放行。前四步完成时间取同一交接的业务事件时刻，后六步取正式岗位单事件时刻；岗位动作由正式 `role_work` 接口在现有事务内验证日期、角色、版本与会话后办理，签收按请求包号拒绝过期包。
+- 隔离 HTTP 全流程实测写入 `state/verification/item309-c-e01-20261215/`：脚本 `checks/prepare-item309-isolated.py`、`checks/run-item309-isolated-server.ps1`、`checks/item309-isolated-http.ps1`，结果 `isolated-report.json`；逐事件断言预期状态，未列入失败名单的非 200 一律失败，缺事件也失败，并记录实际任务号、包数、通知数、持有人和版本。
+- E01 `effect-metrics.json` 保持启用未知：观察窗空、样本 0、改善率 `null`；`production-baseline.json` 以生产库 `mode=ro` 聚合给出 12-08 至 12-14 的 192 个 X 最新稿及逐日分母，只作历史参考，不冒充正式基线。
+
 ## [0.1.23] - 2026-12-15
 
 发布单统一推导批（item 309 B 阶段；站长授权合并、内部发版与本机部署）。
