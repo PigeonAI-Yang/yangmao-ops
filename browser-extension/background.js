@@ -52,14 +52,6 @@ function jobsProgress(id,step){
   const entry=jobs.get(id);
   if(entry){entry.last_progress_at=Date.now();entry.last_mark=step||entry.last_mark;}
 }
-// 点击前活性复核的可观测执行面。仅暴露内存中的本次执行是否仍在，不查询
-// 服务端、不授权新动作；看门狗结案后按墓碑判死，僵尸 continuation 零点击。
-function executionActive(id,lease){
-  const entry=jobs.get(id);
-  return Boolean(entry&&!finishSealed.has(id)&&!entry.force_closing&&
-    (lease===undefined||entry.lease===null||entry.lease===lease));
-}
-globalThis.__ymExecutionActive=executionActive;
 function jobsTelemetry(){
   return [...jobs.entries()].map(([id,entry])=>({id,
     entered_at:new Date(entry.entered_at).toISOString(),
@@ -110,7 +102,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "pagereclaim-20261215-r49";
+const BUILD_ID = "item338-20261215-r50";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -242,25 +234,13 @@ async function recoverInterruptedJobs(){
   }catch{}
 }
 
-const INTENT_RESPONSE_TIMEOUT_MS = 20000;
 async function workbenchCall(tabId,body){
-  let result;
-  try{result=await chrome.tabs.sendMessage(tabId,{type:"bridge",body},{frameId:0});}
-  catch(error){
-    if(body?.action==="intent")throw Error("intent_response_uncertain");
-    throw error;
-  }
-  if(result?.error){
-    const text=String(result.error);
-    if(body?.action==="intent"&&!text.startsWith("refused: "))throw Error("intent_response_uncertain");
-    throw Error(text);
-  }
-  if(!result?.ok){
-    if(body?.action==="intent")throw Error("intent_response_uncertain");
-    throw Error("正式工作台没有回执");
-  }
+  const result=await chrome.tabs.sendMessage(tabId,{type:"bridge",body},{frameId:0});
+  if(result?.error)throw Error(result.error);
+  if(!result?.ok)throw Error("正式工作台没有回执");
   return result.ok;
 }
+const INTENT_RESPONSE_TIMEOUT_MS=20000;
 async function directCall(body,options={}){
   if(body?.action==="media"){
     const p=body.path;
@@ -285,15 +265,12 @@ async function directCall(body,options={}){
     headers,body:JSON.stringify(body)});
   let result;
   try{result=await r.json();}catch(error){
-    // 无法解析回执不能证明业务拒绝；intent 必须按不确定结案，保留草稿零点击。
-    if(body?.action==="intent")throw Error("intent_response_unreadable");
+    if(body?.action==="intent")throw Error("intent_response_uncertain");
     throw error;
   }
   if(!r.ok){
-    // 明确业务校验拒绝由服务端 refused 标记承载；5xx/断连/超时都不是拒绝证明。
     const reason=typeof result?.error==="string"&&result.error?result.error:"工作台请求未完成";
-    if(body?.action==="intent"&&r.status>=400&&r.status<500)
-      throw Error("refused: "+reason.slice(0,180));
+    if(body?.action==="intent"&&r.status>=400&&r.status<500)throw Error("refused: "+reason.slice(0,180));
     if(body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);
     throw Error("refused: "+reason);
   }
@@ -2200,11 +2177,10 @@ async function typeComposerBody(tabId,body,{stopCheck=()=>null,documentId,identi
 async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
   if(!Number.isSafeInteger(tabId)||!Number.isSafeInteger(windowId)||typeof documentId!=="string"||!documentId||
      typeof url!=="string"||!url.startsWith("https://x.com/"))return false;
-  const startedAt=Date.now(), cleanupDeadline=startedAt+12000;
   const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&!tab.pinned&&
     tab.url===url&&!tab.pendingUrl;
   const editorState=expected=>{
-    if(location.href!==expected||document.readyState!=="complete")return "same_document_loading";
+    if(location.href!==expected||document.readyState!=="complete")return "uncertain";
     const editors=Array.from(document.querySelectorAll(
       '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
     )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
@@ -2236,40 +2212,42 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
     const tab=await chrome.tabs.get(tabId).catch(()=>null);
     return Boolean(tab&&!tab.pinned&&tab.groupId<0&&tab.url===url&&!tab.pendingUrl&&!tab.incognito&&await stillMine(tab));
   };
-  const verify=async()=>{
-    if(!matches(await chrome.tabs.get(tabId)))return false;
+  const sameDocument=async()=>{
+    const tab=await chrome.tabs.get(tabId).catch(()=>null);
+    if(!matches(tab))return false;
     const [entry]=await runInjection(
       chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
         func:expected=>({hrefMatches:location.href===expected,ready:document.readyState}),args:[url]}),"read_text");
     return entry?.documentId===documentId&&entry.result?.hrefMatches===true&&
-      entry.result.ready==="complete"&&matches(await chrome.tabs.get(tabId));
+      matches(await chrome.tabs.get(tabId).catch(()=>null));
   };
   const gone=async()=>{
     try{await chrome.tabs.get(tabId);return false;}
     catch(error){return /^No tab with id\b/i.test(String(error?.message||error));}
   };
   try{
-    // 330 实证:confirmed 回执已落账,但公开帖文档仍在 loading。给同一
-    // documentId 一个有界完成窗,期间只重读不换 URL、不关不同文档。
-    let completed=false;
-    while(!await verify()){
-      if(Date.now()>=cleanupDeadline)return false;
+    const settleUntil=Date.now()+6000;
+    let ready=false;
+    for(;;){
+      // 只等同一文档从 loading 变成 complete；URL/窗口/文档漂移立即停。
+      if(!await sameDocument())return false;
+      const [entry]=await runInjection(
+        chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
+          func:()=>document.readyState,args:[]}),"read_text");
+      if(entry?.documentId===documentId&&entry.result==="complete"){ready=true;break;}
+      if(Date.now()>=settleUntil)return false;
       await waiting(500);
     }
-    completed=true;
-    for(;;){
-      // 慢加载窗耗尽后不再发起新的移除尝试。
-      if(!completed&&Date.now()>=cleanupDeadline)return false;
-      if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
+    if(!ready)return false;
+    if(await gone())return true;
+    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
+    try{await chrome.tabs.remove(tabId);return true;}
+    catch(error){
+      // 第一次移除瞬错后只允许再核对一次；动手前重新查同文档、归属与窗口。
+      if(await gone())return true;
+      if(Date.now()>=settleUntil||!await retryMine()||!await sameDocument())return false;
       try{await chrome.tabs.remove(tabId);return true;}
-      catch(error){
-        // A transient removal failure proves nothing about operator takeover.
-        // Re-read the exact document and page state, retrying the remove only
-        // when the same self-created page is still provably ours.
-        if(await gone())return true;
-        await waiting(300);
-        if(Date.now()>=cleanupDeadline||!await retryMine())return false;
-      }
+      catch{return false;}
     }
   }catch{return false;}
 }
@@ -2468,6 +2446,74 @@ async function closeoutShortTab(ledger,tab,job,state){
   }
   await ledger.release(tab.id).catch(()=>{});
   return {disposition:"release_confirmed"};
+}
+
+// 提交意图等待与点击授权闸门。抽取为共享生产函数，隔离测试必须调用它并
+// 用真实返回值驱动，不允许测试自行推断是否允许点击。
+async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evidence,
+  orderedApproved,orderedTileFacts,buildOrderedEvidence,windowEnd,checked,view,waiting,
+  finish,job,trackedEntry,finishSealed}){
+  let sent=null;
+  for(;;){
+    if(checked())return {outcome:"finish",value:await finish("access_stop",checked())};
+    if(windowEnd!==null&&Date.now()>=windowEnd)
+      return {outcome:"finish",value:await finish("not_submitted",
+        {reason:"window_elapsed_waiting_budget",stage:"submit_intent",deadline:job.deadline})};
+    let response;
+    try{
+      response=await send({action:"intent",...core,account:ready.account,account_binding:ready.accountBinding,
+        body:ready.body,media_sha256:media?media.sha:null,tab_id:ready.tab_id,
+        document_id:ready.document_id,attachment_evidence:evidence});
+    }catch(error){
+      const text=String(error?.message||error);
+      if(text.startsWith("refused: "))
+        return {outcome:"finish",value:await finish("not_submitted",
+          {reason:"intent_refused",stage:"submit_intent",detail:text.slice(9).slice(0,180)})};
+      return {outcome:"finish",value:await finish("unknown",
+        {reason:"intent_response_uncertain",stage:"submit_intent",detail:text.slice(0,120)})};
+    }
+    if(response&&response.budget_wait===true){
+      const still=await view("composer");
+      if(still.stop)return {outcome:"finish",value:await finish("access_stop",still.stop)};
+      if(!still.ready)return {outcome:"finish",value:await finish("unknown",
+        {reason:"composer_changed_during_budget_wait",stage:"submit_intent"})};
+      await waiting(4000);
+      continue;
+    }
+    if(!response||typeof response!=="object"||response.recorded!==true||response.id!==job.id||
+       typeof response.intent_at!=="string"||!Number.isFinite(Date.parse(response.intent_at)))
+      return {outcome:"finish",value:await finish("unknown",
+        {reason:"intent_answer_malformed",stage:"submit_intent",detail:String(response?.error||"").slice(0,120)})};
+    sent=response;break;
+  }
+  if(checked())return {outcome:"finish",value:await finish("access_stop",checked())};
+  if(windowEnd!==null&&Date.now()>=windowEnd)
+    return {outcome:"finish",value:await finish("unknown",
+      {reason:"window_elapsed_after_intent",stage:"act",deadline:job.deadline,intent_at:sent.intent_at})};
+  const execution=trackedEntry||null;
+  if(finishSealed.has(job.id)||execution?.finishUsed||execution?.force_closing||
+     (execution&&execution.lease!==null&&execution.lease!==job.lease))
+    return {outcome:"finish",value:await finish("unknown",
+      {reason:"execution_closed_before_click",stage:"act",intent_at:sent.intent_at})};
+  const fresh=await view("composer");
+  if(fresh.stop)return {outcome:"finish",value:await finish("access_stop",fresh.stop)};
+  const mediaChanged=Boolean(media)!==Boolean(fresh.previewSrc)||
+    Boolean(media)!==Boolean(fresh.attachmentCount);
+  if(!fresh.ready||fresh.account!==expected.account||fresh.body!==expected.body||
+     (isOrdered?!(Array.isArray(fresh.orderedTiles)&&fresh.orderedTiles.length===orderedApproved.length&&
+       fresh.orderedTiles.every(t=>t.loaded)&&!fresh.uploadError):mediaChanged))
+    return {outcome:"finish",value:await finish("unknown",
+      {reason:"composer_changed_after_intent",stage:"act",intent_at:sent.intent_at})};
+  if(checked())return {outcome:"finish",value:await finish("access_stop",checked())};
+  if(windowEnd!==null&&Date.now()>=windowEnd)
+    return {outcome:"finish",value:await finish("unknown",
+      {reason:"window_elapsed_before_click",stage:"act",deadline:job.deadline,intent_at:sent.intent_at})};
+  const orderedSnapshot=isOrdered&&orderedTileFacts?orderedTileFacts.map(fact=>({key:fact.key,src:fact.src})):null;
+  const click=await view("act",{...expected,previewSrc:ready.previewSrc,orderedSnapshot});
+  if(click.stop)return {outcome:"finish",value:await finish("access_stop",click.stop)};
+  if(!click.clicked)return {outcome:"finish",value:await finish("unknown",
+    {reason:click.reason||"click_unconfirmed",stage:"act",exception:click.exception})};
+  return {outcome:"act",intent:sent,click};
 }
 
 async function execute(message,workbench,pairedReadback=false,daily=null){
@@ -3128,89 +3174,16 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       // 409 拒绝是服务端已读请求后的决定,事务在写入前被拦,意图确定未落盘,
       // 如实按 not_submitted 交回;网络层异常无法排除响应丢失,沿用 unknown。
       let sent=null;
-      const windowEnd=Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null;
-      for(let attempt=0;;attempt++){
-        if(checked())return finish("access_stop",checked());
-        if(windowEnd!==null&&Date.now()>=windowEnd)
-          return finish("not_submitted",{reason:"window_elapsed_waiting_budget",stage:"submit_intent",deadline:job.deadline});
-        if(isOrdered&&attempt>0){
-          // 装版证据保鲜(两段式):等预算期间页面被改动,瓷砖渲染结论就
-          // 不再有效——每次轮询前复核编辑器状态与逐位加载,漂移批次不喂
-          // 半个快照给证据链,等下一轮稳定后的真实观察。
-          const fresh=await view("composer");
-          if(fresh.stop)return finish("access_stop",fresh.stop);
-          if(!fresh.ready)return finish("not_submitted",{reason:"composer_changed_during_budget_wait",stage:"submit_intent"});
-          if(!Array.isArray(fresh.orderedTiles)){
-            await waiting(4000);continue;
-          }
-          const stillLoaded=fresh.orderedTiles.length===orderedApproved.length&&
-            fresh.orderedTiles.every(t=>t.loaded);
-          if(!stillLoaded||fresh.uploadError){
-            await waiting(4000);continue;
-          }
-          orderedTileFacts=fresh.orderedTiles;
-          evidence=buildOrderedEvidence();
-        }
-        if(checked())return finish("access_stop",checked());
-        if(windowEnd!==null&&Date.now()>=windowEnd)
-          return finish("not_submitted",{reason:"window_elapsed_before_intent_answer",stage:"submit_intent",deadline:job.deadline});
-        let response;
-        try{
-          response=await send({action:"intent",...core,account:ready.account,account_binding:ready.accountBinding,
-          body:ready.body,media_sha256:media?media.sha:null,tab_id:tab.id,document_id:reuse?.document_id,
-          attachment_evidence:evidence});
-        }catch(error){
-          const text=String(error?.message||error);
-          // 只有服务端明确业务校验拒绝才能证明意图没有落盘；5xx、断连、
-          // 超时、畸形回执一律保持本次 uncertainty，零点击，保留草稿。
-          if(text.startsWith("refused: ")){
-            intent=false;
-            return finish("not_submitted",{reason:"intent_refused",stage:"submit_intent",
-              detail:text.slice(9).slice(0,180)});
-          }
-          return finish("unknown",{reason:"intent_response_uncertain",stage:"submit_intent",
-            detail:text.slice(0,120)});
-        }
-        // 迟到的 5xx/畸形/空回执不能沿用「非 budget_wait 即 act」旧捷径。
-        if(!response||typeof response!=="object"||response.recorded!==true||response.id!==job.id||
-           typeof response.intent_at!=="string"||!Number.isFinite(Date.parse(response.intent_at))){
-          const reason=response&&response.budget_wait!==undefined?"intent_answer_malformed":"intent_answer_unrecorded";
-          return finish("unknown",{reason,stage:"submit_intent",detail:String(response?.error||"").slice(0,120)});
-        }
-        if(response.budget_wait===true){
-          // 装版后等准发：期间页面被改动，装版证据就不再有效——每次轮询前
-          // 复核编辑器状态，而不是只在第一次。budget_wait 沿用现有逻辑。
-          const still=await view("composer");
-          if(still.stop)return finish("access_stop",still.stop);
-          if(!still.ready)return finish("not_submitted",{reason:"composer_changed_during_budget_wait",stage:"submit_intent"});
-          await waiting(4000);
-          continue;
-        }
-        sent=response;break;
-      }
-      if(!sent)return finish("not_submitted",{reason:"window_elapsed_waiting_budget",stage:"submit_intent",deadline:job.deadline});
-      if(checked())return finish("access_stop",checked());
-      if(windowEnd!==null&&Date.now()>=windowEnd)
-        return finish("not_submitted",{reason:"window_elapsed_before_click",stage:"act",deadline:job.deadline,intent_at:sent.intent_at});
-      // 长等待后的点击前重查:服务端已在本次 intent 回执中记录同单意图与
-      // 合法 intent_at；不新增端点、不做事后查询授权点击。这里再核执行仍
-      // 在窗口内、未被看门狗/人工处置收尾，且同一文档账号正文媒体仍成立。
-      if(sent.id!==job.id||sent.recorded!==true||
-         typeof sent.intent_at!=="string"||!Number.isFinite(Date.parse(sent.intent_at)))
-        return finish("unknown",{reason:"intent_receipt_not_valid_for_click",stage:"act",intent_at:sent.intent_at});
-      const active=globalThis.__ymExecutionActive?.(job.id,core.lease);
-      if(active===false)
-        return finish("unknown",{reason:"execution_closed_before_click",stage:"act",intent_at:sent.intent_at});
-      const fresh=await view("composer");
-      if(fresh.stop)return finish("access_stop",fresh.stop);
-      if(!fresh.ready||fresh.account!==expected.account||fresh.body!==expected.body||
-         (isOrdered?!(Array.isArray(fresh.orderedTiles)&&fresh.orderedTiles.length===orderedApproved.length&&
-           fresh.orderedTiles.every(t=>t.loaded)&&!fresh.uploadError):
-          (Boolean(media)!==Boolean(fresh.previewSrc)||Boolean(media)!==Boolean(fresh.attachmentCount))))
-        return finish("not_submitted",{reason:"composer_changed_after_intent",stage:"act",intent_at:sent.intent_at});
-      filedIntentAt=sent.intent_at;
+       const windowEnd=Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null;
+       const gate=await resolveIntentForAct({send,core,expected,
+         ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id},
+         media,isOrdered,evidence,orderedApproved,orderedTileFacts,buildOrderedEvidence,
+         windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,mark});
+       if(gate.outcome==="finish")return gate.value;
+       sent=gate.intent;
+       filedIntentAt=sent.intent_at;
       const orderedSnapshot=isOrdered&&orderedTileFacts?orderedTileFacts.map(fact=>({key:fact.key,src:fact.src})):null;
-      const click=await view("act",{...expected,previewSrc:ready.previewSrc,orderedSnapshot});
+      const click=gate.click;
       if(click.stop)return finish("access_stop",click.stop);
       if(!click.clicked)return finish("unknown",{reason:click.reason||"click_unconfirmed",stage:"act",exception:click.exception});
       const hinted=await until("hint",x=>originalLink(x.permalink,expected.account),expected,16);
@@ -3636,9 +3609,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(tabLedger&&publicDocument)await tabLedger.annotate(tab.id,{url:known,document_id:publicDocument}).catch(()=>{});
     // reuse(预填续用)路径的正原帖页沿用已验证语义保持打开——它出自
     // 用户可见的预填草稿,不是本扩展独占的工作页;台账也不登记它。
+    let confirmedCloseResult=null;
     if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
-      const closed=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
-      if(closed&&tabLedger)await tabLedger.unregister(tab.id).catch(()=>{});
+      confirmedCloseResult=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
+      if(confirmedCloseResult&&tabLedger)
+        await tabLedger.unregister(tab.id,{expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
     }
     return booked;
   }catch(error){
@@ -3699,7 +3674,13 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           // 局部变量供应,缺失时 null 保守处理(profile 宽松面自动失效)。
           await closeoutShortTab(tabLedger,tab,job,{intent,durableTerminal,outcomeState,
             possibleDraftEdit,account:closeoutAccount}).catch(()=>{});
-        }else await tabLedger.release(tab.id).catch(()=>{});
+        }else if(confirmedCloseResult){
+          await tabLedger.release(tab.id).catch(()=>{});
+        }else{
+          await tabLedger.release(tab.id).catch(()=>{});
+          await tabLedger.retain(tab.id,"short_confirmed_close_unconfirmed","evidence",
+            {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+        }
       }
     }
   }
