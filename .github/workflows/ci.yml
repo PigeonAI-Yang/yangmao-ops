@@ -1,0 +1,81 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Rust workspace (Windows)
+    runs-on: windows-latest
+    # The production server uses Windows-only APIs, so CI runs on Windows.
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Run Rust tests
+        run: cargo test --locked --bin yangmao-ops
+      - name: Build production server
+        run: cargo build --locked --bin yangmao-ops
+
+  ui-build:
+    name: UI production build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install frontend dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build frontend
+        run: npm run build:next
+
+  extension-syntax:
+    name: Browser extension syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Parse every active extension script
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(browser-extension/*.js)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No extension scripts found" >&2
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            node --check "$file"
+          done
+          echo "Parsed ${#files[@]} extension scripts"
