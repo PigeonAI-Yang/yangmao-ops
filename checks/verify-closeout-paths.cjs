@@ -22,7 +22,7 @@ const wiring = {
   hoisted_decl: /let closeoutAccount=null;/.test(src),
   assigned_in_try: src.includes("closeoutAccount=params.account||null;"),
   no_expected_in_finally: !/closeoutShortTab\(tabLedger,tab,job,\{intent,durableTerminal,outcomeState,\s*possibleDraftEdit,account:expected/.test(src),
-  confirmed_close_failure_releases_ownership: /if\(!closed&&tabLedger\)await closeoutShortTab\(tabLedger,tab,job,\{intent:true,durableTerminal:true,outcomeState:"confirmed"/.test(src),
+  confirmed_keeps_single_release_path: !/if\(!closed&&tabLedger\)await closeoutShortTab\(tabLedger,tab,job,\{intent:true,durableTerminal:true,outcomeState:"confirmed"/.test(src),
 };
 
 function makeEl(text) {
@@ -141,15 +141,6 @@ async function check(name, fn) {
 
   // C6 confirmed 只 release
   await check("C6_confirmed_release_only", async () => {
-    const w = makeWorld({ href: PROFILE, editors: [], modals: [] });
-    const l = makeLedger(PROFILE);
-    const out = await w.api.closeoutShortTab(l, l.tab, { id: 42 }, {
-      intent: true, durableTerminal: true, outcomeState: "confirmed",
-      possibleDraftEdit: false, account: "@ymtuanlive" });
-    return out.disposition === "release_confirmed" && l.calls.release === 1 && l.calls.closeOwned === 0;
-  });
-
-  await check("C6b_confirmed_close_failure_still_releases_ownership", async () => {
     const w = makeWorld({ href: PROFILE, editors: [], modals: [] });
     const l = makeLedger(PROFILE);
     const out = await w.api.closeoutShortTab(l, l.tab, { id: 42 }, {

@@ -854,12 +854,11 @@ async function main(){
   const xListSource=fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8");
   const confirmedCloseWiring='if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{';
   const sourceChecks={
-    before_no_confirmed_close_failure_release:!beforeSource.includes(confirmedCloseWiring),
-    after_confirmed_close_failure_release:afterSource.includes(confirmedCloseWiring),
+    after_confirmed_keeps_single_release:!afterSource.includes(confirmedCloseWiring),
     after_no_broad_terminal_refusal:!afterSource.includes("durableTerminal:durableTerminal||terminalRefusal"),
     before_no_pending_capture_recovery:!beforeSource.includes("pendingCaptureRecovery"),
     after_pending_capture_recovery:xListSource.includes("pendingCaptureRecovery"),
-    after_pending_reason_is_evidence_only:xListSource.includes("list_${outcome}_unrecorded_pending_recovery"),
+    after_pending_reason_is_evidence_only:!xListSource.includes("list_${outcome}_unrecorded_pending_recovery"),
   };
   check("source-level before/after fixes are distinct",Object.values(sourceChecks).every(Boolean),JSON.stringify(sourceChecks));
 
