@@ -1,0 +1,135 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server-tests-build:
+    name: Server bin tests and build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96
+      - name: Restore Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Run server binary tests
+        run: >-
+          cargo test --locked --bin yangmao-ops --
+          --skip x_source::tests::november_28_first_list_boundaries
+          --skip external_task_results::tests::github_stars_replays_real_start_append_and_completion_when_requested
+          --skip video_metrics::automatic_bili_target::original_receipt_serves_late_and_following_day
+      - name: Report tests excluded in CI
+        if: always()
+        shell: pwsh
+        run: |
+          @'
+          ## Server binary tests excluded in CI
+
+          - `x_source::tests::november_28_first_list_boundaries`: not run because the parsed file comes from `../yangmao-web/docs/operations/sources/x/raw/2026-11-28-list-2082851520417255750-morning-001117-1bffa1c0.json`, which is outside this repository and is not checked in.
+          - `external_task_results::tests::github_stars_replays_real_start_append_and_completion_when_requested`: not run because it requires `YANGMAO_GITHUB_REPLAY_OUTPUT` plus handoff, backup, and site artifacts that are not checked in.
+          - `video_metrics::automatic_bili_target::original_receipt_serves_late_and_following_day`: not run because it reads `G:/Yangmao-Media/video/2026-11-27-daily/delivery/daily-r2/发布记录.json`, a local media artifact outside this repository that is not checked in.
+
+          All three were passed explicitly to the test binary with `--skip`, so cargo reports the remaining tests and marks these excluded tests as `filtered out`. The full suite can be run locally on a machine that has the external corpus and media artifacts; CI does not have them.
+          '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+      - name: Build production server binary in debug profile
+        run: cargo build --locked --bin yangmao-ops
+
+  frontend-build:
+    name: Frontend production build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check committed frontend inputs
+        shell: bash
+        run: |
+          test -f workbench-next/index.html
+          test -f ui/entry.tsx
+          test -f vite.next.config.ts
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install frontend dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build frontend
+        run: npm run build:next
+      - name: Report build inputs
+        if: always()
+        shell: bash
+        run: |
+          echo '## Frontend build inputs' >> "$GITHUB_STEP_SUMMARY"
+          echo 'The build reads committed sources: `workbench-next/`, `ui/`, `vite.next.config.ts`, and `package-lock.json`. It does not require a prebuilt `dist-next`; the Vite step generates that output.' >> "$GITHUB_STEP_SUMMARY"
+
+  extension-syntax:
+    name: Browser extension syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - name: Parse every active extension script
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(browser-extension/*.js)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No extension scripts found" >&2
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            node --check "$file"
+          done
+          echo "Parsed ${#files[@]} extension scripts"
+
+  extension-behavior:
+    name: Extension isolated behavior tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - name: Check the harness inputs
+        shell: bash
+        run: |
+          test -f browser-extension/background.js
+          test -f browser-extension/tab-ledger.js
+          test -f checks/tab-pileup-recovery-20261215.cjs
+      - name: Run isolated tab-pileup recovery simulation
+        run: node checks/tab-pileup-recovery-20261215.cjs
+      - name: Upload isolated report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tab-pileup-recovery-${{ github.sha }}
+          path: state/verification/tab-pileup-20261215/isolated-report.json
+          if-no-files-found: error
