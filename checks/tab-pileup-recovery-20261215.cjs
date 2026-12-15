@@ -1,4 +1,4 @@
-// Isolated 300-task simulation for the r48 temporary-page lifecycle.
+// Isolated simulation for the r49 browser-page lifecycle.
 // Uses only an in-memory Chrome API stub and loopback API stub. It never
 // launches Chrome, visits X, touches ops.sqlite3, or performs a real write.
 const fs = require("fs");
@@ -774,6 +774,48 @@ async function main(){
   check("drifted non-temporary page is never closed",
     driftResult.closed===false&&driftEnv.world.tabs.has(driftTab.id),JSON.stringify(driftResult));
 
+  // Dedicated windows are reclaimed only when their last owned page is gone.
+  const windowEnv=isolated();
+  const win=await windowEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
+  const ownedPage=await windowEnv.world.chrome.tabs.create({windowId:win.id,active:true,url:"https://x.com/ymtuanlive/status/9000000000000000"});
+  await windowEnv.sandbox.YangmaoTabLedger.open(ownedPage.id,{lane:"x-post-metrics",key:"window-r49",
+    url:ownedPage.url,windowId:win.id,retention:"in_progress",managed:"tabfix-r49"});
+  const busyWindow=await windowEnv.sandbox.YangmaoTabLedger.closeManagedWindowIfIdle(win.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id});
+  check("occupied dedicated window is preserved",busyWindow.closed===false&&windowEnv.world.windows.has(win.id),
+    JSON.stringify(busyWindow));
+  await windowEnv.world.chrome.tabs.remove(ownedPage.id);
+  const idleWindow=await windowEnv.sandbox.YangmaoTabLedger.closeManagedWindowIfIdle(win.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id,mayClose:()=>true,allowStaleAnchor:true});
+  check("idle dedicated window is reclaimed after its last managed page",idleWindow.closed===true&&
+    !windowEnv.world.windows.has(win.id),JSON.stringify(idleWindow));
+
+  const manualWindowEnv=isolated();
+  const manualWin=await manualWindowEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
+  const manualPage=await manualWindowEnv.world.chrome.tabs.create({windowId:manualWin.id,active:true,url:"https://x.com/home"});
+  const preservedWindow=await manualWindowEnv.sandbox.YangmaoTabLedger.closeManagedWindowIfIdle(manualWin.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:99999});
+  check("unattributed manual page blocks whole-window close",preservedWindow.closed===false&&
+    manualWindowEnv.world.windows.has(manualWin.id)&&manualWindowEnv.world.tabs.has(manualPage.id),
+    JSON.stringify(preservedWindow));
+
+  const pendingEnv=isolated();
+  const pendingWin=await pendingEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
+  const pendingPage=await pendingEnv.world.chrome.tabs.create({windowId:pendingWin.id,active:true,
+    url:"https://x.com/ymtuanlive/status/9000000000000001"});
+  await pendingEnv.sandbox.YangmaoTabLedger.open(pendingPage.id,{lane:"x-post-metrics",key:"pending-reconfirm",
+    url:pendingPage.url,windowId:pendingWin.id,documentId:pendingPage.documentId,retention:"in_progress",
+    managed:"tabfix-r49"});
+  await pendingEnv.sandbox.YangmaoTabLedger.use(pendingPage.id);
+  const pendingCheck=await pendingEnv.sandbox.YangmaoTabLedger.verifyMine(pendingPage.id);
+  check("published pending page is reconfirmed by ownership before close",pendingCheck.mine===true&&
+    pendingCheck.entry.key==="pending-reconfirm",JSON.stringify({mine:pendingCheck.mine,reason:pendingCheck.reason}));
+  await pendingEnv.sandbox.YangmaoTabLedger.release(pendingPage.id);
+  const pendingClose=await pendingEnv.sandbox.YangmaoTabLedger.closeOwned(pendingPage.id,
+    {expectedLane:"x-post-metrics",expectedKey:"pending-reconfirm"});
+  check("lost finish receipt does not repeat external writes while page is reclaimed",pendingClose.closed===true&&
+    !pendingEnv.world.tabs.has(pendingPage.id),JSON.stringify(pendingClose));
+
   const failed=results.filter(r=>!r.pass);
   const outcomes={follow:{},unfollow:{},metrics:{}};
   for(const s of server.states.values()){
@@ -787,13 +829,13 @@ async function main(){
       outcomes.metrics[s.job.scenario]=(outcomes.metrics[s.job.scenario]||0)+1;
     }
   }
-  const report={at:new Date().toISOString(),mode:"isolated in-memory Chrome + loopback API stubs; no real browser/db/network",
+  const report={at:new Date().toISOString(),mode:"isolated in-memory Chrome + loopback API stubs; no real browser/db/network", build:"pagereclaim-20261215-r49",
     tasks:300,peak_managed:world.peakManaged,residual_managed:managedLeft,pending_reservations:pendingLeft,
     user_tabs_closed:world.userClosed.length,duplicate_writes:server.stats.duplicateWrites.length,
     metrics_finish_failures:server.stats.finishFailures,follow_clicks:server.stats.followClicks,
     unfollow_clicks:server.stats.unfollowClicks,user_takeovers:userTakeovers,
     actions:server.stats.actions,outcomes,results};
-  const out=path.join(ROOT,"state","verification","tab-pileup-20261215");
+  const out=path.join(ROOT,"state","verification","page-reclaim-20261215-r49");
   fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,"isolated-report.json"),JSON.stringify(report,null,2));
   for(const r of results)console.log(r.pass?"PASS":"FAIL",r.name,r.detail||"");

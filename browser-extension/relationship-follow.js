@@ -2,7 +2,7 @@ const followJobs = new Set();
 let followDispatchBusy=false;
 let followReadbackBusy=false;
 const followTabLane="x-follow";
-const managedTemporary=e=>e?.managed==="tabfix-r48";
+const managedTemporary=e=>e?.managed==="tabfix-r49";
 
 function followOperation(e){
   const path=e?.endpoint;
