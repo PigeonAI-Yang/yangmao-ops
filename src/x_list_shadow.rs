@@ -408,6 +408,18 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     }else{
         crate::same_host(&app,&h)?;
     }
+    // Paired read-only terminal probe: answer before any settlement/write tx.
+    if action_field=="reader_terminal"{
+        crate::extension_jobs::host_or_paired(&app,&h)?;
+        let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+        let lease=v["lease"].as_str().filter(|s|s.len()==32).ok_or_else(||no("缺原单租约"))?;
+        let c=crate::connection(&app.db)?;
+        let row:Option<(String,Option<String>)>=c.query_row("SELECT state,receipt FROM x_list_shadow_jobs WHERE id=?1 AND lease=?2",params![id,lease],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+        let Some((state,receipt))=row else{return Ok(Json(json!({"confirmed":false,"reason":"job_or_lease_mismatch"})));};
+        let receipt=receipt.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+        let orphan=state=="undelivered"&&receipt.as_ref().and_then(|r|r["outcome"].as_str())==Some("interrupted")&&receipt.as_ref().and_then(|r|r["reason"].as_str())==Some("claim_orphaned_no_receipt");
+        return Ok(Json(json!({"confirmed":orphan,"state":state,"reason":if orphan{"claim_orphaned_no_receipt"}else{"not_confirmed_orphan"}})));
+    }
     let mut c=crate::connection(&app.db)?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
     // 写锁纪律（2026-12-12 写端死锁根治批第二回合）：BEGIN IMMEDIATE 从开启
@@ -685,6 +697,34 @@ mod tests{
         super::event_once_daily(&c,"grant_skipped",&next_day,"2026-12-13").unwrap();
         let count:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events WHERE kind='grant_skipped'",[],|r|r.get(0)).unwrap();
         assert_eq!(count,3,"业务日翻转必须允许新行");
+    }
+    #[test]
+    fn reader_terminal_probe_is_read_only(){
+        use std::fs;
+        use rusqlite::{params,OptionalExtension};
+        let dir=std::env::temp_dir().join(format!("ym-shadow-probe-{}",std::process::id()));
+        let _=fs::create_dir_all(&dir);
+        let db=dir.join("probe.sqlite3");
+        {
+            let c=rusqlite::Connection::open(&db).unwrap();
+            super::shadow_schema(&c).unwrap();
+            c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline,claimed_at,lease,receipt,finished_at) VALUES('2026-12-15','target','morning','server-clock','{}','undelivered','2026-12-15T06:00:00+00:00','2026-12-15T06:00:00+00:00','2026-12-15T12:00:00+00:00','2026-12-15T06:10:00+00:00','0123456789abcdef0123456789abcdef',json('{\"outcome\":\"interrupted\",\"reason\":\"claim_orphaned_no_receipt\"}'),'2026-12-15T07:10:00+00:00')",[]).unwrap();
+            c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline,claimed_at,lease) VALUES('2026-12-15','expired','morning','server-clock','{}','claimed','2026-12-15T06:00:00+00:00','2026-12-15T06:00:00+00:00','2026-12-15T06:30:00+00:00','2026-12-15T06:10:00+00:00','fedcba9876543210fedcba9876543210')",[]).unwrap();
+        }
+        let before=fs::read(&db).unwrap();
+        let c=rusqlite::Connection::open(&db).unwrap();
+        let row:Option<(String,Option<String>)>=c.query_row("SELECT state,receipt FROM x_list_shadow_jobs WHERE id=?1 AND lease=?2",
+            params![1,"0123456789abcdef0123456789abcdef"],|r|Ok((r.get(0)?,r.get(1)?))).optional().unwrap();
+        let (state,receipt)=row.unwrap();
+        let receipt:Option<serde_json::Value>=receipt.and_then(|s:String|serde_json::from_str::<serde_json::Value>(&s).ok());
+        let confirmed=state=="undelivered"&&receipt.as_ref().and_then(|r|r["outcome"].as_str())==Some("interrupted")&&
+            receipt.as_ref().and_then(|r|r["reason"].as_str())==Some("claim_orphaned_no_receipt");
+        assert!(confirmed);
+        let expired:String=c.query_row("SELECT state FROM x_list_shadow_jobs WHERE id=2",[],|r|r.get(0)).unwrap();
+        assert_eq!(expired,"claimed","只读终态查询不得促成到期结算");
+        let events:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events",[],|r|r.get(0)).unwrap();
+        assert_eq!(events,0);
+        assert_eq!(before,fs::read(&db).unwrap(),"只读查询前后数据库字节不变");
     }
     #[test]
     fn orphaned_claim_reclaimed_after_lease_ttl(){

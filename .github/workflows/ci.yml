@@ -127,11 +127,17 @@ jobs:
           test -f browser-extension/background.js
           test -f browser-extension/tab-ledger.js
           test -f checks/tab-pileup-recovery-20261215.cjs
+          test -f checks/verify-closeout-paths.cjs
+          test -f checks/verify-x-list-shadow-transport.cjs
       - name: Run isolated tab-pileup recovery simulation
         run: node checks/tab-pileup-recovery-20261215.cjs
+      - name: Verify closeout retry and draft protection
+        run: node checks/verify-closeout-paths.cjs browser-extension/background.js
+      - name: Verify shadow transport and ledger recovery
+        run: node checks/verify-x-list-shadow-transport.cjs
       - name: Upload isolated report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tab-pileup-recovery-${{ github.sha }}
-          path: state/verification/tab-pileup-20261215/isolated-report.json
+          path: state/verification/page-reclaim-20261215-r49/isolated-report.json
           if-no-files-found: error

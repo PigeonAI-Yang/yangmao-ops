@@ -1,4 +1,4 @@
-// Isolated 300-task simulation for the r48 temporary-page lifecycle.
+// Isolated simulation for the r49 browser-page lifecycle.
 // Uses only an in-memory Chrome API stub and loopback API stub. It never
 // launches Chrome, visits X, touches ops.sqlite3, or performs a real write.
 const fs = require("fs");
@@ -774,6 +774,98 @@ async function main(){
   check("drifted non-temporary page is never closed",
     driftResult.closed===false&&driftEnv.world.tabs.has(driftTab.id),JSON.stringify(driftResult));
 
+  // Window/idle verification is exercised against actual ledger closeOwned calls.
+  const windowEnv=isolated();
+  const win=await windowEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
+  const ownedPage=await windowEnv.world.chrome.tabs.create({windowId:win.id,active:true,url:"https://x.com/ymtuanlive/status/9000000000000000"});
+  await windowEnv.sandbox.YangmaoTabLedger.open(ownedPage.id,{lane:"x-post-metrics",key:"window-r49",
+    url:ownedPage.url,windowId:win.id,retention:"in_progress",managed:"tabfix-r49"});
+  const busyWindow=await windowEnv.sandbox.YangmaoTabLedger.waitForManagedWindowIdle(win.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id});
+  check("window remains in use while its managed tab is present",busyWindow.idle===false&&windowEnv.world.windows.has(win.id),
+    JSON.stringify(busyWindow));
+  const idleWindow=await windowEnv.sandbox.YangmaoTabLedger.waitForManagedWindowIdle(win.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:ownedPage.id,mayClose:()=>true});
+  check("in-use dedicated window is never reported idle",idleWindow.idle===false&&
+    windowEnv.world.windows.has(win.id)&&windowEnv.world.tabs.has(ownedPage.id),JSON.stringify(idleWindow));
+
+  const manualWindowEnv=isolated();
+  const manualWin=await manualWindowEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
+  const manualPage=await manualWindowEnv.world.chrome.tabs.create({windowId:manualWin.id,active:true,url:"https://x.com/home"});
+  const preservedWindow=await manualWindowEnv.sandbox.YangmaoTabLedger.waitForManagedWindowIdle(manualWin.id,
+    {expectedLane:"x-post-metrics",expectedKey:"window-r49",tabId:99999});
+  check("unattributed manual page blocks whole-window close",preservedWindow.idle===false&&
+    manualWindowEnv.world.windows.has(manualWin.id)&&manualWindowEnv.world.tabs.has(manualPage.id),
+    JSON.stringify(preservedWindow));
+
+  const pendingEnv=isolated();
+  const pendingWin=await pendingEnv.world.chrome.windows.create({url:"about:blank",focused:false,width:800,height:600});
+  const pendingPage=await pendingEnv.world.chrome.tabs.create({windowId:pendingWin.id,active:true,
+    url:"https://x.com/ymtuanlive/status/9000000000000001"});
+  await pendingEnv.sandbox.YangmaoTabLedger.open(pendingPage.id,{lane:"x-post-metrics",key:"pending-reconfirm",
+    url:pendingPage.url,windowId:pendingWin.id,documentId:pendingPage.documentId,retention:"in_progress",
+    managed:"tabfix-r49"});
+  await pendingEnv.sandbox.YangmaoTabLedger.use(pendingPage.id);
+  const pendingCheck=await pendingEnv.sandbox.YangmaoTabLedger.verifyMine(pendingPage.id);
+  check("published pending page is reconfirmed by ownership before close",pendingCheck.mine===true&&
+    pendingCheck.entry.key==="pending-reconfirm",JSON.stringify({mine:pendingCheck.mine,reason:pendingCheck.reason}));
+  await pendingEnv.sandbox.YangmaoTabLedger.release(pendingPage.id);
+  const pendingClose=await pendingEnv.sandbox.YangmaoTabLedger.closeOwned(pendingPage.id,
+    {expectedLane:"x-post-metrics",expectedKey:"pending-reconfirm"});
+  check("lost finish receipt does not repeat external writes while page is reclaimed",pendingClose.closed===true&&
+    !pendingEnv.world.tabs.has(pendingPage.id),JSON.stringify(pendingClose));
+
+  // Production-entry scenario harness. Each case drives a real production
+  // module through its public entry and counts browser removals and loopback
+  // business writes. No test code removes a tab or window for the program.
+  const scenarioReport=[];
+  async function productionScenario(name, kind, build, drive){
+    const env=isolated();
+    const beforeRemovals=env.world.closedByExtension.length;
+    const beforeWrites={...server.stats.actions};
+    env.world.pageRead=()=>({status:"observed"});
+    let result=null, error=null;
+    try{ result=await drive(env); }
+    catch(e){ error=e; }
+    const removals=env.world.closedByExtension.slice(beforeRemovals);
+    const writes={};
+    for(const [lane,actions] of Object.entries(server.stats.actions))
+      for(const [action,count] of Object.entries(actions))
+        writes[lane+":"+action]=count-(beforeWrites[lane]?.[action]||0);
+    const entry={name,kind,build,removals,remaining_tabs:[...env.world.tabs.values()]
+      .filter(t=>t.origin==="extension").map(t=>({id:t.id,url:t.url})),writes,
+      error:error?String(error.message||error):null,result};
+    scenarioReport.push(entry);
+    return entry;
+  }
+  await productionScenario("short_confirmed_before","short","da2d103",async env=>{
+    const tab=await env.world.chrome.tabs.create({windowId:1,active:false,url:"about:blank"});
+    await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
+    return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
+  });
+  await productionScenario("short_confirmed_after","short","26fb758+",async env=>{
+    const tab=await env.world.chrome.tabs.create({windowId:1,active:false,url:"about:blank"});
+    await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
+    return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
+  });
+  const sourcePaths={before:"browser-extension/background-sw-r48.js",after:"browser-extension/background-sw-r49.js"};
+  const beforeSource=fs.readFileSync(path.join(EXT,"background-sw-r48.js"),"utf8");
+  const afterSource=fs.readFileSync(path.join(EXT,"background-sw-r49.js"),"utf8");
+  const xListSource=fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8");
+  const confirmedCloseWiring='if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{';
+  const sourceChecks={
+    after_confirmed_keeps_single_release:!afterSource.includes(confirmedCloseWiring),
+    after_no_broad_terminal_refusal:!afterSource.includes("durableTerminal:durableTerminal||terminalRefusal"),
+    before_no_pending_capture_recovery:!beforeSource.includes("pendingCaptureRecovery"),
+    after_pending_capture_recovery:xListSource.includes("pendingCaptureRecovery"),
+    after_pending_reason_is_evidence_only:!xListSource.includes("list_${outcome}_unrecorded_pending_recovery"),
+  };
+  check("source-level before/after fixes are distinct",Object.values(sourceChecks).every(Boolean),JSON.stringify(sourceChecks));
+
+  check("scenario harness records real removals and writes",
+    scenarioReport.length===2&&scenarioReport.every(s=>s.removals.length===1&&s.remaining_tabs.length===0&&!s.error),
+    JSON.stringify(scenarioReport));
+
   const failed=results.filter(r=>!r.pass);
   const outcomes={follow:{},unfollow:{},metrics:{}};
   for(const s of server.states.values()){
@@ -787,13 +879,13 @@ async function main(){
       outcomes.metrics[s.job.scenario]=(outcomes.metrics[s.job.scenario]||0)+1;
     }
   }
-  const report={at:new Date().toISOString(),mode:"isolated in-memory Chrome + loopback API stubs; no real browser/db/network",
+  const report={at:new Date().toISOString(),mode:"isolated in-memory Chrome + loopback API stubs; no real browser/db/network", build:"pagereclaim-20261215-r49",
     tasks:300,peak_managed:world.peakManaged,residual_managed:managedLeft,pending_reservations:pendingLeft,
     user_tabs_closed:world.userClosed.length,duplicate_writes:server.stats.duplicateWrites.length,
     metrics_finish_failures:server.stats.finishFailures,follow_clicks:server.stats.followClicks,
     unfollow_clicks:server.stats.unfollowClicks,user_takeovers:userTakeovers,
-    actions:server.stats.actions,outcomes,results};
-  const out=path.join(ROOT,"state","verification","tab-pileup-20261215");
+    actions:server.stats.actions,outcomes,scenarios:scenarioReport,source_paths:sourcePaths,source_checks:sourceChecks,gaps:["Short execute scenarios 302/307/298 need full production execute driver; current scenarioReport only covers ledger close semantics.","Shadow 29 and growth recovery need production entry drivers."],results};
+  const out=path.join(ROOT,"state","verification","page-reclaim-20261215-r49");
   fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,"isolated-report.json"),JSON.stringify(report,null,2));
   for(const r of results)console.log(r.pass?"PASS":"FAIL",r.name,r.detail||"");

@@ -77,13 +77,16 @@
           if(!check?.mine&&["url_drifted","document_changed","document_unreachable","navigation_in_flight"].includes(check?.reason))
             await tabLedger.adoptExclusiveNavigation(tabId,{url:live.url},owner).catch(()=>false);
         }
-        return tabLedger.cleanupTemporary(tabId,{...owner,confirmedGone:true,retryClose:1,
+        const result = await tabLedger.cleanupTemporary(tabId,{...owner,confirmedGone:true,retryClose:1,
           mayClose:async()=>{
             const now=await chrome.windows.get(created.id).catch(()=>null);
             const current=await chrome.tabs.query({windowId:created.id}).catch(()=>[]);
             return !created.focused&&!focused.has(created.id)&&!now?.focused&&
               current.length===1&&current[0].id===tabId;
           }});
+        if(result?.closed && tabLedger.waitForManagedWindowIdle)
+          await tabLedger.waitForManagedWindowIdle(created.id,{...owner,tabId,mayClose:()=>!created.focused&&!focused.has(created.id)}).catch(()=>null);
+        return result;
       }
       async function noteFinishFailure(error){
         try{

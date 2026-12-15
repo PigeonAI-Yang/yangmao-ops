@@ -131,7 +131,8 @@
           throw new Error("list_intake_packet_unconfirmed");
         }
         assertWindow();
-        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
+        const family=ep===shadowEndpoint?"shadow":"authority";
+        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url,family,lease))
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
         const geo=await laneWindowGeometry(0);
@@ -154,6 +155,8 @@
         if (other.length || !tab || tab.incognito || tab.windowId!==windowId || !Number.isSafeInteger(tab.id)) {
           throw new Error("list_intake_tab_unavailable");
         }
+        if((tab.pendingUrl||tab.url)!==waitingPage)
+          throw new Error("list_intake_marker_unconfirmed");
         tabId = tab.id;
         stops.set(tabId, null);
         if(!await tabLedger.attachList(waitingPage,tab))throw new Error("list_intake_tab_reassigned");
@@ -371,8 +374,13 @@
           const canCloseLocal=localOnly&&localDocumentId;
           const captureReceived=settled&&outcome==="capture"&&typeof receipt?.file==="string"&&
             /^[a-f0-9]{64}$/.test(receipt.source_sha256);
+          // A lost finish reply is not proof that the server received a capture.
+          // Keep the page as undelivered evidence. Only a server-confirmed
+          // receipt may turn this into a releasable capture on a later claim.
+          const pendingCaptureRecovery=!settled&&proven&&targetDocumentId&&navigationDispatched&&
+            outcome!=="stop"&&outcome!=="failed";
           const canCloseTarget=settled&&targetDocumentId&&outcome==="failed";
-          const cleanup=!isStop&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
+          const cleanup=!isStop&&!pendingCaptureRecovery&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
           await tabLedger.settleList(tabId,owner.expectedKey,{cleanup:cleanup?"eligible":"hold",captureReceived,
             reason:isStop?`list_${outcome}_access_stop`:!settled?`list_${outcome}_unrecorded`:
               `list_${outcome}_ownership_unconfirmed`}).catch(()=>{});
@@ -390,6 +398,9 @@
             // Only the current registered owner may write its retention note.
             await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
           }
+          // The lane's next claim calls settleListBeforeClaim(), which retries
+          // only rows whose ownership is still provable. Unacknowledged
+          // captures stay in evidence here; no extra window wait is needed.
         }
       }
       if(receiptFailure)throw receiptFailure;
@@ -401,7 +412,7 @@
       try {
         const token = await pairingToken();
         if (!token || !tabLedger) return;
-        const previous=await tabLedger.settleListBeforeClaim();
+        let previous=await tabLedger.settleListBeforeClaim({call,token});
         if(previous.held.length||reloading())return;
         let next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
         // 权威车道优先；空档才轮到影子车道——对照期权威供给地位唯一，

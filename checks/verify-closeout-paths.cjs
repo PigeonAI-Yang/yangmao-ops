@@ -8,11 +8,23 @@
 const fs = require("fs");
 const vm = require("vm");
 
-const src = fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/background.js", "utf8");
+const SRC_PATH = process.argv[2] || require("path").join(__dirname, "..", "browser-extension", "background.js");
+const src = fs.readFileSync(SRC_PATH, "utf8").replace(/\r\n/g, "\n");
+const URL = "https://x.com/ymtuanlive/status/9000000000000000";
 const start = src.indexOf("function shortFailurePageState(");
 const end = src.indexOf("async function execute(message,workbench");
 if (start < 0 || end < 0) { console.error("extract failed"); process.exit(1); }
 const span = src.slice(start, end);
+const cfStart = src.indexOf("async function closeFinishedWorkTab(");
+const cfEnd = src.indexOf("function watchShortCompose(", cfStart);
+if (cfStart < 0 || cfEnd < 0) { console.error("closeFinishedWorkTab extract failed"); process.exit(1); }
+const closeSpan = src.slice(cfStart, cfEnd);
+
+const growthSrc = fs.readFileSync(require("path").join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
+const gcStart = growthSrc.indexOf("async function growthCleanup(job,save,key)");
+const gcNext = growthSrc.indexOf("\nasync function chromeGrowthCommand(", gcStart);
+if (gcStart < 0 || gcNext < 0) { console.error("growthCleanup extract failed"); process.exit(1); }
+const growthSpan = growthSrc.slice(gcStart, gcNext);
 
 // 接线断言:finally 必须传 closeoutAccount,且 closeoutAccount 在 execute
 // 顶层声明、try 内赋值。
@@ -21,6 +33,7 @@ const wiring = {
   hoisted_decl: /let closeoutAccount=null;/.test(src),
   assigned_in_try: src.includes("closeoutAccount=params.account||null;"),
   no_expected_in_finally: !/closeoutShortTab\(tabLedger,tab,job,\{intent,durableTerminal,outcomeState,\s*possibleDraftEdit,account:expected/.test(src),
+  confirmed_keeps_single_release_path: !/if\(!closed&&tabLedger\)await closeoutShortTab\(tabLedger,tab,job,\{intent:true,durableTerminal:true,outcomeState:"confirmed"/.test(src),
 };
 
 function makeEl(text) {
@@ -29,7 +42,7 @@ function makeEl(text) {
 }
 
 // scene: {href, editors, modals} 描述页内 DOM
-function makeWorld(scene) {
+function makeWorld(scene, closeSpanOverride = closeSpan) {
   const probe = { invoked: 0 };
   const document = {
     readyState: "complete",
@@ -50,17 +63,77 @@ function makeWorld(scene) {
     tabs: { get: async () => { throw new Error("No tab with id"); } },
   };
   const sandbox = {
-    chrome, console, Date, Number, Object, String, JSON, Math, Boolean,
+    chrome, console, Date, Number, Object, String, JSON, Math, Boolean, HTMLAnchorElement:function(){},HTMLButtonElement:function(){},
     Promise, Map, Set, Array, Error, RegExp, setTimeout, clearTimeout,
     document, location: { href: scene.href },
     runInjection: async p => await p,
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  vm.runInContext(span + "\n;globalThis.__api={closeoutShortTab,closeEmptyShortFailure,shortFailurePageState};", sandbox);
+  vm.runInContext(span + "\n" + closeSpanOverride +
+    "\n;globalThis.__api={closeoutShortTab,closeEmptyShortFailure,shortFailurePageState,closeFinishedWorkTab};", sandbox);
   return { api: sandbox.__api, probe, sandbox };
 }
 
+function makeEditorNode({value="",visible=true,files=0,article=false}={}) {
+  return {value,textContent:"",files:Array.from({length:files},()=>({})),
+    getClientRects:()=>visible?[{}]:[],closest:s=>article&&s.includes("article")?{tagName:"ARTICLE"}:null,
+    matches:()=>false,querySelector:()=>null,parentElement:null};
+}
+
+function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=false, pinned=false,
+  groupAfterFailure=false, initialEditor="", failedEditor="", attachmentAfterFailure=false,
+  outsideAttachment=false}={}) {
+  const tab={id:7,windowId:3,url:URL,incognito:false,pendingUrl:null,pinned,groupId:-1,
+    editor:initialEditor,attachment:false,outsideAttachment};
+  const calls={get:0,probe:0,remove:0,injected:[],outcomes:[]};
+  let present=true;
+  const chrome={
+    tabs:{
+      get:async()=>{calls.get++;if(!present)throw new Error("No tab with id: 7");return {...tab};},
+      remove:async()=>{
+        calls.remove++;
+        if(failBoth)throw new Error("transient_remove_failure");
+        if(calls.remove===1&&failFirst){
+          if(takeOverAfterFailure)tab.pinned=true;
+          else if(groupAfterFailure)tab.groupId=7;
+          else{tab.editor=failedEditor;if(attachmentAfterFailure)tab.attachment=true;}
+          throw new Error("transient_remove_failure");
+        }
+        present=false;
+      },
+    },
+    scripting:{executeScript:async({target,func,args})=>{
+      calls.probe++;
+      calls.injected.push({func:func.name,args});
+      const editor=makeEditorNode({value:tab.editor});
+      const attachment={matches:s=>s.includes("mediaPreview"),querySelector:()=>({tagName:"IMG"}),
+        closest:()=>null,parentElement:editor};
+      const outside={matches:s=>s.includes("mediaPreview"),querySelector:()=>({tagName:"IMG"}),
+        closest:()=>({tagName:"ARTICLE"}),parentElement:null};
+      const selectorList=s=>{
+        if(s.includes("tweetTextarea_0"))return tab.editor!==null?[editor]:[];
+        if(s.includes("attachments"))return tab.attachment?[attachment]:tab.outsideAttachment?[outside]:[];
+        if(s.includes('input[type="file"]'))return [];
+        return [];
+      };
+      const sandbox={location:{href:tab.url},document:{
+        readyState:"complete",querySelectorAll:selectorList,querySelector:()=>null,
+      }};
+      editor.parentElement={contains:node=>node===editor||node===attachment};
+      sandbox.globalThis=sandbox;vm.createContext(sandbox);
+      const result=vm.runInContext("("+func.toString()+")(..."+JSON.stringify(args)+")",sandbox);
+      calls.outcomes.push(result);
+      return [{frameId:0,documentId:target.documentIds?.[0]||"doc1",result}];
+    }},
+  };
+  const sandbox={chrome,console,Date,Number,Object,String,JSON,Math,Boolean,Promise,Array,Error,RegExp,
+    setTimeout,clearTimeout,location:{href:tab.url},document:{readyState:"complete"},
+    runInjection:async p=>await p};
+  sandbox.globalThis=sandbox;vm.createContext(sandbox);
+  vm.runInContext(closeSpan+"\n;globalThis.__closeFinishedWorkTab=closeFinishedWorkTab;",sandbox);
+  return {close:sandbox.__closeFinishedWorkTab,calls,isPresent:()=>present,tab,scope:{tab:{...tab}}};
+}
 function makeLedger(tabUrl) {
   const calls = { retain: [], unregister: 0, release: 0, closeOwned: 0 };
   const tab = { id: 7, url: tabUrl, windowId: 3, pinned: false, incognito: false };
@@ -145,6 +218,128 @@ async function check(name, fn) {
       intent: true, durableTerminal: true, outcomeState: "confirmed",
       possibleDraftEdit: false, account: "@ymtuanlive" });
     return out.disposition === "release_confirmed" && l.calls.release === 1 && l.calls.closeOwned === 0;
+  });
+
+  await check("C8_profile_post_not_verified_uses_actual_url_document_and_draft_state", async () => {
+    // 307 first_finish: unknown/profile_post_not_verified on the account
+    // profile page, not on a status page. The status URL arrived later from
+    // read_scan_verify; it must not be invented as the page closeout URL.
+    const URL307 = "https://x.com/ymtuanlive";
+    const w = makeWorld({ href: URL307, editors: [], modals: [] });
+    const l = makeLedger(URL307);
+    l.verifyMine = async () => ({ mine: true,
+      entry: { lane: "short", key: "307", document_id: "doc307" }, tab: l.tab });
+    const out = await w.api.closeoutShortTab(l, l.tab, { id: 307 }, {
+      intent: true, durableTerminal: true, outcomeState: "unknown",
+      possibleDraftEdit: false, account: "@ymtuanlive" });
+    return out.disposition === "closeout_recyclable" && out.closed.closed === true
+      && w.probe.invoked >= 1 && l.calls.closeOwned === 1 && l.calls.unregister === 1;
+  });
+
+  await check("C10_remove_retry_after_transient_failure", async () => {
+    const w=makeCloseWorld({failFirst:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false&&w.calls.get>=5&&w.calls.probe>=2;
+  });
+
+  await check("C11_manual_page_after_failure_is_retained", async () => {
+    const w=makeCloseWorld({failFirst:true,takeOverAfterFailure:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&w.tab.pinned===true;
+  });
+
+  await check("C12_double_failure_keeps_page", async () => {
+    const w=makeCloseWorld({failBoth:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===2&&w.isPresent()===true;
+  });
+
+  await check("C13_pinned_page_never_removed", async () => {
+    const w=makeCloseWorld({failFirst:false,pinned:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===0&&w.isPresent()===true;
+  });
+
+  await check("C14_group_after_failure_is_retained", async () => {
+    const w=makeCloseWorld({failFirst:true,groupAfterFailure:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&w.tab.groupId===7;
+  });
+
+  await check("C15_filled_reply_after_failure_is_retained", async () => {
+    const w=makeCloseWorld({failFirst:true,failedEditor:"200"});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&
+      w.calls.outcomes.includes("has_draft")&&w.calls.injected.some(c=>c.func==="editorState");
+  });
+
+  await check("C16_empty_reply_after_failure_is_removed", async () => {
+    const w=makeCloseWorld({failFirst:true,failedEditor:" "});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false&&
+      w.calls.injected.some(c=>c.func==="editorState");
+  });
+
+  await check("C17_existing_reply_never_removed", async () => {
+    const w=makeCloseWorld({failFirst:false,initialEditor:"already typed"});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===0&&w.isPresent()===true;
+  });
+
+  await check("C18_attachment_without_text_never_removed", async () => {
+    const w=makeCloseWorld({failFirst:true,attachmentAfterFailure:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&
+      w.calls.outcomes.includes("has_draft");
+  });
+
+  await check("C19_outside_original_attachment_does_not_block_close", async () => {
+    const w=makeCloseWorld({failFirst:true,outsideAttachment:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false;
+  });
+  await check("G1_growth_pending_page_retries_on_next_cleanup", async () => {
+    const events=[];
+    let removeFails=true;
+    const sandbox={console,Date,Number,Object,String,JSON,Math,Boolean,Promise,Array,Error,RegExp,
+      chrome:{tabs:{get:async()=>({id:7,windowId:3,incognito:false,pinned:false,url:"https://x.com/ymtuanlive/status/9000000000000000",pendingUrl:null,status:"complete"}),
+        query:async()=>[{id:7}],remove:async()=>{events.push("remove");if(removeFails)throw new Error("transient_remove_failure");return true;}},
+        scripting:{executeScript:async()=>[{frameId:0,documentId:"doc1",result:true}]},
+        windows:{get:async()=>null},
+        storage:{session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}}},
+      waiting:async()=>{},setTimeout,clearTimeout};
+    sandbox.globalThis=sandbox;vm.createContext(sandbox);
+  vm.runInContext("const src="+JSON.stringify(src)+";"+
+    "const cfStart=src.indexOf('async function closeFinishedWorkTab(');"+
+    "const cfEnd=src.indexOf('\\nfunction watchShortCompose(',cfStart);"+
+    "const closeSpan=src.slice(cfStart,cfEnd);"+
+    "function growthReaders(job){return [job.root,...Object.values(job.readers||{})].filter(Boolean);}"+
+      "\nfunction growthUrl(url){return typeof url==='string'?url:null;}"+
+      "\nfunction releaseGrowthOpening(){}"+
+      "\nfunction legacyHomeCleanupEligible(){return false;}"+
+      "\nfunction growthOpeningProof(){return null;}"+
+      "\nfunction probeGrowthDocument(){return null;}"+
+      "\nconst stops=new Map();" + "\n" + growthSpan +
+      "\n;globalThis.__growthCleanup=growthCleanup;",sandbox);
+    const page={tab:7,owned:true,cleanup:null,url:"https://x.com/ymtuanlive/status/9000000000000000",
+      navRequested:true,openingWatched:false,document:"doc1",seenUrl:"https://x.com/ymtuanlive/status/9000000000000000"};
+    const job={root:page,readers:{},windowId:3,readerWindow:true,windowRequested:true};
+    const saved=[];
+    await sandbox.__growthCleanup(job,async()=>saved.push(JSON.parse(JSON.stringify(job))),"k");
+    const first=job.cleanupPending===true&&events.length===1&&saved.length===1;
+    removeFails=false;
+    await sandbox.__growthCleanup(job,async()=>saved.push(JSON.parse(JSON.stringify(job))),"k");
+    return first&&events.length===2&&job.cleanupPending===undefined&&saved.length>=2;
+  });
+
+  await check("C9_uncertain_draft_never_released_or_closed", async () => {
+    const w = makeWorld({ href: "https://x.com/home", editors: [makeEl("用户写了字")], modals: [] });
+    const l = makeLedger("https://x.com/home");
+    const out = await w.api.closeoutShortTab(l, l.tab, { id: 298 }, {
+      intent: true, durableTerminal: true, outcomeState: "unknown",
+      possibleDraftEdit: true, account: "@ymtuanlive" });
+    return out.closed?.closed !== true && l.calls.closeOwned === 0
+      && l.calls.retain.some(r => r.reason === "short_unknown_close_unconfirmed");
   });
 
   // C7 脏页(home 有撰写内容)即便落库 unknown 也不关——草稿保护贯穿收尾路

@@ -11,9 +11,9 @@ const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
 if(tabLedger)tabLedger.sweep().catch(()=>{});
-// r48: only pages created by this version carry managed ownership. Recover
+// r49: only pages created by this version carry managed ownership. Recover
 // each serial execution position independently before any new claim; old
-// r47/history pages are intentionally outside this boundary.
+// r48/history pages are intentionally outside this boundary.
 if(tabLedger&&tabLedger.recoverTemporary){
   (async()=>{
     for(const lane of ["x-follow","x-unfollow","x-post-metrics"])
@@ -102,7 +102,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "tabreclaim-20261215-r48";
+const BUILD_ID = "pagereclaim-20261215-r49";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -2163,18 +2163,68 @@ async function typeComposerBody(tabId,body,{stopCheck=()=>null,documentId,identi
 // 已结业务标签的关闭(0.3.24.4 已验证原件,逐字沿用):ID、窗口、
 // 隐身状态、URL、在途导航、文档级位置六重一致才关闭;任何一项不符
 // 返回 false,由调用方按保留路径处理,绝不碰漂移或他人引用中的标签。
-async function closeFinishedWorkTab(tabId,windowId,documentId,url){
+async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
   if(!Number.isSafeInteger(tabId)||!Number.isSafeInteger(windowId)||typeof documentId!=="string"||!documentId||
      typeof url!=="string"||!url.startsWith("https://x.com/"))return false;
-  try{
-    const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&tab.url===url&&!tab.pendingUrl;
+  const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&!tab.pinned&&
+    tab.url===url&&!tab.pendingUrl;
+  const editorState=expected=>{
+    if(location.href!==expected||document.readyState!=="complete")return "uncertain";
+    const editors=Array.from(document.querySelectorAll(
+      '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
+    )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
+    if(editors.some(e=>String(e.value??e.textContent??"").replace(/[\s\u200b\uFEFF]/g,"")))return "has_draft";
+    const editorRoot=editors[0]?.closest('[role="dialog"],[data-testid="tweetEditor"],[data-testid="compose"]')||
+      editors[0]?.parentElement||editors[0];
+    const inEditor=e=>!e.closest('article,[data-testid="tweet"]')&&
+      Boolean(editorRoot)&&(editorRoot===e||typeof editorRoot?.contains==="function"&&editorRoot.contains(e));
+    const attachments=Array.from(document.querySelectorAll(
+      '[data-testid="attachments"],[data-testid="mediaPreview"],[data-testid="uploadProgress"],[data-testid="gifPreview"]'
+    )).filter(inEditor);
+    if(attachments.some(e=>e.matches('[data-testid="uploadProgress"],[data-testid="gifPreview"]')||
+       e.querySelector('img,video,canvas,[role="progressbar"]')))return "has_draft";
+    if(Array.from(document.querySelectorAll('input[type="file"]')).filter(inEditor)
+       .some(e=>Number(e.files?.length)>0))return "has_draft";
+    const active=editors.filter(e=>e.getClientRects?.().length>0&&!e.closest('[hidden],[aria-hidden="true"]'));
+    if(editors.length>1||active.length>1)return "uncertain";
+    return "clean";
+  };
+  const stillMine=async(tab)=>{
+    if(!matches(tab))return false;
+    if(tab.groupId>=0||scope.tab&&(scope.tab.pinned||scope.tab.groupId>=0))return false;
+    const [entry]=await runInjection(
+      chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
+        func:editorState,args:[url]}),"read_text");
+    return entry?.documentId===documentId&&entry.result==="clean";
+  };
+  const retryMine=async()=>{
+    const tab=await chrome.tabs.get(tabId).catch(()=>null);
+    return Boolean(tab&&!tab.pinned&&tab.groupId<0&&tab.url===url&&!tab.pendingUrl&&!tab.incognito&&await stillMine(tab));
+  };
+  const verify=async()=>{
     if(!matches(await chrome.tabs.get(tabId)))return false;
     const [entry]=await runInjection(
       chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
         func:expected=>location.href===expected,args:[url]}),"read_text");
-    if(entry?.documentId!==documentId||entry.result!==true||!matches(await chrome.tabs.get(tabId)))return false;
-    await chrome.tabs.remove(tabId);
-    return true;
+    return entry?.documentId===documentId&&entry.result===true&&matches(await chrome.tabs.get(tabId));
+  };
+  const gone=async()=>{
+    try{await chrome.tabs.get(tabId);return false;}
+    catch(error){return /^No tab with id\b/i.test(String(error?.message||error));}
+  };
+  try{
+    if(!await verify())return false;
+    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
+    try{await chrome.tabs.remove(tabId);return true;}
+    catch(error){
+      // A transient removal failure proves nothing about operator takeover.
+      // Re-read the exact document and page state once, retrying the remove
+      // only when the same self-created page is still provably ours.
+      if(await gone())return true;
+      if(!await retryMine())return false;
+      try{await chrome.tabs.remove(tabId);return true;}
+      catch{return false;}
+    }
   }catch{return false;}
 }
 
@@ -3518,7 +3568,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     // reuse(预填续用)路径的正原帖页沿用已验证语义保持打开——它出自
     // 用户可见的预填草稿,不是本扩展独占的工作页;台账也不登记它。
     if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
-      const closed=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known);
+      const closed=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
       if(closed&&tabLedger)await tabLedger.unregister(tab.id).catch(()=>{});
     }
     return booked;
