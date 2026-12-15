@@ -163,7 +163,16 @@ fn deliver_package(
     Ok(())
 }
 
-fn tasks(c: &Connection, day: &str, id: Option<i64>) -> Result<Vec<Value>> {
+/* 隔离回放（--observation-clock）下按观测时刻还原工单。
+ * 只回放已经发生的事实：观测时刻之后才创建的单、之后才记的事件都不出现。
+ * 事件覆盖不全（关注班自动收尾等不写 role_work_events），所以状态以库里当前
+ * state 为准，只用可见事件判断「这张单在观测时刻还不存在」。 */
+fn tasks_with_obs(
+    c: &Connection,
+    day: &str,
+    id: Option<i64>,
+    obs: crate::publish_work::Observation,
+) -> Result<Vec<Value>> {
     let mut q=c.prepare("SELECT id,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at,result,artifact
         FROM role_work WHERE day=?1 AND (?2 IS NULL OR id=?2) ORDER BY id DESC")?;
     let mut events = c.prepare(
@@ -171,13 +180,22 @@ fn tasks(c: &Connection, day: &str, id: Option<i64>) -> Result<Vec<Value>> {
     )?;
     let mut tasks=q.query_map(params![day,id],|r|{
         let id=r.get::<_,i64>(0)?;
+        let created_at=r.get::<_,String>(9)?;
         let log=events.query_map([id],|e|Ok(json!({"action":e.get::<_,String>(0)?,"actor":e.get::<_,String>(1)?,
             "at":e.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // 观测时刻之后才发生的事件不出现：回放不能报出还没发生的事。
+        let log:Vec<Value>=log.into_iter()
+            .filter(|e|!obs.replay||crate::publish_work::visible_at(e["at"].as_str().unwrap_or(""),obs))
+            .collect();
         Ok(json!({"id":id,"kind":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"brief":r.get::<_,String>(3)?,
             "fact":r.get::<_,Option<String>>(4)?,"dispatcher":r.get::<_,String>(5)?,"assignee":r.get::<_,String>(6)?,
-            "recipient":r.get::<_,String>(7)?,"state":r.get::<_,String>(8)?,"created_at":r.get::<_,String>(9)?,
+            "recipient":r.get::<_,String>(7)?,"state":r.get::<_,String>(8)?,"created_at":created_at.clone(),
             "result":r.get::<_,Option<String>>(10)?,"artifact":r.get::<_,Option<String>>(11)?,"events":log}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if obs.replay {
+        // 观测时刻之后才创建的单还不存在，整个单都不该出现。
+        tasks.retain(|t|crate::publish_work::visible_at(t["created_at"].as_str().unwrap_or(""),obs));
+    }
     for task in &mut tasks {
         let id = task["id"].as_i64().unwrap();
         task["packages"] = json!(packages(c, id)?);
@@ -206,7 +224,7 @@ fn view_with_obs(
     day: &str,
     obs: crate::publish_work::Observation,
 ) -> Result<Value> {
-    let mut tasks = tasks(c, day, None)?;
+    let mut tasks = tasks_with_obs(c, day, None, obs)?;
     crate::publish_work::attach_publication(c, &mut tasks, obs, Some(day))?;
     Ok(json!({
         "date": day,
@@ -304,10 +322,10 @@ pub(crate) async fn read_open(State(app): State<Arc<App>>, h: HeaderMap) -> ApiR
     let mut q = c
         .prepare(
             "SELECT id,day,kind,title,assignee,recipient,state,fact
-        FROM role_work WHERE state IN ('assigned','claimed','delivered') ORDER BY day,id",
+        FROM role_work WHERE state IN ('assigned','claimed','delivered') AND (?1=0 OR created_at<=?2) ORDER BY day,id",
         )
         .map_err(sql)?;
-    let mut rows=q.query_map([], |r| {
+    let mut rows=q.query_map(params![if obs.replay {1} else {0}, obs.at.to_rfc3339()], |r| {
         let (id,day,kind,title,assignee,recipient,state)=(r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
             r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,
             r.get::<_,String>(5)?,r.get::<_,String>(6)?);
@@ -342,9 +360,19 @@ pub(crate) async fn read_one(
     let obs = app.observation();
     let c = Connection::open_with_flags(&app.db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
     let tx = c.unchecked_transaction().map_err(sql)?;
-    let mut task = tasks(&tx, &day, Some(id))?
+    let mut task = tasks_with_obs(&tx, &day, Some(id), obs)?
         .pop()
-        .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "该业务日没有这张任务单"))?;
+        .ok_or_else(|| {
+            if obs.replay {
+                // 回放时单可能在观测时刻之后才创建，不能当作不存在。
+                invalid(
+                    StatusCode::NOT_FOUND,
+                    "观测时刻还没有这张任务单（该单在观测时刻之后才创建）",
+                )
+            } else {
+                invalid(StatusCode::NOT_FOUND, "该业务日没有这张任务单")
+            }
+        })?;
     crate::publish_work::attach_publication(&tx, std::slice::from_mut(&mut task), obs, Some(&day))?;
     Ok(Json(
         json!({"date":day,"task":task,"scope":"local_handoff_only"}),
@@ -811,5 +839,96 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /* 隔离回放按观测时刻还原工单：观测之后才创建的单、之后才记的事件都不出现。
+     * 真实形态是任务 5519：创建于北京时间 13:10，而回放观测时刻是 11:41:42，
+     * 它既不该进跨日待办，也不该出现在当日回执里，更不该被判成「待核对」。 */
+    #[test]
+    fn replay_hides_tasks_and_events_created_after_the_observed_moment() {
+        let mut db = crate::connection(std::path::Path::new(":memory:")).unwrap();
+        let day = "2026-12-15";
+        db.execute(
+            "INSERT INTO snapshots VALUES (?1,?2,1)",
+            params![day, r#"{"facts":[]}"#],
+        )
+        .unwrap();
+        // 观测时刻之前建的单：仍在。
+        db.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+            VALUES (9001,?1,'publish:before','publish','观测前建的单','交付',NULL,'CEO','CEO','采集','claimed',?2)",
+            params![day, "2026-12-15T03:24:36+00:00"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO role_work_events VALUES (9001,'assign','CEO','2026-12-15T03:24:36+00:00')",
+            [],
+        )
+        .unwrap();
+        // 观测时刻之后建的单：不该出现。
+        db.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+            VALUES (5519,?1,'publish:after','publish','观测后建的单','交付',NULL,'CEO','CEO','采集','claimed',?2)",
+            params![day, "2026-12-15T05:10:05+00:00"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO role_work_events VALUES (5519,'assign','CEO','2026-12-15T05:10:05+00:00')",
+            [],
+        )
+        .unwrap();
+        // 观测时刻之前建的单，但有一条观测之后才记的事件：只保留可见的那条。
+        db.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+            VALUES (9002,?1,'publish:later-event','publish','事后记事件','交付',NULL,'CEO','CEO','采集','claimed',?2)",
+            params![day, "2026-12-15T03:30:00+00:00"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO role_work_events VALUES (9002,'assign','CEO','2026-12-15T03:30:00+00:00')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO role_work_events VALUES (9002,'claim','CEO','2026-12-15T05:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+
+        let obs = crate::publish_work::Observation::fixed(
+            chrono::DateTime::parse_from_rfc3339("2026-12-15T03:41:42+00:00")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+        let rows = tasks_with_obs(&db, day, None, obs).unwrap();
+        let ids: Vec<i64> = rows.iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert!(
+            !ids.contains(&5519),
+            "观测时刻之后创建的单不该出现：{ids:?}"
+        );
+        assert!(ids.contains(&9001), "观测时刻之前建的单应该在：{ids:?}");
+        let later = rows.iter().find(|t| t["id"] == 9002).expect("9002");
+        assert_eq!(
+            later["events"].as_array().unwrap().len(),
+            1,
+            "观测之后才记的事件不该出现"
+        );
+        assert_eq!(later["events"][0]["action"], json!("assign"));
+
+        // 实时模式不受影响：观测之后建的单照旧出现。
+        let live = tasks_with_obs(
+            &db,
+            day,
+            None,
+            crate::publish_work::Observation::live(),
+        )
+        .unwrap();
+        let live_ids: Vec<i64> = live.iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert!(
+            live_ids.contains(&5519),
+            "实时读取不受回放过滤影响：{live_ids:?}"
+        );
+        let live_later = live.iter().find(|t| t["id"] == 9002).expect("9002");
+        assert_eq!(live_later["events"].as_array().unwrap().len(), 2);
     }
 }
