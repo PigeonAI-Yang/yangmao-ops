@@ -75,9 +75,17 @@ function makeWorld(scene, closeSpanOverride = closeSpan) {
   return { api: sandbox.__api, probe, sandbox };
 }
 
+function makeEditorNode({value="",visible=true,files=0,article=false}={}) {
+  return {value,textContent:"",files:Array.from({length:files},()=>({})),
+    getClientRects:()=>visible?[{}]:[],closest:s=>article&&s.includes("article")?{tagName:"ARTICLE"}:null,
+    matches:()=>false,querySelector:()=>null,parentElement:null};
+}
+
 function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=false, pinned=false,
-  groupAfterFailure=false, draftAfterFailure=false, draftKind="filled"}={}) {
-  const tab={id:7,windowId:3,url:URL,incognito:false,pendingUrl:null,pinned,groupId:-1};
+  groupAfterFailure=false, initialEditor="", failedEditor="", attachmentAfterFailure=false,
+  outsideAttachment=false}={}) {
+  const tab={id:7,windowId:3,url:URL,incognito:false,pendingUrl:null,pinned,groupId:-1,
+    editor:initialEditor,attachment:false,outsideAttachment};
   const calls={get:0,probe:0,remove:0,injected:[],outcomes:[]};
   let present=true;
   const chrome={
@@ -89,7 +97,7 @@ function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=fa
         if(calls.remove===1&&failFirst){
           if(takeOverAfterFailure)tab.pinned=true;
           else if(groupAfterFailure)tab.groupId=7;
-          else if(draftAfterFailure)tab.draft=draftKind;
+          else{tab.editor=failedEditor;if(attachmentAfterFailure)tab.attachment=true;}
           throw new Error("transient_remove_failure");
         }
         present=false;
@@ -98,13 +106,21 @@ function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=fa
     scripting:{executeScript:async({target,func,args})=>{
       calls.probe++;
       calls.injected.push({func:func.name,args});
+      const editor=makeEditorNode({value:tab.editor});
+      const attachment={matches:s=>s.includes("mediaPreview"),querySelector:()=>({tagName:"IMG"}),
+        closest:()=>null,parentElement:editor};
+      const outside={matches:s=>s.includes("mediaPreview"),querySelector:()=>({tagName:"IMG"}),
+        closest:()=>({tagName:"ARTICLE"}),parentElement:null};
+      const selectorList=s=>{
+        if(s.includes("tweetTextarea_0"))return tab.editor!==null?[editor]:[];
+        if(s.includes("attachments"))return tab.attachment?[attachment]:tab.outsideAttachment?[outside]:[];
+        if(s.includes('input[type="file"]'))return [];
+        return [];
+      };
       const sandbox={location:{href:tab.url},document:{
-        readyState:"complete",
-        querySelectorAll:selector=>selector.includes("tweetTextarea_0")&&tab.draft?[
-          {value:tab.draft==="filled"?"draft":"",textContent:"",getClientRects:()=>[{}],
-           closest:()=>null,matches:()=>false}]:[],
-        querySelector:()=>null,
+        readyState:"complete",querySelectorAll:selectorList,querySelector:()=>null,
       }};
+      editor.parentElement={contains:node=>node===editor||node===attachment};
       sandbox.globalThis=sandbox;vm.createContext(sandbox);
       const result=vm.runInContext("("+func.toString()+")(..."+JSON.stringify(args)+")",sandbox);
       calls.outcomes.push(result);
@@ -251,17 +267,36 @@ async function check(name, fn) {
   });
 
   await check("C15_filled_reply_after_failure_is_retained", async () => {
-    const w=makeCloseWorld({failFirst:true,draftAfterFailure:true,draftKind:"filled"});
+    const w=makeCloseWorld({failFirst:true,failedEditor:"200"});
     const closed=await w.close(7,3,"doc1",URL,w.scope);
     return closed===false&&w.calls.remove===1&&w.isPresent()===true&&
-      w.calls.outcomes.some(v=>v==="has_draft"||v===false)&&w.calls.injected.some(c=>c.func==="editorState");
+      w.calls.outcomes.includes("has_draft")&&w.calls.injected.some(c=>c.func==="editorState");
   });
 
   await check("C16_empty_reply_after_failure_is_removed", async () => {
-    const w=makeCloseWorld({failFirst:true,draftAfterFailure:true,draftKind:"empty"});
+    const w=makeCloseWorld({failFirst:true,failedEditor:" "});
     const closed=await w.close(7,3,"doc1",URL,w.scope);
     return closed===true&&w.calls.remove===2&&w.isPresent()===false&&
       w.calls.injected.some(c=>c.func==="editorState");
+  });
+
+  await check("C17_existing_reply_never_removed", async () => {
+    const w=makeCloseWorld({failFirst:false,initialEditor:"already typed"});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===0&&w.isPresent()===true;
+  });
+
+  await check("C18_attachment_without_text_never_removed", async () => {
+    const w=makeCloseWorld({failFirst:true,attachmentAfterFailure:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true&&
+      w.calls.outcomes.includes("has_draft");
+  });
+
+  await check("C19_outside_original_attachment_does_not_block_close", async () => {
+    const w=makeCloseWorld({failFirst:true,outsideAttachment:true});
+    const closed=await w.close(7,3,"doc1",URL,w.scope);
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false;
   });
   await check("G1_growth_pending_page_retries_on_next_cleanup", async () => {
     const events=[];
