@@ -258,6 +258,8 @@ pub(crate) fn signed_assignment(
         JOIN role_work author ON author.id=p.task_id
         WHERE t.id=?1 AND t.day=?2 AND t.kind='publish' AND t.assignee=?3
         AND author.kind=?4 AND p.channel=?5 AND p.received_by=?3
+        AND (t.request_key NOT LIKE 'writing:WH-%:publish'
+             OR author.request_key='writing:'||t.artifact||':delivery')
         AND p.received_at IS NOT NULL AND p.rev=(SELECT max(rev) FROM draft_versions
             WHERE day=p.day AND fact=p.fact AND channel=?5)
         ORDER BY p.task_id,p.seq",
