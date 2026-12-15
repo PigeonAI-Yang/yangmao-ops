@@ -32,6 +32,15 @@ fn parse_time(raw: &str) -> Option<DateTime<Utc>> {
         .map(|v| v.with_timezone(&Utc))
 }
 
+/* 该时刻的事实在观测时刻是否已经发生。回放时，晚于观测时刻的一律不成立；
+ * 实时模式（replay=false）不按时间过滤，全部视为已发生。 */
+pub(crate) fn visible_at(raw: &str, obs: Observation) -> bool {
+    if !obs.replay {
+        return true;
+    }
+    parse_time(raw).is_none_or(|at| at <= obs.at)
+}
+
 fn beijing_at(dt: DateTime<Utc>) -> String {
     let offset = FixedOffset::east_opt(8 * 3600).expect("valid Beijing offset");
     dt.with_timezone(&offset)

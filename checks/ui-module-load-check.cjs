@@ -82,8 +82,35 @@ ck("静态扫描：类型标注与字面量赋值未混写",offenders.length===0
       }
       fs.writeFileSync(out,built);
       try{
-        await import("file:///"+out.replace(/\\/g,"/"));
+        const loaded=await import("file:///"+out.replace(/\\/g,"/"));
         ck(`导入 ${mod} 无模块顶层异常`,true);
+        // 第三道闸：岗位卡字段来源的取值必须符合真实样本。
+        // 任务 5439 的真实形态：发布单自身没有交付包（稿在来源单 5438 上），
+        // publication.draft.revision=2，原工单 state=claimed。
+        // 岗位卡若取本单 packages 会显示「—」，若裸写状态会与「已确认发布」矛盾。
+        if(loaded.draftRevision&&loaded.footState){
+          const pubTask={
+            id:5439,state:"claimed",assignee:"CEO",recipient:"采集",packages:[],
+            publication:{status:"confirmed",actual_result:"已确认发布",owner:null,owner_role:null,
+              draft:{fact:"P-20261215-16",channel:"x",channel_label:"X",revision:2,review:"approved"},
+              permalink:"https://x.com/ymtuanlive/status/2132682188189782515"},
+          };
+          ck("发布单稿版取服务端推导的实际发布版",
+            loaded.draftRevision(pubTask)==="r2",
+            "实际得到："+loaded.draftRevision(pubTask));
+          ck("已发布单不再裸写矛盾的原单状态",
+            loaded.footState(pubTask)==="原单状态：处理中",
+            "实际得到："+loaded.footState(pubTask));
+          // 非发布单保持原逻辑：没有 publication 就照旧用 assignee 与自身交付包。
+          const plainTask={id:5390,state:"delivered",assignee:"采集",recipient:"统筹",
+            packages:[{revision:1}]};
+          ck("非发布单稿版仍取自身交付包",
+            loaded.draftRevision(plainTask)==="r1",
+            "实际得到："+loaded.draftRevision(plainTask));
+          ck("非发布单状态仍只写状态本身",
+            loaded.footState(plainTask)==="待签收",
+            "实际得到："+loaded.footState(plainTask));
+        }
       }catch(error){
         const message=String(error && error.message).slice(0,200);
         ck(`导入 ${mod} 无模块顶层异常`,false,`${error && error.constructor && error.constructor.name}: ${message}`);
