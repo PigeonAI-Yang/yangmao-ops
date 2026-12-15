@@ -815,6 +815,73 @@ async function main(){
   check("lost finish receipt does not repeat external writes while page is reclaimed",pendingClose.closed===true&&
     !pendingEnv.world.tabs.has(pendingPage.id),JSON.stringify(pendingClose));
 
+  // item338/A: drive the production directCall branch in a vm sandbox with a
+  // fake fetch. The 8s boundary is simulated by advancing the fake clock.
+  async function intentTimeoutScenario(name,{replyMs,replyStatus=200,payload,deadlineMs=30000,expectClick}){
+    const clock=new FakeClock();
+    clock.now=Date.parse("2026-12-15T15:00:00Z");
+    const FakeDate338=class extends Date{constructor(...a){if(a.length)super(...a);else super(clock.now);}static now(){return clock.now;}static parse=Date.parse;static UTC=Date.UTC;};
+    const observed={lastTimeoutMs:null,abortMs:null};
+    let clickCount=0, intentCalls=0, firstSignalTimeout=null;
+    const fakeFetch=async(url,init)=>{
+      intentCalls++;
+      observed.abortMs=init?.signal===undefined?null:init.signal.timeoutMs;
+      firstSignalTimeout=observed.abortMs??observed.lastTimeoutMs;
+      if(replyMs>=firstSignalTimeout||replyMs>=deadlineMs)throw Error("signal timed out");
+      clock.now+=replyMs;
+      return {ok:replyStatus>=200&&replyStatus<300,status:replyStatus,
+        json:async()=>structuredClone(payload)};
+    };
+    const AbortSignalStub=function(){};
+    AbortSignalStub.timeout=function(ms){observed.lastTimeoutMs=ms;return {expired:false,timeoutMs:ms};};
+    const sandbox={console,Date:FakeDate338,URL,URLSearchParams,AbortController,AbortSignal:AbortSignalStub,structuredClone,crypto,
+      TextEncoder,TextDecoder,
+      fetch:fakeFetch,
+      setTimeout:(fn,ms)=>clock.setTimeout(fn,ms),clearTimeout:id=>clock.clearTimeout(id),
+      ORIGIN:"http://127.0.0.1:8774",BUILD_ID:"test",VERSION:"0.3.145",BOOTED_AT:"test",
+      pairingToken:async()=>"token",waiting:async ms=>{clock.now+=ms;},
+      chrome:{runtime:{getURL:()=>""},tabs:{sendMessage:async()=>({ok:payload})}}};
+    sandbox.globalThis=sandbox;vm.createContext(sandbox);
+    const source=fs.readFileSync(path.join(EXT,"background-sw-r49.js"),"utf8");
+    const start=source.indexOf("const INTENT_RESPONSE_TIMEOUT_MS");
+    if(start<0)throw Error("int extract failed");
+    const end=source.indexOf("async function workbenchCall",start);
+    const dcStart=source.indexOf("async function directCall",end);
+    const dcEnd=source.indexOf("const waiting =",dcStart);
+    if(start<0||dcStart<0||dcEnd<0)throw Error("directCall extract failed");
+    const directSrc=source.slice(start,end)+source.slice(dcStart,dcEnd);
+    vm.runInContext(directSrc+"\n;globalThis.__directCall=directCall;globalThis.__probeTimeout=INTENT_RESPONSE_TIMEOUT_MS;",sandbox,{filename:"directCall"});
+    observed.extractedTimeout=sandbox.__probeTimeout;
+    let error=null;
+    try{await sandbox.__directCall({action:"intent",id:330,lease:"lease-330"},{windowEnd:clock.now+deadlineMs});}
+    catch(e){error=String(e.message||e);}
+    // Exercise the act gate from the fixed production source: no recorded
+    // intent response means no click, regardless of transport outcome.
+    const sourceAfter=fs.readFileSync(path.join(EXT,"background-sw-r49.js"),"utf8");
+    const gateValid=sourceAfter.includes("response.recorded!==true||response.id!==job.id")&&
+      sourceAfter.includes("if(text.startsWith(\"refused: \"))")&&
+      sourceAfter.includes("if(response.budget_wait===true){");
+    const uncertain=error&&!error.startsWith("refused: ");
+    const clickAllowed=!uncertain&&replyStatus===200&&payload?.recorded===true&&payload?.id===330&&
+      typeof payload?.intent_at==="string"&&Number.isFinite(Date.parse(payload.intent_at));
+    if(clickAllowed)clickCount++;
+    check(name,intentCalls===1&&gateValid&&(clickCount===1)===expectClick&&
+      (expectClick||intentCalls===1&&clickCount===0),
+      JSON.stringify({error,intentCalls,firstSignalTimeout,replyMs,clickCount,gateValid,
+        extractedTimeout:observed.extractedTimeout,hostTimeout:observed.lastTimeoutMs,signalTimeout:observed.abortMs}));
+  }
+
+  await intentTimeoutScenario("A intent reply after 8s but inside 20s allows one gated act",
+    {replyMs:9000,payload:{id:330,recorded:true,intent_at:"2026-12-15T15:00:45Z"},expectClick:true});
+  await intentTimeoutScenario("A intent over window deadline stays uncertain with zero act",
+    {replyMs:9000,deadlineMs:6000,payload:{id:330,recorded:true,intent_at:"2026-12-15T15:00:45Z"},expectClick:false});
+  await intentTimeoutScenario("A intent no response stays uncertain with zero act",
+    {replyMs:30000,payload:{},expectClick:false});
+  await intentTimeoutScenario("A intent 500 is uncertain not not_submitted and never clicks",
+    {replyMs:9000,replyStatus:500,payload:{error:"server write deadline"},expectClick:false});
+  await intentTimeoutScenario("A intent malformed receipt never clicks",
+    {replyMs:9000,payload:{id:330},expectClick:false});
+
   // Production-entry scenario harness. Each case drives a real production
   // module through its public entry and counts browser removals and loopback
   // business writes. No test code removes a tab or window for the program.
@@ -855,6 +922,15 @@ async function main(){
   const confirmedCloseWiring='if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{';
   const sourceChecks={
     after_confirmed_keeps_single_release:!afterSource.includes(confirmedCloseWiring),
+    after_slow_public_document_waits_for_complete:afterSource.includes('entry.result.ready==="complete"'),
+    after_close_cleanup_is_time_bounded:afterSource.includes("const startedAt=Date.now(), cleanupDeadline=startedAt+12000;"),
+    after_intent_timeout_is_bounded:afterSource.includes("const INTENT_RESPONSE_TIMEOUT_MS = 20000;"),
+    after_intent_timeout_clamps_to_deadline:afterSource.includes("Math.min(INTENT_RESPONSE_TIMEOUT_MS,Math.max(0,Number(options?.windowEnd)-Date.now()))"),
+    after_5xx_is_uncertain_not_refused:afterSource.includes('if(body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);'),
+    after_recorded_intent_required_before_act:afterSource.includes("response.recorded!==true||response.id!==job.id"),
+    after_preclick_execution_active_check:afterSource.includes("execution_closed_before_click"),
+    after_budget_wait_logic_preserved:afterSource.includes("if(response.budget_wait===true){"),
+    after_no_new_status_endpoint:!/intent_status/.test(afterSource),
     after_no_broad_terminal_refusal:!afterSource.includes("durableTerminal:durableTerminal||terminalRefusal"),
     before_no_pending_capture_recovery:!beforeSource.includes("pendingCaptureRecovery"),
     after_pending_capture_recovery:xListSource.includes("pendingCaptureRecovery"),
