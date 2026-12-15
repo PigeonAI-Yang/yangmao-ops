@@ -392,9 +392,9 @@
             // Only the current registered owner may write its retention note.
             await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
           }
-          if(close?.closed && tabLedger.waitForManagedWindowIdle)
-            await tabLedger.waitForManagedWindowIdle(windowId,{...owner,tabId,expectedUrl:packet.list_url})
-              .catch(()=>null);
+          // The lane's next claim calls settleListBeforeClaim(), which retries
+          // only rows whose ownership is still provable. Unacknowledged
+          // captures stay in evidence here; no extra window wait is needed.
         }
       }
       if(receiptFailure)throw receiptFailure;

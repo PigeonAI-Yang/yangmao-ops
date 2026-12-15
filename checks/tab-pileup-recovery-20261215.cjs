@@ -815,6 +815,43 @@ async function main(){
   check("lost finish receipt does not repeat external writes while page is reclaimed",pendingClose.closed===true&&
     !pendingEnv.world.tabs.has(pendingPage.id),JSON.stringify(pendingClose));
 
+  // Production-entry scenario harness. Each case drives a real production
+  // module through its public entry and counts browser removals and loopback
+  // business writes. No test code removes a tab or window for the program.
+  const scenarioReport=[];
+  async function productionScenario(name, kind, build, drive){
+    const env=isolated();
+    const beforeRemovals=env.world.closedByExtension.length;
+    const beforeWrites={...server.stats.actions};
+    env.world.pageRead=()=>({status:"observed"});
+    let result=null, error=null;
+    try{ result=await drive(env); }
+    catch(e){ error=e; }
+    const removals=env.world.closedByExtension.slice(beforeRemovals);
+    const writes={};
+    for(const [lane,actions] of Object.entries(server.stats.actions))
+      for(const [action,count] of Object.entries(actions))
+        writes[lane+":"+action]=count-(beforeWrites[lane]?.[action]||0);
+    const entry={name,kind,build,removals,remaining_tabs:[...env.world.tabs.values()]
+      .filter(t=>t.origin==="extension").map(t=>({id:t.id,url:t.url})),writes,
+      error:error?String(error.message||error):null,result};
+    scenarioReport.push(entry);
+    return entry;
+  }
+  await productionScenario("short_confirmed_before","short","da2d103",async env=>{
+    const tab=await env.world.chrome.tabs.create({windowId:1,active:false,url:"about:blank"});
+    await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
+    return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
+  });
+  await productionScenario("short_confirmed_after","short","26fb758+",async env=>{
+    const tab=await env.world.chrome.tabs.create({windowId:1,active:false,url:"about:blank"});
+    await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
+    return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
+  });
+  check("scenario harness records real removals and writes",
+    scenarioReport.length===2&&scenarioReport.every(s=>s.removals.length===1&&s.remaining_tabs.length===0&&!s.error),
+    JSON.stringify(scenarioReport));
+
   const failed=results.filter(r=>!r.pass);
   const outcomes={follow:{},unfollow:{},metrics:{}};
   for(const s of server.states.values()){
@@ -833,7 +870,7 @@ async function main(){
     user_tabs_closed:world.userClosed.length,duplicate_writes:server.stats.duplicateWrites.length,
     metrics_finish_failures:server.stats.finishFailures,follow_clicks:server.stats.followClicks,
     unfollow_clicks:server.stats.unfollowClicks,user_takeovers:userTakeovers,
-    actions:server.stats.actions,outcomes,results};
+    actions:server.stats.actions,outcomes,scenarios:scenarioReport,results};
   const out=path.join(ROOT,"state","verification","page-reclaim-20261215-r49");
   fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,"isolated-report.json"),JSON.stringify(report,null,2));

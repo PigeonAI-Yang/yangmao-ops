@@ -10,7 +10,7 @@
   const closing = new Set();
   let cleanupBusy = false, recovering = false, recoverCursor=0, receiptWrite = Promise.resolve();
   const GROWTH_LANE = "x-growth-read";
-  const MANAGED_VERSION = "tabfix-r48";
+  const MANAGED_VERSION = "tabfix-r49";
   const workerRunFallback = "worker-" + crypto.randomUUID();
   const selfActivation = new Map();
   const growthReservationKey = marker => "growth-reservation:" + marker;
@@ -46,7 +46,7 @@
   // r49 inherits every proven r48 owner. The constant remains for pages
   // created by this branch; older verified pages must not lose ownership
   // merely because the worker version changed in the same browser profile.
-  const managed = entry => entry?.managed === "tabfix-r48" || entry?.managed === MANAGED_VERSION;
+  const managed = entry => entry?.managed === MANAGED_VERSION || entry?.managed === "tabfix-r48";
 
   async function browserRunId() {
     if (typeof chrome.storage.session?.get !== "function") return workerRunFallback;
@@ -864,13 +864,17 @@
   async function waitForManagedWindowIdle(windowId, {expectedLane, expectedKey, tabId = null, expectedUrl = null, mayClose, attempts = 4, delayMs = 50} = {}) {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     if (!Number.isSafeInteger(windowId) || windowId < 0) return {idle:false, reason:"invalid_window"};
-    const win = await chrome.windows.get(windowId).catch(() => null);
-    if (!win) return {idle:true, reason:"window_gone"};
+    let win = null, windowLookupFailed = false;
+    try { win = await chrome.windows.get(windowId); }
+    catch { windowLookupFailed = true; }
+    if (!win) return {idle:false, reason:windowLookupFailed ? "window_lookup_failed" : "window_gone"};
     if (win.incognito) return {idle:false, reason:"window_in_use"};
     const expectedTabId = Number.isSafeInteger(tabId) ? tabId : null;
     for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
-      const current = await chrome.windows.get(windowId).catch(() => null);
-      if (!current) return {idle:true, reason:"window_gone"};
+      let current = null;
+      try { current = await chrome.windows.get(windowId); }
+      catch { return {idle:false, reason:"window_lookup_failed"}; }
+      if (!current) return {idle:false, reason:"window_lookup_failed"};
       const tabs = await chrome.tabs.query({windowId}).catch(() => null);
       if (!tabs) return {idle:false, reason:"window_query_failed"};
       if (!tabs.length) return {idle:true, reason:"window_empty"};
@@ -1283,7 +1287,7 @@
       if(receivedList(e)){
         const result=await closeReceivedList(id,e.key);
         if(result.closed){
-          await closeManagedWindowIfIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+          await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
             .catch(()=>null);
           continue;
         }
@@ -1294,7 +1298,7 @@
         const result=await closeOwned(id,closeOptions(e));
         if(result.closed){
           if(e.list?.issued===false)
-            await closeManagedWindowIfIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
+            await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
               .catch(()=>null);
           continue;
         }

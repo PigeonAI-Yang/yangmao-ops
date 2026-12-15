@@ -1141,19 +1141,16 @@ async function growthCleanup(job,save,key) {
     const removed=await chrome.tabs.remove(read.tab).then(()=>true,()=>false);
     if(removed){releaseGrowthOpening(job,read);read.cleanup="closed";await save();}
   }
-  if(!growthReaders(job).every(read=>!read.owned||!read.tab||read.cleanup))return;
-  for(const read of growthReaders(job))if(read.tab)stops.delete(read.tab);
-  const windowId=job.windowId;
-  if(Number.isSafeInteger(windowId)){
-    let retry=0;
-    while(retry++<3){
-      const win=await chrome.windows.get(windowId).catch(()=>null);
-      if(!win)break;
-      const tabs=await chrome.tabs.query({windowId}).catch(()=>null);
-      if(!tabs||tabs.length)break;
-      await new Promise(resolve=>setTimeout(resolve,50));
-    }
+  const pending=growthReaders(job).some(read=>read.owned&&read.tab&&!read.cleanup);
+  if(pending){
+    // A still-owned task page is not an empty window. Keep the session job so
+    // the next sweep or command can retry closeOwned with fresh ownership proof.
+    job.cleanupPending=true;
+    await save();
+    return;
   }
+  delete job.cleanupPending;
+  for(const read of growthReaders(job))if(read.tab)stops.delete(read.tab);
   if((job.readerWindow&&job.windowRequested&&!job.root?.tab)||
      growthReaders(job).some(read=>read.cleanup==="ownership_unconfirmed")){
     job.cleanupDone=true;await save();
@@ -1433,7 +1430,7 @@ async function pollGrowthObservation(){
       const saved=(await chrome.storage.session.get(key))[key];
       if(!saved||saved.cleanupDone&&!legacyHomeCleanupEligible(saved,key,saved.root))continue;
       const [,businessDay,id,batch]=key.split(":");
-      if(saved.terminal){
+      if(saved.terminal||saved.cleanupPending){
         await growthCleanup(saved,()=>chrome.storage.session.set({[key]:saved}),key);
         continue;
       }
