@@ -2360,6 +2360,7 @@ mod tests {
             firefox_observer: None,
             observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            observation_clock: None,
         })
     }
 
