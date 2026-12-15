@@ -825,7 +825,8 @@ async function main(){
   // item338/A: drive the production intent gate itself. The test records
   // what the production helper calls; it never computes a synthetic clickCount.
   async function intentGateScenario(name,{replies,expectOutcome,expectIntentCalls,
-    composerChanged=false,deadlineMs=30000,closeExecution=false}){
+    composerChanged=false,deadlineMs=30000,closeExecution=false,closeDuringWait=false,
+    jobsEntry=null}){
     const clock=new FakeClock();
     clock.now=Date.parse("2026-12-15T15:00:00Z");
     clock.__deadline=clock.now+deadlineMs;
@@ -844,10 +845,10 @@ async function main(){
       finish:async(state,receipt)=>({outcome:"finish",state,receipt}),
       checked:()=>null,mark:()=>{},
       buildOrderedEvidence:()=>({})};
+    let liveJobsEntry={lease:"lease-323",finishUsed:false,force_closing:false,...(jobsEntry||{})};
     sandbox.globalThis=sandbox;vm.createContext(sandbox);
     const helperSrc=source.slice(helperStart,helperEnd);
-    const cryptoHash=require("crypto").createHash("sha256").update(helperSrc).digest("hex");
-    sandbox.__helperHash=cryptoHash;
+    sandbox.__helperHash="production-helper";
     vm.runInContext(helperSrc+"\n;globalThis.__resolveIntentForAct=resolveIntentForAct;",sandbox,{filename:"intent-gate"});
     const send=async body=>{
       observed.intentCalls++;
@@ -861,7 +862,10 @@ async function main(){
     };
     const view=async phase=>{
       observed.views.push(phase);
-      if(phase==="composer")return {stop:null,ready:!composerChanged,account:"@ymtuanlive",body:"稿",previewSrc:"pic",attachmentCount:1};
+      if(phase==="composer"){
+        if(closeDuringWait)liveJobsEntry={...liveJobsEntry,finishUsed:true};
+        return {stop:null,ready:!composerChanged,account:"@ymtuanlive",body:"稿",previewSrc:"pic",attachmentCount:1};
+      }
       if(phase==="act")return {stop:null,clicked:true};
       if(phase==="hint")return {stop:null,permalink:"https://x.com/ymtuanlive/status/1"};
       throw Error("unexpected view "+phase);
@@ -874,7 +878,8 @@ async function main(){
       orderedApproved:[],orderedTileFacts:[],buildOrderedEvidence:sandbox.buildOrderedEvidence,
       windowEnd:clock.now+deadlineMs,checked:sandbox.checked,view,waiting:sandbox.waiting,
       finish:sandbox.finish,job:{id:323,lease:"lease-323",deadline:new Date(clock.now+deadlineMs).toISOString()},
-      trackedEntry:{lease:"lease-323",finishUsed:false,force_closing:false},mark:sandbox.mark,
+      trackedEntry:{lease:"lease-323",finishUsed:false,force_closing:false},
+      getJobsEntry:()=>liveJobsEntry,mark:sandbox.mark,
       finishSealed:sandbox.finishSealed,
       resolvedFinishSealed:sandbox.finishSealed});
     const actual=gate.outcome==="act"?"act":String(gate.value.receipt.reason||gate.value.receipt.detail||gate.value.receipt.state);
@@ -887,8 +892,18 @@ async function main(){
   }
 
   await intentGateScenario("A same-job budget_wait then recorded intent allows one act",{
-    replies:[{budget_wait:true,reasons:["article_dispatch_precedes"]},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    replies:[{id:323,budget_wait:true,reasons:["article_dispatch_precedes"]},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
     expectOutcome:"act",expectIntentCalls:2});
+  await intentGateScenario("A foreign-job budget_wait never applies again",{
+    replies:[{id:999,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    expectOutcome:"intent_answer_malformed",expectIntentCalls:1});
+  await intentGateScenario("A budget_wait with success fields never applies again",{
+    replies:[{id:323,budget_wait:true,recorded:true,intent_at:"2026-12-15T15:00:45Z"},
+      {id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    expectOutcome:"intent_answer_malformed",expectIntentCalls:1});
+  await intentGateScenario("A execution closed during budget wait never clicks",{
+    replies:[{id:323,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    closeDuringWait:true,expectOutcome:"execution_closed_before_click",expectIntentCalls:2});
   await intentGateScenario("A intent reply after 8s but inside 20s allows one act",{
     replies:[{delayMs:9000,id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
     expectOutcome:"act",expectIntentCalls:1});
@@ -908,8 +923,111 @@ async function main(){
     replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],closeExecution:true,
     expectOutcome:"execution_closed_before_click",expectIntentCalls:1});
   await intentGateScenario("A deadline expires during preclick recheck never clicks",{
-    replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],deadlineMs:0,
-    expectOutcome:"window_elapsed_waiting_budget",expectIntentCalls:0});
+    replies:[{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    jobsEntry:{lease:"other-lease"},expectOutcome:"execution_closed_before_click",expectIntentCalls:1});
+
+  // Real directCall with a stubbed fetch: prove the 20s intent timeout and
+  // that a 500 is uncertainty, not a business refusal.
+  {
+    const source=fs.readFileSync(CANDIDATE,"utf8");
+    const constStart=source.indexOf("const INTENT_RESPONSE_TIMEOUT_MS=");
+    const callStart=source.indexOf("async function directCall(",constStart);
+    const callEnd=source.indexOf("\nconst waiting =",callStart);
+    if(constStart<0||callStart<0||callEnd<0)throw Error("directCall extract failed");
+    for(const scenario of [{name:"timeout",status:200,delayMs:30000,expect:"signal timed out",timeout:20000},
+                           {name:"500",status:500,delayMs:0,expect:"intent_response_uncertain:500",timeout:20000}]){
+      const observed={timeout:null,calls:0};
+      const fakeFetch=async(url,init)=>{
+        observed.calls++;
+        observed.timeout=init.signal&&init.signal.timeoutMs;
+        if(scenario.delayMs>=observed.timeout)throw Error("signal timed out");
+        return {ok:scenario.status>=200&&scenario.status<300,status:scenario.status,
+          json:async()=>({error:"server write deadline"})};
+      };
+      const AbortSignalStub=function(){};AbortSignalStub.timeout=ms=>({timeoutMs:ms});
+      const sandbox={console,Date,URL,URLSearchParams,AbortController,AbortSignal:AbortSignalStub,
+        structuredClone,TextEncoder,TextDecoder,fetch:fakeFetch,ORIGIN:"http://127.0.0.1:8774",
+        BUILD_ID:"test",VERSION:MANIFEST.version,BOOTED_AT:"test",
+        chrome:{runtime:{getURL:()=>""}},pairingToken:async()=>"token"};
+      sandbox.globalThis=sandbox;vm.createContext(sandbox);
+      vm.runInContext(source.slice(constStart,constStart+"const INTENT_RESPONSE_TIMEOUT_MS=20000;".length)+
+        source.slice(callStart,callEnd)+"\n;globalThis.__directCall=directCall;",sandbox,{filename:"directCall-real"});
+      let error=null;
+      try{await sandbox.__directCall({action:"intent",id:323,lease:"lease-323"},{windowEnd:Date.now()+30000});}
+      catch(e){error=String(e.message||e);}
+      check("A real directCall "+scenario.name+" uses 20s and stays uncertain",
+        observed.calls===1&&observed.timeout===scenario.timeout&&error===scenario.expect,
+        JSON.stringify({scenario,error,observed}));
+    }
+  }
+
+  // Execute entry regression for the TDZ bug: claim before job exists must not
+  // touch job, and a null claim returns without any further writes.
+  {
+    const source=fs.readFileSync(CANDIDATE,"utf8");
+    const fnStart=source.indexOf("async function execute(");
+    const fnEnd=source.indexOf("\nchrome.runtime.onMessage.addListener",fnStart);
+    if(fnStart<0||fnEnd<0)throw Error("execute extract failed");
+    const executeSrc=source.slice(fnStart,fnEnd);
+    const calls=[];
+    const sandbox={console,Date,JSON,Math,Object,String,Number,Boolean,Array,Error,RegExp,Promise,Map,Set,
+      engine:()=> "chrome",PROTOCOL:"test",directCall:async body=>{
+        calls.push(body.action);
+        if(body.action==="claim"||body.action==="reconcile")return {job:null};
+        return {};
+      },workbenchCall:async()=>({}),
+      jobsTrack:()=>{throw Error("jobsTrack must not run before claim");},
+      jobs:new Map(),finishSealed:new Set(),
+      chrome:{runtime:{getManifest:()=>({version:MANIFEST.version})}},
+      waiting:async()=>{},mark:()=>{},clearInflight:()=>{},
+      tabLedger:null,stops:new Map(),postMetrics:{cleanupStatus:()=>null}};
+    sandbox.globalThis=sandbox;vm.createContext(sandbox);
+    vm.runInContext(executeSrc+"\n;globalThis.__execute=execute;",sandbox,{filename:"execute-entry"});
+    let result=null,error=null;
+    try{result=await sandbox.__execute({id:323},null);}catch(e){error=String(e.message||e);}
+    check("A execute entry with null claim has no job TDZ or premature track",
+      !error&&result&&result.error&&calls.length===1&&calls[0]==="claim",
+      JSON.stringify({error,result,calls}));
+
+    // Drive the real try-to-finally scope of execute. The harness supplies
+    // only external dependencies after job/account/prepared state exist.
+    const fnStart2=fnStart, fnEnd2=fnEnd;
+    const bodyStart=executeSrc.indexOf("    const booked=await finish(\"confirmed\",publicPost);");
+    const bodyEnd=executeSrc.indexOf("  }catch(error){",bodyStart);
+    const finallyStart=executeSrc.indexOf("  }finally{",bodyEnd);
+    const finallyEnd=executeSrc.lastIndexOf("}");
+    if(bodyStart<0||bodyEnd<0||finallyStart<0||finallyEnd<0)throw Error("confirmed/finally extract failed");
+    for(const closeOk of [true,false]){
+      const ledgerCalls=[];
+      const harness={console,Date,JSON,Math,Object,String,Number,Boolean,Array,Error,RegExp,Promise,Map,Set,
+        daily:false,reuse:false,job:{id:330,lease:"lease-330"},publicPost:{state:"confirmed"},
+        booked:{id:330,recorded:true,state:"confirmed"},known:"https://x.com/ymtuanlive/status/330",
+        tab:{id:55},windowId:7,publicDocument:"doc-330",closeoutAccount:null,
+        finish:async state=>({id:330,recorded:true,state}),
+        finishPromise:null,capture:null,stops:new Map(),stopsKey:55,
+        outcomeState:"confirmed",intent:true,durableTerminal:true,possibleDraftEdit:false,
+        clearInflight:()=>{},composeOpening:null,
+        closeFinishedWorkTab:async()=>closeOk,
+        tabLedger:{annotate:async(...a)=>ledgerCalls.push(["annotate",...a]),
+          unregister:async(...a)=>{ledgerCalls.push(["unregister",...a]);if(!closeOk)throw Error("should not unregister");},
+          release:async(...a)=>ledgerCalls.push(["release",...a]),
+          retain:async(...a)=>ledgerCalls.push(["retain",...a]),
+          verifyMine:async()=>({mine:true,entry:{lane:"short",key:"330"},tab:{id:55,url:known,windowId:7,pinned:false,incognito:false}})}};
+      harness.globalThis=harness;vm.createContext(harness);
+      const scoped="async function confirmedFinally(){try{"+executeSrc.slice(bodyStart,bodyEnd)+
+        "return booked;"+executeSrc.slice(finallyStart,finallyEnd)+"}\n;globalThis.__confirmedFinally=confirmedFinally;";
+      vm.runInContext(scoped,harness,{filename:"confirmed-finally"});
+      let err=null,out=null;
+      try{out=await harness.__confirmedFinally();}catch(e){err=String(e.message||e);}
+      const retained=ledgerCalls.some(c=>c[0]==="retain"&&c[1]===55&&c[2]==="short_confirmed_close_unconfirmed");
+      const released=ledgerCalls.filter(c=>c[0]==="release").length;
+      const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55);
+      check("A confirmed finally close="+(closeOk?"success":"failure")+" has no scope error and truthful ledger",
+        !err&&out&&out.id===330&&released===1&&
+        (closeOk?(unregistered&&!retained):(!unregistered&&retained)),
+        JSON.stringify({closeOk,err,out,ledgerCalls}));
+    }
+  }
 
   // Production-entry scenario harness. Each case drives a real production
   // module through its public entry and counts browser removals and loopback

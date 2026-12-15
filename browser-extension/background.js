@@ -2452,7 +2452,7 @@ async function closeoutShortTab(ledger,tab,job,state){
 // 用真实返回值驱动，不允许测试自行推断是否允许点击。
 async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evidence,
   orderedApproved,orderedTileFacts,buildOrderedEvidence,windowEnd,checked,view,waiting,
-  finish,job,trackedEntry,finishSealed}){
+  finish,job,trackedEntry,finishSealed,getJobsEntry=()=>trackedEntry}){
   let sent=null;
   for(;;){
     if(checked())return {outcome:"finish",value:await finish("access_stop",checked())};
@@ -2472,11 +2472,36 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
       return {outcome:"finish",value:await finish("unknown",
         {reason:"intent_response_uncertain",stage:"submit_intent",detail:text.slice(0,120)})};
     }
+    // budget_wait 必须属于同一 job，且不能夹带成功回执字段；异单、带
+    // recorded/intent_at 的畸形等待都按不确定处理，不能继续申请。
     if(response&&response.budget_wait===true){
+      // 等待回执必须与本单同 id，且不能夹带 recorded/intent_at 成功字段。
+      if((response.id!==undefined&&response.id!==job.id)||
+         response.recorded!==undefined||response.intent_at!==undefined)
+        return {outcome:"finish",value:await finish("unknown",
+          {reason:"intent_answer_malformed",stage:"submit_intent"})};
+      if(trackedEntry&&(trackedEntry.finishUsed||trackedEntry.force_closing||
+        finishSealed.has(job.id)))
+        return {outcome:"finish",value:await finish("unknown",
+          {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
       const still=await view("composer");
       if(still.stop)return {outcome:"finish",value:await finish("access_stop",still.stop)};
+      if(trackedEntry&&(trackedEntry.finishUsed||trackedEntry.force_closing||
+        finishSealed.has(job.id)))
+        return {outcome:"finish",value:await finish("unknown",
+          {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
       if(!still.ready)return {outcome:"finish",value:await finish("unknown",
         {reason:"composer_changed_during_budget_wait",stage:"submit_intent"})};
+      // 多图在每次等待后重采瓷砖证据；单图/纯文沿用原 composer 复核。
+      if(isOrdered){
+        if(!Array.isArray(still.orderedTiles)||
+           still.orderedTiles.length!==orderedApproved.length||
+           !still.orderedTiles.every(t=>t.loaded)||still.uploadError)
+          return {outcome:"finish",value:await finish("unknown",
+            {reason:"ordered_tiles_changed_during_budget_wait",stage:"submit_intent"})};
+        orderedTileFacts=still.orderedTiles;
+        evidence=buildOrderedEvidence();
+      }
       await waiting(4000);
       continue;
     }
@@ -2490,7 +2515,8 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
   if(windowEnd!==null&&Date.now()>=windowEnd)
     return {outcome:"finish",value:await finish("unknown",
       {reason:"window_elapsed_after_intent",stage:"act",deadline:job.deadline,intent_at:sent.intent_at})};
-  const execution=trackedEntry||null;
+  // 最后一次 await 结束后从真实 jobs 表重读条目，不能用等待前的快照授权点击。
+  const execution=getJobsEntry();
   if(finishSealed.has(job.id)||execution?.finishUsed||execution?.force_closing||
      (execution&&execution.lease!==null&&execution.lease!==job.lease))
     return {outcome:"finish",value:await finish("unknown",
@@ -2519,15 +2545,15 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
 async function execute(message,workbench,pairedReadback=false,daily=null){
   const browser=engine();
   if(!browser)throw Error("这是 Chrome / Edge 扩展");
-  const directSend=body=>directCall(body,{windowEnd:Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null});
-  const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directSend;
-  jobsTrack(job.id);
-  const trackedEntry=jobs.get(job.id);
-  if(trackedEntry&&!trackedEntry.lease)trackedEntry.lease=job.lease;
+  const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directCall;
   const dailyArgs=daily?{metrics_reconcile:{id:daily.id,lease:daily.lease}}:{};
   const {job}=await send({action:message.permalink||daily?"reconcile":"claim",id:message.id,permalink:message.permalink,engine:browser,...dailyArgs,
     protocol:PROTOCOL,prepared_image_resume:true,ordered_media:true});
   if(!job)return {error:"本单未领取。请刷新工作台查看状态。"};
+  // 四个外层调用者已经 track；这里只补直接调用路径缺失的租约绑定。
+  const trackedEntry=jobs.get(job.id);
+  if(trackedEntry&&!trackedEntry.lease)trackedEntry.lease=job.lease;
+  const directSend=body=>directCall(body,{windowEnd:Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null});
   if(daily&&(job.purpose!=="reconcile"||!Number.isFinite(Date.parse(job.intent_at))||
      !Number.isFinite(Date.parse(job.readback_deadline))||Date.now()>=Date.parse(job.readback_deadline)))
     return {error:"每日只读回采命令不符"};
@@ -2545,6 +2571,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     return entries.slice(-4).map(e=>({reason:e.reason,http_status:e.http_status,endpoint:e.endpoint??null,network:e.network}));
   };
   let outcomeState=null, composeOpening=null, composeDocument=null, composeNavigation=null, composerInput=null, possibleDraftEdit=false;
+  let confirmedCloseResult=null;
   // durableTerminal:本单终态回执被服务端真实记账(recorded===true)。
   // 收尾是否回收 unknown 留尸标签的唯一事实依据——落库成功的证据在
   // 数据库里,标签不再是孤本(12-13 留尸废除,CTO 评审裁)。
@@ -3178,7 +3205,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
        const gate=await resolveIntentForAct({send,core,expected,
          ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id},
          media,isOrdered,evidence,orderedApproved,orderedTileFacts,buildOrderedEvidence,
-         windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,mark});
+         windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,
+         getJobsEntry:()=>jobs.get(job.id),mark});
        if(gate.outcome==="finish")return gate.value;
        sent=gate.intent;
        filedIntentAt=sent.intent_at;
@@ -3609,7 +3637,6 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(tabLedger&&publicDocument)await tabLedger.annotate(tab.id,{url:known,document_id:publicDocument}).catch(()=>{});
     // reuse(预填续用)路径的正原帖页沿用已验证语义保持打开——它出自
     // 用户可见的预填草稿,不是本扩展独占的工作页;台账也不登记它。
-    let confirmedCloseResult=null;
     if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
       confirmedCloseResult=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
       if(confirmedCloseResult&&tabLedger)
@@ -3676,11 +3703,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             possibleDraftEdit,account:closeoutAccount}).catch(()=>{});
         }else if(confirmedCloseResult){
           await tabLedger.release(tab.id).catch(()=>{});
-        }else{
+        }else if(tabLedger&&confirmedCloseResult!==true&&await tabLedger.verifyMine(tab.id,{expectedLane:"short",expectedKey:String(job.id)}).catch(()=>({mine:false}))){
           await tabLedger.release(tab.id).catch(()=>{});
           await tabLedger.retain(tab.id,"short_confirmed_close_unconfirmed","evidence",
             {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
-        }
+        }else await tabLedger.release(tab.id).catch(()=>{});
       }
     }
   }
