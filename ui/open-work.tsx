@@ -65,9 +65,31 @@ const STATE_LABEL: Record<string, string> = {
   received: "已签收",
 };
 
+/* 服务端在同一次读里给出的汇总：当前有效到期未领的数量与分布。
+ * 只统计当前这次尝试仍待领取的单，已确认发布、已提交待核与已收尾的失败不计入。 */
+export type OpenWorkSummary = {
+  observed_at?: string;
+  observed_at_beijing?: string;
+  open_tasks?: number;
+  publish_tasks?: number;
+  publish_execution_attempts?: number;
+  publication_groups?: Record<string, number>;
+  publication_statuses?: Record<string, number>;
+  due_unclaimed?: {
+    note?: string;
+    total?: number;
+    waiting_in_window?: number;
+    overdue?: number;
+    not_yet_due?: number;
+    without_due_record?: number;
+    without_due_record_note?: string;
+    overdue_task_ids?: number[];
+  };
+};
 export function useOpenWork() {
   const [tasks, setTasks] = useState<OpenWorkTask[] | null>(null);
   const [error, setError] = useState("");
+  const [summary, setSummary] = useState<OpenWorkSummary | null>(null);
   useEffect(() => {
     let active = true;
     fetch("/api/role-work/open")
@@ -86,7 +108,10 @@ export function useOpenWork() {
           if (active) setTasks(legacy.tasks as OpenWorkTask[]);
           return;
         }
-        if (active) setTasks(d?.tasks || []);
+        if (active) {
+          setTasks(d?.tasks || []);
+          setSummary(d?.summary || null);
+        }
       })
       .catch(e => {
         if (active) setError(e.message || "读取失败");
@@ -95,10 +120,10 @@ export function useOpenWork() {
       active = false;
     };
   }, []);
-  return {tasks,error};
+  return {tasks,summary,error};
 }
 export function OpenWorkList({compact = false}: {compact?: boolean}) {
-  const {tasks,error}=useOpenWork();
+  const {tasks,summary,error}=useOpenWork();
   const [open, setOpen] = useState(false);
 
   if (error) {
@@ -138,6 +163,14 @@ export function OpenWorkList({compact = false}: {compact?: boolean}) {
         ) : (
           <>
             <span className="pbadge pbadge--wait openwork-count">{tasks.length} 项</span>
+            {summary && summary.due_unclaimed ? (
+              <span className="openwork-summary" title={summary.due_unclaimed.note || ""}>
+                <span className="openwork-summary-item">到期未领 <b>{summary.due_unclaimed.total || 0}</b></span>
+                <span className="openwork-summary-item">其中超期 <b>{summary.due_unclaimed.overdue || 0}</b></span>
+                <span className="openwork-summary-item">未到期 <b>{summary.due_unclaimed.not_yet_due || 0}</b></span>
+                <span className="openwork-summary-item">缺到期记录 <b>{summary.due_unclaimed.without_due_record || 0}</b></span>
+              </span>
+            ) : null}
             {first ? (
               <span className="openwork-compact-latest dim">
                 最近：#{first.id} {first.title}

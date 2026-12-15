@@ -358,6 +358,9 @@ struct AttemptResult {
     permalink: Option<String>,
     superseded_by_revision: Option<i64>,
     execution_source: String,
+    /// 执行单在观测时刻的原始状态（queued/preparing/unknown/confirmed/not_submitted…）。
+    /// 用于区分「仍未收尾的在途单」与「已被结算的终态历史单」。
+    observed_status: Option<String>,
     evidence: Vec<Value>,
 }
 
@@ -398,6 +401,7 @@ impl AttemptResult {
             "reason": self.reason,
             "blocked_reason": self.blocked_reason,
             "execution_source": self.execution_source,
+            "observed_status": self.observed_status,
             "superseded_by_revision": self.superseded_by_revision,
             "times": times,
             "times_beijing": json!({
@@ -1299,6 +1303,7 @@ fn classify_terminal(
         },
         superseded_by_revision: None,
         execution_source: "extension".into(),
+        observed_status: Some(raw_state.to_owned()),
         evidence: Vec::new(),
     };
 
@@ -1638,6 +1643,7 @@ fn job_attempts(ctx: &Context, job: &JobRow) -> Result<Vec<AttemptResult>> {
             permalink: None,
             superseded_by_revision: None,
             execution_source: "extension_overwritten_history".into(),
+            observed_status: Some(job.state.clone()),
             evidence: vec![evidence(
                 "browser_extension_regrants",
                 json!({"job_id": job.id, "note": "后续重排晚于观测时刻，未读取其内容"}),
@@ -2221,6 +2227,7 @@ fn build_publication(
         "times_beijing": times_beijing,
         "permalink": permalink,
         "work_order": {
+            "id": meta.id,
             "state": meta.state,
             "assignee": meta.assignee,
             "recipient": meta.recipient,
@@ -2480,7 +2487,7 @@ fn derive_task(ctx: &Context, meta: &TaskMeta) -> Result<Value> {
         let attempt = confirmed[0];
         // 发布事实成立：发布本身不再有剩余动作。原单是否还欠交接，由
         // pending_handoff 字段单独表达，不与发布动作混为一谈。
-        let (group, next_action, owner, _handoff_label, next_step, handoff_done) =
+        let (group, next_action, owner, _handoff_label, next_step, _handoff_done) =
             confirmed_handoff(ctx, meta);
         let detail = if scope != "active" {
             format!(
@@ -2503,12 +2510,9 @@ fn derive_task(ctx: &Context, meta: &TaskMeta) -> Result<Value> {
             Some(detail),
             &next_action,
             next_step,
-            owner,
-            Some(if handoff_done {
-                "无需动作".into()
-            } else {
-                "原单相应岗位".into()
-            }),
+            owner.clone(),
+            // 没有待处理人时不填角色，避免界面把「无需动作」读成一个岗位。
+            owner.as_ref().map(|_| "原单相应岗位".to_owned()),
             None,
             attempt.permalink.clone(),
             scope,
@@ -2747,9 +2751,13 @@ fn derive_task(ctx: &Context, meta: &TaskMeta) -> Result<Value> {
                     "cancelled",
                     attempt.detail.clone(),
                     "no_action",
-                    "原排期已取消；无待办，如需恢复须由原负责人明确重新授权入队，不自动重投".into(),
-                    Some(meta.assignee.clone()),
-                    Some("原负责人".into()),
+                    format!(
+                        "原排期已取消；无待办人。如需恢复，须由原负责人 {} 明确重新授权入队，不自动重投",
+                        meta.assignee
+                    ),
+                    // 已取消的单没有待处理人：owner 留空，原经办人另列在 work_order。
+                    None,
+                    None,
                     attempt.blocked_reason.clone(),
                     None,
                     scope,
@@ -2874,6 +2882,7 @@ fn derive_no_visible_jobs(
                 permalink: permalink.clone(),
                 superseded_by_revision: None,
                 execution_source: "manual_x_handoff".into(),
+                observed_status: Some("manual".into()),
                 evidence: vec![evidence(
                     "manual_x_handoffs",
                     json!({
@@ -3002,9 +3011,10 @@ fn derive_no_visible_jobs(
             "superseded",
             Some("原范围已被替代，无待执行发布".into()),
             "no_action",
-            "本单不再发布；由替代范围继续办理".into(),
-            Some(meta.assignee.clone()),
-            Some("原负责人".into()),
+            "本单不再发布，无待处理人；由替代范围继续办理".into(),
+            // 已被替代的单没有待处理人：owner 留空，原经办人另列在 work_order。
+            None,
+            None,
             Some("已被替代".into()),
             None,
             scope,
@@ -3024,9 +3034,13 @@ fn derive_no_visible_jobs(
             "cancelled",
             Some("原范围已取消或暂停，无待执行发布".into()),
             "no_action",
-            "停该范围；如需恢复，须由原负责人给出明确新指令".into(),
-            Some(meta.assignee.clone()),
-            Some("原负责人".into()),
+            format!(
+                "停该范围，无待处理人；如需恢复，须由原负责人 {} 给出明确新指令",
+                meta.assignee
+            ),
+            // 已取消或暂停的范围没有待处理人：owner 留空，原经办人另列在 work_order。
+            None,
+            None,
             Some("原范围已取消或暂停".into()),
             None,
             scope,
@@ -3088,6 +3102,7 @@ fn derive_no_visible_jobs(
                 permalink: permalink.clone(),
                 superseded_by_revision: None,
                 execution_source: "manual_authorization".into(),
+                observed_status: Some("manual".into()),
                 evidence: Vec::new(),
             };
             let attempts = vec![manual_attempt.clone()];
@@ -3352,6 +3367,11 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
     let mut due_unclaimed_overdue = 0usize;
     let mut due_unclaimed_without_due_record = 0usize;
     let mut not_yet_due = 0usize;
+    // 当前逾期待领的工单号，便于直接定位到具体单。
+    let mut overdue_unclaimed_tasks: Vec<Value> = Vec::new();
+    // 历史已终结的未领过期单：已收尾、单列，不与当前业务混算。
+    let mut historical_expired_unclaimed = 0usize;
+    let mut historical_expired_unclaimed_tasks: Vec<Value> = Vec::new();
     for row in rows {
         if let Some(pubv) = row.get("publication") {
             publish_tasks += 1;
@@ -3363,6 +3383,7 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
             *statuses.entry(status.clone()).or_default() += 1;
             match status.as_str() {
                 "waiting_claim" => {
+                    // 当前这次尝试已到点、还没人领、也还没过截止：正常等待领取。
                     due_unclaimed += 1;
                     due_unclaimed_in_window += 1;
                 }
@@ -3372,11 +3393,45 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
                     due_unclaimed_without_due_record += 1;
                 }
                 "not_submitted" => {
-                    // 明确未提交按收尾原因分：过窗未领算超期，其余是已收尾的失败。
-                    let reason = pubv["reason"].as_str().unwrap_or("");
-                    if reason.starts_with("expired_") {
-                        due_unclaimed += 1;
-                        due_unclaimed_overdue += 1;
+                    // 明确未提交是已被时钟结算过的终态，属于已收尾的历史，
+                    // 不是「当前待领」。要算当前逾期待领，必须同时满足：
+                    //  1. 这次尝试确实没被领过（有 claimed_at 就是领过了，绝不算未领）；
+                    //  2. 这次尝试到观测时刻仍未收尾（执行单仍是 queued/preparing 形态，
+                    //     说明只是刚过截止、还没被结算）；
+                    //  3. 没有后续版本接替它。
+                    // 已被结算成 not_submitted 的历史单只单列，不与当前业务混算。
+                    let claimed = pubv["times"]["claimed_at"].as_str().is_some_and(|v| !v.is_empty());
+                    let deadline_passed = pubv["times"]["deadline_at"]
+                        .as_str()
+                        .and_then(parse_time)
+                        .is_some_and(|at| at <= obs.at);
+                    let still_open = pubv["attempts"].as_array().is_some_and(|list| {
+                        list.iter().any(|a| {
+                            a["current"] == json!(true)
+                                && matches!(
+                                    a["observed_status"].as_str(),
+                                    Some("queued") | Some("preparing")
+                                )
+                        })
+                    });
+                    let superseded = pubv["attempts"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|a| a["status"] == json!("superseded")));
+                    if !claimed && deadline_passed && !superseded {
+                        if still_open {
+                            // 当前这次尝试仍未收尾，只是刚过截止：当前逾期待领异常。
+                            due_unclaimed += 1;
+                            due_unclaimed_overdue += 1;
+                            overdue_unclaimed_tasks.push(
+                                pubv["work_order"]["id"].clone(),
+                            );
+                        } else {
+                            // 已被时钟结算过的历史终态：单列，不与当前业务混算。
+                            historical_expired_unclaimed += 1;
+                            historical_expired_unclaimed_tasks.push(
+                                pubv["work_order"]["id"].clone(),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -3402,6 +3457,10 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
             "not_yet_due": not_yet_due,
             "without_due_record": due_unclaimed_without_due_record,
             "without_due_record_note": "缺少到期记录的单既不计入正常等待，也不判超期；只提示补齐排期记录",
+            "overdue_task_ids": overdue_unclaimed_tasks,
+            "historical_expired_unclaimed": historical_expired_unclaimed,
+            "historical_expired_unclaimed_task_ids": historical_expired_unclaimed_tasks,
+            "historical_note": "历史已终结的未领过期单：已被时钟结算，不再是当前待领，单列不与当前业务混算",
         },
         "schedule_readiness": {
             "due_unclaimed_now": due_unclaimed_in_window,

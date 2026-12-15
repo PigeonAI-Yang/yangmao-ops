@@ -592,6 +592,232 @@ fn summary_reports_due_unclaimed_window_overdue_and_missing_record() {
 }
 
 #[test]
+fn summary_does_not_count_claimed_expired_attempts_as_unclaimed() {
+    // 真实混合样本（2026-12-15 快照）：
+    //  - job 32/33/212/216/217/219：expired_after_claim，claimed_at 有值，
+    //    是「已领取过、过窗未提交」，绝不能算未领。
+    //  - job 2：expired_before_claim，claimed_at 为空，是历史未领过期。
+    //  - 今天 queued 未到期的一批：正常未到期。
+    // 结论：当前未领 = 0；未到期 = 2；历史已终结不与当前业务混算。
+    let c = db();
+    // 一张已领取后过窗的单（expired_after_claim）
+    seed_publish(
+        &c,
+        "2026-12-12",
+        "D-20261212-0010",
+        2,
+        212,
+        "not_submitted",
+        "2026-12-12T12:45:00+00:00",
+        "2026-12-12T12:45:00+00:00",
+        "2026-12-12T13:45:00+00:00",
+        Some("2026-12-12T12:45:13+00:00"),
+        None,
+        Some(&json!({"reason":"expired_after_claim"}).to_string()),
+        "authorized",
+        true,
+    );
+    // 一张从未领取就过窗的单（expired_before_claim，历史已终结）
+    seed_publish(
+        &c,
+        "2026-11-29",
+        "C-20261129-1014",
+        1,
+        2,
+        "not_submitted",
+        "2026-11-29T21:18:00+00:00",
+        "2026-11-29T21:18:00+00:00",
+        "2026-11-29T22:18:00+00:00",
+        None,
+        None,
+        Some(&json!({"reason":"expired_before_claim"}).to_string()),
+        "authorized",
+        true,
+    );
+    // 今天 queued 未到期的两张
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-20",
+        2,
+        300,
+        "queued",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T05:20:00+00:00",
+        "2026-12-15T06:20:00+00:00",
+        None,
+        None,
+        None,
+        "extension_dispatch",
+        true,
+    );
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-21",
+        2,
+        301,
+        "queued",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T05:45:00+00:00",
+        "2026-12-15T06:45:00+00:00",
+        None,
+        None,
+        None,
+        "extension_dispatch",
+        true,
+    );
+    let obs = Observation::fixed(
+        DateTime::parse_from_rfc3339("2026-12-15T03:41:42.398907700+00:00")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(&c, &mut rows, obs, None).unwrap();
+    let s = summary(&rows, obs);
+    // 已领取过的过期单不算未领。
+    assert_eq!(
+        s["due_unclaimed"]["total"],
+        json!(0),
+        "已领取过窗的单不是未领，当前未领应为 0：{}",
+        serde_json::to_string(&s["due_unclaimed"]).unwrap()
+    );
+    assert_eq!(s["due_unclaimed"]["overdue"], json!(0));
+    assert_eq!(s["due_unclaimed"]["waiting_in_window"], json!(0));
+    // 未到期的两张单列。
+    assert_eq!(s["due_unclaimed"]["not_yet_due"], json!(2));
+    // 历史已终结的单在状态分布里单独可见，并单列，不混进当前计数。
+    assert_eq!(s["publication_statuses"]["not_submitted"], json!(2));
+    assert_eq!(
+        s["due_unclaimed"]["historical_expired_unclaimed"],
+        json!(1),
+        "11 月那张从未领取就过期的历史单要单列"
+    );
+    assert_eq!(
+        s["due_unclaimed"]["historical_expired_unclaimed_task_ids"]
+            .as_array()
+            .map(|v| v.len()),
+        Some(1)
+    );
+}
+
+#[test]
+fn summary_reports_current_overdue_unclaimed_with_evidence() {
+    // 真正的当前逾期未领：这次尝试没被领过、已过截止、没有后续版本接替。
+    let c = db();
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-99",
+        2,
+        398,
+        "queued",
+        "2026-12-15T03:00:00+00:00",
+        "2026-12-15T03:10:00+00:00",
+        "2026-12-15T03:30:00+00:00",
+        None,
+        None,
+        None,
+        "extension_dispatch",
+        true,
+    );
+    let obs = Observation::fixed(
+        DateTime::parse_from_rfc3339("2026-12-15T03:41:42+00:00")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(&c, &mut rows, obs, None).unwrap();
+    let s = summary(&rows, obs);
+    assert_eq!(s["due_unclaimed"]["total"], json!(1), "当前逾期未领要报出来");
+    assert_eq!(s["due_unclaimed"]["overdue"], json!(1));
+    assert_eq!(s["due_unclaimed"]["waiting_in_window"], json!(0));
+    assert_eq!(
+        s["due_unclaimed"]["overdue_task_ids"].as_array().map(|v| v.len()),
+        Some(1),
+        "要能直接定位到具体工单号"
+    );
+}
+
+#[test]
+fn no_action_publications_have_no_pending_owner() {
+    // 无需动作的单不该有「待处理人」：owner 留空，
+    // 原工单经办人另列在 work_order.assignee / recipient。
+    let c = db();
+    // 已确认发布：来源包已签收，交接完成。
+    let receipt = json!({
+        "state": "confirmed",
+        "settled_by": "read_scan_verify",
+        "settled_at": "2026-12-15T03:41:42+00:00",
+        "published_at": "2026-12-15T03:40:31.000Z",
+        "permalink": "https://x.com/ymtuanlive/status/2132682188189782515",
+    })
+    .to_string();
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-16",
+        2,
+        296,
+        "confirmed",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T03:40:00+00:00",
+        "2026-12-15T04:40:00+00:00",
+        Some("2026-12-15T03:40:09+00:00"),
+        Some("2026-12-15T03:40:24+00:00"),
+        Some(&receipt),
+        "confirmed",
+        true,
+    );
+    // 已取消且无后继的单。
+    seed_publish(
+        &c,
+        "2026-12-09",
+        "D-20261209-0003",
+        1,
+        123,
+        "not_submitted",
+        "2026-12-09T16:02:14+00:00",
+        "2026-12-09T16:20:00+00:00",
+        "2026-12-09T17:20:00+00:00",
+        None,
+        None,
+        Some(&json!({"reason":"schedule_withdrawn"}).to_string()),
+        "withdrawn",
+        true,
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(
+        &c,
+        &mut rows,
+        Observation::fixed(
+            DateTime::parse_from_rfc3339("2026-12-15T03:41:42+00:00")
+                .unwrap()
+                .with_timezone(&Utc),
+        ),
+        None,
+    )
+    .unwrap();
+    for row in &rows {
+        let p = &row["publication"];
+        assert_eq!(p["group"], json!("no_action"));
+        assert!(
+            p["owner"].is_null(),
+            "无需动作的单不该有待处理人：{}",
+            p["next_step"]
+        );
+        assert!(
+            p["owner_role"].is_null(),
+            "无需动作的单不该有待处理人角色：{}",
+            p["next_step"]
+        );
+        // 原工单经办人仍可查，只是不作为待处理人。
+        assert_eq!(p["work_order"]["assignee"], json!("CEO"));
+        assert!(p["work_order"]["preserved_legacy_state"] == json!(true));
+    }
+}
+
+#[test]
 fn confirmed_job_never_shows_waiting_publish() {
     // 4909 的真实形态：job 289 已 confirmed 且有 permalink，工单仍停 claimed。
     let c = db();
