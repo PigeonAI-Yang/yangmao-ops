@@ -316,6 +316,282 @@ fn job296_replays_real_timeline_without_future_leak() {
 }
 
 #[test]
+fn publish_order_without_source_package_is_not_a_handoff_todo() {
+    // 没有任何可核对的来源交付包时，只能说缺证据，不能按 claimed 判欠交付。
+    // 生产实测：291 张 publish 单只有 2 张真做过交付，claimed 是被派的常态。
+    let c = db();
+    c.execute(
+        "INSERT INTO role_work VALUES (77,'2026-12-08','publish:X','publish','X 短帖发布 X','交付','X',
+            'CEO','CEO','采集','claimed','2026-12-08T03:17:58+00:00',NULL,NULL)",
+        [],
+    )
+    .unwrap();
+    seed_draft(&c, "2026-12-08", "X", "x", 1, true);
+    let view = publication_at(&c, "2026-12-15T03:00:00+00:00");
+    assert_eq!(view["pending_handoff"], json!(false), "缺证据不算待办");
+    assert_eq!(
+        view["work_order"]["handoff"],
+        json!("no_source_package"),
+        "应如实说明没有可核对的来源交付包"
+    );
+    assert!(
+        view["pending_handoff_owner"].is_null(),
+        "证据不足不得指派交接负责人"
+    );
+    assert_eq!(view["group"], json!("needs_review"));
+    let next = view["next_step"].as_str().unwrap();
+    assert!(next.contains("未核实前不推定已发"), "{next} 必须拒绝推定已发");
+}
+
+#[test]
+fn confirmed_job_with_received_source_package_is_not_turned_into_a_ceo_todo() {
+    // 4909 / 5439 的真实形态：发布单 claimed（发布单在生产里从不做交付，
+    // claimed 是被派的常态），但它冻结包指向的来源交付包早已签收。
+    // 判据必须落在来源包上，不能把已发布单普遍转成 CEO 待办。
+    let c = db();
+    let receipt = json!({
+        "state": "confirmed",
+        "settled_by": "read_scan_verify",
+        "settled_at": "2026-12-15T03:41:42.398907700+00:00",
+        "published_at": "2026-12-15T03:40:31.000Z",
+        "permalink": "https://x.com/ymtuanlive/status/2132682188189782515",
+    })
+    .to_string();
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-16",
+        2,
+        296,
+        "confirmed",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T03:40:00+00:00",
+        "2026-12-15T04:40:00+00:00",
+        Some("2026-12-15T03:40:09+00:00"),
+        Some("2026-12-15T03:40:24+00:00"),
+        Some(&receipt),
+        "confirmed",
+        true,
+    );
+    let view = publication_at(&c, "2026-12-15T03:41:42.398907700+00:00");
+    assert_eq!(view["status"], json!("confirmed"));
+    assert_eq!(view["group"], json!("no_action"), "来源包已签收，不该转成待办");
+    assert_eq!(view["pending_handoff"], json!(false), "没有真实待交接");
+    assert!(view["owner"].is_null(), "交接已完成，不该指派负责人");
+    let next = view["next_step"].as_str().unwrap();
+    assert!(next.contains("不再建议发布"), "{next} 必须说明不再建议发布");
+    assert!(!next.contains("待交接"), "{next} 不得凭空造出待交接");
+    assert!(!next.contains("CEO"), "{next} 不得把已发布单派给 CEO");
+    // 原工单字段保留不变。
+    assert_eq!(view["work_order"]["state"], json!("claimed"));
+    assert_eq!(view["work_order"]["preserved_legacy_state"], json!(true));
+    // 来源包作为证据出现在详情里。
+    let src = view["work_order"]["source_package"].as_object().expect("source package");
+    assert_eq!(src["task_id"], json!(1796), "来源包指向真实来源任务");
+    assert_eq!(src["revision"], json!(2));
+    assert!(src["received_at"].is_string(), "已签收的来源包必须带签收时刻");
+}
+
+#[test]
+fn confirmed_job_with_unreceived_source_package_keeps_only_the_handoff_todo() {
+    // 真实「已交未收」形态：来源交付包已交但接收人还没签收。
+    // 这时发布事实仍然成立，唯一剩余动作是交接，责任在来源单的接收人。
+    let c = db();
+    let receipt = json!({
+        "state": "confirmed",
+        "settled_by": "read_scan_verify",
+        "settled_at": "2026-12-03T09:40:00+00:00",
+        "published_at": "2026-12-03T09:30:00.000Z",
+        "permalink": "https://x.com/ymtuanlive/status/2128000000000000001",
+    })
+    .to_string();
+    seed_publish(
+        &c,
+        "2026-12-03",
+        "P-20261203-17",
+        1,
+        47,
+        "confirmed",
+        "2026-12-03T07:30:00+00:00",
+        "2026-12-03T10:30:00+00:00",
+        "2026-12-03T11:30:00+00:00",
+        Some("2026-12-03T10:30:05+00:00"),
+        Some("2026-12-03T10:30:20+00:00"),
+        Some(&receipt),
+        "confirmed",
+        false,
+    );
+    let view = publication_at(&c, "2026-12-03T12:00:00+00:00");
+    assert_eq!(
+        view["conflicts"].as_array().map(|c| c.len()).unwrap_or(0),
+        0,
+        "先确认无冲突：{:?}",
+        view["conflicts"]
+    );
+    assert_eq!(view["status"], json!("confirmed"), "发布事实成立");
+    assert_eq!(view["pending_handoff"], json!(true), "来源包确实待签收");
+    assert_eq!(view["group"], json!("actionable"), "交接未完成归可办理");
+    assert_eq!(view["owner"], json!("CEO"), "责任在来源单接收人");
+    let next = view["next_step"].as_str().unwrap();
+    assert!(next.contains("不再建议发布"), "{next} 必须说明发布已成立");
+    assert!(next.contains("交接"), "{next} 必须点明只剩交接");
+    assert!(next.contains("已交未收"), "{next} 必须说清缺什么");
+    assert!(!next.contains("重发"), "{next} 不得建议重发");
+    let src = view["work_order"]["source_package"].as_object().expect("source package");
+    assert!(src["received_at"].is_null(), "未签收的来源包不得带签收时刻");
+}
+
+#[test]
+fn stale_source_package_revision_does_not_create_handoff_todo() {
+    // 来源单后来又交了新版（seq2 未签收），但发布单冻结包指向的仍是
+    // 已签收的 seq1。旧版本状态漂移不构成这张发布单的待交接。
+    let c = db();
+    let receipt = json!({
+        "state": "confirmed",
+        "settled_by": "read_scan_verify",
+        "settled_at": "2026-12-03T07:40:00+00:00",
+        "published_at": "2026-12-03T07:30:00.000Z",
+        "permalink": "https://x.com/ymtuanlive/status/2128000000000000002",
+    })
+    .to_string();
+    seed_publish(
+        &c,
+        "2026-12-03",
+        "P-20261203-51",
+        1,
+        48,
+        "confirmed",
+        "2026-12-03T07:20:00+00:00",
+        "2026-12-03T11:45:00+00:00",
+        "2026-12-03T12:45:00+00:00",
+        Some("2026-12-03T11:45:05+00:00"),
+        Some("2026-12-03T11:45:20+00:00"),
+        Some(&receipt),
+        "confirmed",
+        true,
+    );
+    // 来源单后来又交了一版未签收的包（seq2）。
+    let source_task = 48 + 1000 + 500;
+    c.execute(
+        "INSERT INTO role_work_packages VALUES (?1,2,'2026-12-03','P-20261203-51','x',2,'正文','稿',
+            '2026-12-03T10:20:04+00:00',NULL,NULL)",
+        rusqlite::params![source_task],
+    )
+    .unwrap();
+    let view = publication_at(&c, "2026-12-03T13:00:00+00:00");
+    assert_eq!(view["status"], json!("confirmed"));
+    assert_eq!(
+        view["pending_handoff"],
+        json!(false),
+        "发布单冻结包指向的来源包已签收，来源单的后续版本不构成待交接"
+    );
+    assert_eq!(view["group"], json!("no_action"));
+}
+
+#[test]
+fn summary_reports_due_unclaimed_window_overdue_and_missing_record() {
+    // summary 必须在同一次读里区分：未到期、到期未领且在窗口内、超期未领、
+    // 缺到期记录；且不与已确认发布、已提交待核、已收尾失败混算。
+    let c = db();
+    let receipt = json!({
+        "state": "confirmed",
+        "settled_at": "2026-12-15T03:41:42+00:00",
+        "published_at": "2026-12-15T03:40:31.000Z",
+        "permalink": "https://x.com/ymtuanlive/status/2132682188189782515",
+    })
+    .to_string();
+    // 已确认发布（不计到期未领）。
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-16",
+        2,
+        296,
+        "confirmed",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T03:40:00+00:00",
+        "2026-12-15T04:40:00+00:00",
+        Some("2026-12-15T03:40:09+00:00"),
+        Some("2026-12-15T03:40:24+00:00"),
+        Some(&receipt),
+        "confirmed",
+        true,
+    );
+    // 已过截止仍未领取 → 超期未领。
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-17",
+        2,
+        297,
+        "queued",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T03:45:00+00:00",
+        "2026-12-15T03:55:00+00:00",
+        None,
+        None,
+        None,
+        "extension_dispatch",
+        true,
+    );
+    // 到期未领但仍在窗口内。
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-18",
+        2,
+        298,
+        "queued",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T03:50:00+00:00",
+        "2026-12-15T05:00:00+00:00",
+        None,
+        None,
+        None,
+        "extension_dispatch",
+        true,
+    );
+    // 未到期。
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-19",
+        2,
+        299,
+        "queued",
+        "2026-12-15T03:25:31+00:00",
+        "2026-12-15T04:30:00+00:00",
+        "2026-12-15T05:30:00+00:00",
+        None,
+        None,
+        None,
+        "extension_dispatch",
+        true,
+    );
+    let obs = Observation::fixed(
+        DateTime::parse_from_rfc3339("2026-12-15T04:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(&c, &mut rows, obs, None).unwrap();
+    let s = summary(&rows, obs);
+    assert_eq!(s["due_unclaimed"]["total"], json!(2), "到期未领合计");
+    assert_eq!(s["due_unclaimed"]["waiting_in_window"], json!(1), "窗口内等待领取");
+    assert_eq!(s["due_unclaimed"]["overdue"], json!(1), "超期未领");
+    assert_eq!(s["due_unclaimed"]["not_yet_due"], json!(1), "未到期不计入到期未领");
+    assert_eq!(s["due_unclaimed"]["without_due_record"], json!(0));
+    assert_eq!(
+        s["publication_statuses"]["confirmed"],
+        json!(1),
+        "已确认发布单单独计数"
+    );
+    // 已确认发布不得混进到期未领。
+    assert_eq!(s["schedule_readiness"]["due_unclaimed_now"], json!(1));
+    assert_eq!(s["schedule_readiness"]["due_unclaimed_overdue"], json!(1));
+}
+
+#[test]
 fn confirmed_job_never_shows_waiting_publish() {
     // 4909 的真实形态：job 289 已 confirmed 且有 permalink，工单仍停 claimed。
     let c = db();
@@ -654,7 +930,8 @@ fn evidence_never_carries_draft_or_receipt_body() {
 
 #[test]
 fn conflicting_evidence_is_reported_and_blocks_resend() {
-    // 来源交付包未签收却已有确认回执：证据冲突，不得给发布建议。
+    // 真正冲突的形态：执行单冻结包的审定指纹与排期授权对不上。
+    // 来源包已交未收不算冲突（那是明确的交接待办）。
     let c = db();
     let receipt = json!({
         "state": "confirmed",
@@ -679,6 +956,12 @@ fn conflicting_evidence_is_reported_and_blocks_resend() {
         "confirmed",
         false,
     );
+    // 改写授权指纹，制造与冻结包不一致的证据冲突。
+    c.execute(
+        "UPDATE short_schedule_authorizations SET digest='tampered-digest' WHERE fact='P-20261215-16'",
+        [],
+    )
+    .unwrap();
     let view = publication_at(&c, "2026-12-15T04:00:00+00:00");
     assert_eq!(view["status"], json!("conflict"));
     assert_eq!(view["group"], json!("needs_review"));

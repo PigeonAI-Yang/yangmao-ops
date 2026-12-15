@@ -433,6 +433,107 @@ struct Context {
     jobs_by_task: HashMap<i64, Vec<JobRow>>,
     regrants: HashMap<i64, Vec<RegrantRow>>,
     prep_events: HashMap<i64, Vec<PrepEventRow>>,
+    /// 按业务日与稿号索引的全部交付包，用于没有执行单的老单。
+    packages_by_day_fact: HashMap<(String, String), Vec<PackageRow>>,
+    /// 发布单自身的基本信息，供回退解析定位同业务日同稿号的来源包。
+    publish_meta: HashMap<i64, TaskMeta>,
+}
+
+impl Context {
+    /// 发布单实际冻结包指向的来源交付包（取自执行单冻结包的 source_task 与
+    /// package 序号），以及该来源单的接收人。没有执行单就没有来源包。
+    ///
+    /// 判据只用冻结包的精确联接：来源包、稿号、版本三者必须与执行单一致，
+    /// 且按观测时刻之前的状态判断是否已签收。来源单后来又交新版、或旧版
+    /// 未签收，都不构成这张发布单的待交接。
+    fn source_package_for(
+        &self,
+        publish_task: i64,
+    ) -> Option<(PackageRow, Option<String>)> {
+        let jobs = self.jobs_by_task.get(&publish_task);
+        let mut best: Option<&JobRow> = None;
+        for job in jobs.into_iter().flatten() {
+            let visible = !self.obs.replay
+                || parse_time(&job.granted_at).is_some_and(|at| at <= self.obs.at);
+            if !visible {
+                continue;
+            }
+            let newer = best
+                .map(|b| (job.rev, job.id) > (b.rev, b.id))
+                .unwrap_or(true);
+            if newer {
+                best = Some(job);
+            }
+        }
+        if let Some(job) = best {
+            let (source_task, source_seq) = (job.source_task?, job.source_seq?);
+            let pkg = self.source_packages.get(&(source_task, source_seq))?;
+            if pkg.fact != job.package_fact.as_deref().unwrap_or_default() {
+                return None;
+            }
+            if pkg.rev != job.rev {
+                return None;
+            }
+            let recipient = self
+                .source_tasks
+                .get(&source_task)
+                .map(|t| t.recipient.clone());
+            return Some((pkg.clone(), recipient));
+        }
+
+        // 没有可见执行单的老单：按同业务日同稿号取最新的来源交付包。
+        // 取「版本最高且已签收」的那一包；旧版本未签收不算欠交接，
+        // 因为发布单要的是当前稿版。
+        None.or_else(|| self.fallback_source_package(publish_task))
+    }
+
+    /// 没有执行单时的来源包回退：按同业务日同稿号找最新一包，
+    /// 优先取已签收的当前版本。
+    fn fallback_source_package(&self, publish_task: i64) -> Option<(PackageRow, Option<String>)> {
+        let meta_day = self
+            .publish_meta
+            .get(&publish_task)
+            .map(|m| m.day.clone())?;
+        let fact = self
+            .publish_meta
+            .get(&publish_task)
+            .and_then(|m| m.fact.clone())?;
+        let packages = self.packages_by_day_fact.get(&(meta_day.clone(), fact.clone()))?;
+        let visible: Vec<&PackageRow> = packages
+            .iter()
+            .filter(|p| {
+                parse_time(&p.delivered_at).is_none_or(|at| at <= self.obs.at)
+            })
+            .collect();
+        let received: Vec<&PackageRow> = visible
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.received_at
+                    .as_deref()
+                    .and_then(parse_time)
+                    .is_some_and(|at| at <= self.obs.at)
+            })
+            .collect();
+        let mut chosen: Option<&PackageRow> = None;
+        for pkg in received.iter().copied().chain(visible.iter().copied()) {
+            let better = match chosen {
+                None => true,
+                Some(current) => {
+                    (pkg.rev, pkg.task_id, pkg.seq) > (current.rev, current.task_id, current.seq)
+                }
+            };
+            if better {
+                chosen = Some(pkg);
+            }
+        }
+        let chosen = chosen?;
+        let recipient = self
+            .source_tasks
+            .get(&chosen.task_id)
+            .map(|t| t.recipient.clone());
+        Some((chosen.clone(), recipient))
+    }
 }
 
 fn load_packages(c: &Connection, task_ids: &[i64]) -> Result<Vec<PackageRow>> {
@@ -461,6 +562,46 @@ fn load_packages(c: &Connection, task_ids: &[i64]) -> Result<Vec<PackageRow>> {
             .map_err(db_err)?;
         for row in rows {
             out.push(row.map_err(db_err)?);
+        }
+    }
+    Ok(out)
+}
+
+/// 按业务日与稿号取全部交付包（不限来源任务）。用于没有扩展执行单的老单：
+/// 它们的交接状态只能从交付包本身读，不能从发布工单的 claimed 推断。
+fn load_packages_by_day_fact(
+    c: &Connection,
+    days: &[String],
+    facts: &HashSet<String>,
+) -> Result<Vec<PackageRow>> {
+    let mut out = Vec::new();
+    for chunk in days.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT task_id,seq,day,fact,channel,rev,delivered_at,received_by,received_at
+             FROM role_work_packages WHERE day IN ({})",
+            placeholders(chunk.len())
+        );
+        let mut stmt = c.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter()), |r| {
+                Ok(PackageRow {
+                    task_id: r.get(0)?,
+                    seq: r.get(1)?,
+                    day: r.get(2)?,
+                    fact: r.get(3)?,
+                    channel: r.get(4)?,
+                    rev: r.get(5)?,
+                    delivered_at: r.get(6)?,
+                    received_by: r.get(7)?,
+                    received_at: r.get(8)?,
+                })
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let row = row.map_err(db_err)?;
+            if facts.contains(&row.fact) {
+                out.push(row);
+            }
         }
     }
     Ok(out)
@@ -873,6 +1014,28 @@ fn load_context(c: &Connection, metas: &[TaskMeta], obs: Observation) -> Result<
     let source_tasks = load_tasks(c, &source_ids)?;
     let regrants = load_regrants(c, &job_ids)?;
     let prep_events = load_prep_events(c, &job_ids)?;
+    // 没有执行单的老单要靠同业务日同稿号的交付包定位来源，
+    // 因此按业务日与稿号取全部交付包，并把相关来源单一并读入。
+    let packages_by_day_fact_rows = load_packages_by_day_fact(c, &days, &fact_set)?;
+    let mut all_source_ids: Vec<i64> = source_ids.clone();
+    all_source_ids.extend(packages_by_day_fact_rows.iter().map(|p| p.task_id));
+    all_source_ids.sort_unstable();
+    all_source_ids.dedup();
+    let source_tasks = load_tasks(c, &all_source_ids)?;
+    let publish_meta: HashMap<i64, TaskMeta> = metas
+        .iter()
+        .map(|m| (m.id, m.clone()))
+        .collect();
+    let mut packages_by_day_fact: HashMap<(String, String), Vec<PackageRow>> = HashMap::new();
+    for pkg in packages_by_day_fact_rows {
+        packages_by_day_fact
+            .entry((pkg.day.clone(), pkg.fact.clone()))
+            .or_default()
+            .push(pkg);
+    }
+    for packages in packages_by_day_fact.values_mut() {
+        packages.sort_by_key(|p| (p.rev, p.seq));
+    }
 
     let mut all_facts = fact_set;
     for job in &jobs {
@@ -978,6 +1141,8 @@ fn load_context(c: &Connection, metas: &[TaskMeta], obs: Observation) -> Result<
         jobs_by_task,
         regrants,
         prep_events,
+        packages_by_day_fact,
+        publish_meta,
     })
 }
 
@@ -1778,6 +1943,8 @@ fn handoff_view(
     own_packages: &[PackageRow],
     events: &[(String, String)],
     obs: Observation,
+    source_package: Option<&PackageRow>,
+    source_task_state: Option<&str>,
 ) -> (String, String, Option<String>, Option<Value>) {
     let latest = own_packages.last();
     let received_event = events
@@ -1798,6 +1965,42 @@ fn handoff_view(
             "received_at": visible_event(p.received_at.as_deref(), obs).map(|(raw, _)| raw),
         })
     });
+    // 发布单的交接义务由「它实际冻结包指向的那个来源交付包」决定，不由发布工单
+    // 自身的 claimed 决定。生产实测：291 张 publish 单只有 2 张真做过交付
+    // （都是手工造的重复单），claimed 是发布单被派的常态，不代表欠交付。
+    // 真正的判据是来源包是否已签收、版本是否与发布单一致。
+    if let Some(pkg) = source_package {
+        let received = pkg
+            .received_at
+            .as_deref()
+            .and_then(parse_time)
+            .is_some_and(|at| at <= obs.at);
+        if received {
+            return (
+                "received".into(),
+                format!(
+                    "来源交付包 {} 第 {} 包（r{}）已签收",
+                    pkg.task_id, pkg.seq, pkg.rev
+                ),
+                None,
+                package_json,
+            );
+        }
+        // 来源包已交未收：这是真实待交接，责任在来源单的接收人。
+        return (
+            "pending_receipt".into(),
+            format!(
+                "来源交付包 {} 第 {} 包（r{}）已交未收",
+                pkg.task_id, pkg.seq, pkg.rev
+            ),
+            source_task_state.map(str::to_owned),
+            package_json,
+        );
+    }
+
+    // 没有可核对的来源包时，只能如实说明「尚无可核对的来源交付包」，
+    // 不得按发布工单的 claimed 推断欠交付：生产实测 291 张 publish 单只有
+    // 2 张真做过交付，claimed 是发布单被派的常态。
     match meta.state.as_str() {
         "received" => ("received".into(), "原单已签收".into(), None, package_json),
         "delivered" => {
@@ -1829,9 +2032,9 @@ fn handoff_view(
             }
         }
         "claimed" => (
-            "pending_delivery".into(),
-            "原单已领取，尚无交付与签收记录".into(),
-            Some(meta.assignee.clone()),
+            "no_source_package".into(),
+            "尚无可核对的来源交付包（发布单已被领取，但来源稿交付记录不在可核范围）".into(),
+            None,
             package_json,
         ),
         "assigned" => (
@@ -1847,6 +2050,54 @@ fn handoff_view(
             package_json,
         ),
     }
+}
+
+/// 已确认发布时的交接结论。发布事实成立，发布本身不再有剩余动作；
+/// 是否还欠交接，只看来源交付包是否已签收，不看发布工单自身的 claimed。
+fn confirmed_handoff(
+    ctx: &Context,
+    meta: &TaskMeta,
+) -> (String, String, Option<String>, Option<String>, String, bool) {
+    let own_packages = ctx.own_packages.get(&meta.id).cloned().unwrap_or_default();
+    let events = ctx
+        .task_events
+        .get(&meta.id)
+        .cloned()
+        .unwrap_or_default();
+    let source_binding = ctx.source_package_for(meta.id);
+    let source_recipient = source_binding
+        .as_ref()
+        .and_then(|(_, r)| r.clone())
+        .unwrap_or_else(|| meta.recipient.clone());
+    let (handoff, handoff_label, handoff_owner, _) = handoff_view(
+        meta,
+        &own_packages,
+        &events,
+        ctx.obs,
+        source_binding.as_ref().map(|(p, _)| p),
+        Some(&source_recipient),
+    );
+    if handoff == "received" {
+        return (
+            "no_action".into(),
+            "no_action".into(),
+            None,
+            Some(handoff_label),
+            "已发布且有原帖链接，不再建议发布；来源交付包已签收，原单交接已完成，回采按每日流程".to_owned(),
+            true,
+        );
+    }
+    let owner = handoff_owner.clone().unwrap_or_else(|| meta.recipient.clone());
+    (
+        "no_action".into(),
+        "no_action".into(),
+        Some(owner.clone()),
+        Some(handoff_label.clone()),
+        format!(
+            "已发布且有原帖链接，不再建议发布；仅剩交接未完成：{handoff_label}，由 {owner} 处理"
+        ),
+        false,
+    )
 }
 
 fn build_publication(
@@ -1875,8 +2126,21 @@ fn build_publication(
         .get(&meta.id)
         .cloned()
         .unwrap_or_default();
+    let source_binding = ctx.source_package_for(meta.id);
+    let source_package = source_binding.as_ref().map(|(p, _)| p);
+    let source_recipient = source_binding
+        .as_ref()
+        .and_then(|(_, r)| r.clone())
+        .unwrap_or_else(|| meta.recipient.clone());
     let (handoff, handoff_label, handoff_owner, delivery_package) =
-        handoff_view(meta, &own_packages, &events, ctx.obs);
+        handoff_view(
+            meta,
+            &own_packages,
+            &events,
+            ctx.obs,
+            source_package,
+            Some(&source_recipient),
+        );
     if conflicts.is_empty() && group.is_empty() {
         group = match status {
             "confirmed" => "no_action".into(),
@@ -1920,10 +2184,17 @@ fn build_publication(
         status
     };
     let actual_label = status_label(actual_status);
+    // 只有明确的交接未完成才算待办。no_source_package 是缺证据，不是待办：
+    // 证据不足不得报成需要谁处理。
     let handoff_pending = matches!(
         handoff.as_str(),
-        "pending_receipt" | "pending_delivery" | "pending_claim" | "unknown"
+        "pending_receipt" | "pending_delivery" | "pending_claim"
     );
+    // 已确认发布但来源交付包确实待签收：发布事实成立，仍有一件真实待办，
+    // 归入可办理；交接已完成则保持无需动作。两者的发布结论都不变。
+    if actual_status == "confirmed" && handoff_pending {
+        group = "actionable".into();
+    }
     let mut evidence_out = evidence_list;
     if let Some(scope_ev) = scope_evidence {
         evidence_out.push(evidence("plan_items", scope_ev));
@@ -1958,6 +2229,21 @@ fn build_publication(
             "handoff_owner": handoff_owner,
             "delivery_package": delivery_package,
             "preserved_legacy_state": true,
+            "source_package": source_package.map(|p| {
+                json!({
+                    "task_id": p.task_id,
+                    "sequence": p.seq,
+                    "day": p.day,
+                    "fact": p.fact,
+                    "channel": p.channel,
+                    "revision": p.rev,
+                    "delivered_at": p.delivered_at,
+                    "received_by": visible_event(p.received_at.as_deref(), ctx.obs)
+                        .and(p.received_by.clone()),
+                    "received_at": visible_event(p.received_at.as_deref(), ctx.obs)
+                        .map(|(raw, _)| raw),
+                })
+            }),
         },
         "pending_handoff": handoff_pending,
         "pending_handoff_label": handoff_label,
@@ -2147,15 +2433,6 @@ fn derive_task(ctx: &Context, meta: &TaskMeta) -> Result<Value> {
             json!({"active_jobs": active.iter().map(|a| a.job_id).collect::<Vec<_>>()}),
         );
     }
-    if !confirmed.is_empty() && source_unreceived.is_some() {
-        push_conflict(
-            &mut conflicts,
-            "confirmed_with_unreceived_source_package",
-            "存在确认回执，但对应来源交付包在观测时刻尚未签收",
-            json!({"source_task": source_unreceived.as_ref().map(|(p, _)| p.task_id)}),
-        );
-    }
-
     // Prefer the latest attempt as the time/evidence anchor.
     let primary = all_attempts
         .iter()
@@ -2201,31 +2478,10 @@ fn derive_task(ctx: &Context, meta: &TaskMeta) -> Result<Value> {
 
     if confirmed.len() == 1 {
         let attempt = confirmed[0];
-        let own_packages = ctx.own_packages.get(&meta.id).cloned().unwrap_or_default();
-        let events = ctx
-            .task_events
-            .get(&meta.id)
-            .cloned()
-            .unwrap_or_default();
-        let (handoff, handoff_label, handoff_owner, _) =
-            handoff_view(meta, &own_packages, &events, obs);
         // 发布事实成立：发布本身不再有剩余动作。原单是否还欠交接，由
         // pending_handoff 字段单独表达，不与发布动作混为一谈。
-        let group = "no_action".to_owned();
-        let next_action = "no_action".to_owned();
-        let owner = if handoff == "received" {
-            None
-        } else {
-            handoff_owner.clone()
-        };
-        let next_step = if handoff == "received" {
-            "已发布且有原帖链接，不再建议发布；原单交接已完成，回采按每日流程".to_owned()
-        } else {
-            format!(
-                "已发布且有原帖链接，不再建议发布；实际待交接：{handoff_label}，由 {} 处理",
-                owner.clone().unwrap_or_else(|| meta.assignee.clone())
-            )
-        };
+        let (group, next_action, owner, _handoff_label, next_step, handoff_done) =
+            confirmed_handoff(ctx, meta);
         let detail = if scope != "active" {
             format!(
                 "发布已确认；原清单后续状态为{}，保留既有发布结果",
@@ -2248,7 +2504,7 @@ fn derive_task(ctx: &Context, meta: &TaskMeta) -> Result<Value> {
             &next_action,
             next_step,
             owner,
-            Some(if handoff == "received" {
+            Some(if handoff_done {
                 "无需动作".into()
             } else {
                 "原单相应岗位".into()
@@ -2654,25 +2910,8 @@ fn derive_no_visible_jobs(
                     "review": null,
                 }));
             }
-            let own_packages = ctx.own_packages.get(&meta.id).cloned().unwrap_or_default();
-            let events = ctx
-                .task_events
-                .get(&meta.id)
-                .cloned()
-                .unwrap_or_default();
-            let (handoff, handoff_label, handoff_owner, _) =
-                handoff_view(meta, &own_packages, &events, obs);
-            let group = "no_action".to_owned();
-            let next_action = "no_action".to_owned();
-            let owner = if handoff == "received" {
-                None
-            } else {
-                handoff_owner.clone()
-            };
-            let next_step = format!(
-                "已发布且有原帖链接，不再建议发布；实际待交接：{handoff_label}，由 {} 处理",
-                owner.clone().unwrap_or_else(|| meta.recipient.clone())
-            );
+            let (group, next_action, owner, _handoff_label, next_step, _handoff_done) =
+                confirmed_handoff(ctx, meta);
             return Ok(build_publication(
                 ctx,
                 meta,
@@ -2852,25 +3091,8 @@ fn derive_no_visible_jobs(
                 evidence: Vec::new(),
             };
             let attempts = vec![manual_attempt.clone()];
-            let own_packages = ctx.own_packages.get(&meta.id).cloned().unwrap_or_default();
-            let events = ctx
-                .task_events
-                .get(&meta.id)
-                .cloned()
-                .unwrap_or_default();
-            let (handoff, handoff_label, handoff_owner, _) =
-                handoff_view(meta, &own_packages, &events, obs);
-            let group = "no_action".to_owned();
-            let next_action = "no_action".to_owned();
-            let owner = if handoff == "received" {
-                None
-            } else {
-                handoff_owner.clone()
-            };
-            let next_step = format!(
-                "已发布且有原帖链接，不再建议发布；实际待交接：{handoff_label}，由 {} 处理",
-                owner.clone().unwrap_or_else(|| meta.recipient.clone())
-            );
+            let (group, next_action, owner, _handoff_label, next_step, _handoff_done) =
+                confirmed_handoff(ctx, meta);
             return Ok(build_publication(
                 ctx,
                 meta,
@@ -3122,12 +3344,42 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
     let mut publish_tasks = 0usize;
     let mut execution_attempts = 0usize;
     let mut groups = BTreeMap::<String, usize>::new();
+    let mut statuses = BTreeMap::<String, usize>::new();
+    // 到期未领的当前有效单：只认「当前这一次尝试仍待领取」，
+    // 不把已确认发布、已提交待核与已收尾的失败混进来。
+    let mut due_unclaimed = 0usize;
+    let mut due_unclaimed_in_window = 0usize;
+    let mut due_unclaimed_overdue = 0usize;
+    let mut due_unclaimed_without_due_record = 0usize;
+    let mut not_yet_due = 0usize;
     for row in rows {
         if let Some(pubv) = row.get("publication") {
             publish_tasks += 1;
             execution_attempts += pubv["execution_count"].as_u64().unwrap_or(0) as usize;
             if let Some(group) = pubv["group"].as_str() {
                 *groups.entry(group.to_owned()).or_default() += 1;
+            }
+            let status = pubv["status"].as_str().unwrap_or("unknown").to_owned();
+            *statuses.entry(status.clone()).or_default() += 1;
+            match status.as_str() {
+                "waiting_claim" => {
+                    due_unclaimed += 1;
+                    due_unclaimed_in_window += 1;
+                }
+                "not_due" => not_yet_due += 1,
+                "no_due" => {
+                    // 没有到期记录：既不算正常等待，也不判超期，只如实报缺记录。
+                    due_unclaimed_without_due_record += 1;
+                }
+                "not_submitted" => {
+                    // 明确未提交按收尾原因分：过窗未领算超期，其余是已收尾的失败。
+                    let reason = pubv["reason"].as_str().unwrap_or("");
+                    if reason.starts_with("expired_") {
+                        due_unclaimed += 1;
+                        due_unclaimed_overdue += 1;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -3141,6 +3393,22 @@ pub(crate) fn summary(rows: &[Value], obs: Observation) -> Value {
         "publish_tasks": publish_tasks,
         "publish_execution_attempts": execution_attempts,
         "publication_groups": groups,
+        "publication_statuses": statuses,
+        "due_unclaimed": {
+            "note": "只统计当前这次尝试仍待领取的单；已确认发布、已提交待核与已收尾的失败不计入",
+            "total": due_unclaimed,
+            "waiting_in_window": due_unclaimed_in_window,
+            "overdue": due_unclaimed_overdue,
+            "not_yet_due": not_yet_due,
+            "without_due_record": due_unclaimed_without_due_record,
+            "without_due_record_note": "缺少到期记录的单既不计入正常等待，也不判超期；只提示补齐排期记录",
+        },
+        "schedule_readiness": {
+            "due_unclaimed_now": due_unclaimed_in_window,
+            "due_unclaimed_overdue": due_unclaimed_overdue,
+            "not_yet_due": not_yet_due,
+            "without_due_record": due_unclaimed_without_due_record,
+        },
     })
 }
 
