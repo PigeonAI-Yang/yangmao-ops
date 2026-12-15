@@ -373,10 +373,14 @@
           const canCloseLocal=localOnly&&localDocumentId;
           const captureReceived=settled&&outcome==="capture"&&typeof receipt?.file==="string"&&
             /^[a-f0-9]{64}$/.test(receipt.source_sha256);
+          // A lost finish reply is not proof that capture was never received.
+          // Keep a proven target page for the next claim's durable reconciliation.
+          const pendingCaptureRecovery=!settled&&proven&&targetDocumentId&&navigationDispatched&&
+            outcome!=="stop"&&outcome!=="failed";
           const canCloseTarget=settled&&targetDocumentId&&outcome==="failed";
-          const cleanup=!isStop&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
+          const cleanup=!isStop&&!pendingCaptureRecovery&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
           await tabLedger.settleList(tabId,owner.expectedKey,{cleanup:cleanup?"eligible":"hold",captureReceived,
-            reason:isStop?`list_${outcome}_access_stop`:!settled?`list_${outcome}_unrecorded`:
+            reason:isStop?`list_${outcome}_access_stop`:pendingCaptureRecovery?`list_${outcome}_pending_capture_recovery`:!settled?`list_${outcome}_unrecorded`:
               `list_${outcome}_ownership_unconfirmed`}).catch(()=>{});
           let close=null;
           if(!isStop&&captureReceived){
@@ -386,7 +390,7 @@
               expectedDocumentId:canCloseLocal?localDocumentId:targetDocumentId}).catch(()=>null);
           }
           if(!close?.closed){
-            const reason=!settled?`list_${outcome}_unrecorded`:
+            const reason=pendingCaptureRecovery?`list_${outcome}_pending_capture_recovery`:!settled?`list_${outcome}_unrecorded`:
               isStop?`list_${outcome}_access_stop`:
               close?`list_${outcome}_${close.reason}`:`list_${outcome}_ownership_unconfirmed`;
             // Only the current registered owner may write its retention note.
