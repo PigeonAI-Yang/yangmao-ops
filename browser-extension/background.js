@@ -11,6 +11,15 @@ const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
 if(tabLedger)tabLedger.sweep().catch(()=>{});
+// r48: only pages created by this version carry managed ownership. Recover
+// each serial execution position independently before any new claim; old
+// r47/history pages are intentionally outside this boundary.
+if(tabLedger&&tabLedger.recoverTemporary){
+  (async()=>{
+    for(const lane of ["x-follow","x-unfollow","x-post-metrics"])
+      await tabLedger.recoverTemporary(lane).catch(()=>{});
+  })();
+}
 // 存量 evidence 孤儿一次清扫（12-13 三修单）：台账审计确认无人引用的历史
 // evidence 滞留标签关闭并记录回执。证据进数据库,浏览器不留尸体。
 if(tabLedger&&tabLedger.sweepEvidenceOrphans)tabLedger.sweepEvidenceOrphans().catch(()=>{});
@@ -93,7 +102,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "item297fix-20261214-r47";
+const BUILD_ID = "tabreclaim-20261215-r48";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;

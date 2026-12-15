@@ -2,6 +2,7 @@ const followJobs = new Set();
 let followDispatchBusy=false;
 let followReadbackBusy=false;
 const followTabLane="x-follow";
+const managedTemporary=e=>e?.managed==="tabfix-r48";
 
 function followOperation(e){
   const path=e?.endpoint;
@@ -51,103 +52,85 @@ function sameFollowTab(h,check){
 
 async function followOpeningReservation(h,tab,context){
   const b=h.binding;
-  if(!b.ledger_opened_at||!b.navigationIssued||b.navigationConflict||b.document_id||
-     context.status==="reconciliation_only"||context.action?.before||
-     tab?.id!==b.tab_id||tab.incognito||tab.windowId!==b.window_id||tab.pendingUrl||
-     followProfileRoute(tab.url)!==context.profile_url||b.profile_url!==context.profile_url)return false;
-  const saved=(await chrome.storage.local.get("ym_tab_ledger")).ym_tab_ledger?.[String(tab.id)];
-  return saved?.lane===h.lane&&saved.key===h.caseKey&&saved.window_id===b.window_id&&
-    saved.opened_at===b.ledger_opened_at&&!saved.document_id&&followProfileRoute(saved.url)===b.profile_url;
+  if(!b?.ledger_opened_at||!tab||tab.id!==b.tab_id||tab.incognito||tab.windowId!==b.window_id||
+     b.profile_url!==context.profile_url||context.status==="reconciliation_only"||context.action?.before)return false;
+  const check=await h.ledger?.verifyMine(tab.id).catch(()=>null);
+  const entry=check?.entry;
+  if(!check?.mine||entry.lane!==h.lane||entry.key!==h.caseKey||entry.window_id!==b.window_id||
+     entry.opened_at!==b.ledger_opened_at)return false;
+  if(managedTemporary(entry)){
+    if(entry.phase==="starting")
+      return !b.navigationIssued&&!b.document_id&&!entry.document_id;
+    if(entry.phase==="navigating")
+      return !b.document_id&&!entry.document_id&&entry.pending_url===context.profile_url&&
+        !tab.pendingUrl&&followProfileRoute(tab.url)===context.profile_url;
+    return false;
+  }
+  if(!b.navigationIssued||b.navigationConflict||b.document_id||entry.document_id||tab.pendingUrl||
+     followProfileRoute(entry.url)!==b.profile_url)return false;
+  return true;
 }
 
 async function saveFollowTab(h){
   await chrome.storage.session.set({[h.key]:h.binding});
 }
 
-async function followBlankRegistration(h){
-  const {binding:b,ledger}=h;
-  const tab=await chrome.tabs.get(b.tab_id);
-  if(tab.incognito||tab.windowId!==b.window_id||tab.status!=="complete"||tab.pendingUrl||
-    (tab.url&&tab.url!=="about:blank"))return null;
-  const verified=await ledger.verifyMine(b.tab_id);
-  // Some Chrome tab records omit the blank URL. In the fresh-open path only,
-  // use the current ledger reservation to start one navigation. This is not
-  // proof sufficient to close a tab or adopt a newly loaded document.
-  const entry=verified.mine?verified.entry:!tab.url?
-    (await chrome.storage.local.get("ym_tab_ledger")).ym_tab_ledger?.[String(b.tab_id)]:null;
-  if(!entry||entry.lane!==h.lane||entry.key!==h.caseKey||entry.window_id!==b.window_id||
-    entry.url!=="about:blank"||entry.document_id||typeof entry.opened_at!=="string"||
-    (b.ledger_opened_at&&entry.opened_at!==b.ledger_opened_at))return null;
-  return entry;
-}
-
-async function recoverFollowBlank(h,isUntouched){
-  const {ledger,binding:b}=h;
-  const blank=tab=>tab?.id===b.tab_id&&tab.windowId===b.window_id&&!tab.incognito&&
-    tab.url==="about:blank"&&tab.status==="complete"&&!tab.pendingUrl;
-  const current=await chrome.tabs.get(b.tab_id).catch(()=>null);
-  if(!isUntouched()||!blank(current))return "blank_ownership_unconfirmed";
-  let check=await ledger.verifyMine(b.tab_id).catch(()=>null);
-  if(check?.reason==="unregistered"&&isUntouched()){
-    // The tab was just created here and no navigation was issued. Re-register
-    // a confirmed blank if the failure happened before the first write.
-    await ledger.open(b.tab_id,{lane:h.lane,key:h.caseKey,url:"about:blank",
-      windowId:b.window_id,retention:"evidence",reason:"registration_failed"}).catch(()=>{});
-    check=await ledger.verifyMine(b.tab_id).catch(()=>null);
-  }
-  const entry=check?.entry;
-  if(!isUntouched()||!check?.mine||!blank(check.tab)||entry.lane!==h.lane||entry.key!==h.caseKey||
-    entry.document_id||(b.ledger_opened_at&&entry.opened_at!==b.ledger_opened_at))
-    return "blank_ownership_unconfirmed";
-  b.ledger_opened_at=entry.opened_at;
-  const closed=await ledger.closeOwned(b.tab_id).catch(()=>null);
-  if(closed?.closed===true){
-    await chrome.storage.session.remove(h.key).catch(()=>{});
-    return "closed";
-  }
-  return closed?.reason||"close_unconfirmed";
-}
-
 async function openFollowTab(caseKey,windowId,profileUrl,lane=followTabLane){
   const ledger=globalThis.YangmaoTabLedger;
   if(!ledger)throw Error("关注标签台账不可用");
-  const tab=await chrome.tabs.create({windowId,active:false,url:"about:blank"});
-  const h=followTabHandle(caseKey,{tab_id:tab.id,window_id:windowId,profile_url:profileUrl,document_id:null},lane);
-  let blankReady=tab.status==="complete"&&tab.url==="about:blank",untouched=true;
-  const trackBlank=(id,change,live)=>{
-    if(id!==tab.id)return;
-    if(live.incognito||live.windowId!==windowId||(change.url&&change.url!=="about:blank")||
-      (live.pendingUrl&&live.pendingUrl!=="about:blank")||(blankReady&&change.status==="loading"))untouched=false;
-    if(change.status==="complete")blankReady=true;
-  };
-  chrome.tabs.onUpdated.addListener(trackBlank);
+  const sessionKey=(lane===followTabLane?"ym_follow:":"ym_unfollow:")+caseKey;
+  const reservation=await ledger.reserveTemporary({lane,key:caseKey,windowId,sessionKey});
+  let tab=null,attached=null;
   try{
-    await ledger.open(tab.id,{lane:h.lane,key:caseKey,url:"about:blank",windowId,retention:"in_progress"});
+    tab=await chrome.tabs.create({windowId,active:false,url:reservation.url});
+    if(!tab||tab.incognito||tab.windowId!==windowId||!Number.isSafeInteger(tab.id))
+      throw Error("未能确认本单新标签归属");
+    for(let i=0;i<8&&!attached?.ok;i++){
+      attached=await ledger.attachTemporary(reservation.token,tab,{windowId});
+      if(attached?.ok)break;
+      await waiting(100);
+      tab=await chrome.tabs.get(tab.id).catch(()=>null);
+      if(!tab)break;
+    }
+    if(!attached?.ok)throw Error("未能确认本单新标签归属");
+    let ready=false;
+    for(let i=0;i<20;i++){
+      const live=await chrome.tabs.get(tab.id).catch(()=>null);
+      if(live&&live.url===reservation.url&&!live.pendingUrl&&live.status==="complete"){tab=live;ready=true;break;}
+      await waiting(100);
+    }
+    if(!ready)throw Error("新标签起始页未就绪");
+    const h=followTabHandle(caseKey,{tab_id:tab.id,window_id:windowId,profile_url:profileUrl,document_id:null,
+      ledger_opened_at:attached.entry.opened_at,managed:true},lane);
     await ledger.use(tab.id);
     h.referenced=true;
-    let reservation;
-    for(let i=0;i<8&&untouched;i++){
-      reservation=await followBlankRegistration(h);
-      if(reservation)break;
-      await waiting(150);
-    }
-    if(!untouched||!reservation)throw Error("未能确认本单新标签归属");
-    blankReady=true;
-    h.binding.ledger_opened_at=reservation.opened_at;
     h.blankReady=true;
     await saveFollowTab(h);
     return h;
   }catch(error){
-    if(h.referenced)await ledger.release(tab.id).catch(()=>{});
-    const cleanup=await recoverFollowBlank(h,()=>untouched);
-    if(cleanup!=="closed"){
-      h.binding.cleanup={status:cleanup,reason:"registration_failed",at:new Date().toISOString()};
-      await saveFollowTab(h).catch(()=>{});
-    }
+    if(tab?.id&&attached?.ok){
+      await ledger.release(tab.id).catch(()=>{});
+      await ledger.cleanupTemporary(tab.id,{expectedLane:lane,expectedKey:caseKey,confirmedGone:true}).catch(()=>{});
+    }else await ledger.abandonTemporary(reservation.token,{createdTabId:tab?.id}).catch(()=>{});
+    await chrome.storage.session.remove(sessionKey).catch(()=>{});
     throw error;
-  }finally{
-    chrome.tabs.onUpdated.removeListener(trackBlank);
   }
+}
+
+async function followStartReady(h){
+  const b=h.binding;
+  if(!b?.ledger_opened_at||b.document_id)return null;
+  const check=await h.ledger.verifyMine(b.tab_id).catch(()=>null);
+  const entry=check?.entry;
+  if(!check?.mine||entry.lane!==h.lane||entry.key!==h.caseKey||entry.window_id!==b.window_id||
+     entry.opened_at!==b.ledger_opened_at||entry.operator_seen)return null;
+  if(managedTemporary(entry)){
+    if(entry.phase!=="starting"||entry.document_id||check.tab.pendingUrl||
+       check.tab.url!==entry.url||check.tab.status!=="complete")return null;
+    return check;
+  }
+  if(entry.document_id||!["about:blank",""].includes(check.tab.url||""))return null;
+  return check;
 }
 
 async function navigateFollowTab(h,waitMs){
@@ -167,11 +150,13 @@ async function navigateFollowTab(h,waitMs){
   };
   chrome.tabs.onUpdated.addListener(track);
   try{
-    const before=await followBlankRegistration(h);
+    const before=await followStartReady(h);
     if(lost||!before)return;
     const pacing=await YangmaoXRequestPacer.consume("follow_profile_navigation",h.requestPacing,{profile:url});
-    if(!pacing||lost||stops.get(tabId)?.reason||!await followBlankRegistration(h))return;
-    await ledger.annotate(tabId,{url});
+    if(!pacing||lost||stops.get(tabId)?.reason||!await followStartReady(h))return;
+    if(managedTemporary(before.entry)){
+      if(!await ledger.beginTemporaryNavigation(tabId,url,{expectedLane:h.lane,expectedKey:h.caseKey}))return;
+    }else await ledger.annotate(tabId,{url});
     if(lost)return;
     b.navigationIssued=true;
     await saveFollowTab(h);
@@ -184,6 +169,7 @@ async function navigateFollowTab(h,waitMs){
       const [foreground]=await chrome.tabs.query({windowId:b.window_id,active:true}).catch(()=>[]);
       if(foreground&&foreground.id!==tabId&&!foreground.incognito)b.foreground_tab_id=foreground.id;
     }
+    ledger.noteSelfActivation?.(tabId,b.window_id,1500);
     await chrome.tabs.update(tabId,{active:true}).catch(()=>{});
     await chrome.tabs.update(tabId,{url});
     const until=Date.now()+waitMs;
@@ -199,14 +185,19 @@ async function navigateFollowTab(h,waitMs){
   }
 }
 
-async function loadFollowTab(caseKey,windowId,context,lane=followTabLane){
+async function loadFollowTab(caseKey,windowId,context,lane=followTabLane,automatic=false){
   const h=followTabHandle(caseKey,null,lane);
   h.binding=(await chrome.storage.session.get(h.key))[h.key];
+  if(automatic&&h.binding&&h.binding.managed!==true){
+    await chrome.storage.session.remove(h.key).catch(()=>{});
+    h.binding=null;
+  }
   if(!h.binding){
-    const existing=await h.ledger?.reusable(h.lane,caseKey);
+    const existing=automatic?null:await h.ledger?.reusable(h.lane,caseKey);
     if(existing&&followProfileRoute(existing.entry.url)===context.profile_url&&typeof existing.entry.document_id==="string")
       h.binding={tab_id:existing.tabId,window_id:existing.entry.window_id,profile_url:context.profile_url,
-        document_id:existing.entry.document_id,ledger_opened_at:existing.entry.opened_at};
+        document_id:existing.entry.document_id,ledger_opened_at:existing.entry.opened_at,
+        ...(managedTemporary(existing.entry)?{managed:true}:{})};
     else if(context.status==="reconciliation_only"&&Number.isSafeInteger(context.action?.before?.browser?.tab_id)&&
         typeof context.action.before.browser.document_id==="string")
       h.binding={tab_id:context.action.before.browser.tab_id,document_id:context.action.before.browser.document_id};
@@ -248,6 +239,8 @@ async function observeFollowTab(h,context,captureAccountControls=false){
     return {result:{status:"tab_ownership_unconfirmed"}};
   if(tab.pendingUrl||tab.url==="about:blank"||!tab.url)return {result:{status:"loading"}};
   if(!tab.url.startsWith("https://x.com/"))return {result:{status:"wrong_page"}};
+  const owned=await h.ledger.verifyMine(tab.id).catch(()=>null);
+  const managed=managedTemporary(owned?.entry);
   if(b.ledger_opened_at&&b.document_id&&!sameFollowTab(h,await h.ledger.verifyMine(tab.id)))
     return {result:{status:followProfileRoute(tab.url)===context.profile_url?"document_unconfirmed":"wrong_page"}};
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
@@ -264,7 +257,11 @@ async function observeFollowTab(h,context,captureAccountControls=false){
     if(current?.frameId!==0||current.documentId!==entry.documentId||current.result!==true||
        live?.url!==tab.url||!await followOpeningReservation(h,live,context))
       return {result:{status:"document_unconfirmed"}};
-    await h.ledger.annotate(tab.id,{url:tab.url,document_id:entry.documentId});
+    if(managed){
+      if(!await h.ledger.settleTemporary(tab.id,{url:tab.url,documentId:entry.documentId},
+        {expectedLane:h.lane,expectedKey:h.caseKey}))
+        return {result:{status:"document_unconfirmed"}};
+    }else await h.ledger.annotate(tab.id,{url:tab.url,document_id:entry.documentId});
     b.document_id=entry.documentId;
     await saveFollowTab(h);
   }
@@ -298,34 +295,33 @@ async function finishFollowTab(h,close,reason){
     await saveFollowTab(h);
     return b.cleanup;
   };
+  if(b.managed){
+    if(close){
+      const result=await h.ledger.cleanupTemporary(tabId,{expectedLane:h.lane,expectedKey:h.caseKey,
+        confirmedGone:true,retryClose:1}).catch(()=>({closed:false,reason:"close_unconfirmed"}));
+      await chrome.storage.session.remove(h.key).catch(()=>{});
+      if(result.closed)stops.delete(tabId);
+      b.cleanup={status:result.closed?"closed":result.released?"released":result.reason||"close_unconfirmed",
+        reason,at:new Date().toISOString()};
+      return b.cleanup;
+    }
+    if(h.blocked)return record(h.blocked);
+    const state=await record("retained");
+    await h.ledger.retain(tabId,reason,"continuation",{expectedLane:h.lane,expectedKey:h.caseKey}).catch(()=>{});
+    return state;
+  }
   if(h.blocked)return record(h.blocked);
   if(!b.ledger_opened_at)return close?record("legacy_ownership_unconfirmed"):null;
-  let check=await h.ledger.verifyMine(tabId);
-  if(close&&check?.reason==="url_drifted"&&!b.document_id){
-    const live=await chrome.tabs.get(tabId).catch(()=>null);
-    if(await followOpeningReservation(h,live,{profile_url:b.profile_url})){
-      await h.ledger.annotate(tabId,{url:live.url});
-      check=await h.ledger.verifyMine(tabId);
-    }
-  }
-  const blank=check?.mine&&check.entry.lane===h.lane&&check.entry.key===h.caseKey&&
-    check.entry.window_id===b.window_id&&check.entry.opened_at===b.ledger_opened_at&&
-    check.tab.url==="about:blank"&&!b.navigationIssued&&!check.tab.pendingUrl;
-  if(!sameFollowTab(h,check)&&!blank)return record(check?.mine?"owner_changed":check?.reason||"ownership_unconfirmed");
-  if(!close||check.tab.pendingUrl||(!b.document_id&&!b.navigationIssued&&!blank)){
-    const state=await record(close?"document_or_navigation_unconfirmed":"retained");
-    // 证据进数据库（captureAccountControls 常开+execution_trace），浏览器不留尸体:
-    // 非结案保留一律 continuation（对账续办或人工接手），evidence 滞留形态废除。
+  const check=await h.ledger.verifyMine(tabId);
+  if(!sameFollowTab(h,check))return record(check?.mine?"owner_changed":check?.reason||"ownership_unconfirmed");
+  if(!close){
+    const state=await record("retained");
     await h.ledger.retain(tabId,reason,"continuation");
     return state;
   }
   const closed=await h.ledger.closeOwned(tabId,{expectedLane:h.lane,expectedKey:h.caseKey}).catch(()=>null);
   if(closed?.closed!==true){
-    // closeOwned already records remove failures; never clear or reassign the
-    // original binding on failure, including references held by other work.
     const state=await record(closed?.reason||"close_unconfirmed");
-    const stillMine=await h.ledger.verifyMine(tabId);
-    if(sameFollowTab(h,stillMine))await h.ledger.retain(tabId,closed?.reason||"close_unconfirmed","continuation");
     return state;
   }
   await chrome.storage.session.remove(h.key);
@@ -705,6 +701,10 @@ async function submitObservedFollow(message,tab,entry,context,browser_evidence,b
 async function pollScheduledFollow(){
   if(followDispatchBusy||reloading||engine()!=="chrome")return;
   followDispatchBusy=true;
+  if(globalThis.YangmaoTabLedger?.recoverTemporary){
+    const recovery=await globalThis.YangmaoTabLedger.recoverTemporary(followTabLane).catch(()=>null);
+    if(!recovery||recovery.blocked){followDispatchBusy=false;return;}
+  }
   let handle,job,key,message,trace;
   const started=Date.now();
   const watchdog=new AbortController();
@@ -744,7 +744,7 @@ async function pollScheduledFollow(){
     key=local;
     const scope={task:job.task,lease:job.lease};
     if(trace){trace.stage="open_profile";trace.code="original_binding_unavailable";}
-    handle=await loadFollowTab(key,window.id,job);
+    handle=await loadFollowTab(key,window.id,job,followTabLane,true);
     if(handle)handle.requestPacing=job.request_pacing;
     if(handle?.blocked){reason="tab_ownership_unconfirmed";return;}
     if(!handle){
@@ -814,7 +814,8 @@ async function pollScheduledFollow(){
         const close=["confirmed","not_submitted","access_stop"].includes(final?.status);
         const keep=final?.status==="access_stop"?"access_stop":final?.status==="unknown"?"result_pending":
           final?reason:"finish_unconfirmed";
-        await finishFollowTab(handle,close,keep).catch(()=>{});
+        const managed=Boolean(handle?.binding?.managed);
+        await finishFollowTab(handle,managed||close,keep).catch(()=>{});
       }
     }finally{
       if(key)followJobs.delete(key);
@@ -828,6 +829,10 @@ async function pollScheduledFollow(){
 async function pollPendingFollowReadback(){
   if(followDispatchBusy||followReadbackBusy||reloading||engine()!=="chrome")return;
   followReadbackBusy=true;
+  if(globalThis.YangmaoTabLedger?.recoverTemporary){
+    const recovery=await globalThis.YangmaoTabLedger.recoverTemporary(followTabLane).catch(()=>null);
+    if(!recovery||recovery.blocked){followReadbackBusy=false;return;}
+  }
   const watchdog=new AbortController();
   const timer=setTimeout(()=>{
     console.warn("关注对账超过五分钟：停止等待本机轮询请求");
@@ -899,7 +904,7 @@ async function pollPendingFollowReadback(){
         const outcome=cleanupOnly?null:await call(receipt).catch(()=>call(receipt).catch(()=>null));
         const allowed=cleanupOnly||outcome?.close_allowed===true||
           (outcome?.close_allowed===undefined&&outcome?.status==="confirmed");
-        const close=allowed&&originalOwned;
+        const close=originalOwned&&(allowed||handle?.binding?.managed===true);
         const cleanup=await finishFollowTab(handle,close,close?
           (outcome?.status==="confirmed"?"relationship_readback_confirmed":"recorded_not_following"):"result_pending")
           .catch(()=>null);

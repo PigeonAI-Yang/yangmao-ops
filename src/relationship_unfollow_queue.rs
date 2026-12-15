@@ -306,8 +306,11 @@ fn retryable_unconfirmed(reason:&str)->bool{
         "server_reply_unknown")
 }
 
-// retry_count 0,1 -> backoff 5,10 minutes; at/above the cap the job is terminal.
-const MAX_UNFOLLOW_RETRIES:i64=2;
+// retry_count 0 -> one retry after 5 minutes. A second look at the same
+// unconfirmed page had no confirmed outcomes in production and only reopened
+// the same dead end; the first retry remains because it still recovers real
+// transient failures.
+const MAX_UNFOLLOW_RETRIES:i64=1;
 
 // Requeue a transiently failed job instead of writing a terminal state, when it
 // has retry budget left and its deadline can still cover the backoff plus a
@@ -616,11 +619,11 @@ mod tests {
     fn retry_cap_terminal() {
         let db=test_db();
         seed(&db,8,"leased");
-        db.execute("UPDATE relationship_unfollow_queue SET retry_count=2 WHERE task=8",[]).unwrap();
+        db.execute("UPDATE relationship_unfollow_queue SET retry_count=1 WHERE task=8",[]).unwrap();
         assert!(!requeue_instead(&db,8,"account_unconfirmed",None,None,Utc::now()).unwrap());
         let (state,_,retries,_)=queue_row(&db,8);
         assert_eq!(state,"leased");
-        assert_eq!(retries,2);
+        assert_eq!(retries,1);
     }
 
     #[test]

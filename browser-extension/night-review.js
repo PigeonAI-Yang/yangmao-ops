@@ -127,12 +127,17 @@ async function nightPage(h,ctx,stage,expires){
   if(entry?.frameId!==0||typeof entry.documentId!=="string"||
      b.document_id&&entry.documentId!==b.document_id)return {result:{status:"document_unconfirmed"}};
   if(!b.document_id&&matching){
+    const owned=await h.ledger.verifyMine(tab.id).catch(()=>null);
     const [origin]=await chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[entry.documentId]},
       func:href=>window===window.top&&location.href===href,args:[tab.url]}).catch(()=>[]);
     const live=await chrome.tabs.get(tab.id).catch(()=>null);
     if(origin?.documentId!==entry.documentId||origin.result!==true||live?.url!==tab.url||
        !await followOpeningReservation(h,live,ctx))return {result:{status:"document_unconfirmed"}};
-    await h.ledger.annotate(tab.id,{url:tab.url,document_id:entry.documentId});
+    if(owned?.entry?.managed==="tabfix-r48"){
+      if(!await h.ledger.settleTemporary(tab.id,{url:tab.url,documentId:entry.documentId},
+        {expectedLane:h.lane,expectedKey:h.caseKey}))
+        return {result:{status:"document_unconfirmed"}};
+    }else await h.ledger.annotate(tab.id,{url:tab.url,document_id:entry.documentId});
     b.document_id=entry.documentId;
     await saveFollowTab(h);
   }
@@ -184,7 +189,8 @@ async function nightReviewCommand(message,sender,run){
   const reconciling=ctx.status==="reconciliation_only";
   const limited=(await chrome.storage.local.get(holdKey))[holdKey];
   let close=false, why="awaiting_operation", intentAttempted=false, watch=null;
-  let h=await loadFollowTab(key,sender.tab.windowId,ctx,nightLane);
+  let h=await loadFollowTab(key,sender.tab.windowId,ctx,nightLane,automatic);
+  if(run)run.handle=h;
   if(h?.blocked)return {status:h.blocked};
   if(!h&&(reconciling||execute&&!automatic))return {status:"original_document_unconfirmed"};
   if(!h&&limited)return limited;
@@ -394,6 +400,10 @@ async function nightReviewCommand(message,sender,run){
 async function pollScheduledUnfollow(){
   if(unfollowDispatchBusy||reloading||engine()!=="chrome")return;
   unfollowDispatchBusy=true;
+  if(globalThis.YangmaoTabLedger?.recoverTemporary){
+    const recovery=await globalThis.YangmaoTabLedger.recoverTemporary(nightLane).catch(()=>null);
+    if(!recovery||recovery.blocked){unfollowDispatchBusy=false;return;}
+  }
   let run=null,key=null;
   let reason="handler_interrupted",detail=null;
   const started=Date.now();
@@ -466,7 +476,8 @@ async function pollScheduledUnfollow(){
         // requeue（服务端重入队）结案同样关闭工作标签：证据已随 finish 落库,
         // 退避窗口不需要页面活性,重试到点走全新导航。留尸体页反而回到冻结病理。
         const close=["confirmed","not_submitted","access_stop","requeued"].includes(final?.status);
-        await finishFollowTab(run.handle,close,final?reason:"finish_unconfirmed").catch(()=>null);
+        const managed=run.handle?.binding?.managed===true;
+        await finishFollowTab(run.handle,managed||close,final?reason:"finish_unconfirmed").catch(()=>null);
       }
     }finally{
       if(key)nightReviewJobs.delete(key);
