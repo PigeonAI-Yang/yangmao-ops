@@ -52,6 +52,14 @@ function jobsProgress(id,step){
   const entry=jobs.get(id);
   if(entry){entry.last_progress_at=Date.now();entry.last_mark=step||entry.last_mark;}
 }
+// 点击前活性复核的可观测执行面。仅暴露内存中的本次执行是否仍在，不查询
+// 服务端、不授权新动作；看门狗结案后按墓碑判死，僵尸 continuation 零点击。
+function executionActive(id,lease){
+  const entry=jobs.get(id);
+  return Boolean(entry&&!finishSealed.has(id)&&!entry.force_closing&&
+    (lease===undefined||entry.lease===null||entry.lease===lease));
+}
+globalThis.__ymExecutionActive=executionActive;
 function jobsTelemetry(){
   return [...jobs.entries()].map(([id,entry])=>({id,
     entered_at:new Date(entry.entered_at).toISOString(),
@@ -234,13 +242,26 @@ async function recoverInterruptedJobs(){
   }catch{}
 }
 
+const INTENT_RESPONSE_TIMEOUT_MS = 20000;
 async function workbenchCall(tabId,body){
-  const result=await chrome.tabs.sendMessage(tabId,{type:"bridge",body},{frameId:0});
-  if(result?.error)throw Error(result.error);
-  if(!result?.ok)throw Error("正式工作台没有回执");
+  let result;
+  try{result=await chrome.tabs.sendMessage(tabId,{type:"bridge",body},{frameId:0});}
+  catch(error){
+    if(body?.action==="intent")throw Error("intent_response_uncertain");
+    throw error;
+  }
+  if(result?.error){
+    const text=String(result.error);
+    if(body?.action==="intent"&&!text.startsWith("refused: "))throw Error("intent_response_uncertain");
+    throw Error(text);
+  }
+  if(!result?.ok){
+    if(body?.action==="intent")throw Error("intent_response_uncertain");
+    throw Error("正式工作台没有回执");
+  }
   return result.ok;
 }
-async function directCall(body){
+async function directCall(body,options={}){
   if(body?.action==="media"){
     const p=body.path;
     if(typeof p!=="string"||!/^\/api\/days\/\d{4}-\d{2}-\d{2}\/media\/[A-Za-z0-9-]+\/[a-f0-9]{64}$/.test(p))
@@ -259,10 +280,23 @@ async function directCall(body){
   const headers={"Content-Type":"application/json"};
   const token=await pairingToken();
   if(token)headers["X-YM-Extension-Pairing"]=token;
-  const r=await fetch(ORIGIN+"/api/browser-extension/jobs",{method:"POST",signal:AbortSignal.timeout(8000),
+  const timeoutMs=body?.action==="intent"?Math.min(INTENT_RESPONSE_TIMEOUT_MS,Math.max(0,Number(options?.windowEnd)-Date.now())):8000;
+  const r=await fetch(ORIGIN+"/api/browser-extension/jobs",{method:"POST",signal:AbortSignal.timeout(timeoutMs),
     headers,body:JSON.stringify(body)});
-  const result=await r.json();
-  if(!r.ok)throw Error("refused: "+(result.error||"工作台请求未完成"));
+  let result;
+  try{result=await r.json();}catch(error){
+    // 无法解析回执不能证明业务拒绝；intent 必须按不确定结案，保留草稿零点击。
+    if(body?.action==="intent")throw Error("intent_response_unreadable");
+    throw error;
+  }
+  if(!r.ok){
+    // 明确业务校验拒绝由服务端 refused 标记承载；5xx/断连/超时都不是拒绝证明。
+    const reason=typeof result?.error==="string"&&result.error?result.error:"工作台请求未完成";
+    if(body?.action==="intent"&&r.status>=400&&r.status<500)
+      throw Error("refused: "+reason.slice(0,180));
+    if(body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);
+    throw Error("refused: "+reason);
+  }
   return result;
 }
 const waiting = ms => new Promise(resolve=>setTimeout(resolve,ms));
@@ -2166,10 +2200,11 @@ async function typeComposerBody(tabId,body,{stopCheck=()=>null,documentId,identi
 async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
   if(!Number.isSafeInteger(tabId)||!Number.isSafeInteger(windowId)||typeof documentId!=="string"||!documentId||
      typeof url!=="string"||!url.startsWith("https://x.com/"))return false;
+  const startedAt=Date.now(), cleanupDeadline=startedAt+12000;
   const matches=tab=>tab?.id===tabId&&tab.windowId===windowId&&!tab.incognito&&!tab.pinned&&
     tab.url===url&&!tab.pendingUrl;
   const editorState=expected=>{
-    if(location.href!==expected||document.readyState!=="complete")return "uncertain";
+    if(location.href!==expected||document.readyState!=="complete")return "same_document_loading";
     const editors=Array.from(document.querySelectorAll(
       '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
     )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
@@ -2205,25 +2240,36 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
     if(!matches(await chrome.tabs.get(tabId)))return false;
     const [entry]=await runInjection(
       chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
-        func:expected=>location.href===expected,args:[url]}),"read_text");
-    return entry?.documentId===documentId&&entry.result===true&&matches(await chrome.tabs.get(tabId));
+        func:expected=>({hrefMatches:location.href===expected,ready:document.readyState}),args:[url]}),"read_text");
+    return entry?.documentId===documentId&&entry.result?.hrefMatches===true&&
+      entry.result.ready==="complete"&&matches(await chrome.tabs.get(tabId));
   };
   const gone=async()=>{
     try{await chrome.tabs.get(tabId);return false;}
     catch(error){return /^No tab with id\b/i.test(String(error?.message||error));}
   };
   try{
-    if(!await verify())return false;
-    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
-    try{await chrome.tabs.remove(tabId);return true;}
-    catch(error){
-      // A transient removal failure proves nothing about operator takeover.
-      // Re-read the exact document and page state once, retrying the remove
-      // only when the same self-created page is still provably ours.
-      if(await gone())return true;
-      if(!await retryMine())return false;
+    // 330 实证:confirmed 回执已落账,但公开帖文档仍在 loading。给同一
+    // documentId 一个有界完成窗,期间只重读不换 URL、不关不同文档。
+    let completed=false;
+    while(!await verify()){
+      if(Date.now()>=cleanupDeadline)return false;
+      await waiting(500);
+    }
+    completed=true;
+    for(;;){
+      // 慢加载窗耗尽后不再发起新的移除尝试。
+      if(!completed&&Date.now()>=cleanupDeadline)return false;
+      if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
       try{await chrome.tabs.remove(tabId);return true;}
-      catch{return false;}
+      catch(error){
+        // A transient removal failure proves nothing about operator takeover.
+        // Re-read the exact document and page state, retrying the remove only
+        // when the same self-created page is still provably ours.
+        if(await gone())return true;
+        await waiting(300);
+        if(Date.now()>=cleanupDeadline||!await retryMine())return false;
+      }
     }
   }catch{return false;}
 }
@@ -2427,7 +2473,11 @@ async function closeoutShortTab(ledger,tab,job,state){
 async function execute(message,workbench,pairedReadback=false,daily=null){
   const browser=engine();
   if(!browser)throw Error("这是 Chrome / Edge 扩展");
-  const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directCall;
+  const directSend=body=>directCall(body,{windowEnd:Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null});
+  const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directSend;
+  jobsTrack(job.id);
+  const trackedEntry=jobs.get(job.id);
+  if(trackedEntry&&!trackedEntry.lease)trackedEntry.lease=job.lease;
   const dailyArgs=daily?{metrics_reconcile:{id:daily.id,lease:daily.lease}}:{};
   const {job}=await send({action:message.permalink||daily?"reconcile":"claim",id:message.id,permalink:message.permalink,engine:browser,...dailyArgs,
     protocol:PROTOCOL,prepared_image_resume:true,ordered_media:true});
@@ -3101,6 +3151,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           orderedTileFacts=fresh.orderedTiles;
           evidence=buildOrderedEvidence();
         }
+        if(checked())return finish("access_stop",checked());
+        if(windowEnd!==null&&Date.now()>=windowEnd)
+          return finish("not_submitted",{reason:"window_elapsed_before_intent_answer",stage:"submit_intent",deadline:job.deadline});
         let response;
         try{
           response=await send({action:"intent",...core,account:ready.account,account_binding:ready.accountBinding,
@@ -3108,37 +3161,53 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           attachment_evidence:evidence});
         }catch(error){
           const text=String(error?.message||error);
-          // 服务端的明确拒绝只在没有不确定先例时证明意图未落盘:能走到
-          // 这里的每一次重发,此前的响应都是服务端明示的 budget_wait
-          // (无意图的正面证明),传输失败早已在下面中止循环——所以此时
-          // 409/403 的校验在写入之前,意图确定未落盘,如实按 not_submitted
-          // 交回,授权由服务端退回。
+          // 只有服务端明确业务校验拒绝才能证明意图没有落盘；5xx、断连、
+          // 超时、畸形回执一律保持本次 uncertainty，零点击，保留草稿。
           if(text.startsWith("refused: ")){
             intent=false;
             return finish("not_submitted",{reason:"intent_refused",stage:"submit_intent",
               detail:text.slice(9).slice(0,180)});
           }
-          // 传输层失败(含桥断开)不是「没送到」的证明:服务端可能已写入
-          // 意图而只有回执丢失。此刻起绝不能重发申请——重复申请会与已落盘
-          // 的意图交错,即使服务端守卫挡住第二次,回执也无法归属。立即
-          // 停止出手:不点击、不重发、不推断,以服务端已存状态为准只读
-          // 对账。服务端若确实无意图,本单随执行窗由业务时钟结算;若有
-          // 意图,本单落 unknown,人工核后退或核销,永远不会自动补投。
           return finish("unknown",{reason:"intent_response_uncertain",stage:"submit_intent",
             detail:text.slice(0,120)});
         }
-        if(!response?.budget_wait){sent=response;break;}
-        // 装版后等准发:期间页面被改动,装版证据就不再有效——每次轮询前
-        // 复核编辑器状态,而不是只在第一次。服务端在真正落账时同样重跑
-        // 全部校验,这道页内复核是给本地证据保鲜。
-        if(!isOrdered){
+        // 迟到的 5xx/畸形/空回执不能沿用「非 budget_wait 即 act」旧捷径。
+        if(!response||typeof response!=="object"||response.recorded!==true||response.id!==job.id||
+           typeof response.intent_at!=="string"||!Number.isFinite(Date.parse(response.intent_at))){
+          const reason=response&&response.budget_wait!==undefined?"intent_answer_malformed":"intent_answer_unrecorded";
+          return finish("unknown",{reason,stage:"submit_intent",detail:String(response?.error||"").slice(0,120)});
+        }
+        if(response.budget_wait===true){
+          // 装版后等准发：期间页面被改动，装版证据就不再有效——每次轮询前
+          // 复核编辑器状态，而不是只在第一次。budget_wait 沿用现有逻辑。
           const still=await view("composer");
           if(still.stop)return finish("access_stop",still.stop);
           if(!still.ready)return finish("not_submitted",{reason:"composer_changed_during_budget_wait",stage:"submit_intent"});
+          await waiting(4000);
+          continue;
         }
-        await waiting(4000);
+        sent=response;break;
       }
       if(!sent)return finish("not_submitted",{reason:"window_elapsed_waiting_budget",stage:"submit_intent",deadline:job.deadline});
+      if(checked())return finish("access_stop",checked());
+      if(windowEnd!==null&&Date.now()>=windowEnd)
+        return finish("not_submitted",{reason:"window_elapsed_before_click",stage:"act",deadline:job.deadline,intent_at:sent.intent_at});
+      // 长等待后的点击前重查:服务端已在本次 intent 回执中记录同单意图与
+      // 合法 intent_at；不新增端点、不做事后查询授权点击。这里再核执行仍
+      // 在窗口内、未被看门狗/人工处置收尾，且同一文档账号正文媒体仍成立。
+      if(sent.id!==job.id||sent.recorded!==true||
+         typeof sent.intent_at!=="string"||!Number.isFinite(Date.parse(sent.intent_at)))
+        return finish("unknown",{reason:"intent_receipt_not_valid_for_click",stage:"act",intent_at:sent.intent_at});
+      const active=globalThis.__ymExecutionActive?.(job.id,core.lease);
+      if(active===false)
+        return finish("unknown",{reason:"execution_closed_before_click",stage:"act",intent_at:sent.intent_at});
+      const fresh=await view("composer");
+      if(fresh.stop)return finish("access_stop",fresh.stop);
+      if(!fresh.ready||fresh.account!==expected.account||fresh.body!==expected.body||
+         (isOrdered?!(Array.isArray(fresh.orderedTiles)&&fresh.orderedTiles.length===orderedApproved.length&&
+           fresh.orderedTiles.every(t=>t.loaded)&&!fresh.uploadError):
+          (Boolean(media)!==Boolean(fresh.previewSrc)||Boolean(media)!==Boolean(fresh.attachmentCount))))
+        return finish("not_submitted",{reason:"composer_changed_after_intent",stage:"act",intent_at:sent.intent_at});
       filedIntentAt=sent.intent_at;
       const orderedSnapshot=isOrdered&&orderedTileFacts?orderedTileFacts.map(fact=>({key:fact.key,src:fact.src})):null;
       const click=await view("act",{...expected,previewSrc:ready.previewSrc,orderedSnapshot});
