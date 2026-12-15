@@ -955,7 +955,7 @@ async function main(){
     const executeSrc=source.slice(fnStart,fnEnd);
     const calls=[];
     const sandbox={console,Date,JSON,Math,Object,String,Number,Boolean,Array,Error,RegExp,Promise,Map,Set,
-      engine:()=> "chrome",PROTOCOL:"test",directCall:async body=>{
+      crypto,engine:()=> "chrome",PROTOCOL:"test",directCall:async body=>{
         calls.push(body.action);
         if(body.action==="claim"||body.action==="reconcile")return {job:null};
         return {};
@@ -972,6 +972,45 @@ async function main(){
     check("A execute entry with null claim has no job TDZ or premature track",
       !error&&result&&result.error&&calls.length===1&&calls[0]==="claim",
       JSON.stringify({error,result,calls}));
+
+    for(const [name, daily, failure,expectedCalls] of [
+      ["claim timeout",false,{name:"TimeoutError"},2],["daily local write error",true,{localUnavailable:true},2],
+      ["access denied",false,new Error("refused: denied"),1],["daily access denied",true,new Error("refused: denied"),1]
+    ]){
+      const attempts=[];
+      sandbox.directCall=async body=>{
+        attempts.push(structuredClone(body));
+        if(attempts.length===1)throw failure;
+        return {job:null};
+      };
+      const read=daily?{id:351,lease:"read-lease"}:null;
+      let rejected=false;
+      try{await sandbox.__execute({id:323},null,!!read,read);}catch{rejected=true;}
+      const [first,next]=attempts;
+      check("claim recovery: "+name,attempts.length===expectedCalls&&
+        (expectedCalls===1?rejected:!rejected&&next.id===first.id&&next.action===first.action&&
+          (daily?next.resume_read===true&&next.metrics_reconcile.lease===read.lease:
+          next.recover_only===true&&next.claim_ticket===first.claim_ticket&&first.claim_ticket.length===32)));
+    }
+
+    // Exercise the exact photo selection and media verdict inside the shipped inspect().
+    const startMedia=source.indexOf("const photoSelector=");
+    const endMedia=source.indexOf("      });",source.indexOf("...(mediaItems?",startMedia));
+    if(startMedia<0||endMedia<0)throw Error("photo verification extraction failed");
+    const verifyPhoto=vm.runInNewContext("(input=>{const {row,expected}=input;"+
+      "const direct=true, tweet='article', cardSelector='card', checked={},clocks=[{}],"+
+      "rendered=e=>e.shown,emojiObservation=null,innerHeight=600;"+
+      source.slice(startMedia,endMedia)+"})");
+    for(const kind of ["rendered","loading","outside","card","hidden","duplicate"]){
+      let scrolled=false;
+      const row={querySelectorAll:()=>kind==="duplicate"?[img,img]:[img],
+        querySelector:()=>kind==="loading"?{closest:q=>q==="article"?row:null,
+          getBoundingClientRect:()=>({top:820,bottom:950}),scrollIntoView:()=>{scrolled=true;}}:null};
+      const img={shown:kind!=="hidden",complete:kind!=="loading",naturalWidth:100,naturalHeight:100,
+        closest:q=>q==="article"?(kind==="outside"?null:row):q==="card"&&kind==="card"?{}:null};
+      const [result]=verifyPhoto({row,expected:{daily:true,expectsImage:true}});
+      check("daily photo: "+kind,result.media_verified===(kind==="rendered")&&scrolled===(kind==="loading"));
+    }
 
     // Drive the real try-to-finally scope of execute. The harness supplies
     // only external dependencies after job/account/prepared state exist.
