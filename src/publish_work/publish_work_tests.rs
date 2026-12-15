@@ -863,7 +863,9 @@ fn superseded_old_revision_does_not_hide_new_revision_overdue_unclaimed() {
             json!({"fact":fact,"revision":2,"source_task":source_task,"package":1,"fingerprint":"d2"}).to_string(),
             format!("{day}T02:00:00+00:00"),
             format!("{day}T04:00:00+00:00"),
-            json!({"reason":"schedule_withdrawn"}).to_string(),
+            // 撤销回执带收尾时刻（真实数据里 schedule_withdrawn 回执都带 at），
+            // 才能证明旧版在观测时刻之前就已经收尾。
+            json!({"reason":"schedule_withdrawn","at":format!("{day}T02:10:00+00:00")}).to_string(),
             format!("{day}T03:00:00+00:00")
         ],
     )
@@ -962,6 +964,60 @@ fn non_expired_terminal_failure_is_not_counted_as_historical_expired_unclaimed()
     // 撤销类终态归在 cancelled，不在 not_submitted。
     assert_eq!(s["publication_statuses"]["cancelled"], json!(1));
     assert!(s["publication_statuses"]["not_submitted"].is_null());
+}
+
+#[test]
+fn terminal_state_without_visible_settlement_is_not_reported_before_due() {
+    // 真实形态（任务 5443 / job 298）：执行行状态已是 not_submitted，
+    // 但到期、截止与领取时刻都晚于观测时刻，回执里只有原因码、没有收尾时间戳。
+    // 观测时刻这单还没到点、也还没被领取，「已过截止」是提前报出来的未来结果：
+    // 不能判成明确未提交，也不能算进历史未领过期，只能算未到期。
+    let c = db();
+    seed_publish(
+        &c,
+        "2026-12-15",
+        "P-20261215-18",
+        2,
+        298,
+        "not_submitted",
+        "2026-12-15T03:27:03+00:00",
+        "2026-12-15T04:30:00+00:00",
+        "2026-12-15T05:30:00+00:00",
+        Some("2026-12-15T04:30:09+00:00"),
+        None,
+        Some(&json!({"reason":"expired_after_claim"}).to_string()),
+        "extension_dispatch",
+        true,
+    );
+    let obs = Observation::fixed(
+        DateTime::parse_from_rfc3339("2026-12-15T03:41:42+00:00")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let mut rows = open_rows(&c);
+    attach_publication(&c, &mut rows, obs, None).unwrap();
+    let p = &rows[0]["publication"];
+    assert_eq!(
+        p["status"],
+        json!("not_due"),
+        "观测时刻还没到点，不能提前报成明确未提交：{}",
+        serde_json::to_string(&p["times_beijing"]).unwrap()
+    );
+    assert_eq!(p["group"], json!("waiting_external"));
+    let s = summary(&rows, obs);
+    assert_eq!(s["due_unclaimed"]["total"], json!(0));
+    assert_eq!(s["due_unclaimed"]["overdue"], json!(0));
+    assert_eq!(
+        s["due_unclaimed"]["not_yet_due"],
+        json!(1),
+        "观测时刻未到点的单计入未到期：{}",
+        serde_json::to_string(&s["due_unclaimed"]).unwrap()
+    );
+    assert_eq!(
+        s["due_unclaimed"]["historical_expired_unclaimed"],
+        json!(0),
+        "尚未到点就不是历史未领过期"
+    );
 }
 
 #[test]

@@ -1355,9 +1355,16 @@ fn classify_terminal(
     let terminal_now = terminal_visible
         || !obs.replay
         || prepared_terminal_time.is_some_and(|at| at <= obs.at)
-        // not_submitted 本身就是已被时钟结算的终态：收尾事实写在行上，
-        // 不需要再用截止时间是否已过来推断。
-        || raw_state == "not_submitted"
+        // not_submitted 是已被时钟结算的终态，但收尾事实必须能证明它在观测时刻
+        // 已经成立，否则就是提前报出未来结果。凭据只有两种：
+        //  1. 回执里带不晚于观测时刻的收尾时间戳（结算、销账、完成等）；
+        //  2. 截止已过且没有提交意图（时钟结算本身留下的结论）。
+        // 只有原因码、没有时间戳的终态行，必须等截止真的到了才算收尾，
+        // 否则观测时刻还没到点的单会被提前判成「明确未提交」。
+        || (raw_state == "not_submitted"
+            && (receipt.terminal_time().is_some_and(|at| at <= obs.at)
+                || (intent_dt.is_none()
+                    && deadline_dt.is_some_and(|at| at <= obs.at))))
         || (matches!(raw_state, "preparing" | "queued")
             && intent_dt.is_none()
             && deadline_dt.is_some_and(|at| at <= obs.at));
