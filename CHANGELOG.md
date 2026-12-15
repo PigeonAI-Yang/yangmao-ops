@@ -1,10 +1,50 @@
 # Changelog
 
+## [Unreleased]
+
+### 新增
+
+- 工作台发布单统一推导（item 309 B 阶段，服务端）：`GET /api/role-work/open`、`GET /api/days/:date/role-work` 与 `GET /api/days/:date/role-work/:id` 三处按同一观测时刻、同一套真实业务规则，算出实际结果、剩余动作、归属岗位、排期到期/截止/领取/提交意图/平台发布/确认时刻、原帖链接、证据位置与全部执行尝试。原 `state`、`next_action`、`next_role` 等工单字段一字未改，推导结果以 `publication` 字段并列附加，界面按它显示实际结果与下一步。
+- 发布单状态口径落定：未到期、到期等待领取、在途、已有提交意图待核实、明确未提交、已取消或已被新版替代、已确认发布、证据冲突、无到期记录、交付包已交未收、已放行未入队、未找到执行关联，各自独立成类，不再把已发布的单读成「等待交付」或「等待发布」。超时判断只用既有 `settle_expired` 的截止与提交意图规则，不引入任何臆造阈值；无到期记录的单不按上次领取时间报警。已确认发布不再建议发布，原单是否还欠交接单独列在 `pending_handoff`。
+- 隔离观测时钟 `serve --observation-clock <RFC3339>`：按指定时刻重放发布单推导，只读打开库、禁写端点、禁后台时钟，仅供隔离副本复验使用。
+
+### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
+- 同一发布单的多次尝试全部保留：同版重排与升版各自独立成行，旧版本标为「已被新版替代」并注明替代版本，不再被最新一次成功覆盖；`browser_extension_regrants` 的前序状态与回执只按观测时刻之前可见的部分还原，晚于观测时刻的重排不读取任何字段。
+- 推导证据不携带稿件正文与回执正文，只留表名、记录号、时刻与判定所需的最小字段。
+- 已确认发布的单不再因工单 `claimed` 被转成交接待办：交接状态改由「发布单实际冻结包指向的那个来源交付包」判定，来源包已签收即交接已完成；来源包确实已交未收时才剩一件交接待办，责任在来源单接收人，归入可办理。原工单状态与字段仍一字未改。生产实测 291 张 publish 单只有 2 张真做过交付，305 张未结发布单的来源包全部已签收，按 claimed 推断欠交付会把已发布单普遍误派给 CEO。
+- 没有可核对的来源交付包时如实报「缺来源交付包」，不按工单状态推断欠交付，也不指派负责人；证据不足不得报成需要谁处理。
+- 汇总接口在同一次读里给出当前有效到期未领数量，并区分正常等待领取与已超期，另列未到期与缺到期记录的单；已确认发布、已提交待核与已收尾的失败不计入到期未领，超期只按既有 `settle_expired` 的截止判定，不引入任意时限。
+- 到期未领不再按回执原因前缀判定，改为看有效尝试、实际领取证据、截止时间与是否已收尾：已领取过的过期单（`expired_after_claim`）绝不计未领；已被时钟结算的历史终态单（`expired_before_claim` 等）单列在 `historical_expired_unclaimed`，不与当前业务混算；只有执行单在观测时刻仍未收尾、确实没被领过、已过截止且无后续版本接替的，才算当前逾期待领异常，并给出 `overdue_task_ids` 便于直接定位。
+- 无需动作的单不再有「待处理人」：`owner` 与 `owner_role` 留空，原工单经办人另列在 `work_order.assignee` 与 `work_order.recipient`；界面上的「负责/下一步」不再用 assignee 回填空归属。只有发布单走推导口径，非发布单仍显示原来的 `next_role` 与 `assignee`。
+- 到期未领只依据当前有效尝试判定：旧版被新版替代不再把当前这次真实到期未领的超期一起排除；历史未领过期只统计收尾原因确实是过期类的终态单，因撤销、销账、账号未确认等其他原因失败的终态单不计入。
+- 今天页「待办原单」入口直接显示跨日统计口径（观测时刻、到期未领、其中超期、未到期、缺到期记录，以及单列的历史已终结未领过期数），不再是只有旧版首页面板才有汇总。
+- 终态不再无条件成立：`not_submitted` 必须能证明它在观测时刻已经收尾——回执带不晚于观测时刻的收尾时间戳（结算、销账、完成等），或截止已过且没有提交意图。真实形态是任务 5443 / job 298：执行行状态已是 `not_submitted`，但到期（12:30）、截止（13:30）与领取（12:30:09）都晚于观测时刻 11:41:42，回执只有原因码、没有收尾时间戳；把它当成已收尾就是提前报出未来结果，会把该单从「未到期」里挪走（未到期由 10 变 9）。现在按观测时刻如实判为未到期，不计当前逾期待领，也不计历史未领过期。
+- 岗位卡不再自相矛盾：发布单上方已显示服务端推导的「已确认发布」，底部却裸写原工单的 `处理中`（原工单确实停 `claimed`，只是发布已由回执确认）。现在并排写清「原单状态：处理中」，不再裸写一个词。发布单自身没有交付包（稿在来源单的交付包里），「稿版」不再取本单 packages 显示「—」，改取服务端推导的实际发布版（任务 5439 为 r2）；非发布单仍按自己的交付包显示。
+- 已确认发布的岗位卡直接给出有效原帖链接（`publication.permalink`），不再要跳去别处找。
+- 隔离回放按观测时刻还原工单：观测之后才创建的单、之后才记的事件都不该出现。真实形态是任务 5519：创建于北京时间 13:10，而回放观测时刻是 11:41:42，它原先因 `state='claimed'` 被跨日待办收进来、在今天页当日回执里显示成 13:10 的交接、并被判成「未找到执行关联」的待核对项。现在三个岗位读取入口（`/api/role-work/open`、`/api/days/:date/role-work`、`/api/days/:date/role-work/:id`）按同一观测时刻一致处理：该单不出现，详情明确说「观测时刻还没有这张任务单（该单在观测时刻之后才创建）」。事件覆盖不全（关注班自动收尾等不写 `role_work_events`），所以状态仍以库里当前 state 为准，只用可见事件判断单是否存在，实时模式完全不受影响。
+
+### 验证
+
+- `cargo test --locked --bin yangmao-ops`（CI 同款三条 `--skip`）160/160 通过，其中发布单推导定向测试 24 项（另有工单回放定向测试 `replay_hides_tasks_and_events_created_after_the_observed_moment`：观测之后才创建的单不出现、观测之后才记的事件不出现，实时模式不受影响），原 23 项为：2026-12-15 task 5439 / job 296 的 11:32 未到期、11:39 未到期、11:40 到点等待领取、11:40:09 领取在途、11:40:24 已有意图待核实、11:40:31 平台已发但回执未落、11:41:42 确认发布，且早于事件时刻的观测点不泄露后续领取、意图、发布与确认时刻；另含 4909、4843、4874 替代关系、unknown 待核、已排等待外部、已取消、已放行未入队、无执行关联、无到期记录与证据冲突各一例，以及来源包已签收不再转 CEO 待办、来源包已交未收只剩交接、来源单后续版本漂移不构成待交接、无来源包缺证据不指派负责人、汇总区分到期未领与超期共 5 项新增用例。
+- 隔离副本（生产库 SQLite 在线备份）固定观测时钟实测：299 张未结发布单全部给出推导，执行尝试 387 次；列表、详情、日列表三处对同一张单给出完全一致的推导；写端点被隔离模式拒绝（403）；隔离库 SHA-256 前后一致，零写入。
+- `npm run build:next` 通过；`node checks/tab-pileup-recovery-20261215.cjs` 26 pass 0 fail；`browser-extension/*.js` 共 50 个脚本 `node --check` 全部通过。
+- 前端模块加载检查扩到 9 项（`node checks/ui-module-load-check.cjs`）：除模块顶层求值与同形状误用扫描外，另按真实样本断言岗位卡取值——发布单稿版取服务端推导的实际发布版（任务 5439 为 r2）、已发布单不再裸写矛盾的原单状态（写明「原单状态：处理中」）、非发布单稿版仍取自身交付包、非发布单状态仍只写状态本身。
+- 新增 `checks/ui-module-load-check.cjs`（只复用 vite 自带的 esbuild，无新增依赖）：静态扫描「类型标注与字面量赋值混写」的同形状误用，并真实 import `ui/role-work.tsx`、`ui/open-work.tsx`、`workbench-next/today.tsx`、`workbench-next/work.tsx` 四个模块，确认模块顶层求值不抛异常。用修复前的版本回放验证过：两道闸都报出 `ReferenceError: p is not defined`，修复后 5 项全绿。该检查已接入 CI 的 Frontend production build 步骤。
+- 隔离副本固定观测时钟复验（2026-12-15 11:41:42）：311 张未结发布单的 `pending_handoff` 全部为 false，5439、4909、4843、4874、4915、1764、1889 等已发布单都不再转成 CEO 待办；列表、详情、日列表三处对全部未结单给出完全一致的推导；写端点被隔离模式拒绝（403）；隔离库 SHA-256 前后一致，零写入。
+- 汇总口径实测（同一快照，固定北京时间 11:41:42）：当前到期未领 0、其中超期 0、未到期 10、缺到期记录 0；历史已终结未领过期单 1（task 16，从未领取过的 11-29 单），6 张已领取过的过期单（task 280、282、3533、3541、3543、3547）既不计未领也不计历史未领。211 张无需动作的单 `owner` 与 `owner_role` 全为空，原工单经办人另列。
+- 终态可见性定向回放：新增 `terminal_state_without_visible_settlement_is_not_reported_before_due`（任务 5443 / job 298 的真实形态：状态已 `not_submitted`，但到期、截止、领取都在观测时刻之后，回执只有原因码）——该单判为 `not_due`、归「等待外部」，计入未到期，不计当前逾期待领，也不计历史未领过期。上一轮那条 superseded 用例的旧版回执原先不带收尾时刻，与真实数据形态不符，已按真实形态补上 `at` 后再验证「旧版仍标为已被替代、新版真实到期未领的超期不被排除」。发布单推导测试 24 项、服务端全量 160 项（CI 同款三条 `--skip`）通过。
+- 真实「已交未收」形态复验：在隔离副本上把发布单 572 的执行单冻结包改指向来源单 568 的第 2 包（该包已交未收），服务端判为「已确认发布 + 仅剩交接未完成」，归可办理，归属来源单接收人「统筹」，并给出缺什么（来源交付包 568 第 2 包已交未收）；同批的 5439、4909、4874、1764 不受影响。
+
 ## [0.1.22] - 2026-12-15
 
 标签积压回收批（r48 临时页生命周期 + 取关重试封顶；站主授权本批内部流程）。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - 关注、取关和 X 指标回采自动临时页改由统一生命周期管理（扩展 0.3.145 / `background-sw-r48.js` / `BUILD_ID=tabreclaim-20261215-r48`）：建页前先落唯一 `reader-blank#ym-<lane>-<uuid>` 预约并绑定浏览器会话，正常、跳过、异常、取消、超时、空白页、导航失败、回执失败、worker/浏览器重启均纳入回收；只关闭仍可证明归属的本版自建页，人工激活/接管页释放保留，归属不明不关页，迟到回调不能作用于下一单。恢复接入扩展启动与三条执行位置领取前，并按车道单飞；自动流程不再认领旧 session/历史页。
 - 指标回采 `finish` 回执失败不再把 800×600 专用窗口留作 evidence（298–303 六连本地读写失败长期残留的直接分支）：页面照常清理，只在 `ym_metrics_retained` 留任务、标签、结果与失败原因的有界诊断记录；回执失败不把业务改判成功，也不重复回采。
@@ -21,6 +61,8 @@
 取关重扫死锁根治批（站长亲令补取关收官，CEO msg_77d0adc6d61f 授权换装）+ B-014 封面误报修复记账。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - 超龄取关死单不再压死候选重扫与领单（服务端，本批核心，24e12d7）：12-13 全灭批 349 对象中死单终态（unknown）的 role_work 永远卡 claimed、人工动作行永不确认，has_conflict 把这三对象永久视为在办、00:06 候选扫描永远跳过；更深一层，即使扫描放行，verify_origin 在领单时检查同对象未结人工动作，死单遗物让每张重扫新单领单即死（not_submitted/original_relationship_changed），整条「超 24 小时未回关自动重扫」机制对死过一遍的对象事实上不存在。修复为超龄死单豁免：取关队列里 deadline 已过且非 queued/leased 活跃态的行，其未收口状态与挂起动作不再压制重扫（has_conflict）也不再拦截新单（verify_origin）；action_unknown 观察格、无队列行的人工单、同日同 intent 照旧压制，语义未动。cargo test 138/138（新增 5 例：死单不压、活单照压、无队列行动作照压、verify_origin 两侧各一）。
 - B-014 封面装版 cover_ok 误报根治（00fd15f，CEO 派修）：封面装版服务端持久化回读+发布后在网实读双闸，cover_ok 标志位不再单独作数；本条随批记账，实证归发布链验收。
@@ -39,6 +81,8 @@
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - 派单失败终态分类（服务端，本批核心）：relationship_dispatch 的 OperationInterrupted/DatabaseBusy/DatabaseLocked 不再落 failed（Busy/Locked 原落不重启的 timeout 等同死亡），归进 waiting（reason=relationship_dispatch_interrupted）可重开通道；回执如实写明本轮未写新关系单、已确认成果保留在原班、下一巡检自动重跑。其余 sqlite/非 sqlite 错误维持 failed 终态语义不动。
 - 中断重试接续（服务端）：waiting 原班重开时以当前捕获走 growth_update 通道重新评估（事件标注 interrupted_dispatch_retry），绕开 run_managed 的 prior_slot 短路——不喂捕获的话自动模式 resume 会落 skipped 终态，链照样死。重跑 merge 语义保住既有 partial 成果，growth_target_already_dispatched 去重保证不重复派单；捕获缺失时按 incomplete 证据如实落 partial，不加派、不覆盖已派行。
 
@@ -56,6 +100,8 @@
 access_stop 无意图单重排死锁根治批（CEO msg_b68dda360b6f 派修急件）+ v0.1.18 后在产批次归并记账。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - access_stop 无意图单重排出口（服务端，本批核心）：领取即中和的 access_stop 单从未投出、授权当时已退回，但 enqueue_publish 对它没有任何重排出口——writeoff 只收 unknown+intent、ChangeUnusedSchedule 拒终态、系统级无路，日报 D-0013（job284）与 x13（job269）两单因此锁死。新增出口：state=access_stop 且 intent_at IS NULL 且回执引用停点已销或基表行不存在（孤儿引用，fixture 污染清理后形态）且当前车道无存活停点时，按 not_submitted 同单重排同路办理（regrants 台账留痕+prior_receipt 保全+reschedule 事件）；引用停点仍存活或有提交意图维持原拒因只能对账。五用例测试：孤儿引用放行/已销放行/存活引用拒/车道存活停点拒/有意图拒。cargo test 130/130。
 - item297 每日对账结算竞态+B站 BV 身份裁定+claimed 掉线回收（dff7f81，站主授权实测批）与扩展 0.3.144/background-sw-r47 随装（7bfbdbf）：13:34 已在产换装（exe sha256 前缀 6DD6D2ED），本条记账归并。
@@ -79,6 +125,8 @@ access_stop 无意图单重排死锁根治批（CEO msg_b68dda360b6f 派修急�
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - P0-1 证据湮灭止血（服务端）：兜底改判 confirmed 时首版 finish 回执原样并入 first_finish 键（解析失败保留原文，重复结算不嵌套不覆盖），顶层 confirmed/permalink/settled_by 兼容不动。trace/mutation/失败原因全部可回读。
 - P0-2a 回执裁剪条目保全（服务端）：mutation 条目永不丢——derived.tweet_rest_id 可能只长在末条，删条目等于掐死 status_verify 快速核验通道。只缩诊断文本（400 再降 160 字符），条目与结构化判定字段逐字节保留。finish 落库读回至 status_verify 链库内往返测试。
 - P0-2b 逐轮扫描档案（扩展）：rounds_detail.log 按轮各存一行（articles_seen/候选地址/判定 reads+consistent/重载结局四态分流），首 12 行原样+末 24 行滚动+中段丢弃计数。trace 折叠只存末轮快照、view 无 scan 时复用上一轮幽灵数据两个失明诊断障碍清除——下一单真实失败即可实锤 reload 风暴自残 vs hint 早死。
@@ -101,6 +149,8 @@ access_stop 无意图单重排死锁根治批（CEO msg_b68dda360b6f 派修急�
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - 首页技术死亡告警生命周期与 task_run 解耦（item 294）：resolve 语句原绑定 day AND task_run，跨班后旧告警成永久孤儿（rowid 7 实证：12-12 15:16 开，41+ 干净批触达不到），开闸同病按班重复放行。告警语义是「读取器车道当前是否处于技术死亡连击中」，连击断裂即恢复——解消改为不受日/班束缚全局关张，开闸去重同样改全局判定。rowid 7 孤儿随换装后首个非技术收口批自动销案，零数据迁移。
 - 回执硬限 48000 字节超限处置改为分层裁剪诊断（P0-2，CTO 评审裁）：重扫诊断增强后最坏载荷顶破帽线，拒收饿死链与 r26 加帽初衷相悖。三层序——mutation_evidence 长文串逐条截 400 字最多留 2 条、扫描 posts/entries 数组留前 2 条文本截 240 字、trace 中段丢弃保前 8 后 24——业务锚点（state/permalink/published_at/reason/stage/checks）一律不动，裁剪在回执里如实标注（receipt_cap_clipped/dropped/trace_trimmed_middle），recorded 必须仍是 true。归并时修复借用检查编译错误（arr 借用活着期间写 r[scan] 冲突，计数改本地变量延后落）。
 - cargo test 107/107。
@@ -113,6 +163,8 @@ access_stop 无意图单重排死锁根治批（CEO msg_b68dda360b6f 派修急�
 写层 stall 根治批（item 273 方向 A，CEO 批准动工）。病灶实证（12-13 全天三次复发，time 实测钉死）：单个写事务在 SQLite 锁内卡死后，写闸门持窗 8 分钟以上隐形（tx-slow 只记完成的持窗，在飞事务是遥测盲区），排队写者 gate_wait 连环顶格 8000ms，读池被连坐拖死；J 盘 IO 拥塞（magpie 扫盘放大器）拉长事务执行时间使偶发转高频。进程重启是此前唯一解法。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - HTTP 写请求墙钟死亡线 20 秒（YMA_TX_DEADLINE_MS 可调）：写通道响应到点未完结即宣判，客户端拿明确 500「本地记录写入超时，已放弃执行」——闸门立即释放、busy 重放链随 timeout 销毁、spawn_blocking 现场遗弃。sqlite3_interrupt 实测无法打断 busy-timeout 旋转（SQLite 3.45 pager/wal 锁重试循环无 interrupt 检查，sqlite3.c 66595/60625 行），syscall 级 IO 卡死同样不可中断，请求级死亡线是唯一确定性语义。
 - interrupt 看门狗后台线程：连接池创建即注册 interrupt 句柄，每秒扫描三目（写闸持窗/计量事务/写泳道借出超龄，任一越过死亡线）即全库 interrupt——对执行中语句形态的真凶确杀（VDBE 逐指令检查 SQLITE_INTERRUPT，显式事务自动回滚），对空闲连接 no-op 零误伤。watchdog.interrupt 落 tx-slow.log。
@@ -129,6 +181,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - cdp9368.mjs 懒拉起去除 `--start-minimized`：窗口级最小化优先于标签级 bringToFront 与焦点模拟，渲染节流重导致导航后水合失败（create 按钮永不渲染）；发布车道是独立实例不受共享纪律窗口约束，抗冻结三参保留兜底
 - publish-article.mjs 导航后固定 sleep(5000) 改水合轮询：等 create 按钮或 empty_state 锚点出现再动手，上限 15 秒，超时明确报 create_button_not_found_hydration_timeout 而非盲目点击
 - 离线仿真验证：无按钮场景正确超时返回 false（1531ms/1500ms 上限），注入按钮场景 0ms 立即通过
@@ -143,6 +197,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - finish 传输链对「已有终态」按已丢弃吞没（discarded+terminal_refusal），语义与僵尸单发令牌一致；真实传输错误照旧上抛——收敛的是噪音不是证据
 - 服务端零改动；扩展 0.3.135→0.3.136，SW r38→r39，BUILD_ID terminalswallow-20261213T062028Z-r39
 
@@ -155,6 +211,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 取关重试续办幂等死锁修复批（CEO 第四轮实测 msg_b9c3455427cb：端到端首单取关成功 4208 落地，同轮查出的残留缺陷——4194 第二轮 Observe 撞「原单已有观察或意图，不重复写入」死 workbench_rejected 终态）。根因：幂等闸本意防同一轮重复登记，却把重试轮的新鲜观察一并拒绝，全部重试单第二轮必死，重试链从未真正收敛过。同一轮还实证了 v0.1.12 的 pacing-新鲜度根治有效（12 秒窗矛盾定性成立）。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - Observe 闸改续办语义：无意图（manual_status 优先拦住，意图在场绝不覆盖）且已有观察时，新观察严格晚于原观察才允许覆盖写库，相等或更旧一律拒（防旧证据冒充）；首办轮无观察时行为不变。evidence_valid_until 派生自 before.observed_at，覆盖后时间窗随新鲜证据更新是续办语义的要求而非放宽
 - 与非队列通道 observe_night_review 的「只允许更晚观察覆盖」既有语义对齐，不新增账本形态
@@ -175,6 +233,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - pacing 通过后、begin 上行之前重读一次页面，用新鲜读构造 browser_evidence（纯 DOM 读，不产生 X 写请求、不占 pacing 预算）；读不到观察态说明页面在 pacing 期间变化，直接按可重试失败上报而不是拿陈旧证据撞 contract。begin 前移方案（pacing 前登记意图）经权衡被否：pacing 流产会留下未配对的意图行，制造另一类死锁；重读方案不新增任何账本形态，same_read 全部四条守卫原样保留零放宽
 - 服务端零改动（新鲜度窗口与身份核验语义不动）；本次为扩展侧单点修复
 
@@ -193,6 +253,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 取关 lane 契约回归修复批（v0.1.10 引入的回归，CEO 复测 msg_280bea69bcba 实证：回插 8 单全灭 handler_interrupted，无一越过 open_profile 阶段）。根因经生产端点实测钉死：r36 扩展把 account_controls 诊断快照混进了浏览器读回证据上行体，服务端 FollowBrowserRead 契约 deny_unknown_fields，axum extractor 层纯文本拒答（unknown field `account_controls`，HTTP 422 逐字复现）——observe 请求根本没进业务 handler，扩展 response.json() 崩溃后 handler_interrupted 一锤终态。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - 契约修复（扩展侧，病灶所在）：account_controls 是随 execution_trace 落库的页面诊断快照，不属于浏览器读回证据契约。nightEvidence 与 relationship-follow.js 全部四处证据构造点统一收口到 browserEvidence() 助手剥除 status/account_controls；诊断内容不丢，仍随 execution_trace 落库。非枚举属性的取巧方案经核实不可行——chrome.scripting.executeScript 结果跨边界按 JSON 序列化，非枚举键不会传到 service worker，证据链会静默断裂
 - 应答不可读不再一锤终态（扩展侧）：取关 lane call() 的传输失败/非 JSON 应答（extractor 纯文本拒答属此类）打上 serverReplyUnknown 标记并归类为新结案原因 server_reply_unknown——服务端状态未变、重试安全。区分边界：拿到服务端结构化 JSON 错误的拒答（workbench_rejected）照旧终态，那是业务结论
@@ -214,6 +276,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - preflight 资格校验改锚原关注事实链：队列单按 original_task/original_observation 指针对账（同 UID 确认回执+followed_manually 观察满 24 小时+无更新关系记录），不再要求「rounds 条目里 json_extract(task)=本单 id」；非队列单（旧手工通道）保留原 rounds 成员校验。重试与补队路径从此可办，今晚 00:06 自然批首办路径不受影响（原已合规）
 - unfollow_control_unconfirmed 纳入有限重试族：它发生在意图登记之前、不携带平台事实，属交互期技术型失败（水合不全或控件实验形态），与真业务终态 already_not_following/relation_changed_before_action 严格区分——后者维持一锤终态不重试
 - account_controls 探针快照改挂全部关键返回路径（observed/unfollow_control_unconfirmed 及关注 lane 成功路径）：execution_trace 逐读覆盖机制下，结案证据即为末次探针的真实 DOM 现场，不再残留水合期全零的早期捕获——修复前实证：followback_confirmed 成功单的 trace 里 account_controls 全零且 status 恒 account_unconfirmed，与肉眼所见的完整账号菜单脱节
@@ -229,6 +293,8 @@ xpublish 长文发布装版水合竞速修复批（CEO handoff 实证：pub-02 �
 取关/关注线三修批（CEO handoff msg_d9a97c4bec9a，站长 12-13 亲批修复单）。背景：取关线 12-13 凌晨 349/349 全灭、关注线日间 17 单 browser_receipt_missing；CEO 对照实验钉死根因——后台冷导航标签水合冻结（25 单不干预全死 account_unconfirmed，3 单人工激活标签全部越过死点）。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - 共享导航激活（取关/关注两 lane 共用函数一次通吃）：navigateFollowTab 冷导航前 chrome.tabs.update(tabId,{active:true}) 激活工作标签，水合需要渲染帧产出的冻结形状消除；navigate 前记录用户前台标签，finishFollowTab 结案关闭工作标签时先归还原前台再关，避免 Chrome 默认激活邻位二次跳闪，用户自己切走的不抢回
 - 失败不再一锤终态（服务端 relationship_unfollow_queue）：account_unconfirmed/profile_unconfirmed/document_unconfirmed/uid_unconfirmed 及租约超时 lease_expired_without_intent 五类失败，重试配额内（上限 2 次，退避 5/10 分钟）且 deadline 覆盖退避窗时自动重入队（retry_count 列经 PRAGMA 容错迁移），超限或窗口不够才落 not_submitted；已产生平台事实（manual action）的单绝不重入队，走原终态对账。重试链证据缀合累积不被终态覆盖
@@ -248,6 +314,8 @@ SQLITE_BUSY 应用层重试批（v4 池层放大根治后的单写残余形态�
 
 ### 修复
 
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
+
 - HTTP 写请求 SQLITE_BUSY 自动重试（v5 批核心）：任何 AppError 响应体带 [sqlite-busy] 哨兵（锁型错误经 anyhow 链归一识别 rusqlite DatabaseBusy/DatabaseLocked，含 BUSY_SNAPSHOT）时，中间件缓冲请求体重放，最多 3 次、600ms 起步线性退避。安全性论证：SQLITE_BUSY 意味着事务未提交（SQLite 锁冲突在 BEGIN/COMMIT 边界报出，中间语句执行结果随连接回滚），重放不产生部分重复写；busy_timeout 5 秒先吸收短碰撞，重试只兜超时 remnant。写请求从此在磁盘/对手抖动下不再裸 500——CEO 10:43 prepare 单事务持闸 8.1 秒撞 500 的形态消除
 - GATE_WAITING 计数 RAII 修复：acquire 的 await 被客户端断连 drop 时计数永久泄漏（虚高的 waiting 指标），改 guard 模式 drop 自动归还
 - busy_retry 遥测落账用闸门等待实耗（原合成假值）；重试事件即写池纪律外碰撞的证据，留账供归因
@@ -261,6 +329,8 @@ SQLITE_BUSY 应用层重试批（v4 池层放大根治后的单写残余形态�
 8774 写路径卡死根治批（CEO msg_e457d0640ecf，12-13 上午两次复发后立项）。隔离验证：外部 SQLite 写锁 6 秒期间读端点 24/24 毫秒级、并发写串行落闸、遥测三件套（gate_wait/gate_hold/pool.checkout）全部落账。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - HTTP 写闸门恢复（中间件层）：v2 删除单写闸门的论证「写池=1 即序列化」只在写者走写池时成立，实际 HTTP 写端点全部走读池，N 个写请求各占一条读池连接在 busy_timeout 里旋转抽干读池，读请求连连接都拿不到——12-13 上午 deliver/authorize 500+读端点全挂、SQLite 直读 0.01 秒正常的结构机理（病在池层不在 SQLite）。恢复后许可在 spawn_blocking 之前获取：等闸不占 blocking 线程、不持数据库连接，读池从此不可能被写排队抽干；时钟线程永不进中间件（写池=1 序列化），无 v2 删除前的跨层死锁形状
 - 慢事务遥测扩面：HTTP 写请求的闸门等待/持闸超时（>=2 秒）与池 checkout 排队耗时全部落 tx-slow.log，stall 复发时谁持闸、谁排队、持多久直接可读；TxMeter 支持动态事务名
@@ -276,6 +346,8 @@ SQLITE_BUSY 应用层重试批（v4 池层放大根治后的单写残余形态�
 版本记账批次：本版本相对 v0.1.5 零行为变化，内容为版本体系补齐与发版流程标准化（站主 12-13 批准）。
 
 ### 修复
+
+- 工作台岗位卡空白页根因（`ui/role-work.tsx`）：把「类型标注 + 箭头函数 + 数组字面量」写在一起，实际是给常量赋一个引用了还不存在的 `p` 的数组字面量。vite 构建不报错，但产物在模块顶层求值时抛 `ReferenceError: p is not defined`，页面整块空白（今天页与岗位卡均受影响）。改成真正的函数后恢复。
 
 - 版本位次对齐：Cargo.toml/package.json 版本号从 0.1.0（五天空转）升至 0.1.6，与在产名分一致；v0.1.5 为补打标签指 12-13 凌晨在产字节（9c1a5da），此后每次换装同步升号
 - 发版流程标准化接入 release-skills 技能全流程：版本文件自动检测、按 conventional commit 归类生成日志、附属版本文件同步、发布 commit+tag+推送一步到位，配置落 .releaserc.yml

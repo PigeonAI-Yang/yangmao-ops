@@ -47,6 +47,7 @@ mod video_delivery_lookup;
 mod prefill;
 mod process;
 mod public_read;
+mod publish_work;
 mod relationship;
 mod relationship_parity;
 mod relationship_schedule;
@@ -108,6 +109,16 @@ struct App {
     firefox_observer: Option<firefox_observer::Config>,
     observed_firefox: Arc<std::sync::Mutex<std::collections::HashMap<i64, firefox_observer::Observer>>>,
     shared_metrics: Arc<std::sync::Mutex<std::collections::HashMap<String, firefox_observer::SharedMetricsObserver>>>,
+    observation_clock: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl App {
+    fn observation(&self) -> publish_work::Observation {
+        match self.observation_clock {
+            Some(at) => publish_work::Observation::fixed(at),
+            None => publish_work::Observation::live(),
+        }
+    }
 }
 
 // 8774 周期性全局冻结的根因修复（站长 2026-12-06 定性必修）：
@@ -1318,14 +1329,34 @@ async fn main() -> Result<()> {
             // 命名互斥体是内核对象句柄，进程死亡即释放，无文件锁的语义缺口。
             let _singleton=serve_singleton::acquire(&db)?;
             let daily=args.iter().any(|arg|arg=="--daily") || daily_database(&db);
+            let observation_clock=opt(&args,"--observation-clock")
+                .map(|raw|chrono::DateTime::parse_from_rfc3339(raw)
+                    .map(|v|v.with_timezone(&chrono::Utc))
+                    .with_context(||format!("无效的观测时刻：{raw}")))
+                .transpose()?;
+            let fixed_observation=observation_clock.is_some();
+            if fixed_observation {
+                if daily || daily_database(&db) {
+                    bail!("固定观测时钟仅用于独立隔离副本，不能用于日常实例");
+                }
+                const FORBIDDEN:&[&str]=&["--host-control","--morning-clock","--simulation-clock",
+                    "--video-live-clock","--video-bili-chrome","--video-x-live","--video-creator-live",
+                    "--video-replay-clock","--growth-live-observer","--forum-w2-native",
+                    "--x-dispatch-fixture","--x-short-live","--w1-fixture","--w1-native",
+                    "--firefox-observer","--firefox-fixture-origin"];
+                if let Some(flag)=args.iter().find(|arg|FORBIDDEN.iter().any(|f|arg.as_str()==*f
+                    ||arg.starts_with(&format!("{f}=")))) {
+                    bail!("固定观测时钟模式不能同时启用 {flag}");
+                }
+            }
             let host_control=workbench_host::control(opt(&args,"--host-control"),&db)?;
             let _daily_lease=daily_database(&db).then(||workbench_host::hold_daily(&db)).transpose()
                 .context("同一正式库已有工作台，拒绝启动第二份")?;
             if daily && args.iter().any(|arg|arg=="--morning-clock" || arg=="--simulation-clock") {
                 bail!("日常实例只读排期，不能启动晨班时钟或模拟时钟");
             }
-            connection(&db)?;
-            if args.iter().any(|arg|arg=="--simulation-clock") {
+            if !fixed_observation { connection(&db)?; }
+            if !fixed_observation && args.iter().any(|arg|arg=="--simulation-clock") {
                 let clock_db=db.clone();
                 std::thread::Builder::new().name("simulation-clock".into()).spawn(move || {crate::pool::enter_write_role();loop {
                     if let Err(e)=calendar::tick(&clock_db) {eprintln!("本地模拟排期扫描失败：{e:#}");}
@@ -1335,10 +1366,10 @@ async fn main() -> Result<()> {
             let firefox_observer=opt(&args,"--firefox-observer")
                 .map(|exe|firefox_observer::Config::new(exe,opt(&args,"--firefox-fixture-origin"),daily_database(&db)))
                 .transpose()?;
-            let relation_clock=relationship_schedule::Clock::from_args(&args,daily_database(&db))?;
+            let relation_clock=if fixed_observation {None} else {relationship_schedule::Clock::from_args(&args,daily_database(&db))?};
             let inherit=relation_clock.as_ref().and_then(relationship_schedule::Clock::managed_from);
             let legacy_test=relation_clock.filter(|_|inherit.is_none());
-            let task_clock=legacy_test.is_none();
+            let task_clock=!fixed_observation && legacy_test.is_none();
             let video_clock=args.iter().any(|arg|arg=="--video-live-clock");
             let video_bili_chrome=args.iter().any(|arg|arg=="--video-bili-chrome");
             if video_bili_chrome && (!daily_database(&db) || !video_clock || !task_clock) {
@@ -1350,7 +1381,7 @@ async fn main() -> Result<()> {
             if video_creator_live && firefox_observer.is_none(){ bail!("YouTube/视频号后台读数需要受管 Firefox"); }
             let growth_observer=args.iter().any(|arg|arg=="--growth-live-observer");
             let relationship_legacy_baseline=args.iter().any(|arg|arg=="--relationship-legacy-baseline");
-            let w1=morning_w1::configuration(&args,&db,&site,task_clock)?;
+            let w1=if fixed_observation {morning_w1::Execution::Disabled} else {morning_w1::configuration(&args,&db,&site,task_clock)?};
             let forum_w2_native=args.iter().any(|arg|arg=="--forum-w2-native");
             if forum_w2_native && (!daily_database(&db)||!task_clock||
                 !firefox_observer.as_ref().is_some_and(|cfg|cfg.fixture_origin().is_none())) {
@@ -1375,7 +1406,7 @@ async fn main() -> Result<()> {
             let app=Arc::new(App { db, assets,docs:site.join("docs/operations"),reader,port,daily,host_control:host_control.clone(),
                 task_clock, video_clock, video_bili_chrome, video_x_live, video_creator_live, growth_observer, relationship_legacy_baseline,
                 x_dispatch_fixture,x_short_live, w1,w1_busy:Arc::default(),forum_w2_native,round_source_busy:Arc::default(),
-                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default() });
+                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default(),observation_clock });
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
                 .route("/api/workbench-host",get(workbench_host::read))
                 .route("/api/workbench-host/chrome-watchdog",get(workbench_host::browser_watchdog).put(workbench_host::set_browser_watchdog))
@@ -1473,14 +1504,14 @@ async fn main() -> Result<()> {
                 .layer(middleware::from_fn_with_state(app.clone(), blocking_write_gate))
                 .with_state(app.clone());
             let listener=tokio::net::TcpListener::bind(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST,port)).await?;
-            let morning=args.iter().any(|arg|arg=="--morning-clock");
+            let morning=!fixed_observation && args.iter().any(|arg|arg=="--morning-clock");
             let clock_db=app.db.clone();
-            let closing=args.iter().any(|arg|arg=="--video-replay-clock");
+            let closing=!fixed_observation && args.iter().any(|arg|arg=="--video-replay-clock");
             if closing && daily_database(&clock_db) {bail!("视频归档试跑不能启动在正式工作台");}
             let lock=task_clock.then(||task_admin::start(&clock_db,inherit)).transpose()?;
             let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (clock_lifetime,clock_done)=tokio::sync::oneshot::channel();
-            {
+            if !fixed_observation {
     let custodian_db = app.db.clone();
     let custodian_stop = stop.clone();
     if let Err(err) = std::thread::Builder::new().name("checkpoint-custodian".into())
@@ -1491,7 +1522,7 @@ async fn main() -> Result<()> {
     // 20 秒死亡线，SQLite interrupt 强杀，凶手事务自动回滚、闸门立即释放。
     tx_watchdog::spawn(app.db.clone(), stop.clone());
 }
-            let clock=morning_schedule::spawn(app,clock_db,morning,legacy_test,closing,lock,stop.clone(),clock_lifetime)?;
+            let clock=morning_schedule::spawn(app,clock_db,morning,if fixed_observation {None} else {legacy_test},closing,lock,stop.clone(),clock_lifetime)?;
             println!("http://127.0.0.1:{port}");
             let shutdown=stop.clone();
             let result=axum::serve(listener,router).with_graceful_shutdown(async move {
@@ -1609,6 +1640,7 @@ mod finish_entry_tests {
             firefox_observer: None,
             observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            observation_clock: None,
         })
     }
 
