@@ -14,6 +14,15 @@ const start = src.indexOf("function shortFailurePageState(");
 const end = src.indexOf("async function execute(message,workbench");
 if (start < 0 || end < 0) { console.error("extract failed"); process.exit(1); }
 const span = src.slice(start, end);
+const cfStart = src.indexOf("async function closeFinishedWorkTab(");
+const cfEnd = src.indexOf("function watchShortCompose(", cfStart);
+if (cfStart < 0 || cfEnd < 0) { console.error("closeFinishedWorkTab extract failed"); process.exit(1); }
+const closeSpan = src.slice(cfStart, cfEnd);
+const growthSrc = fs.readFileSync(require("path").join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
+const gcStart = growthSrc.indexOf("async function growthCleanup(job,save,key)");
+const gcNext = growthSrc.indexOf("\nasync function chromeGrowthCommand(", gcStart);
+if (gcStart < 0 || gcNext < 0) { console.error("growthCleanup extract failed"); process.exit(1); }
+const growthSpan = growthSrc.slice(gcStart, gcNext);
 
 // 接线断言:finally 必须传 closeoutAccount,且 closeoutAccount 在 execute
 // 顶层声明、try 内赋值。
@@ -59,8 +68,37 @@ function makeWorld(scene) {
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  vm.runInContext(span + "\n;globalThis.__api={closeoutShortTab,closeEmptyShortFailure,shortFailurePageState};", sandbox);
+  vm.runInContext(span + "\n" + closeSpan +
+    "\n;globalThis.__api={closeoutShortTab,closeEmptyShortFailure,shortFailurePageState,closeFinishedWorkTab};", sandbox);
   return { api: sandbox.__api, probe, sandbox };
+}
+
+function makeCloseWorld({failFirst=true, takeOverAfterFailure=false, failBoth=false}={}) {
+  const tab={id:7,windowId:3,url:"https://x.com/ymtuanlive/status/9000000000000000",incognito:false,pendingUrl:null};
+  const calls={get:0,probe:0,remove:0};
+  let present=true;
+  const chrome={
+    tabs:{
+      get:async()=>{calls.get++;if(!present)throw new Error("No tab with id: 7");return {...tab};},
+      remove:async()=>{
+        calls.remove++;
+        if((failFirst&&calls.remove===1)||failBoth)throw new Error("transient_remove_failure");
+        if(takeOverAfterFailure&&calls.remove===1){tab.url="https://x.com/other";return;}
+        present=false;
+      },
+    },
+    scripting:{executeScript:async({target,args})=>{
+      calls.probe++;
+      if(takeOverAfterFailure&&calls.remove===1)return [{frameId:0,documentId:"doc1",result:false}];
+      return [{frameId:0,documentId:target.documentIds?.[0]||"doc1",result:args[0]===tab.url}];
+    }},
+  };
+  const sandbox={chrome,console,Date,Number,Object,String,JSON,Math,Boolean,Promise,Array,Error,RegExp,
+    setTimeout,clearTimeout,location:{href:tab.url},document:{readyState:"complete"},
+    runInjection:async p=>await p,closeFinishedWorkTabSource:closeSpan};
+  sandbox.globalThis=sandbox;vm.createContext(sandbox);
+  vm.runInContext(closeSpan+"\n;globalThis.__closeFinishedWorkTab=closeFinishedWorkTab;",sandbox);
+  return {close:sandbox.__closeFinishedWorkTab,calls,isPresent:()=>present,tab};
 }
 
 function makeLedger(tabUrl) {
@@ -163,6 +201,54 @@ async function check(name, fn) {
       possibleDraftEdit: false, account: "@ymtuanlive" });
     return out.disposition === "closeout_recyclable" && out.closed.closed === true
       && w.probe.invoked >= 1 && l.calls.closeOwned === 1 && l.calls.unregister === 1;
+  });
+
+  await check("C10_remove_retry_after_transient_failure", async () => {
+    const w=makeCloseWorld({failFirst:true});
+    const closed=await w.close(7,3,"doc1","https://x.com/ymtuanlive/status/9000000000000000");
+    return closed===true&&w.calls.remove===2&&w.isPresent()===false&&w.calls.get>=4&&w.calls.probe>=2;
+  });
+
+  await check("C11_takeover_after_failure_is_not_closed", async () => {
+    const w=makeCloseWorld({failFirst:true,takeOverAfterFailure:true});
+    const closed=await w.close(7,3,"doc1","https://x.com/ymtuanlive/status/9000000000000000");
+    return closed===false&&w.calls.remove===1&&w.isPresent()===true;
+  });
+
+  await check("C12_double_failure_keeps_page", async () => {
+    const w=makeCloseWorld({failBoth:true});
+    const closed=await w.close(7,3,"doc1","https://x.com/ymtuanlive/status/9000000000000000");
+    return closed===false&&w.calls.remove===2&&w.isPresent()===true;
+  });
+
+  await check("G1_growth_pending_page_retries_on_next_cleanup", async () => {
+    const events=[];
+    let removeFails=true;
+    const sandbox={console,Date,Number,Object,String,JSON,Math,Boolean,Promise,Array,Error,RegExp,
+      chrome:{tabs:{get:async()=>({id:7,windowId:3,incognito:false,pinned:false,url:"https://x.com/ymtuanlive/status/9000000000000000",pendingUrl:null,status:"complete"}),
+        query:async()=>[{id:7}],remove:async()=>{events.push("remove");if(removeFails)throw new Error("transient_remove_failure");return true;}},
+        scripting:{executeScript:async()=>[{frameId:0,documentId:"doc1",result:true}]},
+        windows:{get:async()=>null},
+        storage:{session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}}},
+      waiting:async()=>{},setTimeout,clearTimeout};
+    sandbox.globalThis=sandbox;vm.createContext(sandbox);
+    vm.runInContext("function growthReaders(job){return [job.root,...Object.values(job.readers||{})].filter(Boolean);}"+
+      "\nfunction growthUrl(url){return typeof url==='string'?url:null;}"+
+      "\nfunction releaseGrowthOpening(){}"+
+      "\nfunction legacyHomeCleanupEligible(){return false;}"+
+      "\nfunction growthOpeningProof(){return null;}"+
+      "\nfunction probeGrowthDocument(){return null;}"+
+      "\nconst stops=new Map();" + "\n" + growthSpan +
+      "\n;globalThis.__growthCleanup=growthCleanup;",sandbox);
+    const page={tab:7,owned:true,cleanup:null,url:"https://x.com/ymtuanlive/status/9000000000000000",
+      navRequested:true,openingWatched:false,document:"doc1",seenUrl:"https://x.com/ymtuanlive/status/9000000000000000"};
+    const job={root:page,readers:{},windowId:3,readerWindow:true,windowRequested:true};
+    const saved=[];
+    await sandbox.__growthCleanup(job,async()=>saved.push(JSON.parse(JSON.stringify(job))),"k");
+    const first=job.cleanupPending===true&&events.length===1&&saved.length===1;
+    removeFails=false;
+    await sandbox.__growthCleanup(job,async()=>saved.push(JSON.parse(JSON.stringify(job))),"k");
+    return first&&events.length===2&&job.cleanupPending===undefined&&saved.length>=2;
   });
 
   await check("C9_uncertain_draft_never_released_or_closed", async () => {

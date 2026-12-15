@@ -131,7 +131,8 @@
           throw new Error("list_intake_packet_unconfirmed");
         }
         assertWindow();
-        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url))
+        const family=ep===shadowEndpoint?"shadow":"authority";
+        if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url,family))
           throw new Error("list_intake_previous_window_pending");
         reserved=true;
         const geo=await laneWindowGeometry(0);
@@ -411,7 +412,7 @@
       try {
         const token = await pairingToken();
         if (!token || !tabLedger) return;
-        const previous=await tabLedger.settleListBeforeClaim();
+        let previous=await tabLedger.settleListBeforeClaim({call,token});
         if(previous.held.length||reloading())return;
         let next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
         // 权威车道优先；空档才轮到影子车道——对照期权威供给地位唯一，
@@ -426,6 +427,7 @@
         const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"},family);
         if (claimed.job?.id===id) claimed.job.endpointHint=family;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
+          await tabLedger.bindListClaim(id,claimed.job.lease).catch(()=>{});
           await run(token,claimed.job);
         }
       } finally {

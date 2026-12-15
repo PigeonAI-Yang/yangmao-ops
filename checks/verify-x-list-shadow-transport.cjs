@@ -126,6 +126,7 @@ function makeLedger() {
     closeOwned: async () => { events.push("closeOwned"); return { closed: true }; },
     listOpeningFailed: wrap("listOpeningFailed"),
     settleListBeforeClaim: async () => ({ held: [] }),
+    bindListClaim: async () => true,
     retain: wrap("retain"),
   };
 }
