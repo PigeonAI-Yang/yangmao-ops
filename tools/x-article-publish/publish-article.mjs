@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseNote } from "./md.js";
 import { xEngine } from "./engine.js";
 import { evaluate, listTabs, send } from "./cdp9368.mjs";
-import { editorServerReadback, readLiveCover } from "./cover-verify.mjs";
+import { probeServerReadback, readLiveCover } from "./cover-verify.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -131,6 +131,24 @@ async function pickTab() {
   return newId;
 }
 
+// ── 探针标签开关助手（2026-12-15 服务端探针核对专用）──
+// 开标签沿用 pickTab 实证的 /json/new PUT 形状；关标签用 /json/close/<id> GET——
+// 两端点均已在 9371 实例实测可用（pub-02 sync probe 实验，2026-12-15：
+// PUT /json/new 开 A/B/C 三标签成功；GET /json/close 返回 http=200 "Target is closing"，
+// /json/list 复核确认标签消失。证据 J:\Users\yangda01\Temp\pub02-sync-probe\evidence.md）。
+const CDP_HTTP = `http://127.0.0.1:${process.env.XPUBLISH_CDP_PORT || 9371}`;
+async function openTab(url) {
+  const r = await fetch(`${CDP_HTTP}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+  if (!r.ok) throw new Error(`openTab /json/new PUT http=${r.status}`);
+  const t = await r.json();
+  if (!t || !t.id) throw new Error("openTab /json/new 返回无 id");
+  return t;
+}
+async function closeTab(id) {
+  const r = await fetch(`${CDP_HTTP}/json/close/${id}`);
+  return r.ok;
+}
+
 // ═══ 步骤 1：开新空白草稿（或 --reuse 复用既有草稿）═══
 const REUSE = opt("--reuse", null);
 // 发前闸放在 pickTab/建稿之前：拒单不该付出打开草稿的代价（事故当天第二对帖
@@ -244,11 +262,13 @@ const draftId = draftUrl.match(/edit\/(\d+)/)[1];
 // 壳层适配2：X 改版后文章编辑器路由在不可见/无焦点标签里永不挂载（实证 12-09：
 // visibilityState=hidden 时 composer 零挂载、无任何 xhr/异常；focus 模拟开启后 10 秒水合）。
 // Edge 窗口被遮挡时 bringToFront 无效，必须用 CDP 焦点模拟让页面自认为可见。
-// B-014：reload 后焦点模拟不保证存活，抽成函数供封面持久化回读在每次 reload 后重补。
-const reactivateTab = async () => {
-  try { await send(tabId, "Page.bringToFront", {}); } catch {}
-  try { await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch {}
+// 2026-12-15 探针化改造：抽成按标签激活的通用函数——服务端探针核对需要激活
+// 探针标签（不是编辑标签），编辑标签自己的激活由 reactivateTab 包装。
+const activateTab = async (tid) => {
+  try { await send(tid, "Page.bringToFront", {}); } catch {}
+  try { await send(tid, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch {}
 };
+const reactivateTab = async () => activateTab(tabId);
 await reactivateTab();
 // ═══ 步骤 2：水合（composer 缺失则 reload 一次，以一次为限）═══
 await sleep(3000);
@@ -330,55 +350,75 @@ step("load", { draftId, segments: parsed.segments.length });
   step("load", { draftId, reused: true, skipped: true });
 }
 
-// ═══ 步骤 3.5：封面服务端持久化回读（B-014 修复核心）═══
-// 旧链的 cover 判据只看前端 React state（「移除照片」按钮存在即当真），而事故实证
-// 前端按钮在服务端保存失败时照样存在——按钮只证明客户端本地选中过图片。
-// 修复：装稿完成后整页 reload 编辑器再读。reload 抹掉一切前端本地态，
-// 还能看到的封面只可能来自服务端草稿持久化。读不到封面=保存失败，整篇放弃，
-// 绝不允许带着这个误报走进发布。每次 reload 后重补前台激活/焦点模拟，
-// 隔 6 秒重试一次是为宽容服务端自动保存的落地延迟，不是绕判据。
-let serverReadback = null;
-if (cover) {
-  serverReadback = await editorServerReadback({ tabId, evaluateFn: evaluate, execFn: exec, reactivateFn: reactivateTab, expectCover: true });
-  step("cover_server_readback", { ok: serverReadback.ok, tries: serverReadback.tries });
-  if (!serverReadback.ok) {
-    const rb = serverReadback.tries[serverReadback.tries.length - 1] || {};
-    fail("verify", `cover_not_persisted_server_side: 编辑器整页 reload 回读 ${serverReadback.tries.length} 次服务端草稿均无封面（hydrated=${rb.hydrated}）——封面从未保存到服务端，前端「移除照片」按钮是本地假象`, { draftUrl, readback_tries: serverReadback.tries });
-  }
-  st = serverReadback.state;
-  log(`封面服务端持久化 ✓（reload 回读 ${serverReadback.tries.length} 次命中）`);
-}
-
-// ═══ 步骤 4：逐字核对（失败即放弃整篇）═══
-const texts = await evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify("texts")}, null)`);
-const actual = texts.map(b => (b.text || "").replace(/​/g, "").trim()).filter(Boolean);
+// ═══ 步骤 4：装稿核对——先客户端早筛、再服务端探针（2026-12-15 顺序倒置）═══
+// 核对顺序倒置的原因（pub-02 事故根因修复）：旧链先整页 reload 编辑标签拿服务端
+// 证据再做逐字核对，而 reload 本身就是事故凶手——X 编辑器 autosave 异步节流，
+// 装稿刚完成时大段内容尚未存上服务端，reload 把客户端内容整段打回服务端旧态，
+// 逐字核对在残缺草稿上进行（deveco 跑1 缺 28/66 块、跑2 actual=0 假读数）。
+// 新顺序：
+//   4a 客户端逐字核对——在编辑标签全量客户端态上跑，是装稿质量的早筛：
+//      客户端都没装好就直接判死，服务端核对没有意义；
+//   4b 服务端探针核对——probeServerReadback 另开一次性探针标签加载同一草稿编辑
+//      URL，水合时从服务端草稿重建，读到的文本/封面/标题是纯服务端真相。
+//      编辑标签全程零 reload——核对失败不再销毁草稿，这是相对旧设计的重要改善。
 const expected = [];
 for (const seg of parsed.segments) {
   if (seg.type !== "html") continue;
   for (const t of seg.texts) { const cl = t.t.replace(/​/g, "").trim(); if (cl) expected.push(cl); }
 }
+
+// ── 4a 客户端逐字核对（装稿质量早筛，失败即放弃整篇）──
+const textsClient = await evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify("texts")}, null)`);
+const actualClient = textsClient.map(b => (b.text || "").replace(/​/g, "").trim()).filter(Boolean);
 let missing = [], mismatched = [];
 for (const exp of expected) {
   const probe = exp.slice(0, 20);
-  const hit = actual.find(a => a.includes(probe) || probe.includes(a.slice(0, 20)));
+  const hit = actualClient.find(a => a.includes(probe) || probe.includes(a.slice(0, 20)));
   if (!hit) {
-    const hit2 = actual.find(a => a.includes(exp.slice(0, 10)));
+    const hit2 = actualClient.find(a => a.includes(exp.slice(0, 10)));
     if (!hit2) missing.push(exp.slice(0, 40));
     else if (!hit2.includes(exp.slice(0, 20))) mismatched.push({ exp: exp.slice(0, 40), got: hit2.slice(0, 40) });
   }
 }
 st = await exec(tabId, "state");
-// B-014：cover_ok 只认步骤 3.5 的服务端 reload 回读证据，绝不回退到前端 st.hasCover——
-// 那一行就是事故误报本体。带封面的稿子走到这里 serverReadback 必已成立（否则上面已 fail）。
-const verify = { expected: expected.length, actual: actual.length, missing: missing.length, mismatched: mismatched.length, title_ok: st.title === parsed.title, cover_ok: cover ? !!(serverReadback && serverReadback.ok && serverReadback.state && serverReadback.state.hasCover) : true, cover_evidence: cover ? "server_reload_readback" : "no_cover", observed_imgs: st.imgs, expected_inline: parsed.segments.filter(s => s.type === "image").length };
-step("verify", verify);
-if (missing.length || !verify.title_ok || !verify.cover_ok) {
-  fail("verify", `missing=${missing.length} mismatched=${mismatched.length} title_ok=${verify.title_ok} cover_ok=${verify.cover_ok}`, { draftUrl, sample_missing: missing.slice(0, 3) });
+const clientVerify = { expected: expected.length, actual: actualClient.length, missing: missing.length, mismatched: mismatched.length, title_ok: st.title === parsed.title };
+step("client_verify", clientVerify);
+if (missing.length || mismatched.length || !clientVerify.title_ok) {
+  fail("verify", `client_load_verify_failed: 装稿客户端早筛未过 missing=${missing.length} mismatched=${mismatched.length} title_ok=${clientVerify.title_ok}——客户端内容本身残缺，服务端核对无意义`, { draftUrl, sample_missing: missing.slice(0, 3) });
 }
+
+// ── 4b 服务端持久化探针核对（B-014 判据的服务端证据 + pub-02 非破坏性取证）──
+// 探针标签水合重建=纯服务端真相的前提：2026-12-15 sync probe 实验证实 X 文章
+// 编辑器无跨标签实时同步（证据 J:\Users\yangda01\Temp\pub02-sync-probe\evidence.md）。
+// reactivateFn 传按标签激活的通用版：探针激活的是探针标签自己，不是编辑标签。
+const serverReadback = await probeServerReadback({
+  draftUrl, evaluateFn: evaluate, execFn: exec,
+  reactivateFn: activateTab,
+  expectCover: !!cover,
+  expect: { texts: expected, title: parsed.title || null },
+  openTabFn: openTab, closeTabFn: closeTab,
+});
+step("server_probe_readback", { ok: serverReadback.ok, tries: serverReadback.tries });
+if (!serverReadback.ok) {
+  const rb = serverReadback.tries[serverReadback.tries.length - 1] || {};
+  fail("verify", `content_not_persisted_server_side: 服务端探针 ${serverReadback.tries.length} 轮水合回读草稿均未齐全（hydrated=${rb.hydrated} missing=${rb.missing} mismatched=${rb.mismatched} hasCover=${rb.hasCover} title_ok=${rb.title_ok}）——内容从未完整持久化到服务端。编辑标签草稿完好未动（本设计相对旧 reload 方案的核心改善：失败不再销毁草稿），可人工进编辑器续救`, { draftUrl, probe_tries: serverReadback.tries, sample_missing: serverReadback.sample_missing || [] });
+}
+log(`服务端持久化探针 ✓（${serverReadback.tries.length} 轮水合命中，编辑标签全程零 reload）`);
+st = serverReadback.state;
+// B-014：cover_ok 只认服务端探针回读证据，绝不回退到前端 st.hasCover——
+// 前端「移除照片」按钮那行本地态就是事故误报本体。带封面的稿子走到这里
+// serverReadback 必已成立（否则上面已 fail）。2026-12-15 机制更新：证据来源从
+// 「编辑标签 reload 回读」换成「探针标签水合回读」，cover_evidence 记为
+// server_probe_readback；文本/标题同样以探针服务端读数为准。
+const verify = { expected: expected.length, actual: actualClient.length, missing: 0, mismatched: 0, client_verify: clientVerify, server_probe_tries: serverReadback.tries.length, title_ok: st.title === parsed.title, cover_ok: cover ? !!(serverReadback.state && serverReadback.state.hasCover) : true, cover_evidence: cover ? "server_probe_readback" : "no_cover", observed_imgs: st.imgs, expected_inline: parsed.segments.filter(s => s.type === "image").length };
+step("verify", verify);
 
 // ═══ 步骤 5：点发布 + 确认 + oEmbed 核验 ═══
 // 装稿清理后编辑器仍在异步收尾，第一次点击常被吞：轮询式点（同窗口幂等），弹窗出现即停。
 // 实操证据驱动：probe 实例第一次点击落空、隔秒手工再点即出弹窗。壳层时机适配，非引擎改动。
+// 发布前必须重新激活编辑标签：探针核对期间探针标签抢占了前台激活，
+// 编辑标签失去焦点时发布按钮点击可能被吞。
+await reactivateTab();
 await sleep(1500);
 let dialogSeen = false, pubClicked = false;
 for (let round = 0; round < 4 && !dialogSeen; round++) {
