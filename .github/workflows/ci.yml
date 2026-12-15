@@ -9,10 +9,6 @@ name: CI
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
   CARGO_TERM_COLOR: always
 
@@ -51,7 +47,7 @@ jobs:
           - `x_source::tests::november_28_first_list_boundaries`: not run because the parsed file comes from `../yangmao-web/docs/operations/sources/x/raw/2026-11-28-list-2082851520417255750-morning-001117-1bffa1c0.json`, which is outside this repository and is not checked in.
           - `external_task_results::tests::github_stars_replays_real_start_append_and_completion_when_requested`: not run because it requires `YANGMAO_GITHUB_REPLAY_OUTPUT` plus handoff, backup, and site artifacts that are not checked in.
 
-          Both were passed explicitly to the test binary with `--skip`, so cargo reports the remaining tests and marks these excluded tests as `filtered out`. The full 138-test suite was run locally, where the external corpus exists.
+          Both were passed explicitly to the test binary with `--skip`, so cargo reports the remaining tests and marks these excluded tests as `filtered out`. The full suite can be run locally on a machine that has the external corpus; CI does not have it.
           '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
       - name: Build production server binary in debug profile
         run: cargo build --locked --bin yangmao-ops
