@@ -216,6 +216,7 @@ fn tasks_with_obs(
             task["relationship"] = case;
         }
     }
+    crate::writing_handoff::attach(c, &mut tasks)?;
     Ok(tasks)
 }
 
@@ -430,7 +431,7 @@ pub async fn apply(
     Ok(Json(apply_local(&mut *(connection(&app.db)?), &app.reader, &app.docs, &day, action)?))
 }
 
-fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &std::path::Path, day: &str, action: Action) -> ApiResult<Value> {
+pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &std::path::Path, day: &str, action: Action) -> ApiResult<Value> {
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;

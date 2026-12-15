@@ -59,6 +59,8 @@ mod topics;
 mod video_metrics;
 mod window;
 mod work_handoffs;
+mod writing_handoff;
+mod effect_metrics;
 mod x_edge;
 mod x_read_scan;
 mod x_source;
@@ -389,6 +391,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     morning_schedule::schema(&c)?;
     morning_x::schema(&c)?;
     work_handoffs::schema(&c)?;
+    writing_handoff::schema(&c)?;
     relationship::schema(&c)?;
     relationship_schedule::schema(&c)?;
     growth_policy::schema(&c)?;
@@ -580,6 +583,7 @@ fn drafts(c: &Connection, date: &str) -> Result<Vec<Value>> {
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -1465,6 +1469,10 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/x-post-metrics",get(x_post_metrics::read))
                 .route("/api/days/:date/morning-round",get(morning_round::native::route))
                 .route("/api/days/:date/role-work/:id",get(work_handoffs::read_one))
+                .route("/api/days/:date/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
+                .route("/api/writing-handoff/:id",get(writing_handoff::read_one))
+                .route("/api/effect-metrics",get(effect_metrics::read))
+                .route("/api/writing-handoff/replay",get(writing_handoff::replay))
                 .route("/api/days/:date/relationship-parity",get(relationship_parity::read))
                 .route("/api/days/:date/role-work/:id/browser",get(browser_work::read).post(browser_work::apply))
                 .route("/api/days/:date/role-work/:id/browser/draft",axum::routing::post(browser_work::draft))
