@@ -2173,12 +2173,25 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
     const editors=Array.from(document.querySelectorAll(
       '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
     )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
-    return editors.some(e=>String(e.value??e.textContent??"").replace(/[\\s\\u200b\\uFEFF]/g,""))?"has_draft":"clean";
+    if(editors.some(e=>String(e.value??e.textContent??"").replace(/[\s\u200b\uFEFF]/g,"")))return "has_draft";
+    const editorRoot=editors[0]?.closest('[role="dialog"],[data-testid="tweetEditor"],[data-testid="compose"]')||
+      editors[0]?.parentElement||editors[0];
+    const inEditor=e=>!e.closest('article,[data-testid="tweet"]')&&
+      Boolean(editorRoot)&&(editorRoot===e||typeof editorRoot?.contains==="function"&&editorRoot.contains(e));
+    const attachments=Array.from(document.querySelectorAll(
+      '[data-testid="attachments"],[data-testid="mediaPreview"],[data-testid="uploadProgress"],[data-testid="gifPreview"]'
+    )).filter(inEditor);
+    if(attachments.some(e=>e.matches('[data-testid="uploadProgress"],[data-testid="gifPreview"]')||
+       e.querySelector('img,video,canvas,[role="progressbar"]')))return "has_draft";
+    if(Array.from(document.querySelectorAll('input[type="file"]')).filter(inEditor)
+       .some(e=>Number(e.files?.length)>0))return "has_draft";
+    const active=editors.filter(e=>e.getClientRects?.().length>0&&!e.closest('[hidden],[aria-hidden="true"]'));
+    if(editors.length>1||active.length>1)return "uncertain";
+    return "clean";
   };
-  const stillMine=async(tab,checkDraft=true)=>{
+  const stillMine=async(tab)=>{
     if(!matches(tab))return false;
     if(tab.groupId>=0||scope.tab&&(scope.tab.pinned||scope.tab.groupId>=0))return false;
-    if(!checkDraft)return true;
     const [entry]=await runInjection(
       chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
         func:editorState,args:[url]}),"read_text");
@@ -2201,7 +2214,7 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
   };
   try{
     if(!await verify())return false;
-    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null),false))return false;
+    if(!await stillMine(await chrome.tabs.get(tabId).catch(()=>null)))return false;
     try{await chrome.tabs.remove(tabId);return true;}
     catch(error){
       // A transient removal failure proves nothing about operator takeover.
