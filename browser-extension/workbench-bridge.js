@@ -99,7 +99,15 @@
       }
       const r=await fetch("/api/browser-extension/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(msg.body)});
       const result=await r.json();
-      if(!r.ok)throw Error("refused: "+(result.error||"工作台请求未完成"));
+      if(!r.ok){
+        const reason=typeof result?.error==="string"&&result.error?result.error:"工作台请求未完成";
+        // 只有明确的业务校验拒绝允许上层判 not_submitted；5xx 可能是
+        // 写已提交但响应失败，必须保持不确定，由后台按 unknown 零点击收尾。
+        if(msg.body?.action==="intent"&&[403,409].includes(r.status)&&typeof result?.error==="string"&&result.error.trim())
+          throw Error("refused: "+reason.slice(0,180));
+        if(msg.body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);
+        throw Error("refused: "+reason);
+      }
       return result;
     })().then(ok=>respond({ok}),error=>respond({error:error.message}));
     return true;
