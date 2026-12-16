@@ -41,7 +41,7 @@ X 引用与文章链接回复仍是原短帖稿版，保存时使用 `layout: {c
 
 事项 377 起，设置里的默认浏览器和业务指定是工作台浏览器任务的唯一入口。每次配置保存都会同时冻结受管实例身份（实例、配置组、可执行路径、归属、配置版本）；普通开页与短帖派单把这份身份写入任务租约，领取、重试和恢复时逐项回读。配置或实例身份变化后，在途单按原租约停止，不会换浏览器、重新提交或借用个人 Edge；新任务按新配置派发。当前受管 Chrome 由 `scripts/workbench-chrome.ps1` 提供，其他浏览器只有登记过受管实例才可作为替代入口。读文件、数据库或冻结素材的岗位仍是纯 API 任务，不强绑浏览器；晨采/论坛旧脚本、独立 9371 发布器、固定 9368/9334 端口的素材与外部岗位自动化尚未迁入本入口，遇到这些任务须明确报阻，由站长统筹切换。
 
-调度正例入口：`morning schedule --x-extension-plan <计划文件>`。计划文件是 `{"lists":["名单编号",...]}`，登记时冻结受管 Chrome 实例，到点 `dispatch` 创建权威 X 名单单；已配对扩展用 `/api/x-list-intake` 的 `next`/`claim`/`finish` 办理，正式导入仍走原件消费链，影子表和 raw-shadow 不参与。调度方只调用 `schedule` 和读取回报；外部资料员不要直接构造 `claim`/`finish`，那两个动作必须由已配对扩展持原租约调用。未配对实例只能读到 `browser_blocked` 或因租约不符被拒，不能生成权威原件。
+调度正例入口：`morning start --x-extension-plan <计划文件>`。计划文件是 `{"lists":["名单编号",...]}`，登记时冻结受管 Chrome 实例，到点 `dispatch` 创建权威 X 名单单；已配对扩展用 `/api/x-list-intake` 的 `next`/`claim`/`finish` 办理，正式导入仍走原件消费链，影子表和 raw-shadow 不参与。调度方只调用 `schedule` 和读取回报；外部资料员不要直接构造 `claim`/`finish`，那两个动作必须由已配对扩展持原租约调用。未配对实例只能读到 `browser_blocked` 或因租约不符被拒，不能生成权威原件。
 仓内晨采调度已按浏览器步骤与纯 HTTP 步骤拆分：`morning_schedule` 在登记一次性计划时冻结浏览器快照，`dispatch` 在派单前复核同一引擎、实例、配置组和版本；变化即停止原计划，不借用旧 Edge 参数。X 名单正式入口是 `/api/x-list-intake`（旧计划/影子数据不直接转正）：`grant` 冻结实例，`next` 在受管 Chrome 可用时返回工作指令，`claim` 把同一快照写入权威采集单并在执行包回给扩展，`finish` 用同一快照复核后才落原件。旧 Edge 9368 计划、固定端口和影子车道都不作为替代入口。
 
 外部岗位可直接调用：设置页保存；`POST /api/x-list-intake` 的 `reserve/grant/next/claim/visibility/finish`；`POST /api/browser-routing/open` 只打开已登记业务页面；`POST /api/browser-extension/jobs` 的 `grant/claim/reconcile` 走短帖。输出分别是冻结实例快照、采集工作指令、不含平台写动作的原件回执。未覆盖：旧整班 `round-worker` 的 Firefox 参数、X 名单旧 Edge 9368 计划、独立 9371 长文发布器、外部定时任务与岗位技能；这些需要站长统筹切换，本仓已把能接的正式扩展路径接上，不能适配时报明确阻因。
