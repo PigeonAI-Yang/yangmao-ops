@@ -117,7 +117,7 @@ job380/post352 对照：同一状态 ID `2133118811200979417` 在 08:37 的 stat
 
 六班 `source_day=12-01` 均来自 `creator_list` 旧期次选择，cannot_map 与 source_day 本身是两件事。现有证据证明上游断点是“没有把交付标题映射到唯一 BV/UID”；现有两条测试只能证明错稿不得替代，不能证明采集已恢复。
 
-已向协调方请求两项最小只读观察：只读查看 12-16 evening/late 的 source_day/期次/BV/账号；只读查看 bilibili-metrics 车道窗口是否仍存在 park 单与首回调状态。不登录、不导航、不点击、不刷新。未拿到观察前不改 B站采集路径，也不宣称恢复。
+最小只读观察已回：12-16 两班 source_day 与 delivery.episode 均为 2026-12-01、creator_list、work_id 空、work_list NULL；当日 video_bili_targets 为 0 行，video_works 无 12-01 或 12-16 映射。112 领取后 lease_expired_result_unknown，113 领取后 callback_received/work_unconfirmed。Orca Computer 只读看到当前受管 Chrome 仅 X/关注等待页，未见到 B站车道、URL 或 park 状态；这不证明历史未开过。历史 11-27 的 UID/BV 不能替代这两班 expected account 或目标，领取也不能证明 park 成功。据此本轮不猜改 B站采集路径，也不宣称恢复。
 
 ### ④ 本次能恢复 / 尚未恢复 / 缺证据
 
@@ -125,4 +125,4 @@ job380/post352 对照：同一状态 ID `2133118811200979417` 在 08:37 的 stat
 
 尚未恢复：48 个历史 profile 失败不会被补跑或回填；20 个有编号历史单能否由新直读路径恢复，需在隔离回放中按当时可见证据逐单验证；28 个无编号单没有可恢复身份，不能编号。B站六班的 samples=0 不被两条测试修复；9368 退出与 8774 变慢仍无实证。
 
-缺证据：B站浏览器端是否收到 park 单和首回调、来源清单当时是否含可映射 BV，以及 377 的浏览器选择接口如何与 bilibili-metrics 车道对齐。拿到最小只读观察后再决定 B站实际修复点。
+缺证据：B站历史执行现场是否收到 park 单、首回调具体内容、来源清单为何未生成可映射 BV，以及 377 的浏览器选择接口如何与 bilibili-metrics 车道对齐。当前只能确认目标映射缺失与执行现场不可追；不能在无证据时补造 BV、账号或浏览器原因。
