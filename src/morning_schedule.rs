@@ -14,7 +14,24 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS morning_triggers(
       day TEXT PRIMARY KEY,mode TEXT NOT NULL,due TEXT NOT NULL,plan TEXT NOT NULL,plan_sha TEXT NOT NULL,grant_path TEXT,
       grant_sha TEXT,site TEXT NOT NULL,reader TEXT NOT NULL,limit_n INTEGER,state TEXT NOT NULL,
-      claimed_at TEXT,outcome TEXT);")?;
+      claimed_at TEXT,outcome TEXT,browser_engine TEXT,browser_instance_id TEXT,
+      browser_profile_id TEXT,browser_config_version INTEGER);")?;
+    migrate(c)?;
+    Ok(())
+}
+
+fn migrate(c: &Connection) -> Result<()> {
+    let mut cols = std::collections::BTreeSet::new();
+    let mut stmt = c.prepare("PRAGMA table_info(morning_triggers)")?;
+    for name in stmt.query_map([], |r| r.get::<_, String>(1))? { cols.insert(name?); }
+    for (name, ddl) in [
+        ("browser_engine", "ALTER TABLE morning_triggers ADD COLUMN browser_engine TEXT"),
+        ("browser_instance_id", "ALTER TABLE morning_triggers ADD COLUMN browser_instance_id TEXT"),
+        ("browser_profile_id", "ALTER TABLE morning_triggers ADD COLUMN browser_profile_id TEXT"),
+        ("browser_config_version", "ALTER TABLE morning_triggers ADD COLUMN browser_config_version INTEGER"),
+    ] {
+        if !cols.contains(name) { c.execute_batch(ddl)?; }
+    }
     Ok(())
 }
 
@@ -47,9 +64,13 @@ pub(crate) fn register(
     );
     let fixture = args.iter().any(|s| s == "--public-fixture");
     let observe = args.iter().any(|s| s == "--public-observe");
+    let x_extension = args.iter().any(|s| s == "--x-extension-plan");
     let round = crate::opt(args, "--round-plan");
     ensure!(
-        if round.is_some() {
+        if x_extension {
+            !fixture && !observe && round.is_none()
+                && crate::opt(args, "--public-plan").is_none()
+        } else if round.is_some() {
             !fixture
                 && !observe
                 && crate::opt(args, "--public-plan").is_none()
@@ -61,7 +82,8 @@ pub(crate) fn register(
         "此入口仅登记隔离的一次性回环任务或经授权的公开观察任务"
     );
     let plan = PathBuf::from(
-        round
+        crate::opt(args, "--x-extension-plan")
+            .or_else(|| round.as_deref())
             .or_else(|| crate::opt(args, "--public-plan"))
             .context("缺晨班计划")?,
     )
@@ -76,7 +98,9 @@ pub(crate) fn register(
         limit.is_none_or(|n| n > 0 && n <= 250),
         "读取上限须为 1–250"
     );
-    let mode = if round.is_some() {
+    let mode = if x_extension {
+        "x_intake_extension"
+    } else if round.is_some() {
         "first_pass_round"
     } else if fixture {
         "public_fixture"
@@ -84,6 +108,11 @@ pub(crate) fn register(
         "public_observation"
     };
     let mut c = crate::connection(db)?;
+    let browser = if mode == "public_observation" {
+        Value::Null
+    } else {
+        crate::browser_routing::browser_snapshot(&c, if mode == "first_pass_round" { "forum" } else { "x-intake" })?
+    };
     let old = view(&c, day)?;
     if !old.is_null() {
         return Ok(old);
@@ -91,7 +120,9 @@ pub(crate) fn register(
     let site = site.canonicalize()?;
     let reader = reader.canonicalize()?;
     let db = db.canonicalize()?;
-    if round.is_some() {
+    if x_extension {
+        crate::morning_round::x_lists::validate_plan(plan.to_str().context("X 名单计划路径无效")?)?;
+    } else if round.is_some() {
         crate::morning_round::input(plan.to_str().context("整班计划路径无效")?, day, &db, &site)?;
     } else {
         crate::morning_public::input(args, &site, &db, day, fixture)?;
@@ -103,10 +134,11 @@ pub(crate) fn register(
         crate::jobs::view(&tx, day)?.is_null(),
         "本业务日已有晨班记录；不能再排一次"
     );
-    tx.execute("INSERT OR IGNORE INTO morning_triggers(day,mode,due,plan,plan_sha,grant_path,grant_sha,site,reader,limit_n,state)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued')",
+    tx.execute("INSERT OR IGNORE INTO morning_triggers(day,mode,due,plan,plan_sha,grant_path,grant_sha,site,reader,limit_n,state,browser_engine,browser_instance_id,browser_profile_id,browser_config_version)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?12,?13,?14)",
         params![day,mode,time.to_rfc3339(),plan.to_str(),plan_sha,grant.as_deref().and_then(Path::to_str),
-            grant_sha,site.to_str(),reader.to_str(),limit])?;
+            grant_sha,site.to_str(),reader.to_str(),limit,
+            browser["engine"].as_str(),browser["instance_id"].as_str(),browser["profile_id"].as_str(),browser["config_version"].as_i64()])?;
     tx.commit()?;
     view(&c, day)
 }
@@ -122,16 +154,28 @@ struct Trigger {
     site: PathBuf,
     reader: PathBuf,
     limit: Option<usize>,
+    browser_engine: Option<String>,
+    browser_instance_id: Option<String>,
+    browser_profile_id: Option<String>,
+    browser_config_version: Option<i64>,
 }
+
+impl Trigger {
+    fn plan_lists(&self) -> Result<Vec<String>> {
+        crate::morning_round::x_lists::plan_lists(&self.plan)
+    }
+}
+
 fn trigger(c: &Connection) -> Result<Option<Trigger>> {
-    Ok(c.query_row("SELECT day,mode,due,plan,plan_sha,grant_path,grant_sha,site,reader,limit_n FROM morning_triggers
+    Ok(c.query_row("SELECT day,mode,due,plan,plan_sha,grant_path,grant_sha,site,reader,limit_n,browser_engine,browser_instance_id,browser_profile_id,browser_config_version FROM morning_triggers
         WHERE state='queued' AND julianday(due)<=julianday('now') ORDER BY due LIMIT 1",[],|r|Ok(Trigger{
         day:r.get(0)?,mode:r.get(1)?,due:r.get(2)?,plan:r.get::<_,String>(3)?.into(),plan_sha:r.get(4)?,
         grant:r.get::<_,Option<String>>(5)?.map(PathBuf::from),grant_sha:r.get(6)?,site:r.get::<_,String>(7)?.into(),
-        reader:r.get::<_,String>(8)?.into(),limit:r.get(9)?
+        reader:r.get::<_,String>(8)?.into(),limit:r.get(9)?,browser_engine:r.get(10)?,
+        browser_instance_id:r.get(11)?,browser_profile_id:r.get(12)?,browser_config_version:r.get(13)?
     })).optional()?)
 }
-fn dispatch(db: &Path, item: &Trigger) -> Result<Value> {
+fn dispatch(app: &std::sync::Arc<crate::App>, db: &Path, item: &Trigger) -> Result<Value> {
     let due = DateTime::parse_from_rfc3339(&item.due)?;
     ensure!(
         Utc::now() > due && Utc::now().signed_duration_since(due) < chrono::Duration::minutes(10),
@@ -142,6 +186,33 @@ fn dispatch(db: &Path, item: &Trigger) -> Result<Value> {
             && item.grant.as_deref().map(hash).transpose()? == item.grant_sha,
         "计划或授权在定时登记后发生变化"
     );
+    if item.mode != "public_observation" {
+        let lane = if item.mode == "first_pass_round" { "forum" } else { "x-intake" };
+        let c = crate::connection(db)?;
+        let current = crate::browser_routing::browser_snapshot(&c, lane)?;
+        ensure!(
+            current["engine"].as_str() == item.browser_engine.as_deref()
+                && current["instance_id"].as_str() == item.browser_instance_id.as_deref()
+                && current["profile_id"].as_str() == item.browser_profile_id.as_deref()
+                && current["config_version"].as_i64() == item.browser_config_version,
+            "浏览器配置或实例在定时登记后变化；原计划停止，未借用其他浏览器"
+        );
+    }
+    if item.mode == "x_intake_extension" {
+        let mut c = crate::connection(db)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let granted = crate::morning_round::x_lists::schedule_grant(
+            app,
+            &tx,
+            &item.day,
+            "workbench-schedule",
+            &item.plan_lists()?,
+            &item.due,
+        )?;
+        tx.commit()?;
+        return Ok(json!({"day":item.day,"mode":item.mode,"state":"dispatched",
+            "channel":"x-list-intake","granted":granted}));
+    }
     if item.mode == "first_pass_round" {
         let args = [
             "morning",
@@ -177,7 +248,7 @@ fn dispatch(db: &Path, item: &Trigger) -> Result<Value> {
     crate::jobs::run(&args, db, &item.site, &item.reader, &item.day)
 }
 
-fn tick(db: &Path) -> Result<()> {
+fn tick(app: &std::sync::Arc<crate::App>, db: &Path) -> Result<()> {
     let mut c = crate::connection(db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(item) = trigger(&tx)? else {
@@ -189,7 +260,7 @@ fn tick(db: &Path) -> Result<()> {
     )?;
     ensure!(n == 1, "一次性任务已由另一调度器领取");
     tx.commit()?;
-    let result = dispatch(db, &item);
+    let result = dispatch(app, db, &item);
     let (state, detail) = match result {
         Ok(v) if v["state"] == "starting" => ("dispatched", v.to_string()),
         Ok(v) => ("existing", v.to_string()),
@@ -200,6 +271,44 @@ fn tick(db: &Path) -> Result<()> {
         params![item.day, state, detail],
     )?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn memory() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        crate::browser_routing::schema(&c).unwrap();
+        schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
+        c
+    }
+
+    fn make_trigger(c: &Connection, mode: &str, due: String) -> Trigger {
+        let snap = crate::browser_routing::browser_snapshot(c, if mode == "first_pass_round" { "forum" } else { "x-intake" }).unwrap();
+        let plan = std::env::temp_dir().join("item377-plan.json");
+        std::fs::write(&plan, "{}").unwrap();
+        let plan_sha = hash(&plan).unwrap();
+        c.execute("INSERT INTO morning_triggers(day,mode,due,plan,plan_sha,site,reader,state,browser_engine,browser_instance_id,browser_profile_id,browser_config_version) VALUES('2026-12-16',?1,?2,?3,?8,'site','reader','queued',?4,?5,?6,?7)",
+            rusqlite::params![mode, due, plan.to_string_lossy(), snap["engine"].as_str(), snap["instance_id"].as_str(), snap["profile_id"].as_str(), snap["config_version"].as_i64(),plan_sha]).unwrap();
+        trigger(c).unwrap().unwrap()
+    }
+
+    #[test]
+    fn dispatch_rechecks_browser_snapshot_and_blocks_old_edge_plan() {
+        let c = memory();
+        let due = (Utc::now() - Duration::minutes(1)).to_rfc3339();
+        let item = make_trigger(&c, "x_intake_extension", due.clone());
+        assert_eq!(item.browser_engine.as_deref(), Some("chrome"));
+        c.execute("UPDATE desktop_browser_preferences SET engine='edge',updated_at=?1 WHERE scope='global'", [Utc::now().to_rfc3339()]).unwrap();
+        let err = dispatch(&crate::finish_entry_tests::test_app(), Path::new(":memory:"), &item).unwrap_err().to_string();
+        assert!(err.contains("浏览器配置或实例在定时登记后变化"), "{err}");
+    }
 }
 pub(crate) fn spawn(
     app: std::sync::Arc<crate::App>,
@@ -257,7 +366,7 @@ pub(crate) fn spawn(
                     if let Err(err)={crate::morning_round::x_shadow::tick(&app)}{ eprintln!("X 名单影子车道授单：{err:#}"); }
                 }
                 if morning {
-                    if let Err(err) = {tick(&db)} {
+                    if let Err(err) = {tick(&app,&db)} {
                         eprintln!("晨班时钟：{err:#}");
                     }
                 }

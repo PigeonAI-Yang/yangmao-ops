@@ -39,7 +39,14 @@ X 引用与文章链接回复仍是原短帖稿版，保存时使用 `layout: {c
 
 日常打开业务网页默认使用 Chrome，也可指定 Edge 或 Firefox。选择只影响 X、B 站、YouTube 和微信视频号的日常页面入口，不改原后台执行器、时钟或受管浏览器配置。发布岗领取任务、签收当版稿图后，从原单打开本版编辑器；长文若已有本单绑定草稿，进入该草稿。浏览器使用自身配置；程序不指定、建立或复制浏览器资料目录。点开回执只表示已向浏览器发出打开命令，页面和账号观察另记。
 
-接口：`GET /api/browser-routing/desktop` 读取全局默认、逐业务覆盖、本机已安装的浏览器和最近打开请求；`PUT` 同一路径保存 `{"scope":"global","engine":"chrome"}` 或 `{"scope":"x-short","engine":"edge"}`，传 `"engine":null` 删除该覆盖。业务开页可带 `engine` 作为本次选择，优先于业务设置与全局默认；所选浏览器找不到时不会自动换浏览器。已核对的短帖界面可通过原单的 `/browser/desktop-observations` 具名另存，不会绑定为某次打开请求的结果。
+事项 377 起，设置里的默认浏览器和业务指定是工作台浏览器任务的唯一入口。每次配置保存都会同时冻结受管实例身份（实例、配置组、可执行路径、归属、配置版本）；普通开页与短帖派单把这份身份写入任务租约，领取、重试和恢复时逐项回读。配置或实例身份变化后，在途单按原租约停止，不会换浏览器、重新提交或借用个人 Edge；新任务按新配置派发。当前受管 Chrome 由 `scripts/workbench-chrome.ps1` 提供，其他浏览器只有登记过受管实例才可作为替代入口。读文件、数据库或冻结素材的岗位仍是纯 API 任务，不强绑浏览器；晨采/论坛旧脚本、独立 9371 发布器、固定 9368/9334 端口的素材与外部岗位自动化尚未迁入本入口，遇到这些任务须明确报阻，由站长统筹切换。
+
+调度正例入口：`morning schedule --x-extension-plan <计划文件>`。计划文件是 `{"lists":["名单编号",...]}`，登记时冻结受管 Chrome 实例，到点 `dispatch` 创建权威 X 名单单；已配对扩展用 `/api/x-list-intake` 的 `next`/`claim`/`finish` 办理，正式导入仍走原件消费链，影子表和 raw-shadow 不参与。调度方只调用 `schedule` 和读取回报；外部资料员不要直接构造 `claim`/`finish`，那两个动作必须由已配对扩展持原租约调用。未配对实例只能读到 `browser_blocked` 或因租约不符被拒，不能生成权威原件。
+仓内晨采调度已按浏览器步骤与纯 HTTP 步骤拆分：`morning_schedule` 在登记一次性计划时冻结浏览器快照，`dispatch` 在派单前复核同一引擎、实例、配置组和版本；变化即停止原计划，不借用旧 Edge 参数。X 名单正式入口是 `/api/x-list-intake`（旧计划/影子数据不直接转正）：`grant` 冻结实例，`next` 在受管 Chrome 可用时返回工作指令，`claim` 把同一快照写入权威采集单并在执行包回给扩展，`finish` 用同一快照复核后才落原件。旧 Edge 9368 计划、固定端口和影子车道都不作为替代入口。
+
+外部岗位可直接调用：设置页保存；`POST /api/x-list-intake` 的 `reserve/grant/next/claim/visibility/finish`；`POST /api/browser-routing/open` 只打开已登记业务页面；`POST /api/browser-extension/jobs` 的 `grant/claim/reconcile` 走短帖。输出分别是冻结实例快照、采集工作指令、不含平台写动作的原件回执。未覆盖：旧整班 `round-worker` 的 Firefox 参数、X 名单旧 Edge 9368 计划、独立 9371 长文发布器、外部定时任务与岗位技能；这些需要站长统筹切换，本仓已把能接的正式扩展路径接上，不能适配时报明确阻因。
+
+接口：`GET /api/browser-routing/desktop` 读取全局默认、逐业务覆盖、本机已安装浏览器、受管实例身份和最近打开请求；`PUT` 同一路径保存 `{"scope":"global","engine":"chrome"}` 或 `{"scope":"x-short","engine":"edge"}`，传 `"engine":null` 删除该覆盖。业务开页不再接受本次 `engine` 覆盖，只走设置解析出的受管实例；所选浏览器找不到或身份不匹配时停止，不会自动换浏览器。已核对的短帖界面可通过原单的 `/browser/desktop-observations` 具名另存，不会绑定为某次打开请求的结果。
 
 X 短帖须由已签收本版的负责人登记明确放行与北京目标时刻。发布岗在 Firefox 核对本版内容，临按 X 的原生「排期」之前先在工作台点「开始确认排期」。工作台先把本次尝试写入库；若之前已点过 X、网页关闭或结果不明，只去平台排期列表和原帖对账。核到同稿同时刻后登记平台排期；发布后另登记公开原帖。工作台会绑定帖号与原稿版，同一帖号不能登记到另一稿版。上传已有的原帖回读 JSON，账号、链接、正文及实发时间一致，才会进时间线。有图稿若只有正文与发布时间证据，标「配图待核」。日常入口不会触发旧 #6/#7。
 
@@ -278,4 +285,3 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 4. Windows 安装包的构建内核位于 `desktop-packaging/`，编排层位于 `packaging-runner/`，统一从私有主仓 `PigeonAI-Yang/yangmao-ops` 读取构建输入和发行资产；旧仓 `yangmao-workbench` 仅保留为历史安装版兼容地址。安装包体系与服务版本各自演进，具体发版须按发布授权执行。
 
 当前版本：**v0.2.1**（2026-12-16）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
-

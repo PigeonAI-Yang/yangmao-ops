@@ -127,7 +127,8 @@ fn ordered_session_ids(positions:&[Value],proof:&Value)->Vec<Option<String>> {
 pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS browser_extension_jobs(
       id INTEGER PRIMARY KEY,day TEXT NOT NULL,task INTEGER NOT NULL,actor TEXT NOT NULL,rev INTEGER NOT NULL,
-      purpose TEXT NOT NULL,engine TEXT NOT NULL,package TEXT NOT NULL,state TEXT NOT NULL,
+      purpose TEXT NOT NULL,engine TEXT NOT NULL,instance_id TEXT,profile_id TEXT,
+      config_version INTEGER,package TEXT NOT NULL,state TEXT NOT NULL,
       granted_at TEXT NOT NULL,deadline TEXT NOT NULL,claimed_at TEXT,intent_at TEXT,lease TEXT,receipt TEXT,
       UNIQUE(day,task,rev,purpose));
       CREATE TABLE IF NOT EXISTS browser_extension_regrants(
@@ -602,14 +603,19 @@ fn resume_target(c:&Connection,id:i64)->ApiResult<Value>{
 // 原业务页的原子放行与 /browser-extension 的 grant 走同一个入队核心。
 pub(crate) fn enqueue_publish(tx:&Connection,day:&str,task:i64,actor:&str,p:&Value,engine:&str,
     purpose:&str,due:DateTime<Utc>,until:DateTime<Utc>,at:&str)->ApiResult<Value>{
+    let snap=browser_routing::browser_snapshot(tx,"x-short").map_err(|e|no(&e.to_string()))?;
+    if snap["engine"]!=engine{return Err(no("派单时浏览器配置已变化；请重新确认本版放行"));}
+    let instance_id=snap["instance_id"].as_str().unwrap_or_default().to_owned();
+    let profile_id=snap["profile_id"].as_str().unwrap_or_default().to_owned();
+    let config_version=snap["config_version"].as_i64().unwrap_or_default();
     let existing:Option<(i64,String,Option<String>)>=tx.query_row("SELECT id,state,intent_at FROM browser_extension_jobs
         WHERE day=?1 AND task=?2 AND rev=?3 AND purpose=?4",
         params![day,task,p["revision"].as_i64(),purpose],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db)?;
     match existing{
         None=>{
-            tx.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at)
-              VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9,?10)",
-              params![day,task,actor,p["revision"].as_i64(),purpose,engine,p.to_string(),at,until.to_rfc3339(),due.to_rfc3339()]).map_err(db)?;
+            tx.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,instance_id,profile_id,config_version,package,state,granted_at,deadline,due_at)
+              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11,?12)",
+              params![day,task,actor,p["revision"].as_i64(),purpose,engine,instance_id,profile_id,config_version,p.to_string(),at,until.to_rfc3339(),due.to_rfc3339()]).map_err(db)?;
             Ok(json!({"job_id":tx.last_insert_rowid(),"rescheduled":false}))
         },
         Some((id,state,intent)) if state=="not_submitted" && (intent.is_none() ||
@@ -652,14 +658,19 @@ pub(crate) fn enqueue_publish(tx:&Connection,day:&str,task:i64,actor:&str,p:&Val
 // receipt IS NULL,重排后的单浏览器没开时永远不会过窗结算。
 fn regrant_reschedule(tx:&Connection,id:i64,actor:&str,p:&Value,engine:&str,
     due:DateTime<Utc>,until:DateTime<Utc>,at:&str)->ApiResult<Value>{
+    let snap=browser_routing::browser_snapshot(tx,"x-short").map_err(|e|no(&e.to_string()))?;
+    if snap["engine"]!=engine{return Err(no("重排时浏览器配置已变化；请按新配置重新放行"));}
     let prior=tx.query_row("SELECT deadline,state,receipt FROM browser_extension_jobs WHERE id=?1",
         [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(db)?;
     tx.execute("INSERT INTO browser_extension_regrants(job,actor,granted_at,prior_deadline,deadline,prior_state,prior_receipt)
         VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![id,actor,at,prior.0,until.to_rfc3339(),prior.1,prior.2]).map_err(db)?;
     tx.execute("UPDATE browser_extension_jobs SET state='queued',granted_at=?2,deadline=?3,due_at=?4,
-        package=?5,engine=?6,actor=?7,claimed_at=NULL,lease=NULL,receipt=NULL,intent_at=NULL WHERE id=?1",
-        params![id,at,until.to_rfc3339(),due.to_rfc3339(),p.to_string(),engine,actor]).map_err(db)?;
+        package=?5,engine=?6,instance_id=?7,profile_id=?8,config_version=?9,actor=?10,
+        claimed_at=NULL,lease=NULL,receipt=NULL,intent_at=NULL WHERE id=?1",
+        params![id,at,until.to_rfc3339(),due.to_rfc3339(),p.to_string(),engine,
+            snap["instance_id"].as_str().unwrap_or_default(),snap["profile_id"].as_str().unwrap_or_default(),
+            snap["config_version"].as_i64().unwrap_or_default(),actor]).map_err(db)?;
     tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(?1,'reschedule','',?2,?3)",
         params![id,at,json!({"actor":actor,"due_at":due.to_rfc3339(),"deadline":until.to_rfc3339()}).to_string()]).map_err(db)?;
     Ok(json!({"job_id":id,"rescheduled":true}))
@@ -859,7 +870,8 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
             if consumed!=1{return Err(no("本版没有有效放行；请先在工作台对本版授权排期"))}
         }
-        let engine=browser_routing::effective_desktop(&tx,"x-short")?.0;
+        let snap=browser_routing::browser_snapshot(&tx,"x-short").map_err(|e|no(&e.to_string()))?;
+        let engine=snap["engine"].as_str().unwrap_or_default().to_owned();
         if engine!="chrome" && engine!="edge"{return Err(no("当前扩展仅接 Chrome / Edge；没有切换浏览器"))}
         enqueue_publish(&tx,day,task,&actor,&p,&engine,purpose,due,until,&at)?;
         summary(&tx,None)?
@@ -883,14 +895,15 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             recover_claim(&tx,id,engine,ticket.as_deref().ok_or_else(||no("缺本次领取凭据"))?,&at)?
         }else{None};
         if recovering&&prior.is_none(){return Err(no("无可恢复的本次领取"))}
-        let row=tx.query_row("SELECT id,package,purpose,day,task,actor,deadline FROM browser_extension_jobs
+        let row=tx.query_row("SELECT id,package,purpose,day,task,actor,deadline,instance_id,profile_id,config_version FROM browser_extension_jobs
             WHERE ((?5=0 AND state='queued' AND claimed_at IS NULL AND lease IS NULL)
               OR (?5=1 AND state='preparing')) AND engine=?1 AND id=?2 AND intent_at IS NULL
             AND receipt IS NULL AND julianday(deadline)>julianday(?3)
             AND (due_at IS NULL OR julianday(due_at)<=julianday(?3))
             AND (?4=0 OR purpose<>'publish')",params![engine,id,at,article_first,recovering],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
-                r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).optional().map_err(db)?;
-        if let Some((id,package,purpose,day,task,actor,deadline))=row{
+                r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,
+                r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,i64>(9)?))).optional().map_err(db)?;
+        if let Some((id,package,purpose,day,task,actor,deadline,job_instance,job_profile,job_version))=row{
             let p:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
             let hold=browser_work::held_for(&tx,ACCOUNT,"x-short")?;
             // 能力门在 claim 再守一次:即使 next 已经挑过,人工点办或
@@ -898,8 +911,12 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             // 有序多图在领取前被能力拦下时单原样保持 queued——它不是
             // 「不能办理」的终态,只是这个客户端办不了。
             let shape_blocked=media_shape(&p)==MediaShape::OrderedV2&&v["ordered_media"].as_bool()!=Some(true);
+            let current=browser_routing::browser_snapshot(&tx,"x-short")?;
             let blocked=hold.is_some() || !active_role(&tx,&day,task,&actor)?
-                || browser_routing::effective_desktop(&tx,"x-short")?.0!=engine
+                || current["engine"]!=engine
+                || current["instance_id"]!=job_instance
+                || current["profile_id"]!=job_profile
+                || current["config_version"]!=job_version
                 || current_short_fingerprint(&tx,&day,task,&actor).as_ref()!=Some(&p["fingerprint"]);
             if recovering && (shape_blocked||blocked){return Err(no("领取恢复条件已变化"))}
             if !shape_blocked&&blocked{
@@ -929,7 +946,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 // 发后核验策略随单下发:执行端按服务端记录的策略裁决,
                 // 弱核验落账可指回服务端策略行而非客户端自报。
                 let mut job=json!({"id":id,"lease":lease,"purpose":purpose,"browser":browser_params("compose"),"package":p,"reuse_tab":reuse,
-                    "deadline":deadline});
+                    "deadline":deadline,"instance_id":job_instance,"profile_id":job_profile,"config_version":job_version});
                 if let Some(policy)=effective_weak_policy(&tx,id)?{job["postverify_weak_policy"]=json!(policy);}
                 json!({"job":job})
             }
@@ -1574,9 +1591,15 @@ mod tests {
     fn stop_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         super::schema(&db).unwrap();
+        crate::browser_routing::schema(&db).unwrap();
         crate::browser_work::schema(&db).unwrap();
         // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，夹具只需列存在。
         db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        db.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+        db.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-global-chrome','managed-global-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
+        db.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-global-chrome','managed-global-chrome-profile',?1)", [&at]).unwrap();
         db
     }
 
@@ -1612,8 +1635,8 @@ mod tests {
     }
 
     fn access_stop_job(db: &Connection, receipt: &str) {
-        db.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,receipt,due_at)
-            VALUES('2026-12-14',4874,'tester',3,'publish','chrome','{\"revision\":3}','access_stop','2026-12-14T02:24:40+00:00','2026-12-14T06:20:00+00:00',?1,'2026-12-14T05:20:00+00:00')",
+        db.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,instance_id,profile_id,config_version,package,state,granted_at,deadline,receipt,due_at)
+            VALUES('2026-12-14',4874,'tester',3,'publish','chrome','managed-global-chrome','managed-global-chrome-profile',1,'{\"revision\":3}','access_stop','2026-12-14T02:24:40+00:00','2026-12-14T06:20:00+00:00',?1,'2026-12-14T05:20:00+00:00')",
             rusqlite::params![receipt]).unwrap();
     }
 

@@ -111,8 +111,101 @@ pub(crate) fn discover() -> Value {
         let path = find_engine(engine);
         json!({"engine":engine,"installed":path.is_some(),"executable":path,
             "managed_adapter":if engine=="firefox"{Some("webdriver_bidi")}else{None},
-            "can_launch_managed":engine=="firefox"&&path.is_some()})
+            "can_launch_managed":path.is_some()})
     }))
+}
+
+fn managed_instance(engine: &str, instance: Option<&str>, profile: Option<&str>) -> Option<Value> {
+    let exe = find_engine(engine)?;
+    Some(json!({
+        "instance_id":instance.unwrap_or(engine),
+        "profile_id":profile.unwrap_or(engine),
+        "executable":exe,
+        "managed_by":"yangmao-ops"
+    }))
+}
+
+fn desktop_identity(c: &Connection, scope: &str) -> Result<Option<Value>> {
+    Ok(c.query_row(
+        "SELECT instance_id,profile_id,executable,managed_by FROM desktop_browser_identities WHERE scope=?1",
+        [scope],
+        |r| Ok(json!({"instance_id":r.get::<_,String>(0)?,"profile_id":r.get::<_,String>(1)?,
+            "executable":r.get::<_,String>(2)?,"managed_by":r.get::<_,String>(3)?})),
+    ).optional()?)
+}
+
+fn effective_identity(c: &Connection, lane: &str, engine: &str) -> Result<Value> {
+    for scope in [lane, "global"] {
+        if let Some(row) = desktop_identity(c, scope)? {
+            ensure!(row["managed_by"] == "yangmao-ops", "选定实例不是受管浏览器；没有借用个人浏览器");
+            return Ok(row);
+        }
+    }
+    managed_instance(engine, None, None).context("选定的受管浏览器实例不可用")
+}
+
+fn config_version(c: &Connection, lane: &str, engine: &str) -> Result<i64> {
+    let lane_at: Option<String> = c.query_row(
+        "SELECT updated_at FROM desktop_browser_preferences WHERE scope=?1",
+        [lane], |r| r.get(0)).optional()?;
+    let global_at: Option<String> = c.query_row(
+        "SELECT updated_at FROM desktop_browser_preferences WHERE scope='global'",
+        [], |r| r.get(0)).optional()?;
+    let at = lane_at.as_ref().or(global_at.as_ref()).cloned().unwrap_or_default();
+    let scope = if lane_at.is_some() { lane } else { "global" };
+    Ok(c.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM desktop_browser_config_versions WHERE scope=?1 AND engine=?2 AND updated_at=?3",
+        params![scope, engine, at], |r| r.get(0))?)
+}
+
+pub(crate) fn browser_snapshot(c: &Connection, lane: &str) -> Result<Value> {
+    let (engine, available) = effective_desktop(c, lane)?;
+    let identity = effective_identity(c, lane, &engine)?;
+    ensure!(available && identity["executable"] == find_engine(&engine).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        "选定的受管浏览器实例不可用；没有改用其他浏览器");
+    Ok(json!({
+        "engine":engine,
+        "instance_id":identity["instance_id"],
+        "profile_id":identity["profile_id"],
+        "executable":identity["executable"],
+        "managed_by":identity["managed_by"],
+        "config_version":config_version(c, lane, &engine)?
+    }))
+}
+
+pub(crate) fn frozen_lease(c: &Connection, task: Option<i64>, lane: &str, target: &str) -> Result<(i64, Value)> {
+    let snap = browser_snapshot(c, lane)?;
+    let at = Utc::now().to_rfc3339();
+    let engine = snap["engine"].as_str().context("浏览器快照缺引擎")?.to_owned();
+    let instance_id = snap["instance_id"].as_str().context("浏览器快照缺实例")?.to_owned();
+    let profile_id = snap["profile_id"].as_str().context("浏览器快照缺 profile")?.to_owned();
+    let version = snap["config_version"].as_i64().context("浏览器快照缺配置版本")?;
+    c.execute(
+        "INSERT INTO desktop_browser_leases(task,lane,scope,engine,instance_id,profile_id,target,state,config_version,requested_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'frozen',?8,?9)",
+        params![task, lane, lane, engine, instance_id, profile_id, target, version, at]).map_err(anyhow::Error::from)?;
+    Ok((c.last_insert_rowid(), snap))
+}
+
+pub(crate) fn resume_lease(c: &Connection, lease: i64, lane: &str, target: &str) -> Result<Value> {
+    let chosen: Option<(String, String, String, String, String, i64, String)> = c.query_row(
+        "SELECT engine,instance_id,profile_id,target,state,config_version,scope FROM desktop_browser_leases WHERE id=?1",
+        [lease], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).optional()?;
+    let Some((engine, instance_id, profile_id, saved_target, state, version, scope)) = chosen else {
+        anyhow::bail!("浏览器租约不存在");
+    };
+    ensure!(saved_target == target && state == "frozen" && scope == lane, "浏览器租约与本次动作不匹配");
+    let snap = browser_snapshot(c, lane)?;
+    ensure!(snap["engine"] == engine && snap["instance_id"] == instance_id
+        && snap["profile_id"] == profile_id && snap["config_version"] == version,
+        "浏览器配置或实例已变化；原租约停止，未重复提交");
+    Ok(json!({"engine":engine,"instance_id":instance_id,"profile_id":profile_id,"config_version":version}))
+}
+
+pub(crate) fn close_lease(c: &Connection, lease: i64, state: &str) -> Result<()> {
+    c.execute("UPDATE desktop_browser_leases SET state=?2,finished_at=?3 WHERE id=?1 AND state='frozen'",
+        params![lease, state, Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
+    Ok(())
 }
 
 pub(crate) fn schema(c: &Connection) -> Result<()> {
@@ -125,14 +218,65 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
           lane TEXT PRIMARY KEY, selected_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS desktop_browser_preferences(
           scope TEXT PRIMARY KEY, engine TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS desktop_browser_identities(
+          scope TEXT PRIMARY KEY, instance_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+          executable TEXT NOT NULL, managed_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS desktop_browser_config_versions(
+          version INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, engine TEXT NOT NULL,
+          instance_id TEXT NOT NULL, profile_id TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS desktop_browser_leases(
+          id INTEGER PRIMARY KEY, task INTEGER, lane TEXT NOT NULL, scope TEXT NOT NULL,
+          engine TEXT NOT NULL, instance_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+          target TEXT NOT NULL, state TEXT NOT NULL, config_version INTEGER NOT NULL,
+          requested_at TEXT NOT NULL, finished_at TEXT);
         CREATE TABLE IF NOT EXISTS desktop_browser_open_requests(
           id INTEGER PRIMARY KEY,task INTEGER,lane TEXT NOT NULL,engine TEXT NOT NULL,
-          target TEXT NOT NULL,requested_at TEXT NOT NULL,state TEXT NOT NULL,finished_at TEXT);
+          target TEXT NOT NULL,requested_at TEXT NOT NULL,state TEXT NOT NULL,finished_at TEXT,
+          instance_id TEXT,profile_id TEXT,config_version INTEGER);
         CREATE TABLE IF NOT EXISTS desktop_browser_observations(
           task INTEGER NOT NULL,day TEXT NOT NULL,digest TEXT NOT NULL,reported_by TEXT NOT NULL,
           observer TEXT NOT NULL,observed_at TEXT NOT NULL,recorded_at TEXT NOT NULL,body TEXT NOT NULL,
           PRIMARY KEY(task,digest));",
     )?;
+    migrate_desktop_tables(c)?;
+    Ok(())
+}
+
+fn migrate_desktop_tables(c: &Connection) -> Result<()> {
+    fn columns(c: &Connection, table: &str) -> Result<Vec<String>> {
+        let sql = format!("PRAGMA table_info({table})");
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+    let exists = |table: &str| -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table], |r| r.get::<_, bool>(0))?)
+    };
+    if !exists("browser_extension_jobs")? && !exists("desktop_browser_open_requests")? {
+        return Ok(());
+    }
+    if exists("browser_extension_jobs")? {
+        let jobs = columns(c, "browser_extension_jobs")?;
+        for (name, ddl) in [
+            ("instance_id", "ALTER TABLE browser_extension_jobs ADD COLUMN instance_id TEXT"),
+            ("profile_id", "ALTER TABLE browser_extension_jobs ADD COLUMN profile_id TEXT"),
+            ("config_version", "ALTER TABLE browser_extension_jobs ADD COLUMN config_version INTEGER"),
+        ] {
+            if !jobs.iter().any(|v| v == name) { c.execute_batch(ddl)?; }
+        }
+    }
+    if exists("desktop_browser_open_requests")? {
+        let opens = columns(c, "desktop_browser_open_requests")?;
+        for (name, ddl) in [
+            ("instance_id", "ALTER TABLE desktop_browser_open_requests ADD COLUMN instance_id TEXT"),
+            ("profile_id", "ALTER TABLE desktop_browser_open_requests ADD COLUMN profile_id TEXT"),
+            ("config_version", "ALTER TABLE desktop_browser_open_requests ADD COLUMN config_version INTEGER"),
+        ] {
+            if !opens.iter().any(|v| v == name) { c.execute_batch(ddl)?; }
+        }
+    }
     Ok(())
 }
 
@@ -164,17 +308,34 @@ pub(crate) fn effective_desktop(c:&Connection,lane:&str)->Result<(String,bool)>{
     Ok((engine,available))
 }
 pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&str,chosen:Option<&str>)->ApiResult<Value>{
-    let engine=chosen.map(str::to_owned).unwrap_or(effective_desktop(c,lane)?.0);
+    #[cfg(test)]
+    LAUNCHES.with(|v| v.borrow_mut().clear());
+    if let Some(chosen)=chosen{
+        let configured=effective_desktop(c,lane)?.0;
+        if chosen!=configured{return Err(invalid(StatusCode::CONFLICT,"本次浏览器覆盖已停用；请使用设置中的选定浏览器"));}
+    }
+    let snap=browser_snapshot(c,lane).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))?;
+    let engine=snap["engine"].as_str().unwrap_or_default().to_owned();
     if !desktop_engine(&engine){return Err(invalid(StatusCode::BAD_REQUEST,"请选择 Chrome、Edge 或 Firefox"));}
-    let exe=find_engine(&engine).ok_or_else(||invalid(StatusCode::CONFLICT,&format!("未找到选定的 {engine}；没有改用其他浏览器")))?;
+    let exe=PathBuf::from(snap["executable"].as_str().unwrap_or_default());
+    if !exe.is_file(){return Err(invalid(StatusCode::CONFLICT,"选定的受管浏览器实例不可用；没有改用其他浏览器"));}
+    #[cfg(test)]
+    LAUNCHES.with(|v| v.borrow_mut().push(json!({
+        "engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],
+        "config_version":snap["config_version"],"target":url
+    })));
     let at=Utc::now().to_rfc3339();
-    c.execute("INSERT INTO desktop_browser_open_requests(task,lane,engine,target,requested_at,state)
-        VALUES(?1,?2,?3,?4,?5,'dispatching')",params![task,lane,engine,url,at]).map_err(anyhow::Error::from)?;
+    let (lease,_)=frozen_lease(c,task,lane,url).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))?;
+    c.execute("INSERT INTO desktop_browser_open_requests(task,lane,engine,target,requested_at,state,instance_id,profile_id,config_version)
+        VALUES(?1,?2,?3,?4,?5,'dispatching',?6,?7,?8)",params![task,lane,engine,url,at,
+        snap["instance_id"].as_str().unwrap_or_default(),snap["profile_id"].as_str().unwrap_or_default(),
+        snap["config_version"].as_i64().unwrap_or_default()]).map_err(anyhow::Error::from)?;
     let id=c.last_insert_rowid();
     let mut command=std::process::Command::new(exe);
     if engine=="firefox"{command.arg("-new-tab");}
     let spawned=command.arg(url).spawn();
     let state=if spawned.is_ok(){"open_requested"}else{"launch_failed"};
+    if spawned.is_err(){let _=close_lease(c,lease,"failed");}
     c.execute("UPDATE desktop_browser_open_requests SET state=?2,finished_at=?3 WHERE id=?1",
         params![id,state,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
     match spawned{
@@ -182,7 +343,8 @@ pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&
         Err(e)=>return Err(invalid(StatusCode::CONFLICT,&format!("{engine} 未收到打开请求（回执 #{id}）：{e}"))),
     }
     Ok(json!({"id":id,"state":state,"engine":engine,"browser":format!("regular_{engine}"),
-        "lane":lane,"task":task,"requested_at":at,"page_verified":false,"account_verified":false}))
+        "lane":lane,"task":task,"requested_at":at,"page_verified":false,"account_verified":false,
+        "lease":lease,"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}))
 }
 
 fn manual_targets(lane:&str)->Vec<(&'static str,&'static str)>{
@@ -544,7 +706,7 @@ pub(crate) async fn update(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PageOpen {lane:String,target:String,engine:Option<String>}
+pub(crate) struct PageOpen {lane:String,target:String}
 
 pub(crate) async fn open_business(State(app):State<Arc<App>>,h:HeaderMap,Json(input):Json<PageOpen>)->ApiResult<Json<Value>>{
     same_host(&app,&h)?;
@@ -565,7 +727,7 @@ pub(crate) async fn open_business(State(app):State<Arc<App>>,h:HeaderMap,Json(in
             return Err(invalid(StatusCode::CONFLICT,"本业务有访问停点，请先按原记录核实恢复"));
         }
     }
-    Ok(Json(request_desktop_tab(&c,None,&input.lane,url,input.engine.as_deref())?))
+    Ok(Json(request_desktop_tab(&c,None,&input.lane,url,None)?))
 }
 
 fn desktop_lane(lane:&str)->bool{
@@ -576,15 +738,18 @@ fn desktop_settings(c:&Connection)->Result<Value>{
     let mut q=c.prepare("SELECT scope,engine FROM desktop_browser_preferences WHERE scope<>'global' ORDER BY scope")?;
     let overrides=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
         .collect::<rusqlite::Result<BTreeMap<_,_>>>()?;
-    let mut q=c.prepare("SELECT id,task,lane,engine,requested_at,state FROM desktop_browser_open_requests
+    let mut q=c.prepare("SELECT id,task,lane,engine,requested_at,state,instance_id,profile_id,config_version FROM desktop_browser_open_requests
         ORDER BY id DESC LIMIT 20")?;
     let opens=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,Option<i64>>(1)?,
         "lane":r.get::<_,String>(2)?,"engine":r.get::<_,String>(3)?,"requested_at":r.get::<_,String>(4)?,
-        "state":r.get::<_,String>(5)?,"page_verified":false,"account_verified":false})))?
+        "state":r.get::<_,String>(5)?,"page_verified":false,"account_verified":false,
+        "instance_id":r.get::<_,Option<String>>(6)?,"profile_id":r.get::<_,Option<String>>(7)?,
+        "config_version":r.get::<_,Option<i64>>(8)?})))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"default":preference(c,"global")?.unwrap_or_else(||"chrome".into()),
         "overrides":overrides,"available":(["chrome","edge","firefox"].map(|engine|
             json!({"engine":engine,"installed":find_engine(engine).is_some()}))),
+        "managed_identity":desktop_identity(c,"global")?.unwrap_or_else(||managed_instance("chrome",None,None).unwrap_or_default()),
         "recent_open_requests":opens}))
 }
 
@@ -592,24 +757,175 @@ fn desktop_settings(c:&Connection)->Result<Value>{
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesktopPreference {scope:String,engine:Option<String>}
 
+#[cfg(test)]
+thread_local! {
+    static LAUNCHES: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    fn launch_log() -> Vec<Value> {
+        LAUNCHES.with(|v| v.borrow().clone())
+    }
+
+    #[test]
+    fn launch_probe_records_exact_instance_and_call_count() {
+        let c = db();
+        set(&c, "global", "chrome");
+        request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        LAUNCHES.with(|v| v.borrow_mut().clear());
+        request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        let log = launch_log();
+        assert_eq!(log.len(), 1);
+        assert!(log.iter().all(|v| v["engine"] == "chrome"
+            && v["instance_id"] == "managed-global-chrome"
+            && v["profile_id"] == "managed-global-chrome-profile"));
+        assert_eq!(log[0]["config_version"], super::config_version(&c, "x-short", "chrome").unwrap());
+    }
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        c
+    }
+
+    fn set_instance(c: &Connection, scope: &str, engine: &str, managed: &str, executable: String) {
+        let at = Utc::now().to_rfc3339();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope) DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at", params![scope, engine, at]).unwrap();
+        let instance = format!("{scope}-{engine}-{managed}");
+        let profile = format!("{instance}-profile");
+        c.execute("INSERT INTO desktop_browser_identities VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope) DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at", params![scope, instance, profile, executable, managed, at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES(?1,?2,?3,?4,?5)", params![scope, engine, instance, profile, at]).unwrap();
+    }
+    fn set(c: &Connection, scope: &str, engine: &str) {
+        let at = Utc::now().to_rfc3339();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope) DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at", params![scope, engine, at]).unwrap();
+        let instance = format!("managed-{scope}-{engine}");
+        let profile = format!("{instance}-profile");
+        let executable = find_engine(engine).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{engine}-path"));
+        c.execute("INSERT INTO desktop_browser_identities VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope) DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at", params![scope, instance, profile, executable, "yangmao-ops", at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES(?1,?2,?3,?4,?5)", params![scope, engine, instance, profile, at]).unwrap();
+    }
+
+    #[test]
+    fn lease_survives_config_change_and_rejects_wrong_instance() {
+        let c = db();
+        set(&c, "global", "chrome");
+        let (lease, snap) = frozen_lease(&c, Some(1), "x-short", "https://x.com/compose/post").unwrap();
+        assert_eq!(snap["engine"], "chrome");
+        assert_eq!(snap["instance_id"], "managed-global-chrome");
+        resume_lease(&c, lease, "x-short", "https://x.com/compose/post").unwrap();
+        set(&c, "global", "edge");
+        assert!(resume_lease(&c, lease, "x-short", "https://x.com/compose/post").is_err());
+        c.execute("UPDATE desktop_browser_identities SET managed_by='personal-edge' WHERE scope='global'", []).unwrap();
+        assert!(browser_snapshot(&c, "x-short").is_err());
+    }
+
+    #[test]
+    fn scoped_override_wins_until_cleared() {
+        let c = db();
+        set(&c, "global", "chrome");
+        set(&c, "x-short", "chrome");
+        let snap = browser_snapshot(&c, "x-short").unwrap();
+        assert_eq!(snap["instance_id"], "managed-x-short-chrome");
+        c.execute("DELETE FROM desktop_browser_preferences WHERE scope='x-short'", []).unwrap();
+        c.execute("DELETE FROM desktop_browser_identities WHERE scope='x-short'", []).unwrap();
+        let snap = browser_snapshot(&c, "x-short").unwrap();
+        assert_eq!(snap["instance_id"], "managed-global-chrome");
+    }
+
+    #[test]
+    fn five_single_condition_scenarios_record_actual_launch_or_block() {
+        let chrome = find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "chrome-path".into());
+        let edge = find_engine("edge").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "edge-path".into());
+
+        let c = db();
+        set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
+        request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        let log = launch_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["instance_id"], "global-chrome-yangmao-ops");
+
+        let c = db();
+        set_instance(&c, "global", "edge", "personal", edge);
+        assert!(request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).is_err());
+        assert_eq!(launch_log().len(), 0);
+
+        let c = db();
+        set_instance(&c, "global", "chrome", "wrong", chrome.clone());
+        assert!(request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).is_err());
+        assert_eq!(launch_log().len(), 0);
+
+        let c = db();
+        set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
+        let (lease, _) = frozen_lease(&c, Some(7), "x-short", "x-draft").unwrap();
+        set_instance(&c, "global", "edge", "yangmao-ops", "edge-path".into());
+        assert!(resume_lease(&c, lease, "x-short", "x-draft").is_err());
+
+        let c = db();
+        set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
+        let (lease, _) = frozen_lease(&c, Some(8), "x-short", "x-draft-2").unwrap();
+        request_desktop_tab(&c, None, "x-short", "x-draft-2", None).unwrap();
+        set_instance(&c, "global", "edge", "yangmao-ops", "edge-path".into());
+        assert!(resume_lease(&c, lease, "x-short", "x-draft-2").is_err());
+        assert_eq!(launch_log().len(), 1);
+        assert_eq!(launch_log()[0]["instance_id"], "global-chrome-yangmao-ops");
+    }
+    #[test]
+    fn legacy_tables_migrate_without_inventing_identity() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE browser_extension_jobs(id INTEGER PRIMARY KEY,day TEXT,task INTEGER,actor TEXT,rev INTEGER,purpose TEXT,engine TEXT,package TEXT,state TEXT,granted_at TEXT,deadline TEXT,claimed_at TEXT,intent_at TEXT,lease TEXT,receipt TEXT,due_at TEXT);
+             CREATE TABLE desktop_browser_open_requests(id INTEGER PRIMARY KEY,task INTEGER,lane TEXT,engine TEXT,target TEXT,requested_at TEXT,state TEXT,finished_at TEXT);",
+        ).unwrap();
+        c.execute("INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline) VALUES(1,'2026-12-16',1,'writer',1,'publish','chrome','{}','queued','now','later')", []).unwrap();
+        schema(&c).unwrap();
+        let row: (Option<String>, Option<String>, Option<i64>) = c.query_row(
+            "SELECT instance_id,profile_id,config_version FROM browser_extension_jobs WHERE id=1", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, (None, None, None));
+    }
+}
+
 pub(crate) async fn desktop(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
     same_host(&app,&h)?;
     Ok(Json(desktop_settings(&*(connection(&app.db)?))?))
 }
 pub(crate) async fn set_desktop(State(app):State<Arc<App>>,h:HeaderMap,Json(input):Json<DesktopPreference>)->ApiResult<Json<Value>>{
     same_host(&app,&h)?;
-    let c=connection(&app.db)?;
+    let mut c=connection(&app.db)?;
     if input.scope!="global"&&!desktop_lane(&input.scope){
         return Err(invalid(StatusCode::NOT_FOUND,"未知业务"));
     }
+    let _guard=app.observed_firefox.try_lock()
+        .map_err(|_|invalid(StatusCode::CONFLICT,"有浏览器动作正在处理，请稍后再切换"))?;
+    let in_flight_ext:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM desktop_browser_leases WHERE state='frozen')",[],|r|r.get(0))
+        .map_err(anyhow::Error::from)?;
+    if in_flight_ext{return Err(invalid(StatusCode::CONFLICT,"有浏览器任务在途，请先收尾再切换"));}
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
     if let Some(engine)=input.engine{
         if !desktop_engine(&engine){return Err(invalid(StatusCode::BAD_REQUEST,"请选择 Chrome、Edge 或 Firefox"));}
         if find_engine(&engine).is_none(){return Err(invalid(StatusCode::CONFLICT,"指定浏览器未安装，未修改原选择"));}
-        c.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope)
+        let scope=if input.scope=="global"{"global"}else{input.scope.as_str()};
+        let instance_id=format!("managed-{scope}-{engine}");
+        let profile_id=format!("{instance_id}-profile");
+        let executable=find_engine(&engine).and_then(|p|p.to_str().map(str::to_owned)).unwrap_or_default();
+        tx.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope)
             DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at",
             params![input.scope,engine,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
+        tx.execute("INSERT INTO desktop_browser_identities VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope)
+            DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,
+                executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at",
+            params![scope,instance_id,profile_id,executable,"yangmao-ops",Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
+        tx.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at)
+            VALUES(?1,?2,?3,?4,?5)",params![scope,engine,instance_id,profile_id,Utc::now().to_rfc3339()])
+            .map_err(anyhow::Error::from)?;
     } else {
-        c.execute("DELETE FROM desktop_browser_preferences WHERE scope=?1",[input.scope]).map_err(anyhow::Error::from)?;
+        tx.execute("DELETE FROM desktop_browser_preferences WHERE scope=?1",[&input.scope]).map_err(anyhow::Error::from)?;
+        tx.execute("DELETE FROM desktop_browser_identities WHERE scope=?1",[&input.scope]).map_err(anyhow::Error::from)?;
     }
+    tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(desktop_settings(&c)?))
 }

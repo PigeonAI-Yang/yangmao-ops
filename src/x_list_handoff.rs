@@ -71,6 +71,15 @@ pub(crate) fn intake_schema(c:&Connection)->anyhow::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS x_list_intake_reservations(
       day TEXT NOT NULL,list_id TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,recorded_at TEXT NOT NULL,
       PRIMARY KEY(day,list_id))")?;
+    let mut cols=std::collections::BTreeSet::new();
+    { let mut pragma=c.prepare("PRAGMA table_info(x_list_intake_jobs)")?;
+      for name in pragma.query_map([],|r|r.get::<_,String>(1))?{cols.insert(name?);} }
+    for (name,ddl) in [
+        ("browser_engine","ALTER TABLE x_list_intake_jobs ADD COLUMN browser_engine TEXT"),
+        ("browser_instance_id","ALTER TABLE x_list_intake_jobs ADD COLUMN browser_instance_id TEXT"),
+        ("browser_profile_id","ALTER TABLE x_list_intake_jobs ADD COLUMN browser_profile_id TEXT"),
+        ("browser_config_version","ALTER TABLE x_list_intake_jobs ADD COLUMN browser_config_version INTEGER"),
+    ]{ if !cols.contains(name){c.execute_batch(ddl)?;} }
     Ok(())
 }
 
@@ -85,6 +94,54 @@ fn handed_over_lists(v:&Value)->ApiResult<BTreeSet<String>>{
     }
     if selected.is_empty(){return Err(no("交出清单为空"));}
     Ok(selected)
+}
+
+pub(crate) fn validate_plan(path:&str)->anyhow::Result<()>{
+    let _=plan_lists(std::path::Path::new(path))?;
+    Ok(())
+}
+
+pub(crate) fn plan_lists(path:&std::path::Path)->anyhow::Result<Vec<String>>{
+    let raw=fs::read(path)?;
+    let v:Value=serde_json::from_slice(&raw)?;
+    let lists=handed_over_lists(&v).map_err(|e|anyhow::anyhow!(e.1))?;
+    Ok(lists.into_iter().collect())
+}
+
+pub(crate) fn schedule_grant(
+    app:&App,
+    c:&Connection,
+    day:&str,
+    actor:&str,
+    lists:&[String],
+    at:&str,
+) -> anyhow::Result<Value> {
+    let end=format!("{day}T07:30:00+08:00");
+    let end_dt=chrono::DateTime::parse_from_rfc3339(&end)?.with_timezone(&chrono::Utc);
+    let deadline_dt=end_dt+chrono::Duration::hours(24);
+    let mut granted=Vec::new();
+    for list in QUEUE.iter().filter(|s|s.1=="x"){
+        if !lists.iter().any(|v|v==list.0){continue}
+        let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM x_list_intake_jobs WHERE day=?1 AND list_id=?2)",
+            rusqlite::params![day,list.0],|r|r.get(0))?;
+        if exists{continue}
+        let (proven,receipt)=intake_ledger(c,app,day,list.0)?;
+        if proven.as_deref()==Some(end.as_str()){continue}
+        let start=proven.clone().unwrap_or_else(||{
+            chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").ok()
+                .and_then(|d|d.checked_sub_signed(chrono::Duration::days(7)))
+                .map(|d|format!("{d}T07:30:00+08:00")).unwrap_or_else(||end.clone())
+        });
+        let packet=intake_packet(day,list,&start,&end,receipt.as_deref());
+        let deadline=deadline_dt.to_rfc3339();
+        let due=if chrono::DateTime::parse_from_rfc3339(at)?>end_dt{at.to_owned()}else{end_dt.to_rfc3339()};
+        c.execute("INSERT OR IGNORE INTO x_list_intake_jobs(day,list_id,actor,package,state,granted_at,due_at,deadline,handover)
+            VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
+            rusqlite::params![day,list.0,actor,packet.to_string(),at,due,deadline,
+                json!({"specified_by":actor,"at":at,"source":"morning_schedule"}).to_string()])?;
+        granted.push(json!({"list_id":list.0,"due_at":due}));
+    }
+    Ok(json!({"granted":granted}))
 }
 
 fn beijing()->chrono::FixedOffset{chrono::FixedOffset::east_opt(28800).unwrap()}
@@ -390,6 +447,9 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
+    let browser_snapshot=if matches!(action_field,"next"|"claim"|"finish") {
+        Some(crate::browser_routing::browser_snapshot(&tx,"x-intake").map_err(|e|no(&e.to_string()))?)
+    } else { None };
     // 先结算届满在办单：任何后续串行判定看到的世界都必须已经释放掉
     // 休眠或断线留下的死单。结算只依赖服务端时钟，不依赖浏览器在线。
     settle_expired(&tx,&at)?;
@@ -580,6 +640,8 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 json!({"job":null,"channel_enabled":true,"lane_hold":hold})
             }else if recent_delivery(&tx,&at)?{
                 json!({"job":null})
+            }else if browser_snapshot.as_ref().is_some_and(|s|s["engine"]!="chrome"||s["managed_by"]!="yangmao-ops") {
+                json!({"job":null,"browser_blocked":"选定的受管 Chrome 不可用；未借用其他浏览器"})
             }else{
                 // 服务端串行节奏,三个条件缺一不可:没有其他在办单(任何业务日,
                 // 漏采回补也是正式在办;届满死单已在事务开头结算为 undelivered,
@@ -598,6 +660,19 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
         },
         "claim"=>{
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+            if let Some(snap)=browser_snapshot.as_ref(){
+                let stored:Option<(Option<String>,Option<String>,Option<i64>)>=tx.query_row(
+                    "SELECT browser_engine,browser_instance_id,browser_config_version FROM x_list_intake_jobs WHERE id=?1",
+                    [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(anyhow::Error::from)?;
+                match stored {
+                    Some((None,None,None))=>{
+                        tx.execute("UPDATE x_list_intake_jobs SET browser_engine=?2,browser_instance_id=?3,browser_profile_id=?4,browser_config_version=?5 WHERE id=?1",
+                            params![id,snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()]).map_err(anyhow::Error::from)?;
+                    }
+                    Some((Some(engine),Some(instance),Some(version))) if engine==snap["engine"] && instance==snap["instance_id"] && version==snap["config_version"] =>{}
+                    _=>return Err(no("浏览器实例或配置已变化；原采集单停止领取，未重复采集")),
+                }
+            }
             // 领取时必须与派发同事务重守全部条件：车道开关、到点、交回间隔。
             // next 答出的只是"那一刻可办"，扩展拿到再 claim 之间世界可以变——
             // 暂停车道、时钟跨过间隔边界、另一单抢先领取——少了这里的复核,
@@ -625,7 +700,9 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 "SELECT package,due_at,deadline FROM x_list_intake_jobs WHERE id=?1",
                 [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|anyhow::Error::from(e))?;
             let packet:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
-            json!({"job":{"id":id,"lease":lease,"packet":packet,"due_at":due_at,"deadline":deadline}})
+            let snap=browser_snapshot.ok_or_else(||no("未解析到受管浏览器实例"))?;
+            json!({"job":{"id":id,"lease":lease,"packet":packet,"due_at":due_at,"deadline":deadline,
+                "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}}})
         },
         "visibility"=>{
             let id=v["id"].as_i64().ok_or_else(||no("缺采集单编号"))?;
@@ -654,6 +731,16 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",rusqlite::params![id,lease],
                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|anyhow::Error::from(e))?;
             let Some((day,list_id,state,package,visibility_wait))=row else{return Err(no("采集单或租约不符"))};
+            if let Some(snap)=browser_snapshot.as_ref(){
+                let stored:Option<(Option<String>,Option<String>,Option<i64>)>=tx.query_row(
+                    "SELECT browser_engine,browser_instance_id,browser_config_version FROM x_list_intake_jobs WHERE id=?1",
+                    [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(anyhow::Error::from)?;
+                match stored {
+                    Some((None,None,None))=>return Err(no("原采集单没有冻结浏览器实例，不能按新实例交回")),
+                    Some((Some(engine),Some(instance),Some(version))) if engine==snap["engine"] && instance==snap["instance_id"] && version==snap["config_version"] =>{}
+                    _=>return Err(no("浏览器实例或配置已变化；本次交回不落账，未重复采集")),
+                }
+            }
             let visibility_wait=visibility_wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
             if state=="received"{
                 // 幂等重交：原件已落账的同一结果直接回回执，不重复写文件。
