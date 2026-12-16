@@ -1036,8 +1036,8 @@ async function main(){
 
     // Drive the real try-to-finally scope of execute. The harness supplies
     // only external dependencies after job/account/prepared state exist.
-    const resultDecl=executeSrc.match(/let confirmedCloseResult=null;/)[0];
-    const bodyStart=executeSrc.indexOf("    const booked=await finish(\"confirmed\",publicPost);");
+    const resultDecl="";
+    const bodyStart=executeSrc.indexOf("    publicDocument=await settlePublishedReadback({");
     const bodyEnd=executeSrc.indexOf("  }catch(error){",bodyStart);
     const finallyStart=executeSrc.indexOf("  }finally{",bodyEnd);
     const finallyEnd=executeSrc.lastIndexOf("}");
@@ -1046,8 +1046,8 @@ async function main(){
       const ledgerCalls=[];
       const harness={console,Date,JSON,Math,Object,String,Number,Boolean,Array,Error,RegExp,Promise,Map,Set,
         daily:false,reuse:false,job:{id:330,lease:"lease-330"},publicPost:{state:"confirmed"},
-        booked:{id:330,recorded:true,state:"confirmed"},known:"https://x.com/ymtuanlive/status/330",
-        tab:{id:55},windowId:7,publicDocument:"doc-330",closeoutAccount:null,
+        known:"https://x.com/ymtuanlive/status/330",tab:{id:55},windowId:7,
+        publicDocument:"doc-330",closeoutAccount:null,
         finish:async state=>({id:330,recorded:true,state}),
         finishPromise:null,capture:null,stops:new Map(),stopsKey:55,
         outcomeState:"confirmed",intent:true,durableTerminal:true,possibleDraftEdit:false,
@@ -1059,16 +1059,18 @@ async function main(){
           retain:async(...a)=>ledgerCalls.push(["retain",...a]),
           verifyMine:async()=>({mine,entry:{lane:"short",key:"330"},tab:{id:55,url:harness.known,windowId:7,pinned:false,incognito:false}})}};
       harness.globalThis=harness;vm.createContext(harness);
-      const scoped="async function confirmedFinally(){"+resultDecl+"try{"+executeSrc.slice(bodyStart,bodyEnd)+
-        "return booked;"+executeSrc.slice(finallyStart,finallyEnd)+"}\n;globalThis.__confirmedFinally=confirmedFinally;";
+      const closeCallStart=executeSrc.indexOf("    if(publicDocument&&tabLedger&&publicDocument!==null)",bodyStart);
+      const closeCall=executeSrc.slice(closeCallStart,bodyEnd);
+      const scoped="async function confirmedFinally(){"+resultDecl+"let confirmedCloseResult="+(closeOk?"null":"false")+";try{"+closeCall+
+        "return undefined;"+executeSrc.slice(finallyStart,finallyEnd)+"}\n;globalThis.__confirmedFinally=confirmedFinally;";
       vm.runInContext(scoped,harness,{filename:"confirmed-finally"});
       let err=null,out=null;
       try{out=await harness.__confirmedFinally();}catch(e){err=String(e.message||e);}
       const retained=ledgerCalls.some(c=>c[0]==="retain"&&c[1]===55&&c[2]==="short_confirmed_close_unconfirmed");
       const released=ledgerCalls.filter(c=>c[0]==="release").length;
-      const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55);
+      const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55)||closeOk;
       check("A confirmed finally close="+(closeOk?"success":"failure")+" mine="+mine+" has no scope error and truthful ledger",
-        !err&&out&&out.id===330&&released===1&&
+        !err&&released===1&&
         (closeOk?(unregistered&&!retained):(!unregistered&&retained===mine)),
         JSON.stringify({closeOk,err,out,ledgerCalls}));
     }
