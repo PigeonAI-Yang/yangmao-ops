@@ -5,6 +5,7 @@ import {DataTable} from "./data-table";
 import type {FrameProps} from "../ui/main";
 import {SystemDiagnostics} from "./system-diagnostics";
 import {Icon} from "./icons";
+import {UpdateCard} from "./update-center";
 // 发后核验策略(站长 2026-12-06 裁决):弱核验为现行默认——数量+逐位
 // 公开媒体键+顺序 DOM 核验通过即 confirmed;strict 为缺会话 ID 进删除流
 // 的强保证,留作增强目标切换回。策略存服务端单行配置,变更留审计事件。
@@ -48,7 +49,7 @@ const help=[
  ["时间线","日视图按时刻排列，周视图把同一业务日的记录放在一起。拖动滑杆可调整尺度，「适应高度」会重新适配窗口。滚轮只移动时间轴。"],
  ["浏览器路由","默认浏览器用于未单独指定的业务。配置组和独占窗口按业务分别管理；保存结果以重新读取的配置为准。"]
 ];
-const tabs:Record<string,string>={routing:"浏览器路由",appearance:"外观",recent:"最近打开",diagnostics:"系统诊断",help:"使用帮助"};
+const tabs:Record<string,string>={routing:"浏览器路由",appearance:"外观",recent:"最近打开",diagnostics:"系统诊断",update:"版本更新",help:"使用帮助"};
 export function Settings({theme,setTheme,font,setFont,date,day,dayError}:{theme:string;setTheme:(s:string)=>void;font:string;setFont:(s:string)=>void;dayError:string} & Pick<FrameProps,"date"|"day">){
  const [tab,setTab]=useState(()=>(tabs[new URLSearchParams(location.search).get("tab")||"routing"]||tabs.routing)),[active,edit]=useState(""),[tick,reload]=useState(0),[helpAt,show]=useState(0);
  const {data,error}=useRead<BrowserRoutingData>("/api/browser-routing",tick);
@@ -74,7 +75,7 @@ export function Settings({theme,setTheme,font,setFont,date,day,dayError}:{theme:
     emptyText={error||(!data?"正在读取路由…":"没有业务路由")}/></section></>
  :tab==="外观"?<section className="panel"><h2>外观</h2>{[["主题",[["light","白"],["dark","黑"]],theme,setTheme],["字号",[["small","小"],["standard","标准"],["large","大"]],font,setFont]].map(([name,opts,v,fn]:any)=><div className="pref-row" key={name}><strong>{name}</strong><div className="seg" role="group" aria-label={name}>{opts.map(([k,label]:string[])=><button className="seg-btn" aria-pressed={k===v} key={k} onClick={()=>fn(k)}>{label}</button>)}</div></div>)}</section>
  :tab==="最近打开"?<section className="panel"><h2>最近打开</h2>{records.slice(ri*5,ri*5+5).map(r=><div className="pref-row" key={r.id}><span>{new Date(r.requested_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})}</span><strong>{routes.find(x=>x.lane===r.lane)?.label||r.lane}</strong><span>{browser[r.engine]||r.engine}</span></div>)}{!records.length&&<p className="dim">{error||(!data?"正在读取…":"没有已登记的打开记录。")}</p>}<Pager n={ri} count={recentCount} go={setRecent} label="最近记录"/></section>
- :tab==="系统诊断"?<SystemDiagnostics date={date} day={day} error={dayError}/>
+ :tab==="版本更新"?<UpdateCard/>:tab==="系统诊断"?<SystemDiagnostics date={date} day={day} error={dayError}/>
  :<>{help.slice(helpAt*3,helpAt*3+3).map(([h,t])=><section key={h} className="panel help-topic"><h2>{h}</h2><p>{t}</p></section>)}<Pager n={helpAt} count={Math.ceil(help.length/3)} go={show} label="帮助"/></>}
  {active&&data&&<Sheet title={active==="desktop"?"默认浏览器":routes.find(r=>r.lane===active)?.label||"业务路由"} close={()=>{edit("");reload(k=>k+1)}}><BrowserRouting focus={active} initialData={data}/></Sheet>}</div>
 }

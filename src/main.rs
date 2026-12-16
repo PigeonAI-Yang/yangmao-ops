@@ -42,6 +42,11 @@ mod morning_w1;
 mod w1_opening;
 mod w1_control;
 mod workbench_host;
+mod installed;
+mod installed_version;
+mod plugin_host;
+mod rollback;
+mod update;
 mod video_x;
 mod video_creator;
 mod video_delivery_lookup;
@@ -66,7 +71,7 @@ mod x_edge;
 mod x_read_scan;
 mod x_source;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::Bytes,
     extract::{Path as Route, Request, State},
@@ -88,7 +93,7 @@ use std::{
 };
 
 #[derive(Clone)]
-struct App {
+pub(crate) struct App {
     db: PathBuf,
     assets: PathBuf,
     docs: PathBuf,
@@ -113,6 +118,12 @@ struct App {
     observed_firefox: Arc<std::sync::Mutex<std::collections::HashMap<i64, firefox_observer::Observer>>>,
     shared_metrics: Arc<std::sync::Mutex<std::collections::HashMap<String, firefox_observer::SharedMetricsObserver>>>,
     observation_clock: Option<chrono::DateTime<chrono::Utc>>,
+    plugin_root: PathBuf,
+    plugin_runtime: plugin_host::Runtime,
+    isolated_api: bool,
+    installed: Option<installed::Bundle>,
+    reader_bundle: Option<installed::Bundle>,
+    updater: Option<Arc<update::Updater>>,
 }
 
 impl App {
@@ -617,6 +628,21 @@ impl From<anyhow::Error> for ApiError {
                 "本地记录读取或写入失败".to_owned(),
             )
         }
+    }
+}
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        anyhow::Error::from(e).into()
+    }
+}
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        anyhow::Error::from(e).into()
+    }
+}
+impl From<std::io::Error> for ApiError {
+    fn from(e: std::io::Error) -> Self {
+        anyhow::Error::from(e).into()
     }
 }
 impl From<ApiError> for anyhow::Error {
@@ -1237,6 +1263,9 @@ fn cli_api(port: u16, verb: &str, path: &str, body: &str) -> Result<Value> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "apply-installed-update") {
+        return update::apply(&args);
+    }
     let (db, site, reader) = settings(&args);
     let port = opt(&args, "--port").unwrap_or("8774").parse::<u16>()?;
     let date = opt(&args, "--date").unwrap_or("");
@@ -1328,11 +1357,36 @@ async fn main() -> Result<()> {
             morning_x::execute(&db,&args,date)?
         },
         Some("serve") => {
-            let (db,site,reader,assets)=serve_paths(&args)?;
+            let installed = args
+                .iter()
+                .any(|arg| arg == "--installed")
+                .then(|| installed::Bundle::from_args(&args))
+                .transpose()?;
+            let (db, site, reader, assets, installed_lease) = if let Some(bundle) = &installed {
+                let (db, lease) = bundle.prepare_database()?;
+                (
+                    db,
+                    bundle.root.join("site"),
+                    bundle
+                        .root
+                        .join("plugins")
+                        .join(plugin_host::READER)
+                        .join(&bundle.release.reader_version),
+                    bundle.root.join("assets"),
+                    Some(lease),
+                )
+            } else {
+                let (db, site, reader, assets) = serve_paths(&args)?;
+                (db, site, reader, assets, None)
+            };
             // 机器级单例锁（站长 12-12 亲令）：拿到 mutex 之前不做任何初始化——
             // hold_daily 文件锁曾被 zombie 3612 实例绕过（双实例同握生产库半天），
             // 命名互斥体是内核对象句柄，进程死亡即释放，无文件锁的语义缺口。
-            let _singleton=serve_singleton::acquire(&db)?;
+            let _singleton = if installed.is_none() {
+                Some(serve_singleton::acquire(&db)?)
+            } else {
+                None
+            };
             let daily=args.iter().any(|arg|arg=="--daily") || daily_database(&db);
             let observation_clock=opt(&args,"--observation-clock")
                 .map(|raw|chrono::DateTime::parse_from_rfc3339(raw)
@@ -1340,6 +1394,7 @@ async fn main() -> Result<()> {
                     .with_context(||format!("无效的观测时刻：{raw}")))
                 .transpose()?;
             let fixed_observation=observation_clock.is_some();
+            let isolated = args.iter().any(|arg| arg == "--isolated-api");
             if fixed_observation {
                 if daily || daily_database(&db) {
                     bail!("固定观测时钟仅用于独立隔离副本，不能用于日常实例");
@@ -1360,7 +1415,7 @@ async fn main() -> Result<()> {
             if daily && args.iter().any(|arg|arg=="--morning-clock" || arg=="--simulation-clock") {
                 bail!("日常实例只读排期，不能启动晨班时钟或模拟时钟");
             }
-            if !fixed_observation { connection(&db)?; }
+            if !fixed_observation && installed.is_none() { connection(&db)?; }
             if !fixed_observation && args.iter().any(|arg|arg=="--simulation-clock") {
                 let clock_db=db.clone();
                 std::thread::Builder::new().name("simulation-clock".into()).spawn(move || {crate::pool::enter_write_role();loop {
@@ -1408,13 +1463,68 @@ async fn main() -> Result<()> {
             if video_clock && (!task_clock || firefox_observer.is_none() || args.iter().any(|arg|arg=="--video-replay-clock")) {
                 bail!("后台归集需要同一工作台任务时钟和受管 Firefox，不能与归档试跑同时启用");
             }
+            let plugin_root = if installed.is_some() {
+                plugin_host::contained(db.parent().context("工作台数据库缺少数据目录")?, &db.parent().unwrap().join("plugin-programs"), true)?
+            } else if let Some(path) = env::var_os("YANGMAO_PLUGIN_ROOT") {
+                let path = PathBuf::from(path);
+                ensure!(path.is_absolute(), "YANGMAO_PLUGIN_ROOT 必须是绝对发行目录");
+                path.canonicalize().context("YANGMAO_PLUGIN_ROOT 不是现有目录")?
+            } else if let Some(root) = opt(&args, "--app-root") {
+                Path::new(root).canonicalize()?.join("plugins")
+            } else {
+                db.parent().context("工作台数据库缺少数据目录")?.join("plugin-programs")
+            };
+            let plugin_root = plugin_root.canonicalize().unwrap_or(plugin_root);
+            let plugin_data = db.parent().context("工作台数据库缺少数据目录")?.join("plugins");
+            let actual_data = plugin_data.canonicalize().unwrap_or_else(|_| plugin_data.clone());
+            if plugin_root.starts_with(&actual_data) || actual_data.starts_with(&plugin_root)
+                || plugin_root.starts_with(&plugin_data) || plugin_data.starts_with(&plugin_root) {
+                bail!("插件发行目录与插件数据目录必须分开");
+            }
+            let connection_for_schema = connection(&db)?;
+            plugin_host::schema(&connection_for_schema)?;
+            drop(connection_for_schema);
+            let reader_bundle = installed
+                .as_ref()
+                .map(rollback::reader_bundle)
+                .transpose()?
+                .flatten();
+            let updater = installed.as_ref().map(|bundle| {
+                Arc::new(update::Updater::new(
+                    bundle.clone(),
+                    env::var_os("YANGMAO_INSTALLED_SHELL").is_some_and(|v| v == "1"),
+                ))
+            });
+            let installed_listener = if installed.is_some() {
+                Some(tokio::net::TcpListener::bind(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port)).await?)
+            } else {
+                None
+            };
+            let port = installed_listener
+                .as_ref()
+                .map(|listener| listener.local_addr().map(|a| a.port()))
+                .transpose()?
+                .unwrap_or(port);
             let app=Arc::new(App { db, assets,docs:site.join("docs/operations"),reader,port,daily,host_control:host_control.clone(),
                 task_clock, video_clock, video_bili_chrome, video_x_live, video_creator_live, growth_observer, relationship_legacy_baseline,
                 x_dispatch_fixture,x_short_live, w1,w1_busy:Arc::default(),forum_w2_native,round_source_busy:Arc::default(),
-                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default(),observation_clock });
+                firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default(),observation_clock,
+                plugin_root, plugin_runtime: Default::default(), isolated_api: isolated,
+                installed, reader_bundle, updater });
+            plugin_host::register_bundled(&app)?;
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
                 .route("/api/workbench-host",get(workbench_host::read))
                 .route("/api/workbench-host/chrome-watchdog",get(workbench_host::browser_watchdog).put(workbench_host::set_browser_watchdog))
+                .route("/api/plugins",get(plugin_host::list).post(plugin_host::install))
+                .route("/api/plugins/health",get(plugin_host::health))
+                .route("/api/plugins/audit",get(plugin_host::audit_log))
+                .route("/api/plugins/yangmao.report.snapshot-coverage/report",get(plugin_host::snapshot_report::read).post(plugin_host::snapshot_report::save))
+                .route("/api/install/config",get(plugin_host::config).put(plugin_host::set_config))
+                .route("/api/install/local-plugin",axum::routing::post(plugin_host::install_local)
+                    .layer(axum::extract::DefaultBodyLimit::max(16*1024)))
+                .route("/api/install/preflight",get(plugin_host::preflight))
+                .merge(update::routes())
+                .route("/api/plugins/:id/:action",axum::routing::post(plugin_host::action))
                 .route("/api/days",get(dates)).route("/api/days/:date",get(api_day))
                 .route("/api/days/:date/creative-plan",get(creative_plan::read).put(creative_plan::save))
                 .route("/api/days/:date/creative-plan/history/:revision",get(creative_plan::history))
@@ -1516,6 +1626,33 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/drafts/:fact/:channel/receipts/:rev",get(review::receipt))
                 .layer(middleware::from_fn_with_state(app.clone(), blocking_write_gate))
                 .with_state(app.clone());
+            if let Some(listener) = installed_listener {
+                let router = router.layer(axum::middleware::from_fn_with_state(app.clone(), update::guard));
+                let updater = app.updater.as_ref().context("缺少安装版更新上下文")?;
+                println!("YANGMAO_HOST_READY {port}");
+                std::io::stdout().flush()?;
+                axum::serve(listener, router)
+                    .with_graceful_shutdown({
+                        let updater = updater.clone();
+                        async move { updater.exit_requested().await }
+                    })
+                    .await?;
+                if let Some(version) = updater.confirmed_rollback() {
+                    plugin_host::stop_for_update(&app);
+                    if let Err(e) = rollback::apply(app.installed.as_ref().unwrap(), &version) {
+                        eprintln!("本机回退未生效：{e:#}");
+                    }
+                    drop(installed_lease);
+                    println!("YANGMAO_REOPEN");
+                    std::io::stdout().flush()?;
+                } else if let Some(version) = updater.confirmed() {
+                    plugin_host::stop_for_update(&app);
+                    drop(installed_lease);
+                    println!("YANGMAO_UPDATE_READY {version}");
+                    std::io::stdout().flush()?;
+                }
+                return Ok(());
+            }
             let listener=tokio::net::TcpListener::bind(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST,port)).await?;
             let morning=!fixed_observation && args.iter().any(|arg|arg=="--morning-clock");
             let clock_db=app.db.clone();
@@ -1654,6 +1791,12 @@ mod finish_entry_tests {
             observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observation_clock: None,
+            plugin_root: PathBuf::from("plugins"),
+            plugin_runtime: Default::default(),
+            isolated_api: false,
+            installed: None,
+            reader_bundle: None,
+            updater: None,
         })
     }
 

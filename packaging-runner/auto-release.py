@@ -31,7 +31,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PACKAGING = Path(r'J:\PigeonYang\release-runner\src-checkout\packaging')
+PACKAGING = Path(r'J:\PigeonYang\yangmao-ops\booby\desktop-packaging')
 RUNNER = Path(r'J:\PigeonYang\release-runner')
 sys.path.insert(0, str(PACKAGING))
 sys.path.insert(0, str(RUNNER))
@@ -403,7 +403,7 @@ def phase_build(spec, ck):
     copy_inputs()
     # 快照归档源必须先对齐远端——git archive 只认本地对象，快照在远端合入后
     # 本地不 fetch 即「not a tree object」（2026-12-14 实证）。fetch 走代理继承。
-    fetched = subprocess.run(['git', '-C', str(RUNNER / 'src-checkout'), 'fetch', 'origin'],
+    fetched = subprocess.run(['git', '-C', r'J:\PigeonYang\yangmao-ops', 'fetch', 'origin'],
                              capture_output=True, text=True, timeout=300)
     if fetched.returncode != 0:
         return fail(f"快照源 fetch 失败：{fetched.stderr[-300:]}")
