@@ -39,9 +39,13 @@
     (async()=>{
       if(msg.body?.action==="media"){
         const p=msg.body.path;
-        if(typeof p!=="string"||!/^\/api\/days\/\d{4}-\d{2}-\d{2}\/media\/[A-Za-z0-9-]+\/[a-f0-9]{64}$/.test(p))
-          throw Error("不是已登记稿图");
-        const response=await fetch(p,{cache:"no-store"});
+        // mediafix-r53:同 background.js——先解码再校验(放行事实卡名空格),
+        // 取图用解码后重新编码的形状,裸空格与 %20 编码两种来料都通过。
+        let decoded=p;
+        try{decoded=decodeURIComponent(typeof p==="string"?p:"");}catch{}
+        const mm=typeof decoded==="string"&&decoded.match(/^\/api\/days\/(\d{4}-\d{2}-\d{2})\/media\/([A-Za-z0-9 -]+)\/([a-f0-9]{64})$/);
+        if(!mm)throw Error("不是已登记稿图");
+        const response=await fetch(`/api/days/${mm[1]}/media/${encodeURIComponent(mm[2])}/${mm[3]}`,{cache:"no-store"});
         if(!response.ok)throw Error("审定原图读取失败");
         const blob=await response.blob();
         if(!["image/png","image/jpeg","image/webp"].includes(blob.type)||blob.size>4*1024*1024)
