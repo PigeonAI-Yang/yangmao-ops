@@ -321,7 +321,6 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
         _ => {
             ensure!(seq > 1, "尚未建立日报协作");
             if action == "platform" {
-                ensure!(actor == "CEO", "仅 CEO 核对平台回执");
                 let platform = text(&v, "platform")?;
                 ensure!(PLATFORMS.contains(&platform), "平台不符");
                 let state = text(&v, "state")?;
@@ -336,9 +335,23 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                 );
                 let ev=evidence(&v,"evidence")?;
                 let owner=text(&v,"owner")?;
+                let editor_task_id=s["tasks"][EDIT]["id"].as_i64().unwrap_or_default();
+                let editor_session=s["tasks"][EDIT]["session"].as_str().unwrap_or("").to_owned();
                 let row = &mut s["platforms"][platform];
                 if state == "已交付" {
-                    ensure!(owner == EDIT, "剪辑师本人登记归档");
+                    ensure!(actor == EDIT && owner == EDIT, "剪辑师本人登记归档");
+                    let role = text(&v, "role")?;
+                    ensure!(role == EDIT, "归档岗位不符");
+                    let task_id = v["task_id"].as_i64().unwrap_or_default();
+                    ensure!(
+                        task_id == editor_task_id,
+                        "归档任务已换版"
+                    );
+                    let session = text(&v, "session")?;
+                    ensure!(
+                        editor_session == session,
+                        "归档会话与当前领取人不一致"
+                    );
                     // 剪辑师本人归档与平台结果分开：登记成片归档不需要平台发布回执。
                     row["archived"] = json!(true);
                     row["archive_ref"] = json!(ev);
@@ -352,6 +365,7 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     // 已确认平台只能补归档证据，不能降级成待核。
                     ensure!(state == "已确认", "平台已确认，不能改回待核");
                 } else {
+                    ensure!(actor == "CEO", "仅 CEO 核对平台回执");
                     ensure!(matches!(state, "已排" | "已确认" | "待核"), "状态不符");
                     if state == "已确认" {
                         ensure!(
@@ -618,11 +632,10 @@ mod tests {
             s = step(&mut db, &s, "deliver", role, "");
             s = step(&mut db, &s, "receive", role, "");
         }
-        for (platform, state) in [("X", "已交付"), ("B站", "待核"), ("X", "已确认")] {
-            let owner=if state=="已交付"{"剪辑师"}else{"站长"};
-            let ev=if state=="已确认"{"https://example.com/post"}else{"archive evidence"};
-            s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":platform,"state":state,"owner":owner,"evidence":ev,"request_key":format!("p{}",s["seq"]),"expected_seq":s["seq"]})).unwrap()
-        }
+        let archive=json!({"actor":EDIT,"action":"platform","platform":"X","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"],"session":"A","evidence":"archive evidence","request_key":"p1","expected_seq":s["seq"]});
+        s=transact(&mut db,DAY,archive).unwrap();
+        s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"B站","state":"待核","owner":"站长","evidence":"platform result unknown","request_key":"p2","expected_seq":s["seq"]})).unwrap();
+        s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"https://example.com/post","request_key":"p3","expected_seq":s["seq"]})).unwrap();
         assert_eq!(s["platforms"]["X"]["archived"], true);
         assert_eq!(s["platforms"]["B站"]["state"], "待核");
         assert_eq!(s["platforms"]["X"]["state"], "已确认");
@@ -641,10 +654,16 @@ mod tests {
             s = step(&mut db, &s, "deliver", role, "");
             s = step(&mut db, &s, "receive", role, "");
         }
-        let archive=json!({"actor":"CEO","action":"platform","platform":"X","state":"已交付","owner":"剪辑师","evidence":"G:/Yangmao-Media/video/2026-12-16-daily/daily-v2/delivery","request_key":"archive","expected_seq":s["seq"]});
+        let archive=json!({"actor":EDIT,"action":"platform","platform":"X","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"],"session":"A","evidence":"G:/Yangmao-Media/video/2026-12-16-daily/daily-v2/delivery","request_key":"archive","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,archive).unwrap();
         assert_eq!(s["platforms"]["X"]["archived"],true);
         assert_eq!(s["platforms"]["X"]["state"],"已交付");
+        let ceo_archive=json!({"actor":"CEO","action":"platform","platform":"B站","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"],"session":"A","evidence":"CEO attempted archive","request_key":"ceo-archive","expected_seq":s["seq"]});
+        assert!(transact(&mut db,DAY,ceo_archive).is_err());
+        let stale_session=json!({"actor":EDIT,"action":"platform","platform":"B站","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"],"session":"STALE","evidence":"stale session archive","request_key":"stale-session","expected_seq":s["seq"]});
+        assert!(transact(&mut db,DAY,stale_session).is_err());
+        let stale_task=json!({"actor":EDIT,"action":"platform","platform":"B站","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"].as_i64().unwrap()+999,"session":"A","evidence":"stale task archive","request_key":"stale-task","expected_seq":s["seq"]});
+        assert!(transact(&mut db,DAY,stale_task).is_err());
         let unknown=json!({"actor":"CEO","action":"platform","platform":"X","state":"待核","owner":"站长","evidence":"platform result unknown","request_key":"unknown","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,unknown).unwrap();
         assert_eq!(s["platforms"]["X"]["state"],"待核");

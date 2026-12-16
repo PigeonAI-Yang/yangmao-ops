@@ -28,7 +28,7 @@ python -X utf8 J:/PigeonYang/yangmao-ops/tools/daily-video/daily_run.py export -
 
 从 2026-12-15 起，核心故事后先免费实用工具精选至少 5 项，再社区资讯与福利速览至少 5 项，最后固定结尾。每项一条已批准文案配一张已核实原图，逐项直切；工具第 5 项缺失就报「工具第5项缺原图」，其余段继续。剪辑师检查成片本身：固定开场、两段交界、最后一条转结尾、简繁文字、当前句下方细线、口播同步、手机可读性；封面由设计师核文字、形象、比例。仅有文件名不算看过。
 
-常规交付回读简体标准、X版、繁体 YouTube 三版 MP4、当期封面、预览、三份闪帧日志及检查回执。页面必须先逐项勾选验收项并填实际依据，漏一项返回 409，不能一键全 true。剪辑师**本人归档**成片与证据，归档位置参照只读核对过的实际格式：`G:/Yangmao-Media/video/2026-12-16-daily/daily-v2/delivery/`，含三版 MP4、SRT、分平台文案、`publish.json`、`episode.json`、五张比例封面和 `YouTube-繁中/` 子目录。归档入口只接受剪辑师本人登记，CEO 代办返回 409。归档是交付与存证，**不是发帖，也不要求先取得平台发布回执**；归档后只通知 CEO，通知其他岗位或站长手动发布动作都不由归档触发。
+常规交付回读简体标准、X版、繁体 YouTube 三版 MP4、当期封面、预览、三份闪帧日志及检查回执。页面必须先逐项勾选验收项并填实际依据，漏一项返回 409，不能一键全 true。剪辑师**本人归档**成片与证据，归档位置参照只读核对过的实际格式：`G:/Yangmao-Media/video/2026-12-16-daily/daily-v2/delivery/`，含三版 MP4、SRT、分平台文案、`publish.json`、`episode.json`、五张比例封面和 `YouTube-繁中/` 子目录。归档入口提交当前 `task_id` 和当前领取 `session`，服务端核对剪辑师角色、任务号和领取会话；CEO 代办、错误会话、过期任务均返回 409。归档是交付与存证，**不是发帖，也不要求先取得平台发布回执**；归档后只通知 CEO，通知其他岗位或站长手动发布动作都不由归档触发。
 
 成功回读：两岗状态均为 `received`；页面产物表显示封面、配音对齐、画面、简体标准、X版、繁体YouTube 的文件指纹与同版号；归档证据先落，平台仍按各自结果显示。
 
@@ -54,7 +54,7 @@ python -X utf8 J:/PigeonYang/yangmao-ops/tools/daily-video/daily_run.py export -
 
 - 现网 8774：`GET /api/days/2026-12-17/daily-production` 可读空快照；岗位页、逐岗位按钮和本 PR 的隔离回放尚未部署。现网 POST 可写，验证不得拿现网做写探针。
 - 候选分支：新增岗位页、逐岗位提交按钮、归档与平台分列状态、变更矩阵，以及只跑隔离库的 D 回放。
-- 隔离页面入口（本候选）：`http://127.0.0.1:8793/?view=daily-production&date=2026-12-16`。启动方式：用 `checks/item309-d-isolated-requests.mjs` 同目录的隔离库与 `dist-next` 资产，在 `8793` 端口运行候选服务；该地址只用于本机复核，不写生产。
+- 隔离页面入口（本候选）：`http://127.0.0.1:8793/?view=daily-production&date=2026-12-16`。启动参数：`J:/PigeonYang/yangmao-ops/leaffish/target/debug/yangmao-ops.exe serve --port 8793 --db J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated.sqlite3 --site J:/PigeonYang/yangmao-ops/leaffish --reader J:/PigeonYang/yangmao-ops/leaffish --app-root J:/PigeonYang/yangmao-ops/leaffish --assets dist-next --daily`。当前 PID 为 `621996`，记录在 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/server.pid`；该 PID 正在监听 8793。安全停法：`$p = Get-Content 'J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/server.pid'; Stop-Process -Id $p -Force`；只停该 PID，再用 `Get-NetTCPConnection -LocalPort 8793 -State Listen` 确认无输出。该地址只绑定本机、只写隔离库，不写生产。
 - 已证实（2026-12-16 隔离回放）：`node checks/item309-d-isolated.mjs` 对隔离服务 `127.0.0.1:8792` 走正式 GET/POST 入口，106 个事件、0 个断言失败。记录位于 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-20261217/isolated-report.json`。重复建单与原样重放保持两张岗位单；同请求号换内容 409；缺工具第 5 项显示具体缺件；旧会话提交 409；旧序号迟到 409；取消原样重放成功而取消后改版 409；口播改版只失效配音、简体标准、X版、繁体YouTube，封面与画面保留；只换封面保留同版配音；归档与平台结果分列，未知平台标待核；跨日包提交 409 且不改变原快照。
-- 已证实（真实文件请求回放）：`node checks/item309-d-isolated-requests.mjs` 对隔离服务 `127.0.0.1:8793` 走页面共用的预览与正式入口，读取 2026-12-16 真实签发文件、三版 MP4 与归档文件现算 SHA-256，46 个事件、0 个失败。记录位于 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated-report.json`。确认全零占位 409、真实包预览 200、原样重试幂等、三版指纹一致、漏验收项 409、CEO 代办归档 409、平台待核 200、无链接确认 409、有效链接确认 200、只自增版号伪造重签 409。
+- 已证实（真实文件请求回放）：`node checks/item309-d-isolated-requests.mjs` 对隔离服务 `127.0.0.1:8793` 走页面共用的预览与正式入口，读取 2026-12-16 真实签发文件、三版 MP4 与归档文件现算 SHA-256，50 个事件、0 个失败。记录位于 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated-report.json`。确认全零占位 409、真实包预览 200、原样重试幂等、三版指纹一致、漏验收项 409、剪辑师本人有效归档 200、CEO 代办归档 409、错误会话归档 409、过期任务归档 409、平台待核 200、无链接确认 409、有效链接确认 200、只自增版号伪造重签 409。`node checks/item309-d-page-ssr.mjs` 通过服务端渲染形状检查，确认 `PlatformRegistry` 不再引用外层 `s`，GET 页面返回 200 且 `data.state` 形状与组件字段一致。
 - 未测项：真实 2026-12-17 生产期次办理、桌面壳视觉验收、站长手动发布后的平台回执、跨会话真人续办。这些不能从隔离回放或接口 200 推成已上线。
