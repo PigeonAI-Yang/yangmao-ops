@@ -119,6 +119,32 @@ fn parse_permalink(url: &str, account: &str) -> Option<String> {
     Some(re.1)
 }
 
+// unknown 发布单的首轮 finish 可能已经捕到唯一 tweet_rest_id。那是当时
+// 平台提交返回的身份证据，可在后续回采授单时冻结为直读目标；多个候选或
+// 没有候选时维持未知，不猜帖、不用当前时间线倒推历史身份。
+fn first_status_id(receipt: &Value) -> Option<String> {
+    let mut ids = Vec::new();
+    let mut push_mutations = |value: &Value| {
+        if let Some(mutations) = value["mutation_evidence"]["mutations"].as_array() {
+            for mutation in mutations {
+                if let Some(id) = mutation["derived"]["tweet_rest_id"].as_str() {
+                    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                        && (15..=20).contains(&id.len()) && !ids.contains(&id.to_owned()) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+    };
+    push_mutations(receipt);
+    if let Some(first) = receipt["first_finish"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+        push_mutations(&first);
+    } else {
+        push_mutations(&receipt["first_finish"]);
+    }
+    (ids.len() == 1).then_some(ids.remove(0))
+}
+
 // 手写解析避免引 regex 依赖:https://x.com/<handle>/status/<15-20 位数字>
 fn regex_lite(url: &str) -> (String, String) {
     let prefix = "https://x.com/";
@@ -140,8 +166,18 @@ fn freeze_packet(post: &Value, media_expectation: Option<u64>) -> Value {
         "permalink": post["permalink"],
         "status_id": post["status_id"],
         "post_job": post["job"], "lookup":post["lookup"],
+        "direct_status_id": post["status_id"],
         "media_expectation":media_expectation,
     })
+}
+
+fn freeze_packet_with_status(post: &Value, media_expectation: Option<u64>, status_id: Option<String>) -> Value {
+    let mut packet = freeze_packet(post, media_expectation);
+    if let Some(id) = status_id {
+        packet["direct_status_id"] = json!(id);
+        packet["permalink"] = json!(format!("https://x.com/ymtuanlive/status/{id}"));
+    }
+    packet
 }
 
 // 从发布包形状冻结回采阶段的媒体期望。这里只记录原稿已审的图片数，
@@ -181,14 +217,16 @@ fn valid_impressions(capture:&Value)->bool {
     impressions_ok || impressions_absent_ok
 }
 
-// 指标 capture 的媒体闸门。expected 来自冻结的发布包形状，只读执行端
-// 不能自报“有图/无图”改变期望；缺图、错图数、未加载一律拒绝落 received。
-fn valid_capture_media(packet: &Value, capture: &Value) -> bool {
-    let expected = packet["media_expectation"].as_u64().unwrap_or(0);
-    let observed = capture["readback"]["image_count"].as_u64().unwrap_or(0);
-    if observed != expected { return false }
-    if expected == 0 { return true }
-    capture["readback"]["image_loaded"] == true
+// 指标 capture 的媒体闸门分三态：已知且匹配才通过；任一侧未知保留待核，
+// 不把查询失败伪装成纯文字；两侧已知但不符才明确拒绝。历史 capture 没有
+// readback/image_count 字段，不能据此把合法记录判成零图。
+enum MediaCheck { Verified, Mismatch, Unknown }
+fn valid_capture_media(packet: &Value, capture: &Value) -> MediaCheck {
+    let Some(expected) = packet["media_expectation"].as_u64() else { return MediaCheck::Unknown };
+    let Some(observed) = capture["readback"]["image_count"].as_u64() else { return MediaCheck::Unknown };
+    if observed != expected { return MediaCheck::Mismatch }
+    if expected > 0 && capture["readback"]["image_loaded"] != true { return MediaCheck::Mismatch }
+    MediaCheck::Verified
 }
 
 fn daily_blocked(tx: &Connection) -> ApiResult<bool> {
@@ -473,11 +511,19 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             // 过期结算不补采,与短帖同纪律。
             let deadline = (target_dt + chrono::Duration::hours(2)).to_rfc3339();
             let media_expectation = expected_media(&tx, post);
-            let packet = freeze_packet(post, media_expectation);
+            let receipt: Option<String> = tx.query_row(
+                "SELECT receipt FROM browser_extension_jobs WHERE id=?1", [post_job],
+                |r| r.get(0),
+            ).optional().map_err(|e| anyhow::Error::from(e))?.flatten();
+            let known_status = receipt.as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|r| first_status_id(&r));
+            let packet = freeze_packet_with_status(post, media_expectation, known_status.clone());
             tx.execute(
                 "INSERT INTO x_post_metrics_jobs(post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
                  VALUES(?1,?2,?3,?4,?5,'queued',?6,?7,?8)",
-                params![post_job, post["permalink"].as_str().unwrap_or(""), post["status_id"].as_str().unwrap_or(""),
+                params![post_job, known_status.as_deref().map(|id| format!("https://x.com/ymtuanlive/status/{id}")).or_else(|| post["permalink"].as_str().map(str::to_owned)).unwrap_or_default(),
+                    known_status.as_deref().or_else(|| post["status_id"].as_str()).unwrap_or(""),
                     actor, packet.to_string(), target_dt.to_rfc3339(), deadline, at],
             ).map_err(|e| anyhow::Error::from(e))?;
             let id = tx.last_insert_rowid();
@@ -634,7 +680,8 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                     if capture["author"].as_str() != Some("@ymtuanlive") {
                         mismatches.push("作者不符");
                     }
-                    if !valid_capture_media(&packet_json, capture) {
+                    let media_check = valid_capture_media(&packet_json, capture);
+                    if matches!(media_check, MediaCheck::Mismatch) {
                         mismatches.push("媒体数与已审原稿不符或未完整加载");
                     }
                     if !mismatches.is_empty() {
@@ -651,6 +698,11 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                         "captured_at": at, "outcome": "capture", "permalink":capture["permalink"],"status_id":capture["status_id"],
                         "public_status":if ["views","replies","reposts","likes","bookmarks"].iter().any(|k|metrics[*k]["count"].is_u64()){"read"}else{"not_observed"},"author_status":if metrics["impressions"].is_null(){"incomplete"}else{"read"},
                         "media_expectation": packet_json["media_expectation"],
+                        "media_check": match media_check {
+                            MediaCheck::Verified => "verified",
+                            MediaCheck::Mismatch => "mismatch",
+                            MediaCheck::Unknown => "unverified",
+                        },
                         "readback": capture["readback"],
                         "metrics": metrics, "evidence": capture["evidence"],
                     });
@@ -858,6 +910,45 @@ fn impressions_require_matching_backend_evidence() {
     assert!(valid_impressions(&capture));
     capture["evidence"]["backend_url"]=Value::Null;
     assert!(!valid_impressions(&capture));
+}
+
+#[cfg(test)]
+#[test]
+fn capture_media_check_is_three_state() {
+    assert!(matches!(
+        valid_capture_media(&json!({"media_expectation": 0}), &json!({"readback": {"image_count": 0}})),
+        MediaCheck::Verified
+    ));
+    assert!(matches!(
+        valid_capture_media(&json!({}), &json!({"readback": {"image_count": 0}})),
+        MediaCheck::Unknown
+    ));
+    assert!(matches!(
+        valid_capture_media(&json!({"media_expectation": 1}), &json!({})),
+        MediaCheck::Unknown
+    ));
+    assert!(matches!(
+        valid_capture_media(&json!({"media_expectation": 1}), &json!({"readback": {"image_count": 0, "image_loaded": false}})),
+        MediaCheck::Mismatch
+    ));
+    assert!(matches!(
+        valid_capture_media(&json!({"media_expectation": 2}), &json!({"readback": {"image_count": 2, "image_loaded": true}})),
+        MediaCheck::Verified
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn first_status_id_only_freezes_unique_mutation() {
+    let one = json!({"mutation_evidence":{"mutations":[{"derived":{"tweet_rest_id":"2131247823077446015"}}]}});
+    assert_eq!(first_status_id(&one).as_deref(), Some("2131247823077446015"));
+    let two = json!({"mutation_evidence":{"mutations":[
+        {"derived":{"tweet_rest_id":"2131247823077446015"}},
+        {"derived":{"tweet_rest_id":"2131266732782481725"}}
+    ]}});
+    assert_eq!(first_status_id(&two), None);
+    let nested = json!({"first_finish":{"mutation_evidence":{"mutations":[{"derived":{"tweet_rest_id":"2133118811200979417"}}]}}});
+    assert_eq!(first_status_id(&nested).as_deref(), Some("2133118811200979417"));
 }
 
 
