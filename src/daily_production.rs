@@ -67,6 +67,30 @@ fn evidence<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     );
     Ok(value)
 }
+fn platform_evidence(platform: &str, evidence: &str) -> Result<()> {
+    ensure!(
+        evidence.starts_with("http://") || evidence.starts_with("https://"),
+        "平台确认必须附有效发布链接或平台凭据"
+    );
+    ensure!(
+        !evidence.contains("example.com") && !evidence.contains("localhost") && !evidence.contains("127.0.0.1"),
+        "占位链接不能确认平台已发"
+    );
+    let host = evidence
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ok = match platform {
+        "X" => host.ends_with("x.com") || host.ends_with("twitter.com") || evidence.contains("x.com/status/"),
+        "B站" => host.ends_with("bilibili.com"),
+        "视频号" => host.ends_with("weixin.qq.com") || host.ends_with("wechat.com"),
+        "YouTube" => host.ends_with("youtube.com") || host.ends_with("youtu.be"),
+        _ => false,
+    };
+    ensure!(ok, "平台链接与本平台不符，不能确认已发");
+    Ok(())
+}
 fn owner(part: &str) -> &'static str {
     if part == "封面" {
         DESIGN
@@ -368,10 +392,7 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     ensure!(actor == "CEO", "仅 CEO 核对平台回执");
                     ensure!(matches!(state, "已排" | "已确认" | "待核"), "状态不符");
                     if state == "已确认" {
-                        ensure!(
-                            ev.starts_with("http://") || ev.starts_with("https://"),
-                            "平台已确认必须附有效发布链接"
-                        );
+                        platform_evidence(platform, ev)?;
                     }
                     if state == "已确认" {
                         row["confirmed_at"] = json!(at);
@@ -635,7 +656,7 @@ mod tests {
         let archive=json!({"actor":EDIT,"action":"platform","platform":"X","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"],"session":"A","evidence":"archive evidence","request_key":"p1","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,archive).unwrap();
         s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"B站","state":"待核","owner":"站长","evidence":"platform result unknown","request_key":"p2","expected_seq":s["seq"]})).unwrap();
-        s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"https://example.com/post","request_key":"p3","expected_seq":s["seq"]})).unwrap();
+        s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"https://x.com/ymtuanlive/status/123456789","request_key":"p3","expected_seq":s["seq"]})).unwrap();
         assert_eq!(s["platforms"]["X"]["archived"], true);
         assert_eq!(s["platforms"]["B站"]["state"], "待核");
         assert_eq!(s["platforms"]["X"]["state"], "已确认");
@@ -668,9 +689,10 @@ mod tests {
         s=transact(&mut db,DAY,unknown).unwrap();
         assert_eq!(s["platforms"]["X"]["state"],"待核");
         assert_eq!(s["platforms"]["X"]["archived"],true);
-        let confirmed=json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"https://example.com/post","request_key":"confirm","expected_seq":s["seq"]});
+        let confirmed=json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"https://x.com/ymtuanlive/status/123456789","request_key":"confirm","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,confirmed).unwrap();
         assert_eq!(s["platforms"]["X"]["state"],"已确认");
+        assert!(transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"B站","state":"已确认","owner":"站长","evidence":"https://x.com/ymtuanlive/status/123456789","request_key":"wrong-platform","expected_seq":s["seq"]})).is_err());
         assert!(transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"X","state":"待核","owner":"站长","evidence":"late","request_key":"late","expected_seq":s["seq"]})).is_err());
     }
 }
