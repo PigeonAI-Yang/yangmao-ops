@@ -732,7 +732,6 @@ mod capture_entry_tests {
     use super::*;
     use axum::extract::State;
     use axum::http::header::{HeaderValue, HOST};
-    use std::path::PathBuf;
     use std::sync::Mutex;
 
     static DB_LOCK: Mutex<()> = Mutex::new(());
@@ -740,21 +739,7 @@ mod capture_entry_tests {
     fn test_app() -> Arc<App> {
         let db = std::env::temp_dir().join(format!("ym-ops-capture-{}.sqlite3", std::process::id()));
         let _ = std::fs::remove_file(&db);
-        Arc::new(App {
-            db, assets: PathBuf::new(), docs: PathBuf::new(), reader: PathBuf::new(),
-            port: 8774, daily: true, host_control: None, task_clock: true, video_clock: false,
-            video_bili_chrome: false, video_x_live: false, video_creator_live: false,
-            growth_observer: false, relationship_legacy_baseline: false,
-            x_dispatch_fixture: true, x_short_live: false,
-            w1: crate::morning_w1::Execution::Disabled,
-            w1_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            forum_w2_native: false,
-            round_source_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            firefox_observer: None,
-            observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            observation_clock: None,
-        })
+        Arc::new(crate::test_app_for_capture(db))
     }
 
     fn headers() -> HeaderMap {
