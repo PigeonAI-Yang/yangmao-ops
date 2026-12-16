@@ -262,8 +262,9 @@ fn tick(app: &std::sync::Arc<crate::App>, db: &Path) -> Result<()> {
     tx.commit()?;
     let result = dispatch(app, db, &item);
     let (state, detail) = match result {
-        Ok(v) if v["state"] == "starting" => ("dispatched", v.to_string()),
-        Ok(v) => ("existing", v.to_string()),
+        Ok(v) if v["state"] == "starting" || v["state"] == "dispatched" => ("dispatched", v.to_string()),
+        Ok(v) if v["state"] == "existing" => ("existing", v.to_string()),
+        Ok(v) => ("dispatch_error", v.to_string()),
         Err(e) => ("dispatch_error", format!("{e:#}")),
     };
     c.execute(
