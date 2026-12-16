@@ -2,7 +2,7 @@
 
 适用期次：从 **2026-12-17** 起的日报候选期。现网 8774 已能读到 `/api/days/:date/daily-production` 快照；本手册对应的岗位页、提交按钮与隔离回放是本 PR 候选能力，部署与岗位切换由站长统筹。历史在制期和已签发期继续走原路径，不因为本手册重派单。
 
-共同入口：工作台「日报制作协作」页，URL `?view=daily-production&date=YYYY-MM-DD`，读口 `GET /api/days/:date/daily-production`，正式写入口 `POST /api/days/:date/daily-production`，签发包缺件预检 `POST /api/daily-package/preview`。页面显示哪版、谁在办、缺什么、下一步；详细制作动作仍走既有岗位 Skill 和命令行，工作台不替代成片审看。所有写请求带 `expected_seq`，先回读当前快照；同一业务动作的 `request_key` 由业务日、动作、岗位、任务号和版本稳定拼出，原样重试只返回当前状态，换内容返回 409，不再用时间戳生成新请求号。换会话时先回读领取人和版本，再续办。
+共同入口：工作台「日报制作协作」页，URL `?view=daily-production&date=YYYY-MM-DD`，读口 `GET /api/days/:date/daily-production`，正式写入口 `POST /api/days/:date/daily-production`，签发包缺件预检 `POST /api/daily-package/preview`。GET 已兼容两种形状：正式快照顶层直接返回 `day/status/seq/tasks/...`，页面也接受旧 `state` 包装；缺关键字段时直接显示接口形状错误，不进入无限“正在读取”。页面显示哪版、谁在办、缺什么、下一步；详细制作动作仍走既有岗位 Skill 和命令行，工作台不替代成片审看。所有写请求带 `expected_seq`，先回读当前快照；同一业务动作的 `request_key` 由业务日、动作、岗位、任务号和版本稳定拼出，原样重试只返回当前状态，换内容返回 409，不再用时间戳生成新请求号。换会话时先回读领取人和版本，再续办。
 
 ## D01 CEO：从一个真实签发包建单
 
@@ -48,13 +48,14 @@ python -X utf8 J:/PigeonYang/yangmao-ops/tools/daily-video/daily_run.py export -
 
 平台列为 X、B站、视频号、YouTube，各自记录：成片已交、谁负责发布、归档证据、平台结果、平台证据和发布时间。剪辑师先归档，各平台状态为「待交付 / 已交付并归档（未发帖） / 已排 / 待核 / 已确认」；`archived` 是独立布尔字段，与平台结果分开显示。已交付并归档不代表已发帖；已确认只能来自平台证据。
 
-页面把「剪辑师本人登记归档」和「站长登记平台结果」分成两张表单。站长手动发布。平台结果未知、提交意图未确认、回执缺 permalink 时只能标「待核」，待核不影响已登记的归档；标「已确认」必须填真实 http/https 发布依据，否则 409。不能写成已发，也不能自动重发或借归档 reverse trigger 发帖。一个平台成功不自动更新其它平台。历史回放样例：`站长已发、目录待发` 只建议修正归档或核对平台；`一个平台未知其余完成` 只核对该平台，均零新增发布。
+页面把「剪辑师本人登记归档」和「站长登记平台结果」分成两张表单。站长手动发布。平台结果未知、提交意图未确认、回执缺 permalink 时只能标「待核」，待核不影响已登记的归档；标「已确认」必须填该平台的有效发布链接或平台凭据：X 为 x.com/twitter.com 原帖，B站为 bilibili.com，视频号为 weixin.qq.com/wechat.com，YouTube 为 youtube.com/youtu.be；example.com、localhost、127.0.0.1、错平台链接一律 409。不能写成已发，也不能自动重发或借归档 reverse trigger 发帖。一个平台成功不自动更新其它平台。历史回放样例：`站长已发、目录待发` 只建议修正归档或核对平台；`一个平台未知其余完成` 只核对该平台，均零新增发布。
 
 ## 现网与候选差异
 
 - 现网 8774：`GET /api/days/2026-12-17/daily-production` 可读空快照；岗位页、逐岗位按钮和本 PR 的隔离回放尚未部署。现网 POST 可写，验证不得拿现网做写探针。
 - 候选分支：新增岗位页、逐岗位提交按钮、归档与平台分列状态、变更矩阵，以及只跑隔离库的 D 回放。
-- 隔离页面入口（本候选）：`http://127.0.0.1:8793/?view=daily-production&date=2026-12-16`。启动参数：`J:/PigeonYang/yangmao-ops/leaffish/target/debug/yangmao-ops.exe serve --port 8793 --db J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated.sqlite3 --site J:/PigeonYang/yangmao-ops/leaffish --reader J:/PigeonYang/yangmao-ops/leaffish --app-root J:/PigeonYang/yangmao-ops/leaffish --assets dist-next --daily`。当前 PID 为 `621996`，记录在 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/server.pid`；该 PID 正在监听 8793。安全停法：`$p = Get-Content 'J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/server.pid'; Stop-Process -Id $p -Force`；只停该 PID，再用 `Get-NetTCPConnection -LocalPort 8793 -State Listen` 确认无输出。该地址只绑定本机、只写隔离库，不写生产。
+- 隔离页面入口（本候选）：`http://127.0.0.1:8793/?view=daily-production&date=2026-12-16`。启动参数：`J:/PigeonYang/yangmao-ops/leaffish/target/debug/yangmao-ops.exe serve --port 8793 --db J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated.sqlite3 --site J:/PigeonYang/yangmao-ops/leaffish --reader J:/PigeonYang/yangmao-ops/leaffish --app-root J:/PigeonYang/yangmao-ops/leaffish --assets dist-next --daily`。当前 PID 为 `611856`，记录在 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/server.pid`；该 PID 正在监听 8793。安全停法：`$p = Get-Content 'J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/server.pid'; Stop-Process -Id $p -Force`；只停该 PID，再用 `Get-NetTCPConnection -LocalPort 8793 -State Listen` 确认无输出。该地址只绑定本机、只写隔离库，不写生产。复验时可用未开工日 `date=2026-12-17` 与已验收日 `date=2026-12-16` 对照。
 - 已证实（2026-12-16 隔离回放）：`node checks/item309-d-isolated.mjs` 对隔离服务 `127.0.0.1:8792` 走正式 GET/POST 入口，106 个事件、0 个断言失败。记录位于 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-20261217/isolated-report.json`。重复建单与原样重放保持两张岗位单；同请求号换内容 409；缺工具第 5 项显示具体缺件；旧会话提交 409；旧序号迟到 409；取消原样重放成功而取消后改版 409；口播改版只失效配音、简体标准、X版、繁体YouTube，封面与画面保留；只换封面保留同版配音；归档与平台结果分列，未知平台标待核；跨日包提交 409 且不改变原快照。
-- 已证实（真实文件请求回放）：`node checks/item309-d-isolated-requests.mjs` 对隔离服务 `127.0.0.1:8793` 走页面共用的预览与正式入口，读取 2026-12-16 真实签发文件、三版 MP4 与归档文件现算 SHA-256，50 个事件、0 个失败。记录位于 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated-report.json`。确认全零占位 409、真实包预览 200、原样重试幂等、三版指纹一致、漏验收项 409、剪辑师本人有效归档 200、CEO 代办归档 409、错误会话归档 409、过期任务归档 409、平台待核 200、无链接确认 409、有效链接确认 200、只自增版号伪造重签 409。`node checks/item309-d-page-ssr.mjs` 通过服务端渲染形状检查，确认 `PlatformRegistry` 不再引用外层 `s`，GET 页面返回 200 且 `data.state` 形状与组件字段一致。
+- 已证实（真实 GET 与页面形状）：`node checks/item309-d-page-ssr.mjs` 直接读取真实 GET JSON 的两种状态（未开工与已验收）和当前 `DailyProduction.tsx`，按真实 `useRead` 返回顶层快照的形状选择状态，并用服务端渲染确认两种展示都有标题、日期和状态文字；检查同时断言页面不再写 `data?.state`，缺关键字段时有明确错误出口。
+- 已证实（真实文件请求回放）：`node checks/item309-d-isolated-requests.mjs` 对隔离服务 `127.0.0.1:8793` 走页面共用的预览与正式入口，读取 2026-12-16 真实签发文件、三版 MP4 与归档文件现算 SHA-256，52 个事件、0 个失败。记录位于 `J:/PigeonYang/yangmao-ops/state/verification/item309-d-real-requests/isolated-report.json`。确认全零占位 409、真实包预览 200、原样重试幂等、三版指纹一致、漏验收项 409、剪辑师本人有效归档 200、CEO 代办归档 409、错误会话归档 409、过期任务归档 409、平台待核 200、无链接确认 409、合规 X 原帖确认 200、错平台确认 409、只自增版号伪造重签 409。
 - 未测项：真实 2026-12-17 生产期次办理、桌面壳视觉验收、站长手动发布后的平台回执、跨会话真人续办。这些不能从隔离回放或接口 200 推成已上线。

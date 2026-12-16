@@ -73,8 +73,10 @@ await post(archiveBody("B站","剪辑师","剪辑师",s.tasks["剪辑师"].id,"S
 await post(archiveBody("B站","剪辑师","剪辑师",s.tasks["剪辑师"].id+999,"REAL",`${delivery}/publish.json`),"archive-stale-task");assert("archive-stale-task",409);await state();
 await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X","待核"),platform:"X",state:"待核",owner:"站长",evidence:"平台结果未知，禁止重发"},"platform-unknown");assert("platform-unknown",200);await state();
 if(s.platforms.X.archived!==true||s.platforms.X.state!=="待核")fails.push("待核未与归档分开");
+const xPost="https://x.com/ymtuanlive/status/1234567890123456789";
 await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X","bad-confirm"),platform:"X",state:"已确认",owner:"站长",evidence:"not-a-link"},"confirm-invalid");assert("confirm-invalid",409);await state();
-await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X","https://example.com/status/1"),platform:"X",state:"已确认",owner:"站长",evidence:"https://example.com/status/1"},"confirm-valid");assert("confirm-valid",200);await state();
+await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X",xPost),platform:"X",state:"已确认",owner:"站长",evidence:xPost},"confirm-valid");assert("confirm-valid",200);await state();
+await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","B站","wrong-platform"),platform:"B站",state:"已确认",owner:"站长",evidence:xPost},"confirm-wrong-platform");assert("confirm-wrong-platform",409);await state();
 
 const p2=pack("daily-v2","哈基米 12-16 重签消息 msg-real-02","哈基米 12-16 重签消息 msg-real-02","口播");
 await call("POST","/api/daily-package/preview",p2,"preview-revise-real");assert("preview-revise-real",200);

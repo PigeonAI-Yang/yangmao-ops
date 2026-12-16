@@ -13,7 +13,7 @@ type DailyState={day:string;seq:number;status:string;updated_at?:string;package?
   missing?:string[];invalidated?:string[];
   tasks:Record<string,DailyRoleTask>;outputs:Record<string,DailyOutput|null>;
   platforms:Record<string,DailyPlatform>;cancel_evidence?:string};
-type DailyData={state:DailyState;readback:boolean};
+type DailyData=DailyState|{state:DailyState;readback?:boolean};
 type PackageFile={label:string;path:string;sha256:string};
 type PackageDraft={day:string;revision:string;approval:string;signoff:string;files:Record<string,DailyFile>;shots:DailyShot[];missing:string[]};
 
@@ -32,6 +32,13 @@ const PLATFORM_LABEL:Record<string,string>={待交付:"待交付（未发帖）"
 
 const sha=(v?:string)=>v?`${v.slice(0,12)}…`:"—";
 const bj=(v?:string)=>v?bjTime(v):"—";
+const asDailyState=(v:unknown):DailyState|null=>{
+  if(!v||typeof v!=="object")return null;
+  const o=v as Record<string,unknown>;
+  if(o.state&&typeof o.state==="object")return asDailyState(o.state);
+  if(typeof o.day!=="string"||typeof o.status!=="string"||typeof o.seq!=="number"||!o.tasks||typeof o.tasks!=="object")return null;
+  return o as unknown as DailyState;
+};
 const ZERO="0".repeat(64);
 const stableKey=(...parts:(string|number)[])=>parts.join("|");
 const fileRef=(p:string):DailyFile=>({path:p,sha256:ZERO});
@@ -249,12 +256,13 @@ function PlatformRegistry({state,onDone}:{state:DailyState;onDone:()=>void}){
 
 export function DailyProduction({date}:Pick<FrameProps,"date">){
   const [tick,refresh]=useState(0);
-  const {data,error}=useRead<DailyData>(`/api/days/${date}/daily-production?view=work`,tick);
+  const {data,error}=useRead<DailyData>(`/api/days/${date}/daily-production`,tick);
   const [sheet,setSheet]=useState("");
-  const s=data?.state;
+  const s=asDailyState(data);
   const done=()=>refresh(v=>v+1);
   if(error)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">{error}</p></div>;
-  if(!s)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p className="dim">正在读取日报协作状态…</p></div>;
+  if(!data)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p className="dim">正在读取日报协作状态…</p></div>;
+  if(!s)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">日报接口返回缺少 day/status/seq/tasks，已停止加载；请核对 API 形状，不会无限等待。</p></div>;
   const missing=s.missing||[];
   return <div className="view" data-view="daily-production">
     <div className="bar"><h1 className="view-title">日报制作协作</h1><div className="controls"><small>{date} · 北京时间</small><button className="button" onClick={done}>回读</button></div></div>
