@@ -21,6 +21,7 @@ const ROLES=[["平面设计师","平面设计师 bot-3"],["剪辑师","剪辑师
 const OUTPUTS=["封面","配音对齐","画面","简体标准","X版","繁体YouTube"] as const;
 const PLATFORMS=["X","B站","视频号","YouTube"] as const;
 const ROLE_LABEL:Record<string,string>={平面设计师:"平面设计师 bot-3",剪辑师:"剪辑师 bot-8"};
+const EDIT="剪辑师";
 const ROLE_OUTPUT:Record<string,readonly string[]>={平面设计师:["封面"],剪辑师:["配音对齐","画面","简体标准","X版","繁体YouTube"]};
 const FILE_FIELDS=["口播","繁体口播","屏显","繁体屏显","封面文字","繁体封面","简介","素材清单"] as const;
 const CHECK_ITEMS:Record<string,readonly string[]>={
@@ -254,15 +255,8 @@ function PlatformRegistry({state,onDone}:{state:DailyState;onDone:()=>void}){
   </div>;
 }
 
-export function DailyProduction({date}:Pick<FrameProps,"date">){
-  const [tick,refresh]=useState(0);
-  const {data,error}=useRead<DailyData>(`/api/days/${date}/daily-production`,tick);
+export function DailyProductionView({date,state:s,onDone:done}:{date:string;state:DailyState;onDone:()=>void}){
   const [sheet,setSheet]=useState("");
-  const s=asDailyState(data);
-  const done=()=>refresh(v=>v+1);
-  if(error)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">{error}</p></div>;
-  if(!data)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p className="dim">正在读取日报协作状态…</p></div>;
-  if(!s)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">日报接口返回缺少 day/status/seq/tasks，已停止加载；请核对 API 形状，不会无限等待。</p></div>;
   const missing=s.missing||[];
   return <div className="view" data-view="daily-production">
     <div className="bar"><h1 className="view-title">日报制作协作</h1><div className="controls"><small>{date} · 北京时间</small><button className="button" onClick={done}>回读</button></div></div>
@@ -281,7 +275,7 @@ export function DailyProduction({date}:Pick<FrameProps,"date">){
       <section className="panel"><div className="head"><h2>缺件与产物</h2><button className="link-button" onClick={()=>setSheet("matrix")}>查看变更矩阵 ›</button></div>
         {missing.length?<ul>{missing.map((m,i)=><li key={i}>{m}</li>)}</ul>:<p className="dim">签发包已列入画面清单；成片内容仍须剪辑师逐图目检。</p>}
         <table><thead><tr><th>产物</th><th>责任岗</th><th>状态</th></tr></thead><tbody>{OUTPUTS.map(o=>{
-          const out=s.outputs?.[o];const role=ROLE_OUTPUT["封面"].includes(o)?"平面设计师 bot-3":"剪辑师 bot-8";
+          const out=s.outputs?.[o];const role=ROLE_OUTPUT["平面设计师"]?.includes(o)?ROLE_LABEL["平面设计师"]:ROLE_LABEL["剪辑师"];
           return <tr key={o}><td>{o}{out?` · ${sha(out.file.sha256)}`:""}</td><td>{role}</td><td>{out?`同版 ${out.revision} · ${bj(out.at)}`:"未交"}</td></tr>;
         })}</tbody></table>
       </section>
@@ -307,4 +301,15 @@ export function DailyProduction({date}:Pick<FrameProps,"date">){
       </tbody></table>
     </Sheet>}
   </div>;
+}
+
+export function DailyProduction({date}:Pick<FrameProps,"date">){
+  const [tick,refresh]=useState(0);
+  const {data,error}=useRead<DailyData>(`/api/days/${date}/daily-production`,tick);
+  const s=asDailyState(data);
+  const done=()=>refresh(v=>v+1);
+  if(error)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">{error}</p></div>;
+  if(!data)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p className="dim">正在读取日报协作状态…</p></div>;
+  if(!s)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">日报接口返回缺少 day/status/seq/tasks，已停止加载；请核对 API 形状，不会无限等待。</p></div>;
+  return <DailyProductionView date={date} state={s} onDone={done}/>;
 }
