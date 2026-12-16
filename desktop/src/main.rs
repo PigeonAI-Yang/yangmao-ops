@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod resize_hittest;
+mod installed;
 mod window_bounds;
 mod chrome_visuals;
 
@@ -26,7 +27,9 @@ fn is_internal(url: &Url) -> bool {
         "tauri" => true,
         "http" | "https" => match url.host_str() {
             Some("tauri.localhost") | Some("devtauri.localhost") => true,
-            Some("127.0.0.1") | Some("[::1]") => url.port_or_known_default() == Some(8774),
+            Some("127.0.0.1") | Some("[::1]") => {
+                (1024..=65535).contains(&url.port_or_known_default().unwrap_or_default())
+            }
             _ => false,
         },
         _ => false,
@@ -98,6 +101,24 @@ fn sync_titlebar(window: &tauri::Window) {
 // Both desktop builds use the same session-local name, before WebView2 opens its profile.
 const WINDOW_CLASS: &str = "YangmaoOperationsWorkbench";
 fn main() {
+    let mut installed = if !cfg!(debug_assertions)
+        || std::env::args().any(|arg| arg == "--installed")
+    {
+        match installed::redirect() {
+            Ok(true) => return,
+            Ok(false) => (),
+            Err(e) => installed::message(&e),
+        }
+        match installed::Host::start() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                installed::message(e.as_ref());
+                return;
+            }
+        }
+    } else {
+        None
+    };
     use windows::{core::{w, Owned}, Win32::{
         Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
         System::Threading::CreateMutexW,
@@ -127,16 +148,20 @@ fn main() {
     let dev_next = cfg!(debug_assertions) && (std::env::args().any(|arg| arg == "--next-dev")
         || (cfg!(feature = "workbench-next") && !std::env::args().any(|arg| arg == "--next" || arg == "--legacy")));
     let next = next || dev_next;
-    let port = if dev_next {
+    let port = if let Some(host) = &installed {
+        host.port
+    } else if dev_next {
         std::env::var("YANGMAO_NEXT_DEV_PORT").ok().and_then(|s| s.parse::<u16>().ok()).filter(|p| *p >= 1024).unwrap_or(5184)
     } else { 8774 };
     // 仅开发构建开启 WebView2 远程调试，用来排查顶栏/正文页面的真实报错。
     // 9223 是本机环回端口，release 构建不包含这个行为。
     #[cfg(debug_assertions)]
-    std::env::set_var(
+    if installed.is_none() { std::env::set_var(
         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
         if next { "--remote-debugging-port=9224" } else { "--remote-debugging-port=9223" },
-    );
+    ); }
+
+    let updates = installed.as_mut().and_then(|host| host.updates.take());
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -273,6 +298,9 @@ fn main() {
 
             window.show()?;
             window.set_focus()?;
+            if let Some(updates) = updates {
+                installed::watch_updates(updates, app.handle().clone());
+            }
             Ok(())
         })
         .run(tauri::generate_context!())
