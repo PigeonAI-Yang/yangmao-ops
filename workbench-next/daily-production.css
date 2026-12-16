@@ -1,0 +1,8 @@
+.dp-form label,.dp-role label{display:block;margin:8px 0;font-size:13px}
+.dp-form input,.dp-role input{width:100%;max-width:520px;padding:6px 8px}
+.dp-form button,.dp-role button{margin:6px 6px 6px 0;padding:6px 12px}
+.dp-role{border-top:1px dashed var(--line);padding:10px 0}
+.dp-role h4{margin:0 0 6px}
+.dp-form ul{margin:6px 0 12px 20px}
+.view[data-view="daily-production"] table{width:100%;border-collapse:collapse;margin:8px 0 16px}
+.view[data-view="daily-production"] th,.view[data-view="daily-production"] td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
