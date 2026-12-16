@@ -102,7 +102,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "followreturn-20261216-r52";
+const BUILD_ID = "mediafix-20261216-r53";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -244,9 +244,15 @@ const INTENT_RESPONSE_TIMEOUT_MS=20000;
 async function directCall(body,options={}){
   if(body?.action==="media"){
     const p=body.path;
-    if(typeof p!=="string"||!/^\/api\/days\/\d{4}-\d{2}-\d{2}\/media\/[A-Za-z0-9-]+\/[a-f0-9]{64}$/.test(p))
-      throw Error("不是已登记稿图");
-    const response=await fetch(ORIGIN+p,{cache:"no-store",signal:AbortSignal.timeout(8000)});
+    // mediafix-r53:稿卡名可能带尾部空格(如 P-20261216-03 ),服务端组装包
+    // href 原样输出未编码。校验前先解码(%20 或裸空格殊途同归),校验形状放行
+    // 空格,取图时按解码后事实卡名重新编码,两种来料形态走同一校验同一取图。
+    let decoded=p;
+    try{decoded=decodeURIComponent(typeof p==="string"?p:"");}catch{}
+    const mm=typeof decoded==="string"&&decoded.match(/^\/api\/days\/(\d{4}-\d{2}-\d{2})\/media\/([A-Za-z0-9 -]+)\/([a-f0-9]{64})$/);
+    if(!mm)throw Error("不是已登记稿图");
+    const q=`/api/days/${mm[1]}/media/${encodeURIComponent(mm[2])}/${mm[3]}`;
+    const response=await fetch(ORIGIN+q,{cache:"no-store",signal:AbortSignal.timeout(8000)});
     if(!response.ok)throw Error("审定原图读取失败");
     const blob=await response.blob();
     if(!["image/png","image/jpeg","image/webp"].includes(blob.type)||blob.size>4*1024*1024)
