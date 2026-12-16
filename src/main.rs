@@ -1775,7 +1775,7 @@ mod finish_entry_tests {
         std::env::temp_dir().join(format!("ym-ops-test-{}", std::process::id())).join("ops.sqlite3")
     }
 
-    fn test_app() -> Arc<App> {
+    pub(crate) fn test_app() -> Arc<App> {
         Arc::new(App {
             db: test_db(), assets: PathBuf::from("assets"), docs: PathBuf::from("docs"),
             reader: PathBuf::from("reader"), port: 8774, daily: true,

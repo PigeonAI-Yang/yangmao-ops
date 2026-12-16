@@ -666,7 +666,8 @@ pub async fn apply(
             if package["fingerprint"]!=hash{
                 return Err(conflict("稿图包与已审定版本不一致，未排期"));
             }
-            let engine=crate::browser_routing::effective_desktop(&tx,"x-short")?.0;
+            let snap=crate::browser_routing::browser_snapshot(&tx,"x-short").map_err(|_|conflict("选定的受管浏览器不可用；没有切换浏览器，未排期"))?;
+            let engine=snap["engine"].as_str().unwrap_or_default().to_owned();
             if engine!="chrome" && engine!="edge"{
                 return Err(conflict("当前扩展仅接 Chrome / Edge；没有切换浏览器，未排期"));
             }
