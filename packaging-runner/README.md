@@ -17,7 +17,7 @@ yangmao-ops 私有仓，孤儿文件不许再存在）。生产 runner 工作目
 ## 边界
 
 本层知道内部基础设施（runner 路径、密钥注入目录、代理端口）——**不进公开仓**。
-公开仓 yangmao-workbench 只装构建与签名需要的源码（packaging/），两侧通过
+私有主仓 yangmao-ops 只装构建与签名需要的源码（packaging/），两侧通过
 `receipt.toolchain` 的 commit SHA 互相锚定。密钥本体永不入库：注入式短时文件保管，
 用后覆零删除。
 

@@ -403,6 +403,11 @@ pub(crate) fn loopback_targets(port: u16) -> Result<Value> {
     ensure!(reply.status == 200 && !reply.truncated, "原 Edge 未返回可核对的标签清单");
     Ok(serde_json::from_slice(&reply.body)?)
 }
+pub(crate) fn loopback_browser_version(port: u16) -> Result<Value> {
+    let reply = capture(Address {host:"127.0.0.1",port,uri:"/json/version",fixture:true})?;
+    ensure!(reply.status == 200 && !reply.truncated, "Edge 未返回浏览器标识");
+    Ok(serde_json::from_slice(&reply.body)?)
+}
 pub(crate) fn run_with(
     args: &[String],
     mut callback: impl FnMut(Material) -> Result<()>,

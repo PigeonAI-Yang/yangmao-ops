@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 # Runner packaging = public repo main @ snapshot a89b5b16 (PR#4 fixes included).
-PACKAGING = Path(r"J:\PigeonYang\release-runner\src-checkout\packaging")
+PACKAGING = Path(r"J:\PigeonYang\yangmao-ops\booby\desktop-packaging")
 RUNNER = Path(r"J:\PigeonYang\release-runner")
 sys.path.insert(0, str(PACKAGING))
 sys.path.insert(0, str(RUNNER))

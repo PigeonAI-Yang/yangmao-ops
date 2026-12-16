@@ -2361,6 +2361,12 @@ mod tests {
             observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observation_clock: None,
+            plugin_root: root.join("plugins"),
+            plugin_runtime: Default::default(),
+            isolated_api: false,
+            installed: None,
+            reader_bundle: None,
+            updater: None,
         })
     }
 

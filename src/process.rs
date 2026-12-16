@@ -14,10 +14,10 @@ mod platform {
             CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         System::Threading::{
-            CreateProcessW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-            TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-            STARTUPINFOW,
+            CreateProcessW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
+            TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE, STARTUPINFOW,
         },
     };
 
@@ -113,6 +113,47 @@ mod platform {
         cmd.creation_flags(0x08000000);
     }
 
+    pub(crate) struct ManagedProcess {
+        handle: isize,
+        pub(crate) pid: u32,
+    }
+    impl ManagedProcess {
+        pub(crate) fn exited(&self, timeout_ms: u32) -> Result<bool> {
+            match unsafe { WaitForSingleObject(self.handle as HANDLE, timeout_ms) } {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                _ => Err(io::Error::last_os_error().into()),
+            }
+        }
+    }
+    impl Drop for ManagedProcess {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle as HANDLE);
+            }
+        }
+    }
+
+    pub(crate) fn start_in_job(exe: &Path, args: &[&OsStr], job: HANDLE) -> Result<ManagedProcess> {
+        let info = spawn(exe, args, CREATE_SUSPENDED)?;
+        let main = Handle(info.hThread);
+        let process = ManagedProcess {
+            handle: info.hProcess as isize,
+            pid: info.dwProcessId,
+        };
+        let assigned = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job, info.hProcess)
+        };
+        if assigned == 0 || unsafe { ResumeThread(main.0) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            unsafe {
+                TerminateProcess(info.hProcess, 1);
+            }
+            return Err(error.into());
+        }
+        Ok(process)
+    }
+
     fn quote(out: &mut Vec<u16>, arg: &OsStr) {
         const QUOTE: u16 = b'"' as u16;
         const SLASH: u16 = b'\\' as u16;
@@ -137,6 +178,13 @@ mod platform {
     }
     // The monitor must not retain an automation's output pipe after the launcher exits.
     pub fn detached(exe: &Path, args: &[&OsStr]) -> Result<u32> {
+        let info = spawn(exe, args, CREATE_NO_WINDOW)?;
+        let _process = Handle(info.hProcess);
+        let _thread = Handle(info.hThread);
+        Ok(info.dwProcessId)
+    }
+
+    fn spawn(exe: &Path, args: &[&OsStr], flags: u32) -> Result<PROCESS_INFORMATION> {
         let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let mut cmd = Vec::new();
         quote(&mut cmd, exe.as_os_str());
@@ -155,7 +203,7 @@ mod platform {
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
-                CREATE_NO_WINDOW,
+                flags,
                 std::ptr::null(),
                 std::ptr::null(),
                 &startup,
@@ -165,9 +213,7 @@ mod platform {
         if ok == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let _process = Handle(info.hProcess);
-        let _thread = Handle(info.hThread);
-        Ok(info.dwProcessId)
+        Ok(info)
     }
 }
 
