@@ -277,5 +277,5 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 3. 结构性能力变化（新通道、新管线）升中版本；破坏性变更升大版本。
 4. Windows 安装包的构建内核位于 `desktop-packaging/`，编排层位于 `packaging-runner/`，统一从私有主仓 `PigeonAI-Yang/yangmao-ops` 读取构建输入和发行资产；旧仓 `yangmao-workbench` 仅保留为历史安装版兼容地址。安装包体系与服务版本各自演进，具体发版须按发布授权执行。
 
-当前版本：**v0.2.1**（2026-12-16）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.3.0**（2026-12-17）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
 
