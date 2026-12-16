@@ -2,6 +2,7 @@ importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "ni
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
 // 就绪等待,真伪裁决全部在发后公开回读;该模块不再装载,文件保留作历史对照。
 importScripts("upload-bind.js");
+importScripts("postverify-core.js");
 importScripts("x-post-metrics-transport.js");
 importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
@@ -102,7 +103,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "mediafix-20261216-r53";
+const BUILD_ID = "item274-20261216-r54";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -127,12 +128,18 @@ async function pairingToken(){
 //                  合法整数范围 1-96(0 会使取模永不命中,按非法处理)
 //   reload_retries reload 载不完时允许的追加尝试次数(默认 2,旧行为=一次失败即判死)
 //                  合法整数范围 0-5(0=不追加,回到旧行为但不判死之外的异常仍区分记录)
-const VERIFY_TUNING_DEFAULTS={settle_ms:20000,scan_rounds:96,reload_every:8,reload_retries:2};
+// item 274: fixed periodic reload is retired. The legacy key stays for
+// historical comparison only; scan budget, stall limit and reload cap rule.
+const VERIFY_TUNING_DEFAULTS={settle_ms:20000,scan_rounds:96,reload_every:8,reload_retries:2,
+  scan_budget_ms:360000,reload_cap:2,stall_rounds:10};
 const VERIFY_TUNING_BOUNDS={
   settle_ms:[2000,120000],
   scan_rounds:[8,480],
   reload_every:[1,96],
   reload_retries:[0,5],
+  scan_budget_ms:[30000,3600000],
+  reload_cap:[0,6],
+  stall_rounds:[4,60],
 };
 function verifyTuningValue(key,value){
   const bounds=VERIFY_TUNING_BOUNDS[key];
@@ -2574,6 +2581,59 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
   return {outcome:"act",intent:sent};
 }
 
+// 已提交后的公开回读与终态写入。execute 在点击完成后 await 本函数，并传入
+// 本单原始绝对截止时间与同一个 finish；函数内部不再重算或延长窗口。
+// 浏览器读页、导航、时钟与写账通过参数进入，便于只从已提交后路径回放。
+async function settlePublishedReadback({job,expected,known,intentAt,deadline,daily,capture,
+  finish,mark,checked,readPost,navigate,annotate,now,waiting,tab,tabLedger,
+  originalLink:originalLinkFn=originalLink}){
+  let settled=false;
+  const settleOnce=(state,receipt)=>{
+    if(settled)return Promise.resolve({discarded:true});
+    settled=true;return finish(state,receipt);
+  };
+  if(!originalLinkFn(known,expected.account))return settleOnce("unknown",{reason:"permalink_unconfirmed"});
+  if(checked())return settleOnce("access_stop",{...checked(),permalink:known});
+  if(navigate&&tab)await navigate(known,tab);
+  if(annotate&&tabLedger&&tab)await annotate(known,tab,tabLedger);
+  let verifiedRestId=null;
+  if(job.purpose!=="reconcile"&&capture){
+    try{
+      const resolved=globalThis.YangmaoPostverifyCore.resolveMutationEvidence(await capture.mutationEvidence());
+      if(resolved.kind==="conflict")return settleOnce("unknown",{reason:"mutation_evidence_conflict",stage:"public",
+        permalink:known,mutation_resolution:{kind:"conflict",ids:resolved.ids||[],why:resolved.why||null}});
+      if(resolved.kind==="direct_read")verifiedRestId=resolved.tweet_rest_id;
+    }catch{}
+  }
+  const statusIdMatch=String(known).match(/\/status\/(\d+)(?:[/?#]|$)/);
+  if(verifiedRestId&&(!statusIdMatch||statusIdMatch[1]!==verifiedRestId))
+    return settleOnce("unknown",{reason:"mutation_hint_conflict",stage:"public",permalink:known,
+      mutation_resolution:{kind:"conflict",ids:[verifiedRestId],why:"public_status_mismatch"}});
+  const input={...expected,permalink:known,intentAt};
+  let read=null;
+  if(readPost){
+    const pending=Promise.resolve().then(()=>readPost(input,daily?40:24));
+    pending.catch(()=>{});
+    const end=Number.isFinite(Date.parse(deadline))?Date.parse(deadline):null;
+    if(end===null)read=await pending;
+    else for(;;){
+      if(now()>=end){read={reason:"execution_window_elapsed",stage:"public",deadline};break;}
+      const step=await Promise.race([
+        pending.then(value=>({value})),
+        waiting(Math.min(250,Math.max(1,end-now()))).then(()=>({tick:true})),
+      ]);
+      if(Object.prototype.hasOwnProperty.call(step,"value")){read=step.value;break;}
+    }
+  }
+  if(!read||read.reason==="execution_window_elapsed")return settleOnce("unknown",
+    {reason:"execution_window_elapsed",stage:"public",permalink:known,deadline});
+  if(mark)mark("public_readback",{media_verified:read.media_verified===true,reason:read.reason||null});
+  if(read.stop)return settleOnce("access_stop",{...read.stop,permalink:known});
+  if(!read.media_verified)return settleOnce("unknown",{reason:read.reason||"original_post_not_verified",permalink:known,
+    stage:"public",exception:read.exception});
+  return settleOnce("confirmed",read);
+}
+
 async function execute(message,workbench,pairedReadback=false,daily=null){
   const browser=engine();
   if(!browser)throw Error("这是 Chrome / Edge 扩展");
@@ -2651,6 +2711,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     else trace.push({step,at,...(extra||{})});
   }catch{}};
   mark("execute_enter");
+  const executeWindowEnd=Number.isFinite(Date.parse(job.deadline))?Date.parse(job.deadline):null;
   // finish 链(r26 裁定 C):发送前按序提取 mutation_evidence——CreateTweet
   // 响应在点击后数秒内完成,结案时刻体已在调试器缓存,提取时机充分;
   // 提取异常安全(拿不到记 error 字段),绝不阻塞结案。finishPromise
@@ -2919,6 +2980,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       let value={},lastException;
       for(let i=0;i<limit;i++){
         await waiting(500);
+        if(executeWindowEnd!==null&&Date.now()>=executeWindowEnd)
+          return {...value,reason:"execution_window_elapsed",stage:phase};
         value=await view(phase,input);
         if(value.exception)lastException=value.exception;
         if(value.reason==="page_script_exception")return value;
@@ -3266,16 +3329,29 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       if(hinted.stop)return finish("access_stop",hinted.stop);
       known=hinted.permalink;
       if(known)mark("permalink_hint");
+      if(job.purpose!=="reconcile"&&capture){
+        let mevEarly=null;
+        try{mevEarly=await capture.mutationEvidence();}catch{}
+        const resolution=globalThis.YangmaoPostverifyCore.resolveMutationEvidence(mevEarly);
+        mark("mutation_resolution",{kind:resolution.kind,mutations:resolution.mutations??null,why:resolution.why||null});
+        if(resolution.kind==="conflict"){
+          return finish("unknown",{reason:"mutation_evidence_conflict",stage:"mutation_resolve",
+            intent_at:sent.intent_at,mutation_resolution:{kind:"conflict",ids:resolution.ids||[],why:resolution.why||null}});
+        }
+        if(resolution.kind==="direct_read"){
+          const directPermalink=expected.origin+"/"+expected.account.slice(1)+"/status/"+resolution.tweet_rest_id;
+          if(known&&known!==directPermalink){
+            return finish("unknown",{reason:"mutation_hint_conflict",stage:"mutation_resolve",
+              intent_at:sent.intent_at,permalink_hint:known,
+              mutation_resolution:{kind:"conflict",ids:[resolution.tweet_rest_id],why:"hint_mismatch"}});
+          }
+          if(!known){known=directPermalink;mark("mutation_direct_read",{rest_id:resolution.tweet_rest_id});}
+        }
+      }
       if(!known&&(hinted.reason||hinted.exception)){
-        // hint 早死诊断(P0-2,12-13 失明事故):这条路径跳过整个重扫直接
-        // 结案——从点击到 unknown 往往不足 30 秒,是「失明」嫌疑路径之一。
-        // 结案前的探测细节必须随 trace 落库,否则事后无法分辨「hint 阶段
-        // 注入异常」与「扫描 96 轮真看不见」。
-        mark("hint_early_exit",{reason:hinted.reason||"permalink_unconfirmed",
+        mark("hint_unproductive",{reason:hinted.reason||"permalink_unconfirmed",
           exception:typeof hinted.exception==="string"?hinted.exception.slice(0,160):null,
           ms_since_intent:Number.isFinite(Date.parse(sent.intent_at))?Date.now()-Date.parse(sent.intent_at):null});
-        return finish("unknown",{reason:hinted.reason||"permalink_unconfirmed",
-          stage:"hint",exception:hinted.exception});
       }
       if(!known&&Number.isFinite(Date.parse(sent.intent_at))){
         if(checked())return finish("access_stop",checked());
@@ -3323,8 +3399,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 第一份文档起重新累计——重载前的候选与重载后的候选不混算,
         // 三次一致必须在同一轮新文档渲染链内完成。
         const tuning=await verifyTuning();
-        const RESCAN_RELOAD_EVERY=tuning.reload_every;
         const SCAN_ROUNDS=tuning.scan_rounds;
+        const scanCtl=globalThis.YangmaoPostverifyCore.scanControllerInit({
+          now:Date.now(),windowEnd:executeWindowEnd,scanBudgetMs:tuning.scan_budget_ms,
+          reloadCap:tuning.reload_cap,stallRounds:tuning.stall_rounds});
+        const scanSnapshot=()=>globalThis.YangmaoPostverifyCore.scanControllerSnapshot(scanCtl);
         const reloadAndSettle=async()=>{
           // 核验时序修复(2026-12-07):单次重载载不完不再是死刑。X 时间线
           // 在慢网络/CDN 抖动下 10 秒载不完是常态,旧实现一次 settle 失败
@@ -3405,8 +3484,14 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         let found=null,halted=null;
         for(let round=1;round<=SCAN_ROUNDS&&!found&&!halted;round++){
           if(checked()){halted={stop:checked()};break;}
+          const pre=globalThis.YangmaoPostverifyCore.scanControllerRound(scanCtl,{round,now:Date.now()});
+          if(pre.action==="halt"){halted={reason:pre.halt.reason,controller:pre.halt};break;}
           await waiting(500);
           const r=await scanRound();
+          const ctlVerdict=r.halt?null:globalThis.YangmaoPostverifyCore.scanControllerRound(scanCtl,{
+            round,now:Date.now(),
+            articles_seen:Number.isSafeInteger(lastScan?.articles_seen)?lastScan.articles_seen:null,
+            candidate:Boolean(prior),reads,stop:checked()||null});
           // 进步心跳(CTO msg_ee16bc344c94 粒度硬前置):每轮扫描结束
           // 即 mark——慢网络下重扫合法跑 5-8 分钟,循环内不打点会被
           // 看门狗在第五分钟当悬挂误杀。判据是进步不是耗时。
@@ -3426,11 +3511,19 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             matched:r.matched===true,reload:null};
           if(r.halt){roundsPush(roundRec);halted=r.halt;break;}
           if(r.matched){roundsPush(roundRec);found={candidate_url:prior};break;}
-          if(round%RESCAN_RELOAD_EVERY===0&&round<SCAN_ROUNDS){
+          if(ctlVerdict&&ctlVerdict.action==="halt"){
+            roundRec.controller=ctlVerdict.halt.reason;
+            roundsPush(roundRec);
+            if(ctlVerdict.halt.reason==="access_stop")halted={stop:checked()||{reason:"rate_limit",http_status:429},controller:ctlVerdict.halt};
+            else halted={reason:ctlVerdict.halt.reason==="window_elapsed"?"profile_scan_window_elapsed":ctlVerdict.halt.reason,stage:"published_profile",controller:ctlVerdict.halt};
+            break;
+          }
+          if(ctlVerdict&&ctlVerdict.action==="reload"&&round<SCAN_ROUNDS){
             reloads++;reload_rounds.push(round);
             // 重载即新一轮渲染:计数清零,候选若在重载前后同一地址,
             // 也必须在新文档里重新连续读到三次,旧文档的读数不继承。
             prior=null;reads=0;
+            globalThis.YangmaoPostverifyCore.scanControllerReloaded(scanCtl);
             const settled=await reloadAndSettle();
             // 复核修订(CTO 12-07):停点、API 抛错、页面载不完三路分流——
             // 停点走 access_stop 不计时序失败;API 抛错(profile_reload_error)
@@ -3447,18 +3540,20 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 直接返回时,此前轮次已记的 reload.outcome 不许丢。档案随
         // 回执顶层附带,不动停点对象自身的语义字段。
         if(halted&&halted.stop)return finish("access_stop",{...halted.stop,
-          rounds_detail:{log:roundsLog,dropped_middle:roundsDropped}});
+          rounds_detail:{log:roundsLog,dropped_middle:roundsDropped},scan_budget:scanSnapshot()});
         if(halted)return finish("unknown",{reason:halted.reason||"profile_post_not_verified",
           stage:"published_profile",exception:halted.exception,
           candidate_url:lastCandidate,candidate_consistent_reads:consistentReads,
           scan:lastScan||halted.scan||null,hint_observed:false,
           rounds_detail:{log:roundsLog,dropped_middle:roundsDropped},
+          scan_budget:scanSnapshot(),
           profile_rescan:{reloads,rounds:reload_rounds}});
         if(!found)return finish("unknown",{
           reason:"profile_post_not_verified",stage:"published_profile",
           candidate_url:lastCandidate,candidate_consistent_reads:consistentReads,
           scan:lastScan||null,hint_observed:false,
           rounds_detail:{log:roundsLog,dropped_middle:roundsDropped},
+          scan_budget:scanSnapshot(),
           profile_rescan:{reloads,rounds:reload_rounds}});
         known=found.candidate_url;
         mark("profile_rescan_found",{reloads,rounds:reload_rounds.length});
@@ -3503,207 +3598,21 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         }
       }
     }
-    if(!originalLink(known,expected.account))return finish("unknown",{reason:"permalink_unconfirmed"});
-    if(checked())return finish("access_stop",{...checked(),permalink:known});
-    if((await chrome.tabs.get(tab.id)).url!==known){
-      // 原帖导航前先挂网络取证:TweetDetail 的响应体只在这次导航
-      // 的加载窗口里出现,顺序核验要的 extended_entities 只能从它
-      // 拿到(公开 DOM 只有媒体键,没有数值媒体 ID)。刚发完帖的
-      // 路径取证早已挂在上传前,这里幂等;对账路径在这里新挂,
-      // 挂不上只是没有证据,照样走到 unproven 如实待核,不拦截导航。
-      if(isOrdered){
-        if(!capture){
-          capture=createUploadCapture();
-          try{await capture.attach(tab.id);}catch{capture=null;}
+    publicDocument=await settlePublishedReadback({
+      job,expected,known,intentAt:filedIntentAt,deadline:job.deadline,daily,capture,finish,mark,checked,
+      readPost:async(input,limit)=>{
+        if((await chrome.tabs.get(tab.id)).url!==known){
+          if(isOrdered){if(!capture){capture=createUploadCapture();try{await capture.attach(tab.id);}catch{capture=null;}}}
+          await chrome.tabs.update(tab.id,{url:known});
+          if(tabLedger)await tabLedger.annotate(tab.id,{url:known}).catch(()=>{});
         }
-      }
-      await chrome.tabs.update(tab.id,{url:known});
-      // 原帖地址的业务证明只来自我们这次导航;用户自己逛到同一地址的
-      // 页面不会经过这里,也就不会被认作扩展的工作页。
-      if(tabLedger)await tabLedger.annotate(tab.id,{url:known}).catch(()=>{});
-    }
-    const publicPost=await until("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:filedIntentAt},daily?40:24);
-    mark("public_readback",{media_verified:publicPost.media_verified===true,reason:publicPost.reason||null});
-    if(publicPost.stop)return finish("access_stop",{...publicPost.stop,permalink:known});
-    if(!publicPost.media_verified)return finish("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
-      stage:"public",exception:publicPost.exception,...(daily?{emoji_observation:publicPost.emoji_observation,body_difference:publicPost.body_difference,
-        image_count:publicPost.image_count,image_loaded:publicPost.image_loaded}:{})});
-    if(isOrdered){
-      // 发后核验两段式(2026-12-05 CTO 裁定):发前不设门禁,发出后用公开
-      // 回读裁决真伪——永久链接数值 ID + 媒体数量 + extended_entities 逐位
-      // 吻合(有完整上传会话 ID 时做强多重集比对,缺失时按强保证同样进
-      // 删除)。裁决至少两轮独立回读、短间隔有界重试,X 的异步索引只解释
-      // inconclusive,绝不给 delete 让路。删除走现有 X UI:caret 菜单 →
-      // 删除 → 确认 → 帖子消失;删除成功标记 published_deleted 允许重排,
-      // 删除失败标记 published_unverified_delete_failed 高亮告警禁自动重发。
-      // reconcile(对账)路径只读历史账,绝不对存量帖动手——核验不过照旧
-      // 落 unknown 交人工,删除流程只属于本端亲手发出的帖。
-      // 核验前重算一次绑定:FINALIZE 可能迟到于 intent 时刻,点击后与公开
-      // 回读之间的上传流量仍属本单证据;绑定按内容 md5 归位,重算是幂等的。
-      if(job.purpose!=="reconcile")mergeBindings();
-      const provenIds=job.purpose==="reconcile"?
-        (Array.isArray(job.ordered_proven_ids)?job.ordered_proven_ids.map(x=>typeof x==="string"?x:null):[]):
-        (orderedTileFacts||[]).map(tl=>tl.chain==="upload_session_md5"?tl.media_id:null);
-      const weakPolicy=typeof job.postverify_weak_policy==="string"?job.postverify_weak_policy:"delete";
-      const statusId=(known.match(/\/status\/(\d+)/)||[])[1]||null;
-      // 从已捕获响应体里提取本帖 extended_entities;取不到就是 null,
-      // 由裁决层区分「异步索引未就绪」与「内容不符」。
-      const readTweetMedia=async()=>{
-        if(!capture)return null;
-        const bodies=await capture.collectBodies();
-        for(const entry of bodies){
-          if(typeof entry.body!=="string")continue;
-          try{
-            const text=entry.base64?atob(entry.body):entry.body;
-            const parsed=JSON.parse(text);
-            const media=YangmaoUploadBind.extractTweetMedia(parsed,statusId);
-            if(media)return media;
-          }catch{}
-        }
-        return null;
-      };
-      // 有界回读核验:最多 4 轮、每轮间隔约 2.5 秒;inconclusive 时受控
-      // 重载一次原帖页强制重新索取 TweetDetail,避免 X 异步索引造成的误删。
-      const VERIFY_ROUNDS=4;
-      const verifyTraces=[];
-      let verdict=null,tweetMedia=null,lastRead=null;
-      for(let round=1;round<=VERIFY_ROUNDS;round++){
-        if(checked())return finish("access_stop",checked());
-        // 发后核验轮循环同属长窗(until 有界重试叠加受控重载),
-        // 每轮打点——不在 CTO 四格清单内但同型暴露,一并覆盖。
-        mark("verify_round",{round});
-        // 每轮读数必须等到正文+瓷砖真实渲染完成:重载后的 settle 循环只看
-        // 文档 load,而 X 是 SPA,瓷砖在 load 之后才进 DOM。单次 view 在渲染
-        // 途中采样会拿到读数 0/不全,把它喂给裁决就是冤案。until 有界重试
-        // 等到 media_verified(数量+逐位加载成立)或耗尽;耗尽时最后一次
-        // 读数原样进入裁决,真不符的内容照旧落 delete。
-        lastRead=await until("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:filedIntentAt});
-        if(lastRead.stop)return finish("access_stop",{...lastRead.stop,permalink:known});
-        tweetMedia=await readTweetMedia();
-        const domItems=(lastRead.media_items||[]).map(it=>({position:it.position,loaded:it.loaded,media_key:it.media_id}));
-        verdict=YangmaoUploadBind.evaluateMediaProof(domItems,tweetMedia,provenIds,orderedApproved.length,weakPolicy);
-        // 页面未渲染完的读数不是内容证据:view 在正文未匹配时提前返回,
-        // media_items 缺席/不全属「读不到」而非「读到了错的内容」。瓷砖
-        // 只能随渲染从无到有(数量以发稿时冻结为界,不会凭空多出),所以
-        // 读数不足一律按 inconclusive 走有界重试;重试耗尽后的归宿不变
-        // ——发布路径进删除、对账路径待核,语义与读不到 JSON 完全一致。
-        // count_mismatch 中 dom_count>count 的实读矛盾仍是确证,不放宽。
-        if(verdict.verdict==="delete"&&verdict.reason==="count_mismatch"&&domItems.length<orderedApproved.length&&round<VERIFY_ROUNDS){
-          verdict={...verdict,verdict:"inconclusive",reason:"dom_render_incomplete",dom_count:domItems.length};
-        }
-        verifyTraces.push({round,at:Date.now(),verdict:verdict.verdict,reason:verdict.reason,
-          dom_count:domItems.length,tweet_count:Array.isArray(tweetMedia)?tweetMedia.length:null,
-          ids_complete:provenIds.every(id=>typeof id==="string"&&id)});
-        if(verdict.verdict!=="inconclusive")break;
-        if(round<VERIFY_ROUNDS){
-          await waiting(2500);
-          // 受控重载一轮:X 的索引/渲染滞后以新文档重新索取为准,旧文档
-          // 里读不到的 JSON 不能算数。重载后 capture 自然收到新响应体。
-          try{
-            await chrome.tabs.reload(tab.id);
-            const settleUntil=Date.now()+8000;
-            for(;;){
-              await waiting(400);
-              const live=await chrome.tabs.get(tab.id).catch(()=>null);
-              if(live&&live.status==="complete"&&!live.pendingUrl)break;
-              if(Date.now()>settleUntil)break;
-            }
-          }catch{}
-        }
-      }
-      const verificationEvidence={
-        verdict:verdict.verdict,reason:verdict.reason,position:verdict.position||null,
-        rounds:verifyTraces,strength:verdict.strength||null,
-        tweet_media:tweetMedia,dom_items:(lastRead?.media_items||null)};
-      if(verdict.verdict==="pass"){
-        const confirmedPublic={...publicPost,
-          media_items:Array.isArray(tweetMedia)?
-            tweetMedia.map((tw,i)=>({position:i+1,loaded:true,media_id:tw.id_str,media_key:tw.media_key})):
-            publicPost.media_items};
-        return finish("confirmed",{...confirmedPublic,media_order_proof:verdict.proof||"stable_media_ids",
-          verification_strength:verdict.strength,postverify:verificationEvidence});
-      }
-      // inconclusive 跑完有界重试仍读不到:按 CTO 裁定原文「数量不符、ID
-      // 不符或回读不到,进入删除流程」——回读不到同样下刀,有界重试与受控
-      // 重载就是给 X 异步索引的全部宽限。删除前证据全量留存,误删责任链
-      // 可逐环回放。
-      // verdict === "delete":内容层确证不符。reconcile 不对存量帖动手。
-      if(job.purpose==="reconcile"){
-        return finish("unknown",{reason:"ordered_media_order_unproven",permalink:known,stage:"public",
-          media_items:lastRead?.media_items||publicPost.media_items,postverify:verificationEvidence});
-      }
-      // 删除流程:caret → 删除 → 确认 → 核验消失。每步有界探测,前一步
-      // 成立才进下一步;任何一步失败不猜不盲点,落
-      // published_unverified_delete_failed 高亮告警,绝不自动重发。
-      // caret 只在第一步点一次(它是开关控件,连点抵消);若菜单始终不
-      // 出现,最多重演一个完整周期。
-      const deleteEvidence={steps:[],attempts:0,verify_reason:verdict.reason,verify_rounds:verifyTraces};
-      const deleteStep=async(phase,pick,attempts)=>{
-        for(let k=0;k<attempts;k++){
-          if(checked())return {stop:checked()};
-          const value=await view(phase,{...expected,permalink:known,intentAt:filedIntentAt});
-          deleteEvidence.steps.push({phase,at:Date.now(),result:value[pick]===true?pick:(value.reason||"unexpected")});
-          if(value.stop)return {stop:value.stop};
-          if(value[pick]===true)return {ok:value};
-          await waiting(700);
-        }
-        return {fail:phase};
-      };
-      let failStep=null;
-      let deleteVerified=false;
-      for(let cycle=0;cycle<2&&!deleteVerified&&!failStep;cycle++){
-        deleteEvidence.attempts++;
-        if(checked())return finish("access_stop",checked());
-        const opened=await deleteStep("delete_open","delete_open_clicked",1);
-        if(opened.stop)return finish("access_stop",opened.stop);
-        if(opened.fail){failStep="delete_open";break;}
-        await waiting(600);
-        const picked=await deleteStep("delete_pick","delete_pick_clicked",5);
-        if(picked.stop)return finish("access_stop",picked.stop);
-        if(picked.fail){
-          // 菜单没探到删除项:本轮作废重演——再点 caret 在菜单开着时会
-          // 关闭它,所以完整重演一轮比连点安全,每轮结局都可核对。
-          if(cycle===1)failStep="delete_pick";
-          continue;
-        }
-        await waiting(600);
-        const confirmed=await deleteStep("delete_confirm","delete_confirm_clicked",5);
-        if(confirmed.stop)return finish("access_stop",confirmed.stop);
-        if(confirmed.fail){failStep="delete_confirm";break;}
-        // 消失核验给足 X 的后端传播窗:8 轮 × 1 秒,消失才算删除完成。
-        for(let k=0;k<8&&!deleteVerified;k++){
-          if(checked())return finish("access_stop",checked());
-          await waiting(1000);
-          const probe=await view("delete_verify",{...expected,permalink:known,intentAt:filedIntentAt});
-          deleteEvidence.steps.push({phase:"delete_verify",at:Date.now(),result:probe.deleted?"deleted":(probe.reason||"unexpected")});
-          if(probe.stop)return finish("access_stop",probe.stop);
-          deleteVerified=probe.deleted===true;
-        }
-        if(!deleteVerified)failStep="delete_verify";
-      }
-      const verificationReport={...verificationEvidence,decision:verdict.verdict};
-      const deletionReport={verified:deleteVerified,attempts:deleteEvidence.attempts,steps:deleteEvidence.steps,fail_step:failStep||null};
-      if(deleteVerified){
-        return finish("published_deleted",{reason:"postverify_"+(verdict.reason||"media_mismatch"),permalink:known,
-          stage:"postpublish_delete",verification:verificationReport,deletion:deletionReport});
-      }
-      return finish("published_unverified_delete_failed",{reason:"delete_flow_incomplete",permalink:known,
-        stage:"postpublish_delete",fail_step:failStep,
-        verification:verificationReport,deletion:deletionReport});
-    }
-    const booked=await finish("confirmed",publicPost);
-    // 结案关闭:回执被服务端真实记账(非幂等重放)才关闭;关不上或核验
-    // 不符就走保留路径,台账里看得到原因,可以追踪。
-    if(tabLedger&&publicDocument)await tabLedger.annotate(tab.id,{url:known,document_id:publicDocument}).catch(()=>{});
-    // reuse(预填续用)路径的正原帖页沿用已验证语义保持打开——它出自
-    // 用户可见的预填草稿,不是本扩展独占的工作页;台账也不登记它。
-    if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
-      confirmedCloseResult=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
-      if(confirmedCloseResult&&tabLedger)
-        await tabLedger.unregister(tab.id,{expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
-    }
-    return booked;
-  }catch(error){
+        return await until("public",x=>x.media_verified===true,input,limit);
+      },
+      navigate:async(url,t)=>{if((await chrome.tabs.get(t.id)).url!==url){await chrome.tabs.update(t.id,{url});if(tabLedger)await tabLedger.annotate(t.id,{url}).catch(()=>{});}},
+      annotate:async(url,t,ledger)=>{publicDocument=publicDocument||null;},
+      now:Date.now,waiting,tab,tabLedger,
+    });
+    if(publicDocument&&tabLedger&&publicDocument!==null)await tabLedger.annotate(tab.id,{url:known,document_id:publicDocument}).catch(()=>{});  }catch(error){
     try{return await finish(intent?"unknown":"not_submitted",{reason:"extension_interrupted",permalink:known,
       detail:String(error.message).slice(0,180),stack:String(error.stack||"").slice(0,600)});}catch{}
     return {state:intent?"unknown":null,error:error.message};
