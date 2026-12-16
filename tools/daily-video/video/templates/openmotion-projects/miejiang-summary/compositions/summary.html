@@ -1,0 +1,167 @@
+<template>
+<style>
+#summary-stage .headline-sheet h2{right:280px;white-space:nowrap;overflow-wrap:normal}
+</style>
+<section id="summary-stage" data-hf-id="summary-stage" data-composition-id="summary-stage" data-duration="18.4" data-start="0" data-width="1920" data-height="1080" data-layout-allow-overlap="true" data-composition-variables='[{"id":"savings-label","label":"01 栏目","type":"string","default":"省钱情报"},{"id":"savings-title","label":"01 标题","type":"string","default":"优惠先看续费价"},{"id":"savings-detail","label":"01 补充","type":"string","default":"首月和续费，分开算"},{"id":"news-label","label":"02 栏目","type":"string","default":"AI 资讯"},{"id":"news-title","label":"02 标题","type":"string","default":"AI 更新值不值试"},{"id":"news-detail","label":"02 补充","type":"string","default":"重点看这次能多做什么"},{"id":"tips-label","label":"03 栏目","type":"string","default":"实用技巧"},{"id":"tips-title","label":"03 标题","type":"string","default":"免费额度怎么用"},{"id":"tips-detail","label":"03 补充","type":"string","default":"先看用量，再选工具"},{"id":"caution-label","label":"04 栏目","type":"string","default":"避坑提醒"},{"id":"caution-title","label":"04 标题","type":"string","default":"试用前看扣费"},{"id":"caution-detail","label":"04 补充","type":"string","default":"确认到期后会不会自动续费"},{"id":"recommend-label","label":"05 栏目","type":"string","default":"工具对比"},{"id":"recommend-title","label":"05 标题","type":"string","default":"同一任务比效果"},{"id":"recommend-detail","label":"05 补充","type":"string","default":"用同一份输入比较结果"},{"id":"claim-label","label":"06 栏目","type":"string","default":"领取步骤"},{"id":"claim-title","label":"06 标题","type":"string","default":"领取后查到账"},{"id":"claim-detail","label":"06 补充","type":"string","default":"回到账号页核对可用额度"}]'>
+  <div id="summary-window" data-hf-id="summary-window" class="terminal-content" data-layout-allow-overflow="true">
+    <div id="ink-field" data-hf-id="ink-field" aria-hidden="true"></div>
+    <div id="yellow-field" data-hf-id="yellow-field" aria-hidden="true"></div>
+    <div id="dot-slope" data-hf-id="dot-slope" aria-hidden="true"></div>
+    <div id="headline-heading" data-hf-id="headline-heading"><strong id="summary-title" data-hf-id="summary-title">摘要</strong><span id="heading-rule" data-hf-id="heading-rule"></span></div>
+    <svg id="board-orbit" data-hf-id="board-orbit" viewBox="0 0 630 654" aria-hidden="true">
+      <path id="board-orbit-line" data-hf-id="board-orbit-line" d="M315 4 A311 323 0 0 1 315 650" stroke-dashoffset="0"/>
+    </svg>
+    <div id="presenter-board" data-hf-id="presenter-board">
+      <div id="board-shadow" data-hf-id="board-shadow" aria-hidden="true"></div>
+      <img id="pose-salute" data-hf-id="pose-salute" class="summary-pose" src="assets/imported/6be8b8ed-31ac-4d07-be4f-4ea109e8ef15.png" alt="咩酱准备播报">
+<img id="pose-deal" data-hf-id="pose-deal" class="summary-pose" src="assets/imported/a3225037-7a2e-49c1-b738-62bee74b99fe.png" alt="咩酱发现优惠">
+<img id="pose-shock" data-hf-id="pose-shock" class="summary-pose" src="assets/imported/7528251c-f42b-46b6-bc63-cf7f3dcb9cc0.png" alt="咩酱对更新感到惊喜">
+<img id="pose-think" data-hf-id="pose-think" class="summary-pose" src="assets/imported/057193e2-1585-494b-a924-e4d37421af60.png" alt="咩酱思考怎么用">
+      <img id="pose-caution" data-hf-id="pose-caution" class="summary-pose" src="assets/imported/84097736-289b-4747-8912-1f078d79bbd0.png" alt="咩酱避坑提醒">
+      <img id="pose-recommend" data-hf-id="pose-recommend" class="summary-pose" src="assets/imported/2da49bfc-e798-44fd-9bf1-8c5fe07a4644.png" alt="咩酱工具对比">
+      <img id="pose-claim" data-hf-id="pose-claim" class="summary-pose" src="assets/imported/11664424-660c-4783-b738-43292623d8ba.png" alt="咩酱领取步骤">
+    </div>
+    <svg id="dispatch-ink" data-hf-id="dispatch-ink" viewBox="0 0 1782 912" aria-hidden="true">
+      <path id="dispatch-guide" data-hf-id="dispatch-guide" d="M1480 458Q1290 256 1145 396Q1070 455 986 413" />
+      <path id="dispatch-dashes" data-hf-id="dispatch-dashes" d="M1480 458Q1290 256 1145 396Q1070 455 986 413"/>
+    </svg>
+    <div id="dispatch-slip" data-hf-id="dispatch-slip" aria-hidden="true"><i id="slip-stripe" data-hf-id="slip-stripe"></i></div>
+    <div id="dispatch-impact" data-hf-id="dispatch-impact" aria-hidden="true"><i id="impact-1" data-hf-id="impact-1"></i><i id="impact-2" data-hf-id="impact-2"></i><i id="impact-3" data-hf-id="impact-3"></i></div>
+    <div id="headline-deck" data-hf-id="headline-deck"><article id="sheet-savings" data-hf-id="sheet-savings" class="headline-sheet" aria-label="省钱情报">
+  <div id="stamp-savings" data-hf-id="stamp-savings" class="sheet-stamp"><span id="number-savings" data-hf-id="number-savings">01</span><span id="label-savings" data-hf-id="label-savings" data-var-text="savings-label">省钱情报</span></div>
+  <div id="badge-savings" data-hf-id="badge-savings" class="sheet-art"><svg id="ticket-art" data-hf-id="ticket-art" viewBox="0 0 240 206" aria-hidden="true"><path id="ticket-shadow" data-hf-id="ticket-shadow" d="M34 165 72 170 210 48 173 43Z" class="icon-shadow"/><path id="ticket-front" data-hf-id="ticket-front" d="M28 123 159 39 177 63Q157 80 179 96L192 115 64 196 48 172Q67 155 45 145Z" class="icon-paper"/><path id="ticket-tear" data-hf-id="ticket-tear" d="M132 60 170 130" class="icon-dash"/><path id="ticket-slash" data-hf-id="ticket-slash" d="M84 161 106 109" class="icon-ink"/><circle id="ticket-hole-a" data-hf-id="ticket-hole-a" cx="81" cy="129" r="9" class="icon-paper"/><circle id="ticket-hole-b" data-hf-id="ticket-hole-b" cx="112" cy="145" r="9" class="icon-paper"/></svg></div>
+  <h2 id="headline-savings" data-hf-id="headline-savings" data-var-text="savings-title">优惠先看续费价</h2>
+  <p id="detail-savings" data-hf-id="detail-savings" data-var-text="savings-detail">首月和续费，分开算</p>
+  <span id="edge-savings" data-hf-id="edge-savings" class="sheet-edge" aria-hidden="true"></span>
+</article>
+<article id="sheet-news" data-hf-id="sheet-news" class="headline-sheet" aria-label="AI 资讯">
+  <div id="stamp-news" data-hf-id="stamp-news" class="sheet-stamp"><span id="number-news" data-hf-id="number-news">02</span><span id="label-news" data-hf-id="label-news" data-var-text="news-label">AI 资讯</span></div>
+  <div id="badge-news" data-hf-id="badge-news" class="sheet-art"><svg id="chip-art" data-hf-id="chip-art" viewBox="0 0 240 206" aria-hidden="true"><path id="chip-pins" data-hf-id="chip-pins" d="m69 70-34-12m29 36L26 94m42 25-34 10m147-59 27-19m-29 43 35-2m-35 33 28 12m-98 20-5 27m40-29 8 25m-45-125-4-29m42 29 9-29" class="icon-ink"/><path id="chip-board" data-hf-id="chip-board" d="M72 58Q128 50 173 56L179 142Q143 154 73 146Z" class="icon-paper"/><path id="chip-bolt" data-hf-id="chip-bolt" d="m133 66-32 44 23-2-7 30 36-49-24 4Z" fill="#201d16"/></svg></div>
+  <h2 id="headline-news" data-hf-id="headline-news" data-var-text="news-title">AI 更新值不值试</h2>
+  <p id="detail-news" data-hf-id="detail-news" data-var-text="news-detail">重点看这次能多做什么</p>
+  <span id="edge-news" data-hf-id="edge-news" class="sheet-edge" aria-hidden="true"></span>
+</article>
+<article id="sheet-tips" data-hf-id="sheet-tips" class="headline-sheet" aria-label="实用技巧">
+  <div id="stamp-tips" data-hf-id="stamp-tips" class="sheet-stamp"><span id="number-tips" data-hf-id="number-tips">03</span><span id="label-tips" data-hf-id="label-tips" data-var-text="tips-label">实用技巧</span></div>
+  <div id="badge-tips" data-hf-id="badge-tips" class="sheet-art"><svg id="battery-art" data-hf-id="battery-art" viewBox="0 0 240 206" aria-hidden="true"><path id="battery-cap" data-hf-id="battery-cap" d="m190 84 21 0 0 37-23 0" class="icon-paper"/><path id="battery-case" data-hf-id="battery-case" d="M32 65 188 66Q197 103 188 143L32 141Q24 110 32 65Z" class="icon-paper"/><path id="charge-one" data-hf-id="charge-one" class="battery-charge" d="m51 83 31 0 0 40-32-1Z"/><path id="charge-two" data-hf-id="charge-two" class="battery-charge" d="m95 83 31 0 1 41-32-1Z"/><path id="charge-three" data-hf-id="charge-three" class="battery-charge" d="m140 83 30 0 0 42-30-1Z"/><path id="battery-ray" data-hf-id="battery-ray" d="m172 48 9-19m14 26 19-14" class="icon-ink"/></svg></div>
+  <h2 id="headline-tips" data-hf-id="headline-tips" data-var-text="tips-title">免费额度怎么用</h2>
+  <p id="detail-tips" data-hf-id="detail-tips" data-var-text="tips-detail">先看用量，再选工具</p>
+  <span id="edge-tips" data-hf-id="edge-tips" class="sheet-edge" aria-hidden="true"></span>
+</article>
+<article id="sheet-caution" data-hf-id="sheet-caution" class="headline-sheet" aria-label="避坑提醒">
+  <div id="stamp-caution" data-hf-id="stamp-caution" class="sheet-stamp"><span id="number-caution" data-hf-id="number-caution">04</span><span id="label-caution" data-hf-id="label-caution" data-var-text="caution-label">避坑提醒</span></div>
+  <div id="badge-caution" data-hf-id="badge-caution" class="sheet-art"><svg id="caution-art" data-hf-id="caution-art" viewBox="0 0 240 206" aria-hidden="true"><path id="caution-stroke-0" data-hf-id="caution-stroke-0" class="icon-paper" d="M111 36Q120 27 130 40L211 150Q220 172 197 177H42Q20 173 30 151Z"/><path id="caution-stroke-1" data-hf-id="caution-stroke-1" class="icon-ink" d="m121 77 1 39m0 24v3"/><path id="caution-stroke-2" data-hf-id="caution-stroke-2" class="icon-ink extra-accent" d="m177 50 9-20m10 31 24-11"/></svg></div>
+  <h2 id="headline-caution" data-hf-id="headline-caution" data-var-text="caution-title">试用前看扣费</h2>
+  <p id="detail-caution" data-hf-id="detail-caution" data-var-text="caution-detail">确认到期后会不会自动续费</p>
+  <span id="edge-caution" data-hf-id="edge-caution" class="sheet-edge" aria-hidden="true"></span>
+</article>
+<article id="sheet-recommend" data-hf-id="sheet-recommend" class="headline-sheet" aria-label="工具对比">
+  <div id="stamp-recommend" data-hf-id="stamp-recommend" class="sheet-stamp"><span id="number-recommend" data-hf-id="number-recommend">05</span><span id="label-recommend" data-hf-id="label-recommend" data-var-text="recommend-label">工具对比</span></div>
+  <div id="badge-recommend" data-hf-id="badge-recommend" class="sheet-art"><svg id="recommend-art" data-hf-id="recommend-art" viewBox="0 0 240 206" aria-hidden="true"><path id="recommend-stroke-0" data-hf-id="recommend-stroke-0" class="icon-paper" d="M42 39 190 42 184 169 37 166Z"/><path id="recommend-stroke-1" data-hf-id="recommend-stroke-1" class="icon-ink" d="M68 135V96m46 39V69m43 66v-18M61 145h109"/><path id="recommend-stroke-2" data-hf-id="recommend-stroke-2" class="icon-ink extra-accent" d="m176 30 11-17m8 24 19-5"/></svg></div>
+  <h2 id="headline-recommend" data-hf-id="headline-recommend" data-var-text="recommend-title">同一任务比效果</h2>
+  <p id="detail-recommend" data-hf-id="detail-recommend" data-var-text="recommend-detail">用同一份输入比较结果</p>
+  <span id="edge-recommend" data-hf-id="edge-recommend" class="sheet-edge" aria-hidden="true"></span>
+</article>
+<article id="sheet-claim" data-hf-id="sheet-claim" class="headline-sheet" aria-label="领取步骤">
+  <div id="stamp-claim" data-hf-id="stamp-claim" class="sheet-stamp"><span id="number-claim" data-hf-id="number-claim">06</span><span id="label-claim" data-hf-id="label-claim" data-var-text="claim-label">领取步骤</span></div>
+  <div id="badge-claim" data-hf-id="badge-claim" class="sheet-art"><svg id="claim-art" data-hf-id="claim-art" viewBox="0 0 240 206" aria-hidden="true"><path id="claim-stroke-0" data-hf-id="claim-stroke-0" class="icon-paper" d="M51 46 189 48 187 172 46 168Z"/><path id="claim-stroke-1" data-hf-id="claim-stroke-1" class="icon-ink" d="M84 40q7-20 36-20 27 0 37 20v25H83Z"/><path id="claim-stroke-2" data-hf-id="claim-stroke-2" class="icon-ink extra-accent" d="m74 115 30 24 58-51"/></svg></div>
+  <h2 id="headline-claim" data-hf-id="headline-claim" data-var-text="claim-title">领取后查到账</h2>
+  <p id="detail-claim" data-hf-id="detail-claim" data-var-text="claim-detail">回到账号页核对可用额度</p>
+  <span id="edge-claim" data-hf-id="edge-claim" class="sheet-edge" aria-hidden="true"></span>
+</article></div>
+    <div id="story-index" data-hf-id="story-index" class="index-compact" style="--story-count:6"><div id="tab-savings" data-hf-id="tab-savings" class="story-tab"><span id="tab-id-savings" data-hf-id="tab-id-savings" class="tab-number">01</span><span id="tab-word-savings" data-hf-id="tab-word-savings" data-var-text="savings-label">省钱情报</span></div>
+<div id="tab-news" data-hf-id="tab-news" class="story-tab"><span id="tab-id-news" data-hf-id="tab-id-news" class="tab-number">02</span><span id="tab-word-news" data-hf-id="tab-word-news" data-var-text="news-label">AI 资讯</span></div>
+<div id="tab-tips" data-hf-id="tab-tips" class="story-tab"><span id="tab-id-tips" data-hf-id="tab-id-tips" class="tab-number">03</span><span id="tab-word-tips" data-hf-id="tab-word-tips" data-var-text="tips-label">实用技巧</span></div>
+<div id="tab-caution" data-hf-id="tab-caution" class="story-tab"><span id="tab-id-caution" data-hf-id="tab-id-caution" class="tab-number">04</span><span id="tab-word-caution" data-hf-id="tab-word-caution" data-var-text="caution-label">避坑提醒</span></div>
+<div id="tab-recommend" data-hf-id="tab-recommend" class="story-tab"><span id="tab-id-recommend" data-hf-id="tab-id-recommend" class="tab-number">05</span><span id="tab-word-recommend" data-hf-id="tab-word-recommend" data-var-text="recommend-label">工具对比</span></div>
+<div id="tab-claim" data-hf-id="tab-claim" class="story-tab"><span id="tab-id-claim" data-hf-id="tab-id-claim" class="tab-number">06</span><span id="tab-word-claim" data-hf-id="tab-word-claim" data-var-text="claim-label">领取步骤</span></div></div>
+  </div>
+</section>
+<script>
+(() => {
+  for (const title of document.querySelectorAll("#summary-stage .headline-sheet h2")) {
+    const fit = () => {
+      if (!title.clientWidth) return;
+      title.style.removeProperty("font-size");
+      const available = title.clientWidth;
+      if (title.scrollWidth <= available) return;
+      let min = 1;
+      let max = Math.floor(parseFloat(getComputedStyle(title).fontSize));
+      while (min < max) {
+        const size = Math.ceil((min + max) / 2);
+        title.style.fontSize = size + "px";
+        if (title.scrollWidth <= available) min = size;
+        else max = size - 1;
+      }
+      title.style.fontSize = min + "px";
+    };
+    new MutationObserver(fit).observe(title, {childList:true, characterData:true, subtree:true});
+    fit();
+    document.fonts.ready.then(fit);
+  }
+  const motion = gsap.timeline({paused:true});
+  const beats = [{"id":"savings","pose":"deal","time":0.58},{"id":"news","pose":"shock","time":3.12},{"id":"tips","pose":"think","time":5.7},{"id":"caution","pose":"caution","time":8.3},{"id":"recommend","pose":"recommend","time":10.9},{"id":"claim","pose":"claim","time":13.5}];
+  const launch = [[1196,370],[1238,467],[1312,487],[1230,405],[1190,415],[1340,482]];
+  const duration = 18.4;
+  motion.fromTo("#headline-heading", {x:-28,opacity:0},{x:0,opacity:1,duration:.40,ease:"power3.out"}, .05);
+  motion.fromTo("#story-index", {y:26,opacity:0},{y:0,opacity:1,duration:.42,ease:"power3.out"}, .13);
+  motion.fromTo("#presenter-board", {x:50,y:20},{x:0,y:0,duration:.52,ease:"power3.out"}, .02);
+  motion.fromTo("#dot-slope", {x:-22,y:26},{x:16,y:-16,duration:duration,ease:"none"},0);
+  motion.to("#board-orbit-line", {attr:{"stroke-dashoffset":500},duration,ease:"none"},0);
+
+  for (let i=0; i<beats.length; i++) {
+    const {id, pose, time} = beats[i];
+    const previous = beats[i-1];
+    const sheet = "#sheet-" + id;
+    const badge = "#badge-" + id;
+    const tab = "#tab-" + id;
+    const nextPose = "#pose-" + pose;
+    const previousPose = "#pose-" + (previous?.pose ?? "salute");
+
+    motion.to("#presenter-board",{x:12,y:4,rotation:1.5,duration:.14,ease:"sine.inOut"},time-.16);
+    motion.set(previousPose,{opacity:0},time);
+    motion.set(nextPose,{opacity:1},time);
+    motion.to("#presenter-board",{x:-27,y:-7,rotation:-2.4,duration:.15,ease:"power2.out"},time);
+    motion.to("#presenter-board",{x:0,y:0,rotation:0,duration:.40,ease:"sine.out"},time+.15);
+    const [startX,startY] = launch[i];
+    const archX = Math.round((startX+1050)/2);
+    const archY = startY-55;
+    const stroke = "M"+startX+" "+startY+" Q"+archX+" "+archY+" 1050 437";
+    motion.set("#dispatch-guide,#dispatch-dashes",{attr:{d:stroke}},time);
+    motion.fromTo("#dispatch-ink",{opacity:0},{opacity:1,duration:.13,ease:"power2.out",immediateRender:false},time);
+    motion.to("#dispatch-ink",{opacity:0,duration:.26,ease:"sine.in"},time+.22);
+    motion.set("#dispatch-slip",{visibility:"visible"},time);
+    motion.fromTo("#dispatch-slip",{x:startX-59,y:startY-35,rotation:-24,scale:.42,opacity:0},
+      {opacity:1,keyframes:[{x:archX-25,y:(startY+archY)/2-35,rotation:-38,scale:.68},{x:archX-57,y:(archY+437)/2-35,rotation:-49,scale:.98},{x:991,y:402,rotation:-86,scale:1.08}],duration:.30,ease:"none",immediateRender:false},time);
+    motion.to("#dispatch-slip",{scale:0,opacity:0,duration:.07,ease:"power2.in"},time+.30);
+    motion.set("#dispatch-slip",{visibility:"hidden"},time+.37);
+
+    if (previous) {
+      motion.to("#sheet-"+previous.id,{x:-116,y:34,rotation:-4,rotationY:16,opacity:0,duration:.34,ease:"power2.in"},time+.16);
+      motion.to("#tab-"+previous.id,{"--tab-ink":"#1d1c1a","--tab-paper":"#f4ede0",duration:.20},time+.29);
+    }
+    motion.fromTo(sheet,{x:100,y:46,rotation:6,rotationY:-38,scale:.86,opacity:0},
+      {x:0,y:0,rotation:0,rotationY:0,scale:1,opacity:1,duration:.45,ease:"back.out(1.2)"},time+.28);
+    motion.fromTo(badge,{scale:.52,rotation:12},{scale:1,rotation:0,duration:.39,ease:"back.out(1.65)"},time+.37);
+    motion.fromTo("#edge-"+id,{scaleX:0},{scaleX:1,duration:.38,ease:"power3.out"},time+.35);
+    motion.fromTo("#dispatch-impact",{scale:.38,opacity:1,rotation:14},{scale:1.48,opacity:0,rotation:-7,duration:.30,ease:"power2.out",immediateRender:false},time+.27);
+    motion.to(tab,{"--tab-ink":"#ffd43b","--tab-paper":"#1d1c1a",duration:.20},time+.31);
+
+    if (id === "savings") {
+      motion.to("#ticket-art",{y:-13,rotation:-6,duration:.43,repeat:3,yoyo:true,ease:"sine.inOut"},time+.74);
+    } else if (id === "news") {
+      motion.to("#chip-bolt",{scale:1.23,transformOrigin:"center",duration:.25,repeat:5,yoyo:true,ease:"sine.inOut"},time+.75);
+      motion.to("#chip-pins",{stroke:"#a05319",duration:.22,repeat:5,yoyo:true,ease:"sine.inOut"},time+.76);
+    } else if (id === "tips") {
+      motion.fromTo(".battery-charge",{opacity:.14},{opacity:1,stagger:.16,duration:.23,ease:"power2.out"},time+.71);
+      motion.to("#battery-ray",{opacity:.32,duration:.36,repeat:5,yoyo:true,ease:"sine.inOut"},time+1.4);
+    } else {
+      motion.fromTo(badge+" .extra-accent",{scale:.76,opacity:.28,transformOrigin:"center"},
+        {scale:1,opacity:1,duration:.35,ease:"back.out(1.4)"},time+.68);
+    }
+  }
+  motion.set({}, {}, duration);
+  window.__timelines["summary-stage"] = motion;
+})();
+</script>
+</template>
