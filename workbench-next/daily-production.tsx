@@ -225,7 +225,7 @@ function PlatformRegistry({state,onDone}:{state:DailyState;onDone:()=>void}){
     setBusy(true);setError("");
     try{
       const body=action==="archive"
-        ?{action:"platform",actor:"CEO",expected_seq:state.seq,request_key:stableKey("daily",state.day,"archive",platform,archiveFile?.sha256||archive),platform,state:"已交付",owner:"剪辑师",evidence:archiveFile?`${archiveFile.path}#${archiveFile.sha256}`:archive}
+        ?{action:"platform",actor:EDIT,expected_seq:state.seq,request_key:stableKey("daily",state.day,"archive",platform,state.tasks[EDIT]?.id||0,session,archiveFile?.sha256||archive),platform,state:"已交付",owner:EDIT,role:EDIT,task_id:state.tasks[EDIT]?.id,session,evidence:archiveFile?`${archiveFile.path}#${archiveFile.sha256}`:archive}
         :{action:"platform",actor:"CEO",expected_seq:state.seq,request_key:stableKey("daily",state.day,"platform",platform,result,evidence),platform,state:result,owner:"站长",evidence};
       const r=await fetch(`/api/days/${state.day}/daily-production`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const d=await r.json();if(!r.ok)throw new Error(d.error||`接口返回 ${r.status}`);onDone();
@@ -237,9 +237,9 @@ function PlatformRegistry({state,onDone}:{state:DailyState;onDone:()=>void}){
     <label>剪辑师办理会话<input value={session} onChange={e=>setSession(e.target.value)} placeholder="bot-8 的实际会话"/></label>
     <label>选择归档证据文件<input type="file" onChange={async e=>{const f=e.target.files?.[0];if(f)setArchiveFile({path:f.name,sha256:await sha256File(f)})}}/></label>
     <label>或填写已实际归档的目录与回执<input value={archive} onChange={e=>setArchive(e.target.value)} placeholder="G:/Yangmao-Media/video/…/delivery"/></label>
-    <button disabled={busy||!session.trim()||!s.tasks["剪辑师"]||s.tasks["剪辑师"].session!==session||(!archiveFile&&!archive.trim())} onClick={()=>submit("archive")}>剪辑师本人登记归档</button>
-    {!s.tasks["剪辑师"]?.session&&<p className="dim">请先回读剪辑师当前领取会话；未领取时不能登记归档。</p>}
-    {s.tasks["剪辑师"]?.session&&session.trim()&&s.tasks["剪辑师"].session!==session&&<p role="alert">会话与当前领取人不符，不能代登记。</p>}
+    <button disabled={busy||!session.trim()||!state.tasks[EDIT]||state.tasks[EDIT].session!==session||(!archiveFile&&!archive.trim())} onClick={()=>submit("archive")}>剪辑师本人登记归档</button>
+    {!state.tasks[EDIT]?.session&&<p className="dim">请先回读剪辑师当前领取会话；未领取时不能登记归档。</p>}
+    {state.tasks[EDIT]?.session&&session.trim()&&state.tasks[EDIT].session!==session&&<p role="alert">会话与当前领取人不符，不能代登记。</p>}
     <label>平台结果<select value={result} onChange={e=>setResult(e.target.value)}>{["待核","已排","已确认"].map(v=><option key={v}>{v}</option>)}</select></label>
     <label>平台证据（已确认必须填真实链接）<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="https://…"/></label>
     <button disabled={busy||!evidence.trim()} onClick={()=>submit("platform")}>登记平台结果</button>
