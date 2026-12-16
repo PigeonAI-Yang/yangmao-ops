@@ -49,7 +49,23 @@ fn file(v: &Value) -> Result<()> {
         "文件摘要无效"
     );
     text(v, "path")?;
+    ensure!(
+        hash != "0".repeat(64) && hash != "a".repeat(64),
+        "拒绝占位摘要，请登记真实文件 SHA-256"
+    );
     Ok(())
+}
+fn evidence<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    let value = text(v, key)?;
+    ensure!(
+        value != "review"
+            && value != "self-check"
+            && value != "CEO acceptance"
+            && value != "实际产物回执"
+            && value != "设计/剪辑自查回执",
+        "验收或交付证据不足，请填写实际依据"
+    );
+    Ok(value)
 }
 fn owner(part: &str) -> &'static str {
     if part == "封面" {
@@ -68,7 +84,7 @@ fn deps(part: &str) -> &'static [&'static str] {
 }
 fn validate_package(day: &str, p: &Value) -> Result<Vec<String>> {
     ensure!(p["day"] == day, "签发业务日不符");
-    text(p, "approval")?;
+    evidence(p, "approval")?;
     let version = text(p, "revision")?;
     ensure!(
         version
@@ -191,6 +207,16 @@ fn advance(
     t["state"] = json!(after);
     Ok(())
 }
+fn finish_state(s: &mut Value, at: &str) -> Value {
+    if s["status"] != "视频已取消"
+        && s["tasks"][EDIT]["state"] == "received"
+        && s["tasks"][DESIGN]["state"] == "received"
+    {
+        s["status"] = json!("制作已验收")
+    }
+    s["updated_at"] = json!(at);
+    s.clone()
+}
 fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let request = text(&v, "request_key")?;
@@ -236,6 +262,16 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                 }
             } else {
                 ensure!(p != &s["package"], "签发包未变化");
+                evidence(p, "approval")?;
+                evidence(p, "signoff")?;
+                ensure!(
+                    p["approval"] != s["package"]["approval"],
+                    "改版必须附新的哈基米签发依据"
+                );
+                ensure!(
+                    text(p, "signoff")? != text(&s["package"], "signoff").unwrap_or(""),
+                    "拒绝只自增版号的伪造重签"
+                );
                 ensure!(
                     s["platforms"]
                         .as_object()
@@ -298,14 +334,16 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                         && s["tasks"][DESIGN]["state"] == "received",
                     "两岗尚未验收"
                 );
-                let evidence=text(&v,"evidence")?;
+                let ev=evidence(&v,"evidence")?;
                 let owner=text(&v,"owner")?;
                 let row = &mut s["platforms"][platform];
                 if state == "已交付" {
+                    ensure!(owner == EDIT, "剪辑师本人登记归档");
                     // 剪辑师本人归档与平台结果分开：登记成片归档不需要平台发布回执。
                     row["archived"] = json!(true);
-                    row["archive_ref"] = json!(evidence);
+                    row["archive_ref"] = json!(ev);
                     row["archive_at"] = json!(at);
+                    row["archive_owner"] = json!(owner);
                     if row["state"] == "待交付" {
                         row["state"] = json!("已交付");
                         row["owner"] = json!(owner);
@@ -316,11 +354,17 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                 } else {
                     ensure!(matches!(state, "已排" | "已确认" | "待核"), "状态不符");
                     if state == "已确认" {
+                        ensure!(
+                            ev.starts_with("http://") || ev.starts_with("https://"),
+                            "平台已确认必须附有效发布链接"
+                        );
+                    }
+                    if state == "已确认" {
                         row["confirmed_at"] = json!(at);
                     }
                     row["state"] = json!(state);
                     row["owner"] = json!(owner);
-                    row["evidence"] = json!(evidence);
+                    row["evidence"] = json!(ev);
                 }
             } else {
                 let role = text(&v, "role")?;
@@ -332,23 +376,11 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     actor == if action == "receive" { "CEO" } else { role },
                     "经办角色不符"
                 );
-                let session = text(&v, "session")?;
-                if action == "claim" {
-                    advance(&tx, &mut s, role, action, actor, &at)?;
-                    s["tasks"][role]["session"] = json!(session);
-                } else if action == "receive" {
+                if action == "receive" {
                     let checks = &v["checks"];
                     let required: &[&str] = if role == EDIT {
                         &[
-                            "开场",
-                            "工具转社区",
-                            "结尾",
-                            "简繁",
-                            "字幕下划线",
-                            "口播同步",
-                            "手机可读",
-                            "三版成片",
-                            "原图与文案",
+                            "开场","工具转社区","结尾","简繁","字幕下划线","口播同步","手机可读","三版成片","原图与文案"
                         ]
                     } else {
                         &["文字", "形象", "比例"]
@@ -356,9 +388,15 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     for name in required {
                         ensure!(checks[*name] == true, "尚未核实：{name}")
                     }
-                    s["tasks"][role]["review"] = json!(text(&v, "evidence")?);
+                    s["tasks"][role]["review"] = json!(evidence(&v, "evidence")?);
                     advance(&tx, &mut s, role, action, actor, &at)?;
+                    s = finish_state(&mut s, &at);
+                } else if action == "claim" {
+                    let session = text(&v, "session")?;
+                    advance(&tx, &mut s, role, action, actor, &at)?;
+                    s["tasks"][role]["session"] = json!(session);
                 } else {
+                    let session = text(&v, "session")?;
                     ensure!(
                         s["tasks"][role]["state"] == "claimed"
                             && s["tasks"][role]["session"] == session,
@@ -384,7 +422,7 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                         }else{v["file"].clone()};
                         file(&file_value)?;
                         if s["outputs"][part].is_null(){
-                            s["outputs"][part] = json!({"file":file_value,"revision":s["package"]["revision"],"at":at,"evidence":text(&v,"evidence")?});
+                            s["outputs"][part] = json!({"file":file_value,"revision":s["package"]["revision"],"at":at,"evidence":evidence(&v,"evidence")?});
                         }
                     } else {
                         ensure!(action == "deliver", "未知操作");
@@ -392,7 +430,7 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                             for (part,f) in all{
                                 if OUTPUTS.contains(&part.as_str()) && owner(part)==role && s["outputs"][part].is_null(){
                                     file(f)?;
-                                    s["outputs"][part] = json!({"file":f.clone(),"revision":s["package"]["revision"],"at":at,"evidence":text(&v,"checkpoint_evidence")?});
+                                    s["outputs"][part] = json!({"file":f.clone(),"revision":s["package"]["revision"],"at":at,"evidence":evidence(&v,"checkpoint_evidence")?});
                                 }
                             }
                         }
@@ -402,6 +440,7 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                             }
                         }
                         s["tasks"][role]["preview"] = json!(text(&v, "preview")?);
+                        evidence(&v, "evidence")?;
                         advance(&tx, &mut s, role, action, actor, &at)?;
                     }
                 }
@@ -448,6 +487,26 @@ pub async fn apply(
         .map(Json)
         .map_err(|e| invalid(StatusCode::CONFLICT, &e.to_string()))
 }
+pub async fn preview(
+    State(app): State<Arc<App>>,
+    h: HeaderMap,
+    Json(p): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let placeholders = ["口播", "繁体口播", "屏显", "繁体屏显", "封面文字", "繁体封面", "简介", "素材清单"]
+        .into_iter()
+        .filter(|n| {
+            let hash = p["files"][*n]["sha256"].as_str().unwrap_or("");
+            hash == "0".repeat(64) || hash == "a".repeat(64)
+        })
+        .collect::<Vec<_>>();
+    if !placeholders.is_empty() {
+        return Err(invalid(StatusCode::CONFLICT, "拒绝全零或模拟占位摘要"));
+    }
+    let day = text(&p, "day")?.to_owned();
+    let missing = validate_package(&day, &p)?;
+    Ok(Json(json!({"day":day,"missing":missing,"placeholders":placeholders})))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,8 +514,8 @@ mod tests {
     fn fixture() -> (Connection, Value) {
         let mut db = Connection::open_in_memory().unwrap();
         crate::work_handoffs::schema(&db).unwrap();
-        let f = json!({"path":"fixture","sha256":"a".repeat(64)});
-        let mut p = json!({"day":DAY,"revision":"daily-v1","approval":"signed","shots":[]});
+        let f = json!({"path":"fixture","sha256":"1".repeat(64)});
+        let mut p = json!({"day":DAY,"revision":"daily-v1","approval":"signed message","signoff":"signed message v1","shots":[]});
         for k in [
             "口播",
             "繁体口播",
@@ -488,7 +547,7 @@ mod tests {
         (db, s)
     }
     fn step(db: &mut Connection, s: &Value, action: &str, role: &str, part: &str) -> Value {
-        let mut v = json!({"action":action,"role":role,"task_id":s["tasks"][role]["id"],"session":"A","part":part,"actor":if action=="receive"{"CEO"}else{role},"expected_seq":s["seq"],"request_key":format!("k{}",s["seq"]),"evidence":"review","preview":"preview","file":{"path":part,"sha256":"c".repeat(64)}});
+        let mut v = json!({"action":action,"role":role,"task_id":s["tasks"][role]["id"],"session":"A","part":part,"actor":if action=="receive"{"CEO"}else{role},"expected_seq":s["seq"],"request_key":format!("k{}",s["seq"]),"evidence":"fixture evidence","preview":"fixture preview","file":{"path":part,"sha256":"c".repeat(64)}});
         for k in [
             "文字",
             "形象",
@@ -515,6 +574,8 @@ mod tests {
         assert_eq!(current(&db, DAY).unwrap(), s);
         let mut p = s["package"].clone();
         p["revision"] = json!("daily-v2");
+        p["approval"] = json!("revised signed message");
+        p["signoff"] = json!("revised signed message v2");
         p["shots"][0]["image"] = Value::Null;
         s=transact(&mut db,DAY,json!({"actor":"CEO","action":"revise","request_key":"r","expected_seq":s["seq"],"package":p})).unwrap();
         assert!(s["outputs"]["配音对齐"].is_object());
@@ -540,7 +601,7 @@ mod tests {
             ("素材清单", vec!["画面", "简体标准", "X版", "繁体YouTube"]),
         ] {
             let mut p = s["package"].clone();
-            p["files"][k]["sha256"] = json!("b".repeat(64));
+            p["files"][k]["sha256"] = json!("2".repeat(64));
             assert_eq!(invalidated(&s["package"], &p), expected);
         }
     }
@@ -558,7 +619,9 @@ mod tests {
             s = step(&mut db, &s, "receive", role, "");
         }
         for (platform, state) in [("X", "已交付"), ("B站", "待核"), ("X", "已确认")] {
-            s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":platform,"state":state,"owner":"站长","evidence":"fixture","request_key":format!("p{}",s["seq"]),"expected_seq":s["seq"]})).unwrap()
+            let owner=if state=="已交付"{"剪辑师"}else{"站长"};
+            let ev=if state=="已确认"{"https://example.com/post"}else{"archive evidence"};
+            s=transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":platform,"state":state,"owner":owner,"evidence":ev,"request_key":format!("p{}",s["seq"]),"expected_seq":s["seq"]})).unwrap()
         }
         assert_eq!(s["platforms"]["X"]["archived"], true);
         assert_eq!(s["platforms"]["B站"]["state"], "待核");
@@ -582,11 +645,11 @@ mod tests {
         s=transact(&mut db,DAY,archive).unwrap();
         assert_eq!(s["platforms"]["X"]["archived"],true);
         assert_eq!(s["platforms"]["X"]["state"],"已交付");
-        let unknown=json!({"actor":"CEO","action":"platform","platform":"X","state":"待核","owner":"站长","evidence":"unknown","request_key":"unknown","expected_seq":s["seq"]});
+        let unknown=json!({"actor":"CEO","action":"platform","platform":"X","state":"待核","owner":"站长","evidence":"platform result unknown","request_key":"unknown","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,unknown).unwrap();
         assert_eq!(s["platforms"]["X"]["state"],"待核");
         assert_eq!(s["platforms"]["X"]["archived"],true);
-        let confirmed=json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"permalink","request_key":"confirm","expected_seq":s["seq"]});
+        let confirmed=json!({"actor":"CEO","action":"platform","platform":"X","state":"已确认","owner":"站长","evidence":"https://example.com/post","request_key":"confirm","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,confirmed).unwrap();
         assert_eq!(s["platforms"]["X"]["state"],"已确认");
         assert!(transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"X","state":"待核","owner":"站长","evidence":"late","request_key":"late","expected_seq":s["seq"]})).is_err());
