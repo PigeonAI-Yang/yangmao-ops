@@ -73,7 +73,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get,post},
     Json, Router,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -1457,6 +1457,7 @@ async fn main() -> Result<()> {
                 .route("/api/relationship-unfollow-dispatch",axum::routing::post(relationship::unfollow_queue::serve))
                 .route("/api/relationship-follow-dispatch",axum::routing::post(relationship::follow_queue::serve))
                 .route("/api/days/:date/daily-production",get(daily_production::read).post(daily_production::apply))
+                .route("/api/daily-package/preview",post(daily_production::preview))
                 .route("/api/days/:date/role-work",get(work_handoffs::read).post(work_handoffs::apply))
                 .route("/api/days/:date/role-work/:id/advance-writing",axum::routing::post(work_handoffs::advance_writing))
                 .route("/api/days/:date/morning-w1",get(morning_w1::read).post(morning_w1::apply))
