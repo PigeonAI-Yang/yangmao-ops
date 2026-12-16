@@ -115,36 +115,6 @@ struct App {
     observation_clock: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-#[cfg(test)]
-fn test_app_for_capture(db: PathBuf) -> App {
-    App {
-        db,
-        assets: PathBuf::new(),
-        docs: PathBuf::new(),
-        reader: PathBuf::new(),
-        port: 8774,
-        daily: true,
-        host_control: None,
-        task_clock: true,
-        video_clock: false,
-        video_bili_chrome: false,
-        video_x_live: false,
-        video_creator_live: false,
-        growth_observer: false,
-        relationship_legacy_baseline: false,
-        x_dispatch_fixture: true,
-        x_short_live: false,
-        w1: morning_w1::Execution::Disabled,
-        w1_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        forum_w2_native: false,
-        round_source_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        firefox_observer: None,
-        observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        observation_clock: None,
-    }
-}
-
 impl App {
     fn observation(&self) -> publish_work::Observation {
         match self.observation_clock {
