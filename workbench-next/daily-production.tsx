@@ -1,4 +1,4 @@
-import React,{useEffect,useState} from "react";
+import React,{useEffect,useRef,useState} from "react";
 import type {FrameProps} from "../ui/main";
 import {Sheet,bjTime,useRead} from "./controls";
 
@@ -14,63 +14,168 @@ type DailyState={day:string;seq:number;status:string;updated_at?:string;package?
   tasks:Record<string,DailyRoleTask>;outputs:Record<string,DailyOutput|null>;
   platforms:Record<string,DailyPlatform>;cancel_evidence?:string};
 type DailyData={state:DailyState;readback:boolean};
+type PackageFile={label:string;path:string;sha256:string};
+type PackageDraft={day:string;revision:string;approval:string;signoff:string;files:Record<string,DailyFile>;shots:DailyShot[];missing:string[]};
 
 const ROLES=[["平面设计师","平面设计师 bot-3"],["剪辑师","剪辑师 bot-8"]] as const;
 const OUTPUTS=["封面","配音对齐","画面","简体标准","X版","繁体YouTube"] as const;
 const PLATFORMS=["X","B站","视频号","YouTube"] as const;
 const ROLE_LABEL:Record<string,string>={平面设计师:"平面设计师 bot-3",剪辑师:"剪辑师 bot-8"};
 const ROLE_OUTPUT:Record<string,readonly string[]>={平面设计师:["封面"],剪辑师:["配音对齐","画面","简体标准","X版","繁体YouTube"]};
+const FILE_FIELDS=["口播","繁体口播","屏显","繁体屏显","封面文字","繁体封面","简介","素材清单"] as const;
+const CHECK_ITEMS:Record<string,readonly string[]>={
+  平面设计师:["文字","形象","比例"],
+  剪辑师:["开场","工具转社区","结尾","简繁","字幕下划线","口播同步","手机可读","三版成片","原图与文案"]
+};
 const STATE_LABEL:Record<string,string>={assigned:"待领取",claimed:"处理中",delivered:"待验收",received:"已验收"};
 const PLATFORM_LABEL:Record<string,string>={待交付:"待交付（未发帖）",已交付:"已交付并归档（未发帖）",已排:"已排（未发帖）",待核:"平台结果待核",已确认:"平台已确认"};
 
 const sha=(v?:string)=>v?`${v.slice(0,12)}…`:"—";
 const bj=(v?:string)=>v?bjTime(v):"—";
+const ZERO="0".repeat(64);
+const stableKey=(...parts:(string|number)[])=>parts.join("|");
+const fileRef=(p:string):DailyFile=>({path:p,sha256:ZERO});
+const emptyPackage=(day:string):PackageDraft=>({
+  day,revision:"daily-v1",approval:"",signoff:"",missing:[],
+  files:Object.fromEntries(FILE_FIELDS.map(n=>[n,fileRef("")])),
+  shots:[...Array.from({length:5},(_,i)=>({section:"主线",image:fileRef(""),line:""})),
+    ...Array.from({length:5},(_,i)=>({section:"工具",image:fileRef(""),line:""})),
+    ...Array.from({length:5},(_,i)=>({section:"社区",image:fileRef(""),line:""}))]
+});
+
+async function sha256File(file:File){
+  const buf=await file.arrayBuffer();
+  if(typeof crypto?.subtle?.digest!=="function")throw new Error("当前浏览器不支持 SHA-256 计算");
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256",buf))].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+
+function ImportedPackage({day,draft,onChange}:{day:string;draft:PackageDraft;onChange:(p:PackageDraft)=>void}){
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState(false);
+  const importRef=useRef<HTMLInputElement>(null);
+  const set=(patch:Partial<PackageDraft>)=>onChange({...draft,...patch});
+  async function readManifest(file:File){
+    setBusy(true);setError("");
+    try{
+      const text=await file.text();let v=JSON.parse(text);
+      if(Array.isArray(v))v={files:v};
+      const files={...draft.files};
+      const rows=(v.files||v)||{};
+      for(const [k,val] of Object.entries(rows)){
+        const key=Object.keys(files).find(n=>n===k||n.replace(/[^一-龥]/g,"")===k.replace(/[^一-龥]/g,""));
+        if(!key)continue;
+        const rec=val as Record<string,unknown>;
+        if(typeof rec.path==="string"&&typeof rec.sha256==="string")files[key]={path:rec.path,sha256:rec.sha256};
+      }
+      const shots=Array.isArray(v.shots)?[...draft.shots]:draft.shots;
+      if(Array.isArray(v.shots))v.shots.slice(0,15).forEach((row:Record<string,unknown>,i:number)=>{
+        if(!shots[i]||!row)return;
+        const image=row.image as Record<string,unknown>|undefined;
+        shots[i]={section:String(row.section||shots[i].section),line:String(row.line||shots[i].line),
+          image:{path:String(image?.path||""),sha256:String(image?.sha256||ZERO)}};
+      });
+      set({approval:String(v.approval||draft.approval),signoff:String(v.signoff||draft.signoff),
+        revision:String(v.revision||draft.revision),files,shots});
+    }catch(e){setError(`签发留存件无法读取：${(e as Error).message}`)}finally{setBusy(false)}
+  }
+  async function hashInput(index:number,kind:"file"|"shot",file:File){
+    setBusy(true);setError("");
+    try{
+      const hash=await sha256File(file);
+      if(kind==="file"){
+        const name=FILE_FIELDS[index];set({files:{...draft.files,[name]:{path:file.name,sha256:hash}}});
+      }else{
+        const shots=[...draft.shots];shots[index]={...shots[index],image:{path:file.name,sha256:hash}};set({shots});
+      }
+    }catch(e){setError((e as Error).message)}finally{setBusy(false)}
+  }
+  return <div className="dp-form">
+    <h3>登记哈基米实际签发留存件</h3>
+    <p className="dim">导入签发消息 JSON 留存件，或逐项选定明确文件；页面直接计算 SHA-256。禁止全零占位，禁止只自增版号。</p>
+    <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={e=>{const f=e.target.files?.[0];if(f)void readManifest(f)}}/>
+    <button type="button" disabled={busy} onClick={()=>importRef.current?.click()}>导入签发留存件 JSON</button>
+    <label>签发依据（消息号或附件名）<input value={draft.approval} onChange={e=>set({approval:e.target.value})} placeholder="哈基米终审消息 msg_…"/></label>
+    <label>真实签发版次<input value={draft.revision} onChange={e=>set({revision:e.target.value})} placeholder="daily-vN"/></label>
+    <label>重签依据（换版时填写新的消息号或附件名）<input value={draft.signoff} onChange={e=>set({signoff:e.target.value})} placeholder="新签发消息或附件名"/></label>
+    <table><thead><tr><th>签发包文件</th><th>选择真实文件</th><th>指纹</th></tr></thead><tbody>{FILE_FIELDS.map((name,i)=><tr key={name}><td>{name}</td>
+      <td><input type="file" onChange={e=>{const f=e.target.files?.[0];if(f)void hashInput(i,"file",f)}}/></td><td>{sha(draft.files[name].sha256)}</td></tr>)}</tbody></table>
+    <table><thead><tr><th>画面项</th><th>选择原图</th><th>已批准文案</th><th>指纹</th></tr></thead><tbody>{draft.shots.map((shot,i)=><tr key={i}><td>{shot.section} 第 {i%5+1} 项</td>
+      <td><input type="file" accept="image/*" onChange={e=>{const f=e.target.files?.[0];if(f)void hashInput(i,"shot",f)}}/></td>
+      <td><input value={shot.line} onChange={e=>{const shots=[...draft.shots];shots[i]={...shots[i],line:e.target.value};set({shots})}}/></td>
+      <td>{sha(shot.image.sha256)}</td></tr>)}</tbody></table>
+    {draft.missing.length?<ul>{draft.missing.map((m,i)=><li key={i}>{m}</li>)}</ul>:null}
+    {error&&<p role="alert">{error}</p>}
+  </div>;
+}
 
 function RequestForm({state,onDone}:{state:DailyState;onDone:()=>void}){
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const [approval,setApproval]=useState("");
+  const [imported,setImported]=useState<PackageDraft|null>(null);
+  const [missing,setMissing]=useState<string[]>([]);
   async function post(body:Record<string,unknown>){
     setBusy(true);setError("");
     try{
       const r=await fetch(`/api/days/${state.day}/daily-production`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...body,expected_seq:state.seq})});
       const d=await r.json();
       if(!r.ok)throw new Error(d.error||`接口返回 ${r.status}`);
+      if(d.missing)setMissing(d.missing);
       onDone();
     }catch(e){setError((e as Error).message)}finally{setBusy(false)}
   }
   const p=state.package;
-  const file=(name:string)=>p?.files?.[name];
+  const packageValue=(draft:PackageDraft)=>({day:draft.day,revision:draft.revision,approval:draft.approval,signoff:draft.signoff,files:draft.files,shots:draft.shots});
+  const start=async()=>{
+    if(!imported)return;
+    setBusy(true);setError("");
+    try{
+      const res=await fetch("/api/daily-package/preview",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(packageValue(imported))});
+      const draft=await res.json();if(!res.ok)throw new Error(draft.error||`签发检查返回 ${res.status}`);
+      setMissing(draft.missing||[]);
+      if((draft.missing||[]).length)return;
+      await post({action:"start",actor:"CEO",request_key:stableKey("daily",state.day,"start",imported.revision,imported.approval),new_production:true,package:packageValue(imported)});
+    }catch(e){setError((e as Error).message)}finally{setBusy(false)}
+  };
+  const revise=async()=>{
+    if(!imported)return;
+    setBusy(true);setError("");
+    try{
+      const res=await fetch("/api/daily-package/preview",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(packageValue(imported))});
+      const draft=await res.json();if(!res.ok)throw new Error(draft.error||`签发检查返回 ${res.status}`);
+      setMissing(draft.missing||[]);
+      if((draft.missing||[]).length)return;
+      setImported(null);
+      await post({action:"revise",actor:"CEO",request_key:stableKey("daily",state.day,"revise",imported.revision,imported.signoff),package:packageValue(imported)});
+    }catch(e){setError((e as Error).message)}finally{setBusy(false)}
+  };
   return <div className="dp-form">
-    {!p&&<><h3>CEO 按真实签发包建单</h3>
-      <p className="dim">签发包来自哈基米终审消息或附件，可能没有固定目录。只登记你实际收到的来源、版次和文件指纹；缺件写清楚，禁止猜“最新文件”，也不要在这里代哈基米签发。</p>
-      <label>签发依据（消息号、附件名或审定记录）<input value={approval} onChange={e=>setApproval(e.target.value)} placeholder="例：哈基米终审消息 msg_…"/></label>
-      <button disabled={busy||!approval.trim()||state.status==="视频已取消"} onClick={()=>post({action:"start",actor:"CEO",request_key:`daily-start-${state.day}-${Date.now()}`,new_production:true,approval,package:stubPackage(state.day,approval)})}>建单并派设计与剪辑</button>
-      <p className="dim">历史期次只回放，不对在制期重复派单。首个候选期次 2026-12-17。</p>
+    {state.status!=="视频已取消"&&<>
+      {!imported&&<button type="button" disabled={busy} onClick={()=>setImported(p?structuredClone({...p,missing:[]}) as PackageDraft:emptyPackage(state.day))}>{p?"登记哈基米重签的新版本":"从真实签发包建单"}</button>}
+      {imported&&<><ImportedPackage day={state.day} draft={imported} onChange={setImported}/>
+        {missing.length?<p role="alert">缺件未补齐：{missing.join("；")}</p>:null}
+        <button disabled={busy} onClick={p?revise:start}>{p?"登记已重签的新版本":"建单并派设计与剪辑"}</button>
+        <button disabled={busy} onClick={()=>setImported(null)}>取消登记</button></>}
     </>}
-    {p&&state.status!=="视频已取消"&&<><h3>CEO 登记变更或取消</h3>
-      <p className="dim">签发包改版必须先由哈基米重新签发，再用更高 daily-vN 登记；只换图、只换封面分别只重做受影响产物。取消视频保留文字版与历史证据。</p>
-      <button disabled={busy} onClick={()=>post({action:"revise",actor:"CEO",request_key:`daily-revise-${state.day}-${Date.now()}`,package:revisePackage(p) })}>登记已重签的新版本</button>
+    {p&&state.status!=="视频已取消"&&<><h3>CEO 记录取消</h3>
       <label>取消依据（站长明确指令）<input value={approval} onChange={e=>setApproval(e.target.value)}/></label>
-      <button disabled={busy||!approval.trim()} onClick={()=>post({action:"cancel",actor:"CEO",request_key:`daily-cancel-${state.day}-${Date.now()}`,evidence:approval})}>记录视频取消</button>
+      <button disabled={busy||!approval.trim()} onClick={()=>post({action:"cancel",actor:"CEO",request_key:stableKey("daily",state.day,"cancel",approval),evidence:approval})}>记录视频取消</button>
     </>}
+    {missing.length?<p className="dim">最近缺件：{missing.join("；")}</p>:null}
     {error&&<p role="alert">{error}</p>}
   </div>;
-}
-
-function stubPackage(day:string,approval:string){
-  const f={path:"待从实际签发消息或附件登记",sha256:"0".repeat(64)};
-  return {day,revision:"daily-v1",approval,files:{口播:f,繁体口播:f,屏显:f,繁体屏显:f,封面文字:f,繁体封面:f,简介:f,素材清单:f},shots:[]};
-}
-function revisePackage(p:NonNullable<DailyState["package"]>){
-  const n=Number(p.revision.replace("daily-v",""))+1;
-  return {...p,revision:`daily-v${n}`};
 }
 
 function RoleCard({date,state,role,task,onDone}:{date:string;state:DailyState;role:string;task?:DailyRoleTask;onDone:()=>void}){
   const [session,setSession]=useState("");
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
+  const [part,setPart]=useState<string>(ROLE_OUTPUT[role]?.[0]||"封面");
+  const [file,setFile]=useState<DailyFile|null>(null);
+  const [evidence,setEvidence]=useState("");
+  const [previewFile,setPreviewFile]=useState<DailyFile|null>(null);
+  const [checks,setChecks]=useState<Record<string,boolean>>({});
+  const [acceptEvidence,setAcceptEvidence]=useState("");
   async function post(body:Record<string,unknown>){
     setBusy(true);setError("");
     try{
@@ -78,17 +183,66 @@ function RoleCard({date,state,role,task,onDone}:{date:string;state:DailyState;ro
       const d=await r.json();if(!r.ok)throw new Error(d.error||`接口返回 ${r.status}`);onDone();
     }catch(e){setError((e as Error).message)}finally{setBusy(false)}
   }
-  const send=(action:string,extra:Record<string,unknown>={})=>post({__url:`/api/days/${date}/daily-production`,payload:{action,actor:role,expected_seq:state.seq,request_key:`daily-${date}-${action}-${role}-${task?.id||0}-${Date.now()}`,role,task_id:task?.id,session,...extra}});
+  const send=(action:string,extra:Record<string,unknown>={},label=action)=>post({__url:`/api/days/${date}/daily-production`,payload:{action,actor:role,expected_seq:state.seq,request_key:stableKey("daily",date,label,role,task?.id||0,state.package?.revision||""),role,task_id:task?.id,session,...extra}});
+  async function readFile(f:File){
+    const ref={path:f.name,sha256:await sha256File(f)};
+    if(ROLE_OUTPUT[role]?.includes(f.name)||part==="封面")return ref;
+    return {...ref,path:f.name};
+  }
+  const readyParts=ROLE_OUTPUT[role]?.filter(p=>!state.outputs?.[p])||[];
   if(!task)return <div className="dp-role"><h4>{ROLE_LABEL[role]}</h4><p className="dim">等待 CEO 建单。</p></div>;
   return <div className="dp-role"><h4>{ROLE_LABEL[role]} · #{task.id}</h4>
     <p>状态：{STATE_LABEL[task.state]||task.state}{task.session?` · 领取会话 ${task.session}`:""}</p>
     {task.review&&<p className="dim">验收依据：{task.review}</p>}{task.preview&&<p className="dim">预览：{task.preview}</p>}
     <label>我的办理会话<input value={session} onChange={e=>setSession(e.target.value)} placeholder="例：bot-3 / 会话 C1"/></label>
     {task.state==="assigned"&&<button disabled={busy||!session.trim()} onClick={()=>send("claim")}>领取</button>}
-    {task.state==="claimed"&&<><button disabled={busy||!session.trim()} onClick={()=>send("checkpoint",{part:ROLE_OUTPUT[role]?.[0]||"封面",file:{path:"实际交付路径",sha256:"0".repeat(64)},evidence:"实际产物回执"})}>登记检查点</button>
-      <button disabled={busy||!session.trim()} onClick={()=>send("deliver",{preview:"实际预览路径"})}>交付并通知 CEO</button></>}
-    {task.state==="delivered"&&<button disabled={busy} onClick={()=>post({__url:`/api/days/${date}/daily-production`,payload:{action:"receive",actor:"CEO",expected_seq:state.seq,request_key:`daily-${date}-receive-${role}-${Date.now()}`,role,task_id:task.id,checks:{"文字":true,"形象":true,"比例":true,"开场":true,"工具转社区":true,"结尾":true,"简繁":true,"字幕下划线":true,"口播同步":true,"手机可读":true,"三版成片":true,"原图与文案":true},evidence:"设计/剪辑自查回执"}})}>CEO 验收</button>}
+    {task.state==="claimed"&&<>
+      <label>检查点产物<select value={part} onChange={e=>setPart(e.target.value)}>{readyParts.map(p=><option key={p}>{p}</option>)}</select></label>
+      <label>选择该产物的真实文件<input type="file" onChange={async e=>{const f=e.target.files?.[0];if(f)setFile(await readFile(f))}}/></label>
+      <label>检查证据<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="实际目检或校验依据"/></label>
+      <button disabled={busy||!session.trim()||!file||!evidence.trim()||state.outputs?.[part]} onClick={()=>send("checkpoint",{part,file,evidence},`checkpoint-${part}`)}>登记检查点 {part}</button>
+      <label>交付预览文件<input type="file" onChange={async e=>{const f=e.target.files?.[0];if(f)setPreviewFile(await readFile(f))}}/></label>
+      <button disabled={busy||!session.trim()||!previewFile||!evidence.trim()||readyParts.length>0} onClick={()=>send("deliver",{preview:previewFile.path,evidence},"deliver")}>交付并通知 CEO</button></>}
+    {task.state==="delivered"&&<>
+      {CHECK_ITEMS[role]?.map(name=><label key={name}><input type="checkbox" checked={!!checks[name]} onChange={e=>setChecks({...checks,[name]:e.target.checked})}/>{name}</label>)}
+      <label>逐项验收证据<input value={acceptEvidence} onChange={e=>setAcceptEvidence(e.target.value)} placeholder="验收人看到的具体依据"/></label>
+      <button disabled={busy||!acceptEvidence.trim()||CHECK_ITEMS[role]?.some(n=>!checks[n])} onClick={()=>post({__url:`/api/days/${date}/daily-production`,payload:{action:"receive",actor:"CEO",expected_seq:state.seq,request_key:stableKey("daily",date,"receive",role,task.id,state.package?.revision||""),role,task_id:task.id,checks,evidence:acceptEvidence}})}>CEO 逐项验收</button></>}
     <p className="dim">具体制作按[日报制作 Skill](../yangmao-web/skills/yangmao-daily-video/SKILL.md) 和 tools/daily-video/daily_run.py 办理；工作台只登记状态与回执。</p>
+    {error&&<p role="alert">{error}</p>}
+  </div>;
+}
+
+function PlatformRegistry({state,onDone}:{state:DailyState;onDone:()=>void}){
+  const [platform,setPlatform]=useState<string>(PLATFORMS[0]);
+  const [archive,setArchive]=useState("");
+  const [archiveFile,setArchiveFile]=useState<DailyFile|null>(null);
+  const [session,setSession]=useState("");
+  const [result,setResult]=useState("待核");
+  const [evidence,setEvidence]=useState("");
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState(false);
+  async function submit(action:"archive"|"platform"){
+    setBusy(true);setError("");
+    try{
+      const body=action==="archive"
+        ?{action:"platform",actor:"CEO",expected_seq:state.seq,request_key:stableKey("daily",state.day,"archive",platform,archiveFile?.sha256||archive),platform,state:"已交付",owner:"剪辑师",evidence:archiveFile?`${archiveFile.path}#${archiveFile.sha256}`:archive}
+        :{action:"platform",actor:"CEO",expected_seq:state.seq,request_key:stableKey("daily",state.day,"platform",platform,result,evidence),platform,state:result,owner:"站长",evidence};
+      const r=await fetch(`/api/days/${state.day}/daily-production`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const d=await r.json();if(!r.ok)throw new Error(d.error||`接口返回 ${r.status}`);onDone();
+    }catch(e){setError((e as Error).message)}finally{setBusy(false)}
+  }
+  return <div className="dp-form">
+    <h3>剪辑师归档与平台登记（两件事分开）</h3>
+    <label>平台<select value={platform} onChange={e=>setPlatform(e.target.value)}>{PLATFORMS.map(p=><option key={p}>{p}</option>)}</select></label>
+    <label>剪辑师办理会话<input value={session} onChange={e=>setSession(e.target.value)} placeholder="bot-8 的实际会话"/></label>
+    <label>选择归档证据文件<input type="file" onChange={async e=>{const f=e.target.files?.[0];if(f)setArchiveFile({path:f.name,sha256:await sha256File(f)})}}/></label>
+    <label>或填写已实际归档的目录与回执<input value={archive} onChange={e=>setArchive(e.target.value)} placeholder="G:/Yangmao-Media/video/…/delivery"/></label>
+    <button disabled={busy||!session.trim()||!s.tasks["剪辑师"]||s.tasks["剪辑师"].session!==session||(!archiveFile&&!archive.trim())} onClick={()=>submit("archive")}>剪辑师本人登记归档</button>
+    {!s.tasks["剪辑师"]?.session&&<p className="dim">请先回读剪辑师当前领取会话；未领取时不能登记归档。</p>}
+    {s.tasks["剪辑师"]?.session&&session.trim()&&s.tasks["剪辑师"].session!==session&&<p role="alert">会话与当前领取人不符，不能代登记。</p>}
+    <label>平台结果<select value={result} onChange={e=>setResult(e.target.value)}>{["待核","已排","已确认"].map(v=><option key={v}>{v}</option>)}</select></label>
+    <label>平台证据（已确认必须填真实链接）<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="https://…"/></label>
+    <button disabled={busy||!evidence.trim()} onClick={()=>submit("platform")}>登记平台结果</button>
     {error&&<p role="alert">{error}</p>}
   </div>;
 }
@@ -125,6 +279,7 @@ export function DailyProduction({date}:Pick<FrameProps,"date">){
       </section>
     </div>
     <section className="group"><div className="head"><h2>平台收尾</h2></div>
+      <PlatformRegistry state={s} onDone={done}/>
       <table><thead><tr><th>平台</th><th>归档</th><th>平台结果</th><th>下一步</th></tr></thead><tbody>{PLATFORMS.map(p=>{
         const row=s.platforms?.[p]||{state:"待交付"};return <tr key={p}><td>{p}</td>
           <td>{row.archived?`已归档 · ${row.archive_ref||"—"} · ${bj(row.archive_at)}`:"未归档"}</td>
