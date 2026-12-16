@@ -41,6 +41,30 @@ fn scan_preconfirmed_evidence(state:&str,daily_finish:bool,receipt_stored:Option
     !published.is_empty()&&time(published).is_ok()
 }
 
+// 279 裁决(item 274):无提交意图的终态要退回授权或重排,必须先证明
+// 同一发布目的的全部在卷尝试都没有进入提交。三种可证形状:取证挂接
+// 前死亡、取证会话在场但零创建流量、每条创建都是明确业务拒绝(4xx
+// 或错误码且无 rest_id)。200 无 ID、传输半截、提取异常一律证据不足,
+// 保留 not_submitted 由人工销账,不自动重排也不释放授权。
+fn non_submission_proven(receipt:&Value)->bool{
+    let mev=&receipt["mutation_evidence"];
+    if mev.is_null()||mev.as_object().is_none(){return true;}
+    if mev["error"].is_string(){return false;}
+    if mev["seen"]==false{return true;}
+    let Some(mutations)=mev["mutations"].as_array()else{
+        return mev["seen"]!=true;
+    };
+    if mutations.is_empty(){return true;}
+    mutations.iter().all(|m|{
+        if m["derived"]["tweet_rest_id"].is_string(){return false;}
+        // 429 是平台限流、408 是传输超时,都不是「可证未提交」的业务拒绝。
+        let status_rejected=m["response_status"].as_i64().is_some_and(|s|
+            (400..500).contains(&s) && s!=408 && s!=429);
+        let business_refused=m["derived"]["error_codes"].as_array().is_some_and(|a|!a.is_empty());
+        status_rejected||business_refused
+    })
+}
+
 fn media_shape(p:&Value)->MediaShape{
     if p["schema"].as_str()==Some(crate::article_delivery::SHORT_MEDIA_SCHEMA)
         && p["images"].is_array(){return MediaShape::OrderedV2}
@@ -612,11 +636,31 @@ pub(crate) fn enqueue_publish(tx:&Connection,day:&str,task:i64,actor:&str,p:&Val
               params![day,task,actor,p["revision"].as_i64(),purpose,engine,p.to_string(),at,until.to_rfc3339(),due.to_rfc3339()]).map_err(db)?;
             Ok(json!({"job_id":tx.last_insert_rowid(),"rescheduled":false}))
         },
-        Some((id,state,intent)) if state=="not_submitted" && (intent.is_none() ||
-            // 人工销账保留原提交意图作为防重证据，但已核实平台未发出，允许同单重排。
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events
-                WHERE job=?1 AND kind='writeoff')",[id],|r|r.get::<_,bool>(0)).map_err(db)?) =>{
-            regrant_reschedule(tx,id,actor,p,engine,due,until,at)
+        Some((id,state,intent)) if state=="not_submitted" =>{
+            let written_off=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events
+                WHERE job=?1 AND kind='writeoff')",[id],|r|r.get::<_,bool>(0)).map_err(db)?;
+            // 同发布目的此前尝试已有 intent 时,当前无意图结果不能把风险抹掉:
+            // 重排台账保留每次尝试的前态与回执,逐条按同一可证标准核验。
+            let prior_unproven=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_regrants
+                WHERE job=?1 AND (prior_state='unknown' OR json_extract(prior_receipt,'$.intent_at') IS NOT NULL)
+                AND COALESCE(json_extract(prior_receipt,'$.non_submission_proven'),0)<>1)",[id],|r|r.get::<_,bool>(0)).map_err(db)?;
+            if written_off{
+                // 人工销账保留原提交意图作为防重证据,站长已核实平台未发出。
+                regrant_reschedule(tx,id,actor,p,engine,due,until,at)
+            }else if prior_unproven{
+                Err(no("同一发布目的的前次尝试已有提交意图，未销账前不能重排"))
+            }else if intent.is_none(){
+                let proven=tx.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=?1",
+                    [id],|r|r.get::<_,Option<String>>(0)).map_err(db)?
+                    .and_then(|s|serde_json::from_str::<Value>(&s).ok())
+                    .is_some_and(|receipt|non_submission_proven(&receipt));
+                if !proven{
+                    return Err(no("未提交证据不足，不能自动重排；请先人工核验平台侧是否已发出再销账"));
+                }
+                regrant_reschedule(tx,id,actor,p,engine,due,until,at)
+            }else{
+                Err(no("本单已有提交意图,只能对账,不能重排"))
+            }
         },
         Some((id,state,intent)) if state=="access_stop" && intent.is_none() =>{
             // access_stop 无意图单的重排出口:领取即中和的单从未投出,
@@ -1332,7 +1376,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                     // authorized,否则这篇稿永远卡在 extension_dispatch 无法
                     // 重排。退回只发生在没有任何提交意图的前提上;一旦有
                     // intent 就只能走对账,绝不释放授权。
-                    if purpose=="publish"{
+                    if purpose=="publish"&&non_submission_proven(r){
                         tx.execute("UPDATE short_schedule_authorizations SET state='authorized'
                             WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
                             params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
@@ -1351,7 +1395,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                     // 停点发生在提交意图之前时,稿件同样从未投出:授权退回,
                     // 与 not_submitted 同一原则。有 intent 的停点落 unknown,
                     // 只能对账,不走到这里。
-                    if intent.is_none()&&purpose=="publish"{
+                    if intent.is_none()&&purpose=="publish"&&non_submission_proven(r){
                         tx.execute("UPDATE short_schedule_authorizations SET state='authorized'
                             WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
                             params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
@@ -1565,6 +1609,7 @@ mod tests {
     use super::{ordered_session_ids, ordered_upload_evidence};
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use super::scan_preconfirmed_evidence;
+    use super::non_submission_proven;
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -1609,6 +1654,45 @@ mod tests {
         assert_eq!(super::daily_link(&r),None);
         r["permalink"]=json!("https://x.com/ymtuanlive/status/2131247823077446015");
         assert_eq!(super::daily_link(&r).as_deref(),r["permalink"].as_str());
+    }
+
+    #[test]
+    fn non_submission_requires_proven_absence(){
+        assert!(non_submission_proven(&json!({"reason":"before_mutation_evidence"})));
+        assert!(non_submission_proven(&json!({"mutation_evidence":{"seen":false,"mutations":[]}})));
+        assert!(non_submission_proven(&json!({"mutation_evidence":{"seen":true,"mutations":[
+            {"response_status":422,"derived":{"error_codes":["validation"]}}
+        ]}})));
+        assert!(!non_submission_proven(&json!({"mutation_evidence":{"seen":true,"mutations":[
+            {"response_status":200}
+        ]}})));
+        assert!(!non_submission_proven(&json!({"mutation_evidence":{"seen":null,"mutations":[],"error":"timeout"}})));
+        assert!(!non_submission_proven(&json!({"mutation_evidence":{"seen":true,"mutations":[
+            {"response_status":429,"derived":{}}
+        ]}})));
+    }
+
+    #[test]
+    fn same_purpose_prior_intent_blocks_later_unsubmitted_reschedule(){
+        let db=stop_db();
+        let at="2026-12-16T08:00:00+00:00";
+        let due=chrono::DateTime::parse_from_rfc3339("2026-12-16T09:00:00+00:00").unwrap().with_timezone(&chrono::Utc);
+        let until=chrono::DateTime::parse_from_rfc3339("2026-12-16T10:00:00+00:00").unwrap().with_timezone(&chrono::Utc);
+        db.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at,intent_at,receipt)
+            VALUES('2026-12-16',279,'tester',1,'publish','chrome',?1,'not_submitted',?2,?3,?4,'2026-12-16T08:20:00+00:00',?5)",
+            rusqlite::params![json!({"revision":1}).to_string(),at,until.to_rfc3339(),due.to_rfc3339(),"{}"]).unwrap();
+        // A prior attempt in this publication purpose left a definite outcome
+        // in the regrant ledger. The current row has no intent, but the previous
+        // attempt must still block an automatic reschedule.
+        db.execute("INSERT INTO browser_extension_regrants(job,actor,granted_at,prior_deadline,deadline,prior_state,prior_receipt)
+            VALUES((SELECT id FROM browser_extension_jobs WHERE day='2026-12-16' AND task=279),'tester',?1,?1,?2,'unknown',?3)",
+            rusqlite::params![at,until.to_rfc3339(),json!({"intent_at":"2026-12-16T08:20:00+00:00"}).to_string()]).unwrap();
+        db.execute("UPDATE browser_extension_jobs SET intent_at=NULL,state='not_submitted',receipt=?1 WHERE day='2026-12-16' AND task=279",
+            rusqlite::params![json!({"reason":"later_attempt_not_submitted"}).to_string()]).unwrap();
+        let out=super::enqueue_publish(&db,"2026-12-16",279,"tester",&json!({"revision":1}),"chrome",
+            "publish",due,until,at);
+        // The row itself has no intent, but proof is absent: reschedule must fail.
+        assert!(out.is_err(),"证据不足的无意图未提交单不得重排");
     }
 
     fn access_stop_job(db: &Connection, receipt: &str) {
