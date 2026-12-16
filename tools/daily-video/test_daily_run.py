@@ -1,0 +1,56 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import daily_run as run
+
+
+class FixedDailyTest(unittest.TestCase):
+    def test_all_main_cuts_fit_program_frames(self):
+        for length in range(60, 2000):
+            cuts = run.split_frames(1128,1128+length,range(1128,3128,47))
+            self.assertEqual((cuts[0],cuts[-1]),(1128,1128+length))
+            self.assertTrue(all(60 <= b-a <= 135 for a,b in zip(cuts,cuts[1:])))
+
+    def test_closing_never_accepts_time_or_file_overrides(self):
+        for key in ("start","end","duration","media","source","template","needle","script"):
+            shot = dict(id="a",closing_sentence="一句",media="a.png",spoken="一句")
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError,"截图只允许"):
+                run.compose([shot],{"a":{"crop":[.5,.5,1],key:0}},[],{})
+
+    def test_reject_main_omission_and_wrong_story(self):
+        row = dict(id="a",captions_key="主线01",spoken="正文")
+        sources = {"主线01":["correct.png"]}
+        with self.assertRaisesRegex(ValueError,"素材不属于"):
+            run.compose([row],{"a":{"source":"wrong.png","crop":[.5,.5,1]}},[],sources)
+        with self.assertRaisesRegex(ValueError,"未展示主线原图"):
+            run.compose([row],{"a":{"line":1,"focus":"文","hant":"文"}},
+                        [(("主线01","正文"),("主線01","正文"))],sources)
+
+    def test_completed_output_must_match_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp)/"phone.mp4"
+            self.assertFalse(run.completed(video,"p","preview"))
+            video.write_bytes(b"data")
+            with self.assertRaises(ValueError):
+                run.completed(video,"p","preview")
+            run.assembly.write(video.with_suffix(".openmotion.json"),
+                               {"project_sha256":"p","preview_sha256":run.digest(video)})
+            self.assertTrue(run.completed(video,"p","preview"))
+            with self.assertRaises(ValueError):
+                run.completed(video,"other","preview")
+            video.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                run.completed(video,"p","preview")
+
+    def test_changed_tool_blocks_production(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"assemble_daily.py"
+            p.write_text("changed")
+            with patch.object(run,"TOOLS",[p]), patch.object(run,"PACKAGING",[]), self.assertRaisesRegex(ValueError,"维护授权"):
+                run.check_tools()
+
+    def test_repository_inputs_match_production_lock(self):
+        with patch.object(run, "PACKAGING", [p for p in run.PACKAGING if p.is_relative_to(run.HERE)]):
+            run.check_tools()

@@ -1,0 +1,117 @@
+@font-face {
+  font-family: "Daily Serif";
+  src: url("assets/fonts/162ee7c6-d4ad-46f4-9e10-57918c2af90d.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 200 900;
+  font-display: swap;
+}
+:root {
+  --paper: #FAF4EB;
+  --ym-paper: var(--paper);
+  --ym-desktop: #F8F5F0;
+  --ym-ink: #141412;
+  --cream: #fffaf0;
+  --ink: var(--ym-ink);
+  --muted: #514b42;
+  --line: #929080;
+  --yellow: #ffd43b;
+  --soft: #FFF0B2;
+  --tear: polygon(0 1%, 8% 0, 15% 2%, 25% 0, 34% 1.5%, 45% 0, 57% 2%, 69% 0, 82% 1.5%, 94% 0, 100% 1%, 100% 98%, 91% 99%, 79% 97%, 70% 100%, 62% 97%, 49% 99%, 36% 98%, 25% 100%, 14% 98%, 0 100%);
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: var(--paper); }
+#daily-master, .daily-page {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: var(--paper);
+  font-family: "Daily Serif", serif;
+}
+.daily-page {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+.masthead-layer, #brand-bar { position: absolute; inset: 0; z-index: 0; }
+.scene { position: absolute; inset: 0; z-index: 1; }
+.scene, .wipe { clip-path: inset(114px 69px 54px 69px round 0 0 34px 34px); }
+.kicker, .overline { font-size: 30px; font-weight: 850; letter-spacing: .08em; }
+.kicker {
+  display: inline-block;
+  padding: 6px 22px 9px;
+  background: var(--yellow);
+  clip-path: var(--tear);
+}
+.heading { margin: 0; font-size: 70px; font-weight: 700; line-height: 1.22; }
+.page-head { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; column-gap: 29px; }
+.page-head .page-deck { grid-column: 1 / -1; margin: 62px 0 0; }
+.page-head .kicker { padding: 10px 21px 12px; border-radius: 13px 8px 12px 7px; font-size: 30px; letter-spacing: 0; clip-path: none; }
+.page-head { position: absolute; left: 146px; top: 159px; right: 146px; }
+.page-deck { margin: 12px 0 0; color: var(--muted); font-size: 40px; font-weight: 600; line-height: 1.4; }
+.sheet-shadow { filter: drop-shadow(9px 15px 14px #24190026); }
+.wipe {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  overflow: hidden;
+  pointer-events: none;
+}
+.wipe-paper {
+  position: absolute;
+  left: 0;
+  top: -20px;
+  width: 2440px;
+  height: 1120px;
+  transform: translateX(-2500px);
+  background: var(--yellow);
+  clip-path: polygon(4% 0, 97% 0, 97.8% 12%, 98.3% 28%, 97.5% 40%, 99% 56%, 98.5% 72%, 100% 100%, 2% 100%, 2.5% 84%, 1% 63%, 2% 46%, 1% 31%, 1.8% 14%);
+}
+.wipe-paper::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 24%;
+  background: repeating-linear-gradient(146deg,#211c17 0 33px,#2d261f 33px 36px,#211c17 36px 58px);
+  clip-path: polygon(28% 0, 100% 0, 100% 100%, 52% 100%, 43% 76%, 45% 55%, 34% 44%, 37% 27%);
+}
+.wipe-paper::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle,#9b641747 1.45px,transparent 1.9px);
+  background-size: 8px 8px;
+}
+
+
+
+#paper-news .wipe-paper::before {
+  inset: 0 auto 0 0;
+  clip-path: polygon(0 0, 69% 0, 63% 27%, 65% 46%, 58% 69%, 67% 100%, 0 100%);
+}
+
+@font-face { font-family: YangmaoDisplay; src: url("assets/fonts/9137693a-adbe-4aef-8e5a-896779108fd9.ttf"); font-weight: 700 900; }
+@font-face { font-family: YangmaoTerminal; src: url("assets/fonts/ac1c1a43-e5a5-4e93-a320-e0b0fe988bd9.ttf"); font-weight: 700; }
+.desktop{position:absolute;inset:0;background-color:var(--ym-desktop);background-image:radial-gradient(circle,rgba(45,40,30,.2) 1.2px,transparent 1.4px);background-size:24px 24px;background-position:14px 14px}
+.terminal-window{position:absolute;left:66px;top:33px;width:1788px;height:996px;border:3px solid var(--ym-ink);border-radius:37px;background:var(--ym-paper);box-shadow:11px 15px 0 var(--ym-ink);overflow:hidden}
+.titlebar{position:absolute;left:0;right:0;top:0;height:78px;background:#EFECE7;border-bottom:3px solid var(--ym-ink);display:flex;align-items:center;padding:0 31px;gap:32px}
+.traffic{display:flex;gap:16px}
+.traffic i{width:25px;height:25px;border:2px solid var(--ym-ink);border-radius:50%;background:#FF5148}
+.traffic i:nth-child(2){background:#FFD433}.traffic i:nth-child(3){background:#35D334}
+.filename{font:700 29px/1 YangmaoTerminal,monospace;color:#66635F;letter-spacing:.3px}
+.brand-art{position:absolute;right:28px;top:11px;height:56px;display:flex;align-items:center;gap:3px}
+.brand-art::before{content:"";width:82px;height:56px;background:url('data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20136%2094%22%20width%3D%22136%22%20height%3D%2294%22%20role%3D%22img%22%20aria-label%3D%22%E7%BE%8A%E6%AF%9B%E5%9B%A2%E7%BE%8A%E5%A4%B4%E6%A0%87%E5%87%86%E6%A0%87%E5%BF%97%22%3E%0A%3Ctitle%3E%E7%BE%8A%E6%AF%9B%E5%9B%A2%E7%BE%8A%E5%A4%B4%E6%A0%87%E5%87%86%E6%A0%87%E5%BF%97%3C%2Ftitle%3E%0A%3Cg%20stroke-linejoin%3D%22round%22%20stroke-linecap%3D%22round%22%3E%3Cpath%20d%3D%22M20%2040C17%2036%2020%2031%2027%2030C24%2023%2032%2017%2040%2018C44%2018%2048%2020%2050%2023C53%2015%2060%2012%2067%2014C73%2016%2077%2020%2077%2025C82%2022%2090%2023%2093%2030C95%2034%2093%2038%2091%2040C102%2042%20108%2048%20106%2055C104%2062%2097%2065%2090%2061C94%2069%2090%2078%2080%2082C68%2088%2043%2089%2036%2078C26%2081%2019%2074%2020%2067C21%2063%2024%2059%2027%2056C20%2063%2011%2063%207%2057C2%2049%209%2042%2020%2040Z%22%20fill%3D%22%23FFFFFF%22%20stroke%3D%22%231D1C1A%22%20stroke-width%3D%224.7%22%2F%3E%3Cpath%20d%3D%22M35%2046C40%2051%2048%2048%2052%2042C56%2049%2064%2051%2070%2043C74%2049%2080%2049%2084%2044M90%2061L85%2055M57%2068q5%206%2011-.4%22%20fill%3D%22none%22%20stroke%3D%22%231D1C1A%22%20stroke-width%3D%224.4%22%2F%3E%3Ccircle%20cx%3D%2249%22%20cy%3D%2259%22%20r%3D%223.1%22%20fill%3D%22%231D1C1A%22%2F%3E%3Ccircle%20cx%3D%2273%22%20cy%3D%2257.6%22%20r%3D%223.1%22%20fill%3D%22%231D1C1A%22%2F%3E%3Cpath%20d%3D%22M102%2023l5-14M111%2030l12-11M113%2040l16-4%22%20fill%3D%22none%22%20stroke%3D%22%23FFD43B%22%20stroke-width%3D%226.5%22%2F%3E%3C%2Fg%3E%0A%3C%2Fsvg%3E') center/contain no-repeat}
+.brand-art::after{content:"羊毛团日报";font:800 39px/1.16 YangmaoDisplay,serif;letter-spacing:.3px;white-space:nowrap;background:linear-gradient(#ffd43b,#ffd43b) right bottom/39% 6px no-repeat}
+.caption{position:absolute;left:0;top:946px;width:1920px;height:76px;z-index:30;display:flex;align-items:center;justify-content:center;text-align:center}
+.caption span{max-width:1580px;padding:8px 23px;border-radius:7px;background:#151513;color:#fff;font:700 38px/1.35 YangmaoDisplay,sans-serif}
+.caption-layer, #sample-captions { position: absolute; inset: 0; z-index: 7; pointer-events: none; }
+
+.approved-content, .approved-overlay { position: absolute; inset: 0; }
+.approved-content { z-index: 2; }
+.approved-overlay { z-index: 20; }
+.caption-layer, #sample-captions { z-index: 30; }
+#brand-bar .traffic { display:flex; gap:16px; }
+#brand-bar .traffic i { width:25px; height:25px; border:2px solid var(--ym-ink); border-radius:50%; }
+#brand-bar .traffic i:nth-child(1) { background:#FF5148; }
+#brand-bar .traffic i:nth-child(2) { background:#FFD433; }
+#brand-bar .traffic i:nth-child(3) { background:#35D334; }

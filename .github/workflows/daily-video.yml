@@ -1,0 +1,32 @@
+name: Daily video
+on:
+  pull_request:
+    paths:
+      - 'tools/daily-video/**'
+      - '.github/workflows/daily-video.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/daily-video/**'
+      - '.github/workflows/daily-video.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tools/daily-video
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/daily-video
+      - run: python3 -m venv "$RUNNER_TEMP/daily" && echo "$RUNNER_TEMP/daily/bin" >> "$GITHUB_PATH"
+      - run: python -m pip install -r requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: node --check render-edition.mjs
+      - run: python -m unittest discover -v
