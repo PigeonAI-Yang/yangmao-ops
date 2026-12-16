@@ -87,3 +87,42 @@
 - 生产 94 单没有被补跑，也未回写任何生产记录。
 - 主页定位与媒体读取的执行端选择器修复不在本轮后端改动范围内；后端已把期望媒体数冻结并设闸，执行端仍需按正式发版流程处理。
 - 合并、同步主线、内部发行与部署按交接窗口另行处理。
+
+## 续修复核（原 PR 70ab6c0 之后）
+
+### ① 媒体闸三态与真实回执形状
+
+生产只读核查 46 条历史 `state=received/outcome=capture` 回执：没有任何一条含 `readback.image_count` 或 `media_expectation`。历史 capture 只有 `metrics`、`evidence` 与部分顶层 `permalink/status_id/public_status/author_status`。因此 70ab6c0 的 `unwrap_or(0)` 会把查询失败和旧回执缺字段误判为纯文字，本次改为三态：
+
+- 两侧已知且匹配：verified，可入账。
+- 两侧已知但不符，或有图未完整加载：mismatch，拒收。
+- 任一侧未知：unverified，保留待核，不按零图处理。
+
+生产发布包形状：94 单对应 80 个单图 `media{}` 旧包、14 个两图 `x_short_media_v2/images[]` 包，没有纯文字包。旧发布包和新有序多图包均由 `expected_media` 识别；无法识别时保持未知。
+
+### ② X 主页失败与原帖 ID
+
+按派单时刻的证据重查 48 个 profile 类失败：20 个在首次 finish 或原回执的 mutation 里有唯一 `tweet_rest_id`，代表 job288/post157 为 `2131247823077446015`；28 个没有可用编号，代表 job287/post133。job288 的自动读页面单 48 在 12-13 16:02 下单时仍是 `timeline_scan https://x.com/ymtuanlive`，说明当时编号没有进入直读单；job287 两次都只能扫主页，不能事后补号。
+
+本次修复把首次可见的唯一状态 ID 冻结进指标回采 `packet.direct_status_id/permalink/status_id`；多个候选或无候选保持未知，不用当前状态倒推历史身份。扩展读取端优先核对该 ID，媒体证据从原帖卡片的 `tweetPhoto img` 按 `complete/naturalWidth/naturalHeight` 读取，放到 `capture.readback`；旧读取端没有该字段时服务端按 unverified 保留，不误拒。
+
+job380/post352 对照：同一状态 ID `2133118811200979417` 在 08:37 的 status_verify 123 读到 `image_count=1/image_loaded=true`；16:18 的指标回采记成 `image_count=0/image_loaded=false`。本次扩展媒体读取与三态闸针对这个断点；引用帖图片仍因只取目标 `article[data-testid=tweet]` 内图片而不被计入。
+
+### ③ B站实际路径与待补观察
+
+按 run→租约→首回调→截止→落库排时间线：
+
+- 超时代表 run100/106/112：19:00 派单，19:01 进入 waiting，`work_id` 为空，15 分钟窗到点后 `lease_expired_result_unknown`，落库 samples=0。
+- work_unconfirmed 代表 run101/113：约 3 秒内收到回调，但 `work_id` 仍空、work_list 未确认，analysis 未尝试，落库 samples=0。
+
+六班 `source_day=12-01` 均来自 `creator_list` 旧期次选择，cannot_map 与 source_day 本身是两件事。现有证据证明上游断点是“没有把交付标题映射到唯一 BV/UID”；现有两条测试只能证明错稿不得替代，不能证明采集已恢复。
+
+已向协调方请求两项最小只读观察：只读查看 12-16 evening/late 的 source_day/期次/BV/账号；只读查看 bilibili-metrics 车道窗口是否仍存在 park 单与首回调状态。不登录、不导航、不点击、不刷新。未拿到观察前不改 B站采集路径，也不宣称恢复。
+
+### ④ 本次能恢复 / 尚未恢复 / 缺证据
+
+能恢复：旧回执缺媒体字段不再误判为纯文字；明确缺图或错图继续拒收；有唯一 mutation ID 的新授单走原帖直读；新读取端能把目标帖图片证据写入 capture；B站错稿替代断言继续保留。
+
+尚未恢复：48 个历史 profile 失败不会被补跑或回填；20 个有编号历史单能否由新直读路径恢复，需在隔离回放中按当时可见证据逐单验证；28 个无编号单没有可恢复身份，不能编号。B站六班的 samples=0 不被两条测试修复；9368 退出与 8774 变慢仍无实证。
+
+缺证据：B站浏览器端是否收到 park 单和首回调、来源清单当时是否含可映射 BV，以及 377 的浏览器选择接口如何与 bilibili-metrics 车道对齐。拿到最小只读观察后再决定 B站实际修复点。

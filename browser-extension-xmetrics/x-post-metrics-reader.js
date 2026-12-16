@@ -64,6 +64,17 @@
       const analyticsAnchor = own(card, `a[href="/${ACCOUNT.slice(1)}/status/${packet.status_id}/analytics" i]`)[0] ||
         own(card, 'a[href$="/analytics"]')[0] || null;
       const engagementLabel = group?.getAttribute("aria-label") || null;
+      // 媒体证据按已冻结的期望数读取；字段缺失时返回 null 让服务端保留待核，
+      // 不把加载未完成或选择器未命中伪装成“纯文字”。
+      const photos = own(card, '[data-testid="tweetPhoto"]');
+      const imgs = photos.flatMap(photo => [...photo.querySelectorAll('img')]).filter(visible);
+      const loadedImages = imgs.filter(img => img.complete && Number.isFinite(img.naturalWidth) && img.naturalWidth > 0
+        && Number.isFinite(img.naturalHeight) && img.naturalHeight > 0);
+      const media = {
+        image_count: imgs.length,
+        image_loaded: imgs.length > 0 && imgs.every(img => loadedImages.includes(img)),
+        photo_count: photos.length,
+      };
       const metrics = {
         replies: { ...metric(barItem(card, '[data-testid="reply"]')), source: "public_bar" },
         reposts: { ...metric(barItem(card, '[data-testid="retweet"],[data-testid="unretweet"]')), source: "public_bar" },
@@ -103,12 +114,13 @@
       return {
         permalink: packet.permalink, status_id: packet.status_id, author: ACCOUNT,
         published_at: stamp.dateTime || null,
-        metrics, engagement_label: engagementLabel,
+        metrics, engagement_label: engagementLabel, readback: media,
         evidence: {
           bar_labels: {
             replies: barItem(card, '[data-testid="reply"]')?.label || null,
             likes: barItem(card, '[data-testid="like"],[data-testid="unlike"]')?.label || null,
           },
+          media: media,
         },
       };
     }
