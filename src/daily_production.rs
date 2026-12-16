@@ -72,23 +72,27 @@ fn platform_evidence(platform: &str, evidence: &str) -> Result<()> {
         evidence.starts_with("http://") || evidence.starts_with("https://"),
         "平台确认必须附有效发布链接或平台凭据"
     );
+    let (scheme, rest) = evidence.split_once("://").ok_or_else(|| anyhow::anyhow!("发布链接格式无效"))?;
+    ensure!(scheme == "http" || scheme == "https", "发布链接协议无效");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("");
     ensure!(
-        !evidence.contains("example.com") && !evidence.contains("localhost") && !evidence.contains("127.0.0.1"),
+        !matches!(host, "example.com" | "localhost" | "127.0.0.1" | "fox.com"),
         "占位链接不能确认平台已发"
     );
-    let host = evidence
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split('/').next())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let host_ok = |allowed: &[&str]| allowed.iter().any(|v| host == *v || host.strip_suffix(v).is_some_and(|p| p.ends_with('.')));
     let ok = match platform {
-        "X" => host.ends_with("x.com") || host.ends_with("twitter.com") || evidence.contains("x.com/status/"),
-        "B站" => host.ends_with("bilibili.com"),
-        "视频号" => host.ends_with("weixin.qq.com") || host.ends_with("wechat.com"),
-        "YouTube" => host.ends_with("youtube.com") || host.ends_with("youtu.be"),
+        "X" => host_ok(&["x.com", "twitter.com"])
+            && (path.starts_with("/i/web/status/") || path.split('/').nth(2).is_some_and(|seg| seg == "status" && path.split('/').nth(3).is_some_and(|id| id.chars().all(|c| c.is_ascii_digit())))),
+        "B站" => host_ok(&["bilibili.com"]) && path.starts_with("/video/"),
+        "视频号" => host_ok(&["weixin.qq.com", "wechat.com"]) && path.contains("sph"),
+        "YouTube" => (host_ok(&["youtube.com"]) && path.starts_with("/watch"))
+            || (host_ok(&["youtu.be"]) && path.len() > 1),
         _ => false,
     };
-    ensure!(ok, "平台链接与本平台不符，不能确认已发");
+    ensure!(ok, "平台链接域名、路径或帖子编号与本平台不符，不能确认已发");
     Ok(())
 }
 fn owner(part: &str) -> &'static str {
@@ -388,6 +392,7 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                 } else if row["state"] == "已确认" {
                     // 已确认平台只能补归档证据，不能降级成待核。
                     ensure!(state == "已确认", "平台已确认，不能改回待核");
+                    platform_evidence(platform, ev)?;
                 } else {
                     ensure!(actor == "CEO", "仅 CEO 核对平台回执");
                     ensure!(matches!(state, "已排" | "已确认" | "待核"), "状态不符");
@@ -693,6 +698,11 @@ mod tests {
         s=transact(&mut db,DAY,confirmed).unwrap();
         assert_eq!(s["platforms"]["X"]["state"],"已确认");
         assert!(transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"B站","state":"已确认","owner":"站长","evidence":"https://x.com/ymtuanlive/status/123456789","request_key":"wrong-platform","expected_seq":s["seq"]})).is_err());
+        assert!(platform_evidence("X","https://fox.com/ymtuanlive/status/123").is_err());
+        assert!(platform_evidence("X","https://x.com.evil.test/ymtuanlive/status/123").is_err());
+        assert!(platform_evidence("X","https://x.com/ymtuanlive").is_err());
+        assert!(platform_evidence("X","https://x.com/ymtuanlive/status/not-a-number").is_err());
+        assert!(platform_evidence("YouTube","https://youtube.com/watch?v=abc").is_ok());
         assert!(transact(&mut db,DAY,json!({"actor":"CEO","action":"platform","platform":"X","state":"待核","owner":"站长","evidence":"late","request_key":"late","expected_seq":s["seq"]})).is_err());
     }
 }

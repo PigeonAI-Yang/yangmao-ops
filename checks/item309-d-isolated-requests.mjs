@@ -77,6 +77,14 @@ const xPost="https://x.com/ymtuanlive/status/1234567890123456789";
 await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X","bad-confirm"),platform:"X",state:"已确认",owner:"站长",evidence:"not-a-link"},"confirm-invalid");assert("confirm-invalid",409);await state();
 await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X",xPost),platform:"X",state:"已确认",owner:"站长",evidence:xPost},"confirm-valid");assert("confirm-valid",200);await state();
 await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","B站","wrong-platform"),platform:"B站",state:"已确认",owner:"站长",evidence:xPost},"confirm-wrong-platform");assert("confirm-wrong-platform",409);await state();
+for(const [name,url] of [
+  ["fox-suffix","https://fox.com/ymtuanlive/status/123"],
+  ["host-suffix","https://x.com.evil.test/ymtuanlive/status/123"],
+  ["homepage","https://x.com/ymtuanlive"],
+  ["bad-id","https://x.com/ymtuanlive/status/not-a-number"]
+]){
+  await post({action:"platform",actor:"CEO",expected_seq:s.seq,request_key:key("daily","2026-12-16","platform","X",name),platform:"X",state:"已确认",owner:"站长",evidence:url},`confirm-${name}`);assert(`confirm-${name}`,409);await state();
+}
 
 const p2=pack("daily-v2","哈基米 12-16 重签消息 msg-real-02","哈基米 12-16 重签消息 msg-real-02","口播");
 await call("POST","/api/daily-package/preview",p2,"preview-revise-real");assert("preview-revise-real",200);
