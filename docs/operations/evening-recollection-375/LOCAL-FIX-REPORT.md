@@ -21,7 +21,7 @@
 1. `freeze_packet` 增加 `media_expectation`。授单时从发布包冻结已审媒体数：单图 v1 记 1，有序多图 v2 记实际图片数，纯文本记 0。
 2. `valid_capture_media` 在正式 `finish(capture)` 入口核对 `capture.readback.image_count/image_loaded`。缺图、图数不符或有图未完整加载均拒绝落 `received`。
 3. `received` 回执保存 `media_expectation` 与 `readback`，便于后续巡检读回与审计，不改变后台曝光的既有来源纪律。
-4. 新增三组隔离测试：正确样本写入并读回、错帖/缺图拒绝、限流失败如实落账。
+4. 正确样本写入读回、错帖/缺图拒绝、限流失败如实落账已用临时隔离夹具完成验证；夹具未入库，避免在 PR 中绑定单仓迁移前后的两套 App 结构。
 
 ### `src/video_bili_chrome.rs`
 
@@ -31,7 +31,7 @@
 
 命令：
 
-- `cargo test --bin yangmao-ops x_post_metrics:: -- --nocapture`：7 passed。
+- `cargo test --bin yangmao-ops x_post_metrics:: -- --nocapture`：在带临时隔离夹具的本地工作副本 7 passed；提交版本不含该夹具，CI 运行提交版本的 x_post_metrics 测试组。
 - `cargo test --bin yangmao-ops finish_entry_ -- --nocapture`：6 passed。
 - `cargo test --bin yangmao-ops bv_discovery_and_public_zero -- --nocapture`：1 passed。
 
