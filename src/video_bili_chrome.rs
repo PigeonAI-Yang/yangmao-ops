@@ -1138,7 +1138,9 @@ mod metrics_profile_lookup_checks {
         let mut j=Job{task_run:1,day:day.into(),slot:slot.into(),state:"claimed".into(),planned_at:day.into(),closes_at:day.into(),delivery:json!({"episode":day,"titles":["原稿"],"target_selection":"creator_list"}),work_id:String::new(),lease:None,claimed_at:None,work_list:None,siblings:None};
         let id="BV1841tztEE3";let url=format!("https://www.bilibili.com/video/{id}");
         let mut proof=json!({"status":"metric_unconfirmed","identity_source":"creator_runtime_uid","source":"bilibili_creator_visible_work_row","backend_url":LIST,"uid":BILI_ACCOUNT,"bvid":id,"discovered_title":"错稿","discovered_url":url,"published_row":true});
-        assert!(apply_discovery(&tx,&mut j,&proof).is_err());proof["discovered_title"]="原稿".into();
+        assert!(apply_discovery(&tx,&mut j,&proof).is_err(), "不同标题的最新作品不得替代旧期次目标");
+        assert!(j.work_id.is_empty(), "未映射前不得写入 BV");
+        proof["discovered_title"]="原稿".into();
         apply_discovery(&tx,&mut j,&proof).unwrap();assert_eq!(j.work_id,id);assert_eq!(j.delivery["url"],url);
         let probe=BiliProbe{executable:String::new(),origin:None,work_id:id.into(),inspect_account:false};
         let mut tx=tx;

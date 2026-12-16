@@ -133,14 +133,35 @@ fn regex_lite(url: &str) -> (String, String) {
     (handle.to_string(), id.to_string())
 }
 
-fn freeze_packet(post: &Value) -> Value {
+fn freeze_packet(post: &Value, media_expectation: Option<u64>) -> Value {
     json!({
         "readonly": true,
         "account": "@ymtuanlive",
         "permalink": post["permalink"],
         "status_id": post["status_id"],
         "post_job": post["job"], "lookup":post["lookup"],
+        "media_expectation":media_expectation,
     })
+}
+
+// 从发布包形状冻结回采阶段的媒体期望。这里只记录原稿已审的图片数，
+// 不给执行端新增任何绕过核验的证据：服务端 capture 仍逐字核对作者、链接、
+// 状态 ID、发布时间与媒体加载事实。
+fn expected_media(c: &Connection, post: &Value) -> Option<u64> {
+    let job = post["job"].as_i64()?;
+    if job <= 0 { return None }
+    let package: String = c.query_row(
+        "SELECT package FROM browser_extension_jobs WHERE id=?1", [job],
+        |r| r.get(0),
+    ).optional().ok().flatten()?;
+    let package: Value = serde_json::from_str(&package).ok()?;
+    if package.get("media").is_some_and(|v| v.is_object()) {
+        return Some(1)
+    }
+    if package["schema"].as_str() == Some(crate::article_delivery::SHORT_MEDIA_SCHEMA) {
+        return package["images"].as_array().map(|items| items.len() as u64)
+    }
+    None
 }
 
 const ACCOUNT: &str = "@ymtuanlive";
@@ -158,6 +179,16 @@ fn valid_impressions(capture:&Value)->bool {
     let impressions_absent_ok = impressions.is_null() && metrics["impressions_source"].is_null() && detail.is_null()
         && metrics["impressions_unavailable"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
     impressions_ok || impressions_absent_ok
+}
+
+// 指标 capture 的媒体闸门。expected 来自冻结的发布包形状，只读执行端
+// 不能自报“有图/无图”改变期望；缺图、错图数、未加载一律拒绝落 received。
+fn valid_capture_media(packet: &Value, capture: &Value) -> bool {
+    let expected = packet["media_expectation"].as_u64().unwrap_or(0);
+    let observed = capture["readback"]["image_count"].as_u64().unwrap_or(0);
+    if observed != expected { return false }
+    if expected == 0 { return true }
+    capture["readback"]["image_loaded"] == true
 }
 
 fn daily_blocked(tx: &Connection) -> ApiResult<bool> {
@@ -317,7 +348,7 @@ pub(crate) fn settle_short_check(tx:&Connection, key:i64, short:i64, result:&str
         if already==0 {
             let deadline=(chrono::DateTime::parse_from_rfc3339(at).map_err(anyhow::Error::from)?
                 + chrono::Duration::hours(2)).to_rfc3339();
-            let mut packet=freeze_packet(&json!({"job":short,"permalink":url,"status_id":status}));
+            let mut packet=freeze_packet(&json!({"job":short,"permalink":url,"status_id":status}),None);
             packet["reconcile_of"]=json!(key);
             tx.execute("INSERT OR IGNORE INTO x_post_metrics_jobs(post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
                 VALUES(?1,?2,?3,'每日回采',?4,'queued',?5,?6,?5)",params![short,url,status,packet.to_string(),at,deadline])
@@ -441,7 +472,8 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             // 执行窗:目标时刻起 2 小时。窗口长度是实现选择(同短帖执行窗),
             // 过期结算不补采,与短帖同纪律。
             let deadline = (target_dt + chrono::Duration::hours(2)).to_rfc3339();
-            let packet = freeze_packet(post);
+            let media_expectation = expected_media(&tx, post);
+            let packet = freeze_packet(post, media_expectation);
             tx.execute(
                 "INSERT INTO x_post_metrics_jobs(post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
                  VALUES(?1,?2,?3,?4,?5,'queued',?6,?7,?8)",
@@ -602,6 +634,9 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                     if capture["author"].as_str() != Some("@ymtuanlive") {
                         mismatches.push("作者不符");
                     }
+                    if !valid_capture_media(&packet_json, capture) {
+                        mismatches.push("媒体数与已审原稿不符或未完整加载");
+                    }
                     if !mismatches.is_empty() {
                         return Err(no(&format!("捕获账身份核验未过:{}", mismatches.join(";"))));
                     }
@@ -615,6 +650,8 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                     let receipt = json!({
                         "captured_at": at, "outcome": "capture", "permalink":capture["permalink"],"status_id":capture["status_id"],
                         "public_status":if ["views","replies","reposts","likes","bookmarks"].iter().any(|k|metrics[*k]["count"].is_u64()){"read"}else{"not_observed"},"author_status":if metrics["impressions"].is_null(){"incomplete"}else{"read"},
+                        "media_expectation": packet_json["media_expectation"],
+                        "readback": capture["readback"],
                         "metrics": metrics, "evidence": capture["evidence"],
                     });
                     tx.execute(
@@ -688,6 +725,137 @@ pub(crate) async fn read(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> 
         rows.push(json!({"post": post, "runs": runs}));
     }
     Ok(Json(json!({"posts": rows})))
+}
+
+#[cfg(test)]
+mod capture_entry_tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::header::{HeaderValue, HOST};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static DB_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_app() -> Arc<App> {
+        let db = std::env::temp_dir().join(format!("ym-ops-capture-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        Arc::new(App {
+            db, assets: PathBuf::new(), docs: PathBuf::new(), reader: PathBuf::new(),
+            port: 8774, daily: true, host_control: None, task_clock: true, video_clock: false,
+            video_bili_chrome: false, video_x_live: false, video_creator_live: false,
+            growth_observer: false, relationship_legacy_baseline: false,
+            x_dispatch_fixture: true, x_short_live: false,
+            w1: crate::morning_w1::Execution::Disabled,
+            w1_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            forum_w2_native: false,
+            round_source_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            firefox_observer: None,
+            observed_firefox: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shared_metrics: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            observation_clock: None,
+        })
+    }
+
+    fn headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_static("127.0.0.1:8774"));
+        h
+    }
+
+    fn seed_claimed(app: &Arc<App>, id: i64, status: &str, package: Value) -> String {
+        let c = crate::connection(&app.db).unwrap();
+        crate::browser_work::schema(&c).unwrap();
+        crate::task_admin::schema(&c).unwrap();
+        crate::video_metrics::schema(&c).unwrap();
+        schema(&c).unwrap();
+        c.execute("INSERT OR REPLACE INTO task_configs(task,enabled,at,weekday,version,effective_at)
+            VALUES('x_post_metrics',1,'00:00',NULL,1,'2020-01-01T00:00:00+08:00')", []).unwrap();
+        let now = chrono::Utc::now();
+        let day = now.with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive().to_string();
+        let deadline = (now + chrono::Duration::hours(2)).to_rfc3339();
+        let permalink = format!("https://x.com/ymtuanlive/status/{status}");
+        c.execute("INSERT OR REPLACE INTO browser_extension_jobs
+            (id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,claimed_at,intent_at,receipt)
+            VALUES(?1,?2,?3,'writer',1,'publish','chrome',?4,'confirmed',?5,?6,?5,?5,?7)",
+            rusqlite::params![id, day, id, package.to_string(), deadline.clone(), deadline,
+                json!({"permalink":permalink,"published_at":"2026-12-16T08:35:30Z"}).to_string()]).unwrap();
+        let post = json!({"job":id,"permalink":permalink,"status_id":status});
+        let packet = freeze_packet(&post, expected_media(&c, &post));
+        let lease = format!("capture-lease-{id}");
+        c.execute("INSERT INTO x_post_metrics_jobs
+            (id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,claimed_at,lease)
+            VALUES(?1,?2,?3,?4,'测试',?5,'claimed',?6,?7,?6,?6,?8)",
+            rusqlite::params![id,id,permalink,status,packet.to_string(),
+                (now-chrono::Duration::seconds(10)).to_rfc3339(),deadline,lease]).unwrap();
+        lease
+    }
+
+    fn capture(status: &str, images: u64, loaded: bool) -> Value {
+        json!({
+            "permalink": format!("https://x.com/ymtuanlive/status/{status}"),
+            "status_id": status,
+            "author": "@ymtuanlive",
+            "readback": {"image_count": images, "image_loaded": loaded},
+            "metrics": {"views":{"count":100},"impressions":null,
+                "impressions_unavailable":"author_analytics_not_observed"},
+            "evidence": {"backend_url":format!("https://x.com/ymtuanlive/status/{status}/analytics"),
+                "profile_match":{"account":"@ymtuanlive"}}
+        })
+    }
+
+    async fn apply(app: &Arc<App>, body: Value) -> ApiResult<Json<Value>> {
+        super::apply(State(app.clone()), headers(), Json(body)).await
+    }
+
+    #[tokio::test]
+    async fn capture_writes_and_readback_returns_correct_sample() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let status = "2133118811200979417";
+        let lease = seed_claimed(&app, 7801, status,
+            json!({"media":{"id":"abc","mime":"image/png","href":"/media/abc"},"body":"正文"}));
+        let out = apply(&app, json!({"action":"finish","id":7801,"lease":lease,"outcome":"capture","capture":capture(status,1,true)})).await.unwrap().0;
+        assert_eq!(out["receipt"]["outcome"], json!("capture"));
+        let read = super::read(State(app.clone())).await.unwrap().0;
+        let run = read["posts"][0]["runs"][0].clone();
+        assert_eq!(run["state"], json!("received"));
+        assert_eq!(run["receipt"]["permalink"], format!("https://x.com/ymtuanlive/status/{status}"));
+        assert_eq!(run["receipt"]["readback"]["image_count"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn wrong_post_missing_image_and_duplicate_finish_are_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let status = "2133118811200979417";
+        let lease = seed_claimed(&app, 7802, status,
+            json!({"media":{"id":"abc","mime":"image/png","href":"/media/abc"},"body":"正文"}));
+        assert!(apply(&app, json!({"action":"finish","id":7802,"lease":lease,"outcome":"capture","capture":capture("2139999999999999999",1,true)})).await.is_err());
+        assert!(apply(&app, json!({"action":"finish","id":7802,"lease":lease,"outcome":"capture","capture":capture(status,0,false)})).await.is_err());
+        let out = apply(&app, json!({"action":"finish","id":7802,"lease":lease,"outcome":"capture","capture":capture(status,1,true)})).await.unwrap().0;
+        assert_eq!(out["receipt"]["outcome"], json!("capture"));
+        let c = crate::connection(&app.db).unwrap();
+        let (stored_state, stored_receipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM x_post_metrics_jobs WHERE id=?1", [7802], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(stored_state, "received");
+        let stored: Value = serde_json::from_str(&stored_receipt).unwrap();
+        assert_eq!(stored["outcome"], json!("capture"));
+    }
+
+    #[tokio::test]
+    async fn late_stop_and_rate_limit_are_recorded_without_fabricating_metrics() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        let status = "2133118811200979417";
+        let lease = seed_claimed(&app, 7803, status, json!({"body":"正文"}));
+        let out = apply(&app, json!({"action":"finish","id":7803,"lease":lease,"outcome":"failed","reason":"rate_limit","detail":{"http_status":429}})).await.unwrap().0;
+        assert_eq!(out["receipt"]["outcome"], json!("failed"));
+        assert_eq!(out["receipt"]["reason"], json!("rate_limit"));
+        let c = crate::connection(&app.db).unwrap();
+        let reason: String = c.query_row("SELECT json_extract(receipt,'$.reason') FROM x_post_metrics_jobs WHERE id=?1", [7803], |r| r.get(0)).unwrap();
+        assert_eq!(reason, "rate_limit");
+    }
 }
 
 #[cfg(test)]
