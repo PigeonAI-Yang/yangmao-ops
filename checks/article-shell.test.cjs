@@ -225,6 +225,10 @@ test("quote waits before reservation and rechecks Draft blocks on submit",async(
       querySelectorAll:q=>q.includes("AccountSwitcher")?[{innerText:"@ymtuanlive",querySelectorAll:()=>[]}]:[]}});
   const body="first\n\nsecond";
   assert.equal(page("ready",post,body),true);
+  // UIA may omit empty Draft.js blocks altogether; layout-only blank lines
+  // must not block a quote whose non-empty text is unchanged.
+  ed.querySelectorAll=()=>[blocks[0],blocks[2]];
+  assert.equal(page("ready",post,body),true);
   assert.equal(page("submit",post,"first").pending,"text");
   btn.disabled=true;
   assert.equal(page("submit",post,body).pending,"button");
