@@ -87,7 +87,7 @@
       if(!owned.has(id)||t.windowId!==win.id||t.pinned||t.incognito)throw Error("tab_moved");
       const stop=stops.get(id);
       const cause=stop?.reason?stop:stop?.narrow?.find(e=>{
-        if(!quote&&e.http_status===429&&e.network?.request_type==="page_api"&&
+        if(e.http_status===429&&e.network?.request_type==="page_api"&&
           /^\/i\/api\/graphql\/[\w-]+\/ViewerBadgeCounts$/.test(e.endpoint)){
           outcome.badgeWarning={endpoint:e.endpoint,status:429};
           return false;
