@@ -1,6 +1,7 @@
 mod article_delivery;
 mod article_markdown;
 mod article_repair;
+mod article_shell;
 mod article_transport;
 mod md5hex;
 mod serve_singleton;
@@ -306,6 +307,10 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     }
 }
 
+fn daily_root() -> &'static Path {
+    Path::new(option_env!("YANGMAO_DAILY_BUILD_ROOT").unwrap_or(env!("CARGO_MANIFEST_DIR")))
+}
+
 fn daily_database(db: &Path) -> bool {
     // 测试豁免(站长 12-14 裁定):cfg(test) 下不校验路径同一性——测试夹具库
     // 在临时独立路径,不再依赖「库必须在 manifest state 目录」这个巧合,
@@ -317,7 +322,7 @@ fn daily_database(db: &Path) -> bool {
     fn identity(path: &Path) -> Option<PathBuf> {
         path.canonicalize().ok().or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
     }
-    let daily = Path::new(env!("CARGO_MANIFEST_DIR")).join("state/ops.sqlite3");
+    let daily = daily_root().join("state/ops.sqlite3");
     identity(db).zip(identity(&daily)).is_some_and(|(active, expected)| active == expected)
     }
 }
@@ -1203,7 +1208,7 @@ pub(crate) fn settings(args: &[String]) -> (PathBuf, PathBuf, PathBuf) {
 
 fn serve_paths(args:&[String])->Result<(PathBuf,PathBuf,PathBuf,PathBuf)> {
     let (db,site,reader)=settings(args);
-    let defaults=Path::new(env!("CARGO_MANIFEST_DIR"));
+    let defaults=daily_root();
     let root=opt(args,"--app-root").map(Path::new);
     if root.is_none() && args.iter().any(|arg|arg=="--app-root") {
         bail!("--app-root 需要已存在的绝对目录");
@@ -1614,6 +1619,8 @@ async fn main() -> Result<()> {
                 }))
                 .route("/browser-extension/workbench.js",get(extension_jobs::page_script))
                 .route("/api/days/:date/role-work/:id/article-repair",get(article_repair::read).post(article_repair::apply))
+                .route("/api/article-shell",post(article_shell::apply)
+                    .layer(axum::extract::DefaultBodyLimit::max(24*1024*1024)))
                 .route("/api/article-transport",axum::routing::post(article_transport::apply)
                     .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
                 .route("/api/article-transport/media/:date/:fact/:id",get(article_transport::media))
