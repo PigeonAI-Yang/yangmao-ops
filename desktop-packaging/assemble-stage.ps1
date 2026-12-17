@@ -30,8 +30,13 @@ $bundle = [ordered]@{
 $bundlePath = Join-Path $wb "bundle.json"
 [System.IO.File]::WriteAllText($bundlePath, ($bundle | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
 
-# 3) update.json —— 启用自动更新时由发行负责人预置可信清单地址;缺省不生成(宿主报 unconfigured)
-#    (运维配置,不属于构建器职责,见文档「第一次启用更新前」一节)
+# 3) Always replace the reusable stage's update source from the release snapshot.
+$updateJsonSrc = Join-Path $src "desktop-packaging/update.json"
+$update = Get-Content -LiteralPath $updateJsonSrc -Raw -Encoding utf8 | ConvertFrom-Json
+if ($update.manifest_url -cne 'https://github.com/PigeonAI-Yang/yangmao-ops/releases/latest/download/latest.json') {
+  throw 'Release snapshot has an unexpected update source'
+}
+Copy-Item -LiteralPath $updateJsonSrc -Destination (Join-Path $wb "update.json") -Force
 
 # 4) UI dist-next —— 完成选择器与能力链接的前端包(文档:不可用旧 Next 构建)
 $dist = Join-Path $src "dist-next"
@@ -60,14 +65,6 @@ foreach ($item in @("plugin.json", "src", "scripts", "LICENSE")) {
   $origin = Join-Path $readerSrc $item
   if (-not (Test-Path -LiteralPath $origin)) { throw "快照内 Reader 发行件缺失: $origin" }
   Copy-Item -LiteralPath $origin -Destination $readerDir -Recurse -Force
-}
-
-# update.json —— 文档既定布局「packaging/update.json(复制为 update.json)」,
-# 快照内就是生产清单地址(packaging/update.json 由发行维护人值守),复制进包让自动更新链可实证;
-# 缺省不生成则宿主如实报 unconfigured(文档「第一次启用更新前」)。
-$updateJsonSrc = Join-Path $src "packaging\update.json"
-if (Test-Path -LiteralPath $updateJsonSrc) {
-  Copy-Item -LiteralPath $updateJsonSrc -Destination (Join-Path $wb "update.json") -Force
 }
 
 # 5) 文档树 / 初始库 / 运行时 —— 均为发行负责人运维件,校验存在与文档硬条件,不伪造内容

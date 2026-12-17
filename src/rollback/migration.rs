@@ -100,7 +100,7 @@ pub(super) fn compatible(bundle: &Bundle, pair: &Pair, apply: bool) -> Result<bo
     if current == pair.schema_sha256 {
         return Ok(true);
     }
-    if pair.current != "0.3.0"
+    if !matches!(pair.current.as_str(), "0.3.0" | "0.3.1")
         || !BRIDGES.iter().any(|&(version, old, new)| {
             version.contains(&pair.prior.as_str()) && pair.schema_sha256 == old && current == new
         })

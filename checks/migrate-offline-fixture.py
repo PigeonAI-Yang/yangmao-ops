@@ -315,9 +315,9 @@ def patch_script(src, ws, install, data, local, py, ops, host_exe, setup_mode, a
         'if ($false) { Fail "Authenticode status is $($sig.Status)" }',
     )
     rep(
-        "  & $stagedSetup /S",
+        "  $setupProcess = Start-Process -FilePath $stagedSetup -ArgumentList /S -WindowStyle Hidden -PassThru -Wait",
         "  & '%s' -X utf8 '%s' setup \"$stagedSetup\" \"$target\" \"$InstallRoot\" '%s' '%s'"
-        % (py, ops, host_exe, setup_mode),
+        % (py, ops, host_exe, setup_mode) + "\n  $setupProcess = [pscustomobject]@{ExitCode=$LASTEXITCODE}",
     )
     if act_mode != "real":
         rep(

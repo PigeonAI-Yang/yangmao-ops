@@ -191,9 +191,9 @@ def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, sn
         host = extract_host(seven_zip, setup, unpack_dir)
         host_sha = sha256_file(host)
         reader_source = prepare_reader_source(stage, tmp)
-        new_host = Path(stage) / "src" / "target" / "x86_64-pc-windows-msvc" / "release" / "yangmao-ops.exe"
+        new_host = Path(stage) / "workbench" / "yangmao-ops.exe"
         require(new_host.is_file(),
-                "new host missing - rehearsal must reuse the exact cargo output that enters packaging")
+                "new host missing - rehearsal must reuse the signed host that enters packaging")
         evidence_out = Path(out_dir) / f"rollback-evidence-{prev}.json"
         witness_out = Path(out_dir) / f"rollback-witness-{prev}.json"
         harness = Path(stage) / "src" / "checks" / "local_rollback.py"
