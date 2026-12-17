@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261218-r59";
+const BUILD_ID = "managed-20261218-r60";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -3980,13 +3980,12 @@ const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,ident
     extension_url:chrome.runtime.getURL(""),instance_uuid:ids.instance_uuid,engine:engine()||null,profile_tag:ids.profile_tag};}});
 chrome.alarms.create(POLL,{periodInMinutes:0.5});
 void reportTelemetry();
-chrome.alarms.onAlarm.addListener(alarm=>{
+chrome.alarms.onAlarm.addListener(async alarm=>{
   if(alarm.name!==POLL)return;
   void reportTelemetry();
   void jobsWatchdog().catch(()=>{});
   void pollDue();
   void listTransport.poll().catch(()=>{});
-  if(!articleTransport.busy()&&!articleShell.busy())void articleShell.poll().then(()=>articleTransport.poll()).catch(()=>{});
   void biliTransport.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
   void desktopTransport.poll().catch(()=>{});
@@ -3999,6 +3998,13 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   // 会把换装前产生的行误纳入。函数保留在台账里供显式调用,重新启用
   // 需要:逐车道白名单+在途租约核实+真实换装边界注入,三件套齐才开。
   // 12-13 存量尸体照旧不自动碰,等站主清扫裁决。
+  // A relationship task activates its own tab. Keep it out of the editor's foreground interval.
+  if(!articleTransport.busy()&&!articleShell.busy()&&!followDispatchBusy&&!unfollowDispatchBusy&&
+     !followReadbackBusy&&!followJobs.size&&!nightReviewJobs.size){
+    await articleShell.poll().catch(()=>{});
+  }
+  if(!articleTransport.busy()&&!articleShell.busy())void articleTransport.poll().catch(()=>{});
+  if(articleShell.busy())return;
   void pollScheduledFollow().catch(()=>{}).then(()=>pollPendingFollowReadback()).catch(()=>{});
   void pollScheduledUnfollow().catch(()=>{});
   void pollGrowthObservation().catch(()=>{});
