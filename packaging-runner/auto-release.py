@@ -686,6 +686,11 @@ def main():
     log(f'GitHub 出口代理：{proxy}（站长铁律：禁直连；spec.github_proxy/YANGMAO_GITHUB_PROXY 可覆盖）')
     CURRENT_BATCH = spec['batch']
     state_path = Path(str(args.spec) + '.auto-release-state.json')
+    retired = flow.retirement_state(RUNNER, CURRENT_BATCH)
+    if retired is not None:
+        print(json.dumps({'ok': False, 'status': 'retired', 'batch': CURRENT_BATCH,
+                          'retirement': retired}, ensure_ascii=False), flush=True)
+        return 2
     CK = Checkpoint(state_path)
     if CK.data.get('batch') and CK.data['batch'] != spec['batch']:
         print('checkpoint 批次与 spec 不符，拒绝续办', flush=True)

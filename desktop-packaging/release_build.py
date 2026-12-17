@@ -145,6 +145,24 @@ def build(request_path, build_config_path, workspace, state_path=None, runner_co
     values = {"snapshot": request["snapshot"], "version": request["version"],
               "batch": request["batch"], "stage": str(workspace),
               "rollback_from": ",".join(request.get("rollback_from") or [])}
+    rollback_from = request.get("rollback_from") or []
+    require(isinstance(rollback_from, list) and all(isinstance(v, str) for v in rollback_from), "rollback_from 格式无效")
+    rollback_source = request.get("rollback_source")
+    if rollback_source:
+        require(len(rollback_from) == 1, "迁移回退来源只能绑定唯一版本")
+        flow.require(isinstance(rollback_source, dict)
+                     and rollback_source.get("repo") == flow.MIGRATION_REPO
+                     and rollback_source.get("version") == rollback_from[0]
+                     and rollback_source.get("tag") == f"v{rollback_from[0]}"
+                     and flow.digest(rollback_source.get("manifest_sha256", ""))
+                     and flow.digest(rollback_source.get("setup_sha256", ""))
+                     and type(rollback_source.get("setup_size")) is int
+                     and rollback_source["setup_size"] > 0,
+                     "迁移回退来源与本次构建的封签版本不一致")
+        source_path = workspace / "rollback-source.json"
+        source_path.write_text(json.dumps(rollback_source, ensure_ascii=False, indent=1) + "\n",
+                               encoding="utf-8")
+        values["rollback_source_path"] = str(source_path)
 
     state_path = Path(state_path or workspace / "build-state.json")
     if state_path.is_file():
@@ -196,7 +214,7 @@ def build(request_path, build_config_path, workspace, state_path=None, runner_co
     # 回退验收证据必须来自构建链彩排产物（第六缺陷裁决：静态配置回填通道整体删除，
     # 证据缺席即硬失败）。rollback_rehearsal 步在每个 rollback_from 版本上落一份证据文件，
     # 这里逐格严校：版本/快照绑定、三项实证、回执见证文件在案且字节一致、来源链完整。
-    rollback_from = sorted((request.get("rollback_from") or []), key=lambda v: [int(x) for x in v.split(".")])
+    rollback_from = sorted(rollback_from, key=lambda v: [int(x) for x in v.split(".")])
     evidence_dir = workspace / "rollback-evidence"
     evidence_items = []
     for prev in rollback_from:
@@ -220,11 +238,31 @@ def build(request_path, build_config_path, workspace, state_path=None, runner_co
         for key in ("old_host_sha256", "new_host_sha256"):
             flow.digest(case.get(key, ""))
         source = case.get("old_host_source") or {}
-        require(source.get("kind") == "github-release-asset"
-                and source.get("setup_bytes_verified_against_signed_manifest") is True
-                and re.fullmatch("[0-9a-f]{64}", source.get("setup_sha256", "") or "")
-                and re.fullmatch("[0-9a-f]{64}", source.get("manifest_sha256", "") or ""),
-                f"{prev} 旧宿主来源链不完整——必须经发行审计链核验字节")
+        require(source.get("setup_bytes_verified_against_signed_manifest") is True,
+                f"{prev} 旧宿主来源未经签名清单核验字节")
+        if request.get("rollback_source"):
+            bound = flow.validate_migration_source(request["rollback_source"], request["version"], files=True)
+            require(source.get("kind") == "migration-offline-source"
+                    and source.get("repo") == bound["repo"]
+                    and source.get("tag") == bound["tag"]
+                    and source.get("setup_sha256") == bound["setup_sha256"]
+                    and source.get("setup_size") == bound["setup_size"]
+                    and source.get("manifest_sha256") == bound["manifest_sha256"]
+                    and source.get("setup_url") == (
+                        f"https://github.com/{bound['repo']}/releases/download/{bound['tag']}/{flow.SETUP_ASSET}"),
+                    f"{prev} 迁移回退见证与本次封签来源不一致")
+        else:
+            require(source.get("kind") == "github-release-asset"
+                    and source.get("repo") == flow.repository(request.get("source_repo", "PigeonAI-Yang/yangmao-ops"))
+                    and source.get("tag") == f"v{prev}"
+                    and source.get("setup_url") == (
+                        f"https://github.com/{source['repo']}/releases/download/{source['tag']}/{flow.SETUP_ASSET}")
+                    and source.get("previous") == prev
+                    and source.get("snapshot") == request["snapshot"]
+                    and source.get("setup_bytes_verified_against_signed_manifest") is True
+                    and flow.digest(source.get("setup_sha256", ""))
+                    and flow.digest(source.get("manifest_sha256", "")),
+                    f"{prev} 同仓回退来源链不完整或夹带迁移来源")
         evidence_items.append({"previous": case["previous"], "snapshot": case["snapshot"],
                                "old_host_reopened": True, "post_upgrade_writes_preserved": True,
                                "new_reader_ran_with_saved_config": True, "receipt_ref": witness_ref,
