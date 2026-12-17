@@ -46,20 +46,21 @@ fn hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
-pub(crate) fn register(
+pub(crate) fn register_at(
     args: &[String],
     db: &Path,
     site: &Path,
     reader: &Path,
     day: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value> {
     let time =
         DateTime::parse_from_rfc3339(crate::opt(args, "--at").context("缺一次性启动时刻 --at")?)?;
     ensure!(
         time.offset().local_minus_utc() == 28800
             && time.format("%Y-%m-%d").to_string() == day
-            && time > Utc::now()
-            && time.with_timezone(&Utc) - Utc::now() <= chrono::Duration::hours(4),
+            && time > now
+            && time.with_timezone(&Utc) - now <= chrono::Duration::hours(4),
         "一次性启动须在同业务日、北京时间未来四小时以内"
     );
     let fixture = args.iter().any(|s| s == "--public-fixture");
@@ -166,19 +167,19 @@ impl Trigger {
     }
 }
 
-fn trigger(c: &Connection) -> Result<Option<Trigger>> {
+fn trigger(c: &Connection, now: &DateTime<Utc>) -> Result<Option<Trigger>> {
     Ok(c.query_row("SELECT day,mode,due,plan,plan_sha,grant_path,grant_sha,site,reader,limit_n,browser_engine,browser_instance_id,browser_profile_id,browser_config_version FROM morning_triggers
-        WHERE state='queued' AND julianday(due)<=julianday('now') ORDER BY due LIMIT 1",[],|r|Ok(Trigger{
+        WHERE state='queued' AND julianday(due)<=julianday(?1) ORDER BY due LIMIT 1",[now.to_rfc3339()],|r|Ok(Trigger{
         day:r.get(0)?,mode:r.get(1)?,due:r.get(2)?,plan:r.get::<_,String>(3)?.into(),plan_sha:r.get(4)?,
         grant:r.get::<_,Option<String>>(5)?.map(PathBuf::from),grant_sha:r.get(6)?,site:r.get::<_,String>(7)?.into(),
         reader:r.get::<_,String>(8)?.into(),limit:r.get(9)?,browser_engine:r.get(10)?,
         browser_instance_id:r.get(11)?,browser_profile_id:r.get(12)?,browser_config_version:r.get(13)?
     })).optional()?)
 }
-fn dispatch(app: &std::sync::Arc<crate::App>, db: &Path, item: &Trigger) -> Result<Value> {
+fn dispatch(app: &std::sync::Arc<crate::App>, db: &Path, item: &Trigger, now: DateTime<Utc>) -> Result<Value> {
     let due = DateTime::parse_from_rfc3339(&item.due)?;
     ensure!(
-        Utc::now() > due && Utc::now().signed_duration_since(due) < chrono::Duration::minutes(10),
+        now > due && now.signed_duration_since(due) < chrono::Duration::minutes(10),
         "一次性晨班错过了约定时间窗口，不补触发"
     );
     ensure!(
@@ -248,19 +249,33 @@ fn dispatch(app: &std::sync::Arc<crate::App>, db: &Path, item: &Trigger) -> Resu
     crate::jobs::run(&args, db, &item.site, &item.reader, &item.day)
 }
 
+pub(crate) fn register(
+    args: &[String],
+    db: &Path,
+    site: &Path,
+    reader: &Path,
+    day: &str,
+) -> Result<Value> {
+    register_at(args, db, site, reader, day, Utc::now())
+}
+
 fn tick(app: &std::sync::Arc<crate::App>, db: &Path) -> Result<()> {
+    tick_at(app, db, Utc::now())
+}
+
+fn tick_at(app: &std::sync::Arc<crate::App>, db: &Path, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
     let mut c = crate::connection(db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(item) = trigger(&tx)? else {
+    let Some(item) = trigger(&tx,&now)? else {
         return Ok(());
     };
     let n = tx.execute(
         "UPDATE morning_triggers SET state='claimed',claimed_at=?2 WHERE day=?1 AND state='queued'",
-        params![item.day, Utc::now().to_rfc3339()],
+        params![item.day, now.to_rfc3339()],
     )?;
     ensure!(n == 1, "一次性任务已由另一调度器领取");
     tx.commit()?;
-    let result = dispatch(app, db, &item);
+    let result = dispatch(app, db, &item, now);
     let (state, detail) = match result {
         Ok(v) if v["state"] == "starting" || v["state"] == "dispatched" => ("dispatched", v.to_string()),
         Ok(v) if v["state"] == "existing" => ("existing", v.to_string()),
@@ -276,7 +291,7 @@ fn tick(app: &std::sync::Arc<crate::App>, db: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use chrono::{DateTime, Duration, Utc};
 
     fn memory() -> Connection {
         let c = Connection::open_in_memory().unwrap();
@@ -297,7 +312,7 @@ mod tests {
         let plan_sha = hash(&plan).unwrap();
         c.execute("INSERT INTO morning_triggers(day,mode,due,plan,plan_sha,site,reader,state,browser_engine,browser_instance_id,browser_profile_id,browser_config_version) VALUES('2026-12-16',?1,?2,?3,?8,'site','reader','queued',?4,?5,?6,?7)",
             rusqlite::params![mode, due, plan.to_string_lossy(), snap["engine"].as_str(), snap["instance_id"].as_str(), snap["profile_id"].as_str(), snap["config_version"].as_i64(),plan_sha]).unwrap();
-        trigger(c).unwrap().unwrap()
+        trigger(c,&Utc::now()).unwrap().unwrap()
     }
 
     #[test]
@@ -449,21 +464,219 @@ mod positive_tests {
         crate::morning_round::x_lists::intake_schema(&c).unwrap();
         crate::task_admin::schema(&c).unwrap();
         c.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_list_intake',1,'',NULL,1,?1)", [&at]).unwrap();
         let mut lists = std::collections::BTreeSet::new();
         lists.insert("2082851520417255750".to_owned());
         let day = "2026-12-15";
         let app = crate::finish_entry_tests::test_app();
         let at = format!("{day}T08:00:00+08:00");
-        let result = crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, &at).unwrap();
+        let result = crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, &at, None).unwrap();
         let granted = result["granted"].as_array().unwrap();
         assert_eq!(granted.len(), 1);
         assert_eq!(granted[0]["end"], format!("{day}T03:30:00+08:00"));
         assert_eq!(granted[0]["deadline"], "2026-12-15T19:30:00+00:00");
         let start: chrono::DateTime<chrono::FixedOffset> = chrono::DateTime::parse_from_rfc3339(granted[0]["start"].as_str().unwrap()).unwrap();
         assert_eq!(start.to_rfc3339(), "2026-12-14T03:30:00+08:00");
-        assert!(crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, "2026-12-16T08:00:00+08:00").is_err());
+        assert!(crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, "2026-12-16T08:00:00+08:00", None).is_err());
     }
 
+    #[tokio::test]
+    async fn real_register_tick_then_paired_extension_completes_x_list() {
+        let dir = std::env::temp_dir().join(format!("item377-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ops.sqlite3");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let mut app = (*crate::finish_entry_tests::test_app()).clone();
+        app.db = db.clone();
+        app.docs = docs.clone();
+        let app = std::sync::Arc::new(app);
+        let now = Utc::now();
+        // 授单入口只接受当前业务日且 --at 为北京日历日与业务日一致的未来时刻;
+        // 北京 00:00-03:30 之间业务日已是昨天、当日历日无法同时满足两约束,
+        // 该窗口内真实入口结构性不可注册,测试如实跳过而不伪造时钟。
+        let bj = now.with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap());
+        if bj.time() < chrono::NaiveTime::from_hms_opt(3, 30, 0).unwrap() {
+            eprintln!("skip: 北京 00:00-03:30 业务日边界窗口内 register 结构性不可用");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let day = business_day_for_test(&now);
+        let at = now.to_rfc3339();
+        let list = "2082851520417255750";
+        {
+            let c = crate::connection(&db).unwrap();
+            crate::jobs::schema(&c).unwrap();
+            crate::browser_routing::schema(&c).unwrap();
+            schema(&c).unwrap();
+            crate::morning_round::schema(&c).unwrap();
+            crate::morning_round::x_lists::intake_schema(&c).unwrap();
+            crate::extension_jobs::schema(&c).unwrap();
+            crate::task_admin::schema(&c).unwrap();
+            c.execute_batch("CREATE TABLE IF NOT EXISTS role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+            // 配对令牌与活实例心跳是 set_desktop 的真实前置,不是触发器种子。
+            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'item377-token',?1)", [&at]).unwrap();
+            c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+                VALUES('item377-build',?1,'0.3.150','chrome-extension://item377','inst-item377-1','chrome','ym-managed-primary',?1,?1,1)", [&at]).unwrap();
+            c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_list_intake',1,'',NULL,1,?1)", [&at]).unwrap();
+        }
+        // select/set:真实 set_desktop 入口按活实例登记身份,managed_instances 如实回读。
+        let set = crate::browser_routing::set_desktop(
+            axum::extract::State(app.clone()), host(false, None),
+            axum::Json(serde_json::from_value(json!({"scope":"global","engine":"chrome"})).unwrap())).await;
+        assert!(set.is_ok(), "set_desktop 必须登记活实例身份: {:?}", set.err());
+        let desktop = crate::browser_routing::desktop(
+            axum::extract::State(app.clone()), host(false, None)).await.unwrap();
+        assert_eq!(desktop["managed_instances"]["global"]["instance_id"], "inst-item377-1");
+        assert_eq!(desktop["managed_instances"]["global"]["profile_id"], "ym-managed-primary");
+        assert_eq!(desktop["managed_instances"]["x-intake"]["engine"], "chrome");
+
+        // register->tick 全走真实入口:注入时钟只驱动调度判定,
+        // --at 取真实 now(+08:00),register_at 的 now 形参前移 2 秒满足「未来时刻」。
+        let plan = dir.join("plan.json");
+        std::fs::write(&plan, json!({"lists":[list]}).to_string()).unwrap();
+        let reg_now = now - chrono::Duration::seconds(2);
+        let at_param = now.with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).to_rfc3339();
+        register_at(
+            &["--x-extension-plan".to_owned(), plan.to_string_lossy().into_owned(),
+              "--at".to_owned(), at_param],
+            &db, &dir, &dir, &day, reg_now,
+        ).unwrap();
+        tick_at(&app, &db, now + chrono::Duration::seconds(2)).unwrap();
+        let job_id;
+        {
+            let c = crate::connection(&db).unwrap();
+            let (state, outcome): (String, String) = c.query_row(
+                "SELECT state,COALESCE(outcome,'') FROM morning_triggers WHERE day=?1",
+                [&day], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(state, "dispatched", "outcome={outcome}");
+            let job: (i64, String, String, String) = c.query_row(
+                "SELECT id,state,due_at,deadline FROM x_list_intake_jobs WHERE day=?1 AND list_id=?2",
+                rusqlite::params![day, list],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+            assert_eq!(job.1, "queued");
+            // due_at 与 --at 同一时刻(北京 +08:00 表示),按瞬时比较。
+            assert_eq!(
+                chrono::DateTime::parse_from_rfc3339(&job.2).unwrap(),
+                now.with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()));
+            assert_eq!(job.3, (chrono::DateTime::parse_from_rfc3339(&format!("{day}T03:30:00+08:00")).unwrap().with_timezone(&chrono::Utc) + chrono::Duration::hours(24)).to_rfc3339());
+            job_id = job.0;
+        }
+
+        // 令牌与领取:先错误令牌再正确配对,与真实扩展同一入口。
+        let bad = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(true, Some("wrong-token")),
+            axum::Json(json!({"action":"claim","id":job_id}))).await;
+        assert!(bad.is_err(), "错误令牌必须在领取前被拒");
+        let paired = host(true, Some("item377-token"));
+        let next = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired.clone(),
+            axum::Json(json!({"action":"next"}))).await.unwrap();
+        assert_eq!(next["job"]["id"].as_i64(), Some(job_id));
+        let wrong = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(true, Some("wrong-token")),
+            axum::Json(json!({"action":"claim","id":job_id}))).await;
+        assert!(wrong.is_err(), "错误令牌不得领取正式单");
+        let claimed = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired.clone(),
+            axum::Json(json!({"action":"claim","id":job_id}))).await.unwrap();
+        assert_eq!(claimed["job"]["browser"]["engine"], "chrome");
+        assert_eq!(claimed["job"]["browser"]["instance_id"], "inst-item377-1");
+        assert_eq!(claimed["job"]["browser"]["profile_id"], "ym-managed-primary");
+
+        // 与真实扩展回交同一形状的完整到界原件:窗口身份、计数、边界证据
+        // (complete/timeline_gap/older_tail 六见证跨两批、时间单调不增)、
+        // 逐帖原始字段;少任何一项 inspect_x 都判不出 boundary_reached。
+        let packet: Value = {
+            let c = crate::connection(&db).unwrap();
+            serde_json::from_str(&c.query_row(
+                "SELECT package FROM x_list_intake_jobs WHERE id=?1", [job_id],
+                |r| r.get::<_, String>(0)).unwrap()).unwrap()
+        };
+        let win = &packet["window"];
+        let day_m1 = (chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").unwrap()
+            - chrono::Duration::days(1)).to_string();
+        let day_m2 = (chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").unwrap()
+            - chrono::Duration::days(2)).to_string();
+        let author = "ymtuanlive";
+        let old_ids = ["9100000000000000011","9100000000000000022","9100000000000000033",
+            "9100000000000000044","9100000000000000055","9100000000000000066"];
+        let mut posts = Vec::new();
+        for (i, id) in old_ids.iter().enumerate() {
+            posts.push(json!({"status_id":id,"author":author,
+                "url":format!("https://x.com/{author}/status/{id}"),
+                "text":format!("boundary witness {i}"),"timeline_kind":"original",
+                "posted_at_raw":format!("{day_m2}T{:02}:30:00+08:00",20 - i)}));
+        }
+        let win_id = "9200000000000000077";
+        posts.push(json!({"status_id":win_id,"author":author,
+            "url":format!("https://x.com/{author}/status/{win_id}"),
+            "text":"window probe","timeline_kind":"original",
+            "posted_at_raw":format!("{day_m1}T12:00:00+08:00")}));
+        let capture = json!({
+            "list_url":packet["list_url"],"account":packet["account"],
+            "success":true,"count":posts.len(),"collected_at":at,
+            "final_url":packet["list_url"],
+            "morning":{"date":win["date"],"start":win["start"],"daily_start":win["daily_start"],"end":win["end"]},
+            "boundary":{"until":win["start"],"stop_reason":"boundary_reached",
+                "timeline_url_verified":true,"network_stop_evidence":null,
+                "complete":true,"timeline_gap":false,
+                "batches":[[old_ids[0],old_ids[1],old_ids[2]],[old_ids[3],old_ids[4],old_ids[5],win_id]],
+                "older_tail":[
+                    {"batch":0,"status_id":old_ids[0]},{"batch":0,"status_id":old_ids[1]},{"batch":0,"status_id":old_ids[2]},
+                    {"batch":1,"status_id":old_ids[3]},{"batch":1,"status_id":old_ids[4]},{"batch":1,"status_id":old_ids[5]}]},
+            "posts":posts
+        });
+        let finished = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired,
+            axum::Json(json!({"action":"finish","id":job_id,"lease":claimed["job"]["lease"],
+                "outcome":"capture","capture":capture}))).await;
+        assert!(finished.is_ok(), "finish 必须接受配对租约: {:?}", finished.err().map(|e| e.1));
+        {
+            let c = crate::connection(&db).unwrap();
+            let (state, file_name): (String, Option<String>) = c.query_row(
+                "SELECT state,file_name FROM x_list_intake_jobs WHERE id=?1",
+                [job_id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(state, "received");
+            assert!(file_name.is_some());
+        }
+        // 同日原件导入:走真实 receive->project 通道落 native_round_materials。
+        let got = crate::morning_round::x_lists::receive(
+            axum::extract::State(app.clone()), axum::extract::Path(day.clone()),
+            host(false, None), axum::Json(serde_json::from_value(json!({"actor":"采集"})).unwrap())).await;
+        assert!(got.is_ok(), "同日原件导入必须成功: {:?}", got.err().map(|e| e.1));
+        {
+            let c = crate::connection(&db).unwrap();
+            let imported: i64 = c.query_row(
+                "SELECT COUNT(*) FROM native_round_materials WHERE day=?1", [&day], |r| r.get(0)).unwrap();
+            assert!(imported >= 1, "finish 原件必须导入 native_round_materials");
+        }
+        // 授单契约:require_reserved 未登记交接必须拒;expected_browser 不符必须拒;
+        // 相符快照下已授单走 already_granted,不重复建单。
+        let bad_reserved = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(false, None),
+            axum::Json(json!({"action":"grant","day":day,"actor":"tester","lists":[list],"require_reserved":true}))).await;
+        assert!(bad_reserved.is_err(), "require_reserved 未登记交接不得授单");
+        let bad_browser = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(false, None),
+            axum::Json(json!({"action":"grant","day":day,"actor":"tester","lists":[list],
+                "expected_browser":{"engine":"chrome","instance_id":"other-instance","profile_id":"ym-managed-primary","config_version":1}}))).await;
+        assert!(bad_browser.is_err(), "expected_browser 不符不得授单");
+        let snap = {
+            let c = crate::connection(&db).unwrap();
+            crate::browser_routing::browser_snapshot(&c, "x-intake").unwrap()
+        };
+        let ok_grant = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(false, None),
+            axum::Json(json!({"action":"grant","day":day,"actor":"tester","lists":[list],
+                "expected_browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],
+                    "profile_id":snap["profile_id"],"config_version":snap["config_version"]}}))).await.unwrap();
+        assert_eq!(ok_grant["granted"].as_array().unwrap().len(), 0);
+        assert!(ok_grant["skipped"].as_array().unwrap().iter()
+            .any(|s| s["list_id"] == list && s["reason"] == "already_granted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[tokio::test]
     async fn tick_creates_authoritative_job_and_paired_extension_completes_it() {
         let dir = std::env::temp_dir().join(format!("item377-positive-{}", std::process::id()));
