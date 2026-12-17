@@ -62,7 +62,10 @@
   async function execute(packet,check,stops){
     const {parseNote,xEngine,waitForBlocks,expectedTexts,compareBlocks,probeServerReadback}=globalThis.YangmaoArticleCore;
     const quote=packet.quote;
-    const parsed=parseNote(packet.note);
+    const readback=Object.hasOwn(packet,"readDraft");
+    if(readback&&(!packet.verifyOnly||quote||!editor.test(packet.readDraft)||packet.note!=="read-only"))
+      throw Error("invalid_readback");
+    const parsed=parseNote(readback?packet.sourceNote:packet.note);
     const expected=parsed.segments.filter(s=>s.type==="html").flatMap(expectedTexts);
     const images=parsed.segments.filter(s=>s.type==="image");
     const cover=parsed.coverRef&&packet.media[parsed.coverRef];
@@ -83,8 +86,15 @@
       const t=await chrome.tabs.get(id);
       if(!owned.has(id)||t.windowId!==win.id||t.pinned||t.incognito)throw Error("tab_moved");
       const stop=stops.get(id);
-      if(stop?.reason||stop?.narrow?.length||/x\.com\/(?:account\/access|i\/flow\/)/.test(t.url||"")){
-        const cause=stop?.reason?stop:stop?.narrow?.[0];
+      const cause=stop?.reason?stop:stop?.narrow?.find(e=>{
+        if(!quote&&e.http_status===429&&e.network?.request_type==="page_api"&&
+          /^\/i\/api\/graphql\/[\w-]+\/ViewerBadgeCounts$/.test(e.endpoint)){
+          outcome.badgeWarning={endpoint:e.endpoint,status:429};
+          return false;
+        }
+        return true;
+      });
+      if(cause||/x\.com\/(?:account\/access|i\/flow\/)/.test(t.url||"")){
         outcome.access={reason:cause?.reason||"access_redirect",status:cause?.http_status,
           endpoint:cause?.endpoint,type:cause?.network?.request_type};
         throw Error("access_stopped");
@@ -126,6 +136,23 @@
         const result=await YangmaoArticleQuote.run(quote,{open,inspect,invoke,check,until,sleep,owned,
           markDirty:(id,value)=>{main=id;dirty=value;}});
         return Object.assign(outcome,result);
+      }
+      if(readback){
+        outcome.stage="server_verify";
+        outcome.draftUrl=packet.readDraft;
+        main=(await open(packet.readDraft)).id;
+        await until(async()=>{
+          if(!await ready(main))return false;
+          const state=await exec(main,"state");
+          if(!state.composer||!state.draftOk||state.busy)return false;
+          const result=compareBlocks(expected,await exec(main,"texts"));
+          const v=outcome.verify={expected:expected.length,actual:result.actual.length,
+            missing:result.missing.length,mismatched:result.mismatched.length,title_ok:state.title===parsed.title,
+            cover_ok:!cover||state.hasCover,expected_inline:images.length,observed_imgs:state.imgs};
+          return !v.missing&&!v.mismatched&&v.title_ok&&v.cover_ok&&v.expected_inline===v.observed_imgs;
+        },45000,"server_mismatch");
+        await check();
+        return Object.assign(outcome,{ok:true,stage:"verified"});
       }
       main=(await open(home)).id;
       await until(async()=>await ready(main)&&await act("create"),30000,"no_create");
