@@ -191,9 +191,9 @@ fn observe(app:&App,request:Read)->Result<Value> {
     ensure!(window.profile==path,"共享统计窗口的配置已变化");
     let result=window.creator(&app.db,request.clone())?;
     if matches!(result["status"].as_str(),Some("login"|"login_required"|"challenge"|"verification_required"|"forbidden"|"rate_limit")) {
-        c.execute("INSERT INTO firefox_account_stops(account,task,reason,evidence,at) VALUES(?1,0,?2,?3,?4)",
-            params![request.account,result["status"].as_str(),format!("{} 创作后台访问停止{}",p.id(),
-                result["http_status"].as_u64().map(|n|format!(" HTTP {n}")).unwrap_or_default()),now()])?;
+        c.execute(crate::browser_work::INSERT_STOP,
+            params![request.account,0,result["status"].as_str(),format!("{} 创作后台访问停止{}",p.id(),
+                result["http_status"].as_u64().map(|n|format!(" HTTP {n}")).unwrap_or_default()),now(),Option::<String>::None])?;
     }
     Ok(result)
 }
