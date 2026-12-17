@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261218-r62";
+const BUILD_ID = "managed-20261218-r63";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -980,7 +980,10 @@ async function inspect(phase, expected) {
     // marks media as verified.
     if(expected.daily&&normal.length===1&&!normal[0].media_verified&&
        typeof requestAnimationFrame==="function"){
-      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      await new Promise(resolve=>{
+        const timer=setTimeout(resolve,500);
+        requestAnimationFrame(()=>requestAnimationFrame(()=>{clearTimeout(timer);resolve();}));
+      });
       normal=matchesPost(all);
     }
     if(normal.length===1&&normal[0].media_verified)return normal[0];
