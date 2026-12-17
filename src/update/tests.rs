@@ -722,3 +722,155 @@ fn staged_manifest_accepts_offline_envelope_without_network() {
     }
     assert_eq!(public.len(), 64);
 }
+
+fn migration_world(reader: &Value) -> (Fixture, PathBuf, PathBuf, Vec<u8>) {
+    let fixture = Fixture::new();
+    fixture.new_program(CURRENT, &reader_manifest("0.1.0"));
+    let next = fixture.new_program(EXPECTED, reader);
+    let data = fixture.0.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("active-version"), CURRENT).unwrap();
+    let old_reader = fixture
+        .0
+        .join("versions")
+        .join(CURRENT)
+        .join("workbench")
+        .join("plugins")
+        .join(crate::plugin_host::READER)
+        .join("0.1.0")
+        .join("plugin.json");
+    let c = rusqlite::Connection::open(data.join("ops.sqlite3")).unwrap();
+    c.execute(
+        "CREATE TABLE plugins(id TEXT PRIMARY KEY,manifest TEXT NOT NULL,state TEXT NOT NULL,root TEXT,installed_at TEXT,updated_at TEXT)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO plugins(id,manifest,state,root,installed_at,updated_at) VALUES(?1,?2,'disabled','fixture','t','t')",
+        rusqlite::params![
+            crate::plugin_host::READER,
+            fs::read_to_string(old_reader).unwrap()
+        ],
+    )
+    .unwrap();
+    drop(c);
+    let fixtures: Value = serde_json::from_str(MANIFESTS).unwrap();
+    let updates = data.join("updates").join(EXPECTED);
+    fs::create_dir_all(&updates).unwrap();
+    fs::write(
+        updates.join("release.json"),
+        serde_json::to_vec(&fixtures["github"]).unwrap(),
+    )
+    .unwrap();
+    fs::write(updates.join("Setup.exe"), MOCK_SETUP).unwrap();
+    fs::write(
+        next.join("update.json"),
+        br#"{"manifest_url":"https://github.com/PigeonAI-Yang/yangmao-ops/releases/latest/download/latest.json"}"#,
+    )
+    .unwrap();
+    let key = STANDARD
+        .decode(fixtures["public_key"].as_str().unwrap())
+        .unwrap();
+    (fixture, next, data, key)
+}
+
+#[test]
+fn installed_migration_activates_through_new_host() {
+    let (_fixture, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).unwrap();
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        EXPECTED
+    );
+    let pair: Value =
+        serde_json::from_slice(&fs::read(data.join("rollback-pair.json")).unwrap()).unwrap();
+    assert_eq!(pair["prior"], json!(CURRENT));
+    assert_eq!(pair["current"], json!(EXPECTED));
+    assert_eq!(pair["schema_sha256"].as_str().unwrap().len(), 64);
+    assert!(data.join("installed.lock").exists());
+}
+
+#[test]
+fn installed_migration_rejects_invalid_packages() {
+    let fixtures: Value = serde_json::from_str(MANIFESTS).unwrap();
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    assert!(activate_migration_at(&next, &data, EXPECTED, CURRENT, &key).is_err());
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    fs::write(data.join("active-version"), "1.9.8").unwrap();
+    let err = activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).unwrap_err();
+    assert!(err.to_string().contains("活动版本已变化"));
+    assert_eq!(fs::read_to_string(data.join("active-version")).unwrap(), "1.9.8");
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    let envelope = data.join("updates").join(EXPECTED).join("release.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&envelope).unwrap()).unwrap();
+    let mut sig = STANDARD
+        .decode(raw["signature_base64"].as_str().unwrap())
+        .unwrap();
+    sig[0] ^= 1;
+    raw["signature_base64"] = json!(STANDARD.encode(sig));
+    fs::write(&envelope, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).is_err());
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        CURRENT
+    );
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    fs::write(
+        next.join("update.json"),
+        br#"{"manifest_url":"https://updates.example.test/latest.json"}"#,
+    )
+    .unwrap();
+    let err = activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).unwrap_err();
+    assert!(err.to_string().contains("正式签名清单"));
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        CURRENT
+    );
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    fs::write(
+        data.join("updates").join(EXPECTED).join("release.json"),
+        serde_json::to_vec(&fixtures["github_wrong_repo"]).unwrap(),
+    )
+    .unwrap();
+    assert!(activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).is_err());
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        CURRENT
+    );
+
+    let mut bad_reader = reader_manifest("0.1.1");
+    bad_reader["protocol"]["schema_version"] = json!("yangmao.reader.sidecar.v2");
+    let (_f, next, data, key) = migration_world(&bad_reader);
+    assert!(activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).is_err());
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        CURRENT
+    );
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    rusqlite::Connection::open(data.join("ops.sqlite3"))
+        .unwrap()
+        .execute(
+            "DELETE FROM plugins WHERE id=?1",
+            [crate::plugin_host::READER],
+        )
+        .unwrap();
+    assert!(activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).is_err());
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        CURRENT
+    );
+
+    let (_f, next, data, key) = migration_world(&reader_manifest("0.1.1"));
+    fs::remove_file(data.join("updates").join(EXPECTED).join("release.json")).unwrap();
+    assert!(activate_migration_at(&next, &data, CURRENT, EXPECTED, &key).is_err());
+    assert_eq!(
+        fs::read_to_string(data.join("active-version")).unwrap(),
+        CURRENT
+    );
+}
