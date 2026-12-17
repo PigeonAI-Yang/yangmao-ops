@@ -170,6 +170,20 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
         first_seen_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,
         seen_count INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY(build_id,booted_at));")?;
+    // item 377 受管实例身份:配对扩展在受管浏览器内自报稳定实例 UUID、
+    // 引擎与 profile 标记,桌面路由据此把打开请求派发给活着的实例,
+    // 不再接受 format! 拼出的虚构身份。旧版本扩展不上报,三列保持 NULL。
+    {
+        let rt_cols=c.prepare("PRAGMA table_info(browser_extension_runtime)")?
+            .query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;
+        for (name,ddl) in [
+            ("instance_uuid","ALTER TABLE browser_extension_runtime ADD COLUMN instance_uuid TEXT"),
+            ("engine","ALTER TABLE browser_extension_runtime ADD COLUMN engine TEXT"),
+            ("profile_tag","ALTER TABLE browser_extension_runtime ADD COLUMN profile_tag TEXT"),
+        ] {
+            if !rt_cols.iter().any(|n|n==name){c.execute_batch(ddl)?;}
+        }
+    }
     // 发后核验策略(2026-12-06 站长裁决 item 14 e850):单行配置表,
     // strict = 缺会话 ID 按未知并删除(CTO 原裁定强保证);
     // weak_pass = 数量+逐位公开媒体键+顺序 DOM 核验通过即落 confirmed,
@@ -340,6 +354,7 @@ pub(crate) fn host_or_paired(app:&App,h:&HeaderMap)->ApiResult<()>{
     if !host_header_ok(app,h){
         return Err(invalid(StatusCode::FORBIDDEN,"仅允许从本机地址访问"));
     }
+    if same_host(app,h).is_ok(){return Ok(());}
     require_paired(app,h)
 }
 pub(crate) fn require_paired(app:&App,h:&HeaderMap)->ApiResult<()>{
@@ -422,19 +437,35 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
 // 组合的最近所见证词;调用方检查期望 build_id 存在、last_seen 足够新、
 // 且没有别的组合仍在新鲜上报(旧 worker 残存会在表上显形)。
 // 纯查询,不携带也不产生任何业务写操作。
+/// 运行时自报落账:item 377 起扩展额外上报 instance_uuid/engine/profile_tag,
+/// 桌面路由据此核对活实例身份。空值落 NULL,冲突更新不覆盖已有身份值。
+pub(crate) fn runtime_seen(c:&Connection,rt:&Value)->ApiResult<()>{
+    let Some(build_id)=rt["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)else{return Ok(())};
+    let txt=|k:&str,max:usize|->Option<String>{
+        rt[k].as_str().filter(|s|!s.is_empty()).map(|s|s[..s.len().min(max)].to_owned())
+    };
+    let stamp=chrono::Utc::now().to_rfc3339();
+    c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,1)
+        ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1,
+        instance_uuid=COALESCE(excluded.instance_uuid,browser_extension_runtime.instance_uuid),
+        engine=COALESCE(excluded.engine,browser_extension_runtime.engine),
+        profile_tag=COALESCE(excluded.profile_tag,browser_extension_runtime.profile_tag)",
+        params![&build_id[..build_id.len().min(96)],
+            txt("booted_at",64).unwrap_or_default(),
+            txt("manifest_version",32).unwrap_or_default(),
+            txt("extension_url",160).unwrap_or_default(),
+            txt("instance_uuid",96),txt("engine",16),txt("profile_tag",96),
+            stamp]).map_err(db)?;
+    Ok(())
+}
+
 // telemetry 分流处理:只写运行时自报表,不碰业务对象;失败如实报错。
 fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
     let build_id=v["runtime"]["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)
         .ok_or_else(||invalid(StatusCode::BAD_REQUEST,"telemetry missing runtime.build_id"))?;
-    let booted_at=v["runtime"]["booted_at"].as_str().unwrap_or("");
-    let manifest=v["runtime"]["manifest_version"].as_str().unwrap_or("");
-    let ext_url=v["runtime"]["extension_url"].as_str().unwrap_or("");
-    let stamp=chrono::Utc::now().to_rfc3339();
     let rc=connection(&app.db)?;
-    rc.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count)
-        VALUES(?1,?2,?3,?4,?5,?5,1)
-        ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1",
-        params![&build_id[..build_id.len().min(96)],&booted_at[..booted_at.len().min(64)],&manifest[..manifest.len().min(32)],&ext_url[..ext_url.len().min(160)],stamp]).map_err(db)?;
+    runtime_seen(&rc,&v["runtime"])?;
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
 }
 
@@ -741,18 +772,10 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
     if !crate::daily_database(&app.db){return Err(invalid(StatusCode::FORBIDDEN,"正式短帖只能从原日常工作台办理"));}
     // 运行时遥测先记后办:worker 自报的 build_id/booted_at 只在
     // host_or_paired 鉴权通过后才可信。每行一次 upsert,不写业务对象;
-    // 换装验证靠这张表判断运行中的 worker 到底是哪一版代码。
-    if let Some(build_id)=v["runtime"]["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96){
-        let booted_at=v["runtime"]["booted_at"].as_str().unwrap_or("");
-        let manifest=v["runtime"]["manifest_version"].as_str().unwrap_or("");
-        let ext_url=v["runtime"]["extension_url"].as_str().unwrap_or("");
-        let stamp=chrono::Utc::now().to_rfc3339();
-        let rc=connection(&app.db)?;
-        rc.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count)
-            VALUES(?1,?2,?3,?4,?5,?5,1)
-            ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1",
-            params![&build_id[..build_id.len().min(96)],&booted_at[..booted_at.len().min(64)],&manifest[..manifest.len().min(32)],&ext_url[..ext_url.len().min(160)],stamp]).map_err(db)?;
-    }
+    // 换装验证靠这张表判断运行中的 worker 到底是哪一版代码;
+    // item 377 起同一通道自报实例身份供桌面派发核对。
+    let rc=connection(&app.db)?;
+    runtime_seen(&rc,&v["runtime"])?;
     let mut c=connection(&app.db)?; let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
     let action=field(&v,"action")?; let now=Utc::now(); let at=now.to_rfc3339();
     let response=if action=="pair"{

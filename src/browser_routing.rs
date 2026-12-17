@@ -172,6 +172,50 @@ pub(crate) fn browser_snapshot(c: &Connection, lane: &str) -> Result<Value> {
     }))
 }
 
+// 活跃实例判定窗口:扩展按 0.5 分钟 alarm 上报心跳,三倍窗口容忍单次
+// 抖动;超出即视为休眠,不再作为派发对象。身份四元组(引擎/实例 UUID/
+// profile 标记/新鲜心跳)全部来自扩展自报与配对表,不接受虚构值。
+const ACTIVE_WINDOW_SECONDS: i64 = 180;
+
+fn runtime_tables_ready(c: &Connection) -> bool {
+    ["browser_extension_pairing", "browser_extension_runtime"].iter().all(|t| {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [t], |r| r.get::<_, bool>(0)).unwrap_or(false)
+    })
+}
+
+/// 当前活着的受管实例:已配对 + 引擎匹配 + 上报了实例身份 + 心跳新鲜。
+/// 返回扩展自报的 instance_uuid/profile_tag,与 identities 表的
+/// instance_id/profile_id 同值——set_desktop 登记时即从这里取。
+fn live_instance(c: &Connection, engine: &str) -> Result<Option<Value>> {
+    if !runtime_tables_ready(c) {
+        return Ok(None);
+    }
+    let paired: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM browser_extension_pairing WHERE id=1)", [], |r| r.get(0))?;
+    if !paired {
+        return Ok(None);
+    }
+    let cutoff = (Utc::now() - chrono::Duration::seconds(ACTIVE_WINDOW_SECONDS)).to_rfc3339();
+    Ok(c.query_row(
+        "SELECT instance_uuid,profile_tag,build_id,booted_at,last_seen_at FROM browser_extension_runtime
+         WHERE engine=?1 AND instance_uuid IS NOT NULL AND instance_uuid<>''
+           AND profile_tag IS NOT NULL AND profile_tag<>'' AND last_seen_at>=?2
+         ORDER BY last_seen_at DESC LIMIT 1",
+        params![engine, cutoff],
+        |r| Ok(json!({"instance_uuid":r.get::<_,String>(0)?,"profile_tag":r.get::<_,String>(1)?,
+            "build_id":r.get::<_,String>(2)?,"booted_at":r.get::<_,String>(3)?,
+            "last_seen_at":r.get::<_,String>(4)?}))).optional()?)
+}
+
+/// 调用方是否为活实例:引擎 + 实例 UUID + profile 标记与新鲜心跳行一致。
+fn caller_live(c: &Connection, engine: &str, instance: &str, profile: &str) -> Result<bool> {
+    Ok(live_instance(c, engine)?.is_some_and(|l| {
+        l["instance_uuid"] == instance && l["profile_tag"] == profile
+    }))
+}
+
 pub(crate) fn frozen_lease(c: &Connection, task: Option<i64>, lane: &str, target: &str) -> Result<(i64, Value)> {
     let snap = browser_snapshot(c, lane)?;
     let at = Utc::now().to_rfc3339();
@@ -231,7 +275,8 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS desktop_browser_open_requests(
           id INTEGER PRIMARY KEY,task INTEGER,lane TEXT NOT NULL,engine TEXT NOT NULL,
           target TEXT NOT NULL,requested_at TEXT NOT NULL,state TEXT NOT NULL,finished_at TEXT,
-          instance_id TEXT,profile_id TEXT,config_version INTEGER);
+          instance_id TEXT,profile_id TEXT,config_version INTEGER,
+          claimed_at TEXT,lease_id INTEGER,tab_id INTEGER,error TEXT);
         CREATE TABLE IF NOT EXISTS desktop_browser_observations(
           task INTEGER NOT NULL,day TEXT NOT NULL,digest TEXT NOT NULL,reported_by TEXT NOT NULL,
           observer TEXT NOT NULL,observed_at TEXT NOT NULL,recorded_at TEXT NOT NULL,body TEXT NOT NULL,
@@ -272,6 +317,10 @@ fn migrate_desktop_tables(c: &Connection) -> Result<()> {
             ("instance_id", "ALTER TABLE desktop_browser_open_requests ADD COLUMN instance_id TEXT"),
             ("profile_id", "ALTER TABLE desktop_browser_open_requests ADD COLUMN profile_id TEXT"),
             ("config_version", "ALTER TABLE desktop_browser_open_requests ADD COLUMN config_version INTEGER"),
+            ("claimed_at", "ALTER TABLE desktop_browser_open_requests ADD COLUMN claimed_at TEXT"),
+            ("lease_id", "ALTER TABLE desktop_browser_open_requests ADD COLUMN lease_id INTEGER"),
+            ("tab_id", "ALTER TABLE desktop_browser_open_requests ADD COLUMN tab_id INTEGER"),
+            ("error", "ALTER TABLE desktop_browser_open_requests ADD COLUMN error TEXT"),
         ] {
             if !opens.iter().any(|v| v == name) { c.execute_batch(ddl)?; }
         }
@@ -316,19 +365,22 @@ pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&
     if !desktop_engine(&engine){return Err(invalid(StatusCode::BAD_REQUEST,"请选择 Chrome、Edge 或 Firefox"));}
     let at=Utc::now().to_rfc3339();
     let (lease,_)=frozen_lease(c,task,lane,url).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))?;
-    c.execute("INSERT INTO desktop_browser_open_requests(task,lane,engine,target,requested_at,state,instance_id,profile_id,config_version)
-        VALUES(?1,?2,?3,?4,?5,'dispatching',?6,?7,?8)",params![task,lane,engine,url,at,
+    c.execute("INSERT INTO desktop_browser_open_requests(task,lane,engine,target,requested_at,state,instance_id,profile_id,config_version,lease_id)
+        VALUES(?1,?2,?3,?4,?5,'dispatching',?6,?7,?8,?9)",params![task,lane,engine,url,at,
         snap["instance_id"].as_str().unwrap_or_default(),snap["profile_id"].as_str().unwrap_or_default(),
-        snap["config_version"].as_i64().unwrap_or_default()]).map_err(anyhow::Error::from)?;
+        snap["config_version"].as_i64().unwrap_or_default(),lease]).map_err(anyhow::Error::from)?;
     let id=c.last_insert_rowid();
-    let launched=launch_managed_tab(&snap,url);
-    let state=if launched.is_ok(){"open_requested"}else{"launch_failed"};
-    let lease_state = if launched.is_ok() { "opened" } else { "failed" };
-    close_lease(c, lease, lease_state).map_err(anyhow::Error::from)?;
-    c.execute("UPDATE desktop_browser_open_requests SET state=?2,finished_at=?3 WHERE id=?1",
-        params![id,state,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
-    if let Err(e)=launched{return Err(invalid(StatusCode::CONFLICT,&format!("{engine} 未收到打开请求（回执 #{id}）：{e}")));}
-    Ok(json!({"id":id,"state":state,"engine":engine,"browser":format!("regular_{engine}"),
+    // 派发不再同步起浏览器:验证活实例存在后把请求留在扩展领取队列,
+    // 由配对扩展 next/claim/finish 推进;租约保持 frozen 直到收尾。
+    if let Err(e)=launch_managed_tab(c,&snap,url){
+        c.execute("UPDATE desktop_browser_open_requests SET state='launch_failed',finished_at=?2 WHERE id=?1",
+            params![id,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
+        close_lease(c, lease, "failed").map_err(anyhow::Error::from)?;
+        return Err(invalid(StatusCode::CONFLICT,&format!("{engine} 未收到打开请求（回执 #{id}）：{e}")));
+    }
+    c.execute("UPDATE desktop_browser_open_requests SET state='open_requested' WHERE id=?1 AND state='dispatching'",
+        params![id]).map_err(anyhow::Error::from)?;
+    Ok(json!({"id":id,"state":"open_requested","engine":engine,"browser":format!("regular_{engine}"),
         "lane":lane,"task":task,"requested_at":at,"page_verified":false,"account_verified":false,
         "lease":lease,"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}))
 }
@@ -720,7 +772,53 @@ fn desktop_lane(lane:&str)->bool{
     metric(lane).is_some()||matches!(lane,"x-short"|"x-article"|"x-intake"|"x-follow"|"x-unfollow"|"x-readback"|"x-validation")
 }
 
+/// 站点核对用的受管实例清单:仅收录偏好所指 lane 的活实例,且活实例的
+/// 引擎/实例 UUID/profile 标记与登记身份逐字段相符;休眠、未配对、
+/// 身份不符或引擎不可用的 lane 一律缺席,绝不返回凭据或历史。
+fn managed_instances(c: &Connection) -> Result<Value> {
+    let mut scopes = vec!["global".to_owned()];
+    for &(lane, _) in browser_work::lanes() {
+        if desktop_lane(lane) && !scopes.iter().any(|s| s == lane) {
+            scopes.push(lane.to_owned());
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for scope in scopes {
+        let Ok(snap) = browser_snapshot(c, &scope) else { continue };
+        let engine = snap["engine"].as_str().unwrap_or_default();
+        if !desktop_engine(engine) { continue; }
+        let Ok(Some(live)) = live_instance(c, engine) else { continue };
+        if live["instance_uuid"] == snap["instance_id"] && live["profile_tag"] == snap["profile_id"] {
+            out.insert(scope, json!({"engine":engine,"instance_id":snap["instance_id"],
+                "profile_id":snap["profile_id"],"config_version":snap["config_version"]}));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// 打开请求收尾:派发后超过窗口仍未被领取/完成的请求落 expired 并
+/// 释放对应冻结租约;claimed 超时同样收尾,扩展中途死亡不留死租约。
+const OPEN_WINDOW_MINUTES: i64 = 10;
+fn settle_open_requests(c: &Connection, at: &str) -> Result<()> {
+    let rows = c.prepare(
+        "SELECT id,lease_id FROM desktop_browser_open_requests
+         WHERE state IN ('dispatching','open_requested','claimed')
+           AND julianday(requested_at)<=julianday(?1,?2)")?
+        .query_map(params![at, format!("-{OPEN_WINDOW_MINUTES} minutes")],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, lease) in rows {
+        c.execute(
+            "UPDATE desktop_browser_open_requests SET state='expired',finished_at=?2
+             WHERE id=?1 AND state IN ('dispatching','open_requested','claimed')",
+            params![id, at]).map_err(anyhow::Error::from)?;
+        if let Some(l) = lease { close_lease(c, l, "failed")?; }
+    }
+    Ok(())
+}
+
 fn desktop_settings(c:&Connection)->Result<Value>{
+    settle_open_requests(c,&Utc::now().to_rfc3339())?;
     let mut q=c.prepare("SELECT scope,engine FROM desktop_browser_preferences WHERE scope<>'global' ORDER BY scope")?;
     let overrides=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
         .collect::<rusqlite::Result<BTreeMap<_,_>>>()?;
@@ -736,6 +834,7 @@ fn desktop_settings(c:&Connection)->Result<Value>{
         "overrides":overrides,"available":(["chrome","edge","firefox"].map(|engine|
             json!({"engine":engine,"installed":find_engine(engine).is_some()}))),
         "managed_identity":desktop_identity(c,"global")?.unwrap_or_default(),
+        "managed_instances":managed_instances(c)?,
         "recent_open_requests":opens}))
 }
 
@@ -748,23 +847,26 @@ thread_local! {
     static LAUNCHES: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// 生产路径:不再起裸 exe。派发的实质动作是把打开请求留在扩展领取队列,
+// 这里核验「活实例存在且与冻结身份一致」;真正的开页由配对扩展
+// next→claim→tabs.create→finish 推进,完成后由 finish 关闭租约。
 #[cfg(not(test))]
-fn launch_managed_tab(snap: &Value, url: &str) -> Result<()> {
+fn launch_managed_tab(c:&Connection,snap:&Value,_url:&str)->Result<()> {
     let engine = snap["engine"].as_str().context("浏览器快照缺引擎")?;
     let instance_id = snap["instance_id"].as_str().context("浏览器快照缺实例")?;
     let profile_id = snap["profile_id"].as_str().context("浏览器快照缺 profile")?;
-    let executable = PathBuf::from(snap["executable"].as_str().context("浏览器快照缺路径")?);
-    let managed_by = snap["managed_by"].as_str().unwrap_or_default();
-    ensure!(managed_by == "yangmao-ops", "身份不明，不启动浏览器");
-    ensure!(executable.is_file(), "受管实例可执行文件不可用，没有改用默认浏览器");
-    ensure!(executable == find_engine(engine).context("未找到选定引擎")?, "实际可执行文件与配置身份不符");
-    anyhow::bail!(
-        "未找到已配对且活跃的受管实例 {instance_id}/{profile_id}；不能调用裸 exe 打开 {url}"
-    )
+    let paired: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM browser_extension_pairing WHERE id=1)", [], |r| r.get(0))
+        .unwrap_or(false);
+    ensure!(paired, "扩展未配对，打开请求无法派发到受管实例");
+    let live = live_instance(c, engine)?.context("没有已配对且活跃的受管实例")?;
+    ensure!(live["instance_uuid"] == instance_id && live["profile_tag"] == profile_id,
+        "活跃实例与冻结身份不符，未派发");
+    Ok(())
 }
 
 #[cfg(test)]
-fn launch_managed_tab(snap: &Value, url: &str) -> Result<()> {
+fn launch_managed_tab(_c:&Connection,snap:&Value,url:&str)->Result<()> {
     LAUNCHES.with(|v| v.borrow_mut().push(json!({
         "engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],
         "config_version":snap["config_version"],"target":url
@@ -891,7 +993,10 @@ mod tests {
         set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
         let opened = request_desktop_tab(&c, None, "x-short", "x-draft-2", None).unwrap();
         let lease = opened["lease"].as_i64().unwrap();
-        assert_eq!(lease_state(&c, lease), "opened");
+        // item 377 异步派发:请求进入扩展领取队列后租约保持 frozen,
+        // 由配对扩展 finish 或超时 settle 收尾,不再在派发点即关闭。
+        assert_eq!(lease_state(&c, lease), "frozen");
+        assert_eq!(opened["state"], "open_requested");
         set_instance(&c, "global", "edge", "yangmao-ops", edge);
         assert!(resume_lease(&c, lease, "x-short", "x-draft-2").is_err());
         assert_eq!(launch_log().len(), 1);
@@ -910,6 +1015,69 @@ mod tests {
             "SELECT instance_id,profile_id,config_version FROM browser_extension_jobs WHERE id=1", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!(row, (None, None, None));
+    }
+
+    // item 377 打开请求全周期:派发冻结身份 -> next 交付 -> claim 核领 ->
+    // finish 收尾关租约;配置漂移的请求就地失败,超时由 settle 兜底。
+    #[test]
+    fn open_request_claim_finish_and_expiry_follow_frozen_identity() {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        crate::extension_jobs::schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','inst-live-1','prof-live-1','isolated://chrome/managed-profile','yangmao-ops',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','inst-live-1','prof-live-1',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'tok',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+            VALUES('b','bt','1','u','inst-live-1','chrome','prof-live-1',?1,?1,1)", [&at]).unwrap();
+
+        reset_launches();
+        let opened = request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        let id = opened["id"].as_i64().unwrap();
+        let lease = opened["lease"].as_i64().unwrap();
+        assert_eq!(opened["state"], "open_requested");
+        assert_eq!(lease_state(&c, lease), "frozen");
+
+        // next:身份四元组匹配才交付;错误实例拿不到请求。
+        let next = next_open_request(&c, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).unwrap();
+        assert_eq!(next["request"]["id"].as_i64(), Some(id));
+        assert_eq!(next["request"]["target"], "https://x.com/compose/post");
+        let miss = next_open_request(&c, "chrome", "other-inst", "prof-live-1", &Utc::now().to_rfc3339()).unwrap();
+        assert!(miss["request"].is_null());
+
+        // claim:原子领取,重复领取被拒;错误身份不能领。
+        assert!(claim_open_request(&c, id, "chrome", "other-inst", "prof-live-1", &Utc::now().to_rfc3339()).is_err());
+        let claimed = claim_open_request(&c, id, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).unwrap();
+        assert_eq!(claimed["request"]["id"].as_i64(), Some(id));
+        assert!(claim_open_request(&c, id, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).is_err());
+
+        // finish:成功落 opened 并关闭租约;迟到 finish 如实回执不改状态。
+        let done = finish_open_request(&c, id, "chrome", "inst-live-1", "prof-live-1", true, Some(42), "", &Utc::now().to_rfc3339()).unwrap();
+        assert_eq!(done["state"], "opened");
+        assert_eq!(lease_state(&c, lease), "opened");
+        let late = finish_open_request(&c, id, "chrome", "inst-live-1", "prof-live-1", true, Some(43), "", &Utc::now().to_rfc3339()).unwrap();
+        assert_eq!(late["late"], true);
+
+        // 失败路径:第二张单 claim 后 finish ok=false -> open_failed + 租约 failed。
+        let opened2 = request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        let id2 = opened2["id"].as_i64().unwrap();
+        let lease2 = opened2["lease"].as_i64().unwrap();
+        claim_open_request(&c, id2, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).unwrap();
+        let failed = finish_open_request(&c, id2, "chrome", "inst-live-1", "prof-live-1", false, None, "tabs.create denied", &Utc::now().to_rfc3339()).unwrap();
+        assert_eq!(failed["state"], "open_failed");
+        assert_eq!(lease_state(&c, lease2), "failed");
+
+        // 超时兜底:requested_at 超窗的在途请求落 expired 并释放租约。
+        let opened3 = request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        let id3 = opened3["id"].as_i64().unwrap();
+        let lease3 = opened3["lease"].as_i64().unwrap();
+        let old = (Utc::now() - chrono::Duration::minutes(30)).to_rfc3339();
+        c.execute("UPDATE desktop_browser_open_requests SET requested_at=?2 WHERE id=?1", rusqlite::params![id3, old]).unwrap();
+        settle_open_requests(&c, &Utc::now().to_rfc3339()).unwrap();
+        let state3: String = c.query_row("SELECT state FROM desktop_browser_open_requests WHERE id=?1", [id3], |r| r.get(0)).unwrap();
+        assert_eq!(state3, "expired");
+        assert_eq!(lease_state(&c, lease3), "failed");
     }
 }
 
@@ -934,8 +1102,13 @@ pub(crate) async fn set_desktop(State(app):State<Arc<App>>,h:HeaderMap,Json(inpu
         if find_engine(&engine).is_none(){return Err(invalid(StatusCode::CONFLICT,"指定浏览器未安装，未修改原选择"));}
         let scope=if input.scope=="global"{"global"}else{input.scope.as_str()};
         let at=Utc::now().to_rfc3339();
-        let instance_id=format!("managed-{scope}-{engine}");
-        let profile_id=format!("{instance_id}-profile");
+        // 身份必须来自活着的配对实例:扩展在受管浏览器里自报的稳定实例
+        // UUID 与 profile 标记加新鲜心跳。Firefox 没有扩展实例,如实拒绝,
+        // 绝不写一行永远无法兑现的虚构身份。
+        let live=live_instance(&tx,&engine)?.ok_or_else(||invalid(StatusCode::CONFLICT,
+            "该引擎没有已配对且活跃的受管实例；请先在受管浏览器完成扩展配对"))?;
+        let instance_id=live["instance_uuid"].as_str().unwrap_or_default().to_owned();
+        let profile_id=live["profile_tag"].as_str().unwrap_or_default().to_owned();
         let executable=find_engine(&engine).and_then(|p|p.to_str().map(str::to_owned)).unwrap_or_default();
         tx.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope)
             DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at",
@@ -953,4 +1126,155 @@ pub(crate) async fn set_desktop(State(app):State<Arc<App>>,h:HeaderMap,Json(inpu
     }
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(desktop_settings(&c)?))
+}
+
+// ===== item 377 受管打开请求的扩展领取通道 =====
+// 工作台 request_desktop_tab 把打开请求连同冻结身份写进
+// desktop_browser_open_requests;配对扩展按心跳周期轮询
+// next→claim→tabs.create→finish。每一步都按引擎/实例 UUID/profile
+// 标记/配置版本核对,配置漂移的请求就地收尾并释放租约,超时由
+// settle_open_requests 兜底,不留死租约。
+
+struct OpenRow {
+    id: i64,
+    state: String,
+    lane: String,
+    target: String,
+    engine: String,
+    instance_id: Option<String>,
+    profile_id: Option<String>,
+    config_version: Option<i64>,
+    lease_id: Option<i64>,
+}
+
+fn open_request_row(c: &Connection, id: i64) -> Result<Option<OpenRow>> {
+    Ok(c.query_row(
+        "SELECT id,state,lane,target,engine,instance_id,profile_id,config_version,lease_id
+         FROM desktop_browser_open_requests WHERE id=?1",
+        [id], |r| Ok(OpenRow {
+            id: r.get(0)?, state: r.get(1)?, lane: r.get(2)?, target: r.get(3)?,
+            engine: r.get(4)?, instance_id: r.get(5)?, profile_id: r.get(6)?,
+            config_version: r.get(7)?, lease_id: r.get(8)?,
+        })).optional()?)
+}
+
+fn request_json(r: &OpenRow) -> Value {
+    json!({"id":r.id,"lane":r.lane,"target":r.target,"engine":r.engine,
+        "instance_id":r.instance_id,"profile_id":r.profile_id,"config_version":r.config_version})
+}
+
+fn fail_open_request(c: &Connection, id: i64, lease: Option<i64>, at: &str) -> Result<()> {
+    c.execute(
+        "UPDATE desktop_browser_open_requests SET state='open_failed',finished_at=?2
+         WHERE id=?1 AND state IN ('dispatching','open_requested','claimed')",
+        params![id, at]).map_err(anyhow::Error::from)?;
+    if let Some(l) = lease { close_lease(c, l, "failed")?; }
+    Ok(())
+}
+
+/// 冻结身份与当前生效配置仍一致才可交付;漂移的请求就地收尾。
+fn request_still_current(c: &Connection, r: &OpenRow, at: &str) -> Result<bool> {
+    let current = browser_snapshot(c, &r.lane);
+    let ok = current.as_ref().is_ok_and(|s| {
+        s["engine"] == r.engine
+            && s["instance_id"].as_str() == r.instance_id.as_deref()
+            && s["profile_id"].as_str() == r.profile_id.as_deref()
+            && s["config_version"].as_i64() == r.config_version
+    });
+    if !ok { fail_open_request(c, r.id, r.lease_id, at)?; }
+    Ok(ok)
+}
+
+fn next_open_request(c: &Connection, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    // 最多看 8 条候选:配置漂移的就地收尾后继续找下一条,不无限扫。
+    let mut q = c.prepare(
+        "SELECT id,state,lane,target,engine,instance_id,profile_id,config_version,lease_id
+         FROM desktop_browser_open_requests
+         WHERE state='open_requested' AND engine=?1 AND instance_id=?2 AND profile_id=?3
+         ORDER BY id LIMIT 8")?;
+    let rows = q.query_map(params![engine, instance, profile], |r| Ok(OpenRow {
+        id: r.get(0)?, state: r.get(1)?, lane: r.get(2)?, target: r.get(3)?,
+        engine: r.get(4)?, instance_id: r.get(5)?, profile_id: r.get(6)?,
+        config_version: r.get(7)?, lease_id: r.get(8)?,
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(q);
+    for r in rows {
+        if request_still_current(c, &r, at)? {
+            return Ok(json!({"request":request_json(&r)}));
+        }
+    }
+    Ok(json!({"request":null}))
+}
+
+fn claim_open_request(c: &Connection, id: i64, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    let r = open_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "打开请求不存在"))?;
+    ensure!(r.state == "open_requested", "该打开请求不在待领取状态");
+    ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)
+        && r.profile_id.as_deref() == Some(profile), "打开请求与调用实例不符");
+    ensure!(request_still_current(c, &r, at)?, "浏览器配置已变化，打开请求已收尾");
+    let changed = c.execute(
+        "UPDATE desktop_browser_open_requests SET state='claimed',claimed_at=?2
+         WHERE id=?1 AND state='open_requested'",
+        params![id, at]).map_err(anyhow::Error::from)?;
+    ensure!(changed == 1, "打开请求已被领取");
+    Ok(json!({"request":request_json(&r)}))
+}
+
+fn finish_open_request(c: &Connection, id: i64, engine: &str, instance: &str, profile: &str,
+    ok: bool, tab_id: Option<i64>, error: &str, at: &str) -> Result<Value> {
+    let r = open_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "打开请求不存在"))?;
+    ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)
+        && r.profile_id.as_deref() == Some(profile), "打开请求与调用实例不符");
+    if r.state != "claimed" {
+        return Ok(json!({"ok":false,"late":true,"state":r.state}));
+    }
+    let state = if ok { "opened" } else { "open_failed" };
+    c.execute(
+        "UPDATE desktop_browser_open_requests SET state=?2,finished_at=?3,tab_id=?4,error=?5
+         WHERE id=?1 AND state='claimed'",
+        params![id, state, at, tab_id, error]).map_err(anyhow::Error::from)?;
+    if let Some(l) = r.lease_id {
+        close_lease(c, l, if ok { "opened" } else { "failed" })?;
+    }
+    Ok(json!({"ok":true,"state":state,"id":id}))
+}
+
+pub(crate) async fn desktop_jobs(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Json<Value>>{
+    let action=v["action"].as_str().unwrap_or("");
+    // next 允许同源页面或配对令牌(排查用),claim/finish 只认配对令牌——
+    // 开页动作必须由持令牌的扩展实例本人完成。
+    if action=="next"{crate::extension_jobs::host_or_paired(&app,&h)?;}
+    else{crate::extension_jobs::require_paired(&app,&h)?;}
+    if !crate::daily_database(&app.db){
+        return Err(invalid(StatusCode::FORBIDDEN,"正式桌面派发只能从原日常工作台办理"));
+    }
+    let mut c=connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+    let at=Utc::now().to_rfc3339();
+    settle_open_requests(&tx,&at)?;
+    crate::extension_jobs::runtime_seen(&tx,&v["runtime"])?;
+    let engine=v["engine"].as_str().unwrap_or("");
+    let instance=v["instance_id"].as_str().unwrap_or("");
+    let profile=v["profile_id"].as_str().unwrap_or("");
+    let live_ok=caller_live(&tx,engine,instance,profile)?;
+    let response=match action{
+        "next"=>{
+            if !live_ok{json!({"request":null,"reason":"instance_not_live"})}
+            else{next_open_request(&tx,engine,instance,profile,&at)?}
+        },
+        "claim"=>{
+            if !live_ok{return Err(invalid(StatusCode::FORBIDDEN,"调用实例不是活跃受管实例"));}
+            let id=v["id"].as_i64().ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺打开请求编号"))?;
+            claim_open_request(&tx,id,engine,instance,profile,&at)?
+        },
+        "finish"=>{
+            if !live_ok{return Err(invalid(StatusCode::FORBIDDEN,"调用实例不是活跃受管实例"));}
+            let id=v["id"].as_i64().ok_or_else(||invalid(StatusCode::BAD_REQUEST,"缺打开请求编号"))?;
+            finish_open_request(&tx,id,engine,instance,profile,v["ok"]==true,
+                v["tab_id"].as_i64(),v["error"].as_str().unwrap_or(""),&at)?
+        },
+        _=>return Err(invalid(StatusCode::BAD_REQUEST,"未知动作")),
+    };
+    tx.commit().map_err(anyhow::Error::from)?;
+    Ok(Json(response))
 }

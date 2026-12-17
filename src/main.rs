@@ -1535,6 +1535,7 @@ async fn main() -> Result<()> {
                 .route("/api/browser-routing",get(browser_routing::view).post(browser_routing::update))
                 .route("/api/browser-routing/open",axum::routing::post(browser_routing::open_business))
                 .route("/api/browser-routing/desktop",get(browser_routing::desktop).put(browser_routing::set_desktop))
+                .route("/api/browser-routing/desktop-jobs",axum::routing::post(browser_routing::desktop_jobs))
                 .route("/api/task-admin/relationship-growth-policy",get(growth_policy::read).post(growth_policy::edit))
                 .route("/api/task-admin/:task",axum::routing::post(task_admin::apply))
                 .route("/api/task-admin/:task/runs",get(task_admin::runs))
