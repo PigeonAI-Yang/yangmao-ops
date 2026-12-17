@@ -8,9 +8,11 @@
   const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
   function create() {
-    let cached = null;
-    async function fields() {
-      if (cached) return cached;
+    let pending;
+    function fields() {
+      return pending ??= load().catch(error => { pending = null; throw error; });
+    }
+    async function load() {
       const s = await chrome.storage.local.get([KEY_UUID, KEY_TAG]);
       let uuid = s[KEY_UUID];
       if (typeof uuid !== "string" || !UUID_RE.test(uuid)) {
@@ -19,8 +21,7 @@
       }
       const tag = (typeof s[KEY_TAG] === "string" && s[KEY_TAG].trim())
         ? s[KEY_TAG].trim().slice(0, 96) : "ym-managed";
-      cached = { instance_uuid: uuid, profile_tag: tag };
-      return cached;
+      return { instance_uuid: uuid, profile_tag: tag };
     }
     return { fields };
   }
