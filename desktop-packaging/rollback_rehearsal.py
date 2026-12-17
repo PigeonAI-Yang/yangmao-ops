@@ -237,6 +237,7 @@ def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, sn
             "old_host_source": {
                 "kind": "migration-offline-source" if source else "github-release-asset",
                 "repo": source["repo"] if source else REPO, "tag": tag, "setup_url": setup_url,
+                "previous": prev, "snapshot": snapshot,
                 "setup_sha256": doc["sha256"], "setup_size": doc["size"],
                 "manifest_sha256": sha(manifest_raw),
                 "setup_bytes_verified_against_signed_manifest": True,
