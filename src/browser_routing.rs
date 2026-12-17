@@ -78,7 +78,7 @@ fn registry_paths(exe: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn find_engine(engine: &str) -> Option<PathBuf> {
+pub(crate) fn find_engine(engine: &str) -> Option<PathBuf> {
     let (_, exe, suffix) = ENGINES.into_iter().find(|(name, _, _)| *name == engine)?;
     registry_paths(exe)
         .into_iter()

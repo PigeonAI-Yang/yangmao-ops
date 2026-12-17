@@ -24,13 +24,17 @@ def scan_inbox_batches(runner_dir):
     if not inbox.is_dir():
         return []
     batches = []
+    retired_dir = Path(runner_dir) / "retired"
     for entry in sorted(inbox.iterdir()):
         if not entry.is_dir():
             continue
         sealed = entry / "intent.signed.json"
-        if sealed.is_file():
-            flow.tagged(entry.name)
-            batches.append(entry.name)
+        if not sealed.is_file():
+            continue
+        if (retired_dir / f"{entry.name}.json").is_file():
+            continue
+        flow.tagged(entry.name)
+        batches.append(entry.name)
     return batches
 
 
