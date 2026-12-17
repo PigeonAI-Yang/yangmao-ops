@@ -23,6 +23,21 @@ function Compare-Version([int[]]$a, [int[]]$b) {
   for ($i=0; $i -lt 3; $i++) { if ($a[$i] -ne $b[$i]) { return [Math]::Sign($a[$i] - $b[$i]) } }
   return 0
 }
+function Resolve-Installed-Version([string]$root, [string]$dataRoot) {
+  $marker = Join-Path $dataRoot 'active-version'
+  if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { Fail "active-version marker not found: $marker" }
+  $version = ([IO.File]::ReadAllText($marker, [Text.Encoding]::UTF8)).Trim()
+  $null = Parse-Version $version
+  $workbench = Join-Path $root 'versions' $version 'workbench'
+  $bundlePath = Join-Path $workbench 'bundle.json'
+  if (!(Test-Path -LiteralPath $bundlePath -PathType Leaf)) { Fail "installed bundle not found: $bundlePath" }
+  $bundle = Get-Content -LiteralPath $bundlePath -Raw -Encoding utf8 | ConvertFrom-Json
+  if ([string]$bundle.version -ne $version) { Fail "bundle version does not match active-version: $($bundle.version)" }
+  if ([string]$bundle.rollback_contract -ne 'workbench-data.v1') { Fail "unsupported rollback contract: $($bundle.rollback_contract)" }
+  $hostExe = Join-Path $workbench 'yangmao-ops.exe'
+  if (!(Test-Path -LiteralPath $hostExe -PathType Leaf)) { Fail "installed host not found: $hostExe" }
+  return [pscustomobject]@{ Version=$version; Bundle=$bundle; HostExe=$hostExe; Workbench=$workbench }
+}
 foreach ($pair in @(@('SetupPath',$SetupPath),@('ManifestPath',$ManifestPath),@('PublicKeyPath',$PublicKeyPath))) {
   if (!(Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Fail "$($pair[0]) does not exist: $($pair[1])" }
 }
@@ -87,16 +102,15 @@ $by = [pscustomobject]@{
   version=$target; bytes=$size; sha256=$sha; setup_url=$uri.AbsoluteUri
   authenticode_signer=$sig.SignerCertificate.Subject; authenticode_not_after=$sig.SignerCertificate.NotAfter
 }
-$currentBundle = Join-Path $InstallRoot 'current\bundle.json'
-if (Test-Path -LiteralPath $currentBundle -PathType Leaf) {
-  $current = (Get-Content -LiteralPath $currentBundle -Raw -Encoding utf8 | ConvertFrom-Json).version
-  if ((Compare-Version (Parse-Version $target) (Parse-Version $current)) -le 0) { Fail "target $target is not newer than installed $current" }
+$data = (Resolve-Path -LiteralPath $DataRoot).Path
+$installed = Resolve-Installed-Version $InstallRoot $data
+if ((Compare-Version (Parse-Version $target) (Parse-Version $installed.Version)) -le 0) {
+  Fail "target $target is not newer than installed $($installed.Version)"
 }
 Write-Output ($by | ConvertTo-Json -Compress)
 if (!$Stage) { Write-Output 'validation-only; nothing staged or installed'; return }
 $versions = Join-Path $InstallRoot 'versions'
 $targetDir = Join-Path $versions $target
-$data = (Resolve-Path -LiteralPath $DataRoot).Path
 $stagedDir = Join-Path $data 'updates' $target
 if (Test-Path -LiteralPath $stagedDir) { Fail "update staging already exists: $stagedDir" }
 New-Item -ItemType Directory -Force -Path $stagedDir | Out-Null
@@ -104,8 +118,6 @@ Copy-Item -LiteralPath $setup -Destination (Join-Path $stagedDir 'Setup.exe') -F
 Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stagedDir 'release.json') -Force
 Write-Output "staged=$stagedDir"
 if (!$Install) { Write-Output 'staged only; installation not requested'; return }
-$currentExe = Join-Path $InstallRoot 'current\yangmao-ops.exe'
-if (!(Test-Path -LiteralPath $currentExe -PathType Leaf)) { Fail "installed host not found: $currentExe" }
-$result = & $currentExe apply-installed-update $target
+$result = & $installed.HostExe apply-installed-update $target
 if ($LASTEXITCODE -ne 0) { Fail "installed apply entry failed with exit $LASTEXITCODE" }
 Write-Output "installed=$target"
