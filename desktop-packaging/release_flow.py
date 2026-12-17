@@ -419,7 +419,7 @@ def display_docs_merge(forge, merge_sha):
         return False
     first, second = commit(parents[0]["sha"]), commit(parents[1]["sha"])
     second_obj = forge.api(f"git/commits/{second}")
-    if not _re.fullmatch(r"docs: release \d+\.\d+\.\d+", (second_obj.get("message") or "").strip()):
+    if not _re.fullmatch(r"docs: release \d+\.\d+\.\d+(?: \[skip ci\])?", (second_obj.get("message") or "").strip()):
         return False
     diff = forge.api(f"compare/{first}...{commit(merge_sha)}")
     names = {f["filename"] for f in diff.get("files", [])}

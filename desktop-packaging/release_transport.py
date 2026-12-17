@@ -75,7 +75,7 @@ class GitHub:
         return {"base": info["base"]["ref"], "head": commit(info["head"]["sha"]),
                 "merged": commit(info["merge_commit_sha"]) if info["merged"] else None}
 
-    def merge(self, pr, accepted_head):
+    def merge(self, pr, accepted_head, *, docs=False):
         # 2026-12-14 auto-release-v2 零人工命令修复：原实现硬闸 main 分支保护开启，
         # 未开即拒合。该前提在「人工可随时补合」的世界成立，零人工全链下无解——
         # 保护开与不开都不改变合并正确性：sha 钉死（accepted_head 逐字一致 GitHub
@@ -84,13 +84,14 @@ class GitHub:
         if self.api("branches/main")["protected"] is not True:
             import subprocess as sp
             merged = sp.run(["gh", "pr", "merge", str(pr), "--repo", self.repo, "--merge",
-                             "--match-head-commit", commit(accepted_head)],
+                             "--match-head-commit", commit(accepted_head)] + (["--body", "[skip ci]"] if docs else []),
                             capture_output=True, text=True, timeout=60)
             require(merged.returncode == 0,
                     f"未保护分支 sha 钉死合入被拒：{merged.stderr[-300:]}")
             return
         info = self.api(f"pulls/{pr}/merge", "--method", "PUT",
-                        "-f", f"sha={commit(accepted_head)}", "-f", "merge_method=merge")
+                        "-f", f"sha={commit(accepted_head)}", "-f", "merge_method=merge",
+                        *(["-f", "commit_message=[skip ci]"] if docs else []))
         require(info["merged"] is True, "GitHub 未确认合入；请保留检查或合入队列边界")
 
     def main(self):
@@ -980,7 +981,7 @@ class GitHubDisplay:
                 {"path": name, "mode": "100644", "type": "blob", "content": text}
                 for name, text in documents.items()
             ]})
-            proposed = self.write("git/commits", {"message": f"docs: release {release['version']}",
+            proposed = self.write("git/commits", {"message": f"docs: release {release['version']} [skip ci]",
                                                   "tree": commit(tree["sha"]), "parents": [head]})
             self.write("git/refs", {"ref": f"refs/heads/{branch}", "sha": commit(proposed["sha"])})
             return self.docs_pr(release, head, documents, True)
@@ -1007,7 +1008,7 @@ class GitHubDisplay:
         return {"number": pr["number"], "url": pr["html_url"], "sha": branch_sha}
 
     def merge_docs(self, link):
-        self.forge.merge(link["number"], link["sha"])
+        self.forge.merge(link["number"], link["sha"], docs=True)
 
 class FixtureForge:
     def __init__(self, data):
