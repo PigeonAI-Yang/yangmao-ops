@@ -83,7 +83,12 @@
       const t=await chrome.tabs.get(id);
       if(!owned.has(id)||t.windowId!==win.id||t.pinned||t.incognito)throw Error("tab_moved");
       const stop=stops.get(id);
-      if(stop?.reason||stop?.narrow?.length||/x\.com\/(?:account\/access|i\/flow\/)/.test(t.url||""))throw Error("access_stopped");
+      if(stop?.reason||stop?.narrow?.length||/x\.com\/(?:account\/access|i\/flow\/)/.test(t.url||"")){
+        const cause=stop?.reason?stop:stop?.narrow?.[0];
+        outcome.access={reason:cause?.reason||"access_redirect",status:cause?.http_status,
+          endpoint:cause?.endpoint,type:cause?.network?.request_type};
+        throw Error("access_stopped");
+      }
       return t;
     }
     async function close(id){
