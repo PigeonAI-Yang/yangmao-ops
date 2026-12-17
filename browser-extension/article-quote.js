@@ -54,10 +54,16 @@
       ed.dispatchEvent(new ClipboardEvent("paste",{clipboardData:dt,bubbles:true,cancelable:true}));
       return true;
     }
-    if(action==="submit"){
-      const btn=dialog.querySelector('[data-testid=tweetButton]');
-      if(!btn||btn.disabled||btn.getAttribute("aria-disabled")==="true"||ed.innerText.trim()!==text)return null;
-      btn.click();return true;
+    if(action==="ready"||action==="submit"){
+      const blocks=[...ed.querySelectorAll('[data-block="true"]')];
+      const value=blocks.length?blocks.map(b=>b.textContent).join("\n"):ed.innerText;
+      const normalize=s=>s.replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ");
+      if(normalize(value)!==normalize(text))return {pending:"text"};
+      const buttons=dialog.querySelectorAll('[data-testid=tweetButton]');
+      const btn=buttons[0];
+      if(buttons.length!==1||btn.disabled||btn.getAttribute("aria-disabled")==="true")return {pending:"button"};
+      if(action==="submit")btn.click();
+      return true;
     }
     throw Error("unknown_quote_action");
   }
@@ -95,9 +101,18 @@
     await until(()=>act("quote"),10000,"quote_action_missing");
     markDirty(id,true);
     await until(()=>act("paste"),20000,"quote_composer_missing");
-    await sleep(1200);
+    let reason="editor";
+    await until(async()=>{
+      const state=await act("ready");
+      if(state===true)return true;
+      reason=state?.pending||"editor";
+      return false;
+    },15000,"quote_not_ready").catch(e=>{
+      if(e.message==="quote_not_ready")throw Error("quote_not_ready:"+reason);
+      throw e;
+    });
     await check("confirm");
-    if(!await act("submit"))throw Error("quote_text_mismatch");
+    if(await act("submit")!==true)throw Error("quote_submit_unconfirmed");
     await until(()=>act("closed"),25000,"quote_submit_unknown");
     markDirty(id,false);
     await navigate(quotes);

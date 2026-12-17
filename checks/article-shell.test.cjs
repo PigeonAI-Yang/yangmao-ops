@@ -2,7 +2,7 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,verifyOnly=true,drift=false,quote=false,badProbe=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false}={}){
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
@@ -23,6 +23,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       calls.push(cmd);
       switch(cmd){
         case "scan":return [{result:calls.includes("submit")?{url:post+"1"}:{empty:true}}];
+        case "ready":return [{result:notReady?{pending:"button"}:true}];
         case "menu":case "quote":case "paste":case "submit":case "closed":break;
         case "create":{
           let clicks=0;
@@ -126,7 +127,7 @@ test("simulated publication confirms once after two reads",async()=>{
 test("quote confirms once after reservation and cleans up",async()=>{
   const {result,calls,tabs}=await replay({quote:true});
   assert.equal(result.ok,true,JSON.stringify(result));
-  assert.deepEqual(calls,["scan","menu","quote","paste","reserved","submit","closed","scan"]);
+  assert.deepEqual(calls,["scan","menu","quote","paste","ready","reserved","submit","closed","scan"]);
   assert.equal(tabs.size,0);
 });
 if(process.env.ARTICLE_REPLAY_NOTE)test("3539 real note, simulated Chrome",async()=>{
@@ -208,4 +209,27 @@ test("quote page checks compact account, explicit empty state and existing quote
     querySelector:q=>q==="time"?{closest:()=>({href:post+"1"})}:{innerText:"quote"}
   }]).url,post+"1");
   assert.equal(read(d=>d.querySelector("primaryColumn").innerText="帖子中写着还没有引用"),null);
+});
+
+test("quote waits before reservation and rechecks Draft blocks on submit",async()=>{
+  const {calls}=await replay({quote:true,notReady:true});
+  assert.ok(calls.includes("ready")&&!calls.includes("reserved")&&!calls.includes("submit"));
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  let clicks=0;
+  const btn={click:()=>++clicks,getAttribute:()=>null};
+  const blocks=["first","","second"].map(textContent=>({textContent}));
+  const ed={innerText:"first\n\n\nsecond",querySelectorAll:()=>blocks};
+  const dialog={querySelector:()=>ed,querySelectorAll:()=>[btn]};
+  const page=vm.runInNewContext("("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")",{
+    location:{href:post},document:{querySelector:q=>q.includes("dialog")?dialog:null,
+      querySelectorAll:q=>q.includes("AccountSwitcher")?[{innerText:"@ymtuanlive",querySelectorAll:()=>[]}]:[]}});
+  const body="first\n\nsecond";
+  assert.equal(page("ready",post,body),true);
+  assert.equal(page("submit",post,"first").pending,"text");
+  btn.disabled=true;
+  assert.equal(page("submit",post,body).pending,"button");
+  assert.equal(clicks,0);
+  btn.disabled=false;
+  assert.equal(page("submit",post,body),true);
+  assert.equal(clicks,1);
 });
