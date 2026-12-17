@@ -1803,6 +1803,8 @@ mod finish_entry_tests {
     fn host_headers() -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8774"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://chrome-extension://paired"));
+        h.insert("x-ym-extension-pairing", HeaderValue::from_static("test-pairing-token"));
         h
     }
 
@@ -1811,6 +1813,7 @@ mod finish_entry_tests {
     // 种子照实统一;task 按 base 错开避开 (day,task,rev,purpose) 唯一索引。
     fn seed_pair(db: &Path, base: i64, job_state: &str, scan_evidence: bool, intent: &str) {
         let c = connection(db).unwrap();
+        c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'test-pairing-token',?1) ON CONFLICT(id) DO UPDATE SET token=excluded.token,paired_at=excluded.paired_at", [chrono::Utc::now().to_rfc3339()]).unwrap();
         c.execute("DELETE FROM browser_extension_jobs WHERE id=?1", [base]).unwrap();
         c.execute("DELETE FROM x_post_metrics_jobs WHERE id=?1 OR post_job=?2", rusqlite::params![base + 100000, base]).unwrap();
         let permalink = format!("https://x.com/ymtuanlive/status/213000000000000{}", base % 900 + 100);

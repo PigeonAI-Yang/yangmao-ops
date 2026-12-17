@@ -115,16 +115,6 @@ pub(crate) fn discover() -> Value {
     }))
 }
 
-fn managed_instance(engine: &str, instance: Option<&str>, profile: Option<&str>) -> Option<Value> {
-    let exe = find_engine(engine)?;
-    Some(json!({
-        "instance_id":instance.unwrap_or(engine),
-        "profile_id":profile.unwrap_or(engine),
-        "executable":exe,
-        "managed_by":"yangmao-ops"
-    }))
-}
-
 fn desktop_identity(c: &Connection, scope: &str) -> Result<Option<Value>> {
     Ok(c.query_row(
         "SELECT instance_id,profile_id,executable,managed_by FROM desktop_browser_identities WHERE scope=?1",
@@ -141,7 +131,8 @@ fn effective_identity(c: &Connection, lane: &str, engine: &str) -> Result<Value>
             return Ok(row);
         }
     }
-    managed_instance(engine, None, None).context("选定的受管浏览器实例不可用")
+    let _ = engine;
+    anyhow::bail!("选定业务没有已登记的受管浏览器实例；不能按可执行文件推断身份")
 }
 
 fn config_version(c: &Connection, lane: &str, engine: &str) -> Result<i64> {
@@ -335,7 +326,8 @@ pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&
     if engine=="firefox"{command.arg("-new-tab");}
     let spawned=command.arg(url).spawn();
     let state=if spawned.is_ok(){"open_requested"}else{"launch_failed"};
-    if spawned.is_err(){let _=close_lease(c,lease,"failed");}
+    let lease_state = if spawned.is_ok() { "opened" } else { "failed" };
+    let _ = close_lease(c, lease, lease_state);
     c.execute("UPDATE desktop_browser_open_requests SET state=?2,finished_at=?3 WHERE id=?1",
         params![id,state,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
     match spawned{
@@ -749,7 +741,7 @@ fn desktop_settings(c:&Connection)->Result<Value>{
     Ok(json!({"default":preference(c,"global")?.unwrap_or_else(||"chrome".into()),
         "overrides":overrides,"available":(["chrome","edge","firefox"].map(|engine|
             json!({"engine":engine,"installed":find_engine(engine).is_some()}))),
-        "managed_identity":desktop_identity(c,"global")?.unwrap_or_else(||managed_instance("chrome",None,None).unwrap_or_default()),
+        "managed_identity":desktop_identity(c,"global")?.unwrap_or_default(),
         "recent_open_requests":opens}))
 }
 
@@ -909,18 +901,19 @@ pub(crate) async fn set_desktop(State(app):State<Arc<App>>,h:HeaderMap,Json(inpu
         if !desktop_engine(&engine){return Err(invalid(StatusCode::BAD_REQUEST,"请选择 Chrome、Edge 或 Firefox"));}
         if find_engine(&engine).is_none(){return Err(invalid(StatusCode::CONFLICT,"指定浏览器未安装，未修改原选择"));}
         let scope=if input.scope=="global"{"global"}else{input.scope.as_str()};
+        let at=Utc::now().to_rfc3339();
         let instance_id=format!("managed-{scope}-{engine}");
         let profile_id=format!("{instance_id}-profile");
         let executable=find_engine(&engine).and_then(|p|p.to_str().map(str::to_owned)).unwrap_or_default();
         tx.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope)
             DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at",
-            params![input.scope,engine,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
+            params![input.scope,engine,at]).map_err(anyhow::Error::from)?;
         tx.execute("INSERT INTO desktop_browser_identities VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope)
             DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,
                 executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at",
-            params![scope,instance_id,profile_id,executable,"yangmao-ops",Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
+            params![scope,instance_id,profile_id,executable,"yangmao-ops",at]).map_err(anyhow::Error::from)?;
         tx.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at)
-            VALUES(?1,?2,?3,?4,?5)",params![scope,engine,instance_id,profile_id,Utc::now().to_rfc3339()])
+            VALUES(?1,?2,?3,?4,?5)",params![scope,engine,instance_id,profile_id,at])
             .map_err(anyhow::Error::from)?;
     } else {
         tx.execute("DELETE FROM desktop_browser_preferences WHERE scope=?1",[&input.scope]).map_err(anyhow::Error::from)?;
