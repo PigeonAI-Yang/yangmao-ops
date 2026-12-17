@@ -57,7 +57,12 @@
     if(action==="ready"||action==="submit"){
       const blocks=[...ed.querySelectorAll('[data-block="true"]')];
       const value=blocks.length?blocks.map(b=>b.textContent).join("\n"):ed.innerText;
-      const normalize=s=>s.replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ");
+      // UIA/DOM readers do not agree on empty Draft.js blocks: one reader
+      // returns the blank paragraphs while another omits them.  Empty lines
+      // are layout only; compare the actual text blocks and keep every
+      // non-empty line in order so real omissions or edits still stop us.
+      const normalize=s=>s.replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ")
+        .split("\n").filter(line=>line.trim()!=="").join("\n");
       if(normalize(value)!==normalize(text))return {pending:"text"};
       const buttons=dialog.querySelectorAll('[data-testid=tweetButton]');
       const btn=buttons[0];
