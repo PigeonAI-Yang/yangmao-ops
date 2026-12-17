@@ -243,10 +243,10 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
 // 媒体形状严格的 ordered_media 单不做自动确认(弱核验授权语义不归扫描链裁),
 // 候选证据照留——人工或原有 reconcile 通道裁定。
 fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Value, at: &str) -> anyhow::Result<Value> {
-    let row: Option<(String, String, String, Option<String>, String)> = tx.query_row(
-        "SELECT state,package,day,intent_at,COALESCE(receipt,'') FROM browser_extension_jobs WHERE id=?1",
-        [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)) ).optional()?;
-    let Some((state, package, day, intent, prior)) = row else {
+    let row: Option<(String, String, String, Option<String>, String, String)> = tx.query_row(
+        "SELECT state,package,day,intent_at,COALESCE(receipt,''),deadline FROM browser_extension_jobs WHERE id=?1",
+        [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)) ).optional()?;
+    let Some((state, package, day, intent, prior, job_deadline)) = row else {
         return Ok(json!({"publish_job_id": pub_id, "settled": false, "reason": "publish_job_missing"}));
     };
     if state != "unknown" {
@@ -254,18 +254,35 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
             "reason": format!("publish_job_state_{state}")}));
     }
     let p: Value = serde_json::from_str(&package)?;
-    let body = p["body"].as_str().unwrap_or("").replace(char::is_whitespace, " ");
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let body_norm = norm(&body);
+    // 指纹归一化(item 274,job352 真实样本):X 渲染把裸域名改写成可见的
+    // scheme 前缀,同时插入空格(「comma.ai」→「 http:// comma.ai」)。
+    // 身份锚只比文字:剥掉 http(s):// 与全部空白,两侧同规则处理。
+    let squash = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0usize;
+        while i < s.len() {
+            if s[i..].starts_with("http://") { i += 7; continue; }
+            if s[i..].starts_with("https://") { i += 8; continue; }
+            let ch = s[i..].chars().next().unwrap();
+            if !ch.is_whitespace() { out.push(ch); }
+            i += ch.len_utf8();
+        }
+        out
+    };
+    let body = p["body"].as_str().unwrap_or("");
+    let body_norm = squash(body);
     // 指纹锚: packet 显式带的 fingerprint 优先,否则正文前 40 字符。
     let fingerprint = packet["fingerprint"].as_str().map(str::to_owned)
         .unwrap_or_else(|| body_norm.chars().take(40).collect());
-    if fingerprint.chars().count() < 8 {
+    if squash(&fingerprint).chars().count() < 8 {
         return Ok(json!({"publish_job_id": pub_id, "settled": false, "reason": "fingerprint_too_short"}));
     }
-    // 媒体形状: 原稿媒体数>0 的 ordered/single 不做自动确认,只留候选证据。
-    let media_heavy = p["ordered_media"].as_array().is_some_and(|a| !a.is_empty())
-        || p["image"].as_str().is_some_and(|s| !s.is_empty());
+    // 媒体形状与 extension_jobs::media_shape 同源:有序多图不做自动确认;
+    // 单图与纯文按候选实读逐位核对数量与加载态。
+    let media_shape = if p["schema"].as_str() == Some(crate::article_delivery::SHORT_MEDIA_SCHEMA)
+        && p["images"].is_array() { "ordered_v2" }
+        else if p["media"]["id"].is_string() { "single_v1" } else { "pure_text" };
+    let media_heavy = media_shape == "ordered_v2";
 
     // 候选提取: status_verify 用 status_result.found;timeline_scan 在 posts 里找指纹命中。
     let mut candidate: Option<Value> = None;
@@ -276,10 +293,10 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
         }
         if scan["status_result"]["absent"] == true { absence_proven = true; }
     } else {
-        let fp = norm(&fingerprint);
+        let fp = squash(&fingerprint);
         candidate = scan["posts"].as_array().and_then(|posts| {
             posts.iter().find(|post| {
-                norm(post["text"].as_str().unwrap_or("")).contains(&fp)
+                squash(post["text"].as_str().unwrap_or("")).contains(&fp)
             }).cloned()
         });
     }
@@ -290,19 +307,50 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
         out["reason"] = json!(if absence_proven { "post_absent" } else { "no_candidate" });
         return Ok(out);
     };
-    // 硬条件: 作者=ymtuanlive、permalink 形状、全库无其他 confirmed 占用、文本锚命中。
+    // 硬条件(item 274 裁①):作者、原帖 URL、全库占用、正文锚、意图窗、
+    // 媒体形状全部成立才确认。任一项不确定都保留待核,绝不自动重发。
     let author = cand["author"].as_str().unwrap_or("");
     let url = cand["url"].as_str().unwrap_or("");
-    let text_norm = norm(cand["text"].as_str().unwrap_or(""));
-    let fp_norm = norm(&fingerprint);
+    if let Some(expected_id) = packet["target"]["tweet_rest_id"].as_str() {
+        let actual_id = url.strip_prefix("https://x.com/")
+            .and_then(|rest| rest.split('/').nth(2))
+            .unwrap_or("");
+        if actual_id != expected_id {
+            let mut out = out.clone();
+            out["settled"] = json!(false);
+            out["reason"] = json!("mutation_id_mismatch");
+            out["candidate"] = cand.clone();
+            return Ok(out);
+        }
+    }
+    let text_norm = squash(cand["text"].as_str().unwrap_or(""));
+    let fp_norm = squash(&fingerprint);
     let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_jobs
         WHERE id<>?1 AND state='confirmed' AND json_extract(receipt,'$.permalink')=?2)",
         params![pub_id, url], |r| r.get(0))?;
+    let window_ok = (|| {
+        let (Some(intent_at), Some(posted)) = (intent.as_deref(), cand["posted_at"].as_str()) else { return false };
+        let (Ok(intent_t), Ok(posted_t), Ok(deadline_t)) = (
+            chrono::DateTime::parse_from_rfc3339(intent_at),
+            chrono::DateTime::parse_from_rfc3339(posted),
+            chrono::DateTime::parse_from_rfc3339(&job_deadline),
+        ) else { return false };
+        posted_t >= intent_t - chrono::Duration::seconds(5)
+            && posted_t <= deadline_t + chrono::Duration::seconds(5)
+    })();
+    let cand_count = cand["image_count"].as_i64().unwrap_or(-1);
+    let media_ok = match media_shape {
+        "pure_text" => cand_count == 0,
+        "single_v1" => cand_count == 1 && cand["image_loaded"] == true,
+        _ => false,
+    };
     let checks = json!({
         "author_ok": author.eq_ignore_ascii_case("ymtuanlive"),
         "url_shape_ok": regex_lite_status_url(url),
         "permalink_unique": !taken,
         "fingerprint_in_text": text_norm.contains(&fp_norm),
+        "published_in_window": window_ok,
+        "media_match": media_ok,
         "intent_recorded": intent.is_some(),
     });
     let all_ok = checks.as_object().is_some_and(|m| m.values().all(|v| v == &json!(true)));
@@ -377,11 +425,34 @@ pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Val
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let body_norm = norm(package["body"].as_str().unwrap_or(""));
     let mut fingerprint: String = body_norm.chars().take(30).collect();
-    let rest_id: Option<String> = receipt["mutation_evidence"]["mutations"].as_array()
-        .and_then(|ms| ms.iter().filter_map(|m| m["derived"]["tweet_rest_id"].as_str()).next())
-        .map(str::to_owned);
+    // item 274:创建响应只能贡献「唯一且可证成功」的直读目标。多个不同
+    // ID、成功 ID 与错误码同现、只有 ID 没有 200 成功响应,都按冲突保留
+    // 待核;此时不起后台扫描,更不能靠主页候选猜一个 ID 出来。
+    let mut rest_ids = std::collections::BTreeSet::new();
+    let mut has_id_without_success = false;
+    let mut has_error_alongside_id = false;
+    if let Some(ms) = receipt["mutation_evidence"]["mutations"].as_array() {
+        for m in ms {
+            let id = m["derived"]["tweet_rest_id"].as_str();
+            let valid = id.is_some_and(|s| (15..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()));
+            let ok = m["response_status"].as_u64() == Some(200);
+            let err = m["derived"]["error_codes"].as_array().is_some_and(|a| !a.is_empty())
+                || m["response_status"].as_u64().is_some_and(|s| s != 200);
+            if valid {
+                rest_ids.insert(id.unwrap().to_owned());
+                if !ok { has_id_without_success = true; }
+                if err { has_error_alongside_id = true; }
+            }
+        }
+    }
+    let conflicting = rest_ids.len() > 1 || has_id_without_success || has_error_alongside_id;
+    let rest_id = if conflicting { None } else { rest_ids.iter().next().cloned() };
     let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
-    let (kind, url) = if let Some(id) = rest_id {
+    let (kind, url) = if conflicting {
+        event(tx, None, "auto_order_conflict", &json!({"publish_job_id": pub_id,
+            "ids": rest_ids.iter().cloned().collect::<Vec<_>>()}))?;
+        return Ok(None);
+    } else if let Some(id) = rest_id.as_ref() {
         ("status_verify", format!("https://x.com/ymtuanlive/status/{id}"))
     } else {
         ("timeline_scan", "https://x.com/ymtuanlive".to_string())
@@ -396,11 +467,14 @@ pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Val
             if h.chars().count() >= 12 { fingerprint = h.chars().take(30).collect(); }
         }
     }
-    let packet = json!({
+    let mut packet = json!({
         "kind": kind, "url": url, "fingerprint": fingerprint,
         "max_viewports": 3,
         "target": {"publish_job_id": pub_id, "kind": "publish_verify"},
     });
+    if let Some(id) = rest_id {
+        packet["target"]["tweet_rest_id"] = json!(id);
+    }
     tx.execute("INSERT INTO x_read_scan_jobs(ordered_at,due_at,deadline,packet,state,ordered_by)
         VALUES(?1,?1,?2,?3,'queued','auto_unknown_verify')",
         params![at, deadline, packet.to_string()])?;
@@ -418,7 +492,7 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE browser_extension_jobs(
             id INTEGER PRIMARY KEY, state TEXT, package TEXT, day TEXT,
-            intent_at TEXT, receipt TEXT, granted_at TEXT, due_at TEXT
+            intent_at TEXT, receipt TEXT, granted_at TEXT, due_at TEXT, deadline TEXT
         )").unwrap();
         c.execute_batch("CREATE TABLE short_schedule_authorizations(
             day TEXT, fact TEXT, rev INTEGER, state TEXT, platform_evidence TEXT, role_task INTEGER
@@ -427,8 +501,8 @@ mod tests {
     }
 
     fn insert_unknown(c: &Connection, id: i64, prior: &str) {
-        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt)
-            VALUES(?1,'unknown',?2,'2026-12-13','2026-12-13T13:00:00Z',?3)",
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(?1,'unknown',?2,'2026-12-13','2026-12-13T13:00:00Z',?3,'2026-12-13T14:00:00Z')",
             params![id, json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7}).to_string(), prior]).unwrap();
     }
 
@@ -487,12 +561,66 @@ mod tests {
     #[test]
     fn settle_confirmed_state_not_overwritten() {
         let c = memdb();
-        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt)
-            VALUES(45,'confirmed','{}','2026-12-13','2026-12-13T13:00:00Z','{\"state\":\"confirmed\"}')", []).unwrap();
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(45,'confirmed','{}','2026-12-13','2026-12-13T13:00:00Z','{\"state\":\"confirmed\"}','2026-12-13T14:00:00Z')", []).unwrap();
         let out = settle_scan(&c, 45);
         assert_eq!(out["settled"], json!(false));
         let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=45", [], |r| r.get(0)).unwrap();
         assert!(!receipt.contains("first_finish"));
+    }
+
+    #[test]
+    fn settle_352_rendered_scheme_and_whitespace_single_image_confirms() {
+        let c = memdb();
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(352,'unknown',?1,'2026-12-16','2026-12-16T08:35:24Z',?2,'2026-12-16T09:35:00Z')",
+            params![json!({"body":"开源硬件圈的金字招牌终于熬出 1.0 正式版了：comma.ai 旗下的开源驾驶辅助系统 openpilot",
+                "fact":"F1","revision":1,"source_task":7,
+                "media":{"id":"5c8434ad1cf2238425bcdc73fd0e50875926bf2fc8f91679eca3e6d789a2cfa8","mime":"image/png"}}).to_string(),
+                json!({"gen":"postverify-r1","reason":"profile_post_not_verified"}).to_string()]).unwrap();
+        let scan = json!({"status_result":{"found":{
+            "author":"ymtuanlive","url":"https://x.com/ymtuanlive/status/2133118811200979417",
+            "text":"开源硬件圈的金字招牌终于熬出 1.0 正式版了： http:// comma.ai 旗下的开源驾驶辅助系统 openpilot",
+            "posted_at":"2026-12-16T08:35:30.000Z","image_count":1,"image_loaded":true}}});
+        let packet = json!({"kind":"status_verify","target":{"tweet_rest_id":"2133118811200979417"},
+            "fingerprint":"开源硬件圈的金字招牌终于熬出 1.0 正式版了：comma."});
+        let out = settle_publish_verify(&c, 352, &scan, &packet, "2026-12-16T08:37:15Z").unwrap();
+        assert_eq!(out["settled"], json!(true), "{out}");
+        let receipt: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=352", [], |r| r.get(0)).unwrap();
+        let v: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(v["published_at"], json!("2026-12-16T08:35:30.000Z"));
+        assert_eq!(v["first_finish"]["reason"], json!("profile_post_not_verified"));
+    }
+
+    #[test]
+    fn settle_365_positives_and_hard_mismatches() {
+        let cases: Vec<(i64, Value, &str, i64, bool, bool)> = vec![
+            (365, json!({}), "2026-12-13T13:00:05Z", 0, false, true),
+            (366, json!({"media":{"id":"abc","mime":"image/png"}}),
+                "2026-12-13T13:00:05Z", 0, false, false),
+            (367, json!({}), "2026-12-13T12:00:00Z", 0, false, false),
+            (368, json!({}), "2026-12-13T13:00:05Z", 0, false, false),
+        ];
+        for (id, extra, posted, count, loaded, expect) in cases {
+            let c = memdb();
+            let mut pkg = json!({"body":"正文锚定指纹abcdefghijklmnopqrstuvwxyz",
+                "fact":"F1","revision":1,"source_task":7});
+            for (k, v) in extra.as_object().unwrap() { pkg[k.clone()] = v.clone(); }
+            c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+                VALUES(?1,'unknown',?2,'2026-12-13','2026-12-13T13:00:00Z','{}','2026-12-13T14:00:00Z')",
+                params![id, pkg.to_string()]).unwrap();
+            let mut found = json!({"author":"ymtuanlive",
+                "url":format!("https://x.com/ymtuanlive/status/2{id}000000000000000"),
+                "text":"正文锚定指纹abcdefghijklmnopqrstuvwxyz","posted_at":posted,
+                "image_count":count,"image_loaded":loaded});
+            if id == 368 { found["author"] = json!("someone_else"); }
+            let scan = json!({"status_result":{"found":found}});
+            let packet = if id == 368 {
+                json!({"kind":"status_verify","target":{"tweet_rest_id":"2999999999999999999"}})
+            } else { json!({"kind":"status_verify"}) };
+            let out = settle_publish_verify(&c, id, &scan, &packet, "2026-12-13T13:02:00Z").unwrap();
+            assert_eq!(out["settled"], json!(expect), "id={id} out={out}");
+        }
     }
 
     // finish→落库→status_verify 链的裁剪安全性(CTO 12-13 二次评审裁):
@@ -513,6 +641,7 @@ mod tests {
                 "response_body":"r".repeat(3000)
             });
             if i == 4 { m["derived"] = json!({"tweet_rest_id":"2130000000000000123"}); }
+            m["response_status"] = json!(200);
             m
         }).collect();
         let receipt = json!({
@@ -530,8 +659,8 @@ mod tests {
         assert!(capped.to_string().len() <= 48000, "len={}", capped.to_string().len());
         // 落库往返:finish 处理器把裁剪后回执 r.to_string() 写库,
         // 下游消费端从库里读回再 parse——序列化往返不许丢任何内容。
-        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt)
-            VALUES(42,'unknown','{}','2026-12-13','2026-12-13T13:00:00Z',?1)",
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(42,'unknown','{}','2026-12-13','2026-12-13T13:00:00Z',?1,'2026-12-13T14:00:00Z')",
             params![capped.to_string()]).unwrap();
         let stored: String = c.query_row("SELECT receipt FROM browser_extension_jobs WHERE id=42", [], |r| r.get(0)).unwrap();
         let capped: Value = serde_json::from_str(&stored).unwrap();
@@ -549,6 +678,24 @@ mod tests {
         let pv: Value = serde_json::from_str(&packet).unwrap();
         assert_eq!(pv["kind"], json!("status_verify"), "快速通道不许退化成 timeline_scan");
         assert_eq!(pv["url"], json!("https://x.com/ymtuanlive/status/2130000000000000123"));
+    }
+
+    #[test]
+    fn auto_order_conflict_and_no_id_paths() {
+        let c = memdb();
+        schema(&c).unwrap();
+        let package = json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz"});
+        let conflict = json!({"mutation_evidence":{"mutations":[
+            {"response_status":200,"derived":{"tweet_rest_id":"2130000000000000111"}},
+            {"response_status":200,"derived":{"tweet_rest_id":"2130000000000000222"}}
+        ]}});
+        assert!(auto_order_for_unknown(&c, 501, &package, &conflict, "2026-12-13T13:01:00Z").unwrap().is_none());
+        let cap: i64 = c.query_row("SELECT COUNT(*) FROM x_read_scan_jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(cap, 0, "冲突不得起备用扫描");
+        let no_id = json!({"mutation_evidence":{"seen":false,"mutations":[]}});
+        let id = auto_order_for_unknown(&c, 502, &package, &no_id, "2026-12-13T13:01:00Z").unwrap().unwrap();
+        let packet: String = c.query_row("SELECT packet FROM x_read_scan_jobs WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&packet).unwrap()["kind"], json!("timeline_scan"));
     }
 }
 
