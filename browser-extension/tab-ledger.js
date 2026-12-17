@@ -483,7 +483,7 @@
         } catch { return {mine:false, reason:"document_unreachable"}; }
       }
       return {mine:true, entry, tab};
-    } catch { return {mine:false, reason:"tab_gone"}; }
+    } catch(error) { return {mine:false, reason:missing(error)?"tab_gone":"tab_unavailable"}; }
   }
 
   async function verifyArticleLayout(tabId,{windowId,documentId,url,key}){
@@ -686,7 +686,11 @@
     if ((refs.get(k) || 0) > 0) return {closed:false, reason:"active_references"};
     const attempt=async()=>{
       const entry=(await read())[k];
-      if(!entry)return {closed:true,reason:"already_absent"};
+      if(!entry){
+        try{await chrome.tabs.get(tabId);}
+        catch(error){if(missing(error))return {closed:true,reason:"already_absent"};}
+        return {closed:false,reason:"ownership_unconfirmed"};
+      }
       if(!managed(entry))
         return closeOwned(tabId,{expectedLane,expectedKey,confirmedGone,mayClose});
       if(expectedLane&&entry.lane!==expectedLane||expectedKey!=null&&entry.key!==String(expectedKey))
@@ -702,6 +706,7 @@
           await unregister(tabId);
           return {closed:true,reason:"already_absent"};
         }
+        if(relationship(entry)&&check.reason==="document_unreachable")return {closed:false,reason:check.reason};
         if(["url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(check.reason)){
           await unregister(tabId);
           return {closed:false,released:true,reason:check.reason};
@@ -718,6 +723,7 @@
         await unregister(tabId);
         return {closed:true,reason:"already_absent"};
       }
+      if(relationship(entry)&&result.reason==="document_unreachable")return result;
       if(["url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(result.reason)){
         await unregister(tabId);
         return {closed:false,released:true,reason:result.reason};
@@ -727,7 +733,7 @@
     };
     let result=await attempt();
     for(let i=0;i<Math.max(0,retryClose)&&!result.closed&&!result.released&&
-        ["close_failed","changed_during_close","tab_still_present","close_unconfirmed"].includes(result.reason);i++){
+        ["close_failed","changed_during_close","tab_still_present","close_unconfirmed","tab_unavailable","document_unreachable"].includes(result.reason);i++){
       await new Promise(resolve=>setTimeout(resolve,80));
       result=await attempt();
     }
@@ -743,6 +749,26 @@
     try{tabs=await chrome.tabs.query({});}
     catch{return {blocked:true,reason:"tabs_unavailable",cleaned:0,released:0,anomalies:[{lane,reason:"tabs_unavailable"}]};}
     const store=await read();
+    // Recover only unique local placeholders, never infer ownership from an X URL.
+    if(lane==="x-follow"||lane==="x-unfollow"){
+      const prefix="http://127.0.0.1:8774/browser-extension/reader-blank#ym-"+lane+"-";
+      const safe=t=>t&&!t.active&&!t.pinned&&!t.incognito&&t.groupId===-1&&!t.pendingUrl&&t.status==="complete";
+      const unbound=t=>!refs.get(keyOf(t.id))&&!closing.has(keyOf(t.id))&&!store[keyOf(t.id)]&&
+        !Object.values(store).some(e=>e.url===t.url||e.start_url===t.url);
+      for(const tab of tabs){
+        if(!safe(tab)||!tab.url?.startsWith(prefix)||
+           !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(tab.url.slice(prefix.length))||
+           !unbound(tab)||tabs.filter(t=>t.url===tab.url||t.pendingUrl===tab.url).length!==1)continue;
+        try{
+          const same=(await chrome.tabs.query({})).filter(t=>t.url===tab.url||t.pendingUrl===tab.url);
+          if(same.length!==1||same[0].id!==tab.id||same[0].windowId!==tab.windowId||!safe(same[0])||!unbound(tab))continue;
+          await chrome.tabs.remove(tab.id);
+          if((await chrome.tabs.query({})).some(t=>t.id===tab.id))throw Error("still_present");
+          cleaned.push({lane,tab_id:tab.id,result:"orphan_marker_closed"});
+          await noteCleanup(tab.id,{lane,key:"orphan_marker",window_id:tab.windowId},"closed_and_absent","automatic").catch(()=>{});
+        }catch{anomalies.push({lane,tab_id:tab.id,reason:"marker_close_unconfirmed"});}
+      }
+    }
     for(const [k,entry] of Object.entries(store)){
       if(!k.startsWith("create:")||!managed(entry)||entry.lane!==lane)continue;
       const matches=tabs.filter(t=>!t.incognito&&(t.url===entry.url||t.pendingUrl===entry.url)&&
@@ -839,7 +865,8 @@
       }
       if(!check)check=await verifyMine(id);
       if(!check.mine){
-        if(["tab_gone","url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(check.reason)){
+        if(!(relationship(entry)&&check.reason==="document_unreachable")&&
+           ["tab_gone","url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(check.reason)){
           await unregister(id);
           (check.reason==="tab_gone"?cleaned:released).push({lane,key:entry.key,tab_id:id,result:check.reason});
           continue;
@@ -996,9 +1023,16 @@
         if(now.pendingUrl||now.groupId>=0||now.status!=="complete"||
            now.active&&(await chrome.windows.get(now.windowId)).focused)return false;
         const [doc]=await chrome.scripting.executeScript({target:{tabId,documentIds:[t.document_id]},
-          func:url=>location.href===url&&!document.querySelector(
-            '[role="dialog"],[aria-modal="true"],[role="alertdialog"],[contenteditable="true"],textarea,input[type="password"]'
-          ),args:[t.url]});
+          func:url=>{
+            if(location.href!==url||document.querySelector(
+              '[role="dialog"],[aria-modal="true"],[role="alertdialog"],input[type="password"],[data-testid="attachments"],[data-testid="pollingCard"]'
+            ))return false;
+            for(const field of document.querySelectorAll('[contenteditable="true"],textarea')){
+              if(!field.matches('[data-testid^="tweetTextarea_"]')||field.matches(":focus-within")||
+                 (field.value||field.textContent||"").trim()||field.querySelector("img,video,canvas"))return false;
+            }
+            return true;
+          },args:[t.url]});
         return doc?.frameId===0&&doc.documentId===t.document_id&&doc.result===true&&terminalScope(k,e,token);
       };
       const answer=await closeOwned(tabId,{expectedLane:e.lane,expectedKey:e.key,expectedDocumentId:t.document_id,

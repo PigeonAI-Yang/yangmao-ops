@@ -124,11 +124,11 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
       await new Promise(resolve=>release=resolve);busy=false;}}};
   vm.runInNewContext(src.slice(src.indexOf("chrome.alarms.onAlarm.addListener")),context);
   await tick({name:"tick"});
-  assert.deepEqual(events,["follow","unfollow"]);
+  assert.deepEqual(events,[]);
   context.unfollowDispatchBusy=false;
   const first=tick({name:"tick"});
   await tick({name:"tick"});
-  assert.deepEqual(events,["follow","unfollow","article"]);
+  assert.deepEqual(events,["article"]);
   release();await first;
-  assert.deepEqual(events.slice(3),["follow","unfollow"]);
+  assert.deepEqual(events.slice(1),["follow","unfollow"]);
 });
