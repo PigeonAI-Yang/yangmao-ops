@@ -412,6 +412,7 @@ async function pollScheduledUnfollow(){
     if(!token)return;
     const window=await chrome.windows.getLastFocused({windowTypes:["normal"]}).catch(()=>null);
     if(window?.incognito||!Number.isSafeInteger(window?.id)||window.id<0)return;
+    if(await relationshipEditorBusy(window.id))return;
     const call=async (action,fields={})=>{
       // 传输失败/应答非 JSON（如 axum extractor 层纯文本拒答）不是业务结论：
       // 服务端状态未变，必须当可重试未知态分类，而不是让 handler_interrupted
