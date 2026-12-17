@@ -401,7 +401,7 @@ fn wait(input: &Input) {
 }
 
 pub(crate) fn workbench_access_status() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("state/ops.sqlite3");
+    let path = crate::daily_root().join("state/ops.sqlite3");
     let account = crate::relationship::ACCOUNT;
     let result = (|| -> Result<Option<Value>> {
         let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;

@@ -1,0 +1,255 @@
+(() => {
+  const home="https://x.com/compose/articles";
+  const editor=/^https:\/\/x\.com\/compose\/articles\/edit\/(\d{15,20})$/;
+  const published=/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i;
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  async function until(read,ms,reason){
+    const end=Date.now()+ms;
+    do {
+      const result=await read();
+      if(result)return result;
+      await sleep(700);
+    } while(Date.now()<end);
+    throw Error(reason);
+  }
+
+  // Serialized by chrome.scripting. No caller-supplied selectors or expressions.
+  function page(action,url){
+    if(location.href!==url)throw Error("page_changed");
+    const buttons=root=>[...root.querySelectorAll("button,[role=button]")];
+    const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
+    const dialogs=document.querySelectorAll('[role="dialog"]');
+    if(["create","publish","confirm"].includes(action)){
+      const switcher=document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+      const accounts=new Set((switcher?.innerText.match(/@[a-z0-9_]+/gi)||[]).map(s=>s.toLowerCase()));
+      if(!accounts.size&&action==="create")return false;
+      if(accounts.size!==1||!accounts.has("@ymtuanlive"))throw Error("wrong_account");
+    }
+    if(action==="create"){
+      const b=buttons(document).find(b=>b.getAttribute("aria-label")==="create");
+      if(b){b.click();return true;}
+      const a=document.querySelector('a[data-testid="empty_state_button_text"]');
+      if(!a)return false;
+      const r=a.getBoundingClientRect();
+      for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
+        a.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
+      return true;
+    }
+    if(action==="cover"){
+      const view=document.querySelector('[data-testid="twitterArticleReadView"]');
+      const title=view?.querySelector('[data-testid="twitter-article-title"]');
+      const img=title&&[...view.querySelectorAll("img")].find(i=>
+        (i.currentSrc||i.src).includes("pbs.twimg.com/media/")&&(i.compareDocumentPosition(title)&Node.DOCUMENT_POSITION_FOLLOWING));
+      return {readView:!!view,confirmed:!!img,coverBeforeTitle:!!img,coverUrl:img?.currentSrc||img?.src||null};
+    }
+    if(action==="dialog")return dialogs.length===1;
+    if(action==="publish"||action==="confirm"){
+      if(dialogs.length!==(action==="publish"?0:1))throw Error("unexpected_dialog");
+      const candidates=buttons(dialogs[0]||document).filter(b=>["发布","Publish"].includes(label(b))&&b.offsetParent!==null&&!b.disabled);
+      if(candidates.length!==1)throw Error("publish_control_not_unique");
+      candidates[0].click();
+      return true;
+    }
+    throw Error("invalid_page_action");
+  }
+
+  async function execute(packet,check,stops){
+    const {parseNote,xEngine,waitForBlocks,expectedTexts,compareBlocks,probeServerReadback}=globalThis.YangmaoArticleCore;
+    const quote=packet.quote;
+    const parsed=parseNote(packet.note);
+    const expected=parsed.segments.filter(s=>s.type==="html").flatMap(expectedTexts);
+    const images=parsed.segments.filter(s=>s.type==="image");
+    const cover=parsed.coverRef&&packet.media[parsed.coverRef];
+    if(!quote&&(!parsed.title||[...parsed.title].length>100||!expected.length||typeof packet.verifyOnly!=="boolean"||
+      parsed.segments.some(s=>s.type!=="html"&&s.type!=="image")||
+      (parsed.coverRef&&!cover)||images.some(s=>!packet.media[s.ref])))throw Error("incomplete_material");
+    await check();
+    const win=await YangmaoDesktopIdentity.workWindow();
+    const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[]};
+    let dirty=false,main;
+    async function open(url){
+      const tab=await chrome.tabs.create({windowId:win.id,url,active:true});
+      owned.set(tab.id,url);
+      stops.set(tab.id,{});
+      return tab;
+    }
+    async function inspect(id){
+      const t=await chrome.tabs.get(id);
+      if(!owned.has(id)||t.windowId!==win.id||t.pinned||t.incognito)throw Error("tab_moved");
+      const stop=stops.get(id);
+      if(stop?.reason||stop?.narrow?.length||/x\.com\/(?:account\/access|i\/flow\/)/.test(t.url||""))throw Error("access_stopped");
+      return t;
+    }
+    async function close(id){
+      if(!owned.has(id))return;
+      let closed=false;
+      try{
+        const t=await chrome.tabs.get(id);
+        if(t.windowId===win.id&&!t.incognito&&!t.pinned&&!t.pendingUrl&&t.url===owned.get(id)&&!(id===main&&dirty)){
+          await chrome.tabs.remove(id);
+          closed=!(await chrome.tabs.get(id).catch(()=>null));
+        }
+      }catch{}
+      outcome.cleanup.push({id,closed});
+      owned.delete(id);
+      stops.delete(id);
+    }
+    async function invoke(id,func,...args){
+      const t=await inspect(id);
+      if(t.pendingUrl||t.url!==owned.get(id)||!t.active)throw Error("tab_changed");
+      const [res]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func,args});
+      if(res?.result===null&&quote)return null;
+      if(res?.result==null||res.result?.ok===false)throw Error("editor_action_failed:"+args[0]);
+      return res.result;
+    }
+    const exec=(id,cmd,arg=null)=>invoke(id,xEngine,cmd,arg);
+    const act=action=>invoke(main,page,action,owned.get(main));
+    async function ready(id){
+      const t=await inspect(id);
+      return t.url===owned.get(id)&&!t.pendingUrl&&t.status==="complete";
+    }
+    try{
+      if(quote){
+        if(packet.verifyOnly!==false)throw Error("invalid_quote_mode");
+        outcome.stage="quote";
+        const result=await YangmaoArticleQuote.run(quote,{open,inspect,invoke,check,until,sleep,owned,
+          markDirty:(id,value)=>{main=id;dirty=value;}});
+        return Object.assign(outcome,result);
+      }
+      main=(await open(home)).id;
+      await until(async()=>await ready(main)&&await act("create"),30000,"no_create");
+      const draftUrl=await until(async()=>{
+        const t=await inspect(main);
+        return !t.pendingUrl&&editor.test(t.url)&&t.url;
+      },30000,"no_editor");
+      owned.set(main,draftUrl);
+      outcome.draftUrl=draftUrl;
+      outcome.stage="load";
+      const state=()=>exec(main,"state");
+      await until(()=>ready(main),25000,"editor_not_loaded");
+      if(!(await state()).composer){
+        await sleep(2000);
+        if(!(await state()).composer){
+          await chrome.tabs.reload(main);
+          await sleep(2000);
+        }
+      }
+      const initial=await until(async()=>{
+        if(!await ready(main))return false;
+        const s=await state();
+        return s.composer&&s.draftOk&&s;
+      },30000,"editor_not_ready");
+      if(initial.textBlocks||initial.title||initial.imgs||initial.hasCover)throw Error("not_blank");
+      await check();
+      dirty=true;
+      await exec(main,"setTitle",parsed.title);
+      if(cover){
+        await exec(main,"setCover",cover);
+        await sleep(1500);
+        const crop=await until(async()=>{const s=await state();return (s.hasCover||s.dialogs)&&s;},20000,"cover_missing");
+        if(crop.dialogs)await exec(main,"applyDialog");
+        await until(async()=>{const s=await state();return s.hasCover&&!s.busy&&!s.dialogs;},30000,"cover_pending");
+      }
+      const loaded=[];
+      for(const [index,seg] of parsed.segments.entries()){
+        outcome.segment=index+1;
+        await check();
+        if(seg.type==="image"){
+          const before=(await state()).imgs;
+          await exec(main,"pasteImage",packet.media[seg.ref]);
+          await until(async()=>{const s=await state();return s.imgs===before+1&&!s.busy;},60000,"image_missing");
+          await sleep(6000);
+        }else{
+          loaded.push(...expectedTexts(seg));
+          await exec(main,"pasteHTML",seg.html);
+          const result=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep);
+          if(result.missing.length||result.mismatched.length)throw Error("text_paste_incomplete");
+          await sleep(2000);
+        }
+      }
+      await exec(main,"cleanup");
+      outcome.stage="client_verify";
+      async function verifyEditor(){
+        const result=compareBlocks(expected,await exec(main,"texts"));
+        const s=await state();
+        outcome.client={expected:expected.length,actual:result.actual.length,missing:result.missing.length,
+          mismatched:result.mismatched.length,title_ok:s.title===parsed.title};
+        if(result.missing.length||result.mismatched.length||s.title!==parsed.title||s.imgs!==images.length||s.busy)
+          throw Error("editor_mismatch");
+      }
+      await verifyEditor();
+      outcome.stage="server_verify";
+      let probeError;
+      const probe=await probeServerReadback({draftUrl,expectCover:!!cover,expect:{texts:expected,title:parsed.title},
+        openTabFn:open,closeTabFn:close,execFn:async(id,cmd)=>{
+          if(probeError)throw probeError;
+          try{
+            if(!await ready(id))return null;
+            const value=await exec(id,cmd);
+            if(cmd==="state"&&(value.busy||value.imgs!==images.length))return null;
+            return value;
+          }
+          catch(e){probeError=e;throw e;}
+        },evaluateFn:async id=>{if(!probeError&&await ready(id))await chrome.tabs.reload(id);}});
+      outcome.tries=probe.tries;
+      if(probeError||!probe.ok||probe.state.imgs!==images.length)throw probeError||Error("server_mismatch");
+      outcome.verify={...outcome.client,cover_ok:!cover||probe.state.hasCover,observed_imgs:probe.state.imgs,
+        expected_inline:images.length,cover_evidence:cover?"server_probe_readback":"no_cover",server_probe_tries:probe.tries.length};
+      await check();
+      if(!(await inspect(main)).active)throw Error("editor_no_longer_active");
+      await verifyEditor();
+      dirty=false;
+      if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
+      outcome.stage="publish";
+      await act("publish");
+      await until(()=>act("dialog"),12000,"publish_dialog_missing");
+      await verifyEditor();
+      await check("confirm");
+      outcome.stage="unknown";
+      await act("confirm");
+      const postUrl=await until(async()=>{
+        const t=await inspect(main);
+        return !t.pendingUrl&&published.test(t.url)&&t.url;
+      },30000,"post_unknown");
+      owned.set(main,postUrl);
+      outcome.postUrl=postUrl;
+      if(cover){
+        outcome.liveCover={confirmed:false};
+        await until(async()=>{outcome.liveCover=await act("cover");return outcome.liveCover.confirmed;},25000,"cover_unconfirmed")
+          .catch(e=>{outcome.liveCover.error=e.message;});
+      }
+      return Object.assign(outcome,{ok:true,stage:"published"});
+    }catch(e){
+      return Object.assign(outcome,{error:e.message});
+    }finally{
+      for(const id of [...owned.keys()])await close(id);
+    }
+  }
+
+  function create({engine,pairingToken,reloading,stops}){
+    let busy=false;
+    async function poll(){
+      if(busy||reloading()||engine()!=="chrome")return;
+      busy=true;
+      try{
+        const token=await pairingToken();
+        if(!token)return;
+        const browser=await YangmaoDesktopIdentity.caller(engine());
+        async function call(action,key,outcome){
+          const response=await fetch("http://127.0.0.1:8774/api/article-shell",{
+            method:"POST",redirect:"error",signal:AbortSignal.timeout(12000),
+            headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
+            body:JSON.stringify({action,key,browser,outcome})});
+          if(!response.ok)throw Error("article_shell_"+response.status);
+          return response.json();
+        }
+        const {key,packet}=await call("next");
+        if(!key||!packet)return;
+        const outcome=await execute(packet,(action="check")=>call(action,key),stops).catch(e=>({ok:false,error:e.message}));
+        await call("finish",key,outcome);
+      }finally{busy=false;}
+    }
+    return {poll,busy:()=>busy};
+  }
+  globalThis.YangmaoArticleShell={create,execute};
+})();

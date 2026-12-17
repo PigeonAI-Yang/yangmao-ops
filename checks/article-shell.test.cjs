@@ -1,0 +1,77 @@
+const test=require("node:test"),assert=require("node:assert/strict"),vm=require("node:vm");
+const fs=require("node:fs"),path=require("node:path");
+const draft="https://x.com/compose/articles/edit/1234567890123456789";
+const post="https://x.com/ymtuanlive/status/1234567890123456789";
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",truncate=false,verifyOnly=true,drift=false,quote=false,badProbe=false}={}){
+  const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
+  const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
+  if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
+  let now=0,seq=0,imgs=0,title="",cover=false,checks=0;
+  const calls=[],texts=[],tabs=new Map();
+  const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},
+    YangmaoDesktopIdentity:{workWindow:async()=>({id:9})},
+    chrome:{tabs:{
+      async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};tabs.set(seq,t);return t;},
+      async update(id,{url}){tabs.get(id).url=url;},
+      async get(id){if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
+      async remove(id){assert.ok(tabs.delete(id));},
+      async reload(id){assert.equal(id,2);}
+    },scripting:{async executeScript({target,args:[cmd,arg]}){
+      const tab=tabs.get(target.tabId);
+      calls.push(cmd);
+      switch(cmd){
+        case "scan":return [{result:calls.includes("submit")?{url:post+"1"}:{empty:true}}];
+        case "menu":case "quote":case "paste":case "submit":case "closed":break;
+        case "create":tab.url=draft;break;
+        case "state":return [{result:{title,hasCover:cover,composer:true,draftOk:true,textBlocks:texts.length,imgs}}];
+        case "setTitle":title=arg;break;
+        case "setCover":cover=true;break;
+        case "pasteImage":imgs++;break;
+        case "pasteHTML":{
+          const seg=ctx.YangmaoArticleCore.parseNote(note).segments.find(s=>s.html===arg);
+          const blocks=ctx.YangmaoArticleCore.expectedTexts(seg);
+          texts.push(...(truncate?blocks.slice(0,1):blocks).map(text=>({text})));break;
+        }
+        case "texts":return [{result:badProbe&&target.tabId===2?[]:texts}];
+        case "confirm":tab.url=post;break;
+        case "cover":return [{result:{confirmed:true}}];
+        case "dialog":case "publish":case "cleanup":break;
+        default:throw Error(cmd);
+      }
+      return [{result:true}];
+    }}}
+  });
+  for(const file of ["article-core","article-quote","article-shell"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/"+file+".js"),"utf8"),ctx);
+  const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},new Map());
+  return {result,calls,tabs};
+}
+test("verify only: client and server, close both, no publish",async()=>{
+  const {result,calls,tabs}=await replay();
+  assert.equal(result.stage,"verified",JSON.stringify(result));assert.equal(result.verify.actual,3);
+  assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
+});
+test("truncated paste stops before next segment and preserves dirty editor",async()=>{
+  const {result,calls,tabs}=await replay({truncate:true,verifyOnly:false});
+  assert.equal(result.error,"text_paste_incomplete");assert.equal(tabs.size,1);assert.ok(!calls.includes("pasteImage"));
+});
+test("server mismatch never reaches submit",async()=>{
+  const {result,calls,tabs}=await replay({badProbe:true,verifyOnly:false});
+  assert.equal(result.error,"server_mismatch");assert.ok(!calls.includes("publish"));assert.equal(tabs.size,1);
+});
+test("browser changed",async()=>assert.equal((await replay({drift:true})).result.error,"drift"));
+test("simulated publication confirms once after two reads",async()=>{
+  const {result,calls,tabs}=await replay({verifyOnly:false});
+  assert.equal(result.postUrl,post);assert.equal(calls.filter(x=>x==="confirm").length,1);assert.equal(tabs.size,0);
+});
+test("quote confirms once after reservation and cleans up",async()=>{
+  const {result,calls,tabs}=await replay({quote:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.deepEqual(calls,["scan","menu","quote","paste","reserved","submit","closed","scan"]);
+  assert.equal(tabs.size,0);
+});
+if(process.env.ARTICLE_REPLAY_NOTE)test("3539 real note, simulated Chrome",async()=>{
+  const {result,calls,tabs}=await replay({note:fs.readFileSync(process.env.ARTICLE_REPLAY_NOTE,"utf8")});
+  assert.equal(result.stage,"verified",JSON.stringify(result));assert.equal(result.verify.actual,129);
+  assert.equal(result.verify.expected_inline,9);assert.equal(calls.filter(x=>x==="pasteHTML").length,10);
+  assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
+});

@@ -16,7 +16,7 @@
 - node ≥ 20（用了 WebSocket 全局、import），实测 node 24
 - python ≥ 3.10（materialize-from-db.py / record-ledger.py；sqlite3 标准库）
 - curl.exe（oEmbed 走代理 127.0.0.1:17890，国内直连超时是已知事实）
-- ops.sqlite3 路径 J:/PigeonYang/yangmao-ops/state/ops.sqlite3（落账+签发库，可用 --db 覆盖）
+- ops.sqlite3 路径 J:/PigeonYang/yangmao-ops/state/ops.sqlite3（日常工作台固定路径）
 
 ## 用法
 
@@ -49,27 +49,21 @@ outcome(oEmbed rich+img 计数)。发布后不做公开逐字回读——编辑�
    pbs.twimg.com/media/ 图片出现在 twitter-article-title 之前即封面在网。
    读不到封面（missing_live）或页面核验不了（unverifiable）：台账照写保幂等闸、
    钩帖停发、退出码 7 交人工走「编辑文章」补封面（URL 不变，12-14 实证通道）。
-   绝不许拿真稿实跑去试故障路径——故障场景用 harness-cover/ 离线仿真验证。
+   故障场景用 checks/article-shell.test.cjs 离线验证。
 
-## 验收 harness（harness10.mjs）
+## Managed article transport
 
-连续 10 篇测试草稿全自动发布零人工：发布+oEmbed rich+删除清理全绿才算通过。
-任何「发布成功但 oEmbed 失败」或「删稿失败」立即中止剩余篇目（硬止损）。
-证据逐篇落账 harness-runs/。
+Use the paired extension (r57 or newer) and the matching workbench service. The CLI
+submits Markdown and media to /api/article-shell, never JavaScript or a debug port.
+Add --verify-only to create and verify a fresh draft without publishing, quoting or
+writing the dispatch ledger. Provide a full 64-character SHA-256 digest.
+Before the final click the service creates a durable submission marker. If the
+result is uncertain, inspect the original post and receipt; never force a retry.
+The optional quote runs after ledger confirmation and has a separate receipt. This is a live draft action, not an offline test.
+The editor stays open if there may be unsaved changes. A transport interruption
+after confirmation is unknown: do not retry or reuse a draft.
+The old CDP harness and --tab / --reuse options are retired.
 
-## 封面故障离线仿真（harness-cover/）
-
-B-014 验收专用，全程零真实 X 请求：node 模块加载钩子把 cdp9368.mjs 换成
-前端/服务端双状态机的 mock（服务端保存失败时前端按钮照样在，复刻事故机制），
-curl/oEmbed 走 child_process shim。三个场景：
-persist_fail（服务端封面保存失败 → 必须 verify 阶段非零退出、且绝不发布）、
-persist_ok（持久化成功 → 发布+在网实读+清理全链 exit 0）、
-live_drop（草稿有封面但发布出去掉了 → 发布后实读必须抓住、非零退出）。
-跑法：`node harness-cover/run.mjs`，证据落 harness-cover/evidence/。
-
-## 壳层适配清单（非引擎改动，实操证据驱动）
-
-1. hydrate：SPA 跳转后 Draft.js 不挂载，reload 一次为限，第二次缺 composer 即 FAIL
-2. 装稿期间 Page.bringToFront：后台标签 setTimeout 节流会吞粘贴事件（实例2实证）
-3. 文本/图片粘贴缺席补发一次（缺席核验防重复，镜像 runner-v2 图片既有重试形状）
-4. 发布点击轮询式（同窗口幂等重点至弹窗出现，实操 probe 第一次点击常被吞）
+Regenerate the extension core after editing the source modules:
+node tools/x-article-publish/build-extension.mjs
+Check it with --check and run node --test checks/article-shell.test.cjs.
