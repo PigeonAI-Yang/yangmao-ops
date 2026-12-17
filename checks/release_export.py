@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "packaging"))
+sys.path.insert(0, str(ROOT / "desktop-packaging"))
 import release_export as ex
 import release_flow as flow
 from cryptography.hazmat.primitives.asymmetric import ec

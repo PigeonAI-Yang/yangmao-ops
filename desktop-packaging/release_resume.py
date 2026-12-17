@@ -161,6 +161,11 @@ def resume(config_path, mode, task, fixture_path=None):
     identity = flow.content_id({**batch, "snapshot": None})
 
     with flow.locked(slot(root, "release-lock.sqlite")):
+        retired = flow.retirement_state(root, task)
+        if retired is not None:
+            return {"batch": task, "mode": mode, "status": "retired", "published": False,
+                    "machine_verified": False, "retirement": retired,
+                    "next_role": "发行负责人", "note": "已退役批次不再参与轮询或恢复"}
         files = slot(root, f"state/{task}")
         files.mkdir(parents=True, exist_ok=True)
         checkpoint = slot(files.resolve(), "continuation.json")
@@ -228,8 +233,11 @@ def resume(config_path, mode, task, fixture_path=None):
                 if needed:
                     return wait("authorization", "站主 / CTO", missing=needed, candidate=signature)
                 job = slot(files.resolve(), "build-request.json")
-                atomic(job, {**plan, "source_repo": repo, "accepted_task": str(intent), "snapshot_evidence": proof,
-                             "output_dir": str(inbox)})
+                handoff = {**plan, "source_repo": repo, "accepted_task": str(intent), "snapshot_evidence": proof,
+                           "output_dir": str(inbox)}
+                if plan.get("rollback_source"):
+                    handoff["rollback_source"] = plan["rollback_source"]
+                atomic(job, handoff)
                 state["candidate"] = signature
                 record("build_handoff", candidate=signature, handoff=str(job))
                 build_receipt = slot(inbox, "build.signed.json")

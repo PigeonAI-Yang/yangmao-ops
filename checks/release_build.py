@@ -4,6 +4,7 @@
 非零退出码即停、模板变量未绑定拒绝、批次/快照/版本不符拒用旧状态、
 产物哈希复核机制、receipt 形状与版本一致性校验。
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,9 +13,10 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "packaging"))
+sys.path.insert(0, str(ROOT / "desktop-packaging"))
 import release_build as rb
 import release_flow as flow
+import rollback_rehearsal
 
 results = []
 
@@ -45,9 +47,9 @@ def write_helper(tmp):
 
 def base_request(tmp):
     outdir = tmp / "inbox" / "WB-B1"
-    outdir.mkdir(parents=True)
+    outdir.mkdir(parents=True, exist_ok=True)
     return {
-        "batch": "WB-B1", "version": "1.2.3", "snapshot": "c" * 40,
+        "batch": "WB-B1", "version": "1.2.3", "snapshot": "c" * 40, "rollback_from": [],
         "source_repo": "PigeonAI-Yang/yangmao-ops", "output_dir": str(outdir),
     }
 
@@ -67,6 +69,33 @@ def write_witness(ws, size=4096, signer="CN=Microsoft Corporation"):
                "authenticode_signer": signer,
                "authenticode_status": "Valid"}
     (ws / "webview2-bootstrapper.json").write_text(json.dumps(witness), encoding="utf-8")
+
+
+def write_rollback_evidence(ws, version, snapshot, source, tmp):
+    """Write the same witness shape produced by a real rollback rehearsal step."""
+    out = ws / "rollback-evidence"
+    out.mkdir(parents=True, exist_ok=True)
+    witness = out / f"rollback-witness-{version}.json"
+    witness.write_text("{}", encoding="utf-8")
+    old_host_sha = hashlib.sha256(f"old-{version}".encode()).hexdigest()
+    new_host_sha = hashlib.sha256(b"new-host").hexdigest()
+    evidence = {"schema": "workbench.rollback-evidence.v1", "previous": version,
+                "snapshot": snapshot, "old_host_reopened": True,
+                "post_upgrade_writes_preserved": True, "new_reader_ran_with_saved_config": True,
+                "receipt_ref": f"file:{witness.as_posix()}",
+                "receipt_witness_sha256": flow.sha(witness.read_bytes()),
+                "old_host_sha256": old_host_sha, "new_host_sha256": new_host_sha}
+    if source is None:
+        source = {"kind": "github-release-asset", "repo": "PigeonAI-Yang/yangmao-ops",
+                  "tag": f"v{version}",
+                  "setup_url": f"https://github.com/PigeonAI-Yang/yangmao-ops/releases/download/v{version}/YangmaoWorkbench-Setup-x64.exe",
+                  "previous": version, "snapshot": snapshot,
+                  "setup_sha256": hashlib.sha256(b"setup").hexdigest(), "setup_size": 5,
+                  "manifest_sha256": hashlib.sha256(b"manifest").hexdigest(),
+                  "setup_bytes_verified_against_signed_manifest": True}
+    evidence["old_host_source"] = dict(source)
+    (out / f"rollback-evidence-{version}.json").write_text(json.dumps(evidence), encoding="utf-8")
+    return evidence
 
 def step(name, tmp, helper, mode_args, outputs, timeout=900):
     return {"name": name, "argv": [sys.executable, str(helper), *mode_args],
@@ -243,6 +272,95 @@ def main():
         write_witness(tmp / "ws8")
         out8 = rb.build(req_path, cfgsign, tmp / "ws8")
         check("T8b signing step with contract validates", out8["status"] == "built", out8["status"])
+
+        # T9-T12: full template and receipt gate for migration vs same-repo rollback.
+        production = json.loads((ROOT / "desktop-packaging" / "build-config.production.example.json").read_text(encoding="utf-8"))
+        rollback_step = next(s for s in production["steps"] if s["name"] == "rollback-rehearsal")
+        check("T9 template omits migration args", "--rollback-source" not in rollback_step["argv"],
+              str(rollback_step["argv"][-4:]))
+
+        def simple_cfg():
+            doc = json.loads(json.dumps(cfg))
+            doc["steps"] = [step("mk", tmp, helper, ["make", "{stage}/setup.exe", "fixture-setup"],
+                                 ["{stage}/setup.exe"]),
+                            step("bundle", tmp, helper, ["make", "{stage}/workbench/bundle.json",
+                                 json.dumps({"schema_version": 1, "version": "{version}"})],
+                                 ["{stage}/workbench/bundle.json"])]
+            return doc
+
+        migration = {"version": "0.1.5", "repo": "PigeonAI-Yang/yangmao-workbench", "tag": "v0.1.5",
+                     "manifest_sha256": "a" * 64, "setup_sha256": "b" * 64, "setup_size": 8,
+                     "manifest_file": str(tmp / "migration-manifest.json"),
+                     "setup_file": str(tmp / "migration-setup.exe"),
+                     "setup_bytes_verified_against_signed_manifest": True}
+        (tmp / "migration-manifest.json").write_text("{}", encoding="utf-8")
+        (tmp / "migration-setup.exe").write_bytes(b"fixture")
+
+        def request_path(version, previous, source):
+            req = base_request(tmp)
+            req.update(version=version, rollback_from=[previous], rollback_source=None)
+            if source is not None:
+                req["rollback_source"] = source
+            path = tmp / f"request-{version}-{previous}-{source is not None}.json"
+            path.write_text(json.dumps(req), encoding="utf-8")
+            return path
+
+        def source_evidence(ws, version, source):
+            evidence = write_rollback_evidence(ws, version, "c" * 40, source, tmp)
+            return evidence["old_host_source"]
+
+        def migration_evidence_source(source):
+            return {"kind": "migration-offline-source", "repo": source["repo"], "tag": source["tag"],
+                    "setup_url": f"https://github.com/{source['repo']}/releases/download/{source['tag']}/YangmaoWorkbench-Setup-x64.exe",
+                    "previous": source["version"], "snapshot": "c" * 40,
+                    "setup_sha256": source["setup_sha256"], "setup_size": source["setup_size"],
+                    "manifest_sha256": source["manifest_sha256"],
+                    "setup_bytes_verified_against_signed_manifest": True,
+                    "extracted_member": "workbench\\yangmao-ops.exe"}
+
+        cfg_simple = simple_cfg()
+        cfgp = tmp / "cfg-simple.json"
+        cfgp.write_text(json.dumps(cfg_simple), encoding="utf-8")
+        ws9 = tmp / "ws9"
+        write_witness(ws9)
+        bound_source = source_evidence(ws9, "0.1.5", migration_evidence_source(migration))
+        req9 = request_path("0.3.0", "0.1.5", migration)
+        out9 = rb.build(req9, cfgp, ws9)
+        unsigned9 = json.loads((tmp / "inbox" / "WB-B1" / "build-receipt.unsigned.json").read_text(encoding="utf-8"))
+        check("T9 migration receipt accepts exact bound offline source",
+              out9["status"] == "built" and unsigned9["rollback_evidence"][0]["old_host_source"] == bound_source,
+              out9["status"])
+
+        ws10 = tmp / "ws10"
+        write_witness(ws10)
+        source_evidence(ws10, "0.1.5", migration_evidence_source(migration))
+        forged = dict(migration, repo="PigeonAI-Yang/yangmao-ops")
+        try:
+            rb.build(request_path("0.3.0", "0.1.5", forged), cfgp, ws10)
+            check("T10 cross-forged migration source refused", False, "no error raised")
+        except flow.Blocked as exc:
+            check("T10 cross-forged migration source refused", "封签" in str(exc), str(exc)[:60])
+
+        ws11 = tmp / "ws11"
+        write_witness(ws11)
+        source_evidence(ws11, "0.3.0", None)
+        req11 = request_path("0.3.1", "0.3.0", None)
+        out11 = rb.build(req11, cfgp, ws11)
+        unsigned11 = json.loads((tmp / "inbox" / "WB-B1" / "build-receipt.unsigned.json").read_text(encoding="utf-8"))
+        check("T11 ordinary same-repo rollback accepted",
+              out11["status"] == "built"
+              and unsigned11["rollback_evidence"][0]["old_host_source"]["kind"] == "github-release-asset",
+              out11["status"])
+
+        ws12 = tmp / "ws12"
+        write_witness(ws12)
+        forged_evidence = migration_evidence_source({**migration, "version": "0.3.0", "tag": "v0.3.0"})
+        source_evidence(ws12, "0.3.0", forged_evidence)
+        try:
+            rb.build(req11, cfgp, ws12)
+            check("T12 migration evidence refused in ordinary flow", False, "no error raised")
+        except flow.Blocked as exc:
+            check("T12 migration evidence refused in ordinary flow", "迁移" in str(exc), str(exc)[:60])
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

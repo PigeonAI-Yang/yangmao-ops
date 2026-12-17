@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -24,6 +25,8 @@ MODULE.loader.exec_module(signer)
 MAX_MANIFEST = 32 * 1024
 MAX_META = 512 * 1024
 SETUP_LIMIT = 1024**3
+SETUP_ASSET = "YangmaoWorkbench-Setup-x64.exe"
+MIGRATION_REPO = "PigeonAI-Yang/yangmao-workbench"
 KIND = {"internal": 0, "fix": 1, "feature": 2, "breaking": 3}
 TEXT = {"fix": "修复", "feature": "新增", "breaking": "不兼容变更"}
 
@@ -106,6 +109,21 @@ def commit(s):
 def digest(s):
     require(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s), "需要完整 SHA-256")
     return s
+
+
+def validate_migration_source(source, release, *, files=False):
+    require(isinstance(source, dict)
+            and source.get("repo") == MIGRATION_REPO
+            and source.get("version") == "0.1.5"
+            and source.get("tag") == "v" + source["version"]
+            and digest(source.get("manifest_sha256", ""))
+            and digest(source.get("setup_sha256", ""))
+            and type(source.get("setup_size")) is int and source["setup_size"] > 0,
+            "迁移回退来源形状无效")
+    if files:
+        for name in ("manifest_file", "setup_file"):
+            require(Path(source.get(name, "")).is_file(), f"迁移回退来源缺少受控离线文件:{name}")
+    return source
 
 
 def ref(s):
@@ -199,6 +217,109 @@ def content_id(batch):
                          ({k: row[k] for k in ("id", "pr", "accepted_head", "kind")} |
                           {"note": row.get("note"), "migration": row.get("migration")}
                           for row in batch["requests"]), key=lambda r: r["id"])}))
+
+
+def retirement_path(root, batch):
+    return Path(root) / "retired" / f"{tagged(batch)}.json"
+
+
+def retirement_state(root, batch):
+    path = retirement_path(root, batch)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def signed_payload_sha(envelope_bytes):
+    envelope = json.loads(envelope_bytes)
+    require(isinstance(envelope, dict) and set(envelope) == {"payload_base64", "signature_base64"},
+            "签名信封形状无效")
+    return sha(base64.b64decode(envelope["payload_base64"], validate=True))
+
+
+def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization, reason):
+    """Retire a sealed, unpublished batch without deleting its signed evidence.
+
+    The target must be before build receipt and publication, hold the shared lock,
+    and bind the exact batch, snapshot, signed intent, and termination authorization.
+    """
+    config = json.loads(Path(config_path).read_bytes())
+    repo = repository(config["repo"])
+    tagged(batch)
+    commit(snapshot)
+    digest(intent_sha256)
+    user_line(reason)
+    require(isinstance(authorization, (str, Path)), "退役授权必须提供受信签名信封路径或字节")
+    authorization_path = Path(authorization) if isinstance(authorization, str) else authorization
+    require(authorization_path.is_file(), "退役授权签名文件不存在")
+    root = Path(config["runner_dir"]).resolve()
+    require(root.is_absolute() and root.is_dir(), "runner_dir 须是已有的受控绝对目录")
+    lock = root / "release-lock.sqlite"
+    require(lock.is_file(), "退役必须使用 runner 现有共享锁文件；禁止另起锁库或手改状态")
+    with locked(lock):
+        inbox = root / "inbox" / batch
+        intent_file = inbox / "intent.signed.json"
+        require(intent_file.is_file(), "待退役批次没有签名意图，不能留证退役")
+        control = public(config["control_public_key"])
+        intent_bytes = intent_file.read_bytes()
+        document = opened(control, intent_bytes)
+        require(document["schema"] == "workbench.release-intent.v1"
+                and document["repo"] == repo and document["batch"] == batch,
+                "签名意图与目标批次、仓库不符")
+        payload_sha = signed_payload_sha(intent_bytes)
+        require(payload_sha == intent_sha256,
+                "签名意图摘要与提交值不符，拒绝退役")
+        export_file = inbox / "export-record.json"
+        require(export_file.is_file(), "缺少导出回执，拒绝退役")
+        export_record = json.loads(export_file.read_bytes())
+        require(export_record.get("batch") == batch
+                and export_record.get("intent_sha256") == payload_sha == intent_sha256,
+                "导出回执与签名载荷或入参摘要不一致，拒绝退役")
+        authorization_bytes = authorization_path.read_bytes()
+        marker = opened(control, authorization_bytes)
+        require(marker.get("schema") == "workbench.release-retirement-authorization.v1"
+                and marker.get("repo") == repo and marker.get("batch") == batch
+                and marker.get("snapshot") == snapshot
+                and marker.get("intent_sha256") == intent_sha256
+                and marker.get("decision") == "retire",
+                "退役授权未绑定本批次、快照、原载荷摘要或终止决定")
+        authorization_ref = ref(marker.get("authorization_ref"))
+        state_file = root / "state" / batch / "continuation.json"
+        state = json.loads(state_file.read_bytes()) if state_file.is_file() else {}
+        require(state.get("snapshot") == snapshot, "续办状态快照与提交值不符")
+        require((state.get("candidate") or {}).get("snapshot") == snapshot,
+                "候选快照与目标批次不符")
+        result = state.get("result") or {}
+        require(result.get("published") is False, "published 字段缺失或非 false，拒绝退役")
+        require(result.get("status") == "waiting_for_build",
+                "只有已核实的 waiting_for_build 状态可以退役")
+        require(not (inbox / "build.signed.json").is_file(),
+                "已有构建回执，须由发行负责人人工裁定，不按未签发退役")
+        require(not (inbox / "YangmaoWorkbench-Setup-x64.exe").is_file(),
+                "安装包已落盘，须由发行负责人人工裁定，不按未签发退役")
+        require(not (inbox / "bundle.json").is_file(),
+                "随版清单已落盘，须由发行负责人人工裁定，不按未签发退役")
+        record = {
+            "schema": "workbench.release-retirement.v1", "repo": repo, "batch": batch,
+            "snapshot": snapshot, "intent_sha256": intent_sha256,
+            "intent_file": str(intent_file), "intent_sha256_on_disk": sha(intent_bytes),
+            "intent_payload_sha256": payload_sha,
+            "authorization_ref": ref(authorization_ref), "reason": reason,
+            "retired_at": datetime.now(timezone.utc).isoformat(),
+            "published": False, "build_receipt_present": False,
+        }
+        destination = retirement_path(root, batch)
+        if destination.is_file():
+            prior = json.loads(destination.read_text(encoding="utf-8"))
+            for key in ("schema", "repo", "batch", "snapshot", "intent_sha256", "authorization_ref"):
+                require(prior.get(key) == record[key], "重复退役请求与既有留证不符")
+            require(prior.get("intent_sha256_on_disk") == record["intent_sha256_on_disk"]
+                    and prior.get("intent_payload_sha256") == record["intent_payload_sha256"],
+                    "重复退役请求与已留证的签名原件不符")
+            return {"status": "already_retired", "batch": batch, "retirement": prior}
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(temporary, destination)
+        return {"status": "retired", "batch": batch, "retirement": record}
 
 
 def read_release(origin, key, release):
@@ -387,9 +508,19 @@ def prepare(batch, config, forge, origin, update_key):
         release_version = config["initial_version"]
     release = release_version
     version(release)
+    rollback_from = sorted({v for v in (old["version"] if old else None, visible_version) if v}, key=version)
+    migration_source = None
+    if not rollback_from and config.get("migration_rollback_base"):
+        sources = config["migration_rollback_base"]
+        require(isinstance(sources, dict) and set(sources) == {release},
+                "迁移首发只能绑定当前版本的唯一已验签回退来源")
+        source = validate_migration_source(sources[release], release)
+        rollback_from = [source["version"]]
+        migration_source = source
     return {"status": "candidate", "batch": batch["batch"], "version": release, "published": False, "merged": True,
             "previous": old["version"] if old else None, "snapshot": batch["snapshot"], "requests": covered,
-            "rollback_from": sorted({v for v in (old["version"] if old else None, visible_version) if v}, key=version),
+            "rollback_from": rollback_from,
+            "rollback_source": migration_source,
             "intent_sha256": fingerprint,
             "notes": notes_for(release, sorted(batch["requests"], key=lambda r: r["id"])),
             "missing_authorizations": approvals(batch, "package", "publish")}, index_token
@@ -544,7 +675,7 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["dev", "release"])
-    parser.add_argument("action", choices=["merge", "prepare", "publish", "seal", "resume"])
+    parser.add_argument("action", choices=["merge", "prepare", "publish", "seal", "resume", "retire"])
     parser.add_argument("--intent", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--fixture", type=Path)
@@ -555,9 +686,26 @@ def main():
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--setup", type=Path)
     parser.add_argument("--build-receipt", type=Path)
+    parser.add_argument("--snapshot")
+    parser.add_argument("--intent-sha256")
+    parser.add_argument("--authorization")
+    parser.add_argument("--reason")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "retire":
+            require(args.mode == "release", "退役只用于受控 runner；隔离检查直接调用内核函数")
+            configured({"--config": args.config, "--task": args.task, "--snapshot": args.snapshot,
+                        "--intent-sha256": args.intent_sha256,
+                        "--authorization": args.authorization, "--reason": args.reason})
+            outcome = retire_batch(args.config, args.task, snapshot=args.snapshot,
+                                   intent_sha256=args.intent_sha256,
+                                   authorization=args.authorization, reason=args.reason)
+            if args.output:
+                with args.output.open("xb") as stream:
+                    stream.write(wire(outcome))
+            print(json.dumps(outcome, ensure_ascii=False, indent=2))
+            return
         if args.action == "resume":
             import os
             from release_resume import resume
