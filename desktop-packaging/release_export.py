@@ -293,12 +293,16 @@ def reconcile(registry_dir, runner_dir, *, key_pem_bytes=None, signer_pem_path=N
     registry = Path(registry_dir)
     require(registry.is_dir(), "受信登记目录不存在")
     outcomes = []
+    retired_dir = Path(runner_dir) / "retired"
     cleanup_stale_key_dirs()
     for file in sorted(registry.glob("*.json")):
         try:
             record = json.loads(file.read_bytes())
         except (ValueError, OSError) as exc:
             outcomes.append({"file": file.name, "status": "invalid_registry_file", "error": str(exc)})
+            continue
+        if (retired_dir / f"{file.stem}.json").is_file():
+            outcomes.append({"file": file.name, "batch": file.stem, "status": "retired"})
             continue
         try:
             outcome = export_intent(record, runner_dir, key_pem_bytes=key_pem_bytes,
