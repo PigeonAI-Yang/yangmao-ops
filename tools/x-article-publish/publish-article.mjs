@@ -75,6 +75,9 @@ function ledgerRead(fact, day) {
 }
 
 const verifyOnly=args.includes("--verify-only");
+const readId=opt("--read-draft");
+if(args.includes("--read-draft")&&(!verifyOnly||!/^\d{15,20}$/.test(readId)))
+  fail("input","expected --verify-only --read-draft <id>");
 if(MODE!=="production"||args.includes("--tab")||args.includes("--reuse")||
    !opt("--fact")||!opt("--day")||!opt("--task")||!opt("--digest"))
   fail("input","expected fresh managed article with fact/day/task/digest");
@@ -97,6 +100,8 @@ const identity={day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),d
 let result;
 try {
   const packet=material(readFileSync(mdPath,"utf8"),loadImage,verifyOnly);
+  // Older extensions reject a title-less sentinel before they can create a draft.
+  if(readId)Object.assign(packet,{readDraft:"https://x.com/compose/articles/edit/"+readId,sourceNote:packet.note,note:"read-only"});
   result=await runShell({...packet,...identity});
 } catch(e) { fail("transport",e.message,{automatic_retry:false}); }
 step("managed",result);
