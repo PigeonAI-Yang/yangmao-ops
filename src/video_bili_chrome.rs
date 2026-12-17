@@ -170,7 +170,7 @@ pub(crate) fn prepare(
         // A previous terminal row may carry a BV found by the managed creator-list
         // path. Reuse it only when it is still the same episode, account and
         // delivery title; absence must still allow a first discovery below.
-        let mut prior_ids=Vec::new();
+        let mut prior_rows=Vec::new();
         {
             let mut rows=tx.prepare("SELECT work_id,delivery FROM video_bili_chrome_transport
                 WHERE state='terminal' AND json_extract(delivery,'$.target_selection')='creator_list'
@@ -179,20 +179,18 @@ pub(crate) fn prepare(
             for row in mapped {
                 let (id,raw)=row?;
                 let prior:Value=serde_json::from_str(&raw)?;
+                if prior["account"]!=BILI_ACCOUNT {continue}
                 if prior["url"]!=format!("https://www.bilibili.com/video/{id}") {continue}
                 if !titles.iter().any(|s|prior["discovered_title"]==*s) {continue}
-                if prior["account"]==BILI_ACCOUNT && !prior_ids.contains(&id) {prior_ids.push(id)}
+                if !prior_rows.iter().any(|(known,_):&(String,Value)|known==&id) {
+                    prior_rows.push((id,prior));
+                }
             }
         }
-        if prior_ids.len()==1 {
-            let id=prior_ids.remove(0);
-            let raw:String=tx.query_row("SELECT delivery FROM video_bili_chrome_transport
-                WHERE state='terminal' AND work_id=?1 AND json_extract(delivery,'$.target_selection')='creator_list'
-                AND json_extract(delivery,'$.episode')=?2 ORDER BY task_run DESC LIMIT 1",
-                params![&id,&ep],|r|r.get(0))?;
-            let prior:Value=serde_json::from_str(&raw)?;
+        if prior_rows.len()==1 {
+            let (id,prior)=prior_rows.remove(0);
             (ep,id,prior)
-        }else if prior_ids.len()>1 {
+        }else if prior_rows.len()>1 {
             tx.commit()?;
             return Ok(Start::Immediate(Some(json!({"target_resolution":{
                 "status":"target_unconfirmed","episode":ep,"titles":titles,

@@ -891,19 +891,6 @@ pub(crate) fn bili_probe(db: &Path, args: &[String]) -> Result<Value> {
     Ok(json!({"scope":"isolated_bilibili_creator_candidate","result":result}))
 }
 
-fn read_delivery(root: &Path, file: &Path) -> Result<Vec<u8>> {
-    ensure!(
-        file.strip_prefix(root)?.components().count() == 2
-            && file
-                .file_name()
-                .is_some_and(|name| name == DELIVERY_RECEIPT)
-            && file.is_file()
-            && file.metadata()?.len() <= 128 * 1024,
-        "请指定该期发布助手真实发布记录"
-    );
-    Ok(fs::read(file)?)
-}
-
 fn bili_publication(bytes: &[u8]) -> Result<Option<(String, DateTime<Utc>)>> {
     let receipt = decode(bytes)?;
     ensure!(receipt["platforms"].is_object(), "发布回执缺平台清单");
@@ -924,11 +911,16 @@ fn bili_publication(bytes: &[u8]) -> Result<Option<(String, DateTime<Utc>)>> {
 
 fn published_bili_receipt(episode: &str, path: &Path, work_id: &str) -> Result<Value> {
     NaiveDate::parse_from_str(episode, "%Y-%m-%d")?;
-    let root = Path::new(DELIVERY_ROOT)
-        .join(format!("{episode}-daily/delivery"))
-        .canonicalize()?;
     let file = path.canonicalize()?;
-    let bytes = read_delivery(&root, &file)?;
+    let bytes = fs::read(&file)?;
+    ensure!(bytes.len() <= 128 * 1024, "交付发布记录过大");
+    let data: Value = decode(&bytes)?;
+    // 两种已登记形态都认：publish.json 签发包（origin=yangmao-daily）与
+    // 发布记录.json 实测回执（updatedAt/platforms.*.status，无 origin）。
+    let recognized = data["origin"] == "yangmao-daily"
+        || data["updatedAt"].is_string()
+        || data["platforms"]["bilibili"]["status"].is_string();
+    ensure!(recognized, "交付记录不是日报正式签发版或发布回执");
     let (url, published) = bili_publication(&bytes)?.context("交付原件未确认发布")?;
     ensure!(bid(&url) == Some(work_id), "交付原件没有匹配的 BV 链接");
     ensure!(published <= Utc::now(), "交付原件的实发时间不能在将来");
@@ -1334,102 +1326,35 @@ enum AutoTarget {
 
 fn auto_bili_target(root: &Path, planned: DateTime<FixedOffset>) -> Result<AutoTarget> {
     let root = root.canonicalize().context("发布助手交付库不可读")?;
-    let mut episodes = Vec::new();
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(episode) = name.to_str().and_then(|name| name.strip_suffix("-daily")) else {
+    let day = planned.with_timezone(&local()).date_naive().to_string();
+    let candidates = crate::video_delivery_lookup::candidates(&root, &day, false, "bilibili", Some(BILI_ACCOUNT))?;
+    for candidate in candidates {
+        use crate::video_delivery_lookup::PublicationEvidence;
+        let (url, time, file, sha256) = match candidate.publication {
+            PublicationEvidence::Confirmed { url, time, file, sha256 } => (url, time, file, sha256),
+            PublicationEvidence::Missing => continue,
+            PublicationEvidence::Conflict(reason) => {
+                return Ok(AutoTarget::Unconfirmed { episode: candidate.episode, reason })
+            }
+        };
+        let Some(work_id) = bid(&url) else {
+            return Ok(AutoTarget::Unconfirmed { episode: candidate.episode, reason: "receipt_invalid" });
+        };
+        let Some(published) = DateTime::from_timestamp_millis(time) else {
+            return Ok(AutoTarget::Unconfirmed { episode: candidate.episode, reason: "receipt_invalid" });
+        };
+        if published > planned {
             continue;
-        };
-        let Ok(day) = NaiveDate::parse_from_str(episode, "%Y-%m-%d") else {
-            continue;
-        };
-        if day <= planned.with_timezone(&local()).date_naive()
-            && day.to_string() == episode
-            && entry.file_type()?.is_dir()
-        {
-            episodes.push((day, entry.path()));
         }
-    }
-    episodes.sort_unstable_by_key(|(day, _)| std::cmp::Reverse(*day));
-    for (day, base) in episodes {
-        let episode = day.to_string();
-        let folder = base.join("delivery");
-        let delivery = match folder.canonicalize() {
-            Ok(path) if path == folder => path,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => {
-                return Ok(AutoTarget::Unconfirmed {
-                    episode,
-                    reason: "delivery_path_unconfirmed",
-                })
-            }
-        };
-        let mut versions = fs::read_dir(&delivery)?.collect::<std::io::Result<Vec<_>>>()?;
-        versions.sort_unstable_by_key(|e| e.file_name());
-        let mut chosen: Option<(DateTime<Utc>, BiliTarget)> = None;
-        for version in versions {
-            if !version.file_type()?.is_dir() {
-                continue;
-            }
-            let expected = version.path().join(DELIVERY_RECEIPT);
-            let file = match expected.canonicalize() {
-                Ok(path) if path == expected => path,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => {
-                    return Ok(AutoTarget::Unconfirmed {
-                        episode,
-                        reason: "receipt_path_unconfirmed",
-                    })
-                }
-            };
-            let Ok(bytes) = read_delivery(&delivery, &file) else {
-                return Ok(AutoTarget::Unconfirmed {
-                    episode,
-                    reason: "receipt_unreadable",
-                });
-            };
-            let publication = match bili_publication(&bytes) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Ok(AutoTarget::Unconfirmed {
-                        episode,
-                        reason: "receipt_invalid",
-                    })
-                }
-            };
-            let Some((url, published)) = publication else {
-                continue;
-            };
-            if published > planned {
-                continue;
-            }
-            let work_id = bid(&url).context("已核链接没有 BV 编号")?;
-            if let Some((prior_time, prior)) = &chosen {
-                if prior.work_id != work_id || *prior_time != published {
-                    return Ok(AutoTarget::Unconfirmed {
-                        episode,
-                        reason: "conflicting_published_versions",
-                    });
-                }
-                continue;
-            }
-            chosen = Some((
-                published,
-                BiliTarget {
-                    episode: episode.clone(),
-                    account: BILI_ACCOUNT.into(),
-                    work_id: work_id.into(),
-                    url,
-                    file: file.to_str().context("发布回执路径不可读")?.into(),
-                    sha256: format!("{:x}", Sha256::digest(&bytes)),
-                    selection: "publisher_auto".into(),
-                },
-            ));
-        }
-        if let Some((_, target)) = chosen {
-            return Ok(AutoTarget::Found(target));
-        }
+        return Ok(AutoTarget::Found(BiliTarget {
+            account: BILI_ACCOUNT.into(),
+            episode: candidate.episode,
+            work_id: work_id.into(),
+            url,
+            file,
+            sha256,
+            selection: "publisher_auto".into(),
+        }));
     }
     Ok(AutoTarget::Missing)
 }
@@ -1714,6 +1639,59 @@ mod automatic_bili_target {
         );
         assert_eq!(fs::read(&target_path)?, original);
         println!("原件 {expected_sha}：发布前不选，原夜班与次日两班一致，坏回执和冲突版本均停");
+        Ok(())
+    }
+
+    #[test]
+    fn new_layout_manifest_and_receipt_drive_auto_target() -> Result<()> {
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("state")
+            .join(format!(
+                "automatic-bili-target-new-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+        // 新目录形态：<ep>-daily/<ver>/delivery/publish.json 清单 + 同目录发布回执。
+        // 回执实发时间 2026-12-15T11:00:00Z = 1797332400000 ms。
+        let manifest = r#"{"origin":"yangmao-daily","id":"yangmao-daily-2026-12-15","video":"2026-12-15-yangmao-zh-CN.mp4","platforms":{"bilibili":{"title":"新标题"}}}"#;
+        let receipt = r#"{"updatedAt":"2026-12-15T11:00:00.000Z","platforms":{"bilibili":{"name":"羊毛团","status":"已发布","url":"https://www.bilibili.com/video/BV1newl00001","time":1797332400000}}}"#;
+        let manifest_path = folder.join("2026-12-15-daily/daily-v3/delivery/publish.json");
+        let receipt_path = folder.join("2026-12-15-daily/daily-v3/delivery/发布记录.json");
+        fs::create_dir_all(manifest_path.parent().unwrap())?;
+        fs::write(&manifest_path, manifest)?;
+        fs::write(&receipt_path, receipt)?;
+        // 更晚一期只有签发清单没有回执：交付不等于已发布，必须跳过。
+        let draft = folder.join("2026-12-16-daily/daily-v1/delivery/publish.json");
+        fs::create_dir_all(draft.parent().unwrap())?;
+        fs::write(&draft, r#"{"origin":"yangmao-daily","id":"yangmao-daily-2026-12-16","video":"2026-12-16-yangmao-zh-CN.mp4","platforms":{"bilibili":{"title":"未发布标题"}}}"#)?;
+        // 错账号回执：同目录形态但 account 与登记账号不符 → Unconfirmed。
+        // 实发时间 2026-12-14T10:00:00Z = 1797242400000 ms。
+        let wrong = folder.join("2026-12-14-daily/delivery/daily-r1/发布记录.json");
+        fs::create_dir_all(wrong.parent().unwrap())?;
+        fs::write(&wrong, r#"{"updatedAt":"2026-12-14T10:00:00.000Z","platforms":{"bilibili":{"name":"羊毛团","status":"已发布","account":"9999999999","url":"https://www.bilibili.com/video/BV1wrongacct","time":1797242400000}}}"#)?;
+        // 12-16 业务日计划时刻在 12-15 发布之后 → 命中 12-15 回执，跳过无回执的 12-16。
+        let AutoTarget::Found(target) = auto_bili_target(&folder, stamp("2026-12-16T20:00:00+08:00").unwrap())? else {
+            anyhow::bail!("新目录回执未自动接续");
+        };
+        assert_eq!(target.episode, "2026-12-15");
+        assert_eq!(target.work_id, "BV1newl00001");
+        assert_eq!(target.account, BILI_ACCOUNT);
+        assert_eq!(target.selection, "publisher_auto");
+        assert!(target.file.ends_with("发布记录.json"));
+        // 12-15 业务日 10:00Z 计划早于 11:00Z 实发：跳过未来回执后撞上 12-14 错账号 → Unconfirmed。
+        let AutoTarget::Unconfirmed { episode, reason } =
+            auto_bili_target(&folder, stamp("2026-12-15T18:00:00+08:00").unwrap())?
+        else {
+            anyhow::bail!("未来回执未跳过或错账号未拦截");
+        };
+        assert_eq!(episode, "2026-12-14");
+        assert_eq!(reason, "account_mismatch");
+        // 早于所有期次的业务日：无候选 → Missing。
+        assert!(matches!(
+            auto_bili_target(&folder, stamp("2026-12-13T20:00:00+08:00").unwrap())?,
+            AutoTarget::Missing
+        ));
+        let _ = fs::remove_dir_all(&folder);
         Ok(())
     }
 }
