@@ -145,6 +145,12 @@ def build(request_path, build_config_path, workspace, state_path=None, runner_co
     values = {"snapshot": request["snapshot"], "version": request["version"],
               "batch": request["batch"], "stage": str(workspace),
               "rollback_from": ",".join(request.get("rollback_from") or [])}
+    rollback_source = request.get("rollback_source")
+    if rollback_source:
+        source_path = workspace / "rollback-source.json"
+        source_path.write_text(json.dumps(rollback_source, ensure_ascii=False, indent=1) + "\n",
+                               encoding="utf-8")
+        values["rollback_source_path"] = str(source_path)
 
     state_path = Path(state_path or workspace / "build-state.json")
     if state_path.is_file():

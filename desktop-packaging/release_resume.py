@@ -228,8 +228,11 @@ def resume(config_path, mode, task, fixture_path=None):
                 if needed:
                     return wait("authorization", "站主 / CTO", missing=needed, candidate=signature)
                 job = slot(files.resolve(), "build-request.json")
-                atomic(job, {**plan, "source_repo": repo, "accepted_task": str(intent), "snapshot_evidence": proof,
-                             "output_dir": str(inbox)})
+                handoff = {**plan, "source_repo": repo, "accepted_task": str(intent), "snapshot_evidence": proof,
+                           "output_dir": str(inbox)}
+                if plan.get("rollback_source"):
+                    handoff["rollback_source"] = plan["rollback_source"]
+                atomic(job, handoff)
                 state["candidate"] = signature
                 record("build_handoff", candidate=signature, handoff=str(job))
                 build_receipt = slot(inbox, "build.signed.json")

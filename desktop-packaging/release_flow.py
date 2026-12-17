@@ -387,9 +387,25 @@ def prepare(batch, config, forge, origin, update_key):
         release_version = config["initial_version"]
     release = release_version
     version(release)
+    rollback_from = sorted({v for v in (old["version"] if old else None, visible_version) if v}, key=version)
+    if not rollback_from and config.get("migration_rollback_base"):
+        source = config["migration_rollback_base"]
+        require(isinstance(source, dict) and release in source,
+                "迁移首发没有绑定当前版本的已验签回退来源")
+        source = source[release]
+        require(isinstance(source, dict)
+                and source.get("repo") == "PigeonAI-Yang/yangmao-workbench"
+                and source.get("tag") == f"v{source.get('version')}"
+                and source.get("version") == "0.1.5"
+                and digest(source.get("manifest_sha256", ""))
+                and digest(source.get("setup_sha256", ""))
+                and type(source.get("setup_size")) is int and source["setup_size"] > 0,
+                "迁移回退来源形状无效")
+        rollback_from = [source["version"]]
     return {"status": "candidate", "batch": batch["batch"], "version": release, "published": False, "merged": True,
             "previous": old["version"] if old else None, "snapshot": batch["snapshot"], "requests": covered,
-            "rollback_from": sorted({v for v in (old["version"] if old else None, visible_version) if v}, key=version),
+            "rollback_from": rollback_from,
+            "rollback_source": (config["migration_rollback_base"][release] if not old and not visible_version else None),
             "intent_sha256": fingerprint,
             "notes": notes_for(release, sorted(batch["requests"], key=lambda r: r["id"])),
             "missing_authorizations": approvals(batch, "package", "publish")}, index_token
