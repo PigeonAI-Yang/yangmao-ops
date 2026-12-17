@@ -695,7 +695,7 @@ fn staged_manifest_accepts_offline_envelope_without_network() {
     let fixtures: Value = serde_json::from_str(MANIFESTS).unwrap();
     let public = STANDARD.decode(fixtures["public_key"].as_str().unwrap()).unwrap();
     let offline = Source {
-        manifest: Address::parse("https://updates.invalid/latest.json").unwrap(),
+        manifest: Address::parse("https://github.com/PigeonAI-Yang/yangmao-ops/releases/latest/download/latest.json").unwrap(),
         key: public.clone(),
         get: |_, _| bail!("network must not be used by offline apply"),
     };
@@ -715,7 +715,8 @@ fn staged_manifest_accepts_offline_envelope_without_network() {
         };
         assert!(
             err.to_string().contains("发行清单签名无效")
-                || err.to_string().contains("HTTPS 发行源"),
+                || err.to_string().contains("HTTPS 发行源")
+                || err.to_string().contains("GitHub Release"),
             "{label} must be rejected: {err}"
         );
     }

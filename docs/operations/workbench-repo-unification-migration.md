@@ -34,7 +34,7 @@
 
 新服务与桌面壳的更新地址校验同时接受 `PigeonAI-Yang/yangmao-ops` 与 `PigeonAI-Yang/yangmao-workbench` 两个 GitHub Releases 路径，只限 `github.com`、443、精确 `latest.json` 与 `YangmaoWorkbench-Setup-x64.exe` 版本资产形状，CDN 重定向仍限定已签发路径和 `release-assets.githubusercontent.com`。这样新代码能读取旧仓已签清单，旧签名资产无需改写。新发行统一写 `yangmao-ops`。
 
-存量安装版只需在安装目录把未签名的 `update.json` 中 `manifest_url` 改成新仓地址；`bundle.json`、签名公钥、`active-version`、数据库、Reader 数据与旧签名资产保持原样。旧仓下线前必须先完成这一步，否则旧客户端不会自行发现新地址。实施脚本、宿主配置、岗位技能和自动化切换由站长另行统筹；本次不改现网、发布系统或删除旧仓。
+存量安装版不能只改 `update.json`：v0.1.4/v0.1.5 旧宿主会把新仓地址判成异源并继续先访问清单。离线迁移必须由用户明确选定已签名的 0.3.0 本地包和签名清单，先用固定公钥验签并核对包字节、产品版本和私有仓库资产；再运行该已验签 Setup 安装独立版本目录，由新版宿主读取现有 `active-version`、执行 Reader 校验、保存回退对并原子激活。原数据库、Reader 数据、`active-version` 合同和旧签名资产保持原样。`desktop-packaging/migrate-offline.ps1` 的 `-Stage` 只校验和暂存；`-RunSetup` 才运行用户选定的已验签 Setup 并交给新版宿主激活，绝不调用旧宿主。实施脚本、宿主配置、岗位技能和自动化切换由站长另行统筹；本次不改现网、发布系统或删除旧仓。
 
 ## 定向验证
 
@@ -64,6 +64,6 @@
 
 核对 v0.1.5 旧码后确认：旧版 `Address::parse` 接受任意 HTTPS 主机，但 `public_manifest()`、`public_asset()` 与 CDN 重定向判断写死 `/PigeonAI-Yang/yangmao-workbench/releases/`。因此老程序只把 `update.json` 改成新仓地址会失败：清单源不再被认定为公开源，签名清单中的新仓 `setup_url` 也不会通过同源/资产校验；同时 `PigeonAI-Yang/yangmao-ops` 当前 latest 是 `v0.1.0` 且无资产，不能靠匿名下载。候选中的双路径只让新程序兼容旧地址，不能证明老程序可迁移。
 
-安全迁移路线只有两条：一是等在私有仓正式发布一个由同一更新公钥签名、版本高于老客户端且 `setup_url` 指向 `PigeonAI-Yang/yangmao-ops` 的版本，再改未签名的 `update.json`；二是离线用备份中已验签的 v0.1.5 安装包就地重装。备份 v0.1.5 Setup 的 SHA-256 与签名清单一致，Authenticode 状态 Valid，签名者 `CN=Yangmao Workbench Local Pilot Code Signing`，有效期至 2027-03-07。离线迁移只运行本地已签 Setup，不向客户端复制凭据。
+正式路线是在私有仓发布高于旧客户端、由同一更新公钥签名且 `setup_url` 指向 `PigeonAI-Yang/yangmao-ops` 的版本，然后由新版宿主完成更新。旧宿主不能靠改 `update.json` 迁移：它在检查本地暂存包前会先联网旧仓。离线路线使用用户明确选定的新版已签 Setup 与签名清单，脚本只做验签、字节核对、暂存和独立安装，再由新版宿主沿用同一数据合同、Reader 校验、回退对和原子激活；失败时不改 `active-version`。备份 v0.1.5 Setup 的 SHA-256 与旧签名清单一致，Authenticode 状态 Valid，签名者 `CN=Yangmao Workbench Local Pilot Code Signing`，有效期至 2027-03-07；它是回退来源，不能冒充 ops 新版本。离线迁移只运行本地已签 Setup，不向客户端复制凭据。
 
 此前 Host mutex 改名 `Global\yangmao-ops-host-` 已撤销，恢复为 `Global\yangmao-workbench-host-`；它与原计划任务的单实例语义一致，避免新旧同名配置切换时被当作两个实例。远端复核发现原 bundle 只对应本机 stale refs：旧仓远端有 15 heads、5 tags，其中 10 个 heads 未入旧 bundle，远端 main 已是 `cb4ef2a`。已补拉缺失对象并重做 `git/yangmao-workbench-full.bundle.v2`，20/20 refs 与 GitHub 当前远端一致，镜像还原差异 0。
