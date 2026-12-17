@@ -34,7 +34,7 @@ def rollback_source(args, prev):
     """Read the explicit, signed migration source bound by the sealed candidate."""
     raw = getattr(args, "rollback_source", None)
     if not raw:
-        return {"repo": REPO, "tag": f"v{prev}"}
+        return None
     source = json.loads(Path(raw).read_text(encoding="utf-8"))
     require(isinstance(source, dict) and source.get("version") == prev,
             "回退彩排来源版本与请求不符")
@@ -44,6 +44,9 @@ def rollback_source(args, prev):
             "迁移回退来源版本号无效")
     require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", source.get("tag", "")),
             "迁移回退来源 tag 无效")
+    for name in ("manifest_file", "setup_file"):
+        path = Path(source.get(name, ""))
+        require(path.is_file(), f"迁移回退来源缺少受控离线文件:{name}")
     return source
 
 
@@ -118,7 +121,20 @@ def fetch(opener, url, limit=None, repo=REPO):
 
 def verified_manifest(opener, verify_key, tag, source):
     """Read the version's signed latest.json through the tag's own download URL."""
-    base = f"https://github.com/{source['repo']}/releases/"
+    if source:
+        raw = Path(source["manifest_file"]).read_bytes()
+        require(len(raw) <= MAX_MANIFEST, f"{tag}: offline signed manifest too large")
+        doc = opened(verify_key, raw, MAX_MANIFEST)
+        require(doc["version"] == tag.lstrip("v") and doc["platform"] == "windows-x64"
+                and doc["schema_version"] == 1, f"{tag}: signed manifest identity mismatch")
+        base = f"https://github.com/{source['repo']}/releases/"
+        require(doc["setup_url"] == base + f"download/{tag}/{SETUP_ASSET}",
+                f"{tag}: signed manifest setup_url mismatch")
+        require(sha(raw) == source["manifest_sha256"] and doc["sha256"] == source["setup_sha256"]
+                and doc["size"] == source["setup_size"],
+                f"{tag}: signed migration source does not match the bound source record")
+        return doc, raw
+    base = f"https://github.com/{REPO}/releases/"
     url = base + f"download/{tag}/latest.json"
     raw = fetch(opener, url, MAX_MANIFEST)
     doc = opened(verify_key, raw, MAX_MANIFEST)
@@ -126,9 +142,6 @@ def verified_manifest(opener, verify_key, tag, source):
             and doc["schema_version"] == 1, f"{tag}: signed manifest identity mismatch")
     require(doc["setup_url"] == base + f"download/{tag}/{SETUP_ASSET}",
             f"{tag}: signed manifest setup_url mismatch")
-    require(sha(raw) == source["manifest_sha256"] and doc["sha256"] == source["setup_sha256"]
-            and doc["size"] == source["setup_size"],
-            f"{tag}: signed migration source does not match the bound source record")
     return doc, raw
 
 
@@ -160,14 +173,14 @@ def prepare_reader_source(stage, workdir):
 
 
 def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, snapshot, source):
-    tag = source["tag"]
+    tag = source["tag"] if source else f"v{prev}"
     doc, manifest_raw = verified_manifest(opener, verify_key, tag, source)
-    base = f"https://github.com/{source['repo']}/releases/"
+    base = f"https://github.com/{source['repo'] if source else REPO}/releases/"
     setup_url = base + f"download/{tag}/{SETUP_ASSET}"
     with tempfile.TemporaryDirectory(prefix=f"rollback-rehearsal-{prev}-") as tmpname:
         tmp = Path(tmpname)
         setup = tmp / "setup.exe"
-        raw = fetch(opener, setup_url)
+        raw = Path(source["setup_file"]).read_bytes() if source else fetch(opener, setup_url)
         setup.write_bytes(raw)
         size_ok = len(raw) == doc["size"]
         digest = hashlib.sha256(raw).hexdigest()
@@ -222,7 +235,8 @@ def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, sn
             "new_host_sha256": result["new_host"]["sha256"],
             "old_host_size": host.stat().st_size,
             "old_host_source": {
-                "kind": "github-release-asset", "repo": source["repo"], "tag": tag, "setup_url": setup_url,
+                "kind": "migration-offline-source" if source else "github-release-asset",
+                "repo": source["repo"] if source else REPO, "tag": tag, "setup_url": setup_url,
                 "setup_sha256": doc["sha256"], "setup_size": doc["size"],
                 "manifest_sha256": sha(manifest_raw),
                 "setup_bytes_verified_against_signed_manifest": True,
