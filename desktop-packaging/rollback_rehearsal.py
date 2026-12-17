@@ -30,6 +30,23 @@ HOST_MEMBER = "workbench\\yangmao-ops.exe"
 HARNESS_LIMIT = 64 * 1024
 
 
+def rollback_source(args, prev):
+    """Read the explicit, signed migration source bound by the sealed candidate."""
+    raw = getattr(args, "rollback_source", None)
+    if not raw:
+        return {"repo": REPO, "tag": f"v{prev}"}
+    source = json.loads(Path(raw).read_text(encoding="utf-8"))
+    require(isinstance(source, dict) and source.get("version") == prev,
+            "回退彩排来源版本与请求不符")
+    require(source.get("repo") == "PigeonAI-Yang/yangmao-workbench",
+            "迁移回退来源必须显式绑定旧仓")
+    require(re.fullmatch(r"(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}", source.get("version", "")),
+            "迁移回退来源版本号无效")
+    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", source.get("tag", "")),
+            "迁移回退来源 tag 无效")
+    return source
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -99,15 +116,19 @@ def fetch(opener, url, limit=None, repo=REPO):
         return data
 
 
-def verified_manifest(opener, verify_key, tag):
+def verified_manifest(opener, verify_key, tag, source):
     """Read the version's signed latest.json through the tag's own download URL."""
-    url = BASE + f"download/{tag}/latest.json"
+    base = f"https://github.com/{source['repo']}/releases/"
+    url = base + f"download/{tag}/latest.json"
     raw = fetch(opener, url, MAX_MANIFEST)
     doc = opened(verify_key, raw, MAX_MANIFEST)
     require(doc["version"] == tag.lstrip("v") and doc["platform"] == "windows-x64"
             and doc["schema_version"] == 1, f"{tag}: signed manifest identity mismatch")
-    require(doc["setup_url"] == BASE + f"download/{tag}/{SETUP_ASSET}",
+    require(doc["setup_url"] == base + f"download/{tag}/{SETUP_ASSET}",
             f"{tag}: signed manifest setup_url mismatch")
+    require(sha(raw) == source["manifest_sha256"] and doc["sha256"] == source["setup_sha256"]
+            and doc["size"] == source["setup_size"],
+            f"{tag}: signed migration source does not match the bound source record")
     return doc, raw
 
 
@@ -138,10 +159,11 @@ def prepare_reader_source(stage, workdir):
     return src_root
 
 
-def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, snapshot):
-    tag = f"v{prev}"
-    doc, manifest_raw = verified_manifest(opener, verify_key, tag)
-    setup_url = BASE + f"download/{tag}/{SETUP_ASSET}"
+def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, snapshot, source):
+    tag = source["tag"]
+    doc, manifest_raw = verified_manifest(opener, verify_key, tag, source)
+    base = f"https://github.com/{source['repo']}/releases/"
+    setup_url = base + f"download/{tag}/{SETUP_ASSET}"
     with tempfile.TemporaryDirectory(prefix=f"rollback-rehearsal-{prev}-") as tmpname:
         tmp = Path(tmpname)
         setup = tmp / "setup.exe"
@@ -200,7 +222,7 @@ def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, sn
             "new_host_sha256": result["new_host"]["sha256"],
             "old_host_size": host.stat().st_size,
             "old_host_source": {
-                "kind": "github-release-asset", "tag": tag, "setup_url": setup_url,
+                "kind": "github-release-asset", "repo": source["repo"], "tag": tag, "setup_url": setup_url,
                 "setup_sha256": doc["sha256"], "setup_size": doc["size"],
                 "manifest_sha256": sha(manifest_raw),
                 "setup_bytes_verified_against_signed_manifest": True,
@@ -224,6 +246,8 @@ def main():
     parser.add_argument("--snapshot", required=True, help="this release's acceptance snapshot SHA")
     parser.add_argument("--out", type=Path, required=True, help="evidence output directory")
     parser.add_argument("--seven-zip", default=None, help="7z.exe path, default well-known location/PATH")
+    parser.add_argument("--rollback-source", type=Path, default=None,
+                        help="sealed cross-repository migration source record")
     args = parser.parse_args()
 
     versions = [v.strip() for v in args.versions.split(",") if v.strip()]
@@ -240,8 +264,8 @@ def main():
                 break
     require(seven_zip, "7-Zip not found - NSIS unpacking depends on it; register it as a build input")
 
-    key_path = Path(args.stage) / "src" / "packaging" / "update-public-key.txt"
-    require(key_path.is_file(), "snapshot missing packaging/update-public-key.txt")
+    key_path = Path(args.stage) / "src" / "desktop-packaging" / "update-public-key.txt"
+    require(key_path.is_file(), "snapshot missing desktop-packaging/update-public-key.txt")
     verify_key = public(key_path.read_text(encoding="utf-8").strip())
 
     proxy = {}
@@ -254,8 +278,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     outcomes = []
     for prev in versions:
+        source = rollback_source(args, prev)
         outcomes.append(rehearse(prev, args.stage, args.out, verify_key, opener, seven_zip,
-                                 sys.executable, args.snapshot))
+                                 sys.executable, args.snapshot, source))
     print(json.dumps({"status": "rehearsed", "cases": outcomes}, ensure_ascii=False, indent=1))
 
 
