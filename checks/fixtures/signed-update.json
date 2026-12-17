@@ -1,15 +1,35 @@
 {
-  "public_key": "sPCv4qp/qIaF+OrezhyeIcRYWbQe5t3jEryNHNpYPLjyiB2cMIFp8h/Nm/14LUdbFXFm2rGNGIAWDH2dfpeq7Q==",
+  "public_key": "PteijsZI7c5dW34lL2sqr7tEg1EUoks8qo9xD2SZO8JXEaNM3JIpCAtjnwmXf+t8qR7M4WSb/qithccrIGrefg==",
   "newer": {
     "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjEwLjAiLCJzZXR1cF91cmwiOiJodHRwczovL3VwZGF0ZXMuZXhhbXBsZS50ZXN0L3dpbmRvd3MvV29ya2JlbmNoLTEuMTAuMC5leGUiLCJzaXplIjozOCwic2hhMjU2IjoiNTQ2YzJjZGU1NGNjMzAzZDA2NTc4ZmFmMjYzNGE2ZGFjNjM5ODdiZDJmZWYxMDBkNTFjNjI1ZTVmYmM3MTAyYSIsIm5vdGVzIjoiIn0=",
-    "signature_base64": "LC/Pq/MaqUUQMbkky7tz2y0Z8fLXogeDSLVVoCsJZ/GocPJ0Xao7uq2n/IluxusjO6Sl+q3KMEIZa08z8A1zjQ=="
+    "signature_base64": "5kyRNDNPBDWq3vo17O4LHXpLZDazWEOXf91/Z2Tsqg58aw+5tZP7ObaO41H411+YKfXt73g1Lq3dFtrUCjrJBA=="
+  },
+  "github_bad_signature": {
+    "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjEwLjAiLCJzZXR1cF91cmwiOiJodHRwczovL2dpdGh1Yi5jb20vUGlnZW9uQUktWWFuZy95YW5nbWFvLW9wcy9yZWxlYXNlcy9kb3dubG9hZC92MS4xMC4wL1lhbmdtYW9Xb3JrYmVuY2gtU2V0dXAteDY0LmV4ZSIsInNpemUiOjM4LCJzaGEyNTYiOiI1NDZjMmNkZTU0Y2MzMDNkMDY1NzhmYWYyNjM0YTZkYWM2Mzk4N2JkMmZlZjEwMGQ1MWM2MjVlNWZiYzcxMDJhIiwibm90ZXMiOiIifQ==",
+    "signature_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+  },
+  "github_wrong_version": {
+    "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjEwLjEiLCJzZXR1cF91cmwiOiJodHRwczovL2dpdGh1Yi5jb20vUGlnZW9uQUktWWFuZy95YW5nbWFvLW9wcy9yZWxlYXNlcy9kb3dubG9hZC92MS4xMC4wL1lhbmdtYW9Xb3JrYmVuY2gtU2V0dXAteDY0LmV4ZSIsInNpemUiOjM4LCJzaGEyNTYiOiI1NDZjMmNkZTU0Y2MzMDNkMDY1NzhmYWYyNjM0YTZkYWM2Mzk4N2JkMmZlZjEwMGQ1MWM2MjVlNWZiYzcxMDJhIiwibm90ZXMiOiIifQ==",
+    "signature_base64": "r5OBKvKzhnmORIsIFgcxvcBaDULqbYpevWL6cEyOQqntTJtXpxi28De7n9V7RAauZyNmxc5iDbn/8yHUmicmZA=="
+  },
+  "github_wrong_repo": {
+    "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjEwLjAiLCJzZXR1cF91cmwiOiJodHRwczovL2dpdGh1Yi5jb20vUGlnZW9uQUktWWFuZy91bmtub3duLXJlcG8vcmVsZWFzZXMvZG93bmxvYWQvdjEuMTAuMC9ZYW5nbWFvV29ya2JlbmNoLVNldHVwLXg2NC5leGUiLCJzaXplIjozOCwic2hhMjU2IjoiNTQ2YzJjZGU1NGNjMzAzZDA2NTc4ZmFmMjYzNGE2ZGFjNjM5ODdiZDJmZWYxMDBkNTFjNjI1ZTVmYmM3MTAyYSIsIm5vdGVzIjoiIn0=",
+    "signature_base64": "wab0pS0Qa0JrmLODkR3QnxMuqCUm4JOFPvvlSlDJe/aYMv71ZpKZ8HFtSvvcvOk7F+sHiiWrKGlSA/OQaxoGhA=="
+  },
+  "github_wrong_asset": {
+    "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjEwLjAiLCJzZXR1cF91cmwiOiJodHRwczovL2dpdGh1Yi5jb20vUGlnZW9uQUktWWFuZy95YW5nbWFvLW9wcy9yZWxlYXNlcy9kb3dubG9hZC92MS4xMC4wL1dyb25nLmV4ZSIsInNpemUiOjM4LCJzaGEyNTYiOiI1NDZjMmNkZTU0Y2MzMDNkMDY1NzhmYWYyNjM0YTZkYWM2Mzk4N2JkMmZlZjEwMGQ1MWM2MjVlNWZiYzcxMDJhIiwibm90ZXMiOiIifQ==",
+    "signature_base64": "Q7MydzsLZdMYJyZ2eUaN0vLeQ96kWpCIoqMofk7TY2MTTsStMZ1dNC9cBVsIaqnsP592eJeD+Nu5dsqzw4ORDw=="
   },
   "same": {
     "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjkuOSIsInNldHVwX3VybCI6Imh0dHBzOi8vdXBkYXRlcy5leGFtcGxlLnRlc3Qvd2luZG93cy9Xb3JrYmVuY2gtMS4xMC4wLmV4ZSIsInNpemUiOjM4LCJzaGEyNTYiOiI1NDZjMmNkZTU0Y2MzMDNkMDY1NzhmYWYyNjM0YTZkYWM2Mzk4N2JkMmZlZjEwMGQ1MWM2MjVlNWZiYzcxMDJhIiwibm90ZXMiOiIifQ==",
-    "signature_base64": "se/vwoRDD17DLqqIuY5hm3lafhRRSl/BqSgbvaJU1AT1/EV+1RlbetgraTY4zKxl/i8oN1eDCSqUhu1iaYRd9g=="
+    "signature_base64": "L006vs7qs0Cld1Bd0JeICCMx+MJmu01IHvxFc8/mfbGxXSwkvO9nJaGGmh5/Af79c3Tu4JjsY+iiLzWwjmDnFw=="
   },
   "older": {
     "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjAuMCIsInNldHVwX3VybCI6Imh0dHBzOi8vdXBkYXRlcy5leGFtcGxlLnRlc3Qvd2luZG93cy9Xb3JrYmVuY2gtMS4xMC4wLmV4ZSIsInNpemUiOjM4LCJzaGEyNTYiOiI1NDZjMmNkZTU0Y2MzMDNkMDY1NzhmYWYyNjM0YTZkYWM2Mzk4N2JkMmZlZjEwMGQ1MWM2MjVlNWZiYzcxMDJhIiwibm90ZXMiOiIifQ==",
-    "signature_base64": "q3nQFjJNfgM7cFXKKPXVhY2pyAlsn2HgecNQpAus9RcK5r9/mtaQSotyIvToXxBU6ai3kTft7Q4dPtIvbQ47+g=="
+    "signature_base64": "F3NyKqODH8iRrvuEARxX30I2eTQBDithPLbnxUDcwPam0Nepou/Xe8I/Wcqo9vMTu+nX2ESGC7e6rj25g66z9A=="
+  },
+  "github": {
+    "payload_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MSwicGxhdGZvcm0iOiJ3aW5kb3dzLXg2NCIsInZlcnNpb24iOiIxLjEwLjAiLCJzZXR1cF91cmwiOiJodHRwczovL2dpdGh1Yi5jb20vUGlnZW9uQUktWWFuZy95YW5nbWFvLW9wcy9yZWxlYXNlcy9kb3dubG9hZC92MS4xMC4wL1lhbmdtYW9Xb3JrYmVuY2gtU2V0dXAteDY0LmV4ZSIsInNpemUiOjM4LCJzaGEyNTYiOiI1NDZjMmNkZTU0Y2MzMDNkMDY1NzhmYWYyNjM0YTZkYWM2Mzk4N2JkMmZlZjEwMGQ1MWM2MjVlNWZiYzcxMDJhIiwibm90ZXMiOiIifQ==",
+    "signature_base64": "STBqImBON2VtrOP4aHXPDNs0XiWrqMt+iUK0EGUGpF9x/FO0bkLIM+4HqQRSvn7Q0ttDf65sVEZz+Y0PTdAoUQ=="
   }
 }
