@@ -1,3 +1,4 @@
+import { compareBlocks } from "./article-blocks.mjs";
 // B-014 修复：封面核验只吃服务端证据，不吃前端编辑器态。
 //
 // 事故机制（2026-12-14 外挂大合集）：装版 verify 报 cover_ok=true，发布后文章
@@ -121,17 +122,7 @@ export async function probeServerReadback({
         try { texts = await execFn(probeTabId, "texts"); } catch { texts = null; }
         if (texts) lastTexts = texts;
         if (texts && expect && expect.texts && expect.texts.length) {
-          const actual = texts.map(b => (b.text || "").replace(/​/g, "").trim()).filter(Boolean);
-          const missing = [], mismatched = [];
-          for (const exp of expect.texts) {
-            const probe = exp.slice(0, 20);
-            const hit = actual.find(x => x.includes(probe) || probe.includes(x.slice(0, 20)));
-            if (!hit) {
-              const hit2 = actual.find(x => x.includes(exp.slice(0, 10)));
-              if (!hit2) missing.push(exp.slice(0, 40));
-              else if (!hit2.includes(exp.slice(0, 20))) mismatched.push({ exp: exp.slice(0, 40), got: hit2.slice(0, 40) });
-            }
-          }
+          const { missing, mismatched } = compareBlocks(expect.texts, texts);
           missingCount = missing.length;
           mismatchedCount = mismatched.length;
           lastMissing = missing;
