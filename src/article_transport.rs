@@ -1266,6 +1266,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let Some(version)=version.filter(|_|v["engine"]=="chrome" && v["capability"]==CAPABILITY)else{
                 return Err(invalid(StatusCode::CONFLICT,"请使用支持长文通道的 Chrome 工作台扩展"));
             };
+            crate::browser_routing::require_selected(&tx,LANE,&v["browser"]).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))?;
             tx.execute("INSERT INTO article_transport_driver VALUES(1,?1,?2) ON CONFLICT(id)
                 DO UPDATE SET version=excluded.version,last_seen_at=excluded.last_seen_at",
                 params![version,at]).map_err(sql)?;

@@ -572,6 +572,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             }
         },
         "claim" => {
+            crate::browser_routing::require_selected(&tx,"x-metrics",&v["browser"]).map_err(|e|no(&e.to_string()))?;
             let id = v["id"].as_i64().ok_or_else(|| no("缺编号"))?;
             if !crate::task_admin::dispatch_enabled(&tx, "x-post-metrics").map_err(|e| anyhow::Error::from(e))? {
                 return Err(no("X 帖子指标回采车道已暂停,不能领取"));

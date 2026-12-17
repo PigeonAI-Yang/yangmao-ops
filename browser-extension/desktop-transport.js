@@ -47,7 +47,8 @@
         if (!job || job.id !== req.id || typeof job.target !== "string") return;
         let tabId = null, error = null;
         try {
-          const tab = await chrome.tabs.create({ url: job.target });
+          const win = await globalThis.YangmaoDesktopIdentity.workWindow();
+          const tab = await chrome.tabs.create({ windowId:win.id, url: job.target });
           tabId = tab && Number.isSafeInteger(tab.id) ? tab.id : null;
         } catch (e) {
           error = String((e && e.message) || e).slice(0, 180);

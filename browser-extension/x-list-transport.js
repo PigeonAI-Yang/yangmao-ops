@@ -143,7 +143,12 @@
         // 窗口纪律失效属升级事项，不带着错误几何跑采集。
         const rb = await chrome.windows.get(win.id);
         if (!rb || rb.state !== "normal" || Math.abs((rb.left??0)-geo.left) > 96 || Math.abs((rb.top??0)-geo.top) > 96) {
-          try { await chrome.windows.remove(win.id); } catch {}
+          try {
+            const id=win.tabs?.[0]?.id;
+            const current=Number.isSafeInteger(id) && await chrome.tabs.get(id);
+            if(current && current.windowId===win.id && current.url===waitingPage &&
+               !current.pinned && !current.incognito && !current.pendingUrl) await chrome.tabs.remove(id);
+          } catch {}
           throw new Error("list_intake_window_geometry_rejected");
         }
         windowId = win.id;
@@ -424,7 +429,7 @@
         }
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token,{action:"claim",id,reader_recovery:"owned-preproof-v1"},family);
+        const claimed = await call(token,{action:"claim",id,browser:await globalThis.YangmaoDesktopIdentity.caller(engine()),reader_recovery:"owned-preproof-v1"},family);
         if (claimed.job?.id===id) claimed.job.endpointHint=family;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           await run(token,claimed.job);

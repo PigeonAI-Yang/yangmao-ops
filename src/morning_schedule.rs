@@ -578,9 +578,13 @@ mod positive_tests {
             axum::extract::State(app.clone()), host(true, Some("wrong-token")),
             axum::Json(json!({"action":"claim","id":job_id}))).await;
         assert!(wrong.is_err(), "错误令牌不得领取正式单");
+        let other = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired.clone(),
+            axum::Json(json!({"action":"claim","id":job_id,"browser":{"engine":"chrome","instance_id":"another","profile_id":"ym-managed-primary"}}))).await;
+        assert!(other.is_err());
         let claimed = crate::morning_round::x_lists::intake_apply(
             axum::extract::State(app.clone()), paired.clone(),
-            axum::Json(json!({"action":"claim","id":job_id}))).await.unwrap();
+            axum::Json(json!({"action":"claim","id":job_id,"browser":{"engine":"chrome","instance_id":"inst-item377-1","profile_id":"ym-managed-primary"}}))).await.unwrap();
         assert_eq!(claimed["job"]["browser"]["engine"], "chrome");
         assert_eq!(claimed["job"]["browser"]["instance_id"], "inst-item377-1");
         assert_eq!(claimed["job"]["browser"]["profile_id"], "ym-managed-primary");
@@ -701,6 +705,8 @@ mod positive_tests {
             c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
             c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
             c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
+            c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+                VALUES('test',?1,'1','test','managed-chrome','chrome','managed-chrome-profile',?1,?1,1)", [&at]).unwrap();
             c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'item377-token',?1)", [&at]).unwrap();
             c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_list_intake',1,'',NULL,1,?1)", [&at]).unwrap();
         }
@@ -735,7 +741,7 @@ mod positive_tests {
         let paired = host(true, Some("item377-token"));
         let next = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), paired.clone(), axum::Json(json!({"action":"next"}))).await.unwrap();
         assert!(next["job"]["id"].as_i64().is_some());
-        let claim = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), paired.clone(), axum::Json(json!({"action":"claim","id":next["job"]["id"]}))).await.unwrap();
+        let claim = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), paired.clone(), axum::Json(json!({"action":"claim","id":next["job"]["id"],"browser":{"engine":"chrome","instance_id":"managed-chrome","profile_id":"managed-chrome-profile"}}))).await.unwrap();
         let job = &claim["job"];
         assert_eq!(job["browser"]["engine"], "chrome");
         assert_eq!(job["browser"]["instance_id"], "managed-chrome");
