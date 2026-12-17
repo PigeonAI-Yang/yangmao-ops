@@ -74,36 +74,27 @@ UPDATE_PUBKEY = (PACKAGING / 'update-public-key.txt').read_text(encoding='utf-8'
 KINDS = {'fix', 'feature', 'breaking', 'internal'}
 AUTH_ACTIONS = ['merge', 'package', 'publish', 'github_release', 'push_release_docs', 'merge_release_docs']
 
-# Authorized legacy shapes. Each entry pins the PR, accepted head, merge commit,
-# and exact merge-tree/head-tree values. These records only relax phase_register's
-# historical shape test; repo, base, head, merge identity, snapshot, coverage,
-# release_flow checks, and signing remain unchanged.
-LEGACY_MERGE_SHAPES = {
-    20: {"head": "0cad29a1b1373343d20f295933f05f22807afd3a",
-         "merge": "6489b0fd38326de4e9e04f70ce34e51003b4319c",
-         "parents": ["d211b9f58361d4331c049151a163781ec1840e7b"], "same_tree": True},
-    22: {"head": "2ec012847ef666955c96bdb9c81a65e9cbcc0630",
-         "merge": "d4163e068a5dbf5c598baaa0a8a82dee3686bf07",
-         "parents": ["6489b0fd38326de4e9e04f70ce34e51003b4319c",
-                     "2ec012847ef666955c96bdb9c81a65e9cbcc0630"], "same_tree": True},
-    23: {"head": "f6805b1d4c8cf4faf1d2a318e911fc18c582a20f",
-         "merge": "df388d29a74b2f19f6ad47a88efc15b7be479a83",
-         "parents": ["d4163e068a5dbf5c598baaa0a8a82dee3686bf07",
-                     "f6805b1d4c8cf4faf1d2a318e911fc18c582a20f"], "same_tree": False},
+LEGACY_FIRST_RELEASE = {
+    "repo": "PigeonAI-Yang/yangmao-ops",
+    "pr": 20,
+    "base": "main",
+    "head": "0cad29a1b1373343d20f295933f05f22807afd3a",
+    "merge": "6489b0fd38326de4e9e04f70ce34e51003b4319c",
+    "parents": ["d211b9f58361d4331c049151a163781ec1840e7b"],
+    "head_tree": "1e849e91c4eec90473c6dac2b0b9fe8bee964e06",
+    "merge_tree": "1e849e91c4eec90473c6dac2b0b9fe8bee964e06",
 }
 
 
-def legacy_merge_shape(pr, info, parents, tree_same):
-    """Return a pinned legacy-shape receipt, or None for the normal gates."""
-    expected = LEGACY_MERGE_SHAPES.get(pr)
-    if not expected:
-        return None
-    if (info.get("base") == "main" and info.get("head") == expected["head"]
-            and info.get("merged") == expected["merge"]
-            and parents == expected["parents"] and tree_same == expected["same_tree"]):
-        return f"已核验历史合并形状 PR#{pr} {expected['merge'][:12]}（仅放宽旧形状判定，快照/树/签名仍全量核验）"
+def legacy_first_release(repo_name, pr, info, parents, head_tree, merge_tree):
+    """Pin the sole historical first-release merge exception for PR #20."""
+    e = LEGACY_FIRST_RELEASE
+    if (repo_name.lower() == e["repo"].lower() and pr == e["pr"]
+            and info.get("base") == e["base"] and info.get("head") == e["head"]
+            and info.get("merged") == e["merge"] and parents == e["parents"]
+            and head_tree == e["head_tree"] and merge_tree == e["merge_tree"]):
+        return e
     return None
-
 
 def log(msg):
     stamp = datetime.datetime.now().strftime('%H:%M:%S')
@@ -215,36 +206,33 @@ def phase_register(spec, ck):
         merge_commit = info['merged']
         merge_obj = forge.api(f"git/commits/{merge_commit}")
         parents = [p['sha'] for p in merge_obj['parents']]
-        tree_same = forge.tree(merge_commit) == forge.tree(info['head'])
-        legacy = legacy_merge_shape(row['pr'], info, parents, tree_same)
+        head_tree = forge.tree(info['head'])
+        merge_tree = forge.tree(merge_commit)
+        tree_same = merge_tree == head_tree
+        legacy = legacy_first_release(repo, row['pr'], info, parents, head_tree, merge_tree)
         if multi:
-            if not legacy and (len(parents) != 2 or parents[1] != info['head']):
-                return fail(f"PR #{row['pr']} merge commit 父形状不符（{parents}）："
-                            '合入内容不全是验收 head，当前机器验收标准不适用，如实拒绝')
-            log(f"PR #{row['pr']} 机器验收：merge 父形状钉死 head {info['head'][:12]}（多 PR 通道）")
             if legacy:
-                log(f"PR #{row['pr']} 采用已核验历史合并形状：{legacy}")
-                acceptance = (f"机器验收 auto-release-v2 历史合并形状通道：PR#{row['pr']} merge commit "
-                              f"{merge_commit} 已逐字绑定旧 head、merge、父节点和树身份；"
+                log(f"PR #{row['pr']} 采用已核验首发历史例外：{legacy['merge'][:12]}")
+                acceptance = (f"机器验收 auto-release-v2 首发历史例外：PR#{row['pr']} merge commit "
+                              f"{merge_commit} 已逐字绑定仓库、分支、head、merge、父节点和双方树身份；"
                               '内核 coverage first-parent 逐提交对账兜底；非人工审批')
             else:
+                if len(parents) != 2 or parents[1] != info['head']:
+                    return fail(f"PR #{row['pr']} merge commit 父形状不符（{parents}）："
+                                '合入内容不全是验收 head，当前机器验收标准不适用，如实拒绝')
+                log(f"PR #{row['pr']} 机器验收：merge 父形状钉死 head {info['head'][:12]}（多 PR 通道）")
                 acceptance = (f"机器验收 auto-release-v2 多 PR 通道：PR#{row['pr']} merge commit "
                               f"{merge_commit} 父形状 [链位, 验收 head]（合入内容被钉死为验收提交），"
                               '内核 coverage first-parent 逐提交对账兜底；非人工审批')
         else:
-            if not legacy and not tree_same:
+            flow.require(not legacy, "首发历史例外只允许用于多 PR 对账通道")
+            if not tree_same:
                 return fail(f"PR #{row['pr']} merge tree != head tree（合入后快照与验收提交字节不一致），"
                             '当前机器验收标准不适用，如实拒绝；需要独立快照验收（暂无机器标准）')
             log(f"PR #{row['pr']} 机器验收：merge tree == head tree（字节级快照证据成立）")
-            if legacy:
-                log(f"PR #{row['pr']} 采用已核验历史合并形状：{legacy}")
-                acceptance = (f"机器验收 auto-release-v2 历史合并形状通道：PR#{row['pr']} merge commit "
-                              f"{merge_commit} 已逐字绑定旧 head、merge、父节点和树身份；"
-                              '非人工审批')
-            else:
-                acceptance = (f"机器验收 auto-release-v2：PR#{row['pr']} merge commit {merge_commit} "
-                              f'与 head 字节级同树（identical_git_tree 内核通道），merge 已于 GitHub 远端确认；'
-                              '非人工审批')
+            acceptance = (f"机器验收 auto-release-v2：PR#{row['pr']} merge commit {merge_commit} "
+                          f'与 head 字节级同树（identical_git_tree 内核通道），merge 已于 GitHub 远端确认；'
+                          '非人工审批')
         record_row = {
             'id': row['id'],
             'source': 'owner',
