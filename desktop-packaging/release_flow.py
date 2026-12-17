@@ -259,14 +259,20 @@ def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization, 
         intent_file = inbox / "intent.signed.json"
         require(intent_file.is_file(), "待退役批次没有签名意图，不能留证退役")
         control = public(config["control_public_key"])
-        document = opened(control, intent_file.read_bytes())
+        intent_bytes = intent_file.read_bytes()
+        document = opened(control, intent_bytes)
         require(document["schema"] == "workbench.release-intent.v1"
                 and document["repo"] == repo and document["batch"] == batch,
                 "签名意图与目标批次、仓库不符")
-        intent_bytes = intent_file.read_bytes()
         payload_sha = signed_payload_sha(intent_bytes)
         require(payload_sha == intent_sha256,
                 "签名意图摘要与提交值不符，拒绝退役")
+        export_file = inbox / "export-record.json"
+        require(export_file.is_file(), "缺少导出回执，拒绝退役")
+        export_record = json.loads(export_file.read_bytes())
+        require(export_record.get("batch") == batch
+                and export_record.get("intent_sha256") == payload_sha == intent_sha256,
+                "导出回执与签名载荷或入参摘要不一致，拒绝退役")
         authorization_bytes = authorization_path.read_bytes()
         marker = opened(control, authorization_bytes)
         require(marker.get("schema") == "workbench.release-retirement-authorization.v1"
@@ -279,10 +285,12 @@ def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization, 
         state_file = root / "state" / batch / "continuation.json"
         state = json.loads(state_file.read_bytes()) if state_file.is_file() else {}
         require(state.get("snapshot") == snapshot, "续办状态快照与提交值不符")
+        require((state.get("candidate") or {}).get("snapshot") == snapshot,
+                "候选快照与目标批次不符")
         result = state.get("result") or {}
-        require(result.get("published") is not True, "已发布批次不能走退役入口")
-        require(result.get("status") not in ("publishing", "client_read_back", "complete"),
-                "批次已进入发布或回读阶段，不能按未签发退役")
+        require(result.get("published") is False, "published 字段缺失或非 false，拒绝退役")
+        require(result.get("status") == "waiting_for_build",
+                "只有已核实的 waiting_for_build 状态可以退役")
         require(not (inbox / "build.signed.json").is_file(),
                 "已有构建回执，须由发行负责人人工裁定，不按未签发退役")
         require(not (inbox / "YangmaoWorkbench-Setup-x64.exe").is_file(),

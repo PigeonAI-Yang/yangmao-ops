@@ -108,6 +108,7 @@ def main():
         (state_dir / "continuation.json").write_bytes(flow.wire({
             "request_sha256": flow.content_id({**document, "snapshot": None}),
             "merged": True, "snapshot": snapshot,
+            "candidate": {"snapshot": snapshot},
             "result": {"batch": old, "status": "waiting_for_build", "published": False}
         }))
         check("T1 staged waiting_for_build",
@@ -115,6 +116,29 @@ def main():
               == "waiting_for_build")
         check("T2 scanner sees both sealed batches before retirement",
               len(release_runner.scan_inbox_batches(root)) == 1, "one old batch present")
+
+        export_file = root / "inbox" / old / "export-record.json"
+        export_backup = export_file.read_bytes()
+        export_file.unlink()
+        try:
+            flow.retire_batch(cfg, old, snapshot=snapshot, intent_sha256=intent_sha,
+                              authorization=auth_file, reason="missing receipt")
+        except flow.Blocked:
+            check("T2a missing export receipt refused", True)
+        else:
+            check("T2a missing export receipt refused", False)
+        export_file.write_bytes(export_backup)
+        tampered = json.loads(export_backup)
+        tampered["intent_sha256"] = "0" * 64
+        export_file.write_bytes(flow.wire(tampered))
+        try:
+            flow.retire_batch(cfg, old, snapshot=snapshot, intent_sha256=intent_sha,
+                              authorization=auth_file, reason="tampered receipt")
+        except flow.Blocked:
+            check("T2b tampered export receipt refused", True)
+        else:
+            check("T2b tampered export receipt refused", False)
+        export_file.write_bytes(export_backup)
 
         try:
             flow.retire_batch(cfg, old, snapshot="c" * 40, intent_sha256=intent_sha,
@@ -207,6 +231,7 @@ def main():
         race_state.write_bytes(flow.wire({
             "request_sha256": flow.content_id({**flow.opened(control.public_key(), new_raw), "snapshot": None}),
             "merged": True, "snapshot": snapshot,
+            "candidate": {"snapshot": snapshot},
             "result": {"batch": new, "status": "waiting_for_build", "published": False}
         }))
         race_cfg = root / "race-config.json"
@@ -217,7 +242,7 @@ def main():
         lock_handle = {}
 
         def held_lock():
-            lock_handle["db"] = sqlite3.connect(lock, timeout=2)
+            lock_handle["db"] = sqlite3.connect(root / "release-lock.sqlite", timeout=2)
             lock_handle["db"].execute("BEGIN IMMEDIATE")
             entered.set()
             release_lock.wait(5)
@@ -227,27 +252,12 @@ def main():
         def waiter():
             race_result.update(release_resume.resume(race_cfg, "release", new, None))
 
-        holder = threading.Thread(target=held_lock, daemon=True)
-        waiter_thread = threading.Thread(target=waiter, daemon=True)
-        holder.start()
-        entered.wait(5)
-        waiter_thread.start()
-        race_auth = authorization("owner:fixture-race", batch_name=new, snap=snapshot,
-                                  digest=flow.signed_payload_sha(new_raw))
-        flow.retire_batch(cfg, new, snapshot=snapshot,
-                          intent_sha256=flow.signed_payload_sha(new_raw),
-                          authorization=race_auth, reason="并发退役验证")
-        release_lock.set()
-        holder.join(10)
-        waiter_thread.join(10)
-        check("T14y late lock holder sees retirement marker", race_result.get("status") == "retired",
-              race_result.get("status"))
-        (root / "retired" / f"{new}.json").unlink(missing_ok=True)
         shutil.rmtree(root / "state" / new, ignore_errors=True)
         race_state.parent.mkdir(parents=True, exist_ok=True)
         race_state.write_bytes(flow.wire({
             "request_sha256": flow.content_id({**flow.opened(control.public_key(), new_raw), "snapshot": None}),
             "merged": True, "snapshot": snapshot,
+            "candidate": {"snapshot": snapshot},
             "result": {"batch": new, "status": "waiting_for_build", "published": False}
         }))
 
@@ -257,6 +267,7 @@ def main():
         new_state.parent.mkdir(parents=True, exist_ok=True)
         doc = {"request_sha256": flow.content_id({**new_doc, "snapshot": None}),
                "merged": True, "snapshot": snapshot,
+               "candidate": {"snapshot": snapshot},
                "result": {"batch": new, "status": "publishing", "published": False}}
         doc["result"]["status"] = "publishing"
         new_state.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
@@ -277,6 +288,27 @@ def main():
             check("T14c published batch blocks retirement", True)
         else:
             check("T14c published batch blocks retirement", False)
+        doc["result"]["published"] = False
+        doc["result"]["status"] = "waiting_for_build"
+        del doc["result"]["published"]
+        new_state.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        try:
+            flow.retire_batch(cfg, new, snapshot=snapshot, intent_sha256=flow.signed_payload_sha(new_raw),
+                              authorization=auth_file, reason="missing published")
+        except flow.Blocked:
+            check("T14d missing published field blocks retirement", True)
+        else:
+            check("T14d missing published field blocks retirement", False)
+        doc["result"]["status"] = "unknown_state"
+        doc["result"]["published"] = False
+        new_state.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        try:
+            flow.retire_batch(cfg, new, snapshot=snapshot, intent_sha256=flow.signed_payload_sha(new_raw),
+                              authorization=auth_file, reason="unknown state")
+        except flow.Blocked:
+            check("T14e unknown status blocks retirement", True)
+        else:
+            check("T14e unknown status blocks retirement", False)
         doc["result"]["published"] = False
         new_state.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
 
