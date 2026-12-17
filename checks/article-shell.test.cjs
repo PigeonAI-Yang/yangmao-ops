@@ -180,3 +180,32 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   await tick({name:"tick"});
   assert.deepEqual(events,["article","follow","unfollow"]);
 });
+
+test("quote page checks compact account, explicit empty state and existing quotes",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const scan=vm.runInNewContext("("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")",context());
+  function context(){
+    const account={innerText:"",querySelectorAll:()=>[]};
+    const profile={href:"https://x.com/ymtuanlive"};
+    const root={innerText:"还没有引用",querySelector:()=>null,closest:()=>null,getClientRects:()=>[{}],
+      querySelectorAll:q=>q==="article"?[]:[root]};
+    const select=q=>q.includes("AccountSwitcher")?[account]:q.includes("Profile_Link")?[profile]:
+      q.includes("primaryColumn")?[root]:[];
+    return {location:{href:post+"/quotes"},document:{querySelectorAll:select,querySelector:q=>select(q)[0]}};
+  }
+  assert.equal(scan("scan",post+"/quotes","quote")?.empty,true);
+  const read=(change)=>{
+    const ctx=context();
+    change(ctx.document);
+    return vm.runInNewContext("("+scan.toString()+")('scan',location.href,'quote')",ctx);
+  };
+  assert.throws(()=>read(d=>d.querySelector("Profile_Link").href="https://x.com/other"),/wrong_account/);
+  assert.throws(()=>read(d=>d.querySelector("AccountSwitcher").innerText="@other"),/wrong_account/);
+  assert.equal(read(d=>d.querySelector("primaryColumn").innerText="请稍后再试"),null);
+  assert.equal(read(d=>d.querySelector("primaryColumn").querySelector=()=>({})),null);
+  assert.equal(read(d=>d.querySelector("primaryColumn").querySelectorAll=()=>[{querySelector:()=>null}]),null);
+  assert.equal(read(d=>d.querySelector("primaryColumn").querySelectorAll=()=>[{
+    querySelector:q=>q==="time"?{closest:()=>({href:post+"1"})}:{innerText:"quote"}
+  }]).url,post+"1");
+  assert.equal(read(d=>d.querySelector("primaryColumn").innerText="帖子中写着还没有引用"),null);
+});
