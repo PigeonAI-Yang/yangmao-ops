@@ -17,28 +17,53 @@ export function material(note,loadImage,verifyOnly){
   return {note,media,verifyOnly};
 }
 
+export async function waitForReceipt(call, pause, submitTimedOut=false){
+  const until=Date.now()+1000000;
+  let timeouts=0;
+  while(Date.now()<until){
+    await pause(1500);
+    let result;
+    try {
+      result=await call("result");
+    } catch(e) {
+      if(e.name!=="TimeoutError")throw Error((submitTimedOut?"submit_timeout_then_":"")+e.message);
+      if(++timeouts>=3)throw Error("article_shell_result_timeout_outcome_unknown");
+      continue;
+    }
+    if(result.outcome)return {...result.outcome,transport:{submitTimedOut,resultTimeouts:timeouts}};
+  }
+  throw Error("article_outcome_unknown");
+}
+
 export async function runShell(packet){
   const key=randomBytes(32).toString("hex");
   async function call(action,data){
-    const response=await fetch("http://127.0.0.1:8774/api/article-shell",{
-      method:"POST",redirect:"error",signal:AbortSignal.timeout(20000),
-      headers:{"Content-Type":"application/json","X-YM-Local-Shell":"1"},
-      body:JSON.stringify({key,action,packet:data})});
-    if(!response.ok)throw Error("article_shell_"+action+"_"+response.status);
-    return response.json();
+    const started=Date.now();
+    try {
+      const response=await fetch("http://127.0.0.1:8774/api/article-shell",{
+        method:"POST",redirect:"error",signal:AbortSignal.timeout(65000),
+        headers:{"Content-Type":"application/json","X-YM-Local-Shell":"1"},
+        body:JSON.stringify({key,action,packet:data})});
+      if(!response.ok)throw Error("article_shell_"+action+"_"+response.status);
+      return await response.json();
+    } catch(e) {
+      const reason=e.name==="TimeoutError"?"timeout":e.message;
+      const error=new Error("local_"+action+"_"+reason+"_"+(Date.now()-started)+"ms");
+      error.name=e.name;
+      throw error;
+    }
   }
   const dir="J:/PigeonYang/yangmao-ops/state/article-shell";
   mkdirSync(dir,{recursive:true});
   const proof=dir+"/submit-"+key;
   writeFileSync(proof,"submit",{flag:"wx"});
+  let submitTimedOut=false;
   try {
     if(!(await call("submit",packet)).queued)throw Error("article_not_queued");
+  } catch(e) {
+    if(e.name!=="TimeoutError")throw e;
+    submitTimedOut=true;
+    console.error(e.message);
   } finally { rmSync(proof,{force:true}); }
-  const until=Date.now()+1000000;
-  while(Date.now()<until){
-    await new Promise(resolve=>setTimeout(resolve,1500));
-    const result=await call("result");
-    if(result.outcome)return result.outcome;
-  }
-  throw Error("article_outcome_unknown");
+  return waitForReceipt(call,ms=>new Promise(resolve=>setTimeout(resolve,ms)),submitTimedOut);
 }
