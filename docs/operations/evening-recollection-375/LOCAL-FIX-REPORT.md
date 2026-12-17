@@ -148,3 +148,35 @@ job380/post352 对照：同一状态 ID `2133118811200979417` 在 08:37 的 stat
 `video_delivery_lookup` 只读交付目录的 `delivery/*/publish.json`，取平台字段中的标题；当期目录没有对应提交时返回空，不能把 11-27 旧 BV 或最新作品补成 12-01 目标。该路径继续作为来源清单，扩展的受管投稿列表只在账号、标题、BV、发布时间同时一致时写入映射。
 
 隔离夹具写入 PR：正式 `grant -> next -> claim -> finish(capture) -> x_post_metrics` 路径可把唯一冻结 ID 与一张已加载图写入 `received/receipt`；无 ID 单维持 `lookup`；同一发布意图重复授单幂等返回已有单；冲突 ID、错期/错账号、最新作品替代均拒收；重复回执不新增记录。定向测试 5 passed，`x_post_metrics` 6 passed，`x_read_scan` 5 passed，在役扩展两个 JS 通过 `node --check`，`git diff --check` 通过。仍缺真实浏览器换装后的页面读取实况和有正式同版登记时的 B站端到端实采，本轮不访问平台或补跑业务。
+
+## 交付目录遍历与发布回执收口（续）
+
+本轮把 `video_delivery_lookup` 从「只读 `delivery/*/publish.json` 标题」收口为与 `auto_bili_target` 共用的同一目录遍历，并补上真实存在的两种交付文件形态。上文「只读交付目录的 `delivery/*/publish.json`」一句以本节为准。
+
+### 两种已登记文件形态
+
+- `publish.json` 签发清单：`origin=yangmao-daily`、`id`、`video` 加平台标题/文案字段。证明「该期有正式签发包」，不含 status/url/time，不得推定已发布。
+- `发布记录.json` 发布回执：`updatedAt` 与 `platforms.<平台>.{status,url,time}` 实测字段，无 `origin`。bilibili 须 `status=已发布` 且 url/time 齐全才算 Confirmed；status 为其他值按未发布处理；url 有值但 time 缺失或非整数按 `receipt_invalid` 冲突拦截。
+
+### 目录遍历
+
+`candidates()` 以期次目录为根做深度≤4 的有界遍历，只收 `publish.json`/`发布记录.json` 文件名。已核实的真实布局全部落在界内：`delivery/<rev>/`、`<ver>/delivery[/<rev>]`、`<ver>/delivery-<suffix>/`；`fixed/`、`x-cover-refresh/` 等返修与预览嵌套在深度 5 以上，天然被截断，不再混入。`find()` 与 `auto_bili_target()` 共用 `candidates()`，期次按日期降序，`episode<=业务日`，exact 模式只取当日。
+
+### 发布证据三态
+
+`PublicationEvidence::{Confirmed,Missing,Conflict}`：Confirmed 携带 url/time/file/sha256；同 url+time 的重复回执去重，多份不同实发证据报 `conflicting_published_versions`；回执带 account 且与登记账号不符报 `account_mismatch`；清单-only 期次为 Missing，`auto_bili_target` 跳过继续找更早已证实期次，不把「已交付」当「已发布」。
+
+### 随同修正
+
+- `auto_bili_target` 改用 `candidates(root,day,false,"bilibili",Some(BILI_ACCOUNT))`，保留 published<=planned 期限跳过、期次降序、首个 Confirmed 命中；回执 url 无 BV 或时间戳越界改报 `receipt_invalid` 而不是静默跳过。
+- `published_bili_receipt` 不再硬编码 `DELIVERY_ROOT/{episode}-daily/delivery` 收容（新布局与夹具根都会落空），改为 canonicalize + ≤128KB + 已登记形态识别 + `bili_publication` + BV 匹配 + 实发时间不晚于当前，语义不变。
+- `video_bili_chrome` creator_list 的 prior 复用改为同一行 `(work_id,delivery)` 成对核身：账号、url、discovered_title 三者同值才复用，不再二次按 work_id 重查可能取错行；多条可信映射仍报 `creator_list_ambiguous`。
+- `finish_entry` X 单测试把「有效租约上的冲突 ID 先拒」移到「正式 finish 接受」之前，原顺序在 lease 已消耗后测冲突无意义。
+
+### 本轮隔离验证
+
+- `cargo test --bin yangmao-ops video_`：9 passed（新增 `video_delivery_lookup` 4 项：新旧布局共用遍历、多版同标题去重与深层返修目录隔离、错账号/失败回执 fail-closed、坏回执阻断旧期回退；新增 `automatic_bili_target` 1 项：新目录清单+回执端到端、无回执清单跳过、错账号拦截、期限跳过）。
+- `cargo test --bin yangmao-ops finish_entry -- --test-threads=1`：7 passed。并行默认线程下 `evening_x_metrics_official_gate` 在 `next["job"]["id"]` 断言偶发 Null——同进程测试共用 `ym-ops-test-{pid}/ops.sqlite3` 的既有隔离缺陷，与本次改动无关，单线程全过。
+- `cargo test --bin yangmao-ops bili_chrome`：2 passed；`video_creator::metrics_profile_lookup_checks`：1 passed。
+
+未执行全量测试，未推送（协调端通知 GitHub Actions 因账单/预算未获准启动，推送与 CI 暂缓）；提交仅在本地隔离克隆。

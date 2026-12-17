@@ -1954,8 +1954,8 @@ mod finish_entry_tests {
             }
         });
         // 缺租约先被生产入口拒绝；领取后释放 lease，正式 finish 按冻结 ID 入库。
-        let rejected = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(captured.clone())).await;
-        assert!(rejected.is_err());
+        let missing_lease = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(captured.clone())).await;
+        assert!(missing_lease.is_err());
         let claim = x_post_metrics::apply(
             State(paired.clone()), host_headers(),
             Json(json!({"action":"claim","id":paired_id,"profile_lookup":true})),
@@ -1963,6 +1963,12 @@ mod finish_entry_tests {
         let lease = claim["job"]["lease"].as_str().unwrap().to_owned();
         let mut accepted = captured;
         accepted["lease"] = json!(lease);
+        let mut conflict = accepted.clone();
+        conflict["capture"]["status_id"] = json!("2139999999999999999");
+        conflict["capture"]["permalink"] = json!("https://x.com/ymtuanlive/status/2139999999999999999");
+        let rejected = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(conflict)).await;
+        assert!(rejected.is_err(), "有效租约上的冲突 ID 必须拒收");
+        assert!(err_text(&rejected).contains("身份核验"), "冲突必须命中身份闸门: {}", err_text(&rejected));
         let done = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(accepted.clone())).await;
         assert!(done.is_ok(), "正式 finish 必须接受唯一冻结 ID 和正确媒体，错={}", err_text(&done));
         let c = connection(&paired.db).unwrap();
@@ -1972,11 +1978,7 @@ mod finish_entry_tests {
         let receipt: Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(receipt["media_check"], json!("verified"));
         assert_eq!(receipt["readback"]["image_count"], json!(1));
-        // 冲突状态 ID、缺图和重复回执均不得造第二份样本。
-        let mut conflict = accepted.clone();
-        conflict["capture"]["status_id"] = json!("2139999999999999999");
-        conflict["capture"]["permalink"] = json!("https://x.com/ymtuanlive/status/2139999999999999999");
-        assert!(x_post_metrics::apply(State(paired.clone()), host_headers(), Json(conflict)).await.is_err());
+        // 缺图和重复回执均不得造第二份样本。
         let count: i64 = c.query_row("SELECT COUNT(*) FROM x_post_metrics_jobs",[],|r|r.get(0)).unwrap();
         assert_eq!(count, 1);
         let repeated = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(accepted.clone())).await;
