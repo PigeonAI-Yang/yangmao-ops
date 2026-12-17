@@ -84,6 +84,21 @@ if(phase==="candidate"){
   const editAfter=s.tasks[editRole];
   if(editAfter.id!==editBad.id)fails.push("恢复过程中其他岗位单被回退");
   if(editAfter.session!=="EDIT-REAL")fails.push("恢复过程中其他岗位会话被改动");
+  // v4 顺序：恢复设计后、正式交付前，CEO 重签只改屏显与繁体屏显。
+  const voiceBeforeV4=s.outputs["配音对齐"];
+  const recoveryBeforeV4=s.tasks[designRole].claim_recovery;
+  const oldEditTask=editBad.id;
+  const p4=structuredClone(s.package);p4.revision="daily-v4";p4.approval="哈基米重签 daily-v4";p4.signoff="哈基米重签依据 daily-v4";p4.files["屏显"].sha256="d".repeat(64);p4.files["繁体屏显"].sha256="e".repeat(64);
+  await post({action:"revise",actor:"CEO",expected_seq:s.seq,request_key:key("candidate","revise-v4"),package:p4},"revise-v4");assert("revise-v4",200);await state("candidate-read-v4");
+  if(s.tasks[designRole].id!==designAfter)fails.push("v4 重签换掉已恢复的 6588 同形设计单");
+  if(s.tasks[designRole].session!=="DESIGN-RECOVER")fails.push("v4 重签丢失设计恢复会话");
+  if(JSON.stringify(s.tasks[designRole].claim_recovery)!==JSON.stringify(recoveryBeforeV4))fails.push("v4 重签丢失恢复凭据");
+  if(JSON.stringify(s.outputs["配音对齐"])!==JSON.stringify(voiceBeforeV4))fails.push("v4 重签改动配音指纹");
+  for(const part of ["简体标准","X版","繁体YouTube"])if(s.outputs[part]||!s.invalidated.includes(part))fails.push(`v4 未要求重做 ${part}`);
+  if(s.tasks[editRole].id===oldEditTask)fails.push("v4 未派新剪辑单");
+  const newEditTask=s.tasks[editRole].id;
+  await post({action:"claim",actor:editRole,expected_seq:s.seq,request_key:key("candidate","claim-v4-edit"),role:editRole,task_id:newEditTask,session:"EDIT-V4"},"claim-v4-edit");assert("claim-v4-edit",200);await state("candidate-read-v4-edit");
+  await post({action:"checkpoint",actor:editRole,expected_seq:s.seq,request_key:key("candidate","write-v3-old-edit"),role:editRole,task_id:oldEditTask,session:"EDIT-REAL",part:"画面",file:ref("stale-v3"),evidence:"旧剪辑单不应可写"},"write-v3-old-edit");assert("write-v3-old-edit",409);
   const editVoiceBefore=events.find(e=>e.step==="before-recover-replay")?.response?.outputs?.["配音对齐"]?.file;
   if(JSON.stringify(s.outputs["配音对齐"]?.file)!==JSON.stringify(editVoiceBefore))fails.push("恢复过程中其他岗位产物被改动");
   // 生产对照只推进到设计已签收；剪辑仍在处理中，不强行结束整期。
@@ -92,6 +107,9 @@ mkdirSync(out,{recursive:true});
 writeFileSync(`${out}/${phase==="candidate"?"candidate-report.json":"legacy-report.json"}`,JSON.stringify({generated_at:new Date().toISOString(),base,phase,events,failures:fails},null,2),"utf8");
 if(fails.length)throw new Error(`claim recovery replay failed:\n${fails.join("\n")}`);
 console.log(phase==="candidate"?"D CLAIM RECOVERY CANDIDATE PASS":"D LEGACY BAD SHAPE PASS");
+
+
+
 
 
 
