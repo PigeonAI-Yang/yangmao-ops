@@ -204,6 +204,10 @@ function RoleCard({date,state,role,task,onDone}:{date:string;state:DailyState;ro
     {task.review&&<p className="dim">验收依据：{task.review}</p>}{task.preview&&<p className="dim">预览：{task.preview}</p>}
     <label>我的办理会话<input value={session} onChange={e=>setSession(e.target.value)} placeholder="例：bot-3 / 会话 C1"/></label>
     {task.state==="assigned"&&<button disabled={busy||!session.trim()} onClick={()=>send("claim")}>领取</button>}
+    {task.state==="claimed"&&!task.session&&<>
+      <label>本人恢复领取依据<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="说明原单、重签依据与本人会话"/></label>
+      <button disabled={busy||!session.trim()||!evidence.trim()} onClick={()=>send("claim_recover",{evidence},"claim-recover")}>本人恢复领取</button>
+    </>}
     {task.state==="claimed"&&<>
       <label>检查点产物<select value={part} onChange={e=>setPart(e.target.value)}>{readyParts.map(p=><option key={p}>{p}</option>)}</select></label>
       <label>选择该产物的真实文件<input type="file" onChange={async e=>{const f=e.target.files?.[0];if(f)setFile(await readFile(f))}}/></label>
