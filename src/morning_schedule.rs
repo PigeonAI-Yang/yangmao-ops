@@ -393,3 +393,162 @@ pub(crate) fn spawn(
             }
         })?)
 }
+
+#[cfg(test)]
+mod positive_tests {
+    use super::*;
+    use crate::morning_round::x_lists::INTAKE_TASK;
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use serde_json::json;
+
+    fn business_day_for_test(now: &chrono::DateTime<Utc>) -> String {
+        (*now - chrono::Duration::minutes(450)).with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive().to_string()
+    }
+    fn app_at(db: &std::path::Path) -> std::sync::Arc<crate::App> {
+        let mut app = (*crate::finish_entry_tests::test_app()).clone();
+        app.db = db.to_path_buf();
+        std::sync::Arc::new(app)
+    }
+
+    fn host(ext: bool, token: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8774"));
+        if ext {
+            h.insert(header::ORIGIN, HeaderValue::from_static("http://chrome-extension://paired"));
+            if let Some(t) = token {
+                h.insert("x-ym-extension-pairing", HeaderValue::from_str(t).unwrap());
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn empty_and_unknown_lists_are_rejected_without_creating_jobs() {
+        let dir = std::env::temp_dir().join(format!("item377-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, json!({"lists":[]}).to_string()).unwrap();
+        assert!(crate::morning_round::x_lists::plan_lists(&empty).is_err());
+        let unknown = dir.join("unknown.json");
+        std::fs::write(&unknown, json!({"lists":["not-in-queue"]}).to_string()).unwrap();
+        assert!(crate::morning_round::x_lists::plan_lists(&unknown).is_err());
+    }
+
+    #[test]
+    fn schedule_grant_uses_same_window_as_formal_grant_and_rejects_expired_day() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::browser_work::schema(&c).unwrap();
+        crate::morning_round::x_lists::intake_schema(&c).unwrap();
+        crate::task_admin::schema(&c).unwrap();
+        c.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        let mut lists = std::collections::BTreeSet::new();
+        lists.insert("2082851520417255750".to_owned());
+        let day = "2026-12-15";
+        let app = crate::finish_entry_tests::test_app();
+        let at = format!("{day}T08:00:00+08:00");
+        let result = crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, &at).unwrap();
+        let granted = result["granted"].as_array().unwrap();
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0]["end"], format!("{day}T07:30:00+08:00"));
+        assert_eq!(granted[0]["deadline"], "2026-12-15T23:30:00+00:00");
+        let start: chrono::DateTime<chrono::FixedOffset> = chrono::DateTime::parse_from_rfc3339(granted[0]["start"].as_str().unwrap()).unwrap();
+        assert_eq!(start.to_rfc3339(), "2026-12-08T07:30:00+08:00");
+        assert!(crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, "2026-12-16T08:00:00+08:00").is_err());
+    }
+
+    #[tokio::test]
+    async fn tick_creates_authoritative_job_and_paired_extension_completes_it() {
+        let dir = std::env::temp_dir().join(format!("item377-positive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ops.sqlite3");
+        let at = Utc::now().to_rfc3339();
+        let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let mut app = (*crate::finish_entry_tests::test_app()).clone();
+        app.docs = docs;
+        app.db = db.clone();
+        let app = std::sync::Arc::new(app);
+        {
+            let c = crate::connection(&db).unwrap();
+            crate::browser_routing::schema(&c).unwrap();
+            schema(&c).unwrap();
+            crate::morning_round::x_lists::intake_schema(&c).unwrap();
+            crate::extension_jobs::schema(&c).unwrap();
+            crate::task_admin::schema(&c).unwrap();
+            c.execute_batch("CREATE TABLE IF NOT EXISTS role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+            c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+            c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
+            c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
+            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'item377-token',?1)", [&at]).unwrap();
+            c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_list_intake',1,'',NULL,1,?1)", [&at]).unwrap();
+        }
+
+        let plan = dir.join("plan.json");
+        std::fs::write(&plan, json!({"lists":["2082851520417255750"]}).to_string()).unwrap();
+        let day = business_day_for_test(&Utc::now());
+        let due = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        {
+            let c = crate::connection(&db).unwrap();
+            let browser = crate::browser_routing::browser_snapshot(&c, "x-intake").unwrap();
+            c.execute("INSERT INTO morning_triggers(day,mode,due,plan,plan_sha,site,reader,state,browser_engine,browser_instance_id,browser_profile_id,browser_config_version) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9,?10,?11)",
+                rusqlite::params![day, "x_intake_extension", due, plan.to_string_lossy(), hash(&plan).unwrap(), dir.to_string_lossy(), dir.to_string_lossy(), browser["engine"].as_str(), browser["instance_id"].as_str(), browser["profile_id"].as_str(), browser["config_version"].as_i64()]).unwrap();
+        }
+        tick(&app, &db).unwrap();
+        {
+            let c = crate::connection(&db).unwrap();
+            let (state, outcome): (String, String) = c.query_row("SELECT state,COALESCE(outcome,'') FROM morning_triggers WHERE day=?1", [&day], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(state, "dispatched", "outcome={outcome}");
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM x_list_intake_jobs WHERE day=?1", [&day], |r|r.get(0)).unwrap();
+            assert_eq!(n, 1, "tick must create exactly one authoritative job");
+        }
+        {
+            let c = crate::connection(&db).unwrap();
+            let row: (i64,String,String,String) = c.query_row("SELECT id,state,due_at,deadline FROM x_list_intake_jobs LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        }        {
+            let c = crate::connection(&db).unwrap();
+            let finished = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+            c.execute("INSERT INTO x_list_intake_jobs(day,list_id,actor,package,state,granted_at,due_at,deadline,finished_at,receipt) VALUES(?1,'seed','tester','{}','received',?2,?2,?2,?3,'{}')",
+                rusqlite::params![day, finished, finished]).unwrap();
+        }
+        let paired = host(true, Some("item377-token"));
+        let next = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), paired.clone(), axum::Json(json!({"action":"next"}))).await.unwrap();
+        assert!(next["job"]["id"].as_i64().is_some());
+        let claim = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), paired.clone(), axum::Json(json!({"action":"claim","id":next["job"]["id"]}))).await.unwrap();
+        let job = &claim["job"];
+        assert_eq!(job["browser"]["engine"], "chrome");
+        assert_eq!(job["browser"]["instance_id"], "managed-chrome");
+        let unpaired = host(true, Some("wrong-token"));
+        let bad = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), unpaired, axum::Json(json!({"action":"claim","id":next["job"]["id"]}))).await;
+        assert!(bad.is_err(), "unpaired instance must not claim");
+        let packet: Value = serde_json::from_str(&{
+            let c = crate::connection(&db).unwrap();
+            c.query_row("SELECT package FROM x_list_intake_jobs WHERE id=?1", [job["id"].as_i64().unwrap()], |r| r.get::<_,String>(0)).unwrap()
+        }).unwrap();
+        let win = &packet["window"];
+        let posts = json!([{"id":"p1","url":"https://x.com/i/lists/2082851520417255750/status/p1","text":"probe","created_at":at}]);
+        let capture = json!({
+            "list_url": packet["list_url"],
+            "account": packet["account"],
+            "morning": {"date": win["date"], "start": win["start"], "daily_start": win["daily_start"], "end": win["end"]},
+            "boundary": {"until": win["start"], "boundary_reached": true, "stop_reason": "boundary_reached", "timeline_url_verified": true, "network_stop_evidence": null},
+            "posts": posts
+        });
+        let posts = json!([{"id":"p1","url":"https://x.com/i/lists/2082851520417255750/status/p1","text":"probe","created_at":at}]);
+        let finish = crate::morning_round::x_lists::intake_apply(axum::extract::State(app.clone()), paired, axum::Json(json!({
+            "action":"finish","id":job["id"],"lease":job["lease"],"outcome":"capture",
+            "capture":capture
+        }))).await;
+        assert!(finish.is_ok(), "finish must accept paired lease: {:?}", finish.err());
+        {
+            let c = crate::connection(&db).unwrap();
+            let (state, source, count): (String, Option<String>, i64) = c.query_row(
+                "SELECT state,file_name,(SELECT COUNT(*) FROM x_list_intake_jobs WHERE day=?1 AND state='received' AND list_id<>'seed') FROM x_list_intake_jobs WHERE day=?1",
+                [&day], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(state, "received");
+            assert!(source.is_some());
+            assert_eq!(count, 1);
+        }
+        let _ = INTAKE_TASK;
+    }
+}

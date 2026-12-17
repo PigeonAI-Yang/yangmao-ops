@@ -308,7 +308,7 @@ pub(crate) fn cap_receipt_diagnostics(r: &mut Value) {
     }
 }
 
-fn pairing_token(c:&Connection)->ApiResult<Option<String>>{
+pub(crate) fn pairing_token(c:&Connection)->ApiResult<Option<String>>{
     c.query_row("SELECT token FROM browser_extension_pairing WHERE id=1",[],|r|r.get(0)).optional().map_err(db)
 }
 // 发后核验全局策略:strict(缺省)=缺会话 ID 按未知进删除流;

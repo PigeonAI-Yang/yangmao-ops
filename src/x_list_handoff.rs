@@ -108,25 +108,34 @@ pub(crate) fn plan_lists(path:&std::path::Path)->anyhow::Result<Vec<String>>{
     Ok(lists.into_iter().collect())
 }
 
-pub(crate) fn schedule_grant(
-    app:&App,
-    c:&Connection,
-    day:&str,
-    actor:&str,
-    lists:&[String],
-    at:&str,
+// Shared grant core. The HTTP grant action and the morning scheduler both
+// enter here so the business day boundary, seven-day ledger lookback, 24-hour
+// execution window and boundary skip use one rule set.
+pub(crate) fn grant_jobs(
+    c: &Connection,
+    app: &App,
+    day: &str,
+    actor: &str,
+    lists: &std::collections::BTreeSet<String>,
+    at: &str,
 ) -> anyhow::Result<Value> {
     let end=format!("{day}T07:30:00+08:00");
     let end_dt=chrono::DateTime::parse_from_rfc3339(&end)?.with_timezone(&chrono::Utc);
     let deadline_dt=end_dt+chrono::Duration::hours(24);
+    if chrono::DateTime::parse_from_rfc3339(at)?>=deadline_dt { anyhow::bail!("该业务日的执行窗已结束，不再授单"); }
     let mut granted=Vec::new();
+    let mut skipped=Vec::new();
     for list in QUEUE.iter().filter(|s|s.1=="x"){
-        if !lists.iter().any(|v|v==list.0){continue}
         let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM x_list_intake_jobs WHERE day=?1 AND list_id=?2)",
             rusqlite::params![day,list.0],|r|r.get(0))?;
-        if exists{continue}
+        if exists{skipped.push(json!({"list_id":list.0,"reason":"already_granted"}));continue}
+        if !lists.contains(list.0){
+            skipped.push(json!({"list_id":list.0,"reason":"not_handed_over"}));continue
+        }
         let (proven,receipt)=intake_ledger(c,app,day,list.0)?;
-        if proven.as_deref()==Some(end.as_str()){continue}
+        if proven.as_deref()==Some(end.as_str()){
+            skipped.push(json!({"list_id":list.0,"reason":"boundary_reached"}));continue
+        }
         let start=proven.clone().unwrap_or_else(||{
             chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").ok()
                 .and_then(|d|d.checked_sub_signed(chrono::Duration::days(7)))
@@ -138,12 +147,24 @@ pub(crate) fn schedule_grant(
         c.execute("INSERT OR IGNORE INTO x_list_intake_jobs(day,list_id,actor,package,state,granted_at,due_at,deadline,handover)
             VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
             rusqlite::params![day,list.0,actor,packet.to_string(),at,due,deadline,
-                json!({"specified_by":actor,"at":at,"source":"morning_schedule"}).to_string()])?;
-        granted.push(json!({"list_id":list.0,"due_at":due}));
+                json!({"specified_by":actor,"at":at}).to_string()])?;
+        granted.push(json!({"list_id":list.0,"due_at":due,"start":start,"end":end,"deadline":deadline}));
     }
-    Ok(json!({"granted":granted}))
+    Ok(json!({"granted":granted,"skipped":skipped}))
 }
 
+pub(crate) fn schedule_grant(
+    app:&App,
+    c:&Connection,
+    day:&str,
+    actor:&str,
+    lists:&[String],
+    at:&str,
+) -> anyhow::Result<Value> {
+    let selected: std::collections::BTreeSet<String> = lists.iter().cloned().collect();
+    if selected.is_empty(){ anyhow::bail!("交出名单为空"); }
+    grant_jobs(c,app,day,actor,&selected,at)
+}
 fn beijing()->chrono::FixedOffset{chrono::FixedOffset::east_opt(28800).unwrap()}
 
 fn technical_partial(receipt:&Value)->bool{
