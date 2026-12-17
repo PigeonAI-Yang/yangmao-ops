@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -216,6 +217,79 @@ def content_id(batch):
                          ({k: row[k] for k in ("id", "pr", "accepted_head", "kind")} |
                           {"note": row.get("note"), "migration": row.get("migration")}
                           for row in batch["requests"]), key=lambda r: r["id"])}))
+
+
+def retirement_path(root, batch):
+    return Path(root) / "retired" / f"{tagged(batch)}.json"
+
+
+def retirement_state(root, batch):
+    path = retirement_path(root, batch)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization_ref, reason):
+    """Retire a sealed, unpublished batch without deleting its signed evidence.
+
+    The target must be before build receipt and publication, hold the shared lock,
+    and bind the exact batch, snapshot, signed intent, and termination authorization.
+    """
+    config = json.loads(Path(config_path).read_bytes())
+    repo = repository(config["repo"])
+    tagged(batch)
+    commit(snapshot)
+    digest(intent_sha256)
+    ref(authorization_ref)
+    user_line(reason)
+    root = Path(config["runner_dir"]).resolve()
+    require(root.is_absolute() and root.is_dir(), "runner_dir 须是已有的受控绝对目录")
+    lock = root / "release-lock.sqlite"
+    require(lock.is_file(), "退役必须使用 runner 现有共享锁文件；禁止另起锁库或手改状态")
+    with locked(lock):
+        inbox = root / "inbox" / batch
+        intent_file = inbox / "intent.signed.json"
+        require(intent_file.is_file(), "待退役批次没有签名意图，不能留证退役")
+        control = public(config["control_public_key"])
+        document = opened(control, intent_file.read_bytes())
+        require(document["schema"] == "workbench.release-intent.v1"
+                and document["repo"] == repo and document["batch"] == batch,
+                "签名意图与目标批次、仓库不符")
+        require(sha(wire(document)) == intent_sha256,
+                "签名意图摘要与提交值不符，拒绝退役")
+        state_file = root / "state" / batch / "continuation.json"
+        state = json.loads(state_file.read_bytes()) if state_file.is_file() else {}
+        require(state.get("snapshot") == snapshot, "续办状态快照与提交值不符")
+        result = state.get("result") or {}
+        require(result.get("published") is not True, "已发布批次不能走退役入口")
+        require(result.get("status") not in ("publishing", "client_read_back", "complete"),
+                "批次已进入发布或回读阶段，不能按未签发退役")
+        require(not (inbox / "build.signed.json").is_file(),
+                "已有构建回执，须由发行负责人人工裁定，不按未签发退役")
+        require(not (inbox / "YangmaoWorkbench-Setup-x64.exe").is_file(),
+                "安装包已落盘，须由发行负责人人工裁定，不按未签发退役")
+        require(not (inbox / "bundle.json").is_file(),
+                "随版清单已落盘，须由发行负责人人工裁定，不按未签发退役")
+        record = {
+            "schema": "workbench.release-retirement.v1", "repo": repo, "batch": batch,
+            "snapshot": snapshot, "intent_sha256": intent_sha256,
+            "intent_file": str(intent_file), "intent_sha256_on_disk": sha(intent_file.read_bytes()),
+            "authorization_ref": ref(authorization_ref), "reason": reason,
+            "retired_at": datetime.now(timezone.utc).isoformat(),
+            "published": False, "build_receipt_present": False,
+        }
+        destination = retirement_path(root, batch)
+        if destination.is_file():
+            prior = json.loads(destination.read_text(encoding="utf-8"))
+            for key in ("schema", "repo", "batch", "snapshot", "intent_sha256", "authorization_ref"):
+                require(prior.get(key) == record[key], "重复退役请求与既有留证不符")
+            require(prior.get("intent_sha256_on_disk") == record["intent_sha256_on_disk"],
+                    "重复退役请求与已留证的签名原件不符")
+            return {"status": "already_retired", "batch": batch, "retirement": prior}
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(temporary, destination)
+        return {"status": "retired", "batch": batch, "retirement": record}
 
 
 def read_release(origin, key, release):
@@ -571,7 +645,7 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["dev", "release"])
-    parser.add_argument("action", choices=["merge", "prepare", "publish", "seal", "resume"])
+    parser.add_argument("action", choices=["merge", "prepare", "publish", "seal", "resume", "retire"])
     parser.add_argument("--intent", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--fixture", type=Path)
@@ -582,9 +656,26 @@ def main():
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--setup", type=Path)
     parser.add_argument("--build-receipt", type=Path)
+    parser.add_argument("--snapshot")
+    parser.add_argument("--intent-sha256")
+    parser.add_argument("--authorization-ref")
+    parser.add_argument("--reason")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "retire":
+            require(args.mode == "release", "退役只用于受控 runner；隔离检查直接调用内核函数")
+            configured({"--config": args.config, "--task": args.task, "--snapshot": args.snapshot,
+                        "--intent-sha256": args.intent_sha256,
+                        "--authorization-ref": args.authorization_ref, "--reason": args.reason})
+            outcome = retire_batch(args.config, args.task, snapshot=args.snapshot,
+                                   intent_sha256=args.intent_sha256,
+                                   authorization_ref=args.authorization_ref, reason=args.reason)
+            if args.output:
+                with args.output.open("xb") as stream:
+                    stream.write(wire(outcome))
+            print(json.dumps(outcome, ensure_ascii=False, indent=2))
+            return
         if args.action == "resume":
             import os
             from release_resume import resume
