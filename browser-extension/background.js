@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261218-r63";
+const BUILD_ID = "managed-20261218-r64";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -4018,8 +4018,9 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
      !followReadbackBusy&&!followJobs.size&&!nightReviewJobs.size){
     await articleShell.poll().catch(()=>{});
   }
-  if(!articleTransport.busy()&&!articleShell.busy())void articleTransport.poll().catch(()=>{});
-  if(articleShell.busy())return;
+  if(followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followJobs.size||nightReviewJobs.size)return;
+  if(!articleTransport.busy()&&!articleShell.busy())await articleTransport.poll().catch(()=>{});
+  if(articleShell.busy()||articleTransport.busy()||jobs.size||reloading)return;
   if(followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followJobs.size||nightReviewJobs.size)return;
   await pollScheduledFollow().catch(()=>{});
   await pollPendingFollowReadback().catch(()=>{});

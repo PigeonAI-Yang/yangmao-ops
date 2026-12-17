@@ -196,6 +196,7 @@ class ChromeWorld {
           world.tabs.delete(id);
           emit("tabRemoved",id,{windowId:tab.windowId,isWindowClosing:false});
           const remaining=[...world.tabs.values()].filter(t=>t.windowId===tab.windowId);
+          if(tab.active&&remaining.length)activate(remaining[0].id);
           if(!remaining.length){world.windows.delete(tab.windowId);emit("winRemoved",tab.windowId);}
           world.trackPeak();
         },
@@ -245,6 +246,8 @@ class ChromeWorld {
           if(!tab)throw Error("No tab with id");
           if(target.documentIds && !target.documentIds.includes(tab.documentId))
             throw Error("No frame with id in document");
+          if(func?.name==="relationshipEditorOpen")
+            return [{frameId:0,documentId:tab.documentId,result:!!tab.editor}];
           if(files?.includes("x-post-metrics-reader.js"))
             return [{frameId:0,documentId:tab.documentId,result:null}];
           let result;
@@ -643,6 +646,35 @@ async function main(){
     await Promise.resolve();
     const result=await s.finishFollowTab(f,true,"confirmed");
     check(lane+" window focus alone does not select a tab",!w.tabs.has(f.binding.tab_id)&&result.status==="closed",JSON.stringify(result));
+  }
+
+  for(const lane of ["x-follow","x-unfollow"]){
+    const {world:w,sandbox:s}=isolated();
+    const fg=w.tabs.get(1);
+    fg.url="https://x.com/compose/post";
+    const waiting=await s.relationshipEditorBusy(1);
+    fg.url="https://x.com/home";
+    const f=await s.openFollowTab("2026-12-16:5854",1,"https://x.com/first",lane);
+    fg.editor=true;
+    await s.navigateFollowTab(f,4800);
+    const stayed=fg.active&&!w.tabs.get(f.binding.tab_id).active;
+    const result=await s.finishFollowTab(f,true,"confirmed");
+    check(lane+" protects compose route and late inline editor",waiting&&stayed&&result.status==="closed"&&fg.active);
+  }
+
+  {
+    const {world:w,sandbox:s}=isolated();
+    const key="2026-12-18:7000",url="https://x.com/sameprofile";
+    const a=await s.openFollowTab(key,1,url,"x-follow");
+    const b=await s.openFollowTab(key,1,url,"x-unfollow");
+    await s.navigateFollowTab(a,4800);
+    await s.navigateFollowTab(b,4800);
+    const x=a.binding.tab_id,y=b.binding.tab_id;
+    const separate=x!==y&&a.key!==b.key&&w.tabs.get(x)?.url===url&&w.tabs.get(y)?.url===url;
+    await s.finishFollowTab(b,true,"confirmed");
+    const intact=w.tabs.has(x)&&!w.tabs.has(y);
+    await s.finishFollowTab(a,true,"confirmed");
+    check("same task number and profile use separate follow and unfollow tabs",separate&&intact&&!w.tabs.has(x));
   }
 
   // A second lane takes the foreground and returns it after the original activation expired.
