@@ -2591,9 +2591,14 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
   intentAt:readbackIntentAt=null}){
   let publicDocument=null;
   let booked=null;
-  const finishOnce=(state,receipt)=>{if(booked)return booked;booked=finish(state,receipt);return booked;};
-  if(!originalLinkFn(known,expected.account))return {doc:publicDocument,booked:finishOnce("unknown",{reason:"permalink_unconfirmed"})};
-  if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",{...checked(),permalink:known})};
+  const finishOnce=async(state,receipt)=>{
+    if(booked)return booked;
+    const receiptBooked=await finish(state,receipt);
+    booked=receiptBooked&&typeof receiptBooked.then==="function"?await receiptBooked:receiptBooked;
+    return booked;
+  };
+  if(!originalLinkFn(known,expected.account))return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"permalink_unconfirmed"})};
+  if(checked())return {doc:publicDocument,booked:await finishOnce("access_stop",{...checked(),permalink:known})};
   if(navigate&&tab)await navigate(known,tab);
   if(annotate&&tabLedger&&tab)await annotate(known,tab,tabLedger);
   // item 274: creation response IDs only choose the direct-read target. A
@@ -2601,12 +2606,12 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
   if(job.purpose!=="reconcile"&&capture){
     try{
       const resolved=globalThis.YangmaoPostverifyCore.resolveMutationEvidence(await capture.mutationEvidence());
-      if(resolved.kind==="conflict")return {doc:publicDocument,booked:finishOnce("unknown",{reason:"mutation_evidence_conflict",stage:"public",
+       if(resolved.kind==="conflict")return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"mutation_evidence_conflict",stage:"public",
         permalink:known,mutation_resolution:{kind:"conflict",ids:resolved.ids||[],why:resolved.why||null}})};
       if(resolved.kind==="direct_read"){
         const statusIdMatch=String(known).match(/\/status\/(\d+)(?:[/?#]|$)/);
         if(!statusIdMatch||statusIdMatch[1]!==resolved.tweet_rest_id)
-          return {doc:publicDocument,booked:finishOnce("unknown",{reason:"mutation_hint_conflict",stage:"public",permalink:known,
+           return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"mutation_hint_conflict",stage:"public",permalink:known,
             mutation_resolution:{kind:"conflict",ids:[resolved.tweet_rest_id],why:"public_status_mismatch"}})};
       }
     }catch{}
@@ -2628,11 +2633,11 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
   // and the function returns the original booked result.
   const originalPublicPost=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt},daily?40:24);
   if(originalPublicPost&&originalPublicPost.reason==="execution_window_elapsed")
-    return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public",permalink:known,deadline:job.deadline})};
+    return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public",permalink:known,deadline:job.deadline})};
   const publicPost=originalPublicPost;
   mark("public_readback",{media_verified:publicPost.media_verified===true,reason:publicPost.reason||null});
-  if(publicPost.stop)return {doc:publicDocument,booked:finishOnce("access_stop",{...publicPost.stop,permalink:known})};
-  if(!publicPost.media_verified)return {doc:publicDocument,booked:finishOnce("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
+  if(publicPost.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",{...publicPost.stop,permalink:known})};
+  if(!publicPost.media_verified)return {doc:publicDocument,booked:await finishOnce("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
     stage:"public",exception:publicPost.exception,...(daily?{emoji_observation:publicPost.emoji_observation,body_difference:publicPost.body_difference,
       image_count:publicPost.image_count,image_loaded:publicPost.image_loaded}:{})})};
   if(publicPost.documentId)publicDocument=publicPost.documentId;
@@ -2661,12 +2666,12 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
     const verifyTraces=[];
     let verdict=null,tweetMedia=null,lastRead=null;
     for(let round=1;round<=VERIFY_ROUNDS;round++){
-      if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",checked())};
-      if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
+      if(checked())return {doc:publicDocument,booked:await finishOnce("access_stop",checked())};
+      if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
       mark("verify_round",{round});
       lastRead=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:readbackIntentAt});
-      if(lastRead&&lastRead.reason==="execution_window_elapsed")return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
-      if(lastRead.stop)return {doc:publicDocument,booked:finishOnce("access_stop",{...lastRead.stop,permalink:known})};
+      if(lastRead&&lastRead.reason==="execution_window_elapsed")return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
+      if(lastRead.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",{...lastRead.stop,permalink:known})};
       tweetMedia=await readTweetMedia();
       const domItems=(lastRead.media_items||[]).map(it=>({position:it.position,loaded:it.loaded,media_key:it.media_id}));
       verdict=YangmaoUploadBind.evaluateMediaProof(domItems,tweetMedia,provenIds,orderedApproved.length,weakPolicy);
@@ -2679,7 +2684,7 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
       if(verdict.verdict!=="inconclusive")break;
       if(round<VERIFY_ROUNDS){
         await bounded(waiting(2500),"public_reload");
-        if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_reload",deadline:job.deadline})};
+        if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_reload",deadline:job.deadline})};
         try{
           await chrome.tabs.reload(tab.id);
           const settleUntil=now()+8000;
@@ -2697,11 +2702,11 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
     if(verdict.verdict==="pass"){
       const confirmedPublic={...publicPost,media_items:Array.isArray(tweetMedia)?
         tweetMedia.map((tw,i)=>({position:i+1,loaded:true,media_id:tw.id_str,media_key:tw.media_key})):publicPost.media_items};
-      return {doc:publicDocument,booked:finishOnce("confirmed",{...confirmedPublic,media_order_proof:verdict.proof||"stable_media_ids",
+      return {doc:publicDocument,booked:await finishOnce("confirmed",{...confirmedPublic,media_order_proof:verdict.proof||"stable_media_ids",
         verification_strength:verdict.strength,postverify:verificationEvidence})};
     }
     if(job.purpose==="reconcile"){
-      return {doc:publicDocument,booked:finishOnce("unknown",{reason:"ordered_media_order_unproven",permalink:known,stage:"public",
+      return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"ordered_media_order_unproven",permalink:known,stage:"public",
         media_items:lastRead?.media_items||publicPost.media_items,postverify:verificationEvidence})};
     }
     const deleteEvidence={steps:[],attempts:0,verify_reason:verdict.reason,verify_rounds:verifyTraces};
@@ -2720,26 +2725,26 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
     let failStep=null,deleteVerified=false;
     for(let cycle=0;cycle<2&&!deleteVerified&&!failStep;cycle++){
       deleteEvidence.attempts++;
-      if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",checked())};
-      if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"postpublish_delete",deadline:job.deadline})};
+      if(checked())return {doc:publicDocument,booked:await finishOnce("access_stop",checked())};
+      if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"postpublish_delete",deadline:job.deadline})};
       const opened=await deleteStep("delete_open","delete_open_clicked",1);
-      if(opened.stop)return {doc:publicDocument,booked:finishOnce("access_stop",opened.stop)};
+      if(opened.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",opened.stop)};
       if(opened.fail){failStep=opened.elapsed?null:"delete_open";if(opened.elapsed)break;break;}
       await waiting(600);
       const picked=await deleteStep("delete_pick","delete_pick_clicked",5);
-      if(picked.stop)return {doc:publicDocument,booked:finishOnce("access_stop",picked.stop)};
+      if(picked.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",picked.stop)};
       if(picked.fail){if(picked.elapsed){failStep=null;break;}if(cycle===1)failStep="delete_pick";continue;}
       await waiting(600);
       const confirmed=await deleteStep("delete_confirm","delete_confirm_clicked",5);
-      if(confirmed.stop)return {doc:publicDocument,booked:finishOnce("access_stop",confirmed.stop)};
+      if(confirmed.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",confirmed.stop)};
       if(confirmed.fail){failStep=confirmed.elapsed?null:"delete_confirm";break;}
       for(let k=0;k<8&&!deleteVerified;k++){
-        if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",checked())};
+        if(checked())return {doc:publicDocument,booked:await finishOnce("access_stop",checked())};
         if(windowEnd!==null&&now()>=windowEnd){failStep=null;deleteVerified=false;break;}
         await waiting(1000);
         const probe=await view("delete_verify",{...expected,permalink:known,intentAt});
         deleteEvidence.steps.push({phase:"delete_verify",at:now(),result:probe.deleted?"deleted":(probe.reason||"unexpected")});
-        if(probe.stop)return {doc:publicDocument,booked:finishOnce("access_stop",probe.stop)};
+        if(probe.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",probe.stop)};
         deleteVerified=probe.deleted===true;
       }
       if(!deleteVerified&&failStep===null&&windowEnd!==null&&now()>=windowEnd)break;
@@ -2747,12 +2752,12 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
     }
     const verificationReport={...verificationEvidence,decision:verdict.verdict};
     const deletionReport={verified:deleteVerified,attempts:deleteEvidence.attempts,steps:deleteEvidence.steps,fail_step:failStep||null};
-    if(deleteVerified)return {doc:publicDocument,booked:finishOnce("published_deleted",{reason:"postverify_"+(verdict.reason||"media_mismatch"),permalink:known,
+    if(deleteVerified)return {doc:publicDocument,booked:await finishOnce("published_deleted",{reason:"postverify_"+(verdict.reason||"media_mismatch"),permalink:known,
       stage:"postpublish_delete",verification:verificationReport,deletion:deletionReport})};
-    return {doc:publicDocument,booked:finishOnce("published_unverified_delete_failed",{reason:"delete_flow_incomplete",permalink:known,
+    return {doc:publicDocument,booked:await finishOnce("published_unverified_delete_failed",{reason:"delete_flow_incomplete",permalink:known,
       stage:"postpublish_delete",fail_step:failStep,verification:verificationReport,deletion:deletionReport})};
   }
-  return {doc:publicDocument,booked:finishOnce("confirmed",publicPost)};
+  return {doc:publicDocument,booked:await finishOnce("confirmed",publicPost)};
 }
 
 async function execute(message,workbench,pairedReadback=false,daily=null){
@@ -3721,6 +3726,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     }
     const settledReadback=await settlePublishedReadback({
       job,expected,known,intentAt:filedIntentAt,deadline:job.deadline,daily,capture,finish,mark,checked,
+      isOrdered,mergeBindings,
       readPost:async(input,limit)=>{
         return await until("public",x=>x.media_verified===true,input,limit);
       },
@@ -3732,7 +3738,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         }
       },
       annotate:async(url,t,ledger)=>{publicDocument=publicDocument||null;},
-      now:Date.now,waiting,view,checked,mergeBindings,
+      now:Date.now,waiting,view,checked,
       orderedTileFacts,orderedApproved,
       tab,tabLedger,
     });
