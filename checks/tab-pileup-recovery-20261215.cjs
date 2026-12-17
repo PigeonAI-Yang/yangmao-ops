@@ -605,6 +605,21 @@ async function main(){
   check("simulation used only loopback fake",server.stats.requests.follow>0&&server.stats.requests.unfollow>0&&server.stats.requests.metrics>0,
     JSON.stringify(server.stats.requests));
 
+  for(const lane of ["x-follow","x-unfollow"]){
+    const {world:w,sandbox:s}=isolated(),l=s.YangmaoTabLedger;
+    const url="http://127.0.0.1:8774/browser-extension/reader-blank#ym-"+lane+"-"+randomUUID();
+    const t=await w.chrome.tabs.create({windowId:1,url,active:false});
+    const other=await w.chrome.tabs.create({windowId:1,url:"https://x.com/other",active:false});
+    const unknown=await l.cleanupTemporary(t.id,{expectedLane:lane,expectedKey:"lost"});
+    const h=await s.openFollowTab("live",1,"https://x.com/live",lane);
+    await l.recoverTemporary(lane);
+    check(lane+" orphan blank closed, live and unrelated pages preserved",
+      !unknown.closed&&!w.tabs.has(t.id)&&w.tabs.has(other.id)&&w.tabs.has(h.binding.tab_id));
+    const get=w.chrome.tabs.get;
+    w.chrome.tabs.get=async()=>{w.chrome.tabs.get=get;throw Error("temporary API failure");};
+    const done=await s.finishFollowTab(h,true,"confirmed");
+    check(lane+" transient lookup failure is not a closed tab",done.status==="closed"&&!w.tabs.has(h.binding.tab_id));
+  }
   // Targeted: exact failure before browser navigation (the 4944 path).
   const before=world.tabs.size;
   const h=await sandbox.openFollowTab("2026-12-15:49944",1,"https://x.com/blankcase","x-unfollow");
@@ -773,6 +788,24 @@ async function main(){
       await l.settleTerminal();
       check("held reader exact receipt "+receipt_id,w.tabs.has(t.id)===(receipt_id!==405));
     }
+  }
+  for(const text of ["","draft"]){
+    const {world:w,sandbox:s}=isolated(),l=s.YangmaoTabLedger,url="https://x.com/ymtuanlive";
+    const t=await w.chrome.tabs.create({windowId:1,active:false,url});
+    await l.open(t.id,{lane:"short",key:352,url,windowId:1,documentId:t.documentId,terminalReader:true});
+    const token=await l.terminalRead(t.id,{lane:"short",key:352,documentId:t.documentId,receiptId:1});
+    const original=w.chrome.scripting.executeScript;
+    w.chrome.scripting.executeScript=async req=>{
+      const rows=await original(req);
+      if(String(req.func).includes("querySelectorAll")){
+        const field={matches:q=>q.includes("tweetTextarea_"),textContent:text,querySelector:()=>null};
+        const document={querySelector:()=>null,querySelectorAll:()=>[field]};
+        rows[0].result=vm.runInNewContext("("+req.func+")(url)",{location:{href:url},document,url});
+      }
+      return rows;
+    };
+    const result=await l.closeTerminal(t.id,token,"automatic");
+    check(text?"reader protects draft":"empty reply box permits reader cleanup",result.closed===!text&&w.tabs.has(t.id)===!!text);
   }
   const slashEnv=isolated();
   const slashHandle=await slashEnv.sandbox.openFollowTab("2026-12-15:50005",1,"https://x.com/slashcase","x-follow");
