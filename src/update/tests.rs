@@ -694,18 +694,30 @@ fn installation_failure_and_tampered_setup_leave_old_version() {
 fn staged_manifest_accepts_offline_envelope_without_network() {
     let fixtures: Value = serde_json::from_str(MANIFESTS).unwrap();
     let public = STANDARD.decode(fixtures["public_key"].as_str().unwrap()).unwrap();
-    let source = Source {
-        manifest: Address::parse("https://updates.example.test/latest.json").unwrap(),
+    let offline = Source {
+        manifest: Address::parse("https://updates.invalid/latest.json").unwrap(),
         key: public.clone(),
         get: |_, _| bail!("network must not be used by offline apply"),
     };
-    let envelope = serde_json::to_vec(&fixtures["newer"]).unwrap();
-    let offer = source.accept(envelope).unwrap();
+    let offer = offline.accept(serde_json::to_vec(&fixtures["github"]).unwrap()).unwrap();
     assert_eq!(offer.release.version, EXPECTED);
-    let copied = Source {
-        manifest: Address::parse(&offer.release.setup_url).unwrap(),
-        key: public,
-        get: |_, _| bail!("network must not be used by offline apply"),
-    };
-    assert_eq!(copied.manifest.host, "updates.example.test");
+    assert_eq!(offer.address.host, "github.com");
+
+    for (label, value) in [
+        ("bad-signature", &fixtures["github_bad_signature"]),
+        ("wrong-version", &fixtures["github_wrong_version"]),
+        ("wrong-repo", &fixtures["github_wrong_repo"]),
+        ("wrong-asset", &fixtures["github_wrong_asset"]),
+    ] {
+        let err = match offline.accept(serde_json::to_vec(value).unwrap()) {
+            Ok(_) => panic!("{label} must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("发行清单签名无效")
+                || err.to_string().contains("HTTPS 发行源"),
+            "{label} must be rejected: {err}"
+        );
+    }
+    assert_eq!(public.len(), 64);
 }

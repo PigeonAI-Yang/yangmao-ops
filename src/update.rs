@@ -113,6 +113,21 @@ impl Address {
     }
 
     #[cfg(windows)]
+    fn is_github_release_asset(&self, release: &str) -> bool {
+        self.host == "github.com"
+            && self.port == 443
+            && github_releases(&self.path).is_some_and(|prefix| {
+                self.path
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix("download/v"))
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(tag, name)| {
+                        tag == release && name == "YangmaoWorkbench-Setup-x64.exe"
+                    })
+            })
+    }
+
+    #[cfg(windows)]
     fn github_redirect(&self, location: &str) -> Option<Self> {
         if self.host != "github.com" || self.port != 443 {
             return None;
@@ -263,9 +278,16 @@ impl Source {
                 "发行清单内容无效"
             );
             let address = Address::parse(&release.setup_url)?;
+            // A staged offline envelope has a synthetic manifest address. Its signed setup URL
+            // must be an exact, versioned public release asset; normal online sources still
+            // require the original same-host rule below.
             ensure!(
-                address.host == self.manifest.host && address.port == self.manifest.port,
-                "安装包必须来自同一个 HTTPS 发行源"
+                if self.manifest.host == "updates.invalid" {
+                    address.is_github_release_asset(&release.version)
+                } else {
+                    address.host == self.manifest.host && address.port == self.manifest.port
+                },
+                "安装包必须来自同一个 HTTPS 发行源，或已核验的离线 GitHub 发行资产"
             );
             ensure!(
                 !self.manifest.public_manifest() || address.public_asset(&release.version),
