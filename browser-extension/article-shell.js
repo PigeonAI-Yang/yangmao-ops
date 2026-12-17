@@ -20,10 +20,16 @@
     const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
     const dialogs=document.querySelectorAll('[role="dialog"]');
     if(["create","publish","confirm"].includes(action)){
-      const switcher=document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-      const accounts=new Set((switcher?.innerText.match(/@[a-z0-9_]+/gi)||[]).map(s=>s.toLowerCase()));
-      if(!accounts.size&&action==="create")return false;
-      if(accounts.size!==1||!accounts.has("@ymtuanlive"))throw Error("wrong_account");
+      const menus=document.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"]');
+      const profiles=document.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"][href]');
+      const handles=menus[0]?.innerText?.match(/@[a-z0-9_]+/gi)||[];
+      if(menus.length>1||profiles.length>1||handles.some(h=>h.toLowerCase()!=="@ymtuanlive")||
+        (profiles.length&&profiles[0].href.toLowerCase()!=="https://x.com/ymtuanlive"))throw Error("wrong_account");
+      // Compact navigation hides the handle but retains the signed-in profile link.
+      if(!menus.length||(!handles.length&&!profiles.length)){
+        if(action==="create")return false;
+        throw Error("account_unconfirmed");
+      }
     }
     if(action==="create"){
       const b=buttons(document).find(b=>b.getAttribute("aria-label")==="create");
