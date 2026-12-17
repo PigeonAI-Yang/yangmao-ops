@@ -228,7 +228,14 @@ def retirement_state(root, batch):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
-def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization_ref, reason):
+def signed_payload_sha(envelope_bytes):
+    envelope = json.loads(envelope_bytes)
+    require(isinstance(envelope, dict) and set(envelope) == {"payload_base64", "signature_base64"},
+            "签名信封形状无效")
+    return sha(base64.b64decode(envelope["payload_base64"], validate=True))
+
+
+def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization, reason):
     """Retire a sealed, unpublished batch without deleting its signed evidence.
 
     The target must be before build receipt and publication, hold the shared lock,
@@ -239,8 +246,10 @@ def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization_r
     tagged(batch)
     commit(snapshot)
     digest(intent_sha256)
-    ref(authorization_ref)
     user_line(reason)
+    require(isinstance(authorization, (str, Path)), "退役授权必须提供受信签名信封路径或字节")
+    authorization_path = Path(authorization) if isinstance(authorization, str) else authorization
+    require(authorization_path.is_file(), "退役授权签名文件不存在")
     root = Path(config["runner_dir"]).resolve()
     require(root.is_absolute() and root.is_dir(), "runner_dir 须是已有的受控绝对目录")
     lock = root / "release-lock.sqlite"
@@ -254,8 +263,19 @@ def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization_r
         require(document["schema"] == "workbench.release-intent.v1"
                 and document["repo"] == repo and document["batch"] == batch,
                 "签名意图与目标批次、仓库不符")
-        require(sha(wire(document)) == intent_sha256,
+        intent_bytes = intent_file.read_bytes()
+        payload_sha = signed_payload_sha(intent_bytes)
+        require(payload_sha == intent_sha256,
                 "签名意图摘要与提交值不符，拒绝退役")
+        authorization_bytes = authorization_path.read_bytes()
+        marker = opened(control, authorization_bytes)
+        require(marker.get("schema") == "workbench.release-retirement-authorization.v1"
+                and marker.get("repo") == repo and marker.get("batch") == batch
+                and marker.get("snapshot") == snapshot
+                and marker.get("intent_sha256") == intent_sha256
+                and marker.get("decision") == "retire",
+                "退役授权未绑定本批次、快照、原载荷摘要或终止决定")
+        authorization_ref = ref(marker.get("authorization_ref"))
         state_file = root / "state" / batch / "continuation.json"
         state = json.loads(state_file.read_bytes()) if state_file.is_file() else {}
         require(state.get("snapshot") == snapshot, "续办状态快照与提交值不符")
@@ -272,7 +292,8 @@ def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization_r
         record = {
             "schema": "workbench.release-retirement.v1", "repo": repo, "batch": batch,
             "snapshot": snapshot, "intent_sha256": intent_sha256,
-            "intent_file": str(intent_file), "intent_sha256_on_disk": sha(intent_file.read_bytes()),
+            "intent_file": str(intent_file), "intent_sha256_on_disk": sha(intent_bytes),
+            "intent_payload_sha256": payload_sha,
             "authorization_ref": ref(authorization_ref), "reason": reason,
             "retired_at": datetime.now(timezone.utc).isoformat(),
             "published": False, "build_receipt_present": False,
@@ -282,7 +303,8 @@ def retire_batch(config_path, batch, *, snapshot, intent_sha256, authorization_r
             prior = json.loads(destination.read_text(encoding="utf-8"))
             for key in ("schema", "repo", "batch", "snapshot", "intent_sha256", "authorization_ref"):
                 require(prior.get(key) == record[key], "重复退役请求与既有留证不符")
-            require(prior.get("intent_sha256_on_disk") == record["intent_sha256_on_disk"],
+            require(prior.get("intent_sha256_on_disk") == record["intent_sha256_on_disk"]
+                    and prior.get("intent_payload_sha256") == record["intent_payload_sha256"],
                     "重复退役请求与已留证的签名原件不符")
             return {"status": "already_retired", "batch": batch, "retirement": prior}
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -658,7 +680,7 @@ def main():
     parser.add_argument("--build-receipt", type=Path)
     parser.add_argument("--snapshot")
     parser.add_argument("--intent-sha256")
-    parser.add_argument("--authorization-ref")
+    parser.add_argument("--authorization")
     parser.add_argument("--reason")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -667,10 +689,10 @@ def main():
             require(args.mode == "release", "退役只用于受控 runner；隔离检查直接调用内核函数")
             configured({"--config": args.config, "--task": args.task, "--snapshot": args.snapshot,
                         "--intent-sha256": args.intent_sha256,
-                        "--authorization-ref": args.authorization_ref, "--reason": args.reason})
+                        "--authorization": args.authorization, "--reason": args.reason})
             outcome = retire_batch(args.config, args.task, snapshot=args.snapshot,
                                    intent_sha256=args.intent_sha256,
-                                   authorization_ref=args.authorization_ref, reason=args.reason)
+                                   authorization=args.authorization, reason=args.reason)
             if args.output:
                 with args.output.open("xb") as stream:
                     stream.write(wire(outcome))

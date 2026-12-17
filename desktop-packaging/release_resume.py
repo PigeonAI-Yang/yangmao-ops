@@ -149,11 +149,6 @@ def resume(config_path, mode, task, fixture_path=None):
     control = flow.public(config["control_public_key"])
     batch = flow.opened(control, intent.read_bytes())
     flow.require(batch["batch"] == task, "签名任务编号与续办任务不符")
-    retired = flow.retirement_state(root, task)
-    if retired is not None:
-        return {"batch": task, "mode": mode, "status": "retired", "published": False,
-                "machine_verified": False, "retirement": retired,
-                "next_role": "发行负责人", "note": "已退役批次不再参与轮询或恢复"}
     if batch.get("schema") == "workbench.release-withdrawal.v1":
         from release_withdrawal import resume_withdrawal
         required = ["manifest_url", "update_public_key"] + ([] if fixture_path else s3_prerequisites_missing(config))
@@ -166,6 +161,11 @@ def resume(config_path, mode, task, fixture_path=None):
     identity = flow.content_id({**batch, "snapshot": None})
 
     with flow.locked(slot(root, "release-lock.sqlite")):
+        retired = flow.retirement_state(root, task)
+        if retired is not None:
+            return {"batch": task, "mode": mode, "status": "retired", "published": False,
+                    "machine_verified": False, "retirement": retired,
+                    "next_role": "发行负责人", "note": "已退役批次不再参与轮询或恢复"}
         files = slot(root, f"state/{task}")
         files.mkdir(parents=True, exist_ok=True)
         checkpoint = slot(files.resolve(), "continuation.json")
