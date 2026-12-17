@@ -29,8 +29,10 @@ function Read-Browser {
         $command -match ('(?:^|\s)"?--profile-directory=' + [regex]::Escape($profile) + '"?(?:\s|$)') -and
         @($policy | Where-Object { $command -notmatch ('(?:^|\s)"?' + [regex]::Escape($_) + '"?(?:\s|$)') }).Count -eq 0
     })
+    $managedPid = $null
+    if ($matches.Count -eq 1) { $managedPid = $matches[0].ProcessId }
     [pscustomobject]@{ profile=$profile; profile_name=$profiles[0].Value.name; process_count=$running.Count;
-        managed=($running.Count -eq 1 -and $matches.Count -eq 1); pid=if($matches.Count -eq 1){$matches[0].ProcessId}else{$null}; flags=$policy }
+        managed=($running.Count -eq 1 -and $matches.Count -eq 1); pid=$managedPid; flags=$policy }
 }
 
 if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'The installed Chrome binary could not be found.' }
@@ -45,8 +47,9 @@ $health = Invoke-WebRequest -Uri $startUrl -TimeoutSec $HealthTimeoutSeconds
 if ($health.StatusCode -ne 200) { throw 'The workbench extension maintenance page is unavailable.' }
 $info = [Diagnostics.ProcessStartInfo]::new($binary)
 # 2026-12-11 站长严令:拉起浏览器不得再打开扩展维护页或任何多余页面,启动不传 URL。
-foreach ($arg in @("--profile-directory=$($current.profile)") + $policy) {
-    $info.ArgumentList.Add($arg)
+$args = @("--profile-directory=$($current.profile)") + $policy
+foreach ($arg in $args) {
+    [void]$info.ArgumentList.Add($arg)
 }
 [Diagnostics.Process]::Start($info).Dispose()
 $end = (Get-Date).AddSeconds($StartupTimeoutSeconds)
