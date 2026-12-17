@@ -146,8 +146,8 @@ $expectedHost = Join-Path $targetInstall 'workbench\yangmao-ops.exe'
 if ((Get-FileHash -LiteralPath $stagedSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Fail 'staged Setup bytes differ from the signed package' }
 $hold = [IO.File]::Open($stagedSetup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try {
-  & $stagedSetup /S
-  if ($LASTEXITCODE -ne 0) { Fail "trusted Setup failed with exit $LASTEXITCODE" }
+  $setupProcess = Start-Process -FilePath $stagedSetup -ArgumentList /S -WindowStyle Hidden -PassThru -Wait
+  if ($setupProcess.ExitCode -ne 0) { Fail "trusted Setup failed with exit $($setupProcess.ExitCode)" }
 } finally { $hold.Dispose() }
 if (!(Test-Path -LiteralPath $expectedHost -PathType Leaf)) { Fail "Setup did not install trusted host: $expectedHost" }
 $bundlePath = Join-Path $targetInstall 'workbench\bundle.json'
