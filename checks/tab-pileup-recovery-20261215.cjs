@@ -295,6 +295,7 @@ function makeSandbox(world, clock, server, extra = {}){
     engine:()=> "chrome", reloading:false, ORIGIN:"http://127.0.0.1:8774",
     stops:new Map(), waiting:async ms=>{clock.now+=Math.max(0,Number(ms)||0); await Promise.resolve();},
     pairingToken:async()=> "test-pair-token",
+    YangmaoDesktopIdentity:{caller:async()=>({engine:"chrome",instance_uuid:"isolated",profile_tag:"fake",config_version:1})},
     YangmaoXRequestPacer:{consume:async(kind,cfg,extra)=>true},
     YangmaoNetLedger:{snapshot:()=>[],clear:()=>{}},
     chrome:world.chrome,
@@ -610,6 +611,25 @@ async function main(){
   await sandbox.finishFollowTab(h,true,"server_reply_unknown");
   check("blank page timeout before navigation reclaimed",world.tabs.size===before&&!world.tabs.has(h.binding.tab_id));
 
+  for(const lane of ["x-follow","x-unfollow"]){
+    const {world:w,sandbox:s}=isolated();
+    const h=await s.openFollowTab("2026-12-17:6806",1,"https://x.com/dirtytesla",lane);
+    await s.navigateFollowTab(h,4800);
+    const id=h.binding.tab_id;
+    const live=w.tabs.get(id);
+    check(lane+" bind ready profile",await s.YangmaoTabLedger.settleTemporary(id,
+      {url:live.url,documentId:live.documentId},{expectedLane:lane,expectedKey:"2026-12-17:6806"}));
+    live.url="https://x.com/DirtyTesLa";
+    const out=await s.finishFollowTab(h,true,"profile_unconfirmed");
+    check(lane+" canonical handle casing reclaimed",!w.tabs.has(id)&&out.status==="closed",JSON.stringify(out));
+    const f=await s.openFollowTab("2026-12-17:6807",1,"https://x.com/second",lane);
+    await s.navigateFollowTab(f,4800);
+    w.focusWindow(1);
+    await Promise.resolve();
+    const result=await s.finishFollowTab(f,true,"confirmed");
+    check(lane+" window focus alone does not select a tab",!w.tabs.has(f.binding.tab_id)&&result.status==="closed",JSON.stringify(result));
+  }
+
   // A second lane takes the foreground and returns it after the original activation expired.
   for(const manualReturn of [false,true]){
     const {world:w,clock:c,sandbox:s}=isolated();
@@ -741,6 +761,19 @@ async function main(){
     markerRecovery.cleaned>=1&&!markerEnv.world.tabs.has(markerId),
     JSON.stringify(markerRecovery));
 
+  {
+    const {world:w,sandbox:s}=isolated();
+    const l=s.YangmaoTabLedger,url="https://x.com/ymtuanlive";
+    const t=await w.chrome.tabs.create({windowId:1,active:false,url});
+    await l.open(t.id,{lane:"short",key:304,url,windowId:1,documentId:t.documentId,terminalReader:true,
+      readerAttempt:{id:405,post_job:304,claimed_at:"2026-12-17T16:10:50Z"}});
+    await l.retain(t.id,"daily_readback_access_evidence");
+    for(const receipt_id of [404,405]){
+      await l.recoverTerminal(async()=>({terminal:[{tab_id:t.id,receipt_id}]}));
+      await l.settleTerminal();
+      check("held reader exact receipt "+receipt_id,w.tabs.has(t.id)===(receipt_id!==405));
+    }
+  }
   const slashEnv=isolated();
   const slashHandle=await slashEnv.sandbox.openFollowTab("2026-12-15:50005",1,"https://x.com/slashcase","x-follow");
   const slashId=slashHandle.binding.tab_id;
@@ -858,7 +891,7 @@ async function main(){
     const helperStart=source.indexOf("async function resolveIntentForAct(");
     const helperEnd=source.indexOf("\nasync function execute(",helperStart);
     if(helperStart<0||helperEnd<0)throw Error("intent helper extract failed");
-    const sandbox={console,Date:FakeDate,URL,URLSearchParams,AbortController,structuredClone,crypto,
+    const sandbox={console,engine:()=>"chrome",YangmaoDesktopIdentity:{shared:()=>({fields:async()=>null})},Date:FakeDate,URL,URLSearchParams,AbortController,structuredClone,crypto,
       TextEncoder,TextDecoder,Promise,Map,Set,JSON,Math,Boolean,Number,String,Object,Array,Error,RegExp,
       setTimeout:(fn,ms)=>clock.setTimeout(fn,ms),clearTimeout:id=>clock.clearTimeout(id),
       waiting:async ms=>{clock.now+=ms;},
@@ -977,7 +1010,7 @@ async function main(){
     const executeSrc=source.slice(fnStart,fnEnd);
     const calls=[];
     const sandbox={console,Date,JSON,Math,Object,String,Number,Boolean,Array,Error,RegExp,Promise,Map,Set,
-      crypto,engine:()=> "chrome",PROTOCOL:"test",directCall:async body=>{
+      crypto,YangmaoDesktopIdentity:{caller:async()=>({engine:"chrome"})},engine:()=> "chrome",PROTOCOL:"test",directCall:async body=>{
         calls.push(body.action);
         if(body.action==="claim"||body.action==="reconcile")return {job:null};
         return {};
