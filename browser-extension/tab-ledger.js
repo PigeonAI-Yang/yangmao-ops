@@ -706,7 +706,26 @@
           await unregister(tabId);
           return {closed:true,reason:"already_absent"};
         }
-        if(relationship(entry)&&check.reason==="document_unreachable")return {closed:false,reason:check.reason};
+        if(relationship(entry)&&check.reason==="document_unreachable"){
+          // A managed relationship tab can briefly lose its document while X
+          // swaps the page.  Ownership is still proven by the ledger entry;
+          // if the tab itself has not drifted, close our tab instead of
+          // leaving it behind indefinitely.  Never apply this to a tab whose
+          // URL/window/flags changed or which was taken over by the operator.
+          const live=await chrome.tabs.get(tabId).catch(()=>null);
+          if(live&&live.windowId===entry.window_id&&!live.incognito&&!live.pinned&&
+             live.url===entry.url&&!entry.operator_seen){
+            try{
+              await chrome.tabs.remove(tabId);
+              await unregister(tabId);
+              return {closed:true,reason:"closed_after_document_unreachable"};
+            }catch(error){
+              await markCleanupPending(tabId,"close_failed",{expectedLane,expectedKey}).catch(()=>{});
+              return {closed:false,reason:"close_failed",error:String(error?.message||error)};
+            }
+          }
+          return {closed:false,reason:check.reason};
+        }
         if(["url_drifted","window_changed","incognito","document_changed","document_unreachable"].includes(check.reason)){
           await unregister(tabId);
           return {closed:false,released:true,reason:check.reason};
