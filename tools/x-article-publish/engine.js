@@ -15,7 +15,24 @@ export function xEngine(cmd, arg) {
     const key = Object.keys(ed).find(k => k.startsWith('__reactFiber'));
     for (let f = ed[key]; f; f = f.return) {
       const p = f.memoizedProps;
-      if (p && p.editorState && typeof p.onChange === 'function') return p;
+      if (!p?.editorState || typeof p.onChange !== 'function') continue;
+      // The DOM may retain the previous render. Only derive changes from
+      // an editor reachable through the committed React tree.
+      let root = f;
+      while (root.return) root = root.return;
+      const current = root.stateNode?.current;
+      const pending = current ? [current] : [];
+      while (pending.length) {
+        const node = pending.pop();
+        if (node === f || node === f.alternate) {
+          const props = node.memoizedProps;
+          if (props?.editorState && typeof props.onChange === 'function') return props;
+          break;
+        }
+        for (let child = node.child; child; child = child.sibling) pending.push(child);
+      }
+      if (cmd === 'state') return null;
+      throw new Error('article_editor_current_unconfirmed');
     }
     return null;
   };

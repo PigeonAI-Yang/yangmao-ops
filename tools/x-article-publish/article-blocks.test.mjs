@@ -1,3 +1,4 @@
+import {xEngine} from "./engine.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compareBlocks, waitForBlocks } from "./article-blocks.mjs";
@@ -40,4 +41,31 @@ test("no launch or access to a separate debugging port for unbound browsers", as
   });
   await assert.rejects(listTabs, /未确认/);
   assert.deepEqual(calls, ["http://127.0.0.1:8774/api/browser-routing/desktop"]);
+});
+
+test("a stale editor branch cannot overwrite the committed article during cleanup", t => {
+  const root = {stateNode:{}};
+  const liveRoot = {stateNode:root.stateNode};
+  root.stateNode.current = liveRoot;
+  const state = label => ({
+    getCurrentContent:() => ({getBlocksAsArray:()=>[{
+      getText:()=>label, getKey:()=>"k", getType:()=>"unstyled"
+    }]})
+  });
+  const branch = (parent, label) => ({
+    return:parent, memoizedProps:{editorState:state(label),onChange(){}}
+  });
+  const old = branch(root, "before");
+  const live = branch(liveRoot, "after");
+  root.child = old;
+  liveRoot.child = live;
+  old.alternate = live;
+  live.alternate = old;
+  const node = {__reactFiberFixture:{return:old}};
+  globalThis.document = {querySelector:()=>node}; t.after(()=>{delete globalThis.document;});
+  assert.equal(xEngine("texts")[0].text, "after");
+  root.stateNode.current = root;
+  assert.equal(xEngine("texts")[0].text, "before");
+  root.stateNode.current = {};
+  assert.throws(()=>xEngine("cleanup"), /unconfirmed/);
 });
