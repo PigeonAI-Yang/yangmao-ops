@@ -24,6 +24,8 @@ MODULE.loader.exec_module(signer)
 MAX_MANIFEST = 32 * 1024
 MAX_META = 512 * 1024
 SETUP_LIMIT = 1024**3
+SETUP_ASSET = "YangmaoWorkbench-Setup-x64.exe"
+MIGRATION_REPO = "PigeonAI-Yang/yangmao-workbench"
 KIND = {"internal": 0, "fix": 1, "feature": 2, "breaking": 3}
 TEXT = {"fix": "修复", "feature": "新增", "breaking": "不兼容变更"}
 
@@ -106,6 +108,21 @@ def commit(s):
 def digest(s):
     require(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s), "需要完整 SHA-256")
     return s
+
+
+def validate_migration_source(source, release, *, files=False):
+    require(isinstance(source, dict)
+            and source.get("repo") == MIGRATION_REPO
+            and source.get("version") == "0.1.5"
+            and source.get("tag") == "v" + source["version"]
+            and digest(source.get("manifest_sha256", ""))
+            and digest(source.get("setup_sha256", ""))
+            and type(source.get("setup_size")) is int and source["setup_size"] > 0,
+            "迁移回退来源形状无效")
+    if files:
+        for name in ("manifest_file", "setup_file"):
+            require(Path(source.get(name, "")).is_file(), f"迁移回退来源缺少受控离线文件:{name}")
+    return source
 
 
 def ref(s):
@@ -390,18 +407,10 @@ def prepare(batch, config, forge, origin, update_key):
     rollback_from = sorted({v for v in (old["version"] if old else None, visible_version) if v}, key=version)
     migration_source = None
     if not rollback_from and config.get("migration_rollback_base"):
-        source = config["migration_rollback_base"]
-        require(isinstance(source, dict) and release in source,
-                "迁移首发没有绑定当前版本的已验签回退来源")
-        source = source[release]
-        require(isinstance(source, dict)
-                and source.get("repo") == "PigeonAI-Yang/yangmao-workbench"
-                and source.get("tag") == f"v{source.get('version')}"
-                and source.get("version") == "0.1.5"
-                and digest(source.get("manifest_sha256", ""))
-                and digest(source.get("setup_sha256", ""))
-                and type(source.get("setup_size")) is int and source["setup_size"] > 0,
-                "迁移回退来源形状无效")
+        sources = config["migration_rollback_base"]
+        require(isinstance(sources, dict) and set(sources) == {release},
+                "迁移首发只能绑定当前版本的唯一已验签回退来源")
+        source = validate_migration_source(sources[release], release)
         rollback_from = [source["version"]]
         migration_source = source
     return {"status": "candidate", "batch": batch["batch"], "version": release, "published": False, "merged": True,
