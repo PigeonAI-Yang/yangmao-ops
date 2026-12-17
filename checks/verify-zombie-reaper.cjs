@@ -48,10 +48,14 @@ function makeWorld(seedTabs) {
 }
 
 async function loadLedger(world) {
-  const sandbox = { chrome: world.chrome, console, Date, Number, Object, String, JSON, Math, Promise, Map, Set, Array, Error, crypto: require("crypto").webcrypto, globalThis: null };
+  class Clock extends Date {
+    constructor(...args){super(...(args.length?args:[world.now??Date.now()]));}
+    static now(){return Date.now();}
+  }
+  const sandbox = { chrome: world.chrome, console, structuredClone, URL, Date:Clock, Number, Object, String, JSON, Math, Promise, Map, Set, Array, Error, crypto: require("crypto").webcrypto, globalThis: null };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/tab-ledger.js", "utf8"), sandbox);
+  vm.runInContext(fs.readFileSync(require("path").join(__dirname,"../browser-extension/tab-ledger.js"), "utf8"), sandbox);
   return sandbox.YangmaoTabLedger;
 }
 
@@ -72,14 +76,10 @@ const fresh = new Date(sinceMs + HOUR).toISOString();
 // Z1. 超龄僵尸(新版后登记、零引用、归属仍在)被关闭并解除登记
 await check("Z1 aged zombie closed and unregistered", async () => {
   const w = makeWorld({ 31: { id: 31, windowId: 1, url: "about:blank", incognito: false } });
+  w.now = Date.parse(fresh);
   const L = await loadLedger(w);
   await L.open(31, { lane: "x-unfollow", key: "4199", url: "about:blank", windowId: 1, retention: "in_progress" });
   await L.release(31);
-  // 手工老化时间戳
-  const store = w.store["ym_tab_ledger"];
-  store["31"].opened_at = fresh; store["31"].last_seen_at = fresh;
-  // 把「现在」推到 2 小时后:用 sinceMs+3h 收割不行——收割按真实 Date.now()。
-  // 改法:直接传 minAgeMs 缩小,使 1 小时前 opened 的行被命中。
   const r = await L.sweepZombieInProgress({ minAgeMs: 10, sinceMs, intervalMs: 0 });
   const gone = await w.chrome.tabs.get(31).then(() => false).catch(() => true);
   return r.swept === 1 && gone === true && !w.store["ym_tab_ledger"]["31"];
@@ -98,12 +98,10 @@ await check("Z2 young in_progress spared", async () => {
 // Z3. 存量行(opened_at 早于 sinceMs)绝不自动碰——站主清扫裁决保留
 await check("Z3 pre-deploy stock never auto-swept", async () => {
   const w = makeWorld({ 33: { id: 33, windowId: 1, url: "about:blank", incognito: false } });
+  w.now = sinceMs-HOUR;
   const L = await loadLedger(w);
   await L.open(33, { lane: "x-unfollow", key: "4189", url: "about:blank", windowId: 1, retention: "in_progress" });
   await L.release(33);
-  const stockTs = new Date(sinceMs - HOUR).toISOString();
-  w.store["ym_tab_ledger"]["33"].opened_at = stockTs;
-  w.store["ym_tab_ledger"]["33"].last_seen_at = stockTs;
   const r = await L.sweepZombieInProgress({ minAgeMs: 10, sinceMs, intervalMs: 0 });
   return r.swept === 0 && await w.chrome.tabs.get(33).then(() => true).catch(() => false);
 });
@@ -113,14 +111,12 @@ await check("Z4 continuation and evidence spared", async () => {
   const w = makeWorld({
     34: { id: 34, windowId: 1, url: "https://x.com/qiang110", incognito: false },
     35: { id: 35, windowId: 1, url: "https://x.com/compose/post", incognito: false } });
+  w.now = Date.parse(fresh);
   const L = await loadLedger(w);
   await L.open(34, { lane: "x-follow", key: "4199", url: "https://x.com/qiang110", windowId: 1, retention: "continuation" });
   await L.release(34);
   await L.open(35, { lane: "short", key: "240", url: "https://x.com/compose/post", windowId: 1, retention: "evidence" });
   await L.release(35);
-  for (const id of ["34", "35"]) {
-    w.store["ym_tab_ledger"][id].opened_at = fresh; w.store["ym_tab_ledger"][id].last_seen_at = fresh;
-  }
   const r = await L.sweepZombieInProgress({ minAgeMs: 10, sinceMs, intervalMs: 0 });
   return r.swept === 0;
 });
@@ -128,11 +124,11 @@ await check("Z4 continuation and evidence spared", async () => {
 // Z5. 有活动引用的不收割
 await check("Z5 active reference spared", async () => {
   const w = makeWorld({ 36: { id: 36, windowId: 1, url: "about:blank", incognito: false } });
+  w.now = Date.parse(fresh);
   const L = await loadLedger(w);
   await L.open(36, { lane: "x-unfollow", key: "4201", url: "about:blank", windowId: 1, retention: "in_progress" });
   // use 未 release —— 在办引用活着(登记本身不产生引用,use 显式取用)
   await L.use(36);
-  w.store["ym_tab_ledger"]["36"].opened_at = fresh; w.store["ym_tab_ledger"]["36"].last_seen_at = fresh;
   const r = await L.sweepZombieInProgress({ minAgeMs: 10, sinceMs, intervalMs: 0 });
   return r.swept === 0;
 });
@@ -140,10 +136,10 @@ await check("Z5 active reference spared", async () => {
 // Z6. 漂移标签(用户已导航走)关不掉,登记按归属语义解除或保留,绝不误关
 await check("Z6 drifted tab never force-closed", async () => {
   const w = makeWorld({ 37: { id: 37, windowId: 1, url: "https://x.com/home", incognito: false } });
+  w.now = Date.parse(fresh);
   const L = await loadLedger(w);
   await L.open(37, { lane: "x-unfollow", key: "4202", url: "about:blank", windowId: 1, retention: "in_progress" });
   await L.release(37);
-  w.store["ym_tab_ledger"]["37"].opened_at = fresh; w.store["ym_tab_ledger"]["37"].last_seen_at = fresh;
   const r = await L.sweepZombieInProgress({ minAgeMs: 10, sinceMs, intervalMs: 0 });
   const stillThere = await w.chrome.tabs.get(37).then(() => true).catch(() => false);
   // 归属核验 url_drifted——标签绝不被关;confirmedGone 路径下漂移登记解除
@@ -153,11 +149,11 @@ await check("Z6 drifted tab never force-closed", async () => {
 // Z7. terminal_reader 行排除
 await check("Z7 terminal reader rows spared", async () => {
   const w = makeWorld({ 38: { id: 38, windowId: 1, url: "https://x.com/ymtuanlive", incognito: false } });
+  w.now = Date.parse(fresh);
   const L = await loadLedger(w);
   await L.open(38, { lane: "short", key: "500", url: "https://x.com/ymtuanlive", windowId: 1, retention: "in_progress",
     terminalReader: true, readerAttempt: { id: 9, post_job: 500, claimed_at: fresh } });
   await L.release(38);
-  w.store["ym_tab_ledger"]["38"].opened_at = fresh; w.store["ym_tab_ledger"]["38"].last_seen_at = fresh;
   const r = await L.sweepZombieInProgress({ minAgeMs: 10, sinceMs, intervalMs: 0 });
   return r.swept === 0;
 });

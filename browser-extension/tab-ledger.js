@@ -94,7 +94,11 @@
     await chrome.storage.session.remove(entry.session_key).catch(() => {});
   }
 
-  function normalizePageUrl(value) {
+  const relationship = e => e?.lane==="x-follow" || e?.lane==="x-unfollow";
+  function normalizePageUrl(value, entry) {
+    // X canonicalizes handle casing. Only compare clean profile paths during navigation.
+    if (relationship(entry) && /^https:\/\/x\.com\/[A-Za-z0-9_]{1,15}\/?$/.test(value))
+      return value.replace(/\/$/,"").toLowerCase();
     try {
       const parsed = new URL(value);
       if (parsed.origin === "https://x.com" && /^\/[A-Za-z0-9_]{1,15}\/$/.test(parsed.pathname) &&
@@ -108,12 +112,14 @@
     if (!managed(entry))
       return (!entry.url || tab?.url === entry.url) && (!tab?.pendingUrl || tab.pendingUrl === entry.url);
     if (!tab || tab.incognito) return false;
+    if(entry.phase==="ready"&&relationship(entry)&&!tab.pendingUrl&&entry.document_id)
+      return normalizePageUrl(tab.url,entry)===normalizePageUrl(entry.url,entry);
     if (entry.phase === "ready" || !entry.phase)
       return tab.url === entry.url && (!tab.pendingUrl || tab.pendingUrl === entry.url);
     const allowed = new Set([entry.url, entry.start_url, entry.pending_url, "about:blank", ""].filter(v => typeof v === "string"));
-    const comparable = new Set([...allowed].map(normalizePageUrl));
+    const comparable = new Set([...allowed].map(value=>normalizePageUrl(value,entry)));
     if (entry.phase === "navigating") allowed.add("chrome-error://chromewebdata/");
-    const matches = value => allowed.has(value) || comparable.has(normalizePageUrl(value));
+    const matches = value => allowed.has(value) || comparable.has(normalizePageUrl(value,entry));
     if (tab.pendingUrl && !matches(tab.pendingUrl)) return false;
     return matches(tab.url || "");
   }
@@ -182,7 +188,7 @@
         expectedLane && entry.lane !== expectedLane ||
         expectedKey != null && entry.key !== String(expectedKey) ||
         entry.browser_run !== await browserRunId()) return false;
-    if (entry.phase === "navigating" && normalizePageUrl(entry.pending_url) !== normalizePageUrl(url)) return false;
+    if (entry.phase === "navigating" && normalizePageUrl(entry.pending_url,entry) !== normalizePageUrl(url,entry)) return false;
     if (entry.phase === "ready" && entry.document_id !== documentId) return false;
     const live = await chrome.tabs.get(tabId).catch(() => null);
     if (!live || live.incognito || live.windowId !== entry.window_id || live.pendingUrl || live.url !== url) return false;
@@ -470,7 +476,7 @@
       if (entry.document_id) {
         try {
           const [probe] = await chrome.scripting.executeScript({target:{tabId, documentIds:[entry.document_id]},
-            func:url => location.href === url, args:[entry.url]});
+            func:url => location.href === url, args:[managed(entry)&&relationship(entry)?tab.url:entry.url]});
           if (probe?.documentId !== entry.document_id || probe.result !== true) {
             return {mine:false, reason:"document_changed"};
           }
@@ -548,7 +554,7 @@
 
   // 有归属核验的关闭。只在引用归零、归属核验通过时关闭;关闭失败
   // 或中途漂移都返回结果并保留台账记录,可追踪,绝不误关用户页。
-  async function closeOwned(tabId, {expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, strictTab=false} = {}) {
+  async function closeOwned(tabId, {expectedLane, expectedKey, expectedDocumentId, confirmedGone=false, mayClose, beforeRemove, strictTab=false} = {}) {
     if (!Number.isSafeInteger(tabId)) return {closed:false, reason:"invalid_tab"};
     if ((refs.get(keyOf(tabId)) || 0) > 0) return {closed:false, reason:"active_references"};
     const sameOwner=(e,doc=expectedDocumentId)=>(!expectedLane||e?.lane===expectedLane&&e.key===expectedKey)&&
@@ -586,7 +592,7 @@
         return {closed:false,reason:"growth_window_in_use"};
       if(documentId){
         const [last]=await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
-          func:url=>location.href===url,args:[entry.url]});
+          func:url=>location.href===url,args:[managed(entry)&&relationship(entry)?again.url:entry.url]});
         if(last?.frameId!==0||last.documentId!==documentId||last.result!==true)
           return {closed:false,reason:"changed_during_close"};
         const atRemove=await chrome.tabs.get(tabId);
@@ -603,6 +609,20 @@
           strictTab&&(live.pendingUrl||live.groupId>=0||live.status!=="complete"||live.active!==again.active)||
           !sameOwner(store[keyOf(tabId)],documentId)||store[keyOf(tabId)]!==entry||(refs.get(keyOf(tabId))||0)>0)
           return {closed:false,reason:"close_precondition_changed"};
+      }
+      if(beforeRemove){
+        if(!await beforeRemove())return {closed:false,reason:"close_precondition_changed"};
+        const current=await chrome.tabs.get(tabId);
+        if(current.active!==again.active||current.pendingUrl||current.groupId>=0||current.pinned||current.incognito||
+           current.windowId!==entry.window_id||current.url!==entry.url||entry.operator_seen||
+           store[keyOf(tabId)]!==entry||!sameOwner(entry,documentId)||refs.get(keyOf(tabId))>0)
+          return {closed:false,reason:"changed_during_close"};
+      }
+      if(managed(entry)&&relationship(entry)){
+        const live=await chrome.tabs.get(tabId);
+        if(entry.operator_seen||live.pinned||live.groupId>=0||live.incognito||live.windowId!==entry.window_id||
+           store[keyOf(tabId)]!==entry||refs.get(keyOf(tabId))>0||!managedUrlMatches(entry,live))
+          return {closed:false,reason:"changed_during_close"};
       }
       await chrome.tabs.remove(tabId);
       if(confirmedGone){
@@ -909,18 +929,22 @@
   }
 
   // Only an owning reader with a durably accepted finish may nominate its tab.
+  // Revisit only owned read-only attempts after the server confirms their exact lease ended.
+  const heldReader=e=>e?.lane==="short"&&e.terminal_reader&&e.reader_attempt&&
+    e.retention==="evidence"&&e.reason==="daily_readback_access_evidence";
   async function terminalRead(tabId,{lane,key,documentId,receiptId,recovered=false}) {
     const e=(await read())[keyOf(tabId)];
-    if((!e?.terminal_reader&&!recovered)||!e||e.operator_seen||e.lane!==lane||e.key!==String(key)||e.retention!=="in_progress"||
+    if((!e?.terminal_reader&&!recovered)||!e||e.operator_seen||e.lane!==lane||e.key!==String(key)||(e.retention!=="in_progress"&&!(recovered&&heldReader(e)))||
        !documentId||e.document_id!==documentId||!Number.isSafeInteger(receiptId)||receiptId<1||
        !Number.isSafeInteger(e.window_id)||!/^https:\/\/x\.com\/[a-z0-9_]{1,15}(?:\/status\/\d{15,20}(?:\/analytics)?)?$/i.test(e.url))return null;
     if(e.terminal_cleanup)return e.terminal_cleanup.id;
     const id=crypto.randomUUID();
-    const previous=e.terminal_reader;
+    const previous=e.terminal_reader, retention=e.retention;
+    e.retention="in_progress";
     e.terminal_reader=true;
     e.terminal_cleanup={id,receipt_id:receiptId,document_id:documentId,window_id:e.window_id,url:e.url,
       terminal_at:new Date().toISOString()};
-    try{await write();}catch(error){if(e.terminal_cleanup?.id===id){delete e.terminal_cleanup;e.terminal_reader=previous;}throw error;}
+    try{await write();}catch(error){if(e.terminal_cleanup?.id===id){delete e.terminal_cleanup;e.terminal_reader=previous;e.retention=retention;}throw error;}
     return id;
   }
 
@@ -968,17 +992,22 @@
       // Persist the attempt before tabs.remove so a worker restart cannot repeat it.
       const issued=async ()=>{
         if(store[k]!==e||!terminalScope(k,e,token)||t.remove_issued_at)return false;
-        t.remove_issued_at=new Date().toISOString();
-        await write();
         const now=await chrome.tabs.get(tabId);
         if(now.pendingUrl||now.groupId>=0||now.status!=="complete"||
            now.active&&(await chrome.windows.get(now.windowId)).focused)return false;
         const [doc]=await chrome.scripting.executeScript({target:{tabId,documentIds:[t.document_id]},
-          func:url=>location.href===url,args:[t.url]});
+          func:url=>location.href===url&&!document.querySelector(
+            '[role="dialog"],[aria-modal="true"],[role="alertdialog"],[contenteditable="true"],textarea,input[type="password"]'
+          ),args:[t.url]});
         return doc?.frameId===0&&doc.documentId===t.document_id&&doc.result===true&&terminalScope(k,e,token);
       };
       const answer=await closeOwned(tabId,{expectedLane:e.lane,expectedKey:e.key,expectedDocumentId:t.document_id,
-        confirmedGone:true,mayClose:issued,strictTab:true});
+        confirmedGone:true,mayClose:issued,strictTab:true,beforeRemove:async()=>{
+          if(store[k]!==e||!terminalScope(k,e,token)||t.remove_issued_at)return false;
+          t.remove_issued_at=new Date().toISOString();
+          await write();
+          return store[k]===e&&terminalScope(k,e,token);
+        }});
       reason=answer.closed?"closed_and_absent":answer.reason;
       await noteCleanup(tabId,e,reason,actor).catch(()=>{});
       return answer;
@@ -1007,7 +1036,7 @@
       const candidates=Object.entries(store).flatMap(([k,e])=>{
         const id=Number(k), key=Number(e.key), a=e.reader_attempt;
         if(!Number.isSafeInteger(id)||!Number.isSafeInteger(key)||!(key>0)||!e.document_id||!Number.isSafeInteger(e.window_id)||
-           e.retention!=="in_progress"||e.operator_seen||e.terminal_cleanup||refs.get(k)>0)return [];
+           (e.retention!=="in_progress"&&!heldReader(e))||e.operator_seen||e.terminal_cleanup||refs.get(k)>0)return [];
         if(a&&(e.lane==="short"?a.post_job!==key:e.lane!=="x-post-metrics"||a.id!==key)||!a&&e.lane!=="short")return [];
         return [{e,query:{tab_id:id,lane:e.lane,key:a?.post_job??key,window_id:e.window_id,document_id:e.document_id,
           opened_at:e.opened_at,url:e.url,attempt:a??null}}];
@@ -1042,7 +1071,14 @@
   chrome.windows.onFocusChanged.addListener(windowId=>{
     if(windowId<0)return;
     void chrome.tabs.query({windowId,active:true}).then(tabs=>{
-      if(tabs.length===1)return markOperatorUse(tabs[0].id,windowId);
+      if(tabs.length!==1)return;
+      const id=tabs[0].id;
+      // Window focus is not a tab selection. Explicit selections still arrive onActivated.
+      return read().then(store=>{
+        const e=store[keyOf(id)];
+        if(managed(e)&&relationship(e)&&e.retention==="in_progress")return;
+        return markOperatorUse(id,windowId);
+      });
     }).catch(()=>{});
   });
 
