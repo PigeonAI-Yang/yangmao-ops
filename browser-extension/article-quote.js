@@ -2,11 +2,18 @@
   // Fixed operations on one new tab. A missing readback never triggers another click.
   function page(action,url,text){
     if(location.href!==url)throw Error("quote_location_changed");
-    const account=document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-    if(!account)return null;
-    const handles=new Set((account.innerText.match(/@[a-z0-9_]+/gi)||[]).map(s=>s.toLowerCase()));
-    if(handles.size!==1||!handles.has("@ymtuanlive"))throw Error("quote_wrong_account");
-    const articles=[...document.querySelectorAll("article")];
+    const accounts=document.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"]');
+    const profiles=document.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"][href]');
+    const handles=(accounts[0]?.innerText||"").match(/@[a-z0-9_]+/gi)||[];
+    const avatars=accounts[0]?.querySelectorAll('[data-testid^="UserAvatar-Container-"]')||[];
+    if(accounts.length>1||profiles.length>1||handles.some(h=>h.toLowerCase()!=="@ymtuanlive")||
+      [...avatars].some(a=>a.dataset.testid.toLowerCase()!=="useravatar-container-ymtuanlive")||
+      profiles.length&&profiles[0].href.toLowerCase()!=="https://x.com/ymtuanlive")
+      throw Error("quote_wrong_account");
+    if(!accounts.length||(!profiles.length&&!handles.length))return action==="scan"?{pending:"account"}:null;
+    const column=document.querySelector('[data-testid="primaryColumn"]');
+    if(!column&&(action==="scan"||action==="menu"))return action==="scan"?{pending:"column"}:null;
+    const articles=column?[...column.querySelectorAll("article")]:[];
     if(action==="scan"){
       for(const article of articles){
         const body=article.querySelector('[data-testid="tweetText"]')?.innerText.trim();
@@ -17,7 +24,11 @@
           throw Error("quote_ambiguous");
         return {url:link};
       }
-      return articles.length||document.querySelector('[data-testid="emptyState"]')?{empty:true}:null;
+      if(articles.length||column.querySelector('[role="progressbar"],[aria-busy="true"],[role="alert"]'))return null;
+      const empty=[...column.querySelectorAll('[data-testid="emptyStateHeader"],[data-testid="emptyState"],h1,h2,[role="heading"],span')]
+        .some(e=>!e.closest('article,aside,[role="dialog"]')&&e.getClientRects().length&&
+          /^(还没有引用|還沒有引用|暂无引用|No quotes yet)[.!。]?$/i.test(e.innerText.trim()));
+      return empty?{empty:true}:null;
     }
     if(action==="menu"){
       const article=articles.find(a=>a.querySelector("time")?.closest("a")?.href===url);
@@ -55,12 +66,15 @@
     if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(postUrl)||!text?.trim())throw Error("invalid_quote");
     const quotes=postUrl+"/quotes";
     const id=(await open(quotes)).id;
+    let scanState="loading";
     const act=async action=>{
       const t=await inspect(id);
       if(t.pendingUrl||t.status!=="complete")return null;
       if(["paste","submit","closed"].includes(action)&&
         (t.url===postUrl||t.url==="https://x.com/compose/post"))owned.set(id,t.url);
-      return invoke(id,page,action,owned.get(id),text);
+      const result=await invoke(id,page,action,owned.get(id),text);
+      if(action==="scan"&&(!result||result.pending)){scanState=result?.pending||"page_unconfirmed";return null;}
+      return result;
     };
     async function navigate(url){
       const tab=await inspect(id);
@@ -70,7 +84,10 @@
       await sleep(6000);
     }
     await sleep(6000);
-    const existing=await until(()=>act("scan"),20000,"quote_scan_uncertain");
+    const existing=await until(()=>act("scan"),20000,"quote_scan_uncertain").catch(e=>{
+      if(e.message==="quote_scan_uncertain")throw Error(e.message+":"+scanState);
+      throw e;
+    });
     if(existing.url)return {ok:true,quoteUrl:existing.url,dedup:true};
     await navigate(postUrl);
     await check();
