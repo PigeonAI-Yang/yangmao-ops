@@ -40,9 +40,9 @@ type MorningOriginal = {file?: string; source_sha256?: string; receipt?: string}
 type MorningLedger = {lists?: {list_id?: string; originals?: MorningOriginal[]}[]};
 type Continuation = {day: string; listId: string; id: number; attempt: number; sha: string};
 
-// 与后端 x_list_handoff.business_day 一致：北京时间减 7.5 小时落自然日。
+// 与后端 x_list_handoff.business_day 一致：北京时间减 3.5 小时落自然日。
 function businessDay() {
-  const shifted = new Date(Date.now() - 450 * 60 * 1000);
+  const shifted = new Date(Date.now() - 210 * 60 * 1000);
   const parts = new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit"})
     .formatToParts(shifted);
   return ["year", "month", "day"].map(key => parts.find(part => part.type === key)?.value).join("-");
@@ -137,7 +137,7 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
   }
   useEffect(() => { setError(""); void read(day); }, [day]);
 
-  // 重算业务日并回读：跨北京 07:30 时，未手动选看历史日的页面自动进入新班
+  // 重算业务日并回读：跨北京 03:30 时，未手动选看历史日的页面自动进入新班
   // （新班出现派单入口）；已选定某日查看的保持所选。跟随新班时由 [day] 的
   // effect 发出唯一一次 GET，这里不再重发，避免双请求。
   function syncClockAndRead() {
@@ -145,7 +145,7 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
     const stale = currentDayRef.current;
     if (fresh !== stale) {
       setCurrentDay(fresh);
-      // 顶部显式选日存在时不自动过班（所选日锁定）；没有显式选日仍跟 07:30 自动过班。
+      // 顶部显式选日存在时不自动过班（所选日锁定）；没有显式选日仍跟 03:30 自动过班。
       if (!selectedRef.current && dayRef.current === stale) {
         setDay(fresh);
         return;

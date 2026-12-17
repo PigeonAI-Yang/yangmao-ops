@@ -21,9 +21,9 @@ const INTAKE_ACCOUNT:&str="@ymtuanlive";
 // 的连续滚动隔开；真正的时间消耗始终是采集本身。
 const INTAKE_GAP_SECONDS:i64=30;
 
-// 名单晨班的业务日结构：采集窗口是业务日截止（当天 07:30 北京）向前 24 小时,
-// 执行窗从截止开始到下一个业务日边界（次日 07:30）为止。这个地平线来自
-// 班结构本身（收据窗 end 是当天 07:30、projection 按同一截止判定）,不是
+// 名单晨班的业务日结构：采集窗口是业务日截止（当天 03:30 北京）向前 24 小时,
+// 执行窗从截止开始到下一个业务日边界（次日 03:30）为止。这个地平线来自
+// 班结构本身（收据窗 end 是当天 03:30、projection 按同一截止判定）,不是
 // 运营规则；旧班没有任何时限常量（collect_list_posts 边界扫描模式连批次
 // 上限都没有,死单靠人工监督发现）,所以本通道不编造"十二小时"之类的
 // 运营截止。代价如实记录：领单后浏览器死掉的单,最坏要到业务日结束才自动
@@ -31,8 +31,8 @@ const INTAKE_GAP_SECONDS:i64=30;
 // 监督同构,是判断不是规则。
 pub(crate) fn business_day(now:&chrono::DateTime<chrono::Utc>)->String{
     // 北京时间减去七个半小时落到自然日,就是当前业务日:
-    // 07:30 之前属于昨天的班,07:30 起属于今天的班。
-    let shifted=*now-chrono::Duration::minutes(450);
+    // 03:30 之前属于昨天的班,03:30 起属于今天的班。
+    let shifted=*now-chrono::Duration::minutes(210);
     shifted.with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
         .date_naive().to_string()
 }
@@ -119,7 +119,7 @@ pub(crate) fn grant_jobs(
     lists: &std::collections::BTreeSet<String>,
     at: &str,
 ) -> anyhow::Result<Value> {
-    let end=format!("{day}T07:30:00+08:00");
+    let end=format!("{day}T03:30:00+08:00");
     let end_dt=chrono::DateTime::parse_from_rfc3339(&end)?.with_timezone(&chrono::Utc);
     let deadline_dt=end_dt+chrono::Duration::hours(24);
     if chrono::DateTime::parse_from_rfc3339(at)?>=deadline_dt { anyhow::bail!("该业务日的执行窗已结束，不再授单"); }
@@ -139,15 +139,16 @@ pub(crate) fn grant_jobs(
         let start=proven.clone().unwrap_or_else(||{
             chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").ok()
                 .and_then(|d|d.checked_sub_signed(chrono::Duration::days(7)))
-                .map(|d|format!("{d}T07:30:00+08:00")).unwrap_or_else(||end.clone())
+                .map(|d|format!("{d}T03:30:00+08:00")).unwrap_or_else(||end.clone())
         });
         let packet=intake_packet(day,list,&start,&end,receipt.as_deref());
         let deadline=deadline_dt.to_rfc3339();
         let due=if chrono::DateTime::parse_from_rfc3339(at)?>end_dt{at.to_owned()}else{end_dt.to_rfc3339()};
-        c.execute("INSERT OR IGNORE INTO x_list_intake_jobs(day,list_id,actor,package,state,granted_at,due_at,deadline,handover)
-            VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
+        let snap=crate::browser_routing::browser_snapshot(c,"x-intake")?;
+        c.execute("INSERT OR IGNORE INTO x_list_intake_jobs(day,list_id,actor,package,state,granted_at,due_at,deadline,handover,browser_engine,browser_instance_id,browser_profile_id,browser_config_version)
+            VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9,?10,?11,?12)",
             rusqlite::params![day,list.0,actor,packet.to_string(),at,due,deadline,
-                json!({"specified_by":actor,"at":at}).to_string()])?;
+                json!({"specified_by":actor,"at":at}).to_string(),snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()])?;
         granted.push(json!({"list_id":list.0,"due_at":due,"start":start,"end":end,"deadline":deadline}));
     }
     Ok(json!({"granted":granted,"skipped":skipped}))
@@ -270,12 +271,12 @@ fn lane_hold(tx:&Connection,at:&str)->anyhow::Result<Option<Value>>{
     Ok(row.map(|(day,until,reason,job,set)|json!({"day":day,"hold_until":until,"reason":reason,"job_id":job,"set_at":set})))
 }
 
-// 账户级停点入账：持有到该业务日结束（次日 07:30）为止,届时自然过期,
+// 账户级停点入账：持有到该业务日结束（次日 03:30）为止,届时自然过期,
 // 不跨日传染;操作岗可用 clear_hold 显式解除。
 fn record_account_hold(tx:&Connection,day:&str,job:i64,reason:&str,at:&str)->anyhow::Result<()>{
     let end=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d")
         .map_err(|e|anyhow::anyhow!("业务日格式错误:{e}"))?+chrono::Duration::days(1);
-    let until=format!("{end}T07:30:00+08:00");
+    let until=format!("{end}T03:30:00+08:00");
     tx.execute("INSERT INTO x_list_intake_lane VALUES(?1,?2,?3,?4,?5,NULL)
         ON CONFLICT(day) DO UPDATE SET hold_until=excluded.hold_until,reason=excluded.reason,
         job_id=excluded.job_id,set_at=excluded.set_at,cleared=NULL",
@@ -328,7 +329,7 @@ fn intake_ledger(_c:&Connection,app:&App,day:&str,list:&str)->anyhow::Result<(Op
         let Some(file_day)=name.get(..10)else{continue};
         let Ok(date)=chrono::NaiveDate::parse_from_str(file_day,"%Y-%m-%d")else{continue};
         if date<oldest || date>today{continue}
-        let cutoff=format!("{file_day}T07:30:00+08:00");
+        let cutoff=format!("{file_day}T03:30:00+08:00");
         let Ok((_bytes,v))=archived(&dir,&entry.path())else{continue};
         let Some((_,Some(from)))=window::inspect_x_window(&v,file_day,&cutoff,list)else{continue};
         let end=chrono::DateTime::parse_from_rfc3339(&cutoff)?;
@@ -354,7 +355,7 @@ fn shift_evidence(app:&App,day:&str,list:&str)->Value{
     let root=app.docs.join("sources/x/raw");
     let Ok(dir)=root.canonicalize() else{return json!([])};
     let prefix=format!("{day}-list-{list}-morning-");
-    let cutoff=format!("{day}T07:30:00+08:00");
+    let cutoff=format!("{day}T03:30:00+08:00");
     let mut out=Vec::new();
     if let Ok(entries)=fs::read_dir(&dir){
         for entry in entries.flatten(){
@@ -373,7 +374,7 @@ fn shift_evidence(app:&App,day:&str,list:&str)->Value{
 
 // 单张工作指令的包：服务端把窗口、名单、文件命名和完成条件一次算清，
 // 扩展只负责读页面并按原格式回交。窗口规则沿用旧班：until 是最早未达
-// 边界，daily_start 比它晚一天，end 是当天 07:30；漏采日回补的阶梯由
+// 边界，daily_start 比它晚一天，end 是当天 03:30；漏采日回补的阶梯由
 // 服务端在授单时写进 history_gaps_before_read，扩展不参与推断。
 pub(crate) fn intake_packet(day:&str,list:&super::Source,start:&str,end:&str,receipt:Option<&str>)->Value{
     let start_day=&start[..10];
@@ -383,7 +384,7 @@ pub(crate) fn intake_packet(day:&str,list:&super::Source,start:&str,end:&str,rec
     }else{
         let day_before_end=chrono::NaiveDate::parse_from_str(end_day,"%Y-%m-%d").ok()
             .and_then(|d|d.checked_sub_signed(chrono::Duration::days(1)))
-            .map(|d|format!("{d}T07:30:00+08:00"));
+            .map(|d|format!("{d}T03:30:00+08:00"));
         match day_before_end{
             Some(candidate) if candidate.as_str()>start=>candidate,
             _=>start.to_string(),
@@ -395,7 +396,7 @@ pub(crate) fn intake_packet(day:&str,list:&super::Source,start:&str,end:&str,rec
         chrono::NaiveDate::parse_from_str(end_day,"%Y-%m-%d")){
         while cursor<last{
             let next=cursor+chrono::Duration::days(1);
-            gaps.push(json!([format!("{cursor}T07:30:00+08:00"),format!("{next}T07:30:00+08:00")]));
+            gaps.push(json!([format!("{cursor}T03:30:00+08:00"),format!("{next}T03:30:00+08:00")]));
             cursor=next;
         }
     }
@@ -515,12 +516,12 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 return Err(no(&format!("账户级停点未解除（{}，持有到 {}），本业务日不再授单",
                     hold["reason"].as_str().unwrap_or("unknown"),hold["hold_until"].as_str().unwrap_or(""))))
             }
-            let end=format!("{day}T07:30:00+08:00");
+            let end=format!("{day}T03:30:00+08:00");
             let end_dt=chrono::DateTime::parse_from_rfc3339(&end).map_err(|_|no("窗口格式错误"))?
                 .with_timezone(&chrono::Utc);
-            // 执行窗到业务日结束（次日 07:30）为止；授单时执行窗已过的
-            // 一体拒绝。 Beijing 00:00–07:30 之间当前业务日仍是昨天,
-            // 其执行窗已在上一个 07:30 关闭——这正是跨业务日拒绝兜住的情形,
+            // 执行窗到业务日结束（次日 03:30）为止；授单时执行窗已过的
+            // 一体拒绝。 Beijing 00:00–03:30 之间当前业务日仍是昨天,
+            // 其执行窗已在上一个 03:30 关闭——这正是跨业务日拒绝兜住的情形,
             // 这里的检查是双保险。
             let deadline_dt=end_dt+chrono::Duration::hours(24);
             if now>=deadline_dt{return Err(no("该业务日的执行窗已结束，不再授单"))}
@@ -560,7 +561,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                     // 七天都找不到证明时从最老可核边界起读，绝不凭空缩短窗口。
                     chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").ok()
                         .and_then(|d|d.checked_sub_signed(chrono::Duration::days(7)))
-                        .map(|d|format!("{d}T07:30:00+08:00")).unwrap_or_else(||end.clone())
+                        .map(|d|format!("{d}T03:30:00+08:00")).unwrap_or_else(||end.clone())
                 });
                 let packet=intake_packet(day,list,&start,&end,receipt.as_deref());
                 let deadline=deadline_dt.to_rfc3339();
@@ -632,7 +633,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                     return Err(no("上次采集原件不在本单目录"));
                 }
                 let (bytes,raw)=archived(&root,&root.join(&file))?;
-                let cutoff=format!("{day}T07:30:00+08:00");
+                let cutoff=format!("{day}T03:30:00+08:00");
                 if digest(&bytes)!=expected || raw["boundary"]["stop_reason"]!=previous["stop"]
                     || raw["boundary"]["timeline_url_verified"]!=true || !raw["boundary"]["network_stop_evidence"].is_null()
                     || !matches!(window::inspect_x(&raw,&day,&cutoff,&list),Some((_,false))){
@@ -686,11 +687,8 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                     "SELECT browser_engine,browser_instance_id,browser_config_version FROM x_list_intake_jobs WHERE id=?1",
                     [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(anyhow::Error::from)?;
                 match stored {
-                    Some((None,None,None))=>{
-                        tx.execute("UPDATE x_list_intake_jobs SET browser_engine=?2,browser_instance_id=?3,browser_profile_id=?4,browser_config_version=?5 WHERE id=?1",
-                            params![id,snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()]).map_err(anyhow::Error::from)?;
-                    }
                     Some((Some(engine),Some(instance),Some(version))) if engine==snap["engine"] && instance==snap["instance_id"] && version==snap["config_version"] =>{}
+                    Some((None,None,None))=>return Err(no("原采集单没有冻结浏览器身份，不能用当前配置补写")),
                     _=>return Err(no("浏览器实例或配置已变化；原采集单停止领取，未重复采集")),
                 }
             }
@@ -844,7 +842,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                         fs::rename(&tmp,&path).map_err(anyhow::Error::from)?;
                     }
                     // 校验与投影同一套规则：解析、窗口、名单 URL、边界证词。
-                    let cutoff=format!("{day}T07:30:00+08:00");
+                    let cutoff=format!("{day}T03:30:00+08:00");
                     let parsed:Value=serde_json::from_slice(&pretty).map_err(anyhow::Error::from)?;
                     let inspected=window::inspect_x(&parsed,&day,&cutoff,&list_id);
                     let (window_count,complete)=inspected
@@ -962,7 +960,7 @@ fn project(c:&Connection,app:&App,day:&str,receive:bool)->anyhow::Result<Value>{
         }
     }
     files.sort_by(|a,b|a.0.cmp(&b.0));
-    let cutoff=format!("{day}T07:30:00+08:00");
+    let cutoff=format!("{day}T03:30:00+08:00");
     let summary=archived(&app.docs.canonicalize()?,&app.docs.join("runs").join(day).join("first-pass/morning/receipt.json")).ok()
         .map(|(_,v)|v).filter(|v|v["date"]==day&&v["round"]=="morning"&&v["cutoff"]==cutoff);
     let mut lists=Vec::new();

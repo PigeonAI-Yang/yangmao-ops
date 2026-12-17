@@ -340,7 +340,6 @@ pub(crate) fn host_or_paired(app:&App,h:&HeaderMap)->ApiResult<()>{
     if !host_header_ok(app,h){
         return Err(invalid(StatusCode::FORBIDDEN,"仅允许从本机地址访问"));
     }
-    if same_host(app,h).is_ok(){return Ok(());}
     require_paired(app,h)
 }
 pub(crate) fn require_paired(app:&App,h:&HeaderMap)->ApiResult<()>{

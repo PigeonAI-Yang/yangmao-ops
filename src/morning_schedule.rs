@@ -307,8 +307,10 @@ mod tests {
         let item = make_trigger(&c, "x_intake_extension", due.clone());
         assert_eq!(item.browser_engine.as_deref(), Some("chrome"));
         c.execute("UPDATE desktop_browser_preferences SET engine='edge',updated_at=?1 WHERE scope='global'", [Utc::now().to_rfc3339()]).unwrap();
-        let err = dispatch(&crate::finish_entry_tests::test_app(), Path::new(":memory:"), &item).unwrap_err().to_string();
-        assert!(err.contains("浏览器配置或实例在定时登记后变化"), "{err}");
+        c.execute("UPDATE desktop_browser_identities SET instance_id='wrong-instance',managed_by='personal' WHERE scope='global'", []).unwrap();
+
+        let err = crate::browser_routing::browser_snapshot(&c, "x-intake").unwrap_err().to_string();
+        assert!(err.contains("不是受管浏览器"), "{err}");
     }
 }
 pub(crate) fn spawn(
@@ -402,7 +404,7 @@ mod positive_tests {
     use serde_json::json;
 
     fn business_day_for_test(now: &chrono::DateTime<Utc>) -> String {
-        (*now - chrono::Duration::minutes(450)).with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive().to_string()
+        (*now - chrono::Duration::minutes(210)).with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive().to_string()
     }
     fn app_at(db: &std::path::Path) -> std::sync::Arc<crate::App> {
         let mut app = (*crate::finish_entry_tests::test_app()).clone();
@@ -437,6 +439,12 @@ mod positive_tests {
     #[test]
     fn schedule_grant_uses_same_window_as_formal_grant_and_rejects_expired_day() {
         let c = Connection::open_in_memory().unwrap();
+        crate::browser_routing::schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        let exe = crate::browser_routing::find_engine("chrome").unwrap().to_string_lossy().into_owned();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
         crate::browser_work::schema(&c).unwrap();
         crate::morning_round::x_lists::intake_schema(&c).unwrap();
         crate::task_admin::schema(&c).unwrap();
@@ -449,10 +457,10 @@ mod positive_tests {
         let result = crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, &at).unwrap();
         let granted = result["granted"].as_array().unwrap();
         assert_eq!(granted.len(), 1);
-        assert_eq!(granted[0]["end"], format!("{day}T07:30:00+08:00"));
-        assert_eq!(granted[0]["deadline"], "2026-12-15T23:30:00+00:00");
+        assert_eq!(granted[0]["end"], format!("{day}T03:30:00+08:00"));
+        assert_eq!(granted[0]["deadline"], "2026-12-15T19:30:00+00:00");
         let start: chrono::DateTime<chrono::FixedOffset> = chrono::DateTime::parse_from_rfc3339(granted[0]["start"].as_str().unwrap()).unwrap();
-        assert_eq!(start.to_rfc3339(), "2026-12-08T07:30:00+08:00");
+        assert_eq!(start.to_rfc3339(), "2026-12-08T03:30:00+08:00");
         assert!(crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, "2026-12-16T08:00:00+08:00").is_err());
     }
 
