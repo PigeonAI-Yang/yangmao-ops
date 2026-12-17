@@ -42,7 +42,7 @@
       };
       try {
         if (packet?.readonly !== true || typeof packet.permalink !== "string" ||
-            !/^\d{15,20}$/.test(packet.status_id) || packet.account !== "@ymtuanlive") {
+            !/^\d{15,20}$/.test(packet.direct_status_id || packet.status_id) || packet.account !== "@ymtuanlive") {
           throw new Error("metrics_packet_unconfirmed");
         }
         assertWindow();
@@ -69,7 +69,7 @@
           if (netStop) throw Object.assign(new Error(netStop.reason), { accessStop: netStop.reason });
           const result = await inject(tabId, globalThis.YangmaoPostMetrics.readPermalink, [packet]);
           if (result?.stop) throw Object.assign(new Error(result.stop), { accessStop: result.stop });
-          if (result?.permalink === packet.permalink && result?.status_id === packet.status_id) { reading = result; break; }
+          if (result?.permalink === packet.permalink && result?.status_id === (packet.direct_status_id || packet.status_id)) { reading = result; break; }
           if (result && result.reason && result.reason !== "post_not_rendered" && result.reason !== "primary_column_unconfirmed") {
             finish = { outcome: "failed", reason: result.reason, detail: result.detail || null };
             break;
@@ -111,6 +111,8 @@
               }
             }
           }
+          // 兼容在役旧读取端：新端把媒体证据放在 readback；旧端没有该字段时
+          // 原样交回，服务端按未知保留待核，绝不把缺字段当作零图。
           finish = { outcome: "capture", capture: reading };
         }
       } catch (error) {

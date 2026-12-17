@@ -167,17 +167,38 @@ pub(crate) fn prepare(
         }
     };
     let (episode,work_id,delivery)=if let Some((ep,titles))=search {
-        let packet=json!({"episode":ep,"titles":titles,"target_selection":"creator_list"});
-        let prior:Option<(String,String)>=tx.query_row("SELECT work_id,delivery FROM video_bili_chrome_transport
-            WHERE state='terminal' AND json_extract(delivery,'$.target_selection')='creator_list'
-            AND json_extract(delivery,'$.episode')=?1 AND work_id!='' ORDER BY task_run DESC LIMIT 1",
-            [&ep],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((id,prior))=prior {
-            let prior:Value=serde_json::from_str(&prior)?;
-            if prior["url"]==format!("https://www.bilibili.com/video/{id}") && titles.iter().any(|s|prior["discovered_title"]==*s){
-                (ep,id,prior)
-            }else{(ep,String::new(),packet)}
-        }else{(ep,String::new(),packet)}
+        // A previous terminal row may carry a BV found by the managed creator-list
+        // path. Reuse it only when it is still the same episode, account and
+        // delivery title; absence must still allow a first discovery below.
+        let mut prior_rows=Vec::new();
+        {
+            let mut rows=tx.prepare("SELECT work_id,delivery FROM video_bili_chrome_transport
+                WHERE state='terminal' AND json_extract(delivery,'$.target_selection')='creator_list'
+                AND json_extract(delivery,'$.episode')=?1 AND work_id!='' ORDER BY task_run DESC")?;
+            let mapped=rows.query_map([&ep],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+            for row in mapped {
+                let (id,raw)=row?;
+                let prior:Value=serde_json::from_str(&raw)?;
+                if prior["account"]!=BILI_ACCOUNT {continue}
+                if prior["url"]!=format!("https://www.bilibili.com/video/{id}") {continue}
+                if !titles.iter().any(|s|prior["discovered_title"]==*s) {continue}
+                if !prior_rows.iter().any(|(known,_):&(String,Value)|known==&id) {
+                    prior_rows.push((id,prior));
+                }
+            }
+        }
+        if prior_rows.len()==1 {
+            let (id,prior)=prior_rows.remove(0);
+            (ep,id,prior)
+        }else if prior_rows.len()>1 {
+            tx.commit()?;
+            return Ok(Start::Immediate(Some(json!({"target_resolution":{
+                "status":"target_unconfirmed","episode":ep,"titles":titles,
+                "reason":"creator_list_ambiguous"}}))));
+        }else{
+            let packet=json!({"episode":ep,"titles":titles,"target_selection":"creator_list","account":BILI_ACCOUNT});
+            (ep,String::new(),packet)
+        }
     }else{
     let target = match resolve_bili_target(&tx, day, slot, planned_at)? {
         AutoTarget::Found(target) => target,
@@ -1138,12 +1159,35 @@ mod metrics_profile_lookup_checks {
         let mut j=Job{task_run:1,day:day.into(),slot:slot.into(),state:"claimed".into(),planned_at:day.into(),closes_at:day.into(),delivery:json!({"episode":day,"titles":["原稿"],"target_selection":"creator_list"}),work_id:String::new(),lease:None,claimed_at:None,work_list:None,siblings:None};
         let id="BV1841tztEE3";let url=format!("https://www.bilibili.com/video/{id}");
         let mut proof=json!({"status":"metric_unconfirmed","identity_source":"creator_runtime_uid","source":"bilibili_creator_visible_work_row","backend_url":LIST,"uid":BILI_ACCOUNT,"bvid":id,"discovered_title":"错稿","discovered_url":url,"published_row":true});
-        assert!(apply_discovery(&tx,&mut j,&proof).is_err());proof["discovered_title"]="原稿".into();
+        assert!(apply_discovery(&tx,&mut j,&proof).is_err(), "不同标题的最新作品不得替代旧期次目标");
+        assert!(j.work_id.is_empty(), "未映射前不得写入 BV");
+        proof["discovered_title"]="原稿".into();
         apply_discovery(&tx,&mut j,&proof).unwrap();assert_eq!(j.work_id,id);assert_eq!(j.delivery["url"],url);
         let probe=BiliProbe{executable:String::new(),origin:None,work_id:id.into(),inspect_account:false};
         let mut tx=tx;
         let result=write_bili_capture(&mut tx,&probe,day,slot,&j.delivery,json!({"status":"rate_limit","analysis":{"status":"analysis_not_attempted"},"public_surface":{"status":"observed","source":"public_video_page","plays":0,"observed_at":"2026-12-01T12:00:00Z"}})).unwrap();
         assert_eq!(result["platforms"][0]["samples"][0]["metric"],"bilibili_public_plays");assert_eq!(result["platforms"][0]["samples"][0]["count"],0);
         let n:i64=tx.query_row("SELECT COUNT(*) FROM video_samples",[],|r|r.get(0)).unwrap();assert_eq!(n,1);
+    }
+
+    #[test]
+    fn creator_list_first_discovery_is_allowed_and_conflict_is_rejected(){
+        let mut c=Connection::open_in_memory().unwrap();super::super::schema(&c).unwrap();
+        let day="2026-12-01";let slot="scheduled-bili-evening";
+        c.execute("INSERT INTO video_collection_jobs(day,slot,due,scheduled_for,source_day,site,state) VALUES(?1,?2,?1,?1,?1,'bilibili','running')",params![day,slot]).unwrap();
+        let mut j=Job{task_run:1,day:day.into(),slot:slot.into(),state:"claimed".into(),planned_at:day.into(),closes_at:day.into(),
+            delivery:json!({"episode":day,"titles":["交付标题"],"target_selection":"creator_list","account":BILI_ACCOUNT}),
+            work_id:String::new(),lease:Some("lease".into()),claimed_at:Some(day.into()),work_list:None,siblings:None};
+        let id="BV1841tztEE3";let url=format!("https://www.bilibili.com/video/{id}");
+        let proof=json!({"status":"metric_unconfirmed","identity_source":"creator_runtime_uid","source":"bilibili_creator_visible_work_row",
+            "backend_url":LIST,"uid":BILI_ACCOUNT,"bvid":id,"discovered_title":"交付标题","discovered_url":url,"published_row":true});
+        apply_discovery(&c,&mut j,&proof).unwrap();
+        assert_eq!(j.work_id,id,"无 prior 时仍允许首次受管发现");
+        let conflicting=json!({"status":"metric_unconfirmed","identity_source":"creator_runtime_uid","source":"bilibili_creator_visible_work_row",
+            "backend_url":LIST,"uid":BILI_ACCOUNT,"bvid":"BV1841tztEE4","discovered_title":"最新作品","discovered_url":"https://www.bilibili.com/video/BV1841tztEE4","published_row":true});
+        let mut later=Job{task_run:2,day:day.into(),slot:slot.into(),state:"claimed".into(),planned_at:day.into(),closes_at:day.into(),
+            delivery:json!({"episode":day,"titles":["交付标题"],"target_selection":"creator_list","account":BILI_ACCOUNT}),
+            work_id:String::new(),lease:Some("lease".into()),claimed_at:Some(day.into()),work_list:None,siblings:None};
+        assert!(apply_discovery(&c,&mut later,&conflicting).is_err(),"最新作品不得覆盖已映射期次");
     }
 }
