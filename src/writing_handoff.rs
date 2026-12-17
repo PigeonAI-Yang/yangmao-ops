@@ -624,6 +624,27 @@ fn chain_id_for(handoff_id: &str) -> String {
     format!("writing:{handoff_id}")
 }
 
+fn day_handoffs(c: &Connection, day: &str) -> Result<Value> {
+    let mut q = c.prepare(
+        "SELECT handoff_id FROM writing_handoffs WHERE day=?1 ORDER BY created_at DESC, handoff_id",
+    )?;
+    let ids = q.query_map([day], |r| r.get::<_, String>(0))?;
+    let mut items = Vec::new();
+    for id in ids { items.push(view(c, &id?)?); }
+    Ok(json!({"day":day,"handoffs":items}))
+}
+
+pub async fn read_day(
+    State(app): State<Arc<App>>,
+    Path(day): Path<String>,
+    h: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    valid_day(&day)?;
+    let c = connection(&app.db)?;
+    Ok(Json(day_handoffs(&c, &day)?))
+}
+
 pub async fn read(
     State(app): State<Arc<App>>,
     Path(key): Path<(String, String, String)>,
@@ -1340,6 +1361,17 @@ mod tests {
         if state == "claimed" { role_act(c,t,"deliver","CEO",rev); }
         role_act_receive(c,t,"发布",1);
         apply_local(c,&key(),Action::CeoRegister{actor:"CEO".into(),handoff_id:id.into(),expected_revision:rev,target_platform:"X".into(),existing_authorization:"沿用当日排期授权".into(),receipt_ref:"CEO-RECEIPT-01".into(),receive_package_owner:"CEO".into()})
+    }
+
+    #[test]
+    fn day_read_filters_other_dates_and_preserves_detail() {
+        let mut c = db();
+        save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted = submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let result = day_handoffs(&c,"2026-12-15").unwrap();
+        assert_eq!(result["handoffs"][0]["handoff"], submitted["handoff"]);
+        assert_eq!(result["handoffs"][0]["notifications"], submitted["notifications"]);
+        assert_eq!(day_handoffs(&c,"2026-12-16").unwrap()["handoffs"], json!([]));
     }
 
     #[test]
