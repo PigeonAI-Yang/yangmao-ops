@@ -156,7 +156,7 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   let tick,release,busy=false;
   const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
   const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",
-    jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
+    jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
     readScanTransport:transport,desktopTransport:transport,postMetrics:transport,articleTransport:transport,
     tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:true,followReadbackBusy:false,
     followJobs:new Set(),nightReviewJobs:new Set(),pollPendingFollowReadback:noop,pollGrowthObservation:noop,
@@ -172,4 +172,11 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   assert.deepEqual(events,["article"]);
   release();await first;
   assert.deepEqual(events.slice(1),["follow","unfollow"]);
+  context.articleShell=transport;
+  context.articleTransport={busy:()=>true,poll:noop};
+  await tick({name:"tick"});
+  context.articleTransport=transport;
+  context.jobs.set(1,{});
+  await tick({name:"tick"});
+  assert.deepEqual(events,["article","follow","unfollow"]);
 });
