@@ -1036,8 +1036,8 @@ async function main(){
 
     // Drive the real try-to-finally scope of execute. The harness supplies
     // only external dependencies after job/account/prepared state exist.
-    const resultDecl="";
-    const bodyStart=executeSrc.indexOf("    publicDocument=await settlePublishedReadback({");
+    const resultDecl="let confirmedCloseResult=null;let settledReadback={doc:\"doc-330\",booked:{id:330,recorded:true,state:\"confirmed\"}};";
+    const bodyStart=executeSrc.indexOf("    const settledReadback=await settlePublishedReadback({");
     const bodyEnd=executeSrc.indexOf("  }catch(error){",bodyStart);
     const finallyStart=executeSrc.indexOf("  }finally{",bodyEnd);
     const finallyEnd=executeSrc.lastIndexOf("}");
@@ -1059,18 +1059,18 @@ async function main(){
           retain:async(...a)=>ledgerCalls.push(["retain",...a]),
           verifyMine:async()=>({mine,entry:{lane:"short",key:"330"},tab:{id:55,url:harness.known,windowId:7,pinned:false,incognito:false}})}};
       harness.globalThis=harness;vm.createContext(harness);
-      const closeCallStart=executeSrc.indexOf("    if(publicDocument&&tabLedger&&publicDocument!==null)",bodyStart);
-      const closeCall=executeSrc.slice(closeCallStart,bodyEnd);
-      const scoped="async function confirmedFinally(){"+resultDecl+"let confirmedCloseResult="+(closeOk?"null":"false")+";try{"+closeCall+
-        "return undefined;"+executeSrc.slice(finallyStart,finallyEnd)+"}\n;globalThis.__confirmedFinally=confirmedFinally;";
-      vm.runInContext(scoped,harness,{filename:"confirmed-finally"});
+      const closeCallStart=executeSrc.indexOf("    publicDocument=settledReadback.doc||publicDocument;",bodyStart);
+      const closeCall=executeSrc.slice(closeCallStart,bodyEnd).replace(/closeFinishedWorkTab/g,"__closeProbe");
+      const scoped="async function confirmedFinally(){"+resultDecl+"try{"+closeCall+
+        "return settledReadback.booked;"+executeSrc.slice(finallyStart,finallyEnd)+"}\n;globalThis.__confirmedFinally=confirmedFinally;";
+      harness.__closeProbe=async()=>closeOk;vm.runInContext(scoped,harness,{filename:"confirmed-finally"});
       let err=null,out=null;
       try{out=await harness.__confirmedFinally();}catch(e){err=String(e.message||e);}
       const retained=ledgerCalls.some(c=>c[0]==="retain"&&c[1]===55&&c[2]==="short_confirmed_close_unconfirmed");
       const released=ledgerCalls.filter(c=>c[0]==="release").length;
-      const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55)||closeOk;
+      const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55);
       check("A confirmed finally close="+(closeOk?"success":"failure")+" mine="+mine+" has no scope error and truthful ledger",
-        !err&&released===1&&
+        !err&&out&&out.id===330&&released===1&&
         (closeOk?(unregistered&&!retained):(!unregistered&&retained===mine)),
         JSON.stringify({closeOk,err,out,ledgerCalls}));
     }

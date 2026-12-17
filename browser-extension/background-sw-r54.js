@@ -2586,52 +2586,173 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
 // 浏览器读页、导航、时钟与写账通过参数进入，便于只从已提交后路径回放。
 async function settlePublishedReadback({job,expected,known,intentAt,deadline,daily,capture,
   finish,mark,checked,readPost,navigate,annotate,now,waiting,tab,tabLedger,
-  originalLink:originalLinkFn=originalLink}){
-  let settled=false;
-  const settleOnce=(state,receipt)=>{
-    if(settled)return Promise.resolve({discarded:true});
-    settled=true;return finish(state,receipt);
-  };
-  if(!originalLinkFn(known,expected.account))return settleOnce("unknown",{reason:"permalink_unconfirmed"});
-  if(checked())return settleOnce("access_stop",{...checked(),permalink:known});
+  originalLink:originalLinkFn=originalLink,isOrdered=false,mergeBindings=()=>{},
+  orderedTileFacts=null,orderedApproved=[],view=null,
+  intentAt:readbackIntentAt=null}){
+  let publicDocument=null;
+  let booked=null;
+  const finishOnce=(state,receipt)=>{if(booked)return booked;booked=finish(state,receipt);return booked;};
+  if(!originalLinkFn(known,expected.account))return {doc:publicDocument,booked:finishOnce("unknown",{reason:"permalink_unconfirmed"})};
+  if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",{...checked(),permalink:known})};
   if(navigate&&tab)await navigate(known,tab);
   if(annotate&&tabLedger&&tab)await annotate(known,tab,tabLedger);
-  let verifiedRestId=null;
+  // item 274: creation response IDs only choose the direct-read target. A
+  // conflict or mismatch is held for review before any existing verification.
   if(job.purpose!=="reconcile"&&capture){
     try{
       const resolved=globalThis.YangmaoPostverifyCore.resolveMutationEvidence(await capture.mutationEvidence());
-      if(resolved.kind==="conflict")return settleOnce("unknown",{reason:"mutation_evidence_conflict",stage:"public",
-        permalink:known,mutation_resolution:{kind:"conflict",ids:resolved.ids||[],why:resolved.why||null}});
-      if(resolved.kind==="direct_read")verifiedRestId=resolved.tweet_rest_id;
+      if(resolved.kind==="conflict")return {doc:publicDocument,booked:finishOnce("unknown",{reason:"mutation_evidence_conflict",stage:"public",
+        permalink:known,mutation_resolution:{kind:"conflict",ids:resolved.ids||[],why:resolved.why||null}})};
+      if(resolved.kind==="direct_read"){
+        const statusIdMatch=String(known).match(/\/status\/(\d+)(?:[/?#]|$)/);
+        if(!statusIdMatch||statusIdMatch[1]!==resolved.tweet_rest_id)
+          return {doc:publicDocument,booked:finishOnce("unknown",{reason:"mutation_hint_conflict",stage:"public",permalink:known,
+            mutation_resolution:{kind:"conflict",ids:[resolved.tweet_rest_id],why:"public_status_mismatch"}})};
+      }
     }catch{}
   }
-  const statusIdMatch=String(known).match(/\/status\/(\d+)(?:[/?#]|$)/);
-  if(verifiedRestId&&(!statusIdMatch||statusIdMatch[1]!==verifiedRestId))
-    return settleOnce("unknown",{reason:"mutation_hint_conflict",stage:"public",permalink:known,
-      mutation_resolution:{kind:"conflict",ids:[verifiedRestId],why:"public_status_mismatch"}});
-  const input={...expected,permalink:known,intentAt};
-  let read=null;
-  if(readPost){
-    const pending=Promise.resolve().then(()=>readPost(input,daily?40:24));
-    pending.catch(()=>{});
-    const end=Number.isFinite(Date.parse(deadline))?Date.parse(deadline):null;
-    if(end===null)read=await pending;
-    else for(;;){
-      if(now()>=end){read={reason:"execution_window_elapsed",stage:"public",deadline};break;}
-      const step=await Promise.race([
-        pending.then(value=>({value})),
-        waiting(Math.min(250,Math.max(1,end-now()))).then(()=>({tick:true})),
-      ]);
-      if(Object.prototype.hasOwnProperty.call(step,"value")){read=step.value;break;}
+  const windowEnd=Number.isFinite(Date.parse(job.purpose==="reconcile"?job.readback_deadline:job.deadline))?
+    Date.parse(job.purpose==="reconcile"?job.readback_deadline:job.deadline):null;
+  const bounded=(promise,phase)=>{
+    if(windowEnd===null)return promise;
+    const remaining=windowEnd-now();
+    if(remaining<=0)return Promise.resolve({reason:"execution_window_elapsed",stage:phase,deadline:job.deadline});
+    return Promise.race([promise,waiting(remaining).then(()=>({reason:"execution_window_elapsed",stage:phase,deadline:job.deadline}))]);
+  };
+  const boundedUntil=async(phase,predicate,input,limit)=>{
+    if(readPost)return bounded(readPost({...input,phase},limit),phase);
+    return until(phase,predicate,input,limit);
+  };
+  // The original r53 post-submit block is retained below with only injected
+  // boundaries: `until` reads through readPost, finish writes through finishOnce,
+  // and the function returns the original booked result.
+  const originalPublicPost=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt},daily?40:24);
+  if(originalPublicPost&&originalPublicPost.reason==="execution_window_elapsed")
+    return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public",permalink:known,deadline:job.deadline})};
+  const publicPost=originalPublicPost;
+  mark("public_readback",{media_verified:publicPost.media_verified===true,reason:publicPost.reason||null});
+  if(publicPost.stop)return {doc:publicDocument,booked:finishOnce("access_stop",{...publicPost.stop,permalink:known})};
+  if(!publicPost.media_verified)return {doc:publicDocument,booked:finishOnce("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
+    stage:"public",exception:publicPost.exception,...(daily?{emoji_observation:publicPost.emoji_observation,body_difference:publicPost.body_difference,
+      image_count:publicPost.image_count,image_loaded:publicPost.image_loaded}:{})})};
+  if(publicPost.documentId)publicDocument=publicPost.documentId;
+  if(isOrdered){
+    if(job.purpose!=="reconcile")mergeBindings();
+    const provenIds=job.purpose==="reconcile"?
+      (Array.isArray(job.ordered_proven_ids)?job.ordered_proven_ids.map(x=>typeof x==="string"?x:null):[]):
+      (orderedTileFacts||[]).map(tl=>tl.chain==="upload_session_md5"?tl.media_id:null);
+    const weakPolicy=typeof job.postverify_weak_policy==="string"?job.postverify_weak_policy:"delete";
+    const statusId=(known.match(/\/status\/(\d+)/)||[])[1]||null;
+    const readTweetMedia=async()=>{
+      if(!capture)return null;
+      const bodies=await capture.collectBodies();
+      for(const entry of bodies){
+        if(typeof entry.body!=="string")continue;
+        try{
+          const text=entry.base64?atob(entry.body):entry.body;
+          const parsed=JSON.parse(text);
+          const media=YangmaoUploadBind.extractTweetMedia(parsed,statusId);
+          if(media)return media;
+        }catch{}
+      }
+      return null;
+    };
+    const VERIFY_ROUNDS=4;
+    const verifyTraces=[];
+    let verdict=null,tweetMedia=null,lastRead=null;
+    for(let round=1;round<=VERIFY_ROUNDS;round++){
+      if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",checked())};
+      if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
+      mark("verify_round",{round});
+      lastRead=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:readbackIntentAt});
+      if(lastRead&&lastRead.reason==="execution_window_elapsed")return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
+      if(lastRead.stop)return {doc:publicDocument,booked:finishOnce("access_stop",{...lastRead.stop,permalink:known})};
+      tweetMedia=await readTweetMedia();
+      const domItems=(lastRead.media_items||[]).map(it=>({position:it.position,loaded:it.loaded,media_key:it.media_id}));
+      verdict=YangmaoUploadBind.evaluateMediaProof(domItems,tweetMedia,provenIds,orderedApproved.length,weakPolicy);
+      if(verdict.verdict==="delete"&&verdict.reason==="count_mismatch"&&domItems.length<orderedApproved.length&&round<VERIFY_ROUNDS){
+        verdict={...verdict,verdict:"inconclusive",reason:"dom_render_incomplete",dom_count:domItems.length};
+      }
+      verifyTraces.push({round,at:now(),verdict:verdict.verdict,reason:verdict.reason,
+        dom_count:domItems.length,tweet_count:Array.isArray(tweetMedia)?tweetMedia.length:null,
+        ids_complete:provenIds.every(id=>typeof id==="string"&&id)});
+      if(verdict.verdict!=="inconclusive")break;
+      if(round<VERIFY_ROUNDS){
+        await bounded(waiting(2500),"public_reload");
+        if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_reload",deadline:job.deadline})};
+        try{
+          await chrome.tabs.reload(tab.id);
+          const settleUntil=now()+8000;
+          for(;;){
+            await waiting(400);
+            const live=await chrome.tabs.get(tab.id).catch(()=>null);
+            if(live&&live.status==="complete"&&!live.pendingUrl)break;
+            if(now()>settleUntil||(windowEnd!==null&&now()>=windowEnd))break;
+          }
+        }catch{}
+      }
     }
+    const verificationEvidence={verdict:verdict.verdict,reason:verdict.reason,position:verdict.position||null,
+      rounds:verifyTraces,strength:verdict.strength||null,tweet_media:tweetMedia,dom_items:(lastRead?.media_items||null)};
+    if(verdict.verdict==="pass"){
+      const confirmedPublic={...publicPost,media_items:Array.isArray(tweetMedia)?
+        tweetMedia.map((tw,i)=>({position:i+1,loaded:true,media_id:tw.id_str,media_key:tw.media_key})):publicPost.media_items};
+      return {doc:publicDocument,booked:finishOnce("confirmed",{...confirmedPublic,media_order_proof:verdict.proof||"stable_media_ids",
+        verification_strength:verdict.strength,postverify:verificationEvidence})};
+    }
+    if(job.purpose==="reconcile"){
+      return {doc:publicDocument,booked:finishOnce("unknown",{reason:"ordered_media_order_unproven",permalink:known,stage:"public",
+        media_items:lastRead?.media_items||publicPost.media_items,postverify:verificationEvidence})};
+    }
+    const deleteEvidence={steps:[],attempts:0,verify_reason:verdict.reason,verify_rounds:verifyTraces};
+    const deleteStep=async(phase,pick,attempts)=>{
+      for(let k=0;k<attempts;k++){
+        if(checked())return {stop:checked()};
+        if(windowEnd!==null&&now()>=windowEnd)return {fail:phase,elapsed:true};
+        const value=await view(phase,{...expected,permalink:known,intentAt});
+        deleteEvidence.steps.push({phase,at:now(),result:value[pick]===true?pick:(value.reason||"unexpected")});
+        if(value.stop)return {stop:value.stop};
+        if(value[pick]===true)return {ok:value};
+        await waiting(700);
+      }
+      return {fail:phase};
+    };
+    let failStep=null,deleteVerified=false;
+    for(let cycle=0;cycle<2&&!deleteVerified&&!failStep;cycle++){
+      deleteEvidence.attempts++;
+      if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",checked())};
+      if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:finishOnce("unknown",{reason:"execution_window_elapsed",stage:"postpublish_delete",deadline:job.deadline})};
+      const opened=await deleteStep("delete_open","delete_open_clicked",1);
+      if(opened.stop)return {doc:publicDocument,booked:finishOnce("access_stop",opened.stop)};
+      if(opened.fail){failStep=opened.elapsed?null:"delete_open";if(opened.elapsed)break;break;}
+      await waiting(600);
+      const picked=await deleteStep("delete_pick","delete_pick_clicked",5);
+      if(picked.stop)return {doc:publicDocument,booked:finishOnce("access_stop",picked.stop)};
+      if(picked.fail){if(picked.elapsed){failStep=null;break;}if(cycle===1)failStep="delete_pick";continue;}
+      await waiting(600);
+      const confirmed=await deleteStep("delete_confirm","delete_confirm_clicked",5);
+      if(confirmed.stop)return {doc:publicDocument,booked:finishOnce("access_stop",confirmed.stop)};
+      if(confirmed.fail){failStep=confirmed.elapsed?null:"delete_confirm";break;}
+      for(let k=0;k<8&&!deleteVerified;k++){
+        if(checked())return {doc:publicDocument,booked:finishOnce("access_stop",checked())};
+        if(windowEnd!==null&&now()>=windowEnd){failStep=null;deleteVerified=false;break;}
+        await waiting(1000);
+        const probe=await view("delete_verify",{...expected,permalink:known,intentAt});
+        deleteEvidence.steps.push({phase:"delete_verify",at:now(),result:probe.deleted?"deleted":(probe.reason||"unexpected")});
+        if(probe.stop)return {doc:publicDocument,booked:finishOnce("access_stop",probe.stop)};
+        deleteVerified=probe.deleted===true;
+      }
+      if(!deleteVerified&&failStep===null&&windowEnd!==null&&now()>=windowEnd)break;
+      if(!deleteVerified)failStep="delete_verify";
+    }
+    const verificationReport={...verificationEvidence,decision:verdict.verdict};
+    const deletionReport={verified:deleteVerified,attempts:deleteEvidence.attempts,steps:deleteEvidence.steps,fail_step:failStep||null};
+    if(deleteVerified)return {doc:publicDocument,booked:finishOnce("published_deleted",{reason:"postverify_"+(verdict.reason||"media_mismatch"),permalink:known,
+      stage:"postpublish_delete",verification:verificationReport,deletion:deletionReport})};
+    return {doc:publicDocument,booked:finishOnce("published_unverified_delete_failed",{reason:"delete_flow_incomplete",permalink:known,
+      stage:"postpublish_delete",fail_step:failStep,verification:verificationReport,deletion:deletionReport})};
   }
-  if(!read||read.reason==="execution_window_elapsed")return settleOnce("unknown",
-    {reason:"execution_window_elapsed",stage:"public",permalink:known,deadline});
-  if(mark)mark("public_readback",{media_verified:read.media_verified===true,reason:read.reason||null});
-  if(read.stop)return settleOnce("access_stop",{...read.stop,permalink:known});
-  if(!read.media_verified)return settleOnce("unknown",{reason:read.reason||"original_post_not_verified",permalink:known,
-    stage:"public",exception:read.exception});
-  return settleOnce("confirmed",read);
+  return {doc:publicDocument,booked:finishOnce("confirmed",publicPost)};
 }
 
 async function execute(message,workbench,pairedReadback=false,daily=null){
@@ -3598,21 +3719,35 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         }
       }
     }
-    publicDocument=await settlePublishedReadback({
+    const settledReadback=await settlePublishedReadback({
       job,expected,known,intentAt:filedIntentAt,deadline:job.deadline,daily,capture,finish,mark,checked,
       readPost:async(input,limit)=>{
-        if((await chrome.tabs.get(tab.id)).url!==known){
-          if(isOrdered){if(!capture){capture=createUploadCapture();try{await capture.attach(tab.id);}catch{capture=null;}}}
-          await chrome.tabs.update(tab.id,{url:known});
-          if(tabLedger)await tabLedger.annotate(tab.id,{url:known}).catch(()=>{});
-        }
         return await until("public",x=>x.media_verified===true,input,limit);
       },
-      navigate:async(url,t)=>{if((await chrome.tabs.get(t.id)).url!==url){await chrome.tabs.update(t.id,{url});if(tabLedger)await tabLedger.annotate(t.id,{url}).catch(()=>{});}},
+      navigate:async(url,t)=>{
+        if((await chrome.tabs.get(t.id)).url!==url){
+          if(isOrdered&&!capture){capture=createUploadCapture();try{await capture.attach(t.id);}catch{capture=null;}}
+          await chrome.tabs.update(t.id,{url});
+          if(tabLedger)await tabLedger.annotate(t.id,{url}).catch(()=>{});
+        }
+      },
       annotate:async(url,t,ledger)=>{publicDocument=publicDocument||null;},
-      now:Date.now,waiting,tab,tabLedger,
+      now:Date.now,waiting,view,checked,mergeBindings,
+      orderedTileFacts,orderedApproved,
+      tab,tabLedger,
     });
-    if(publicDocument&&tabLedger&&publicDocument!==null)await tabLedger.annotate(tab.id,{url:known,document_id:publicDocument}).catch(()=>{});  }catch(error){
+    publicDocument=settledReadback.doc||publicDocument;
+    const booked=settledReadback.booked;
+    if(publicDocument&&tabLedger)await tabLedger.annotate(tab.id,{url:known,document_id:publicDocument}).catch(()=>{});
+    // reuse keeps the operator-visible draft open; confirmed owned tabs close
+    // only after the real finish receipt is recorded.
+    if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
+      confirmedCloseResult=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
+      if(confirmedCloseResult&&tabLedger)
+        await tabLedger.unregister(tab.id,{expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+    }
+    return booked;
+  }catch(error){
     try{return await finish(intent?"unknown":"not_submitted",{reason:"extension_interrupted",permalink:known,
       detail:String(error.message).slice(0,180),stack:String(error.stack||"").slice(0,600)});}catch{}
     return {state:intent?"unknown":null,error:error.message};
