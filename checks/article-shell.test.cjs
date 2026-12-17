@@ -110,3 +110,25 @@ test("local timeout: query only the existing result; never resubmit",async()=>{
   await assert.rejects(waitForReceipt(async()=>{denied++;throw Error("403")},pause),/403/);
   assert.equal(denied,1);
 });
+test("scheduled relationship pages wait for the editor even across alarm ticks",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/background.js"),"utf8");
+  let tick,release,busy=false;
+  const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
+  const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",
+    jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
+    readScanTransport:transport,desktopTransport:transport,postMetrics:transport,articleTransport:transport,
+    tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:true,followReadbackBusy:false,
+    followJobs:new Set(),nightReviewJobs:new Set(),pollPendingFollowReadback:noop,pollGrowthObservation:noop,
+    pollScheduledFollow:async()=>events.push("follow"),pollScheduledUnfollow:async()=>events.push("unfollow"),
+    articleShell:{busy:()=>busy,poll:async()=>{busy=true;events.push("article");
+      await new Promise(resolve=>release=resolve);busy=false;}}};
+  vm.runInNewContext(src.slice(src.indexOf("chrome.alarms.onAlarm.addListener")),context);
+  await tick({name:"tick"});
+  assert.deepEqual(events,["follow","unfollow"]);
+  context.unfollowDispatchBusy=false;
+  const first=tick({name:"tick"});
+  await tick({name:"tick"});
+  assert.deepEqual(events,["follow","unfollow","article"]);
+  release();await first;
+  assert.deepEqual(events.slice(3),["follow","unfollow"]);
+});
