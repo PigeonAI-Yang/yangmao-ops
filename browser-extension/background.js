@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261217-r58";
+const BUILD_ID = "managed-20261218-r59";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -3798,7 +3798,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           const cleanup=dailyOwnTab&&dailyTerminal&&documentId?
             await tabLedger.terminalRead(tab.id,{lane:"short",key:job.id,documentId,receiptId:daily.id}).catch(()=>null):null;
           await tabLedger.release(tab.id).catch(()=>{});
-          if(cleanup)void tabLedger.closeTerminal(tab.id,cleanup,"automatic").catch(()=>{});
+          if(cleanup)await tabLedger.closeTerminal(tab.id,cleanup,"automatic").catch(()=>{});
           else if(dailyOwnTab&&outcomeState==="access_stop")
             await tabLedger.retain(tab.id,"daily_readback_access_evidence","evidence",owner).catch(()=>{});
         }else if(outcomeState!=="confirmed"){
