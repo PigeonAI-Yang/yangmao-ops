@@ -4,6 +4,7 @@ importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "ni
 importScripts("upload-bind.js");
 importScripts("postverify-core.js");
 importScripts("x-post-metrics-transport.js");
+importScripts("article-core.js","article-quote.js","article-shell.js");
 importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
 importScripts("x-read-scan.js");
@@ -104,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261217-r56";
+const BUILD_ID = "managed-20261217-r57";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -3886,7 +3887,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
      maintenance.pathname!=="/browser-extension"||maintenance.username||maintenance.password)return;
   if(message?.type==="hello"){
     pairingToken().then(token=>{
-      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||desktopTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
+      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
         poll:lastPollNote});
     });
     return true;
@@ -3898,7 +3899,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     return;
   }
   if(message?.type==="reload"){
-    if(reloading||jobs.size||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||desktopTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
+    if(reloading||jobs.size||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
     reloading=true;
     workbenchCall(sender.tab.id,{action:"maintenance_status"}).then(status=>{
       if(!status.may_reload){reloading=false;respond({error:"工作台仍有在办投递，未重载"});return;}
@@ -3961,6 +3962,7 @@ async function pollDue(){
       error:String(error?.message||error).slice(0,160)};}).finally(()=>jobs.delete(target.id));
 }
 const listTransport = YangmaoListTransport.create({engine,pairingToken,stops,inspect,waiting,reloading:()=>reloading,tabLedger});
+const articleShell = YangmaoArticleShell.create({engine,pairingToken,stops,reloading:()=>reloading});
 const articleTransport = YangmaoArticleTransport.create({engine,version:VERSION,pairingToken,stops,waiting,reloading:()=>reloading});
 const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabLedger,stops,reloading:()=>reloading,
   inlineMentionReadback:true,
@@ -3984,7 +3986,7 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void jobsWatchdog().catch(()=>{});
   void pollDue();
   void listTransport.poll().catch(()=>{});
-  void articleTransport.poll().catch(()=>{});
+  if(!articleTransport.busy()&&!articleShell.busy())void articleShell.poll().then(()=>articleTransport.poll()).catch(()=>{});
   void biliTransport.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
   void desktopTransport.poll().catch(()=>{});
