@@ -854,10 +854,10 @@ fn open_bili_probe(
         stop["status"].as_str(),
         Some("forbidden" | "rate_limit" | "verification_required" | "login" | "login_required")
     ) {
-        c.execute("INSERT INTO firefox_account_stops(account,task,reason,evidence,at) VALUES(?1,0,?2,?3,?4)",
-            params![account,stop["status"].as_str().unwrap(),
+        c.execute(crate::browser_work::INSERT_STOP,
+            params![account,0,stop["status"].as_str().unwrap(),
               format!("B 站创作中心停止：{}{}",stop["status"],stop["http_status"].as_u64().map(|n|format!("（HTTP {n}）")).unwrap_or_default()),
-              Utc::now().to_rfc3339()])?;
+              Utc::now().to_rfc3339(),Option::<String>::None])?;
     }
     Ok(result)
 }
