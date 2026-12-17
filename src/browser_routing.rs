@@ -216,6 +216,16 @@ fn caller_live(c: &Connection, engine: &str, instance: &str, profile: &str) -> R
     }))
 }
 
+pub(crate) fn require_selected(c: &Connection, lane: &str, caller: &Value) -> Result<()> {
+    let snap = browser_snapshot(c, lane)?;
+    ensure!(["engine", "instance_id", "profile_id"].iter().all(|&key|
+        caller[key].as_str().is_some_and(|s| !s.is_empty()) && caller[key] == snap[key])
+        && caller_live(c, caller["engine"].as_str().unwrap_or_default(),
+            caller["instance_id"].as_str().unwrap_or_default(), caller["profile_id"].as_str().unwrap_or_default())?,
+        "Browser does not match the active managed instance");
+    Ok(())
+}
+
 pub(crate) fn frozen_lease(c: &Connection, task: Option<i64>, lane: &str, target: &str) -> Result<(i64, Value)> {
     let snap = browser_snapshot(c, lane)?;
     let at = Utc::now().to_rfc3339();
@@ -1033,6 +1043,12 @@ mod tests {
             VALUES('b','bt','1','u','inst-live-1','chrome','prof-live-1',?1,?1,1)", [&at]).unwrap();
 
         reset_launches();
+        let mut caller = json!({"engine":"chrome","instance_id":"wrong","profile_id":"prof-live-1"});
+        assert!(require_selected(&c,"x-article",&caller).is_err());
+        caller["instance_id"] = json!("inst-live-1");
+        assert!(require_selected(&c,"x-article",&caller).is_ok());
+        caller["profile_id"] = json!("wrong");
+        assert!(require_selected(&c,"x-article",&caller).is_err());
         let opened = request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
         let id = opened["id"].as_i64().unwrap();
         let lease = opened["lease"].as_i64().unwrap();

@@ -23,19 +23,17 @@
       return response.json();
     }
 
-    /* 已验窗口引导:以获准过渡页开窗,等唯一标签在该精确地址加载完成,
-     * 注入同一文档核到地址与 documentId——在此之前不导航、不登记、不关窗。
-     * 多标签共存或超时不能证明归属时中止并保持窗口原状:url 不可见不是
-     * 空白证据,也不关整窗。与名单/只读回读已验通道同一形状。 */
+    // Bind only the created tab and its document, never the whole window.
     async function openProvenWindow(tag) {
-      const win=await chrome.windows.create({type:"normal",url:waitingPage,focused:false,incognito:false});
+      const win=await globalThis.YangmaoDesktopIdentity.workWindow();
+      const created=await chrome.tabs.create({windowId:win.id,url:waitingPage,active:false});
+      const createdId=created.id;
       if(win?.incognito||!Number.isSafeInteger(win?.id))throw Error(tag+"_window_unconfirmed");
       const windowId=win.id;
       let tab=null,pageDocument=null,lastShape=null;
       for(let round=0;round<24;round++) {
         const tabs=await chrome.tabs.query({windowId}).catch(()=>[]);
-        if(tabs.length>1){lastShape={count:tabs.length,url:tabs[0]?.url??null};break;}
-        const only=tabs[0];
+        const only=tabs.find(t=>t.id===createdId&&!t.pinned);
         if(only&&!only.incognito&&Number.isSafeInteger(only.id)&&
            only.url===waitingPage&&only.status==="complete"&&!only.pendingUrl){
           const [probe]=await chrome.scripting.executeScript({target:{tabId:only.id,frameIds:[0]},
@@ -55,7 +53,7 @@
         // 已离开、多标签或归属不明一律原样保留;不可见不是空白证据。
         try{
           const current=await chrome.windows.get(windowId,{populate:true}).catch(()=>null);
-          const only=current?.tabs?.length===1?current.tabs[0]:null;
+          const only=current?.tabs?.find(t=>t.id===createdId&&!t.pinned);
           if(current&&!current.incognito&&only&&!only.incognito&&
              Number.isSafeInteger(only.id)&&only.url===waitingPage&&
              only.status==="complete"&&!only.pendingUrl){
@@ -182,7 +180,7 @@
         if(!tracking&&windowId!==null){
           try{
             const current=await chrome.windows.get(windowId,{populate:true}).catch(()=>null);
-            const only=current?.tabs?.length===1?current.tabs[0]:null;
+            const only=current?.tabs?.find(t=>t.id===tabId&&!t.pinned);
             if(current&&!current.incognito&&only&&!only.incognito&&
                Number.isSafeInteger(only.id)&&only.url===waitingPage&&
                only.status==="complete"&&!only.pendingUrl){
@@ -426,15 +424,15 @@
           if(networkStop())throw Error("article_access_stop_network");
         } else {
           // The extension cannot inspect a new about:blank document. Open the bound
-          // business URL and verify the tab returned by windows.create on that URL.
+          // business URL and verify the tab returned by tabs.create on that URL.
           if(!creating && (!/^\d{15,20}$/.test(packet.draft_id) ||
              packet.editor!==home+"/edit/"+packet.draft_id))throw Error("article_grant_identity_invalid");
           const initial=creating?home:profile|| (action==="observe_public"?public_url:
             (action==="reopen_draft"||action==="private_preview")?packet.editor+"/preview":packet.editor);
           if(action==="observe_public"&&!/^https:\/\/x\.com\/ymtuanlive\/status\/[1-9]\d{14,19}$/.test(initial))
             throw Error("article_public_url_invalid");
-          win=await chrome.windows.create({type:"normal",url:initial,focused:false,incognito:false});
-          const t=win?.tabs?.length===1?win.tabs[0]:null;
+          win=await globalThis.YangmaoDesktopIdentity.workWindow();
+          const t=await chrome.tabs.create({windowId:win.id,url:initial,active:action==="layout"||creating});
           if(!win||win.incognito||!t||t.incognito||t.windowId!==win.id||!Number.isSafeInteger(t.id))
             throw Error("article_transport_tab_unconfirmed");
           ownsWindow=true;tabId=t.id;
@@ -598,8 +596,8 @@
           }
           let proof=null, probeTab=null, probeWindow=null, probeDoc=null;
           try{
-            const w=await chrome.windows.create({type:"normal",url,focused:false,incognito:false});
-            const t=w?.tabs?.length===1?w.tabs[0]:null;
+            const w=await globalThis.YangmaoDesktopIdentity.workWindow();
+            const t=await chrome.tabs.create({windowId:w.id,url,active:false});
             if(t&&!w.incognito&&!t.incognito&&t.windowId===w.id&&Number.isSafeInteger(t.id)){
               probeTab=t.id;probeWindow=w.id;
               if(!stops.has(probeTab))stops.set(probeTab,null);
@@ -789,7 +787,6 @@
               retained:true,owned:bound,reason};
           }
         }
-        let closedOwnTab=false;
         if((snapshot||slotRepair)&&tabId!==null&&win){
           const cleanup={tab_id:tabId,window_id:win.id,document_id:initialDocument,
             closed:false,window_gone:false,reason:"ownership_unconfirmed"};
@@ -804,7 +801,6 @@
                   await chrome.tabs.remove(tabId);
                   const rest=await chrome.windows.getAll({populate:true});
                   cleanup.closed=!rest.some(w=>w.tabs?.some(t=>t.id===tabId));
-                  closedOwnTab=cleanup.closed;
                   cleanup.window_gone=!rest.some(w=>w.id===win.id);
                   cleanup.reason=cleanup.closed?"closed_owned_tab":"tab_still_present";
                 }
@@ -818,17 +814,12 @@
             const own=profile?[profile,profilePost].filter(Boolean):
               [waitingPage,packet.editor,packet.editor+"/preview",public_url,creation?home:null].filter(Boolean);
             const current=await chrome.tabs.get(tabId).catch(()=>null);
-            if(current&&!current.incognito&&current.windowId===win.id&&own.some(u=>
+            if(current&&!current.incognito&&!current.pinned&&!current.pendingUrl&&current.windowId===win.id&&own.some(u=>
                u===waitingPage?current.url===u:
                current.url===u||current.url.startsWith(u+"?")||current.url.startsWith(u+"#"))){
-              closedOwnTab=await chrome.tabs.remove(tabId).then(()=>true,()=>false);
+              await chrome.tabs.remove(tabId);
             }
           } catch {}
-        }
-        if(closedOwnTab && ownsWindow && win && Number.isSafeInteger(win.id)){
-          const ledger=globalThis.YangmaoTabLedger;
-          if(ledger?.waitForManagedWindowIdle)
-            await ledger.waitForManagedWindowIdle(win.id,{tabId,expectedUrl:packet.editor}).catch(()=>null);
         }
         if (tabId !== null) stops.delete(tabId);
       }
@@ -845,7 +836,7 @@
       try {
         const token = await pairingToken();
         if (!token) return;
-        const next = await call(token, {action:"next",engine:"chrome",version,capability:"article-transport-v1",legacy_readback:true,attempt_echo:true,pending_reconcile:true,crop_attribution:true,profile_readback:true,
+        const next = await call(token, {action:"next",browser:await globalThis.YangmaoDesktopIdentity.caller(engine()),engine:"chrome",version,capability:"article-transport-v1",legacy_readback:true,attempt_echo:true,pending_reconcile:true,crop_attribution:true,profile_readback:true,
           public_identity_recheck:globalThis.YangmaoArticles?.publicIdentityRecheck===true,
           editor_snapshot:globalThis.YangmaoArticles?.editorSnapshot,editor_snapshot_ordered:globalThis.YangmaoArticles?.editorSnapshotOrdered,editor_model_inventory:globalThis.YangmaoArticles?.editorModelInventory,editor_slot_repair:globalThis.YangmaoArticles?.editorSlotRepair,layout_resume:globalThis.YangmaoArticles?.layoutResume,
           stream_layout_resume:globalThis.YangmaoArticles?.streamLayoutResume,picker_layout_resume:globalThis.YangmaoArticles?.pickerLayoutResume,picker_binding_recheck:"article-inline-picker-binding-v1",stream_media_persistence:globalThis.YangmaoArticles?.streamMediaPersistence,stream_saved_media_visibility:globalThis.YangmaoArticles?.savedMediaVisibility,stream_saved_editor_hydration:globalThis.YangmaoArticles?.savedEditorHydration,stream_visual_media:globalThis.YangmaoArticles?.streamVisualMedia,stream_checkpoint:globalThis.YangmaoArticles?.streamCheckpoint,stream_persisted_side:globalThis.YangmaoArticles?.streamPersistedSide,saved_body_cover:globalThis.YangmaoArticles?.savedBodyCover,saved_media_readback:globalThis.YangmaoArticles?.savedMediaReadback,

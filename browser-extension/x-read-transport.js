@@ -1,38 +1,10 @@
 // 读页面扫描传输层（item 275）：服务端 /api/x-read-scan 下单→领取→执行→交回。
-// 生命周期与窗口纪律照 x-list-transport 同族形状：lane 窗口屏内角落 800x600、
-// 不抢焦点、回读几何断言熔断、用完即关（Chrome 自然收窗）。纯读取——不点不写。
+// Reuse an existing window and close only the owned tab.
 (() => {
   const origin = "http://127.0.0.1:8774";
   const endpoint = origin + "/api/x-read-scan";
 
   function create({engine, pairingToken, waiting, reloading, stops}) {
-    // lane 窗口几何: 与 x-list-transport 同一纪律（屏外物理证死、minimized 引擎死亡）。
-    async function laneWindowGeometry() {
-      const width = 800, height = 600;
-      function cornerCandidates(d, vw, vh) {
-        const { left, top } = d.bounds, w = d.bounds.width, h = d.bounds.height;
-        return [
-          { left: left + w - vw - 24, top: top + h - vh - 64, screen: d },
-          { left: left + w - vw - 24, top: top + 24, screen: d },
-          { left: left + 24, top: top + h - vh - 64, screen: d },
-          { left: left + 24, top: top + 24, screen: d },
-        ].filter(c => {
-          const cx = c.left + vw / 2, cy = c.top + vh / 2;
-          return cx >= left + 20 && cx <= left + w - 20 && cy >= top + 20 && cy <= top + h - 20;
-        });
-      }
-      let displays = [];
-      try { displays = await chrome.system.display.getInfo(); } catch {}
-      if (displays.length) {
-        const ordered = [...displays].sort((a, b) => (a.isPrimary ? 1 : 0) - (b.isPrimary ? 1 : 0));
-        for (const d of ordered) {
-          const c = cornerCandidates(d, width, height);
-          if (c.length) return c[0];
-        }
-      }
-      return { left: 1072, top: 416, width, height };
-    }
-
     let busy = false;
 
     async function call(token, body) {
@@ -54,16 +26,8 @@
             !["status_verify", "timeline_scan"].includes(packet.kind)) {
           throw new Error("read_scan_packet_invalid");
         }
-        const geo = await laneWindowGeometry();
-        win = await chrome.windows.create({type: "normal", url: "about:blank", focused: false, incognito: false,
-          state: "normal", left: geo.left, top: geo.top, width: 800, height: 600});
-        if (!win || win.incognito || !Number.isSafeInteger(win.id)) throw new Error("read_scan_window_unavailable");
-        const rb = await chrome.windows.get(win.id);
-        if (!rb || rb.state !== "normal" || Math.abs((rb.left ?? 0) - geo.left) > 96 || Math.abs((rb.top ?? 0) - geo.top) > 96) {
-          try { await chrome.windows.remove(win.id); } catch {}
-          throw new Error("read_scan_window_geometry_rejected");
-        }
-        const [tab] = win.tabs || [];
+        win = await globalThis.YangmaoDesktopIdentity.workWindow();
+        const tab = await chrome.tabs.create({windowId:win.id,url:"about:blank",active:false});
         if (!tab || !Number.isSafeInteger(tab.id)) throw new Error("read_scan_tab_unavailable");
         tabId = tab.id;
         stops.set(tabId, null);
@@ -157,7 +121,11 @@
       } finally {
         if (tabId !== null) stops.delete(tabId);
         if (win && Number.isSafeInteger(win.id)) {
-          try { await chrome.windows.remove(win.id); } catch {}
+          try {
+            const current=await chrome.tabs.get(tabId);
+            if(current.windowId===win.id && !current.pinned && !current.pendingUrl &&
+               (current.url==="about:blank" || current.url===packet.url)) await chrome.tabs.remove(tabId);
+          } catch {}
         }
       }
       // 交回: 窗口已关, finish 失败也要如实上报失败本身。
@@ -177,7 +145,7 @@
         const next = await call(token, {action: "next"});
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token, {action: "claim", id});
+        const claimed = await call(token, {action: "claim", browser:await globalThis.YangmaoDesktopIdentity.caller(engine()), id});
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           await run(token, claimed.job);
         }

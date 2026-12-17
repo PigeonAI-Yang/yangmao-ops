@@ -497,6 +497,7 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             }
         },
         "claim"=>{
+            crate::browser_routing::require_selected(&tx,"x-intake",&v["browser"]).map_err(|e|no(&e.to_string()))?;
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
             if !config_enabled(&tx)?||!crate::task_admin::dispatch_enabled(&tx,"x-intake").map_err(|e|anyhow::Error::from(e))?{
                 return Err(no("名单影子车道已暂停，不能领取"));

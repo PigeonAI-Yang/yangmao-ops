@@ -41,7 +41,7 @@
       try {
         const token = await pairingToken();
         if (!token || reloading() || !ledger || !await chrome.permissions.contains({origins:[creator]})) return;
-        const {job} = await call(token, {action:"claim",manual_supplement:true,identity_protocol:"bili-ready-row-v1"});
+        const {job} = await call(token, {action:"claim",manual_supplement:true,browser:await globalThis.YangmaoDesktopIdentity.caller(engine()),identity_protocol:"bili-ready-row-v1"});
         if (!job || !Number.isSafeInteger(job.task_run) || typeof job.lease !== "string") return;
         const binding = {task_run:job.task_run, lease:job.lease};
         const stage=(phase,extra={})=>boundedProbe(chrome.storage.local.set({

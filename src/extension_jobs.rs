@@ -822,6 +822,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
     runtime_seen(&rc,&v["runtime"])?;
     let mut c=connection(&app.db)?; let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
     let action=field(&v,"action")?; let now=Utc::now(); let at=now.to_rfc3339();
+    if matches!(action,"claim"|"reconcile"){ crate::browser_routing::require_selected(&tx,"x-short",&v["browser"]).map_err(|e|no(&e.to_string()))?; }
     let response=if action=="pair"{
         // 配对只发给本机同源页面,绝不接受令牌自举——令牌只为既有调用放行,
         // 不能用来获取或轮换令牌本身。每次配对轮换令牌并留审计记录。
