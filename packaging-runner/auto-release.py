@@ -31,7 +31,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PACKAGING = Path(r'J:\PigeonYang\release-runner\src-checkout\packaging')
+PACKAGING = Path(r'J:\PigeonYang\yangmao-ops\booby\desktop-packaging')
 RUNNER = Path(r'J:\PigeonYang\release-runner')
 sys.path.insert(0, str(PACKAGING))
 sys.path.insert(0, str(RUNNER))
@@ -403,7 +403,7 @@ def phase_build(spec, ck):
     copy_inputs()
     # 快照归档源必须先对齐远端——git archive 只认本地对象，快照在远端合入后
     # 本地不 fetch 即「not a tree object」（2026-12-14 实证）。fetch 走代理继承。
-    fetched = subprocess.run(['git', '-C', str(RUNNER / 'src-checkout'), 'fetch', 'origin'],
+    fetched = subprocess.run(['git', '-C', r'J:\PigeonYang\yangmao-ops', 'fetch', 'origin'],
                              capture_output=True, text=True, timeout=300)
     if fetched.returncode != 0:
         return fail(f"快照源 fetch 失败：{fetched.stderr[-300:]}")
@@ -686,6 +686,11 @@ def main():
     log(f'GitHub 出口代理：{proxy}（站长铁律：禁直连；spec.github_proxy/YANGMAO_GITHUB_PROXY 可覆盖）')
     CURRENT_BATCH = spec['batch']
     state_path = Path(str(args.spec) + '.auto-release-state.json')
+    retired = flow.retirement_state(RUNNER, CURRENT_BATCH)
+    if retired is not None:
+        print(json.dumps({'ok': False, 'status': 'retired', 'batch': CURRENT_BATCH,
+                          'retirement': retired}, ensure_ascii=False), flush=True)
+        return 2
     CK = Checkpoint(state_path)
     if CK.data.get('batch') and CK.data['batch'] != spec['batch']:
         print('checkpoint 批次与 spec 不符，拒绝续办', flush=True)

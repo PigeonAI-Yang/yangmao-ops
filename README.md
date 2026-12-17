@@ -275,7 +275,7 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 1. 每次生产换装（服务端 exe 或扩展 SW 字节上线）递增补丁版本：同步更新版本文件与 `CHANGELOG.md` 顶部段落（按 conventional commit 类型归节：新功能/修复/文档/重构/性能优化），打 annotated tag（`v` 前缀）推送私服 origin。
 2. 日志条目写清什么修复、为什么、对应在产证据（exe sha256 前缀、扩展 BUILD_ID 戳、验证结论）。
 3. 结构性能力变化（新通道、新管线）升中版本；破坏性变更升大版本。
-4. 对外发行流水线（packaging-runner 安装包体系）当前冻结搁置，与本版本体系无关；若恢复，其公开版本号独立演进。
+4. Windows 安装包的构建内核位于 `desktop-packaging/`，编排层位于 `packaging-runner/`，统一从私有主仓 `PigeonAI-Yang/yangmao-ops` 读取构建输入和发行资产；旧仓 `yangmao-workbench` 仅保留为历史安装版兼容地址。安装包体系与服务版本各自演进，具体发版须按发布授权执行。
 
-当前版本：**v0.1.17**（2026-12-13）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.3.0**（2026-12-17）。历史与明细见 [CHANGELOG.md](CHANGELOG.md)。
 

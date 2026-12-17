@@ -146,6 +146,54 @@ pub struct Tab {
     fixture: bool,
 }
 
+pub(crate) fn close_owned_browser(port: u16, path: &str, pid: u32) -> Result<()> {
+    ensure!(loopback_owner(port)? == pid, "不关闭其它进程的浏览器");
+    let socket = unsafe {
+        let session = Handle::checked(WinHttpOpen(
+            utf16("Yangmao Ops").as_ptr(),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            null(),
+            null(),
+            0,
+        ))?;
+        ok(WinHttpSetTimeouts(session.0, 750, 750, 750, 750))?;
+        let conn = Handle::checked(WinHttpConnect(
+            session.0,
+            utf16("127.0.0.1").as_ptr(),
+            port,
+            0,
+        ))?;
+        let req = Handle::checked(WinHttpOpenRequest(
+            conn.0,
+            utf16("GET").as_ptr(),
+            utf16(&format!("/devtools/page/{path}")).as_ptr(),
+            null(),
+            null(),
+            null(),
+            0,
+        ))?;
+        ok(WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+            null(),
+            0,
+        ))?;
+        ok(WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0))?;
+        ok(WinHttpReceiveResponse(req.0, null_mut()))?;
+        Handle::checked(WinHttpWebSocketCompleteUpgrade(req.0, 0))?
+    };
+    ensure!(loopback_owner(port)? == pid, "浏览器监听进程已变");
+    let frame = br#"{"id":1,"method":"Browser.close"}"#;
+    ws_result(unsafe {
+        WinHttpWebSocketSend(
+            socket.0,
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+            frame.as_ptr().cast(),
+            frame.len() as u32,
+        )
+    })
+}
+
 impl Tab {
     pub fn attach(
         port: u16,
