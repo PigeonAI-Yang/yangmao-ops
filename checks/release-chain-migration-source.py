@@ -1,13 +1,24 @@
+import base64
 import json
 import sys
 import tempfile
 from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+def seal(key, document):
+    payload = flow.wire(document)
+    r, s = utils.decode_dss_signature(key.sign(payload, ec.ECDSA(hashes.SHA256())))
+    return {"payload_base64": base64.b64encode(payload).decode("ascii"),
+            "signature_base64": base64.b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).decode("ascii")}
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "desktop-packaging"))
 import release_flow as flow
 import release_build
 import rollback_rehearsal
+
 
 BACKUP = Path(r"J:\PigeonYang\yangmao-workbench-delete-backup-20261216")
 FIXTURES = BACKUP / "evidence" / "migration-fixtures"
@@ -69,15 +80,39 @@ assert Path(SOURCE["setup_file"]).stat().st_size==SOURCE["setup_size"]
 plain=prepare(base_cfg)
 assert plain["rollback_from"]==[] and plain.get("rollback_source") is None
 
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import utils
+
+historic_key = ec.generate_private_key(ec.SECP256R1())
+historic_numbers = historic_key.public_key().public_numbers()
+historic_public = base64.b64encode(historic_numbers.x.to_bytes(32, "big") + historic_numbers.y.to_bytes(32, "big")).decode("ascii")
+historic_asset = "versions/0.3.0/YangmaoWorkbench-Setup-x64.exe"
+historic_manifest = {"schema_version": 1, "platform": "windows-x64", "version": "0.3.0",
+    "setup_url": "https://github.com/PigeonAI-Yang/yangmao-ops/releases/download/v0.3.0/" + historic_asset,
+    "notes": "fixture notes", "sha256": "0" * 64, "size": 1}
+historic_index = seal(historic_key, historic_manifest)
+historic_record = seal(historic_key, {
+    "schema": "workbench.release-record.v1", "version": "0.3.0", "previous": None,
+    "snapshot": "6489b0fd38326de4e9e04f70ce34e51003b4319c", "requests": [], "batch": "fixture",
+    "intent_sha256": "0" * 64, "notes": historic_manifest["notes"], "asset": historic_asset,
+    "sha256": historic_manifest["sha256"], "size": historic_manifest["size"],
+    "manifest": historic_index})
+
 class HistoricOrigin(Origin):
     def index(self):
-        return None, None
+        return flow.wire(historic_index), "fixture-token"
+    def url(self, name):
+        return "https://github.com/PigeonAI-Yang/yangmao-ops/releases/download/v0.3.0/" + name
+    def read(self, name, limit=None):
+        if name == "versions/0.3.0/release.json":
+            return flow.wire(historic_record)
+        return None
 
 historic_batch = batch()
 historic_batch["requests"][0]["kind"] = "fix"
-historic_cfg = {**base_cfg, "initial_version": "0.3.1"}
-historic = flow.prepare(historic_batch, historic_cfg, Forge(), HistoricOrigin(), flow.public(PUBLIC))[0]
-assert historic["version"] == "0.3.1" and historic["rollback_from"] == []
+historic_cfg = {**base_cfg, "initial_version": "0.3.1", "update_public_key": historic_public}
+historic = flow.prepare(historic_batch, historic_cfg, Forge(), HistoricOrigin(), historic_key.public_key())[0]
+assert historic["version"] == "0.3.1" and historic["rollback_from"] == ["0.3.0"]
 assert historic.get("rollback_source") is None
 
 # 3) a configured migration source for an unrelated version must not be fabricated
