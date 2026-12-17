@@ -1864,4 +1864,124 @@ mod finish_entry_tests {
     fn settle_one(tx: &Connection, key: i64, short: i64, rb: &Value, at: &str) {
         crate::x_post_metrics::settle_short_check(tx, key, short, "confirmed", rb, at).map_err(|e| e.1).unwrap();
     }
+
+    // 正式授单/领取/交回/汇总读取路径的隔离夹具。只写临时 SQLite，不碰生产。
+    #[tokio::test]
+    async fn evening_x_metrics_official_gate_accepts_unique_and_rejects_conflicts() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = test_app();
+        {
+            let c = connection(&app.db).unwrap();
+            extension_jobs::schema(&c).unwrap();
+            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'fixture-token','2026-12-17T00:00:00Z')", []).unwrap();
+            task_admin::schema(&c).unwrap();
+            c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_post_metrics',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')", []).unwrap();
+        }
+        let target = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let mut grant_ids = Vec::new();
+        for index in 0..3 {
+            let job = 9600 + index as i64;
+            let c = connection(&app.db).unwrap();
+            c.execute(
+                "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,claimed_at,intent_at,lease,receipt)
+                 VALUES(?1,'2026-12-17',?2,'writer',1,'publish','chrome',?3,'unknown',?4,?5,?4,?4,'fixture-lease','{}')",
+                rusqlite::params![job, job, json!({"body":"fixture body","media":{"sha256":"fixture"}}).to_string(), target, target]
+            ).unwrap();
+            let out = x_post_metrics::apply(
+                State(app.clone()), host_headers(),
+                Json(json!({"action":"grant","post_job":job,"target_at":target,"actor":"站长"})),
+            ).await;
+            assert!(out.is_ok(), "grant 失败: {}", err_text(&out));
+            grant_ids.push(out.unwrap().0["job_id"].as_i64().unwrap());
+        }
+        // 无唯一 ID 的单维持 lookup，不因零 mutation 触发 remove(0)。
+        let grant = x_post_metrics::apply(
+            State(app.clone()), host_headers(),
+            Json(json!({"action":"grant","post_job":9600,"target_at":target,"actor":"站长"})),
+        ).await.unwrap().0;
+        assert_eq!(grant["idempotent"], json!(true), "同一业务日同一发布意图应幂等返回已有单");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let unknown_id = grant_ids[0];
+        let next = x_post_metrics::apply(
+            State(app.clone()), host_headers(),
+            Json(json!({"action":"next","profile_lookup":true})),
+        ).await.unwrap().0;
+        assert_eq!(next["job"]["id"], json!(unknown_id));
+        let c = connection(&app.db).unwrap();
+        let packet: String = c.query_row("SELECT packet FROM x_post_metrics_jobs WHERE id=?1", [unknown_id], |r| r.get(0)).unwrap();
+        let packet: Value = serde_json::from_str(&packet).unwrap();
+        assert_eq!(packet["media_expectation"], json!(1));
+        assert!(packet["lookup"].is_object());
+
+        // 唯一 ID 冻结后，三字段必须同值，能够通过生产 transport 的 packet 校验。
+        let paired = {
+            let mut app_mut = (*app).clone();
+            app_mut.db = app.db.with_extension("paired.sqlite3");
+            Arc::new(app_mut)
+        };
+        {
+            let c = connection(&paired.db).unwrap();
+            extension_jobs::schema(&c).unwrap();
+            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'fixture-token','2026-12-17T00:00:00Z')", []).unwrap();
+            task_admin::schema(&c).unwrap();
+            c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_post_metrics',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')", []).unwrap();
+            c.execute(
+                "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,claimed_at,intent_at,lease,receipt)
+                 VALUES(380,'2026-12-17',380,'writer',1,'publish','chrome',?,'unknown','2026-12-17T00:00:00Z','2026-12-17T02:00:00Z','2026-12-17T00:00:00Z','2026-12-17T00:00:00Z','lease',?)",
+                rusqlite::params![
+                    json!({"body":"fixture body","media":{"sha256":"fixture"}}).to_string(),
+                    json!({"mutation_evidence":{"mutations":[{"derived":{"tweet_rest_id":"2133118811200979417"}}]}}).to_string()
+                ],
+            ).unwrap();
+        }
+        let paired_target = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let grant = x_post_metrics::apply(
+            State(paired.clone()), host_headers(),
+            Json(json!({"action":"grant","post_job":380,"target_at":paired_target,"actor":"站长"})),
+        ).await;
+        assert!(grant.is_ok(), "grant 380: {}", err_text(&grant));
+        let paired_id = grant.unwrap().0["job_id"].as_i64().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let captured = json!({
+            "action":"finish","id":paired_id,"lease":"missing","outcome":"capture",
+            "capture":{
+                "permalink":"https://x.com/ymtuanlive/status/2133118811200979417",
+                "status_id":"2133118811200979417","author":"@ymtuanlive",
+                "published_at":"2026-12-16T00:00:00Z",
+                "metrics":{"impressions":null,"impressions_source":null,"impressions_unavailable":"analytics_entry_absent"},
+                "readback":{"image_count":1,"image_loaded":true,"photo_count":1},
+                "evidence":{"account":"@ymtuanlive","media":{"image_count":1,"image_loaded":true,"photo_count":1}}
+            }
+        });
+        // 缺租约先被生产入口拒绝；领取后释放 lease，正式 finish 按冻结 ID 入库。
+        let rejected = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(captured.clone())).await;
+        assert!(rejected.is_err());
+        let claim = x_post_metrics::apply(
+            State(paired.clone()), host_headers(),
+            Json(json!({"action":"claim","id":paired_id,"profile_lookup":true})),
+        ).await.unwrap().0;
+        let lease = claim["job"]["lease"].as_str().unwrap().to_owned();
+        let mut accepted = captured;
+        accepted["lease"] = json!(lease);
+        let done = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(accepted.clone())).await;
+        assert!(done.is_ok(), "正式 finish 必须接受唯一冻结 ID 和正确媒体，错={}", err_text(&done));
+        let c = connection(&paired.db).unwrap();
+        let (state, receipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM x_post_metrics_jobs WHERE id=?1",[paired_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state, "received");
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["media_check"], json!("verified"));
+        assert_eq!(receipt["readback"]["image_count"], json!(1));
+        // 冲突状态 ID、缺图和重复回执均不得造第二份样本。
+        let mut conflict = accepted.clone();
+        conflict["capture"]["status_id"] = json!("2139999999999999999");
+        conflict["capture"]["permalink"] = json!("https://x.com/ymtuanlive/status/2139999999999999999");
+        assert!(x_post_metrics::apply(State(paired.clone()), host_headers(), Json(conflict)).await.is_err());
+        let count: i64 = c.query_row("SELECT COUNT(*) FROM x_post_metrics_jobs",[],|r|r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let repeated = x_post_metrics::apply(State(paired.clone()), host_headers(), Json(accepted.clone())).await;
+        assert!(repeated.is_err(), "同一租约已被交回，不得再次领用");
+        let after: i64 = c.query_row("SELECT COUNT(*) FROM x_post_metrics_jobs",[],|r|r.get(0)).unwrap();
+        assert_eq!(after, 1, "重复回执不得新增任何单据或样本");
+    }
 }

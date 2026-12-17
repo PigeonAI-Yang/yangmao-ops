@@ -142,7 +142,10 @@ fn first_status_id(receipt: &Value) -> Option<String> {
     } else {
         push_mutations(&receipt["first_finish"]);
     }
-    (ids.len() == 1).then_some(ids.remove(0))
+    match ids.len() {
+        1 => ids.into_iter().next(),
+        _ => None,
+    }
 }
 
 // 手写解析避免引 regex 依赖:https://x.com/<handle>/status/<15-20 位数字>
@@ -176,6 +179,7 @@ fn freeze_packet_with_status(post: &Value, media_expectation: Option<u64>, statu
     if let Some(id) = status_id {
         packet["direct_status_id"] = json!(id);
         packet["permalink"] = json!(format!("https://x.com/ymtuanlive/status/{id}"));
+        packet["status_id"] = json!(id);
     }
     packet
 }
@@ -949,6 +953,15 @@ fn first_status_id_only_freezes_unique_mutation() {
     assert_eq!(first_status_id(&two), None);
     let nested = json!({"first_finish":{"mutation_evidence":{"mutations":[{"derived":{"tweet_rest_id":"2133118811200979417"}}]}}});
     assert_eq!(first_status_id(&nested).as_deref(), Some("2133118811200979417"));
+    assert_eq!(first_status_id(&json!({})), None, "零 ID 不能触发 remove(0)");
+    let packet = freeze_packet_with_status(
+        &json!({"job":380,"permalink":Value::Null,"status_id":Value::Null}),
+        Some(1),
+        Some("2133118811200979417".into()),
+    );
+    assert_eq!(packet["direct_status_id"], json!("2133118811200979417"));
+    assert_eq!(packet["status_id"], json!("2133118811200979417"));
+    assert_eq!(packet["permalink"], json!("https://x.com/ymtuanlive/status/2133118811200979417"));
 }
 
 
