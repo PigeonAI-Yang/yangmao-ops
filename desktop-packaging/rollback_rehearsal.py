@@ -203,7 +203,7 @@ def rehearse(prev, stage, out_dir, verify_key, opener, seven_zip, python_exe, sn
         cmd = [python_exe, str(harness),
                "--old-binary", str(host), "--new-binary", str(new_host),
                "--reader-source", str(reader_source), "--temp-root", str(temp_root),
-               "--old-version", prev, "--new-version", "9.0.0"]
+               "--old-version", prev, "--new-version", json.loads((Path(stage) / "workbench" / "bundle.json").read_bytes())["version"]]
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         proc = subprocess.run(cmd, capture_output=True, timeout=2400, env=env)
