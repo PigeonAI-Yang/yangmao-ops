@@ -283,7 +283,7 @@ mod tests {
         crate::browser_routing::schema(&c).unwrap();
         schema(&c).unwrap();
         let at = Utc::now().to_rfc3339();
-        let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let exe = "isolated://chrome/managed-profile".to_owned();
         c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
         c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
         c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
@@ -441,7 +441,7 @@ mod positive_tests {
         let c = Connection::open_in_memory().unwrap();
         crate::browser_routing::schema(&c).unwrap();
         let at = Utc::now().to_rfc3339();
-        let exe = crate::browser_routing::find_engine("chrome").unwrap().to_string_lossy().into_owned();
+        let exe = "isolated://chrome/managed-profile".to_owned();
         c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
         c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
         c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
@@ -470,7 +470,7 @@ mod positive_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("ops.sqlite3");
         let at = Utc::now().to_rfc3339();
-        let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let exe = "isolated://chrome/managed-profile".to_owned();
         let docs = dir.join("docs");
         std::fs::create_dir_all(&docs).unwrap();
         let mut app = (*crate::finish_entry_tests::test_app()).clone();
