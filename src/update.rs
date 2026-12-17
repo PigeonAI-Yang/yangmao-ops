@@ -113,21 +113,6 @@ impl Address {
     }
 
     #[cfg(windows)]
-    fn is_github_release_asset(&self, release: &str) -> bool {
-        self.host == "github.com"
-            && self.port == 443
-            && github_releases(&self.path).is_some_and(|prefix| {
-                self.path
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix("download/v"))
-                    .and_then(|rest| rest.split_once('/'))
-                    .is_some_and(|(tag, name)| {
-                        tag == release && name == "YangmaoWorkbench-Setup-x64.exe"
-                    })
-            })
-    }
-
-    #[cfg(windows)]
     fn github_redirect(&self, location: &str) -> Option<Self> {
         if self.host != "github.com" || self.port != 443 {
             return None;
@@ -278,16 +263,9 @@ impl Source {
                 "发行清单内容无效"
             );
             let address = Address::parse(&release.setup_url)?;
-            // A staged offline envelope has a synthetic manifest address. Its signed setup URL
-            // must be an exact, versioned public release asset; normal online sources still
-            // require the original same-host rule below.
             ensure!(
-                if self.manifest.host == "updates.invalid" {
-                    address.is_github_release_asset(&release.version)
-                } else {
-                    address.host == self.manifest.host && address.port == self.manifest.port
-                },
-                "安装包必须来自同一个 HTTPS 发行源，或已核验的离线 GitHub 发行资产"
+                address.host == self.manifest.host && address.port == self.manifest.port,
+                "安装包必须来自同一个 HTTPS 发行源"
             );
             ensure!(
                 !self.manifest.public_manifest() || address.public_asset(&release.version),
@@ -917,8 +895,10 @@ fn source_from_staged(bundle: &Bundle, envelope: &Path) -> Result<Source> {
         option_env!("YANGMAO_UPDATE_PUBLIC_KEY_BASE64").context("程序未内置发行更新公钥")?,
     )?;
     ensure!(key.len() == 64, "程序内置的更新公钥无效");
+    let config = contained(&bundle.root, &bundle.root.join("update.json"), false)?;
+    let cfg: Config = serde_json::from_slice(&small_file(&config)?)?;
     let source = Source {
-        manifest: Address::parse("https://updates.invalid/latest.json")?,
+        manifest: Address::parse(&cfg.manifest_url)?,
         key,
         get: windows::get,
     };
@@ -929,8 +909,8 @@ fn source_from_staged(bundle: &Bundle, envelope: &Path) -> Result<Source> {
     );
     let manifest = Address::parse(&offer.release.setup_url)?;
     ensure!(
-        manifest.host == "github.com" && manifest.port == 443,
-        "离线迁移包必须来自 HTTPS GitHub 发行资产"
+        manifest.public_asset(&offer.release.version),
+        "离线迁移包必须来自受支持主仓的 HTTPS GitHub 发行资产"
     );
     Ok(Source {
         manifest,
