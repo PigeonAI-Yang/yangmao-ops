@@ -1,6 +1,11 @@
 (() => {
   // Fixed operations on one new tab. A missing readback never triggers another click.
   function page(action,url,text){
+    // TextPattern/UIA and Draft.js may represent empty paragraphs differently.
+    // Keep the meaningful lines and their order strict, while ignoring layout
+    // only blank blocks.
+    const normalize=s=>String(s??"").replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ")
+      .split("\n").filter(line=>line.trim()!=="").join("\n");
     if(location.href!==url)throw Error("quote_location_changed");
     const accounts=document.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"]');
     const profiles=document.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"][href]');
@@ -18,7 +23,7 @@
       for(const article of articles){
         const body=article.querySelector('[data-testid="tweetText"]')?.innerText.trim();
         if(!body?.includes(text.slice(0,15)))continue;
-        if(body!==text)throw Error("quote_text_ambiguous");
+        if(normalize(body)!==normalize(text))throw Error("quote_text_ambiguous");
         const link=article.querySelector("time")?.closest("a")?.href;
         if(!link||!/^https:\/\/x\.com\/ymtuanlive\/status\/\d+$/i.test(link)||url===link+"/quotes")
           throw Error("quote_ambiguous");
@@ -61,8 +66,6 @@
       // returns the blank paragraphs while another omits them.  Empty lines
       // are layout only; compare the actual text blocks and keep every
       // non-empty line in order so real omissions or edits still stop us.
-      const normalize=s=>s.replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ")
-        .split("\n").filter(line=>line.trim()!=="").join("\n");
       if(normalize(value)!==normalize(text))return {pending:"text"};
       const buttons=dialog.querySelectorAll('[data-testid=tweetButton]');
       const btn=buttons[0];
