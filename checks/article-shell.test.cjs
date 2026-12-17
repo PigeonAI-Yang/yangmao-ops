@@ -16,13 +16,32 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",t
       async get(id){if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
       async remove(id){assert.ok(tabs.delete(id));},
       async reload(id){assert.equal(id,2);}
-    },scripting:{async executeScript({target,args:[cmd,arg]}){
+    },scripting:{async executeScript({target,args:[cmd,arg],func}){
       const tab=tabs.get(target.tabId);
       calls.push(cmd);
       switch(cmd){
         case "scan":return [{result:calls.includes("submit")?{url:post+"1"}:{empty:true}}];
         case "menu":case "quote":case "paste":case "submit":case "closed":break;
-        case "create":tab.url=draft;break;
+        case "create":{
+          let clicks=0;
+          const button={getAttribute:()=>"create",click:()=>clicks++};
+          const run=(handles,links)=>vm.runInNewContext("("+func.toString()+")('create',location.href)",{
+            location:{href:tab.url},document:{
+              querySelector:()=>({innerText:handles}),
+              querySelectorAll:s=>s.includes("AccountSwitcher")?[{innerText:handles}]:
+                s.includes("Profile_Link")?links.map(href=>({href})):s.includes("button")?[button]:[]
+            }
+          });
+          const own="https://x.com/ymtuanlive",other="https://x.com/other";
+          assert.equal(run("",[]),false);
+          assert.throws(()=>run("@other",[own]),/wrong_account/);
+          assert.throws(()=>run("@ymtuanlive",[other]),/wrong_account/);
+          assert.throws(()=>run("",[own,other]),/wrong_account/);
+          assert.equal(clicks,0);
+          assert.equal(run("",[own]),true);
+          assert.equal(clicks,1);
+          tab.url=draft;break;
+        }
         case "state":return [{result:{title,hasCover:cover,composer:true,draftOk:true,textBlocks:texts.length,imgs}}];
         case "setTitle":title=arg;break;
         case "setCover":cover=true;break;
