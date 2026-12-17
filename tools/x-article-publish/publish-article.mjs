@@ -7,6 +7,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname, join, basename, extname, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { compareBlocks, expectedTexts, waitForBlocks } from "./article-blocks.mjs";
 import { parseNote } from "./md.js";
 import { xEngine } from "./engine.js";
 import { evaluate, listTabs, send } from "./cdp9368.mjs";
@@ -93,10 +94,6 @@ function ledgerRead(fact, day) {
 }
 
 // ── 找一个可用标签：优先指定，其次找 x.com 页面型标签，找不到就自己开一个
-// 2026-12-14 自闭环修复（CEO handoff msg_6ae326e4fd9d）：cdp9368.mjs 懒拉起
-// 只开 about:blank，冷启动后人工补开 x.com 标签才能跑（pub-01 实证）。
-// 修复 = pickTab 找不到 x.com 标签时自己 Target.createTarget 开一个并等水合，
-// 水合判定沿用 r42/v0.1.15 的形状：readyState 非 loading 且 SPA root 已挂载。
 async function pickTab() {
   const given = opt("--tab", null);
   const tabs = await listTabs();
@@ -305,16 +302,7 @@ if (cover) {
   log(`封面 ✓ ${cover.name}`);
 } else { log("无封面引用（按原文照发）"); }
 
-const waitText = async (tabId, needle, timeoutMs) => {
-  const end = Date.now() + timeoutMs, probe = (needle || "").slice(0, 12);
-  while (Date.now() < end) {
-    const texts = await exec(tabId, "texts");
-    if (texts && texts.some(b => (b.text || "").includes(probe))) return true;
-    await sleep(700);
-  }
-  return false;
-};
-
+const loaded = [];
 for (const [i, seg] of parsed.segments.entries()) {
   const tag = `[${i + 1}/${parsed.segments.length}]`;
   const img = seg.type === "image" && loadImage(seg.ref);
@@ -332,13 +320,16 @@ for (const [i, seg] of parsed.segments.entries()) {
   } else {
     const html = seg.type === "html" ? seg.html : `<p><strong>【缺图：${seg.ref}】</strong></p>`;
     const needle = seg.texts?.[0]?.t || "";
-    let ok = false;
-    for (let a = 1; a <= 2 && !ok; a++) {
-      await exec(tabId, "pasteHTML", html);
-      ok = await waitText(tabId, needle, 25000);
+    loaded.push(...(seg.type === "html" ? expectedTexts(seg) : [`【缺图：${seg.ref}】`]));
+    await exec(tabId, "pasteHTML", html);
+    const check = await waitForBlocks(loaded, () => exec(tabId, "texts"), sleep);
+    if (check.missing.length || check.mismatched.length) {
+      fail("load", "text_paste_incomplete", { draftUrl, segment: i + 1,
+        expected: loaded.length, actual: check.actual.length,
+        missing: check.missing.length, mismatched: check.mismatched.length,
+        first_difference: check.mismatched[0]?.index ?? check.actual.length });
     }
-    if (!ok) fail("load", `text_paste_failed:${needle.slice(0, 20)}`, { draftUrl });
-    await sleep(800);
+    await sleep(2000);
     log(`${tag} 📝 ${(needle || "").slice(0, 20)}`);
   }
 }
@@ -361,25 +352,10 @@ step("load", { draftId, segments: parsed.segments.length });
 //   4b 服务端探针核对——probeServerReadback 另开一次性探针标签加载同一草稿编辑
 //      URL，水合时从服务端草稿重建，读到的文本/封面/标题是纯服务端真相。
 //      编辑标签全程零 reload——核对失败不再销毁草稿，这是相对旧设计的重要改善。
-const expected = [];
-for (const seg of parsed.segments) {
-  if (seg.type !== "html") continue;
-  for (const t of seg.texts) { const cl = t.t.replace(/​/g, "").trim(); if (cl) expected.push(cl); }
-}
-
+const expected = parsed.segments.filter(s => s.type === "html").flatMap(expectedTexts);
 // ── 4a 客户端逐字核对（装稿质量早筛，失败即放弃整篇）──
 const textsClient = await evaluate(tabId, `(${xEngine.toString()})(${JSON.stringify("texts")}, null)`);
-const actualClient = textsClient.map(b => (b.text || "").replace(/​/g, "").trim()).filter(Boolean);
-let missing = [], mismatched = [];
-for (const exp of expected) {
-  const probe = exp.slice(0, 20);
-  const hit = actualClient.find(a => a.includes(probe) || probe.includes(a.slice(0, 20)));
-  if (!hit) {
-    const hit2 = actualClient.find(a => a.includes(exp.slice(0, 10)));
-    if (!hit2) missing.push(exp.slice(0, 40));
-    else if (!hit2.includes(exp.slice(0, 20))) mismatched.push({ exp: exp.slice(0, 40), got: hit2.slice(0, 40) });
-  }
-}
+const { actual: actualClient, missing, mismatched } = compareBlocks(expected, textsClient);
 st = await exec(tabId, "state");
 const clientVerify = { expected: expected.length, actual: actualClient.length, missing: missing.length, mismatched: mismatched.length, title_ok: st.title === parsed.title };
 step("client_verify", clientVerify);

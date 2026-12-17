@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { compareBlocks, waitForBlocks } from "./article-blocks.mjs";
+import { probeServerReadback } from "./cover-verify.mjs";
+import { listTabs } from "./cdp9368.mjs";
+
+const expected = ["a".repeat(21) + "1", "second", "second"];
+const rows = expected.map(text => ({ text }));
+
+test("reject truncation, shared prefixes, reordered and duplicate blocks", () => {
+  for (const blocks of [rows.slice(0, 1), [{text: "a".repeat(21)}, ...rows.slice(1)],
+    rows.toReversed(), [...rows, rows[1]], rows.slice(0, 2)]) {
+    const diff = compareBlocks(expected, blocks);
+    assert.ok(diff.missing.length + diff.mismatched.length);
+  }
+});
+test("read again without pasting when the first block appears early", async () => {
+  const reads = [rows.slice(0, 1), rows];
+  const result = await waitForBlocks(expected, () => reads.shift(), async () => {});
+  assert.deepEqual(result.actual, expected);
+  assert.equal(reads.length, 0);
+});
+test("server probe refuses missing tail and closes its own tab", async () => {
+  const closed = [];
+  const result = await probeServerReadback({
+    draftUrl: "fixture", attempts: 1, expectCover: false, expect: {texts: expected},
+    openTabFn: async () => ({id: "probe"}), closeTabFn: async id => closed.push(id),
+    execFn: async (_, op) => op === "state" ? {composer: true, draftOk: true} : rows.slice(0, 1),
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(closed, ["probe"]);
+});
+test("no launch or access to a separate debugging port for unbound browsers", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    calls.push(url);
+    return {ok: true, json: async () => ({default:"chrome", managed_instances:{
+      "x-article":{engine:"chrome", instance_id:"live", profile_id:"managed", config_version:1},
+    }})};
+  });
+  await assert.rejects(listTabs, /未确认/);
+  assert.deepEqual(calls, ["http://127.0.0.1:8774/api/browser-routing/desktop"]);
+});
