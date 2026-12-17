@@ -136,11 +136,11 @@ pub(crate) fn grant_jobs(
         if proven.as_deref()==Some(end.as_str()){
             skipped.push(json!({"list_id":list.0,"reason":"boundary_reached"}));continue
         }
-        let start=proven.clone().unwrap_or_else(||{
-            chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").ok()
-                .and_then(|d|d.checked_sub_signed(chrono::Duration::days(7)))
-                .map(|d|format!("{d}T03:30:00+08:00")).unwrap_or_else(||end.clone())
-        });
+        let start=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d")?
+            .checked_sub_signed(chrono::Duration::days(1))
+            .map(|d|format!("{d}T03:30:00+08:00"))
+            .ok_or_else(|| anyhow::anyhow!("无法计算前一日 03:30 窗口"))?;
+        let _ = proven;
         let packet=intake_packet(day,list,&start,&end,receipt.as_deref());
         let deadline=deadline_dt.to_rfc3339();
         let due=if chrono::DateTime::parse_from_rfc3339(at)?>end_dt{at.to_owned()}else{end_dt.to_rfc3339()};

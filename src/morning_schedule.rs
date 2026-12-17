@@ -460,7 +460,7 @@ mod positive_tests {
         assert_eq!(granted[0]["end"], format!("{day}T03:30:00+08:00"));
         assert_eq!(granted[0]["deadline"], "2026-12-15T19:30:00+00:00");
         let start: chrono::DateTime<chrono::FixedOffset> = chrono::DateTime::parse_from_rfc3339(granted[0]["start"].as_str().unwrap()).unwrap();
-        assert_eq!(start.to_rfc3339(), "2026-12-08T03:30:00+08:00");
+        assert_eq!(start.to_rfc3339(), "2026-12-14T03:30:00+08:00");
         assert!(crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, "2026-12-16T08:00:00+08:00").is_err());
     }
 
