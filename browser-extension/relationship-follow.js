@@ -133,6 +133,22 @@ async function followStartReady(h){
   return check;
 }
 
+function relationshipEditorOpen(){
+  return [...document.querySelectorAll('[contenteditable="true"],textarea')].some(e=>
+    e.getClientRects().length && !e.closest('[hidden],[inert],[aria-hidden="true"]') &&
+    (e.matches(':focus')||e.closest('[role="dialog"],[data-testid^="tweetTextarea_"],[data-testid="tweetForm"]') &&
+     (e.closest('[role="dialog"]')||e.innerText?.trim()||e.value?.trim()||e.querySelector('img'))));
+}
+
+async function relationshipEditorBusy(windowId){
+  const [tab]=await chrome.tabs.query({windowId,active:true}).catch(()=>[]);
+  if(!tab)return true;
+  if([tab.url,tab.pendingUrl].some(x=>/^https:\/\/x\.com\/(compose|i\/articles)([/?#]|$)/i.test(x||"")))return true;
+  if(!/^https:\/\/x\.com\//i.test(tab.url||""))return false;
+  const [probe]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:relationshipEditorOpen}).catch(()=>[]);
+  return probe?.result!==false;
+}
+
 async function navigateFollowTab(h,waitMs){
   const {binding:b,ledger}=h;
   if(!h.blankReady||b.document_id)return;
@@ -161,7 +177,6 @@ async function navigateFollowTab(h,waitMs){
     b.navigationIssued=true;
     await saveFollowTab(h);
     if(lost||stops.get(tabId)?.reason)return;
-    dispatched=true;
     // 后台冷导航渲染冻结根治（12-13 CEO 对照实验：25 单后台导航全灭于
     // account_unconfirmed，3 单人工激活全越过死点；扫描线 r34 同法实证）：
     // 导航前激活工作标签保证水合，结案时归还用户原前台标签。
@@ -169,9 +184,13 @@ async function navigateFollowTab(h,waitMs){
       const [foreground]=await chrome.tabs.query({windowId:b.window_id,active:true}).catch(()=>[]);
       if(foreground&&foreground.id!==tabId&&!foreground.incognito)b.foreground_tab_id=foreground.id;
     }
-    const cancel=ledger.noteSelfActivation?.(tabId,b.window_id,1500);
-    try{await chrome.tabs.update(tabId,{active:true});}
-    catch{cancel?.();}
+    if(!await relationshipEditorBusy(b.window_id)){
+      const cancel=ledger.noteSelfActivation?.(tabId,b.window_id,1500);
+      try{await chrome.tabs.update(tabId,{active:true});}
+      catch{cancel?.();}
+    }
+    if(lost||stops.get(tabId)?.reason)return;
+    dispatched=true;
     await chrome.tabs.update(tabId,{url});
     const until=Date.now()+waitMs;
     while(!lost&&Date.now()<until){
@@ -724,6 +743,7 @@ async function pollScheduledFollow(){
     if(!token)return;
     const window=await chrome.windows.getLastFocused({windowTypes:["normal"]});
     if(window?.incognito||!Number.isSafeInteger(window?.id)||window.id<0)return;
+    if(await relationshipEditorBusy(window.id))return;
     call=async data=>{
       const r=await fetch(ORIGIN+"/api/relationship-follow-dispatch",{method:"POST",cache:"no-store",
         signal:AbortSignal.any([AbortSignal.timeout(5000),watchdog.signal]),
