@@ -1947,14 +1947,17 @@ pub(crate) async fn read(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult
                     Some("youtube")=>"youtube-metrics",Some("wechat")=>"wechat-video-metrics",
                     _=>continue,
                 };
-                let (desktop_engine,desktop_available)=crate::browser_routing::effective_desktop(&c,lane)?;
+                let snap=crate::browser_routing::browser_snapshot(&c,lane).unwrap_or_default();
+                let desktop_engine=snap["engine"].as_str().unwrap_or_default().to_owned();
+                let desktop_available=snap["executable"].as_str().is_some_and(|p|!p.is_empty());
                 let engine_enabled=app.video_clock&&match lane{
                     "x-metrics"=>app.video_x_live,
                     "bilibili-metrics"=>true,
                     _=>app.video_creator_live,
                 };
                 let bili_chrome = lane == "bilibili-metrics" && app.video_bili_chrome && crate::video_metrics::bili_chrome::selected(&c)?;
-                p["browser_execution"]=json!({"desktop_open":{"engine":desktop_engine,"available":desktop_available},
+                p["browser_execution"]=json!({"desktop_open":{"engine":desktop_engine,"available":desktop_available,
+                    "instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]},
                     "scheduled_reader":{"engine":if !engine_enabled{None}else if bili_chrome{Some("chrome")}else if app.firefox_observer.is_some(){Some("firefox")}else{None},
                         "state":if !engine_enabled{"disabled"}else if bili_chrome{"chrome_extension"}else if app.firefox_observer.is_none(){"reader_unavailable"}else{"managed_firefox"}}});
                 let registered = metric_profiles.iter().find(|r| r["platform"] == p["id"]);
