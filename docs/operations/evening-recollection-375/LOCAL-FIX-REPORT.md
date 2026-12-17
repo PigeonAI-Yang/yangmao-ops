@@ -126,3 +126,13 @@ job380/post352 对照：同一状态 ID `2133118811200979417` 在 08:37 的 stat
 尚未恢复：48 个历史 profile 失败不会被补跑或回填；20 个有编号历史单能否由新直读路径恢复，需在隔离回放中按当时可见证据逐单验证；28 个无编号单没有可恢复身份，不能编号。B站六班的 samples=0 不被两条测试修复；9368 退出与 8774 变慢仍无实证。
 
 缺证据：B站历史执行现场是否收到 park 单、首回调具体内容、来源清单为何未生成可映射 BV，以及 377 的浏览器选择接口如何与 bilibili-metrics 车道对齐。当前只能确认目标映射缺失与执行现场不可追；不能在无证据时补造 BV、账号或浏览器原因。
+
+### 真正装载路径补正与 B站缺映射收口
+
+已核在役心跳 r53：`browser-extension/manifest.json` 的 `service_worker` 为 `background-sw-r53.js`，该文件第 5 行 `importScripts("x-post-metrics-transport.js")`，transport 第 136 行注入同目录 `x-post-metrics-reader.js`；r54 同路径。此前 34f7ee8 只改 `browser-extension-xmetrics/`，Git 中不是同一文件，对在役读取端无效。本次把媒体证据读取与 `direct_status_id` 一致性检查接到 `browser-extension/x-post-metrics-reader.js` 和 `browser-extension/x-post-metrics-transport.js`，保留在役的主页查找、滚动、分析面板读取与窗口生命周期功能，不改 `background-sw-r53.js/r54.js`。
+
+`src/video_bili_chrome.rs::prepare` 的 `creator_list` 分支原先只用标题建 `work_id=''` 租约单，让扩展靠标题发现；当素材库没有同版可信发布记录时，会形成 112 的租约到点与 113 的 `work_unconfirmed`。本次改为 `creator_list_unmapped` 终局：没有同一期、同账号、可信发布记录映射出的 BV 时不建租约单，不拿 11-27 旧 BV 或 12-15/16 新片代替；标题仍在 `target_resolution.titles` 留证。
+
+离线核验：`x_post_metrics` 6 项、`x_read_scan` 5 项、B站 BV 核身 1 项通过；在役两个扩展文件 `node --check` 通过。生产读取与落账的隔离回放沿正式入口运行，错误字段、缺图、冲突、错期/错账号仍按失败处理，不造数。
+
+尚未恢复：历史 94 单不补跑；48 个 profile 失败中无编号 28 个不能补造身份，有编号 20 个需实机按冻结 ID 直读；B站历史六班不因本修复回填样本。当前缺实机项只有：在役扩展换装后按冻结 ID 读原帖的真实页面形态，以及有可信同版发布登记时 B站 `create` 到样本的端到端实采。
