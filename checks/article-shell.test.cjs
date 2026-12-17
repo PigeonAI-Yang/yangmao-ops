@@ -2,18 +2,20 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",truncate=false,verifyOnly=true,drift=false,quote=false,badProbe=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,verifyOnly=true,drift=false,quote=false,badProbe=false}={}){
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
   let now=0,seq=0,imgs=0,title="",cover=false,checks=0;
   const calls=[],texts=[],tabs=new Map();
+  const stops=new Map();
+  if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
   const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},
     YangmaoDesktopIdentity:{workWindow:async()=>({id:9})},
     chrome:{tabs:{
       async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};tabs.set(seq,t);return t;},
       async update(id,{url}){tabs.get(id).url=url;},
-      async get(id){if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
+      async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
       async remove(id){assert.ok(tabs.delete(id));},
       async reload(id){assert.equal(id,2);}
     },scripting:{async executeScript({target,args:[cmd,arg],func}){
@@ -61,9 +63,33 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",t
     }}}
   });
   for(const file of ["article-core","article-quote","article-shell"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/"+file+".js"),"utf8"),ctx);
-  const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},new Map());
+  if(read){
+    const core=ctx.YangmaoArticleCore,parsed=core.parseNote(note);
+    title=parsed.title;cover=!!parsed.coverRef;imgs=parsed.segments.filter(s=>s.type==="image").length;
+    texts.push(...parsed.segments.filter(s=>s.type==="html").flatMap(core.expectedTexts).map(text=>({text})));
+    if(truncate)texts.pop();
+  }
+  const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
   return {result,calls,tabs};
 }
+const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
+test("badge 429 is recorded; document and save stops still block",async()=>{
+  const {result}=await replay({stop:{narrow:[badge]}});
+  assert.equal(result.stage,"verified");assert.equal(result.badgeWarning.status,429);
+  for(const stop of [{...badge,reason:"rate_limit"},{reason:"login",http_status:401},
+    {narrow:[badge,{...badge,endpoint:"/i/api/graphql/abc/UpdateArticle"}]}]){
+    const {result,calls}=await replay({stop});
+    assert.equal(result.error,"access_stopped");assert.equal(calls.length,0);
+  }
+});
+test("existing draft readback never creates, writes or publishes",async()=>{
+  for(const truncate of [false,true]){
+    const {result,calls,tabs}=await replay({read:true,truncate});
+    assert.equal(result.ok,!truncate);assert.equal(tabs.size,0);
+    assert.ok(calls.every(c=>["state","texts"].includes(c)));
+  }
+  await assert.rejects(replay({read:true,verifyOnly:false}),/invalid_readback/);
+});
 test("verify only: client and server, close both, no publish",async()=>{
   const {result,calls,tabs}=await replay();
   assert.equal(result.stage,"verified",JSON.stringify(result));assert.equal(result.verify.actual,3);
