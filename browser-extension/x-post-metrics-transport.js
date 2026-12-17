@@ -175,6 +175,10 @@
         const lookup=packet.permalink==null&&packet.lookup?.profile==="https://x.com/ymtuanlive"&&(!!packet.lookup?.title||!!packet.lookup?.body)&&Number.isFinite(Date.parse(packet.lookup?.intent));
         if(packet.readonly!==true||packet.account!=="@ymtuanlive"||(!lookup&&(!/^\d{15,20}$/.test(packet.status_id)||
            packet.permalink!=="https://x.com/ymtuanlive/status/"+packet.status_id))||!Number.isFinite(deadline))throw Error("metrics_packet_unconfirmed");
+        // 服务端会把已核实唯一状态 ID 同时冻结到 direct_status_id/permalink/status_id。
+        // 后续直读必须仍锁同一 ID，不能按当前主页或引用帖换目标。
+        const directId=/^\d{15,20}$/.test(packet.direct_status_id||"")?packet.direct_status_id:null;
+        if(directId&&directId!==packet.status_id)throw Error("metrics_packet_unconfirmed");
         const {area,left,top}=await corner();
         reservation=await tabLedger.reserveTemporary({lane,key,windowId:null});
         entryUrl=ownedUrl=reservation.url;
@@ -230,6 +234,8 @@
         const roundShots=[];
         reading=await read("readPermalink",packet.permalink,36,roundShots);
         if(reading.permalink!==packet.permalink)throw Object.assign(Error(reading.reason||"metrics_post_unconfirmed"),{detail:reading.detail});
+        if(directId&&reading.status_id!==directId)throw Object.assign(Error("metrics_direct_id_mismatch"),{detail:reading.detail});
+        // 旧 in-flight 读取端没有 readback 字段时不补零；保留未知由服务端按 unverified 处理。
         if(profileProof){
           if(reading.published_at!==profileProof.published_at)throw Error("profile_target_changed");
           reading.evidence.profile_match=profileProof;

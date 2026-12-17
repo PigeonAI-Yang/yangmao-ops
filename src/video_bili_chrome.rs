@@ -167,7 +167,6 @@ pub(crate) fn prepare(
         }
     };
     let (episode,work_id,delivery)=if let Some((ep,titles))=search {
-        let packet=json!({"episode":ep,"titles":titles,"target_selection":"creator_list"});
         let prior:Option<(String,String)>=tx.query_row("SELECT work_id,delivery FROM video_bili_chrome_transport
             WHERE state='terminal' AND json_extract(delivery,'$.target_selection')='creator_list'
             AND json_extract(delivery,'$.episode')=?1 AND work_id!='' ORDER BY task_run DESC LIMIT 1",
@@ -176,8 +175,18 @@ pub(crate) fn prepare(
             let prior:Value=serde_json::from_str(&prior)?;
             if prior["url"]==format!("https://www.bilibili.com/video/{id}") && titles.iter().any(|s|prior["discovered_title"]==*s){
                 (ep,id,prior)
-            }else{(ep,String::new(),packet)}
-        }else{(ep,String::new(),packet)}
+            }else{
+                tx.commit()?;
+                return Ok(Start::Immediate(Some(json!({"target_resolution":{
+                    "status":"target_unconfirmed","episode":ep,"titles":titles,
+                    "reason":"creator_list_unmapped"}}))));
+            }
+        }else{
+            tx.commit()?;
+            return Ok(Start::Immediate(Some(json!({"target_resolution":{
+                "status":"target_unconfirmed","episode":ep,"titles":titles,
+                "reason":"creator_list_unmapped"}}))));
+        }
     }else{
     let target = match resolve_bili_target(&tx, day, slot, planned_at)? {
         AutoTarget::Found(target) => target,
