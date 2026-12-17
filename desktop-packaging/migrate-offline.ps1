@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Validate an explicitly selected offline Workbench upgrade package and stage it for the installed client.
-This script never downloads, installs, signs, or edits a signed asset.
+Validate an explicitly selected offline Workbench migration package and stage it for the new installer.
+Staging never downloads, signs, edits a signed asset, or activates a version.
 #>
 [CmdletBinding()]
 param(
@@ -11,7 +11,7 @@ param(
   [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\Yangmao\Workbench'),
   [string]$DataRoot = (Join-Path $env:LOCALAPPDATA 'YangmaoWorkbenchData'),
   [switch]$Stage,
-  [switch]$Install
+  [switch]$RunSetup
 )
 $ErrorActionPreference = 'Stop'
 function Fail([string]$message) { throw $message }
@@ -23,13 +23,28 @@ function Compare-Version([int[]]$a, [int[]]$b) {
   for ($i=0; $i -lt 3; $i++) { if ($a[$i] -ne $b[$i]) { return [Math]::Sign($a[$i] - $b[$i]) } }
   return 0
 }
+function Resolve-Installed-Version([string]$root, [string]$dataRoot) {
+  $marker = Join-Path $dataRoot 'active-version'
+  if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { Fail "active-version marker not found: $marker" }
+  $version = ([IO.File]::ReadAllText($marker, [Text.Encoding]::UTF8)).Trim()
+  $null = Parse-Version $version
+  $workbench = Join-Path $root 'versions' $version 'workbench'
+  $bundlePath = Join-Path $workbench 'bundle.json'
+  if (!(Test-Path -LiteralPath $bundlePath -PathType Leaf)) { Fail "installed bundle not found: $bundlePath" }
+  $bundle = Get-Content -LiteralPath $bundlePath -Raw -Encoding utf8 | ConvertFrom-Json
+  if ([string]$bundle.version -ne $version) { Fail "bundle version does not match active-version: $($bundle.version)" }
+  if ([string]$bundle.rollback_contract -ne 'workbench-data.v1') { Fail "unsupported rollback contract: $($bundle.rollback_contract)" }
+  $hostExe = Join-Path $workbench 'yangmao-ops.exe'
+  if (!(Test-Path -LiteralPath $hostExe -PathType Leaf)) { Fail "installed host not found: $hostExe" }
+  return [pscustomobject]@{ Version=$version; Bundle=$bundle; HostExe=$hostExe; Workbench=$workbench }
+}
 foreach ($pair in @(@('SetupPath',$SetupPath),@('ManifestPath',$ManifestPath),@('PublicKeyPath',$PublicKeyPath))) {
   if (!(Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Fail "$($pair[0]) does not exist: $($pair[1])" }
 }
 $setup = (Resolve-Path -LiteralPath $SetupPath).Path
 $manifestPath = (Resolve-Path -LiteralPath $ManifestPath).Path
 $keyPath = (Resolve-Path -LiteralPath $PublicKeyPath).Path
-if ($Install -and !$Stage) { Fail '-Install requires -Stage' }
+if ($RunSetup -and !$Stage) { Fail '-RunSetup requires -Stage' }
 if ($setup -eq $manifestPath) { Fail 'Setup and manifest must be distinct files' }
 if ((Get-Item -LiteralPath $setup).Length -gt 1GB) { Fail 'Setup exceeds the 1 GiB client limit' }
 $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
@@ -39,7 +54,8 @@ if (!$manifest.payload_base64 -or !$manifest.signature_base64) { Fail 'manifest 
 $payloadBytes = [Convert]::FromBase64String($manifest.payload_base64)
 $signature = [Convert]::FromBase64String($manifest.signature_base64)
 if ($signature.Length -ne 64) { Fail 'signature must be 64 bytes' }
-$pub = [Convert]::FromBase64String((Get-Content -LiteralPath $keyPath -Raw).Trim())
+$keySource = (Get-Content -LiteralPath $keyPath -Raw).Trim()
+$pub = [Convert]::FromBase64String($keySource)
 if ($pub.Length -ne 64) { Fail 'public key must be 64 bytes' }
 $oid = [Security.Cryptography.Oid]::new('1.2.840.10045.3.1.7')
 $ecc = [Security.Cryptography.ECCurve]::CreateFromOid($oid)
@@ -75,7 +91,7 @@ $null = Parse-Version $target
 if (![Uri]::TryCreate([string]$release.setup_url, [UriKind]::Absolute, [ref]$null)) { Fail 'invalid setup_url' }
 $uri = [Uri]$release.setup_url
 if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com' -or $uri.Port -ne 443 -or $uri.Fragment) { Fail 'setup_url is not a GitHub HTTPS release asset' }
-if ($uri.AbsolutePath -notmatch '^/PigeonAI-Yang/yangmao-(ops|workbench)/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/YangmaoWorkbench-Setup-x64\.exe$') { Fail 'setup_url is not the expected Workbench release asset' }
+if ($uri.AbsolutePath -notmatch '^/PigeonAI-Yang/yangmao-ops/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/YangmaoWorkbench-Setup-x64\.exe$') { Fail 'setup_url is not the expected private Workbench release asset' }
 if ($uri.AbsolutePath -notlike "*/v$target/*") { Fail 'setup_url version does not match signed manifest version' }
 $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($sha -ne [string]$release.sha256) { Fail 'setup SHA-256 does not match signed manifest' }
@@ -87,25 +103,69 @@ $by = [pscustomobject]@{
   version=$target; bytes=$size; sha256=$sha; setup_url=$uri.AbsoluteUri
   authenticode_signer=$sig.SignerCertificate.Subject; authenticode_not_after=$sig.SignerCertificate.NotAfter
 }
-$currentBundle = Join-Path $InstallRoot 'current\bundle.json'
-if (Test-Path -LiteralPath $currentBundle -PathType Leaf) {
-  $current = (Get-Content -LiteralPath $currentBundle -Raw -Encoding utf8 | ConvertFrom-Json).version
-  if ((Compare-Version (Parse-Version $target) (Parse-Version $current)) -le 0) { Fail "target $target is not newer than installed $current" }
+$data = (Resolve-Path -LiteralPath $DataRoot).Path
+$installed = Resolve-Installed-Version $InstallRoot $data
+if ((Compare-Version (Parse-Version $target) (Parse-Version $installed.Version)) -le 0) {
+  Fail "target $target is not newer than installed $($installed.Version)"
+}
+if ($RunSetup) {
+  $expectedRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\Yangmao\Workbench'))
+  $actualRoot = [IO.Path]::GetFullPath($InstallRoot)
+  if (-not [string]::Equals($actualRoot, $expectedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    Fail 'explicit installation is only allowed in the default program directory'
+  }
 }
 Write-Output ($by | ConvertTo-Json -Compress)
 if (!$Stage) { Write-Output 'validation-only; nothing staged or installed'; return }
 $versions = Join-Path $InstallRoot 'versions'
-$targetDir = Join-Path $versions $target
-$data = (Resolve-Path -LiteralPath $DataRoot).Path
 $stagedDir = Join-Path $data 'updates' $target
-if (Test-Path -LiteralPath $stagedDir) { Fail "update staging already exists: $stagedDir" }
-New-Item -ItemType Directory -Force -Path $stagedDir | Out-Null
-Copy-Item -LiteralPath $setup -Destination (Join-Path $stagedDir 'Setup.exe') -Force
-Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stagedDir 'release.json') -Force
-Write-Output "staged=$stagedDir"
-if (!$Install) { Write-Output 'staged only; installation not requested'; return }
-$currentExe = Join-Path $InstallRoot 'current\yangmao-ops.exe'
-if (!(Test-Path -LiteralPath $currentExe -PathType Leaf)) { Fail "installed host not found: $currentExe" }
-$result = & $currentExe apply-installed-update $target
-if ($LASTEXITCODE -ne 0) { Fail "installed apply entry failed with exit $LASTEXITCODE" }
+$stagedSetup = Join-Path $stagedDir 'Setup.exe'
+$stagedManifest = Join-Path $stagedDir 'release.json'
+if (Test-Path -LiteralPath $stagedDir) {
+  $existingSetup = Join-Path $stagedDir 'Setup.exe'
+  $existingManifest = Join-Path $stagedDir 'release.json'
+  if (!(Test-Path -LiteralPath $existingSetup -PathType Leaf) -or !(Test-Path -LiteralPath $existingManifest -PathType Leaf)) {
+    Fail "conflicting staged update directory: $stagedDir"
+  }
+  if ((Get-FileHash -LiteralPath $existingSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Fail "staged Setup conflicts with selected package: $stagedDir" }
+  $stagedBytes = [IO.File]::ReadAllBytes($existingManifest)
+  if ($stagedBytes.Length -gt 32KB) { Fail 'staged manifest exceeds the 32 KiB client limit' }
+  if ([Convert]::ToBase64String($stagedBytes) -ne [Convert]::ToBase64String($manifestBytes)) { Fail "staged manifest conflicts with selected package: $stagedDir" }
+  Write-Output "stage-reused=$stagedDir"
+} else {
+  New-Item -ItemType Directory -Force -Path $stagedDir | Out-Null
+  [IO.File]::Copy($setup, $stagedSetup, $false)
+  [IO.File]::Copy($manifestPath, $stagedManifest, $false)
+  Write-Output "staged=$stagedDir"
+}
+if (!$RunSetup) { Write-Output 'staged only; installation not requested'; return }
+
+$targetInstall = Join-Path $versions $target
+if (Test-Path -LiteralPath $targetInstall) { Fail "target installation already exists: $targetInstall" }
+$expectedHost = Join-Path $targetInstall 'workbench\yangmao-ops.exe'
+if ((Get-FileHash -LiteralPath $stagedSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Fail 'staged Setup bytes differ from the signed package' }
+$hold = [IO.File]::Open($stagedSetup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+  & $stagedSetup /S
+  if ($LASTEXITCODE -ne 0) { Fail "trusted Setup failed with exit $LASTEXITCODE" }
+} finally { $hold.Dispose() }
+if (!(Test-Path -LiteralPath $expectedHost -PathType Leaf)) { Fail "Setup did not install trusted host: $expectedHost" }
+$bundlePath = Join-Path $targetInstall 'workbench\bundle.json'
+$updatePath = Join-Path $targetInstall 'workbench\update.json'
+if (!(Test-Path -LiteralPath $bundlePath -PathType Leaf)) { Fail "new bundle manifest not found: $bundlePath" }
+if (!(Test-Path -LiteralPath $updatePath -PathType Leaf)) { Fail "new update config not found: $updatePath" }
+$bundle = Get-Content -LiteralPath $bundlePath -Raw -Encoding utf8 | ConvertFrom-Json
+if ([string]$bundle.version -ne $target) { Fail "new bundle version mismatch: $($bundle.version)" }
+if ([string]$bundle.rollback_contract -ne 'workbench-data.v1') { Fail "new rollback contract mismatch: $($bundle.rollback_contract)" }
+$config = Get-Content -LiteralPath $updatePath -Raw -Encoding utf8 | ConvertFrom-Json
+$manifestUri = [Uri]$config.manifest_url
+if ($manifestUri.Scheme -ne 'https' -or $manifestUri.Host -ne 'github.com' -or $manifestUri.Port -ne 443) { Fail 'new update source must use HTTPS github.com' }
+if ($manifestUri.AbsolutePath -notmatch '^/PigeonAI-Yang/yangmao-ops/releases/(latest/download/latest\.json|download/v[0-9]+\.[0-9]+\.[0-9]+/latest\.json)$') { Fail 'new update source is not the private Workbench release manifest' }
+$activeNow = ([IO.File]::ReadAllText((Join-Path $data 'active-version'), [Text.Encoding]::UTF8)).Trim()
+if ($activeNow -ne $installed.Version) { Fail "active-version changed during Setup: $activeNow" }
+if ((Compare-Version (Parse-Version $target) (Parse-Version $activeNow)) -le 0) { Fail "target $target is not newer than active $activeNow" }
+& $expectedHost activate-installed-migration $activeNow $target
+if ($LASTEXITCODE -ne 0) { Fail "new host activation failed with exit $LASTEXITCODE" }
+$nowActive = ([IO.File]::ReadAllText((Join-Path $data 'active-version'), [Text.Encoding]::UTF8)).Trim()
+if ($nowActive -ne $target) { Fail "activation readback mismatch: active-version is $nowActive" }
 Write-Output "installed=$target"

@@ -1263,6 +1263,9 @@ fn cli_api(port: u16, verb: &str, path: &str, body: &str) -> Result<Value> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "activate-installed-migration") {
+        return update::activate_migration(&args);
+    }
     if args.first().is_some_and(|arg| arg == "apply-installed-update") {
         return update::apply(&args);
     }

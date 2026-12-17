@@ -818,6 +818,24 @@ async fn rollback(
 }
 
 #[cfg(windows)]
+fn activate_bundle(bundle: &Bundle, next: &Bundle) -> Result<()> {
+    ensure!(
+        version(&next.release.version).is_some()
+            && version(&next.release.version) > version(&bundle.release.version),
+        "禁止降级或重装"
+    );
+    ensure!(
+        next.release.rollback_contract.as_deref() == Some("workbench-data.v1"),
+        "新版缺少保数据回退合同"
+    );
+    crate::plugin_host::verify_bundled_reader_update(bundle, next)
+        .context("随版 Reader 校验失败；旧版保持生效")?;
+    crate::rollback::save_pair(bundle, next)?;
+    let marker = contained(&bundle.data, &bundle.data.join("active-version"), false)?;
+    atomic_write(&marker, next.release.version.as_bytes())
+}
+
+#[cfg(windows)]
 fn install_and_activate(
     bundle: &Bundle,
     versions: &Path,
@@ -836,15 +854,6 @@ fn install_and_activate(
     ensure!(offer.release.version == target, "暂存清单与确认版本不符");
     let dest = contained(versions, &versions.join(target), false)?;
     ensure!(!dest.exists(), "目标版本已存在；不会覆盖");
-    let marker = contained(&bundle.data, &bundle.data.join("active-version"), false)?;
-    if marker.exists() {
-        let prior = String::from_utf8(small_file(&marker)?)?;
-        ensure!(
-            version(prior.trim()).is_some() && version(prior.trim()) < version(target),
-            "目标不比已生效版本新"
-        );
-    }
-    // Hold a read-only share through process creation and completion, denying file replacement.
     let mut lock = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -881,10 +890,7 @@ fn install_and_activate(
         bundle.data.to_str().context("无效的数据目录")?.into(),
     ])?;
     ensure!(next.release.version == target, "Setup 写入的实际版本不符");
-    crate::plugin_host::verify_bundled_reader_update(bundle, &next)
-        .context("随版 Reader 校验失败；旧版保持生效")?;
-    crate::rollback::save_pair(bundle, &next)?;
-    atomic_write(&marker, target.as_bytes())?;
+    activate_bundle(bundle, &next)?;
     drop(lock);
     Ok(())
 }
@@ -895,8 +901,10 @@ fn source_from_staged(bundle: &Bundle, envelope: &Path) -> Result<Source> {
         option_env!("YANGMAO_UPDATE_PUBLIC_KEY_BASE64").context("程序未内置发行更新公钥")?,
     )?;
     ensure!(key.len() == 64, "程序内置的更新公钥无效");
+    let config = contained(&bundle.root, &bundle.root.join("update.json"), false)?;
+    let cfg: Config = serde_json::from_slice(&small_file(&config)?)?;
     let source = Source {
-        manifest: Address::parse("https://updates.invalid/latest.json")?,
+        manifest: Address::parse(&cfg.manifest_url)?,
         key,
         get: windows::get,
     };
@@ -907,8 +915,8 @@ fn source_from_staged(bundle: &Bundle, envelope: &Path) -> Result<Source> {
     );
     let manifest = Address::parse(&offer.release.setup_url)?;
     ensure!(
-        manifest.host == "github.com" && manifest.port == 443,
-        "离线迁移包必须来自 HTTPS GitHub 发行资产"
+        manifest.public_asset(&offer.release.version),
+        "离线迁移包必须来自受支持主仓的 HTTPS GitHub 发行资产"
     );
     Ok(Source {
         manifest,
@@ -917,6 +925,132 @@ fn source_from_staged(bundle: &Bundle, envelope: &Path) -> Result<Source> {
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn activate_migration(args: &[String]) -> Result<()> {
+    let [_, prior, target] = args else {
+        bail!("activate-installed-migration 需要旧版本和新版本")
+    };
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let next_root = exe.parent().context("新版宿主目录无效")?.canonicalize()?;
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("无法确定用户本地目录")?)
+        .canonicalize()?;
+    let key = STANDARD.decode(
+        option_env!("YANGMAO_UPDATE_PUBLIC_KEY_BASE64").context("程序未内置发行更新公钥")?,
+    )?;
+    ensure!(key.len() == 64, "程序内置的更新公钥无效");
+    activate_migration_at(
+        &next_root,
+        &local.join(crate::installed_version::DATA_DIR),
+        prior,
+        target,
+        &key,
+    )
+}
+
+#[cfg(windows)]
+fn activate_migration_at(
+    next_root: &Path,
+    data_root: &Path,
+    prior: &str,
+    target: &str,
+    key: &[u8],
+) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let (Some(prior_version), Some(target_version)) = (version(prior), version(target)) else {
+        bail!("版本号无效")
+    };
+    ensure!(target_version > prior_version, "目标版本必须高于旧版本");
+
+    let next_root = next_root.canonicalize()?;
+    let target_dir = next_root.parent().context("新版宿主不在版本目录")?;
+    let versions = target_dir
+        .parent()
+        .context("新版宿主不在 versions 目录")?;
+    ensure!(
+        target_dir.file_name().and_then(|n| n.to_str()) == Some(target),
+        "新版宿主目录与目标版本不符"
+    );
+    let next = Bundle::from_args(&[
+        "--app-root".into(),
+        next_root.to_str().context("新版宿主目录无效")?.into(),
+        "--data-root".into(),
+        data_root.to_str().context("数据目录无效")?.into(),
+    ])?;
+    ensure!(next.release.version == *target, "新版宿主版本与目标不符");
+    ensure!(
+        next.release.rollback_contract.as_deref() == Some("workbench-data.v1"),
+        "新版缺少保数据回退合同"
+    );
+    let data = &next.data;
+
+    let prior_root = contained(versions, &versions.join(prior), false)?.canonicalize()?;
+    let old = Bundle::from_args(&[
+        "--app-root".into(),
+        prior_root.join("workbench").to_str().context("旧版目录无效")?.into(),
+        "--data-root".into(),
+        data.to_str().context("数据目录无效")?.into(),
+    ])?;
+    ensure!(old.release.version == *prior, "旧版宿主版本与记录不符");
+    ensure!(
+        old.release.rollback_contract.as_deref() == Some("workbench-data.v1"),
+        "旧版缺少保数据回退合同"
+    );
+
+    let marker = contained(data, &data.join("active-version"), false)?;
+    let active = String::from_utf8(small_file(&marker)?)?;
+    let active = active.trim();
+    ensure!(active == prior, "活动版本已变化；迁移停止");
+
+    let config = contained(&next_root, &next_root.join("update.json"), false)?;
+    let cfg: Config = serde_json::from_slice(&small_file(&config)?)?;
+    let manifest = Address::parse(&cfg.manifest_url)?;
+    ensure!(
+        manifest.public_manifest(),
+        "迁移必须使用受支持主仓的正式签名清单"
+    );
+    let source = Source {
+        manifest,
+        key: key.to_vec(),
+        get: |_, _| bail!("迁移激活不接受网络请求"),
+    };
+    let envelope = staged(&next, target, false)?.1;
+    let offer = source.accept(small_file(&envelope)?)?;
+    ensure!(offer.release.version == *target, "签名清单版本与目标不符");
+    ensure!(
+        Address::parse(&offer.release.setup_url)?.public_asset(target),
+        "签名清单安装包不在受支持主仓版本资产中"
+    );
+
+    let (setup, _) = staged(&next, target, false)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&setup)?;
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        ensure!(total <= offer.release.size, "暂存安装包长度无效");
+        hash.update(&buffer[..count]);
+    }
+    verify_setup(total, hash, &offer.release)?;
+
+    let _lease = next.lease()?;
+    let active = String::from_utf8(small_file(&marker)?)?;
+    ensure!(active.trim() == prior, "迁移锁内活动版本已变化");
+    activate_bundle(&old, &next)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn activate_migration(_: &[String]) -> Result<()> {
+    bail!("仅 Windows 安装版支持迁移激活")
+}
 #[cfg(windows)]
 pub(crate) fn apply(args: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
