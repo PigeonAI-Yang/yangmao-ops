@@ -206,6 +206,30 @@ fn slot_hold(c:&Connection,slot:&Value)->ApiResult<Option<Value>> {
     held_for(c,slot["account"].as_str().unwrap_or_default(),slot["lane"].as_str().unwrap_or("account"))
 }
 
+pub(crate) const INSERT_STOP: &str = "INSERT INTO firefox_account_stops
+    (number,account,task,reason,evidence,at,not_before)
+    SELECT 1 + max(coalesce((SELECT max(number) FROM firefox_account_stops),0),
+                   coalesce((SELECT max(number) FROM firefox_account_stop_scopes),0),
+                   coalesce((SELECT max(number) FROM firefox_account_stop_network),0)),
+           ?1,?2,?3,?4,?5,?6";
+
+#[test]
+fn stop_keeps_orphaned_evidence() {
+    let c = Connection::open_in_memory().unwrap();
+    schema(&c).unwrap();
+    c.execute_batch("PRAGMA foreign_keys=OFF;
+        INSERT INTO firefox_account_stop_scopes VALUES(31,'x-short');
+        INSERT INTO firefox_account_stop_network VALUES(34,'{}');
+        PRAGMA foreign_keys=ON;").unwrap();
+    record_observed_stop(&c,"test",1,"rate_limit","x-daily:3","daily_readback","test",
+        &json!({"http_status":429})).unwrap();
+    let number:i64 = c.query_row("SELECT number FROM firefox_account_stops
+        JOIN firefox_account_stop_network USING(number)
+        JOIN firefox_account_stop_scopes USING(number) WHERE scope='x-daily:3'",[],|r|r.get(0)).unwrap();
+    assert_eq!(number,35);
+    assert_eq!(c.query_row("SELECT count(*) FROM firefox_account_stop_network WHERE number=34 AND body='{}'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+}
+
 pub(crate) fn record_observed_stop(c:&Connection, account:&str, task:i64, reason:&str,
     scope:&str, category:&str, label:&str, result:&Value) -> Result<()> {
     if c.is_autocommit() {
@@ -224,7 +248,7 @@ pub(crate) fn record_observed_stop(c:&Connection, account:&str, task:i64, reason
         v["time"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()))
         .max().map(|v|v.to_rfc3339());
     let evidence=format!("{label}：{reason}{}",status.map(|n|format!("（HTTP {n}）")).unwrap_or_default());
-    c.execute("INSERT INTO firefox_account_stops(account,task,reason,evidence,at,not_before) VALUES(?1,?2,?3,?4,?5,?6)",
+    c.execute(INSERT_STOP,
         params![account,task,reason,evidence,at,not_before])?;
     let number=c.last_insert_rowid();
     c.execute("INSERT INTO firefox_account_stop_scopes VALUES(?1,?2)",params![number,scope])?;
@@ -1741,7 +1765,7 @@ pub async fn apply(
             {
                 return Err(no("复核时刻必须带时区；平台未提供时请留空"));
             }
-            tx.execute("INSERT INTO firefox_account_stops(account,task,reason,evidence,at,not_before) VALUES (?1,?2,?3,?4,?5,?6)",
+            tx.execute(INSERT_STOP,
                 params![existing["account"].as_str(),id,reason,evidence,now(),not_before]).map_err(sql)?;
             tx.execute("INSERT INTO firefox_account_stop_scopes VALUES(?1,?2)",params![tx.last_insert_rowid(),
                 if account_wide {"account"}else{existing["lane"].as_str().unwrap_or("account")}]).map_err(sql)?;
