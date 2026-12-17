@@ -183,6 +183,103 @@ fn invalidated(old: &Value, new: &Value) -> Vec<&'static str> {
         .filter_map(|(p, b)| b.then_some(p))
         .collect()
 }
+fn has_role_event(c: &Connection, task_id: i64, action: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_work_events WHERE task_id=?1 AND action=?2)",
+        params![task_id, action],
+        |r| r.get::<_, i64>(0),
+    )? == 1)
+}
+
+fn synthetic_claim_info(c: &Connection, task_id: i64, role: &str) -> Result<(String, String)> {
+    let claim: (String, String) = c
+        .query_row(
+            "SELECT actor,at FROM role_work_events WHERE task_id=?1 AND action='claim'",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("缺少待核实的自动领取事件"))?;
+    ensure!(claim.0 == role, "自动领取事件 actor 不符");
+    Ok(claim)
+}
+
+fn ensure_recoverable_synthetic_claim(
+    c: &Connection,
+    day: &str,
+    s: &Value,
+    role: &str,
+    task_id: i64,
+    claim_at: &str,
+) -> Result<()> {
+    ensure!(
+        s["tasks"][role]["id"].as_i64() == Some(task_id),
+        "任务已换版，不能恢复旧单"
+    );
+    ensure!(
+        s["tasks"][role]["state"] == "claimed" && s["tasks"][role]["session"].is_null(),
+        "只有无会话的处理中任务可恢复领取"
+    );
+    let active: i64 = c.query_row(
+        "SELECT active FROM daily_production_tasks WHERE task=?1 AND day=?2",
+        params![task_id, day],
+        |r| r.get(0),
+    )?;
+    ensure!(active == 1, "任务不再有效，不能恢复领取");
+    let work_state: String = c.query_row(
+        "SELECT state FROM role_work WHERE id=?1 AND kind='daily_video'",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        work_state == "claimed",
+        "岗位单状态已变化，请回读"
+    );
+    ensure!(
+        !has_role_event(c, task_id, "claim_recovered")?,
+        "该任务已恢复领取"
+    );
+    for action in ["checkpoint", "deliver", "receive"] {
+        ensure!(!has_role_event(c, task_id, action)?, "该岗已有后续动作，不能恢复领取");
+    }
+    for part in OUTPUTS {
+        if owner(part) == role {
+            ensure!(s["outputs"][part].is_null(), "该岗已有产物，不能恢复领取");
+        }
+    }
+    ensure!(
+        s["tasks"][role]["preview"].is_null() && s["tasks"][role]["review"].is_null(),
+        "该岗已有交付或验收记录，不能恢复领取"
+    );
+    let revise: Option<(i64, String)> = c
+        .query_row(
+            "SELECT seq,request FROM daily_production_events WHERE day=?1 AND at=?2",
+            params![day, claim_at],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (revise_seq, request) =
+        revise.ok_or_else(|| anyhow::anyhow!("自动领取事件不对应任何正式请求"))?;
+    let req: Value = serde_json::from_str(&request)?;
+    ensure!(req["action"] == "revise", "自动领取不发生在重签时刻");
+    let prior: Option<String> = c
+        .query_row(
+            "SELECT snapshot FROM daily_production_events WHERE day=?1 AND seq=?2",
+            params![day, revise_seq - 1],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let prior: Value =
+        serde_json::from_str(&prior.ok_or_else(|| anyhow::anyhow!("重签前快照缺失"))?)?;
+    ensure!(
+        prior["tasks"][role]["id"] == task_id
+            && prior["tasks"][role]["state"] == "assigned"
+            && prior["tasks"][role]["session"].is_null(),
+        "重签前并非无会话的待领取任务"
+    );
+    Ok(())
+}
+
 fn assign(c: &Connection, s: &mut Value, role: &str, at: &str) -> Result<()> {
     let day = text(s, "day")?.to_owned();
     let revision = text(&s["package"], "revision")?;
@@ -321,17 +418,14 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
             for role in [DESIGN, EDIT] {
                 if seq == 1 || affected.iter().any(|p| owner(p) == role) {
                     assign(&tx, &mut s, role, &at)?
-                } else if let Some(t) = s["tasks"][role].as_object_mut() {
-                    // 不受影响的岗位保留原领取会话与同版成果，修订后可直接继续交付。
-                    t.insert("state".into(), json!("claimed"));
-                    tx.execute(
-                        "UPDATE role_work SET state='claimed' WHERE id=?1 AND kind='daily_video'",
-                        [t["id"].as_i64().unwrap_or_default()],
-                    )?;
-                    let _ = tx.execute(
-                        "INSERT INTO role_work_events(task_id,action,actor,at) VALUES(?1,'claim',?2,?3)",
-                        params![t["id"].as_i64().unwrap_or_default(), t.get("session").and_then(|x| x.as_str()).unwrap_or(role), at],
-                    );
+                } else if let Some(t) = s["tasks"][role].as_object() {
+                    let id = t["id"].as_i64().unwrap_or_default();
+                    let active: i64 = tx.query_row(
+                        "SELECT active FROM daily_production_tasks WHERE task=?1 AND day=?2",
+                        params![id, day],
+                        |r| r.get(0),
+                    ).unwrap_or(0);
+                    ensure!(active == 1, "原岗位单不再有效，不能安全保留");
                 }
             }
             s["status"] = json!("制作中");
@@ -416,7 +510,23 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     actor == if action == "receive" { "CEO" } else { role },
                     "经办角色不符"
                 );
-                if action == "receive" {
+                if action == "claim_recover" {
+                    let session = text(&v, "session")?;
+                    let ev = evidence(&v, "evidence")?;
+                    let task_id = s["tasks"][role]["id"].as_i64().unwrap_or_default();
+                    let (_, claim_at) = synthetic_claim_info(&tx, task_id, role)?;
+                    ensure_recoverable_synthetic_claim(&tx, day, &s, role, task_id, &claim_at)?;
+                    tx.execute(
+                        "DELETE FROM role_work_events WHERE task_id=?1 AND action='claim'",
+                        [task_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO role_work_events(task_id,action,actor,at) VALUES(?1,'claim_recovered',?2,?3)",
+                        params![task_id, role, claim_at],
+                    )?;
+                    s["tasks"][role]["session"] = json!(session);
+                    s["tasks"][role]["claim_recovery"] = json!({"actor":role,"at":at,"evidence":ev});
+                } else if action == "receive" {
                     let checks = &v["checks"];
                     let required: &[&str] = if role == EDIT {
                         &[
