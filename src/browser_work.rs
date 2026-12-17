@@ -362,7 +362,7 @@ fn signed_x_route(c:&Connection,day:&str,id:i64,assignee:&str)->ApiResult<Option
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NormalFirefoxOpen { actor:String,engine:Option<String> }
+pub(crate) struct NormalFirefoxOpen { actor:String }
 
 pub(crate) async fn open_normal(
     State(app):State<Arc<App>>,Route((day,id)):Route<(String,i64)>,h:HeaderMap,
@@ -399,7 +399,7 @@ pub(crate) async fn open_normal(
     }else{
         article_workbench::bound_editor(&c,id)?.unwrap_or_else(||"https://x.com/compose/articles".into())
     };
-    let mut receipt=crate::browser_routing::open_normal_x(&c,id,lane,&url,input.engine.as_deref())?;
+    let mut receipt=crate::browser_routing::open_normal_x(&c,id,lane,&url,None)?;
     receipt["revision"]=rev.into();
     receipt["account"]=account.into();
     Ok(([(header::CACHE_CONTROL,"no-store")],Json(receipt)))
@@ -430,7 +430,7 @@ pub(crate) async fn open_normal_relationship(
     let target=case["url"].as_str().and_then(crate::relationship::target)
         .ok_or_else(||no("无法核对本单对象"))?;
     Ok(Json(crate::browser_routing::request_desktop_tab(&c,Some(id),lane,
-        &format!("https://x.com/{target}"),input.engine.as_deref())?))
+        &format!("https://x.com/{target}"),None)?))
 }
 
 #[derive(Deserialize)]
@@ -512,8 +512,10 @@ pub async fn read(
     result["draft_observer_enabled"] = (app.firefox_observer.is_some()&&!normal).into();
     if normal {
         let stop=lane.map(|l|held_for(&c,crate::relationship::ACCOUNT,l)).transpose()?.flatten();
-        let (engine,available)=crate::browser_routing::effective_desktop(&c,lane.unwrap_or("x-short"))?;
-        let desktop=json!({"available":crate::daily_database(&app.db)&&available,"engine":engine,
+        let snap=crate::browser_routing::browser_snapshot(&c,lane.unwrap_or("x-short"))?;
+        let desktop=json!({"available":crate::daily_database(&app.db),"engine":snap["engine"],
+            "instance_id":snap["instance_id"],"profile_id":snap["profile_id"],
+            "config_version":snap["config_version"],"managed_by":snap["managed_by"],
             "assigned_actor":assignee,"lane":lane,"active":work_state=="claimed","account_stop":stop});
         result["desktop_open"]=desktop.clone();
         result["normal_firefox"]=desktop;

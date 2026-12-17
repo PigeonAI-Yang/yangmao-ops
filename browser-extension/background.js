@@ -7,6 +7,7 @@ importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
 importScripts("x-read-scan.js");
 importScripts("x-read-transport.js");
+importScripts("desktop-identity.js", "desktop-transport.js");
 const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
@@ -262,7 +263,10 @@ async function directCall(body,options={}){
     for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));
     return {base64:btoa(raw),mime:blob.type};
   }
-  body={...body,runtime:{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,extension_url:chrome.runtime.getURL("")}};
+  const desktopIds=await globalThis.YangmaoDesktopIdentity.shared().fields().catch(()=>null);
+  body={...body,runtime:{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,extension_url:chrome.runtime.getURL(""),
+    instance_uuid:desktopIds?desktopIds.instance_uuid:null,engine:engine()||null,
+    profile_tag:desktopIds?desktopIds.profile_tag:null}};
   const headers={"Content-Type":"application/json"};
   const token=await pairingToken();
   if(token)headers["X-YM-Extension-Pairing"]=token;
@@ -3839,7 +3843,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
      maintenance.pathname!=="/browser-extension"||maintenance.username||maintenance.password)return;
   if(message?.type==="hello"){
     pairingToken().then(token=>{
-      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
+      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||desktopTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
         poll:lastPollNote});
     });
     return true;
@@ -3851,7 +3855,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     return;
   }
   if(message?.type==="reload"){
-    if(reloading||jobs.size||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
+    if(reloading||jobs.size||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleTransport.busy()||desktopTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
     reloading=true;
     workbenchCall(sender.tab.id,{action:"maintenance_status"}).then(status=>{
       if(!status.may_reload){reloading=false;respond({error:"工作台仍有在办投递，未重载"});return;}
@@ -3925,6 +3929,10 @@ const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabL
   }});
 const biliTransport = YangmaoBiliTransport.create({engine,pairingToken,reloading:()=>reloading});
 const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
+const desktopIdentity = globalThis.YangmaoDesktopIdentity.shared();
+const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,
+  runtime:async()=>{const ids=await desktopIdentity.fields();return{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,
+    extension_url:chrome.runtime.getURL(""),instance_uuid:ids.instance_uuid,engine:engine()||null,profile_tag:ids.profile_tag};}});
 chrome.alarms.create(POLL,{periodInMinutes:0.5});
 void reportTelemetry();
 chrome.alarms.onAlarm.addListener(alarm=>{
@@ -3936,6 +3944,7 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   void articleTransport.poll().catch(()=>{});
   void biliTransport.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
+  void desktopTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});

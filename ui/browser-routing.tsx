@@ -43,12 +43,16 @@ export type DesktopOpenRequest = {
   state: string;
   page_verified?: boolean;
   account_verified?: boolean;
+  instance_id?: string | null;
+  profile_id?: string | null;
+  config_version?: number | null;
 };
 export type DesktopSettings = {
   default: string;
   overrides: Record<string, string>;
   available: DesktopAvailable[];
   recent_open_requests: DesktopOpenRequest[];
+  managed_identity?: {instance_id?: string; profile_id?: string; executable?: string; managed_by?: string};
 };
 
 export type RouteRow = {
@@ -143,8 +147,6 @@ function ManualBusinessTargets({row,disabled,installed}:{row:RouteRow;disabled:b
   const targets=row.manual_targets||[];
   const effective=row.desktop_open?.engine||"";
   const [selected,select]=useState(targets[0]?.id||"");
-  const [engineChoice,setEngineChoice]=useState("");
-  useEffect(()=>{setEngineChoice(effective)},[effective]);
   const [busy,setBusy]=useState(false);
   const [status,setStatus]=useState("");
   const [failed,setFailed]=useState(false);
@@ -156,10 +158,10 @@ function ManualBusinessTargets({row,disabled,installed}:{row:RouteRow;disabled:b
     setBusy(true);setStatus("");setFailed(false);
     try {
       const reply=await requestJson<{state?:string;engine?:string}>("/api/browser-routing/open",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({lane:row.lane,target:selected,engine:engineChoice||undefined})});
-      const engineLabel=ENGINE_LABEL[reply.engine||engineChoice]||reply.engine||engineChoice;
+        body:JSON.stringify({lane:row.lane,target:selected})});
+      const engineLabel=ENGINE_LABEL[reply.engine||effective]||reply.engine||effective;
       setStatus(reply.state==="open_requested"
-        ?`已请求 ${engineLabel} 打开，请在浏览器里核对页面和登录账号。这只是打开请求，不代表已登录或已看到目标页面。`
+        ?`已请求受管 ${engineLabel} 打开，请在浏览器里核对页面和登录账号。这只是打开请求，不代表已登录或已看到目标页面。`
         :"打开请求未发出成功，请核对浏览器状态后重试。");
     } catch(e){setFailed(true);setStatus((e as Error).message)}
     finally{setBusy(false)}
@@ -170,20 +172,15 @@ function ManualBusinessTargets({row,disabled,installed}:{row:RouteRow;disabled:b
         {targets.map(t=><option key={t.id} value={t.id}>{t.label}</option>)}
       </select>
     </label>}
-    <label className="br-field"><span>本次浏览器</span>
-      <select value={engineChoice} onChange={e=>setEngineChoice(e.target.value)} disabled={disabled||busy||!effective}>
-        {["chrome","edge","firefox"].map(engine=>
-          <option key={engine} value={engine}>{ENGINE_LABEL[engine]}{engine===effective?"（生效）":""}{installed[engine]===false?" · 未安装":""}</option>)}
-      </select>
-    </label>
+    <p className="dim">只用设置中的生效浏览器，不允许本次覆盖。</p>
     <div className="br-field br-field--action">
       <span>打开</span>
       <button type="button" disabled={cannotOpen} onClick={()=>void open()}>
-        {engineMissing?`${ENGINE_LABEL[effective]} 未找到`:`用 ${ENGINE_LABEL[engineChoice]||engineChoice||"默认浏览器"} 打开`}
+        {engineMissing?`${ENGINE_LABEL[effective]} 未找到`:`用受管 ${ENGINE_LABEL[effective]||effective} 打开`}
       </button>
     </div>
     {noEngine&&<small className="dim">该业务未提供桌面打开入口。</small>}
-    {engineMissing&&<small className="br-warn">生效浏览器 {ENGINE_LABEL[effective]} 未安装或未找到；不会静默改用其他浏览器，可在上方改业务指定后重试。</small>}
+    {engineMissing&&<small className="br-warn">生效浏览器 {ENGINE_LABEL[effective]} 未安装或未找到；不会静默改用其他浏览器，请在上方改设置后重试。</small>}
     {status&&<small role={failed?"alert":"status"}>{status}</small>}
   </div>;
 }
@@ -374,6 +371,8 @@ function DesktopSettingsPanel({
     state === "launch_failed" ? "启动失败" :
     state === "dispatching" ? "正在请求" : state;
 
+  const identity = desktop.managed_identity;
+
   return (
     <section className="br-group" aria-label="默认浏览器与业务指定">
       <h2>默认浏览器与业务指定</h2>
@@ -381,6 +380,11 @@ function DesktopSettingsPanel({
         打开业务页面只用生效浏览器：业务指定优先于全局默认，未指定的业务跟随全局。
         所选浏览器未安装时不会改用其他浏览器，需要重新指定或先安装。
       </p>
+      {identity && (
+        <p className="dim" data-testid="managed-identity">
+          受管实例：{identity.instance_id || "未登记"} · 配置组：{identity.profile_id || "未登记"} · 归属：{identity.managed_by || "未登记"}
+        </p>
+      )}
       <PreferenceRow scope="global" label="全局默认浏览器" current={desktop.default || "chrome"} />
       {present.map(row => (
         <PreferenceRow key={row.lane} scope={row.lane} label={laneLabels[row.lane] || row.lane} current={row.current} />
@@ -404,6 +408,9 @@ function DesktopSettingsPanel({
               if(k.key==="lane")return <>{laneLabels[req.lane] || req.lane}{req.task ? ` · 单 #${req.task}` : ""}</>;
               if(k.key==="engine")return ENGINE_LABEL[req.engine] || req.engine;
               if(k.key==="state")return stateLabel(req.state);
+              if(k.key==="verify")return req.page_verified || req.account_verified
+                ? `已核回读 · ${req.instance_id || "实例未知"} · v${req.config_version ?? "?"}`
+                : `未核实 · ${req.instance_id || "实例未知"} · v${req.config_version ?? "?"}`;
               return req.account_verified || req.page_verified ? "有已核回读" : "未核实";
             }}/>
         )}

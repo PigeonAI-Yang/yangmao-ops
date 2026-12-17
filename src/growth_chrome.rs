@@ -685,8 +685,9 @@ fn process_home_shadow(c: &Connection, day: &str, run: i64, version: i64, batch:
 
 fn home_preflight(c: &Connection, app: &App, day: &str, run: i64, now: DateTime<FixedOffset>) -> Result<()> {
     active(c,day,run)?;
-    ensure!(!app.growth_observer && crate::browser_routing::effective_desktop(c,"x-follow")?.0=="chrome",
-        "本班未交给已配对 Chrome 自动读首页");
+    let snap = crate::browser_routing::browser_snapshot(c,"x-follow")?;
+    ensure!(!app.growth_observer && snap["engine"]=="chrome" && snap["managed_by"]=="yangmao-ops",
+        "本班未交给工作台选定的受管 Chrome 自动读首页");
     require_previous_consumed(c,app,day,now,None)?;
     Ok(())
 }
@@ -695,7 +696,7 @@ fn home_check(c: &Connection, app: &App, day: &str, run: i64, now: DateTime<Fixe
     if day!=now.date_naive().to_string() || round(c,day)?.map(|r|r.0)!=Some(run) {
         return Ok(Some("round_closed".into()));
     }
-    if app.growth_observer || crate::browser_routing::effective_desktop(c,"x-follow")?.0!="chrome" {
+    if app.growth_observer || crate::browser_routing::browser_snapshot(c,"x-follow")?["engine"]!="chrome" {
         return Ok(Some("browser_changed".into()));
     }
     Ok(guard(c)?.and_then(|v|v["status"].as_str().map(str::to_owned)))
