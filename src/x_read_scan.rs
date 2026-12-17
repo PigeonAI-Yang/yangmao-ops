@@ -32,16 +32,19 @@ fn event(tx: &Connection, job: Option<i64>, kind: &str, data: &Value) -> anyhow:
     Ok(())
 }
 
-// 租约届满结算：claimed 单超过 deadline 未交回即 undelivered,
-// 不影响已结算单,每次端点进入时顺带收拾。
+// Distinguish never claimed from claimed without a receipt.
 fn settle_expired(tx: &Connection, at: &str) -> anyhow::Result<()> {
-    let mut st = tx.prepare("SELECT id FROM x_read_scan_jobs
-        WHERE state='claimed' AND julianday(deadline)<=julianday(?1)")?;
-    let ids: Vec<i64> = st.query_map([at], |r| r.get(0))?.flatten().collect();
-    for id in ids {
-        tx.execute("UPDATE x_read_scan_jobs SET state='undelivered',finished_at=?2
-            WHERE id=?1 AND state='claimed'", params![id, at])?;
-        event(tx, Some(id), "claim_expired", &json!({"settled_at": at}))?;
+    for (state, kind) in [("queued","queue_expired"), ("claimed","claim_expired")] {
+        let mut st = tx.prepare("SELECT id FROM x_read_scan_jobs
+            WHERE state=?1 AND julianday(deadline)<=julianday(?2)")?;
+        let ids=st.query_map(params![state, at], |r| r.get::<_,i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            if tx.execute("UPDATE x_read_scan_jobs SET state='undelivered',finished_at=?2
+                WHERE id=?1 AND state=?3", params![id, at, state])? == 1 {
+                event(tx, Some(id), kind, &json!({"settled_at": at}))?;
+            }
+        }
     }
     Ok(())
 }
@@ -417,6 +420,7 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
 // - 没有 mutation id → timeline_scan 扫账号主页找指纹帖（profile 深扫的实现形态）。
 // 去重: 同一 publish_job 已有在途核验单则不重复下单。
 pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt: &Value, at: &str) -> anyhow::Result<Option<i64>> {
+    settle_expired(tx, at)?;
     // 已有在途核验单则复用,不再下单。
     let existing: Option<i64> = tx.query_row(
         "SELECT id FROM x_read_scan_jobs WHERE state IN ('queued','claimed')
@@ -488,6 +492,23 @@ pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_deadlines_release_only_expired_scans() {
+        let c=Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        for state in ["queued","claimed","done","queued"] {
+            c.execute("INSERT INTO x_read_scan_jobs(ordered_at,due_at,deadline,packet,state,ordered_by)
+                VALUES('','','2026-12-17T16:36:03Z','{}',?1,'test')",[state]).unwrap();
+        }
+        c.execute("UPDATE x_read_scan_jobs SET deadline='2026-12-17T16:36:04Z' WHERE id=4",[]).unwrap();
+        for _ in 0..2 { settle_expired(&c,"2026-12-17T16:36:03Z").unwrap(); }
+        let rows=|sql| c.query_row(sql,[],|r|r.get::<_,String>(0)).unwrap();
+        assert_eq!(rows("SELECT group_concat(state) FROM (SELECT state FROM x_read_scan_jobs ORDER BY id)"),
+            "undelivered,undelivered,done,queued");
+        assert_eq!(rows("SELECT group_concat(kind) FROM (SELECT kind FROM x_read_scan_events ORDER BY job_id)"),
+            "queue_expired,claim_expired");
+    }
 
     fn memdb() -> Connection {
         let c = Connection::open_in_memory().unwrap();
