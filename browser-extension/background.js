@@ -104,7 +104,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261217-r55";
+const BUILD_ID = "managed-20261217-r56";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -1502,7 +1502,7 @@ async function pickWindow(workbench){
         typeof t?.url==="string"&&t.url.includes("/reader-blank#ym-growth-reader-"));
       if(!isScanLane)return last.id;
       // 落在扫描窗时改选任一非扫描的普通窗口(优先有前台活动的);
-      // 全都没有就返回 null,调用方会自建新窗口。
+      // No normal window means no launch.
       const allWins=await chrome.windows.getAll({windowTypes:["normal"]}).catch(()=>[]);
       for(const w of allWins||[]){
         if(w.incognito||w.id===last.id)continue;
@@ -2770,7 +2770,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   const send=workbench&&!pairedReadback?(body=>workbenchCall(workbench.id,body)):directCall;
   const dailyArgs=daily?{metrics_reconcile:{id:daily.id,lease:daily.lease}}:{};
   const request={action:message.permalink||daily?"reconcile":"claim",id:message.id,
-    permalink:message.permalink,engine:browser,...dailyArgs,
+    permalink:message.permalink,engine:browser,browser:await globalThis.YangmaoDesktopIdentity.caller(browser),...dailyArgs,
     protocol:PROTOCOL,prepared_image_resume:true,ordered_media:true};
   const directClaim=send===directCall&&request.action==="claim";
   if(directClaim)request.claim_ticket=crypto.randomUUID().replaceAll("-","");
@@ -2985,15 +2985,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         windowId=tab.windowId;
       }else{
         // Reserve an empty tab first so the initial response can be observed.
-        if(windowId===null){
-          // Use the created window's first tab as the job tab. A second tab would leave the first window open after cleanup.
-          const win=await chrome.windows.create({type:"normal",url:"about:blank",focused:!daily,incognito:false});
-          const first=win.tabs?.[0];
-          if(win.incognito||!Number.isSafeInteger(win.id)||!Number.isSafeInteger(first?.id)||first.windowId!==win.id||win.tabs.length!==1)throw Error("short_new_window_unconfirmed");
-          tab=first; windowId=win.id;
-        }else{
-          tab=await chrome.tabs.create({windowId,url:"about:blank",active:!daily});
-        }
+        if(windowId===null)throw Error("managed_window_unavailable");
+        tab=await chrome.tabs.create({windowId,url:"about:blank",active:!daily});
       }
       if(tabLedger){
         // 归属从第一刻就是精确的:新开标签登记 about:blank,之后每一步

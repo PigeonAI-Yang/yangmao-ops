@@ -33,5 +33,19 @@
     return shared;
   }
 
-  globalThis.YangmaoDesktopIdentity = { create, shared: sharedIdentity };
+  async function caller(engine) {
+    const {instance_uuid,profile_tag}=await sharedIdentity().fields();
+    return {engine,instance_id:instance_uuid,profile_id:profile_tag};
+  }
+
+  async function workWindow() {
+    const windows=await chrome.windows.getAll({populate:true,windowTypes:["normal"]});
+    const usable=windows.filter(w=>!w.incognito && Number.isSafeInteger(w.id) &&
+      w.tabs?.length && !w.tabs.some(t=>[t.url,t.pendingUrl].some(url=>url?.includes("/reader-blank#ym-"))));
+    const workbench=usable.find(w=>w.tabs.some(t=>t.url?.startsWith("http://127.0.0.1:8774/")));
+    const selected=workbench || usable.find(w=>w.focused) || usable[0];
+    if(!selected)throw Error("managed_window_unavailable");
+    return selected;
+  }
+  globalThis.YangmaoDesktopIdentity = { create, shared: sharedIdentity, caller, workWindow };
 })();

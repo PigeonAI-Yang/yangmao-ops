@@ -1,5 +1,5 @@
 // quote-post.mjs：X 长文引流钩帖发布器（quote 引用形态，重建版）
-// 链：xpublish(9371) 标签 → 打开长文帖 → repost 菜单 → 引用 → ClipboardEvent 粘贴文案 → tweetButton → 主页时间线回读 + oEmbed rich
+// 链：Chrome 标签 → 打开长文帖 → repost 菜单 → 引用 → ClipboardEvent 粘贴文案 → tweetButton → 主页时间线回读 + oEmbed rich
 // 铁律：核验不确定时绝不自动重试（12-08 双发事故）；输出 uncertain 交人工实证。
 // 用法: node quote-post.mjs --url <长文帖URL> --text <文案文件路径> [--tab <id前缀>] [--label <标签>]
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
@@ -56,7 +56,7 @@ async function pickTab() {
   const tabs = await listTabs();
   if (given) { const t = tabs.find(x => x.id.startsWith(given)); if (!t) throw new Error(`指定标签 ${given} 不存在`); return t.id; }
   const t = tabs.find(x => x.type === "page" && x.url.includes("x.com"));
-  if (!t) throw new Error("xpublish(9371) 上没有 x.com 页面标签");
+  if (!t) throw new Error("Chrome 上没有 x.com 页面标签");
   return t.id;
 }
 
