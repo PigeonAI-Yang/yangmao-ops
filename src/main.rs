@@ -1587,7 +1587,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/x-post-metrics",get(x_post_metrics::read))
                 .route("/api/days/:date/morning-round",get(morning_round::native::route))
                 .route("/api/days/:date/role-work/:id",get(work_handoffs::read_one))
-                .route("/api/days/:date/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
+                .route("/api/days/:date/writing-handoff",get(writing_handoff::read_day))
                 .route("/api/days/:date/writing-handoff/:id",get(writing_handoff::read_one))
                 .route("/api/effect-metrics",get(effect_metrics::read))
                 .route("/api/writing-handoff/replay",get(writing_handoff::replay).post(writing_handoff::replay))
