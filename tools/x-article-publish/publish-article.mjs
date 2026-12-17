@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { compareBlocks, expectedTexts, waitForBlocks } from "./article-blocks.mjs";
 import { parseNote } from "./md.js";
 import { xEngine } from "./engine.js";
-import { evaluate, listTabs, send } from "./cdp9368.mjs";
+import { evaluate, listTabs, send, PORT } from "./cdp9368.mjs";
 import { probeServerReadback, readLiveCover } from "./cover-verify.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -105,10 +105,10 @@ async function pickTab() {
   // cdp9368.mjs 只暴露标签级。/json/new 是采集车道实证的同一形状（memory 12-11）。
   let created = null;
   try {
-    const r = await fetch(`http://127.0.0.1:${process.env.XPUBLISH_CDP_PORT || 9371}/json/new?${encodeURIComponent("https://x.com/compose/articles")}`, { method: "PUT" });
+    const r = await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent("https://x.com/compose/articles")}`, { method: "PUT" });
     if (r.ok) created = await r.json();
   } catch { /* fallthrough */ }
-  if (!created || !created.id) throw new Error("xpublish(9371) 上没有 x.com 页面标签且自动开标签失败");
+  if (!created || !created.id) throw new Error("Chrome 上没有 x.com 页面标签且自动开标签失败");
   const newId = created.id;
   // x.com 服务器重定向期 evaluate 会撞 Execution context was destroyed
   //（实测 2026-12-14 复现），外壳重试到导航落定再进轮询。
@@ -124,7 +124,7 @@ async function pickTab() {
     })()`).catch(() => false);
     if (!hydrated) await sleep(800);
   }
-  if (!hydrated) throw new Error("xpublish(9371) 自动开 x.com 标签后水合超时");
+  if (!hydrated) throw new Error("Chrome 自动开 x.com 标签后水合超时");
   return newId;
 }
 
@@ -133,16 +133,15 @@ async function pickTab() {
 // 两端点均已在 9371 实例实测可用（pub-02 sync probe 实验，2026-12-15：
 // PUT /json/new 开 A/B/C 三标签成功；GET /json/close 返回 http=200 "Target is closing"，
 // /json/list 复核确认标签消失。证据 J:\Users\yangda01\Temp\pub02-sync-probe\evidence.md）。
-const CDP_HTTP = `http://127.0.0.1:${process.env.XPUBLISH_CDP_PORT || 9371}`;
 async function openTab(url) {
-  const r = await fetch(`${CDP_HTTP}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+  const r = await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
   if (!r.ok) throw new Error(`openTab /json/new PUT http=${r.status}`);
   const t = await r.json();
   if (!t || !t.id) throw new Error("openTab /json/new 返回无 id");
   return t;
 }
 async function closeTab(id) {
-  const r = await fetch(`${CDP_HTTP}/json/close/${id}`);
+  const r = await fetch(`http://127.0.0.1:${PORT}/json/close/${id}`);
   return r.ok;
 }
 

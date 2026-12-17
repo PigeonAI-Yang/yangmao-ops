@@ -192,7 +192,7 @@ const guards = {
 };
 for (const [name, ok] of Object.entries(guards)) assert(`entry: ${name}`, ok, "source guard");
 
-assert("manifest points to replayed entry", entry === "background-sw-r55.js", entry);
+assert("manifest points to replayed entry", entry === "background-sw-r56.js", entry);
 assert("no browser and no direct workbench call in replay", calls.fetch === 0 &&
   calls.directCall === 0 && calls.workbenchCall === 0, calls);
 

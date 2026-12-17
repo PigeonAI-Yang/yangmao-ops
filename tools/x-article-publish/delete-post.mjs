@@ -2,13 +2,12 @@
 // 授权删帖器：按 harness 删除清理形状，删除指定 post URL 并 oEmbed 回验 404。
 // 用法: node delete-post.mjs <postUrl> [<postUrl>...]
 import { execFileSync } from "node:child_process";
-import { evaluate, listTabs, send } from "./cdp9368.mjs";
+import { evaluate, listTabs, send, PORT } from "./cdp9368.mjs";
 
 const urls = process.argv.slice(2);
 if (!urls.length) { console.error("用法: node delete-post.mjs <postUrl> [...]"); process.exit(2); }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const PROXY = process.env.XPUBLISH_PROXY || "http://127.0.0.1:17890";
-const PORT = process.env.XPUBLISH_CDP_PORT || 9371;
 
 function oembed(postUrl) {
   try {

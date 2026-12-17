@@ -657,6 +657,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             }
         },
         "claim"=>{
+            crate::browser_routing::require_selected(&tx,"x-intake",&v["browser"]).map_err(|e|no(&e.to_string()))?;
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
             if let Some(snap)=browser_snapshot.as_ref(){
                 let stored:Option<(Option<String>,Option<String>,Option<i64>)>=tx.query_row(

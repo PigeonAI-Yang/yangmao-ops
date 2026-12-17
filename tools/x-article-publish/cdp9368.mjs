@@ -1,7 +1,8 @@
 // This legacy adapter never launches or recovers a browser.
-export const PORT = Number(process.env.XPUBLISH_CDP_PORT || 9371);
+export let PORT;
 
 export async function listTabs() {
+  PORT = undefined;
   const response = await fetch("http://127.0.0.1:8774/api/browser-routing/desktop", {
     redirect: "error", signal: AbortSignal.timeout(3000),
   });
@@ -10,9 +11,10 @@ export async function listTabs() {
   const active = desktop.managed_instances?.["x-article"];
   if ((desktop.overrides?.["x-article"] ?? desktop.default) !== "chrome" ||
       active?.engine !== "chrome" || !active.instance_id || !active.profile_id ||
-      !Number.isSafeInteger(PORT) || PORT < 1 || PORT > 65535 || active.cdp_port !== PORT) {
+      !Number.isSafeInteger(active.cdp_port) || active.cdp_port < 1 || active.cdp_port > 65535 || active.cdp_port === 9371) {
     throw new Error("工作台未确认该端口属于指定长文实例，未开页。请使用工作台长文通道");
   }
+  PORT = active.cdp_port;
   return (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
 }
 

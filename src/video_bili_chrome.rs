@@ -929,7 +929,7 @@ pub(crate) fn parent(
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    Claim { #[serde(default)] manual_supplement: bool, identity_protocol: Option<String> },
+    Claim { #[serde(default)] manual_supplement: bool, identity_protocol: Option<String>, browser: Value },
     Guard {
         task_run: i64,
         lease: String,
@@ -961,7 +961,8 @@ fn transport(app: &App, action: Action) -> Result<Value> {
     let mut tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = Utc::now();
     let answer = match action {
-        Action::Claim { manual_supplement, identity_protocol } => {
+        Action::Claim { manual_supplement, identity_protocol, browser } => {
+            crate::browser_routing::require_selected(&tx,"bilibili-metrics",&browser)?;
             if !selected(&tx)? || current_hold(&tx)?.is_some() {
                 return Ok(json!({"job":null}));
             }

@@ -12,7 +12,7 @@
 
 ## 运行依赖
 
-- Edge 9368（ymtuanlive 登录态，`--remote-debugging-port=9368`），Windows 本机
+- Use only the live workbench-selected Chrome instance. Do not start a dedicated browser or supply a debugging port. Without a verified binding the CLI refuses to operate.
 - node ≥ 20（用了 WebSocket 全局、import），实测 node 24
 - python ≥ 3.10（materialize-from-db.py / record-ledger.py；sqlite3 标准库）
 - curl.exe（oEmbed 走代理 127.0.0.1:17890，国内直连超时是已知事实）

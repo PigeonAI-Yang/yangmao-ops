@@ -152,6 +152,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             }
         },
         "claim" => {
+            crate::browser_routing::require_selected(&tx,"x-readback",&v["browser"]).map_err(|e|no(&e.to_string()))?;
             let id = v["id"].as_i64().ok_or_else(|| no("缺编号"))?;
             let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM x_read_scan_jobs
                 WHERE state='claimed' AND id<>?1 AND julianday(deadline)>julianday(?2))",

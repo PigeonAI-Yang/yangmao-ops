@@ -321,7 +321,7 @@
         const next = await call(token, { action: "next", ...capability });
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token, { action: "claim", id, ...capability });
+        const claimed = await call(token, { action: "claim", id,browser:await globalThis.YangmaoDesktopIdentity.caller(engine()), ...capability });
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           const job=claimed.job;
           if(job.packet?.daily_reconcile){
