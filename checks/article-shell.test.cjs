@@ -82,6 +82,21 @@ test("badge 429 is recorded; document and save stops still block",async()=>{
     assert.equal(result.error,"access_stopped");assert.equal(calls.length,0);
   }
 });
+test("quote tolerates only the badge API 429 and never retries submit",async()=>{
+  const ok=await replay({quote:true,stop:{narrow:[badge]}});
+  assert.equal(ok.result.ok,true,JSON.stringify(ok.result));
+  assert.equal(ok.result.badgeWarning.status,429);
+  assert.equal(ok.calls.filter(c=>c==="submit").length,1);
+  assert.equal(ok.tabs.size,0);
+  for(const stop of [{reason:"rate_limit",http_status:429},
+    {narrow:[badge,{...badge,endpoint:"/i/api/graphql/abc/CreateTweet"}]},
+    {narrow:[{...badge,http_status:403}]},{narrow:[{...badge,network:{request_type:"document"}}]}]){
+    const blocked=await replay({quote:true,stop});
+    assert.equal(blocked.result.error,"access_stopped");
+    assert.equal(blocked.calls.length,0);
+    assert.equal(blocked.tabs.size,0);
+  }
+});
 test("existing draft readback never creates, writes or publishes",async()=>{
   for(const truncate of [false,true]){
     const {result,calls,tabs}=await replay({read:true,truncate});
