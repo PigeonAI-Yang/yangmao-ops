@@ -94,3 +94,19 @@ if(process.env.ARTICLE_REPLAY_NOTE)test("3539 real note, simulated Chrome",async
   assert.equal(result.verify.expected_inline,9);assert.equal(calls.filter(x=>x==="pasteHTML").length,10);
   assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
 });
+test("local timeout: query only the existing result; never resubmit",async()=>{
+  const {waitForReceipt}=await import("../tools/x-article-publish/managed-shell.mjs");
+  const calls=[],pause=async()=>{};
+  const timeout=()=>{throw new DOMException("timeout","TimeoutError")};
+  const result=await waitForReceipt(async action=>{
+    calls.push(action);
+    if(calls.length===1)timeout();
+    return calls.length===2?{pending:true}:{outcome:{ok:true}};
+  },pause,true);
+  assert.deepEqual(calls,["result","result","result"]);
+  assert.deepEqual(result,{ok:true,transport:{submitTimedOut:true,resultTimeouts:1}});
+  await assert.rejects(waitForReceipt(timeout,pause),/result_timeout_outcome_unknown/);
+  let denied=0;
+  await assert.rejects(waitForReceipt(async()=>{denied++;throw Error("403")},pause),/403/);
+  assert.equal(denied,1);
+});
