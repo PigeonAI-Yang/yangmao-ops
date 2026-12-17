@@ -136,3 +136,15 @@ job380/post352 对照：同一状态 ID `2133118811200979417` 在 08:37 的 stat
 离线核验：`x_post_metrics` 6 项、`x_read_scan` 5 项、B站 BV 核身 1 项通过；在役两个扩展文件 `node --check` 通过。生产读取与落账的隔离回放沿正式入口运行，错误字段、缺图、冲突、错期/错账号仍按失败处理，不造数。
 
 尚未恢复：历史 94 单不补跑；48 个 profile 失败中无编号 28 个不能补造身份，有编号 20 个需实机按冻结 ID 直读；B站历史六班不因本修复回填样本。当前缺实机项只有：在役扩展换装后按冻结 ID 读原帖的真实页面形态，以及有可信同版发布登记时 B站 `create` 到样本的端到端实采。
+
+## 真实恢复复核（4b48691 后续）
+
+4b48691 的三处断点已按实证修正并纳入同一 PR：
+
+- `first_status_id` 改为按长度保留唯一值，零 ID 与多 ID 都返回未知，空 Vec 不再执行 `remove(0)`。
+- `freeze_packet_with_status` 同时写入 `direct_status_id/permalink/status_id`，与在役 transport 第 175-181 行的三字段一致性条件相同；冲突 ID 或非 confirmed 的 mutation 不会覆盖原链接。
+- B站 `creator_list` 无 prior 时仍建标题租约单，保留原账号和唯一同版标题的受管首次发现；多个可信映射则报 `creator_list_ambiguous`，错期、错账号、错标题依旧拒收。没有可信同版发布记录时不造 BV。
+
+`video_delivery_lookup` 只读交付目录的 `delivery/*/publish.json`，取平台字段中的标题；当期目录没有对应提交时返回空，不能把 11-27 旧 BV 或最新作品补成 12-01 目标。该路径继续作为来源清单，扩展的受管投稿列表只在账号、标题、BV、发布时间同时一致时写入映射。
+
+隔离夹具写入 PR：正式 `grant -> next -> claim -> finish(capture) -> x_post_metrics` 路径可把唯一冻结 ID 与一张已加载图写入 `received/receipt`；无 ID 单维持 `lookup`；同一发布意图重复授单幂等返回已有单；冲突 ID、错期/错账号、最新作品替代均拒收；重复回执不新增记录。定向测试 5 passed，`x_post_metrics` 6 passed，`x_read_scan` 5 passed，在役扩展两个 JS 通过 `node --check`，`git diff --check` 通过。仍缺真实浏览器换装后的页面读取实况和有正式同版登记时的 B站端到端实采，本轮不访问平台或补跑业务。
