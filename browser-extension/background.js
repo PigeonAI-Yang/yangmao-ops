@@ -970,7 +970,19 @@ async function inspect(phase, expected) {
       if(urls.length>1)return {reason:"profile_post_ambiguous",scan,articles_seen:articlesSeen};
       return urls.length===1?{candidate_url:urls[0],scan,articles_seen:articlesSeen}:{reason:"profile_post_not_verified",scan,articles_seen:articlesSeen,oldest:oldestPost};
     }
-    const normal=matchesPost(all);
+    let normal=matchesPost(all);
+    // Daily public posts can replace the tweetPhoto node on the next layout
+    // turn after scrollIntoView (lazy media virtualization).  The first
+    // snapshot is therefore only a trigger to wake the image; give X two
+    // animation frames, then re-read the row before reporting an
+    // original_media_unconfirmed result.  The second pass keeps the same
+    // strict loaded-image/count checks in matchesPost; scrolling alone never
+    // marks media as verified.
+    if(expected.daily&&normal.length===1&&!normal[0].media_verified&&
+       typeof requestAnimationFrame==="function"){
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      normal=matchesPost(all);
+    }
     if(normal.length===1&&normal[0].media_verified)return normal[0];
     if(expected.daily&&normal.length===1)return {reason:"original_media_unconfirmed",
       image_count:normal[0].image_count,image_loaded:normal[0].image_loaded,emoji_observation:emojiObservation,body_difference:bodyDifference};
