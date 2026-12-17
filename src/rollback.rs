@@ -32,6 +32,10 @@ fn small(root: &Path, name: &str) -> Result<Option<String>> {
 pub(crate) fn schema(bundle: &Bundle) -> Result<String> {
     let db =
         Connection::open_with_flags(bundle.database_path()?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    fingerprint(&db)
+}
+
+fn fingerprint(db: &Connection) -> Result<String> {
     let mut r = db.prepare(
         "SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema
         WHERE substr(name,1,7)<>'sqlite_' ORDER BY type,name",
@@ -46,6 +50,9 @@ pub(crate) fn schema(bundle: &Bundle) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+
+mod migration;
+use migration::compatible;
 
 fn pair(bundle: &Bundle) -> Result<Option<Pair>> {
     if bundle.release.rollback_contract.as_deref() != Some(CONTRACT) {
@@ -125,7 +132,7 @@ pub(crate) fn target(bundle: &Bundle) -> Result<Option<String>> {
             .as_deref()
             .map(str::trim)
             != Some(pair.current.as_str())
-        || schema(bundle)? != pair.schema_sha256
+        || !compatible(bundle, &pair, false)?
     {
         return Ok(None);
     }
@@ -158,6 +165,8 @@ pub(crate) fn apply(bundle: &Bundle, selected: &str) -> Result<()> {
             "桌面壳无法选择核验过的旧版"
         );
     }
+    let pair = pair(bundle)?.context("缺少回退记录")?;
+    ensure!(compatible(bundle, &pair, true)?, "回退期间数据发生变化");
     let override_path = contained(&bundle.data, &bundle.data.join("local-rollback"), false)?;
     atomic_write(
         &override_path,

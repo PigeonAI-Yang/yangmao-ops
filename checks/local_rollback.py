@@ -48,6 +48,27 @@ def binary_identity(path):
         return {"path": str(path), "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
 
 
+def check_refusals(call, data, active, old_version, new_version):
+    with closing(sqlite3.connect(data / "ops.sqlite3")) as db:
+        for change, undo in [
+            ("CREATE TABLE unexpected(id INTEGER)", "DROP TABLE unexpected"),
+            ("UPDATE x_list_shadow_config SET value='1' WHERE key='enabled'",
+             "UPDATE x_list_shadow_config SET value='0' WHERE key='enabled'"),
+            ("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at) VALUES('probe','a','b','c','d','e')",
+             "DELETE FROM browser_extension_runtime WHERE build_id='probe'"),
+            ("INSERT INTO desktop_browser_open_requests(lane,engine,target,requested_at,state,instance_id) VALUES('probe','chrome','probe','a','finished','probe')",
+             "DELETE FROM desktop_browser_open_requests WHERE instance_id='probe'"),
+        ]:
+            db.execute(change)
+            db.commit()
+            before = list(db.iterdump())
+            assert call("/api/update")["rollback_target"] is None
+            call("/api/update/rollback", code=409, body={"version": old_version})
+            assert active.read_text() == new_version and list(db.iterdump()) == before
+            db.execute(undo)
+            db.commit()
+
+
 def test(args, inputs):
     old_version, new_version = args.old_version, args.new_version
     manifest = json.loads((args.reader_source / "plugins" / READER / "plugin.json").read_text(encoding="utf-8-sig"))
@@ -77,13 +98,16 @@ def test(args, inputs):
             live(call, old_version, a)
         # Same local pair that the signed update helper creates after Setup. The Rust test exercises that helper.
         active = data / "active-version"
+        baseline = signature(data / "ops.sqlite3")
         active.write_text(new_version, encoding="utf-8")
         (data / "rollback-pair.json").write_text(json.dumps({
-            "prior": old_version, "current": new_version, "schema_sha256": signature(data / "ops.sqlite3"),
+            "prior": old_version, "current": new_version, "schema_sha256": baseline,
         }), encoding="utf-8")
         with serving(new, data, new / "yangmao-ops.exe", desktop=True, expect_reopen=True) as (call, _):
             live(call, new_version, b)
             assert call("/api/update")["rollback_target"] == {"version": old_version}
+            if signature(data / "ops.sqlite3") != baseline:
+                check_refusals(call, data, active, old_version, new_version)
             call(CALENDAR, body={"action": "pause", "channel": "x", "note": NOTE})
             assert call(CALENDAR)["pauses"][0]["reason"] == NOTE
             call("/api/update/rollback", code=409, body={"version": new_version})
@@ -91,6 +115,7 @@ def test(args, inputs):
             answer = call("/api/update/rollback", body={"version": old_version})
             assert answer["status"] == "restarting", answer
         assert active.read_text() == old_version
+        assert signature(data / "ops.sqlite3") == baseline
         for _ in range(2):
             with serving(old, data, old / "yangmao-ops.exe", desktop=True) as (call, _):
                 live(call, old_version, b)
