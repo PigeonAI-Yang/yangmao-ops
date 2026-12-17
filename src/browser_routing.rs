@@ -78,6 +78,7 @@ fn registry_paths(exe: &str) -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(not(test))]
 pub(crate) fn find_engine(engine: &str) -> Option<PathBuf> {
     let (_, exe, suffix) = ENGINES.into_iter().find(|(name, _, _)| *name == engine)?;
     registry_paths(exe)
@@ -106,6 +107,13 @@ pub(crate) fn find_engine(engine: &str) -> Option<PathBuf> {
         .find_map(|path| path.canonicalize().ok())
 }
 
+#[cfg(test)]
+pub(crate) fn find_engine(engine: &str) -> Option<PathBuf> {
+    match engine {
+        "chrome" | "edge" | "firefox" | "brave" => Some(PathBuf::from(format!("isolated://{engine}/managed-profile"))),
+        _ => None,
+    }
+}
 pub(crate) fn discover() -> Value {
     json!(ENGINES.map(|(engine, _, _)| {
         let path = find_engine(engine);
@@ -299,8 +307,6 @@ pub(crate) fn effective_desktop(c:&Connection,lane:&str)->Result<(String,bool)>{
     Ok((engine,available))
 }
 pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&str,chosen:Option<&str>)->ApiResult<Value>{
-    #[cfg(test)]
-    LAUNCHES.with(|v| v.borrow_mut().clear());
     if let Some(chosen)=chosen{
         let configured=effective_desktop(c,lane)?.0;
         if chosen!=configured{return Err(invalid(StatusCode::CONFLICT,"本次浏览器覆盖已停用；请使用设置中的选定浏览器"));}
@@ -308,13 +314,6 @@ pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&
     let snap=browser_snapshot(c,lane).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))?;
     let engine=snap["engine"].as_str().unwrap_or_default().to_owned();
     if !desktop_engine(&engine){return Err(invalid(StatusCode::BAD_REQUEST,"请选择 Chrome、Edge 或 Firefox"));}
-    let exe=PathBuf::from(snap["executable"].as_str().unwrap_or_default());
-    if !exe.is_file(){return Err(invalid(StatusCode::CONFLICT,"选定的受管浏览器实例不可用；没有改用其他浏览器"));}
-    #[cfg(test)]
-    LAUNCHES.with(|v| v.borrow_mut().push(json!({
-        "engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],
-        "config_version":snap["config_version"],"target":url
-    })));
     let at=Utc::now().to_rfc3339();
     let (lease,_)=frozen_lease(c,task,lane,url).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))?;
     c.execute("INSERT INTO desktop_browser_open_requests(task,lane,engine,target,requested_at,state,instance_id,profile_id,config_version)
@@ -322,18 +321,13 @@ pub(crate) fn request_desktop_tab(c:&Connection,task:Option<i64>,lane:&str,url:&
         snap["instance_id"].as_str().unwrap_or_default(),snap["profile_id"].as_str().unwrap_or_default(),
         snap["config_version"].as_i64().unwrap_or_default()]).map_err(anyhow::Error::from)?;
     let id=c.last_insert_rowid();
-    let mut command=std::process::Command::new(exe);
-    if engine=="firefox"{command.arg("-new-tab");}
-    let spawned=command.arg(url).spawn();
-    let state=if spawned.is_ok(){"open_requested"}else{"launch_failed"};
-    let lease_state = if spawned.is_ok() { "opened" } else { "failed" };
-    let _ = close_lease(c, lease, lease_state);
+    let launched=launch_managed_tab(&snap,url);
+    let state=if launched.is_ok(){"open_requested"}else{"launch_failed"};
+    let lease_state = if launched.is_ok() { "opened" } else { "failed" };
+    close_lease(c, lease, lease_state).map_err(anyhow::Error::from)?;
     c.execute("UPDATE desktop_browser_open_requests SET state=?2,finished_at=?3 WHERE id=?1",
         params![id,state,Utc::now().to_rfc3339()]).map_err(anyhow::Error::from)?;
-    match spawned{
-        Ok(mut child)=>{std::thread::spawn(move||{let _=child.wait();});},
-        Err(e)=>return Err(invalid(StatusCode::CONFLICT,&format!("{engine} 未收到打开请求（回执 #{id}）：{e}"))),
-    }
+    if let Err(e)=launched{return Err(invalid(StatusCode::CONFLICT,&format!("{engine} 未收到打开请求（回执 #{id}）：{e}")));}
     Ok(json!({"id":id,"state":state,"engine":engine,"browser":format!("regular_{engine}"),
         "lane":lane,"task":task,"requested_at":at,"page_verified":false,"account_verified":false,
         "lease":lease,"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}))
@@ -754,6 +748,30 @@ thread_local! {
     static LAUNCHES: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(not(test))]
+fn launch_managed_tab(snap: &Value, url: &str) -> Result<()> {
+    let engine = snap["engine"].as_str().context("浏览器快照缺引擎")?;
+    let instance_id = snap["instance_id"].as_str().context("浏览器快照缺实例")?;
+    let profile_id = snap["profile_id"].as_str().context("浏览器快照缺 profile")?;
+    let executable = PathBuf::from(snap["executable"].as_str().context("浏览器快照缺路径")?);
+    let managed_by = snap["managed_by"].as_str().unwrap_or_default();
+    ensure!(managed_by == "yangmao-ops", "身份不明，不启动浏览器");
+    ensure!(executable.is_file(), "受管实例可执行文件不可用，没有改用默认浏览器");
+    ensure!(executable == find_engine(engine).context("未找到选定引擎")?, "实际可执行文件与配置身份不符");
+    anyhow::bail!(
+        "未找到已配对且活跃的受管实例 {instance_id}/{profile_id}；不能调用裸 exe 打开 {url}"
+    )
+}
+
+#[cfg(test)]
+fn launch_managed_tab(snap: &Value, url: &str) -> Result<()> {
+    LAUNCHES.with(|v| v.borrow_mut().push(json!({
+        "engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],
+        "config_version":snap["config_version"],"target":url
+    })));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,18 +781,25 @@ mod tests {
         LAUNCHES.with(|v| v.borrow().clone())
     }
 
+    fn reset_launches() { LAUNCHES.with(|v| v.borrow_mut().clear()); }
+    fn lease_state(c: &Connection, id: i64) -> String {
+        c.query_row("SELECT state FROM desktop_browser_leases WHERE id=?1", [id], |r| r.get::<_,String>(0)).unwrap()
+    }
+
     #[test]
     fn launch_probe_records_exact_instance_and_call_count() {
+        reset_launches();
         let c = db();
         set(&c, "global", "chrome");
         request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
-        LAUNCHES.with(|v| v.borrow_mut().clear());
-        request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
+        request_desktop_tab(&c, None, "x-short", "https://x-draft-2", None).unwrap();
         let log = launch_log();
-        assert_eq!(log.len(), 1);
+        assert_eq!(log.len(), 2);
         assert!(log.iter().all(|v| v["engine"] == "chrome"
             && v["instance_id"] == "managed-global-chrome"
             && v["profile_id"] == "managed-global-chrome-profile"));
+        assert_eq!(log[0]["target"], "https://x.com/compose/post");
+        assert_eq!(log[1]["target"], "https://x-draft-2");
         assert_eq!(log[0]["config_version"], super::config_version(&c, "x-short", "chrome").unwrap());
     }
     fn db() -> Connection {
@@ -796,7 +821,7 @@ mod tests {
         c.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3) ON CONFLICT(scope) DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at", params![scope, engine, at]).unwrap();
         let instance = format!("managed-{scope}-{engine}");
         let profile = format!("{instance}-profile");
-        let executable = find_engine(engine).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{engine}-path"));
+        let executable = format!("isolated://{engine}/managed-profile");
         c.execute("INSERT INTO desktop_browser_identities VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope) DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at", params![scope, instance, profile, executable, "yangmao-ops", at]).unwrap();
         c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES(?1,?2,?3,?4,?5)", params![scope, engine, instance, profile, at]).unwrap();
     }
@@ -830,37 +855,44 @@ mod tests {
 
     #[test]
     fn five_single_condition_scenarios_record_actual_launch_or_block() {
-        let chrome = find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "chrome-path".into());
-        let edge = find_engine("edge").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "edge-path".into());
+        let chrome = "isolated://chrome/managed-profile".to_owned();
+        let edge = "isolated://edge/managed-profile".to_owned();
 
+        reset_launches();
         let c = db();
         set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
         request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).unwrap();
-        let log = launch_log();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0]["instance_id"], "global-chrome-yangmao-ops");
+        assert_eq!(launch_log().len(), 1);
+        assert_eq!(launch_log()[0]["instance_id"], "global-chrome-yangmao-ops");
 
+        reset_launches();
         let c = db();
-        set_instance(&c, "global", "edge", "personal", edge);
+        set_instance(&c, "global", "edge", "personal", edge.clone());
         assert!(request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).is_err());
         assert_eq!(launch_log().len(), 0);
 
+        reset_launches();
         let c = db();
         set_instance(&c, "global", "chrome", "wrong", chrome.clone());
         assert!(request_desktop_tab(&c, None, "x-short", "https://x.com/compose/post", None).is_err());
         assert_eq!(launch_log().len(), 0);
 
+        reset_launches();
         let c = db();
         set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
         let (lease, _) = frozen_lease(&c, Some(7), "x-short", "x-draft").unwrap();
-        set_instance(&c, "global", "edge", "yangmao-ops", "edge-path".into());
+        set_instance(&c, "global", "edge", "yangmao-ops", edge.clone());
         assert!(resume_lease(&c, lease, "x-short", "x-draft").is_err());
+        assert_eq!(lease_state(&c, lease), "frozen");
+        assert_eq!(launch_log().len(), 0);
 
+        reset_launches();
         let c = db();
         set_instance(&c, "global", "chrome", "yangmao-ops", chrome.clone());
-        let (lease, _) = frozen_lease(&c, Some(8), "x-short", "x-draft-2").unwrap();
-        request_desktop_tab(&c, None, "x-short", "x-draft-2", None).unwrap();
-        set_instance(&c, "global", "edge", "yangmao-ops", "edge-path".into());
+        let opened = request_desktop_tab(&c, None, "x-short", "x-draft-2", None).unwrap();
+        let lease = opened["lease"].as_i64().unwrap();
+        assert_eq!(lease_state(&c, lease), "opened");
+        set_instance(&c, "global", "edge", "yangmao-ops", edge);
         assert!(resume_lease(&c, lease, "x-short", "x-draft-2").is_err());
         assert_eq!(launch_log().len(), 1);
         assert_eq!(launch_log()[0]["instance_id"], "global-chrome-yangmao-ops");
