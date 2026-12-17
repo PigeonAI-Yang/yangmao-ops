@@ -51,6 +51,9 @@
 | 前端模块加载 | `node checks/ui-module-load-check.cjs` | 9/9 通过 |
 | Python 语法 | `python -m py_compile` 覆盖迁入脚本及 runner 编排层 | 通过 |
 | 旧远端依赖 | `git grep` 查找 `PigeonAI-Yang/yangmao-workbench`、`yangmao-workbench/releases`、`src-checkout` | 除显式兼容地址外无结果；发行配置统一指向 yangmao-ops |
+| 迁移激活宿主逻辑 | `cargo test --locked --bin yangmao-ops update::tests::installed_migration` | 2/2 通过；覆盖签名验收、Reader 校验、回退对、原子切换与过旧/错源/坏签/异 Reader/缺登记/缺暂存拒绝 |
+| 离线迁移脚本夹具 | `python -X utf8 checks/migrate-offline-fixture.py`（stub 与 `--mode real --host-exe` 真宿主两种模式） | 全部通过；覆盖同包再入、异包冲突、替换失败、读回激活记录、过旧/错仓资产/坏签名/错 update 源拒绝，不触真实安装与正式密钥 |
+| 更新定向测试合计 | `cargo test --locked --bin yangmao-ops update::tests::` | 11/11 通过 |
 
 以上均为隔离工作区内的编译、夹具和静态检查；未进行打包、签名、安装、远端发版或实机更新验收。
 
