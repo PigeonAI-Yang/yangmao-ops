@@ -588,6 +588,7 @@ pub async fn apply(
             }
             let mut q=tx.prepare("SELECT p.task_id FROM role_work_packages p JOIN role_work w ON p.task_id=w.id
                 WHERE w.day=?1 AND w.kind='short' AND w.state='received' AND p.day=?1 AND p.fact=?2
+                AND w.request_key NOT LIKE 'writing:%:ceo-register' AND w.request_key NOT LIKE 'writing:%:signoff'
                 AND p.channel='x' AND p.rev=?3 AND p.received_at IS NOT NULL AND p.received_by=?4 AND w.recipient=?4").map_err(err)?;
             let rows = q
                 .query_map(params![key.0, key.1, rev, actor.trim()], |r| {
