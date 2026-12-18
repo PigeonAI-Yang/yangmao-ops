@@ -889,9 +889,7 @@ fn record_proof(
     if row["state"] != "review" || row["review_revision"] != expected_revision {
         return Err(anyhow::anyhow!("送校版本已变化，请回读原单后按最新版登记"));
     }
-    if current_revision(c, key)? != expected_revision {
-        return Err(anyhow::anyhow!("稿件已有新版，校对意见不能覆盖新版本"));
-    }
+    // Proof records the delivered review version; sign_off checks the latest version.
     let body = json!({
         "hard_errors": hard_errors,
         "fact_bottom_lines": fact_bottom_lines,
@@ -1448,6 +1446,18 @@ mod tests {
         assert_eq!(advance_for_role_work(&mut c,"2026-12-15",task,&second).unwrap_err().0,StatusCode::CONFLICT);
         let loser=json!({"action":"deliver","actor":"校对","session":"B","result":"落败会话交付","binding":{"fact":"P-TEST-WH-01","channel":"x","revision":1}});
         assert_eq!(advance_for_role_work(&mut c,"2026-12-15",task,&loser).unwrap_err().0,StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn proof_can_arrive_after_the_final_edit() {
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        save(&mut c,2,"试点标题 r2","试点正文 r2");
+        let row=proof(&mut c,id,1,vec![]).unwrap();
+        assert_eq!(row["handoff"]["review_revision"],1);
+        sign(&mut c,id,1,2,"wording").unwrap();
+        assert_eq!(register(&mut c,id,2).unwrap()["handoff"]["final_revision"],2);
     }
 
     #[test]
