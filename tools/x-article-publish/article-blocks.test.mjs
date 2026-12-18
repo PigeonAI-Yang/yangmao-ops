@@ -69,3 +69,26 @@ test("a stale editor branch cannot overwrite the committed article during cleanu
   root.stateNode.current = {};
   assert.throws(()=>xEngine("cleanup"), /unconfirmed/);
 });
+
+test("paste waits for the committed tail instead of replacing selected blocks", async t => {
+  const last={getKey:()=>"end",getLength:()=>4};
+  let collapsed=false, count=0;
+  const sel={getHasFocus:()=>true,isCollapsed:()=>collapsed,getAnchorKey:()=>"end",
+    getAnchorOffset:()=>4,merge:args=>args};
+  const es={getCurrentContent:()=>({getLastBlock:()=>last}),getSelection:()=>sel,
+    constructor:{forceSelection:(state,next)=>next}};
+  const root={stateNode:{}};
+  root.stateNode.current=root;
+  root.child={return:root,memoizedProps:{editorState:es,onChange(next){
+    assert.equal(next.focusOffset,4);
+    setTimeout(()=>{collapsed=true;},10);
+  }}};
+  const ed={__reactFiberTest:root.child,focus(){},dispatchEvent(){assert.ok(collapsed);count++;}};
+  const mocks={document:{querySelector:()=>ed},DataTransfer:class{setData(){}},ClipboardEvent:class{}};
+  for(const [name,value] of Object.entries(mocks)){
+    const old=globalThis[name];globalThis[name]=value;
+    t.after(()=>{if(old===undefined)delete globalThis[name];else globalThis[name]=old;});
+  }
+  await xEngine("pasteHTML","<p>next</p>");
+  assert.equal(count,1);
+});
