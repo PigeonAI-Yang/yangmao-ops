@@ -314,7 +314,9 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     // so the first burst of concurrent requests all replayed CREATE/ALTER DDL
     // and contended for SQLite's write lock at startup.
     let mut schema_guard = schema_done.lock().unwrap();
-    if schema_guard.contains(&key) {
+    // 每个 `:memory:` 连接都是独立数据库，不能复用文件库的一次性 schema
+    // 标记；否则并行单测拿到新连接时会缺少 snapshots 等表。
+    if db != Path::new(":memory:") && schema_guard.contains(&key) {
         return Ok(c);
     }
     c.execute_batch("PRAGMA journal_mode=WAL;
