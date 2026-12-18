@@ -1307,13 +1307,14 @@
         /^list_capture_(?:ownership_unconfirmed|document_unreachable|document_changed|changed_during_close|close_failed)$/.test(e.reason));
   }
 
-  async function closeReceivedList(tabId,key){
+  async function closeReceivedList(tabId,key,terminalEntry=null){
+    const ended=e=>receivedList(e)||Boolean(terminalEntry&&e===terminalEntry&&e.list.issued);
     const id=keyOf(tabId),e=(await read())[id];
-    if(!Number.isSafeInteger(tabId)||!receivedList(e)||e.key!==String(key)||
+    if(!Number.isSafeInteger(tabId)||!ended(e)||e.key!==String(key)||
        !Number.isSafeInteger(e.window_id)||e.url!==e.list.target||
        !/^https:\/\/x\.com\/i\/lists\/\d+$/.test(e.url))
       return {closed:false,reason:"list_capture_ownership_unconfirmed"};
-    const sameOwner=store=>store[id]===e&&receivedList(e)&&e.key===String(key)&&!(refs.get(id)>0);
+    const sameOwner=store=>store[id]===e&&ended(e)&&e.key===String(key)&&!(refs.get(id)>0);
     const matches=t=>t?.id===tabId&&t.windowId===e.window_id&&!t.pinned&&!t.incognito&&
       t.url===e.url&&!t.pendingUrl&&t.status==="complete";
     try{
@@ -1323,7 +1324,7 @@
       if(siblings.length||!matches(only))return {closed:false,reason:"list_window_in_use"};
       const last=await chrome.tabs.get(tabId);
       if(!matches(last)||!sameOwner(await read()))return {closed:false,reason:"changed_during_close"};
-      // Reading requires the original document. A durably received capture has
+      // Reading requires the original document. A settled list has
       // no remaining page work; recover only its exclusive, unchanged task tab.
       await chrome.tabs.remove(tabId);
       const cleared=await unregister(tabId).then(()=>true,()=>false);
@@ -1390,6 +1391,20 @@
         }
         hold(k,e,result.reason);continue;
       }
+      // A lost finish response leaves cleanup on hold. Only the original
+      // lease can prove this read has since been closed by the server.
+      if(e.list?.family==="shadow"&&e.list.issued&&e.reason==="list_capture_unrecorded"&&
+         call&&token&&e.list.claimId===e.key&&e.list.claimLease){
+        let terminal;
+        try{
+          terminal=await call(token,{action:"reader_terminal",id:Number(e.key),lease:e.list.claimLease},
+            shadowEndpointForLedger);
+        }catch{hold(k,e,"shadow_terminal_lookup_failed");continue;}
+        if(terminal?.confirmed!==true){hold(k,e,"shadow_terminal_unconfirmed");continue;}
+        const result=await closeReceivedList(id,e.key,e);
+        if(result.closed)continue;
+        hold(k,e,result.reason);continue;
+      }
       const discard=e.list?.cleanup==="eligible"||exclusiveLocal;
       if(discard&&e.document_id){
         const result=await closeOwned(id,closeOptions(e));
@@ -1398,26 +1413,6 @@
             await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
               .catch(()=>null);
           continue;
-        }
-        if(e.list?.family==="shadow"&&call&&token&&e.list.claimId&&e.list.claimLease&&
-           !["access_stop"].includes(String(e.reason||""))){
-          let terminal=null;
-          try{
-            terminal=await call(token,{action:"reader_terminal",id:Number(e.list.claimId),lease:e.list.claimLease},
-              shadowEndpointForLedger);
-          }catch{}
-          if(!terminal){hold(k,e,"shadow_terminal_lookup_failed");continue;}
-          if(terminal.confirmed===true&&e.document_id&&!(await chrome.tabs.query({windowId:e.window_id}))
-              .some(t=>t.id===id&&t.pinned)){
-            const orphanClose=await closeOwned(id,{...closeOptions(e),expectedDocumentId:e.document_id,confirmedGone:true});
-            if(orphanClose.closed){
-              await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id})
-                .catch(()=>null);
-              continue;
-            }
-            hold(k,e,orphanClose.reason||"shadow_orphan_close_unconfirmed");continue;
-          }
-          hold(k,e,"shadow_terminal_unconfirmed");continue;
         }
         hold(k,e,result.reason);continue;
       }

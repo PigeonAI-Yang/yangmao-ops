@@ -401,7 +401,7 @@ fn prepare_capture_finish(app:&App,c:&rusqlite::Connection,v:&Value,at:&str,now:
 }
 
 pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Json<Value>>{
-    const EXTENSION_ACTIONS:[&str;4]=["next","claim","visibility","finish"];
+    const EXTENSION_ACTIONS:[&str;5]=["next","claim","visibility","finish","reader_terminal"];
     let action_field=v["action"].as_str().unwrap_or("");
     if EXTENSION_ACTIONS.contains(&action_field){
         crate::extension_jobs::host_or_paired(&app,&h)?;
@@ -410,7 +410,6 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     }
     // Paired read-only terminal probe: answer before any settlement/write tx.
     if action_field=="reader_terminal"{
-        crate::extension_jobs::host_or_paired(&app,&h)?;
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
         let lease=v["lease"].as_str().filter(|s|s.len()==32).ok_or_else(||no("缺原单租约"))?;
         let c=crate::connection(&app.db)?;
