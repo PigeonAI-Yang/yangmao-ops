@@ -13,10 +13,9 @@
 // 同型），取代被删除的 write_gate 全局信号量，消除"中间件持闸等连接/tick 持
 // 连接等闸"的跨层死锁形状。排队上限 r2d2 connection_timeout=5s，故障显式化。
 //
-// 写角色路由：时钟线程经 enter_write_role() 标记 thread-local，其线程内全部
-// connection() 走写池。HTTP worker 线程不复用（spawn_blocking 跨请求），因此
-// 不存在 TLS 串味。HTTP 写端点未迁移期间走读池，由 SQLite 锁+busy_timeout 串行，
-// 与写池化前行为等价，不劣化。
+// 写角色路由：时钟线程经 enter_write_role() 标记 thread-local；HTTP 写请求由
+// 中间件在 spawn_blocking 内短暂标记 enter_http_write_role()。两者都走写池，
+// 读请求走独立读池，避免写请求在读池中旋转 busy_timeout 抽干读并发。
 use anyhow::{Context, Result};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;

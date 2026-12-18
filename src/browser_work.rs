@@ -1554,6 +1554,7 @@ pub async fn apply(
     if !matches!(&action, Action::Reserve { .. }) && existing["actor"] != owner {
         return Err(no("当前角色没有这项业务的浏览器占用"));
     }
+    let mut resume_guard_object: Option<String> = None;
     match action {
         Action::Reserve {
             actor,
@@ -1720,10 +1721,10 @@ pub async fn apply(
             let same = window_identity(&existing).is_ok()
                 && slot_hold(&tx,&existing)?.is_none();
             if same && existing["last_action"] == "platform_stop" {
-                if let Some(observer) = observers.get(&id) {
-                    observer
-                        .perform(crate::firefox_observer::DraftCommand::ResumeGuard, &object)?;
-                }
+                // 浏览器动作必须在数据库事务提交后执行。此前这里在
+                // BEGIN IMMEDIATE 内调用 observer.perform，导致单写池被
+                // 浏览器/文件 I/O 长时间占住，所有 HTTP 写请求排队。
+                resume_guard_object = Some(object.clone());
             }
             tx.execute("UPDATE firefox_slots SET state=?2,updated_at=?3,last_action='return',receipt=?4 WHERE task=?1",
                 params![id,if same{"attached"}else{"reconcile"},now(),evidence]).map_err(sql)?;
@@ -1799,6 +1800,11 @@ pub async fn apply(
         }
     }
     tx.commit().map_err(sql)?;
+    if let Some(object) = resume_guard_object {
+        if let Some(observer) = observers.get(&id) {
+            observer.perform(crate::firefox_observer::DraftCommand::ResumeGuard, &object)?;
+        }
+    }
     if slot(&c, id)?["state"] == "released" {
         observers.remove(&id);
     }
