@@ -48,6 +48,10 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Pools>> {
 
 thread_local! {
     static WRITE_ROLE: Cell<bool> = const { Cell::new(false) };
+    // HTTP 写请求在 spawn_blocking 线程里执行；该线程不是固定的时钟线程，
+    // 因此不能沿用 WRITE_ROLE 的永久标记。由中间件为一次请求建立短生命周期
+    // 的写角色，保证 HTTP 写与时钟写共享同一个 max=1 写池。
+    static HTTP_WRITE_ROLE: Cell<bool> = const { Cell::new(false) };
 }
 
 // 时钟线程入口调用一次。此后本线程所有 connection() 走写池。
@@ -56,7 +60,26 @@ pub(crate) fn enter_write_role() {
 }
 
 fn write_role() -> bool {
-    WRITE_ROLE.with(|w| w.get())
+    WRITE_ROLE.with(|w| w.get()) || HTTP_WRITE_ROLE.with(|w| w.get())
+}
+
+pub(crate) struct HttpWriteRoleGuard {
+    previous: bool,
+}
+
+pub(crate) fn enter_http_write_role() -> HttpWriteRoleGuard {
+    let previous = HTTP_WRITE_ROLE.with(|w| {
+        let previous = w.get();
+        w.set(true);
+        previous
+    });
+    HttpWriteRoleGuard { previous }
+}
+
+impl Drop for HttpWriteRoleGuard {
+    fn drop(&mut self) {
+        HTTP_WRITE_ROLE.with(|w| w.set(self.previous));
+    }
 }
 
 // 池化初战生产事故实证（2026-12-13 凌晨）：r2d2 新建连接不走 connection()

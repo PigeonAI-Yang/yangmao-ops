@@ -246,7 +246,13 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
             let req = Request::from_parts(parts.clone(), axum::body::Body::from(body_bytes.clone()));
             let next_clone = next.clone();
             let h = handle.clone();
-            let result = tokio::task::spawn_blocking(move || h.block_on(next_clone.run(req))).await;
+            let result = tokio::task::spawn_blocking(move || {
+                // HTTP 写请求必须和时钟写共享写池。过去这里只拿全局闸门，
+                // 但 connection() 仍走读池，导致时钟写池与多条读池连接在
+                // SQLite 层竞争，生产出现 locked 风暴和读池 checkout 超时。
+                let _http_write_role = crate::pool::enter_http_write_role();
+                h.block_on(next_clone.run(req))
+            }).await;
             // busy 判定需要读响应体：500 + 错误体含 rusqlite busy 哨兵
             // （哨兵在 From<anyhow::Error> for ApiError 转换处写入）。
             match result {
