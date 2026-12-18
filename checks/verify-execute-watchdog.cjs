@@ -234,8 +234,9 @@ async function tick(sandbox) {
     `fin=${finPos} reg=${regPos} try=${tryPos}`);
   check("S5 注册点全切 jobsTrack(jobs.add 清零)",
     !/[^a-zA-Z]jobs\.add\(/.test(src), "");
-  check("S6 pollDue 首行闸保持 jobs.size 语义",
-    /async function pollDue\(\)\{\s*\n?\s*if\(jobs\.size\)return;/.test(src), "");
+  check("S6 pollDue 不被其他任务的 jobs.size 全局阻塞",
+    !/async function pollDue\(\)\{\s*\n?\s*if\(jobs\.size\)return;/.test(src) &&
+      /async function pollDue\(\)[\s\S]{0,500}directCall\(\{action:"next"/.test(src), "");
   // CTO msg_ee16bc344c94 粒度硬前置:mark 必须下沉到循环内部——粗粒度
   // 阶段打点会让健康但慢的重扫在第五分钟被看门狗误杀(误杀确定性,
   // 不是风险)。S7 抽查承重循环体的打点存在性。
