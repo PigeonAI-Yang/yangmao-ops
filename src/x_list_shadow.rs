@@ -233,7 +233,12 @@ const SHIFTS:[ShiftSpec;3]=[
 // （unique(day,list_id,shift) 逐单幂等挡）即插入 queued 单；执行位由
 // next/claim 的串行条件自然排序，绝不并发。每一次授与跳都留事件。
 pub(crate) fn tick(app:&App)->anyhow::Result<()>{
-    let mut c=crate::connection(&app.db)?;
+    // This phase reads configuration and scans raw-shadow files.  The clock
+    // thread normally uses the single write pool, so taking a normal
+    // connection here would hold the write lane across slow disk I/O and
+    // block every HTTP writer.  Use a read-pool connection, then acquire the
+    // write lane only for the short INSERT/UPDATE transaction below.
+    let c=crate::connection_read(&app.db)?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
     // 两阶段结构（2026-12-12 写锁风暴修复）：写锁持窗内只允许毫秒级 SQL。
     // 文件系统扫描（shadow_ledger 读 raw-shadow 目录逐文件解析，j: 盘饱和时
@@ -291,6 +296,8 @@ pub(crate) fn tick(app:&App)->anyhow::Result<()>{
             }
         }
     }
+    drop(c);
+    let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     settle_expired(&tx,&at)?;
     for (detail,biz_day) in &skip_events{

@@ -431,6 +431,16 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     Ok(c)
 }
 
+fn connection_read(db: &Path) -> Result<pool::Conn> {
+    if let Some(dir) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let c = pool::connect_read(db)?;
+    CONN_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(c)
+}
+
 fn put_snapshot(c: &Connection, date: &str, source: Value) -> Result<Value> {
     let tx = c.unchecked_transaction()?;
     let counts = source["counts"].clone();

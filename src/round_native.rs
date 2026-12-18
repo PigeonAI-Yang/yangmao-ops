@@ -378,7 +378,11 @@ pub(crate) fn tick(app:&Arc<App>)->Result<()> {
         thread::Builder::new().name("morning-source".into()).spawn(move||{
             let app=owner;
             let result=(||->Result<()> {
-                let mut c=crate::connection(&app.db)?;
+                // Forum/Reddit/HN reads are the slow leg.  This connection may
+                // perform only short ledger writes; selecting the read pool
+                // prevents a page wait or interval sleep from blocking the
+                // serialized HTTP write lane.
+                let mut c=crate::connection_read(&app.db)?;
                 let mut refs=vec![];
                 let mut body=match stage(&mut c,&app,&day,idx,s,&sha,&mut refs,&settings) {
                     Ok(body)=>body,
