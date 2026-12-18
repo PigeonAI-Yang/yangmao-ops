@@ -871,7 +871,7 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
             "account_confirmation":{"expected":existing["account"],"source":"operator_only","verified_by_browser":false}}),
         );
     }
-    let tx = c
+    let mut tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
     if slot(&tx, id)? != existing {
@@ -1122,6 +1122,11 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
         let pack = pack.as_ref().unwrap();
         let index = inline_prefix.len();
         if let Some(image) = pack.images.get(index) {
+            // Layout inspection can wait on navigation and DOM settling.  It
+            // must not hold the single writer connection; reopen a short
+            // transaction only if the result authorizes an inline journal row.
+            tx.commit().map_err(sql)?;
+            drop(c);
             let body = observer
                 .perform(
                     DraftCommand::CheckLayout {
@@ -1130,6 +1135,10 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
                     bound_object,
                 )
                 .map_err(|_| no("无法核对本单正文和已上传的图"))?;
+            c = connection(&app.db).map_err(|e| no(&e.to_string()))?;
+            tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
             if body["page"]["stop"].is_null() && pending_inline {
                 return Err(no("上次正文图操作结果未确认，请核对原图位，不能重复上传"));
             }
@@ -1189,6 +1198,11 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
             }
         );
         create_request = json!({"account_confirmed":account_confirmed,"title":matching_pack.as_ref().map(|p|&p.title),"first":first});
+        // Planning a new draft performs browser navigation and reads the
+        // editor.  Finish the database snapshot before that external work so
+        // unrelated writes remain responsive.
+        tx.commit().map_err(sql)?;
+        drop(c);
         let mut plan = observer
             .perform(
                 DraftCommand::PlanCreate {
@@ -1197,6 +1211,10 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
                 bound_object,
             )
             .map_err(|_| no("未确认建稿前的列表基线；未点创建"))?;
+        c = connection(&app.db).map_err(|e| no(&e.to_string()))?;
+        tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
         let ids = plan["page"]
             .as_object_mut()
             .and_then(|p| p.remove("private_prior_draft_ids"));
@@ -1223,6 +1241,11 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
         }
     }
     tx.commit().map_err(sql)?;
+    // The transaction is complete before the browser action starts, but the
+    // checked-out connection would otherwise occupy the single writer lane
+    // during navigation/upload/paste. Release it while external work runs;
+    // reacquire it only for the result write below.
+    drop(c);
     let command = match action {
         DraftAction::Open { .. } if short_lane => DraftCommand::ShortOpen,
         DraftAction::Observe { .. } if short_lane => DraftCommand::ShortObserve {
@@ -1281,6 +1304,7 @@ fn draft_action(app: &App, day: &str, id: i64, action: DraftAction) -> ApiResult
         Some(plan) => Ok(plan),
         None => observer.perform(command, bind.unwrap_or(bound_object)),
     };
+    c = connection(&app.db).map_err(|e| no(&e.to_string()))?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;

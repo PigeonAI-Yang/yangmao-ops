@@ -200,10 +200,28 @@
           const after=compareBlocks(loaded,await exec(main,"texts"));
           if(after.missing.length||after.mismatched.length)throw Error("image_changed_text");
         }else{
-          loaded.push(...expectedTexts(seg));
-          await exec(main,"pasteHTML",seg.html);
-          const result=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep);
-          if(result.missing.length||result.mismatched.length)throw Error("text_paste_incomplete");
+          const segmentTexts=expectedTexts(seg);
+          const before=loaded.slice();
+          let pasted=false;
+          for(let attempt=1;attempt<=3&&!pasted;attempt++){
+            await exec(main,"pasteHTML",seg.html);
+            const candidate=before.concat(segmentTexts);
+            const result=await waitForBlocks(candidate,()=>exec(main,"texts"),sleep);
+            if(!result.missing.length&&!result.mismatched.length){
+              loaded.push(...segmentTexts);
+              pasted=true;
+              break;
+            }
+            // A partial paste must be removed before retrying.  Verify that the
+            // editor returned to the exact prefix; otherwise stop rather than
+            // stacking duplicate or truncated blocks into the draft.
+            const undone=await exec(main,"undo").catch(()=>({ok:false}));
+            if(!undone?.ok)throw Error("text_paste_incomplete");
+            const restored=await waitForBlocks(before,()=>exec(main,"texts"),sleep,8000);
+            if(restored.missing.length||restored.mismatched.length)throw Error("text_paste_incomplete");
+            await sleep(500);
+          }
+          if(!pasted)throw Error("text_paste_incomplete");
           await sleep(2000);
         }
       }

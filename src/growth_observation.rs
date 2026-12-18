@@ -434,15 +434,26 @@ fn observe_batch(app: &App, day: &str, trigger: Trigger<'_>) -> Result<Value> {
             params![day,now.to_rfc3339(),pending.to_string()])?;
     }
     tx.commit()?;
-    let check = || guard(&c);
+    // Do not keep the write connection alive while the browser performs
+    // navigation, waits, or parses pages.  Each guard check is a short
+    // read on a fresh connection, so other work can use the writer pool.
+    drop(c);
+    let check = || {
+        let read = crate::connection(&app.db)?;
+        guard(&read)
+    };
     let mut result = if let Some(route) = shared.as_ref() {
         shared_read(app, route, &check, |w| w.growth(&app.db, policy, plan))
     } else {
         exclusive
             .unwrap()
-            .growth_observation(profile, &app.db, &policy, &|| plan.guard(&c), &plan)
+            .growth_observation(profile, &app.db, &policy, &|| {
+                let read = crate::connection(&app.db)?;
+                plan.guard(&read)
+            }, &plan)
     }
     .unwrap_or_else(|e| json!({"status":"observer_error","reason":e.to_string()}));
+    let mut c = crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     record_stop(&tx,0,"x-follow",&result,"关注候选观察")?;
     if let Some(capture) = result.as_object_mut().and_then(|v| v.remove("capture")) {
@@ -644,9 +655,14 @@ fn observe_case(app: &App, day: &str, task: i64, actor: &str) -> Result<Value> {
         expected_uid: known_uid(&c, task, &case.target)?,
         ..case
     };
-    let mut result = shared_read(app, &route, &|| case_guard(&c, &case), |w| {
+    drop(c);
+    let mut result = shared_read(app, &route, &|| {
+        let read = crate::connection(&app.db)?;
+        case_guard(&read, &case)
+    }, |w| {
         w.relationship(case.clone())
     })?;
+    let c = crate::connection(&app.db)?;
     record_stop(&c,task,&case.lane,&result,"本单关系观察")?;
     result["scope"] = "visible_relationship_read_only".into();
     result["task"] = task.into();
@@ -655,7 +671,8 @@ fn observe_case(app: &App, day: &str, task: i64, actor: &str) -> Result<Value> {
     result["platform_actions"] = 0.into();
     result["manual_receipt_required"] = true.into();
     if result["status"] == "observed" {
-        if let Some(stop) = case_guard(&c, &case)? {
+        let read = crate::connection(&app.db)?;
+        if let Some(stop) = case_guard(&read, &case)? {
             return Ok(stop);
         }
         let seen = Utc::now().to_rfc3339();

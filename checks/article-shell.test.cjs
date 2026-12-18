@@ -2,11 +2,11 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,loseOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false}={}){
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
-  let now=0,seq=0,imgs=0,title="",cover=false,checks=0;
+  let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[];
   const calls=[],texts=[],tabs=new Map();
   const stops=new Map();
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
@@ -25,6 +25,12 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "scan":return [{result:calls.includes("submit")?{url:post+"1"}:{empty:true}}];
         case "ready":return [{result:notReady?{pending:"button"}:true}];
         case "menu":case "quote":case "paste":case "submit":case "closed":break;
+        case "undo":
+          undoCalls++;
+          // The simulated editor restores the exact prefix after a partial paste.
+          texts.splice(0, texts.length, ...undoSnapshot);
+          if(partialOnce) texts.length=0;
+          return [{result:{ok:true}}];
         case "create":{
           let clicks=0;
           const button={getAttribute:()=>"create",click:()=>clicks++};
@@ -52,7 +58,10 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "pasteHTML":{
           const seg=ctx.YangmaoArticleCore.parseNote(note).segments.find(s=>s.html===arg);
           const blocks=ctx.YangmaoArticleCore.expectedTexts(seg);
-          texts.push(...(truncate?blocks.slice(0,1):blocks).map(text=>({text})));break;
+          const partial=partialOnce&&!partialUsed;
+          if(partial)partialUsed=true;
+          undoSnapshot=texts.slice();
+          texts.push(...(partial||truncate?blocks.slice(0,1):blocks).map(text=>({text})));break;
         }
         case "texts":return [{result:badProbe&&target.tabId===2?[]:texts}];
         case "confirm":tab.url=post;break;
@@ -71,7 +80,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     if(truncate)texts.pop();
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
-  return {result,calls,tabs};
+  return {result,calls,tabs,undoCalls};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
 test("badge 429 is recorded; document and save stops still block",async()=>{
@@ -114,6 +123,13 @@ test("verify only: client and server, close both, no publish",async()=>{
 test("truncated paste stops before next segment and preserves dirty editor",async()=>{
   const {result,calls,tabs}=await replay({truncate:true,verifyOnly:false});
   assert.equal(result.error,"text_paste_incomplete");assert.equal(tabs.size,1);assert.ok(!calls.includes("pasteImage"));
+});
+test("partial paste is undone and retried once",async()=>{
+  const {result,calls,tabs,undoCalls}=await replay({partialOnce:true,verifyOnly:true});
+  assert.equal(result.ok,true,JSON.stringify({result,calls,undoCalls}));
+  assert.equal(calls.filter(c=>c==="pasteHTML").length,3);
+  assert.equal(undoCalls,1);
+  assert.equal(tabs.size,0);
 });
 test("server mismatch never reaches submit",async()=>{
   const {result,calls,tabs}=await replay({badProbe:true,verifyOnly:false});

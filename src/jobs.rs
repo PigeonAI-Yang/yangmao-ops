@@ -188,7 +188,11 @@ pub fn run(args: &[String], db: &Path, site: &Path, reader: &Path, day: &str) ->
     let mut c = super::connection(db)?;
     if args.first().is_some_and(|a| a == "worker") {
         let initial = view(&c, day)?;
-        let result = worker(args, &mut c, day);
+        // The worker may wait on a child collector for minutes.  Its own
+        // short transactions use fresh connections; release this dispatch
+        // connection before entering that wait.
+        drop(c);
+        let result = worker(args, db, day);
         if let (Some(path), Some(attempt)) =
             (initial["evidence"].as_str(), initial["attempt"].as_i64())
         {
@@ -242,7 +246,8 @@ pub fn run(args: &[String], db: &Path, site: &Path, reader: &Path, day: &str) ->
             "previous_monitor_pid":old["pid"],"monitor_pid":pid,"monitor_birth":born,"executor":old["executor"]
         }).to_string()))?;
         tx.commit()?;
-        return monitor(&mut c, day, &old, old["executor"].clone(), None);
+        drop(c);
+        return monitor(db, day, &old, old["executor"].clone(), None);
     }
     if action == "reconcile-fixture" {
         ensure!(
@@ -576,9 +581,10 @@ pub fn run(args: &[String], db: &Path, site: &Path, reader: &Path, day: &str) ->
     }
 }
 
-fn worker(args: &[String], c: &mut Connection, day: &str) -> Result<Value> {
+fn worker(args: &[String], db: &Path, day: &str) -> Result<Value> {
+    let mut c = super::connection(db)?;
     let requested = super::opt(args, "--ticket").context("缺晨班凭据")?;
-    let own = view(c, day)?;
+    let own = view(&c, day)?;
     let attempt = own["attempt"].as_i64().context("未领取晨班")?;
     ensure!(
         requested == format!("{day}:{attempt}") && own["state"] == "starting",
@@ -688,13 +694,17 @@ fn worker(args: &[String], c: &mut Connection, day: &str) -> Result<Value> {
     let executor = json!({"pid":child_id,"birth":child_state["born"],"image":child_state["image"],
         "ignore_result":unknown,"day":day,"attempt":attempt});
     event(
-        c,
+        &c,
         day,
         attempt,
         "collector-started",
         Some(&executor.to_string()),
     )?;
-    monitor(c, day, &own, executor, Some(child))
+    // The child may run a full browser/collection pass.  Do not retain the
+    // single writer-pool connection while waiting for it; monitor reopens a
+    // short-lived connection only when it needs to record the final state.
+    drop(c);
+    monitor(db, day, &own, executor, Some(child))
 }
 
 fn job_path(job: &Value, key: &str) -> Result<PathBuf> {
@@ -705,7 +715,7 @@ fn job_path(job: &Value, key: &str) -> Result<PathBuf> {
 }
 
 fn monitor(
-    c: &mut Connection,
+    db: &Path,
     day: &str,
     job: &Value,
     executor: Value,
@@ -731,19 +741,26 @@ fn monitor(
         thread::sleep(Duration::from_secs(1));
     };
     let state = if round {
-        if matches!(code, Some(0) | None) && morning_round::verify(c, day, attempt, &evidence) {
+        if matches!(code, Some(0) | None) && {
+            let verify_db = super::connection(db)?;
+            morning_round::verify(&verify_db, day, attempt, &evidence)
+        } {
             "partial"
         } else {
             "reconcile"
         }
     } else if x {
-        if matches!(code, Some(0) | None) && morning_x::verify(c, day, attempt, &evidence) {
+        if matches!(code, Some(0) | None) && {
+            let verify_db = super::connection(db)?;
+            morning_x::verify(&verify_db, day, attempt, &evidence)
+        } {
             "partial"
         } else {
             "reconcile"
         }
     } else if public {
-        let binding = morning_public::bound(c, day)?.context("缺同窗原计划")?;
+        let c = super::connection(db)?;
+        let binding = morning_public::bound(&c, day)?.context("缺同窗原计划")?;
         if matches!(code, Some(0) | None) && binding.verify_receipt(day, attempt, &evidence) {
             "partial"
         } else {
@@ -766,13 +783,14 @@ fn monitor(
             _ => "reconcile",
         }
     };
+    let mut c = super::connection(db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n=tx.execute("UPDATE morning_jobs SET state=?3,stopped=?4,exit_code=?5 WHERE day=?1 AND attempt=?2 AND state='running' AND pid=?6",
         params![day,attempt,state,Utc::now().to_rfc3339(),code,std::process::id()])?;
     ensure!(n == 1, "监看者已失去尝试所有权");
     event(&tx, day, attempt, state, evidence.to_str())?;
     tx.commit()?;
-    view(c, day)
+    view(&c, day)
 }
 
 pub fn fixture(args: &[String], day: &str) -> Result<Value> {

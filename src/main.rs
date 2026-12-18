@@ -246,7 +246,13 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
             let req = Request::from_parts(parts.clone(), axum::body::Body::from(body_bytes.clone()));
             let next_clone = next.clone();
             let h = handle.clone();
-            let result = tokio::task::spawn_blocking(move || h.block_on(next_clone.run(req))).await;
+            let result = tokio::task::spawn_blocking(move || {
+                // HTTP 写请求必须和时钟写共享写池。过去这里只拿全局闸门，
+                // 但 connection() 仍走读池，导致时钟写池与多条读池连接在
+                // SQLite 层竞争，生产出现 locked 风暴和读池 checkout 超时。
+                let _http_write_role = crate::pool::enter_http_write_role();
+                h.block_on(next_clone.run(req))
+            }).await;
             // busy 判定需要读响应体：500 + 错误体含 rusqlite busy 哨兵
             // （哨兵在 From<anyhow::Error> for ApiError 转换处写入）。
             match result {
@@ -349,7 +355,12 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     static SCHEMA_DONE: OnceLock<Mutex<std::collections::BTreeSet<std::path::PathBuf>>> = OnceLock::new();
     let schema_done = SCHEMA_DONE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
     let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
-    if schema_done.lock().unwrap().contains(&key) {
+    // Hold the per-database initialization guard through the DDL itself.  The
+    // previous check-then-mark released the mutex before running migrations,
+    // so the first burst of concurrent requests all replayed CREATE/ALTER DDL
+    // and contended for SQLite's write lock at startup.
+    let mut schema_guard = schema_done.lock().unwrap();
+    if schema_guard.contains(&key) {
         return Ok(c);
     }
     c.execute_batch("PRAGMA journal_mode=WAL;
@@ -416,7 +427,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     video_metrics::schema(&c)?;
     video_x::schema(&c)?;
     task_admin::schema(&c)?;
-    schema_done.lock().unwrap().insert(key);
+    schema_guard.insert(key);
     Ok(c)
 }
 
