@@ -343,6 +343,34 @@ function stubCaptureEngine() {
     check("S8.not-union-corner", w && !(w.left === 3416 && w.top === 2456));
   }
 
+  // ---- D1: settle held short-circuits before next; diagnostics report settle_held ----
+  // item 373: a held ledger entry must stop the poll before next/claim and the
+  // short-circuit reason must surface through diagnostics() for telemetry.
+  {
+    const world = makeWorld({ nextAuth: [makeJob("auth-held")], nextShadow: [makeJob("shad-held")] });
+    stubCaptureEngine();
+    const t = loadTransport();
+    const ledger = makeLedger();
+    ledger.settleListBeforeClaim = async () => ({held:[
+      {tab_id:47,window_id:9,key:"47",reason:"list_capture_unrecorded",why:"authority_terminal_unconfirmed"},
+      {tab_id:48,window_id:9,key:"48",reason:"list_window_opening",why:"active_references"},
+    ]});
+    const lane = t.create({ engine: () => "chrome", pairingToken: async () => "tok", stops: new Map(),
+      inspect: world.inspect, waiting: async () => {}, reloading: () => {}, tabLedger: ledger });
+    try { await lane.poll(); } catch(e) { results.push("D1POLLERR "+String(e&&e.stack||e).slice(0,300)); }
+    const diag = lane.diagnostics();
+    check("D1.settle_held_reported", diag.last && diag.last.result === "settle_held", JSON.stringify(diag.last));
+    check("D1.held_details_present", Array.isArray(diag.last?.held_details) && diag.last.held_details.length === 2 &&
+      diag.last.held_details[0].why === "authority_terminal_unconfirmed" &&
+      diag.last.held_details[1].why === "active_references", JSON.stringify(diag.last?.held_details));
+    check("D1.held_count", diag.held === 2, String(diag.held));
+    check("D1.calls_counted", diag.calls === 1, String(diag.calls));
+    check("D1.next_not_called", world.calls.filter(c => c.action === "next").length === 0,
+      JSON.stringify(world.calls.map(c => c.action)));
+    check("D1.no_claim", !world.calls.some(c => c.action === "claim"));
+    check("D1.no_window_created", world.createdWindows.length === 0);
+  }
+
   console.log(results.join("\n"));
   if(process.env.DEBUG_FINISH){for(const c of (globalThis.__allCalls||[])) console.log("CALL",c.url,c.action,JSON.stringify(c.body).slice(0,240));}
   console.log(`total: ${pass} passed, ${fail} failed`);
