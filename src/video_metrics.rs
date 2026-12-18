@@ -1569,13 +1569,11 @@ mod automatic_bili_target {
 
     #[test]
     fn original_receipt_serves_late_and_following_day() -> Result<()> {
-        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("state")
-            .join(format!(
-                "automatic-bili-target-{}-{}",
-                std::process::id(),
-                Utc::now().timestamp_nanos_opt().unwrap()
-            ));
+        let folder = std::env::temp_dir().join(format!(
+            "ym-ops-automatic-bili-target-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
         let receipt = Path::new(DELIVERY_ROOT)
             .join("2026-11-27-daily/delivery/daily-r2")
             .join(DELIVERY_RECEIPT);
@@ -1644,13 +1642,11 @@ mod automatic_bili_target {
 
     #[test]
     fn new_layout_manifest_and_receipt_drive_auto_target() -> Result<()> {
-        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("state")
-            .join(format!(
-                "automatic-bili-target-new-{}-{}",
-                std::process::id(),
-                Utc::now().timestamp_nanos_opt().unwrap()
-            ));
+        let folder = std::env::temp_dir().join(format!(
+            "ym-ops-automatic-bili-target-new-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
         // 新目录形态：<ep>-daily/<ver>/delivery/publish.json 清单 + 同目录发布回执。
         // 回执实发时间 2026-12-15T11:00:00Z = 1797332400000 ms。
         let manifest = r#"{"origin":"yangmao-daily","id":"yangmao-daily-2026-12-15","video":"2026-12-15-yangmao-zh-CN.mp4","platforms":{"bilibili":{"title":"新标题"}}}"#;

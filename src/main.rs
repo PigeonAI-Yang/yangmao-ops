@@ -1814,7 +1814,7 @@ mod finish_entry_tests {
     fn host_headers() -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8774"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://chrome-extension://paired"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:8774"));
         h.insert("x-ym-extension-pairing", HeaderValue::from_static("test-pairing-token"));
         h
     }
@@ -2026,11 +2026,16 @@ mod finish_entry_tests {
     #[tokio::test]
     async fn evening_x_metrics_official_gate_accepts_unique_and_rejects_conflicts() {
         let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let app = test_app();
+        // 专属临时库：共享 test_app 库会残留其他 finish 用例自动武装的待领取
+        // 指标单，next 按 target_at,id 合法先返回那条，无法定向验证本用例的
+        // 唯一 ID 与未知 ID 冻结语义。
+        let mut fixture = (*test_app()).clone();
+        fixture.db = test_app().db.with_file_name("evening-x-metrics.sqlite3");
+        let app = Arc::new(fixture);
         {
             let c = connection(&app.db).unwrap();
             extension_jobs::schema(&c).unwrap();
-            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'fixture-token','2026-12-17T00:00:00Z')", []).unwrap();
+            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'test-pairing-token','2026-12-17T00:00:00Z') ON CONFLICT(id) DO UPDATE SET token=excluded.token,paired_at=excluded.paired_at", []).unwrap();
             task_admin::schema(&c).unwrap();
             c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_post_metrics',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')", []).unwrap();
         }
@@ -2079,9 +2084,16 @@ mod finish_entry_tests {
         {
             let c = connection(&paired.db).unwrap();
             extension_jobs::schema(&c).unwrap();
-            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'fixture-token','2026-12-17T00:00:00Z')", []).unwrap();
+            crate::browser_routing::schema(&c).unwrap();
             task_admin::schema(&c).unwrap();
+            let at = chrono::Utc::now().to_rfc3339();
+            c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'test-pairing-token',?1) ON CONFLICT(id) DO UPDATE SET token=excluded.token,paired_at=excluded.paired_at", [&at]).unwrap();
             c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_post_metrics',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')", []).unwrap();
+            let executable = crate::browser_routing::find_engine("chrome").unwrap().to_string_lossy().into_owned();
+            c.execute("INSERT INTO desktop_browser_preferences(scope,engine,updated_at) VALUES('global','chrome',?1) ON CONFLICT(scope) DO UPDATE SET engine=excluded.engine,updated_at=excluded.updated_at", [&at]).unwrap();
+            c.execute("INSERT INTO desktop_browser_identities(scope,instance_id,profile_id,executable,managed_by,updated_at) VALUES('global','inst-evening-fixture','prof-evening-fixture',?1,'yangmao-ops',?2) ON CONFLICT(scope) DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at", rusqlite::params![executable, &at]).unwrap();
+            c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','inst-evening-fixture','prof-evening-fixture',?1)", [&at]).unwrap();
+            c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count) VALUES('evening-fixture-build',?1,'0.3.150','chrome-extension://evening-fixture','inst-evening-fixture','chrome','prof-evening-fixture',?1,?1,1) ON CONFLICT(build_id,booted_at) DO UPDATE SET instance_uuid=excluded.instance_uuid,engine=excluded.engine,profile_tag=excluded.profile_tag,last_seen_at=excluded.last_seen_at", [&at]).unwrap();
             c.execute(
                 "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,claimed_at,intent_at,lease,receipt)
                  VALUES(380,'2026-12-17',380,'writer',1,'publish','chrome',?,'unknown','2026-12-17T00:00:00Z','2026-12-17T02:00:00Z','2026-12-17T00:00:00Z','2026-12-17T00:00:00Z','lease',?)",
@@ -2115,7 +2127,8 @@ mod finish_entry_tests {
         assert!(missing_lease.is_err());
         let claim = x_post_metrics::apply(
             State(paired.clone()), host_headers(),
-            Json(json!({"action":"claim","id":paired_id,"profile_lookup":true})),
+            Json(json!({"action":"claim","id":paired_id,"profile_lookup":true,
+                "browser":{"engine":"chrome","instance_id":"inst-evening-fixture","profile_id":"prof-evening-fixture"}})),
         ).await.unwrap().0;
         let lease = claim["job"]["lease"].as_str().unwrap().to_owned();
         let mut accepted = captured;

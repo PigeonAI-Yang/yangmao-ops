@@ -284,13 +284,11 @@ mod tests {
     const ACCOUNT: &str = "3747586991197374";
 
     fn fixture(tag: &str) -> PathBuf {
-        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("state")
-            .join(format!(
-                "delivery-lookup-{tag}-{}-{}",
-                std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap()
-            ));
+        let folder = std::env::temp_dir().join(format!(
+            "ym-ops-delivery-lookup-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
         fs::create_dir_all(&folder).unwrap();
         folder
     }
