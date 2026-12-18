@@ -293,6 +293,7 @@ async function finishFollowTab(h,close,reason){
   if(!h)return null;
   const b=h.binding;
   const tabId=b.tab_id;
+  if(reason!=="awaiting_operation"&&!h.blocked)close=true;
   // 结案归还用户前台（站主 12-06 资源铁律配套：不得打断用户正在前台操作的标签）。
   // 仅在结案（close）路径执行；工作标签若已不是活动页（用户自己切走了）不抢回。
   // 顺序:先激活原标签再关工作标签,避免 Chrome 默认激活邻位造成二次跳闪。
@@ -321,11 +322,11 @@ async function finishFollowTab(h,close,reason){
   };
   if(b.managed){
     if(close){
-      const result=await h.ledger.cleanupTemporary(tabId,{expectedLane:h.lane,expectedKey:h.caseKey,
-        confirmedGone:true,retryClose:1}).catch(()=>({closed:false,reason:"close_unconfirmed"}));
+      const result=await h.ledger.finishAuto(tabId,{expectedLane:h.lane,expectedKey:h.caseKey,
+        windowId:b.window_id,urls:[b.profile_url],reason}).catch(()=>({closed:false,reason:"close_unconfirmed"}));
       await chrome.storage.session.remove(h.key).catch(()=>{});
       if(result.closed)stops.delete(tabId);
-      b.cleanup={status:result.closed?"closed":result.released?"released":result.reason||"close_unconfirmed",
+      b.cleanup={status:result.closed?"closed":result.released||result.reason==="ownership_changed"?"released":result.reason||"close_unconfirmed",
         reason,at:new Date().toISOString()};
       return b.cleanup;
     }

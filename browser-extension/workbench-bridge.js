@@ -35,13 +35,18 @@
       }
       list.append(item);
     }
-    for(const rec of (result.receipts||[]).slice(0,12)){
-      if(!["already_absent","closed_and_absent"].includes(rec.result))continue;
-      const item=document.createElement("li");
-      item.textContent=`${rec.at} · 标签 ${rec.tab_id} · ${rec.result==="already_absent"?"盘点时已不在，关闭者未知":rec.actor==="manual"?"人工清理，已确认关闭":"自动收尾，已确认关闭"}`;
-      list.append(item);
+    const history=document.createElement("details"), heading=document.createElement("summary");
+    heading.textContent="最近任务的关页记录";
+    history.append(heading);
+    for(const rec of result.receipts||[]){
+      const item=document.createElement("p");
+      const state=rec.result==="already_absent"?"已不在":rec.result==="closed_and_absent"?"已确认关闭":rec.result;
+      item.textContent=[rec.at,rec.lane,rec.key,"标签 "+rec.tab_id,rec.last_reason,rec.cleanup_reason,rec.close_error,state].filter(Boolean).join(" · ");
+      history.append(item);
     }
-    status.textContent=`台账中有 ${result.rows.length} 条登记。有证据用途、归属未确认或仍在使用的标签会保留。`;
+    list.nextElementSibling?.remove();
+    list.after(history);
+    status.textContent='当前登记 '+result.rows.length+' 条，最近关页记录 '+(result.receipts||[]).length+' 条。';
   }
   refresh.onclick=async event=>{
     if(!event.isTrusted||refresh.disabled)return;

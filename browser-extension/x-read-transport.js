@@ -120,12 +120,15 @@
         };
       } finally {
         if (tabId !== null) stops.delete(tabId);
-        if (win && Number.isSafeInteger(win.id)) {
-          try {
-            const current=await chrome.tabs.get(tabId);
-            if(current.windowId===win.id && !current.pinned && !current.pendingUrl &&
-               (current.url==="about:blank" || current.url===packet.url)) await chrome.tabs.remove(tabId);
-          } catch {}
+        if (win && Number.isSafeInteger(tabId)) {
+          const options={created:true,windowId:win.id,expectedLane:"x-read",expectedKey:job.id,
+            urls:["about:blank",packet.url],reason:finish?.reason||finish?.outcome};
+          if(typeof globalThis.YangmaoTabLedger?.finishAuto==="function")await globalThis.YangmaoTabLedger.finishAuto(tabId,options).catch(()=>{});
+          else {
+            const live=await chrome.tabs.get(tabId).catch(()=>null);
+            if(live&&live.windowId===win.id&&!live.pinned&&!live.incognito&&!live.pendingUrl&&
+               (live.url==="about:blank"||live.url===packet.url))await chrome.tabs.remove(tabId).catch(()=>{});
+          }
         }
       }
       // 交回: 窗口已关, finish 失败也要如实上报失败本身。

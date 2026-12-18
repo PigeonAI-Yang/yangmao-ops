@@ -75,7 +75,7 @@
     await check();
     const win=await YangmaoDesktopIdentity.workWindow();
     const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[]};
-    let dirty=false,main;
+    let main,dirty=false;
     async function open(url){
       const tab=await chrome.tabs.create({windowId:win.id,url,active:true});
       owned.set(tab.id,url);
@@ -102,16 +102,16 @@
       return t;
     }
     async function close(id){
-      if(!owned.has(id))return;
-      let closed=false;
-      try{
-        const t=await chrome.tabs.get(id);
-        if(t.windowId===win.id&&!t.incognito&&!t.pinned&&!t.pendingUrl&&t.url===owned.get(id)&&!(id===main&&dirty)){
-          await chrome.tabs.remove(id);
-          closed=!(await chrome.tabs.get(id).catch(()=>null));
-        }
-      }catch{}
-      outcome.cleanup.push({id,closed});
+      if(!owned.has(id)||(id===main&&dirty))return;
+      const urls=[owned.get(id)];
+      if(quote)urls.push(quote.postUrl,"https://x.com/compose/post");
+      const ledger=globalThis.YangmaoTabLedger;
+      const options={created:true,windowId:win.id,urls,
+        expectedLane:quote?"x-quote":"x-article",expectedKey:outcome.draftUrl?.split("/").pop()||quote?.postUrl?.split("/").pop()||id,
+        reason:[outcome.stage,outcome.error].filter(Boolean).join(":")};
+      const result=typeof ledger?.finishAuto==="function"?await ledger.finishAuto(id,options).catch(()=>null):
+        await chrome.tabs.remove(id).then(()=>({closed:true}),()=>null);
+      outcome.cleanup.push({id,closed:result?.closed===true});
       owned.delete(id);
       stops.delete(id);
     }
@@ -238,10 +238,10 @@
       await check();
       if(!(await inspect(main)).active)throw Error("editor_no_longer_active");
       await verifyEditor();
-      dirty=false;
-      if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
+      if(packet.verifyOnly){dirty=false;return Object.assign(outcome,{ok:true,stage:"verified"});}
       outcome.stage="publish";
       await act("publish");
+      dirty=false;
       await until(()=>act("dialog"),12000,"publish_dialog_missing");
       await verifyEditor();
       await check("confirm");

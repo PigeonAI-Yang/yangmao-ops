@@ -1147,7 +1147,7 @@ async function main(){
 
     // Drive the real try-to-finally scope of execute. The harness supplies
     // only external dependencies after job/account/prepared state exist.
-    const resultDecl="let confirmedCloseResult=null;let settledReadback={doc:\"doc-330\",booked:{id:330,recorded:true,state:\"confirmed\"}};";
+    const resultDecl="let confirmedCloseResult=null,taskUrls=[],taskReason=null,otherDraft=false;let settledReadback={doc:\"doc-330\",booked:{id:330,recorded:true,state:\"confirmed\"}};";
     const bodyStart=executeSrc.indexOf("    const settledReadback=await settlePublishedReadback({");
     const bodyEnd=executeSrc.indexOf("  }catch(error){",bodyStart);
     const finallyStart=executeSrc.indexOf("  }finally{",bodyEnd);
@@ -1182,7 +1182,7 @@ async function main(){
       const unregistered=ledgerCalls.some(c=>c[0]==="unregister"&&c[1]===55);
       check("A confirmed finally close="+(closeOk?"success":"failure")+" mine="+mine+" has no scope error and truthful ledger",
         !err&&out&&out.id===330&&released===1&&
-        (closeOk?(unregistered&&!retained):(!unregistered&&retained===mine)),
+        (closeOk?(!retained && released===1):(!unregistered&&retained===mine)),
         JSON.stringify({closeOk,err,out,ledgerCalls}));
     }
   }
@@ -1241,7 +1241,7 @@ async function main(){
     after_no_new_status_endpoint:!/intent_status/.test(afterSource),
     after_no_broad_terminal_refusal:!afterSource.includes("durableTerminal:durableTerminal||terminalRefusal"),
     before_no_pending_capture_recovery:!beforeSource.includes("pendingCaptureRecovery"),
-    after_pending_capture_recovery:xListSource.includes("pendingCaptureRecovery"),
+    after_finish_auto_close:xListSource.includes("finishAuto(tabId") && !xListSource.includes("pendingCaptureRecovery"),
     after_pending_reason_is_evidence_only:!xListSource.includes("list_${outcome}_unrecorded_pending_recovery"),
   };
   check("source-level before/after fixes are distinct",Object.values(sourceChecks).every(Boolean),JSON.stringify(sourceChecks));
