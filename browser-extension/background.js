@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261218-r69";
+const BUILD_ID = "managed-20261218-r70";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -2262,6 +2262,7 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
     const [entry]=await runInjection(
       chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
         func:editorState,args:[url]}),"read_text");
+    if(entry?.documentId===documentId&&entry.result==="has_draft")scope.otherDraft=true;
     return entry?.documentId===documentId&&entry.result==="clean";
   };
   const retryMine=async()=>{
@@ -2824,7 +2825,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     return entries.slice(-4).map(e=>({reason:e.reason,http_status:e.http_status,endpoint:e.endpoint??null,network:e.network}));
   };
   let outcomeState=null, composeOpening=null, composeDocument=null, composeNavigation=null, composerInput=null, possibleDraftEdit=false;
-  let confirmedCloseResult=null;
+  let confirmedCloseResult=null,taskUrls=[],taskReason=null,otherDraft=false;
   // durableTerminal:本单终态回执被服务端真实记账(recorded===true)。
   // 收尾是否回收 unknown 留尸标签的唯一事实依据——落库成功的证据在
   // 数据库里,标签不再是孤本(12-13 留尸废除,CTO 评审裁)。
@@ -2890,6 +2891,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       trackedEntry.finishUsed=true;
     }
     outcomeState=state;
+    taskReason=receipt?.reason;
     const narrow=narrowEvidence();
     const booking=(async()=>{
       let mutationEvidenceField=null;
@@ -3003,6 +3005,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // Reserve an empty tab first so the initial response can be observed.
         if(windowId===null)throw Error("managed_window_unavailable");
         tab=await chrome.tabs.create({windowId,url:"about:blank",active:!daily});
+        taskUrls=["about:blank",expected.startURL,expected.origin+expected.composePath,message.permalink];
       }
       if(tabLedger){
         // 归属从第一刻就是精确的:新开标签登记 about:blank,之后每一步
@@ -3761,9 +3764,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     // reuse keeps the operator-visible draft open; confirmed owned tabs close
     // only after the real finish receipt is recorded.
     if(!daily&&!reuse&&booked?.id===job.id&&booked.recorded===true&&booked.state==="confirmed"){
-      confirmedCloseResult=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,{tab});
-      if(confirmedCloseResult&&tabLedger)
-        await tabLedger.unregister(tab.id,{expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+      const scope={tab};
+      confirmedCloseResult=await closeFinishedWorkTab(tab.id,windowId,publicDocument,known,scope);
+      otherDraft=scope.otherDraft===true;
+
     }
     return booked;
   }catch(error){
@@ -3792,18 +3796,14 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(capture){try{await capture.detach();}catch{}capture=null;}
     if(tab){
       stops.delete(tab.id);
-      // 标签归属收尾:成功结案的已在上面按已验证原件关闭;其余结局——
-      // 未提交、未知、停点、中断——保留原标签供核对,理由落台账,可由
-      // 工作台台账审计逐条处置。归属核验不过(用户已导航走)的登记
-      // 自动解除,那是用户的页面,不是我们留下的。
       if(tabLedger){
-        // 收尾三分:已确认的按已验证原件事先关闭;有实际后续用途的保留——
-        // 落了提交意图的(对账凭证,含 access_stop 有意图落 unknown)和
-        // 预填续用(continuation);其余一概关闭:无意图的未提交、有意图
-        // 前的停点与中断都没有继续办理或取证用途,留下只会重新堆积。
-        // 归属地址只来自业务导航的逐步登记,绝不拿标签当前任意位置
-        // 当证据——操作者中途导航走的页面核验不过,自动解除登记交还。
-        if(daily){
+        if(taskUrls.length&&outcomeState!=="prepared"&&!otherDraft){
+          if(daily)await dailyFinish?.catch(()=>{});
+          await tabLedger.release(tab.id).catch(()=>{});
+          await tabLedger.finishAuto(tab.id,{expectedLane:"short",expectedKey:String(job.id),
+            created:true,windowId:tab.windowId,urls:publicDocument&&known?[known]:[...taskUrls,known].filter(Boolean),
+            reason:[daily?"daily":"short",outcomeState||"interrupted",taskReason].filter(Boolean).join(":")}).catch(()=>{});
+        }else if(daily){
           await dailyFinish?.catch(()=>{});
           const owner={expectedLane:"short",expectedKey:String(job.id),confirmedGone:true};
           if(publicDocument){
@@ -3815,7 +3815,9 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           await tabLedger.release(tab.id).catch(()=>{});
           if(cleanup)await tabLedger.closeTerminal(tab.id,cleanup,"automatic").catch(()=>{});
           else if(dailyOwnTab&&outcomeState==="access_stop")
-            await tabLedger.retain(tab.id,"daily_readback_access_evidence","evidence",owner).catch(()=>{});
+            await tabLedger.finishAuto(tab.id,{...owner,created:true,windowId:tab.windowId,
+              urls:[known,dailyProfileDocument&&"https://x.com/ymtuanlive"].filter(Boolean),
+              reason:"daily:access_stop"}).catch(()=>{});
         }else if(outcomeState!=="confirmed"){
           // 收尾走模块级 closeoutShortTab(12-13 三次评审配套提取)——
           // 原内联实现在这里读 try 内 const 声明的 expected,finally
@@ -3827,9 +3829,15 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         }else{
           await tabLedger.release(tab.id).catch(()=>{});
           if(confirmedCloseResult===false){
-            const owner=await tabLedger.verifyMine(tab.id).catch(()=>null);
-            if(owner?.mine===true)await tabLedger.retain(tab.id,"short_confirmed_close_unconfirmed","evidence",
-              {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+            if(typeof tabLedger.finishAuto==="function"){
+              await tabLedger.finishAuto(tab.id,{expectedLane:"short",expectedKey:String(job.id),
+                created:true,windowId:tab.windowId,urls:[known].filter(Boolean),
+                reason:"short:confirmed_close_retry"}).catch(()=>{});
+            }else{
+              const owner=await tabLedger.verifyMine(tab.id).catch(()=>null);
+              if(owner?.mine===true)await tabLedger.retain(tab.id,"short_confirmed_close_unconfirmed","evidence",
+                {expectedLane:"short",expectedKey:String(job.id)}).catch(()=>{});
+            }
           }
         }
       }

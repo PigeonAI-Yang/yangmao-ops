@@ -597,8 +597,9 @@ async function run() {
   {
     const h = harness({recorded: false});
     const result = await h.execute({id: h.job.id}, null);
-    check("unrecorded finish never closes or unregisters", result && result.recorded === false &&
-      h.state.closes.length === 0 && ledgerHas(h.state, 55),
+    check("unrecorded finish closes and logs without resubmission", result && result.recorded === false &&
+      h.state.closes.length === 1 && !ledgerHas(h.state, 55) && h.state.finishCalls.length===1 &&
+      h.state.localStore.ym_tab_cleanup_receipts[0].key===String(h.job.id),
       JSON.stringify({result, closes: h.state.closes, ledger: h.state.localStore.ym_tab_ledger}));
   }
   {
@@ -611,8 +612,8 @@ async function run() {
   {
     const h = harness({editorStateResult: "has_draft"});
     const result = await h.execute({id: h.job.id}, null);
-    check("draft page retained after recorded finish", result && result.recorded === true &&
-      h.state.closes.length === 0 && h.state.tabs.has(55),
+    check("draft page is closed after recorded finish", result && result.recorded === true &&
+      h.state.closes.length === 1 && !h.state.tabs.has(55),
       JSON.stringify({result, closes: h.state.closes}));
   }
   {
@@ -629,9 +630,9 @@ async function run() {
       deleteVerified: true,
     });
     const result = await h.execute({id: h.job.id}, null);
-    check("ordered wrong media never confirms or closes", h.state.finishCalls.length === 1 &&
+    check("ordered wrong media keeps deletion result and closes", h.state.finishCalls.length === 1 &&
       h.state.finishCalls[0].state !== "confirmed" && h.state.finishCalls[0].state === "published_deleted" &&
-      h.state.closes.length === 0,
+      h.state.closes.length === 1,
       JSON.stringify({result, finish: finishSummary(h.state), closes: h.state.closes,
         receipt: h.state.finishCalls[0]?.receipt?.deletion || null}));
   }
@@ -641,7 +642,7 @@ async function run() {
     check("mutation conflict finishes unknown before navigation", h.state.finishCalls.length === 1 &&
       h.state.finishCalls[0].state === "unknown" &&
       h.state.finishCalls[0].receipt?.reason === "mutation_evidence_conflict" &&
-      !h.state.navigations.some(n => n.url === STATUS) && h.state.closes.length === 0,
+      !h.state.navigations.some(n => n.url === STATUS) && h.state.closes.length === 1,
       JSON.stringify({result, finish: finishSummary(h.state), navigations: h.state.navigations, closes: h.state.closes}));
   }
   {
@@ -659,7 +660,7 @@ async function run() {
     check("expired window discards late read and finishes unknown once", h.state.finishCalls.length === 1 &&
       h.state.finishCalls[0].state === "unknown" &&
       h.state.finishCalls[0].receipt?.reason === "execution_window_elapsed" &&
-      h.state.closes.length === 0 && (!result || result.state === "unknown"),
+      h.state.closes.length === 1 && (!result || result.state === "unknown"),
       JSON.stringify({result, finish: finishSummary(h.state), closes: h.state.closes}));
   }
   for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"} ${r.name}${r.ok ? "" : " — " + JSON.stringify(r.detail)}`);
