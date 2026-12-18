@@ -204,6 +204,13 @@ function xEngine(cmd, arg) {
       return { ok: true };
     }
 
+    case 'ensureTail': {
+      // 图片等原子块可能顶在末尾，光标无处安放、粘贴事件被丢弃；
+      // 末尾不是空文本块时垫一个（已是空 unstyled 则无操作）。
+      appendEmpty();
+      return { ok: true };
+    }
+
     case 'texts': {
       const p = draft();
       return p.editorState.getCurrentContent().getBlocksAsArray().map(b => ({ key: b.getKey(), type: b.getType(), text: b.getText() }));

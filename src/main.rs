@@ -136,6 +136,19 @@ impl App {
     }
 }
 
+// 写泳道判定（2026-12-19 长文发布链修复）：POST /api/article-shell 是唯一
+// 「POST 但零 DB 写」的端点——SLOT/packet 在进程内、proof/intent 是文件、
+// snapshot/intent/pairing 全是 SELECT。让它走写泳道只会排在 max=1 写连接
+// 后面，20s 请求死亡线先到就 500，而 spawn_blocking 孤儿仍会把 run 放进
+// SLOT：CLI 报 transport 失败、扩展照常 next 领取发布（task 3541/3542
+// 实证）。按读请求对待：读池连接 + 无请求级死亡线，与 GET 同等待遇。
+fn write_lane(method: axum::http::Method, path: &str) -> bool {
+    if matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        return false;
+    }
+    !(matches!(method, axum::http::Method::POST) && path == "/api/article-shell")
+}
+
 // 8774 周期性全局冻结的根因修复（站长 2026-12-06 定性必修）：
 // rusqlite 是同步 API，过去直接在 axum handler（tokio worker 线程）里执行。
 // 写事务全部是 BEGIN IMMEDIATE，拿不到写锁的写者在 worker 上同步停等最长
@@ -151,7 +164,7 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     let watchdog_db = app.db.clone();
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let is_write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    let is_write = write_lane(method.clone(), &path);
     // 不再在整个 HTTP 请求外层持有全局闸门。写请求在 blocking 线程内
     // 标记 HTTP_WRITE_ROLE，数据库连接因此直接取单写池（max=1），由
     // SQLite/写池完成真正的短事务串行化；读池不会被等待中的写请求抽干。
@@ -2132,5 +2145,22 @@ mod finish_entry_tests {
         assert!(repeated.is_err(), "同一租约已被交回，不得再次领用");
         let after: i64 = c.query_row("SELECT COUNT(*) FROM x_post_metrics_jobs",[],|r|r.get(0)).unwrap();
         assert_eq!(after, 1, "重复回执不得新增任何单据或样本");
+    }
+}
+
+#[cfg(test)]
+mod write_lane_tests {
+    use super::*;
+    use axum::http::Method;
+
+    // POST /api/article-shell 零 DB 写，必须走读泳道；其余写方法保持写泳道。
+    #[test]
+    fn article_shell_post_takes_read_lane() {
+        assert!(!write_lane(Method::POST, "/api/article-shell"));
+        assert!(!write_lane(Method::GET, "/api/article-shell"));
+        assert!(write_lane(Method::POST, "/api/article-transport"));
+        assert!(write_lane(Method::POST, "/api/article-shell/extra"));
+        assert!(write_lane(Method::PUT, "/api/days/2026-12-19/topics/x"));
+        assert!(write_lane(Method::DELETE, "/api/article-shell"));
     }
 }

@@ -2,11 +2,11 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false}={}){
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
-  let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[];
+  let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0;
   const calls=[],texts=[],tabs=new Map();
   const stops=new Map();
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
@@ -31,6 +31,12 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           texts.splice(0, texts.length, ...undoSnapshot);
           if(partialOnce) texts.length=0;
           return [{result:{ok:true}}];
+        case "ensureTail":{
+          // 与 engine appendEmpty 同义：末块已是空文本块则无操作
+          const last=texts[texts.length-1];
+          if(!last||last.text)texts.push({text:"",type:"unstyled"});
+          return [{result:{ok:true}}];
+        }
         case "create":{
           let clicks=0;
           const button={getAttribute:()=>"create",click:()=>clicks++};
@@ -60,10 +66,15 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           const blocks=ctx.YangmaoArticleCore.expectedTexts(seg);
           const partial=partialOnce&&!partialUsed;
           if(partial)partialUsed=true;
+          // dropAt/dropAlways 模拟粘贴零插入：不写块也不更新 undo 快照，
+          // 等价于真实编辑器没产生新 undo 级，undo 会吃掉上一层真实编辑。
+          const drop=dropAlways||(++pasteCount===dropAt);
+          if(drop)break;
           undoSnapshot=texts.slice();
           texts.push(...(partial||truncate?blocks.slice(0,1):blocks).map(text=>({text})));break;
         }
-        case "texts":return [{result:badProbe&&target.tabId===2?[]:texts}];
+        // 真实 engine 每次返回新数组；这里必须复制，否则粘贴前后签名永远相等
+        case "texts":return [{result:(badProbe&&target.tabId===2?[]:texts).slice()}];
         case "confirm":tab.url=post;break;
         case "cover":return [{result:{confirmed:true}}];
         case "dialog":case "publish":case "cleanup":break;
@@ -120,9 +131,10 @@ test("verify only: client and server, close both, no publish",async()=>{
   assert.equal(result.stage,"verified",JSON.stringify(result));assert.equal(result.verify.actual,3);
   assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
 });
-test("truncated paste stops before next segment and preserves dirty editor",async()=>{
+test("truncated paste stops before next segment and closes the tab",async()=>{
   const {result,calls,tabs}=await replay({truncate:true,verifyOnly:false});
-  assert.equal(result.error,"text_paste_incomplete");assert.equal(tabs.size,1);assert.ok(!calls.includes("pasteImage"));
+  assert.equal(result.error,"text_paste_incomplete");assert.equal(tabs.size,0);assert.ok(!calls.includes("pasteImage"));
+  assert.equal(result.pasteDebug.attempts,3);
 });
 test("partial paste is undone and retried once",async()=>{
   const {result,calls,tabs,undoCalls}=await replay({partialOnce:true,verifyOnly:true});
@@ -131,9 +143,31 @@ test("partial paste is undone and retried once",async()=>{
   assert.equal(undoCalls,1);
   assert.equal(tabs.size,0);
 });
+test("zero-insert paste on third html segment retries without undo",async()=>{
+  // 三个 html 段（段内多文本块）夹两张图；第 3 段首次粘贴零插入。
+  const note="# T\n\none\n\ntwo\n\n![[a.png]]\n\nthree\n\nfour\n\nfive\n\n![[b.png]]\n\nsix\n\nseven\n\neight";
+  const {result,calls,tabs,undoCalls}=await replay({note,dropAt:3,verifyOnly:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"verified");
+  assert.equal(result.verify.actual,8);
+  // 零插入不产生 undo 级：签名比对跳过撤销，直接重试成功
+  assert.equal(undoCalls,0);
+  assert.equal(calls.filter(c=>c==="pasteHTML").length,4);
+  assert.equal(calls.filter(c=>c==="ensureTail").length,4);
+  assert.equal(tabs.size,0);
+});
+test("persistent zero-insert rejects without eating content or leaving tabs",async()=>{
+  const {result,tabs,undoCalls}=await replay({dropAlways:true,verifyOnly:true});
+  assert.equal(result.error,"text_paste_incomplete");
+  assert.equal(undoCalls,0);
+  assert.equal(tabs.size,0);
+  assert.equal(result.pasteDebug.segment,1);
+  assert.equal(result.pasteDebug.attempts,3);
+  assert.equal(result.pasteDebug.zeroInsert,3);
+});
 test("server mismatch never reaches submit",async()=>{
   const {result,calls,tabs}=await replay({badProbe:true,verifyOnly:false});
-  assert.equal(result.error,"server_mismatch");assert.ok(!calls.includes("publish"));assert.equal(tabs.size,1);
+  assert.equal(result.error,"server_mismatch");assert.ok(!calls.includes("publish"));assert.equal(tabs.size,0);
 });
 test("browser changed",async()=>assert.equal((await replay({drift:true})).result.error,"drift"));
 test("simulated publication confirms once after two reads",async()=>{
@@ -153,20 +187,41 @@ if(process.env.ARTICLE_REPLAY_NOTE)test("3539 real note, simulated Chrome",async
   assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
 });
 test("local timeout: query only the existing result; never resubmit",async()=>{
-  const {waitForReceipt}=await import("../tools/x-article-publish/managed-shell.mjs");
+  const {waitForReceipt,driveShell,submitCauseOf}=await import("../tools/x-article-publish/managed-shell.mjs");
   const calls=[],pause=async()=>{};
   const timeout=()=>{throw new DOMException("timeout","TimeoutError")};
   const result=await waitForReceipt(async action=>{
     calls.push(action);
     if(calls.length===1)timeout();
     return calls.length===2?{pending:true}:{outcome:{ok:true}};
-  },pause,true);
+  },pause,"timeout");
   assert.deepEqual(calls,["result","result","result"]);
-  assert.deepEqual(result,{ok:true,transport:{submitTimedOut:true,resultTimeouts:1}});
+  assert.deepEqual(result,{ok:true,transport:{submitCause:"timeout",resultTimeouts:1}});
   await assert.rejects(waitForReceipt(timeout,pause),/result_timeout_outcome_unknown/);
   let denied=0;
   await assert.rejects(waitForReceipt(async()=>{denied++;throw Error("403")},pause),/403/);
   assert.equal(denied,1);
+
+  // submit 应答丢失（500/超时/断网）不等于未提交：只轮询 result，绝不重发。
+  const http=n=>{const e=Error("local_submit_article_shell_submit_"+n+"_1ms");e.httpStatus=n;return e;};
+  const lost=[];
+  const r=await driveShell(async action=>{lost.push(action);return lost.length===1?{pending:true}:{outcome:{ok:true}};},
+    {},pause,null,http(500));
+  assert.deepEqual(lost,["result","result"]);
+  assert.equal(r.transport.submitCause,500);
+  const r2=await driveShell(async()=>({outcome:{ok:true}}),{},pause,null,new DOMException("t","TimeoutError"));
+  assert.equal(r2.transport.submitCause,"timeout");
+  // 4xx 是服务端明确拒绝：直接失败，不发起任何轮询
+  const refused=[];
+  await assert.rejects(driveShell(async action=>{refused.push(action);},{},pause,{queued:true},http(409)),/409/);
+  assert.deepEqual(refused,[]);
+  // 200 但未入队同样是确定性失败
+  await assert.rejects(driveShell(async()=>({queued:false}),{},pause,{queued:false},null),/article_not_queued/);
+  // 应答性质分类
+  assert.equal(submitCauseOf(http(503)),503);
+  assert.equal(submitCauseOf(http(409)),null);
+  assert.equal(submitCauseOf(new DOMException("t","TimeoutError")),"timeout");
+  assert.equal(submitCauseOf(Error("fetch failed")),"unconfirmed");
 });
 test("scheduled relationship pages wait for the editor even across alarm ticks",async()=>{
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/background.js"),"utf8");
