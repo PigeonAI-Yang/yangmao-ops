@@ -838,6 +838,19 @@ mod tests {
             s = step(&mut db, &s, "deliver", role, "");
             s = step(&mut db, &s, "receive", role, "");
         }
+        for (role,part) in [(DESIGN,"封面"),(EDIT,"X版")] {
+            let old_seq = s["seq"].clone();
+            let corrected = json!({"actor":role,"action":"correct_output","role":role,"part":part,
+                "task_id":s["tasks"][role]["id"],"session":"A","expected_seq":old_seq,
+                "request_key":format!("redo-{part}"),"evidence":"replaced after review",
+                "file":{"path":"new-file","sha256":"d".repeat(64)}});
+            s = transact(&mut db,DAY,corrected).unwrap();
+            assert_eq!(s["outputs"][part]["file"]["sha256"],"d".repeat(64));
+            assert_eq!(s["tasks"][role]["state"],"received");
+            let prior: String = db.query_row("SELECT snapshot FROM daily_production_events WHERE day=?1 AND seq=?2",
+                params![DAY,old_seq.as_i64().unwrap()],|r|r.get(0)).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&prior).unwrap()["outputs"][part]["file"]["sha256"],"c".repeat(64));
+        }
         let archive=json!({"actor":EDIT,"action":"platform","platform":"X","state":"已交付","owner":EDIT,"role":EDIT,"task_id":s["tasks"][EDIT]["id"],"session":"A","evidence":"G:/Yangmao-Media/video/2026-12-16-daily/daily-v2/delivery","request_key":"archive","expected_seq":s["seq"]});
         s=transact(&mut db,DAY,archive).unwrap();
         assert_eq!(s["platforms"]["X"]["archived"],true);

@@ -44,7 +44,13 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
           PRIMARY KEY(task_id,session));
         CREATE INDEX IF NOT EXISTS writing_handoffs_day ON writing_handoffs(day,state);
         CREATE INDEX IF NOT EXISTS writing_handoff_events_handoff ON writing_handoff_events(handoff_id,seq);
-        CREATE INDEX IF NOT EXISTS writing_handoff_chains_day ON writing_handoff_chains(day,state);",
+        CREATE INDEX IF NOT EXISTS writing_handoff_chains_day ON writing_handoff_chains(day,state);
+        UPDATE role_work SET recipient='CEO'
+          WHERE id IN (SELECT task_id FROM writing_handoff_chain_steps
+                       WHERE action='ceo_register' AND recipient='CEO')
+            AND kind='short' AND assignee='CEO' AND recipient='发布'
+            AND request_key LIKE 'writing:%:ceo-register'
+            AND state IN ('assigned','claimed','delivered');",
     )?;
     Ok(())
 }
@@ -1386,6 +1392,11 @@ mod tests {
         proof(&mut c,&id,1,vec![]).unwrap();
         save(&mut c,2,"试点标题 r2","试点正文 r2");
         sign(&mut c,&id,1,2,"wording").unwrap();
+        let reg = task_id(&c,&id,"ceo_register");
+        role_act(&mut c,reg,"claim","CEO",2);
+        role_act(&mut c,reg,"deliver","CEO",2);
+        c.execute("UPDATE role_work SET recipient='发布' WHERE id=?1",[reg]).unwrap();
+        schema(&c).unwrap();
         let registered=register(&mut c,&id,2).unwrap();
         assert_eq!(registered["handoff"]["state"],"registered");
         assert_eq!(registered["chain"]["state"],"formal_handoff");
