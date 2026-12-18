@@ -561,6 +561,19 @@ async function main(){
     return {clock:c,world:w,server:s,sandbox:makeSandbox(w,c,s)};
   };
 
+  for(const confirmed of [false,true]){
+    const {world:w,sandbox:b}=isolated();
+    const url="https://x.com/i/lists/12345";
+    w.windows.set(46,{id:46});
+    w.tabs.set(46,{id:46,windowId:46,url,status:"complete",incognito:false,pinned:false});
+    w.local.ym_tab_ledger={"46":{lane:"x-list",key:"46",window_id:46,url,document_id:"listdoc",
+      retention:"evidence",reason:"list_capture_unrecorded",list:{family:"shadow",issued:true,
+        target:url,claimId:"46",claimLease:"a".repeat(32),cleanup:"hold"}}};
+    const result=await b.YangmaoTabLedger.settleListBeforeClaim({token:"paired",call:async(t,v)=>
+      ({confirmed:confirmed&&v.id===46&&v.action==="reader_terminal"&&v.lease==="a".repeat(32)})});
+    check("unrecorded list terminal="+confirmed,w.tabs.has(46)!==confirmed&&result.held.length===(confirmed?0:1),JSON.stringify(result));
+  }
+
   for(let round=0;round<100;round++){
     await Promise.all([
       sandbox.pollScheduledFollow(),
