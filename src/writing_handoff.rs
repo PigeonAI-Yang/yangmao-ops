@@ -1028,7 +1028,7 @@ fn sign_off(
         c, &key.day, &format!("writing:{handoff_id}:ceo-register"), "short",
         &format!("{} · CEO 登记签收", key.fact),
         &format!("登记签发 rev{final_revision} 的审核依据、目标平台与交付包"),
-        &key.fact, "哈基米", "CEO", "发布", "assigned",
+        &key.fact, "哈基米", "CEO", "CEO", "assigned",
         Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
         Some(handoff_id), None,
     )?;
@@ -1360,7 +1360,7 @@ mod tests {
         if state == "assigned" { role_act(c,t,"claim","CEO",rev); }
         let state: String=c.query_row("SELECT state FROM role_work WHERE id=?1",[t],|r|r.get(0)).unwrap();
         if state == "claimed" { role_act(c,t,"deliver","CEO",rev); }
-        role_act_receive(c,t,"发布",1);
+        role_act_receive(c,t,"CEO",1);
         apply_local(c,&key(),Action::CeoRegister{actor:"CEO".into(),handoff_id:id.into(),expected_revision:rev,target_platform:"X".into(),existing_authorization:"沿用当日排期授权".into(),receipt_ref:"CEO-RECEIPT-01".into(),receive_package_owner:"CEO".into()})
     }
 
