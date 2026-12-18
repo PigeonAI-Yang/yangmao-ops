@@ -668,7 +668,7 @@ pub(crate) fn enqueue_publish(tx:&Connection,day:&str,task:i64,actor:&str,p:&Val
     match existing{
         None=>{
             tx.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,instance_id,profile_id,config_version,package,state,granted_at,deadline,due_at)
-              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11,?12)",
+              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?12,?13)",
               params![day,task,actor,p["revision"].as_i64(),purpose,engine,instance_id,profile_id,config_version,p.to_string(),at,until.to_rfc3339(),due.to_rfc3339()]).map_err(db)?;
             Ok(json!({"job_id":tx.last_insert_rowid(),"rescheduled":false}))
         },
@@ -1752,6 +1752,19 @@ mod tests {
             "publish", chrono::DateTime::parse_from_rfc3339("2026-12-14T08:00:00+00:00").unwrap().with_timezone(&chrono::Utc),
             chrono::DateTime::parse_from_rfc3339("2026-12-14T09:00:00+00:00").unwrap().with_timezone(&chrono::Utc),
             "2026-12-14T07:00:00+00:00")
+    }
+
+    #[test]
+    fn first_schedule_stores_package_and_times() {
+        let db = stop_db();
+        let out = reenqueue(&db).map_err(|e| e.0).unwrap();
+        assert_eq!(out["rescheduled"], false);
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM browser_extension_jobs WHERE task=4874 AND state='queued'
+             AND json_extract(package,'$.revision')=3 AND granted_at='2026-12-14T07:00:00+00:00'
+             AND deadline='2026-12-14T09:00:00+00:00' AND due_at='2026-12-14T08:00:00+00:00'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
