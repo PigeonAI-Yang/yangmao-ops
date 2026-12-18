@@ -442,7 +442,20 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
         }
         _ => {
             ensure!(seq > 1, "尚未建立日报协作");
-            if action == "platform" {
+            if action == "correct_output" {
+                let role = text(&v, "role")?;
+                let part = text(&v, "part")?;
+                ensure!([EDIT, DESIGN].contains(&role) && OUTPUTS.contains(&part) && owner(part) == role,
+                    "更正岗位或产物不符");
+                ensure!(v["task_id"] == s["tasks"][role]["id"], "任务已换版");
+                ensure!(actor == role, "仅原产物岗位可更正");
+                let session = text(&v, "session")?;
+                ensure!(s["tasks"][role]["session"] == session, "请由原领取会话继续");
+                ensure!(!s["outputs"][part].is_null(), "原产物尚未登记");
+                file(&v["file"])?;
+                let ev = evidence(&v, "evidence")?;
+                s["outputs"][part] = json!({"file":v["file"].clone(),"revision":s["package"]["revision"],"at":at,"evidence":ev,"corrected":true});
+            } else if action == "platform" {
                 let platform = text(&v, "platform")?;
                 ensure!(PLATFORMS.contains(&platform), "平台不符");
                 let state = text(&v, "state")?;
