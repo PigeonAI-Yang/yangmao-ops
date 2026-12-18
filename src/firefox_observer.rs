@@ -1310,8 +1310,10 @@ impl Session {
         policy: &crate::growth_policy::GrowthPolicy,
         plan: &crate::growth_observation::BatchRead,
     ) -> Result<Value> {
-        let db = crate::connection(db_path)?;
-        let check = || plan.guard(&db);
+        let check = || {
+            let db = crate::connection(db_path)?;
+            plan.guard(&db)
+        };
         if let Some(stop) = check()? {
             return Ok(stop);
         }
@@ -1323,7 +1325,10 @@ impl Session {
             .to_owned();
         let key = "relationship-x-follow";
         let (reused, current) = self.relationship_tab(key, &org, &format!("{org}/home"))?;
-        let mut result = self.growth_observation(policy, &check, &current, plan)?;
+        let mut result = match self.growth_observation(policy, &check, &current, plan) {
+            Ok(value) => value,
+            Err(error) => json!({"status":"observer_error","reason":error.to_string()}),
+        };
         // The existing reader verifies the actual route on every page. A
         // stop or route mismatch does not grant ownership of an unknown page.
         if !matches!(
@@ -1344,6 +1349,20 @@ impl Session {
                 self.metric_tabs.get_mut(key).unwrap().1 = seen;
             }
         }
+        if let Some((context, expected)) = self.metric_tabs.get(key).cloned() {
+            let close = (|| -> Result<Value> {
+                let url = self.checked_tab()?;
+                ensure!(url == expected, "增长标签在收尾前被换页，未关闭");
+                self.release_metric_tab(key, &self.hwnd.to_string(), &context, &org, &url, true)
+            })();
+            match close {
+                Ok(_) => result["tab_disposition"] = "closed".into(),
+                Err(error) => {
+                    result["tab_disposition"] = "close_unconfirmed".into();
+                    result["tab_close_error"] = error.to_string().into();
+                }
+            }
+        }
         result["managed_tab"] = json!({"lane":"x-follow","purpose":"growth_round","context":self.context,
             "window":self.hwnd.to_string(),"reused":reused});
         result["tab_opened"] = (!reused).into();
@@ -1351,8 +1370,13 @@ impl Session {
     }
 
     fn shared_relationship(&mut self, case: &crate::growth_observation::CaseRead) -> Result<Value> {
-        let db = crate::connection(&case.db)?;
-        let check = || crate::growth_observation::case_guard(&db, case);
+        // Relationship navigation can wait on the page for several seconds.
+        // Never pin a SQLite connection across that browser work; each guard
+        // check is a short read on a fresh connection.
+        let check = || {
+            let db = crate::connection(&case.db)?;
+            crate::growth_observation::case_guard(&db, case)
+        };
         if let Some(stop) = check()? {
             return Ok(stop);
         }
@@ -1366,12 +1390,42 @@ impl Session {
         let target = format!("{origin}{path}");
         let key = format!("relationship-{}", case.lane);
         let (reused, current) = self.relationship_tab(&key, &origin, &target)?;
+        // Relationship work is a one-shot business action.  Keep follow and
+        // unfollow in their own lane/profile, but do not leave a completed
+        // person page behind in the shared window.  The result is already
+        // serialized in the job receipt, so the tab is only an execution
+        // resource and can be closed before the next task is admitted.
+        let close_after = |this: &mut Self, value: &mut Value| -> Result<()> {
+            let context = this.context.clone();
+            let url = this.checked_tab()?;
+            if this.metric_tabs.contains_key(&key) {
+                if let Some((_, expected)) = this.metric_tabs.get_mut(&key) {
+                    *expected = url.clone();
+                }
+                let closed = this.release_metric_tab(
+                    &key,
+                    &this.hwnd.to_string(),
+                    &context,
+                    &origin,
+                    &url,
+                    true,
+                )?;
+                value["tab_disposition"] = json!("closed");
+                value["tab_close"] = closed;
+            }
+            Ok(())
+        };
         let mut count = 0;
-        let mut value = if current == target {
+        let value = if current == target {
             if let Some(stop) = check()? {
-                stop
+                let mut stop = stop;
+                if let Err(error) = close_after(self, &mut stop) {
+                    stop["tab_disposition"] = "close_unconfirmed".into();
+                    stop["tab_close_error"] = error.to_string().into();
+                }
+                return Ok(stop);
             } else {
-                self.growth_wait(&origin, &path, "relationship", Some(&case.target))?
+                self.growth_wait(&origin, &path, "relationship", Some(&case.target))
             }
         } else {
             let mut last = self.last_relationship_nav.take();
@@ -1385,10 +1439,17 @@ impl Session {
                 &check,
             );
             self.last_relationship_nav = last;
-            observed?
+            observed
         };
-        if self.checked_tab()? == target {
-            self.metric_tabs.get_mut(&key).unwrap().1 = target;
+        let mut value = match value {
+            Ok(value) => value,
+            Err(error) => json!({"status":"observer_error","reason":error.to_string()}),
+        };
+        if let Err(error) = close_after(self, &mut value) {
+            // Preserve the business result and report cleanup separately. A
+            // failed close must never be reported as a successful close.
+            value["tab_disposition"] = "close_unconfirmed".into();
+            value["tab_close_error"] = error.to_string().into();
         }
         if value["status"] == "relationship" {
             if case

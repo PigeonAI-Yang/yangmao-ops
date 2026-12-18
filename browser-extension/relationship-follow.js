@@ -588,12 +588,25 @@ async function relationFollowCommand(message, sender) {
       await submitObservedFollow(message,tab,entry,context,browser_evidence,
         evidence=>relationFollowCall(message,"begin_chrome_follow",{browser_evidence:evidence})):
       await relationFollowCall(message,context.status==="reconciliation_only"?"reconcile_follow":"observe_follow",{browser_evidence});
-    close=outcome.status==="confirmed";
+    // A managed relationship tab is a disposable execution resource.  Once
+    // this command has produced its business result (including a known stop,
+    // not-submitted, or unknown result), its evidence is already in the
+    // receipt and the tab must not become a continuation/evidence page.  Keep
+    // operator-owned tabs under the stricter confirmed-only rule.
+    close=Boolean(handle.binding.managed)||outcome.status==="confirmed";
     reason=close?"relationship_readback_confirmed":
       outcome.status==="observed"?"awaiting_operation":
       ["access_stop","platform_stop_recorded"].includes(outcome.status)?"access_stop":"result_pending";
     return outcome;
   }finally{
+    // Early exits (network stop, profile mismatch, or an interrupted
+    // observation) return before the normal outcome branch.  A managed
+    // execution tab is still disposable in those cases; only the explicit
+    // focus command keeps it for operator work.
+    if(!close&&message.command!=="focus"&&handle?.binding?.managed){
+      close=true;
+      if(reason==="result_pending")reason="managed_task_finished";
+    }
     await finishFollowTab(handle,close,reason).catch(()=>{});
   }
 }

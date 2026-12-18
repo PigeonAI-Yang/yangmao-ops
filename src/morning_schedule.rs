@@ -275,6 +275,13 @@ fn tick_at(app: &std::sync::Arc<crate::App>, db: &Path, now: chrono::DateTime<ch
     )?;
     ensure!(n == 1, "一次性任务已由另一调度器领取");
     tx.commit()?;
+    // The dispatch path may launch a browser/collection job and run for tens of
+    // seconds.  Do not keep the write-pool connection checked out while it
+    // runs: the operations clock uses the single writer lane, so retaining this
+    // connection starves every other writer and turns a slow dispatch into a
+    // database-lock storm.  Reacquire a short-lived connection only to record
+    // the final outcome below.
+    drop(c);
     let result = dispatch(app, db, &item, now);
     let (state, detail) = match result {
         Ok(v) if v["state"] == "starting" || v["state"] == "dispatched" => ("dispatched", v.to_string()),
@@ -282,6 +289,7 @@ fn tick_at(app: &std::sync::Arc<crate::App>, db: &Path, now: chrono::DateTime<ch
         Ok(v) => ("dispatch_error", v.to_string()),
         Err(e) => ("dispatch_error", format!("{e:#}")),
     };
+    let c = crate::connection(db)?;
     c.execute(
         "UPDATE morning_triggers SET state=?2,outcome=?3 WHERE day=?1 AND state='claimed'",
         params![item.day, state, detail],

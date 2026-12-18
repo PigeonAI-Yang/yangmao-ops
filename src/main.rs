@@ -355,7 +355,12 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     static SCHEMA_DONE: OnceLock<Mutex<std::collections::BTreeSet<std::path::PathBuf>>> = OnceLock::new();
     let schema_done = SCHEMA_DONE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
     let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
-    if schema_done.lock().unwrap().contains(&key) {
+    // Hold the per-database initialization guard through the DDL itself.  The
+    // previous check-then-mark released the mutex before running migrations,
+    // so the first burst of concurrent requests all replayed CREATE/ALTER DDL
+    // and contended for SQLite's write lock at startup.
+    let mut schema_guard = schema_done.lock().unwrap();
+    if schema_guard.contains(&key) {
         return Ok(c);
     }
     c.execute_batch("PRAGMA journal_mode=WAL;
@@ -422,7 +427,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     video_metrics::schema(&c)?;
     video_x::schema(&c)?;
     task_admin::schema(&c)?;
-    schema_done.lock().unwrap().insert(key);
+    schema_guard.insert(key);
     Ok(c)
 }
 

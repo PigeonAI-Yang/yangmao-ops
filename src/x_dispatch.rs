@@ -880,26 +880,28 @@ pub(crate) fn media_check(page: &Value, pack: &Value) -> Value {
         "observed_inline":inline,"observed_cover_count":observed["cover_count"]})
 }
 
-fn reconcile(db: &Connection, e: &Entry, observer: &Observer, mut pack: Value) -> Result<()> {
+fn reconcile(db_path: &Path, e: &Entry, observer: &Observer, mut pack: Value) -> Result<()> {
     pack["receipt_post"] = json!(e.post);
     let result = observer.perform(
         DraftCommand::FixtureReceipt { pack: pack.clone() },
         &e.object,
     );
     let Ok(result) = result else {
+        let db = connection(db_path)?;
         return outcome(
-            db,
+            &db,
             e,
             "awaiting_reconciliation",
             None,
             &json!({"reason":"public_page_unconfirmed"}),
         );
     };
+    let db = connection(db_path)?;
     let page = &result["page"];
     if page["stop"].is_string() {
-        record_stop(db, e, page)?;
+        record_stop(&db, e, page)?;
         return outcome(
-            db,
+            &db,
             e,
             "account_stopped_after_intent",
             None,
@@ -926,7 +928,7 @@ fn reconcile(db: &Connection, e: &Entry, observer: &Observer, mut pack: Value) -
         || published.is_none_or(|p| p < intent || p > observed_at)
     {
         return outcome(
-            db,
+            &db,
             e,
             "awaiting_reconciliation",
             None,
@@ -934,7 +936,7 @@ fn reconcile(db: &Connection, e: &Entry, observer: &Observer, mut pack: Value) -
         );
     }
     outcome(
-        db,
+        &db,
         e,
         "published",
         post,
@@ -1083,7 +1085,8 @@ pub(crate) fn tick(app: &App) -> Result<()> {
     if let Some(payload) = &e.payload {
         let pack = serde_json::from_str(payload)?;
         if let Some(observer) = owner.filter(|_| matching_slot) {
-            return reconcile(&db, &e, observer, pack);
+            drop(db);
+            return reconcile(&app.db, &e, observer, pack);
         }
         let still_running = slot["pid"]
             .as_u64()
@@ -1112,7 +1115,8 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                 )
             }
         };
-        return reconcile(&db, &e, &observer, pack);
+        drop(db);
+        return reconcile(&app.db, &e, &observer, pack);
     }
     ensure!(
         e.intent.is_none() && e.state == "queued",
@@ -1220,7 +1224,14 @@ pub(crate) fn tick(app: &App) -> Result<()> {
             pack: input.clone(),
         }
     };
-    let check = match observer.perform(preflight, &e.object) {
+    // Do not hold the single writer-pool connection while the browser performs
+    // the preflight.  This call can wait on page navigation for tens of
+    // seconds; keeping `db` checked out here blocks every other write endpoint
+    // and turns a slow page into a database-lock storm.
+    drop(db);
+    let check_result = observer.perform(preflight, &e.object);
+    db = connection(&app.db)?;
+    let check = match check_result {
         Ok(v) => v,
         Err(_) => {
             return outcome(
@@ -1328,7 +1339,8 @@ pub(crate) fn tick(app: &App) -> Result<()> {
     }
     if !crate::task_admin::dispatch_enabled(&dispatch_guard, &e.channel)? {
         dispatch_guard.commit()?;
-        return reconcile(&db, &fresh, observer, input);
+        drop(db);
+        return reconcile(&app.db, &fresh, observer, input);
     }
     if approved(&dispatch_guard, &e.day, task, &e.actor, &e.channel)
         .ok()
@@ -1345,6 +1357,11 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         dispatch_guard.commit()?;
         return Ok(());
     }
+    // The submit itself is another browser operation.  Commit the final guard
+    // before clicking, then release the pool connection and reacquire it only
+    // for the outcome/reconciliation write.
+    dispatch_guard.commit()?;
+    drop(db);
     let result = observer.perform(
         DraftCommand::FixtureSubmit {
             pack: input.clone(),
@@ -1352,7 +1369,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         },
         &e.object,
     );
-    dispatch_guard.commit()?;
+    db = connection(&app.db)?;
     match result {
         Ok(result) if result["page"]["stop"].is_string() => {
             record_stop(&db, &fresh, &result["page"])?;
@@ -1371,6 +1388,6 @@ pub(crate) fn tick(app: &App) -> Result<()> {
             None,
             &json!({"reason":"submit_control_not_dispatched"}),
         ),
-        _ => reconcile(&db, &fresh, observer, input),
+        _ => reconcile(&app.db, &fresh, observer, input),
     }
 }

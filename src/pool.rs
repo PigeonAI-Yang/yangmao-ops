@@ -199,7 +199,12 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
     let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
     let as_writer = write_role();
     let checkout_start = std::time::Instant::now();
-    let pooled = {
+    // Clone the selected r2d2 pool while holding the registry lock, then wait
+    // for a connection after releasing it.  `Pool::get` may wait up to
+    // connection_timeout; keeping the registry mutex during that wait would
+    // serialize unrelated database registrations and turn one busy writer
+    // into a process-wide connection bottleneck.
+    let pool = {
         let mut reg = registry().lock().unwrap();
         let pools = match reg.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -212,9 +217,13 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
                 e.insert(Pools { read, write })
             }
         };
-        let pool = if as_writer { &pools.write } else { &pools.read };
-        pool.get()
+        if as_writer {
+            pools.write.clone()
+        } else {
+            pools.read.clone()
+        }
     };
+    let pooled = pool.get();
     let checkout_ms = checkout_start.elapsed().as_millis();
     if checkout_ms >= 2000 {
         let lane = if as_writer { "write" } else { "read" };
