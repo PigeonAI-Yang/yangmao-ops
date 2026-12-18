@@ -144,53 +144,17 @@ impl App {
 // 这道中间件把全部请求移到 spawn_blocking 中驱动——脱离 runtime worker，
 // 写者停等只发生在可扩容的 blocking 池里，worker 始终有空闲线程调度读与静态资产。
 //
-// 2026-12-13 v4 写闸门恢复（8774 写 stall 复发根治，CEO msg_e457d0640ecf）：
-// v2 删除单写闸门的理由是「写池=1 即序列化机制」，但该论证只在写者也走写池时
-// 成立——实际 HTTP 写端点全部走读池（池层注释自承），写-写竞争直接在 SQLite
-// 锁层发生：N 个写请求各占一条读池连接在 busy_timeout 里旋转 5 秒，读池 8 条
-// 被写排队抽干，读请求 checkout 30 秒超时——这就是 12-13 上午 deliver/authorize
-// 500+读端点全挂、而 SQLite 直读 0.01 秒正常的结构机理（病在池层不在 SQLite）。
-// 闸门恢复但改变形状消除原跨层死锁：许可在 spawn_blocking 之前获取（等闸不占
-// blocking 线程、更不占数据库连接），时钟线程永不进此中间件（写池=1 序列化
-// 时钟），两组串行器之间只剩 SQLite busy_timeout 兜底，无锁序倒置环。
-static WRITE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-
+// 2026-12-18 高性能写泳道：HTTP 写请求在 spawn_blocking 内标记写角色，
+// 与时钟线程共同使用 max=1 写池。请求等待发生在连接池，不占 Tokio worker、
+// 不占读池连接，也不需要额外的全局信号量；读请求始终使用独立读池。
 async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let watchdog_db = app.db.clone();
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let is_write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
-    // 等闸计数 RAII 守卫：acquire().await 期间客户端断开/超时导致本 future
-    // 被 drop 时，fetch_sub 永远执行不到，计数只增不减（2026-12-13 生产实证
-    // waiting 恒=5 而闸门空闲）。守卫在 drop 时自动归还计数，泄漏路径封死。
-    struct GateWaitingGuard;
-    impl Drop for GateWaitingGuard {
-        fn drop(&mut self) {
-            crate::tx_meter::GATE_WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    // 写请求：先拿闸门许可再进 spawn_blocking。等闸期间不占 blocking 线程、
-    // 不持任何数据库连接——读池从此不可能被写排队抽干。
-    let mut permit = if is_write {
-        crate::tx_meter::GATE_WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _waiting_guard = GateWaitingGuard;
-        let wait_start = std::time::Instant::now();
-        let acquired = WRITE_GATE.acquire().await;
-        let waited_ms = wait_start.elapsed().as_millis();
-        match acquired {
-            Ok(p) => {
-                if waited_ms >= 2000 {
-                    crate::tx_meter::record_slow(format!("http_write.gate_wait {} {}", method, path), waited_ms);
-                }
-                crate::tx_meter::gate_take(format!("{} {}", method, path));
-                Some(p)
-            }
-            Err(_) => None, // 信号量永闭才有，实际不可达
-        }
-    } else {
-        None
-    };
-    let hold_start = std::time::Instant::now();
+    // 不再在整个 HTTP 请求外层持有全局闸门。写请求在 blocking 线程内
+    // 标记 HTTP_WRITE_ROLE，数据库连接因此直接取单写池（max=1），由
+    // SQLite/写池完成真正的短事务串行化；读池不会被等待中的写请求抽干。
     let handle = tokio::runtime::Handle::current();
     // 读请求路径：不进死亡线（读不写锁、不存在写事务卡死形状），行为同原。
     if !is_write {
@@ -266,7 +230,7 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
                             attempt += 1;
                             // held_ms 实耗=从首次进闸到此刻（含失败尝试的 busy_timeout
                             // 旋转），合成值不可比。record_slow 无阈值必落。
-                            crate::tx_meter::record_slow(format!("http_write.busy_retry {} {}", drive_method, drive_path), hold_start.elapsed().as_millis());
+                            crate::tx_meter::record_slow(format!("http_write.busy_retry {} {}", drive_method, drive_path), drive_start.elapsed().as_millis());
                             tokio::time::sleep(std::time::Duration::from_millis(600 * attempt as u64)).await;
                             continue;
                         }
@@ -289,21 +253,11 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
                 format!("http_write.deadline_kill {} {}", method, path),
                 drive_start.elapsed().as_millis(),
             );
-            if permit.take().is_some() {
-                crate::tx_meter::gate_release();
-            }
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
                 "error": format!("本地记录写入超时，已放弃执行（{}ms 死亡线）", deadline.as_millis()),
             }))).into_response();
         }
     };
-    if permit.take().is_some() {
-        crate::tx_meter::gate_release();
-        let held_ms = hold_start.elapsed().as_millis();
-        if held_ms >= 2000 {
-            crate::tx_meter::record_slow(format!("http_write.gate_hold {} {}", method, path), held_ms);
-        }
-    }
     match driven {
         Ok(response) => response,
         Err(join) => {
@@ -360,7 +314,9 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     // so the first burst of concurrent requests all replayed CREATE/ALTER DDL
     // and contended for SQLite's write lock at startup.
     let mut schema_guard = schema_done.lock().unwrap();
-    if schema_guard.contains(&key) {
+    // 每个 `:memory:` 连接都是独立数据库，不能复用文件库的一次性 schema
+    // 标记；否则并行单测拿到新连接时会缺少 snapshots 等表。
+    if db != Path::new(":memory:") && schema_guard.contains(&key) {
         return Ok(c);
     }
     c.execute_batch("PRAGMA journal_mode=WAL;
