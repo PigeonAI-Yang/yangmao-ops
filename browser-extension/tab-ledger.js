@@ -1380,6 +1380,7 @@
     }catch{return {closed:false,reason:"close_failed"};}
   }
 
+  const authorityEndpointForLedger="http://127.0.0.1:8774/api/x-list-intake";
   const shadowEndpointForLedger="http://127.0.0.1:8774/api/x-list-intake-shadow";
   async function settleListBeforeClaim({call=null,token=null}={}){
     const store=await read();
@@ -1407,6 +1408,22 @@
           !windows.some(w=>!e.list.previousWindows.includes(w.id));
         if(noNewWindow||e.window_id!=null&&!windows.some(w=>w.id===e.window_id)){
           delete store[k];await write();continue;
+        }
+        const resFamily=e.list?.family==="shadow"?"shadow":(e.list?.family==="authority"||e.list?.family==null)?"authority":null;
+        const resLease=typeof e.list?.claimLease==="string"&&e.list.claimLease?e.list.claimLease:null;
+        if(resFamily&&call&&token&&(resFamily==="authority"||resLease)){
+          const ep=resFamily==="shadow"?shadowEndpointForLedger:authorityEndpointForLedger;
+          const body={action:"reader_terminal",id:Number(e.key)};
+          if(resLease)body.lease=resLease;
+          let terminal;
+          try{terminal=await call(token,body,ep);}
+          catch{hold(k,e,resFamily+"_terminal_lookup_failed");continue;}
+          if(terminal?.confirmed===true){
+            if(matches.length===1&&!store[keyOf(matches[0].id)])
+              await chrome.tabs.remove(matches[0].id).catch(()=>{});
+            delete store[k];await write();continue;
+          }
+          hold(k,e,resFamily+"_terminal_unconfirmed");continue;
         }
         hold(k,e,"opening_ownership_unconfirmed");continue;
       }
@@ -1439,18 +1456,31 @@
         }
         hold(k,e,result.reason);continue;
       }
-      // A lost finish response leaves cleanup on hold. Only the original
-      // lease can prove this read has since been closed by the server.
-      if(e.list?.family==="shadow"&&e.list.issued&&e.reason==="list_capture_unrecorded"&&
-         call&&token&&e.list.claimId===e.key&&e.list.claimLease){
+      // A lost finish response leaves cleanup on hold. Only the server can prove
+      // this read has since reached a terminal state; legacy rows may lack the
+      // lease, so the authority probe falls back to the job id and accepts only
+      // an already-terminal state without a lease.
+      const listFamily=e.list?.family==="shadow"?"shadow":(e.list?.family==="authority"||e.list?.family==null)?"authority":null;
+      const listLease=typeof e.list?.claimLease==="string"&&e.list.claimLease?e.list.claimLease:null;
+      const authorityRecoverable=listFamily==="authority"&&e.list?.issued&&
+        (e.retention==="in_progress"||e.reason==="list_capture_unrecorded"||e.list.cleanup==null||e.list.cleanup==="hold");
+      const shadowRecoverable=listFamily==="shadow"&&e.list?.issued&&listLease&&e.reason==="list_capture_unrecorded";
+      if((authorityRecoverable||shadowRecoverable)&&call&&token){
+        const ep=listFamily==="shadow"?shadowEndpointForLedger:authorityEndpointForLedger;
+        const body={action:"reader_terminal",id:Number(e.key)};
+        if(listLease)body.lease=listLease;
         let terminal;
-        try{
-          terminal=await call(token,{action:"reader_terminal",id:Number(e.key),lease:e.list.claimLease},
-            shadowEndpointForLedger);
-        }catch{hold(k,e,"shadow_terminal_lookup_failed");continue;}
-        if(terminal?.confirmed!==true){hold(k,e,"shadow_terminal_unconfirmed");continue;}
-        const result=await closeReceivedList(id,e.key,e);
-        if(result.closed)continue;
+        try{terminal=await call(token,body,ep);}
+        catch{hold(k,e,listFamily+"_terminal_lookup_failed");continue;}
+        if(terminal?.confirmed!==true){hold(k,e,listFamily+"_terminal_unconfirmed");continue;}
+        const result=listFamily==="shadow"
+          ? await closeReceivedList(id,e.key,e)
+          : await finishAuto(id,{expectedLane:listLane,expectedKey:e.key,windowId:e.window_id,
+              urls:[e.list.marker,e.list.target],reason:"server_terminal_confirmed"}).catch(()=>({closed:false,reason:"close_failed"}));
+        if(result.closed){
+          await waitForManagedWindowIdle(e.window_id,{expectedLane:listLane,expectedKey:e.key,tabId:id}).catch(()=>null);
+          continue;
+        }
         hold(k,e,result.reason);continue;
       }
       const discard=e.list?.cleanup==="eligible"||exclusiveLocal;

@@ -87,6 +87,12 @@
     }
     let busy = false;
     let sourcePage = null;
+    const pollDiag={calls:0,skipped:{},last:null,held:0,next_id:null,claim_id:null,error:null};
+    const iso=()=>new Date().toISOString();
+    const note=(result,extra)=>{pollDiag.last={at:iso(),result,...(extra||{})};};
+    const skip=(reason)=>{pollDiag.calls++;pollDiag.skipped[reason]=(pollDiag.skipped[reason]||0)+1;note("skipped_"+reason);};
+    const diagnostics=()=>({calls:pollDiag.calls,skipped:{...pollDiag.skipped},last:pollDiag.last,
+      held:pollDiag.held||0,next_id:pollDiag.next_id,claim_id:pollDiag.claim_id,error:pollDiag.error});
     function claimSourcePage(sender) {
       const slot=sourcePage;
       if(!slot || sender.frameId!==0 || sender.tab?.incognito || sender.tab?.id!==slot.tab ||
@@ -364,13 +370,26 @@
     }
 
     async function poll() {
-      if (busy || reloading() || engine() !== "chrome") return;
+      if (busy) { skip("busy"); return; }
+      if (reloading()) { skip("reloading"); return; }
+      if (engine() !== "chrome") { skip("engine"); return; }
       busy = true;
+      pollDiag.calls++;
       try {
         const token = await pairingToken();
-        if (!token || !tabLedger) return;
-        let previous=await tabLedger.settleListBeforeClaim({call,token});
-        if(previous.held.length||reloading())return;
+        if (!token) { note("no_pairing_token"); return; }
+        if (!tabLedger) { note("no_tab_ledger"); return; }
+        let previous;
+        try { previous=await tabLedger.settleListBeforeClaim({call,token}); }
+        catch(error){ pollDiag.error=String(error?.message||error).slice(0,160); note("settle_error",{error:pollDiag.error}); throw error; }
+        if(previous?.held?.length){
+          pollDiag.held+=previous.held.length;
+          note("settle_held",{held:previous.held.length,
+            held_details:previous.held.slice(0,8).map(h=>({tab_id:h.tab_id??null,key:h.key??null,
+              reason:h.reason??null,why:h.why??null}))});
+          return;
+        }
+        if(reloading()){note("reloading_after_settle");return;}
         let next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
         // 权威车道优先；空档才轮到影子车道——对照期权威供给地位唯一，
         // 影子只是陪跑，绝不抢占权威单的执行位。
@@ -379,19 +398,29 @@
           next = await call(token,{action:"next"},shadowEndpoint);
           if (Number.isSafeInteger(next.job?.id)) family = shadowEndpoint;
         }
-        if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
+        if (!Number.isSafeInteger(next.job?.id)) { note("next_empty"); return; }
+        if (reloading()) { note("reloading_before_claim"); return; }
         const id = next.job.id;
+        pollDiag.next_id=id;
         const claimed = await call(token,{action:"claim",id,browser:await globalThis.YangmaoDesktopIdentity?.caller?.(engine()),reader_recovery:"owned-preproof-v1"},family);
         if (claimed.job?.id===id) claimed.job.endpointHint=family;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
+          pollDiag.claim_id=id;
+          note("claimed",{id});
           await run(token,claimed.job);
+        } else {
+          note("claim_not_accepted",{id});
         }
+      } catch(error) {
+        pollDiag.error=String(error?.message||error).slice(0,160);
+        note("error",{error:pollDiag.error});
+        throw error;
       } finally {
         busy = false;
       }
     }
 
-    return {poll,busy:()=>busy,claimSourcePage};
+    return {poll,busy:()=>busy,claimSourcePage,diagnostics};
   }
 
   globalThis.YangmaoListTransport = {create};

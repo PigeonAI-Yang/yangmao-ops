@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "posting-lane-20261218-r72";
+const BUILD_ID = "xintake-20261219-r73";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -3966,7 +3966,8 @@ async function reportTelemetry(){
     // item 235 车道观测面:随心跳带 jobs 明细,悬挂单从此在服务端
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
-    await directCall({action:"telemetry",jobs:jobsTelemetry()});
+    await directCall({action:"telemetry",jobs:jobsTelemetry(),
+      diagnostics:{list_transport:listTransport.diagnostics?.()}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};

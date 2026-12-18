@@ -574,6 +574,70 @@ async function main(){
     check("unrecorded list terminal="+confirmed,w.tabs.has(46)!==confirmed&&result.held.length===(confirmed?0:1),JSON.stringify(result));
   }
 
+  {
+    const {world:w,sandbox:b}=isolated();
+    const url="https://x.com/i/lists/23456";
+    w.windows.set(47,{id:47});
+    w.tabs.set(47,{id:47,windowId:47,url,status:"complete",incognito:false,pinned:false});
+    w.local.ym_tab_ledger={"47":{lane:"x-list",key:"47",window_id:47,url,document_id:"listdoc",
+      retention:"evidence",reason:"list_capture_unrecorded",list:{family:"authority",issued:true,
+        marker:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-old",target:url,
+        claimId:"47",claimLease:null,cleanup:"hold",previousWindows:[]}}};
+    let calls=0;
+    const result=await b.YangmaoTabLedger.settleListBeforeClaim({token:"paired",call:async()=>{
+      calls++;return {confirmed:true,state:"undelivered"};
+    }});
+    check("authority terminal evidence does not block",!w.tabs.has(47)&&result.held.length===0&&calls===1,JSON.stringify(result));
+  }
+  {
+    const {world:w,sandbox:b}=isolated();
+    const url="https://x.com/i/lists/34567";
+    w.windows.set(48,{id:48});
+    w.tabs.set(48,{id:48,windowId:48,url,status:"complete",incognito:false,pinned:false});
+    w.local.ym_tab_ledger={"48":{lane:"x-list",key:"48",window_id:48,url,document_id:"listdoc",
+      retention:"in_progress",reason:"list_window_opening",list:{family:"authority",issued:true,
+        marker:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-live",target:url,
+        claimId:"48",claimLease:"b".repeat(32),cleanup:null,previousWindows:[]}}};
+    await b.YangmaoTabLedger.use(48);
+    let calls=0;
+    const result=await b.YangmaoTabLedger.settleListBeforeClaim({token:"paired",call:async()=>{
+      calls++;return {confirmed:true,state:"undelivered"};
+    }});
+    check("authority active reference still blocks",w.tabs.has(48)&&result.held.length===1&&
+      result.held[0].why==="active_references"&&calls===0,JSON.stringify(result));
+  }
+  {
+    const {world:w,sandbox:b}=isolated();
+    const url="https://x.com/i/lists/45678";
+    w.windows.set(49,{id:49});
+    w.tabs.set(49,{id:49,windowId:49,url,status:"complete",incognito:false,pinned:false});
+    w.local.ym_tab_ledger={"49":{lane:"x-list",key:"49",window_id:49,url,document_id:"listdoc",
+      retention:"evidence",reason:"list_capture_unrecorded",list:{family:"authority",issued:true,
+        marker:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-live2",target:url,
+        claimId:"49",claimLease:"c".repeat(32),cleanup:"hold",previousWindows:[]}}};
+    let calls=0;
+    const result=await b.YangmaoTabLedger.settleListBeforeClaim({token:"paired",call:async(t,v)=>{
+      calls++;return {confirmed:false,state:"claimed",id:v.id,lease:v.lease};
+    }});
+    check("authority live job still blocks",w.tabs.has(49)&&result.held.length===1&&
+      result.held[0].why==="authority_terminal_unconfirmed"&&calls===1,JSON.stringify(result));
+  }
+  {
+    const {world:w,sandbox:b}=isolated();
+    const marker="http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-res";
+    w.windows.set(99,{id:99});
+    w.local.ym_tab_ledger={[`list-opening:${marker}`]:{lane:"x-list",key:"50",url:marker,
+      window_id:null,document_id:null,opened_at:new Date().toISOString(),retention:"in_progress",
+      reason:"list_window_opening",list:{marker,target:"https://x.com/i/lists/56789",
+        family:"authority",claimId:"50",claimLease:null,issued:false,cleanup:null,previousWindows:[1]}}};
+    let calls=0;
+    const result=await b.YangmaoTabLedger.settleListBeforeClaim({token:"paired",call:async(t,v)=>{
+      calls++;return {confirmed:v.action==="reader_terminal"&&v.id===50};
+    }});
+    check("authority orphan reservation does not block",result.held.length===0&&calls===1&&
+      !Object.keys(w.local.ym_tab_ledger||{}).some(k=>k.startsWith("list-opening:")),JSON.stringify(result));
+  }
+
   for(let round=0;round<100;round++){
     await Promise.all([
       sandbox.pollScheduledFollow(),
