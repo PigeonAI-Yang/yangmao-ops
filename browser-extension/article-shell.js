@@ -198,9 +198,23 @@
           await until(async()=>{const s=await state();return s.imgs===before+1&&!s.busy;},60000,"image_missing");
           await sleep(6000);
         }else{
-          loaded.push(...expectedTexts(seg));
+          const segmentTexts=expectedTexts(seg);
+          const before=loaded.slice();
+          loaded.push(...segmentTexts);
           await exec(main,"pasteHTML",seg.html);
-          const result=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep);
+          let result=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep);
+          // X occasionally drops an entire paste while the editor is still
+          // focused. Retry only when the document is unchanged; a partial
+          // paste remains a hard failure and is never duplicated.
+          if(result.missing.length||result.mismatched.length){
+            const current=await exec(main,"texts");
+            const unchanged=compareBlocks(before,current);
+            if(!unchanged.missing.length&&!unchanged.mismatched.length&&
+               current.length===before.length){
+              await exec(main,"pasteHTML",seg.html);
+              result=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep);
+            }
+          }
           if(result.missing.length||result.mismatched.length)throw Error("text_paste_incomplete");
           await sleep(2000);
         }
