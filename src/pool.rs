@@ -195,6 +195,15 @@ impl Drop for Conn {
 // 2026-12-13 v4：checkout 排队耗时纳入慢日志遥测——stall 窗口内是谁在
 // 排队、排多久，事后直接读 tx-slow.log 可证，不再靠猜。
 fn connect_with_role(db: &Path, as_writer: bool) -> Result<Conn> {
+    // SQLite 的 `:memory:` 每个物理连接本应是独立数据库。把它放进按路径
+    // 注册的全局池会让并行单测共享同一份内存状态，造成彼此污染；生产库
+    // 使用文件路径，仍走下面的持久化双池。
+    if db == Path::new(":memory:") {
+        let mut c = Connection::open(db)?;
+        init_connection(&mut c)?;
+        crate::tx_watchdog::register(db, &c);
+        return Ok(Conn::Direct(c, as_writer));
+    }
     let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
     let checkout_start = std::time::Instant::now();
     // Clone the selected r2d2 pool while holding the registry lock, then wait
