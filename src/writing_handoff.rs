@@ -911,16 +911,13 @@ fn record_proof(
         "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
         [proof_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional()?;
-    // 校对可能在送校后基于同一稿件交付了更新版本。送校版本仍由
-    // expected_revision 锚定；交付包只要是当前稿的同渠道版本且不早于送校版即可。
-    // 这样不会接受未来不存在的版本，也不会把别的稿件或渠道混进来。
-    if binding.as_ref().is_none_or(|(f, ch, rev)| {
-        f != &key.fact || ch != &key.channel || *rev < expected_revision
-            || *rev > current_revision(c, &key).unwrap_or(expected_revision)
-    }) {
-        return Err(anyhow::anyhow!("交付包未绑定送校版本"));
+    let (_, _, delivered_revision) = binding
+        .filter(|(f, ch, rev)| f == &key.fact && ch == &key.channel && *rev >= expected_revision)
+        .ok_or_else(|| anyhow::anyhow!("交付包未绑定送校版本"))?;
+    if delivered_revision != expected_revision {
+        crate::review::draft_version(c, &(key.day.clone(), key.fact.clone(), key.channel.clone()), delivered_revision)?;
     }
-    record_event(c, handoff_id, "record_proof", actor, Some(expected_revision), row["request_key"].as_str().unwrap_or_default(), body)?;
+    record_event(c, handoff_id, "record_proof", actor, Some(delivered_revision), row["request_key"].as_str().unwrap_or_default(), body)?;
     record_chain_receive(c, &chain_id, "submit_for_review", proof_task)?;
     complete_chain_action(c, &chain_id, "record_proof", proof_task)?;
     c.execute("UPDATE writing_handoffs SET state='proofed' WHERE handoff_id=?1", [handoff_id])?;
@@ -930,7 +927,7 @@ fn record_proof(
         &format!("writing:{handoff_id}:signoff"),
         "short",
         &format!("{} · 终审签发", key.fact),
-        &format!("依据校对两栏对 rev{} 终审，签发后交 CEO 登记", expected_revision),
+        &format!("依据校对两栏对 rev{} 终审，签发后交 CEO 登记", delivered_revision),
         &key.fact,
         "校对",
         "哈基米",
@@ -1462,6 +1459,23 @@ mod tests {
         save(&mut c,2,"试点标题 r2","试点正文 r2");
         let row=proof(&mut c,id,1,vec![]).unwrap();
         assert_eq!(row["handoff"]["review_revision"],1);
+        sign(&mut c,id,1,2,"wording").unwrap();
+        assert_eq!(register(&mut c,id,2).unwrap()["handoff"]["final_revision"],2);
+    }
+
+    #[test]
+    fn proof_keeps_the_actual_package_revision() {
+        let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
+        let submitted=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap();
+        save(&mut c,2,"试点标题 r2","试点正文 r2");
+        let task=task_id(&c,id,"submit_for_review");
+        role_act(&mut c,task,"claim","校对",1);
+        role_act(&mut c,task,"deliver","校对",2);
+        let row=proof(&mut c,id,1,vec![]).unwrap();
+        assert_eq!(row["handoff"]["review_revision"],1);
+        assert_eq!(row["events"][1]["revision"],2);
+        proof(&mut c,id,1,vec![]).unwrap();
         sign(&mut c,id,1,2,"wording").unwrap();
         assert_eq!(register(&mut c,id,2).unwrap()["handoff"]["final_revision"],2);
     }
