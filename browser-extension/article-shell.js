@@ -12,6 +12,8 @@
     } while(Date.now()<end);
     throw Error(reason);
   }
+  // 全块签名（忽略 key）：粘贴前后比对，签名没变=编辑器零插入。
+  const blockSig=blocks=>blocks.map(b=>b.type+"\u0001"+b.text).join("\u0002");
 
   // Serialized by chrome.scripting. No caller-supplied selectors or expressions.
   function page(action,url){
@@ -75,7 +77,7 @@
     await check();
     const win=await YangmaoDesktopIdentity.workWindow();
     const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[]};
-    let main,dirty=false;
+    let main;
     async function open(url){
       const tab=await chrome.tabs.create({windowId:win.id,url,active:true});
       owned.set(tab.id,url);
@@ -102,7 +104,9 @@
       return t;
     }
     async function close(id){
-      if(!owned.has(id)||(id===main&&dirty))return;
+      // 任务结束一律关闭自有临时页：草稿在 X 端 autosave，draftUrl 在
+      // outcome 里可找回，证据留在 finish 回执/publish-evidence，不留标签。
+      if(!owned.has(id))return;
       const urls=[owned.get(id)];
       if(quote)urls.push(quote.postUrl,"https://x.com/compose/post");
       const ledger=globalThis.YangmaoTabLedger;
@@ -134,7 +138,7 @@
         if(packet.verifyOnly!==false)throw Error("invalid_quote_mode");
         outcome.stage="quote";
         const result=await YangmaoArticleQuote.run(quote,{open,inspect,invoke,check,until,sleep,owned,
-          markDirty:(id,value)=>{main=id;dirty=value;}});
+          markDirty:id=>{main=id;}});
         return Object.assign(outcome,result);
       }
       if(readback){
@@ -179,7 +183,6 @@
       },30000,"editor_not_ready");
       if(initial.textBlocks||initial.title||initial.imgs||initial.hasCover)throw Error("not_blank");
       await check();
-      dirty=true;
       await exec(main,"setTitle",parsed.title);
       if(cover){
         await exec(main,"setCover",cover);
@@ -202,15 +205,33 @@
         }else{
           const segmentTexts=expectedTexts(seg);
           const before=loaded.slice();
+          const imgsBefore=(await state()).imgs;
+          const pasteDebug={segment:outcome.segment,attempts:0,zeroInsert:0,missing:0,mismatched:0};
+          outcome.pasteDebug=pasteDebug;
           let pasted=false;
           for(let attempt=1;attempt<=3&&!pasted;attempt++){
+            // 图片等原子块可能顶在末尾让光标无处安放、粘贴被丢弃，先垫空文本块
+            await exec(main,"ensureTail");
+            const prePaste=await exec(main,"texts");
             await exec(main,"pasteHTML",seg.html);
             const candidate=before.concat(segmentTexts);
             const result=await waitForBlocks(candidate,()=>exec(main,"texts"),sleep);
+            pasteDebug.attempts=attempt;
+            pasteDebug.missing=result.missing.length;
+            pasteDebug.mismatched=result.mismatched.length;
             if(!result.missing.length&&!result.mismatched.length){
               loaded.push(...segmentTexts);
               pasted=true;
               break;
+            }
+            // 粘贴零插入时编辑器没有产生新 undo 级，此时 undo 会吃掉上一次
+            // 真实编辑（图片块或前段文字）。签名没变=零插入，跳过撤销直接
+            // 重试；签名变了才是真实的部分插入，撤销并核对恢复到精确前缀。
+            const postPaste=await exec(main,"texts");
+            if(blockSig(prePaste)===blockSig(postPaste)){
+              pasteDebug.zeroInsert++;
+              await sleep(500);
+              continue;
             }
             // A partial paste must be removed before retrying.  Verify that the
             // editor returned to the exact prefix; otherwise stop rather than
@@ -218,7 +239,8 @@
             const undone=await exec(main,"undo").catch(()=>({ok:false}));
             if(!undone?.ok)throw Error("text_paste_incomplete");
             const restored=await waitForBlocks(before,()=>exec(main,"texts"),sleep,8000);
-            if(restored.missing.length||restored.mismatched.length)throw Error("text_paste_incomplete");
+            if(restored.missing.length||restored.mismatched.length||(await state()).imgs!==imgsBefore)
+              throw Error("text_paste_incomplete");
             await sleep(500);
           }
           if(!pasted)throw Error("text_paste_incomplete");
@@ -256,10 +278,9 @@
       await check();
       if(!(await inspect(main)).active)throw Error("editor_no_longer_active");
       await verifyEditor();
-      if(packet.verifyOnly){dirty=false;return Object.assign(outcome,{ok:true,stage:"verified"});}
+      if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
       outcome.stage="publish";
       await act("publish");
-      dirty=false;
       await until(()=>act("dialog"),12000,"publish_dialog_missing");
       await verifyEditor();
       await check("confirm");
