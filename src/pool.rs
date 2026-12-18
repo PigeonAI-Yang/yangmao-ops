@@ -195,9 +195,8 @@ impl Drop for Conn {
 // 新建连接，不因池化本身引入新故障域。
 // 2026-12-13 v4：checkout 排队耗时纳入慢日志遥测——stall 窗口内是谁在
 // 排队、排多久，事后直接读 tx-slow.log 可证，不再靠猜。
-pub(crate) fn connect(db: &Path) -> Result<Conn> {
+fn connect_with_role(db: &Path, as_writer: bool) -> Result<Conn> {
     let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
-    let as_writer = write_role();
     let checkout_start = std::time::Instant::now();
     // Clone the selected r2d2 pool while holding the registry lock, then wait
     // for a connection after releasing it.  `Pool::get` may wait up to
@@ -248,6 +247,17 @@ pub(crate) fn connect(db: &Path) -> Result<Conn> {
             Ok(Conn::Direct(c, as_writer))
         }
     }
+}
+
+pub(crate) fn connect(db: &Path) -> Result<Conn> {
+    connect_with_role(db, write_role())
+}
+
+// Read-only preparation on a clock thread must not borrow the single write
+// connection.  Callers still use the same Conn facade; only pool selection is
+// forced to the read pool for the duration of this connection.
+pub(crate) fn connect_read(db: &Path) -> Result<Conn> {
+    connect_with_role(db, false)
 }
 
 // checkpoint 纪律（B 格）：每分钟 PASSIVE 推线；连续饥饿（重置不可得）超过

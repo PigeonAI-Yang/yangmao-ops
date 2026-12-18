@@ -1608,7 +1608,11 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         .spawn(move || {
             let worked = (|| -> Result<()> {
                 let is_fixture = owned.w1 == Execution::Fixture;
-                let mut db = connection(&owned.db)?;
+                // The official source read can spend seconds in browser/network
+                // I/O.  Keep its short ledger writes on the read-pool facade so
+                // this worker never occupies the single clock write lane while
+                // the external page is being fetched.
+                let mut db = crate::connection_read(&owned.db)?;
                 {
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     if !authority_matches(&tx,&docs,&day,&dispatch_document).unwrap_or(false) {
