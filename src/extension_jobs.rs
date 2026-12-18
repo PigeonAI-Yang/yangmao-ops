@@ -814,13 +814,13 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         return handle_telemetry(&app,&v);
     }
     if !crate::daily_database(&app.db){return Err(invalid(StatusCode::FORBIDDEN,"正式短帖只能从原日常工作台办理"));}
-    // 运行时遥测先记后办:worker 自报的 build_id/booted_at 只在
-    // host_or_paired 鉴权通过后才可信。每行一次 upsert,不写业务对象;
-    // 换装验证靠这张表判断运行中的 worker 到底是哪一版代码;
-    // item 377 起同一通道自报实例身份供桌面派发核对。
-    let rc=connection(&app.db)?;
-    runtime_seen(&rc,&v["runtime"])?;
+    // 运行时遥测与业务动作必须共用同一条写连接。写池容量为 1；此前
+    // 先借 rc 写 runtime_seen，再借 c 开事务，会让同一请求等待自己的
+    // 连接归还，30 秒后才回退直连，继而拖死所有写请求和任务时钟。
+    // runtime_seen 仍只在 host_or_paired 通过后执行，但并入本次事务，
+    // 保留原子性并消除重复 checkout。
     let mut c=connection(&app.db)?; let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+    runtime_seen(&tx,&v["runtime"])?;
     let action=field(&v,"action")?; let now=Utc::now(); let at=now.to_rfc3339();
     if matches!(action,"claim"|"reconcile"){ crate::browser_routing::require_selected(&tx,"x-short",&v["browser"]).map_err(|e|no(&e.to_string()))?; }
     let response=if action=="pair"{
@@ -1646,7 +1646,7 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
 
 #[cfg(test)]
 mod tests {
-    use super::{ordered_session_ids, ordered_upload_evidence};
+    use super::{ordered_session_ids, ordered_upload_evidence, runtime_seen};
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use super::scan_preconfirmed_evidence;
     use super::non_submission_proven;
@@ -1669,6 +1669,37 @@ mod tests {
         db.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-global-chrome','managed-global-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
         db.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-global-chrome','managed-global-chrome-profile',?1)", [&at]).unwrap();
         db
+    }
+
+    #[test]
+    fn runtime_seen_can_share_the_business_write_transaction() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::schema(&db).unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        runtime_seen(
+            &tx,
+            &json!({
+                "build_id": "managed-test",
+                "booted_at": "2026-12-18T16:00:00Z",
+                "manifest_version": "r1",
+                "extension_url": "chrome-extension://test",
+                "instance_uuid": "instance-test",
+                "engine": "chrome",
+                "profile_tag": "profile-test"
+            }),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let seen: i64 = db
+            .query_row(
+                "SELECT seen_count FROM browser_extension_runtime WHERE build_id='managed-test'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen, 1);
     }
 
     #[test]
