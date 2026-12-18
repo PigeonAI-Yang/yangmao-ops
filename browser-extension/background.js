@@ -105,7 +105,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "managed-20261218-r71";
+const BUILD_ID = "posting-lane-20261218-r72";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -1526,6 +1526,12 @@ async function pickWindow(workbench){
         if(!(ts||[]).some(t=>typeof t?.url==="string"&&t.url.includes("/reader-blank#ym-growth-reader-")))
           return w.id;
       }
+      // A single managed Chrome instance can legitimately have only the
+      // collection window.  Publish work still needs an isolated window in
+      // that same instance; refusing the job here made the posting lane
+      // silently stop while the extension heartbeat stayed healthy.
+      const created=await chrome.windows.create({url:"about:blank",focused:false,state:"minimized"}).catch(()=>null);
+      if(created&&!created.incognito&&Number.isSafeInteger(created.id))return created.id;
       return null;
     }
   }catch{}
@@ -3967,7 +3973,9 @@ async function reportTelemetry(){
   }
 }
 async function pollDue(){
-  if(jobs.size)return;
+  // One in-flight publish job must not suppress the next server clock tick.
+  // The server lease and per-job idempotency remain the duplicate guard; this
+  // local gate only prevents the same id from being started twice.
   let answer;
   try{
     answer=await directCall({action:"next",ordered_media:true});
