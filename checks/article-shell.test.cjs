@@ -2,7 +2,7 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,loseOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false}={}){
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
@@ -48,7 +48,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "state":return [{result:{title,hasCover:cover,composer:true,draftOk:true,textBlocks:texts.length,imgs}}];
         case "setTitle":title=arg;break;
         case "setCover":cover=true;break;
-        case "pasteImage":imgs++;break;
+        case "pasteImage":imgs++;if(loseOnImage)texts.splice(0);break;
         case "pasteHTML":{
           const seg=ctx.YangmaoArticleCore.parseNote(note).segments.find(s=>s.html===arg);
           const blocks=ctx.YangmaoArticleCore.expectedTexts(seg);
@@ -236,4 +236,11 @@ test("quote waits before reservation and rechecks Draft blocks on submit",async(
   btn.disabled=false;
   assert.equal(page("submit",post,body),true);
   assert.equal(clicks,1);
+});
+
+test("image erasing earlier blocks stops at that image, without replay",async()=>{
+  const {result,calls}=await replay({loseOnImage:true});
+  assert.equal(result.error,"image_changed_text");
+  assert.equal(calls.filter(c=>c==="pasteHTML").length,1);
+  assert.ok(!calls.includes("publish"));
 });
