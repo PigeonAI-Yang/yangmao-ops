@@ -491,14 +491,33 @@ fn intake_lists(app:&App,c:&Connection,day:&str)->ApiResult<Value>{
 pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Json<Value>>{
     // 动作分两层与短帖同构：授单/授予/维护只在工作台页面；领取、交回原件
     // 与只读查询允许已配对扩展。本通道永远只读时间线，没有任何写平台动作。
-    const EXTENSION_ACTIONS:[&str;4]=["next","claim","visibility","finish"];
     let action_field=v["action"].as_str().unwrap_or("");
     if matches!(action_field,"claim"|"finish") {
         crate::extension_jobs::require_paired(&app,&h)?;
-    } else if matches!(action_field,"next"|"visibility") {
+    } else if matches!(action_field,"next"|"visibility"|"reader_terminal") {
         crate::extension_jobs::host_or_paired(&app,&h)?;
     } else {
         crate::same_host(&app,&h)?;
+    }
+    // Paired read-only terminal probe: answer before any settlement/write tx.
+    // The extension uses the original lease to prove a lost finish cannot keep
+    // the list lane closed; it must never settle or write business state here.
+    if action_field=="reader_terminal"{
+        let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+        let lease=v["lease"].as_str().filter(|s|s.len()==32);
+        let c=crate::connection(&app.db)?;
+        let found=match lease{
+            Some(l)=>c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
+                params![id,l],|r|Ok((r.get(0)?,r.get(1)?))),
+            None=>c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1",
+                params![id],|r|Ok((r.get(0)?,r.get(1)?))),
+        };
+        let row:Option<(String,String)>=found.optional().map_err(anyhow::Error::from)?;
+        let Some((state,deadline))=row else{return Ok(Json(json!({"confirmed":false,"reason":"job_or_lease_mismatch"})));};
+        let terminal=matches!(state.as_str(),"received"|"failed"|"undelivered");
+        let expired=matches!(state.as_str(),"claimed"|"capturing") &&
+            chrono::DateTime::parse_from_rfc3339(&deadline).map(|d|d.with_timezone(&chrono::Utc)<=chrono::Utc::now()).unwrap_or(false);
+        return Ok(Json(json!({"confirmed":terminal||(lease.is_some()&&expired),"state":state,"expired":expired,"lease_bound":lease.is_some()})));
     }
     let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;

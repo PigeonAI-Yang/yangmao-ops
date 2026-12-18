@@ -596,6 +596,21 @@ mod positive_tests {
         assert_eq!(claimed["job"]["browser"]["engine"], "chrome");
         assert_eq!(claimed["job"]["browser"]["instance_id"], "inst-item377-1");
         assert_eq!(claimed["job"]["browser"]["profile_id"], "ym-managed-primary");
+        let rt_live = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired.clone(),
+            axum::Json(json!({"action":"reader_terminal","id":job_id,"lease":claimed["job"]["lease"]}))).await.unwrap();
+        assert_eq!(rt_live["confirmed"], false);
+        assert_eq!(rt_live["state"], "claimed");
+        let rt_wrong = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired.clone(),
+            axum::Json(json!({"action":"reader_terminal","id":job_id,"lease":"0".repeat(32)}))).await.unwrap();
+        assert_eq!(rt_wrong["confirmed"], false);
+        assert_eq!(rt_wrong["reason"], "job_or_lease_mismatch");
+        let rt_nolease_live = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), paired.clone(),
+            axum::Json(json!({"action":"reader_terminal","id":job_id}))).await.unwrap();
+        assert_eq!(rt_nolease_live["confirmed"], false);
+        assert_eq!(rt_nolease_live["state"], "claimed");
 
         // 与真实扩展回交同一形状的完整到界原件:窗口身份、计数、边界证据
         // (complete/timeline_gap/older_tail 六见证跨两批、时间单调不增)、
@@ -653,6 +668,15 @@ mod positive_tests {
             assert_eq!(state, "received");
             assert!(file_name.is_some());
         }
+        let rt_done = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(true, Some("item377-token")),
+            axum::Json(json!({"action":"reader_terminal","id":job_id}))).await.unwrap();
+        assert_eq!(rt_done["confirmed"], true);
+        assert_eq!(rt_done["state"], "received");
+        let rt_done_lease = crate::morning_round::x_lists::intake_apply(
+            axum::extract::State(app.clone()), host(true, Some("item377-token")),
+            axum::Json(json!({"action":"reader_terminal","id":job_id,"lease":claimed["job"]["lease"]}))).await.unwrap();
+        assert_eq!(rt_done_lease["confirmed"], true);
         // 同日原件导入:走真实 receive->project 通道落 native_round_materials。
         let got = crate::morning_round::x_lists::receive(
             axum::extract::State(app.clone()), axum::extract::Path(day.clone()),

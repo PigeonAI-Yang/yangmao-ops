@@ -204,6 +204,7 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
             ("instance_uuid","ALTER TABLE browser_extension_runtime ADD COLUMN instance_uuid TEXT"),
             ("engine","ALTER TABLE browser_extension_runtime ADD COLUMN engine TEXT"),
             ("profile_tag","ALTER TABLE browser_extension_runtime ADD COLUMN profile_tag TEXT"),
+            ("diagnostics","ALTER TABLE browser_extension_runtime ADD COLUMN diagnostics TEXT"),
         ] {
             if !rt_cols.iter().any(|n|n==name){c.execute_batch(ddl)?;}
         }
@@ -464,23 +465,33 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
 /// 运行时自报落账:item 377 起扩展额外上报 instance_uuid/engine/profile_tag,
 /// 桌面路由据此核对活实例身份。空值落 NULL,冲突更新不覆盖已有身份值。
 pub(crate) fn runtime_seen(c:&Connection,rt:&Value)->ApiResult<()>{
+    runtime_seen_diag(c,rt,None)
+}
+/// 诊断面与身份面同列落账:telemetry 可携带扩展侧车道观测,由 health 只读回读。
+pub(crate) fn runtime_seen_diagnostics(c:&Connection,rt:&Value,diag:Option<&Value>)->ApiResult<()>{
+    runtime_seen_diag(c,rt,diag)
+}
+fn runtime_seen_diag(c:&Connection,rt:&Value,diag:Option<&Value>)->ApiResult<()>{
     let Some(build_id)=rt["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)else{return Ok(())};
     let txt=|k:&str,max:usize|->Option<String>{
         rt[k].as_str().filter(|s|!s.is_empty()).map(|s|s[..s.len().min(max)].to_owned())
     };
     let stamp=chrono::Utc::now().to_rfc3339();
-    c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,1)
+    let diag_text=diag.and_then(|d|serde_json::to_string(d).ok())
+        .map(|s|s.chars().take(4000).collect::<String>());
+    c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,diagnostics,first_seen_at,last_seen_at,seen_count)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,1)
         ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1,
         instance_uuid=COALESCE(excluded.instance_uuid,browser_extension_runtime.instance_uuid),
         engine=COALESCE(excluded.engine,browser_extension_runtime.engine),
-        profile_tag=COALESCE(excluded.profile_tag,browser_extension_runtime.profile_tag)",
+        profile_tag=COALESCE(excluded.profile_tag,browser_extension_runtime.profile_tag),
+        diagnostics=COALESCE(excluded.diagnostics,browser_extension_runtime.diagnostics)",
         params![&build_id[..build_id.len().min(96)],
             txt("booted_at",64).unwrap_or_default(),
             txt("manifest_version",32).unwrap_or_default(),
             txt("extension_url",160).unwrap_or_default(),
             txt("instance_uuid",96),txt("engine",16),txt("profile_tag",96),
-            stamp]).map_err(db)?;
+            diag_text,stamp]).map_err(db)?;
     Ok(())
 }
 
@@ -489,7 +500,7 @@ fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
     let build_id=v["runtime"]["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)
         .ok_or_else(||invalid(StatusCode::BAD_REQUEST,"telemetry missing runtime.build_id"))?;
     let rc=connection(&app.db)?;
-    runtime_seen(&rc,&v["runtime"])?;
+    runtime_seen_diagnostics(&rc,&v["runtime"],v.get("diagnostics"))?;
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
 }
 
@@ -497,7 +508,7 @@ pub(crate) async fn health(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Js
     same_host(&app,&h)?;
     let c=connection(&app.db)?;
     let now=chrono::Utc::now().to_rfc3339();
-    let mut q=c.prepare("SELECT build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count
+    let mut q=c.prepare("SELECT build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count,diagnostics
         FROM browser_extension_runtime ORDER BY last_seen_at DESC LIMIT 12").map_err(db)?;
     let rows=q.query_map([],|r|Ok(json!({
         "build_id":r.get::<_,String>(0)?,
@@ -507,6 +518,7 @@ pub(crate) async fn health(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Js
         "first_seen_at":r.get::<_,String>(4)?,
         "last_seen_at":r.get::<_,String>(5)?,
         "seen_count":r.get::<_,i64>(6)?,
+        "diagnostics":r.get::<_,Option<String>>(7)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
     }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
     Ok(Json(json!({"readonly":true,"now":now,"workers":rows})))
 }
