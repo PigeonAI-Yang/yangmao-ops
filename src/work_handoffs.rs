@@ -81,6 +81,7 @@ fn latest(c: &Connection, id: i64) -> Result<Option<Value>> {
 }
 
 fn check_draft(
+    task: i64,
     c: &Connection,
     day: &str,
     kind: &str,
@@ -112,6 +113,14 @@ fn check_draft(
     match current {
         None => return Err(invalid(StatusCode::NOT_FOUND, "请先保存关联稿件")),
         Some(v) if v != b.revision => {
+            // A proofreader delivers against the version sent for review.
+            if kind == "short" && v > b.revision && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM writing_handoff_chain_steps s
+                 JOIN writing_handoffs h ON s.chain_id='writing:'||h.handoff_id
+                 WHERE s.task_id=?1 AND s.action='record_proof' AND h.state='review'
+                 AND h.day=?2 AND h.fact=?3 AND h.channel=?4 AND h.review_revision=?5)",
+                params![task,day,b.fact,b.channel,b.revision], |r| r.get::<_,bool>(0)
+            ).map_err(sql)? { return Ok(()); }
             return Err(conflict("关联稿件已有新版，请在原任务选择最新稿版"))
         }
         _ => {}
@@ -704,7 +713,7 @@ pub(crate) fn apply_local_in_tx(
                     if !matches!(row.0.as_str(), "claimed" | "delivered" | "received") {
                         return Err(conflict("请先领取再交付"));
                     }
-                    check_draft(&tx, day, &row.5, row.6.as_deref(), &b)?;
+                    check_draft(id, &tx, day, &row.5, row.6.as_deref(), &b)?;
                     let same = prior.as_ref().is_some_and(|p| {
                         p["fact"] == b.fact
                             && p["channel"] == b.channel
