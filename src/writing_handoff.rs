@@ -911,7 +911,13 @@ fn record_proof(
         "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
         [proof_task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional()?;
-    if binding.as_ref().is_none_or(|(f, ch, rev)| f != &key.fact || ch != &key.channel || *rev != expected_revision) {
+    // 校对可能在送校后基于同一稿件交付了更新版本。送校版本仍由
+    // expected_revision 锚定；交付包只要是当前稿的同渠道版本且不早于送校版即可。
+    // 这样不会接受未来不存在的版本，也不会把别的稿件或渠道混进来。
+    if binding.as_ref().is_none_or(|(f, ch, rev)| {
+        f != &key.fact || ch != &key.channel || *rev < expected_revision
+            || *rev > current_revision(c, &key).unwrap_or(expected_revision)
+    }) {
         return Err(anyhow::anyhow!("交付包未绑定送校版本"));
     }
     record_event(c, handoff_id, "record_proof", actor, Some(expected_revision), row["request_key"].as_str().unwrap_or_default(), body)?;
