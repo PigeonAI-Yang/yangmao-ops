@@ -131,7 +131,9 @@ function makeRealLedger() {
   globalThis.chrome={...savedChrome,
     tabs:{...savedChrome.tabs,onActivated:{addListener:()=>{}}},
     windows:{...savedChrome.windows,onFocusChanged:{addListener:()=>{}}},
-    storage:{local:{get:async()=>({ym_tab_ledger:globalThis.__ledgerStore||{}}),set:async o=>{globalThis.__ledgerStore=o.ym_tab_ledger||{};},remove:async()=>{globalThis.__ledgerStore={};}},
+    storage:{local:{get:async k=>{const s=globalThis.__ledgerStore||{};return typeof k==="string"?{[k]:s[k]}:{...s};},
+      set:async o=>{globalThis.__ledgerStore={...(globalThis.__ledgerStore||{}),...o};},
+      remove:async k=>{const s={...(globalThis.__ledgerStore||{})};delete s[k];globalThis.__ledgerStore=s;}},
       session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}},
   };
   eval(ledgerSrc);
@@ -220,7 +222,10 @@ function stubCaptureEngine() {
   {
     const world=makeWorld({nextAuth:[null],nextShadow:[makeJob("shad-real-1","morning"),makeJob("shad-real-2","midday")]});
     globalThis.__ledgerStore={};
-    globalThis.chrome.storage={local:{get:async()=>({ym_tab_ledger:globalThis.__ledgerStore}),set:async o=>{globalThis.__ledgerStore=o.ym_tab_ledger||{};},remove:async()=>{globalThis.__ledgerStore={};}},session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}};
+    globalThis.chrome.storage={local:{get:async k=>{const s=globalThis.__ledgerStore||{};return typeof k==="string"?{[k]:s[k]}:{...s};},
+      set:async o=>{globalThis.__ledgerStore={...(globalThis.__ledgerStore||{}),...o};},
+      remove:async k=>{const s={...(globalThis.__ledgerStore||{})};delete s[k];globalThis.__ledgerStore=s;}},
+      session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}};
     globalThis.chrome.windows.getAll=async()=>[];
     stubCaptureEngine();
     const t=loadTransport();
