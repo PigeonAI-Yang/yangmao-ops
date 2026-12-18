@@ -71,15 +71,33 @@ export function xEngine(cmd, arg) {
     const next = es.constructor.push(es, c.set('blockMap', c.getBlockMap().set(key, block)), 'split-block');
     p.onChange(es.constructor.forceSelection(next, sel));
   };
-  // 先 focus 再同步设光标并立即派发粘贴：focus 会触发 Draft 从 DOM 回读选区，
-  // 中间若隔了一个 tick，选区可能变成跨块的范围，粘贴就会把已有内容整段替换掉
-  const paste = (dt) => {
-    setTimeout(() => {
-      const ed = composer();
-      ed.focus();
+  // React can defer onChange. Dispatch only against the committed, collapsed tail.
+  const paste = async (dt, image = false) => {
+    const ed = composer();
+    const tick = () => new Promise(resolve => setTimeout(resolve, 40));
+    ed.focus();
+    await tick();
+    if (image) {
+      appendEmpty();
+      await tick();
+    }
+    for (let i = 0; i < 25; i++) {
+      if (composer() !== ed) throw Error('article_editor_changed');
+      const es = draft().editorState, last = es.getCurrentContent().getLastBlock();
+      const sel = es.getSelection();
+      if (image && (last.getType() !== 'unstyled' || last.getLength())) {
+        await tick();
+        continue;
+      }
+      if (sel.getHasFocus() && sel.isCollapsed() && sel.getAnchorKey() === last.getKey() &&
+          sel.getAnchorOffset() === last.getLength()) {
+        ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+        return { ok: true };
+      }
       selectEnd();
-      ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-    }, 150);
+      await tick();
+    }
+    throw Error('article_tail_not_ready');
   };
   const fileFrom = ({ b64, name, mime }) => {
     const bin = atob(b64), u = new Uint8Array(bin.length);
@@ -127,16 +145,13 @@ export function xEngine(cmd, arg) {
         .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
         .split('\n').filter(l => l.trim()).map(l => ZW + l).join('\n');
       dt.setData('text/plain', plain);
-      paste(dt);
-      return { ok: true };
+      return paste(dt);
     }
 
     case 'pasteImage': {
-      appendEmpty();
       const dt = new DataTransfer();
       dt.items.add(fileFrom(arg));
-      setTimeout(() => paste(dt), 100);
-      return { ok: true };
+      return paste(dt, true);
     }
 
     case 'setCover': {
