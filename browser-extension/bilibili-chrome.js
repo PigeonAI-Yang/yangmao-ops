@@ -482,8 +482,8 @@
               const popup=await chrome.tabs.get(owned);
               const end=await childProbe();
               const alreadyStopped=proof.stop||childStop||end?.stop||await hooks.stopForTab(id);
-              if(alreadyStopped){proof.status="access_stop";proof.stop=alreadyStopped;proof.disposition="access_stop_retained";}
-              else if(snapshot&&end?.id===snapshot.id&&end.loaderId===snapshot.loaderId&&end.url===snapshot.url&&
+              if(alreadyStopped){proof.status="access_stop";proof.stop=alreadyStopped;}
+              if(!popup.pinned&&!popup.pendingUrl&&snapshot&&end?.id===snapshot.id&&end.loaderId===snapshot.loaderId&&end.url===snapshot.url&&
                 popup.windowId===hooks.windowId&&popup.openerTabId===id&&!popup.incognito){
                 await chrome.tabs.remove(owned);
                 try{await chrome.tabs.get(owned);}

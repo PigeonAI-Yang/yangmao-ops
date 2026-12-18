@@ -162,13 +162,11 @@
         if(tracking){
           try{
             await ledger.release(tabId);
-            if(belongs(await ledger.verifyMine(tabId))){
-              if(result.bound&&!stop?.reason&&documentId){
-                const closed=await ledger.closeOwned(tabId);
-                if(!closed?.closed&&belongs(await ledger.verifyMine(tabId)))
-                  await ledger.retain(tabId,closed?.reason||"legacy_readback_close_unconfirmed");
-              }else await ledger.retain(tabId,result.stop||result.reason||"legacy_readback_unconfirmed");
-            }
+            const options={expectedLane:"x-article",expectedKey:packet.operation,
+              windowId,urls:[waitingPage,packet.editor],reason:result.stop||result.reason||result.status};
+            if(typeof ledger?.finishAuto==="function")await ledger.finishAuto(tabId,options);
+            else {const live=await chrome.tabs.get(tabId).catch(()=>null);
+            if(live&&live.windowId===win.id&&!live.pinned&&!live.incognito&&!live.pendingUrl)await chrome.tabs.remove(tabId).catch(()=>{});}
           }catch{}
         }
         // 登记前失败的窗口:只有「唯一标签精确停在过渡页、已加载完成、且注入
@@ -762,31 +760,6 @@
         // 自己的地址(过渡页/编辑器/预览/公开页/建稿主页之一)。操作者把
         // 它导航去了别处、挪了窗,或窗里后来进了别的页,一律原样保留——
         // 草稿在云端,留着标签不丢内容,误关才会丢操作者的现场。
-        let preserveLayout=false;
-        if(action==="layout"&&ownsWindow&&tabId!==null&&packet.material?.markdown_stream===true){
-          const key="article-layout:"+packet.operation;
-          const stored=await chrome.storage.local.get(key).catch(()=>null);
-          const journal=stored?.[key], workspace=journal?.stream_workspace;
-          preserveLayout=!stored||journal?.stream_layout===true&&journal.draft_id===packet.draft_id&&
-             journal.fingerprint===packet.fingerprint&&workspace?.tab_id===tabId&&workspace.editor===packet.editor;
-          if(preserveLayout){
-            let reason="article_save_or_reopen_unverified", bound=false;
-            try{
-              const t=await chrome.tabs.get(tabId);
-              if(workspace?.document_id&&t.windowId===win.id&&t.url===packet.editor&&!t.pendingUrl&&!t.incognito){
-                const [proof]=await chrome.scripting.executeScript({target:{tabId,documentIds:[workspace.document_id]},
-                  func:url=>location.href===url,args:[packet.editor]});
-                if(proof?.frameId===0&&proof.documentId===workspace.document_id&&proof.result===true){
-                  const ledger=globalThis.YangmaoTabLedger;
-                  bound=await ledger?.open(tabId,{lane:"x-article",key:"stream-layout:"+packet.operation,url:packet.editor,
-                    windowId:win.id,documentId:workspace.document_id,preserveOwner:true,retention:"evidence",reason})===true;
-                }
-              }
-            }catch{reason="article_save_and_tab_ownership_unverified";}
-            result.working_tab={tab_id:tabId,window_id:win.id,document_id:workspace?.document_id??null,
-              retained:true,owned:bound,reason};
-          }
-        }
         if((snapshot||slotRepair)&&tabId!==null&&win){
           const cleanup={tab_id:tabId,window_id:win.id,document_id:initialDocument,
             closed:false,window_gone:false,reason:"ownership_unconfirmed"};
@@ -798,28 +771,29 @@
               if(proof?.frameId===0&&proof.documentId===initialDocument&&proof.result===true){
                 const final=await chrome.tabs.get(tabId);
                 if(final.windowId===win.id&&!final.pinned&&!final.incognito&&final.url===packet.editor&&!final.pendingUrl){
-                  await chrome.tabs.remove(tabId);
-                  const rest=await chrome.windows.getAll({populate:true});
-                  cleanup.closed=!rest.some(w=>w.tabs?.some(t=>t.id===tabId));
-                  cleanup.window_gone=!rest.some(w=>w.id===win.id);
-                  cleanup.reason=cleanup.closed?"closed_owned_tab":"tab_still_present";
+                  const finishOptions={expectedLane:"x-article",expectedKey:packet.operation,windowId:win.id,
+                    urls:[waitingPage,packet.editor,packet.editor+"/preview",public_url,profile,profilePost,creation?home:null].filter(Boolean),
+                    reason:result.stop||result.reason||result.status};
+                  const closed=typeof globalThis.YangmaoTabLedger?.finishAuto==="function"?
+                    await globalThis.YangmaoTabLedger.finishAuto(tabId,finishOptions).catch(()=>({closed:false,reason:"close_unconfirmed"})):
+                    await (async()=>{const live=await chrome.tabs.get(tabId).catch(()=>null);
+                      if(!live||live.windowId!==win.id||live.pinned||live.incognito||live.pendingUrl)return {closed:false,reason:"ownership_changed"};
+                      return chrome.tabs.remove(tabId).then(()=>({closed:true}),()=>({closed:false,reason:"close_unconfirmed"}));})();
+                  cleanup.closed=closed.closed===true;
+                  cleanup.window_gone=!await chrome.windows.get(win.id).then(()=>false,()=>true);
+                  cleanup.reason=cleanup.closed?"closed_owned_tab":closed.reason||"tab_still_present";
                 }
               }
             }
           }catch {cleanup.reason="close_unconfirmed";}
           result.page_cleanup=cleanup;
-        }else if (!preserveLayout && ownsWindow && win && Number.isSafeInteger(win.id) && tabId !== null &&
-            (!creating || result.status === "draft_bound")) {
-          try {
-            const own=profile?[profile,profilePost].filter(Boolean):
-              [waitingPage,packet.editor,packet.editor+"/preview",public_url,creation?home:null].filter(Boolean);
-            const current=await chrome.tabs.get(tabId).catch(()=>null);
-            if(current&&!current.incognito&&!current.pinned&&!current.pendingUrl&&current.windowId===win.id&&own.some(u=>
-               u===waitingPage?current.url===u:
-               current.url===u||current.url.startsWith(u+"?")||current.url.startsWith(u+"#"))){
-              await chrome.tabs.remove(tabId);
-            }
-          } catch {}
+        }else if(ownsWindow&&win&&tabId!==null){
+          const urls=[waitingPage,packet.editor,packet.editor+"/preview",public_url,profile,profilePost,creation?home:null].filter(Boolean);
+          const options={created:true,windowId:win.id,urls,
+            expectedLane:"x-article",expectedKey:packet.operation,reason:result.stop||result.reason||result.status};
+          if(typeof globalThis.YangmaoTabLedger?.finishAuto==="function")await globalThis.YangmaoTabLedger.finishAuto(tabId,options).catch(()=>{});
+          else {const live=await chrome.tabs.get(tabId).catch(()=>null);
+            if(live&&live.windowId===win.id&&!live.pinned&&!live.incognito&&!live.pendingUrl)await chrome.tabs.remove(tabId).catch(()=>{});}
         }
         if (tabId !== null) stops.delete(tabId);
       }

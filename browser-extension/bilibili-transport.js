@@ -75,6 +75,7 @@
               if(id!==ownedTab)return {route_stage:"reader_tab_unowned"};
               const before=await boundedProbe(ledger.verifyMine(id));
               if(!sameOwner(before,owned,workWindow.id)||before.tab.pendingUrl)return {route_stage:"reader_anchor_unconfirmed"};
+              owned.target=url;
               const observed=await adapter.navigate(id,url);
               if(observed?.url!==url||typeof observed.document_id!=="string"||observed.stop)return observed;
               // Confirm the same committed document across late same-address loading.
@@ -126,7 +127,7 @@
         }
       } finally {
         if(!cleaned&&owned&&Number.isSafeInteger(ownedTab)){
-          try{await ledger.release(ownedTab);await ledger.retain(ownedTab,"capture_finish_unconfirmed");}catch{}
+          await finishTab(ledger,{windowId:workWindow?.id,ownedTab,owned,stop:()=>"capture_finish_unconfirmed"}).catch(()=>{});
         }
         ownedTab = null;
         networkStop = null;
@@ -161,27 +162,18 @@
     try{
       if(owned){
         await ledger.release(id);
-        if(stop()){await ledger.retain(id,stop());return done("access_stop_retained",stop());}
-        const proof=await ledger.verifyMine(id);
-        if(!sameOwner(proof,owned,windowId)||proof.tab.pendingUrl){
-          if(!await get())return done("already_absent");
-          await ledger.retain(id,"ownership_unconfirmed");
-          return done("ownership_unconfirmed");
-        }
-        if(stop()){await ledger.retain(id,stop());return done("access_stop_retained",stop());}
-        const closed=await ledger.closeOwned(id,{expectedLane:"bilibili-metrics",expectedKey:owned.key,
-          expectedDocumentId:owned.document,strictTab:true,mayClose:async tab=>
-            !stop()&&!tab.pinned&&!tab.pendingUrl&&tab.groupId<0&&!(await chrome.windows.get(windowId)).focused&&!stop()});
-        if(closed?.closed&&!(await get()))return gone("closed");
-        if(await get())await ledger.retain(id,"close_unconfirmed");
-        return done("close_unconfirmed");
+        const options={expectedLane:"bilibili-metrics",expectedKey:owned.key,
+          windowId,urls:[waitingPage,owned.url,owned.target].filter(Boolean),reason:stop()||"capture_finished"};
+        const result=typeof ledger.finishAuto==="function"?await ledger.finishAuto(id,options):await ledger.closeOwned(id,options);
+        if(result.closed)return gone("closed");
+        return done("close_unconfirmed",result.reason);
       }
       // No DOM binding was made. Only dispose of this job's marked local anchor.
       const tab=await get();
       if(!tab)return done("already_absent");
       if(tab.windowId!==windowId||tab.incognito||tab.url!==waitingPage||
         tab.pendingUrl&&tab.pendingUrl!==waitingPage)return done("ownership_unconfirmed");
-      if(stop())return done("access_stop_retained",stop());
+      if(tab.pinned||tab.groupId>=0)return done("ownership_unconfirmed");
       await chrome.tabs.remove(id);
       return await get()?done("close_unconfirmed"):gone("unbound_anchor_closed");
     }catch{return done("close_unconfirmed");}

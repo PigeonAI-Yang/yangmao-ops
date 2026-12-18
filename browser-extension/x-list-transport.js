@@ -341,9 +341,7 @@
       if(finish?.outcome==="failed"&&identity)
         finish.detail.list_identity={...identity,read_document_bound:!!documentId};
       sourcePage=null;
-      // 本地入口是每次创建时的唯一地址；未离开该文档，即使写回
-      // 失败也无站点证据可保留。已到业务文档则先看正式回执，停点或
-      // 回执未知都保留。只移除自身 tab，最后一页由 Chrome 自然收窗。
+      // A lost receipt affects delivery status, not the lifetime of the reader.
       let settled=false, receipt=null, receiptFailure=null;
       try {
         const result = await call(token,{action:"finish",id:job.id,lease,...finish},ep);
@@ -356,56 +354,10 @@
         if(reserved&&!ledgerAcquired)await tabLedger.listOpeningFailed(waitingPage).catch(()=>{});
         if(ledgerAcquired){
           await tabLedger.release(tabId);
-          const outcome=finish.outcome;
-          const isStop=outcome==="stop" || Boolean(settled&&receipt&&
-            (receipt.stop_scope==="account"||accessReasons.has(receipt.stop)));
-          let localOnly=false;
-          if(!isStop&&!targetDocumentId){
-            try{
-              const tab=await chrome.tabs.get(tabId);
-              if(!tab.incognito&&!tab.pinned&&tab.windowId===windowId&&tab.url===waitingPage&&!tab.pendingUrl){
-                const target=localDocumentId?{tabId,documentIds:[localDocumentId]}:{tabId,frameIds:[0]};
-                const [probe]=await chrome.scripting.executeScript({target,
-                  func:url=>location.href===url,args:[waitingPage]});
-                if(probe?.frameId===0&&probe.result===true&&typeof probe.documentId==="string"&&
-                  (!localDocumentId||probe.documentId===localDocumentId)){
-                  localDocumentId=probe.documentId;
-                  localOnly=!navigationDispatched||settled;
-                  await tabLedger.annotate(tabId,{document_id:localDocumentId},owner).catch(()=>{});
-                }
-              }
-            }catch{}
-          }
-          const canCloseLocal=localOnly&&localDocumentId;
-          const captureReceived=settled&&outcome==="capture"&&typeof receipt?.file==="string"&&
-            /^[a-f0-9]{64}$/.test(receipt.source_sha256);
-          // A lost finish reply is not proof that the server received a capture.
-          // Keep the page as undelivered evidence. Only a server-confirmed
-          // receipt may turn this into a releasable capture on a later claim.
-          const pendingCaptureRecovery=!settled&&proven&&targetDocumentId&&navigationDispatched&&
-            outcome!=="stop"&&outcome!=="failed";
-          const canCloseTarget=settled&&targetDocumentId&&outcome==="failed";
-          const cleanup=!isStop&&!pendingCaptureRecovery&&(canCloseLocal||canCloseTarget||captureReceived||settled&&outcome==="failed");
-          await tabLedger.settleList(tabId,owner.expectedKey,{cleanup:cleanup?"eligible":"hold",captureReceived,
-            reason:isStop?`list_${outcome}_access_stop`:!settled?`list_${outcome}_unrecorded`:
-              `list_${outcome}_ownership_unconfirmed`}).catch(()=>{});
-          let close=null;
-          if(!isStop&&captureReceived){
-            close=await tabLedger.closeReceivedList(tabId,owner.expectedKey).catch(()=>null);
-          }else if(!isStop&&(canCloseLocal||canCloseTarget)){
-            close=await tabLedger.closeOwned(tabId,{...owner,
-              expectedDocumentId:canCloseLocal?localDocumentId:targetDocumentId}).catch(()=>null);
-          }
-          if(!close?.closed){
-            const reason=!settled?`list_${outcome}_unrecorded`:
-              isStop?`list_${outcome}_access_stop`:
-              close?`list_${outcome}_${close.reason}`:`list_${outcome}_ownership_unconfirmed`;
-            // Only the current registered owner may write its retention note.
-            await tabLedger.retain(tabId,reason,"evidence",owner).catch(()=>{});
-          }
-          // The lane's next claim calls settleListBeforeClaim(), which retries
-          // only rows whose ownership is still provable. Unacknowledged
-          // captures stay in evidence here; no extra window wait is needed.
+          const closeOptions={...owner,windowId,urls:[waitingPage,packet.list_url],
+            reason:[finish.outcome,finish.reason,!settled?"unrecorded":receipt?.stop].filter(Boolean).join(":")};
+          if(typeof tabLedger.finishAuto==="function")await tabLedger.finishAuto(tabId,closeOptions).catch(()=>{});
+          else await tabLedger.closeOwned(tabId,owner).catch(()=>{});
         }
       }
       if(receiptFailure)throw receiptFailure;
@@ -429,7 +381,7 @@
         }
         if (!Number.isSafeInteger(next.job?.id) || reloading()) return;
         const id = next.job.id;
-        const claimed = await call(token,{action:"claim",id,browser:await globalThis.YangmaoDesktopIdentity.caller(engine()),reader_recovery:"owned-preproof-v1"},family);
+        const claimed = await call(token,{action:"claim",id,browser:await globalThis.YangmaoDesktopIdentity?.caller?.(engine()),reader_recovery:"owned-preproof-v1"},family);
         if (claimed.job?.id===id) claimed.job.endpointHint=family;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           await run(token,claimed.job);

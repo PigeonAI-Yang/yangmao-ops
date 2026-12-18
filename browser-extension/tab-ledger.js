@@ -998,12 +998,12 @@
   function noteCleanup(tabId,e,result,actor) {
     const row={tab_id:tabId,window_id:e.window_id,lane:e.lane,key:e.key,actor,result,
       opened_at:e.opened_at||null,managed:e.managed||null,last_reason:e.reason||null,
-      cleanup_reason:e.cleanup_reason||null,
+      close_error:e.close_error||null,cleanup_reason:e.cleanup_reason||null,
       receipt_id:e.terminal_cleanup?.receipt_id??null,at:new Date().toISOString()};
     const writeNote=async()=>{
       const stored=await chrome.storage.local.get(CLOSED_KEY);
       const prior=Array.isArray(stored[CLOSED_KEY])?stored[CLOSED_KEY]:[];
-      await chrome.storage.local.set({[CLOSED_KEY]:[row,...prior].slice(0,40)});
+      await chrome.storage.local.set({[CLOSED_KEY]:[row,...prior].slice(0,500)});
     };
     receiptWrite=receiptWrite.catch(()=>{}).then(writeNote);
     return receiptWrite;
@@ -1067,7 +1067,55 @@
     }finally{closing.delete(k);}
   }
 
+  // Only finished jobs enter this queue. Retry tab removal, never the business action.
+  const pendingEnds=new Map();
+  async function finishAuto(tabId,{expectedLane:lane,expectedKey:key,windowId,urls=[],reason,created=false},retry=false){
+    if(!Number.isSafeInteger(tabId))return {closed:false,reason:"invalid_tab"};
+    const k=keyOf(tabId),store=await read(),entry=store[k];
+    if((!entry&&!created)||entry&&(entry.lane!==lane||entry.key!==String(key))||
+        refs.get(k)>0||closing.has(k))return {closed:false,reason:"owner_changed"};
+    const win=windowId??entry?.window_id;
+    const record={...entry,lane,key:String(key),window_id:win,reason:String(reason||"finished").slice(0,180)};
+    let result="close_failed";
+    closing.add(k);
+    try{
+      for(let i=0;i<2;i++){
+        if(i)await new Promise(resolve=>setTimeout(resolve,180));
+        try{
+          const t=await chrome.tabs.get(tabId);
+          if(store[k]!==entry||refs.get(k)>0||entry?.operator_seen||t.windowId!==win||
+             t.incognito||t.pinned||t.groupId>=0){result="ownership_changed";break;}
+          const matches=url=>Boolean(url)&&(urls.includes(url)||entry&&entry.url&&managedUrlMatches(entry,{...t,url,pendingUrl:null})||
+            /^https:\/\/x\.com\/(?:account\/access|i\/flow\/login)(?:[/?#]|$)/.test(url)&&
+            [entry?.url,...urls].some(u=>u?.startsWith("https://x.com/")));
+          if(t.pendingUrl&&!matches(t.pendingUrl)){result="navigation_changed";break;}
+          if(!matches(t.url)&&!(t.pendingUrl&&(!t.url||t.url==="about:blank"))){
+            result="url_changed";break;
+          }
+          result="removing";
+          await chrome.tabs.remove(tabId);
+          await chrome.tabs.get(tabId);
+          result="tab_still_present";
+        }catch(err){
+          if(missing(err)){result=result==="removing"?"closed_and_absent":"already_absent";break;}
+          result="close_failed";
+          record.close_error=String(err.message||err).slice(0,160);
+        }
+      }
+      const closed=result==="already_absent"||result==="closed_and_absent";
+      if(closed&&entry&&store[k]===entry)await unregister(tabId).catch(()=>{});
+      if(!retry&&["close_failed","tab_still_present"].includes(result))
+        pendingEnds.set(k,{entry,options:{expectedLane:lane,expectedKey:key,windowId:win,urls,reason,created}});
+      await noteCleanup(tabId,record,result,"automatic").catch(()=>{});
+      return {closed,reason:result};
+    }finally{closing.delete(k);}
+  }
+
   async function settleTerminal() {
+    for(const [k,p] of pendingEnds){
+      pendingEnds.delete(k);
+      if((await read())[k]===p.entry)await finishAuto(Number(k),p.options,true);
+    }
     if(cleanupBusy)return;
     cleanupBusy=true;
     try{
@@ -1425,7 +1473,7 @@
   }
 
   globalThis.YangmaoTabLedger = {reserveList,registerListWindow,attachList,listOpeningFailed,issueList,settleList,
-    settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
+    finishAuto,settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
     reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
     cleanupTemporary,recoverTemporary,noteSelfActivation,waitForManagedWindowIdle,
     audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
