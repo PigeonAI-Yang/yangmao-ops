@@ -103,6 +103,21 @@ pub enum Action {
         media_ids: Vec<String>,
         material_refs: Vec<String>,
     },
+    /// Open a new review handoff for a newer saved revision while preserving
+    /// the original handoff and its proof history.
+    ResubmitForReview {
+        actor: String,
+        request_key: String,
+        revision: i64,
+        title: String,
+        body: String,
+        source_task: i64,
+        #[serde(default)]
+        layout: Option<Value>,
+        #[serde(default)]
+        media_ids: Vec<String>,
+        material_refs: Vec<String>,
+    },
     RecordProof {
         actor: String,
         handoff_id: String,
@@ -1119,7 +1134,7 @@ fn ceo_register(
 fn apply_local(c: &mut Connection, key: &Key, action: Action) -> ApiResult<Value> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let (actor,role,prior)=match &action{
-        Action::SubmitSaved{actor,..}|Action::SubmitForReview{actor,..}=>(actor,"写手",None),
+        Action::SubmitSaved{actor,..}|Action::SubmitForReview{actor,..}|Action::ResubmitForReview{actor,..}=>(actor,"写手",None),
         Action::RecordProof{actor,handoff_id,..}=>(actor,"校对",Some(handoff_id)),
         Action::SignOff{actor,handoff_id,..}=>(actor,"哈基米",Some(handoff_id)),
         Action::CeoRegister{actor,handoff_id,..}=>(actor,"CEO",Some(handoff_id)),
@@ -1156,6 +1171,12 @@ fn apply_local(c: &mut Connection, key: &Key, action: Action) -> ApiResult<Value
         }
         Action::SubmitForReview { actor, request_key, revision, title, body, source_task, layout, media_ids, material_refs } =>
             submit_for_review(&tx, key, &actor, &request_key, revision, &title, &body, source_task, layout.as_ref(), &media_ids, &material_refs),
+        Action::ResubmitForReview { actor, request_key, revision, title, body, source_task, layout, media_ids, material_refs } => {
+            if revision <= 0 || request_key.trim().is_empty() {
+                return Err(invalid(StatusCode::BAD_REQUEST, "更正送校必须带新版和新交接编号"));
+            }
+            submit_for_review(&tx, key, &actor, &request_key, revision, &title, &body, source_task, layout.as_ref(), &media_ids, &material_refs)
+        }
         Action::RecordProof { actor, handoff_id, expected_revision, hard_errors, fact_bottom_lines, scope, checked_media, evidence_refs, actual_result, reason, repair_notification_only } =>
             record_proof(&tx, key, &handoff_id, &actor, expected_revision, &hard_errors, &fact_bottom_lines, &scope, &checked_media, &evidence_refs, actual_result.as_deref(), reason.as_deref(), repair_notification_only),
         Action::SignOff { actor, handoff_id, expected_revision, final_revision, title, body, change_category, basis, signed_scope, audience, cover_text } =>
@@ -1260,31 +1281,8 @@ pub(crate) fn advance_for_role_work(
         let handoff_id: String = c.query_row(
             "SELECT artifact FROM role_work WHERE id=?1", [task_id], |r| r.get(0),
         ).map_err(sql)?;
-        let chain_id = chain_id_for(&handoff_id);
-        let publish_exists: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM writing_handoff_chain_steps WHERE chain_id=?1 AND action='publish_package' AND task_id IS NOT NULL)",
-            [&chain_id], |r| r.get(0),
-        ).map_err(sql)?;
-        if !publish_exists {
-            let _ = c.execute(
-                "UPDATE writing_handoff_chain_steps SET task_id=NULL,state='pending',completed_at=NULL
-                 WHERE chain_id=?1 AND action='publish_package'",
-                [&chain_id],
-            );
-            let binding: Option<(String, String, i64)> = c.query_row(
-                "SELECT fact,channel,rev FROM role_work_packages WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
-                [task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            ).optional().map_err(sql)?;
-            let (fact, _channel, revision) = binding.ok_or_else(|| invalid(StatusCode::CONFLICT, "交付包尚未绑定版本"))?;
-            let publish_task = insert_role_work_task(
-                c, day, &format!("writing:{handoff_id}:publish"), "publish",
-                &format!("{fact} · 正式发布单"),
-                &format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖"),
-                &fact, "CEO", "CEO", "采集", "assigned", None, Some(&handoff_id), None,
-            ).map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-            bind_shared_tasks(c, &chain_id, &["dispatch_publish", "publisher_claim", "publish_package"], publish_task)
-                .map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-        }
+        ensure_publish_task_for_delivery(c, day, task_id, &handoff_id)
+            .map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     }
     Ok(json!({"advanced": true, "stage": stage, "role_work": result["tasks"].as_array().and_then(|a| a.iter().find(|t| t["id"] == task_id)).cloned().unwrap_or(Value::Null)}))
 }
@@ -1296,6 +1294,71 @@ fn canonical_action(action: &str) -> &str {
         "receive" => "receive",
         _ => "",
     }
+}
+
+/// Rebuild the publish task when CEO receipt already committed but the
+/// compensation step was lost by an older timeout/rollback path.  This is
+/// deliberately idempotent and only accepts a received delivery task.
+fn ensure_publish_task_for_delivery(
+    c: &Connection,
+    day: &str,
+    delivery_task: i64,
+    handoff_id: &str,
+) -> Result<i64> {
+    let chain_id = chain_id_for(handoff_id);
+    let existing: Option<i64> = c
+        .query_row(
+            "SELECT task_id FROM writing_handoff_chain_steps
+             WHERE chain_id=?1 AND action='publish_package' AND task_id IS NOT NULL",
+            [&chain_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let state: String = c.query_row(
+        "SELECT state FROM role_work WHERE id=?1 AND day=?2",
+        params![delivery_task, day],
+        |r| r.get(0),
+    )?;
+    if state != "received" {
+        return Err(anyhow::anyhow!("CEO 交付单尚未完成签收"));
+    }
+    let (fact, channel, revision): (String, String, i64) = c.query_row(
+        "SELECT fact,channel,rev FROM role_work_packages
+         WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+        [delivery_task],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    c.execute(
+        "UPDATE writing_handoff_chain_steps SET task_id=NULL,state='pending',completed_at=NULL
+         WHERE chain_id=?1 AND action='publish_package'",
+        [&chain_id],
+    )?;
+    let publish_task = insert_role_work_task(
+        c,
+        day,
+        &format!("writing:{handoff_id}:publish"),
+        "publish",
+        &format!("{fact} · 正式发布单"),
+        &format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖"),
+        &fact,
+        "CEO",
+        "CEO",
+        "采集",
+        "assigned",
+        None,
+        Some(handoff_id),
+        None,
+    )?;
+    bind_shared_tasks(
+        c,
+        &chain_id,
+        &["dispatch_publish", "publisher_claim", "publish_package"],
+        publish_task,
+    )?;
+    Ok(publish_task)
 }
 #[cfg(test)]
 mod tests {
@@ -1379,6 +1442,27 @@ mod tests {
         assert_eq!(result["handoffs"][0]["handoff"], submitted["handoff"]);
         assert_eq!(result["handoffs"][0]["notifications"], submitted["notifications"]);
         assert_eq!(day_handoffs(&c,"2026-12-16").unwrap()["handoffs"], json!([]));
+    }
+
+    #[test]
+    fn resubmit_for_review_opens_new_chain_for_new_revision() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
+        let first = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
+        let old_id = first["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &old_id, 1, vec![]).unwrap();
+        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
+        let newer = apply_local(&mut c, &key(), Action::ResubmitForReview {
+            actor: "写手".into(), request_key: "wh-x-01-r2-correction".into(),
+            revision: 2, title: "试点标题 r2".into(), body: "试点正文 r2".into(),
+            source_task: 7001,
+            layout: Some(json!({"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]})),
+            media_ids: vec!["img-1".into()], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap();
+        assert_eq!(newer["handoff"]["review_revision"], 2);
+        assert_eq!(newer["handoff"]["state"], "review");
+        assert_eq!(old_id, "WH-20261215-wh-x-01");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM writing_handoffs", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
     }
 
     #[test]
