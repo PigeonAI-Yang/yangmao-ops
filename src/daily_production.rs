@@ -510,7 +510,19 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     actor == if action == "receive" { "CEO" } else { role },
                     "经办角色不符"
                 );
-                if action == "claim_recover" {
+                if action == "correct_session" {
+                    let previous = text(&v, "previous_session")?;
+                    let session = text(&v, "session")?;
+                    let ev = evidence(&v, "evidence")?;
+                    let task = &s["tasks"][role];
+                    ensure!(task["state"] == "claimed" && task["session"] == previous
+                        && session != previous, "请核对原领取记录");
+                    ensure!(OUTPUTS.iter().all(|part| owner(part) != role || s["outputs"][*part].is_null()),
+                        "已有制作成果，请由原领取会话继续");
+                    s["tasks"][role]["session"] = json!(session);
+                    s["tasks"][role]["session_correction"] =
+                        json!({"actor":role,"at":at,"previous_session":previous,"evidence":ev});
+                } else if action == "claim_recover" {
                     let session = text(&v, "session")?;
                     let ev = evidence(&v, "evidence")?;
                     let task_id = s["tasks"][role]["id"].as_i64().unwrap_or_default();
@@ -741,6 +753,29 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+    #[test]
+    fn correct_mistyped_session_before_work() {
+        let (mut db, s) = fixture();
+        let s = step(&mut db, &s, "claim", EDIT, "");
+        let mut req = json!({"action":"correct_session","actor":EDIT,"role":EDIT,
+            "task_id":s["tasks"][EDIT]["id"],"expected_seq":s["seq"],"request_key":"fix",
+            "previous_session":"wrong","session":"B","evidence":"mistyped session"});
+        assert!(transact(&mut db,DAY,req.clone()).is_err());
+        req["previous_session"] = json!("A");
+        let fixed = transact(&mut db,DAY,req.clone()).unwrap();
+        assert_eq!(fixed["tasks"][EDIT]["session"], "B");
+        let mut cp = json!({"action":"checkpoint","role":EDIT,"actor":EDIT,"task_id":s["tasks"][EDIT]["id"],
+            "expected_seq":fixed["seq"],"request_key":"output","session":"A","part":"配音对齐",
+            "file":{"path":"voice","sha256":"c".repeat(64)},"evidence":"fixture evidence"});
+        assert!(transact(&mut db,DAY,cp.clone()).is_err());
+        cp["session"] = json!("B");
+        let done = transact(&mut db,DAY,cp).unwrap();
+        req["request_key"] = json!("again");
+        req["expected_seq"] = done["seq"].clone();
+        req["previous_session"] = json!("B");
+        req["session"] = json!("C");
+        assert!(transact(&mut db,DAY,req).is_err());
     }
     #[test]
     fn selective_rework() {
