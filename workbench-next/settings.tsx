@@ -1,5 +1,5 @@
 import React,{useState} from "react";
-import {BrowserRouting,type BrowserRoutingData} from "../ui/browser-routing";
+import {BrowserRouting,ScreenshotPanel,type BrowserRoutingData} from "../ui/browser-routing";
 import {Pager,Sheet,useRead} from "./controls";
 import {DataTable} from "./data-table";
 import type {FrameProps} from "../ui/main";
@@ -59,6 +59,7 @@ export function Settings({theme,setTheme,font,setFont,date,day,dayError}:{theme:
  return <div className="view" data-view="settings"><div className="bar settings-heading"><h1 className="view-title">{tab}</h1><div className="settings-anchors controls">{Object.values(tabs).map(t=><button className="anchor-pill" key={t} aria-pressed={t===tab} onClick={()=>change(t)}>{t}</button>)}</div></div>
  {tab==="浏览器路由"&&<p><a href="/browser-extension#chrome-watchdog">受管 Chrome 保活设置 ›</a></p>}
  {tab==="浏览器路由"&&<PostverifyPolicyCard/>}
+ {tab==="浏览器路由"&&<ScreenshotPanel/>}
  {tab==="浏览器路由"?<><section className="panel"><h2>全局默认</h2><div className="pref-row"><span>打开业务页面时使用</span><button className="button" onClick={()=>edit("desktop")}>{browser[data?.desktop?.default||""]||"选择浏览器"} ›</button></div></section><section className="group"><div className="pane-heading"><h2>业务专用路由</h2></div><DataTable label="业务路由" data={routes} rowKey={r=>r.lane}
     cols={[
       {key:"biz",label:"业务",weight:6},

@@ -1,15 +1,21 @@
 use crate::{browser_work, connection, firefox_observer, invalid, same_host, ApiResult, App};
 use anyhow::{ensure, Context, Result};
 use axum::{
+    extract::Path as Route,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
-use chrono::Utc;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -290,7 +296,15 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS desktop_browser_observations(
           task INTEGER NOT NULL,day TEXT NOT NULL,digest TEXT NOT NULL,reported_by TEXT NOT NULL,
           observer TEXT NOT NULL,observed_at TEXT NOT NULL,recorded_at TEXT NOT NULL,body TEXT NOT NULL,
-          PRIMARY KEY(task,digest));",
+          PRIMARY KEY(task,digest));
+        CREATE TABLE IF NOT EXISTS desktop_browser_shot_requests(
+          id INTEGER PRIMARY KEY,day TEXT NOT NULL,lane TEXT NOT NULL,engine TEXT NOT NULL,
+          requested_url TEXT,actor TEXT,
+          requested_at TEXT NOT NULL,state TEXT NOT NULL,finished_at TEXT,
+          instance_id TEXT,profile_id TEXT,config_version INTEGER,
+          claimed_at TEXT,lease_id INTEGER,
+          tab_id INTEGER,source_url TEXT,captured_at TEXT,
+          mime TEXT,width INTEGER,height INTEGER,sha256 TEXT,path TEXT,bytes INTEGER,error TEXT);",
     )?;
     migrate_desktop_tables(c)?;
     Ok(())
@@ -857,22 +871,28 @@ thread_local! {
     static LAUNCHES: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-// 生产路径:不再起裸 exe。派发的实质动作是把打开请求留在扩展领取队列,
-// 这里核验「活实例存在且与冻结身份一致」;真正的开页由配对扩展
-// next→claim→tabs.create→finish 推进,完成后由 finish 关闭租约。
-#[cfg(not(test))]
-fn launch_managed_tab(c:&Connection,snap:&Value,_url:&str)->Result<()> {
+/// 派发前核验:扩展已配对、存在新鲜心跳的活实例,且其自报身份与冻结快照一致。
+/// 打开请求与截图请求共用;不通过即由调用方把请求落失败态并释放租约。
+fn ensure_live_managed(c: &Connection, snap: &Value) -> Result<()> {
     let engine = snap["engine"].as_str().context("浏览器快照缺引擎")?;
     let instance_id = snap["instance_id"].as_str().context("浏览器快照缺实例")?;
     let profile_id = snap["profile_id"].as_str().context("浏览器快照缺 profile")?;
     let paired: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM browser_extension_pairing WHERE id=1)", [], |r| r.get(0))
         .unwrap_or(false);
-    ensure!(paired, "扩展未配对，打开请求无法派发到受管实例");
+    ensure!(paired, "扩展未配对，受管请求无法派发");
     let live = live_instance(c, engine)?.context("没有已配对且活跃的受管实例")?;
     ensure!(live["instance_uuid"] == instance_id && live["profile_tag"] == profile_id,
         "活跃实例与冻结身份不符，未派发");
     Ok(())
+}
+
+// 生产路径:不再起裸 exe。派发的实质动作是把打开请求留在扩展领取队列,
+// 这里核验「活实例存在且与冻结身份一致」;真正的开页由配对扩展
+// next→claim→tabs.create→finish 推进,完成后由 finish 关闭租约。
+#[cfg(not(test))]
+fn launch_managed_tab(c:&Connection,snap:&Value,_url:&str)->Result<()> {
+    ensure_live_managed(c, snap)
 }
 
 #[cfg(test)]
@@ -1095,6 +1115,222 @@ mod tests {
         assert_eq!(state3, "expired");
         assert_eq!(lease_state(&c, lease3), "failed");
     }
+
+    // ===== 资料页截图通道 =====
+
+    fn shot_db_engine(engine: &str) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        crate::extension_jobs::schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        let exe = format!("isolated://{engine}/managed-profile");
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global',?1,?2)", params![engine, at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','inst-shot-1','prof-shot-1',?1,'yangmao-ops',?2)",
+            params![exe, at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global',?1,'inst-shot-1','prof-shot-1',?2)",
+            params![engine, at]).unwrap();
+        c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'tok',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+            VALUES('b','bt','1','u','inst-shot-1',?1,'prof-shot-1',?2,?2,1)", params![engine, at]).unwrap();
+        c
+    }
+
+    fn shot_db() -> Connection { shot_db_engine("chrome") }
+
+    fn temp_docs(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ym-shot-{}-{}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut b = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        b.extend_from_slice(&[0, 0, 0, 13]);
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0]);
+        b.extend_from_slice(&[0u8; 32]);
+        b
+    }
+
+    #[test]
+    fn public_web_url_accepts_public_and_rejects_private() {
+        for ok in ["https://example.com/a?b=1", "http://news.site.org:8080/x", "https://8.8.8.8/dns"] {
+            assert!(public_web_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "ftp://example.com", "example.com", "https://user:pw@example.com",
+            "http://localhost/x", "http://127.0.0.1/x", "http://10.0.0.5/", "http://192.168.1.1/",
+            "http://172.16.0.1/", "http://169.254.1.1/", "http://[::1]/", "http://[fe80::1]/",
+            "http://printer.local/", "http://nas.internal/", "http://router.lan/",
+            "http://[::ffff:127.0.0.1]/", "javascript:alert(1)",
+        ] {
+            assert!(public_web_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn png_size_reads_ihdr_and_rejects_bad() {
+        let png = png_bytes(800, 600);
+        assert_eq!(png_size(&png), Some((800, 600)));
+        assert_eq!(png_size(b"not a png"), None);
+        assert_eq!(png_size(&png_bytes(0, 10)), None);
+        assert_eq!(png_size(&png_bytes(40000, 10)), None);
+    }
+
+    #[test]
+    fn shot_flow_claim_finish_writes_png_and_metadata() {
+        let c = shot_db();
+        let docs = temp_docs("flow");
+        let at = Utc::now().to_rfc3339();
+        let created = request_shot(&c, "2026-12-19", Some("https://example.com/report"), "workbench").unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let lease = created["lease"].as_i64().unwrap();
+        assert_eq!(created["state"], "shot_requested");
+        assert_eq!(lease_state(&c, lease), "frozen");
+
+        let next = next_shot_request(&c, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        assert_eq!(next["request"]["id"].as_i64(), Some(id));
+        assert_eq!(next["request"]["requested_url"], "https://example.com/report");
+        assert!(next_shot_request(&c, "chrome", "other-inst", "prof-shot-1", &at).unwrap()["request"].is_null());
+
+        assert!(claim_shot_request(&c, id, "chrome", "other-inst", "prof-shot-1", &at).is_err());
+        let claimed = claim_shot_request(&c, id, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        assert_eq!(claimed["request"]["id"].as_i64(), Some(id));
+        assert!(claim_shot_request(&c, id, "chrome", "inst-shot-1", "prof-shot-1", &at).is_err());
+
+        let png = png_bytes(1280, 720);
+        let v = json!({"source_url":"https://example.com/report","captured_at":"2026-12-19T05:00:00Z","tab_id":42,"mime":"image/png"});
+        let done = finish_shot_request(&c, &docs, id, "chrome", "inst-shot-1", "prof-shot-1",
+            true, Some(&png), &v, &at).unwrap();
+        assert_eq!(done["state"], "shot_done");
+        assert_eq!(done["width"], 1280);
+        assert_eq!(done["height"], 720);
+        let rel = done["path"].as_str().unwrap().to_owned();
+        assert!(rel.starts_with("runs/2026-12-19/tool-shots/shot-"));
+        assert!(rel.ends_with(".png"));
+
+        let file = docs.join(&rel);
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(bytes, png);
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(done["sha256"], sha);
+
+        let row = shot_get(&c, id).unwrap();
+        assert_eq!(row["state"], "shot_done");
+        assert_eq!(row["source_url"], "https://example.com/report");
+        assert_eq!(row["captured_at"], "2026-12-19T05:00:00Z");
+        assert_eq!(row["tab_id"], 42);
+        assert_eq!(row["mime"], "image/png");
+        assert_eq!(row["sha256"], sha);
+        assert_eq!(row["bytes"], png.len() as i64);
+        assert_eq!(row["path"], rel);
+        assert_eq!(lease_state(&c, lease), "opened");
+
+        let late = finish_shot_request(&c, &docs, id, "chrome", "inst-shot-1", "prof-shot-1",
+            true, Some(&png), &v, &at).unwrap();
+        assert_eq!(late["late"], true);
+        let _ = fs::remove_dir_all(&docs);
+    }
+
+    #[test]
+    fn shot_finish_rejects_bad_png_nonpublic_url_and_marks_failed() {
+        let c = shot_db();
+        let docs = temp_docs("reject");
+        let at = Utc::now().to_rfc3339();
+
+        // 非公开来源网址:finish ok=true 也落 shot_failed,不留文件。
+        let bad_url = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
+        let id1 = bad_url["id"].as_i64().unwrap();
+        claim_shot_request(&c, id1, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        let v1 = json!({"source_url":"http://192.168.1.1/admin","captured_at":"2026-12-19T05:00:00Z"});
+        let r1 = finish_shot_request(&c, &docs, id1, "chrome", "inst-shot-1", "prof-shot-1",
+            true, Some(&png_bytes(10, 10)), &v1, &at).unwrap();
+        assert_eq!(r1["state"], "shot_failed");
+        assert!(shot_get(&c, id1).unwrap()["path"].is_null());
+
+        // 非 PNG 字节:同样落 shot_failed。
+        let bad_png = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
+        let id2 = bad_png["id"].as_i64().unwrap();
+        claim_shot_request(&c, id2, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        let v2 = json!({"source_url":"https://example.com/","captured_at":"2026-12-19T05:00:00Z"});
+        let r2 = finish_shot_request(&c, &docs, id2, "chrome", "inst-shot-1", "prof-shot-1",
+            true, Some(b"garbage"), &v2, &at).unwrap();
+        assert_eq!(r2["state"], "shot_failed");
+
+        // ok=false:扩展如实失败,落 shot_failed 并释放租约。
+        let failed = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
+        let id3 = failed["id"].as_i64().unwrap();
+        let lease3 = failed["lease"].as_i64().unwrap();
+        claim_shot_request(&c, id3, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        let v3 = json!({"error":"debugger attach denied"});
+        let r3 = finish_shot_request(&c, &docs, id3, "chrome", "inst-shot-1", "prof-shot-1",
+            false, None, &v3, &at).unwrap();
+        assert_eq!(r3["state"], "shot_failed");
+        assert_eq!(shot_get(&c, id3).unwrap()["error"], "debugger attach denied");
+        assert_eq!(lease_state(&c, lease3), "failed");
+
+        // 身份不符的 finish 直接报错且不改状态。
+        let wrong = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
+        let id4 = wrong["id"].as_i64().unwrap();
+        claim_shot_request(&c, id4, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        assert!(finish_shot_request(&c, &docs, id4, "chrome", "inst-shot-1", "wrong-prof", true,
+            Some(&png_bytes(5, 5)), &v2, &at).is_err());
+        assert_eq!(shot_get(&c, id4).unwrap()["state"], "claimed");
+        let _ = fs::remove_dir_all(&docs);
+    }
+
+    #[test]
+    fn shot_request_rejects_non_chrome_and_dead_instance() {
+        // Edge/Firefox 受管实例一律拒绝:截图链只走受管 Chrome。
+        for engine in ["edge", "firefox"] {
+            let c = shot_db_engine(engine);
+            assert!(request_shot(&c, "2026-12-19", None, "workbench").is_err(), "{engine}");
+        }
+        // Chrome 已选但扩展未配对/无心跳:请求落 shot_failed 并释放租约。
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        crate::extension_jobs::schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','inst-shot-1','prof-shot-1','isolated://chrome/managed-profile','yangmao-ops',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','inst-shot-1','prof-shot-1',?1)", [&at]).unwrap();
+        assert!(request_shot(&c, "2026-12-19", None, "workbench").is_err());
+        let state: String = c.query_row("SELECT state FROM desktop_browser_shot_requests ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "shot_failed");
+        let lease_state: String = c.query_row("SELECT state FROM desktop_browser_leases ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(lease_state, "failed");
+    }
+
+    #[test]
+    fn shot_request_rejects_nonpublic_url() {
+        let c = shot_db();
+        for bad in ["http://192.168.1.1/x", "http://localhost:8774/", "ftp://example.com"] {
+            assert!(request_shot(&c, "2026-12-19", Some(bad), "workbench").is_err(), "{bad}");
+        }
+        assert!(request_shot(&c, "2026-12-19", Some("https://example.com/ok"), "workbench").is_ok());
+    }
+
+    #[test]
+    fn shot_settle_expires_stale_requests() {
+        let c = shot_db();
+        let at = Utc::now().to_rfc3339();
+        let created = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let lease = created["lease"].as_i64().unwrap();
+        let old = (Utc::now() - chrono::Duration::minutes(30)).to_rfc3339();
+        c.execute("UPDATE desktop_browser_shot_requests SET requested_at=?2 WHERE id=?1", rusqlite::params![id, old]).unwrap();
+        settle_shot_requests(&c, &Utc::now().to_rfc3339()).unwrap();
+        let state: String = c.query_row("SELECT state FROM desktop_browser_shot_requests WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(state, "shot_expired");
+        assert_eq!(lease_state(&c, lease), "failed");
+        // 已终态请求不被 settle 触碰。
+        settle_shot_requests(&c, &at).unwrap();
+        let again: String = c.query_row("SELECT state FROM desktop_browser_shot_requests WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(again, "shot_expired");
+    }
 }
 
 pub(crate) async fn desktop(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
@@ -1293,4 +1529,496 @@ pub(crate) async fn desktop_jobs(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     };
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(response))
+}
+
+// ===== 资料员公开网页截图通道 =====
+// 工作台 shot_create 冻结受管身份后把请求写进 desktop_browser_shot_requests;
+// 配对扩展按心跳轮询 shot-jobs next→claim→chrome.debugger 截图→finish。
+// 成功字节由服务端校验(非空、≤16MB、PNG IHDR、来源网址再过公开校验)
+// 后落到 docs/operations/runs/<day>/tool-shots/,元数据与文件摘要同事务
+// 落库;失败如实记 shot_failed 并释放租约,超时由 settle 兜底。
+
+const SHOT_WINDOW_MINUTES: i64 = 10;
+const SHOT_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SHOT_B64_MAX: usize = 23 * 1024 * 1024;
+const SHOT_PNG_MAX_DIM: u32 = 32768;
+const SHOT_RECENT: i64 = 30;
+
+fn public_ipv4(ip: &std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224)
+}
+
+fn public_ipv6(ip: &std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    // IPv4 映射/兼容地址按内嵌 IPv4 复核;6to4 按其嵌入段复核。
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && (s[5] == 0 || s[5] == 0xffff) {
+        let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+        return public_ipv4(&v4);
+    }
+    if s[0] == 0x2002 {
+        let v4 = std::net::Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+        if !public_ipv4(&v4) {
+            return false;
+        }
+    }
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xff00) == 0xff00
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x2001 && s[1] == 0x0000))
+}
+
+/// 只允许可公开访问的 http/https 页面;拒绝凭据、内网主机名与私网/保留 IP。
+/// 返回 Err(String) 供工作台 handler 映射 400,扩展 finish 侧映射为失败原因。
+fn public_web_url(raw: &str) -> std::result::Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err("截图网址为空或超过长度上限".into());
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err("截图网址缺少协议".into());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err("截图只允许 http/https 公开网址".into());
+    }
+    if rest.contains('@') {
+        return Err("截图网址不允许携带账号信息".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("截图网址缺少主机".into());
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("截图网址缺少主机名".into());
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || lower.ends_with(".corp")
+        || lower.ends_with(".home.arpa")
+    {
+        return Err("截图不允许内网或本机网址".into());
+    }
+    let bare = host.split('%').next().unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
+        if !public_ipv4(&ip) {
+            return Err("截图不允许私网或保留 IP 网址".into());
+        }
+    } else if let Ok(ip6) = bare.parse::<std::net::Ipv6Addr>() {
+        if !public_ipv6(&ip6) {
+            return Err("截图不允许私网或保留 IPv6 网址".into());
+        }
+    }
+    Ok(())
+}
+
+/// PNG 魔数 + IHDR 尺寸;宽高为 0 或超上限视为无效。
+fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 24 || &data[0..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    if w == 0 || h == 0 || w > SHOT_PNG_MAX_DIM || h > SHOT_PNG_MAX_DIM {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// 截图字节落 docs/operations/runs/<day>/tool-shots/,文件名带请求号与
+/// 内容摘要;路径一律相对 docs 根返回,读取侧再 canonicalize 校验。
+fn write_shot_file(docs: &Path, day: &str, id: i64, data: &[u8]) -> Result<(String, String)> {
+    let digest = format!("{:x}", Sha256::digest(data));
+    let name = format!("shot-{id}-{}.png", &digest[..12]);
+    let rel_dir = Path::new("runs").join(day).join("tool-shots");
+    let dir = docs.join(&rel_dir);
+    fs::create_dir_all(&dir).context("创建截图目录失败")?;
+    let root = docs.canonicalize().context("素材根目录不可用")?;
+    let canon_dir = dir.canonicalize().context("截图目录不可用")?;
+    ensure!(canon_dir.starts_with(&root), "截图目录越出素材根");
+    let target = canon_dir.join(&name);
+    ensure!(target.starts_with(&canon_dir), "截图文件名越界");
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .context("截图文件已存在或不可写")?;
+    f.write_all(data).context("截图写入失败")?;
+    f.sync_all().ok();
+    let rel = rel_dir.join(&name).to_string_lossy().replace('\\', "/");
+    Ok((rel, name))
+}
+
+struct ShotRow {
+    id: i64,
+    state: String,
+    day: String,
+    lane: String,
+    engine: String,
+    requested_url: Option<String>,
+    instance_id: Option<String>,
+    profile_id: Option<String>,
+    config_version: Option<i64>,
+    lease_id: Option<i64>,
+}
+
+fn shot_request_row(c: &Connection, id: i64) -> Result<Option<ShotRow>> {
+    Ok(c.query_row(
+        "SELECT id,state,day,lane,engine,requested_url,instance_id,profile_id,config_version,lease_id
+         FROM desktop_browser_shot_requests WHERE id=?1",
+        [id], |r| Ok(ShotRow {
+            id: r.get(0)?, state: r.get(1)?, day: r.get(2)?, lane: r.get(3)?,
+            engine: r.get(4)?, requested_url: r.get(5)?, instance_id: r.get(6)?,
+            profile_id: r.get(7)?, config_version: r.get(8)?, lease_id: r.get(9)?,
+        })).optional()?)
+}
+
+fn shot_json(r: &ShotRow) -> Value {
+    json!({"id":r.id,"day":r.day,"lane":r.lane,"engine":r.engine,
+        "requested_url":r.requested_url,"instance_id":r.instance_id,
+        "profile_id":r.profile_id,"config_version":r.config_version})
+}
+
+fn shot_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "day": row.get::<_, String>(1)?,
+        "lane": row.get::<_, String>(2)?,
+        "engine": row.get::<_, String>(3)?,
+        "requested_url": row.get::<_, Option<String>>(4)?,
+        "actor": row.get::<_, Option<String>>(5)?,
+        "requested_at": row.get::<_, String>(6)?,
+        "state": row.get::<_, String>(7)?,
+        "finished_at": row.get::<_, Option<String>>(8)?,
+        "instance_id": row.get::<_, Option<String>>(9)?,
+        "profile_id": row.get::<_, Option<String>>(10)?,
+        "config_version": row.get::<_, Option<i64>>(11)?,
+        "claimed_at": row.get::<_, Option<String>>(12)?,
+        "lease_id": row.get::<_, Option<i64>>(13)?,
+        "tab_id": row.get::<_, Option<i64>>(14)?,
+        "source_url": row.get::<_, Option<String>>(15)?,
+        "captured_at": row.get::<_, Option<String>>(16)?,
+        "mime": row.get::<_, Option<String>>(17)?,
+        "width": row.get::<_, Option<i64>>(18)?,
+        "height": row.get::<_, Option<i64>>(19)?,
+        "sha256": row.get::<_, Option<String>>(20)?,
+        "path": row.get::<_, Option<String>>(21)?,
+        "bytes": row.get::<_, Option<i64>>(22)?,
+        "error": row.get::<_, Option<String>>(23)?,
+    }))
+}
+
+fn shot_get(c: &Connection, id: i64) -> Result<Value> {
+    c.query_row("SELECT * FROM desktop_browser_shot_requests WHERE id=?1", [id], shot_record)
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("截图请求不存在"))
+}
+
+/// 在途请求超时收尾;与打开请求同一窗口,配置漂移的由 still_current 就地收尾。
+fn settle_shot_requests(c: &Connection, at: &str) -> Result<()> {
+    let rows = c.prepare(
+        "SELECT id,lease_id FROM desktop_browser_shot_requests
+         WHERE state IN ('shot_requested','claimed')
+           AND julianday(requested_at)<=julianday(?1,?2)")?
+        .query_map(params![at, format!("-{SHOT_WINDOW_MINUTES} minutes")],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, lease) in rows {
+        c.execute(
+            "UPDATE desktop_browser_shot_requests SET state='shot_expired',finished_at=?2,error='截图请求超时未完成'
+             WHERE id=?1 AND state IN ('shot_requested','claimed')",
+            params![id, at]).map_err(anyhow::Error::from)?;
+        if let Some(l) = lease { close_lease(c, l, "failed")?; }
+    }
+    Ok(())
+}
+
+fn fail_shot_request(c: &Connection, id: i64, lease: Option<i64>, at: &str) -> Result<()> {
+    c.execute(
+        "UPDATE desktop_browser_shot_requests SET state='shot_failed',finished_at=?2,error='浏览器配置已变化，截图请求已收尾'
+         WHERE id=?1 AND state IN ('shot_requested','claimed')",
+        params![id, at]).map_err(anyhow::Error::from)?;
+    if let Some(l) = lease { close_lease(c, l, "failed")?; }
+    Ok(())
+}
+
+/// 冻结身份与当前生效配置仍一致才可交付;漂移的请求就地收尾。
+fn shot_still_current(c: &Connection, r: &ShotRow, at: &str) -> Result<bool> {
+    let current = browser_snapshot(c, "global");
+    let ok = current.as_ref().is_ok_and(|s| {
+        s["engine"] == r.engine
+            && s["instance_id"].as_str() == r.instance_id.as_deref()
+            && s["profile_id"].as_str() == r.profile_id.as_deref()
+            && s["config_version"].as_i64() == r.config_version
+    });
+    if !ok { fail_shot_request(c, r.id, r.lease_id, at)?; }
+    Ok(ok)
+}
+
+fn request_shot(c: &Connection, day: &str, url: Option<&str>, actor: &str) -> ApiResult<Value> {
+    let lane = "global";
+    if let Some(u) = url {
+        public_web_url(u).map_err(|m| invalid(StatusCode::BAD_REQUEST, &m))?;
+    }
+    let target = url.map(str::to_owned).unwrap_or_else(|| "当前活动标签页".into());
+    let snap = browser_snapshot(c, lane).map_err(|e| invalid(StatusCode::CONFLICT, &e.to_string()))?;
+    let engine = snap["engine"].as_str().unwrap_or_default().to_owned();
+    // 资料页截图只走受管 Chrome:生产纪律指定 Chrome 为唯一自动化浏览器,
+    // Edge/Firefox 即使已选也不进入截图链,避免误用个人浏览器实例。
+    if engine != "chrome" {
+        return Err(invalid(StatusCode::BAD_REQUEST, "资料页截图只支持受管 Chrome 实例"));
+    }
+    let at = Utc::now().to_rfc3339();
+    let (lease, _) = frozen_lease(c, None, lane, &target).map_err(|e| invalid(StatusCode::CONFLICT, &e.to_string()))?;
+    c.execute("INSERT INTO desktop_browser_shot_requests(day,lane,engine,requested_url,actor,requested_at,state,instance_id,profile_id,config_version,lease_id)
+        VALUES(?1,'global',?2,?3,?4,?5,'shot_requested',?6,?7,?8,?9)", params![day, engine, url, actor, at,
+        snap["instance_id"].as_str().unwrap_or_default(), snap["profile_id"].as_str().unwrap_or_default(),
+        snap["config_version"].as_i64().unwrap_or_default(), lease]).map_err(anyhow::Error::from)?;
+    let id = c.last_insert_rowid();
+    // 与打开请求同一派发核验:活实例存在且与冻结身份一致;不一致如实失败并释放租约。
+    if let Err(e) = ensure_live_managed(c, &snap) {
+        c.execute("UPDATE desktop_browser_shot_requests SET state='shot_failed',finished_at=?2,error=?3 WHERE id=?1",
+            params![id, Utc::now().to_rfc3339(), "受管实例未配对或心跳过期"]).map_err(anyhow::Error::from)?;
+        close_lease(c, lease, "failed").map_err(anyhow::Error::from)?;
+        return Err(invalid(StatusCode::CONFLICT, &format!("{engine} 没有活跃受管实例，截图请求未派发（回执 #{id}）：{e}")));
+    }
+    Ok(json!({"id":id,"state":"shot_requested","engine":engine,"day":day,
+        "requested_url":url,"actor":actor,"requested_at":at,"lease":lease,
+        "instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}))
+}
+
+fn next_shot_request(c: &Connection, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    let mut q = c.prepare(
+        "SELECT id,state,day,lane,engine,requested_url,instance_id,profile_id,config_version,lease_id
+         FROM desktop_browser_shot_requests
+         WHERE state='shot_requested' AND engine=?1 AND instance_id=?2 AND profile_id=?3
+         ORDER BY id LIMIT 8")?;
+    let rows = q.query_map(params![engine, instance, profile], |r| Ok(ShotRow {
+        id: r.get(0)?, state: r.get(1)?, day: r.get(2)?, lane: r.get(3)?,
+        engine: r.get(4)?, requested_url: r.get(5)?, instance_id: r.get(6)?,
+        profile_id: r.get(7)?, config_version: r.get(8)?, lease_id: r.get(9)?,
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(q);
+    for r in rows {
+        if shot_still_current(c, &r, at)? {
+            return Ok(json!({"request":shot_json(&r)}));
+        }
+    }
+    Ok(json!({"request":null}))
+}
+
+fn claim_shot_request(c: &Connection, id: i64, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    let r = shot_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "截图请求不存在"))?;
+    ensure!(r.state == "shot_requested", "该截图请求不在待领取状态");
+    ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)
+        && r.profile_id.as_deref() == Some(profile), "截图请求与调用实例不符");
+    ensure!(shot_still_current(c, &r, at)?, "浏览器配置已变化，截图请求已收尾");
+    let changed = c.execute(
+        "UPDATE desktop_browser_shot_requests SET state='claimed',claimed_at=?2
+         WHERE id=?1 AND state='shot_requested'",
+        params![id, at]).map_err(anyhow::Error::from)?;
+    ensure!(changed == 1, "截图请求已被领取");
+    Ok(json!({"request":shot_json(&r)}))
+}
+
+fn mark_shot_failed(c: &Connection, id: i64, lease: Option<i64>, msg: &str, at: &str) -> Result<()> {
+    c.execute(
+        "UPDATE desktop_browser_shot_requests SET state='shot_failed',finished_at=?2,error=?3
+         WHERE id=?1 AND state='claimed'",
+        params![id, at, msg]).map_err(anyhow::Error::from)?;
+    if let Some(l) = lease { close_lease(c, l, "failed")?; }
+    Ok(())
+}
+
+fn shot_reject(c: &Connection, id: i64, lease: Option<i64>, msg: &str, at: &str) -> Result<Value> {
+    mark_shot_failed(c, id, lease, msg, at)?;
+    Ok(json!({"ok":true,"state":"shot_failed","id":id,"error":msg}))
+}
+
+fn finish_shot_request(c: &Connection, docs: &Path, id: i64, engine: &str, instance: &str,
+    profile: &str, ok: bool, data: Option<&[u8]>, v: &Value, at: &str) -> Result<Value> {
+    let r = shot_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "截图请求不存在"))?;
+    ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)
+        && r.profile_id.as_deref() == Some(profile), "截图请求与调用实例不符");
+    if r.state != "claimed" {
+        return Ok(json!({"ok":false,"late":true,"state":r.state}));
+    }
+    if !ok {
+        let error: String = v["error"].as_str().unwrap_or("截图失败").chars().take(500).collect();
+        mark_shot_failed(c, id, r.lease_id, &error, at)?;
+        return Ok(json!({"ok":true,"state":"shot_failed","id":id}));
+    }
+    // 成功路径的所有校验失败都落 shot_failed 并提交,不让请求滞留在途;
+    // 落盘等意外 IO 错误才走 Err 回滚,由 settle 超时兜底。
+    let Some(bytes) = data.filter(|b| !b.is_empty()) else {
+        return shot_reject(c, id, r.lease_id, "截图数据为空", at);
+    };
+    if bytes.len() > SHOT_FILE_MAX_BYTES {
+        return shot_reject(c, id, r.lease_id, "截图超过大小上限", at);
+    }
+    let Some((w, h)) = png_size(bytes) else {
+        return shot_reject(c, id, r.lease_id, "截图不是有效的 PNG 图像", at);
+    };
+    let source_url = v["source_url"].as_str().unwrap_or("");
+    if let Err(m) = public_web_url(source_url) {
+        return shot_reject(c, id, r.lease_id, &format!("来源网址不允许:{m}"), at);
+    }
+    let captured_at = v["captured_at"].as_str().unwrap_or("");
+    if DateTime::parse_from_rfc3339(captured_at).is_err() {
+        return shot_reject(c, id, r.lease_id, "截图时间格式无效", at);
+    }
+    let (rel, _name) = match write_shot_file(docs, &r.day, id, bytes) {
+        Ok(x) => x,
+        Err(e) => return Err(e.context("截图落盘失败")),
+    };
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    c.execute(
+        "UPDATE desktop_browser_shot_requests SET state='shot_done',finished_at=?2,tab_id=?3,
+         source_url=?4,captured_at=?5,mime='image/png',width=?6,height=?7,sha256=?8,path=?9,bytes=?10,error=NULL
+         WHERE id=?1 AND state='claimed'",
+        params![id, at, v["tab_id"].as_i64(), source_url, captured_at,
+            w as i64, h as i64, digest, rel, bytes.len() as i64]).map_err(anyhow::Error::from)?;
+    if let Some(l) = r.lease_id { close_lease(c, l, "opened")?; }
+    Ok(json!({"ok":true,"state":"shot_done","id":id,"path":rel,"sha256":digest,
+        "width":w,"height":h,"bytes":bytes.len()}))
+}
+
+pub(crate) async fn shot_create(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    if !crate::daily_database(&app.db) {
+        return Err(invalid(StatusCode::FORBIDDEN, "正式截图通道只能从原日常工作台办理"));
+    }
+    let day = v["day"].as_str().map(str::to_owned)
+        .unwrap_or_else(|| crate::writer_intake_gate::beijing_today(Utc::now()));
+    crate::valid_day(&day)?;
+    let url = v["url"].as_str().map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned);
+    if let Some(u) = url.as_deref() {
+        public_web_url(u).map_err(|m| invalid(StatusCode::BAD_REQUEST, &m))?;
+    }
+    let actor = v["actor"].as_str().unwrap_or("workbench").trim();
+    let actor = if actor.is_empty() { "workbench" } else { actor };
+    if actor.len() > 100 {
+        return Err(invalid(StatusCode::BAD_REQUEST, "操作者标识过长"));
+    }
+    let mut c = connection(&app.db)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+    settle_shot_requests(&tx, &Utc::now().to_rfc3339())?;
+    let out = request_shot(&tx, &day, url.as_deref(), actor)?;
+    tx.commit().map_err(anyhow::Error::from)?;
+    Ok(Json(out))
+}
+
+pub(crate) async fn shot_jobs(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    let action = v["action"].as_str().unwrap_or("");
+    // 与打开请求同一边界:next 允许同源页面或配对令牌,claim/finish 只认配对令牌。
+    if action == "next" { crate::extension_jobs::host_or_paired(&app, &h)?; }
+    else { crate::extension_jobs::require_paired(&app, &h)?; }
+    if !crate::daily_database(&app.db) {
+        return Err(invalid(StatusCode::FORBIDDEN, "正式截图派发只能从原日常工作台办理"));
+    }
+    let mut c = connection(&app.db)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+    let at = Utc::now().to_rfc3339();
+    settle_shot_requests(&tx, &at)?;
+    crate::extension_jobs::runtime_seen(&tx, &v["runtime"])?;
+    let engine = v["engine"].as_str().unwrap_or("");
+    let instance = v["instance_id"].as_str().unwrap_or("");
+    let profile = v["profile_id"].as_str().unwrap_or("");
+    let live_ok = caller_live(&tx, engine, instance, profile)?;
+    let response = match action {
+        "next" => {
+            if !live_ok { json!({"request":null,"reason":"instance_not_live"}) }
+            else { next_shot_request(&tx, engine, instance, profile, &at)? }
+        },
+        "claim" => {
+            if !live_ok { return Err(invalid(StatusCode::FORBIDDEN, "调用实例不是活跃受管实例")); }
+            let id = v["id"].as_i64().ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺截图请求编号"))?;
+            claim_shot_request(&tx, id, engine, instance, profile, &at)?
+        },
+        "finish" => {
+            if !live_ok { return Err(invalid(StatusCode::FORBIDDEN, "调用实例不是活跃受管实例")); }
+            let id = v["id"].as_i64().ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺截图请求编号"))?;
+            let ok = v["ok"] == true;
+            let data = if ok {
+                let b64 = v["data_base64"].as_str().unwrap_or("");
+                if b64.len() > SHOT_B64_MAX {
+                    return Err(invalid(StatusCode::PAYLOAD_TOO_LARGE, "截图数据超过大小上限"));
+                }
+                Some(B64.decode(b64).map_err(|_| invalid(StatusCode::BAD_REQUEST, "截图数据不是有效 base64"))?)
+            } else { None };
+            finish_shot_request(&tx, &app.docs, id, engine, instance, profile, ok, data.as_deref(), &v, &at)?
+        },
+        _ => return Err(invalid(StatusCode::BAD_REQUEST, "未知动作")),
+    };
+    tx.commit().map_err(anyhow::Error::from)?;
+    Ok(Json(response))
+}
+
+pub(crate) async fn shots(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let c = connection(&app.db)?;
+    settle_shot_requests(&c, &Utc::now().to_rfc3339())?;
+    let mut q = c.prepare("SELECT * FROM desktop_browser_shot_requests ORDER BY id DESC LIMIT ?1")?;
+    let rows = q.query_map([SHOT_RECENT], shot_record)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({"shots": rows})))
+}
+
+pub(crate) async fn shot_detail(State(app): State<Arc<App>>, h: HeaderMap, Route(id): Route<i64>) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let c = connection(&app.db)?;
+    settle_shot_requests(&c, &Utc::now().to_rfc3339())?;
+    Ok(Json(shot_get(&c, id)?))
+}
+
+pub(crate) async fn shot_file(State(app): State<Arc<App>>, h: HeaderMap, Route(id): Route<i64>) -> ApiResult<Response> {
+    same_host(&app, &h)?;
+    let c = connection(&app.db)?;
+    settle_shot_requests(&c, &Utc::now().to_rfc3339())?;
+    let missing = || invalid(StatusCode::NOT_FOUND, "截图不存在或未完成");
+    let row = c.query_row(
+        "SELECT path,sha256 FROM desktop_browser_shot_requests WHERE id=?1 AND state='shot_done'",
+        [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))
+        .optional()?.ok_or_else(missing)?;
+    let (Some(rel), Some(sha)) = row else { return Err(missing()); };
+    let rel_path = Path::new(&rel);
+    if rel_path.extension().and_then(|x| x.to_str()) != Some("png") {
+        return Err(missing());
+    }
+    let canon = app.docs.join(rel_path).canonicalize().map_err(|_| missing())?;
+    let root = app.docs.canonicalize().map_err(|_| missing())?;
+    if !canon.starts_with(&root) {
+        return Err(missing());
+    }
+    let bytes = fs::read(&canon).map_err(|_| missing())?;
+    if bytes.len() > SHOT_FILE_MAX_BYTES || format!("{:x}", Sha256::digest(&bytes)) != sha {
+        return Err(invalid(StatusCode::CONFLICT, "截图文件摘要不匹配"));
+    }
+    Ok(([
+        (header::CONTENT_TYPE, "image/png"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+    ], bytes).into_response())
 }

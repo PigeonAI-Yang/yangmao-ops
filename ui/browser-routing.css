@@ -355,3 +355,20 @@
   background: var(--paper);
   font-weight: 600;
 }
+
+/* 资料页截图操作条:网址输入 + 两个提交按钮 */
+.br-shotbar {
+  display: flex;
+  gap: 8px;
+  align-items: end;
+  flex-wrap: wrap;
+}
+
+.br-shotbar .br-field {
+  flex: 1;
+  min-width: 220px;
+}
+
+.br-shotbar .br-save {
+  flex: none;
+}

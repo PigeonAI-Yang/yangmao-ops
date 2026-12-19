@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "羊毛团工作台",
-  "version": "0.3.170",
+  "version": "0.3.171",
   "description": "连接羊毛团工作台，在已配对的浏览器办理工作台派发的任务。",
   "icons": {
     "16": "icons/icon-16.png",
@@ -28,7 +28,7 @@
     "https://www.reddit.com/*"
   ],
   "background": {
-    "service_worker": "background-sw-r73.js"
+    "service_worker": "background-sw-r74.js"
   },
   "content_scripts": [
     {

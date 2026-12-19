@@ -796,6 +796,174 @@ export function BrowserRouting({initialData, preview, focus, apiBase = "/api/bro
           {renderGroup("其他业务", otherRows)}
         </>
       )}
+      {!focus && <ScreenshotPanel preview={preview} />}
     </div>
+  );
+}
+
+/*
+ * 资料页截图（资料员入口）。
+ * POST /api/browser-routing/shots 冻结受管身份后把请求交给已配对的
+ * 受管 Chrome 扩展执行截图；GET /api/browser-routing/shots 轮询
+ * 状态，shot_done 后经 /api/browser-routing/shots/:id/file 看原图。
+ * 只截公开网页：留空截受管窗口当前标签页，填公开网址则优先复用
+ * 已打开的同址标签，否则由扩展临时开页、截完即关。
+ */
+export type ShotRecord = {
+  id: number;
+  day: string;
+  lane: string;
+  engine: string;
+  requested_url?: string | null;
+  actor?: string | null;
+  requested_at: string;
+  state: string;
+  finished_at?: string | null;
+  instance_id?: string | null;
+  profile_id?: string | null;
+  config_version?: number | null;
+  claimed_at?: string | null;
+  tab_id?: number | null;
+  source_url?: string | null;
+  captured_at?: string | null;
+  mime?: string | null;
+  width?: number | null;
+  height?: number | null;
+  sha256?: string | null;
+  path?: string | null;
+  bytes?: number | null;
+  error?: string | null;
+};
+
+const SHOT_STATE_LABEL: Record<string, string> = {
+  shot_requested: "等待领取",
+  claimed: "截图中",
+  shot_done: "已保存",
+  shot_failed: "失败",
+  shot_expired: "超时",
+};
+
+export function ScreenshotPanel({preview}: {preview?: boolean}) {
+  const [shots, setShots] = useState<ShotRecord[]>([]);
+  const [error, setError] = useState("");
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{kind: "ok" | "err"; text: string} | null>(null);
+  const [tick, setTick] = useState(0);
+  const polls = React.useRef(0);
+
+  async function reload() {
+    try {
+      const d = await requestJson<{shots?: ShotRecord[]}>("/api/browser-routing/shots");
+      setShots(d.shots || []);
+      setError("");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
+  useEffect(() => {
+    if (preview) return;
+    void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preview, tick]);
+
+  const pending = shots.some(s => s.state === "shot_requested" || s.state === "claimed");
+  useEffect(() => {
+    if (!pending || preview) return;
+    polls.current += 1;
+    if (polls.current > 45) return; // 约 90 秒仍在途就停手，服务端 10 分钟兜底超时。
+    const t = setTimeout(() => setTick(k => k + 1), 2000);
+    return () => clearTimeout(t);
+  }, [pending, preview, tick]);
+
+  async function shoot(target?: string) {
+    if (preview) {
+      setNote({kind: "err", text: "预览模式不写入，仅演示。"});
+      return;
+    }
+    setBusy(true);
+    setNote(null);
+    try {
+      const body: Record<string, unknown> = {actor: "workbench"};
+      if (target) body.url = target;
+      const created = await requestJson<{id: number; state: string}>("/api/browser-routing/shots", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
+      polls.current = 0;
+      setNote({kind: "ok", text: `截图请求 #${created.id} 已发出，等待受管浏览器领取并保存。`});
+      setTick(k => k + 1);
+    } catch (e) {
+      setNote({kind: "err", text: (e as Error).message});
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="br-group" aria-label="资料页截图">
+      <h2>资料页截图</h2>
+      <p className="dim">
+        在受管浏览器的当前标签页截取公开网页原图；也可以填一个公开网址，优先复用已打开的同址标签，
+        没有则由受管实例临时开页、截完即关。截图只在已配对的受管 Chrome 实例上执行，
+        原图保存在当天运行目录 tool-shots，来源、时间、尺寸与摘要见下方记录。
+      </p>
+      <div className="br-shotbar">
+        <label className="br-field">
+          <span>公开网址（可选，留空截当前标签页）</span>
+          <input
+            type="url"
+            inputMode="url"
+            placeholder="https://…"
+            value={url}
+            disabled={busy || preview}
+            onChange={e => setUrl(e.target.value)}
+          />
+        </label>
+        <button type="button" className="br-save" disabled={busy || preview}
+          onClick={() => void shoot()}>
+          {busy ? "提交中…" : "截图当前标签页"}
+        </button>
+        <button type="button" className="br-save" disabled={busy || preview || !url.trim()}
+          onClick={() => void shoot(url.trim())}>
+          截图该网址
+        </button>
+        <button type="button" className="br-save" disabled={busy || preview}
+          onClick={() => { polls.current = 0; void reload(); }}>
+          重新读取
+        </button>
+      </div>
+      {note && <p className={`br-msg br-msg--${note.kind}`} role={note.kind === "err" ? "alert" : "status"}>{note.text}</p>}
+      {error && <p className="br-msg br-msg--err" role="alert">{error}</p>}
+      {pending && polls.current > 45 && (
+        <p className="dim">截图仍在等待受管浏览器处理，可点上方「重新读取」稍后核对；服务端会在超时后如实记为超时。</p>
+      )}
+      {shots.length > 0 && (
+        <DataTable label="截图记录" data={shots} rowKey={r => String(r.id)}
+          cols={[
+            {key: "time", label: "时间", weight: 4},
+            {key: "day", label: "业务日", weight: 3},
+            {key: "source", label: "来源", weight: 6},
+            {key: "state", label: "状态", weight: 4},
+            {key: "size", label: "大小", weight: 3},
+            {key: "view", label: "查看", weight: 2},
+          ]}
+          cell={(s, k) => {
+            if (k.key === "time") return new Date(s.requested_at).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
+            if (k.key === "day") return s.day;
+            if (k.key === "source") return <>{s.source_url || s.requested_url || "当前标签页"}{s.error ? <><br /><small className="dim">{s.error}</small></> : null}</>;
+            if (k.key === "state") return <>{SHOT_STATE_LABEL[s.state] || s.state}{s.width && s.height ? ` · ${s.width}×${s.height}` : ""}</>;
+            if (k.key === "size") return s.bytes ? `${Math.round(s.bytes / 1024)} KB` : "—";
+            if (k.key === "view") return s.state === "shot_done" && s.path
+              ? <a href={`/api/browser-routing/shots/${s.id}/file`} target="_blank" rel="noreferrer">打开原图</a>
+              : "—";
+            return null;
+          }}/>
+      )}
+      {shots.length === 0 && !preview && <p className="dim">还没有截图记录。</p>}
+      {preview && <p className="dim">预览模式不发起截图。</p>}
+    </section>
   );
 }
