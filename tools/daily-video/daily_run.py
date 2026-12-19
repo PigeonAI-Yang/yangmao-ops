@@ -122,6 +122,8 @@ def signed_rows(folder):
 def compose(shots, choices, rows, sources):
     require(set(choices) == {s["id"] for s in shots if not s.get("section")}, "画面编号缺失或多余")
     used = set()
+    shown = set()
+    material_key_aliases = {"主线05": "主线03"}
     for s in shots:
         sid = s["id"]
         if s.get("section"):
@@ -132,8 +134,12 @@ def compose(shots, choices, rows, sources):
             keys = {"crop"} if s.get("closing_sentence") else {"source","crop"}
             require(set(item) == keys, f"{sid}: 截图只允许 {keys}")
             if "source" in item:
-                require(item["source"] in sources[s["captions_key"]], f"{sid}: 素材不属于本条主线")
+                source_key = material_key_aliases.get(s["captions_key"], s["captions_key"])
+                require(source_key in sources, f"{sid}: 素材主线未登记")
+                require(item["source"] in sources[source_key], f"{sid}: 素材不属于本条主线")
                 s.update(media=item["source"], focus=Path(item["source"]).stem)
+                if source_key.startswith("主线"):
+                    shown.add(source_key)
             crop = item["crop"]
             require(isinstance(crop,list) and len(crop)==3 and
                     all(type(v) in (int,float) and 0 <= v <= 1 for v in crop) and crop[2]>0,
@@ -155,7 +161,6 @@ def compose(shots, choices, rows, sources):
         s["rationale"] = s["visual_evidence"] = s["focus"]+"："+s["spoken"]
     missing = [i for i,((key,_),_) in enumerate(rows,1) if key.startswith("主线") and i not in used]
     require(not missing, f"未展示主线屏显行：{missing}")
-    shown = {s["captions_key"] for s in shots if s.get("media")}
     missing_sources = {key for (key,_),_ in rows if key.startswith("主线")}-shown
     require(not missing_sources, f"未展示主线原图：{sorted(missing_sources)}")
     return shots
