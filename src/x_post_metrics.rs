@@ -288,7 +288,7 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
         params![at,deadline,day,target,now_supports_mention]).map_err(|e|anyhow::Error::from(e).into())
 }
 
-fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
+pub(crate) fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
     if daily_blocked(tx)? { return Ok(()) }
     let zone = chrono::FixedOffset::east_opt(8*3600).unwrap();
     let today = now.with_timezone(&zone).date_naive().format("%Y-%m-%d");
@@ -300,6 +300,8 @@ fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>)
         WHERE m.state='queued' AND json_type(m.packet,'$.daily_reconcile')='object'
         AND NOT EXISTS(SELECT 1 FROM browser_extension_jobs j WHERE j.id=m.post_job AND j.state='unknown'
             AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent'))",[&at]).map_err(anyhow::Error::from)?;
+    // Narrow stops with a number use the standard expiry sweep.
+    crate::browser_work::release_short_rate_limit_stops(tx, now)?;
     // Old narrow stops have no number for the existing manual acknowledgement
     // command. Bind each to the specific read attempt, never to the whole account.
     let mut pending=tx.prepare("SELECT h.id,h.task,h.receipt FROM x_daily_access_holds h

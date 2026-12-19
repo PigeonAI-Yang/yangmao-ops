@@ -7,10 +7,24 @@ use serde_json::{json,Value};
 use sha2::Digest;
 use std::sync::Arc;
 
-const ACCOUNT:&str="@ymtuanlive";
+pub(crate) const ACCOUNT:&str="@ymtuanlive";
 const ACCOUNT_PROTOCOL:&str="account-home-v6";
 fn no(m:&str)->ApiError { invalid(StatusCode::CONFLICT,m) }
 fn db(e:rusqlite::Error)->ApiError { anyhow::Error::from(e).into() }
+
+fn rate_limit_hold_phase(hold:&Option<Value>, now:DateTime<Utc>)->(bool,bool){
+    let Some(hold)=hold else{return (false,false)};
+    if hold["reason"]!="rate_limit" {return (false,false)}
+    let Some(until)=hold["not_before"].as_str().and_then(|s|time(s).ok()) else{return (false,false)};
+    (until>now,until<=now)
+}
+
+fn stored_finish_state(result:&str,intent:Option<&str>,daily_finish:bool,rate_defer:bool)->String{
+    if result=="access_stop"&&intent.is_some(){"unknown".to_owned()}
+    else if rate_defer{"queued".to_owned()}
+    else if result=="rate_limit"&&daily_finish{"not_submitted".to_owned()}
+    else{result.to_owned()}
+}
 
 // ===== 短帖审定图形状与有序多图能力 =====
 // 冻结包的媒体形状决定哪一类扩展可以领这张单：
@@ -801,8 +815,12 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
     let before:usize=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs
         WHERE intent_at IS NULL AND receipt IS NULL AND state IN ('queued','preparing')
         AND julianday(deadline)<=julianday(?1)",[&at],|r|r.get(0))?;
-    if before==0 {return Ok(0);}
+    let expired_stops:usize=c.query_row("SELECT COUNT(*) FROM firefox_account_stops
+        WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
+        AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
+    if before==0&&expired_stops==0{return Ok(0);}
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    browser_work::release_short_rate_limit_stops(&tx,chrono::DateTime::parse_from_rfc3339(&at).unwrap().with_timezone(&Utc))?;
     settle_expired(&tx,&at)?;
     tx.commit()?;
     Ok(before)
@@ -997,8 +1015,11 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 || current["profile_id"]!=job_profile
                 || current["config_version"]!=job_version
                 || current_short_fingerprint(&tx,&day,task,&actor).as_ref()!=Some(&p["fingerprint"]);
-            if recovering && (shape_blocked||blocked){return Err(no("领取恢复条件已变化"))}
-            if !shape_blocked&&blocked{
+            let (deferred_hold,_expired_rate_hold)=rate_limit_hold_phase(&hold,now);
+            if deferred_hold&&!recovering{return Ok(Json(json!({"job":null})))}
+            let claim_blocked=blocked&&!deferred_hold;
+            if recovering && (shape_blocked||claim_blocked){return Err(no("领取恢复条件已变化"))}
+            if !shape_blocked&&claim_blocked{
                 let state=if hold.is_some(){"access_stop"}else{"not_submitted"};
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,state,json!({"reason":"当前配置、审定版本或平台停点已变","hold":hold}).to_string()]).map_err(db)?;
                 // 领取即中和的单从未投出且永不会有提交意图:授权退回,与
@@ -1011,6 +1032,8 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 json!({"job":null})
             }else if shape_blocked{
                 json!({"job":null,"upgrade_required":"ordered_media"})
+            }else if deferred_hold{
+                json!({"job":null})
             }else{
                 let lease=match prior{Some(existing)=>existing,None=>tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(db)?};
                 let reuse=resume_target(&tx,id)?;
@@ -1330,7 +1353,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let stored_permalink=receipt_stored.as_deref()
                 .and_then(|s|serde_json::from_str::<Value>(s).ok())
                 .and_then(|r0|r0["permalink"].as_str().map(str::to_owned));
-            let auto=if let Some((key,wanted,_))=daily_finish{
+            let auto=if let Some((key,ref wanted,_))=daily_finish{
                 // 预确认豁免只认「同一原帖、同一意图、publish 单」三件事:
                 // 异意图(意图时间不符)、非发布目的或结局形状异常照旧拒绝。
                 // 每日回读交回的 confirmed 仍须过下方 permalink/时间/归属/正文
@@ -1364,6 +1387,9 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 }
                 Some(key)
             }else{None};
+            let rate_defer = if result=="access_stop" {
+                browser_work::short_rate_limit_defer(&tx,id,r,ACCOUNT,daily_finish.is_some(),intent.as_deref(),now)?
+            } else { None };
             match result{
                 // 落账按原稿已审媒体数核验:有图稿要求回读一图且完整加载,
                 // 纯文字稿要求回读零图——硬编码一图会让 49/57 的纯文字旧队列
@@ -1443,11 +1469,13 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 "access_stop"=>{
                     let reason=field(r,"reason")?;
                     if !matches!(reason,"login"|"challenge"|"forbidden"|"rate_limit"){return Err(no("不是可记录的平台停点"));}
-                    browser_work::record_observed_stop(&tx,ACCOUNT,task,reason,"x-short","short_publish","浏览器扩展",r)?;
+                    if daily_finish.is_none() && rate_defer.is_none() {
+                        browser_work::record_observed_stop(&tx,ACCOUNT,task,reason,"x-short","short_publish","浏览器扩展",r)?;
+                    }
                     // 停点发生在提交意图之前时,稿件同样从未投出:授权退回,
                     // 与 not_submitted 同一原则。有 intent 的停点落 unknown,
                     // 只能对账,不走到这里。
-                    if intent.is_none()&&purpose=="publish"&&non_submission_proven(r){
+                    if rate_defer.is_none() && intent.is_none()&&purpose=="publish"&&non_submission_proven(r){
                         tx.execute("UPDATE short_schedule_authorizations SET state='authorized'
                             WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
                             params![day,p["fact"].as_str().unwrap_or(""),p["revision"].as_i64(),p["fingerprint"].as_str().unwrap_or("")]).map_err(db)?;
@@ -1472,11 +1500,15 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                     r["verification"]["decision"].is_string() => {},
                 _=>return Err(no("回执与已存意图或原稿不符"))
             }
-            let stored=if result=="access_stop" && intent.is_some(){"unknown"}else{result};
+            let stored=if rate_defer.is_some(){
+                    tx.execute("UPDATE browser_extension_jobs SET state='queued',due_at=?2,claimed_at=NULL,lease=NULL,receipt=NULL
+                        WHERE id=?1",params![id,rate_defer.as_deref().unwrap()]).map_err(db)?;
+                    stored_finish_state(result,intent.as_deref(),daily_finish.is_some(),true)
+                }else{stored_finish_state(result,intent.as_deref(),daily_finish.is_some(),false)};
             // 预确认豁免下原发布单已是合法终态:回执与状态一个字都不动,
             // 授权闭合 UPDATE 有 state='extension_dispatch' 守卫天然幂等。
             // 每日对账的结局只落在 x_post_metrics_jobs 自己的回采单上。
-            if !scan_preconfirmed&&(auto.is_none()||stored=="confirmed") {
+            if !scan_preconfirmed&&stored!="queued"&&(auto.is_none()||stored=="confirmed") {
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
             }
             // unknown 闭环(item 275, 站长 12-12 亲裁):有提交意图但结局未决的发布单,
@@ -1491,6 +1523,9 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             }
             if let Some(key)=auto {
                 crate::x_post_metrics::settle_short_check(&tx,key,id,result,r,&at)?;
+            }
+            if result=="access_stop" && daily_finish.is_some() {
+                crate::x_post_metrics::queue_daily_short_checks(&tx,now)?;
             }
             tx.commit().map_err(db)?;
             return Ok(Json(json!({"id":id,"state":stored,"recorded":true})));
@@ -1662,6 +1697,7 @@ mod tests {
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use super::scan_preconfirmed_evidence;
     use super::non_submission_proven;
+    use super::{rate_limit_hold_phase, stored_finish_state};
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -1680,6 +1716,11 @@ mod tests {
         db.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
         db.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-global-chrome','managed-global-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
         db.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-global-chrome','managed-global-chrome-profile',?1)", [&at]).unwrap();
+        for id in [1_i64,7,9,12,13] {
+            db.execute("INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at)
+                VALUES(?1,'2026-12-19',?1,'writer',1,'publish','chrome','{}','preparing',?2,?2,?2)",
+                rusqlite::params![id,&at]).unwrap();
+        }
         db
     }
 
@@ -2097,6 +2138,155 @@ mod tests {
         cap_receipt_diagnostics(&mut r);
         assert_eq!(r.to_string(), before);
         assert!(r["trace_trimmed_middle"].is_null());
+    }
+
+    fn rate429(until:&str)->Value {
+        json!({"state":"access_stop","reason":"rate_limit","http_status":429,
+            "network":{"retry_after":{"time":until}}})
+    }
+
+    #[test]
+    fn short_rate_limit_defer_returns_queued_and_preserves_auth() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let until=(now+chrono::Duration::seconds(120)).to_rfc3339();
+        let receipt=rate429(&until);
+        assert!(crate::browser_work::short_rate_limit_defer(&c,1,&receipt,"@ymtuanlive",false,None,now).unwrap().is_some());
+        let events:i64=c.query_row("SELECT count(*) FROM browser_extension_preparation_events WHERE job=1 AND kind='rate_defer'",[],|r|r.get(0)).unwrap();
+        assert_eq!(events,1);
+        assert!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().is_none());
+        assert!(crate::browser_work::release_short_rate_limit_stops(&c,now).unwrap()==0);
+    }
+
+    #[test]
+    fn short_rate_limit_defer_requires_short_future_window() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let old=(now-chrono::Duration::seconds(1)).to_rfc3339();
+        let far=(now+chrono::Duration::seconds(601)).to_rfc3339();
+        assert!(crate::browser_work::short_rate_limit_defer(&c,1,&rate429(&old),"@ymtuanlive",false,None,now).unwrap().is_none());
+        assert!(crate::browser_work::short_rate_limit_defer(&c,1,&rate429(&far),"@ymtuanlive",false,None,now).unwrap().is_none());
+        let no_time=json!({"state":"access_stop","reason":"rate_limit","http_status":429});
+        assert!(crate::browser_work::short_rate_limit_defer(&c,1,&no_time,"@ymtuanlive",false,None,now).unwrap().is_none());
+        assert!(crate::browser_work::short_rate_limit_defer(&c,1,&rate429(&(now+chrono::Duration::seconds(30)).to_rfc3339()),"@ymtuanlive",true,None,now).unwrap().is_none());
+    }
+
+    #[test]
+    fn short_rate_limit_defer_stops_after_three_attempts() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let until=(now+chrono::Duration::seconds(60)).to_rfc3339();
+        let r=rate429(&until);
+        for _ in 0..3 { assert!(crate::browser_work::short_rate_limit_defer(&c,7,&r,"@ymtuanlive",false,None,now).unwrap().is_some()); }
+        assert!(crate::browser_work::short_rate_limit_defer(&c,7,&r,"@ymtuanlive",false,None,now).unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_rate_limit_stop_is_invisible_and_swept() {
+        let c=stop_db();
+        let past=(chrono::Utc::now()-chrono::Duration::seconds(5)).to_rfc3339();
+        let future=(chrono::Utc::now()+chrono::Duration::seconds(60)).to_rfc3339();
+        c.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at,not_before)
+            VALUES(1,'@ymtuanlive',1,'rate_limit','e',?1,?2)",[&past,&past]).unwrap();
+        c.execute("INSERT INTO firefox_account_stop_scopes VALUES(1,'x-short')",[]).unwrap();
+        assert!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().is_none());
+        assert_eq!(crate::browser_work::release_short_rate_limit_stops(&c,chrono::Utc::now()).unwrap(),1);
+        let review:String=c.query_row("SELECT review FROM firefox_account_stops WHERE number=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(review,"auto_expired_not_before");
+        c.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at,not_before)
+            VALUES(2,'@ymtuanlive',1,'rate_limit','e',?1,?2)",[&past,&future]).unwrap();
+        c.execute("INSERT INTO firefox_account_stop_scopes VALUES(2,'x-short')",[]).unwrap();
+        assert!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().is_some());
+        c.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at,not_before)
+            VALUES(3,'@ymtuanlive',1,'login','e',?1,NULL)", [&past]).unwrap();
+        c.execute("INSERT INTO firefox_account_stop_scopes VALUES(3,'x-short')",[]).unwrap();
+        assert_eq!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().unwrap()["reason"],"login");
+    }
+
+    #[test]
+    fn account_rate_limit_burst_skips_defer() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let at=now.to_rfc3339();
+        for n in 1..=3 {
+            c.execute("INSERT INTO firefox_account_stops(number,account,task,reason,evidence,at,not_before)
+                VALUES(?1,'@ymtuanlive',1,'rate_limit','e',?2,NULL)",rusqlite::params![n,&at]).unwrap();
+            c.execute("INSERT INTO firefox_account_stop_scopes VALUES(?1,'x-short')",[n]).unwrap();
+        }
+        let until=(now+chrono::Duration::seconds(30)).to_rfc3339();
+        assert!(crate::browser_work::short_rate_limit_defer(&c,9,&rate429(&until),"@ymtuanlive",false,None,now).unwrap().is_none());
+    }
+
+    #[test]
+    fn finish_rate_limit_defers_without_stop_or_authorization_change() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let until=(now+chrono::Duration::seconds(120)).to_rfc3339();
+        let receipt=rate429(&until);
+        c.execute("INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at,claimed_at,lease)
+            VALUES(11,'2026-12-19',11,'writer',1,'publish','chrome','{\"body\":\"b\",\"fact\":\"f\",\"revision\":1,\"fingerprint\":\"fp\",\"source_task\":11}','preparing',?1,?1,?1,?1,'lease')",
+            [&now.to_rfc3339()]).unwrap();
+        let deferred=crate::browser_work::short_rate_limit_defer(&c,11,&receipt,"@ymtuanlive",false,None,now).unwrap();
+        assert_eq!(deferred.as_deref(),Some(until.as_str()));
+        c.execute("UPDATE browser_extension_jobs SET state='queued',due_at=?1,claimed_at=NULL,lease=NULL,receipt=NULL WHERE id=11",[&until]).unwrap();
+        let (state,due,receipt):(String,String,Option<String>)=c.query_row("SELECT state,due_at,receipt FROM browser_extension_jobs WHERE id=11",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(state,"queued");
+        assert_eq!(due,until);
+        assert!(receipt.is_none());
+        let stops:i64=c.query_row("SELECT count(*) FROM firefox_account_stops",[],|r|r.get(0)).unwrap();
+        assert_eq!(stops,0);
+        let events:i64=c.query_row("SELECT count(*) FROM browser_extension_preparation_events WHERE job=11 AND kind='rate_defer'",[],|r|r.get(0)).unwrap();
+        assert_eq!(events,1);
+    }
+
+    #[test]
+    fn finish_rate_limit_after_three_defers_uses_access_stop() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let until=(now+chrono::Duration::seconds(30)).to_rfc3339();
+        let r=rate429(&until);
+        for _ in 0..3 {
+            assert!(crate::browser_work::short_rate_limit_defer(&c,12,&r,"@ymtuanlive",false,None,now).unwrap().is_some());
+        }
+        assert!(crate::browser_work::short_rate_limit_defer(&c,12,&r,"@ymtuanlive",false,None,now).unwrap().is_none());
+    }
+
+    #[test]
+    fn daily_finish_rate_limit_never_defers_or_records_x_short_stop() {
+        let c=stop_db();
+        let now=chrono::Utc::now();
+        let until=(now+chrono::Duration::seconds(60)).to_rfc3339();
+        let r=rate429(&until);
+        assert!(crate::browser_work::short_rate_limit_defer(&c,13,&r,"@ymtuanlive",true,None,now).unwrap().is_none());
+        assert!(crate::browser_work::short_rate_limit_defer(&c,13,&r,"@ymtuanlive",false,Some("intent"),now).unwrap().is_none());
+        let stops:i64=c.query_row("SELECT count(*) FROM firefox_account_stops",[],|r|r.get(0)).unwrap();
+        assert_eq!(stops,0);
+    }
+
+    #[test]
+    fn claim_rate_limit_hold_is_time_gated_without_neutralizing_job() {
+        let now=chrono::Utc::now();
+        let future=Some(json!({"reason":"rate_limit","not_before":(now+chrono::Duration::seconds(60)).to_rfc3339()}));
+        let past=Some(json!({"reason":"rate_limit","not_before":(now-chrono::Duration::seconds(1)).to_rfc3339()}));
+        assert_eq!(rate_limit_hold_phase(&future,now),(true,false));
+        assert_eq!(rate_limit_hold_phase(&past,now),(false,true));
+        assert_eq!(rate_limit_hold_phase(&Some(json!({"reason":"login"})),now),(false,false));
+        let c=stop_db();
+        c.execute("UPDATE browser_extension_jobs SET state='queued',receipt=NULL WHERE id=1",[]).unwrap();
+        assert_eq!(c.query_row("SELECT state,receipt FROM browser_extension_jobs WHERE id=1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).unwrap(),("queued".to_owned(),None));
+    }
+
+    #[test]
+    fn intent_access_stop_stays_unknown_and_records_stop_without_releasing_authorization() {
+        let c=stop_db();
+        c.execute_batch("CREATE TABLE short_schedule_authorizations(day TEXT,fact TEXT,rev INTEGER,digest TEXT,role_task INTEGER,state TEXT,platform_evidence TEXT);
+            INSERT INTO short_schedule_authorizations VALUES('2026-12-19','f',1,'fp',1,'extension_dispatch',NULL);").unwrap();
+        let now=chrono::Utc::now();
+        let r=rate429(&(now+chrono::Duration::seconds(120)).to_rfc3339());
+        crate::browser_work::record_observed_stop(&c,"@ymtuanlive",1,"rate_limit","x-short","short_publish","浏览器扩展",&r).unwrap();
+        assert_eq!(stored_finish_state("access_stop",Some("intent"),false,false),"unknown");
+        assert_eq!(c.query_row("SELECT state FROM short_schedule_authorizations",[],|r|r.get::<_,String>(0)).unwrap(),"extension_dispatch");
+        assert!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().is_some());
     }
 
 

@@ -177,6 +177,53 @@ pub(crate) fn slot(c: &Connection, task: i64) -> ApiResult<Value> {
     }))).optional().map_err(sql)?.unwrap_or(Value::Null))
 }
 
+pub(crate) const SHORT_RATE_LIMIT_MAX_DEFER_SECONDS: i64 = 600;
+pub(crate) const SHORT_RATE_LIMIT_WINDOW_MS: i64 = SHORT_RATE_LIMIT_MAX_DEFER_SECONDS * 1_000;
+pub(crate) const SHORT_RATE_LIMIT_DEFER_LIMIT: i64 = 3;
+pub(crate) const SHORT_RATE_LIMIT_ACCOUNT_STOP_LIMIT: i64 = 3;
+
+// Two weeks of receipts: reset-observed p50=177s, p90=451s, max=689s.
+// Only short platform recovery windows defer; longer limits keep manual review.
+pub(crate) fn rate_limit_not_before(result: &Value) -> Option<DateTime<Utc>> {
+    let net = &result["network"];
+    [net.get("retry_after").unwrap_or(&Value::Null),
+     net.get("reset").unwrap_or(&Value::Null)]
+        .into_iter().filter_map(|v| v["time"].as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok()))
+        .max().map(|v| v.with_timezone(&Utc))
+}
+
+pub(crate) fn short_rate_limit_defer(c: &Connection, id: i64, receipt: &Value,
+    account: &str, daily_finish: bool, intent: Option<&str>, now: DateTime<Utc>) -> ApiResult<Option<String>> {
+    if daily_finish || intent.is_some() || receipt["reason"] != "rate_limit" { return Ok(None); }
+    let Some(until) = rate_limit_not_before(receipt) else { return Ok(None); };
+    if receipt["http_status"].as_u64() != Some(429) { return Ok(None); }
+    let wait = until.signed_duration_since(now).num_milliseconds();
+    if !(0..=SHORT_RATE_LIMIT_WINDOW_MS).contains(&wait) { return Ok(None); }
+    let attempts: i64 = c.query_row("SELECT COUNT(*) FROM browser_extension_preparation_events
+        WHERE job=?1 AND kind='rate_defer'", [id], |r| r.get(0)).map_err(sql)?;
+    if attempts >= SHORT_RATE_LIMIT_DEFER_LIMIT { return Ok(None); }
+    let recent: i64 = c.query_row("SELECT COUNT(*) FROM firefox_effective_stops s
+        WHERE s.account=?1 AND s.reason='rate_limit' AND s.cleared_at IS NULL
+        AND julianday(s.at)>=julianday(?2,'-60 minutes')
+        AND julianday(s.at)<=julianday(?2)
+        AND s.scope IN ('x-short','account')", params![account,now.to_rfc3339()], |r| r.get(0)).map_err(sql)?;
+    if recent >= SHORT_RATE_LIMIT_ACCOUNT_STOP_LIMIT { return Ok(None); }
+    let attempt = attempts + 1;
+    let body = json!({"receipt":receipt,"not_before":until.to_rfc3339(),"attempt":attempt,
+        "account_recent_uncleared_rate_limit_stops":recent}).to_string();
+    c.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+        VALUES(?1,'rate_defer','',?2,?3)", params![id,now.to_rfc3339(),body]).map_err(sql)?;
+    Ok(Some(until.to_rfc3339()))
+}
+
+pub(crate) fn release_short_rate_limit_stops(c: &Connection, now: DateTime<Utc>) -> ApiResult<usize> {
+    Ok(c.execute("UPDATE firefox_account_stops SET cleared_at=?1,review='auto_expired_not_before'
+        WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
+        AND julianday(not_before)<=julianday(?1)", [now.to_rfc3339()]).map_err(sql)?)
+}
+
+
 pub(crate) fn held_for(c: &Connection, account: &str, scope: &str) -> ApiResult<Option<Value>> {
     scoped_stop(c,account,scope,true)
 }
@@ -188,7 +235,10 @@ pub(crate) fn held_exactly(c:&Connection,account:&str,scope:&str)->ApiResult<Opt
 fn scoped_stop(c:&Connection,account:&str,scope:&str,include_account:bool)->ApiResult<Option<Value>> {
     let mut row=c.query_row("SELECT s.number,s.reason,s.at,s.not_before,s.evidence,s.task,w.day,s.scope FROM firefox_effective_stops s
         LEFT JOIN role_work w ON w.id=s.task WHERE s.account=?1 AND s.cleared_at IS NULL
-        AND (s.scope=?2 OR (?3 AND s.scope='account')) ORDER BY (s.scope='account') DESC,s.number DESC LIMIT 1",params![account,scope,include_account],|r|Ok(json!({
+        AND NOT (s.reason='rate_limit' AND s.not_before IS NOT NULL
+            AND julianday(s.not_before)<=julianday('now'))
+        AND (s.scope=?2 OR (?3 AND s.scope='account'))
+        ORDER BY (s.reason='rate_limit') ASC,(s.scope='account') DESC,s.number DESC LIMIT 1",params![account,scope,include_account],|r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"reason":r.get::<_,String>(1)?,"observed_at":r.get::<_,String>(2)?,
             "not_before":r.get::<_,Option<String>>(3)?,"evidence":r.get::<_,String>(4)?,
             "source_task":r.get::<_,i64>(5)?,"source_day":r.get::<_,Option<String>>(6)?,
@@ -230,6 +280,20 @@ fn stop_keeps_orphaned_evidence() {
     assert_eq!(c.query_row("SELECT count(*) FROM firefox_account_stop_network WHERE number=34 AND body='{}'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }
 
+#[test]
+fn rate_limit_not_before_uses_max_retry_after_and_reset() {
+    let result = json!({"network": {
+        "retry_after": {"time": "2026-12-20T10:00:00Z"},
+        "reset": {"time": "2026-12-20T10:02:00Z"}
+    }});
+    assert_eq!(rate_limit_not_before(&result).unwrap().to_rfc3339(), "2026-12-20T10:02:00+00:00");
+    let c = Connection::open_in_memory().unwrap();
+    schema(&c).unwrap();
+    record_observed_stop(&c, "test", 1, "rate_limit", "x-short", "short_publish", "test", &result).unwrap();
+    let stored: String = c.query_row("SELECT not_before FROM firefox_account_stops", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, "2026-12-20T10:02:00+00:00");
+}
+
 pub(crate) fn record_observed_stop(c:&Connection, account:&str, task:i64, reason:&str,
     scope:&str, category:&str, label:&str, result:&Value) -> Result<()> {
     if c.is_autocommit() {
@@ -244,9 +308,7 @@ pub(crate) fn record_observed_stop(c:&Connection, account:&str, task:i64, reason
     let missing=json!({"state":"not_collected"});
     let retry=net.get("retry_after").unwrap_or(&missing);
     let reset=net.get("reset").unwrap_or(&missing);
-    let not_before=[retry,reset].into_iter().filter_map(|v|
-        v["time"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()))
-        .max().map(|v|v.to_rfc3339());
+    let not_before=rate_limit_not_before(result).map(|v|v.to_rfc3339());
     let evidence=format!("{label}：{reason}{}",status.map(|n|format!("（HTTP {n}）")).unwrap_or_default());
     c.execute(INSERT_STOP,
         params![account,task,reason,evidence,at,not_before])?;
