@@ -13,6 +13,19 @@ class FixedDailyTest(unittest.TestCase):
             self.assertEqual((cuts[0],cuts[-1]),(1128,1128+length))
             self.assertTrue(all(60 <= b-a <= 135 for a,b in zip(cuts,cuts[1:])))
 
+    def test_short_signed_section_opener_stays_one_shot(self):
+        self.assertEqual(run.split_frames(9279, 9335, range(9279, 9400, 47)), [9279, 9335])
+
+    def test_material_manifest_reads_legacy_table_and_numbered_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "画面素材清单.md"
+            path.write_text(
+                "## 主线\n| # | 条目 | 截图路径 | 说明 |\n| 主线1 | x | a.png | ok |\n"
+                "## 免费实用工具快闪\n1. **快讯01 Tool**：`b.png`\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(run.assembly.material_manifest(path), [("主线1", "a.png"), ("快讯01", "b.png")])
+
     def test_closing_never_accepts_time_or_file_overrides(self):
         for key in ("start","end","duration","media","source","template","needle","script"):
             shot = dict(id="a",closing_sentence="一句",media="a.png",spoken="一句")
