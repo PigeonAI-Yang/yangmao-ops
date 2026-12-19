@@ -1,9 +1,9 @@
 (() => {
   const origin = "http://127.0.0.1:8774";
   const endpoint = origin + "/api/x-list-intake";
-  // 影子车道（item 250 双跑对照）：同一个执行机、同一 protocol，服务端按
-  // 班次自动授单落 x_list_shadow_jobs 表族，权威车道的供给地位不受影响。
-  // 扩展分不清也不需要分清 job 出自哪个家族——协议与 lease 语义完全一致。
+  // 影子车道已停用（站长裁定）：扩展不再向 x-list-intake-shadow 发
+  // next/claim，不自动启动新影子扫描；本常量仅保留给 run() 给携带
+  // endpointHint 的历史在途单做 finish/visibility 路由与 family 判定。
   const shadowEndpoint = origin + "/api/x-list-intake-shadow";
   const newLocalEntry = () => origin + "/browser-extension/reader-blank#ym-list-" + crypto.randomUUID();
   const forbidden = {login:"x_login_required",challenge:"x_captcha_required",forbidden:"x_forbidden",rate_limit:"x_safety_cooldown"};
@@ -390,20 +390,15 @@
           return;
         }
         if(reloading()){note("reloading_after_settle");return;}
-        let next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
-        // 权威车道优先；空档才轮到影子车道——对照期权威供给地位唯一，
-        // 影子只是陪跑，绝不抢占权威单的执行位。
-        let family = endpoint;
-        if (!Number.isSafeInteger(next.job?.id)) {
-          next = await call(token,{action:"next"},shadowEndpoint);
-          if (Number.isSafeInteger(next.job?.id)) family = shadowEndpoint;
-        }
+        const next = await call(token,{action:"next",reader_recovery:"owned-preproof-v1"});
+        // 影子车道已停用：authority 空档即本轮收工，绝不 fallback 到
+        // x-list-intake-shadow；历史在途影子单只自然走完自己的 run()。
         if (!Number.isSafeInteger(next.job?.id)) { note("next_empty"); return; }
         if (reloading()) { note("reloading_before_claim"); return; }
         const id = next.job.id;
         pollDiag.next_id=id;
-        const claimed = await call(token,{action:"claim",id,browser:await globalThis.YangmaoDesktopIdentity?.caller?.(engine()),reader_recovery:"owned-preproof-v1"},family);
-        if (claimed.job?.id===id) claimed.job.endpointHint=family;
+        const claimed = await call(token,{action:"claim",id,browser:await globalThis.YangmaoDesktopIdentity?.caller?.(engine()),reader_recovery:"owned-preproof-v1"});
+        if (claimed.job?.id===id) claimed.job.endpointHint=endpoint;
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
           pollDiag.claim_id=id;
           note("claimed",{id});

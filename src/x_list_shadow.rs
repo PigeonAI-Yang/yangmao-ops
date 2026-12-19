@@ -11,6 +11,10 @@
 //! 影子车道由服务端时钟按班次自动授单，授单前必查业务窗口状态——
 //! 车道总开关关闭、账户级停点在场、或本业务日晨班覆盖已收口确认（晨班单）
 //! 时不授单。授单节奏与窗口形状全部配置化存 x_list_shadow_config。
+//!
+//! 停用（站长裁定）：自动授单/签发/领取三路已全部关闭——tick 不再产生
+//! queued 单，next 恒空、claim 恒拒；历史在途单的 visibility/finish/
+//! reader_terminal 与 raw-shadow 只读资料原样保留，自然收场不补派。
 use super::{archived, QUEUE};
 use super::x_lists::{business_day,intake_packet,stop_scope};
 use crate::{invalid,ApiResult,App};
@@ -20,7 +24,6 @@ use serde_json::{json,Value};
 use std::fs;
 use std::sync::Arc;
 
-pub(crate) const INTAKE_GAP_SECONDS:u64=90;
 const LIGHT_DEPTH_HOURS:i64=4;
 
 fn no(m:&str)->crate::ApiError{invalid(StatusCode::CONFLICT,m)}
@@ -167,18 +170,6 @@ fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
     Ok(settled as u64)
 }
 
-fn recent_delivery(c:&Connection,at:&str)->anyhow::Result<bool>{
-    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM x_list_shadow_jobs WHERE state IN ('received','failed')
-      AND julianday(finished_at)>julianday(?1,?2))",
-      params![at,format!("-{INTAKE_GAP_SECONDS} seconds")],|r|r.get(0))?)
-}
-
-fn next_queue_entry(c:&Connection,at:&str)->anyhow::Result<Option<i64>>{
-    Ok(c.query_row("SELECT id FROM x_list_shadow_jobs WHERE state='queued'
-        AND julianday(due_at)<=julianday(?1) AND julianday(deadline)>julianday(?1)
-        ORDER BY julianday(due_at),due_at,id LIMIT 1",[at],|r|r.get(0)).optional()?)
-}
-
 // 影子车道自己的覆盖账本：与权威 ledger 同构但扫描 raw-shadow/，只取
 // morning 班的边界证明（文件名含 -morning-）。漏采回补的窗口起点从这里起算。
 fn shadow_ledger(app:&App,day:&str,list:&str)->anyhow::Result<(Option<String>,Option<String>)>{
@@ -248,8 +239,10 @@ pub(crate) fn tick(app:&App)->anyhow::Result<()>{
     struct Cand{shift:&'static str,list_id:String,packet:Value,start:String,end:String,deadline:String,due:String}
     let mut cands:Vec<Cand>=Vec::new();
     let mut skip_events:Vec<(String,String)>=Vec::new(); // (detail_json, business_day)
-    let gated_out=config_enabled(&c)?&&crate::task_admin::dispatch_enabled(&c,"x-intake")?
-        &&lane_hold(&c,&at)?.is_none();
+    // 影子自动授单已停用（站长裁定）：班次评估整体关闭，tick 只保留
+    // 届满结算与孤儿租约回收，不再产生 queued 单。enabled/班次配置键
+    // 仅作 status/summary 只读展示，不再驱动授单。
+    let gated_out=false;
     if config_enabled(&c)?&&!crate::task_admin::dispatch_enabled(&c,"x-intake")?{
         let day0=business_day(&now);
         skip_events.push((json!({"reason":"x-intake channel disabled"}).to_string(),day0));
@@ -485,50 +478,14 @@ pub(crate) async fn shadow_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             json!({"cleared":changed})
         },
         "next"=>{
-            if !config_enabled(&tx)?||!crate::task_admin::dispatch_enabled(&tx,"x-intake").map_err(|e|anyhow::Error::from(e))?{
-                json!({"job":null,"channel_enabled":false})
-            }else if let Some(hold)=lane_hold(&tx,&at)?{
-                json!({"job":null,"channel_enabled":true,"lane_hold":hold})
-            }else if recent_delivery(&tx,&at)?{
-                json!({"job":null})
-            }else{
-                let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_list_shadow_jobs
-                    WHERE state IN ('claimed','capturing') AND julianday(deadline)>julianday(?1))",
-                    [at.as_str()],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
-                let id=if busy{None}else{next_queue_entry(&tx,&at)?};
-                match id{
-                    Some(id)=>json!({"job":{"id":id}}),
-                    None=>json!({"job":null}),
-                }
-            }
+            // 影子车道已停用（站长裁定）：不再签发新单。历史在途单的
+            // visibility/finish/reader_terminal 不受影响；queued 残单由
+            // 届满结算自然收场，不重授、不补派。
+            json!({"job":null,"channel_enabled":false,"disabled":"shadow_lane_retired"})
         },
         "claim"=>{
-            crate::browser_routing::require_selected(&tx,"x-intake",&v["browser"]).map_err(|e|no(&e.to_string()))?;
-            let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
-            if !config_enabled(&tx)?||!crate::task_admin::dispatch_enabled(&tx,"x-intake").map_err(|e|anyhow::Error::from(e))?{
-                return Err(no("名单影子车道已暂停，不能领取"));
-            }
-            if let Some(hold)=lane_hold(&tx,&at)?{
-                return Err(no(&format!("账户级停点未解除（{}），不能领取",
-                    hold["reason"].as_str().unwrap_or("unknown"))))
-            }
-            let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_list_shadow_jobs
-                WHERE state IN ('claimed','capturing') AND id<>?1 AND julianday(deadline)>julianday(?2))",
-                params![id,at],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
-            if busy{return Err(no("另一份名单正在采集，等它交回"))}
-            if recent_delivery(&tx,&at)?{return Err(no("上一份采集刚交回，间隔未满，稍后再领"))}
-            if next_queue_entry(&tx,&at)?!=Some(id){return Err(no("这份采集单尚未轮到，未领取"));}
-            let lease:String=tx.query_row("SELECT lower(hex(randomblob(16)))",[],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
-            let changed=tx.execute("UPDATE x_list_shadow_jobs SET state='claimed',claimed_at=?2,lease=?3
-                WHERE id=?1 AND state='queued' AND julianday(deadline)>julianday(?2)
-                AND julianday(due_at)<=julianday(?2)",
-                params![id,at,lease]).map_err(|e|anyhow::Error::from(e))?;
-            if changed!=1{return Err(no("这份采集单不在可领取状态"))}
-            let (package,due_at,deadline):(String,String,String)=tx.query_row(
-                "SELECT package,due_at,deadline FROM x_list_shadow_jobs WHERE id=?1",
-                [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|anyhow::Error::from(e))?;
-            let packet:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
-            json!({"job":{"id":id,"lease":lease,"packet":packet,"due_at":due_at,"deadline":deadline}})
+            // 同上：领取入口同步关闭，旧扩展版本或手工调用都无法再启新扫。
+            return Err(no("名单影子车道已停用，不再领取"));
         },
         "visibility"=>{
             let id=v["id"].as_i64().ok_or_else(||no("缺采集单编号"))?;
@@ -770,5 +727,112 @@ mod tests{
         assert_eq!(n,0,"在办单未满租约寿命不得结算");
         let state:String=c.query_row("SELECT state FROM x_list_shadow_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
         assert_eq!(state,"capturing");
+    }
+
+    // ---- 影子车道停用（站长裁定）定向测试 ----
+    // 专属临时库/文档目录：共享 test_app 路径会与其他用例互相污染。
+    fn retire_app(tag:&str)->std::sync::Arc<crate::App>{
+        let mut app=(*crate::finish_entry_tests::test_app()).clone();
+        let dir=std::env::temp_dir().join(format!("ym-shadow-retire-{}-{}",std::process::id(),tag));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs/sources/x/raw-shadow")).unwrap();
+        app.db=dir.join("ops.sqlite3");
+        app.docs=dir.join("docs");
+        std::sync::Arc::new(app)
+    }
+    fn retire_headers()->axum::http::HeaderMap{
+        let mut h=axum::http::HeaderMap::new();
+        h.insert(axum::http::header::HOST,axum::http::HeaderValue::from_static("127.0.0.1:8774"));
+        h.insert(axum::http::header::ORIGIN,axum::http::HeaderValue::from_static("http://127.0.0.1:8774"));
+        h.insert("x-ym-extension-pairing",axum::http::HeaderValue::from_static("test-pairing-token"));
+        h
+    }
+    // 全开配置：影子 enabled=1、x-intake 派发=1、班次时刻取最近过去点——
+    // 停用前这里本应授单；停用后 next/claim 必须拒绝、tick 不得再写 queued 单。
+    fn retire_all_gates(c:&rusqlite::Connection){
+        c.execute("INSERT INTO task_configs VALUES('x_list_intake',1,'07:30',NULL,1,'2026-01-01T00:00:00+08:00')
+            ON CONFLICT(task) DO UPDATE SET enabled=1",[]).unwrap();
+        c.execute("UPDATE x_list_shadow_config SET value='1' WHERE key='enabled'",[]).unwrap();
+    }
+    #[tokio::test]
+    async fn shadow_next_and_claim_refuse_new_work(){
+        let app=retire_app("gate");
+        {
+            let c=crate::connection(&app.db).unwrap();
+            retire_all_gates(&c);
+            // queued 单在场也不例外：停用是车道级拒绝，不是队列空才拒。
+            c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline)
+                VALUES('2026-12-19','2082851520417255750','morning','server-clock','{}','queued',
+                '2026-12-19T00:00:00+00:00','2026-12-19T00:00:00+00:00','2026-12-20T00:00:00+00:00')",[]).unwrap();
+        }
+        let out=super::shadow_apply(axum::extract::State(app.clone()),retire_headers(),
+            axum::Json(serde_json::json!({"action":"next"}))).await.unwrap().0;
+        assert_eq!(out["job"],serde_json::json!(null),"影子 next 不得再签发单: {out}");
+        assert_eq!(out["disabled"],serde_json::json!("shadow_lane_retired"),"停用必须如实标记: {out}");
+        let err=super::shadow_apply(axum::extract::State(app.clone()),retire_headers(),
+            axum::Json(serde_json::json!({"action":"claim","id":1,"browser":{}}))).await;
+        assert!(err.is_err(),"影子 claim 必须拒绝新领取");
+        let c=crate::connection(&app.db).unwrap();
+        let state:String=c.query_row("SELECT state FROM x_list_shadow_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(state,"queued","被拒领取不得改动原单状态");
+    }
+    #[test]
+    fn tick_never_grants_but_still_settles(){
+        let app=retire_app("tick");
+        {
+            let c=crate::connection(&app.db).unwrap();
+            retire_all_gates(&c);
+            // 班次时刻取「最近的过去点」：业务日=今天取当前北京时-1h；
+            // 业务日=昨天（北京 00:00-03:30 窗口）取 23:59，保证 shift_dt
+            // 距今不足 24h、deadline 未过——停用前这里本应授单。
+            let now=chrono::Utc::now();
+            let bj=now.with_timezone(&super::beijing());
+            let bd=crate::morning_round::x_lists::business_day(&now);
+            let t=if bj.date_naive().to_string()==bd{
+                (bj-chrono::Duration::hours(1)).format("%H:%M").to_string()
+            }else{"23:59".to_string()};
+            for key in ["shift_morning","shift_midday","shift_evening"]{
+                c.execute("UPDATE x_list_shadow_config SET value=?2 WHERE key=?1",rusqlite::params![key,t]).unwrap();
+            }
+            // 届满 queued 残单：tick 的结算职责必须保留。
+            c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline)
+                VALUES('2020-01-01','2082851520417255750','morning','server-clock','{}','queued',
+                '2020-01-01T00:00:00+00:00','2020-01-01T00:00:00+00:00','2020-01-02T00:00:00+00:00')",[]).unwrap();
+        }
+        super::tick(&app).unwrap();
+        let c=crate::connection(&app.db).unwrap();
+        let granted:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_jobs WHERE state='queued' AND day<> '2020-01-01'",[],|r|r.get(0)).unwrap();
+        assert_eq!(granted,0,"影子自动授单已停用：tick 不得再产生 queued 单");
+        let events:i64=c.query_row("SELECT COUNT(*) FROM x_list_shadow_events WHERE kind='granted'",[],|r|r.get(0)).unwrap();
+        assert_eq!(events,0,"不得再落授单事件");
+        let settled:String=c.query_row("SELECT state FROM x_list_shadow_jobs WHERE day='2020-01-01'",[],|r|r.get(0)).unwrap();
+        assert_eq!(settled,"undelivered","tick 的届满结算职责必须保留");
+    }
+    #[test]
+    fn summary_keeps_shadow_history_readable(){
+        let app=retire_app("summary");
+        {
+            let c=crate::connection(&app.db).unwrap();
+            retire_all_gates(&c);
+            // 历史 received 单：回执与原件名必须原样可读。
+            let receipt=serde_json::json!({"file":"2026-12-19-list-2082851520417255750-morning-120000-deadbeef.json",
+                "source_sha256":"a".repeat(64),"stop":"boundary_reached"}).to_string();
+            c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline,
+                claimed_at,lease,receipt,file_name,finished_at)
+                VALUES('2026-12-19','2082851520417255750','morning','server-clock','{}','received',
+                '2026-12-19T00:00:00+00:00','2026-12-19T00:00:00+00:00','2026-12-20T00:00:00+00:00',
+                '2026-12-19T01:00:00+00:00','abc',?1,'2026-12-19-list-2082851520417255750-morning-120000-deadbeef.json',
+                '2026-12-19T02:00:00+00:00')",rusqlite::params![receipt]).unwrap();
+            // raw-shadow 目录里的历史原件文件原样保留，只读扫描不得报错。
+            std::fs::write(app.docs.join("sources/x/raw-shadow/2026-12-19-list-2082851520417255750-morning-120000-deadbeef.json"),
+                br#"{"morning":{"date":"2026-12-19"}}"#).unwrap();
+        }
+        let c=crate::connection(&app.db).unwrap();
+        let out=super::shadow_summary(&app,&c,"2026-12-19").unwrap();
+        let list=out["lists"].as_array().unwrap().iter()
+            .find(|l|l["list_id"]=="2082851520417255750").expect("名单必须在只读总览中");
+        let job=list["jobs"].as_array().unwrap().iter().find(|j|j["state"]=="received").expect("历史单必须可读");
+        assert_eq!(job["file_name"],"2026-12-19-list-2082851520417255750-morning-120000-deadbeef.json");
+        assert_eq!(job["receipt"]["file"],"2026-12-19-list-2082851520417255750-morning-120000-deadbeef.json");
     }
 }
