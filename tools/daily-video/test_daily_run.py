@@ -49,6 +49,14 @@ class FixedDailyTest(unittest.TestCase):
         result = run.compose([row, row2], {"legacy": {"source": "exa.png", "crop": [.5, .5, 1]}, "legacy-line": {"line": 1, "focus": "Exa", "hant": "Exa"}}, rows, sources)
         self.assertEqual(result[0]["media"], "exa.png")
 
+    def test_resolves_legacy_mainline_key_for_signed_caption(self):
+        row = dict(id="legacy-caption", captions_key="主线05", spoken="Exa")
+        image = dict(id="legacy-image", captions_key="主线03", spoken="Exa")
+        sources = {"主线03": ["exa.png"]}
+        rows = [(('主线03', 'Exa'), ('主線03', 'Exa'))]
+        result = run.compose([row, image], {"legacy-caption": {"line": 1, "focus": "Exa", "hant": "Exa"}, "legacy-image": {"source": "exa.png", "crop": [.5, .5, 1]}}, rows, sources)
+        self.assertEqual(result[0]["fields"]["detail"], "Exa")
+
     def test_completed_output_must_match_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             video = Path(tmp)/"phone.mp4"

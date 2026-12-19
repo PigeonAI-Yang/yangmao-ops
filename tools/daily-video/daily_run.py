@@ -150,7 +150,8 @@ def compose(shots, choices, rows, sources):
             number = item["line"]
             require(type(number) is int and 1 <= number <= len(rows), f"{sid}: 无效屏显行")
             (key,cn),(twkey,tw) = rows[number-1]
-            require(key == s["captions_key"] and twkey.replace("線","线")==key, f"{sid}: 简繁条目不匹配")
+            captions_key = material_key_aliases.get(s["captions_key"], s["captions_key"])
+            require(key == captions_key and twkey.replace("線","线") == key, f"{sid}: 简繁条目不匹配")
             focus, hant = item["focus"],item["hant"]
             for phrase, text in ((focus,cn),(hant,tw)):
                 require(isinstance(phrase,str) and phrase.strip() and phrase in text, f"{sid}: 重点不在签发原文")
