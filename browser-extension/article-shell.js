@@ -76,7 +76,8 @@
       (parsed.coverRef&&!cover)||images.some(s=>!packet.media[s.ref])))throw Error("incomplete_material");
     await check();
     const win=await YangmaoDesktopIdentity.workWindow();
-    const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[]};
+    const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[],
+      env:{window:{id:win.id,focused:win.focused===true}}};
     let main;
     async function open(url){
       const tab=await chrome.tabs.create({windowId:win.id,url,active:true});
@@ -168,6 +169,19 @@
       outcome.draftUrl=draftUrl;
       outcome.stage="load";
       const state=()=>exec(main,"state");
+      // 窗口级聚焦（统一受管 Chrome 修复）：workWindow 可能命中未聚焦窗口，
+      // 后台窗口里 synthetic paste 的 Draft 提交时序不同（与
+      // article-transport repairOrderSurgery 同一前提）。聚焦同一窗口并回读
+      // focused；页面级 hasFocus/activeElement/Draft selection 由 state.focus
+      // 随每次轮询留痕，成功失败都进 outcome。
+      async function focusWindow(){
+        try{await chrome.windows.update(win.id,{focused:true});}catch(e){
+          return {focused:null,error:String(e&&e.message||e).slice(0,120)};}
+        try{const w=await chrome.windows.get(win.id);return {focused:w.focused===true};}
+        catch(e){return {focused:null,error:String(e&&e.message||e).slice(0,120)};}
+      }
+      const readWindowFocus=async()=>{try{const w=await chrome.windows.get(win.id);return {focused:w.focused===true};}catch(e){return {focused:null};}};
+      const pageFocus=async()=>{const s=await state().catch(()=>null);return s&&s.focus?s.focus:null;};
       await until(()=>ready(main),25000,"editor_not_loaded");
       if(!(await state()).composer){
         await sleep(2000);
@@ -183,6 +197,7 @@
       },30000,"editor_not_ready");
       if(initial.textBlocks||initial.title||initial.imgs||initial.hasCover)throw Error("not_blank");
       await check();
+      outcome.windowFocus=await focusWindow();
       await exec(main,"setTitle",parsed.title);
       if(cover){
         await exec(main,"setCover",cover);
@@ -197,11 +212,22 @@
         await check();
         if(seg.type==="image"){
           const before=(await state()).imgs;
+          outcome.windowFocus=await focusWindow();
+          const imageEvidence={segment:outcome.segment,before:{window:await readWindowFocus(),page:await pageFocus()}};
+          (outcome.imageEvidence??=[]).push(imageEvidence);
           await exec(main,"pasteImage",packet.media[seg.ref]);
           await until(async()=>{const s=await state();return s.imgs===before+1&&!s.busy;},60000,"image_missing");
           await sleep(6000);
-          const after=compareBlocks(loaded,await exec(main,"texts"));
-          if(after.missing.length||after.mismatched.length)throw Error("image_changed_text");
+          // 插图的合成粘贴可能触发 Draft 异步重提交/旧 editorState 回写，
+          // 单次读取会读到中间态。轮询到前缀逐字稳定（或超时）再判改写；
+          // 与文本分支 waitForBlocks 同一语义，真实改写仍会超时判负。
+          const after=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep,15000);
+          imageEvidence.after={window:await readWindowFocus(),page:await pageFocus(),
+            expected:loaded.length,actual:after.actual.length};
+          if(after.missing.length||after.mismatched.length){
+            imageEvidence.after.diff={missing:after.missing.slice(0,5),mismatched:after.mismatched.slice(0,5)};
+            throw Error("image_changed_text");
+          }
         }else{
           const segmentTexts=expectedTexts(seg);
           const before=loaded.slice();
@@ -280,6 +306,7 @@
       await verifyEditor();
       if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
       outcome.stage="publish";
+      outcome.windowFocus=await focusWindow();
       await act("publish");
       await until(()=>act("dialog"),12000,"publish_dialog_missing");
       await verifyEditor();
