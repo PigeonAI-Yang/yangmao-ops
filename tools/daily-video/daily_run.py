@@ -62,7 +62,10 @@ def check_tools():
 
 def split_frames(a, z, cues):
     # Same nearest-caption cut policy as the accepted 12-15 plan.
-    require(z-a >= 60, f"正文不足两秒：{a}–{z}")
+    # A signed section opener can be shorter than two seconds. Keep it as one
+    # shot when it is at least 1.5 seconds; only reject narration that cannot
+    # be shown legibly at all.
+    require(z-a >= 45, f"正文不足一点五秒：{a}–{z}")
     count = max((z-a+134)//135, round((z-a)/98))
     cuts = [a]
     for j in range(1, count):
@@ -160,12 +163,15 @@ def compose(shots, choices, rows, sources):
 
 def inventory(folder):
     result = {}
-    for line in assembly.file(folder/"画面素材清单.md").splitlines():
-        cells = [s.strip() for s in line.split("|")]
-        if len(cells)>=5 and (m:=re.fullmatch(r"主线\s*(\d+)",cells[1])):
-            path = (assembly.R/cells[3].strip("`")).resolve()
-            require(path.is_file(),f"缺图，报 CEO：{path}")
-            result.setdefault(f"主线{int(m[1]):02}",[]).append(str(path))
+    for label, target in assembly.material_manifest(folder/"画面素材清单.md"):
+        if not label.startswith("主线"):
+            continue
+        path = Path(target)
+        if not path.is_absolute():
+            path = assembly.R / path
+        path = path.resolve()
+        require(path.is_file(),f"缺图，报 CEO：{path}")
+        result.setdefault(label,[]).append(str(path))
     return result
 
 

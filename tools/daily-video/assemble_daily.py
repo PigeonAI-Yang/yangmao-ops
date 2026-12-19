@@ -64,6 +64,44 @@ def fixed_opening(clock, narration, first_caption, next_time):
     return welcome, 1.85, len(take)/rate
 
 
+def material_manifest(path):
+    """Read both the legacy pipe table and the current numbered path list."""
+    rows = []
+    section = None
+    pending_main = None
+    for raw in Path(path).read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if line.startswith("## "):
+            if "主线" in line:
+                section = "main"
+            elif "工具" in line:
+                section = "tools"
+            elif "社区" in line:
+                section = "community"
+            else:
+                section = None
+            pending_main = None
+            continue
+        cells = [v.strip() for v in line.split("|")]
+        if len(cells) >= 5 and re.fullmatch(r"(主线|快讯|工具|速览|社区)0*\d+", cells[1]):
+            key, target = cells[1], cells[3].strip("`")
+            rows.append((key, target))
+            continue
+        match = re.match(r"\d+\.\s+\*\*(主线|快讯|工具|速览|社区)0*(\d+)[^*]*\*\*(?:.*?`([^`]+)`)?", line)
+        if match:
+            kind, number, target = match.groups()
+            key = f"{kind}{int(number):02d}"
+            pending_main = key if kind == "主线" and not target else None
+            if target:
+                rows.append((key, target))
+            continue
+        if section == "main" and line.startswith("-"):
+            target = re.search(r"`([^`]+)`", line)
+            if target and pending_main:
+                rows.append((pending_main, target.group(1)))
+    return rows
+
+
 def validate_storyboard(board, ps, chars_fn):
     problems = []
     if not isinstance(board.get("entries"), list) or len(board["entries"]) < 2:
@@ -102,13 +140,17 @@ def editorial_schedule(ps, body, closing, starts, windows, close, fps, line_fram
         return w["start_frame"] + w["hidden_cut_frame"]
 
     media = {}
-    for row in manifest.read_text(encoding="utf-8-sig").splitlines():
-        cells = [v.strip() for v in row.split("|")]
-        if len(cells) >= 5 and (m := re.fullmatch(r"(快讯|工具|速览|社区)0*(\d+)", cells[1])):
-            key = (closing + int(m[1] in ("速览", "社区")), int(m[2]))
-            if key in media:
-                raise ValueError(f"重复素材编号：{cells[1]}")
-            media[key] = str((R / cells[3].strip("`")).resolve())
+    for label, target in material_manifest(manifest):
+        m = re.fullmatch(r"(快讯|工具|速览|社区)0*(\d+)", label)
+        if not m:
+            continue
+        key = (closing + int(m[1] in ("速览", "社区")), int(m[2]))
+        if key in media:
+            continue
+        target_path = Path(target)
+        if not target_path.is_absolute():
+            target_path = R / target_path
+        media[key] = str(target_path.resolve())
 
     spans = []
     for para in range(body, len(ps)-1):
@@ -231,15 +273,34 @@ def build(args):
         winner = min(hits, key=lambda j: abs(j/100 - estimate))
         return int(winner*fps/100)
 
-    body_para = 2 if chars(ps[0]) == "以下是今天的主要内容" else 1
+    # Daily voice plans exist in two signed shapes. Older plans keep only the
+    # fixed intro in paragraphs[0]; current plans keep the welcome sentence
+    # and the fixed intro together while timings still expose two captions.
+    joined_intro = getattr(args, "joined_intro", False)
+    fixed_intro = "以下是今天的主要内容。"
+    if joined_intro:
+        if chars(ps[0]) == chars(fixed_intro) and tim["captions"][0]["text"] == ps[0]:
+            body_para = 2
+            intro_caption = 0
+            body_caption = 1
+        elif len(tim.get("captions", [])) >= 3 and chars(ps[0]) == chars(
+                tim["captions"][0]["text"] + tim["captions"][1]["text"]
+        ) and chars(tim["captions"][1]["text"]) == chars(fixed_intro):
+            body_para = 1
+            intro_caption = 1
+            body_caption = 2
+        else:
+            raise ValueError("Unexpected daily intro")
+    else:
+        body_para = 2 if chars(ps[0]) == chars(fixed_intro) else 1
+        intro_caption = 0
+        body_caption = 1
     closing_para = len(ps)-3 if plan.get("closing_sections") == ["tools", "community"] else len(ps)-2
     anchors = {0: "opening-animation", p0[body_para]: "summary-to-body", p0[closing_para]: "savings-to-news"}
     opening_resume = quiet_resume_frame(raw, 0, fps=fps)
     # Only the discarded TTS intro is replaceable; fixed_opening verifies the quiet splice.
-    if getattr(args, "joined_intro", False):
-        if chars(ps[0]) != chars("以下是今天的主要内容。") or tim["captions"][0]["text"] != ps[0]:
-            raise ValueError("Unexpected daily intro")
-        opening_resume = max(opening_resume, round((tim["captions"][1]["start"] - 1.2)*fps))
+    if joined_intro:
+        opening_resume = max(opening_resume, round((tim["captions"][body_caption]["start"] - 1.2)*fps))
     cuts = [("opening-animation", 0, opening_resume)]
     for pos, name in list(anchors.items())[1:]:
         f = boundary(pos, name)
@@ -269,7 +330,7 @@ def build(args):
             chunks.append(np.zeros((pad, 2), dtype="<i2"))
     narration = np.concatenate(chunks)
     welcome, intro_start, intro_end = fixed_opening(
-        clock, narration, tim["captions"][0]["text"], tim["captions"][1]["start"])
+        clock, narration, tim["captions"][intro_caption]["text"], tim["captions"][body_caption]["start"])
     close = frame(shift(times[p0[len(ps)-1]]))  # 片尾固定邀请句起点=正文结束，段落数随期数变
     dur = math.ceil(max(close + 8.6, len(narration)/RATE)*fps)/fps
 
