@@ -57,6 +57,36 @@ class FixedDailyTest(unittest.TestCase):
         result = run.compose([row, image], {"legacy-caption": {"line": 1, "focus": "Exa", "hant": "Exa"}, "legacy-image": {"source": "exa.png", "crop": [.5, .5, 1]}}, rows, sources)
         self.assertEqual(result[0]["fields"]["detail"], "Exa")
 
+    def test_resolves_legacy_mainline_row_number_for_signed_caption(self):
+        rows = [
+            [("主线01", "一"), ("主線01", "一")],
+            [("主线02", "二"), ("主線02", "二")],
+            [("主线03", "Exa"), ("主線03", "Exa")],
+            [("主线04", "四"), ("主線04", "四")],
+            [("快讯01", "快讯"), ("快訊01", "快訊")],
+        ]
+        shots = [
+            dict(id=f"image-{i}", captions_key=f"主线0{i}", spoken="图")
+            for i in range(1, 5)
+        ] + [
+            dict(id=f"line-{i}", captions_key=f"主线0{i}", spoken="正文")
+            for i in range(1, 5)
+        ] + [dict(id="legacy-caption", captions_key="主线05", spoken="Exa")]
+        choices = {
+            f"image-{i}": {"source": f"m{i}.png", "crop": [.5, .5, 1]}
+            for i in range(1, 5)
+        }
+        line_text = {1: "一", 2: "二", 3: "Exa", 4: "四"}
+        choices.update({f"line-{i}": {"line": i, "focus": text, "hant": text} for i, text in line_text.items()})
+        choices["legacy-caption"] = {"line": 5, "focus": "Exa", "hant": "Exa"}
+        result = run.compose(
+            shots,
+            choices,
+            rows,
+            {f"主线0{i}": [f"m{i}.png"] for i in range(1, 5)},
+        )
+        self.assertEqual(result[-1]["fields"]["detail"], "Exa")
+
     def test_completed_output_must_match_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             video = Path(tmp)/"phone.mp4"

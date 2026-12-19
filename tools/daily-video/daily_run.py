@@ -150,7 +150,20 @@ def compose(shots, choices, rows, sources):
             number = item["line"]
             require(type(number) is int and 1 <= number <= len(rows), f"{sid}: 无效屏显行")
             (key,cn),(twkey,tw) = rows[number-1]
-            captions_key = material_key_aliases.get(s["captions_key"], s["captions_key"])
+            raw_captions_key = s["captions_key"]
+            captions_key = material_key_aliases.get(raw_captions_key, raw_captions_key)
+            if key != captions_key:
+                # Legacy mainline aliases also carried the old numeric row. Resolve
+                # that row by its mapped key instead of accepting a different line.
+                require(raw_captions_key in material_key_aliases, f"{sid}: 简繁条目不匹配")
+                candidates = [
+                    (index + 1, row)
+                    for index, row in enumerate(rows)
+                    if row[0][0] == captions_key
+                    and row[1][0].replace("線", "线") == captions_key
+                ]
+                require(len(candidates) == 1, f"{sid}: 简繁条目不匹配")
+                number, ((key,cn),(twkey,tw)) = candidates[0]
             require(key == captions_key and twkey.replace("線","线") == key, f"{sid}: 简繁条目不匹配")
             focus, hant = item["focus"],item["hant"]
             for phrase, text in ((focus,cn),(hant,tw)):
