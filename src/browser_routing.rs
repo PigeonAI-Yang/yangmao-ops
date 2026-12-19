@@ -1156,18 +1156,16 @@ mod tests {
     }
 
     #[test]
-    fn public_web_url_accepts_public_and_rejects_private() {
-        for ok in ["https://example.com/a?b=1", "http://news.site.org:8080/x", "https://8.8.8.8/dns"] {
-            assert!(public_web_url(ok).is_ok(), "{ok}");
-        }
-        for bad in [
-            "", "ftp://example.com", "example.com", "https://user:pw@example.com",
+    fn browser_http_url_accepts_any_browser_http_page() {
+        for ok in [
+            "https://example.com/a?b=1", "http://news.site.org:8080/x", "https://8.8.8.8/dns",
             "http://localhost/x", "http://127.0.0.1/x", "http://10.0.0.5/", "http://192.168.1.1/",
-            "http://172.16.0.1/", "http://169.254.1.1/", "http://[::1]/", "http://[fe80::1]/",
-            "http://printer.local/", "http://nas.internal/", "http://router.lan/",
-            "http://[::ffff:127.0.0.1]/", "javascript:alert(1)",
+            "http://nas.internal/", "http://router.lan/", "https://user:pw@example.com/private",
         ] {
-            assert!(public_web_url(bad).is_err(), "{bad}");
+            assert!(browser_http_url(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "ftp://example.com", "example.com", "javascript:alert(1)"] {
+            assert!(browser_http_url(bad).is_err(), "{bad}");
         }
     }
 
@@ -1236,20 +1234,20 @@ mod tests {
     }
 
     #[test]
-    fn shot_finish_rejects_bad_png_nonpublic_url_and_marks_failed() {
+    fn shot_finish_rejects_bad_png_but_accepts_any_browser_url() {
         let c = shot_db();
         let docs = temp_docs("reject");
         let at = Utc::now().to_rfc3339();
 
-        // 非公开来源网址:finish ok=true 也落 shot_failed,不留文件。
-        let bad_url = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
-        let id1 = bad_url["id"].as_i64().unwrap();
+        // 本机/内网来源网址也属于浏览器可打开页面,只要是 http/https 就正常落图。
+        let local_url = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
+        let id1 = local_url["id"].as_i64().unwrap();
         claim_shot_request(&c, id1, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
         let v1 = json!({"source_url":"http://192.168.1.1/admin","captured_at":"2026-12-19T05:00:00Z"});
         let r1 = finish_shot_request(&c, &docs, id1, "chrome", "inst-shot-1", "prof-shot-1",
             true, Some(&png_bytes(10, 10)), &v1, &at).unwrap();
-        assert_eq!(r1["state"], "shot_failed");
-        assert!(shot_get(&c, id1).unwrap()["path"].is_null());
+        assert_eq!(r1["state"], "shot_done");
+        assert!(shot_get(&c, id1).unwrap()["path"].as_str().is_some());
 
         // 非 PNG 字节:同样落 shot_failed。
         let bad_png = request_shot(&c, "2026-12-19", None, "workbench").unwrap();
@@ -1305,12 +1303,16 @@ mod tests {
     }
 
     #[test]
-    fn shot_request_rejects_nonpublic_url() {
-        let c = shot_db();
-        for bad in ["http://192.168.1.1/x", "http://localhost:8774/", "ftp://example.com"] {
-            assert!(request_shot(&c, "2026-12-19", Some(bad), "workbench").is_err(), "{bad}");
+    fn shot_request_rejects_non_http_url_but_accepts_local_and_private_pages() {
+        for url in [
+            "http://192.168.1.1/x", "http://localhost:8774/", "https://nas.internal/report",
+            "https://user:pw@example.com/private", "https://example.com/ok",
+        ] {
+            let c = shot_db();
+            assert!(request_shot(&c, "2026-12-19", Some(url), "workbench").is_ok(), "{url}");
         }
-        assert!(request_shot(&c, "2026-12-19", Some("https://example.com/ok"), "workbench").is_ok());
+        let c = shot_db();
+        assert!(request_shot(&c, "2026-12-19", Some("ftp://example.com"), "workbench").is_err());
     }
 
     #[test]
@@ -1531,10 +1533,10 @@ pub(crate) async fn desktop_jobs(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     Ok(Json(response))
 }
 
-// ===== 资料员公开网页截图通道 =====
+// ===== 资料员网页截图通道 =====
 // 工作台 shot_create 冻结受管身份后把请求写进 desktop_browser_shot_requests;
 // 配对扩展按心跳轮询 shot-jobs next→claim→chrome.debugger 截图→finish。
-// 成功字节由服务端校验(非空、≤16MB、PNG IHDR、来源网址再过公开校验)
+// 成功字节由服务端校验(非空、≤16MB、PNG IHDR、来源网址为浏览器可打开的 http/https)
 // 后落到 docs/operations/runs/<day>/tool-shots/,元数据与文件摘要同事务
 // 落库;失败如实记 shot_failed 并释放租约,超时由 settle 兜底。
 
@@ -1544,47 +1546,10 @@ const SHOT_B64_MAX: usize = 23 * 1024 * 1024;
 const SHOT_PNG_MAX_DIM: u32 = 32768;
 const SHOT_RECENT: i64 = 30;
 
-fn public_ipv4(ip: &std::net::Ipv4Addr) -> bool {
-    let o = ip.octets();
-    !(o[0] == 0
-        || o[0] == 10
-        || o[0] == 127
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-        || (o[0] == 169 && o[1] == 254)
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        || o[0] >= 224)
-}
-
-fn public_ipv6(ip: &std::net::Ipv6Addr) -> bool {
-    let s = ip.segments();
-    // IPv4 映射/兼容地址按内嵌 IPv4 复核;6to4 按其嵌入段复核。
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && (s[5] == 0 || s[5] == 0xffff) {
-        let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
-        return public_ipv4(&v4);
-    }
-    if s[0] == 0x2002 {
-        let v4 = std::net::Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
-        if !public_ipv4(&v4) {
-            return false;
-        }
-    }
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || (s[0] & 0xffc0) == 0xfe80
-        || (s[0] & 0xfe00) == 0xfc00
-        || (s[0] & 0xff00) == 0xff00
-        || (s[0] == 0x2001 && s[1] == 0x0db8)
-        || (s[0] == 0x2001 && s[1] == 0x0000))
-}
-
-/// 只允许可公开访问的 http/https 页面;拒绝凭据、内网主机名与私网/保留 IP。
-/// 返回 Err(String) 供工作台 handler 映射 400,扩展 finish 侧映射为失败原因。
-fn public_web_url(raw: &str) -> std::result::Result<(), String> {
+/// 截图允许受管 Chrome 能打开的任意 http/https 页面，包括本机、内网和测试地址。
+/// 浏览器本身负责访问控制，截图链只检查可解析的 http/https 地址，避免把资料源
+/// 错误限制为固定的“公开网站”名单。
+fn browser_http_url(raw: &str) -> std::result::Result<(), String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > 2048 {
         return Err("截图网址为空或超过长度上限".into());
@@ -1593,10 +1558,7 @@ fn public_web_url(raw: &str) -> std::result::Result<(), String> {
         return Err("截图网址缺少协议".into());
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err("截图只允许 http/https 公开网址".into());
-    }
-    if rest.contains('@') {
-        return Err("截图网址不允许携带账号信息".into());
+        return Err("截图只允许浏览器可打开的 http/https 网址".into());
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
@@ -1609,28 +1571,6 @@ fn public_web_url(raw: &str) -> std::result::Result<(), String> {
     };
     if host.is_empty() {
         return Err("截图网址缺少主机名".into());
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".lan")
-        || lower.ends_with(".home")
-        || lower.ends_with(".corp")
-        || lower.ends_with(".home.arpa")
-    {
-        return Err("截图不允许内网或本机网址".into());
-    }
-    let bare = host.split('%').next().unwrap_or(host);
-    if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
-        if !public_ipv4(&ip) {
-            return Err("截图不允许私网或保留 IP 网址".into());
-        }
-    } else if let Ok(ip6) = bare.parse::<std::net::Ipv6Addr>() {
-        if !public_ipv6(&ip6) {
-            return Err("截图不允许私网或保留 IPv6 网址".into());
-        }
     }
     Ok(())
 }
@@ -1781,7 +1721,7 @@ fn shot_still_current(c: &Connection, r: &ShotRow, at: &str) -> Result<bool> {
 fn request_shot(c: &Connection, day: &str, url: Option<&str>, actor: &str) -> ApiResult<Value> {
     let lane = "global";
     if let Some(u) = url {
-        public_web_url(u).map_err(|m| invalid(StatusCode::BAD_REQUEST, &m))?;
+        browser_http_url(u).map_err(|m| invalid(StatusCode::BAD_REQUEST, &m))?;
     }
     let target = url.map(str::to_owned).unwrap_or_else(|| "当前活动标签页".into());
     let snap = browser_snapshot(c, lane).map_err(|e| invalid(StatusCode::CONFLICT, &e.to_string()))?;
@@ -1883,8 +1823,8 @@ fn finish_shot_request(c: &Connection, docs: &Path, id: i64, engine: &str, insta
         return shot_reject(c, id, r.lease_id, "截图不是有效的 PNG 图像", at);
     };
     let source_url = v["source_url"].as_str().unwrap_or("");
-    if let Err(m) = public_web_url(source_url) {
-        return shot_reject(c, id, r.lease_id, &format!("来源网址不允许:{m}"), at);
+    if let Err(m) = browser_http_url(source_url) {
+        return shot_reject(c, id, r.lease_id, &format!("来源网址不可截图:{m}"), at);
     }
     let captured_at = v["captured_at"].as_str().unwrap_or("");
     if DateTime::parse_from_rfc3339(captured_at).is_err() {
@@ -1916,7 +1856,7 @@ pub(crate) async fn shot_create(State(app): State<Arc<App>>, h: HeaderMap, Json(
     crate::valid_day(&day)?;
     let url = v["url"].as_str().map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned);
     if let Some(u) = url.as_deref() {
-        public_web_url(u).map_err(|m| invalid(StatusCode::BAD_REQUEST, &m))?;
+        browser_http_url(u).map_err(|m| invalid(StatusCode::BAD_REQUEST, &m))?;
     }
     let actor = v["actor"].as_str().unwrap_or("workbench").trim();
     let actor = if actor.is_empty() { "workbench" } else { actor };
