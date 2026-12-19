@@ -1363,7 +1363,7 @@ fn ensure_publish_task_for_delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{creative_plan, work_handoffs};
+    use crate::{article_delivery::signed_assignment, creative_plan, work_handoffs};
 
     fn db() -> pool::Conn {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1516,6 +1516,72 @@ mod tests {
         role_act(&mut c,publication,"claim","CEO",2);
         let binding=crate::article_delivery::signed_assignment(&c,"2026-12-15",publication,"CEO","x","short").unwrap().unwrap();
         assert_eq!(binding.0,delivery_task);
+    }
+
+    #[test]
+    fn signed_assignment_ignores_register_and_signoff_packages_but_requires_delivery() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
+        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &id, 1, vec![]).unwrap();
+        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
+        sign(&mut c, &id, 1, 2, "wording").unwrap();
+
+        // CEO registration creates a received package, while sign-off has a
+        // separate package shape. Both are bookkeeping packages and must not
+        // compete with the actual delivery package used by publishing.
+        let ceo_task = task_id(&c, &id, "ceo_register");
+        role_act(&mut c, ceo_task, "claim", "CEO", 2);
+        role_act(&mut c, ceo_task, "deliver", "CEO", 2);
+        role_act_receive(&mut c, ceo_task, "CEO", 1);
+        let sign_task = task_id(&c, &id, "sign_off");
+        c.execute(
+            "UPDATE role_work_packages SET received_by='CEO',received_at='2026-12-15T02:00:00Z' WHERE task_id=?1",
+            [sign_task],
+        )
+        .unwrap();
+
+        let reg = apply_local(
+            &mut c,
+            &key(),
+            Action::CeoRegister {
+                actor: "CEO".into(),
+                handoff_id: id.clone(),
+                expected_revision: 2,
+                target_platform: "X".into(),
+                existing_authorization: "沿用当日排期授权".into(),
+                receipt_ref: "CEO-RECEIPT-01".into(),
+                receive_package_owner: "CEO".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(reg["handoff"]["state"], "registered");
+
+        let delivery_request = format!("writing:{id}:delivery");
+        let delivery_task: i64 = c
+            .query_row(
+                "SELECT id FROM role_work WHERE day='2026-12-15' AND request_key=?1",
+                [&delivery_request],
+                |r| r.get(0),
+            )
+            .unwrap();
+        role_act(&mut c, delivery_task, "claim", "写手", 2);
+        role_act(&mut c, delivery_task, "deliver", "写手", 2);
+        role_act_receive(&mut c, delivery_task, "CEO", 1);
+        let publication = task_id(&c, &id, "publisher_claim");
+        let binding = signed_assignment(&c, "2026-12-15", publication, "CEO", "x", "short")
+            .unwrap()
+            .expect("delivery package remains the sole publish source");
+        assert_eq!(binding.0, delivery_task);
+
+        // If the real delivery package is absent, excluded bookkeeping
+        // packages must not make the publish task appear schedulable.
+        c.execute("DELETE FROM role_work_packages WHERE task_id=?1", [delivery_task])
+            .unwrap();
+        assert!(signed_assignment(&c, "2026-12-15", publication, "CEO", "x", "short")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
