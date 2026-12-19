@@ -1,7 +1,7 @@
-// 资料员公开网页截图通道:工作台 shot_create 冻结受管身份后把请求写进
+// 资料员网页截图通道:工作台 shot_create 冻结受管身份后把请求写进
 // desktop_browser_shot_requests,本通道按心跳轮询 shot-jobs
 // next→claim→chrome.debugger 截图→finish。截图只走受管工作台窗口里
-// 的现有标签(或请求指定的公开网址标签),debugger 会话与发布取证共用
+// 的现有标签(或请求指定的网址标签),debugger 会话与发布取证共用
 // 同一所有权记账(debuggerSessions),不并行占用;为请求新建的临时
 // 标签无论成败都关闭,既有标签一律保留。
 (() => {
@@ -10,51 +10,16 @@
   const SHOT_B64_MAX = 23 * 1024 * 1024;
   const TAB_WAIT_MS = 25000;
 
-  // 与服务端 public_web_url 同规则的公开网址校验:扩展侧先挡,服务端复核。
-  // 只认 http/https、无凭据、非本机/内网主机名、非私网或保留 IP。
-  function publicHttpUrl(raw) {
+  // 截图可以使用受管 Chrome 能打开的任意 http/https 地址；不把“公开网站”
+  // 错当成业务限制。tabs 权限用于读取未列入固定 host_permissions 的标签 URL，
+  // 服务端仍会复核格式，debugger 失败则按真实错误收尾。
+  function browserHttpUrl(raw) {
     if (typeof raw !== "string") return false;
     const s = raw.trim();
-    if (!s || s.length > 2048 || s.includes("@")) return false;
+    if (!s || s.length > 2048) return false;
     const m = /^https?:\/\/([^/?#]*)/i.exec(s);
     if (!m) return false;
-    const authority = m[1];
-    if (!authority) return false;
-    let host;
-    if (authority.startsWith("[")) {
-      const end = authority.indexOf("]");
-      if (end < 0) return false;
-      host = authority.slice(1, end);
-    } else {
-      host = authority.split(":")[0];
-    }
-    if (!host) return false;
-    const lower = host.toLowerCase();
-    if (lower === "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local")
-      || lower.endsWith(".internal") || lower.endsWith(".lan") || lower.endsWith(".home")
-      || lower.endsWith(".corp") || lower.endsWith(".home.arpa")) return false;
-    const bare = host.split("%")[0];
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(bare)) {
-      const o = bare.split(".").map(Number);
-      if (o.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-      const [a, b, c] = o;
-      const blocked = a === 0 || a === 10 || a === 127
-        || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)
-        || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
-        || (a === 192 && b === 0 && c === 2) || (a === 198 && (b === 18 || b === 19))
-        || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)
-        || a >= 224;
-      if (blocked) return false;
-    } else if (bare.includes(":")) {
-      // IPv6 字面量:只挡明确非公开形状,映射 IPv4 复用 IPv4 规则。
-      const h = bare.toLowerCase();
-      const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
-      if (mapped) return publicHttpUrl("http://" + mapped[1] + "/");
-      if (h === "::" || h === "::1" || h.startsWith("fe80:") || h.startsWith("fe90:")
-        || h.startsWith("fea0:") || h.startsWith("feb0:") || h.startsWith("fc")
-        || h.startsWith("fd") || h.startsWith("ff") || h.startsWith("2001:db8:")) return false;
-    }
-    return true;
+    return Boolean(m[1]);
   }
 
   // 规范化比较:去掉 hash,URL 实例归一化后再比,容忍结尾斜杠差异。
@@ -156,9 +121,9 @@
 
         const wantUrl = typeof job.requested_url === "string" && job.requested_url.trim()
           ? job.requested_url.trim() : null;
-        if (wantUrl && !publicHttpUrl(wantUrl)) {
+        if (wantUrl && !browserHttpUrl(wantUrl)) {
           await call(token, { action: "finish", id: job.id, ...who, ok: false,
-            error: "请求的网址不是公开 http/https 页面" }, 30000);
+            error: "请求的网址不是可打开的 http/https 页面" }, 30000);
           claimedId = null;
           return;
         }
@@ -185,9 +150,9 @@
         const tabId = tab.id;
 
         const pageUrl = typeof tab.url === "string" ? tab.url : "";
-        if (!publicHttpUrl(pageUrl)) {
+        if (!browserHttpUrl(pageUrl)) {
           await call(token, { action: "finish", id: job.id, ...who, ok: false, tab_id: tabId,
-            error: "当前标签页不是公开网页(" + pageUrl.slice(0, 120) + ")" }, 30000);
+            error: "当前标签页不是可截图的 http/https 页面(" + pageUrl.slice(0, 120) + ")" }, 30000);
           claimedId = null;
           return;
         }
@@ -205,9 +170,9 @@
         // 截图后复核最终地址:页面可能重定向到内网,此时如实失败不交图。
         const finalTab = await chrome.tabs.get(tabId).catch(() => null);
         const finalUrl = finalTab && typeof finalTab.url === "string" ? finalTab.url : pageUrl;
-        if (!publicHttpUrl(finalUrl)) {
+        if (!browserHttpUrl(finalUrl)) {
           await call(token, { action: "finish", id: job.id, ...who, ok: false, tab_id: tabId,
-            error: "页面最终地址不是公开网页(" + finalUrl.slice(0, 120) + ")" }, 30000);
+            error: "页面最终地址不是可截图的 http/https 页面(" + finalUrl.slice(0, 120) + ")" }, 30000);
           claimedId = null;
           return;
         }
@@ -237,5 +202,5 @@
     return { poll, busy: () => busy };
   }
 
-  globalThis.YangmaoScreenshotTransport = { create, publicHttpUrl };
+  globalThis.YangmaoScreenshotTransport = { create, browserHttpUrl };
 })();

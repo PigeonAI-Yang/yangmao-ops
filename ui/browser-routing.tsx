@@ -806,7 +806,7 @@ export function BrowserRouting({initialData, preview, focus, apiBase = "/api/bro
  * POST /api/browser-routing/shots 冻结受管身份后把请求交给已配对的
  * 受管 Chrome 扩展执行截图；GET /api/browser-routing/shots 轮询
  * 状态，shot_done 后经 /api/browser-routing/shots/:id/file 看原图。
- * 只截公开网页：留空截受管窗口当前标签页，填公开网址则优先复用
+ * 只走受管 Chrome：留空截受管窗口当前标签页，填网址则优先复用
  * 已打开的同址标签，否则由扩展临时开页、截完即关。
  */
 export type ShotRecord = {
@@ -906,13 +906,13 @@ export function ScreenshotPanel({preview}: {preview?: boolean}) {
     <section className="br-group" aria-label="资料页截图">
       <h2>资料页截图</h2>
       <p className="dim">
-        在受管浏览器的当前标签页截取公开网页原图；也可以填一个公开网址，优先复用已打开的同址标签，
+        在受管浏览器的当前标签页截取原图；也可以填任意可由该浏览器打开的 http/https 网址，优先复用已打开的同址标签，
         没有则由受管实例临时开页、截完即关。截图只在已配对的受管 Chrome 实例上执行，
         原图保存在当天运行目录 tool-shots，来源、时间、尺寸与摘要见下方记录。
       </p>
       <div className="br-shotbar">
         <label className="br-field">
-          <span>公开网址（可选，留空截当前标签页）</span>
+          <span>网址（可选，留空截当前标签页）</span>
           <input
             type="url"
             inputMode="url"
