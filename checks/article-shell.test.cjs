@@ -2,22 +2,32 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false}={}){
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
-  let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0;
+  let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null;
   const calls=[],texts=[],tabs=new Map();
   const stops=new Map();
+  // 受管窗口焦点夹具：初始 unfocused；windows.update({focused:true}) 是
+  // 唯一置位途径。stealFocus 模拟其他车道在文本粘贴间隙抢走 OS 焦点，
+  // 只有插图前的重新聚焦能让 pasteImage 看到 focused=true。
+  const win={focused:false,calls:[],atImage:null};
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
   const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},
-    YangmaoDesktopIdentity:{workWindow:async()=>({id:9})},
+    YangmaoDesktopIdentity:{workWindow:async()=>({id:9,focused:win.focused})},
     chrome:{tabs:{
       async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};tabs.set(seq,t);return t;},
       async update(id,{url}){tabs.get(id).url=url;},
       async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
       async remove(id){assert.ok(tabs.delete(id));},
       async reload(id){assert.equal(id,2);}
+    },windows:{
+      async get(id){assert.equal(id,9);return {id,focused:win.focused};},
+      async update(id,props){assert.equal(id,9);win.calls.push({...props});
+        if(typeof props.focused==="boolean")win.focused=props.focused;
+        return {id,focused:win.focused};},
+      async getAll(){return [{id:9,focused:win.focused,tabs:[...tabs.values()]}];}
     },scripting:{async executeScript({target,args:[cmd,arg],func}){
       const tab=tabs.get(target.tabId);
       calls.push(cmd);
@@ -33,6 +43,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           return [{result:{ok:true}}];
         case "ensureTail":{
           // 与 engine appendEmpty 同义：末块已是空文本块则无操作
+          if(stealFocus)win.focused=false;
           const last=texts[texts.length-1];
           if(!last||last.text)texts.push({text:"",type:"unstyled"});
           return [{result:{ok:true}}];
@@ -57,11 +68,20 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           assert.equal(clicks,1);
           tab.url=draft;break;
         }
-        case "state":return [{result:{title,hasCover:cover,composer:true,draftOk:true,textBlocks:texts.length,imgs}}];
+        case "state":return [{result:{title,hasCover:cover,composer:true,draftOk:true,textBlocks:texts.length,imgs,
+          focus:{docHasFocus:true,activeElement:"composer",activeInComposer:true,domSelCollapsed:true,
+            domSelInComposer:true,draftHasFocus:true,draftCollapsed:true,draftAnchorKey:"tail",
+            draftAnchorOffset:0,lastBlockKey:"tail",lastBlockType:"unstyled",lastBlockLen:0}}}];
         case "setTitle":title=arg;break;
         case "setCover":cover=true;break;
-        case "pasteImage":imgs++;if(loseOnImage)texts.splice(0);break;
+        case "pasteImage":win.atImage=win.focused;imgs++;
+          // loseOnImage=永久改写（必须失败）；healOnImage=前 3 次 texts 读到空、
+          // 第 3 次读时恢复原块（模拟 Draft 异步回写后自愈），验证轮询容忍瞬态改写。
+          if(loseOnImage)texts.splice(0);
+          if(healOnImage){heal={saved:texts.slice(),reads:0};texts.splice(0);}
+          break;
         case "pasteHTML":{
+          if(stealFocus)win.focused=false;
           const seg=ctx.YangmaoArticleCore.parseNote(note).segments.find(s=>s.html===arg);
           const blocks=ctx.YangmaoArticleCore.expectedTexts(seg);
           const partial=partialOnce&&!partialUsed;
@@ -74,7 +94,9 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           texts.push(...(partial||truncate?blocks.slice(0,1):blocks).map(text=>({text})));break;
         }
         // 真实 engine 每次返回新数组；这里必须复制，否则粘贴前后签名永远相等
-        case "texts":return [{result:(badProbe&&target.tabId===2?[]:texts).slice()}];
+        case "texts":{
+          if(heal){heal.reads++;if(heal.reads>=3){texts.splice(0);texts.push(...heal.saved);heal=null;}}
+          return [{result:(badProbe&&target.tabId===2?[]:texts).slice()}];}
         case "confirm":tab.url=post;break;
         case "cover":return [{result:{confirmed:true}}];
         case "dialog":case "publish":case "cleanup":break;
@@ -91,7 +113,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     if(truncate)texts.pop();
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
-  return {result,calls,tabs,undoCalls};
+  return {result,calls,tabs,undoCalls,win};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
 test("badge 429 is recorded; document and save stops still block",async()=>{
@@ -229,7 +251,7 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
   const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",
     jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
-    readScanTransport:transport,desktopTransport:transport,postMetrics:transport,articleTransport:transport,
+    readScanTransport:transport,desktopTransport:transport,screenshotTransport:transport,postMetrics:transport,articleTransport:transport,
     tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:true,followReadbackBusy:false,
     followJobs:new Set(),nightReviewJobs:new Set(),pollPendingFollowReadback:noop,pollGrowthObservation:noop,
     pollScheduledFollow:async()=>events.push("follow"),pollScheduledUnfollow:async()=>events.push("unfollow"),
@@ -309,9 +331,51 @@ test("quote waits before reservation and rechecks Draft blocks on submit",async(
   assert.equal(clicks,1);
 });
 
-test("image erasing earlier blocks stops at that image, without replay",async()=>{
-  const {result,calls}=await replay({loseOnImage:true});
+test("image erasing earlier blocks fails closed at that image, without replay",async()=>{
+  // 结局一（本实现）：插图后前序文本被改写且无法证明恢复 → 明确失败不发布。
+  // 结局二（快照恢复加固，后续项）：恢复到图片前快照重插后逐字通过。
+  // 本用例钉死结局一：error/imageEvidence/不发布/标签清理全部显式断言。
+  const {result,calls,tabs,win}=await replay({loseOnImage:true});
   assert.equal(result.error,"image_changed_text");
+  assert.equal(result.segment,2);
   assert.equal(calls.filter(c=>c==="pasteHTML").length,1);
+  assert.ok(!calls.includes("publish"));
+  assert.ok(!calls.includes("confirm"));
+  assert.equal(tabs.size,0);
+  // 聚焦证据链：窗口被聚焦、pasteImage 时 focused=true、前后证据落账含 diff
+  assert.ok(win.calls.some(c=>c.focused===true),"windows.update focused:true issued");
+  assert.equal(win.atImage,true,"window focused when pasteImage ran");
+  assert.equal(result.imageEvidence?.length,1,"one evidence record per image segment");
+  assert.equal(result.imageEvidence[0].segment,2);
+  assert.equal(result.imageEvidence[0].after.diff.missing.length>0,true,"diff captured on failure");
+  assert.equal(result.imageEvidence[0].after.expected,2);
+  assert.equal(result.imageEvidence[0].after.actual,0);
+});
+test("unfocused managed window is focused before image paste; prefix stays verbatim",async()=>{
+  // 结局一回归：初始 unfocused → 外壳聚焦同一窗口 → pasteImage 时 focused=true
+  // → 前序文本逐字保持 → verified。stealFocus 在每次文本粘贴后抢走 OS 焦点，
+  // 只有插图前的重新聚焦能让 atImage=true，钉住逐图聚焦而非只聚焦一次。
+  const {result,calls,tabs,win}=await replay({verifyOnly:true,stealFocus:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"verified");
+  assert.equal(result.verify.actual,3);
+  assert.ok(win.calls.length>=2,"focus requested at editor-ready and before image");
+  assert.equal(win.atImage,true,"window re-focused for image paste after steal");
+  assert.equal(result.imageEvidence?.length,1);
+  assert.equal(result.imageEvidence[0].after.diff,undefined,"no diff on success");
+  assert.equal(tabs.size,0);
+  assert.ok(!calls.includes("publish"));
+});
+test("transient rewrite after image heals under polling; prefix verified verbatim",async()=>{
+  // 插图后前序文本瞬态被清空、第 3 次 texts 读取恢复：waitForBlocks 轮询容忍
+  // 瞬态改写，稳定后逐字通过 → verified。与 loseOnImage（永久改写判负）
+  // 构成对照，证明修复不是忽略校验也不是单纯拉长等待。
+  const {result,calls,tabs}=await replay({verifyOnly:true,healOnImage:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"verified");
+  assert.equal(result.verify.actual,3);
+  assert.equal(result.imageEvidence?.length,1);
+  assert.equal(result.imageEvidence[0].after.diff,undefined,"healed before timeout, no diff");
+  assert.equal(tabs.size,0);
   assert.ok(!calls.includes("publish"));
 });

@@ -108,9 +108,18 @@ export function xEngine(cmd, arg) {
     const ed = composer();
     if (!ed) return { composer: false };
     const blocks = [...ed.querySelectorAll('[data-block="true"]')];
+    const p = draft();
+    const es = p && p.editorState;
+    const sel = es && typeof es.getSelection === 'function' ? es.getSelection() : null;
+    const content = es && typeof es.getCurrentContent === 'function' ? es.getCurrentContent() : null;
+    const last = content && typeof content.getLastBlock === 'function' ? content.getLastBlock() : null;
+    const ae = document.activeElement;
+    const domSel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    const aeLabel = ae ? (ae === ed ? 'composer' :
+      (ae.getAttribute && ae.getAttribute('data-testid')) || ae.tagName.toLowerCase()) : null;
     return {
       composer: true,
-      draftOk: !!draft(),
+      draftOk: !!p,
       blocks: blocks.length,
       imgs: ed.querySelectorAll('img').length,
       busy: !!document.querySelector('[role=progressbar]'),
@@ -119,6 +128,23 @@ export function xEngine(cmd, arg) {
       dialogs: document.querySelectorAll('[role=dialog]').length,
       title: (titleBox() || {}).value || '',
       url: location.href,
+      // 四层焦点证据（image_changed_text 诊断）：窗口级 focused 由外壳层
+      // chrome.windows 记录；这里留页面级 hasFocus/activeElement/DOM 选区/
+      // Draft selection 与末块指纹，成功失败都随 state 返回。
+      focus: {
+        docHasFocus: document.hasFocus(),
+        activeElement: aeLabel,
+        activeInComposer: !!(ae && ed.contains(ae)),
+        domSelCollapsed: domSel ? domSel.isCollapsed : null,
+        domSelInComposer: !!(domSel && domSel.anchorNode && ed.contains(domSel.anchorNode)),
+        draftHasFocus: sel ? sel.getHasFocus() : null,
+        draftCollapsed: sel ? sel.isCollapsed() : null,
+        draftAnchorKey: sel ? sel.getAnchorKey() : null,
+        draftAnchorOffset: sel ? sel.getAnchorOffset() : null,
+        lastBlockKey: last ? last.getKey() : null,
+        lastBlockType: last ? last.getType() : null,
+        lastBlockLen: last ? last.getLength() : null,
+      },
     };
   };
 
