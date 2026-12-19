@@ -7,19 +7,24 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::{
+    io::Write,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use sha2::{Digest, Sha256};
 
 struct Run {
     key: String,
     snapshot: Value,
     intent: Option<String>,
+    confirmed: Option<String>,
     until: Instant,
     packet: Option<Value>,
     outcome: Option<Value>,
 }
 static SLOT: Mutex<Option<Run>> = Mutex::new(None);
+static CLEANUP_SERIAL: Mutex<()> = Mutex::new(());
 
 fn conflict() -> crate::ApiError {
     invalid(
@@ -40,50 +45,108 @@ impl Run {
             && self.outcome.is_none()
             && Instant::now() < self.until
     }
+    fn holds_intent(&self, id: &str) -> bool {
+        self.intent.as_deref() == Some(id) || self.confirmed.as_deref() == Some(id)
+    }
 }
 
-fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<String>> {
-    use sha2::{Digest, Sha256};
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IntentKind {
+    Quote,
+    Article,
+}
+
+fn intent_hash(preimage: &str) -> String {
+    format!("{:x}", Sha256::digest(preimage.as_bytes()))
+}
+
+// 形状校验与幂等键推导，不含 DB 判重：submit 的 intent() 与 cleanup 的
+// packet 入口共用同一份校验，保证两边算出的 preimage/hash 永远一致。
+fn intent_fields(p: &Value) -> ApiResult<Option<(IntentKind, String)>> {
     let day = p["day"].as_str().ok_or_else(conflict)?;
     crate::valid_day(day)?;
     let fact = p["fact"]
         .as_str()
         .filter(|f| !f.trim().is_empty())
         .ok_or_else(conflict)?;
-    let task = p["task"].as_i64().filter(|n| *n > 0).ok_or_else(conflict)?;
-    let digest = p["digest"]
+    p["task"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or_else(conflict)?;
+    p["digest"]
         .as_str()
         .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(conflict)?;
     let verify = p["verifyOnly"].as_bool().ok_or_else(conflict)?;
-    let id = if let Some(q) = p.get("quote") {
+    if let Some(q) = p.get("quote") {
         let post = q["postUrl"]
             .as_str()
             .and_then(|u| u.strip_prefix("https://x.com/ymtuanlive/status/"))
             .filter(|s| (15..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
             .ok_or_else(conflict)?;
-        if verify || q["text"].as_str().is_none_or(|s|s.trim().is_empty()) ||
-          !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state='published')",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {return Err(conflict());}
-        format!("quote:{post}")
-    } else {
-        if p["note"].as_str().is_none_or(|s| s.trim().is_empty()) || !p["media"].is_object() {
+        if verify || q["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err(conflict());
         }
-        if verify {
-            return Ok(None);
-        }
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 OR (day=?2 AND fact=?3 AND channel='x_article'))",rusqlite::params![task,day,fact],|r|r.get::<_,bool>(0))? {return Err(conflict());}
-        format!("article:{day}:{fact}")
-    };
-    Ok(Some(format!("{:x}", Sha256::digest(id.as_bytes()))))
+        return Ok(Some((IntentKind::Quote, format!("quote:{post}"))));
+    }
+    if p["note"].as_str().is_none_or(|s| s.trim().is_empty()) || !p["media"].is_object() {
+        return Err(conflict());
+    }
+    if verify {
+        return Ok(None);
+    }
+    Ok(Some((IntentKind::Article, format!("article:{day}:{fact}"))))
 }
 
-fn reserve(dir: &std::path::Path, id: &str) -> ApiResult<()> {
+fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<String>> {
+    let Some((kind, preimage)) = intent_fields(p)? else {
+        return Ok(None);
+    };
+    // intent_fields 已完成全部形状校验；此处只补 DB 判重。参数值从 packet
+    // 重读，形态已由上面的校验保证。
+    let task = p["task"].as_i64().unwrap_or_default();
+    let day = p["day"].as_str().unwrap_or_default();
+    let fact = p["fact"].as_str().unwrap_or_default();
+    match kind {
+        IntentKind::Quote => {
+            let post = preimage.strip_prefix("quote:").unwrap_or(&preimage);
+            let digest = p["digest"].as_str().unwrap_or_default();
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state='published')",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {return Err(conflict());}
+        }
+        IntentKind::Article => {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 OR (day=?2 AND fact=?3 AND channel='x_article'))",rusqlite::params![task,day,fact],|r|r.get::<_,bool>(0))? {return Err(conflict());}
+        }
+    }
+    Ok(Some(intent_hash(&preimage)))
+}
+
+fn reserve(dir: &Path, id: &str) -> ApiResult<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::File::create_new(dir.join(id))
         .map_err(|_| conflict())?
         .sync_all()?;
     Ok(())
+}
+
+// finish 回执落盘：intent 文件只在 confirm 时建立，outcome 原本只在内存
+// SLOT 里等 result 领取，进程重启即失。cleanup 判定需要 durable 证据——
+// 「已发布/已确认失败/结果未知」三类必须可区分，receipt 是唯一可靠来源。
+fn write_receipt(dir: &Path, intent: &str, key: &str, outcome: &Value) {
+    let dir = dir.join("receipts");
+    let record = json!({
+        "intent": intent,
+        "key": key,
+        "finished_at": chrono::Utc::now().to_rfc3339(),
+        "outcome": outcome,
+    });
+    let result = std::fs::create_dir_all(&dir).and_then(|_| {
+        let mut f = std::fs::File::create(dir.join(format!("{intent}.json")))?;
+        f.write_all(record.to_string().as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = result {
+        eprintln!("article-shell receipt 写入失败 intent={intent}: {e}");
+    }
 }
 
 pub(crate) async fn apply(
@@ -95,7 +158,7 @@ pub(crate) async fn apply(
         return Err(conflict());
     }
     let action = v["action"].as_str().unwrap_or_default();
-    let local = matches!(action, "submit" | "result");
+    let local = matches!(action, "submit" | "result" | "cleanup");
     if local {
         same_host(&app, &h)?;
         if h.contains_key("origin")
@@ -122,6 +185,23 @@ pub(crate) async fn apply(
             return Ok(Json(json!({"outcome":outcome})));
         }
         return Ok(Json(json!({"pending":true})));
+    }
+    if action == "cleanup" {
+        let params = cleanup_target(&v)?;
+        let busy = slot.as_ref().is_some_and(|r| r.holds_intent(&params.intent_id));
+        // 判定与文件操作不占 SLOT：临界区只取一次快照，释放互斥由
+        // CLEANUP_SERIAL 串行化。最坏交错是新 submit 在删除后抢到同一
+        // intent——那正是释放的目的；判定期间的在途 run 已由 busy 拦截。
+        drop(slot);
+        let _serial = CLEANUP_SERIAL.lock().map_err(|_| conflict())?;
+        let db = connection(&app.db)?;
+        let verdict = cleanup_attempt(
+            &app.db.with_file_name("article-shell"),
+            Some(&*db),
+            busy,
+            &params,
+        );
+        return cleanup_response(verdict, &params);
     }
     if action == "next" && slot.as_ref().is_none_or(|r| r.packet.is_none()) {
         return Ok(Json(json!({})));
@@ -153,6 +233,7 @@ pub(crate) async fn apply(
         std::fs::remove_file(proof)?;
         *slot = Some(Run {
             intent,
+            confirmed: None,
             key: key.into(),
             snapshot: snap,
             until: Instant::now() + Duration::from_secs(75),
@@ -177,14 +258,470 @@ pub(crate) async fn apply(
         "confirm" => {
             let id = run.intent.take().ok_or_else(conflict)?;
             reserve(&app.db.with_file_name("article-shell"), &id)?;
+            run.confirmed = Some(id);
         }
         "finish" if v["outcome"].is_object() => {
-            run.outcome = Some(v["outcome"].clone());
+            let outcome = v["outcome"].clone();
+            if let Some(id) = run.confirmed.clone() {
+                write_receipt(&app.db.with_file_name("article-shell"), &id, &run.key, &outcome);
+            }
+            run.outcome = Some(outcome);
             run.until = Instant::now() + Duration::from_secs(90);
         }
         _ => return Err(conflict()),
     }
     Ok(Json(json!({"ok":true})))
+}
+
+// ── expired intent cleanup ─────────────────────────────────────────────
+// confirm 时建立的 intent 文件是永久幂等闸：submit 撞文件即拒。同一
+// quote/article 的一次确认失败（扩展在点击发布前后崩溃、result 丢失、
+// 进程重启）会把文件留成孤儿，同目标永久无法再发。本模块提供受管维护
+// 入口：只释放「确认失败且过期、无活跃 SLOT、无成功回执」的 intent，
+// 未知提交/超时/result 未决一律保留原文件，判定全程写 audit.jsonl。
+
+const CLEANUP_MIN_AGE_SECS: i64 = 86_400;
+const CLEANUP_MIN_AGE_FLOOR_SECS: i64 = 3_600;
+const CLEANUP_MAX_AGE_SECS: i64 = 2_592_000;
+
+struct CleanupParams {
+    kind: IntentKind,
+    intent_key: String,
+    intent_id: String,
+    day: String,
+    fact: String,
+    dry_run: bool,
+    attest: Option<String>,
+    min_age_secs: i64,
+    caller: String,
+}
+
+#[derive(Debug)]
+enum CleanupVerdict {
+    Released,
+    AlreadyReleased,
+    NotFound,
+    DryRun {
+        eligible: bool,
+        blocked: Option<&'static str>,
+        basis: Vec<String>,
+    },
+    Rejected {
+        reason: &'static str,
+    },
+}
+
+enum CleanupDecision {
+    Eligible,
+    Blocked(&'static str),
+    AlreadyReleased,
+    NotFound,
+}
+
+enum ReceiptRead {
+    Missing,
+    Invalid,
+    Ok(Value),
+}
+
+enum ReceiptCertainty {
+    PreClick,
+    Uncertain,
+    Inconsistent,
+}
+
+fn cleanup_key_target(k: &str) -> ApiResult<(IntentKind, String, String, String)> {
+    if let Some(post) = k.strip_prefix("quote:") {
+        if (15..=20).contains(&post.len()) && post.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok((IntentKind::Quote, k.to_owned(), String::new(), String::new()));
+        }
+    } else if let Some(rest) = k.strip_prefix("article:") {
+        if let Some((day, fact)) = rest.split_once(':') {
+            if day.len() == 10
+                && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok()
+                && !fact.trim().is_empty()
+            {
+                return Ok((
+                    IntentKind::Article,
+                    k.to_owned(),
+                    day.to_owned(),
+                    fact.to_owned(),
+                ));
+            }
+        }
+    }
+    Err(invalid(StatusCode::BAD_REQUEST, "invalid intentKey"))
+}
+
+fn cleanup_target(v: &Value) -> ApiResult<CleanupParams> {
+    let dry_run = v["dryRun"].as_bool().unwrap_or(false);
+    let attest = v["attest"].as_str().map(str::to_owned);
+    let caller = v["caller"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("local-maintenance")
+        .to_owned();
+    let min_age_secs = match v.get("minAgeSec") {
+        None => CLEANUP_MIN_AGE_SECS,
+        Some(n) => n
+            .as_i64()
+            .filter(|s| (CLEANUP_MIN_AGE_FLOOR_SECS..=CLEANUP_MAX_AGE_SECS).contains(s))
+            .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "minAgeSec out of range"))?,
+    };
+    let (kind, intent_key, day, fact) = if v.get("packet").is_some_and(|p| p.is_object()) {
+        let p = &v["packet"];
+        let Some((kind, preimage)) = intent_fields(p)? else {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "verifyOnly packet reserves no intent",
+            ));
+        };
+        let (day, fact) = match kind {
+            IntentKind::Article => (
+                p["day"].as_str().unwrap_or_default().to_owned(),
+                p["fact"].as_str().unwrap_or_default().to_owned(),
+            ),
+            IntentKind::Quote => (String::new(), String::new()),
+        };
+        (kind, preimage, day, fact)
+    } else if let Some(k) = v["intentKey"].as_str() {
+        cleanup_key_target(k)?
+    } else {
+        return Err(invalid(
+            StatusCode::BAD_REQUEST,
+            "cleanup requires intentKey or packet",
+        ));
+    };
+    let intent_id = intent_hash(&intent_key);
+    Ok(CleanupParams {
+        kind,
+        intent_key,
+        intent_id,
+        day,
+        fact,
+        dry_run,
+        attest,
+        min_age_secs,
+        caller,
+    })
+}
+
+fn read_receipt(dir: &Path, intent: &str) -> ReceiptRead {
+    let path = dir.join("receipts").join(format!("{intent}.json"));
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ReceiptRead::Missing,
+        Err(_) => ReceiptRead::Invalid,
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => ReceiptRead::Ok(v),
+            Err(_) => ReceiptRead::Invalid,
+        },
+    }
+}
+
+fn has_rest_id(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, x)| (k == "tweet_rest_id" && !x.is_null()) || has_rest_id(x)),
+        Value::Array(a) => a.iter().any(has_rest_id),
+        _ => false,
+    }
+}
+
+fn receipt_has_success(rec: &Value) -> bool {
+    let o = &rec["outcome"];
+    o["ok"].as_bool() == Some(true)
+        || o["postUrl"].as_str().is_some_and(|s| !s.is_empty())
+        || o["quoteUrl"].as_str().is_some_and(|s| !s.is_empty())
+        || o["dedup"].as_bool() == Some(true)
+        || has_rest_id(o)
+}
+
+// receipt 只能证明「失败发生在发布点击之前」时才允许自动判定可释放；
+// 点击之后的任何失败都可能已发出，归 uncertain 硬拒。
+fn receipt_certainty(kind: IntentKind, rec: &Value) -> ReceiptCertainty {
+    let outcome = &rec["outcome"];
+    if outcome["ok"].as_bool() != Some(false) {
+        return ReceiptCertainty::Uncertain;
+    }
+    match kind {
+        IntentKind::Article => match outcome["stage"].as_str() {
+            // stage 停在 publish = 失败发生在 check("confirm") 调用及之前：
+            // intent 文件可能已建，但最终发布点击（stage=unknown 之后的
+            // act("confirm")）绝不可能已发生。
+            Some("publish") => ReceiptCertainty::PreClick,
+            // stage=unknown 覆盖最终点击及其后全部不确定区。
+            Some("unknown") | Some("published") => ReceiptCertainty::Uncertain,
+            // 更早的 stage 与「intent 文件存在」自相矛盾，交人工判读。
+            _ => ReceiptCertainty::Inconsistent,
+        },
+        IntentKind::Quote => {
+            // quote 全程只有 stage="quote"；区分点在 error。check 与
+            // check("confirm") 是 execute 内仅有的两次服务端调用，失败以
+            // article_shell_ 前缀返回，必然发生在 act("submit") 点击之前。
+            match outcome["error"].as_str() {
+                Some(e) if e.starts_with("article_shell_") => ReceiptCertainty::PreClick,
+                _ => ReceiptCertainty::Uncertain,
+            }
+        }
+    }
+}
+
+fn audit_append(dir: &Path, record: &Value) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("audit.jsonl"))?;
+    f.write_all(record.to_string().as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()
+}
+
+fn audit_released(dir: &Path, intent: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("audit.jsonl")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|rec| {
+            rec["phase"] == "result" && rec["result"] == "released" && rec["intent"] == intent
+        })
+    })
+}
+
+fn cleanup_decide(
+    dir: &Path,
+    db: Option<&rusqlite::Connection>,
+    slot_busy: bool,
+    p: &CleanupParams,
+    basis: &mut Vec<String>,
+) -> CleanupDecision {
+    let file = dir.join(&p.intent_id);
+    if !file.is_file() {
+        basis.push("intent_file_absent".to_owned());
+        return if audit_released(dir, &p.intent_id) {
+            CleanupDecision::AlreadyReleased
+        } else {
+            CleanupDecision::NotFound
+        };
+    }
+    basis.push("intent_file_present".to_owned());
+    if slot_busy {
+        basis.push("slot_busy".to_owned());
+        return CleanupDecision::Blocked("in_flight");
+    }
+    basis.push("slot_idle".to_owned());
+    let age_ok = match std::fs::metadata(&file).and_then(|m| m.modified()) {
+        Ok(mtime) => match mtime.elapsed() {
+            Ok(age) if age.as_secs() >= p.min_age_secs.max(0) as u64 => {
+                basis.push(format!("age_secs={}", age.as_secs()));
+                true
+            }
+            Ok(age) => {
+                basis.push(format!(
+                    "age_secs={} below_min_age_secs={}",
+                    age.as_secs(),
+                    p.min_age_secs
+                ));
+                false
+            }
+            Err(_) => {
+                basis.push("mtime_in_future".to_owned());
+                false
+            }
+        },
+        Err(e) => {
+            basis.push(format!("metadata_error:{e}"));
+            false
+        }
+    };
+    if !age_ok {
+        return CleanupDecision::Blocked("too_recent");
+    }
+    if p.kind == IntentKind::Article {
+        // 长文 intent 的成功回执在 x_local_dispatch：同 day+fact 已有
+        // x_article 派发记录即存在成功/在途证据，必须交人工判读。
+        // task 级判重在重新 submit 时由 intent() 原样把关，这里不重复。
+        match db {
+            Some(c) => match c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE day=?1 AND fact=?2 AND channel='x_article')",
+                rusqlite::params![p.day, p.fact],
+                |r| r.get::<_, bool>(0),
+            ) {
+                Ok(true) => {
+                    basis.push("dispatch_recorded".to_owned());
+                    return CleanupDecision::Blocked("dispatch_recorded");
+                }
+                Ok(false) => basis.push("no_dispatch_record".to_owned()),
+                Err(e) => {
+                    basis.push(format!("dispatch_check_error:{e}"));
+                    return CleanupDecision::Blocked("db_error");
+                }
+            },
+            None => {
+                basis.push("db_unavailable".to_owned());
+                return CleanupDecision::Blocked("db_error");
+            }
+        }
+    }
+    match read_receipt(dir, &p.intent_id) {
+        ReceiptRead::Missing => basis.push("no_receipt".to_owned()),
+        ReceiptRead::Invalid => {
+            basis.push("receipt_invalid".to_owned());
+            return CleanupDecision::Blocked("receipt_invalid");
+        }
+        ReceiptRead::Ok(rec) => {
+            if receipt_has_success(&rec) {
+                basis.push("success_receipt".to_owned());
+                return CleanupDecision::Blocked("success_receipt");
+            }
+            match receipt_certainty(p.kind, &rec) {
+                ReceiptCertainty::PreClick => basis.push("receipt_pre_click_failure".to_owned()),
+                ReceiptCertainty::Uncertain => {
+                    basis.push("receipt_uncertain".to_owned());
+                    return CleanupDecision::Blocked("uncertain_submit");
+                }
+                ReceiptCertainty::Inconsistent => {
+                    basis.push("receipt_inconsistent".to_owned());
+                    return CleanupDecision::Blocked("inconsistent_receipt");
+                }
+            }
+        }
+    }
+    if p.attest.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        basis.push("attest_missing".to_owned());
+        return CleanupDecision::Blocked("attest_required");
+    }
+    basis.push("attest_present".to_owned());
+    CleanupDecision::Eligible
+}
+
+fn cleanup_attempt(
+    dir: &Path,
+    db: Option<&rusqlite::Connection>,
+    slot_busy: bool,
+    p: &CleanupParams,
+) -> CleanupVerdict {
+    let mut basis: Vec<String> = Vec::new();
+    let decision = cleanup_decide(dir, db, slot_busy, p, &mut basis);
+    let decision_name = match &decision {
+        CleanupDecision::Eligible => "release",
+        CleanupDecision::Blocked(r) => r,
+        CleanupDecision::AlreadyReleased => "already_released",
+        CleanupDecision::NotFound => "not_found",
+    };
+    // 审计先行：判定与依据落盘后才允许动文件；审计写不进 = 不释放。
+    let attempt = json!({
+        "event": "article_intent_cleanup",
+        "phase": "attempt",
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "intent": p.intent_id,
+        "intent_key": p.intent_key,
+        "kind": match p.kind { IntentKind::Quote => "quote", IntentKind::Article => "article" },
+        "caller": p.caller,
+        "dry_run": p.dry_run,
+        "attest": p.attest,
+        "decision": decision_name,
+        "basis": basis,
+    });
+    if let Err(e) = audit_append(dir, &attempt) {
+        eprintln!("article-shell cleanup 审计写入失败：{e}");
+        return CleanupVerdict::Rejected {
+            reason: "audit_unavailable",
+        };
+    }
+    match decision {
+        CleanupDecision::AlreadyReleased => CleanupVerdict::AlreadyReleased,
+        CleanupDecision::NotFound => CleanupVerdict::NotFound,
+        CleanupDecision::Blocked(reason) => {
+            if p.dry_run {
+                CleanupVerdict::DryRun {
+                    eligible: false,
+                    blocked: Some(reason),
+                    basis,
+                }
+            } else {
+                CleanupVerdict::Rejected { reason }
+            }
+        }
+        CleanupDecision::Eligible => {
+            if p.dry_run {
+                return CleanupVerdict::DryRun {
+                    eligible: true,
+                    blocked: None,
+                    basis,
+                };
+            }
+            match std::fs::remove_file(dir.join(&p.intent_id)) {
+                Ok(()) => {
+                    let result = json!({
+                        "event": "article_intent_cleanup",
+                        "phase": "result",
+                        "ts": chrono::Utc::now().to_rfc3339(),
+                        "intent": p.intent_id,
+                        "intent_key": p.intent_key,
+                        "caller": p.caller,
+                        "result": "released",
+                    });
+                    if let Err(e) = audit_append(dir, &result) {
+                        eprintln!("article-shell cleanup 结果审计写入失败：{e}");
+                    }
+                    CleanupVerdict::Released
+                }
+                Err(e) => {
+                    let result = json!({
+                        "event": "article_intent_cleanup",
+                        "phase": "result",
+                        "ts": chrono::Utc::now().to_rfc3339(),
+                        "intent": p.intent_id,
+                        "intent_key": p.intent_key,
+                        "caller": p.caller,
+                        "result": format!("remove_failed:{e}"),
+                    });
+                    let _ = audit_append(dir, &result);
+                    CleanupVerdict::Rejected { reason: "io_error" }
+                }
+            }
+        }
+    }
+}
+
+fn cleanup_response(verdict: CleanupVerdict, p: &CleanupParams) -> ApiResult<Json<Value>> {
+    let mut body = json!({
+        "ok": true,
+        "released": false,
+        "intent": p.intent_id,
+        "intentKey": p.intent_key,
+        "kind": match p.kind { IntentKind::Quote => "quote", IntentKind::Article => "article" },
+        "dryRun": p.dry_run,
+    });
+    match verdict {
+        CleanupVerdict::Released => {
+            body["released"] = json!(true);
+            body["reason"] = json!("released");
+        }
+        CleanupVerdict::AlreadyReleased => body["reason"] = json!("already_released"),
+        CleanupVerdict::NotFound => body["reason"] = json!("not_found"),
+        CleanupVerdict::DryRun {
+            eligible,
+            blocked,
+            basis,
+        } => {
+            body["reason"] = json!("dry_run");
+            body["would_release"] = json!(eligible);
+            if let Some(b) = blocked {
+                body["block_reason"] = json!(b);
+            }
+            body["basis"] = json!(basis);
+        }
+        CleanupVerdict::Rejected { reason } => {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("article_intent_cleanup_{reason}"),
+            ));
+        }
+    }
+    Ok(Json(body))
 }
 
 #[cfg(test)]
@@ -228,6 +765,7 @@ mod tests {
     fn claim_once_and_never_replay_an_uncertain_submit() {
         let mut r = Run {
             intent: None,
+            confirmed: None,
             key: "one".into(),
             snapshot: Value::Null,
             until: Instant::now() + Duration::from_secs(30),
@@ -242,5 +780,305 @@ mod tests {
         r.outcome = Some(json!({"error":"unknown"}));
         assert!(!r.active("one"));
         assert!(r.claim().is_none());
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ym-cleanup-{}-{}-{}",
+            std::process::id(),
+            tag,
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn params_for(key: &str, attest: Option<&str>, min_age_secs: i64) -> CleanupParams {
+        let (kind, intent_key, day, fact) = cleanup_key_target(key).unwrap();
+        CleanupParams {
+            kind,
+            intent_id: intent_hash(&intent_key),
+            intent_key,
+            day,
+            fact,
+            dry_run: false,
+            attest: attest.map(str::to_owned),
+            min_age_secs,
+            caller: "test".into(),
+        }
+    }
+
+    fn mem_db() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE x_local_dispatch(day,fact,channel)")
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn expired_orphan_releases_and_rereserves() {
+        let dir = tmp_dir("orphan");
+        let key = "quote:1234567890123456789";
+        let p = params_for(key, Some("verified_no_post"), 0);
+        reserve(&dir, &p.intent_id).unwrap();
+        let db = mem_db();
+        match cleanup_attempt(&dir, Some(&db), false, &p) {
+            CleanupVerdict::Released => {}
+            other => panic!("expected released, got {other:?}"),
+        }
+        assert!(!dir.join(&p.intent_id).exists());
+        // 审计两段：attempt（判定+依据）与 result（释放结果）
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let lines: Vec<Value> = audit
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["phase"], "attempt");
+        assert_eq!(lines[0]["decision"], "release");
+        assert_eq!(lines[0]["intent"].as_str().unwrap(), p.intent_id);
+        assert_eq!(lines[0]["intent_key"], key);
+        assert_eq!(lines[0]["caller"], "test");
+        assert!(lines[0]["basis"].as_array().unwrap().len() >= 5);
+        assert_eq!(lines[1]["phase"], "result");
+        assert_eq!(lines[1]["result"], "released");
+        // 释放后同一 intent 可再次 reserve
+        reserve(&dir, &p.intent_id).unwrap();
+        std::fs::remove_file(dir.join(&p.intent_id)).unwrap();
+        // 重复 cleanup 幂等：already_released，不误报 released
+        let p2 = params_for(key, Some("verified_no_post"), 0);
+        match cleanup_attempt(&dir, Some(&db), false, &p2) {
+            CleanupVerdict::AlreadyReleased => {}
+            other => panic!("expected already_released, got {other:?}"),
+        }
+        // 从未存在过的 intent：not_found，同样幂等
+        let p3 = params_for("quote:9876543210987654321", Some("x"), 0);
+        match cleanup_attempt(&dir, Some(&db), false, &p3) {
+            CleanupVerdict::NotFound => {}
+            other => panic!("expected not_found, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn active_slot_rejects_release() {
+        let dir = tmp_dir("slot");
+        let p = params_for("quote:1234567890123456789", Some("x"), 0);
+        reserve(&dir, &p.intent_id).unwrap();
+        let db = mem_db();
+        match cleanup_attempt(&dir, Some(&db), true, &p) {
+            CleanupVerdict::Rejected { reason } => assert_eq!(reason, "in_flight"),
+            other => panic!("expected in_flight reject, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unconfirmed_needs_attest_and_uncertain_never_releases() {
+        let dir = tmp_dir("uncertain");
+        let db = mem_db();
+        // 无 receipt 且无 attest：未知提交/超时形态，拒绝
+        let p = params_for("quote:1234567890123456789", None, 0);
+        reserve(&dir, &p.intent_id).unwrap();
+        match cleanup_attempt(&dir, Some(&db), false, &p) {
+            CleanupVerdict::Rejected { reason } => assert_eq!(reason, "attest_required"),
+            other => panic!("expected attest_required, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        // quote 点击后读回失败：receipt 证明不确定，attest 也不能放行
+        write_receipt(
+            &dir,
+            &p.intent_id,
+            "k",
+            &json!({"ok":false,"stage":"quote","error":"quote_readback_unknown"}),
+        );
+        let p2 = params_for("quote:1234567890123456789", Some("verified"), 0);
+        match cleanup_attempt(&dir, Some(&db), false, &p2) {
+            CleanupVerdict::Rejected { reason } => assert_eq!(reason, "uncertain_submit"),
+            other => panic!("expected uncertain_submit, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        // article stage=unknown 同样是点击后不确定区
+        let akey = "article:2026-12-17:fact-x";
+        let pa = params_for(akey, Some("verified"), 0);
+        reserve(&dir, &pa.intent_id).unwrap();
+        write_receipt(
+            &dir,
+            &pa.intent_id,
+            "k",
+            &json!({"ok":false,"stage":"unknown","error":"post_unknown"}),
+        );
+        match cleanup_attempt(&dir, Some(&db), false, &pa) {
+            CleanupVerdict::Rejected { reason } => assert_eq!(reason, "uncertain_submit"),
+            other => panic!("expected uncertain_submit, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn success_receipt_rejects() {
+        let dir = tmp_dir("success");
+        let db = mem_db();
+        for (key, outcome) in [
+            ("quote:1234567890123456789", json!({"ok":true,"quoteUrl":"https://x.com/ymtuanlive/status/1"})),
+            ("quote:2234567890123456789", json!({"ok":false,"stage":"quote","quoteUrl":"https://x.com/ymtuanlive/status/2"})),
+            ("article:2026-12-17:fact-y", json!({"ok":true,"stage":"published","postUrl":"https://x.com/ymtuanlive/status/3"})),
+            ("article:2026-12-17:fact-z", json!({"ok":false,"stage":"unknown","mutation_evidence":{"mutations":[{"derived":{"tweet_rest_id":"2130000000000000001"}}]}})),
+        ] {
+            let p = params_for(key, Some("verified"), 0);
+            reserve(&dir, &p.intent_id).unwrap();
+            write_receipt(&dir, &p.intent_id, "k", &outcome);
+            match cleanup_attempt(&dir, Some(&db), false, &p) {
+                CleanupVerdict::Rejected { reason } => assert_eq!(reason, "success_receipt", "{key}"),
+                other => panic!("expected success_receipt for {key}, got {other:?}"),
+            }
+            assert!(dir.join(&p.intent_id).exists(), "{key}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dispatch_recorded_rejects_article() {
+        let dir = tmp_dir("dispatch");
+        let db = mem_db();
+        db.execute(
+            "INSERT INTO x_local_dispatch VALUES('2026-12-17','fact-d','x_article')",
+            [],
+        )
+        .unwrap();
+        let p = params_for("article:2026-12-17:fact-d", Some("verified"), 0);
+        reserve(&dir, &p.intent_id).unwrap();
+        match cleanup_attempt(&dir, Some(&db), false, &p) {
+            CleanupVerdict::Rejected { reason } => assert_eq!(reason, "dispatch_recorded"),
+            other => panic!("expected dispatch_recorded, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        // 同 day 不同 fact 不受影响
+        let p2 = params_for("article:2026-12-17:fact-other", Some("verified"), 0);
+        reserve(&dir, &p2.intent_id).unwrap();
+        match cleanup_attempt(&dir, Some(&db), false, &p2) {
+            CleanupVerdict::Released => {}
+            other => panic!("expected released, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pre_click_failure_receipt_releases() {
+        let dir = tmp_dir("preclick");
+        let db = mem_db();
+        // article：stage 停在 publish = check("confirm") 调用及之前失败，
+        // 最终发布点击不可能已发生
+        let pa = params_for("article:2026-12-17:fact-p", Some("verified"), 0);
+        reserve(&dir, &pa.intent_id).unwrap();
+        write_receipt(
+            &dir,
+            &pa.intent_id,
+            "k",
+            &json!({"ok":false,"stage":"publish","error":"editor_mismatch"}),
+        );
+        match cleanup_attempt(&dir, Some(&db), false, &pa) {
+            CleanupVerdict::Released => {}
+            other => panic!("expected released, got {other:?}"),
+        }
+        // quote：服务端调用被拒（article_shell_ 前缀）= 点击前失败
+        let pq = params_for("quote:1234567890123456789", Some("verified"), 0);
+        reserve(&dir, &pq.intent_id).unwrap();
+        write_receipt(
+            &dir,
+            &pq.intent_id,
+            "k",
+            &json!({"ok":false,"stage":"quote","error":"article_shell_409"}),
+        );
+        match cleanup_attempt(&dir, Some(&db), false, &pq) {
+            CleanupVerdict::Released => {}
+            other => panic!("expected released, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dry_run_reports_without_removing() {
+        let dir = tmp_dir("dryrun");
+        let db = mem_db();
+        let mut p = params_for("quote:1234567890123456789", None, 0);
+        p.dry_run = true;
+        reserve(&dir, &p.intent_id).unwrap();
+        match cleanup_attempt(&dir, Some(&db), false, &p) {
+            CleanupVerdict::DryRun { eligible, blocked, basis } => {
+                assert!(!eligible);
+                assert_eq!(blocked, Some("attest_required"));
+                assert!(basis.iter().any(|b| b == "no_receipt"));
+            }
+            other => panic!("expected dry_run, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        // attest 补上后 dry_run 判 eligible，但仍不删文件
+        p.attest = Some("verified".into());
+        match cleanup_attempt(&dir, Some(&db), false, &p) {
+            CleanupVerdict::DryRun { eligible, blocked, .. } => {
+                assert!(eligible);
+                assert!(blocked.is_none());
+            }
+            other => panic!("expected dry_run, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn too_recent_rejects() {
+        let dir = tmp_dir("recent");
+        let p = params_for("quote:1234567890123456789", Some("verified"), i64::MAX);
+        reserve(&dir, &p.intent_id).unwrap();
+        let db = mem_db();
+        match cleanup_attempt(&dir, Some(&db), false, &p) {
+            CleanupVerdict::Rejected { reason } => assert_eq!(reason, "too_recent"),
+            other => panic!("expected too_recent, got {other:?}"),
+        }
+        assert!(dir.join(&p.intent_id).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cleanup_target_parsing_and_slot_ownership() {
+        // intentKey 直给：quote 数字 15-20 位、article day+fact
+        let (kind, key, day, fact) = cleanup_key_target("quote:1234567890123456789").unwrap();
+        assert_eq!(kind, IntentKind::Quote);
+        assert_eq!(key, "quote:1234567890123456789");
+        assert!(day.is_empty() && fact.is_empty());
+        let (kind, key, day, fact) = cleanup_key_target("article:2026-12-17:fact:with:colon").unwrap();
+        assert_eq!(kind, IntentKind::Article);
+        assert_eq!(day, "2026-12-17");
+        assert_eq!(fact, "fact:with:colon");
+        assert_eq!(key, "article:2026-12-17:fact:with:colon");
+        for bad in [
+            "quote:123",
+            "quote:12345678901234567890a",
+            "article:2026-1-7:x",
+            "article:2026-12-17:",
+            "article:noday:x",
+            "bogus",
+            "",
+        ] {
+            assert!(cleanup_key_target(bad).is_err(), "{bad}");
+        }
+        // holds_intent 覆盖 confirm 前（intent）与 confirm 后（confirmed）
+        let id = intent_hash("quote:1234567890123456789");
+        let mut r = Run {
+            intent: Some(id.clone()),
+            confirmed: None,
+            key: "k".into(),
+            snapshot: Value::Null,
+            until: Instant::now() + Duration::from_secs(30),
+            packet: None,
+            outcome: None,
+        };
+        assert!(r.holds_intent(&id));
+        r.intent = None;
+        r.confirmed = Some(id.clone());
+        assert!(r.holds_intent(&id));
+        assert!(!r.holds_intent(&intent_hash("quote:9876543210987654321")));
     }
 }

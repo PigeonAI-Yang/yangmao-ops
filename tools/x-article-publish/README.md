@@ -64,6 +64,22 @@ The editor stays open if there may be unsaved changes. A transport interruption
 after confirmation is unknown: do not retry or reuse a draft.
 The old CDP harness and --tab / --reuse options are retired.
 
+### Expired intent cleanup
+
+confirm 时建立的 intent 文件是永久幂等闸；确认失败的预留不会自动回收，
+同 quote/article 会被永久挡住。本地维护入口：
+
+```bash
+# 只诊断，不动文件
+node cleanup-intent.mjs --intent-key "quote:2133618836264059244" --dry-run
+# 人工核实无在网帖/无活跃提交后才可真释放，attest 依据写入 audit.jsonl
+node cleanup-intent.mjs --intent-key "article:2026-12-17:<fact>" --attest "已核实"
+```
+
+服务端只释放「确认失败且过期、无活跃 SLOT、无成功回执」的 intent；
+未知提交、提交超时、result 未决、已有发布回执或 tweet_rest_id 一律拒绝。
+每次判定与释放结果追加到 state/article-shell/audit.jsonl。
+
 Regenerate the extension core after editing the source modules:
 node tools/x-article-publish/build-extension.mjs
 Check it with --check and run node --test checks/article-shell.test.cjs.
