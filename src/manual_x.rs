@@ -42,6 +42,13 @@ fn err(e: rusqlite::Error) -> crate::ApiError {
     anyhow::Error::from(e).into()
 }
 
+fn claimed_publish_tasks(c: &Connection, day: &str, fact: &str, actor: &str) -> rusqlite::Result<Vec<i64>> {
+    let mut q = c.prepare("SELECT id FROM role_work WHERE day=?1 AND fact=?2 AND kind='publish'
+        AND assignee=?3 AND state='claimed' AND artifact IS NOT NULL")?;
+    let rows = q.query_map(params![day, fact, actor], |r| r.get(0))?;
+    rows.collect()
+}
+
 // A writeoff is evidence about this exact attempt. Keep its intent and receipt
 // intact; only a returned authorization with matching job and audit evidence
 // ceases to block another revision.
@@ -623,11 +630,7 @@ pub async fn apply(
             }
             // 两种发布路径均需原发布单和访问准入，失败时回滚放行。
             let publish_tasks:Vec<i64>={
-                let mut q=tx.prepare("SELECT id FROM role_work WHERE day=?1 AND fact=?2 AND kind='publish'
-                    AND assignee=?3 AND state='claimed'").map_err(err)?;
-                let rows=q.query_map(params![key.0,key.1,actor.trim()],|r|r.get(0)).map_err(err)?
-                    .collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
-                rows
+                claimed_publish_tasks(&tx, &key.0, &key.1, actor.trim()).map_err(err)?
             };
             let &[publish_task]=publish_tasks.as_slice() else{
                 return Err(conflict("找不到这位负责人已领取的唯一原发布单，未排期;请先按原接单关系领取发布单"));
@@ -905,4 +908,42 @@ pub async fn apply(
     let outcome = state(&tx, &key, rev)?;
     tx.commit().map_err(err)?;
     Ok(Json(outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claimed_publish_tasks;
+    use rusqlite::Connection;
+
+    #[test]
+    fn authorize_ignores_claimed_manual_publish_duplicates_without_artifact() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE role_work(
+            id INTEGER PRIMARY KEY, day TEXT, fact TEXT, kind TEXT,
+            assignee TEXT, state TEXT, artifact TEXT
+        );
+        INSERT INTO role_work VALUES
+            (7972,'2026-12-19','D-20261219-0002','publish','CEO','claimed',NULL),
+            (7934,'2026-12-19','D-20261219-0002','publish','CEO','claimed','WH-20261219-0002');")
+            .unwrap();
+        assert_eq!(
+            claimed_publish_tasks(&c, "2026-12-19", "D-20261219-0002", "CEO").unwrap(),
+            vec![7934]
+        );
+    }
+
+    #[test]
+    fn authorize_still_requires_a_claimed_publish_with_artifact() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE role_work(
+            id INTEGER PRIMARY KEY, day TEXT, fact TEXT, kind TEXT,
+            assignee TEXT, state TEXT, artifact TEXT
+        );
+        INSERT INTO role_work VALUES
+            (7972,'2026-12-19','D-20261219-0002','publish','CEO','claimed',NULL);")
+            .unwrap();
+        assert!(claimed_publish_tasks(&c, "2026-12-19", "D-20261219-0002", "CEO")
+            .unwrap()
+            .is_empty());
+    }
 }
