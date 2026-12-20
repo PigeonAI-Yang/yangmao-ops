@@ -320,20 +320,25 @@
       return report("article_visual_media_cdn",{media:{id:observed.id,width,height,url:url.href}});
     }
     const precedes = (a,b) => !a.contains(b) && !!(a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
+    // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：源码经
+    // input.identity_src 传入页内 eval 取回（executeScript 不序列化闭包，
+    // 单源无副本）。verdict:confirmed→返回本号；wrong→返回矛盾 handle；
+    // uncertain/unconfirmed→null。逐项记账存 account.proof 随失败回执上交。
     const account = () => {
-      const switcher=only(document,'[data-testid="SideNav_AccountSwitcher_Button"]');
-      if (!switcher) return null;
-      const observed=new Set((switcher.innerText.match(/@[a-z0-9_]{1,15}(?![a-z0-9_])/gi)||[]).map(t=>t.toLowerCase()));
-      const paths=all(document,'a[data-testid="AppTabBar_Profile_Link"]').flatMap(a=>{
-        const path=a.href.match(/^https:\/\/x\.com\/([a-z0-9_]{1,15})$/i);
-        return path ? ["@"+path[1].toLowerCase()] : [];
-      });
-      for (const path of paths) observed.add(path);
-      return observed.size===1 ? [...observed][0] : null;
+      let proof;
+      try{
+        const fn=(0,eval)("("+(input.identity_src||"")+")");
+        proof=fn(input.account,exact)||{verdict:"unconfirmed"};
+      }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
+      account.proof=proof;
+      if(proof.verdict==="confirmed")return input.account;
+      if(proof.verdict==="wrong")return proof.wrong_handle||"@__identity_mismatch__";
+      return null;
     };
+    account.proof=null;
     if(input.scene==="profile") {
       const handle=account();
-      if(handle!==input.account)return report(handle?"wrong_account":"account_unconfirmed");
+      if(handle!==input.account)return report(handle?"wrong_account":"account_unconfirmed",{identity_proof:account.proof});
       const profile=origin+"/"+input.account.slice(1), title=input.material?.title;
       const intent=Date.parse(input.lookup?.intent_at), end=Date.parse(input.lookup?.window_end);
       if(exact!==profile||!title||!Number.isFinite(intent))return report("profile_target_unconfirmed");
@@ -366,7 +371,7 @@
     }
     if(input.scene==="create_home") {
       const handle=account();
-      if(handle!==input.account)return report(handle?"wrong_account":"account_unconfirmed");
+      if(handle!==input.account)return report(handle?"wrong_account":"account_unconfirmed",{identity_proof:account.proof});
       const busy=all(primary,'[aria-busy="true"],[role="progressbar"],[data-testid*="skeleton" i]').length>0;
       if(document.readyState!=="complete"||busy)return report("loading");
       const links=all(primary,"a[href]").filter(a=>/^https:\/\/x\.com\/compose\/articles\/edit\/[0-9]{15,20}$/.test(a.href));
@@ -460,7 +465,7 @@
       const covers=all(primary,'img[src^="https://pbs.twimg.com/media/"]').filter(before);
       if (input.scene==="preview") {
         const handle=account();
-        if (handle!==input.account) return report(handle?"wrong_account":"account_unconfirmed");
+        if (handle!==input.account) return report(handle?"wrong_account":"account_unconfirmed",{identity_proof:account.proof});
         if(input.action==="article_preview_cover_probe"){
           const probeImgs=all(document,'img').slice(0,64).map(n=>{
             const rect=n.getBoundingClientRect();
@@ -582,7 +587,7 @@
     }
 
     const handle=account();
-    if (handle!==input.account) return report(handle?"wrong_account":"account_unconfirmed");
+    if (handle!==input.account) return report(handle?"wrong_account":"account_unconfirmed",{identity_proof:account.proof});
     const editors=all(primary,'[contenteditable="true"][data-testid="composer"],[contenteditable="true"][data-testid="articleBody"],.public-DraftEditor-content[contenteditable="true"],[contenteditable="true"][data-testid="longformRichTextComponent"]');
     const leaves=editors.filter(el=>!editors.some(other=>other!==el&&el.contains(other)));
     const editor=leaves.length===1?leaves[0]:null;
@@ -1622,7 +1627,8 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
       async inspect(action="read",attributes={},documentId=null) {
         await guard(adapter,{...scope,action,...(attributes.expires_at?{expires_at:attributes.expires_at}:{})});
         const target=documentId?{tabId,documentIds:[documentId]}:{tabId,frameIds:[0]};
-        const [entry]=await chrome.scripting.executeScript({target,func:page,args:[{...input,action,...attributes}]});
+        const [entry]=await chrome.scripting.executeScript({target,func:page,
+          args:[{...input,action,...attributes,identity_src:globalThis.YangmaoIdentityProof?.source||""}]});
         if(!entry?.result||entry.frameId!==0||!entry.documentId||documentId&&documentId!==entry.documentId)
           fail("article_document_unconfirmed");
         const r=entry.result;

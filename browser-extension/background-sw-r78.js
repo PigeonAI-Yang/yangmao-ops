@@ -1,3 +1,4 @@
+importScripts("identity-proof.js");
 importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
 // 就绪等待,真伪裁决全部在发后公开回读;该模块不再装载,文件保留作历史对照。
@@ -569,36 +570,39 @@ async function inspect(phase, expected) {
   };
   if(phase==="identity"||phase==="open_native"){
     if(location.href!==expected.startURL||dialogs().length)return {reason:"unexpected_home_or_modal"};
-    const switcher=one(document,resolutions);
-    const profile=one(document,'a[data-testid="AppTabBar_Profile_Link"][href]');
-    const account=handles(switcher);
-    if(account.some(a=>a!==expected.account)||profile&&profile.href.toLowerCase()!==profileURL)
-      return {reason:"wrong_account"};
-    const lines=switcher?text(switcher).split("\n").map(line=>line.trim()).filter(line=>line&&!line.startsWith("@")):[];
-    const names=[...new Set(lines)];
-    // 显示名是可选锚点,不是身份要件:窄侧栏布局下账号切换器只渲染
-    // 头像与 @handle,显示名永不出现——若把它当必需,这种布局会永远
-    // 停在 home_account_unconfirmed,延长等待也修不好。退役系统
-    // (x_executor_firefox.py login/ensure)的身份证明从来只是 ACCOUNT
-    // 元素存在加 PROFILE_LINK href 精确匹配,不读显示名;撰写层作者
-    // 证明是四选一 OR(href/testid/显示名/头像指纹),显示名缺席只少
-    // 一条退路,身份不丢。故此处两件套判身份,显示名有则采集、无则
-    // null 随 __ymOwnComposer 传递。
-    const displayName=names.length===1?names[0]:null;
+    // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：源码经
+    // expected.identity_src 传入页内 eval 取回（单源无副本）。四独立
+    // 证据项并联：nav 资料锚/账号行 href/账号行 @handle 文本/legacy
+    // testid 组；≥2 命中 confirmed，单命中 uncertain，矛盾判 wrong。
+    const proof=(()=>{try{
+      const fn=(0,eval)("("+(expected.identity_src||"")+")");
+      return fn(expected.account,expected.startURL)||{verdict:"unconfirmed"};
+    }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
+    if(proof.verdict==="wrong")return {reason:"wrong_account",identity_proof:proof};
+    // 显示名是可选锚点,不是身份要件:窄侧栏布局下账号行只渲染头像与
+    // @handle,显示名永不出现——若把它当必需,这种布局会永远停在
+    // home_account_unconfirmed,延长等待也修不好。撰写层作者证明是
+    // 四选一 OR(href/testid/显示名/头像指纹),显示名缺席只少一条退路,
+    // 身份不丢。故显示名有则采集、无则 null 随 __ymOwnComposer 传递。
+    const displayName=proof.display_name||null;
     // 身份观测:#11 回执只有 home_account_unconfirmed 一个词,三项里
     // 哪项缺席无从分辨。只记布尔实读——不含正文内容、不含凭据;
     // handle 或 href 错位走前面的 wrong_account,不会以这个诊断返回。
-    if(!switcher||!profile)return {reason:"home_account_unconfirmed",identity_observation:{
-      switcher:Boolean(switcher),profile_link:Boolean(profile),display_name:Boolean(displayName)}};
-    if(phase==="identity")return {proofReady:true};
+    // 现在补逐项证据记账(identity_proof)随回执上交。
+    if(proof.verdict!=="confirmed")return {reason:"home_account_unconfirmed",
+      ...(proof.verdict==="uncertain"?{identity_uncertain:true}:{}),
+      identity_observation:{switcher:Boolean(one(document,resolutions)),
+        profile_link:Boolean(one(document,'a[data-testid="AppTabBar_Profile_Link"][href]')),
+        display_name:Boolean(displayName)},
+      identity_proof:proof};
+    if(phase==="identity")return {proofReady:true,identity_proof:proof};
     const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],nav a[href]')
       .filter(node=>(node instanceof HTMLAnchorElement?node.href===expected.origin+expected.composePath:
         node instanceof HTMLButtonElement&&node.dataset.testid==="SideNav_NewTweet_Button"&&!node.disabled)&&
         node.getAttribute("aria-disabled")!=="true"&&!node.closest('[role="dialog"]'));
     if(candidates.length!==1)return {reason:"native_compose_unconfirmed"};
-    const portraits=[...new Set(all(switcher,"img").map(portrait).filter(Boolean))];
     globalThis.__ymOwnComposer={nonce:expected.nonce,account:expected.account,displayName,
-      portrait:portraits.length===1?portraits[0]:null};
+      portrait:proof.portrait||null};
     candidates[0].click();
     return {opened:true};
   }
@@ -1033,8 +1037,12 @@ async function inspect(phase, expected) {
       proof_present:Boolean(proof),nonce_matches:proof?.nonce===expected.nonce,
       account_matches:proof?.account===expected.account,editor_bound:Boolean(proof?.editor),
       dialog_count:dialogs().length,body_ready:document.readyState}};
-  const accounts=handles(one(document,resolutions));
-  if(accounts.some(a=>a!==expected.account))return {reason:"wrong_account"};
+  // 撰写期错号检测走同一证据模型（12-20 testid 灭绝重建）：矛盾证据
+  // （nav/账号行指向他人、legacy 组异号）判 wrong；证据缺席不算矛盾,
+  // 撰写器归属本就有 __ymOwnComposer nonce 闸。
+  { const ip=(()=>{try{const fn=(0,eval)("("+(expected.identity_src||"")+")");
+    return fn(expected.account,null)||{};}catch{return {};}})();
+    if(ip.verdict==="wrong")return {reason:"wrong_account"}; }
   const candidates=[...document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
   const dialogList=dialogs();
   const interactive='[hidden],[aria-hidden="true"],[inert],[aria-disabled="true"]';
@@ -1062,7 +1070,15 @@ async function inspect(phase, expected) {
     const activeScope=selector=>main?all(main,selector).filter(el=>
       el.closest(pageRegion)===main&&!el.closest(dialogSelector)&&!el.closest(interactive)):[];
     const authors=activeScope('[data-testid^="UserAvatar-Container-"]');
-    const author=authors.length===1&&authors[0].getAttribute("data-testid")==="UserAvatar-Container-"+expected.account.slice(1);
+    // 作者证明 testid-free 兜底（12-20 灭绝重建）：testid 组缺席时,撰写区
+    // 内唯一指向本号 profile 的锚、或与身份期采集的头像指纹一致的 img
+    // 任一命中即算作者锚存在。
+    const author=authors.length===1&&authors[0].getAttribute("data-testid")==="UserAvatar-Container-"+expected.account.slice(1)||
+      !authors.length&&(activeScope("a[href]").filter(a=>{try{
+        return new URL(a.href).origin===expected.origin&&
+          new URL(a.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;
+      }catch{return false;}}).length===1||
+      activeScope("img").filter(img=>proof?.portrait&&portrait(img)===proof.portrait).length===1);
     const controls=activeScope(pageSubmit);
     const bound=proof?.pageRoot===main&&field&&proof.editor===field;
     const accessible=Boolean(bound||reachable(field));
@@ -1132,7 +1148,9 @@ async function inspect(phase, expected) {
     [...root.querySelectorAll('input[type="file"]')].some(node=>owns(node)&&node.files?.length);
   const avatars=controls('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"],[data-testid^="UserAvatar-Container-"],[role="img"][aria-label],a[href],img[alt]');
   const authorProven=avatars.some(node=>
-    node instanceof HTMLAnchorElement&&node.href.toLowerCase()===profileURL||
+    node instanceof HTMLAnchorElement&&(node.href.toLowerCase()===profileURL||
+      (()=>{try{return new URL(node.href).origin===expected.origin&&
+        new URL(node.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;}catch{return false;}})())||
     node.getAttribute("data-testid")==="UserAvatar-Container-"+expected.account.slice(1)||
     proof?.displayName&&[node.getAttribute("alt"),node.getAttribute("aria-label")].some(value=>value?.trim()===proof.displayName)||
     node instanceof HTMLImageElement&&proof?.portrait&&portrait(node)===proof.portrait);
@@ -1162,9 +1180,16 @@ async function inspect(phase, expected) {
   if(adopting){
     const nativeAvatars=controls('[data-testid^="UserAvatar-Container-"]');
     const matchingAvatar='UserAvatar-Container-'+expected.account.slice(1);
+    // 作者锚 testid-free 兜底（12-20 灭绝重建）：撰写区内指向本号 profile
+    // 的锚（路径规范化比较）或与身份期采集头像指纹一致的 img 也算。
     const linkedAuthor=avatars.some(node=>node instanceof HTMLAnchorElement&&node.href.toLowerCase()===profileURL&&
       (node.closest('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"]')||
-       node.querySelector('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"]')));
+       node.querySelector('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"]')))||
+      avatars.some(node=>node instanceof HTMLAnchorElement&&(()=>{try{
+        return new URL(node.href).origin===expected.origin&&
+          new URL(node.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;
+      }catch{return false;}})())||
+      avatars.some(node=>node instanceof HTMLImageElement&&proof?.portrait&&portrait(node)===proof.portrait);
     if(nativeAvatars.some(node=>node.dataset.testid!==matchingAvatar))return {reason:"wrong_account",diagnostics};
     if(nativeAvatars.length>1||(!nativeAvatars.length&&!linkedAuthor))
       return {reason:"composer_author_unconfirmed",diagnostics};
@@ -3004,6 +3029,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     };
     const imageMeta=media?{sha:media.sha,width:media.width,height:media.height}:null;
     closeoutAccount=params.account||null;    const expected={account:params.account,origin:params.origin,startURL:params.start_url,composePath:params.compose_path,
+      identity_src:globalThis.YangmaoIdentityProof?.source||"",
       nonce:crypto.randomUUID(),body:p.body,media:imageMeta,expectsImage:Boolean(p.media?.id),
       ...(daily?{daily:true,latestAt:job.latest_publication_at}:{}),
       ...(isOrdered?{orderedSha:orderedApproved.map(o=>o.id),orderedCount:p.images.length}:{})};
@@ -3379,21 +3405,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         try{
           const [forensic]=await chrome.scripting.executeScript({
             target:{tabId:tab.id,frameIds:[0]},
-            func:()=>{
-              const all=(root,q)=>[...root.querySelectorAll(q)];
-              return {
-                visibilityState:document.visibilityState||null,
-                readyState:document.readyState||null,
-                href:location.href||null,
-                title:document.title||null,
-                body_text:(document.body?document.body.innerText:
-                  document.documentElement?document.documentElement.innerText:null)?.slice(0,600)||null,
-                script_count:all(document,"script").length,
-                renderer_age_ms:performance.timeOrigin?Math.round(performance.now()):null,
-                react_root:!!document.querySelector("#react-root"),
-              };
-            }}).catch(e=>({error:String(e?.message||e).slice(0,200)}));
+            func:globalThis.YangmaoIdentityProof?.domForensics,args:[{skeleton:false}]})
+            .catch(e=>({error:String(e?.message||e).slice(0,200)}));
           here.activation.dom_forensics=forensic?.result||forensic||{error:"no_result"};
+          // 本次身份判定逐项证据记账随判死路径上交（identity_proof_trace）。
+          if(here.activation.dom_forensics&&typeof here.activation.dom_forensics==="object")
+            here.activation.dom_forensics.identity_proof_trace=here.identity_proof||null;
         }catch(e){here.activation.dom_forensics={error:String(e?.message||e).slice(0,200)};}
         return finish("not_submitted",{...here,stage:"identity",reason:here.reason||"home_account_unconfirmed",
           mount_observation:here.mount_observation,exception:here.exception});
@@ -3486,7 +3503,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         possibleDraftEdit=true;
         typing=await typeComposerBody(tab.id,expected.body,{stopCheck:checked,
           documentId:fill.documentId,identity:{origin:expected.origin,composePath:expected.composePath,
-            account:expected.account,nonce:expected.nonce}});
+            account:expected.account,nonce:expected.nonce,identity_src:expected.identity_src}});
       }catch(error){
         return finish("not_submitted",{reason:"input_debugger_unavailable",stage:"text",
           detail:String(error?.message||error).slice(0,180)});
