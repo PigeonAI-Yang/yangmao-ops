@@ -187,6 +187,10 @@ const HEADER_LEGACY = `
   ck("skeleton children", Array.isArray(a0.children) && a0.children.length >= 1);
   ck("skeleton text_len", typeof a0.text_len === "number");
   ck("skeleton lang div", f.article_skeleton.items.some(i => JSON.stringify(i).includes('"has_lang_div":true')));
+  const skelBlob = JSON.stringify(f.article_skeleton.items);
+  ck("skeleton href collected", skelBlob.includes('"href":"/ymtuanlive/status/1"'), skelBlob.slice(0, 200));
+  ck("skeleton time collected", skelBlob.includes('"time":"2026-12-20T01:00:00Z"'));
+  ck("skeleton img host+path", /"img":"pbs\.twimg\.com\/media\//.test(skelBlob));
   ck("compose reachability", f.compose_reachability && f.compose_reachability.total === 1 &&
     f.compose_reachability.items[0].href === "/compose/post", JSON.stringify(f.compose_reachability));
   ck("testid census shape", f.testid_census && typeof f.testid_census.total === "number");
