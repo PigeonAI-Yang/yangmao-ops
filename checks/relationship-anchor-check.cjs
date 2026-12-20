@@ -284,7 +284,7 @@ function page(chrome, mainExtra = "") {
   ck("H9 recommendation aria-label filtered", r.status === "observed", r.status);
   ck("H9 candidates length 1", (r.account_controls || {}).action_candidates.length === 1,
     JSON.stringify((r.account_controls || {}).action_candidates));
-  ck("H9 candidate is real button", (r.account_controls || {}).action_candidates[0] === "not_following:Follow",
+  ck("H9 candidate is real button", (r.account_controls || {}).action_candidates[0] === "not_following:Follow:bare",
     JSON.stringify((r.account_controls || {}).action_candidates));
 }
 
@@ -310,7 +310,7 @@ function page(chrome, mainExtra = "") {
   ck("H11 mixed page observed", r.status === "observed", r.status);
   ck("H11 candidates length 1", (r.account_controls || {}).action_candidates.length === 1,
     JSON.stringify((r.account_controls || {}).action_candidates));
-  ck("H11 candidate is real", (r.account_controls || {}).action_candidates[0] === "following:正在关注",
+  ck("H11 candidate is real", (r.account_controls || {}).action_candidates[0] === "following:正在关注:bare",
     JSON.stringify((r.account_controls || {}).action_candidates));
 }
 

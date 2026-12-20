@@ -734,11 +734,11 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       let m=FOLLOWING_LABEL.exec(t);
       if(m){const named=!m[1]||m[1].toLowerCase()===expected.target;
         if(m[1])return{el:e,state:"following",named,label:t.slice(0,60)};
-        if(!bareHit)bareHit={el:e,state:"following",named,label:t.slice(0,60)};}
+        if(!bareHit)bareHit={el:e,state:"following",named,label:t.slice(0,60),bare:true};}
       m=FOLLOW_LABEL.exec(t);
       if(m){const named=!m[1]||m[1].toLowerCase()===expected.target;
         if(m[1])return{el:e,state:"not_following",named,label:t.slice(0,60)};
-        if(!bareHit)bareHit={el:e,state:"not_following",named,label:t.slice(0,60)};}
+        if(!bareHit)bareHit={el:e,state:"not_following",named,label:t.slice(0,60),bare:true};}
     }
     if(bareHit)return bareHit;
     return null;
@@ -760,7 +760,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   }
   const actionNodes=dedupeActionTwins(all(pageScope,actionSel).map(classify)
     .filter(c=>c&&c.named&&!c.el.closest(dialogSel)));
-  probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label);
+  probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label+(c.bare?":bare":""));
   if(actionNodes.length!==1){
     probe.action_probe=[...headerBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
       tag:(el.tagName||"").toLowerCase(),
