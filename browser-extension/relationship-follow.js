@@ -285,8 +285,8 @@ async function observeFollowTab(h,context,captureAccountControls=false){
     }
   }
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
-  const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
-    func:relationFollowRead,args:[context,null,null,captureAccountControls,globalThis.YangmaoIdentityProof?.source]}).catch(()=>[]);
+  // relationFollowReadAuto：eval 通道死时自动补 func 直引 proof（12-21 修复）。
+  const {entry}=await relationFollowReadAuto(tab.id,target,[context,null,null,captureAccountControls],tab.url);
   if(entry?.frameId!==0||typeof entry.documentId!=="string")return {result:{status:"document_unconfirmed"}};
   const result=entry.result;
   // hydration 激活遥测(12-20 CEO msg_0e8c99da2f2a):
@@ -403,7 +403,7 @@ function browserEvidence(read,tabId,documentId){
   return {...evidence,tab_id:tabId,document_id:documentId};
 }
 
-function relationFollowRead(expected,dispatch,night,captureAccountControls=false,identitySrc) {
+function relationFollowRead(expected,dispatch,night,captureAccountControls=false,identitySrc,identityProof) {
   const actual = e => e.isConnected && e.getClientRects().length &&
     !e.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(e).visibility==="visible";
   const behind = night?.stage==="confirmation" || night?.stage==="submit";
@@ -428,18 +428,19 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   if (path.toLowerCase()!=="/"+expected.target||location.search||location.hash) return {status:"wrong_page"};
   if (document.readyState==="loading") return {status:"loading"};
   // ===== 12-20 testid 灭绝重建（job44 census：全档案 data-testid=0）=====
-  // 身份锚：identity-proof.js 单一事实源（SW importScripts 装载，
-  // identitySrc=YangmaoIdentityProof.source 随 args 传入页内 eval——与
-  // intake 线同一实现零副本）。expectedUrl 传 location.href：路径正确性
-  // 已由上方 wrong_page 闸把关，证据采集与判定在同一次同步读内完成，
-  // 不存在跨导航陈旧证据问题。proof==null（通道缺失/执行异常）按
+  // 身份锚：identity-proof.js 单一事实源（SW importScripts 装载）。
+  // 两条注入通道，优先级 identityProof（SW 侧 func 直引取回的 proof 对象）
+  // > identitySrc（源码串页内 eval）。12-21 生产实证：页内 eval 被 CSP 拒
+  // （x-list inspect_reads 全灭靠 func 兜底），eval 通道保留作降级路径与
+  // harness 兼容，但报错必须显式记账不吞掉。proof==null 按
   // account_unconfirmed 处理，绝不放行点击。
-  let identityFn=null;
+  let identityFn=null,identityEvalError=null;
   try{
     if(typeof identitySrc==="string"&&identitySrc.length>100&&identitySrc.length<40000)
       identityFn=(0,eval)("("+identitySrc+")");
-  }catch{identityFn=null;}
-  const proof=(()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
+    else identityEvalError=identitySrc==null?"identity_src_absent":"identity_src_invalid";
+  }catch(e){identityFn=null;identityEvalError=String(e&&e.message||e).slice(0,120);}
+  const proof=identityProof||(()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
   const probe={}; // 控件解析轨迹累积器——随 account_controls 走 execution_trace
   const handleToken="@"+expected.target;
   const handleRe=new RegExp("(?<![A-Za-z0-9_])"+handleToken+"(?![A-Za-z0-9_])","i");
@@ -458,7 +459,9 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     const limited=n=>Math.min(32,n);
     return {
       status,document_visibility:document.visibilityState,
-      identity_src:Boolean(identityFn),identity_verdict:proof?.verdict||null,
+      identity_src:Boolean(identityFn),identity_eval_error:identityEvalError,
+      identity_channel:identityProof?"scripting_func":(identityFn?"eval":null),
+      identity_verdict:proof?.verdict||null,
       identity_hits:proof?.hits??null,identity_contradictions:proof?.contradictions??null,
       identity_dialogs:proof?.dialogs??null,identity_uncertain:Boolean(proof?.identity_uncertain),
       wrong_handle:proof?.wrong_handle||null,
@@ -671,6 +674,74 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     viewer_relationship:action.state==="not_following"?"not_following":"following",observed_at:new Date().toISOString()});
 }
 
+// ===== 12-21 身份通道修复：func 直引兜底（eval 被 CSP 拒的生产实证）=====
+// relationProofCache：documentId -> {proof,at}。只缓存 verdict==="confirmed"
+// 的 proof——confirmed 要求 ≥2 独立证据命中，水合完成后 nav/账号行锚稳定，
+// 同 documentId 内复用安全；uncertain/unconfirmed/wrong 一律不缓存（水合
+// 期 DOM 半成品可能证据不足或误判，宁可每读重取）。TTL 60s 兜底，
+// 上限 200 条 FIFO。
+const relationProofCache=new Map();
+const RELATION_PROOF_CACHE_TTL=60000;
+function relationProofCached(documentId){
+  const e=documentId?relationProofCache.get(documentId):null;
+  if(!e)return null;
+  if(Date.now()-e.at>RELATION_PROOF_CACHE_TTL){relationProofCache.delete(documentId);return null;}
+  return e.proof?.verdict==="confirmed"?e.proof:null;
+}
+async function relationIdentityProof(tabId,documentId,account,url){
+  const fn=globalThis.YangmaoIdentityProof?.inPage;
+  if(typeof fn!=="function"||typeof account!=="string"||!account)return null;
+  try{
+    const target=documentId?{tabId,documentIds:[documentId]}:{tabId,frameIds:[0]};
+    const [entry]=await chrome.scripting.executeScript({target,func:fn,args:[account,url||null]}).catch(()=>[]);
+    const proof=entry?.result;
+    if(proof&&typeof proof==="object"&&typeof proof.verdict==="string"){
+      if(documentId&&proof.verdict==="confirmed"){
+        if(relationProofCache.size>=200)relationProofCache.delete(relationProofCache.keys().next().value);
+        relationProofCache.set(documentId,{proof,at:Date.now()});
+      }
+      return proof;
+    }
+    return null;
+  }catch{return null;}
+}
+// relationFollowReadAuto：relationFollowRead 的 SW 侧统一入口。
+// readArgs=[expected,dispatch,night,captureAccountControls]（与页内函数前四参
+// 一一对应）。流程：先带缓存 confirmed proof（若有）读一次；结果为身份存疑
+// （account_unconfirmed/profile_unconfirmed）时惰性补一次 func 直引取 proof，
+// 再重读一次给最终结果。正常路径与身份无关的失败（wrong_page/loading/stop）
+// 不多花往返；缓存命中后身份读也只一跳。返回 {entry,result}，entry 形状与
+// 原 executeScript 单条结果一致，调用点只换注入方式不换消费方式。
+async function relationFollowReadAuto(tabId,target,readArgs,url){
+  const account=readArgs?.[0]?.account;
+  const docId=target?.documentIds?.[0]||null;
+  const cached=docId?relationProofCached(docId):null;
+  const run=(proof,tgt)=>chrome.scripting.executeScript({target:tgt,injectImmediately:true,
+    func:relationFollowRead,
+    args:[readArgs[0],readArgs[1],readArgs[2],readArgs[3],
+      globalThis.YangmaoIdentityProof?.source,proof]}).catch(()=>[]);
+  const [first]=await run(cached||null,target);
+  if(first?.frameId!==0||typeof first.documentId!=="string")return {entry:first,result:first?.result};
+  let entry=first,result=first.result;
+  // 只对 account_unconfirmed 惰性补证：profile_unconfirmed 要求 proof 已在
+  // （hits≥2+零矛盾+dialogs>0），此时 eval 活或缓存已供证，func 重取同 DOM
+  // 必然同判，重跑是纯浪费；eval 死时首读恒 account_unconfirmed 不会误入。
+  const identityPending=result?.status==="account_unconfirmed";
+  // 首读已带 confirmed 缓存 proof 仍存疑 → 同 proof 重跑无意义，直接收手；
+  // 未带 proof 时先查 entry.documentId 的缓存（frameIds 首读拿不到 docId
+  // 钉住时仍可能命中），再惰性补取 func 直引（钉同一 documentId 防陈旧）。
+  if(identityPending&&account&&!cached){
+    const proof=relationProofCached(entry.documentId)||
+      await relationIdentityProof(tabId,entry.documentId,account,url);
+    if(proof){
+      const docTarget={tabId,documentIds:[entry.documentId]};
+      const [again]=await run(proof,docTarget);
+      if(again?.frameId===0&&again.documentId===entry.documentId){entry=again;result=again.result;}
+    }
+  }
+  return {entry,result};
+}
+
 async function relationFollowCommand(message, sender) {
   if (engine()!=="chrome") throw Error("关注单使用已登录的日常 Chrome");
   if (!["observe","focus","execute"].includes(message.command)||!/^\d{4}-\d{2}-\d{2}$/.test(message.day)||
@@ -833,7 +904,7 @@ async function submitObservedFollow(message,tab,entry,context,browser_evidence,b
     }
     stage="dispatch_click";
     mark(stage,"click_receipt_missing");
-    const [sent]=await chrome.scripting.executeScript({target:bound,func:relationFollowRead,args:[context,permit,null,false,globalThis.YangmaoIdentityProof?.source]});
+    const {entry:sent}=await relationFollowReadAuto(tab.id,bound,[context,permit,null,false],tab.url);
     const sameClickDocument=sent?.frameId===0&&sent.documentId===entry.documentId;
     if(sameClickDocument&&sent.result?.status==="follow_clicked_once"&&trace&&sent.result.clicked_at){
       trace.click={tab_id:tab.id,document_id:entry.documentId,observed_at:sent.result.clicked_at};
@@ -859,7 +930,7 @@ async function submitObservedFollow(message,tab,entry,context,browser_evidence,b
       if(network)return await stopSeen(network);
       if(writeLimited()){mark(stage,"write_request_limited");return {status:"pending_reconciliation"};}
       if(trace)trace.checks=++checks;
-      const [after]=await chrome.scripting.executeScript({target:bound,func:relationFollowRead,args:[context,null,null,false,globalThis.YangmaoIdentityProof?.source]});
+      const {entry:after}=await relationFollowReadAuto(tab.id,bound,[context,null,null,false],tab.url);
       const observed=after?.result;
       const same=after?.frameId===0&&after.documentId===entry.documentId;
       probe(observed,same);

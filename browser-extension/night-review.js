@@ -120,10 +120,11 @@ async function nightPage(h,ctx,stage,expires){
   }
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
   if(stage&&!b.document_id)return {result:{status:"document_unconfirmed"}};
-  const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
-    // captureAccountControls 常开（站主 12-13 亲批三修单）：失败时 DOM 现场
-    // （控件存在性/可见性/可见域）随 finish 落库，不再写死 false。
-    func:relationFollowRead,args:[ctx,null,{stage:stage||null,expires:expires||null},true,globalThis.YangmaoIdentityProof?.source]}).catch(()=>[]);
+  // captureAccountControls 常开（站主 12-13 亲批三修单）：失败时 DOM 现场
+  // （控件存在性/可见性/可见域）随 finish 落库，不再写死 false。
+  // relationFollowReadAuto：eval 通道死时自动补 func 直引 proof（12-21 修复）。
+  const {entry}=await relationFollowReadAuto(tab.id,target,
+    [ctx,null,{stage:stage||null,expires:expires||null},true],tab.url);
   if(entry?.frameId!==0||typeof entry.documentId!=="string"||
      b.document_id&&entry.documentId!==b.document_id)return {result:{status:"document_unconfirmed"}};
   if(!b.document_id&&matching){
