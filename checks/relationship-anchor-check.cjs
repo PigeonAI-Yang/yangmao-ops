@@ -274,6 +274,46 @@ function page(chrome, mainExtra = "") {
   ck("H8 header action not_following", r.viewer_relationship === "not_following", r.viewer_relationship);
 }
 
+// ============ H9. recommendation aria-label filtered ============
+{
+  const dom = makeDom(page("", profileMain("<div>"+IDLINE+COUNTS+"<div class=\"actions\"><button>Follow</button></div></div>",
+    "<section aria-label=\"Recommended\"><button>关注</button></section>")));
+  const recBtn = dom.window.document.querySelector("section[aria-label=\"Recommended\"] button");
+  recBtn.setAttribute("aria-label","关注 @otheruser");
+  const r = runRead(dom);
+  ck("H9 recommendation aria-label filtered", r.status === "observed", r.status);
+  ck("H9 candidates length 1", (r.account_controls || {}).action_candidates.length === 1,
+    JSON.stringify((r.account_controls || {}).action_candidates));
+  ck("H9 candidate is real button", (r.account_controls || {}).action_candidates[0] === "not_following:Follow",
+    JSON.stringify((r.account_controls || {}).action_candidates));
+}
+
+// ============ H10. real button aria ============
+{
+  const dom = makeDom(page("", head("<div class=\"actions\"><button>正在关注</button></div>")));
+  const btn = dom.window.document.querySelector(".actions button");
+  btn.setAttribute("aria-label","正在关注 @"+TARGET);
+  const r = runRead(dom);
+  ck("H10 real button with aria observed", r.status === "observed", r.status);
+  ck("H10 viewer_relationship following", r.viewer_relationship === "following", r.viewer_relationship);
+  ck("H10 candidate is following", (r.account_controls || {}).action_candidates[0] === "following:正在关注 @targetuser",
+    JSON.stringify((r.account_controls || {}).action_candidates));
+}
+
+// ============ H11. mixed page ============
+{
+  const dom = makeDom(page("", profileMain("<div>"+IDLINE+COUNTS+"<div class=\"actions\"><button>正在关注</button></div></div>",
+    "<section aria-label=\"Recommended\"><button>关注</button></section>")));
+  const recBtn = dom.window.document.querySelector("section[aria-label=\"Recommended\"] button");
+  recBtn.setAttribute("aria-label","关注 @otheruser");
+  const r = runRead(dom);
+  ck("H11 mixed page observed", r.status === "observed", r.status);
+  ck("H11 candidates length 1", (r.account_controls || {}).action_candidates.length === 1,
+    JSON.stringify((r.account_controls || {}).action_candidates));
+  ck("H11 candidate is real", (r.account_controls || {}).action_candidates[0] === "following:正在关注",
+    JSON.stringify((r.account_controls || {}).action_candidates));
+}
+
 // ============ I. 缺 counts 双链 → 头区块不可唯一解析 ============
 {
   const dom = makeDom(page("", profileMain(`<div>${IDLINE}<div class="actions"><button>Follow</button></div></div>`)));
