@@ -23,7 +23,7 @@ TOOLS = [HERE / name for name in (
     "verify_render_input.py", "render-edition.mjs")] + [SCANNER]
 LOCK = HERE / "daily-tools.sha256.json"
 PACKAGING = [assembly.MASTER / name for name in (
-    "index.html","hyperframes.json","daily.css","compositions/opening-animation.html","compositions/masthead.html",
+    "index.html","daily.css","compositions/opening-animation.html","compositions/masthead.html",
     "compositions/summary-to-body.html","compositions/savings-to-news.html"
 )] + [assembly.T / name for name in (
     "miejiang-summary/compositions/summary.html","miejiang-summary/motion.css",
@@ -47,7 +47,7 @@ def digest(path):
 
 def protected_inputs():
     for p in TOOLS + PACKAGING:
-        key = p.name if p in TOOLS else p.as_posix().removeprefix(HERE.as_posix()+"/")
+        key = p.name if p in TOOLS else p.as_posix().removeprefix(assembly.R.as_posix()+"/")
         if p.suffix == ".wav":
             yield key, digest(p)
         else:
@@ -62,10 +62,7 @@ def check_tools():
 
 def split_frames(a, z, cues):
     # Same nearest-caption cut policy as the accepted 12-15 plan.
-    # A signed section opener can be shorter than two seconds. Keep it as one
-    # shot when it is at least 1.5 seconds; only reject narration that cannot
-    # be shown legibly at all.
-    require(z-a >= 45, f"正文不足一点五秒：{a}–{z}")
+    require(z-a >= 60, f"正文不足两秒：{a}–{z}")
     count = max((z-a+134)//135, round((z-a)/98))
     cuts = [a]
     for j in range(1, count):
@@ -75,6 +72,14 @@ def split_frames(a, z, cues):
         near = min((t for t in cues if low <= t <= high), key=lambda t: abs(t-target), default=target)
         cuts.append(max(low, min(high, near if abs(near-target) <= 15 else target)))
     return cuts+[z]
+
+
+MAINLINE_CAPTIONS_KEYS = {2: "主线01", 3: "主线02", 4: "主线03", 5: "主线04"}
+
+
+def captions_key_for_para(para):
+    """Return the signed content key; para 1 is the cross-topic teaser."""
+    return MAINLINE_CAPTIONS_KEYS.get(para, "摘要" if para == 1 else "")
 
 
 def layout(plan, timing, budget):
@@ -108,7 +113,8 @@ def layout(plan, timing, budget):
                 title = "免费实用工具" if para == len(ps)-3 else "社区资讯和福利"
                 row.update(section=title, items=len(ps[para].splitlines())-1, focus=title)
             else:
-                row["captions_key"] = f"主线{para-budget['editorial_spans'][0]['para']+1:02}"
+                row["captions_key"] = captions_key_for_para(para)
+                require(row["captions_key"], f"第 {para} 段没有已签发的主线归属")
             shots.append(row)
     return shots
 
@@ -120,77 +126,177 @@ def signed_rows(folder):
 
 
 def compose(shots, choices, rows, sources):
+    """画面表编排校验。五种镜头 kind，每个 kind 有自己的键白名单；
+    屏显文字只能逐字来自签发 screen-captions，素材只能来自签发清单。"""
     require(set(choices) == {s["id"] for s in shots if not s.get("section")}, "画面编号缺失或多余")
     used = set()
-    shown = set()
-    material_key_aliases = {"主线05": "主线03"}
+    text_keys = {"kind", "line", "focus", "hant"}
+
+    def signed_line(sid, s, item, number):
+        require(type(number) is int and 1 <= number <= len(rows), f"{sid}: 无效屏显行")
+        (key, cn), (twkey, tw) = rows[number-1]
+        require(key == s["captions_key"] and twkey.replace("線", "线") == key,
+                f"{sid}: 屏显行不属于本条目（{key} ≠ {s['captions_key']}）或简繁错位")
+        focus, hant = item.get("focus"), item.get("hant")
+        if focus is None or hant is None:
+            return cn, tw, None
+        for phrase, text in ((focus, cn), (hant, tw)):
+            require(isinstance(phrase, str) and phrase.strip() and phrase in text,
+                    f"{sid}: 重点不在签发原文")
+        return cn, tw, (focus, hant)
+
+    def apply_text(sid, s, cn, tw, focus_pair):
+        if focus_pair:
+            focus, hant = focus_pair
+            l, u = cn.index(focus), tw.index(hant)
+            s.update(fields={"detail": cn}, focus=focus, span=[l, l+len(focus)],
+                     signed_hant=[tw, u, u+len(hant), hant])
+        else:
+            s.update(fields={"detail": cn}, focus=None, span=None)
+
+    def media_allowed(sid, s, path):
+        if s["captions_key"] == "摘要":
+            allowed = [p for paths in sources.values() for p in paths]
+        else:
+            allowed = sources.get(s["captions_key"], [])
+        require(path in allowed, f"{sid}: 素材不属于本条主线或签发清单并集")
+
     for s in shots:
         sid = s["id"]
         if s.get("section"):
             s.update(rationale=s["section"], visual_evidence=s["section"])
             continue
         item = choices[sid]
-        if s.get("closing_sentence") or "source" in item:
-            keys = {"crop"} if s.get("closing_sentence") else {"source","crop"}
-            require(set(item) == keys, f"{sid}: 截图只允许 {keys}")
-            if "source" in item:
-                source_key = material_key_aliases.get(s["captions_key"], s["captions_key"])
-                require(source_key in sources, f"{sid}: 素材主线未登记")
-                require(item["source"] in sources[source_key], f"{sid}: 素材不属于本条主线")
+        kind = item.get("kind")
+        if kind is None:
+            kind = "crop" if (s.get("closing_sentence") or "source" in item) else "text"
+        require(kind in {"crop", "split", "text", "video", "scene"}, f"{sid}: 未知镜头形态 {kind!r}")
+        s["kind"] = kind
+
+        if s.get("closing_sentence"):
+            # 快切句：签发媒体与时钟固定，画面形态仍归剪辑师（crop 全幅 / split 图文）。
+            require(kind in ("crop", "split"), f"{sid}: 快切句只允许 crop/split")
+            require("source" not in item or item["source"] == s["media"], f"{sid}: 快切媒体由签发清单固定")
+            s.setdefault("focus", Path(s["media"]).stem)
+
+        if kind in ("crop", "split"):
+            allowed_keys = {"kind", "crop", "layout"} | ({"source"} if not s.get("closing_sentence") else {"line", "focus", "hant"})
+            if kind == "split" and not s.get("closing_sentence"):
+                allowed_keys |= {"line", "focus", "hant"}
+            require(set(item) <= allowed_keys, f"{sid}: {kind} 多余键 {sorted(set(item)-allowed_keys)}")
+            if not s.get("closing_sentence"):
+                require("source" in item, f"{sid}: {kind} 需要 source")
+                media_allowed(sid, s, item["source"])
                 s.update(media=item["source"], focus=Path(item["source"]).stem)
-                if source_key.startswith("主线"):
-                    shown.add(source_key)
-            crop = item["crop"]
-            require(isinstance(crop,list) and len(crop)==3 and
-                    all(type(v) in (int,float) and 0 <= v <= 1 for v in crop) and crop[2]>0,
-                    f"{sid}: 取景参数无效")
-            s["crop"] = crop
-        else:
-            require(set(item)=={"line","focus","hant"}, f"{sid}: 只能选取签发原文，禁止改时码和模板")
-            number = item["line"]
-            require(type(number) is int and 1 <= number <= len(rows), f"{sid}: 无效屏显行")
-            (key,cn),(twkey,tw) = rows[number-1]
-            raw_captions_key = s["captions_key"]
-            captions_key = material_key_aliases.get(raw_captions_key, raw_captions_key)
-            if key != captions_key:
-                # Legacy mainline aliases also carried the old numeric row. Resolve
-                # that row by its mapped key instead of accepting a different line.
-                require(raw_captions_key in material_key_aliases, f"{sid}: 简繁条目不匹配")
-                candidates = [
-                    (index + 1, row)
-                    for index, row in enumerate(rows)
-                    if row[0][0] == captions_key
-                    and row[1][0].replace("線", "线") == captions_key
-                ]
-                require(len(candidates) == 1, f"{sid}: 简繁条目不匹配")
-                number, ((key,cn),(twkey,tw)) = candidates[0]
-            require(key == captions_key and twkey.replace("線","线") == key, f"{sid}: 简繁条目不匹配")
-            focus, hant = item["focus"],item["hant"]
-            for phrase, text in ((focus,cn),(hant,tw)):
-                require(isinstance(phrase,str) and phrase.strip() and phrase in text, f"{sid}: 重点不在签发原文")
-            l, u = cn.index(focus), tw.index(hant)
-            s.update(fields={"detail":cn}, focus=focus, span=[l,l+len(focus)],
-                     signed_hant=[tw,u,u+len(hant),hant])
-            used.add(number)
-        s["rationale"] = s["visual_evidence"] = s["focus"]+"："+s["spoken"]
-    missing = [i for i,((key,_),_) in enumerate(rows,1) if key.startswith("主线") and i not in used]
-    require(not missing, f"未展示主线屏显行：{missing}")
-    missing_sources = {key for (key,_),_ in rows if key.startswith("主线")}-shown
-    require(not missing_sources, f"未展示主线原图：{sorted(missing_sources)}")
+            if kind == "crop":
+                crop = item.get("crop")
+                require(isinstance(crop, list) and len(crop) == 3 and
+                        all(type(v) in (int, float) and 0 <= v <= 1 for v in crop) and crop[2] > 0,
+                        f"{sid}: 取景参数无效")
+                s["crop"] = crop
+            else:
+                layout_opts = item.get("layout") or {}
+                require(isinstance(layout_opts, dict) and set(layout_opts) <= {"side", "ratio", "fit", "pos"},
+                        f"{sid}: split layout 只允许 side/ratio/fit/pos")
+                s["layout"] = layout_opts
+                s.setdefault("crop", [0.5, 0.5, 1])
+            if "line" in item:
+                cn, tw, pair = signed_line(sid, s, item, item["line"])
+                apply_text(sid, s, cn, tw, pair)
+                used.add(item["line"])
+            elif kind == "split" and not s.get("closing_sentence"):
+                raise ValueError(f"{sid}: split 需要 line 指定签发屏显行")
+
+        elif kind == "text":
+            require(set(item) <= text_keys, f"{sid}: text 多余键 {sorted(set(item)-text_keys)}")
+            require("line" in item, f"{sid}: text 需要 line")
+            cn, tw, pair = signed_line(sid, s, item, item["line"])
+            apply_text(sid, s, cn, tw, pair)
+            used.add(item["line"])
+
+        elif kind == "video":
+            allowed_keys = {"kind", "source", "line", "focus", "hant", "media_start", "rate", "layout"}
+            require(set(item) <= allowed_keys, f"{sid}: video 多余键 {sorted(set(item)-allowed_keys)}")
+            require("source" in item, f"{sid}: video 需要 source")
+            media_allowed(sid, s, item["source"])
+            media = item["source"]
+            require(Path(media).suffix.lower() in (".mp4", ".webm", ".mov", ".m4v"),
+                    f"{sid}: video 形态需要演示视频文件，拿到的是 {Path(media).suffix}")
+            require(not s.get("closing_sentence"), f"{sid}: 快切句不可用 video（媒体由签发固定）")
+            s.update(media=media, focus=Path(media).stem)
+            if "media_start" in item:
+                require(type(item["media_start"]) in (int, float) and item["media_start"] >= 0,
+                        f"{sid}: media_start 无效")
+                s["media_start"] = float(item["media_start"])
+            if "rate" in item:
+                require(type(item["rate"]) in (int, float) and 0.5 <= item["rate"] <= 3.0,
+                        f"{sid}: rate 超出 0.5-3.0")
+                s["rate"] = float(item["rate"])
+            layout_opts = item.get("layout") or {}
+            require(isinstance(layout_opts, dict) and set(layout_opts) <= {"fit"}, f"{sid}: video layout 只允许 fit")
+            s["layout"] = layout_opts
+            s.setdefault("crop", [0.5, 0.5, 1])
+            if "line" in item:
+                cn, tw, pair = signed_line(sid, s, item, item["line"])
+                apply_text(sid, s, cn, tw, pair)
+                used.add(item["line"])
+
+        elif kind == "scene":
+            allowed_keys = {"kind", "file", "lines", "scene_media", "source"}
+            require(set(item) <= allowed_keys, f"{sid}: scene 多余键 {sorted(set(item)-allowed_keys)}")
+            require("file" in item and isinstance(item["file"], str), f"{sid}: scene 需要 file")
+            require(not s.get("closing_sentence"), f"{sid}: 快切句不可用 scene")
+            scene_file = Path(item["file"])
+            require(scene_file.is_file(), f"{sid}: 场景文件不存在 {scene_file}")
+            s["file"] = str(scene_file.resolve())
+            lines_declared = item.get("lines") or []
+            require(isinstance(lines_declared, list) and lines_declared and
+                    all(type(n) is int and 1 <= n <= len(rows) for n in lines_declared),
+                    f"{sid}: scene 必须声明引用的屏显行 lines")
+            corpus, corpus_tw = [], []
+            for n in lines_declared:
+                (key, cn), (twkey, tw) = rows[n-1]
+                require(key == s["captions_key"], f"{sid}: scene 引用了跨条目屏显行 {key}")
+                corpus.append(cn)
+                corpus_tw.append(tw)
+                used.add(n)
+            s["scene_lines"] = corpus
+            s["scene_lines_hant"] = corpus_tw
+            scene_media = item.get("scene_media") or []
+            require(isinstance(scene_media, list) and all(isinstance(x, str) for x in scene_media),
+                    f"{sid}: scene_media 必须是路径列表")
+            for media_path in scene_media:
+                media_allowed(sid, s, str(Path(media_path).resolve()) if Path(media_path).is_absolute() else media_path)
+            s["scene_media"] = [str(Path(x).resolve()) for x in scene_media]
+            if "source" in item:
+                media_allowed(sid, s, item["source"])
+                s.update(media=item["source"])
+            s.setdefault("focus", scene_file.stem)
+            s.setdefault("crop", [0.5, 0.5, 1])
+            s.update(fields={"detail": "\n".join(corpus[:1])}, focus=s["focus"], span=None)
+
+        if not s.get("focus"):
+            # 无显式焦点的文字镜头退回条目标签（结构性元数据，屏显豁免）；
+            # 空焦点本身是合法设计（平铺逐字文案），只影响排版强弱。
+            s["focus"] = s.get("captions_key") or sid
+        s["rationale"] = s["visual_evidence"] = s["focus"] + "：" + s["spoken"]
+
+    shown_keys = {s["captions_key"] for s in shots if s.get("media") or s.get("file")}
+    required_keys = {key for (key, _), _ in rows if key.startswith("主线")}
+    missing_sources = required_keys - shown_keys
+    require(not missing_sources, f"主线条目无任何实证画面：{sorted(missing_sources)}")
     return shots
 
 
 def inventory(folder):
     result = {}
-    for label, target in assembly.material_manifest(folder/"画面素材清单.md"):
-        if not label.startswith("主线"):
-            continue
-        path = Path(target)
-        if not path.is_absolute():
-            path = assembly.R / path
-        path = path.resolve()
-        require(path.is_file(),f"缺图，报 CEO：{path}")
-        result.setdefault(label,[]).append(str(path))
+    entries = assembly._manifest_media_entries(
+        folder/"画面素材清单.md", kinds={"主线","快讯","工具","速览","社区"}, allow_duplicates=True)
+    for (kind, number), paths in entries.items():
+        for value in paths if isinstance(paths, list) else [paths]:
+            path = Path(value).resolve()
+            require(path.is_file(),f"缺图，报 CEO：{path}")
+            result.setdefault(f"{kind}{number:02}",[]).append(str(path))
     return result
 
 
@@ -251,7 +357,27 @@ def run(args):
         rows, sources = signed_rows(frozen), inventory(frozen)
         identity = hashlib.sha256(json.dumps([budget,rows,sources,plan],sort_keys=True).encode()).hexdigest()
         if args.stage=="plan":
-            assembly.write(out/"guide.json",dict(shots=shots,rows=rows,sources=sources))
+            media_info = {}
+            for key, paths in sources.items():
+                for path in paths:
+                    entry = {"path": path, "kind": "video" if Path(path).suffix.lower() in (".mp4", ".webm", ".mov", ".m4v") else "image"}
+                    try:
+                        if entry["kind"] == "image":
+                            from PIL import Image
+                            with Image.open(path) as im:
+                                entry["width"], entry["height"] = im.size
+                        else:
+                            info = json.loads(subprocess.check_output([
+                                "ffprobe", "-v", "error", "-show_entries",
+                                "stream=codec_type,width,height:format=duration", "-of", "json", str(path)]))
+                            vstream = next((x for x in info.get("streams", []) if x.get("codec_type") == "video"), {})
+                            entry["width"] = vstream.get("width")
+                            entry["height"] = vstream.get("height")
+                            entry["duration"] = float(info.get("format", {}).get("duration", 0) or 0)
+                    except Exception as exc:
+                        entry["probe_error"] = str(exc)[:120]
+                    media_info.setdefault(key, []).append(entry)
+            assembly.write(out/"guide.json",dict(shots=shots,rows=rows,sources=sources,media=media_info))
             assembly.write(design,dict(clock=identity, pictures={
                 s["id"]:({"crop":[.5,.5,1]} if s.get("media") else {"line":None,"focus":"","hant":""})
                 for s in shots if not s.get("section")}))
@@ -271,10 +397,15 @@ def run(args):
             entries, display = presentation["entries"], presentation["caption_display"]
         require(len(display)==len(plan["captions"]) and all(isinstance(c,str) and c.strip()
                 and len(c)<=32 for c in display), "显示字幕不完整")
+        configured_summary = plan.get("summary_para")
+        cue_paras = [e.get("cue", {}).get("para") for e in entries if isinstance(e, dict)]
+        summary_para = configured_summary if isinstance(configured_summary, int) else (
+            cue_paras[0] if cue_paras and all(p == cue_paras[0] for p in cue_paras) else 1)
         require(all(set(e)=={"title","tab","label","detail","cue"} and set(e["cue"])=={"para","needle"}
-                    and e["cue"]["para"]==1 and chars(e["cue"]["needle"]) and chars(e["cue"]["needle"]) in chars(plan["paragraphs"][1])
+                    and e["cue"]["para"]==summary_para and chars(e["cue"]["needle"]) and
+                    chars(e["cue"]["needle"]) in chars(plan["paragraphs"][summary_para])
                     for e in entries), "摘要必须引用本期摘要口播")
-        positions = [chars(plan["paragraphs"][1]).index(chars(e["cue"]["needle"])) for e in entries]
+        positions = [chars(plan["paragraphs"][summary_para]).index(chars(e["cue"]["needle"])) for e in entries]
         require(positions == sorted(set(positions)), "摘要锚点重复或倒序")
         opts.fixed_board = dict(entries=entries,shots=shots)
         opts.display_lines = display

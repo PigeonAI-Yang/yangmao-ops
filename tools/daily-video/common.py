@@ -6,8 +6,10 @@ import re
 import subprocess
 from pathlib import Path
 
-ROOT = Path('J:/PigeonYang/yangmao-web')
+ROOT = Path(__file__).resolve().parents[2]
 VIDEO = ROOT / 'video'
+EPISODES = VIDEO / 'episodes'
+MEDIA_EPISODES = Path('G:/Yangmao-Media/workspace/video/episodes')
 LOCAL_PROJECT = Path('J:/PigeonYang/yangmao-web')
 AUDITION = Path(os.environ.get('YANGMAO_AUDIO_RUNTIME', 'J:/PigeonYang/sites/ygww/video/voice-auditions/2026-11-04-local-tts'))
 COSY_RUNTIME = Path(os.environ.get('YANGMAO_COSYVOICE_RUNTIME', 'G:/checkpoints/yangmao-tts'))
@@ -17,6 +19,8 @@ COSY_REFERENCE = Path(os.environ.get('YANGMAO_COSYVOICE_REFERENCE', AUDITION / '
 PROFILE = VIDEO / 'voice-profile.json'
 FORMAT = VIDEO / 'production-profile.json'
 SYNTHESIS = {'mode': 'continuous', 'seed': 42, 'max_new_tokens': 8192}
+DAILY_SYNTHESIS = {**SYNTHESIS, 'mode': 'grouped', 'max_sentences': 3, 'target_characters': 110, 'batch_size': 4}
+
 COSY_SPEED = 1.05
 COSY_SYNTHESIS = {'mode': 'cosyvoice-grouped', 'max_sentences': 3, 'seed': 42}
 COSY_INSTRUCTION = '请用平稳亲切的普通话播报，清楚读出数字和名称，句尾自然收住。'
@@ -56,9 +60,27 @@ def profile_for(data, *, legacy=False, cosy_speed=COSY_SPEED):
     return profile
 
 
+def write(path, value):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    target = Path(path)
+    temporary = target.with_suffix(target.suffix + '.tmp')
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    temporary.replace(target)
+
+
 def digest(value):
     data = value.read_bytes() if isinstance(value, Path) else json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
     return hashlib.sha256(data).hexdigest()
+
+
+def run(args, **kwargs):
+    return subprocess.run([str(x) for x in args], check=True, **kwargs)
+
+
+def audio_duration(path):
+    result = run(['ffmpeg', '-v', 'error', '-i', path, '-vn', '-ac', '1', '-ar', '24000', '-f', 's16le', '-'], capture_output=True)
+    return len(result.stdout) / 48000
+
 
 def chars(text):
     return ''.join(c.lower() for c in text if c.isalnum())
@@ -87,6 +109,48 @@ def caption_texts(data):
     if len(display) != len(texts) or any(not isinstance(t, str) or not t.strip() or len(t) > 32 for t in display):
         raise ValueError('Display captions need one nonempty string per caption, at most 32 characters')
     return texts
+
+
+def episode_path(path):
+    resolved = Path(path).resolve()
+    if resolved.is_relative_to(EPISODES):
+        return resolved
+    if resolved.is_relative_to(MEDIA_EPISODES):
+        alias = EPISODES / resolved.relative_to(MEDIA_EPISODES)
+        if alias.resolve() == resolved:
+            return alias
+    raise ValueError('Use video/episodes/<Beijing-date>/')
+
+
+def create_episode_directory(root):
+    if ROOT != LOCAL_PROJECT:
+        root.mkdir(parents=True)
+        return
+    if not MEDIA_EPISODES.is_dir():
+        raise FileNotFoundError(f'Yangmao media library unavailable: {MEDIA_EPISODES}')
+    if EPISODES.resolve() == MEDIA_EPISODES:
+        root.mkdir()
+        return
+    from _winapi import CreateJunction
+
+    destination = MEDIA_EPISODES / root.name
+    destination.mkdir()
+    try:
+        CreateJunction(str(destination), str(root))
+    except OSError:
+        destination.rmdir()
+        raise
+
+
+def episode(path, require_scenes=False):
+    root = episode_path(path)
+    if root == EPISODES:
+        raise ValueError('Use video/episodes/<Beijing-date>/')
+    data = read(root / 'episode.json')
+    if data.get('schema_version') != 1 or not data.get('narration'):
+        raise ValueError('Missing schema_version=1 or continuous narration')
+    caption_texts(data)
+    return root, data
 
 
 def voice_key(data, profile, synthesis=SYNTHESIS):

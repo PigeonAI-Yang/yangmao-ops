@@ -113,3 +113,29 @@ class ScreenCopyGateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SceneTextGateTest(unittest.TestCase):
+    def test_extract_ignores_script_and_style(self):
+        from screen_copy_gate import extract_scene_text_chunks
+        chunks = extract_scene_text_chunks(
+            "<template><div><style>.x{color:red}</style><p>你好世界</p>"
+            "<script>var noise=1;</script><span>正文片段</span></div></template>")
+        self.assertIn("你好世界", chunks)
+        self.assertIn("正文片段", chunks)
+        self.assertFalse(any("noise" in c or "color" in c for c in chunks))
+
+    def test_scene_text_must_be_signed_verbatim(self):
+        from screen_copy_gate import scene_text_problems
+        corpus = ["今天最大的事有三件，第一件是 Inferway 免费目录。"]
+        ok = "<template><div><p>今天最大的事有三件</p><p>3.5</p></div></template>"
+        self.assertEqual(scene_text_problems(ok, corpus, "s1"), [])
+        bad = "<template><div><p>今天最大的事有五件</p></div></template>"
+        problems = scene_text_problems(bad, corpus, "s1")
+        self.assertTrue(any("签发原文" in p for p in problems), problems)
+
+    def test_scene_text_chunked_across_elements_is_accepted(self):
+        from screen_copy_gate import scene_text_problems
+        corpus = ["Inferway 每天 200 万 token 免费。"]
+        html = "<template><div><span>Inferway</span><span>每天</span><b>200 万 token</b></div></template>"
+        self.assertEqual(scene_text_problems(html, corpus, "s1"), [])

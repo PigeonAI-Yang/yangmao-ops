@@ -1,5 +1,5 @@
-import { pathToFileURL, fileURLToPath } from 'node:url';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { mkdir, writeFile, readdir, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
@@ -10,17 +10,47 @@ const out = resolve(outputArg);
 const spans = firstArg.includes(":") ? firstArg.split(",").map(s => s.split(":").map(Number)) : null; const first = Number(firstArg);
 const last = Number(lastArg);
 const workers = Number(workersArg ?? 1); const phone = phoneArg === "phone"; const fps = phone ? 15 : 30;
-const dist = pathToFileURL('J:/Users/yangda01/AppData/Local/npm-cache/_npx/702923228c2ce1e6/node_modules/hyperframes/dist').href;
-const { bundleWithLocalizedFonts } = await import(dist + '/bundleWithLocalizedFonts-5Q3H3IQD.js');
-const { serveStaticProjectHtml } = await import(dist + '/chunk-XR5WAHED.js');
+// hyperframes dist internals are hash-named build artifacts that change on every
+// upgrade (0.10.52 refresh destroyed the pinned filenames). Discover the barrel
+// file for each symbol by scanning export statements at runtime instead.
+const distDir = 'J:/Users/yangda01/AppData/Local/npm-cache/_npx/702923228c2ce1e6/node_modules/hyperframes/dist';
+const dist = pathToFileURL(distDir).href;
+async function importSymbol(symbol) {
+  const files = (await readdir(distDir)).filter(n => n.endsWith('.js')).sort();
+  // Semantically named barrel files are the stable references across upgrades;
+  // chunk-*.js internals are matched only as a fallback.
+  const ordered = [...files.filter(n => !n.startsWith('chunk-')), ...files.filter(n => n.startsWith('chunk-'))];
+  for (const name of ordered) {
+    let source;
+    try {
+      source = await readFile(join(distDir, name), 'utf8');
+    } catch {
+      continue;
+    }
+    const exported = [...source.matchAll(/export\s*\{([^}]*)\}/gs)]
+      .flatMap(m => m[1].split(',').map(s => s.trim().split(/\s+as\s+/).pop()));
+    if (exported.includes(symbol)) {
+      const mod = await import(dist + '/' + name);
+      if (typeof mod[symbol] === 'function') return { [symbol]: mod[symbol] };
+    }
+  }
+  throw new Error(`hyperframes dist no longer exports ${symbol}; renderer needs a maintainer`);
+}
+async function importSymbols(symbols) {
+  const out = {};
+  for (const symbol of symbols) Object.assign(out, await importSymbol(symbol));
+  return out;
+}
+const { bundleWithLocalizedFonts } = await importSymbols(['bundleWithLocalizedFonts']);
+const { serveStaticProjectHtml } = await importSymbols(['serveStaticProjectHtml']);
 const { openSettledCompositionPage, seekCompositionTimelineOnly, settleCompositionSeek } =
-  await import(dist + '/chunk-S4QXUBW5.js');
+  await importSymbols(['openSettledCompositionPage', 'seekCompositionTimelineOnly', 'settleCompositionSeek']);
 
 // T5 render input lock (2026-12-10 remediation): refuse to render any project
 // whose inputs drifted after assembly. Patching after assembly is the retired
 // route — a drifted file must go back through assemble_daily, never here.
 {
-  const gate = spawn('python', ['-X', 'utf8', fileURLToPath(new URL('./verify_render_input.py', import.meta.url)), project], { stdio: 'inherit' });
+  const gate = spawn('python', ['-X', 'utf8', 'J:/PigeonYang/yangmao-web/scripts/video/verify_render_input.py', project], { stdio: 'inherit' });
   const [code] = await once(gate, 'exit');
   if (code !== 0) {
     console.error('render-edition: T5 input lock refused render — reassemble, do not patch');
