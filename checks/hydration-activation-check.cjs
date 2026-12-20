@@ -15,6 +15,7 @@ const assert = require("node:assert/strict");
 const FOCUS_REACTIVATE_MAX = 3;
 const FOCUS_REACTIVATE_DELAYS_MS = [300, 1000, 2000];
 const INTAKE_FOCUS_REACTIVATE_MAX = 3;
+const RELATIONSHIP_FOCUS_REACTIVATE_MAX = 3;
 const INTAKE_FOCUS_REACTIVATE_DELAYS_MS = [300, 1000, 2000];
 
 // —— publish 车道:导航前激活 + 结案归还 ——
@@ -194,6 +195,34 @@ async function dailyFlow({ activateDuringProbe = true, restoreOnExit = true } = 
   return { calls, dailyActivated, tab, win };
 }
 
+// —— relationship 车道:交互期控件探测激活纪律 ——
+// 镜像 relationship-follow.js observeFollowTab() 的关键片段。
+// 形状:观察标签 → 检查 tab.active → 失焦时有界重激活 → executeScript 探测。
+async function relationshipFlow({ tabActive = false, reactivations = 0, probeResult = null } = {}) {
+  const calls = [];
+  const tab = { id: 400, windowId: 4, active: tabActive, url: 'https://x.com/user', status: 'complete' };
+  const binding = { window_id: 4, focus_reactivations: reactivations };
+
+  // 镜像 observeFollowTab 的激活纪律片段
+  if (!tab.active && Number.isSafeInteger(binding.window_id)) {
+    const reactivations = binding.focus_reactivations || 0;
+    if (reactivations < RELATIONSHIP_FOCUS_REACTIVATE_MAX) {
+      binding.focus_reactivations = reactivations + 1;
+      calls.push('tabs.update_active');
+      calls.push('noteSelfActivation');
+      tab.active = true;
+      await new Promise(r => setTimeout(r, 10)); // 模拟 waiting(800)
+      calls.push('saveFollowTab');
+    }
+  }
+
+  // 镜像 executeScript 探测
+  calls.push('executeScript_probe');
+  const result = probeResult || { status: 'observed', viewer_relationship: 'not_following' };
+
+  return { calls, tab, binding, result };
+}
+
 // —— 测试断言 ——
 (async () => {
   let pass = 0, fail = 0;
@@ -286,6 +315,30 @@ async function dailyFlow({ activateDuringProbe = true, restoreOnExit = true } = 
   {
     const r = await dailyFlow({ activateDuringProbe: true, restoreOnExit: true });
     t("daily:结案归还", r.calls.includes("restore_foreground"));
+  }
+
+  // === relationship 车道 ===
+  console.log('\n=== relationship 车道 ===');
+
+  // 断言 10: 交互期控件探测失焦重激活有界性
+  {
+    const r = await relationshipFlow({ tabActive: false, reactivations: 0 });
+    t('relationship:失焦时激活', r.calls.includes('tabs.update_active'));
+    t('relationship:激活次数为1', r.binding.focus_reactivations === 1);
+  }
+
+  // 断言 11: 重激活次数不超上限
+  {
+    const r = await relationshipFlow({ tabActive: false, reactivations: RELATIONSHIP_FOCUS_REACTIVATE_MAX });
+    t('relationship:超上限不再激活', !r.calls.includes('tabs.update_active'));
+    t('relationship:次数保持上限', r.binding.focus_reactivations === RELATIONSHIP_FOCUS_REACTIVATE_MAX);
+  }
+
+  // 断言 12: 已激活标签不重复激活
+  {
+    const r = await relationshipFlow({ tabActive: true, reactivations: 0 });
+    t('relationship:已激活不重复激活', !r.calls.includes('tabs.update_active'));
+    t('relationship:次数保持0', r.binding.focus_reactivations === 0);
   }
 
   // === metrics 车道(说明理由) ===

@@ -1,3 +1,8 @@
+// 关系车道激活纪律常量（12-20 hydration 修复）：
+// 控件探测相位失焦重激活上限——与 background-sw-r78.js 的 FOCUS_REACTIVATE_MAX 同值，
+// 依据=实测水合渲染在激活后 1-3 次内完成，超过 3 次仍零渲染判定为真死。
+const RELATIONSHIP_FOCUS_REACTIVATE_MAX = 3;
+
 const followJobs = new Set();
 let followDispatchBusy=false;
 let followReadbackBusy=false;
@@ -263,6 +268,22 @@ async function observeFollowTab(h,context,captureAccountControls=false){
   const managed=managedTemporary(owned?.entry);
   if(b.ledger_opened_at&&b.document_id&&!sameFollowTab(h,await h.ledger.verifyMine(tab.id)))
     return {result:{status:followProfileRoute(tab.url)===context.profile_url?"document_unconfirmed":"wrong_page"}};
+  // 交互期控件探测激活纪律（12-20 hydration 修复，CEO msg_cce40aefa26b）：
+  // 控件持续不可见且 tab 失焦时有界重激活——未激活标签页的渲染管线被冻结，
+  // executeScript 注入的 relationFollowRead 读到的是未水合 DOM（control_unconfirmed 假死）。
+  // 判死必须是「激活后重探仍零渲染」的结论，与 identity 相位同一套终审语义。
+  if(!tab.active&&Number.isSafeInteger(b.window_id)){
+    const reactivations=b.focus_reactivations||0;
+    if(reactivations<RELATIONSHIP_FOCUS_REACTIVATE_MAX){
+      b.focus_reactivations=reactivations+1;
+      const cancel=h.ledger?.noteSelfActivation?.(tab.id,b.window_id,1500);
+      try{await chrome.tabs.update(tab.id,{active:true});}
+      catch{cancel?.();}
+      // 激活后给渲染管线一个水合窗口，再进探测循环
+      await waiting(800);
+      await saveFollowTab(h);
+    }
+  }
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
   const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
     func:relationFollowRead,args:[context,null,null,captureAccountControls]}).catch(()=>[]);
