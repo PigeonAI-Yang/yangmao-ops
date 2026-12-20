@@ -129,12 +129,15 @@ jobs:
           test -f checks/tab-pileup-recovery-20261215.cjs
           test -f checks/verify-closeout-paths.cjs
           test -f checks/verify-x-list-shadow-transport.cjs
+          test -f checks/lane-window-check.cjs
       - name: Run isolated tab-pileup recovery simulation
         run: node checks/tab-pileup-recovery-20261215.cjs
       - name: Verify closeout retry and draft protection
         run: node checks/verify-closeout-paths.cjs browser-extension/background.js
       - name: Verify shadow transport and ledger recovery
         run: node checks/verify-x-list-shadow-transport.cjs
+      - name: Verify lane-window isolation and follow-tab window tolerance
+        run: node checks/lane-window-check.cjs
       - name: Upload isolated report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

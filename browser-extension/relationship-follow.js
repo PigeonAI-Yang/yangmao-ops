@@ -80,6 +80,110 @@ async function saveFollowTab(h){
   await chrome.storage.session.set({[h.key]:h.binding});
 }
 
+// ===== 12-21 车道分窗（站长裁决：每车道一窗口/context，恢复 12-13 铁律）=====
+// relationshipLaneWindowGeometry 是 x-list-transport.js laneWindowGeometry 的 fork——
+// 几何算法复制进本文件自用（统一重构归后续批次），今晚不动 x-list-transport 一个字节。
+// 槽位注册表：槽位号索引进角点候选池（副屏四角在前、主屏四角在后，与 x-list
+// 同序）。实读：x-list 只占 slot 0（laneWindowGeometry 仅被 slot=0 调一次），
+// growth 车道不走槽位几何（windows.create 默认落位不传 left/top/width/height）。
+// x-follow/x-unfollow 各占独立确定性槽位，互不重叠也不撞 x-list slot0——
+// 同窗即同病，故两 lane 必须分窗。
+const RELATIONSHIP_LANE_WINDOW_SLOTS={"x-follow":1,"x-unfollow":2};
+const RELATIONSHIP_LANE_MARK="#ym-lane-";
+
+async function relationshipLaneWindowGeometry(slot) {
+  // fork 自 x-list-transport.js laneWindowGeometry（逐字复制，统一重构归后续批次）。
+  // 2026-12-12 修正：槽位落点必须真实落在某块显示器内，不能用包围盒
+  // 并集的极值角——本机显示器是 L 形布局（主屏 0,0-3440,1440 + 副屏
+  // 653,1440-2573,2520），并集右下角 (3416,2456) 在物理上不存在于
+  // 任何显示器，chrome.windows.create 按「50% within visible screen
+  // space」校验拒收（shadow job4/5/6 三连失败实证）。新规则：逐显示器
+  // 枚举四角候选，窗口中心必须落在该显示器矩形内才可用；首槽优先用
+  // 副屏（用户主屏焦点暴露面最小），全部失败退主屏右下。
+  const width = 800, height = 600;
+  function cornerCandidates(d, vw, vh) {
+    const { left, top } = d.bounds, w = d.bounds.width, h = d.bounds.height;
+    return [
+      { left: left + w - vw - 24, top: top + h - vh - 64, screen: d },
+      { left: left + w - vw - 24, top: top + 24, screen: d },
+      { left: left + 24, top: top + h - vh - 64, screen: d },
+      { left: left + 24, top: top + 24, screen: d },
+    ].filter(c => {
+      const cx = c.left + vw / 2, cy = c.top + vh / 2;
+      return cx >= left + 20 && cx <= left + w - 20 && cy >= top + 20 && cy <= top + h - 20;
+    });
+  }
+  let displays = [];
+  try {
+    displays = await chrome.system.display.getInfo();
+  } catch {} // 显示器枚举失败仅退化为默认几何池,窗口落点由创建后回读断言兜底,静默正确
+  const pool = [];
+  if (displays.length) {
+    // 副屏优先（暴露面小），主屏兜底；显示器按是否主屏排序，副屏在前。
+    const ordered = [...displays].sort((a, b) => (a.isPrimary ? 1 : 0) - (b.isPrimary ? 1 : 0));
+    for (const d of ordered) for (const c of cornerCandidates(d, width, height)) pool.push(c);
+  }
+  if (!pool.length) {
+    // 显示读数不可用时退 1920x1080 单屏四角——单屏必然矩形，极值角合法。
+    const vw = 1920, vh = 1080;
+    for (const c of [
+      { left: vw - width - 24, top: vh - height - 64 },
+      { left: vw - width - 24, top: 24 },
+      { left: 24, top: vh - height - 64 },
+      { left: 24, top: 24 },
+    ]) pool.push(c);
+  }
+  const at = pool[slot % pool.length];
+  return { left: Math.round(at.left), top: Math.round(at.top), width, height };
+}
+
+// find-or-create：先按锚台账标签找本 lane 已有窗（台账标签=窗口属主），找不到
+// 才几何落位新建。永远不采纳 sender/他人窗口——谁发消息落谁窗正是本病灶。
+async function relationshipLaneWindow(lane){
+  const slot=RELATIONSHIP_LANE_WINDOW_SLOTS[lane];
+  if(!Number.isSafeInteger(slot))return null;
+  const sessionKey="ym_lane_window:"+lane;
+  const stored=(await chrome.storage.session.get(sessionKey))[sessionKey];
+  if(Number.isSafeInteger(stored?.anchor_tab_id)){
+    const anchor=await chrome.tabs.get(stored.anchor_tab_id).catch(()=>null);
+    if(anchor&&!anchor.incognito&&Number.isSafeInteger(anchor.windowId)){
+      const win=await chrome.windows.get(anchor.windowId).catch(()=>null);
+      if(win&&!win.incognito&&win.type==="normal")return win.id;
+    }
+  }
+  // 会话绑定失效时按锚标记扫窗兜底（SW 空闲回收/会话边界自愈）。
+  const wins=await chrome.windows.getAll({windowTypes:["normal"]}).catch(()=>[]);
+  for(const w of wins||[]){
+    if(w.incognito||!Number.isSafeInteger(w.id)||w.id<0)continue;
+    const tabs=await chrome.tabs.query({windowId:w.id}).catch(()=>[]);
+    if((tabs||[]).some(t=>typeof t?.url==="string"&&t.url.includes(RELATIONSHIP_LANE_MARK+lane)))return w.id;
+  }
+  const geo=await relationshipLaneWindowGeometry(slot);
+  const base=(typeof WORKBENCH==="string"&&WORKBENCH)||"http://127.0.0.1:8774/browser-extension";
+  const url=base+"/reader-blank"+RELATIONSHIP_LANE_MARK+lane+"-"+crypto.randomUUID();
+  const win=await chrome.windows.create({type:"normal",url,focused:false,incognito:false,
+    left:geo.left,top:geo.top,width:geo.width,height:geo.height}).catch(()=>null);
+  if(!win||win.incognito||!Number.isSafeInteger(win.id)||win.id<0)return null;
+  // 创建后回读：锚标签须确实落在新窗（短轮询等 tab 注册），否则视为失败不复用。
+  let anchor=null;
+  for(let i=0;i<15&&!anchor;i++){
+    const tabs=await chrome.tabs.query({windowId:win.id}).catch(()=>[]);
+    anchor=(tabs||[]).find(t=>typeof t?.url==="string"&&t.url.includes(RELATIONSHIP_LANE_MARK+lane))||null;
+    if(!anchor)await new Promise(r=>setTimeout(r,100));
+  }
+  if(!anchor||!Number.isSafeInteger(anchor.id))return null;
+  await chrome.storage.session.set({[sessionKey]:{anchor_tab_id:anchor.id,window_id:win.id}}).catch(()=>{});
+  // 锚标签登记进台账：本 lane 窗口属主=本 lane 台账标签（审计可见；
+  // recoverTemporary orphan 清扫前缀 ym-<lane>- 不匹配 ym-lane- 不误伤）。
+  // retention 必须用 continuation：evidence 会被 sweepEvidenceOrphans 按
+  // x-follow/x-unfollow 车道收割（锚是窗的永久居民，收了窗就没了）；
+  // in_progress 会被 sweepZombieInProgress 在启用后按无引用超龄收割；
+  // continuation 是两收割器都显式排除的人工处置面，确定性不自动收。
+  try{await globalThis.YangmaoTabLedger?.open(anchor.id,{lane,key:"window-anchor",url:anchor.url,
+    windowId:win.id,retention:"continuation",reason:"lane_window_anchor"});}catch(_){}
+  return win.id;
+}
+
 async function openFollowTab(caseKey,windowId,profileUrl,lane=followTabLane){
   const ledger=globalThis.YangmaoTabLedger;
   if(!ledger)throw Error("关注标签台账不可用");
@@ -230,7 +334,9 @@ async function loadFollowTab(caseKey,windowId,context,lane=followTabLane,automat
   }
   if(!h.binding)return null;
   const tab=await chrome.tabs.get(h.binding.tab_id).catch(()=>null);
-  if(!tab||tab.incognito||tab.windowId!==windowId){h.blocked=tab?"window_changed":"tab_gone";return h;}
+  // 12-21 分窗：标签身份以台账为准、窗口是偶发属性——按 tab_id 全局找不限窗，
+  // 既存绑定不迁移不打扰用户；窗口归属由 lane 自有窗在创建新标签时保证。
+  if(!tab||tab.incognito){h.blocked="tab_gone";return h;}
   h.tab=tab;
   const check=await h.ledger?.verifyMine(tab.id);
   if(h.binding.ledger_opened_at){
@@ -756,7 +862,10 @@ async function relationFollowCommand(message, sender) {
       !/^[1-9]\d{0,23}$/.test(context.uid)||context.profile_url!=="https://x.com/"+context.target)
     throw Error("工作台未返回唯一原对象");
   const caseKey=message.day+":"+message.id;
-  const windowId=sender.tab.windowId;
+  // 12-21 分窗：窗口归 lane 自有窗，永不采纳 sender.tab.windowId
+  // （谁发消息落谁窗正是本病灶——follow 车道窗是继承的不是分配的）。
+  const windowId=await relationshipLaneWindow(followTabLane).catch(()=>null);
+  if(!Number.isSafeInteger(windowId)||windowId<0)return {status:"profile_unconfirmed",binding_reason:"lane_window_unavailable"};
   let handle,close=false,reason="result_pending";
   try{
     handle=await loadFollowTab(caseKey,windowId,context);
@@ -972,9 +1081,9 @@ async function pollScheduledFollow(){
   try{
     const token=await pairingToken();
     if(!token)return;
-    const window=await chrome.windows.getLastFocused({windowTypes:["normal"]});
-    if(window?.incognito||!Number.isSafeInteger(window?.id)||window.id<0)return;
-    if(await relationshipEditorBusy(window.id))return;
+    const windowId=await relationshipLaneWindow(followTabLane).catch(()=>null);
+    if(!Number.isSafeInteger(windowId)||windowId<0)return;
+    if(await relationshipEditorBusy(windowId))return;
     call=async data=>{
       const r=await fetch(ORIGIN+"/api/relationship-follow-dispatch",{method:"POST",cache:"no-store",
         signal:AbortSignal.any([AbortSignal.timeout(5000),watchdog.signal]),
@@ -1000,11 +1109,11 @@ async function pollScheduledFollow(){
     key=local;
     const scope={task:job.task,lease:job.lease};
     if(trace){trace.stage="open_profile";trace.code="original_binding_unavailable";}
-    handle=await loadFollowTab(key,window.id,job,followTabLane,true);
+    handle=await loadFollowTab(key,windowId,job,followTabLane,true);
     if(handle)handle.requestPacing=job.request_pacing;
     if(handle?.blocked){reason="tab_ownership_unconfirmed";return;}
     if(!handle){
-      handle=await openFollowTab(key,window.id,job.profile_url);
+      handle=await openFollowTab(key,windowId,job.profile_url);
       handle.requestPacing=job.request_pacing;
       stops.set(handle.binding.tab_id,null);
       await navigateFollowTab(handle,4800);

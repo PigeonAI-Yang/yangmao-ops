@@ -819,7 +819,7 @@ async function main(){
   const sandbox3=makeSandbox(world2,clock2,server2);
   await sandbox3.pollScheduledUnfollow();
   const firstAudit=await sandbox3.YangmaoTabLedger.audit();
-  const firstClean=firstAudit.rows.every(r=>!r.managed)&&[...world2.tabs.values()].every(t=>t.origin==="user");
+  const firstClean=firstAudit.rows.every(r=>!r.managed)&&[...world2.tabs.values()].every(t=>t.origin==="user"||/reader-blank#ym-lane-/.test(t.url||t.pendingUrl||"")); // 12-21 车道分窗：lane 锚页是持久设施非业务残留
   server2.unfollow.push({...makeJob("unfollow",1),task:7999,lease:"b".repeat(48),scenario:"success"});
   await sandbox3.pollScheduledUnfollow();
   const retryState=server2.states.get("7999");
