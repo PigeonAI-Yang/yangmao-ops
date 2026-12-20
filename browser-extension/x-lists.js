@@ -9,7 +9,7 @@
 // —— 与 x_list_collect._LIST_BATCH_SNAPSHOT 同构的视口批量提取 ——
 // 一次 executeScript 读整个视口，避免虚拟化时间线在逐行读取时重挂载。
 // 六期起为 async：对「有实质正文但零 canonical 链接」的未水合行做定点
-// 水合重试（scrollIntoView + 有界等待 + 单行重读），executeScript 会
+// 水合重试（原地静置等待 + 有界等待 + 单行重读），executeScript 会
 // await 返回的 Promise，调用方语义不变。
 async function captureBatchInPage(){
   if(document.visibilityState!=="visible")return {list_intake_visibility_wait:true};
@@ -296,11 +296,12 @@ async function captureBatchInPage(){
   // 真帖误杀成 timeline_gap（job44 第五发 census 实锤：3 条未提取行全部是
   // 有实质正文的真人发帖，inner_text_len 60-147、has_time_pattern 全 true、
   // status/canonical 链接全 0、role 仅 img）。对「有实质正文但零 canonical
-  // 链接」的行做定点水合重试：scrollIntoView(instant,nearest) 触发水合 →
-  // 等待 → 仅重读该节点（已提取 record 不动；行位对齐天然保证 id 稳定）。
-  // 重试枚举选单行重读而非整屏重枚举：节点引用在页内直持，虚拟化重挂载
-  // 由 isConnected 兜底；整屏重枚举在滚动后行位漂移，无法把重试结果归因
-  // 回原行号，只会引入 resolveBatch 式合并复杂度。
+  // 链接」的行做定点水合重试：原地静置等水合，不移动视口——滚动视口干预
+  // 会把行拽出稳定停留态，懒渲染每次刚要出链接就被打断，且拽回上方行抵消
+  // 主滚动（12-21 P0 实机定案）→ 等待 → 仅重读该节点（已提取 record 不动；
+  // 行位对齐天然保证 id 稳定）。重试枚举选单行重读而非整屏重枚举：节点
+  // 引用在页内直持，虚拟化重挂载由 isConnected 兜底；整屏重枚举在滚动后
+  // 行位漂移，无法把重试结果归因回原行号，只会引入 resolveBatch 式合并复杂度。
   const HYDRATION_RETRY_MAX_ROUNDS=2;
   const HYDRATION_RETRY_WAIT_MIN_MS=500;
   const HYDRATION_RETRY_WAIT_MAX_MS=800;
@@ -336,11 +337,6 @@ async function captureBatchInPage(){
     let waitedMs=0,resolvedCount=0,roundsUsed=0;
     for(let round=0;round<HYDRATION_RETRY_MAX_ROUNDS&&pending.size;round++){
       roundsUsed=round+1;
-      for(const i of pending){
-        const node=nodes[i];
-        if(!node||node.isConnected===false||typeof node.scrollIntoView!=="function")continue;
-        try{node.scrollIntoView({block:"nearest",behavior:"instant"})}catch(_){/* 无此 API 形态的宿主跳过,不 throw */}
-      }
       const waitMs=HYDRATION_RETRY_WAIT_MIN_MS+Math.floor(Math.random()*(HYDRATION_RETRY_WAIT_MAX_MS-HYDRATION_RETRY_WAIT_MIN_MS+1));
       waitedMs+=waitMs;
       await waitPage(waitMs);
