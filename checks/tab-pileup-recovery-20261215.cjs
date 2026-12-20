@@ -1211,7 +1211,7 @@ async function main(){
 
     // Drive the real try-to-finally scope of execute. The harness supplies
     // only external dependencies after job/account/prepared state exist.
-    const resultDecl="let confirmedCloseResult=null,taskUrls=[],taskReason=null,otherDraft=false;let settledReadback={doc:\"doc-330\",booked:{id:330,recorded:true,state:\"confirmed\"}};";
+    const resultDecl="let confirmedCloseResult=null,taskUrls=[],taskReason=null,otherDraft=false,foregroundTabId=null;let settledReadback={doc:\"doc-330\",booked:{id:330,recorded:true,state:\"confirmed\"}};";
     const bodyStart=executeSrc.indexOf("    const settledReadback=await settlePublishedReadback({");
     const bodyEnd=executeSrc.indexOf("  }catch(error){",bodyStart);
     const finallyStart=executeSrc.indexOf("  }finally{",bodyEnd);

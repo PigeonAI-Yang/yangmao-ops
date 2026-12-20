@@ -24,6 +24,7 @@ type Job = {
   claimed_at?: string | null; due_at?: string; deadline?: string; finished_at?: string | null;
   visibility_wait?: VisibilityWait | null; receipt?: JobReceipt | null;
   prior_attempts?: PriorAttempt[]; continuation_eligible?: boolean;
+  continuation_kind?: string | null; expected_receipt_sha256?: string | null;
 };
 type ListRow = {
   list_id: string; url?: string; execution_owner?: string;
@@ -38,7 +39,7 @@ type IntakeView = {
 };
 type MorningOriginal = {file?: string; source_sha256?: string; receipt?: string};
 type MorningLedger = {lists?: {list_id?: string; originals?: MorningOriginal[]}[]};
-type Continuation = {day: string; listId: string; id: number; attempt: number; sha: string};
+type Continuation = {day: string; listId: string; id: number; attempt: number; sha: string; kind: "file"|"receipt"};
 
 // 与后端 x_list_handoff.business_day 一致：北京时间减 3.5 小时落自然日。
 function businessDay() {
@@ -191,13 +192,25 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
 
   function continuationOf(row: ListRow): Continuation | null {
     const job = row.job;
-    const sha = job?.receipt?.source_sha256;
-    if (!laneOpen || job?.state !== "received" || !job.continuation_eligible || !sha || !/^[a-f0-9]{64}$/.test(sha)) return null;
-    return {day, listId: row.list_id, id: job.id, attempt: job.attempt ?? 1, sha};
+    if (!laneOpen || !job?.continuation_eligible) return null;
+    // received 臂:原件补缺,用 source_sha256(文件指纹)。
+    if (job.state === "received") {
+      const sha = job.receipt?.source_sha256;
+      if (!sha || !/^[a-f0-9]{64}$/.test(sha)) return null;
+      return {day, listId: row.list_id, id: job.id, attempt: job.attempt ?? 1, sha, kind: "file"};
+    }
+    // failed 臂:环境失败补缺,用 expected_receipt_sha256(回执指纹)。
+    // 覆盖 local_entry/environment_zero_capture/known_reader_099_failure 三类。
+    if (job.state === "failed") {
+      const sha = job.expected_receipt_sha256;
+      if (!sha || !/^[a-f0-9]{64}$/.test(sha)) return null;
+      return {day, listId: row.list_id, id: job.id, attempt: job.attempt ?? 1, sha, kind: "receipt"};
+    }
+    return null;
   }
 
   function sameContinuation(a: Continuation | null, b: Continuation | null) {
-    return !!a && !!b && a.day === b.day && a.listId === b.listId && a.id === b.id && a.attempt === b.attempt && a.sha === b.sha;
+    return !!a && !!b && a.day === b.day && a.listId === b.listId && a.id === b.id && a.attempt === b.attempt && a.sha === b.sha && a.kind === b.kind;
   }
 
   async function continueList(chosen: Continuation) {
@@ -213,7 +226,8 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
     try {
       const result = await jsonRequest<{id: number; list_id: string; state: string; attempt: number}>(
         "/api/x-list-intake", "POST", {
-          action: "continue", id: chosen.id, actor: who, reason: why, expected_source_sha256: chosen.sha,
+          action: "continue", id: chosen.id, actor: who, reason: why,
+          ...(chosen.kind === "file" ? {expected_source_sha256: chosen.sha} : {expected_receipt_sha256: chosen.sha}),
         },
       );
       if (result.id !== chosen.id || result.list_id !== chosen.listId || result.state !== "queued" || result.attempt !== chosen.attempt + 1) {
@@ -307,7 +321,7 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
             fragments.push(<>原因：{STOP_LABEL[receipt.reason] ?? receipt.reason}{receipt.detail ? ` · ${receipt.detail}` : ""}</>);
           }
           if (job?.state === "failed" && receipt?.reason) fragments.push(<>失败原因：{receipt.reason}</>);
-          if (job?.continuation_eligible) fragments.push(<>可按已验原件补缺</>);
+          if (job?.continuation_eligible) fragments.push(job.state === "failed" ? <>可按已验回执补缺</> : <>可按已验原件补缺</>);
           if ((job?.prior_attempts?.length ?? 0) > 0) {
             fragments.push(<>早前 {job!.prior_attempts!.length} 次：
               {job!.prior_attempts!.map((a, i) => {

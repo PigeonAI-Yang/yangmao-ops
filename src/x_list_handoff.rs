@@ -200,9 +200,14 @@ pub(crate) fn schedule_grant(
 }
 fn beijing()->chrono::FixedOffset{chrono::FixedOffset::east_opt(28800).unwrap()}
 
-fn technical_partial(receipt:&Value)->bool{
+pub(crate) fn technical_partial(receipt:&Value)->bool{
     receipt["boundary_reached"]==false && receipt["stop_scope"]=="job" &&
-        matches!(receipt["stop"].as_str(),Some("scroll_stalled"|"scroll_failed"|"scroll_limit"|"timeline_gap"))
+        // document_changed 中断纳入 technical_partial 族(2026-12-20 站长批准):
+        // 形状=stop 在 receipt.stop 字段、detail 为空、outcome null(job42 实证)。
+        // 原 four 滚动停点保持不变,新增 document_changed 族。
+        (matches!(receipt["stop"].as_str(),Some("scroll_stalled"|"scroll_failed"|"scroll_limit"|"timeline_gap"))
+         || (receipt["stop"].as_str()==Some("x_list_collect_failed:list_intake_document_changed")
+             && receipt["detail"].is_null() && receipt["outcome"].is_null()))
 }
 
 fn recent_delivery(c:&Connection,at:&str)->anyhow::Result<bool>{
@@ -260,6 +265,43 @@ fn known_preproof_prior(c:&Connection,id:i64)->anyhow::Result<bool>{
     let receipt:Option<String>=c.query_row("SELECT receipt FROM x_list_intake_prior_attempts
         WHERE job_id=?1 AND attempt=1 AND file_name=''",[id],|r|r.get(0)).optional()?;
     Ok(receipt.is_some_and(|raw|digest(raw.as_bytes())=="58dc6ae5f369158217941108b72ea99ab5a740c6db8f2aab8ce19e524afc8a06"))
+}
+
+// 未达平台零捕获环境失败(2026-12-20 站长批准,h scaffolding msg_05163998fd2d):
+// 覆盖 list_intake_document_changed 与 list_intake_account_or_page_unconfirmed
+// 两个 reason——前者是导航/文档在到达 X 前或到达后即变,后者是到达 X 但
+// 账号/页面确认探测全零渲染。两者共同特征:未产生捕获文件(file_name IS NULL)、
+// 未达平台零捕获(无 capture.count>0 的原件)、receipt 形状精确可判。
+// 用类别自证(形状判定),不用哈希绑定——与 local_entry_failure 的 6 条
+// LEGACY 哈希不同,本类覆盖所有日期的同型失败。
+pub(crate) fn environment_failed(id:i64,_day:&str,_list:&str,_raw:&str,receipt:&Value)->bool{
+    if receipt["outcome"]!="failed" || receipt["stop_scope"]!="job"{
+        return false;
+    }
+    let reason=receipt["reason"].as_str().unwrap_or("");
+    // 允许 x_list_collect_failed: 前缀(服务端包装)与裸 reason 两种形态。
+    let bare=reason.strip_prefix("x_list_collect_failed:").unwrap_or(reason);
+    match bare{
+        "list_intake_document_changed"=>{
+            // document_changed:导航/文档在到达 X 前或到达后即变。
+            // 形状:detail 可为 null 或含 local_entry/list_identity/network_evidence,
+            // 关键是没有 capture 数据且 stop_scope=job。
+            // visibility_wait 可有可无(before_navigation/during_capture 均可)。
+            receipt["detail"].is_object()||receipt["detail"].is_null()
+        },
+        "list_intake_account_or_page_unconfirmed"=>{
+            // account_or_page_unconfirmed:到达 X 但账号/页面确认探测全零渲染。
+            // 形状:detail.list_identity 必须存在且含 controls 证据
+            // (avatars/profiles/match/exact_url 等字段),证明探测确实跑过
+            // 但全零——这与「探测没跑」的 document_changed 区分开。
+            let detail=&receipt["detail"];
+            let identity=&detail["list_identity"];
+            identity.is_object() && identity["controls"].is_object() &&
+                identity["controls"]["avatars"].is_number() &&
+                identity["controls"]["profiles"].is_number()
+        },
+        _=>false,
+    }
 }
 
 fn prior_attempts(c:&Connection,id:i64)->anyhow::Result<Vec<Value>>{
@@ -466,13 +508,21 @@ fn intake_lists(app:&App,c:&Connection,day:&str)->ApiResult<Value>{
                 && attempts.len()==1 && receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|
                     known_preproof_failed(id,day,list.0,raw,p,visibility_wait.as_deref()))
                 && known_preproof_prior(c,id).map_err(|e|anyhow::Error::from(e))?;
+            // 未达平台零捕获环境失败:document_changed/account_or_page_unconfirmed。
+            // 证据要件:file_name IS NULL + 捕获行零(无 capture 文件)+
+            // receipt 形状精确 + attempt 上限 2(含首次与一次补缺重试)。
+            // 用类别自证(形状判定),不用哈希绑定。
+            let environment=state=="failed" && file.is_none() && claimed.is_some() && finished.is_some()
+                && attempts.len()<=1 && receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|
+                    environment_failed(id,day,list.0,raw,p));
             let partial=state=="received" && parsed.as_ref().is_some_and(technical_partial);
             let continuation_eligible=enabled && hold.is_none() && day==business_day(&now)
                 && chrono::DateTime::parse_from_rfc3339(&deadline).is_ok_and(|cutoff|cutoff>now)
-                && (local||known_preproof||partial);
+                && (local||known_preproof||environment||partial);
             let continuation_kind=if !continuation_eligible{None}else if local{Some("local_entry_before_navigation")}
-                else if known_preproof{Some("known_reader_099_failure")}else{Some("technical_partial")};
-            let expected_receipt_sha256=if continuation_eligible&&(local||known_preproof){
+                else if known_preproof{Some("known_reader_099_failure")}
+                else if environment{Some("environment_zero_capture")}else{Some("technical_partial")};
+            let expected_receipt_sha256=if continuation_eligible&&(local||known_preproof||environment){
                 receipt.as_deref().map(|r|digest(r.as_bytes()))}else{None};
             Some(json!({"id":id,"state":state,"claimed_at":claimed,"due_at":due,"deadline":deadline,"finished_at":finished,
                 "handover":handover.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
@@ -610,8 +660,11 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 // Exact #19 receipt, not a general retry for document change after reaching X.
                 let known=attempt==2 && known_preproof_failed(id,&day,&list,&receipt,&previous,visibility_wait.as_deref())
                     && known_preproof_prior(&tx,id).map_err(|e|anyhow::Error::from(e))?;
+                // 未达平台零捕获环境失败:document_changed/account_or_page_unconfirmed。
+                // attempt 上限 2(含首次与一次补缺重试),用类别自证不用哈希绑定。
+                let environment=attempt<=2 && environment_failed(id,&day,&list,&receipt,&previous);
                 if file.is_some() || claimed.is_none() || previous_finish!=Some(finished.as_str()) || !expected.is_empty() ||
-                    expected_receipt!=digest(receipt.as_bytes()) || !(local||known){
+                    expected_receipt!=digest(receipt.as_bytes()) || !(local||known||environment){
                     return Err(no("不能证明此失败属于已核实的本机入口或读取器故障，未登记补缺"));
                 }
                 if known && v["known_reader_recovery"]!=true{

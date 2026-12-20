@@ -763,7 +763,7 @@ mod tests{
             // queued 单在场也不例外：停用是车道级拒绝，不是队列空才拒。
             c.execute("INSERT INTO x_list_shadow_jobs(day,list_id,shift,actor,package,state,granted_at,due_at,deadline)
                 VALUES('2026-12-19','2082851520417255750','morning','server-clock','{}','queued',
-                '2026-12-19T00:00:00+00:00','2026-12-19T00:00:00+00:00','2026-12-20T00:00:00+00:00')",[]).unwrap();
+                '2026-12-19T00:00:00+00:00','2026-12-19T00:00:00+00:00','2027-01-01T00:00:00+00:00')",[]).unwrap();
         }
         let out=super::shadow_apply(axum::extract::State(app.clone()),retire_headers(),
             axum::Json(serde_json::json!({"action":"next"}))).await.unwrap().0;
