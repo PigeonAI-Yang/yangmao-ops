@@ -1806,7 +1806,7 @@ mod finish_entry_tests {
         })
     }
 
-    fn host_headers() -> HeaderMap {
+    pub(crate) fn host_headers() -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8774"));
         h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:8774"));
@@ -1869,7 +1869,7 @@ mod finish_entry_tests {
         extension_jobs::apply(axum::extract::State(app.clone()), host_headers(), axum::Json(payload)).await
     }
 
-    fn err_text(out: &ApiResult<Json<Value>>) -> String {
+    pub(crate) fn err_text(out: &ApiResult<Json<Value>>) -> String {
         match out { Err(e) => e.1.clone(), Ok(_) => String::new() }
     }
 
@@ -2150,6 +2150,141 @@ mod finish_entry_tests {
         assert!(repeated.is_err(), "同一租约已被交回，不得再次领用");
         let after: i64 = c.query_row("SELECT COUNT(*) FROM x_post_metrics_jobs",[],|r|r.get(0)).unwrap();
         assert_eq!(after, 1, "重复回执不得新增任何单据或样本");
+    }
+}
+
+// ===== 环境臂第四发部署证明闸定向测试(msg_bffda397c10b 方案)=====
+// 与 finish_entry_tests 同一纪律:走真实 intake_apply 入口、临时独立库,
+// 绝不碰生产。种子的环境臂形态=state failed + file_name NULL + 已领已结 +
+// document_changed 回执 + 已登记两条 prior_attempts(下一发即第四发)。
+#[cfg(test)]
+mod fixproof_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+
+    static DB_LOCK: Mutex<()> = Mutex::new(());
+    const BUILD: &str = "r81-fixproof-test-build";
+    const LIST: &str = "2082851520417255750";
+
+    fn sha(raw: &str) -> String { format!("{:x}", Sha256::digest(raw.as_bytes())) }
+
+    struct Fixture { app: Arc<App>, receipt: String, finished: String }
+
+    // prior=已登记补缺次数(下一发=prior+1);heartbeat_age=None 不落心跳行,
+    // Some(秒) 表示 last_seen_at=now-秒(负数为未来时刻)。
+    fn fixture(name: &str, prior: i64, heartbeat_age: Option<i64>) -> Fixture {
+        let mut fixture = (*finish_entry_tests::test_app()).clone();
+        fixture.db = fixture.db.with_file_name(format!("fixproof-{name}.sqlite3"));
+        let app = Arc::new(fixture);
+        let c = connection(&app.db).unwrap();
+        let now = chrono::Utc::now();
+        let day = morning_round::x_lists::business_day(&now);
+        c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_list_intake',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')", []).unwrap();
+        let receipt = json!({"outcome":"failed","reason":"x_list_collect_failed:list_intake_document_changed",
+            "detail":null,"stop_scope":"job"}).to_string();
+        let granted = (now - chrono::Duration::minutes(40)).to_rfc3339();
+        let claimed = (now - chrono::Duration::minutes(30)).to_rfc3339();
+        let finished = (now - chrono::Duration::minutes(20)).to_rfc3339();
+        let due = (now - chrono::Duration::minutes(10)).to_rfc3339();
+        let deadline = (now + chrono::Duration::hours(2)).to_rfc3339();
+        c.execute("INSERT INTO x_list_intake_jobs(id,day,list_id,actor,package,state,granted_at,due_at,deadline,claimed_at,finished_at,file_name,receipt)
+            VALUES(43,?1,?2,'workbench','{}','failed',?3,?4,?5,?6,?7,NULL,?8)",
+            rusqlite::params![day, LIST, granted, due, deadline, claimed, finished, receipt]).unwrap();
+        for attempt in 1..=prior {
+            c.execute("INSERT INTO x_list_intake_prior_attempts(job_id,attempt,due_at,claimed_at,finished_at,file_name,receipt,requeued_at,actor,reason)
+                VALUES(43,?1,?2,?3,?4,'',?5,?6,'workbench','环境臂补缺')",
+                rusqlite::params![attempt, due, claimed, finished, receipt, finished]).unwrap();
+        }
+        if let Some(age) = heartbeat_age {
+            let seen = (now - chrono::Duration::seconds(age)).to_rfc3339();
+            c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count)
+                VALUES(?1,?2,'0.3.150','chrome-extension://fixproof-test',?2,?3,1)",
+                rusqlite::params![BUILD, claimed, seen]).unwrap();
+        }
+        Fixture { app, receipt, finished }
+    }
+
+    async fn continue_apply(app: &Arc<App>, proof: Option<&str>, receipt: &str, finished: &str) -> ApiResult<Json<Value>> {
+        let mut v = json!({"action":"continue","id":43,"actor":"站长","reason":"r81 扩展修复后第四发补缺",
+            "expected_finished_at":finished,"expected_receipt_sha256":sha(receipt)});
+        if let Some(p) = proof { v["fix_deployment_proof"] = json!(p); }
+        morning_round::x_lists::intake_apply(State(app.clone()), finish_entry_tests::host_headers(), Json(v)).await
+    }
+
+    fn state_and_prior(db: &Path) -> (String, i64) {
+        let c = connection(db).unwrap();
+        (c.query_row("SELECT state FROM x_list_intake_jobs WHERE id=43", [], |r| r.get(0)).unwrap(),
+         c.query_row("SELECT count(*) FROM x_list_intake_prior_attempts WHERE job_id=43", [], |r| r.get(0)).unwrap())
+    }
+
+    // 第四发缺 proof 字段:拒授,文案如实点名缺的字段。
+    #[tokio::test]
+    async fn attempt3_without_proof_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("noproof", 2, Some(5));
+        let out = continue_apply(&f.app, None, &f.receipt, &f.finished).await;
+        let err = finish_entry_tests::err_text(&out);
+        assert!(err.contains("fix_deployment_proof"), "缺证明字段必须如实点名,得到={err}");
+        assert_eq!(state_and_prior(&f.app.db), ("failed".into(), 2), "拒授不得登记任何补缺");
+    }
+
+    // 第四发 proof 精确匹配但心跳陈旧(>120s):拒授。
+    #[tokio::test]
+    async fn attempt3_stale_heartbeat_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("stale", 2, Some(300));
+        let out = continue_apply(&f.app, Some(BUILD), &f.receipt, &f.finished).await;
+        let err = finish_entry_tests::err_text(&out);
+        assert!(err.contains("120"), "陈旧心跳必须如实拒绝,得到={err}");
+        assert_eq!(state_and_prior(&f.app.db).0, "failed");
+    }
+
+    // 第四发 proof 精确匹配+心跳新鲜:放行,单回 queued、登记第三条补缺。
+    #[tokio::test]
+    async fn attempt3_matching_proof_queued() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("pass", 2, Some(10));
+        let out = continue_apply(&f.app, Some(BUILD), &f.receipt, &f.finished).await;
+        assert!(out.is_ok(), "合法第四发必须放行,错={}", finish_entry_tests::err_text(&out));
+        let v = out.unwrap().0;
+        assert_eq!(v["state"], json!("queued"));
+        assert_eq!(state_and_prior(&f.app.db), ("queued".into(), 3));
+    }
+
+    // 第五发登记请求(attempt==4):带正确 proof 也一律拒授,无第五发。
+    #[tokio::test]
+    async fn attempt4_with_valid_proof_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("fifth", 3, Some(10));
+        let out = continue_apply(&f.app, Some(BUILD), &f.receipt, &f.finished).await;
+        let err = finish_entry_tests::err_text(&out);
+        assert!(err.contains("第五发"), "第五发必须无条件拒,得到={err}");
+        assert_eq!(state_and_prior(&f.app.db), ("failed".into(), 3));
+    }
+
+    // build_id 差一个字符:拒授。
+    #[tokio::test]
+    async fn attempt3_off_by_one_build_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("offbyone", 2, Some(10));
+        let mut wrong = BUILD.to_string();
+        wrong.replace_range(0..1, "X");
+        let out = continue_apply(&f.app, Some(&wrong), &f.receipt, &f.finished).await;
+        let err = finish_entry_tests::err_text(&out);
+        assert!(err.contains("不符"), "差一个字符必须拒,得到={err}");
+        assert_eq!(state_and_prior(&f.app.db).0, "failed");
+    }
+
+    // proof 为空串:与缺字段同罪,拒授。
+    #[tokio::test]
+    async fn attempt3_empty_proof_rejected() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("empty", 2, Some(10));
+        let out = continue_apply(&f.app, Some(""), &f.receipt, &f.finished).await;
+        let err = finish_entry_tests::err_text(&out);
+        assert!(err.contains("fix_deployment_proof"), "空串按缺字段拒,得到={err}");
+        assert_eq!(state_and_prior(&f.app.db).0, "failed");
     }
 }
 

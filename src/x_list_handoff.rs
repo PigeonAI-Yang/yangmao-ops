@@ -304,6 +304,32 @@ pub(crate) fn environment_failed(id:i64,_day:&str,_list:&str,_raw:&str,receipt:&
     }
 }
 
+// 第四发(attempt==3)一次性部署证明闸:调用方自报的 fix_deployment_proof
+// 字段本身不构成证据。服务端单方面实读 browser_extension_runtime 最新行
+// (按 last_seen_at 最新,并列取 rowid 最新):(a) 该行 build_id 必须与证明串
+// 逐字一致;(b) 该行 last_seen_at 距服务端当前时刻不超过 120 秒,陈旧心跳
+// 不算数,库内时刻按 RFC3339 解析。缺字段、空串、无心跳行、build_id 不符、
+// 心跳陈旧一律拒授,文案如实说明缺什么。
+fn fixproof_verify(tx:&Connection,v:&Value)->ApiResult<()>{
+    let proof=v["fix_deployment_proof"].as_str().filter(|s|!s.is_empty())
+        .ok_or_else(||no("第四发补缺必须带 fix_deployment_proof 部署证明字段（非空字符串），未登记补缺"))?;
+    let row:Option<(String,String)>=tx.query_row(
+        "SELECT build_id,last_seen_at FROM browser_extension_runtime ORDER BY last_seen_at DESC,rowid DESC LIMIT 1",
+        [],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+    let Some((build_id,last_seen))=row else{
+        return Err(no("扩展运行时表没有心跳行，无法核验部署证明，未登记补缺"));
+    };
+    if build_id!=proof{
+        return Err(no(&format!("部署证明与扩展运行中 build_id 不符（实读={build_id}），未登记补缺")));
+    }
+    let seen=chrono::DateTime::parse_from_rfc3339(&last_seen)
+        .map_err(|_|no("扩展运行时心跳时刻无法按 RFC3339 解析，未登记补缺"))?;
+    if chrono::Utc::now().signed_duration_since(seen.with_timezone(&chrono::Utc)).num_seconds().abs()>120{
+        return Err(no("扩展运行时心跳距服务端当前时刻超过 120 秒，部署证明无效，未登记补缺"));
+    }
+    Ok(())
+}
+
 fn prior_attempts(c:&Connection,id:i64)->anyhow::Result<Vec<Value>>{
     let mut stmt=c.prepare("SELECT attempt,due_at,claimed_at,finished_at,file_name,receipt,requeued_at,actor,reason
         FROM x_list_intake_prior_attempts WHERE job_id=?1 ORDER BY attempt")?;
@@ -510,10 +536,12 @@ fn intake_lists(app:&App,c:&Connection,day:&str)->ApiResult<Value>{
                 && known_preproof_prior(c,id).map_err(|e|anyhow::Error::from(e))?;
             // 未达平台零捕获环境失败:document_changed/account_or_page_unconfirmed。
             // 证据要件:file_name IS NULL + 捕获行零(无 capture 文件)+
-            // receipt 形状精确 + attempt 上限 2(含首次与一次补缺重试)。
+            // receipt 形状精确 + attempt 上限 3(首次与两次补缺重试;第三发
+            // 走 fix_deployment_proof 部署证明闸,由 continue 实读核验,
+            // preview 无 proof 字符串只用 fixproof_required 如实标注)。
             // 用类别自证(形状判定),不用哈希绑定。
             let environment=state=="failed" && file.is_none() && claimed.is_some() && finished.is_some()
-                && attempts.len()<=1 && receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|
+                && attempts.len()<=2 && receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|
                     environment_failed(id,day,list.0,raw,p));
             let partial=state=="received" && parsed.as_ref().is_some_and(technical_partial);
             let continuation_eligible=enabled && hold.is_none() && day==business_day(&now)
@@ -528,6 +556,7 @@ fn intake_lists(app:&App,c:&Connection,day:&str)->ApiResult<Value>{
                 "handover":handover.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
                 "visibility_wait":visibility_wait.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
                 "continuation_eligible":continuation_eligible,"continuation_kind":continuation_kind,
+                "fixproof_required":continuation_eligible&&environment&&attempts.len()==2,
                 "expected_receipt_sha256":expected_receipt_sha256,"receipt":parsed,"attempt":attempts.len()+1,"prior_attempts":attempts}))
         }else{None};
         let owner=if reservation.is_some()||job.is_some(){"workbench"}else{"legacy"};
@@ -661,11 +690,23 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 let known=attempt==2 && known_preproof_failed(id,&day,&list,&receipt,&previous,visibility_wait.as_deref())
                     && known_preproof_prior(&tx,id).map_err(|e|anyhow::Error::from(e))?;
                 // 未达平台零捕获环境失败:document_changed/account_or_page_unconfirmed。
-                // attempt 上限 2(含首次与一次补缺重试),用类别自证不用哈希绑定。
-                let environment=attempt<=2 && environment_failed(id,&day,&list,&receipt,&previous);
+                // 用类别自证不用哈希绑定。attempt<=2 维持原状;第四发
+                // (attempt==3)走下方一次性 fix_deployment_proof 部署证明闸。
+                let env_shape=environment_failed(id,&day,&list,&receipt,&previous);
+                // 第四发死亡后无第五发,不许再宽一格:attempt>=4 无条件拒。
+                if env_shape && attempt>=4{
+                    return Err(no("环境失败类补缺第三发已用尽，本单没有第五发，未登记补缺"));
+                }
+                let environment=attempt<=3 && env_shape;
                 if file.is_some() || claimed.is_none() || previous_finish!=Some(finished.as_str()) || !expected.is_empty() ||
                     expected_receipt!=digest(receipt.as_bytes()) || !(local||known||environment){
                     return Err(no("不能证明此失败属于已核实的本机入口或读取器故障，未登记补缺"));
+                }
+                // 第四发(attempt==3):调用方自报的 fix_deployment_proof 字段
+                // 本身不构成证据,服务端单方面实读 browser_extension_runtime
+                // 核验,不符一律拒授并如实说明缺什么。
+                if environment && attempt==3{
+                    fixproof_verify(&tx,&v)?;
                 }
                 if known && v["known_reader_recovery"]!=true{
                     return Err(no("本单已到过平台但未产出原件；确认已部署改正后的名单读取器再恢复原单"));
