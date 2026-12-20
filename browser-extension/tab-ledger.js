@@ -852,7 +852,7 @@
             }else{
               entry.recovery_blocked="browser_restarted_ownership_unconfirmed";
               entry.last_seen_at=new Date().toISOString();await write();
-              anomalies.push({lane,key:entry.key,tab_id:id,reason:entry.recovery_blocked});
+              anomalies.push({lane,key:entry.key,tab_id:id,reason:entry.recovery_blocked,soft:true});
             }
             continue;
           }
@@ -879,7 +879,7 @@
           }
           entry.recovery_blocked="browser_restarted_ownership_unconfirmed";
           entry.last_seen_at=new Date().toISOString();await write();
-          anomalies.push({lane,key:entry.key,tab_id:id,reason:entry.recovery_blocked});continue;
+          anomalies.push({lane,key:entry.key,tab_id:id,reason:entry.recovery_blocked,soft:true});continue;
         }
       }
       if(!check)check=await verifyMine(id);
@@ -920,7 +920,11 @@
       anomalies.push({lane,key:entry.key,tab_id:id,reason:result?.reason||"close_unconfirmed"});
     }
     return {
-      blocked:anomalies.length>0,
+      // soft 异常=browser_run 失配的死会话孤儿(browser 重启后工作标签大概率
+      // 已不在,扩展临时标签不进会话恢复)。它们与新单零冲突,记 anomalies 供
+      // 审计但不阻断领取——否则单个跨重启孤儿让整条车道永久饿死(2026-12-21
+      // x-unfollow 恢复死锁实证:queued 351 单、poll 每 30s 早退零 claim)。
+      blocked:anomalies.some(anomaly=>!anomaly.soft),
       cleaned:cleaned.length,
       released:released.length,
       completed:cleaned,
