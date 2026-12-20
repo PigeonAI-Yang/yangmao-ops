@@ -81,24 +81,59 @@ function captureBatchInPage(){
     const mediaImgs=Array.from(node.querySelectorAll('img[src*="pbs.twimg.com/media"]'));
     const videoEl=node.querySelector("video");
     if(!own){
+      // —— 未提取行结构普查（12-20 五期裁决,只取证不改缺口规则）——
+      // 目的：分清「非帖行」(广告卡/引用卡/结构卡)与「真帖漏采」,给
+      // ListBoundary 缺口规则裁决提供实据。行 innerText 全文长度+头部
+      // 80 字+时间形态命中,配合 role 分布/aria-label 即可分辨卡片类型。
+      const rowText=textOf(node);
+      // 时间形态正则列表（中英常见）:
+      //   \d{1,2}月\d{1,2}日    中文日期  12月20日
+      //   \d+\s*(秒|分钟|小时|天|周|个?月|年)前?  中文相对  3分钟/2小时前
+      //   \d+\s*(secs?|mins?|minutes?|hrs?|hours?|days?|wks?|weeks?|mos?|months?|yrs?|years?)\s*ago  英文相对
+      //   \d+[smhdwy]           X 短形态  3m/5h/2d（边界防词内误命中）
+      //   \d{1,2}:\d{2}         时刻      09:30
+      const TIME_PATTERN_RE=/\d{1,2}月\d{1,2}日|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|minutes?|hrs?|hours?|days?|wks?|weeks?|mos?|months?|yrs?|years?)\s*ago|(?<![A-Za-z0-9])\d+[smhdwy](?![A-Za-z0-9])|\d{1,2}:\d{2}/i;
+      const roleDist={};
+      for(const el of node.querySelectorAll("[role]")){
+        const r=(el.getAttribute("role")||"").trim();
+        if(r)roleDist[r]=(roleDist[r]||0)+1;
+      }
+      const ariaSeen=new Set(),ariaLabels=[];
+      for(const el of node.querySelectorAll("[aria-label]")){
+        const v=(el.getAttribute("aria-label")||"").replace(/\s+/g," ").trim().slice(0,60);
+        if(v&&!ariaSeen.has(v)){ariaSeen.add(v);ariaLabels.push(v);}
+        if(ariaLabels.length>=8)break;
+      }
+      const domEnum={
+        test_id:(node.getAttribute("data-testid")||"").slice(0,48),
+        has_tweet_text:Boolean(tweet||textOf(node.querySelector("div[lang]")).trim()),
+        has_context:Boolean(context),
+        has_media:Boolean(photos.length||mediaImgs.length||videoEl),
+        has_progress:node.matches('[role="progressbar"]')||Boolean(node.querySelector('[role="progressbar"]')),
+        status_link_count:links.length,
+        status_links:links.slice(0,6).map(({href,time,canonical})=>({
+          status_id:canonical?.[2]??href.match(/\/status\/(\d{1,25})(?:[/?#]|$)/)?.[1]??null,
+          uses_i_web:/\/i\/web\/status\//.test(href),
+          has_time:time,
+          has_datetime:Boolean(canonical&&links.find(l=>l.canonical)?.datetime),
+        })),
+        child_div_count:node.querySelectorAll("div").length,
+        role_distribution:roleDist,
+        aria_labels:ariaLabels,
+        text_head_80:rowText.replace(/\s+/g," ").trim().slice(0,80),
+        inner_text_len:rowText.length,
+        has_time_pattern:TIME_PATTERN_RE.test(rowText),
+      };
+      // 体积纪律：每行 probe 控制在约 1KB 内——先砍 aria_labels 条数,
+      // 再砍 status_links,仍超则截 text_head_80。
+      while(ariaLabels.length>2&&JSON.stringify(domEnum).length>1024)ariaLabels.pop();
+      while(domEnum.status_links.length>2&&JSON.stringify(domEnum).length>1024)domEnum.status_links.pop();
+      if(JSON.stringify(domEnum).length>1024)domEnum.text_head_80=domEnum.text_head_80.slice(0,40);
       return {probe:{
         timed_link_count:timed.length,
         canonical_link_count:canonicalLinks.length,
         article_times:articleTimes,
-        dom_at_enumeration:{
-          test_id:(node.getAttribute("data-testid")||"").slice(0,48),
-          has_tweet_text:Boolean(tweet||textOf(node.querySelector("div[lang]")).trim()),
-          has_context:Boolean(context),
-          has_media:Boolean(photos.length||mediaImgs.length||videoEl),
-          has_progress:node.matches('[role="progressbar"]')||Boolean(node.querySelector('[role="progressbar"]')),
-          status_link_count:links.length,
-          status_links:links.slice(0,6).map(({href,time,canonical})=>({
-            status_id:canonical?.[2]??href.match(/\/status\/(\d{1,25})(?:[/?#]|$)/)?.[1]??null,
-            uses_i_web:/\/i\/web\/status\//.test(href),
-            has_time:time,
-            has_datetime:Boolean(canonical&&links.find(l=>l.canonical)?.datetime),
-          })),
-        },
+        dom_at_enumeration:domEnum,
       }};
     }
     // header 行：含 time（或其 canonical 链接）的最近块级祖先。

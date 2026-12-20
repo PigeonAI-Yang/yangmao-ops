@@ -257,6 +257,78 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   check("A.mention.not-stripped",!!rec&&rec.text.startsWith("@friend")&&rec.text.includes("值得细看"),rec?.text?.slice(0,80));
 }
 
+// ============================ Part A': 未提取行结构普查（五期取证） ============================
+// job44 两帧实证样本形态：row3 型（有正文无链接）与 row7 型（空壳无媒体
+// 无链接）都须 census 字段齐全;嵌套引用卡（role=link+内层 group）不误判。
+const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_head_80","inner_text_len","has_time_pattern"];
+// —— row3 型：有正文无链接（div[lang] 文本在,status 链接零） ——
+{
+  const r=runCapture(`<article><div>
+    <div><div lang="zh">3小时前转的那条评测确实把关键取舍说到点子上了</div>
+    <div role="button" aria-label="更多">···</div></div>
+  </div></article>`);
+  const row=r.records?.[0],probe=row?.probe?.dom_at_enumeration;
+  check("A.census-row3.probe-only",!row?.record&&!!probe,JSON.stringify(row).slice(0,120));
+  check("A.census-row3.fields",CENSUS_KEYS.every(k=>probe&&k in probe),Object.keys(probe||{}).join(","));
+  check("A.census-row3.text",probe?.has_tweet_text===true&&probe?.inner_text_len>0&&probe?.text_head_80.startsWith("3小时前"),JSON.stringify({t:probe?.has_tweet_text,l:probe?.inner_text_len,h:probe?.text_head_80}));
+  check("A.census-row3.time-pattern",probe?.has_time_pattern===true,probe?.has_time_pattern);
+  check("A.census-row3.roles",probe?.role_distribution?.button===1&&probe?.aria_labels?.includes("更多"),JSON.stringify(probe?.role_distribution));
+  check("A.census-row3.size",JSON.stringify(probe).length<=1024,JSON.stringify(probe).length);
+}
+// —— row7 型：空壳无媒体无链接无文本 ——
+{
+  const r=runCapture(`<article><div role="presentation"><div><div></div></div></div></article>`);
+  const row=r.records?.[0],probe=row?.probe?.dom_at_enumeration;
+  check("A.census-row7.probe-only",!row?.record&&!!probe,JSON.stringify(row).slice(0,120));
+  check("A.census-row7.fields",CENSUS_KEYS.every(k=>probe&&k in probe),Object.keys(probe||{}).join(","));
+  check("A.census-row7.empty",probe?.inner_text_len===0&&probe?.text_head_80===""&&probe?.has_time_pattern===false,JSON.stringify({l:probe?.inner_text_len,p:probe?.has_time_pattern}));
+  check("A.census-row7.flags",probe?.has_media===false&&probe?.has_tweet_text===false&&probe?.has_context===false,JSON.stringify(probe));
+  check("A.census-row7.size",JSON.stringify(probe).length<=1024,JSON.stringify(probe).length);
+}
+// —— 嵌套引用卡行（role=link 引用块+内层 group,无 <a> status 链接）:
+//    census 须如实报告 card 结构,不误判为空壳 ——
+{
+  const r=runCapture(`<article>
+    <div role="link" aria-label="查看帖子详情">
+      <div role="group" aria-label="引用卡片">
+        <div><div><span>Some Author</span></div>
+        <div><div lang="zh">被引用的帖子正文内容会显示在这块区域里</div></div></div>
+      </div>
+    </div></article>`);
+  const row=r.records?.[0],probe=row?.probe?.dom_at_enumeration;
+  check("A.census-quote.probe-only",!row?.record&&!!probe,JSON.stringify(row).slice(0,120));
+  check("A.census-quote.roles",probe?.role_distribution?.link===1&&probe?.role_distribution?.group===1,JSON.stringify(probe?.role_distribution));
+  check("A.census-quote.aria",probe?.aria_labels?.includes("查看帖子详情")&&probe?.aria_labels?.includes("引用卡片"),JSON.stringify(probe?.aria_labels));
+  check("A.census-quote.text",probe?.inner_text_len>0&&probe?.text_head_80.length>0,probe?.text_head_80);
+}
+// —— 引用卡不误判：真帖内嵌引用块仍正常出 record,canonical 取外层 ——
+{
+  const r=runCapture(`<article><div>
+    <div><a href="/capcutapp">Cap</a> <a href="/capcutapp/status/${SID_A}"><time datetime="${SID_A_ISO}">1分钟</time></a></div>
+    <div lang="zh">外层真帖正文,这条引用了一张卡片别被干扰</div>
+    <div role="link" aria-label="查看帖子详情"><div role="group" aria-label="引用卡片">
+      <div><span>Quoted</span></div><div><div lang="zh">内层引用正文</div></div>
+    </div></div>
+  </div></article>`);
+  const rec=r.records?.[0]?.record;
+  check("A.census-quote-nested.record",!!rec&&rec.status_id===SID_A,JSON.stringify(r.records?.[0]?.record||r.records?.[0]).slice(0,160));
+}
+// —— 时间形态矩阵：中英常见形态命中,普通正文不命中 ——
+{
+  const cases=[
+    ["12月20日 凌晨发的",true],["3分钟前",true],["2小时",true],
+    ["posted 5 minutes ago",true],["x 2h",true],["at 09:30 sharp",true],
+    ["端到端测试正文没有任何时间",false],["version 3.5 released",false],
+  ];
+  let ok=true,bad="";
+  for(const [txt,exp] of cases){
+    const r=runCapture(`<article><div><div lang="zh">${txt}</div></div></article>`);
+    const got=r.records?.[0]?.probe?.dom_at_enumeration?.has_time_pattern;
+    if(got!==exp){ok=false;bad=`${txt}=>${got}(want ${exp})`;}
+  }
+  check("A.census.time-matrix",ok,bad||"8/8");
+}
+
 // ============================ Part C: executeScript target 作用域静态检查 ============================
 // 病害类（job44 实证）：executeScript target 对象字面量引用未声明变量——
 // {tabId:id,...} 中 id 只在 navigate 形参里存在，run() 作用域无声明，
