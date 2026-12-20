@@ -136,6 +136,16 @@
       const owner={expectedLane:"x-list",expectedKey:String(job.id)};
       let proven = false;
       let identity = null;
+      // hydration 激活遥测(12-20 CEO msg_0e8c99da2f2a):
+      // 纯遥测补丁,不改激活/判死行为语义。记录激活尝试计数、每次详情、
+      // API 成败,以及判死路径的临终 DOM 取证,用于证实/证伪激活纪律是否真实触发。
+      const activationTelemetry = {
+        pre_nav: null,        // 导航前激活尝试
+        recoveries: [],       // 探测循环失焦重激活每次详情
+        focus_recoveries: 0,  // 重激活总次数
+        last_error: null,     // 最后一次激活 API 错误
+        dom_forensics: null,  // 判死路径临终 DOM 取证
+      };
       let finish;
       const waitingPage = newLocalEntry();
       let localEntryUnavailable = false;
@@ -283,14 +293,30 @@
           // 创建),不激活则 renderer 可能冻结,导航永不 commit。
           // 记录当时前台窗口,结案归还;激活窗口本身(focused:true)
           // 才能让 renderer 真正解冻——tab.active 只管窗口内切换。
+          // 导航前激活遥测:记录激活前后窗口/标签实读状态与 API 成败。
           try{
             const [fgWin]=await chrome.windows.getAll({windowTypes:["normal"],focused:true}).catch(()=>[]);
             if(fgWin&&fgWin.id!==win.id)foregroundWindowId=fgWin.id;
-          }catch{}
+            activationTelemetry.pre_nav={at:Date.now(),foreground_window_id:fgWin?.id??null};
+          }catch(e){activationTelemetry.pre_nav={at:Date.now(),error:String(e?.message||e).slice(0,120)};}
           try{
-            await chrome.windows.update(win.id,{focused:true}).catch(()=>{});
-            await chrome.tabs.update(id,{active:true}).catch(()=>{});
-          }catch{}
+            const winBefore=await chrome.windows.get(win.id).catch(()=>null);
+            const tabBefore=await chrome.tabs.get(id).catch(()=>null);
+            activationTelemetry.pre_nav={...activationTelemetry.pre_nav||{},
+              win_focused_before:winBefore?.focused??null,
+              tab_active_before:tabBefore?.active??null};
+            const winResult=await chrome.windows.update(win.id,{focused:true}).catch(e=>{
+              activationTelemetry.last_error=String(e?.message||e).slice(0,120);return null;});
+            const tabResult=await chrome.tabs.update(id,{active:true}).catch(e=>{
+              activationTelemetry.last_error=String(e?.message||e).slice(0,120);return null;});
+            const winAfter=await chrome.windows.get(win.id).catch(()=>null);
+            const tabAfter=await chrome.tabs.get(id).catch(()=>null);
+            activationTelemetry.pre_nav={...activationTelemetry.pre_nav||{},
+              win_focused_after:winAfter?.focused??null,
+              tab_active_after:tabAfter?.active??null,
+              win_update_ok:winResult!=null,
+              tab_update_ok:tabResult!=null};
+          }catch(e){activationTelemetry.pre_nav={...activationTelemetry.pre_nav||{},error:String(e?.message||e).slice(0,120)};}
           await chrome.tabs.update(id, {url});
           const until = Math.min(deadline, Date.now() + 22000);
           identity={samples:0,inspect_reads:0,last_reason:null};
@@ -315,11 +341,21 @@
                     identity.last_reason==="home_account_unconfirmed";
                   if(zeroRender){
                     focusRecoveries++;
-                    await chrome.windows.update(win.id,{focused:true}).catch(()=>{});
-                    await chrome.tabs.update(id,{active:true}).catch(()=>{});
+                    activationTelemetry.focus_recoveries=focusRecoveries;
+                    activationTelemetry.recoveries.push({
+                      at:Date.now(),seq:focusRecoveries,
+                      tabActive,winFocused,zeroRender,
+                      inspect_reads:identity.inspect_reads,
+                      last_reason:identity.last_reason});
+                    const winResult=await chrome.windows.update(win.id,{focused:true}).catch(e=>{
+                      activationTelemetry.last_error=String(e?.message||e).slice(0,120);return null;});
+                    const tabResult=await chrome.tabs.update(id,{active:true}).catch(e=>{
+                      activationTelemetry.last_error=String(e?.message||e).slice(0,120);return null;});
+                    activationTelemetry.recoveries[activationTelemetry.recoveries.length-1].api={
+                      win_update_ok:winResult!=null,tab_update_ok:tabResult!=null};
                   }
                 }
-              }catch{}
+              }catch(e){activationTelemetry.last_error=String(e?.message||e).slice(0,120);}
             }
             Object.assign(identity,{samples:identity.samples+1,tab_status:current.status||null,
               exact_url:current.url===url,pending:!!current.pendingUrl});
@@ -365,6 +401,28 @@
             }
             await waiting(350);
           }
+          // 判死路径:临终 DOM 取证(一次性 executeScript)。
+          // 分辨「X 端内容没渲染」vs「渲染了但控件缺」的决定性证据。
+          // executeScript 失败也要记账——这是「脚本被掐」的证据。
+          try{
+            const [forensic]=await chrome.scripting.executeScript({
+              target:{tabId:id,frameIds:[0]},
+              func:()=>{
+                const all=(root,q)=>[...root.querySelectorAll(q)];
+                return {
+                  visibilityState:document.visibilityState||null,
+                  readyState:document.readyState||null,
+                  href:location.href||null,
+                  title:document.title||null,
+                  body_text:(document.body?document.body.innerText:
+                    document.documentElement?document.documentElement.innerText:null)?.slice(0,600)||null,
+                  script_count:all(document,"script").length,
+                  renderer_age_ms:performance.timeOrigin?Math.round(performance.now()):null,
+                  react_root:!!document.querySelector("#react-root"),
+                };
+              }}).catch(e=>({error:String(e?.message||e).slice(0,200)}));
+            activationTelemetry.dom_forensics=forensic?.result||forensic||{error:"no_result"};
+          }catch(e){activationTelemetry.dom_forensics={error:String(e?.message||e).slice(0,200)};}
           throw new Error("list_intake_account_or_page_unconfirmed");
         }
         async function scroll(id, distance) {
@@ -393,6 +451,10 @@
       }
       if(finish?.outcome==="failed"&&identity)
         finish.detail.list_identity={...identity,read_document_bound:!!documentId};
+      // hydration 激活遥测:判死/失败路径上行 activation 遥测与临终 DOM 取证。
+      if(finish?.outcome==="failed"||finish?.reason==="list_intake_account_or_page_unconfirmed"){
+        finish.detail.activation=activationTelemetry;
+      }
       sourcePage=null;
       // A lost receipt affects delivery status, not the lifetime of the reader.
       let settled=false, receipt=null, receiptFailure=null;
