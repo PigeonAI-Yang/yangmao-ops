@@ -417,20 +417,43 @@ fn abandoned_home_can_continue(receipt:&Value)->bool{
 }
 
 fn home_opening(raw:&Value)->Vec<Value>{
-    let route=|value:&Value|value.as_str().filter(|v|matches!(*v,
-        "none"|"workbench"|"blank"|"x_home"|"x_login"|"x_challenge"|"x_other"|"browser_error"|"other")).map(str::to_owned);
-    raw.as_array().into_iter().flatten().take(16).filter_map(|event|{
+    // 12-21 forensics 透传重构（CTO 批准）：事件体从六键白名单改整体透传——
+    // stage/elapsed_ms 保留机器判据校验（stage 枚举+600s 上限，后者对齐批次
+    // deadline：重试周期累积耗时必然超过 120s，120s 上限会把重试期事件整段
+    // 吞掉，batch31 实证），其余字段（route/pending/document/status/
+    // document_id/restarts/refreshes/grace_ms/census 等 detail 取证）原样上行，
+    // 不再静默剥壳。单字段序列化超 4KB 的字符串按字符截断、非字符串值整体
+    // 替换为截断标记，被裁字段名记入 _truncated_fields 如实标注；数组上限
+    // 64 对齐扩展侧 openingTrace 48+余量。
+    raw.as_array().into_iter().flatten().take(64).filter_map(|event|{
         let stage=event["stage"].as_str().filter(|s|matches!(*s,
             "created"|"local_bound"|"navigation_dispatched"|"tab_updated"|"target_committed"
                 |"target_bound"|"probe"|"opening_conflict"|"opening_failed"
                 |"hydration_refresh"|"hydration_retries_exhausted"))?;
-        // 上限对齐批次 600s deadline：重试周期累积耗时必然超过 120s，
-        // 120s 上限会把重试期事件整段吞掉（batch31 实证主循环 probe 消失）。
         let ms=event["elapsed_ms"].as_u64().filter(|ms|*ms<=600_000)?;
-        let document=event["document"].as_str().filter(|s|matches!(*s,"none"|"local"|"target"|"changed"));
-        let status=event["status"].as_str().filter(|s|matches!(*s,"loading"|"complete"));
-        Some(json!({"stage":stage,"elapsed_ms":ms,"route":route(&event["route"]),
-            "pending":route(&event["pending"]),"document":document,"status":status}))
+        let mut out=serde_json::Map::new();
+        out.insert("stage".to_owned(),json!(stage));
+        out.insert("elapsed_ms".to_owned(),json!(ms));
+        let mut truncated=Vec::new();
+        if let Some(obj)=event.as_object(){
+            for (key,value) in obj{
+                if key=="stage"||key=="elapsed_ms"{continue;}
+                let size=value.to_string().len();
+                if size<=4096{
+                    out.insert(key.clone(),value.clone());
+                }else if let Some(s)=value.as_str(){
+                    let mut end=0;let mut chars=0;
+                    for ch in s.chars(){if chars>=2000{break;}end+=ch.len_utf8();chars+=1;}
+                    out.insert(key.clone(),json!(format!("{}…[truncated {}B]",&s[..end],size)));
+                    truncated.push(key.clone());
+                }else{
+                    out.insert(key.clone(),json!({"_truncated":true,"_bytes":size}));
+                    truncated.push(key.clone());
+                }
+            }
+        }
+        if !truncated.is_empty(){out.insert("_truncated_fields".to_owned(),json!(truncated));}
+        Some(Value::Object(out))
     }).collect()
 }
 
@@ -2048,5 +2071,39 @@ mod tests {
         if let super::Input::HomeScan { shadow, .. } = without {
             assert!(shadow.is_null());
         } else { panic!("variant mismatch") }
+    }
+
+    #[test]
+    fn home_opening_passes_forensics_fields_through() {
+        // 12-21 forensics 透传重构回归：detail 取证字段（refreshes/grace_ms/
+        // census/document_id）必须原样上行不再被六键白名单剥掉；stage/elapsed_ms
+        // 校验保留，超限字段截断并如实标注。
+        let raw=json!([
+            {"stage":"hydration_refresh","elapsed_ms":45200,"route":"x_home","pending":"none",
+             "document":"target","status":"loading","refresh":1,"of":4,"timed_out":"load_cap"},
+            {"stage":"hydration_retries_exhausted","elapsed_ms":130523,"route":"x_home",
+             "pending":"none","document":"none","status":"complete",
+             "refreshes":3,"grace_ms":30000,
+             "census":{"articles":0,"mains":1,"navAnchors":14,"testids":0,"identity":{"verdict":"confirmed"}}},
+            {"stage":"bogus_stage","elapsed_ms":1},
+            {"stage":"probe","elapsed_ms":999999},
+            {"stage":"probe","elapsed_ms":100,"big":"x".repeat(5000)}
+        ]);
+        let out=super::home_opening(&raw);
+        assert_eq!(out.len(),3,"stage/elapsed_ms 校验仍过滤非法事件");
+        assert_eq!(out[0]["stage"],"hydration_refresh");
+        assert_eq!(out[0]["refresh"],1);
+        assert_eq!(out[0]["timed_out"],"load_cap");
+        assert_eq!(out[1]["refreshes"],3);
+        assert_eq!(out[1]["grace_ms"],30000);
+        assert_eq!(out[1]["census"]["articles"],0);
+        assert_eq!(out[1]["census"]["identity"]["verdict"],"confirmed");
+        // 透传不再做 route/document/status 枚举过滤——原样上行
+        assert_eq!(out[0]["document"],"target");
+        assert_eq!(out[0]["status"],"loading");
+        // 超限字段截断+如实标注
+        let big=out[2]["big"].as_str().unwrap();
+        assert!(big.contains("[truncated"),"超限字符串应截断标注: {:.60}",big);
+        assert_eq!(out[2]["_truncated_fields"],json!(["big"]));
     }
 }
