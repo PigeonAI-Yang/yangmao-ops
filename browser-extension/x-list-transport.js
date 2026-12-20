@@ -83,6 +83,13 @@
     //   intake 窗口是独立 lane 窗,激活不抢工作台前台,可稍宽松。
     const INTAKE_FOCUS_REACTIVATE_MAX=3;
     const INTAKE_FOCUS_REACTIVATE_DELAYS_MS=[300,1000,2000];
+    // VISIBILITY_WAIT_CAP_MS（12-20 CEO msg_dbc08def04e5 裁决）：awaitVisible
+    // 原无限轮询等 visibilityState==="visible"——lane 窗 focused:false 创建
+    // 后文档恒 hidden 时 job 永久挂死。10 分钟上限：超时按技术死处理
+    // （list_intake_document_changed 属 environment_failed 可重试族，
+    // 服务端契约零变更），detail 带窗口几何/状态/前台+创建时取证遥测，
+    // 用于区分「创建即 hidden」与「运行中转 hidden」。
+    const VISIBILITY_WAIT_CAP_MS=10*60*1000;
     const pollDiag={calls:0,skipped:{},last:null,held:0,next_id:null,claim_id:null,error:null};
     const iso=()=>new Date().toISOString();
     const note=(result,extra)=>{pollDiag.last={at:iso(),result,...(extra||{})};};
@@ -190,6 +197,24 @@
         if(!await tabLedger.attachList(waitingPage,tab))throw new Error("list_intake_tab_reassigned");
         await tabLedger.use(tabId);
         ledgerAcquired=true;
+        // hydration 激活遥测(12-20 CEO msg_dbc08def04e5):lane 窗创建后立刻
+        // 取证——waitingPage 文档 visibilityState/readyState/url + window
+        // bounds/state/focused + 前台窗口 id,落 activationTelemetry.
+        // window_birth 随判死 detail 上交;visibility 超时退化用它区分
+        // 「创建即 hidden」(窗口从未聚焦)与「运行中转 hidden」。
+        try{
+          const [birthView]=await chrome.scripting.executeScript({target:{tabId:tabId,frameIds:[0]},
+            injectImmediately:true,func:()=>({visibility:document.visibilityState,
+              readyState:document.readyState,url:location.href,title:document.title})}).catch(()=>[]);
+          const [birthWin,birthFg]=await Promise.all([
+            chrome.windows.get(win.id).catch(()=>null),
+            chrome.windows.getAll({windowTypes:["normal"],focused:true}).catch(()=>[])]);
+          activationTelemetry.window_birth={at:Date.now(),
+            document:birthView?.result||null,
+            window:birthWin?{id:birthWin.id,state:birthWin.state,focused:birthWin.focused,
+              left:birthWin.left,top:birthWin.top,width:birthWin.width,height:birthWin.height}:null,
+            foreground_window_id:Array.isArray(birthFg)?(birthFg[0]?.id??null):null};
+        }catch(e){activationTelemetry.window_birth={at:Date.now(),error:String(e?.message||e).slice(0,120)};}
 
         const networkStops = id => {
           if (id !== tabId) throw new Error("list_intake_tab_changed");
@@ -211,6 +236,8 @@
           let reported = false;
           const preflight = phase === "before_navigation";
           const localMountUntil = Date.now() + 3000;
+          const waitStartedAt = Date.now();
+          let lastVisibility = null;
           for (;;) {
             assertWindow();
             guardStop();
@@ -233,6 +260,7 @@
               guardStop();
               if (!view?.documentId || !["visible","hidden"].includes(view.result) || view.error ||
                   (boundDocument && view.documentId!==boundDocument)) throw new Error("list_intake_document_changed");
+              lastVisibility = view.result;
               if (preflight) {
                 if(view.frameId!==0||localDocumentId&&view.documentId!==localDocumentId)
                   throw new Error("list_intake_document_changed");
@@ -248,6 +276,32 @@
             if (!reported) {
               await call(token,{action:"visibility",id:job.id,lease,phase,status:"waiting"},ep);
               reported = true;
+            }
+            // visibility 闸超时退化（CEO msg_dbc08def04e5）：10 分钟仍未
+            // visible 判技术死——复用 list_intake_document_changed 进
+            // environment_failed 可重试族（服务端零契约变更），证据挂
+            // error.visibilityTimeout 由 catch 并入 finish detail。
+            if (Date.now() - waitStartedAt >= VISIBILITY_WAIT_CAP_MS) {
+              const snap = async p => { try { return await p; } catch (e) { return {error:String(e?.message||e).slice(0,120)}; } };
+              const [winNow, tabNow, fgWins] = await Promise.all([
+                snap(chrome.windows.get(win.id)),
+                snap(chrome.tabs.get(id)),
+                snap(chrome.windows.getAll({windowTypes:["normal"],focused:true}))]);
+              const w = winNow && !winNow.error ? winNow : null;
+              const t = tabNow && !tabNow.error ? tabNow : null;
+              const fg = Array.isArray(fgWins) ? (fgWins[0]||null) : null;
+              const err = new Error("list_intake_document_changed");
+              err.visibilityTimeout = {
+                phase, waited_ms: Date.now()-waitStartedAt, cap_ms: VISIBILITY_WAIT_CAP_MS,
+                last_visibility_state: lastVisibility,
+                window: w ? {id:w.id,state:w.state,focused:w.focused,left:w.left,top:w.top,
+                  width:w.width,height:w.height,type:w.type} : winNow,
+                tab: t ? {id:t.id,active:t.active,status:t.status,url:t.url,
+                  pendingUrl:t.pendingUrl,windowId:t.windowId} : tabNow,
+                foreground_window: fg ? {id:fg.id,focused:fg.focused,state:fg.state} : fgWins,
+                window_birth: activationTelemetry.window_birth || null,
+              };
+              throw err;
             }
             await waiting(5000);
           }
@@ -494,7 +548,9 @@
         }
       } catch (error) {
         finish = {outcome:error?.accessStop ? "stop" : "failed",reason:String(error?.message || error).slice(0,180),
-          detail:{network_evidence:error?.networkEvidence || null,...(!proven&&identity?{list_identity:identity}:{})}};
+          detail:{network_evidence:error?.networkEvidence || null,
+            ...(error?.visibilityTimeout?{visibility_timeout:error.visibilityTimeout}:{}),
+            ...(!proven&&identity?{list_identity:identity}:{})}};
       }
       if(localEntryUnavailable && finish.outcome==="failed" &&
           /^(?:x_list_collect_failed:)?list_intake_local_entry_unavailable$/.test(finish.reason)){

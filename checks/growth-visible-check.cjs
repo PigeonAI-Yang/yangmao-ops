@@ -1,0 +1,290 @@
+// growth-visible testid-free 重建 harness（12-20 X 改版回归门）。
+// 覆盖：①新 markup 四 mode ②legacy testid 并联 ③降级形态（身份单证据/
+// 控件缺席/time 缺失走 snowflake）④矛盾形态（错号判 wrong 优先）
+// ⑤hydration 死亡取证字段（census+identity 现场）⑥visibility 超时退化
+// （10 分钟 hidden 判技术死+证据字段齐全，vm 沙箱+假时钟行为级）。
+const fs = require("fs");
+const vm = require("vm");
+const path = require("path");
+const {JSDOM} = require(path.join(__dirname, "harness-env", "node_modules", "jsdom"));
+
+const REPO = path.join(__dirname, "..");
+const GV_SRC = fs.readFileSync(path.join(REPO, "browser-extension", "growth-visible.js"), "utf8");
+const GC_SRC = fs.readFileSync(path.join(REPO, "browser-extension", "growth-chrome.js"), "utf8");
+const XT_SRC = fs.readFileSync(path.join(REPO, "browser-extension", "x-list-transport.js"), "utf8");
+const IP_SRC = fs.readFileSync(path.join(REPO, "browser-extension", "identity-proof.js"), "utf8");
+
+const ipSandbox = {globalThis: {}};
+ipSandbox.globalThis = ipSandbox;
+vm.createContext(ipSandbox);
+vm.runInContext(IP_SRC, ipSandbox);
+const MOD = ipSandbox.YangmaoIdentityProof;
+if (!MOD?.source || !MOD?.forensicsSource) { console.error("identity-proof module extraction failed"); process.exit(1); }
+
+let pass = 0, failn = 0;
+function ck(name, cond, extra) {
+  if (cond) pass++;
+  else { failn++; console.log("FAIL", name, extra === undefined ? "" : JSON.stringify(extra).slice(0, 300)); }
+}
+
+function makeDom(html, url) {
+  const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`,
+    {url: url || "https://x.com/home", pretendToBeVisual: true, runScripts: "outside-only"});
+  const w = dom.window;
+  Object.defineProperty(w.document, "readyState", {get: () => "complete", configurable: true});
+  Object.defineProperty(w.HTMLElement.prototype, "innerText",
+    {get() { return this.textContent; }, configurable: true});
+  w.Element.prototype.getClientRects = function () { return [{x: 0, y: 0, width: 10, height: 10}]; };
+  w.Element.prototype.getBoundingClientRect = function () {
+    return {x: 0, y: 0, top: 10, bottom: 110, left: 0, right: 100, width: 100, height: 100};
+  };
+  return dom;
+}
+async function runVisible(dom, expected, identitySrc) {
+  const fn = dom.window.eval("(" + GV_SRC + ")");
+  const raw = await fn(expected, identitySrc === undefined ? MOD.source : identitySrc);
+  return JSON.parse(raw);
+}
+
+// —— 共享 fixture（形态提炼自 job44/46 实据：article+header 单 div+
+// div[lang] 正文+div[role=group] aria 互动数+div[role=link] 引用卡，
+// time 元素可拆光，canonical /status/ 链接是锚）。
+const NAV = `<nav role="navigation" aria-label="Primary">
+  <a href="/home">Home</a><a href="/explore">Explore</a><a href="/notifications">Notifications</a>
+  <a href="/messages">Messages</a><a href="/i/bookmarks">Bookmarks</a><a href="/jobs">Jobs</a>
+  <a href="/i/communities">Communities</a><a href="/settings">Settings</a><a href="/more">More</a>
+  <a href="/ymtuanlive">Profile</a><a href="/compose/post">Post</a></nav>`;
+const CHIP = `<header><a href="/ymtuanlive">羊毛团 | Dibo @ymtuanlive</a><a href="/compose/post">发帖</a></header>`;
+const TWEET_NEW = (author, id, body, extra="") => `
+  <article role="none"><div>
+    <div><a href="/${author}"><span>${author} name</span></a><a href="/${author}"><span>@${author}</span></a>
+      <a href="/${author}/status/${id}"><span>2h</span></a></div>
+    <div lang="en">${body}</div>
+    <div role="group" aria-label="26 replies, 155 reposts"></div>${extra}
+  </div></article>`;
+const HOME_NEW = `${NAV}${CHIP}<main role="main">
+  <div role="tablist"><div role="tab" aria-selected="true">For you</div>
+  <div role="tab" aria-selected="false">Following</div></div>
+  ${TWEET_NEW("author1","1901234567890123456","First post body text.")}
+  ${TWEET_NEW("author2","1901234567890123457","Second post body text.")}
+</main>`;
+const HOME_LEGACY = `
+<header><nav role="navigation">
+  <a href="/home">Home</a><a href="/ymtuanlive" data-testid="AppTabBar_Profile_Link">Profile</a></nav>
+  <button data-testid="SideNav_AccountSwitcher_Button" aria-label="Dibo @ymtuanlive">
+    <div data-testid="UserAvatar-Container-ymtuanlive"><img alt="" src="https://pbs.twimg.com/profile_images/1/x.jpg"></div>
+    <div>Dibo</div><div>@ymtuanlive</div></button></header>
+<main data-testid="primaryColumn">
+  <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+  ${TWEET_NEW("author1","1901234567890123456","First post body text.")}
+</main>`;
+const PROFILE_NEW = `${NAV}${CHIP}<main role="main">
+  <div id="ph">
+    <div>Test User <span>@ymtuanlive</span></div>
+    <a href="/ymtuanlive">avatar</a>
+    <a href="/ymtuanlive/following">123 Following</a>
+    <a href="/ymtuanlive/followers">456 Followers</a>
+    <button>Follow</button><span>Follows you</span>
+  </div>
+  <div id="tl">
+    ${TWEET_NEW("ymtuanlive","1901234567890123456","My own post body.")}
+    ${TWEET_NEW("otherguy","1901234567890123458","Nice work!")}
+  </div>
+</main>
+<script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456","name":"Test User"}</script>`;
+const THREAD_NEW = `${NAV}${CHIP}<main role="main">
+  <article role="none"><div>
+    <div><a href="/author1"><span>author1 name</span></a><a href="/author1"><span>@author1</span></a>
+      <a href="/author1/status/1901234567890123456"><span>2h</span></a></div>
+    <div lang="en">Root post body text.</div>
+    <div role="group" aria-label="5 replies, 2 reposts"></div>
+    <div role="tab" aria-selected="true">Latest</div>
+  </div></article>
+  ${TWEET_NEW("author2","1901234567890123457","Nice post reply body.")}
+</main>`;
+
+(async () => {
+// —— ① 新 markup 四 mode
+
+  {
+    const dom = makeDom(HOME_NEW, "https://x.com/home");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"});
+    ck("home.new.status", r.status === "home", r);
+    ck("home.new.feed", r.selected_feed === "for_you", r);
+    ck("home.new.articles", r.article_count === 2, r);
+    ck("home.new.column_source", r.column_source === "main_landmark", r);
+  }
+  {
+    const dom = makeDom(PROFILE_NEW, "https://x.com/ymtuanlive/with_replies");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"profile",
+      path:"/ymtuanlive/with_replies",handle:"ymtuanlive"});
+    ck("profile.new.status", r.status === "profile", r);
+    ck("profile.new.uid", r.uid === "1901234567890123456", r);
+    ck("profile.new.rows", Array.isArray(r.rows) && r.rows.length === 1 && r.rows[0].id === "1901234567890123456", r.rows);
+    ck("profile.new.row_fields", r.rows?.[0] && r.rows[0].reply === false && r.rows[0].repost === false &&
+      Number.isFinite(Date.parse(r.rows[0].timestamp)), r.rows?.[0]);
+    ck("profile.new.viewport", r.activity_viewport && typeof r.activity_viewport.empty === "boolean" &&
+      typeof r.activity_viewport.busy === "boolean", r.activity_viewport);
+  }
+  {
+    const dom = makeDom(PROFILE_NEW, "https://x.com/ymtuanlive");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/ymtuanlive",handle:"ymtuanlive"});
+    ck("rel.new.status", r.status === "relationship", r);
+    ck("rel.new.uid", r.uid === "1901234567890123456" && r.uid_source === "dom_script", r);
+    ck("rel.new.viewer", r.viewer_relationship === "not_following", r);
+    ck("rel.new.followback", r.followback === "confirmed" && r.followback_label === "Follows you", r);
+    ck("rel.new.control", r.follow_control === "present", r);
+  }
+  {
+    const dom = makeDom(THREAD_NEW, "https://x.com/author1/status/1901234567890123456");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"thread",
+      path:"/author1/status/1901234567890123456"});
+    ck("thread.new.status", r.status === "thread", r);
+    ck("thread.new.replies", Array.isArray(r.replies) && r.replies.length === 1 &&
+      r.replies[0].id === "1901234567890123457", r.replies);
+    ck("thread.new.root_count", r.reply_diagnostic?.root_reply_count === 5, r.reply_diagnostic);
+    ck("thread.new.root", r.root && r.root.handle === "author1" && r.root.id === "1901234567890123456", r.root);
+  }
+// —— ② legacy testid 并联 + ③ 降级 + ④ 矛盾
+
+  {
+    const dom = makeDom(HOME_LEGACY, "https://x.com/home");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"}, null);
+    ck("legacy.home.status", r.status === "home", r);
+    ck("legacy.home.feed", r.selected_feed === "for_you", r);
+    ck("legacy.home.column", r.column_source === "testid", r);
+  }
+  {
+    // 身份单证据（仅 nav 锚，无账号行）→ uncertain → account_unconfirmed 存疑不判死
+    const dom = makeDom(`${NAV}<main role="main"><div role="tab" aria-selected="true">For you</div>
+      ${TWEET_NEW("author1","1901234567890123456","Body.")}</main>`, "https://x.com/home");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"});
+    ck("degrade.identity_single", r.status === "account_unconfirmed", r);
+  }
+  {
+    // profile 控件缺席 → uid_unconfirmed（存疑族）
+    const dom = makeDom(PROFILE_NEW.replace("<button>Follow</button>",""), "https://x.com/ymtuanlive/with_replies");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"profile",
+      path:"/ymtuanlive/with_replies",handle:"ymtuanlive"});
+    ck("degrade.control_absent", r.status === "uid_unconfirmed", r);
+  }
+  {
+    // profile 无 script JSON → uid 取不到 → uid_unconfirmed
+    const dom = makeDom(PROFILE_NEW.replace(/<script[\s\S]*?<\/script>/,""), "https://x.com/ymtuanlive/with_replies");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"profile",
+      path:"/ymtuanlive/with_replies",handle:"ymtuanlive"});
+    ck("degrade.uid_absent", r.status === "uid_unconfirmed", r);
+  }
+  {
+    // 错号：nav 指向他人 → account_mismatch 优先于一切
+    const evilNav = NAV.replace('href="/ymtuanlive"','href="/eviluser"');
+    const dom = makeDom(`${evilNav}${CHIP}<main role="main"><div role="tab" aria-selected="true">For you</div>
+      ${TWEET_NEW("author1","1901234567890123456","Body.")}</main>`, "https://x.com/home");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"});
+    ck("conflict.wrong_account", r.status === "account_mismatch", r);
+  }
+  {
+    // 正文提取：time 缺失走 snowflake（TWEET_NEW 本就无 time 元素）+
+    // repost/explicitPeer 行为
+    const repostArticle = `<article role="none"><div>
+      <div>author1 reposted</div>
+      <div><a href="/author2"><span>author2 name</span></a><a href="/author2"><span>@author2</span></a>
+        <a href="/author2/status/1901234567890123459"><span>1h</span></a></div>
+      <div lang="en">Original post body.</div></div></article>`;
+    const replyArticle = `<article role="none"><div>
+      <div>Replying to <a href="/peer1">@peer1</a></div>
+      <div><a href="/ymtuanlive"><span>ymtuanlive name</span></a><a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+        <a href="/ymtuanlive/status/1901234567890123460"><span>1h</span></a></div>
+      <div lang="en">Reply body text.</div></div></article>`;
+    const dom = makeDom(`${NAV}${CHIP}<main role="main">
+      <div id="ph"><div>Test User <span>@ymtuanlive</span></div>
+        <a href="/ymtuanlive/following">1 Following</a><a href="/ymtuanlive/followers">2 Followers</a><button>Follow</button></div>
+      <div id="tl">${TWEET_NEW("ymtuanlive","1901234567890123456","My own post body.")}
+        ${repostArticle}${replyArticle}</div>
+    </main><script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456"}</script>`,
+      "https://x.com/ymtuanlive/with_replies");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"profile",
+      path:"/ymtuanlive/with_replies",handle:"ymtuanlive"});
+    ck("rows.mixed.status", r.status === "profile", r);
+    const byId = Object.fromEntries((r.rows||[]).map(x=>[x.id,x]));
+    ck("rows.own", byId["1901234567890123456"] && byId["1901234567890123456"].reply === false, r.rows);
+    ck("rows.repost", byId["1901234567890123459"] && byId["1901234567890123459"].repost === true &&
+      byId["1901234567890123459"].reply === false, byId["1901234567890123459"]);
+    ck("rows.reply", byId["1901234567890123460"] && byId["1901234567890123460"].reply === true &&
+      byId["1901234567890123460"].peer === "peer1", byId["1901234567890123460"]);
+    ck("rows.timestamps", Object.values(byId).every(x=>Number.isFinite(Date.parse(x.timestamp))),
+      Object.values(byId).map(x=>x.timestamp));
+  }
+// —— ⑤ hydration 死亡取证（census 数据源行为级 + 接线静态断言）
+
+  {
+    const dom = makeDom(HOME_NEW, "https://x.com/home");
+    const census = dom.window.eval("(" + MOD.forensicsSource + ")")(
+      {basics:true,census:true,links:true,aria:false,skeleton:false,compose:false});
+    ck("death.census.testid0", census.testid_census && census.testid_census.total === 0, census.testid_census);
+    ck("death.census.basics", census.readyState === "complete" && typeof census.body_text === "string", census.readyState);
+    ck("death.census.nav", census.profile_links?.nav_anchors?.total >= 10, census.profile_links?.nav_anchors?.total);
+    ck("death.census.own", census.profile_links?.ymtuanlive?.total >= 1, census.profile_links?.ymtuanlive?.total);
+    const proof = dom.window.eval("(" + MOD.source + ")")("@ymtuanlive", null);
+    ck("death.identity.hits", proof.hits >= 2 && proof.contradictions === 0, {hits:proof.hits,contra:proof.contradictions});
+  }
+  ck("wire.probe_identity_src", GC_SRC.includes("globalThis.YangmaoIdentityProof?.source"), "");
+  ck("wire.death_census", GC_SRC.includes("census:deathCensus"), "");
+  ck("wire.death_evidence_fn", GC_SRC.includes("growthHomeDeathEvidence"));
+  ck("wire.death_forensics", GC_SRC.includes("YangmaoIdentityProof?.domForensics") &&
+    GC_SRC.includes("YangmaoIdentityProof?.inPage"), "");
+  // —— ⑥ visibility 超时退化（vm 沙箱提取 awaitVisible + 假时钟行为级）
+  {
+    const start = XT_SRC.indexOf("async function awaitVisible");
+    const end = XT_SRC.indexOf("function guard(", start);
+    ck("xt.awaitVisible.extract", start > 0 && end > start, {start, end});
+    if (start > 0 && end > start) {
+      const fnSrc = XT_SRC.slice(start, end);
+      let fakeNow = 1_000_000;
+      const winId = 42, tabId = 7, expectedUrl = "https://x.com/i/lists/160";
+      const sandbox = {
+        console,
+        Date: {now: () => fakeNow},
+        VISIBILITY_WAIT_CAP_MS: 10 * 60 * 1000,
+        activationTelemetry: {window_birth: {at: 1, document: {visibility: "hidden"}, window: {id: winId, state: "normal", focused: false}}},
+        win: {id: winId},
+        token: "tok", job: {id: 1}, lease: "lease", ep: "ep",
+        assertWindow: () => {}, guardStop: () => {},
+        waiting: async () => { fakeNow += 120000; },
+        call: async () => ({}),
+        tabLedger: {annotate: async () => {}},
+        chrome: {
+          tabs: {get: async () => ({incognito: false, windowId: winId, id: tabId,
+            url: expectedUrl, pendingUrl: null, status: "complete", active: true})},
+          scripting: {executeScript: async () => ([{documentId: "doc1", frameId: 0, result: "hidden", error: null}])},
+          windows: {
+            get: async () => ({id: winId, state: "normal", focused: false, left: 0, top: 0, width: 800, height: 600, type: "normal"}),
+            getAll: async () => [{id: 99, focused: true, state: "normal"}],
+          },
+        },
+      };
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      const fn = vm.runInContext(fnSrc + ";awaitVisible", sandbox);
+      let threw = null;
+      try { await fn(tabId, expectedUrl, null, "during_capture"); }
+      catch (e) { threw = e; }
+      ck("vis.timeout.threw", threw && threw.message === "list_intake_document_changed", threw && threw.message);
+      const vt = threw?.visibilityTimeout;
+      ck("vis.timeout.evidence", !!vt && vt.phase === "during_capture" &&
+        vt.waited_ms >= vt.cap_ms && vt.cap_ms === 600000 &&
+        vt.last_visibility_state === "hidden" &&
+        vt.window?.id === winId && vt.window?.focused === false &&
+        vt.tab?.status === "complete" && vt.tab?.url === expectedUrl &&
+        vt.foreground_window?.id === 99 &&
+        vt.window_birth?.document?.visibility === "hidden", vt);
+    }
+  }
+  ck("wire.xt_cap", XT_SRC.includes("VISIBILITY_WAIT_CAP_MS") && XT_SRC.includes("10*60*1000"), "");
+  ck("wire.xt_throw", XT_SRC.includes("err.visibilityTimeout") && XT_SRC.includes("list_intake_document_changed"), "");
+  ck("wire.xt_detail", XT_SRC.includes("visibility_timeout:error.visibilityTimeout"), "");
+  ck("wire.xt_birth", XT_SRC.includes("window_birth"), "");
+  console.log('growth-visible-check: '+pass+' pass, '+failn+' fail');
+  process.exit(failn ? 1 : 0);
+})();
+

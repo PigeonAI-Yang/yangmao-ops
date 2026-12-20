@@ -1,4 +1,4 @@
-async function chromeGrowthVisible(expected) {
+async function chromeGrowthVisible(expected, identitySrc) {
   const out=(status,fields={})=>JSON.stringify({status,...fields});
   const visible=e=>e?.isConnected && e.getClientRects().length && !e.closest('[hidden],[aria-hidden="true"]') &&
     getComputedStyle(e).visibility==="visible";
@@ -24,48 +24,278 @@ async function chromeGrowthVisible(expected) {
     ||notice("forbidden",/^(?:access denied|forbidden|访问被拒绝)[.!。]?$/i);
   if(denied)return denied;
   if(document.readyState==="loading")return out("loading");
-  const switcher=one(document,'[data-testid="SideNav_AccountSwitcher_Button"]');
-  const accountText=(switcher?.innerText||"").trim();
-  const avatars=switcher?all(switcher,'[data-testid^="UserAvatar-Container-"]').flatMap(node=>{
-    const named=node.dataset.testid.match(/^UserAvatar-Container-([A-Za-z0-9_]{1,15})$/);
-    return named?[{node,handle:"@"+named[1].toLowerCase()}]:[];
-  }):[];
-  const avatarLabels=avatars.flatMap(({node})=>all(node,'img[alt],[role="img"][aria-label]').map(e=>
-    (e.getAttribute("aria-label")||e.getAttribute("alt")||"").trim()).filter(Boolean));
-  const handles=[...avatars.map(a=>a.handle),...[accountText,...avatarLabels].flatMap(s=>(s.match(/@[\w]{1,15}\b/g)||[]).map(h=>h.toLowerCase()))];
-  const own=one(document,'a[data-testid="AppTabBar_Profile_Link"][href]');
-  const ownUrl=expected.origin+"/"+expected.account.slice(1);
-  if(handles.some(h=>h!==expected.account)||own&&own.href.toLowerCase()!==ownUrl)return out("account_mismatch");
-  if(!own||(!accountText&&(avatars.length!==1||!avatarLabels.length)))return out("account_unconfirmed");
-  const column=one(document,'[data-testid="primaryColumn"]');
+  // ===== 12-20 testid 灭绝重建（job44 census：全档案 data-testid=0）=====
+  // 身份闸：identity-proof.js 单一事实源（SW importScripts 装载，
+  // identitySrc=YangmaoIdentityProof.source 随 args 传入页内 eval——与
+  // relfix-r87 同一通道零副本）。legacy testid 组并联作辅助证据：X 放量
+  // 不同步，新旧 markup 可能并存。判定矩阵：任一矛盾（proof wrong 或
+  // legacy 锚指向异账号）→ account_mismatch；proof confirmed（≥2 独立
+  // 命中+零矛盾+无弹层）或 legacy 三锚齐 → 放行；其余（uncertain/
+  // unconfirmed/proof 缺失）→ account_unconfirmed，走 settling 重试
+  // 不判死。proof==null（通道缺失/执行异常）绝不凭空放行，但 legacy
+  // 证据仍可独立承担闸门——双通道缺一即存疑。
+  let identityFn=null;
+  try{
+    if(typeof identitySrc==="string"&&identitySrc.length>100&&identitySrc.length<40000)
+      identityFn=(0,eval)("("+identitySrc+")");
+  }catch{identityFn=null;}
+  const proof=(()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
+  const legacyIdentity=()=>{
+    const switcher=one(document,'[data-testid="SideNav_AccountSwitcher_Button"]');
+    const accountText=(switcher?.innerText||"").trim();
+    const avatars=switcher?all(switcher,'[data-testid^="UserAvatar-Container-"]').flatMap(node=>{
+      const named=node.dataset.testid.match(/^UserAvatar-Container-([A-Za-z0-9_]{1,15})$/);
+      return named?[{node,handle:"@"+named[1].toLowerCase()}]:[];
+    }):[];
+    const avatarLabels=avatars.flatMap(({node})=>all(node,'img[alt],[role="img"][aria-label]').map(e=>
+      (e.getAttribute("aria-label")||e.getAttribute("alt")||"").trim()).filter(Boolean));
+    const handles=[...avatars.map(a=>a.handle),...[accountText,...avatarLabels].flatMap(s=>(s.match(/@[\w]{1,15}\b/g)||[]).map(h=>h.toLowerCase()))];
+    const own=one(document,'a[data-testid="AppTabBar_Profile_Link"][href]');
+    const ownUrl=expected.origin+"/"+expected.account.slice(1);
+    if(handles.some(h=>h!==expected.account)||own&&own.href.toLowerCase()!==ownUrl)return "mismatch";
+    if(!own||(!accountText&&(avatars.length!==1||!avatarLabels.length)))return "unconfirmed";
+    return "ok";
+  };
+  const iHits=proof?proof.hits:0,iContra=proof?proof.contradictions:0,iDialogs=proof?proof.dialogs:0;
+  const proofOk=!!proof&&iHits>=2&&iContra===0&&iDialogs===0;
+  const legacy=legacyIdentity();
+  if(proof?.verdict==="wrong"||iContra>0||legacy==="mismatch")return out("account_mismatch");
+  if(!proofOk&&legacy!=="ok")return out("account_unconfirmed");
+  // 主列容器：primaryColumn testid 优先（旧形态），其次 main/[role=main]
+  // 地标（排除 nav/header 内嵌），再退到「有 article 时用 body」——宁可
+  // 扫描面略宽也不把已水合页面判 page_unconfirmed。column_source 随
+  // 结果上报供漂移对照。
+  let column=one(document,'[data-testid="primaryColumn"]');
+  let columnSource=column?"testid":null;
+  if(!column){
+    const mains=all(document,'main,[role="main"]').filter(e=>!e.closest('nav,[role="navigation"],header,[role="banner"]'));
+    column=mains[0]||null;columnSource=column?"main_landmark":null;
+  }
+  if(!column&&document.querySelector('article,[role="article"]')){
+    column=document.body;columnSource="body_fallback";
+  }
   if(!column)return out("page_unconfirmed");
   // XHR 二期的轻量表面核验：只证明账号、页面与停点，不证明回复区水合与排序——
   // 那两件事已由 api_scan 的证据域整体接管。原帖存在与否由 API 的 focal 条目证明。
   if(expected.mode==="surface"){
     return out("surface",{href:location.href,visibility:document.visibilityState});
   }
-  function profileRelationship(handle) {
-    const feed='article,[data-testid="tweet"],[data-testid="UserCell"]';
-    const identities=all(column,'[data-testid="UserName"]').filter(e=>!e.closest(feed));
-    if(identities.length!==1||!all(identities[0],'[dir="ltr"]').some(e=>text(e).toLowerCase()==="@"+handle))
-      return {status:"profile_unconfirmed"};
-    for(let box=identities[0].parentElement;box&&box!==column;box=box.parentElement){
-      if(box.querySelector(feed))break;
-      const anchors=all(box,'a[href]').map(e=>route(e)?.toLowerCase());
-      if(!anchors.includes("/"+handle+"/following")||
-         !anchors.some(p=>["/"+handle+"/followers","/"+handle+"/verified_followers"].includes(p)))continue;
-      const buttons=all(box,'button[data-testid$="-follow"],button[data-testid$="-unfollow"]')
-        .filter(e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true");
-      const relation=buttons.length===1?buttons[0].getAttribute("data-testid").match(/^([1-9]\d{0,23})-(follow|unfollow)$/):null;
-      if(!relation)break;
-      const badges=all(identities[0],'[data-testid="userFollowIndicator"]').map(text).filter(
-        s=>/^(Follows you|关注了你|已关注你|關注了你|已關注你)[.!。]?$/i.test(s));
-      return {status:"relationship",uid:relation[1],handle,
-        viewer_relationship:relation[2]==="unfollow"?"following":"not_following",
-        followback:badges.length===1?"confirmed":"unknown",
-        followback_label:badges.length===1?badges[0]:null};
+  // ===== testid-free 文章卡解析（x-lists.js r83-r86 实证启发式同族）=====
+  // canonical /status/ 链接枚举 + snowflake posted_at 推导 + 最长块级文本
+  // 启发式 + role=group aria 互动数 + 中英时间形态正则。引用卡=role=link
+  // 容器内含异己 /status/ 链接；社交上下文=文档序在 own 链接之前的短文本。
+  const statusPathRe=/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i;
+  const profilePathRe=/^\/([A-Za-z0-9_]{1,15})\/?$/;
+  const snowflakeIso=sid=>{
+    if(!/^\d{15,20}$/.test(String(sid||"")))return null;
+    try{
+      const ms=Number((BigInt(sid)>>22n)+1288834974657n);
+      if(!Number.isFinite(ms)||ms<1288834974657||ms>Date.now()+172800000)return null;
+      return new Date(ms).toISOString();
+    }catch{return null;}
+  };
+  const TRANSLATE_RE=/(翻译自|译自|显示原文|查看原文|translated from|show original|view original|show translation)/i;
+  const Pinned_RE=/^(?:Pinned|置顶|已置顶|已置頂)[.!。]?$/i;
+  const Repost_RE=/\breposted\b|转发了|轉發了|已转发|已轉發|轉貼|转帖|retweet/i;
+  const ReplyPrefix_RE=/^(?:Replying to\s+|正在回复|正在回覆|回复给|回覆給|回复\s*@|回覆\s*@)/i;
+  function parseArticleCard(article) {
+    // 引用卡区域：role=link 容器内含 /status/ 链接=引用推文嵌入（job46 实据：
+    // div[role=link] 包「显示名 @handle 日期 正文」整卡）。legacy quoteTweet/
+    // card.wrapper testid 作并联辅助。
+    const quoteRegions=[...article.querySelectorAll('[role="link"],[data-testid="quoteTweet"],[data-testid="card.wrapper"]')]
+      .filter(el=>el!==article&&[...el.querySelectorAll('a[href]')].some(a=>statusPathRe.test(a.getAttribute('href')||'')));
+    const inQuote=e=>quoteRegions.some(q=>q!==e&&q.contains(e));
+    const statusLinks=all(article,'a[href]').map(a=>({a,m:(a.getAttribute('href')||'').match(statusPathRe)}))
+      .filter(x=>x.m&&!inQuote(x.a));
+    if(!statusLinks.length)return null;
+    const own=statusLinks[0];
+    const ownPath=(route(own.a)||"").toLowerCase()||null;
+    const p=ownPath&&/^\/[A-Za-z0-9_]{1,15}\/status\/\d{1,25}$/.test(ownPath)?ownPath:null;
+    if(!p)return null;
+    const found=p.match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)$/i);
+    if(!found)return null;
+    const handle=found[1].toLowerCase(),id=found[2];
+    // 时间：time[datetime] 可能被平台拆光（x-lists 实证 article_times=0），
+    // snowflake 推导为第一证据，DOM time 唯一值兜底。
+    const times=all(article,'time[datetime]').filter(t=>!inQuote(t));
+    const ownTimes=[...new Set(times.filter(t=>{
+      const l=t.closest('a[href]');return l&&route(l)&&route(l).toLowerCase()===p;
+    }).map(t=>t.getAttribute('datetime')).filter(Boolean))];
+    const timestamp=snowflakeIso(id)||(ownTimes.length===1?ownTimes[0]:null);
+    // 头部作者身份：own 链接之前的资料链 + @handle 文本（排除引用卡/回复上下文）。
+    const headerProfileLinks=all(article,'a[href]').filter(a=>{
+      if(inQuote(a))return false;
+      const r=route(a);if(!r)return false;
+      if(!profilePathRe.test(r))return false;
+      return !(own.a.compareDocumentPosition(a)&Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+    const headerAuthors=new Set(headerProfileLinks.map(a=>route(a).slice(1).replace(/\/$/,"").toLowerCase()).filter(Boolean));
+    const zoneText=all(article,'div,span').filter(e=>!inQuote(e)&&
+      !(own.a.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING)).map(text).join("\n");
+    const handleRe=new RegExp("(?<![A-Za-z0-9_])@"+handle+"(?![A-Za-z0-9_])","i");
+    const authorOk=headerAuthors.has(handle)||handleRe.test(zoneText)||statusLinks.some(x=>x!==own);
+    // 社交上下文行：文档序在 own 链接之前的短文本（转推/置顶/推荐）。
+    const contextEls=all(article,'div,span').filter(e=>{
+      if(inQuote(e))return false;
+      if(own.a.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING)return false;
+      if(e===own.a||e.contains(own.a))return false;
+      const t=text(e).trim();
+      return t&&t.length<=80&&!e.querySelector('a[href]');
+    });
+    const contexts=contextEls.map(text);
+    const pinned=contexts.some(s=>Pinned_RE.test(s));
+    const repost=contexts.some(s=>Repost_RE.test(s));
+    // 回复对象：Replying to/回复给 前缀短行 + /peer 链接文本 @peer。
+    const replyEls=all(article,'div,span').filter(e=>!inQuote(e)&&ReplyPrefix_RE.test(text(e).trim().slice(0,90)));
+    let peer=null;
+    for(const el of replyEls){
+      for(const a of el.querySelectorAll('a[href]')){
+        const u=route(a);const m=u&&u.match(profilePathRe);
+        const peerName=m?m[1].toLowerCase():null;
+        if(peerName&&peerName!==handle&&(text(a).trim().toLowerCase()==="@"+peerName)){peer=peerName;break;}
+      }
+      if(peer)break;
     }
-    return {status:"uid_unconfirmed"};
+    // 认证徽标：legacy icon-verified testid 并联 + svg/img aria-label 中英形态。
+    const verified=[...article.querySelectorAll('[data-testid="icon-verified"],svg[aria-label],img[alt],[role="img"][aria-label]')]
+      .some(e=>/verified|认证|認證/i.test((e.getAttribute("aria-label")||e.getAttribute("alt")||e.getAttribute("data-testid")||"")));
+    // 正文：最长块级叶子文本启发式（x-lists stripHeaderPrefix 同族），
+    // header 前缀（显示名 @handle 日期/翻译行）逐轮剥除。
+    const DATE_LINE_RE=/^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;
+    const HEAD_TAIL_RE="(?:\\d{1,2}月|\\d{4}年|\\d+[:：]|\\d+\\s*(?:秒|分钟|小时|天|周)|翻译|译自|显示原文|查看原文|translat|show original|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+    const NAME_HANDLE_RE=new RegExp("^\\s*[^@\\n]{1,60}?[ \\t\\n]+@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+    const LONE_HANDLE_RE=new RegExp("^\\s*@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+    const stripHeaderPrefix=s=>{
+      const src=String(s||"");
+      if(!NAME_HANDLE_RE.test(src)&&!LONE_HANDLE_RE.test(src))return src.replace(/\s+/g," ").trim();
+      let out=src;
+      for(let i=0;i<6;i++){
+        const before=out;
+        out=out.replace(NAME_HANDLE_RE,"");
+        out=out.replace(LONE_HANDLE_RE,"");
+        out=out.replace(DATE_LINE_RE,"");
+        out=out.replace(/^\s*(?:翻译自[^\n]{0,30}?显示原文|译自[^\n]{0,30}?显示原文|翻译自[^\n]{0,30}|译自[^\n]{0,30}|显示原文|查看原文|translated from[^\n]{0,40}?show original|show original|view original|show translation)(?=[\s\n]|$)/i,"");
+        if(out===before)break;
+      }
+      return out.replace(/\s+/g," ").trim();
+    };
+    const bodyExcluded=el=>el.closest('a,button,[role="button"],[role="link"],[role="group"],[role="progressbar"],nav,[role="navigation"],header,[role="banner"]')||inQuote(el);
+    const rawCands=all(article,'div[lang],div,span')
+      .map(el=>({el,text:bodyExcluded(el)?"":stripHeaderPrefix(text(el))}))
+      .filter(c=>c.text&&!(c.text.length<=80&&TRANSLATE_RE.test(c.text)));
+    const leafCands=rawCands.filter(c=>{
+      for(const o of rawCands){if(o.el!==c.el&&c.el.contains(o.el))return false;}
+      return true;
+    });
+    const pool=(leafCands.length?leafCands:rawCands).slice().sort((a,b)=>b.text.length-a.text.length);
+    const langPick=pool.length?pool.find(c=>c.el.tagName==="DIV"&&c.el.hasAttribute("lang")):null;
+    const bodyPick=(langPick&&langPick.text.length>=pool[0].text.length*0.5)?langPick:pool[0];
+    return {article,path:p,handle,id,timestamp,text:bodyPick?bodyPick.text.slice(0,2000):"",
+      verified,pinned,repost,peer,authorOk,headerAuthors:headerAuthors.size,
+      statusLinkCount:statusLinks.length,quoteRegions:quoteRegions.length,
+      contextCount:contexts.length,replyCandidates:replyEls.length};
+  }
+  // 头像左列车道（几何非 testid）：profile_images 头像向上找仍窄于
+  // article 45% 的最近祖先——细竖线 div 与头像同列。
+  const avatarOf=article=>article.querySelector('img[src*="profile_images"],img[src*="pbs.twimg.com/profile_images"]');
+  // ===== 资料页身份与关系读数（relfix-r87 控件锚模式的观测侧对应物）=====
+  // testid 三件套（UserName/-follow/-unfollow/userFollowIndicator）全部
+  // 灭绝。重建与 relationship-follow.js relfix-r87 同法：@handle 文本最小
+  // 元素向上找首个同时含 /handle/following 与 /handle/followers|
+  // verified_followers 双链的祖先（恰好一个）→ script JSON screen_name
+  // ±3000 字符窗 rest_id 收敛（全部命中窗须收敛同一 rest_id 才采信）→
+  // uid=domUid||expectedUid||null → FOLLOW_LABEL/FOLLOWING_LABEL 中英
+  // 双形态+selfLink 排除恰 1 候选 → followback=徽标叶子元素文本中英
+  // 正则。任一环节缺席走存疑（profile_unconfirmed/uid_unconfirmed），
+  // 进 settling 重试不判死。
+  function profileRelationship(handle, expectedUid) {
+    const h=String(handle||"").toLowerCase().replace(/^@/,"");
+    const countsBase=("/"+h).toLowerCase();
+    const countsNeed=[countsBase+"/following",countsBase+"/followers",countsBase+"/verified_followers"];
+    const feedSel='article,[role="article"],[data-testid="tweet"],[data-testid="UserCell"]';
+    const cellSel='a,button,[role="button"],[role="link"],span,div';
+    const handleToken="@"+h;
+    const escapeRe=s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+    const handleRe=new RegExp("(?<![A-Za-z0-9_])@"+escapeRe(h)+"(?![A-Za-z0-9_])","i");
+    const pageScope=all(document,'main,[role="main"]')[0]||document.body;
+    const pre=[...pageScope.querySelectorAll(cellSel)].filter(el=>
+      !el.closest(feedSel)&&!el.closest('nav,[role="navigation"]')&&
+      (((el.textContent||"").toLowerCase().includes(handleToken))||
+       handleRe.test(el.getAttribute("aria-label")||"")));
+    const rawSet=new Set(pre.filter(visible));
+    const nonMinimal=new Set();
+    for(const el of rawSet)
+      for(let p=el.parentElement;p;p=p.parentElement)
+        if(rawSet.has(p))nonMinimal.add(p);
+    const handleCells=[...rawSet].filter(el=>!nonMinimal.has(el)&&
+      (handleRe.test(text(el))||handleRe.test(el.getAttribute("aria-label")||"")));
+    if(handleCells.length!==1)return {status:"profile_unconfirmed"};
+    const headerBoxes=[];
+    for(const cell of handleCells){
+      for(let box=cell.parentElement,i=0;box&&box.nodeType===1&&i<14;i++,box=box.parentElement){
+        if(box===pageScope)break;
+        if(box.querySelector(feedSel))break;
+        const paths=new Set();
+        for(const a of all(box,'a[href]')){
+          try{const u=new URL(a.href);
+            if(u.origin===location.origin){const p=u.pathname.replace(/\/+$/,"").toLowerCase();if(p)paths.add(p);}}catch{}
+        }
+        if(paths.has(countsNeed[0])&&countsNeed.slice(1).some(p=>paths.has(p))){
+          if(!headerBoxes.includes(box))headerBoxes.push(box);
+          break;
+        }
+      }
+    }
+    if(headerBoxes.length!==1)return {status:"uid_unconfirmed"};
+    const headerBox=headerBoxes[0];
+    const extractUid=()=>{
+      const hits=new Set();
+      const nameRe=new RegExp('"screen_name"\\s*:\\s*["\\\']'+escapeRe(h)+'["\\\']',"gi");
+      for(const s of document.querySelectorAll('script[type="application/json"],script#__NEXT_DATA__,script:not([src])')){
+        const t=s.textContent||"";if(!t||t.length>8000000)continue;
+        let n=0;
+        for(const m of t.matchAll(nameRe)){
+          if(++n>8)break;
+          const win=t.slice(Math.max(0,m.index-3000),m.index+3000);
+          for(const x of win.matchAll(/"rest_id"\s*:\s*"(\d{1,24})"/g))hits.add(x[1]);
+        }
+      }
+      return hits.size===1?[...hits][0]:null;
+    };
+    const domUid=extractUid();
+    const uid=domUid||expectedUid||null;
+    if(!uid)return {status:"uid_unconfirmed"};
+    const FOLLOW_LABEL=/^(?:Follow|关注|關注)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
+    const FOLLOWING_LABEL=/^(?:Following|正在关注|正在關注|正在跟隨|Unfollow|取消关注|取消關注|取消跟隨)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
+    const selfLinkRe=new RegExp("^"+escapeRe(countsBase)+"(?:/|$)","i");
+    const actionSel='button,[role="button"],a[role="link"]';
+    const ownText=el=>[text(el),el?.getAttribute?.("aria-label")||"",el?.value||""];
+    const classify=e=>{
+      if(e.disabled||e.getAttribute("aria-disabled")==="true")return null;
+      const link=e.closest('a[href]');
+      if(link){try{const u=new URL(link.href);
+        if(u.origin===location.origin&&selfLinkRe.test(u.pathname.toLowerCase().replace(/\/+$/,"")||"/"))return null;}catch{}}
+      for(const n of ownText(e)){
+        const t=n.trim().replace(/\s+/g," ");if(!t)continue;
+        let m=FOLLOWING_LABEL.exec(t);
+        if(m)return{el:e,state:"following",named:!m[1]||m[1].toLowerCase()===h,label:t.slice(0,60)};
+        m=FOLLOW_LABEL.exec(t);
+        if(m)return{el:e,state:"not_following",named:!m[1]||m[1].toLowerCase()===h,label:t.slice(0,60)};
+      }
+      return null;
+    };
+    const actionNodes=all(headerBox,actionSel).map(classify).filter(c=>c&&c.named);
+    if(actionNodes.length!==1)return {status:"uid_unconfirmed"};
+    const action=actionNodes[0];
+    const badgeRe=/^(?:Follows you|关注了你|已关注你|關注了你|已關注你|跟隨你)[.!。]?$/i;
+    const badgeRaw=all(headerBox,'span,div,a').filter(e=>
+      badgeRe.test(text(e))&&!e.closest(actionSel+','+feedSel));
+    const badgeLeaves=badgeRaw.filter(e=>!badgeRaw.some(o=>o!==e&&e.contains(o)));
+    return {status:"relationship",uid,handle:h,
+      viewer_relationship:action.state==="following"?"following":"not_following",
+      followback:badgeLeaves.length===1?"confirmed":"unknown",
+      followback_label:badgeLeaves.length===1?text(badgeLeaves[0]).slice(0,60):null,
+      follow_control:"present",uid_source:domUid?"dom_script":expectedUid?"expected":"none"};
   }
   // 瞬时滚动：后台/遮挡标签里合成器停帧，smooth 动画根本不跑，400ms 后
   // 瞎读 from==to 会把活的滚动误判成 feed_end（2026-12-09 生产 121/146 批
@@ -77,17 +307,14 @@ async function chromeGrowthVisible(expected) {
     const pixels=floor+Math.floor(Math.random()*(ceiling-floor+1));
     const from=window.scrollY;
     window.scrollBy({top:pixels,behavior:"instant"});
-    // instant 写入是同步的，但布局递交有一帧以内的延迟余地；
-    // 短等后二次采样。两次都没动才是真的没动（到顶/到底/冻结）。
     let to=window.scrollY;
     if(Math.abs(to-from)<1){
       await new Promise(resolve=>setTimeout(resolve,120));
       to=window.scrollY;
     }
     if(Math.abs(to-from)<1){
-      // 第二次尝试：绝对定位写（个别文档 scrollBy 被平台拦时 scrollTo 仍生效）
       window.scrollTo(0,from+pixels);
-    await new Promise(resolve=>setTimeout(resolve,400));
+      await new Promise(resolve=>setTimeout(resolve,400));
       to=window.scrollY;
     }
     const root=document.scrollingElement;
@@ -102,15 +329,25 @@ async function chromeGrowthVisible(expected) {
       const rect=e.getBoundingClientRect();
       return rect.bottom>0&&rect.top<window.innerHeight;
     });
-    const empty=all(column,'[data-testid="emptyState"]').some(e=>
-      all(e,'h1,h2,[role="heading"],[data-testid="emptyStateHeader"]').some(h=>
-        /^(?:No posts yet|还没有帖子|還沒有貼文|暂无帖子|暫無貼文)[.!。]?$/i.test(text(h))));
+    // emptyState：legacy testid 并联 + heading 文本启发式（中英形态），
+    // 均不中返回 false 不判死——空态漏检只会让滚动多走几步到 scroll_limit。
+    const empty=(one(column,'[data-testid="emptyState"]')&&
+        all(column,'[data-testid="emptyState"] h1,[data-testid="emptyState"] h2,[data-testid="emptyState"] [role="heading"],[data-testid="emptyStateHeader"]').some(h=>
+          /^(?:No posts yet|还没有帖子|還沒有貼文|暂无帖子|暫無貼文)[.!。]?$/i.test(text(h))))||
+      all(column,'h1,h2,h3,[role="heading"]').some(h=>
+        /^(?:No posts yet|You don(?:\u2019|\x27)t have any posts|还没有帖子|還沒有貼文|还没有内容|還沒有內容|暂无帖子|暫無貼文)[.!。]?$/i.test(text(h)));
     return {offset:window.scrollY,bottom,at_bottom:bottom!==null&&bottom-window.scrollY<=2,busy,empty};
   }
+  // ===== profile mode：资料活动列表逐行解析（testid-free 重建）=====
+  // 产出契约与旧版逐字一致：rows=[{id,timestamp,reply,peer,repost}]，
+  // timestamp 走 snowflake 推导兜底（time 元素可能被平台拆光）。
+  // 头像锚从 Tweet-User-Avatar testid 换成 profile_images 头像图；
+  // connector 细竖线几何检测原样保留（几何非 testid）。
   function profileActivityRows(articles, handle) {
     const connector = (article, direction) => {
-        const avatar = article.querySelector('[data-testid="Tweet-User-Avatar"]');
-        const lane = avatar?.parentElement;
+        const avatar = avatarOf(article);
+        if (!avatar) return null;
+        const lane = avatar.parentElement;
         if (!lane) return null;
         const avatarBox = avatar.getBoundingClientRect();
         const articleBox = article.getBoundingClientRect();
@@ -128,47 +365,23 @@ async function chromeGrowthVisible(expected) {
         return null;
     };
     const rows = articles.map(article => {
-    const outsideContent = el => !el.closest(
-        '[data-testid="tweetText"], [data-testid="quoteTweet"], [role="link"] [data-testid="card.wrapper"]');
-    const author = [...article.querySelectorAll('[data-testid="User-Name"]')].find(outsideContent);
-    const timestamp = author?.querySelector('time[datetime]');
-    const link = timestamp?.closest('a[href]');
-    const match = link?.getAttribute('href')?.match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)$/);
-    if (!match) return null;
-    const contexts = [...article.querySelectorAll('[data-testid="socialContext"]')]
-        .filter(outsideContent).map(el => (el.innerText || '').trim());
-    if (contexts.some(text => /^(?:Pinned|置顶|已置顶|已置頂)$/i.test(text))) return null;
-    const repost = contexts.some(text => /\breposted$|转发了|轉發了|已转发|已轉發/i.test(text));
-    const replyPeer = el => {
-        if (!outsideContent(el) || !el.getClientRects().length || el.closest('[data-testid="User-Name"]')) return null;
-        const text = (el.innerText || '').trim();
-        if (!/^(?:Replying to\s+|正在回复|正在回覆|回复给|回覆給|回复\s*@|回覆\s*@)/i.test(text)) return null;
-        for (const a of el.querySelectorAll('a[href]')) {
-            const peer = a.getAttribute('href')?.match(/^\/([A-Za-z0-9_]{1,15})$/)?.[1].toLowerCase();
-            if (peer && peer !== handle && (a.innerText || '').trim().toLowerCase() === '@' + peer) return peer;
-        }
-        return null;
-    };
-    const labels = article.querySelectorAll('[data-testid="replyingTo"], div:has(> a[href]), span:has(> a[href])');
-    return {
-        article, author: match[1].toLowerCase(), id: match[2],
-        timestamp: timestamp.getAttribute('datetime'),
-        explicitPeer: [...labels].map(replyPeer).find(Boolean), repost,
-    };
+    const card = parseArticleCard(article);
+    if (!card || card.pinned) return null;
+    if (card.handle !== handle && !card.repost) return null;
+    const bounds = card.article.getBoundingClientRect();
+    if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) return null;
+    return {article: card.article, author: card.handle, id: card.id,
+      timestamp: card.timestamp, explicitPeer: card.peer || null, repost: card.repost};
     });
     return rows.flatMap((row, index) => {
-        if (!row || (row.author !== handle && !row.repost)) return [];
-        const bounds=row.article.getBoundingClientRect();
-        if(bounds.bottom<=0||bounds.top>=window.innerHeight)return [];
+        if (!row) return [];
         const parent = rows[index - 1];
         let connected = false;
         if (!row.repost && !row.explicitPeer && parent && parent.author !== handle && !parent.repost) {
             const upper = connector(parent.article, 'down');
             const lower = connector(row.article, 'up');
-            const avatar = row.article.querySelector('[data-testid="Tweet-User-Avatar"]')?.getBoundingClientRect();
+            const avatar = avatarOf(row.article)?.getBoundingClientRect();
             const top = row.article.getBoundingClientRect().top;
-            // X can omit the upper segment of the reply row. The previous
-            // row's line still reaches the boundary in the same avatar lane.
             const continued = upper && avatar && Math.abs(upper.edge - top) <= 3 &&
                 Math.abs(upper.x - (avatar.x + avatar.width / 2)) <= 4 &&
                 Date.parse(parent.timestamp) <= Date.parse(row.timestamp);
@@ -180,29 +393,30 @@ async function chromeGrowthVisible(expected) {
     });
   }
   if(expected.mode==="relationship"){
-    const {status,...observation}=profileRelationship(expected.handle);
+    const {status,...observation}=profileRelationship(expected.handle,expected.uid);
     return out(status,observation);
   }
   const mounted=[...column.querySelectorAll("article")].filter(a=>!a.parentElement.closest("article"));
   const rendered=mounted.filter(visible);
   // item 244 DOM 滚动路径退役（CTO msg_8816041706e0 捆绑批次）：home 批的供给
-  // 已由 shadow 水合捕获全量接管（54/54 批 entries_total 恒 37 证实 hidden 滚动
-  // 分页物理不可能），DOM 卡片提取与视口过滤不再承担任何生产职责。检测锚从
-  // 渲染卡片切到 selected_feed 标签+article 挂载计数——前者证明身在 home 时间线，
-  // 后者证明首屏水合已递交；两格都有界、冻结面无关（selected_feed 在渲染冻结时
-  // 仍可靠，正是 hidden 形态下唯一诚实的在页证据）。
+  // 已由 shadow 水合捕获全量接管，DOM 卡片提取与视口过滤不再承担任何生产职责。
+  // 检测锚从渲染卡片切到 selected_feed 标签+article 挂载计数。12-20 testid
+  // 灭绝重建：selected_feed 候选从 [role=tab][aria-selected] 扩到
+  // [aria-selected]/[aria-current] 并联（ feed 标签中英正则不变，恰 1 命中
+  // 才算数），article 计数保持原生 article 标签。
   if(expected.mode==="home"){
-    const selection=all(column,'[role="tab"][aria-selected="true"]').map(name)
-      .flatMap(label=>/^(?:For you|为你推荐|為你推薦)$/i.test(label)?["for_you"]:
-        /^(?:Following|正在关注|正在關注|关注中|關注中)$/i.test(label)?["following"]:[]);
+    const feedOf=label=>/^(?:For you|For You|为你推荐|為你推薦)$/i.test(label)?"for_you":
+      /^(?:Following|正在关注|正在關注|关注中|關注中)$/i.test(label)?"following":null;
+    const selection=[...new Set(all(column,'[role="tab"][aria-selected="true"],[aria-selected="true"],[aria-current="page"],[aria-current="true"]')
+      .map(name).map(feedOf).filter(Boolean))];
     const selectedFeed=selection.length===1?selection[0]:null;
-    if(!selectedFeed)return out("page_unconfirmed");
-    if(!mounted.length||!rendered.length)return out("loading");
-    return out("home",{selected_feed:selectedFeed,article_count:mounted.length});
+    if(!selectedFeed)return out("page_unconfirmed",{column_source:columnSource||"unknown",feed_candidates:selection.length});
+    if(!mounted.length||!rendered.length)return out("loading",{column_source:columnSource||"unknown",article_count:mounted.length});
+    return out("home",{selected_feed:selectedFeed,article_count:mounted.length,column_source:columnSource||"unknown"});
   }
   if(expected.mode==="profile"){
     const handle=expected.handle;
-    const relation=profileRelationship(handle);
+    const relation=profileRelationship(handle,expected.uid);
     if(relation.status!=="relationship")return out(relation.status);
     if(relation.viewer_relationship==="following")return out("already_followed");
     if(expected.sortStep==="activity_scroll"){
@@ -216,44 +430,19 @@ async function chromeGrowthVisible(expected) {
   const articles=isThread?rendered:rendered.slice(0,60);
   const articleByPath=new Map();
   const rejected=new Map();
-  const quoteCard='[data-testid="quoteTweet"],div[role="link"][tabindex="0"]:has([data-testid="User-Name"]):has([data-testid="tweetText"])';
+  // 引用卡选择器 testid-free 化：quoteTweet testid 并联 + role=link 容器内
+  // 含异己 /status/ 链接（job46 实据形态）。
+  const quoteCardSel='[data-testid="quoteTweet"],div[role="link"]:has(a[href*="/status/"])';
+  const quoteExcl='[data-testid="tweetText"],'+quoteCardSel;
   const cards=articles.flatMap(article=>{
     const reject=reason=>{if(isThread)rejected.set(article,reason);return [];};
-    const inQuote=e=>{
-      const card=e.closest(quoteCard);
-      return card&&card!==article&&article.contains(card);
-    };
-    const outside=e=>!inQuote(e)&&!e.closest('[data-testid="tweetText"]');
-    const authors=all(article,'[data-testid="User-Name"]').filter(outside);
-    if(authors.length!==1)return reject("author_header");
-    const statusLink=/^\/([A-Za-z0-9_]{1,15})\/status\/([1-9]\d{14,19})$/;
-    const headerStatus=isThread?[...new Set(all(authors[0],'a[href]').filter(outside)
-      .filter(a=>all(a,"time").some(outside)).map(route).filter(path=>path&&statusLink.test(path)))]:[];
-    if(headerStatus.length>1)return reject("permalink");
-    const times=all(article,'time[datetime]').filter(outside);
-    const p=headerStatus[0]||(times.length===1?route(times[0].closest('a[href]')):null);
-    const found=p?.match(statusLink);
-    if(!found)return reject("permalink");
-    const ownTimes=[...new Set(times.filter(t=>route(t.closest('a[href]'))===p)
-      .map(t=>t.getAttribute("datetime")).filter(Boolean))];
-    const handle=found[1].toLowerCase();
-    const nativeHandle=isThread&&all(authors[0],'a[href]').filter(outside).some(a=>route(a)?.toLowerCase()==="/"+handle);
-    if(!headerStatus.length&&!nativeHandle&&!(text(authors[0]).toLowerCase().match(/@[\w]{1,15}\b/g)||[]).includes("@"+handle))
-      return reject("author_identity");
-    const body=all(article,'[data-testid="tweetText"]').filter(e=>!inQuote(e));
-    const context=all(article,'[data-testid="socialContext"]').filter(outside).map(text);
-    const replies=all(article,'[data-testid="replyingTo"],div:has(>a[href]),span:has(>a[href])').filter(outside)
-      .filter(e=>/^(Replying to\s+|正在回复|正在回覆|回复给|回覆給|回复\s*@|回覆\s*@)/i.test(text(e)));
-    const peer=replies.flatMap(e=>all(e,'a[href]').map(a=>{
-      const u=route(a)?.match(/^\/([A-Za-z0-9_]{1,15})$/)?.[1]?.toLowerCase();
-      return u&&text(a).toLowerCase()==="@"+u?u:null;
-    })).find(Boolean)||null;
-    articleByPath.set(p,article);
-    return [{path:p,handle:found[1].toLowerCase(),id:found[2],timestamp:ownTimes.length===1?ownTimes[0]:null,
-      text:body.length===1?text(body[0]).slice(0,2000):"",
-      verified:all(authors[0],'[data-testid="icon-verified"]').length===1,
-      pinned:context.some(s=>/^(Pinned|置顶|已置顶|已置頂)$/i.test(s)),
-      repost:context.some(s=>/\breposted$|转发了|轉發了|已转发|已轉發/i.test(s)),peer}];
+    const card=parseArticleCard(article);
+    if(!card)return reject("permalink");
+    if(card.headerAuthors>1)return reject("author_header");
+    if(!card.authorOk)return reject("author_identity");
+    articleByPath.set(card.path,article);
+    return [{article,path:card.path,handle:card.handle,id:card.id,timestamp:card.timestamp,
+      text:card.text,verified:card.verified,pinned:card.pinned,repost:card.repost,peer:card.peer||null}];
   });
   if(expected.mode==="thread"){
     const roots=cards.filter(c=>c.path.toLowerCase()===expected.path);
@@ -277,7 +466,7 @@ async function chromeGrowthVisible(expected) {
       return generic.test(accessible)&&latest.test(visibleText)?visibleText:accessible;
     };
     const controls='button[aria-haspopup="menu"],[role="button"][aria-haspopup="menu"],[role="tab"]';
-    const group=e=>!e.closest('[role="menu"],[role="listbox"],[role="dialog"],[data-testid="tweetText"],'+quoteCard)&&
+    const group=e=>!e.closest('[role="menu"],[role="listbox"],[role="dialog"],'+quoteExcl)&&
       (latest.test(sortName(e))||sort.test(sortName(e)));
     const state=(e,value)=>["aria-checked","aria-selected","aria-pressed"].some(k=>e.getAttribute(k)===value);
     const enabled=e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true";
@@ -300,8 +489,6 @@ async function chromeGrowthVisible(expected) {
     const labeledLatest=menuClosed&&!active.length&&localSort.length===1&&nativeSort.length===1&&
       !state(nativeSort[0],"false")&&latest.test(sortName(nativeSort[0]))&&
       (sortName(nativeSort[0])!=="最近"||recency.length===1&&recency[0]==="recency");
-    // The root can leave the virtual list. Keep its already-proven order only
-    // in the same document/URL with a visible reply overlapping the last page.
     const continuedSort=!roots.length&&continuation&&overlap>=0&&menuClosed&&!localSort.length;
     if(!activeLatest&&!labeledLatest&&!continuedSort){
       const choices=menu?all(menu,'[role="menuitem"],[role="menuitemradio"],[role="option"],button')
@@ -309,8 +496,6 @@ async function chromeGrowthVisible(expected) {
       const direct=menuClosed?localSort.filter(e=>e.getAttribute("role")==="tab"&&enabled(e)&&
         state(e,"false")&&latest.test(sortName(e))):[];
       const option=choices.length===1?choices[0]:direct.length===1?direct[0]:null;
-      // Bounded control evidence. The broader selector is observed only; it
-      // never supplies a control to click or satisfies selected-sort checks.
       const rawControls='button,[role="button"],[role="tab"]';
       const unsupported=e=>group(e)&&!e.matches(controls);
       const sortDiagnostic={
@@ -355,14 +540,28 @@ async function chromeGrowthVisible(expected) {
       if(card.pinned||card.repost)exclusions.excluded_context++;
       else if(!card.text)exclusions.reply_text++;
     }
-    const replyButton=rootArticle?one(rootArticle,'[data-testid="reply"]'):null;
-    const labels=replyButton?[...new Set([name(replyButton),text(replyButton)])]:[];
+    // root_reply_count：reply 按钮 testid 灭绝后改走 role=group aria-label
+    // 中英互动数（"26 条回复、155 转帖"/"26 replies, 155 reposts"）+
+    // reply 语义按钮文本兜底，多来源计数须收敛同一 n 才采信（同旧口径）。
+    const replyLabels=[];
+    if(rootArticle){
+      for(const g of rootArticle.querySelectorAll('[role="group"][aria-label]')){
+        const aria=(g.getAttribute("aria-label")||"").trim();
+        if(/回复|回覆|回復|repl/i.test(aria))replyLabels.push(aria.slice(0,100));
+      }
+      for(const b of all(rootArticle,'button,[role="button"],a[role="link"]')){
+        const t=text(b).trim();
+        if(/^\d[\d,]*$/.test(t)||/回复|回覆|回復|repl/i.test(name(b)))replyLabels.push(name(b),t);
+      }
+    }
+    const labels=[...new Set(replyLabels.filter(Boolean))];
     const counts=labels.flatMap(label=>{
-      const match=/^([0-9,]+)\s*(?:repl(?:y|ies)|(?:条\s*)?(?:回复|回覆|回復))(?:[.。\s,，]|$)/i.exec(label)
-        ||/^(?:回复|回覆|回復)\s*[:：]?\s*([0-9,]+)(?:[.。\s,，]|$)/.exec(label)
+      const match=/^([0-9,]+)\s*(?:repl(?:y|ies)|(?:条\s*)?(?:回复|回覆|回復))(?:[.。\s,，、]|$)/i.exec(label)
+        ||/^(?:回复|回覆|回復)\s*[:：]?\s*([0-9,]+)(?:[.。\s,，、]|$)/.exec(label)
+        ||/(?:^|\s)([0-9,]+)\s*(?:条\s*)?(?:回复|回覆|回復|repl(?:y|ies))/i.exec(label)
         ||/^([0-9,]+)$/.exec(label);
       if(!match)return [];
-      const n=Number(match[1].replace(/,/g,""));
+      const n=Number((match[1]||match[0]).replace(/,/g,""));
       return Number.isSafeInteger(n)&&n>=0?[{n,label}]:[];
     });
     const displayed=counts.length&&new Set(counts.map(v=>v.n)).size===1?counts[0].n:null;
@@ -374,27 +573,27 @@ async function chromeGrowthVisible(expected) {
     }
     const conversation=el=>/^(?:timeline:\s*conversation|(?:时间线|時間軸|時間線)[：:]\s*(?:对话|對話))$/i
       .test(el?.getAttribute("aria-label")?.trim()||"");
-    const cell=floor?.closest('[data-testid="cellInnerDiv"]');
-    const lane=cell?.parentElement;
     let stream=null;
     for(let e=floor?.parentElement;e&&column.contains(e);e=e.parentElement){
       if(conversation(e)){stream=e;break;}
     }
-    const replySignal=selector=>Boolean(floor)&&all(stream||lane||column,selector).some(e=>{
-      if(e.closest('article,aside,nav,[role="complementary"],[role="dialog"],[data-testid="card.wrapper"]')||
+    // cellInnerDiv/lane 结构锚灭绝后 replySignal 降级为「floor 之后、
+    // column/stream 内、不在 article/nav/dialog/引用卡里的信号元素」——
+    // 只作 reply_region_busy/error 诊断布尔，不驱动任何判死。
+    const replySignal=selector=>Boolean(floor)&&all(stream||column,selector).some(e=>{
+      if(e.closest('article,aside,nav,[role="complementary"],[role="dialog"],'+quoteCardSel)||
          !(floor.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING))return false;
       const section=e.closest('[role="region"],section[aria-label],section[aria-labelledby]');
       if(section&&!section.contains(floor)&&!conversation(section))return false;
       if(stream)return true;
-      const row=e.closest('[data-testid="cellInnerDiv"]');
-      return Boolean(row&&row!==cell&&row.parentElement===lane&&!row.querySelector("article"));
+      return !e.closest('article');
     });
     const replyDiagnostic={root_reply_count:displayed,mounted:mounted.length,rendered:rendered.length,
       scoped_mounted:inScope.length,scoped_rendered_in_view:inScope.filter(a=>visible(a)&&withinScreen(a)).length,
       parsed:candidates.length,rejected:exclusions,root_reply_label:displayed===null?null:counts[0].label.slice(0,100),
       scroll_y:window.scrollY,scrollable_ancestor:scrollAncestor,document_visibility:document.visibilityState,
       reply_region_busy:replySignal('[role="progressbar"],[aria-busy="true"]'),
-      reply_region_error:replySignal('[data-testid="error-detail"]')};
+      reply_region_error:replySignal('[data-testid="error-detail"],[role="alert"]')};
     return out("thread",{root:roots[0]||null,replies:candidates,href:location.href,scroll_y:window.scrollY,
       reply_diagnostic:replyDiagnostic,context_unconfirmed:0});
   }
