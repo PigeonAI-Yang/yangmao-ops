@@ -871,8 +871,9 @@ async function main(){
   const restartAfter=makeSandbox(restartEnv.world,restartEnv.clock,restartEnv.server);
   const restartRecovery=await restartAfter.YangmaoTabLedger.recoverTemporary("x-follow");
   check("browser restart does not trust old tab id for a navigated page",
-    restartRecovery.blocked&&restartEnv.world.tabs.has(restartTabId)&&
-      restartEnv.world.local.ym_tab_ledger[String(restartTabId)]?.recovery_blocked==="browser_restarted_ownership_unconfirmed",
+    restartRecovery.blocked===false&&restartEnv.world.tabs.has(restartTabId)&&
+      restartEnv.world.local.ym_tab_ledger[String(restartTabId)]?.recovery_blocked==="browser_restarted_ownership_unconfirmed"&&
+      restartRecovery.anomalies.some(a=>a.reason==="browser_restarted_ownership_unconfirmed"&&a.soft===true),
     JSON.stringify(restartRecovery));
 
   const markerEnv=isolated();
