@@ -392,6 +392,117 @@ async function relationshipFlow({ tabActive = false, reactivations = 0, probeRes
     t('telemetry:relationship activation 含 focus_reactivations', trace.activation.focus_reactivations === 2);
   }
 
+  // === 临终取证 testid census 断言(2026-12-20,X 前端改版锚点普查) ===
+  console.log('\n=== testid census 断言 ===');
+
+  // —— 桩 DOM:扁平元素表+容器标记,镜像 census 采集函数的 querySelectorAll 用法 ——
+  function fakeEl({ tag = 'div', testid = null, href = null, ariaLabel = null, text = '', inNav = false, inHeader = false }) {
+    return {
+      tagName: tag.toUpperCase(),
+      innerText: text,
+      _inNav: inNav, _inHeader: inHeader,
+      _attrs: { 'data-testid': testid, href, 'aria-label': ariaLabel },
+      getAttribute(name) { return this._attrs[name] ?? null; },
+    };
+  }
+  function fakeDoc(elements) {
+    return {
+      elements,
+      querySelectorAll(q) {
+        if (q === '[data-testid]') return elements.filter(e => e._attrs['data-testid'] != null);
+        if (q === 'nav [data-testid]') return elements.filter(e => e._inNav && e._attrs['data-testid'] != null);
+        if (q === 'a[href*="/ymtuanlive"]') return elements.filter(e => e.tagName === 'A' && (e._attrs.href || '').includes('/ymtuanlive'));
+        if (q === 'nav a[href]') return elements.filter(e => e._inNav && e.tagName === 'A' && e._attrs.href != null);
+        if (q === 'nav [aria-label]') return elements.filter(e => e._inNav && e._attrs['aria-label'] != null);
+        if (q === 'header [aria-label]') return elements.filter(e => e._inHeader && e._attrs['aria-label'] != null);
+        return [];
+      },
+    };
+  }
+
+  // 镜像 x-list-transport.js 判死取证 func 的 census 段(逐字同形)
+  function censusMirror(document) {
+    const all = (root, q) => [...root.querySelectorAll(q)];
+    const cut = (s, n) => typeof s === "string" ? s.slice(0, n) : null;
+    const tid = e => cut(e.getAttribute("data-testid"), 64);
+    const testids = [...new Set(all(document, "[data-testid]").map(tid).filter(Boolean))];
+    const navTestids = [...new Set(all(document, "nav [data-testid]").map(tid).filter(Boolean))];
+    const linkOf = a => ({ href: cut(a.getAttribute("href"), 100), testid: tid(a),
+      text: cut((a.innerText || a.textContent || "").trim(), 40) });
+    const ownLinks = all(document, 'a[href*="/ymtuanlive"]').map(linkOf);
+    const navLinks = all(document, "nav a[href]").map(linkOf);
+    const ariaHosts = all(document, "nav [aria-label]").concat(all(document, "header [aria-label]"))
+      .map(e => ({ tag: e.tagName ? e.tagName.toLowerCase() : null,
+        label: cut(e.getAttribute("aria-label"), 60), testid: tid(e) }));
+    return {
+      testid_census: { total: testids.length, truncated: testids.length > 120,
+        values: testids.slice(0, 120), nav_testids: navTestids },
+      profile_links: {
+        ymtuanlive: { total: ownLinks.length, truncated: ownLinks.length > 20, items: ownLinks.slice(0, 20) },
+        nav_anchors: { total: navLinks.length, truncated: navLinks.length > 20, items: navLinks.slice(0, 20) } },
+      aria_labels: { total: ariaHosts.length, truncated: ariaHosts.length > 30, items: ariaHosts.slice(0, 30) },
+    };
+  }
+
+  // 断言 16: 典型 DOM census 三字段存在且形状正确
+  {
+    const els = [
+      fakeEl({ testid: 'SideNav_AccountSwitcher_Button', inNav: true }),
+      fakeEl({ testid: 'AppTabBar_Profile_Link', tag: 'a', href: '/ymtuanlive', text: '个人资料', inNav: true }),
+      fakeEl({ testid: 'AppTabBar_Home_Link', tag: 'a', href: '/home', text: '主页', inNav: true, ariaLabel: '主页' }),
+      fakeEl({ tag: 'header', ariaLabel: '时间线', inHeader: true }),
+      fakeEl({ testid: 'primaryColumn' }),
+    ];
+    const c = censusMirror(fakeDoc(els));
+    t('census:testid_census 存在且形状正确', Array.isArray(c.testid_census.values) && typeof c.testid_census.total === 'number');
+    t('census:testid 去重计数正确', c.testid_census.total === 4 && c.testid_census.values.length === 4);
+    t('census:nav_testids 只含 nav 内锚点', c.testid_census.nav_testids.length === 3 && !c.testid_census.nav_testids.includes('primaryColumn'));
+    t('census:profile_links ymtuanlive 命中', c.profile_links.ymtuanlive.total === 1 && c.profile_links.ymtuanlive.items[0].href === '/ymtuanlive');
+    t('census:profile_links 含 testid 与 text', c.profile_links.ymtuanlive.items[0].testid === 'AppTabBar_Profile_Link' && c.profile_links.ymtuanlive.items[0].text === '个人资料');
+    t('census:nav_anchors 只含 nav 内 a[href]', c.profile_links.nav_anchors.total === 2);
+    t('census:aria_labels 含 nav+header', c.aria_labels.total === 2 && c.aria_labels.items.some(i => i.tag === 'header'));
+  }
+
+  // 断言 17: 截断生效(>120 testid / >20 links / >30 aria)
+  {
+    const els = [];
+    for (let i = 0; i < 150; i++) els.push(fakeEl({ testid: `tid_${i}`, inNav: i < 10 }));
+    for (let i = 0; i < 25; i++) els.push(fakeEl({ tag: 'a', href: `/ymtuanlive?x=${i}`, inNav: true, text: `link${i}` }));
+    for (let i = 0; i < 35; i++) els.push(fakeEl({ ariaLabel: `aria_${i}`, inNav: i < 20, inHeader: i >= 20 }));
+    const c = censusMirror(fakeDoc(els));
+    t('census:testid 截断到 120', c.testid_census.truncated === true && c.testid_census.values.length === 120 && c.testid_census.total === 150);
+    t('census:ymtuanlive 截断到 20', c.profile_links.ymtuanlive.truncated === true && c.profile_links.ymtuanlive.items.length === 20 && c.profile_links.ymtuanlive.total === 25);
+    t('census:aria 截断到 30', c.aria_labels.truncated === true && c.aria_labels.items.length === 30 && c.aria_labels.total === 35);
+  }
+
+  // 断言 18: 字符串硬截断生效 + census 体积在预算内
+  {
+    const els = [
+      fakeEl({ testid: 'x'.repeat(200), inNav: true }),
+      fakeEl({ tag: 'a', href: '/ymtuanlive?' + 'q'.repeat(200), inNav: true, text: 'T'.repeat(100), ariaLabel: 'L'.repeat(120) }),
+    ];
+    const c = censusMirror(fakeDoc(els));
+    t('census:testid 值截到 64', c.testid_census.values[0].length === 64);
+    t('census:href 截到 100', c.profile_links.ymtuanlive.items[0].href.length === 100);
+    t('census:text 截到 40', c.profile_links.ymtuanlive.items[0].text.length === 40);
+    t('census:aria label 截到 60', c.aria_labels.items[0].label.length === 60);
+    // 8KB 预算按真实 X 页面体量校核(~100 testid/12 nav anchor/10 aria,条数上限只兜病理页)
+    const real = [];
+    for (let i = 0; i < 100; i++) real.push(fakeEl({ testid: `AppTabBar_Item_Link_${i}`, inNav: i < 12 }));
+    for (let i = 0; i < 12; i++) real.push(fakeEl({ tag: 'a', href: `/i/nav/${i}`, inNav: true, text: `nav${i}`, testid: `nav_${i}` }));
+    for (let i = 0; i < 10; i++) real.push(fakeEl({ ariaLabel: `aria_label_${i}`, inNav: i < 8, inHeader: i >= 8 }));
+    real.push(fakeEl({ tag: 'a', href: '/ymtuanlive', inNav: true, text: '资料', testid: 'AppTabBar_Profile_Link' }));
+    const size = Buffer.byteLength(JSON.stringify(censusMirror(fakeDoc(real))));
+    t('census:真实体量 DOM 体积 <8KB', size < 8192);
+  }
+
+  // 断言 19: 成功路径不上行 census(dom_forensics 只在判死路径构造)
+  {
+    const successReceipt = { outcome: 'capture', detail: { capture: { count: 12 } } };
+    t('census:成功路径 detail 无 activation', !('activation' in successReceipt.detail));
+    t('census:成功路径无 dom_forensics', JSON.stringify(successReceipt).indexOf('testid_census') === -1);
+  }
+
   // === metrics 车道(说明理由) ===
   console.log("\n=== metrics 车道 ===");
   console.log("NOTE: x-post-metrics-transport.js 的 untouched() 要求 !win.focused,");

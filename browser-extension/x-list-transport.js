@@ -409,6 +409,19 @@
               target:{tabId:id,frameIds:[0]},
               func:()=>{
                 const all=(root,q)=>[...root.querySelectorAll(q)];
+                // 临终锚点人口普查:X 前端改版后锚点存活的决定性证据。
+                // 三字段合计预算 ~8KB:每条字符串硬截断+条数截断+total 计数。
+                const cut=(s,n)=>typeof s==="string"?s.slice(0,n):null;
+                const tid=e=>cut(e.getAttribute("data-testid"),64);
+                const testids=[...new Set(all(document,"[data-testid]").map(tid).filter(Boolean))];
+                const navTestids=[...new Set(all(document,"nav [data-testid]").map(tid).filter(Boolean))];
+                const linkOf=a=>({href:cut(a.getAttribute("href"),100),testid:tid(a),
+                  text:cut((a.innerText||a.textContent||"").trim(),40)});
+                const ownLinks=all(document,'a[href*="/ymtuanlive"]').map(linkOf);
+                const navLinks=all(document,"nav a[href]").map(linkOf);
+                const ariaHosts=all(document,"nav [aria-label]").concat(all(document,"header [aria-label]"))
+                  .map(e=>({tag:e.tagName?e.tagName.toLowerCase():null,
+                    label:cut(e.getAttribute("aria-label"),60),testid:tid(e)}));
                 return {
                   visibilityState:document.visibilityState||null,
                   readyState:document.readyState||null,
@@ -419,6 +432,12 @@
                   script_count:all(document,"script").length,
                   renderer_age_ms:performance.timeOrigin?Math.round(performance.now()):null,
                   react_root:!!document.querySelector("#react-root"),
+                  testid_census:{total:testids.length,truncated:testids.length>120,
+                    values:testids.slice(0,120),nav_testids:navTestids},
+                  profile_links:{
+                    ymtuanlive:{total:ownLinks.length,truncated:ownLinks.length>20,items:ownLinks.slice(0,20)},
+                    nav_anchors:{total:navLinks.length,truncated:navLinks.length>20,items:navLinks.slice(0,20)}},
+                  aria_labels:{total:ariaHosts.length,truncated:ariaHosts.length>30,items:ariaHosts.slice(0,30)},
                 };
               }}).catch(e=>({error:String(e?.message||e).slice(0,200)}));
             activationTelemetry.dom_forensics=forensic?.result||forensic||{error:"no_result"};
