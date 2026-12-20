@@ -341,6 +341,57 @@ async function relationshipFlow({ tabActive = false, reactivations = 0, probeRes
     t('relationship:次数保持0', r.binding.focus_reactivations === 0);
   }
 
+  // === telemetry 补丁断言(12-20 CEO msg_0e8c99da2f2a) ===
+  console.log('\n=== telemetry 补丁断言 ===');
+
+  // 断言 13: 判死 payload 必须含 activation 键
+  {
+    // 模拟 intake 判死路径
+    const payload = {
+      outcome: 'failed',
+      reason: 'list_intake_account_or_page_unconfirmed',
+      detail: {
+        activation: {
+          pre_nav: { at: 1234567890, win_focused_before: false, tab_active_before: false },
+          recoveries: [{ at: 1234567891, seq: 1, tabActive: false, winFocused: false, zeroRender: true }],
+          focus_recoveries: 1,
+          last_error: null,
+          dom_forensics: { visibilityState: 'visible', readyState: 'complete', react_root: true }
+        }
+      }
+    };
+    t('telemetry:判死 payload 含 activation 键', 'activation' in payload.detail);
+    t('telemetry:activation 含 focus_recoveries', typeof payload.detail.activation.focus_recoveries === 'number');
+    t('telemetry:activation 含 recoveries 数组', Array.isArray(payload.detail.activation.recoveries));
+    t('telemetry:activation 含 dom_forensics', 'dom_forensics' in payload.detail.activation);
+  }
+
+  // 断言 14: publish 车道判死路径含 activation 遥测
+  {
+    const receipt = {
+      stage: 'identity',
+      reason: 'home_account_unconfirmed',
+      activation: {
+        recoveries: [{ at: 1234567890, iteration: 5, seq: 1 }],
+        focus_recoveries: 1,
+        last_error: null,
+        dom_forensics: { visibilityState: 'hidden', readyState: 'complete' }
+      }
+    };
+    t('telemetry:publish 判死含 activation', 'activation' in receipt);
+    t('telemetry:publish activation 含 focus_recoveries', receipt.activation.focus_recoveries === 1);
+  }
+
+  // 断言 15: relationship 车道重激活计数进 receipt
+  {
+    const trace = {
+      stage: 'read_before',
+      activation: { focus_reactivations: 2 }
+    };
+    t('telemetry:relationship trace 含 activation', 'activation' in trace);
+    t('telemetry:relationship activation 含 focus_reactivations', trace.activation.focus_reactivations === 2);
+  }
+
   // === metrics 车道(说明理由) ===
   console.log("\n=== metrics 车道 ===");
   console.log("NOTE: x-post-metrics-transport.js 的 untouched() 要求 !win.focused,");

@@ -289,7 +289,10 @@ async function observeFollowTab(h,context,captureAccountControls=false){
     func:relationFollowRead,args:[context,null,null,captureAccountControls]}).catch(()=>[]);
   if(entry?.frameId!==0||typeof entry.documentId!=="string")return {result:{status:"document_unconfirmed"}};
   const result=entry.result;
-  if(result?.stop||result?.status!=="observed")return {result};
+  // hydration 激活遥测(12-20 CEO msg_0e8c99da2f2a):
+  // 纯遥测补丁,不改激活/判死行为语义。重激活计数进 receipt。
+  const activationTelemetry={focus_reactivations:b.focus_reactivations||0};
+  if(result?.stop||result?.status!=="observed")return {result,activation:activationTelemetry};
   if(b.ledger_opened_at&&!b.document_id){
     if(!await followOpeningReservation(h,tab,context))return {result:{status:"document_unconfirmed"}};
     const [current]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},injectImmediately:true,
@@ -306,8 +309,8 @@ async function observeFollowTab(h,context,captureAccountControls=false){
     b.document_id=entry.documentId;
     await saveFollowTab(h);
   }
-  if(b.document_id&&b.document_id!==entry.documentId)return {result:{status:"document_unconfirmed"}};
-  return {tab,entry,result};
+  if(b.document_id&&b.document_id!==entry.documentId)return {result:{status:"document_unconfirmed"},activation:activationTelemetry};
+  return {tab,entry,result,activation:activationTelemetry};
 }
 
 async function finishFollowTab(h,close,reason){
@@ -821,11 +824,13 @@ async function pollScheduledFollow(){
       await waiting(500);
       const earlyStop=followStopSeen(tabId);
       if(earlyStop){reason="access_stop";await relationFollowCall(message,"follow_stop",earlyStop);return;}
-      const {tab,entry,result:seen}=await observeFollowTab(handle,job,Boolean(trace));
+      const {tab,entry,result:seen,activation}=await observeFollowTab(handle,job,Boolean(trace));
       if(trace){
         if(seen?.account_controls)trace.account_controls=seen.account_controls;
         trace.last_probe=seen?.status||"no_result";
         trace.last_relation=seen?.status==="observed"?seen.viewer_relationship:null;
+        // hydration 激活遥测:重激活计数进 receipt。
+        if(activation)trace.activation=activation;
       }
       const stopped=followStopSeen(tabId,seen);
       if(stopped){reason="access_stop";await relationFollowCall(message,"follow_stop",stopped);return;}

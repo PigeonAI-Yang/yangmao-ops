@@ -3303,6 +3303,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 标签失焦时 renderer 可能被冻结,executeScript 探测全零;
         // 有界重激活后仍零渲染才判死,判死路径必留激活痕迹。
         let focusRecoveries=0;
+        // hydration 激活遥测(12-20 CEO msg_0e8c99da2f2a):
+        // 纯遥测补丁,不改激活/判死行为语义。记录激活尝试计数、每次详情、
+        // API 成败,以及判死路径的临终 DOM 取证。
+        const activationTelemetry={
+          recoveries:[],focus_recoveries:0,last_error:null,dom_forensics:null};
         // daily 回读:后台出生策略保留(标签创建时 active:false),
         // 仅在身份/读取探测相位临时激活,结案由 tabLedger 关闭归还。
         let dailyActivated=false;
@@ -3332,14 +3337,21 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
                 const own=await chrome.tabs.get(tab.id).catch(()=>null);
                 if(own&&!own.active&&own.windowId===windowId){
                   focusRecoveries++;
+                  activationTelemetry.focus_recoveries=focusRecoveries;
+                  activationTelemetry.recoveries.push({
+                    at:Date.now(),iteration:iterations,seq:focusRecoveries,
+                    tabActive:own.active,windowId:own.windowId});
                   mark("identity_focus_lost",{iteration:iterations,recovery:focusRecoveries});
                   const cancel=tabLedger?.noteSelfActivation?.(tab.id,windowId,1500);
-                  await chrome.tabs.update(tab.id,{active:true}).catch(()=>{});
+                  const result=await chrome.tabs.update(tab.id,{active:true}).catch(e=>{
+                    activationTelemetry.last_error=String(e?.message||e).slice(0,120);return null;});
                   cancel?.();
                   if(daily)dailyActivated=true;
+                  activationTelemetry.recoveries[activationTelemetry.recoveries.length-1].api={
+                    tab_update_ok:result!=null};
                   mark("identity_reactivated",{iteration:iterations,recovery:focusRecoveries});
                 }
-              }catch{}
+              }catch(e){activationTelemetry.last_error=String(e?.message||e).slice(0,120);}
             }
             value=await view("identity");
             // 同型暴露(与 composer 挂载同构,一并覆盖):身份探测
@@ -3353,14 +3365,39 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
               exception:value.exception||lastException,
               mount_observation:{iterations,elapsed_ms:Date.now()-startedAt,
                 bound:iterations>=LOCAL_WAIT_ROUNDS?"local_wait":"execution_window"},
-              ...(focusRecoveries?{focus_recoveries:focusRecoveries}:{})};
+              ...(focusRecoveries?{focus_recoveries:focusRecoveries}:{}),
+              activation:activationTelemetry};
           }
         };
       })(Date.parse(job.deadline));
       const here=await identityWait();
       if(here.stop)return finish("access_stop",here.stop);
-      if(!here.proofReady)return finish("not_submitted",{...here,stage:"identity",reason:here.reason||"home_account_unconfirmed",
-        mount_observation:here.mount_observation,exception:here.exception});
+      if(!here.proofReady){
+        // 判死路径:临终 DOM 取证(一次性 executeScript)。
+        // 分辨「X 端内容没渲染」vs「渲染了但控件缺」的决定性证据。
+        // executeScript 失败也要记账——这是「脚本被掐」的证据。
+        try{
+          const [forensic]=await chrome.scripting.executeScript({
+            target:{tabId:tab.id,frameIds:[0]},
+            func:()=>{
+              const all=(root,q)=>[...root.querySelectorAll(q)];
+              return {
+                visibilityState:document.visibilityState||null,
+                readyState:document.readyState||null,
+                href:location.href||null,
+                title:document.title||null,
+                body_text:(document.body?document.body.innerText:
+                  document.documentElement?document.documentElement.innerText:null)?.slice(0,600)||null,
+                script_count:all(document,"script").length,
+                renderer_age_ms:performance.timeOrigin?Math.round(performance.now()):null,
+                react_root:!!document.querySelector("#react-root"),
+              };
+            }}).catch(e=>({error:String(e?.message||e).slice(0,200)}));
+          here.activation.dom_forensics=forensic?.result||forensic||{error:"no_result"};
+        }catch(e){here.activation.dom_forensics={error:String(e?.message||e).slice(0,200)};}
+        return finish("not_submitted",{...here,stage:"identity",reason:here.reason||"home_account_unconfirmed",
+          mount_observation:here.mount_observation,exception:here.exception});
+      }
       composeOpening=watchShortCompose(tab.id,windowId,expected.startURL,expected.origin+expected.composePath);
       const open=await view("open_native");
       if(open.stop)return finish("access_stop",open.stop);
