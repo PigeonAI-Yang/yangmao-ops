@@ -209,6 +209,53 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   check("A.img.media-hit",rec?.images?.length===1&&rec.images[0].includes("pbs.twimg.com/media"),JSON.stringify(rec?.images));
   check("A.img.has-video",rec?.has_video===true&&r.records?.[0]?.probe?.has_video===true);
 }
+// —— 正文污染（job44 posts[2] 实证形态）：header/翻译行与正文并进同一
+//    叶子块（无 time 元素 → headerBlock 缺失路径），剥前缀后只留正文 ——
+{
+  const polluted=`
+    <article><div>
+      <div><a href="/AYi_AInotes">AYi</a> <a href="/AYi_AInotes/status/${SID_C}">详情</a></div>
+      <div>Addy Osmani @addyosmani 12月19日 翻译自 英语 显示原文 端到端（E2E）测试非常适合配合你的智能体，检查用户从开始到结束的完整操作流程。Claude Code 可以启动你的应用，并像用户一样逐步点击操作。</div>
+    </div></article>`;
+  const r=runCapture(polluted);
+  const rec=r.records?.[0]?.record;
+  check("A.pollution-merged.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
+  check("A.pollution-merged.body-only",!!rec&&rec.text.startsWith("端到端（E2E）测试"),rec?.text?.slice(0,60));
+  check("A.pollution-merged.no-header",!!rec&&!rec.text.includes("@addyosmani")&&!rec.text.includes("Addy Osmani"),rec?.text?.slice(0,80));
+  check("A.pollution-merged.no-date",!!rec&&!rec.text.includes("12月19日"),rec?.text?.slice(0,80));
+  check("A.pollution-merged.no-translate",!!rec&&!rec.text.includes("翻译自")&&!rec.text.includes("显示原文"),rec?.text?.slice(0,80));
+}
+// —— 正文对照（job44 posts[0] 干净形态）：分离 header + lang 正文，正文不剥 ——
+{
+  const clean=`
+    <article><div>
+      <div><a href="/qihang_zeng6688">曾启航</a> <a href="/qihang_zeng6688">@qihang_zeng6688</a> <a href="/qihang_zeng6688/status/${SID_A}"><time datetime="2026-12-20T08:21:38.000Z">1分钟</time></a></div>
+      <div lang="zh">马斯克买下X的后劲越来越明显 独立自媒体记者Nick Shirley在台上演讲时说得很直接</div>
+    </div></article>`;
+  const r=runCapture(clean);
+  const rec=r.records?.[0]?.record;
+  check("A.clean.body",!!rec&&rec.text.startsWith("马斯克买下X"),rec?.text?.slice(0,60));
+  check("A.clean.no-header",!!rec&&!rec.text.includes("@qihang_zeng6688"),rec?.text?.slice(0,80));
+}
+// —— 叶子优先反例：父块同时含 header 与正文时不得选父块 ——
+{
+  const r=runCapture(`<article><div>
+    <div>
+      <div>Some Name @somehandle 12月19日</div>
+      <div lang="zh">端到端测试非常适合配合你的智能体检查完整操作流程。</div>
+    </div>
+    <div><a href="/capcutapp">Cap</a> <a href="/capcutapp/status/${SID_A}">详情</a></div>
+  </div></article>`);
+  const rec=r.records?.[0]?.record;
+  check("A.leaf.parent-not-picked",!!rec&&rec.text.startsWith("端到端测试"),rec?.text?.slice(0,80));
+  check("A.leaf.parent-no-header",!!rec&&!rec.text.includes("@somehandle"),rec?.text?.slice(0,80));
+}
+// —— 防误剥：@提及 开头但无日期签名的正文原样保留 ——
+{
+  const r=runCapture(`<article>${HEADER_NO_TIME}<div lang="zh">@friend 这个观点很有意思值得细看研究</div></article>`);
+  const rec=r.records?.[0]?.record;
+  check("A.mention.not-stripped",!!rec&&rec.text.startsWith("@friend")&&rec.text.includes("值得细看"),rec?.text?.slice(0,80));
+}
 
 // ============================ Part C: executeScript target 作用域静态检查 ============================
 // 病害类（job44 实证）：executeScript target 对象字面量引用未声明变量——
