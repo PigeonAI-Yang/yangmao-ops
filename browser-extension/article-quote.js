@@ -1,21 +1,20 @@
 (() => {
   // Fixed operations on one new tab. A missing readback never triggers another click.
-  function page(action,url,text){
+  // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
+  // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
+  function page(action,url,text,identitySrc){
     // TextPattern/UIA and Draft.js may represent empty paragraphs differently.
     // Keep the meaningful lines and their order strict, while ignoring layout
     // only blank blocks.
     const normalize=s=>String(s??"").replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ")
       .split("\n").filter(line=>line.trim()!=="").join("\n");
     if(location.href!==url)throw Error("quote_location_changed");
-    const accounts=document.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"]');
-    const profiles=document.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"][href]');
-    const handles=(accounts[0]?.innerText||"").match(/@[a-z0-9_]+/gi)||[];
-    const avatars=accounts[0]?.querySelectorAll('[data-testid^="UserAvatar-Container-"]')||[];
-    if(accounts.length>1||profiles.length>1||handles.some(h=>h.toLowerCase()!=="@ymtuanlive")||
-      [...avatars].some(a=>a.dataset.testid.toLowerCase()!=="useravatar-container-ymtuanlive")||
-      profiles.length&&profiles[0].href.toLowerCase()!=="https://x.com/ymtuanlive")
-      throw Error("quote_wrong_account");
-    if(!accounts.length||(!profiles.length&&!handles.length))return action==="scan"?{pending:"account"}:null;
+    const proof=(()=>{try{
+      const fn=(0,eval)("("+(identitySrc||"")+")");
+      return fn("@ymtuanlive",url)||{verdict:"unconfirmed"};
+    }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
+    if(proof.verdict==="wrong")throw Error("quote_wrong_account");
+    if(proof.verdict!=="confirmed")return action==="scan"?{pending:"account"}:null;
     const column=document.querySelector('[data-testid="primaryColumn"]');
     if(!column&&(action==="scan"||action==="menu"))return action==="scan"?{pending:"column"}:null;
     const articles=column?[...column.querySelectorAll("article")]:[];
@@ -86,7 +85,7 @@
       if(t.pendingUrl||t.status!=="complete")return null;
       if(["paste","submit","closed"].includes(action)&&
         (t.url===postUrl||t.url==="https://x.com/compose/post"))owned.set(id,t.url);
-      const result=await invoke(id,page,action,owned.get(id),text);
+      const result=await invoke(id,page,action,owned.get(id),text,globalThis.YangmaoIdentityProof?.source||"");
       if(action==="scan"&&(!result||result.pending)){scanState=result?.pending||"page_unconfirmed";return null;}
       return result;
     };

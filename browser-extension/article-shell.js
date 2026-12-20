@@ -16,21 +16,24 @@
   const blockSig=blocks=>blocks.map(b=>b.type+"\u0001"+b.text).join("\u0002");
 
   // Serialized by chrome.scripting. No caller-supplied selectors or expressions.
-  function page(action,url){
+  // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
+  // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
+  function page(action,url,identitySrc){
     if(location.href!==url)throw Error("page_changed");
     const buttons=root=>[...root.querySelectorAll("button,[role=button]")];
     const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
     const dialogs=document.querySelectorAll('[role="dialog"]');
     if(["create","publish","confirm"].includes(action)){
-      const menus=document.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"]');
-      const profiles=document.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"][href]');
-      const handles=menus[0]?.innerText?.match(/@[a-z0-9_]+/gi)||[];
-      if(menus.length>1||profiles.length>1||handles.some(h=>h.toLowerCase()!=="@ymtuanlive")||
-        (profiles.length&&profiles[0].href.toLowerCase()!=="https://x.com/ymtuanlive"))throw Error("wrong_account");
+      let proof;
+      try{
+        const fn=(0,eval)("("+(identitySrc||"")+")");
+        proof=fn("@ymtuanlive",url)||{verdict:"unconfirmed"};
+      }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
+      if(proof.verdict==="wrong")throw Error("wrong_account");
       // Compact navigation hides the handle but retains the signed-in profile link.
-      if(!menus.length||(!handles.length&&!profiles.length)){
+      if(proof.verdict!=="confirmed"){
         if(action==="create")return false;
-        throw Error("account_unconfirmed");
+        throw Error(proof.verdict==="uncertain"?"account_uncertain":"account_unconfirmed");
       }
     }
     if(action==="create"){
@@ -129,7 +132,7 @@
       return res.result;
     }
     const exec=(id,cmd,arg=null)=>invoke(id,xEngine,cmd,arg);
-    const act=action=>invoke(main,page,action,owned.get(main));
+    const act=action=>invoke(main,page,action,owned.get(main),globalThis.YangmaoIdentityProof?.source||"");
     async function ready(id){
       const t=await inspect(id);
       return t.url===owned.get(id)&&!t.pendingUrl&&t.status==="complete";

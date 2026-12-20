@@ -13,23 +13,11 @@
     return Object.assign(new Error(reason), {accessStop:reason, networkEvidence:evidence});
   }
 
-  function listAccountAvatar(url,account){
-    const all=(root,q)=>[...root.querySelectorAll(q)].filter(e=>e.getClientRects().length&&
-      !e.closest('[hidden],[inert],[aria-hidden="true"]')&&getComputedStyle(e).visibility==="visible");
-    const switches=all(document,'[data-testid="SideNav_AccountSwitcher_Button"]');
-    const profiles=all(document,'a[data-testid="AppTabBar_Profile_Link"][href]');
-    const sw=switches.length===1?switches[0]:null;
-    const avatars=sw?all(sw,'[data-testid^="UserAvatar-Container-"]'):[];
-    const names=avatars.map(n=>/^UserAvatar-Container-([A-Za-z0-9_]{1,15})$/.exec(n.dataset.testid)?.[1]?.toLowerCase());
-    const labels=sw?[sw.innerText,sw.getAttribute("aria-label"),...all(sw,'img[alt],[role="img"][aria-label]')
-      .map(n=>n.getAttribute("alt")||n.getAttribute("aria-label"))]:[];
-    const other=names.some(n=>n&&"@"+n!==account)||labels.some(s=>(s?.match(/@[A-Za-z0-9_]{1,15}\b/g)||[]).some(h=>h.toLowerCase()!==account));
-    const exact=location.href===url;
-    const own=profiles.length===1&&profiles[0].href.toLowerCase()==="https://x.com/"+account.slice(1);
-    return {switchers:switches.length,profiles:profiles.length,avatars:avatars.length,switcher_text:!!sw?.innerText.trim(),
-      own_link:own,wrong:exact&&(other||(profiles.length===1&&!own)),
-      match:exact&&!other&&own&&names.length===1&&"@"+names[0]===account&&all(document,'[role="dialog"],[role="alertdialog"]').length===0};
-  }
+  // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：SW 侧直接
+  // 引用全局函数（executeScript 序列化函数本体，单源无副本）。
+  // identityProofInPage(account,url) 返回 verdict:confirmed/wrong/uncertain/
+  // unconfirmed + 逐项证据记账 + legacy 旧 controls 镜像（服务端
+  // environment_failed 分类要求 controls.avatars/profiles 为数字）。
 
   function create({engine, pairingToken, stops, inspect, waiting, reloading, tabLedger}) {
     // 窗口纪律（RFC v2.1 格 5.3 修订，r29 实证改写）：lane 窗口 normal 态+屏内角落小窗。
@@ -362,10 +350,13 @@
             if ((!current.pendingUrl || current.pendingUrl === current.url) &&
                 current.url?.startsWith("https://x.com/")) {
               const [entry] = await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},func:inspect,
-                args:["identity",{origin:"https://x.com",account:packet.account,startURL:url}]});
+                args:["identity",{origin:"https://x.com",account:packet.account,startURL:url,
+                  identity_src:globalThis.YangmaoIdentityProof?.source||""}]});
               guardStop();
               let result = entry?.result;
               identity.inspect_reads++;identity.last_reason=result?.reason||null;
+              if(result?.identity_proof)identity.proof=result.identity_proof;
+              if(result?.identity_uncertain===true)identity.identity_uncertain=true;
               if (result?.stop?.reason) throw accessStop(forbidden[result.stop.reason] || "x_access_stop");
               if (result?.reason === "wrong_account") throw accessStop("x_account_mismatch");
               if (current.url !== url) throw new Error("list_intake_target_not_reached");
@@ -381,12 +372,14 @@
                 // A narrow navigation bar displays just the native account avatar.
                 // Read the same document; a list read has no use for the compose display name.
                 const [proof]=await chrome.scripting.executeScript({target:{tabId:id,documentIds:[entry.documentId]},
-                  func:listAccountAvatar,args:[url,packet.account]});
+                  func:globalThis.YangmaoIdentityProof?.inPage,args:[packet.account,url]});
                 guardStop();
                 if(proof?.documentId===entry.documentId && proof.result){
-                  identity.controls=proof.result;
-                  if(proof.result.wrong)throw accessStop("x_account_mismatch");
-                  if(proof.result.match)result={proofReady:true};
+                  identity.controls=proof.result.legacy||proof.result;
+                  identity.proof=proof.result;
+                  if(proof.result.verdict==="uncertain")identity.identity_uncertain=true;
+                  if(proof.result.verdict==="wrong")throw accessStop("x_account_mismatch");
+                  if(proof.result.verdict==="confirmed")result={proofReady:true};
                 }
               }
               if (result?.proofReady && entry?.frameId===0 && entry.documentId) {
@@ -407,40 +400,12 @@
           try{
             const [forensic]=await chrome.scripting.executeScript({
               target:{tabId:id,frameIds:[0]},
-              func:()=>{
-                const all=(root,q)=>[...root.querySelectorAll(q)];
-                // 临终锚点人口普查:X 前端改版后锚点存活的决定性证据。
-                // 三字段合计预算 ~8KB:每条字符串硬截断+条数截断+total 计数。
-                const cut=(s,n)=>typeof s==="string"?s.slice(0,n):null;
-                const tid=e=>cut(e.getAttribute("data-testid"),64);
-                const testids=[...new Set(all(document,"[data-testid]").map(tid).filter(Boolean))];
-                const navTestids=[...new Set(all(document,"nav [data-testid]").map(tid).filter(Boolean))];
-                const linkOf=a=>({href:cut(a.getAttribute("href"),100),testid:tid(a),
-                  text:cut((a.innerText||a.textContent||"").trim(),40)});
-                const ownLinks=all(document,'a[href*="/ymtuanlive"]').map(linkOf);
-                const navLinks=all(document,"nav a[href]").map(linkOf);
-                const ariaHosts=all(document,"nav [aria-label]").concat(all(document,"header [aria-label]"))
-                  .map(e=>({tag:e.tagName?e.tagName.toLowerCase():null,
-                    label:cut(e.getAttribute("aria-label"),60),testid:tid(e)}));
-                return {
-                  visibilityState:document.visibilityState||null,
-                  readyState:document.readyState||null,
-                  href:location.href||null,
-                  title:document.title||null,
-                  body_text:(document.body?document.body.innerText:
-                    document.documentElement?document.documentElement.innerText:null)?.slice(0,600)||null,
-                  script_count:all(document,"script").length,
-                  renderer_age_ms:performance.timeOrigin?Math.round(performance.now()):null,
-                  react_root:!!document.querySelector("#react-root"),
-                  testid_census:{total:testids.length,truncated:testids.length>120,
-                    values:testids.slice(0,120),nav_testids:navTestids},
-                  profile_links:{
-                    ymtuanlive:{total:ownLinks.length,truncated:ownLinks.length>20,items:ownLinks.slice(0,20)},
-                    nav_anchors:{total:navLinks.length,truncated:navLinks.length>20,items:navLinks.slice(0,20)}},
-                  aria_labels:{total:ariaHosts.length,truncated:ariaHosts.length>30,items:ariaHosts.slice(0,30)},
-                };
-              }}).catch(e=>({error:String(e?.message||e).slice(0,200)}));
+              func:globalThis.YangmaoIdentityProof?.domForensics,args:[{skeleton:true}]})
+              .catch(e=>({error:String(e?.message||e).slice(0,200)}));
             activationTelemetry.dom_forensics=forensic?.result||forensic||{error:"no_result"};
+            // 本次身份判定逐项证据记账随判死路径上交（identity_proof_trace）。
+            if(activationTelemetry.dom_forensics&&typeof activationTelemetry.dom_forensics==="object")
+              activationTelemetry.dom_forensics.identity_proof_trace=identity?.proof||identity?.controls||null;
           }catch(e){activationTelemetry.dom_forensics={error:String(e?.message||e).slice(0,200)};}
           throw new Error("list_intake_account_or_page_unconfirmed");
         }
@@ -457,7 +422,26 @@
         const capture = await globalThis.YangmaoLists.run({jobId:job.id,lease,packet,tabId},
           {evalIn,navigate,scroll,guard,networkStops});
         const reason = capture.boundary?.stop_reason || "list_intake_readback_missing";
-        if (proven && capture.count > 0) finish = {outcome:"capture",capture};
+        if (proven && capture.count > 0) {
+          // 成功路径遥测（规格增补）：身份修复后探针单跑通不再死,死亡路径
+          // 取证永远等不到——article_skeleton 与 identity_proof_trace 随
+          // 原件落库（capture 对象由服务端逐字写 raw 文件，见
+          // x_list_handoff.rs finish capture 分支）,每次一张量小。
+          try{
+            const [snap]=await chrome.scripting.executeScript({
+              target:{tabId:id,documentIds:[documentId]},
+              func:globalThis.YangmaoIdentityProof?.domForensics,
+              args:[{basics:false,census:false,links:false,aria:false,skeleton:true,compose:false}]})
+              .catch(()=>null);
+            capture.dom_forensics={article_skeleton:snap?.result?.article_skeleton||null,
+              identity_proof_trace:identity?.proof||identity?.controls||null};
+          }catch(e){
+            capture.dom_forensics={article_skeleton:null,
+              identity_proof_trace:identity?.proof||identity?.controls||null,
+              error:String(e?.message||e).slice(0,120)};
+          }
+          finish = {outcome:"capture",capture};
+        }
         else finish = {outcome:accessReasons.has(reason) ? "stop" : "failed",
           reason,detail:{network_evidence:capture.boundary?.network_stop_evidence || null}};
       } catch (error) {
