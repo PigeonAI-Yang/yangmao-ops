@@ -182,6 +182,30 @@ function page(chrome, mainExtra = "") {
   ck("H absent control 存疑", runRead(dom).status === "uid_unconfirmed");
 }
 
+// ============ H2. action_probe：分类失败时回传 actionSel 描述符 ============
+{
+  const dom = makeDom(page("", head(`<div class="actions">
+    <button aria-label="More actions" disabled>菜单</button>
+    <button aria-label="Not a relationship control" aria-disabled="true">Manage</button>
+    <button hidden aria-label="Hidden action">Follow</button>
+  </div>`)));
+  const r = runRead(dom);
+  const probe = r.account_controls && r.account_controls.action_probe;
+  ck("H2 action_probe failure status", r.status === "uid_unconfirmed", r.status);
+  ck("H2 action_probe array", Array.isArray(probe));
+  ck("H2 action_probe <=12", Array.isArray(probe) && probe.length <= 12, probe && probe.length);
+  const keys = ["tag", "role", "text_inner", "aria", "textContent_head", "rect_count",
+    "visible_pass", "disabled", "aria_disabled"];
+  ck("H2 action_probe nine fields", Array.isArray(probe) && probe.every(d =>
+    Object.keys(d).length === keys.length && keys.every(k => Object.prototype.hasOwnProperty.call(d, k))));
+  ck("H2 action_probe types", Array.isArray(probe) && probe.every(d =>
+    typeof d.tag === "string" && typeof d.role === "string" && typeof d.text_inner === "string" &&
+    typeof d.aria === "string" && typeof d.textContent_head === "string" && typeof d.rect_count === "number" &&
+    typeof d.visible_pass === "boolean" && typeof d.disabled === "boolean" && typeof d.aria_disabled === "boolean"));
+  ck("H2 action_probe captures disabled", Array.isArray(probe) && probe.some(d => d.disabled === true));
+  ck("H2 action_probe captures hidden", Array.isArray(probe) && probe.some(d => d.visible_pass === false));
+}
+
 // ============ I. 缺 counts 双链 → 头区块不可唯一解析 ============
 {
   const dom = makeDom(page("", profileMain(`<div>${IDLINE}<div class="actions"><button>Follow</button></div></div>`)));

@@ -581,6 +581,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
         buttons:limited(domCount(document,'button,[role="button"]'))},
       handle_cells:probe.handle_cells??-1,header_boxes:probe.header_boxes??-1,
       action_candidates:(probe.action_candidates||[]).slice(0,6),
+      action_probe:(probe.action_probe||[]).slice(0,12),
       counts_links:(probe.counts_links||[]).slice(0,8),
       sheet_text_head:probe.sheet_text_head||null,
       menu_items:probe.menu_items??null,menu_clicked:Boolean(probe.menu_clicked),
@@ -737,7 +738,20 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   };
   const actionNodes=all(headerBox,actionSel).map(classify).filter(c=>c&&c.named);
   probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label);
-  if(actionNodes.length!==1)return withControls({status:"uid_unconfirmed"});
+  if(actionNodes.length!==1){
+    probe.action_probe=[...headerBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
+      tag:(el.tagName||"").toLowerCase(),
+      role:el.getAttribute("role")||"",
+      text_inner:String(el.innerText||"").slice(0,60),
+      aria:String(el.getAttribute("aria-label")||"").slice(0,60),
+      textContent_head:String(el.textContent||"").slice(0,60),
+      rect_count:el.getClientRects().length,
+      visible_pass:Boolean(visible(el)),
+      disabled:el.disabled===true,
+      aria_disabled:el.getAttribute("aria-disabled")==="true"
+    }));
+    return withControls({status:"uid_unconfirmed"});
+  }
   const action=actionNodes[0];
   if(night){
     const badgeRe=/^(?:Follows you|关注了你|關注了你|跟隨你)$/i;
