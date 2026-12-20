@@ -308,6 +308,7 @@ def build(args):
     from common import chars, read as _read, write as _write, timing_key
     from openmotion_summary import build_files, read_entries
     from openmotion_packaging import NarrationClock, quiet_resume_frame, read_packaging
+    import caption_transcribe
     RATE = 48000
 
     # ---------- 阶段 0：输入锁定 ----------
@@ -819,6 +820,14 @@ def build(args):
         # 直接用循环索引取行;历史上 len(caption_rows)±1 的算法在跳句/预发行组合下
         # 必然错位——这是 12-19「主要内容出现两次」与字幕整体偏移一族的病根。
         text = args.display_lines[idx_em] if fixed is not None else display(caption_text, locale)
+        # 字幕数字转写护栏（站长 2026-12-21 令）：口播稿的中文数字是给配音模型
+        # 保读音的，搬上屏幕必须做转写理解转成阿拉伯形态。caption_display 正常
+        # 已是阿拉伯；但上游漏接/漏转时不能照搬——凡仍含未豁免中文数量词的行，
+        # 就地用 caption_transcribe 纠正并留痕，宁滥无缺。习语/约数/动量词不转。
+        transcribed = caption_transcribe.transcribe(text)
+        if transcribed != text:
+            print(f"字幕数字转写[{len(caption_rows)+1}]: {text!r} -> {transcribed!r}", flush=True)
+            text = transcribed
         emit(len(caption_rows)+1, shifted_a, shifted_b, text)
     font_file = next((project/"assets/fonts").glob("162*.ttf")).name
     css = "@font-face{font-family:Daily;src:url(\"assets/fonts/"+font_file+"\");font-weight:100 900}html,body{margin:0}#main{position:relative;width:1920px;height:1080px;overflow:hidden;background:#FAF4EB}.today-caption{position:absolute;left:0;top:946px;width:1920px;height:76px;display:flex;align-items:center;justify-content:center;text-align:center;z-index:50}.today-caption span{max-width:1580px;padding:8px 23px;border-radius:7px;background:#151513;color:#fff;font:700 40px/1.25 Daily,sans-serif}"
