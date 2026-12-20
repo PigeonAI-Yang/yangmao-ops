@@ -22,19 +22,25 @@ function check(name,cond,extra){
 
 // ============================ Part A: 页内提取 ============================
 eval(xlistsSrc);
+const ListsModule=globalThis.YangmaoLists;
 const captureSource=globalThis.YangmaoLists.captureSource;
 check("A.captureSource-exported",typeof captureSource==="string"&&captureSource.includes("captureBatchInPage"));
 
-function runCapture(html){
+// 六期起 captureBatchInPage 为 async（页内水合重试含真实等待），
+// runCapture 必须 await；setup(dom) 钩子供水合恢复固件在轮询窗内
+// 定时改写 DOM 模拟 X 水合完成。
+async function runCapture(html,setup){
   const dom=new JSDOM(`<html><body>${html}</body></html>`,
     {url:"https://x.com/i/lists/123456",runScripts:"outside-only"});
   const doc=dom.window.document;
   // jsdom 固定返回 "prerender"——页内函数以此为准，测试须显式置可见。
   Object.defineProperty(doc,"visibilityState",{get:()=>"visible",configurable:true});
+  if(setup)setup(dom);
   const fn=dom.window.eval("("+captureSource+")");
-  return fn();
+  return await fn();
 }
 
+const partA=(async()=>{
 // 真实 snowflake id（job44 原件）：posted_at_raw 一律取推导值,
 // DOM time 仅作 anomaly 对照——固件 DOM datetime 与推导值一致以免误触。
 const SID_A="2134564872880816145"; // -> 2026-12-20T08:21:38.649Z
@@ -77,7 +83,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 
 // —— 形态 (i)：time 在 canonical 链接内（旧形态，兼容断言）——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${TRANSLATE_ROW}${BODY_ZH}${GROUP_ZH}${IMG_TAG}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${TRANSLATE_ROW}${BODY_ZH}${GROUP_ZH}${IMG_TAG}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.form-link-time.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
   check("A.form-link-time.status_id",rec?.status_id===SID_A,rec?.status_id);
@@ -90,7 +96,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 形态 (ii)：time 在链接外（同级兄弟，新形态）——
 {
-  const r=runCapture(`<article>${HEADER_SIBLING_TIME}${BODY_EN}${GROUP_EN}</article>`);
+  const r=await runCapture(`<article>${HEADER_SIBLING_TIME}${BODY_EN}${GROUP_EN}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.form-sibling-time.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
   check("A.form-sibling-time.status_id",rec?.status_id===SID_B,rec?.status_id);
@@ -100,7 +106,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— snowflake：DOM time 与推导冲突记 anomaly 不静默 ——
 {
-  const r=runCapture(`<article><div>
+  const r=await runCapture(`<article><div>
     <a href="/capcutapp">Cap</a>
     <a href="/capcutapp/status/${SID_A}"><time datetime="2020-01-01T00:00:00.000Z">旧</time></a>
     </div>${BODY_EN}</article>`);
@@ -111,7 +117,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— snowflake：status_id 位数异常降级为空 + probe 记账 ——
 {
-  const r=runCapture(`<article>${HEADER_BAD_SID}${BODY_EN}</article>`);
+  const r=await runCapture(`<article>${HEADER_BAD_SID}${BODY_EN}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
   check("A.snowflake.bad-id.record",!!rec&&rec.status_id==="99999999999999999999999");
@@ -120,7 +126,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 正文启发式：正文块必中；header/翻译行/互动条不得混入 ——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${TRANSLATE_ROW}${BODY_ZH}${GROUP_ZH}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${TRANSLATE_ROW}${BODY_ZH}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
   check("A.text.body-won",typeof rec?.text==="string"&&rec.text.startsWith("我们很高兴"),rec?.text?.slice(0,60));
@@ -131,7 +137,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 互动数：中文 aria 全量解析 ——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_ZH}${GROUP_ZH}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${BODY_ZH}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.metrics.zh.replies",rec?.replies==="26",rec?.replies);
   check("A.metrics.zh.reposts",rec?.reposts==="155",rec?.reposts);
@@ -140,7 +146,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 互动数：英文 aria 全量解析（K 单位保留字符串）——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_EN}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_EN}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.metrics.en.replies",rec?.replies==="5",rec?.replies);
   check("A.metrics.en.reposts",rec?.reposts==="12",rec?.reposts);
@@ -149,7 +155,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— context 顶行启发式 ——
 {
-  const r=runCapture(`<article><div>张三 转帖了</div>${HEADER_LINK_TIME}${BODY_ZH}${GROUP_ZH}</article>`);
+  const r=await runCapture(`<article><div>张三 转帖了</div>${HEADER_LINK_TIME}${BODY_ZH}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.context.heuristic",rec?.timeline_kind==="context",rec?.timeline_kind);
   check("A.context.probe-source",r.records?.[0]?.probe?.context_source==="heuristic",JSON.stringify(r.records?.[0]?.probe));
@@ -157,7 +163,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 降级 (a)：正文块缺失（article 只有 header+互动条）出 record、text 空、记账不 throw ——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${GROUP_ZH}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
   check("A.degrade-no-text.record",!!rec&&rec.status_id===SID_A,JSON.stringify(r.records?.[0]).slice(0,200));
@@ -166,14 +172,14 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 降级 (b)：group aria 不可解/缺失 → metrics 空串 + probe 记账 ——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_BAD}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_BAD}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.degrade-bad-aria.record",!!rec&&rec.status_id===SID_A);
   check("A.degrade-bad-aria.metrics-empty",rec?.likes===""&&rec?.reposts===""&&rec?.replies==="",JSON.stringify({l:rec?.likes,r:rec?.reposts,p:rec?.replies}));
   check("A.degrade-bad-aria.probe",r.records?.[0]?.probe?.metrics_note==="group_aria_unparsed",JSON.stringify(r.records?.[0]?.probe));
 }
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.degrade-no-group.record",!!rec);
   check("A.degrade-no-group.metrics-empty",rec?.likes===""&&rec?.reposts===""&&rec?.replies==="");
@@ -181,14 +187,14 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 降级 (c)：零图片命中 → images 为空数组不 throw ——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_ZH}</article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.degrade-no-img.record",!!rec);
   check("A.degrade-no-img.images-empty",Array.isArray(rec?.images)&&rec.images.length===0,JSON.stringify(rec?.images));
 }
 // —— 降级：article 无 time（L3）仍出 record，posted_at 走 snowflake 推导 ——
 {
-  const r=runCapture(`<article>${HEADER_NO_TIME}${BODY_EN}</article>`);
+  const r=await runCapture(`<article>${HEADER_NO_TIME}${BODY_EN}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
   check("A.degrade-no-time.record",!!rec&&rec.status_id===SID_C);
@@ -197,14 +203,14 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 无 canonical 链接行：仅 probe 行，dom_at_enumeration 保留 ——
 {
-  const r=runCapture(`<article><div><div>无链接行</div></div></article>`);
+  const r=await runCapture(`<article><div><div>无链接行</div></div></article>`);
   const row=r.records?.[0];
   check("A.no-canonical.probe-only",!row?.record&&!!row?.probe,JSON.stringify(row).slice(0,200));
   check("A.no-canonical.enumeration",row?.probe?.dom_at_enumeration?.status_link_count===0&&row?.probe?.article_times===0,JSON.stringify(row?.probe));
 }
 // —— 图片：pbs.twimg.com/media 命中 + has_video 旗标 ——
 {
-  const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_ZH}${IMG_TAG}<video src="x"></video></article>`);
+  const r=await runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_ZH}${IMG_TAG}<video src="x"></video></article>`);
   const rec=r.records?.[0]?.record;
   check("A.img.media-hit",rec?.images?.length===1&&rec.images[0].includes("pbs.twimg.com/media"),JSON.stringify(rec?.images));
   check("A.img.has-video",rec?.has_video===true&&r.records?.[0]?.probe?.has_video===true);
@@ -217,7 +223,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
       <div><a href="/AYi_AInotes">AYi</a> <a href="/AYi_AInotes/status/${SID_C}">详情</a></div>
       <div>Addy Osmani @addyosmani 12月19日 翻译自 英语 显示原文 端到端（E2E）测试非常适合配合你的智能体，检查用户从开始到结束的完整操作流程。Claude Code 可以启动你的应用，并像用户一样逐步点击操作。</div>
     </div></article>`;
-  const r=runCapture(polluted);
+  const r=await runCapture(polluted);
   const rec=r.records?.[0]?.record;
   check("A.pollution-merged.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
   check("A.pollution-merged.body-only",!!rec&&rec.text.startsWith("端到端（E2E）测试"),rec?.text?.slice(0,60));
@@ -232,14 +238,14 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
       <div><a href="/qihang_zeng6688">曾启航</a> <a href="/qihang_zeng6688">@qihang_zeng6688</a> <a href="/qihang_zeng6688/status/${SID_A}"><time datetime="2026-12-20T08:21:38.000Z">1分钟</time></a></div>
       <div lang="zh">马斯克买下X的后劲越来越明显 独立自媒体记者Nick Shirley在台上演讲时说得很直接</div>
     </div></article>`;
-  const r=runCapture(clean);
+  const r=await runCapture(clean);
   const rec=r.records?.[0]?.record;
   check("A.clean.body",!!rec&&rec.text.startsWith("马斯克买下X"),rec?.text?.slice(0,60));
   check("A.clean.no-header",!!rec&&!rec.text.includes("@qihang_zeng6688"),rec?.text?.slice(0,80));
 }
 // —— 叶子优先反例：父块同时含 header 与正文时不得选父块 ——
 {
-  const r=runCapture(`<article><div>
+  const r=await runCapture(`<article><div>
     <div>
       <div>Some Name @somehandle 12月19日</div>
       <div lang="zh">端到端测试非常适合配合你的智能体检查完整操作流程。</div>
@@ -252,7 +258,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 }
 // —— 防误剥：@提及 开头但无日期签名的正文原样保留 ——
 {
-  const r=runCapture(`<article>${HEADER_NO_TIME}<div lang="zh">@friend 这个观点很有意思值得细看研究</div></article>`);
+  const r=await runCapture(`<article>${HEADER_NO_TIME}<div lang="zh">@friend 这个观点很有意思值得细看研究</div></article>`);
   const rec=r.records?.[0]?.record;
   check("A.mention.not-stripped",!!rec&&rec.text.startsWith("@friend")&&rec.text.includes("值得细看"),rec?.text?.slice(0,80));
 }
@@ -263,7 +269,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_head_80","inner_text_len","has_time_pattern"];
 // —— row3 型：有正文无链接（div[lang] 文本在,status 链接零） ——
 {
-  const r=runCapture(`<article><div>
+  const r=await runCapture(`<article><div>
     <div><div lang="zh">3小时前转的那条评测确实把关键取舍说到点子上了</div>
     <div role="button" aria-label="更多">···</div></div>
   </div></article>`);
@@ -277,7 +283,7 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
 }
 // —— row7 型：空壳无媒体无链接无文本 ——
 {
-  const r=runCapture(`<article><div role="presentation"><div><div></div></div></div></article>`);
+  const r=await runCapture(`<article><div role="presentation"><div><div></div></div></div></article>`);
   const row=r.records?.[0],probe=row?.probe?.dom_at_enumeration;
   check("A.census-row7.probe-only",!row?.record&&!!probe,JSON.stringify(row).slice(0,120));
   check("A.census-row7.fields",CENSUS_KEYS.every(k=>probe&&k in probe),Object.keys(probe||{}).join(","));
@@ -288,7 +294,7 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
 // —— 嵌套引用卡行（role=link 引用块+内层 group,无 <a> status 链接）:
 //    census 须如实报告 card 结构,不误判为空壳 ——
 {
-  const r=runCapture(`<article>
+  const r=await runCapture(`<article>
     <div role="link" aria-label="查看帖子详情">
       <div role="group" aria-label="引用卡片">
         <div><div><span>Some Author</span></div>
@@ -303,7 +309,7 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
 }
 // —— 引用卡不误判：真帖内嵌引用块仍正常出 record,canonical 取外层 ——
 {
-  const r=runCapture(`<article><div>
+  const r=await runCapture(`<article><div>
     <div><a href="/capcutapp">Cap</a> <a href="/capcutapp/status/${SID_A}"><time datetime="${SID_A_ISO}">1分钟</time></a></div>
     <div lang="zh">外层真帖正文,这条引用了一张卡片别被干扰</div>
     <div role="link" aria-label="查看帖子详情"><div role="group" aria-label="引用卡片">
@@ -322,12 +328,82 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
   ];
   let ok=true,bad="";
   for(const [txt,exp] of cases){
-    const r=runCapture(`<article><div><div lang="zh">${txt}</div></div></article>`);
+    const r=await runCapture(`<article><div><div lang="zh">${txt}</div></div></article>`);
     const got=r.records?.[0]?.probe?.dom_at_enumeration?.has_time_pattern;
     if(got!==exp){ok=false;bad=`${txt}=>${got}(want ${exp})`;}
   }
   check("A.census.time-matrix",ok,bad||"8/8");
 }
+
+// ============================ Part A'': 六期水合重试 ============================
+// job44 census 实锤形态：内容壳（innerText 有、零锚零控件）首轮枚举不判死，
+// scrollIntoView+等待+单行重读给水合一次机会；枯竭行记 hydration_retry
+// 供 run() 走 anomaly 台账。jsdom 无布局，scrollIntoView 走 typeof 守卫
+// 跳过，水合由 fixture 定时器在轮询窗内注入 canonical 链接模拟。
+// —— 水合恢复：首轮壳、轮询窗内注入 canonical 链接 → 正常提取+resolved ——
+{
+  const SID_H="2134574544761278571"; // 有效 snowflake
+  const shellRow=`<article><div>
+    <div><span>Google Antigravity</span> <span>@antigravity</span> <span>13小时</span> <span>00:14</span></div>
+    <div lang="zh"><span>在 Antigravity 应用中打造你自己的主题</span></div>
+    <img src="https://pbs.twimg.com/media/Gx1?format=jpg&name=small">
+  </div></article>`;
+  const hydrated=`<div>
+    <div><a href="/antigravity">Google Antigravity</a> <a href="/antigravity">@antigravity</a>
+    <a href="/antigravity/status/${SID_H}"><time datetime="2026-12-20T08:21:38.000Z">13小时</time></a></div>
+    <div lang="zh"><span>在 Antigravity 应用中打造你自己的主题</span></div>
+    <div role="group" aria-label="10 条回复、5 次转帖、88 次点赞"><button>10</button></div>
+  </div>`;
+  const r=await runCapture(`${shellRow}<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_EN}</article>`,
+    dom=>{setTimeout(()=>{const a=dom.window.document.querySelector("article");if(a)a.innerHTML=hydrated;},300);});
+  const row0=r.records?.[0];
+  check("A.hydrate-recover.record",!!row0?.record&&row0.record.status_id===SID_H,JSON.stringify(row0?.record||row0?.probe).slice(0,200));
+  check("A.hydrate-recover.author",row0?.record?.author==="antigravity",row0?.record?.author);
+  check("A.hydrate-recover.retry-flag",row0?.probe?.hydration_retry?.resolved===true&&row0.probe.hydration_retry.rounds===1,JSON.stringify(row0?.probe?.hydration_retry));
+  check("A.hydrate-recover.sibling-stable",r.records?.[1]?.record?.status_id===SID_A,JSON.stringify(r.records?.[1]?.record?.status_id));
+  check("A.hydrate-recover.no-exhausted",!r.hydration||r.hydration.exhausted===0,JSON.stringify(r.hydration));
+}
+// —— 水合枯竭：两轮重试仍无锚 → probe-only + hydration_retry.resolved=false ——
+{
+  const r=await runCapture(`<article><div>
+    <div><span>Yaosis</span> <span>@yaosiscom</span> <span>46分钟</span></div>
+    <div lang="zh"><span>重置的额度根本不耐蹬啊 开的Astra最低 没怎么对话现在就用完62%</span></div>
+    <img src="https://pbs.twimg.com/media/Gx2?format=jpg&name=small">
+  </div></article>`);
+  const row=r.records?.[0];
+  check("A.hydrate-exhausted.probe-only",!row?.record&&!!row?.probe,JSON.stringify(row).slice(0,160));
+  const hr=row?.probe?.hydration_retry;
+  check("A.hydrate-exhausted.flag",hr?.resolved===false&&hr?.rounds===2,JSON.stringify(hr));
+  check("A.hydrate-exhausted.waited",hr?.waited_ms>=1000&&hr.waited_ms<=1600,hr?.waited_ms);
+  check("A.hydrate-exhausted.info",r.hydration?.candidates===1&&r.hydration?.exhausted===1&&r.hydration?.resolved===0,JSON.stringify(r.hydration));
+}
+// —— 非候选行不进重试路径（无 hydration_retry 即未耗等待）：
+//    广告卡（控件 role）/引用卡（link+group）/非 canonical status 锚
+//    （/i/web/status/）/短文本 —— 直接按原逻辑 ——
+{
+  const adCard=`<article><div>
+    <div><span>SomeBrand</span> <span>推广</span> <span>2小时</span></div>
+    <div lang="zh"><span>限时优惠券即将到期快来点击了解更多活动详情还有更多惊喜</span></div>
+    <div role="button" aria-label="了解更多">了解更多</div>
+  </div></article>`;
+  const r1=await runCapture(adCard);
+  check("A.hydrate-skip.adcard",!r1.records?.[0]?.record&&!r1.records?.[0]?.probe?.hydration_retry,JSON.stringify(r1.records?.[0]?.probe?.hydration_retry));
+  const quoteCard=`<article><div>
+    <div role="link" aria-label="查看帖子详情"><div role="group" aria-label="引用卡片">
+      <div><span>Quoted Author</span></div><div><div lang="zh">被引用的帖子正文内容会显示在这块区域里供人阅读</div></div>
+    </div></div></div></article>`;
+  const r2=await runCapture(quoteCard);
+  check("A.hydrate-skip.quotecard",!r2.records?.[0]?.record&&!r2.records?.[0]?.probe?.hydration_retry,JSON.stringify(r2.records?.[0]?.probe?.hydration_retry));
+  const webStatus=`<article><div>
+    <div><span>Poster</span> <span>@poster</span> <span>3小时</span> <a href="/i/web/status/1234567890">查看</a></div>
+    <div lang="zh"><span>这是一条带非 canonical 状态链接的长文本帖子内容用于测试判定</span></div>
+  </div></article>`;
+  const r3=await runCapture(webStatus);
+  check("A.hydrate-skip.webstatus",!r3.records?.[0]?.record&&!r3.records?.[0]?.probe?.hydration_retry&&r3.records?.[0]?.probe?.dom_at_enumeration?.status_link_count===1,JSON.stringify(r3.records?.[0]?.probe).slice(0,200));
+  const r4=await runCapture(`<article><div><div>无链接行</div></div></article>`);
+  check("A.hydrate-skip.shorttext",!r4.records?.[0]?.record&&!r4.records?.[0]?.probe?.hydration_retry,JSON.stringify(r4.records?.[0]?.probe?.hydration_retry));
+}
+})();
 
 // ============================ Part C: executeScript target 作用域静态检查 ============================
 // 病害类（job44 实证）：executeScript target 对象字面量引用未声明变量——
@@ -648,6 +724,7 @@ async function scenarioFailure(stopReason,label){
   return world.calls.filter(c=>c.action==="finish");
 }
 (async()=>{
+  await partA;
   // B1: timeline_gap → failed + capture_boundary + dom_forensics
   {
     const fin=await scenarioFailure("timeline_gap","gap");
@@ -698,6 +775,101 @@ async function scenarioFailure(stopReason,label){
       JSON.stringify(fin[0]?.body?.capture?.dom_forensics).slice(0,160));
     check("B.ok.no-execute-error",!fin[0]?.body?.capture?.dom_forensics?.error&&!fin[0]?.body?.capture?.dom_forensics?.execute_error,
       JSON.stringify(fin[0]?.body?.capture?.dom_forensics).slice(0,160));
+  }
+
+  // ============================ Part D: run() anomaly 台账（六期） ============================
+  // scripted evalIn：captureBatchInPage 回喂预制 snapshot（probe 带
+  // hydration_retry），其余页面函数序列化进 jsdom 实跑；scroll 首批后
+  // 即抛错快速收尾。run() 的 5-8s 导航/刷新等待是真实定时器,三例约半分钟。
+  {
+    const ListsRun=ListsModule.run;
+    const CAPFN=ListsModule.captureBatchInPage;
+    const mkRecord=(sid,iso,text)=>({record:{status_id:sid,author:"tester",url:`https://x.com/tester/status/${sid}`,
+      posted_at_raw:iso,timeline_kind:"original",text,
+      text_source:{layer:"visible_page_text"},images:[],has_video:false,
+      metrics_raw:{aria:null,parsed:{},note:null},likes:"5",reposts:"2",replies:"1"},probe:{}});
+    const mkExhausted=head=>({record:null,probe:{
+      timed_link_count:0,canonical_link_count:0,article_times:0,
+      dom_at_enumeration:{status_link_count:0,status_links:[],inner_text_len:147,
+        has_time_pattern:true,role_distribution:{img:3},text_head_80:head,
+        child_div_count:12,test_id:"",has_tweet_text:false,has_context:false,
+        has_media:false,has_progress:false,aria_labels:["认证账号"]},
+      hydration_retry:{rounds:2,waited_ms:1300,resolved:false}}});
+    const mkSnap=(records,hydration)=>({records,geometry:{y:100,height:9000,viewport:800},
+      visibility:"visible",...(hydration?{hydration}:{})});
+    const RUN_GRANT={jobId:9001,lease:"lease-harness",tabId:1,
+      packet:{list_url:"https://x.com/i/lists/123456",
+        window:{start:"2026-12-20T00:00:00.000Z",daily_start:"2026-12-20T00:00:00.000Z",
+          end:"2026-12-20T23:59:59.000Z",date:"2026-12-20",shift:"morning"}}};
+    const ISO_OLD="2026-12-19T10:00:00.000Z";
+    function makeRunAdapter(snapshots){
+      const dom=new JSDOM(`<html><body><div>harness</div></body></html>`,
+        {url:"https://x.com/i/lists/123456",runScripts:"outside-only"});
+      Object.defineProperty(dom.window.document,"visibilityState",{get:()=>"visible",configurable:true});
+      let snapIdx=0;
+      return {evalIn:async(id,fn,args)=>{
+          if(fn===CAPFN){const s=snapshots[Math.min(snapIdx,snapshots.length-1)];snapIdx++;return s;}
+          const f=dom.window.eval("("+fn.toString()+")");
+          return await f(...(args||[]));
+        },
+        navigate:async()=>{},
+        scroll:async()=>{throw new Error("harness_scroll_stop")},
+        guard:async()=>{},
+        networkStops:async()=>({full:null,narrow:[]}),
+      };
+    }
+    // D1: 2 条枯竭 + 3 正常 → anomaly_rows 记账、邻接 id 回填、不 markGap、
+    //     帖数不受影响、scroll_trace 记 hydration_retry 摘要。
+    {
+      const hyd={candidates:2,rounds:2,waited_ms:2600,resolved:0,exhausted:2};
+      const snap=mkSnap([mkRecord("2001",ISO_OLD,"first post"),
+        mkExhausted("Yaosis @yaosiscom 46分钟 重置的额度根本不耐蹬啊"),
+        mkRecord("2002",ISO_OLD,"second post"),
+        mkExhausted("roon @tszzl 3小时 如今那些坚称制约因素是实验能力"),
+        mkRecord("2003",ISO_OLD,"third post")],hyd);
+      const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
+      const b=res.boundary||{};
+      check("D.skip.anomaly-count",b.anomaly_rows?.length===2,JSON.stringify(b.anomaly_rows).slice(0,200));
+      const a0=b.anomaly_rows?.[0]||{};
+      check("D.skip.anomaly-shape",a0.skipped_reason==="hydration_exhausted"&&a0.retry_rounds===2&&a0.waited_ms>0&&a0.row===2&&a0.article_count===5&&a0.inner_text_len===147&&a0.has_time_pattern===true&&a0.role_distribution?.img===3&&typeof a0.text_head_80==="string"&&a0.text_head_80.length>0,JSON.stringify(a0).slice(0,260));
+      check("D.skip.neighbor-ids",a0.previous_status_id==="2001"&&a0.next_status_id==="2002"&&(b.anomaly_rows?.[1]?.previous_status_id==="2002"&&b.anomaly_rows[1].next_status_id==="2003"),JSON.stringify((b.anomaly_rows||[]).map(x=>[x.previous_status_id,x.next_status_id])));
+      check("D.skip.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
+      check("D.skip.no-unextracted",!b.unextracted_rows||b.unextracted_rows.count===0,JSON.stringify(b.unextracted_rows));
+      check("D.skip.posts",res.count===3,res.count);
+      check("D.skip.stop",b.stop_reason==="scroll_failed",b.stop_reason);
+      check("D.skip.trace-hydration",(b.scroll_trace||[]).some(t=>t.hydration_retry?.candidates===2&&t.hydration_retry?.exhausted===2),JSON.stringify((b.scroll_trace||[]).map(t=>t.hydration_retry)).slice(0,160));
+    }
+    // D2: 6 条枯竭超阈值 → markGap timeline_gap（批量性病灶不许跳过蒙混）。
+    {
+      const recs=[mkRecord("3001",ISO_OLD,"anchor post")];
+      for(let i=0;i<6;i++)recs.push(mkExhausted(`exhausted shell row ${i+1} 有实质正文但零锚`));
+      recs.push(mkRecord("3002",ISO_OLD,"tail post"));
+      const snap=mkSnap(recs);
+      const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
+      const b=res.boundary||{};
+      check("D.over.anomaly-count",b.anomaly_rows?.length===6,b.anomaly_rows?.length);
+      check("D.over.gap",b.timeline_gap===true&&b.gap_reason==="post_not_extracted",b.gap_reason);
+      check("D.over.stop",b.stop_reason==="timeline_gap",b.stop_reason);
+      check("D.over.daily-gap",res.daily_boundary?.timeline_gap===true,JSON.stringify(res.daily_boundary));
+      check("D.over.no-unextracted",!b.unextracted_rows||b.unextracted_rows.count===0,JSON.stringify(b.unextracted_rows?.count));
+    }
+    // D3: 非候选 null 行（无 hydration_retry）→ 原 markGap+unextracted 路径不变。
+    {
+      const nonCand={record:null,probe:{
+        timed_link_count:0,canonical_link_count:0,article_times:0,
+        dom_at_enumeration:{status_link_count:0,status_links:[],inner_text_len:12,
+          has_time_pattern:false,role_distribution:{},text_head_80:"短文本残行",
+          child_div_count:3,test_id:"",has_tweet_text:false,has_context:false,
+          has_media:false,has_progress:false,aria_labels:[]}}};
+      const snap=mkSnap([mkRecord("4001",ISO_OLD,"first"),nonCand,
+        mkRecord("4002",ISO_OLD,"second"),mkRecord("4003",ISO_OLD,"third")]);
+      const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
+      const b=res.boundary||{};
+      check("D.orig.gap",b.timeline_gap===true&&b.gap_reason==="post_not_extracted",b.gap_reason);
+      check("D.orig.stop",b.stop_reason==="timeline_gap",b.stop_reason);
+      check("D.orig.unextracted",b.unextracted_rows?.count===1,JSON.stringify(b.unextracted_rows?.count));
+      check("D.orig.no-anomaly",!b.anomaly_rows||b.anomaly_rows.length===0,JSON.stringify(b.anomaly_rows));
+    }
   }
 
   console.log(results.join("\n"));
