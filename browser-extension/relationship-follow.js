@@ -582,6 +582,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       handle_cells:probe.handle_cells??-1,header_boxes:probe.header_boxes??-1,
       action_candidates:(probe.action_candidates||[]).slice(0,6),
       action_probe:(probe.action_probe||[]).slice(0,12),
+      follow_button_scan:(probe.follow_button_scan||[]).slice(0,6),
       counts_links:(probe.counts_links||[]).slice(0,8),
       sheet_text_head:probe.sheet_text_head||null,
       menu_items:probe.menu_items??null,menu_clicked:Boolean(probe.menu_clicked),
@@ -750,6 +751,25 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       disabled:el.disabled===true,
       aria_disabled:el.getAttribute("aria-disabled")==="true"
     }));
+    const followProbeRe=/follow|关注|關注|跟隨/i;
+    const followScanSel='button,[role="button"],a[role="link"]';
+    const pathDepthToHeader=el=>{
+      if(!headerBox.contains(el))return -1;
+      let depth=0;
+      for(let node=el;node&&node!==headerBox;node=node.parentElement)depth++;
+      return depth;
+    };
+    probe.follow_button_scan=[...pageScope.querySelectorAll(followScanSel)]
+      .filter(el=>followProbeRe.test(el.getAttribute("aria-label")||"")||followProbeRe.test(text(el)))
+      .slice(0,6).map(el=>({
+        aria:String(el.getAttribute("aria-label")||"").slice(0,80),
+        text:String(text(el)).slice(0,60),
+        rect_count:el.getClientRects().length,
+        visible_pass:Boolean(visible(el)),
+        in_headerbox:headerBox.contains(el),
+        closest_dialog:Boolean(el.closest(dialogSel)),
+        path_depth:pathDepthToHeader(el)
+      }));
     return withControls({status:"uid_unconfirmed"});
   }
   const action=actionNodes[0];
