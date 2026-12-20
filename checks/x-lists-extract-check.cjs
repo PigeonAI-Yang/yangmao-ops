@@ -35,6 +35,18 @@ check("A.captureSource-exported",typeof captureSource==="string"&&captureSource.
   check("A.no-scrollintoview",!scrollHit,scrollHit?"captureBatchInPage 仍含 scrollIntoView":"ok");
 }
 
+// —— 修复二回归闸：水合重试预算常量锁定 4 轮×1500-2500ms ——
+// 07:20 补采真链数据：媒体卡水合壳是概率性竞速，原 2 轮×500-800ms 预算
+// （上限约 1.6s）不够。源码级断言防回退。
+{
+  const src=globalThis.YangmaoLists.captureSource;
+  const roundsHit=/HYDRATION_RETRY_MAX_ROUNDS\s*=\s*4/.test(src);
+  const minHit=/HYDRATION_RETRY_WAIT_MIN_MS\s*=\s*1500/.test(src);
+  const maxHit=/HYDRATION_RETRY_WAIT_MAX_MS\s*=\s*2500/.test(src);
+  check("A.hydration-budget.rounds4",roundsHit);
+  check("A.hydration-budget.wait-range",minHit&&maxHit);
+}
+
 // 六期起 captureBatchInPage 为 async（页内水合重试含真实等待），
 // runCapture 必须 await；setup(dom) 钩子供水合恢复固件在轮询窗内
 // 定时改写 DOM 模拟 X 水合完成。
@@ -372,7 +384,7 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
   check("A.hydrate-recover.sibling-stable",r.records?.[1]?.record?.status_id===SID_A,JSON.stringify(r.records?.[1]?.record?.status_id));
   check("A.hydrate-recover.no-exhausted",!r.hydration||r.hydration.exhausted===0,JSON.stringify(r.hydration));
 }
-// —— 水合枯竭：两轮重试仍无锚 → probe-only + hydration_retry.resolved=false ——
+// —— 水合枯竭：四轮重试仍无锚 → probe-only + hydration_retry.resolved=false ——
 {
   const r=await runCapture(`<article><div>
     <div><span>Yaosis</span> <span>@yaosiscom</span> <span>46分钟</span></div>
@@ -382,8 +394,8 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
   const row=r.records?.[0];
   check("A.hydrate-exhausted.probe-only",!row?.record&&!!row?.probe,JSON.stringify(row).slice(0,160));
   const hr=row?.probe?.hydration_retry;
-  check("A.hydrate-exhausted.flag",hr?.resolved===false&&hr?.rounds===2,JSON.stringify(hr));
-  check("A.hydrate-exhausted.waited",hr?.waited_ms>=1000&&hr.waited_ms<=1600,hr?.waited_ms);
+  check("A.hydrate-exhausted.flag",hr?.resolved===false&&hr?.rounds===4,JSON.stringify(hr));
+  check("A.hydrate-exhausted.waited",hr?.waited_ms>=6000&&hr.waited_ms<=10000,hr?.waited_ms);
   check("A.hydrate-exhausted.info",r.hydration?.candidates===1&&r.hydration?.exhausted===1&&r.hydration?.resolved===0,JSON.stringify(r.hydration));
 }
 // —— 非候选行不进重试路径（无 hydration_retry 即未耗等待）：
@@ -803,7 +815,7 @@ async function scenarioFailure(stopReason,label){
         has_time_pattern:true,role_distribution:{img:3},text_head_80:head,
         child_div_count:12,test_id:"",has_tweet_text:false,has_context:false,
         has_media:false,has_progress:false,aria_labels:["认证账号"]},
-      hydration_retry:{rounds:2,waited_ms:1300,resolved:false}}});
+      hydration_retry:{rounds:4,waited_ms:8200,resolved:false}}});
     const mkSnap=(records,hydration)=>({records,geometry:{y:100,height:9000,viewport:800},
       visibility:"visible",...(hydration?{hydration}:{})});
     const RUN_GRANT={jobId:9001,lease:"lease-harness",tabId:1,
@@ -830,7 +842,7 @@ async function scenarioFailure(stopReason,label){
     // D1: 2 条枯竭 + 3 正常 → anomaly_rows 记账、邻接 id 回填、不 markGap、
     //     帖数不受影响、scroll_trace 记 hydration_retry 摘要。
     {
-      const hyd={candidates:2,rounds:2,waited_ms:2600,resolved:0,exhausted:2};
+      const hyd={candidates:2,rounds:4,waited_ms:8200,resolved:0,exhausted:2};
       const snap=mkSnap([mkRecord("2001",ISO_OLD,"first post"),
         mkExhausted("Yaosis @yaosiscom 46分钟 重置的额度根本不耐蹬啊"),
         mkRecord("2002",ISO_OLD,"second post"),
@@ -840,7 +852,7 @@ async function scenarioFailure(stopReason,label){
       const b=res.boundary||{};
       check("D.skip.anomaly-count",b.anomaly_rows?.length===2,JSON.stringify(b.anomaly_rows).slice(0,200));
       const a0=b.anomaly_rows?.[0]||{};
-      check("D.skip.anomaly-shape",a0.skipped_reason==="hydration_exhausted"&&a0.retry_rounds===2&&a0.waited_ms>0&&a0.row===2&&a0.article_count===5&&a0.inner_text_len===147&&a0.has_time_pattern===true&&a0.role_distribution?.img===3&&typeof a0.text_head_80==="string"&&a0.text_head_80.length>0,JSON.stringify(a0).slice(0,260));
+      check("D.skip.anomaly-shape",a0.skipped_reason==="hydration_exhausted"&&a0.retry_rounds===4&&a0.waited_ms>0&&a0.row===2&&a0.article_count===5&&a0.inner_text_len===147&&a0.has_time_pattern===true&&a0.role_distribution?.img===3&&typeof a0.text_head_80==="string"&&a0.text_head_80.length>0,JSON.stringify(a0).slice(0,260));
       check("D.skip.neighbor-ids",a0.previous_status_id==="2001"&&a0.next_status_id==="2002"&&(b.anomaly_rows?.[1]?.previous_status_id==="2002"&&b.anomaly_rows[1].next_status_id==="2003"),JSON.stringify((b.anomaly_rows||[]).map(x=>[x.previous_status_id,x.next_status_id])));
       check("D.skip.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
       check("D.skip.no-unextracted",!b.unextracted_rows||b.unextracted_rows.count===0,JSON.stringify(b.unextracted_rows));
