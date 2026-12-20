@@ -8,7 +8,10 @@
 (function(){
 // —— 与 x_list_collect._LIST_BATCH_SNAPSHOT 同构的视口批量提取 ——
 // 一次 executeScript 读整个视口，避免虚拟化时间线在逐行读取时重挂载。
-function captureBatchInPage(){
+// 六期起为 async：对「有实质正文但零 canonical 链接」的未水合行做定点
+// 水合重试（scrollIntoView + 有界等待 + 单行重读），executeScript 会
+// await 返回的 Promise，调用方语义不变。
+async function captureBatchInPage(){
   if(document.visibilityState!=="visible")return {list_intake_visibility_wait:true};
   const nodes=[...document.querySelectorAll('article[data-testid="tweet"],article')];
   const textOf=el=>el?(el.innerText||el.textContent||""):"";
@@ -51,7 +54,7 @@ function captureBatchInPage(){
       return new Date(ms).toISOString();
     }catch{return null;}
   };
-  const records=nodes.map(node=>{
+  const extractNode=node=>{
     const links=Array.from(node.querySelectorAll('a[href*="/status/"]')).map(link=>{
       const href=link.getAttribute("href")||"";
       const time=link.querySelector("time");
@@ -285,11 +288,87 @@ function captureBatchInPage(){
       has_video:Boolean(videoEl),
       metrics_note:metricsNote,
     }};
-  });
+  };
+  const records=nodes.map(extractNode);
+  // —— 六期裁决：水合重试 ——
+  // 新版 X 虚拟化水合分两档：内容壳（innerText 有、无锚无控件）与完全水合
+  // （canonical 时间锚+互动条）。首轮枚举即判 post_not_extracted 会把首屏
+  // 真帖误杀成 timeline_gap（job44 第五发 census 实锤：3 条未提取行全部是
+  // 有实质正文的真人发帖，inner_text_len 60-147、has_time_pattern 全 true、
+  // status/canonical 链接全 0、role 仅 img）。对「有实质正文但零 canonical
+  // 链接」的行做定点水合重试：scrollIntoView(instant,nearest) 触发水合 →
+  // 等待 → 仅重读该节点（已提取 record 不动；行位对齐天然保证 id 稳定）。
+  // 重试枚举选单行重读而非整屏重枚举：节点引用在页内直持，虚拟化重挂载
+  // 由 isConnected 兜底；整屏重枚举在滚动后行位漂移，无法把重试结果归因
+  // 回原行号，只会引入 resolveBatch 式合并复杂度。
+  const HYDRATION_RETRY_MAX_ROUNDS=2;
+  const HYDRATION_RETRY_WAIT_MIN_MS=500;
+  const HYDRATION_RETRY_WAIT_MAX_MS=800;
+  // 「有实质正文但零 canonical 链接」判据（全部取自 census 实测字段）：
+  //   canonical_link_count=0 且 timed_link_count=0   零锚=未水合壳特征
+  //   status_link_count=0                            有 /status/ 锚但非
+  //     canonical 是另一形态（如 /i/web/status/ 引用），不归本路径
+  //   inner_text_len>=40                             实质正文下限——census
+  //     实测真帖壳 60-147，40 覆盖「名+柄+时+短文」最短形态仍留余量
+  //   has_time_pattern=true                          发帖头时间形态：壳
+  //     已渲染头部（名/柄/相对时间）才算候选
+  //   role_distribution 无交互控件                   button/link/group/
+  //     menu/tab 等 role=已水合控件或非帖卡（引用卡/广告卡），走原逻辑
+  const CONTROL_ROLES=new Set(["button","link","group","menu","menuitem","menuitemcheckbox","menuitemradio","tab","tablist","checkbox","radio","switch","slider","spinbutton","textbox","searchbox","combobox","listbox","option","treeitem","toolbar","dialog"]);
+  const waitPage=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const hydrationCandidates=[];
+  for(let i=0;i<records.length;i++){
+    const item=records[i];
+    if(item.record)continue;
+    const probe=item.probe||{};
+    const dom=probe.dom_at_enumeration;
+    if(!dom)continue;
+    if(probe.canonical_link_count>0||probe.timed_link_count>0)continue;
+    if((dom.status_link_count||0)>0)continue;
+    if((dom.inner_text_len||0)<40)continue;
+    if(!dom.has_time_pattern)continue;
+    if(Object.keys(dom.role_distribution||{}).some(role=>CONTROL_ROLES.has(role)))continue;
+    hydrationCandidates.push(i);
+  }
+  let hydrationInfo=null;
+  if(hydrationCandidates.length){
+    const pending=new Set(hydrationCandidates);
+    let waitedMs=0,resolvedCount=0,roundsUsed=0;
+    for(let round=0;round<HYDRATION_RETRY_MAX_ROUNDS&&pending.size;round++){
+      roundsUsed=round+1;
+      for(const i of pending){
+        const node=nodes[i];
+        if(!node||node.isConnected===false||typeof node.scrollIntoView!=="function")continue;
+        try{node.scrollIntoView({block:"nearest",behavior:"instant"})}catch(_){/* 无此 API 形态的宿主跳过,不 throw */}
+      }
+      const waitMs=HYDRATION_RETRY_WAIT_MIN_MS+Math.floor(Math.random()*(HYDRATION_RETRY_WAIT_MAX_MS-HYDRATION_RETRY_WAIT_MIN_MS+1));
+      waitedMs+=waitMs;
+      await waitPage(waitMs);
+      for(const i of[...pending]){
+        const node=nodes[i];
+        if(!node||node.isConnected===false)continue;
+        const next=extractNode(node);
+        records[i]=next;
+        if(next.record){
+          next.probe=next.probe||{};
+          next.probe.hydration_retry={rounds:round+1,waited_ms:waitedMs,resolved:true};
+          pending.delete(i);resolvedCount+=1;
+        }
+      }
+    }
+    for(const i of pending){
+      const item=records[i];
+      item.probe=item.probe||{};
+      item.probe.hydration_retry={rounds:HYDRATION_RETRY_MAX_ROUNDS,waited_ms:waitedMs,resolved:false};
+    }
+    hydrationInfo={candidates:hydrationCandidates.length,rounds:roundsUsed,
+      waited_ms:waitedMs,resolved:resolvedCount,exhausted:pending.size};
+  }
   const root=document.scrollingElement;
   const y=Math.round(root?.scrollTop??-1),height=root?.scrollHeight??0,viewport=root?.clientHeight??0;
   return {records,geometry:y>=0&&y<=height&&viewport>0&&viewport<=height?{y,height,viewport}:null,
-    visibility:document.visibilityState};
+    visibility:document.visibilityState,
+    ...(hydrationInfo?{hydration:hydrationInfo}:{})};
 }
 // 页面可见性停点检测：登录墙、验证挑战、拒绝页。与共享后台 inspect 的口径
 // 一致——主文档级的问题在滚动前就停，绝不硬闯。
@@ -499,6 +578,15 @@ async function run(grant,adapter){
   let scrollDiscontinuity=null;
   let stallDetail=null;
   const unextracted={count:0,samples:[]};
+  // —— 六期：anomaly 台账 ——
+  // 水合枯竭行（重试后仍无 canonical 链接的实质正文行）不 markGap 杀批,
+  // 按非帖记账进 anomaly_rows 续滚——规则会反复过期,台账是发现规则过期
+  // 的唯一机制。阈值 5:job44 census 实测首屏枯竭 3/12≈25%,单批 5 条已
+  // 是同量级批量性病灶信号;零星个案走台账,成批失效必须 markGap 杀批,
+  // 不允许靠跳过蒙混（CEO 约束二「宁可漏真帖」与「错杀整批」的分寸用
+  // 真结构数据量,不用拍脑袋）。
+  const anomalyRows=[];
+  const ANOMALY_ROW_GAP_THRESHOLD=5;
   let finalUrl="";
   let timelineUrlVerified=false;
   let stop="scroll_limit";
@@ -584,6 +672,27 @@ async function run(grant,adapter){
       for(let rowNumber=0;rowNumber<records.length;rowNumber++){
         const {record,probe}=records[rowNumber];
         if(!record){
+          const retry=probe?.hydration_retry;
+          if(retry&&!retry.resolved){
+            // 水合枯竭行：不 markGap 杀批,按非帖记账进 anomaly 台账续滚;
+            // 超阈值退回 markGap——批量性病灶不许跳过蒙混。
+            const anomaly={batch,row:rowNumber+1,skipped_reason:"hydration_exhausted",
+              article_count:records.length,
+              previous_status_id:rows.length?rows[rows.length-1].status_id:null,
+              next_status_id:null,
+              text_head_80:probe?.dom_at_enumeration?.text_head_80||"",
+              has_time_pattern:probe?.dom_at_enumeration?.has_time_pattern??null,
+              inner_text_len:probe?.dom_at_enumeration?.inner_text_len??null,
+              role_distribution:probe?.dom_at_enumeration?.role_distribution||{},
+              retry_rounds:retry.rounds,waited_ms:retry.waited_ms};
+            anomalyRows.push(anomaly);
+            awaitingNeighbor.push(anomaly);
+            if(anomalyRows.length>ANOMALY_ROW_GAP_THRESHOLD){
+              boundary.markGap("post_not_extracted");
+              daily.markGap("post_not_extracted");
+            }
+            continue;
+          }
           boundary.markGap("post_not_extracted");
           unextracted.count+=1;
           if(unextracted.samples.length<4){
@@ -617,6 +726,7 @@ async function run(grant,adapter){
       }
       const traceEntry={batch,step,viewport:geometry,visibility:snapshot.visibility,new_ids:foundThisRound,
         same_ids:Boolean(batches.length&&ids.join()===batches[batches.length-1].join())};
+      if(snapshot?.hydration)traceEntry.hydration_retry=snapshot.hydration;
       if(loadedEndY!==null)traceEntry.loaded_end_y=loadedEndY;
       pushTrace(traceEntry);
       batches.push(ids);
@@ -740,6 +850,7 @@ async function run(grant,adapter){
     },
   };
   if(unextracted.count)result.boundary.unextracted_rows=unextracted;
+  if(anomalyRows.length)result.boundary.anomaly_rows=anomalyRows;
   if(stallDetail)result.boundary.scroll_stall=stallDetail;
   if(scrollDiscontinuity)result.boundary.scroll_discontinuity=scrollDiscontinuity;
   if(networkEvidence)result.boundary.network_stop_evidence=networkEvidence;

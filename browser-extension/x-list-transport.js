@@ -470,6 +470,8 @@
               count:capture.count??0,
               unextracted_rows:{count:uex.count||0,
                 samples:(Array.isArray(uex.samples)?uex.samples:[]).slice(0,4)},
+              anomaly_rows:{count:Array.isArray(b.anomaly_rows)?b.anomaly_rows.length:0,
+                samples:(Array.isArray(b.anomaly_rows)?b.anomaly_rows:[]).slice(-2)},
               batches_shape:{batch_count:batchesArr.length,
                 rows_per_batch:batchesArr.slice(0,64).map(r=>Array.isArray(r)?r.length:0)},
               scroll_trace_tail:Array.isArray(b.scroll_trace)?b.scroll_trace.slice(-3):[],
