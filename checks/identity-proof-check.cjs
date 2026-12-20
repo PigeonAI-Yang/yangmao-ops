@@ -201,5 +201,93 @@ const HEADER_LEGACY = `
     f.compose_reachability === undefined && f.react_root === undefined);
 }
 
+// —— 12-20 r82 区域排除回归（job46 死因：census 形态 nav 无 header/banner
+// 祖先，scope=null 致 account_row 双 miss）。修复后 account_row 全文档枚举
+// + 排除 main/article/[role=main]/nav 内部节点，命中/矛盾记祖先链，
+// miss 记 exclusion_stats 三项。
+const NAV_CENSUS = `
+<nav role="navigation" aria-label="Primary">
+  <a href="/home">主页</a><a href="/explore">探索</a><a href="/notifications">通知</a>
+  <a href="/messages">私信</a><a href="/i/grok">Grok</a><a href="/i/bookmarks">书签</a>
+  <a href="/i/communities">社群</a><a href="/i/premium_sign_up">Premium</a>
+  <a href="/i/verified-orgs-signup">已认证组织</a><a href="/ymtuanlive">个人资料</a>
+  <a href="/settings">设置</a><a href="/i/more">更多</a>
+</nav>`;
+const CHIP = ACCOUNT_ROW("/ymtuanlive", "羊毛团 | Dibo", "@ymtuanlive");
+const ancOk = v => typeof v === "string" && v.length <= 64 &&
+  /^[a-z?]+(>[a-z?]+){0,2}$/.test(v);
+const statsOk = s => s && typeof s === "object" &&
+  Number.isInteger(s.enumerated) && Number.isInteger(s.excluded_region) &&
+  Number.isInteger(s.filtered_invisible);
+
+// Case 12 (i): chip 挂 nav 尾部槽位（nav 外紧邻兄弟，无 header/banner 包裹）
+// → confirmed；命中记账含祖先链。
+{
+  const html = `<div>${NAV_CENSUS}${CHIP}</div>`;
+  const r = runProof(makeDom(html), ACCOUNT, LIST);
+  ck("nav-tail chip confirmed", r.verdict === "confirmed", r.verdict);
+  ck("nav-tail hits>=3", r.hits >= 3, "hits=" + r.hits);
+  const rowHit = r.evidence.find(e => e.signal === "account_row_href" && e.state === "hit");
+  ck("nav-tail row_href hit", !!rowHit);
+  ck("nav-tail hit ancestors recorded", ancOk(rowHit?.ancestors), rowHit?.ancestors);
+  const navHit = r.evidence.find(e => e.signal === "nav_profile_href" && e.state === "hit");
+  ck("nav hit ancestors recorded", ancOk(navHit?.ancestors), navHit?.ancestors);
+}
+
+// Case 13 (ii): job44 真实形态——nav 12 锚 + chip 裸挂散置 body div，
+// 无 header/banner 包裹 → 必须 confirmed。
+{
+  const html = `<div>${NAV_CENSUS}</div><div><div>${CHIP}</div></div><div>散置内容</div>`;
+  const r = runProof(makeDom(html), ACCOUNT, LIST);
+  ck("scattered chip confirmed", r.verdict === "confirmed", r.verdict);
+  ck("scattered row_href hit", r.evidence.some(e => e.signal === "account_row_href" && e.state === "hit"));
+  ck("scattered row_text hit", r.evidence.some(e => e.signal === "account_row_text" && e.state === "hit"));
+  const rowHit = r.evidence.find(e => e.signal === "account_row_href" && e.state === "hit");
+  ck("scattered ancestors shape", ancOk(rowHit?.ancestors) && rowHit.ancestors.split(">").length >= 2,
+    rowHit?.ancestors);
+}
+
+// Case 14 (iii): chip 缺席仅 nav 命中 → uncertain 不判死；miss 记
+// exclusion_stats 三项分开。
+{
+  const r = runProof(makeDom(`<div>${NAV_CENSUS}</div>`), ACCOUNT, LIST);
+  ck("chip absent uncertain", r.verdict === "uncertain", r.verdict);
+  ck("chip absent hits===1", r.hits === 1, r.hits);
+  ck("chip absent no contradiction", r.contradictions === 0);
+  const hrefMiss = r.evidence.find(e => e.signal === "account_row_href" && e.state === "miss");
+  ck("href miss exclusion_stats", statsOk(hrefMiss?.exclusion_stats),
+    JSON.stringify(hrefMiss?.exclusion_stats));
+  const textMiss = r.evidence.find(e => e.signal === "account_row_text" && e.state === "miss");
+  ck("text miss exclusion_stats", statsOk(textMiss?.exclusion_stats));
+}
+
+// Case 15 (iv): 错号 chip 在散置区 → wrong 优先；矛盾记账含祖先链。
+{
+  const html = `<div>${NAV_CENSUS}</div><div>${ACCOUNT_ROW("/otheruser", "别人", "@otheruser")}</div>`;
+  const r = runProof(makeDom(html), ACCOUNT, LIST);
+  ck("scattered wrong verdict", r.verdict === "wrong", r.verdict);
+  ck("scattered wrong_handle", r.wrong_handle === "@otheruser", r.wrong_handle);
+  const rowContra = r.evidence.find(e => e.signal === "account_row_href" && e.state === "contradiction");
+  ck("wrong contradiction ancestors", ancOk(rowContra?.ancestors), rowContra?.ancestors);
+}
+
+// Case 16 (v): own-list 头部形态——main 内本号 handle 文本 + chip 缺席
+// → 排除区不命中不矛盾，配合 nav 单命中落 uncertain。
+{
+  const html = `<div>${NAV_CENSUS}</div>
+  <main><div><a href="/ymtuanlive">羊毛团 | Dibo</a><span>@ymtuanlive</span></div>
+    <article><div>名单内帖子</div></article></main>`;
+  const r = runProof(makeDom(html), ACCOUNT, LIST);
+  ck("own-list header uncertain", r.verdict === "uncertain", r.verdict);
+  ck("own-list no contradiction", r.contradictions === 0, r.contradictions);
+  ck("own-list row_href miss", r.evidence.some(e => e.signal === "account_row_href" && e.state === "miss"));
+  const hrefMiss = r.evidence.find(e => e.signal === "account_row_href" && e.state === "miss");
+  ck("own-list excluded_region counted",
+    statsOk(hrefMiss?.exclusion_stats) &&
+    hrefMiss.exclusion_stats.excluded_region === hrefMiss.exclusion_stats.enumerated &&
+    hrefMiss.exclusion_stats.excluded_region >= 13,
+    JSON.stringify(hrefMiss?.exclusion_stats));
+}
+
 console.log(`\nidentity-proof-check: ${pass} passed, ${failn} failed`);
 process.exit(failn ? 1 : 0);

@@ -30,9 +30,10 @@
   //     (a) nav_profile_href      nav 内 a[href] 路径精确匹配 account
   //                               （大小写不敏感，容忍绝对/相对/尾斜杠变体，
   //                                按 pathname 比较）
-  //     (b) account_row_href      nav 之外、banner 作用域内 a[href] 路径匹配
-  //     (c) account_row_text      账号行/块 innerText 或 aria-label 含 @handle
-  //                               （无 href 依赖）
+  //     (b) account_row_href      全文档枚举 a[href]、排除区外路径匹配
+  //                               （排除 main/article/[role=main]/nav 内部）
+  //     (c) account_row_text      排除区外元素 innerText 或 aria-label
+  //                               含 @handle（无 href 依赖）
   //     (d) legacy_testid         switcher/Profile_Link/avatar names 旧锚组
   //                               （X 放量期可能仍有旧 markup 会话）
   //   判 confirmed：exact_url 成立 + 无矛盾证据 + (a)(b)(c)(d) 至少两条独立命中。
@@ -78,11 +79,22 @@
 
     const dialogs = all(document, '[role="dialog"],[role="alertdialog"]');
     const navs = all(document, "nav");
-    // 账号行作用域：X 左栏 banner（nav+账号行同槽）；缺 nav 时退 header 本体。
-    const scope = navs[0]?.closest('header,[role="banner"]') ||
-      all(document, 'header,[role="banner"]')[0] || null;
-    const outOfNav = el => !el.closest("nav");
+    // 账号行候选：全文档枚举 + 区域排除。census 形态 X 新 DOM 里 nav 无
+    // header/banner 祖先（job46 解剖 scoped=false 死因），改用排除区保安全：
+    // main/article/[role=main] 内部防撞自己帖子与名单头部的 handle 碰撞；
+    // nav 内部命中已归 nav_profile_href 信号，不重复计。own-list 头部恰好
+    // 显示本号 handle 落在排除区内，既不命中也不矛盾。
+    const EXCLUDED = 'main,article,[role="main"],nav';
+    const inExcluded = el => !!el?.closest?.(EXCLUDED);
+    // 祖先标签链三层（近→远），再失败时 trace 直接指认 chip 住所。
+    const ancestorsOf = el => {
+      const chain = [];
+      for (let p = el?.parentElement; p && chain.length < 3; p = p.parentElement)
+        chain.push(p.tagName ? p.tagName.toLowerCase() : "?");
+      return cut(chain.join(">"), 64);
+    };
     let accountRow = null;
+    let exclusionStats = { enumerated: 0, excluded_region: 0, filtered_invisible: 0 };
 
     // (a) nav 内 a[href] 路径精确匹配
     {
@@ -90,20 +102,33 @@
       const hits = [], wrongs = [];
       for (const a of anchors) {
         const p = pathOf(a);
-        if (p === ownPath) hits.push({ href: cut(a.getAttribute("href"), 100), text: cut(textOf(a).trim(), 40) });
-        else if (profileName(p)) wrongs.push(p);
+        if (p === ownPath) hits.push(a);
+        else if (profileName(p)) wrongs.push({ a, p });
       }
       if (hits.length) rec("nav_profile_href", "hit",
-        { count: hits.length, href: hits[0].href, text: hits[0].text, selector: "nav a[href]" });
+        { count: hits.length, href: cut(hits[0].getAttribute("href"), 100),
+          text: cut(textOf(hits[0]).trim(), 40),
+          ancestors: ancestorsOf(hits[0]), selector: "nav a[href]" });
       for (const w of wrongs) rec("nav_profile_href", "contradiction",
-        { href: w, handle: "@" + profileName(w), selector: "nav a[href]" });
+        { href: w.p, handle: "@" + profileName(w.p), ancestors: ancestorsOf(w.a),
+          selector: "nav a[href]" });
       if (!hits.length && !wrongs.length) rec("nav_profile_href", "miss",
         { anchors: anchors.length, selector: "nav a[href]" });
     }
 
-    // (b) 账号行锚：scope 内 nav 之外、href 为裸 handle 路径的锚点。
+    // (b) 账号行锚：排除区外 a[href] 中 href 为裸 handle 路径的锚点
+    // （全文档枚举，区域排除代替原 banner 作用域假设）。
     {
-      const anchors = scope ? all(scope, "a[href]").filter(outOfNav) : [];
+      const enumerated = [...(document.querySelectorAll("a[href]") || [])];
+      const anchors = [];
+      let excluded = 0, filtered = 0;
+      for (const a of enumerated) {
+        if (inExcluded(a)) { excluded++; continue; }
+        if (!visible(a)) { filtered++; continue; }
+        anchors.push(a);
+      }
+      exclusionStats = { enumerated: enumerated.length,
+        excluded_region: excluded, filtered_invisible: filtered };
       const hits = [], wrongs = [];
       for (const a of anchors) {
         const p = pathOf(a);
@@ -114,32 +139,38 @@
         accountRow = hits[0];
         rec("account_row_href", "hit", { count: hits.length,
           href: cut(hits[0].getAttribute("href"), 100),
-          text: cut(textOf(hits[0]).trim(), 60), selector: "banner a[href] outside nav" });
+          text: cut(textOf(hits[0]).trim(), 60),
+          ancestors: ancestorsOf(hits[0]),
+          selector: "a[href] outside main/article/[role=main]/nav" });
       }
       for (const w of wrongs) rec("account_row_href", "contradiction",
         { href: cut(w.getAttribute("href"), 100), handles: handlesOf(w).slice(0, 3),
-          selector: "banner a[href] outside nav" });
+          ancestors: ancestorsOf(w),
+          selector: "a[href] outside main/article/[role=main]/nav" });
       if (!hits.length && !wrongs.length) rec("account_row_href", "miss",
-        { candidates: anchors.length, scoped: Boolean(scope) });
+        { candidates: anchors.length, exclusion_stats: exclusionStats });
     }
 
     // (c) 账号行/块 innerText 或 aria-label 含 @handle（无 href 依赖）。
-    // 作用域内 nav 之外的候选元素；只含他人 handle 而无本号 = 矛盾。
+    // 排除区外候选元素；只含他人 handle 而无本号 = 矛盾。
     {
-      const blocks = scope ? all(scope, 'a[href],button,[role="button"],[role="link"],[aria-label],div,span')
-        .filter(outOfNav).filter(el => handlesOf(el).length > 0) : [];
+      const blocks = all(document, 'a[href],button,[role="button"],[role="link"],[aria-label],div,span')
+        .filter(el => !inExcluded(el)).filter(el => handlesOf(el).length > 0);
       const withOwn = blocks.filter(el => handlesOf(el).includes(handle));
       if (withOwn.length) {
         accountRow = accountRow || withOwn[0];
         rec("account_row_text", "hit", { count: withOwn.length,
           handles: handlesOf(withOwn[0]).slice(0, 4),
-          selector: "banner row innerText/aria-label" });
+          ancestors: ancestorsOf(withOwn[0]),
+          selector: "row innerText/aria-label outside main/article/[role=main]/nav" });
       } else if (blocks.length) {
         rec("account_row_text", "contradiction", {
           handles: [...new Set(blocks.flatMap(handlesOf))].slice(0, 6),
-          selector: "banner row innerText/aria-label" });
+          ancestors: ancestorsOf(blocks[0]),
+          selector: "row innerText/aria-label outside main/article/[role=main]/nav" });
       } else {
-        rec("account_row_text", "miss", { candidates: 0, scoped: Boolean(scope) });
+        rec("account_row_text", "miss",
+          { candidates: 0, exclusion_stats: exclusionStats });
       }
     }
 
@@ -162,11 +193,14 @@
         wrongs.push("profile_link:" + cut(profiles[0].getAttribute("href"), 80));
       const positive = avatarNames.includes(name) || switcherHandles.includes(handle) ||
         (profiles.length === 1 && pathOf(profiles[0]) === ownPath);
-      if (wrongs.length) rec("legacy_testid", "contradiction", { details: wrongs.slice(0, 6) });
+      const legacyAnchor = switchers[0] || profiles[0] || avatarNodes[0] || null;
+      if (wrongs.length) rec("legacy_testid", "contradiction",
+        { details: wrongs.slice(0, 6), ancestors: ancestorsOf(legacyAnchor) });
       else if (positive) {
         accountRow = accountRow || switchers[0] || null;
         rec("legacy_testid", "hit",
-          { switchers: switchers.length, profiles: profiles.length, avatars: avatarNodes.length });
+          { switchers: switchers.length, profiles: profiles.length, avatars: avatarNodes.length,
+            ancestors: ancestorsOf(legacyAnchor) });
       } else rec("legacy_testid", "miss",
         { switchers: switchers.length, profiles: profiles.length, avatars: avatarNodes.length });
       // 旧 controls 镜像（服务端 environment_failed 契约要求 avatars/profiles
