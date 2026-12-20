@@ -131,9 +131,14 @@ function growthHomeRetryConfig(receipt){
 }
 // 判死证据收集（与 x 列表可见停点同规）：水合重试用尽时读页面可见文本与结构
 // 计数，落进 stopNotice.visible_notice 走 visible_stop_notice 通道（服务端 160 字截断）。
+// 12-20 testid 灭绝重建：取证升级为 testid-free census——article/main/nav 锚/
+// tab 计数+testid 人口普查+identity-proof 现场（hits/contradictions/dialogs），
+// 返回值由调用方并入 recordHomeOpening 的 hydration_retries_exhausted 事件 detail，
+// 死亡取证不再依赖可能已瞎掉的 testid 探针。
 async function growthHomeDeathEvidence(job,status){
   const fallback=text=>{
     job.stopNotice={reason:status,surface:"home",text};
+    return null;
   };
   try{
     const [entry]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
@@ -142,16 +147,46 @@ async function growthHomeDeathEvidence(job,status){
         const articles=document.querySelectorAll("article").length;
         const main=document.querySelector("main");
         return {text:(main&&main.innerText?main.innerText.replace(/\s+/g," ").trim():body).slice(0,140),
-          articles,readyState:document.readyState,url:location.href};
+          articles,readyState:document.readyState,url:location.href,
+          mains:document.querySelectorAll('main,[role="main"]').length,
+          navAnchors:document.querySelectorAll('nav a[href]').length,
+          anchors:document.querySelectorAll('a[href]').length,
+          tabs:document.querySelectorAll('[role="tab"]').length,
+          testids:document.querySelectorAll('[data-testid]').length,
+          visibility:document.visibilityState};
       }});
+    let census=null,identityTrace=null;
+    const forensicFn=globalThis.YangmaoIdentityProof?.domForensics;
+    if(forensicFn){
+      const [f]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
+        injectImmediately:true,func:forensicFn,
+        args:[{basics:true,census:true,links:true,aria:false,skeleton:false,compose:false}]}).catch(()=>[]);
+      if(f?.result)census={testid_total:f.result.testid_census?.total??null,
+        articles:f.result.article_skeleton?.total_articles??entry?.result?.articles??null,
+        nav_anchors:f.result.profile_links?.nav_anchors?.total??null,
+        profile_links:f.result.profile_links?.ymtuanlive?.total??null,
+        ready_state:f.result.readyState??null,visibility:f.result.visibilityState??null,
+        body_text_head:(f.result.body_text||"").slice(0,80)};
+    }
+    const proofFn=globalThis.YangmaoIdentityProof?.inPage;
+    if(proofFn){
+      const [p]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
+        injectImmediately:true,func:proofFn,
+        args:["@ymtuanlive",job.root.seenUrl||null]}).catch(()=>[]);
+      if(p?.result)identityTrace={verdict:p.result.verdict??null,hits:p.result.hits??null,
+        contradictions:p.result.contradictions??null,dialogs:p.result.dialogs??null,
+        identity_uncertain:Boolean(p.result.identity_uncertain)};
+    }
     if(entry?.frameId===0&&entry.result&&typeof entry.result.text==="string"){
       const r=entry.result;
       job.stopNotice={reason:status,surface:"home",
         text:(r.text||"").slice(0,140)||`页面无可见文本(articles=${r.articles},readyState=${r.readyState})`};
-      return;
+      return {...(census||{}),identity:identityTrace,
+        mains:r.mains??null,nav_anchors_dom:r.navAnchors??null,anchors:r.anchors??null,
+        tabs:r.tabs??null,testids:r.testids??null,visibility:r.visibility??null};
     }
   }catch{}
-  fallback("页面证据读取失败（脚本注入不可达）");
+  return fallback("页面证据读取失败（脚本注入不可达）");
 }
 const growthIsNarrow=event=>event?.http_status===429&&event.network?.request_type==="page_api";
 const growthNarrow=read=>{
@@ -656,7 +691,7 @@ async function growthProbe(job,read,args,sortStep) {
       {tabId:tab.id,documentIds:[bound]}:{tabId:tab.id,frameIds:[0]};
     const accepted=args.mode==="thread"&&job.replyScan?.rebase?{...args,threadAnchor:undefined}:args;
     const [entry]=await chrome.scripting.executeScript({target,injectImmediately:threadRead||homeRead||rechecking,
-      func:chromeGrowthVisible,args:[{...accepted,sortStep}]});
+      func:chromeGrowthVisible,args:[{...accepted,sortStep},globalThis.YangmaoIdentityProof?.source]});
     if(entry?.frameId!==0||typeof entry.result!=="string")return {status:"page_unconfirmed"};
     const result=JSON.parse(entry.result);
     if(threadRead&&result.sortDiagnostic){
@@ -1568,9 +1603,11 @@ async function growthHome(day,run,batch,job){
         const deathStatus="loading";
         if((job.homeHydrationRefreshes||0)>=job.homeRetryCfg.retries){
           // 重试全部用尽才判死，且必须带页面可见文本证据（站长两令合并口径）。
-          await growthHomeDeathEvidence(job,deathStatus);
+          // 12-20 重建：census（testid-free 结构普查+identity 现场）并入事件
+          // detail——死亡取证不再依赖可能已瞎掉的 testid 探针。
+          const deathCensus=await growthHomeDeathEvidence(job,deathStatus);
           recordHomeOpening(job,"hydration_retries_exhausted",settleTab,"none",
-            {refreshes:job.homeHydrationRefreshes,grace_ms:job.homeRetryCfg.graceMs});
+            {refreshes:job.homeHydrationRefreshes,grace_ms:job.homeRetryCfg.graceMs,census:deathCensus});
           await finish(deathStatus);
           return;
         }
