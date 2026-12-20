@@ -164,7 +164,9 @@ def compose(shots, choices, rows, sources):
     for s in shots:
         sid = s["id"]
         if s.get("section"):
-            s.update(rationale=s["section"], visual_evidence=s["section"])
+            # 分段卡是结构性转场屏：无签发屏显行，渲染为纯文字卡，
+            # 屏显内容只有程序化小标（focus=栏目名，结构性豁免）。
+            s.update(kind="text", rationale=s["section"], visual_evidence=s["section"])
             continue
         item = choices[sid]
         kind = item.get("kind")
@@ -191,8 +193,9 @@ def compose(shots, choices, rows, sources):
             if kind == "crop":
                 crop = item.get("crop")
                 require(isinstance(crop, list) and len(crop) == 3 and
-                        all(type(v) in (int, float) and 0 <= v <= 1 for v in crop) and crop[2] > 0,
-                        f"{sid}: 取景参数无效")
+                        all(type(v) in (int, float) for v in crop) and
+                        0 <= crop[0] <= 1 and 0 <= crop[1] <= 1 and 0 < crop[2] <= 3,
+                        f"{sid}: 取景参数无效（x/y 归一化 0-1，zoom 放大倍数 0-3）")
                 s["crop"] = crop
             else:
                 layout_opts = item.get("layout") or {}

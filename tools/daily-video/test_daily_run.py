@@ -247,6 +247,21 @@ class FixedDailyTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "维护授权"):
                 run.check_tools()
 
+    def test_crop_zoom_up_to_three_accepted(self):
+        # 取景 zoom 是放大倍数：1 = 铺幅宽，2-3 = 拉近局部。x/y 保持归一化。
+        import daily_run as run
+        rows = [(("主线01", "a b c"), ("主線01", "a b c"))]
+        sources = {"主线01": ["x.png"]}
+        shots = [dict(id="story-001", template="editorial-body", para=2, step=0, count=1,
+                      start=0.0, end=3.0, duration=3.0, spoken="spoken",
+                      needle="spoken", fields={}, captions_key="主线01")]
+        choices = {"story-001": {"kind": "crop", "source": "x.png", "crop": [0.5, 0.4, 2.0]}}
+        out = run.compose([dict(s) for s in shots], choices, rows, sources)
+        self.assertEqual(out[0]["crop"], [0.5, 0.4, 2.0])
+        bad = {"story-001": {"kind": "crop", "source": "x.png", "crop": [0.5, 0.4, 3.5]}}
+        with self.assertRaises(ValueError):
+            run.compose([dict(s) for s in shots], bad, rows, sources)
+
     def test_repository_inputs_match_production_lock(self):
         with patch.object(run, "PACKAGING", [p for p in run.PACKAGING if p.is_relative_to(run.HERE)]):
             run.check_tools()
