@@ -114,9 +114,14 @@
       error_copy:document.body?/出了点问题|something went wrong/i.test((document.body.innerText||"").slice(0,3000)):false,
     });
     if (location.origin!==origin) return report("wrong_origin");
-    const signals=all(document,'[role="alert"],[role="dialog"] h1,[role="dialog"] h2,main h1,main h2')
-      .filter(el=>!el.closest('[contenteditable],[data-testid="twitterArticleRichTextView"],[data-testid="twitterArticleTitle"]'))
-      .map(el=>label(el).toLowerCase());
+    // 12-20 testid 灭绝：testid 标题/正文容器锚不再可靠，main h1/h2 改按
+    // article 作用域排除——文章标题/正文是内容不是停点信号；role=alert 与
+    // dialog 标题不受 article 排除影响（弹层信号仍全量捕获）。
+    const notContent=el=>!el.closest('[contenteditable],[data-testid="twitterArticleRichTextView"],[data-testid="twitterArticleTitle"],[data-block="true"]');
+    const signals=[
+      ...all(document,'[role="alert"],[role="dialog"] h1,[role="dialog"] h2').filter(notContent),
+      ...all(document,'main h1,main h2').filter(el=>notContent(el)&&!el.closest('article')),
+    ].map(el=>label(el).toLowerCase());
     const stop = reason => report("access_stop",{stop:reason,observed_at:new Date().toISOString()});
     if (/^\/i\/flow\/(?:login|signup)(?:\/|$)/.test(location.pathname) ||
         all(document,'input[autocomplete="current-password"]').length ||
@@ -168,7 +173,7 @@
           .replace(/\s+/g," ").trim().slice(0,200),
       }));
     };
-    const statusLinks=()=>[...new Set(all(document,'[data-testid="toast"] a[href],[role="status"] a[href]')
+    const statusLinks=()=>[...new Set(all(document,'[data-testid="toast"] a[href],[role="status"] a[href],[role="alert"] a[href],[aria-live] a[href]')
       .map(a=>a.href).filter(href=>/^https:\/\/x\.com\/ymtuanlive\/status\/[0-9]{15,20}$/.test(href)))];
     const onTime=()=>Number.isFinite(Date.parse(input.expires_at))&&Date.now()<Date.parse(input.expires_at);
     if (input.action==="publish_outcome"||input.action==="publish_confirm") {
@@ -191,11 +196,14 @@
     }
     if (input.action==="crop_cover" && dialogs.length) {
       if(!owns("cover","input_sent"))return report("crop_not_owned");
+      // 12-20 testid 灭绝重建：applyButton→dialog/sheet 作用域内 Apply/应用/套用
+      // label exactly-1（写入路径，testid 候选与 label 候选并集去重后计数）。
+      const applyLabel=/^(?:Apply|应用|套用)$/i;
+      const applyScope='[role="dialog"] button,[role="dialog"] [role="button"],[data-testid="sheetDialog"] button,[data-testid="sheetDialog"] [role="button"],button[data-testid="applyButton"]';
       const cropDiag=()=>({dialogs:dialogs.length,
-        appliers:all(document,'button[data-testid="applyButton"]').length,
+        appliers:all(document,applyScope).filter(el=>applyLabel.test(label(el))).length,
         crop_images:all(document,'img').filter(i=>/^(?:blob:https:\/\/x\.com\/|data:image\/)/.test(i.src)).length});
-      const appliers=all(document,'button[data-testid="applyButton"]').filter(el=>
-        /^(?:Apply|应用|套用)$/i.test(label(el)));
+      const appliers=all(document,applyScope).filter(el=>applyLabel.test(label(el)));
       const crop=appliers.length===1&&enabled(appliers[0])?appliers[0]:null;
       const shell=crop?crop.closest('[role="dialog"],[data-testid="sheetDialog"]'):null;
       const imgs=shell?all(shell,"img").filter(i=>/^(?:blob:https:\/\/x\.com\/|data:image\/)/.test(i.src)):[];
@@ -270,7 +278,7 @@
       if(!picked.safe)return report("file_input_unconfirmed",{picker_evidence:picked.diag});
       return sendInline();
     }
-    const primary=only(document,'[data-testid="primaryColumn"]') || only(document,"main");
+    const primary=only(document,'[data-testid="primaryColumn"]') || only(document,"main") || only(document,'[role="main"]');
     if (!primary) return report("controls_missing",{page_state:pageState()});
 
     const knownId = img => {
@@ -342,8 +350,12 @@
       const profile=origin+"/"+input.account.slice(1), title=input.material?.title;
       const intent=Date.parse(input.lookup?.intent_at), end=Date.parse(input.lookup?.window_end);
       if(exact!==profile||!title||!Number.isFinite(intent))return report("profile_target_unconfirmed");
-      const selector='article[data-testid="tweet"]';
-      const rows=all(primary,selector);
+      // 12-20 testid 灭绝重建：tweet/User-Name/quoteTweet 全灭。行=article
+      // （job46 实证幸存，嵌套引用卡排除）；作者=行内 canonical profile 链接；
+      // 标题=行级精确（innerText 按行取等值）；时钟=time[datetime] 优先，
+      // 缺席时 status 锚 snowflake 反解（与 intent/end 窗口同一判据）。
+      const rowSel='article[data-testid="tweet"],article';
+      const rows=all(primary,rowSel).filter(r=>!r.parentElement?.closest('article'));
       if(input.action==="profile_scroll") {
         if(!rows.length)return report("profile_end");
         const before=scrollY;
@@ -352,18 +364,32 @@
       }
       const matches=new Map();
       for(const row of rows) {
-        const own=n=>n.closest(selector)===row&&!n.closest('[data-testid="quoteTweet"]');
-        if(!all(row,'[data-testid="User-Name"] a[href]').some(a=>own(a)&&a.href===profile))continue;
-        if(!all(row,'span,div,h1,h2,h3,p').some(n=>own(n)&&!n.querySelector('[data-testid="quoteTweet"],article')&&
-           clean(n.innerText).trim()===title))continue;
-        const stamps=all(row,'a[href] time[datetime]').filter(own);
-        if(stamps.length!==1)continue;
-        const url=stamps[0].closest("a").href, at=Date.parse(stamps[0].dateTime);
+        const own=n=>n.closest('article')===row&&!n.closest('[data-testid="quoteTweet"],[role="link"]');
+        if(!all(row,'a[href]').some(a=>own(a)&&a.href===profile))continue;
+        if(!all(row,'span,div,h1,h2,h3,p').some(n=>own(n)&&!n.querySelector('article,[role="link"]')&&
+           clean(n.innerText).split("\n").map(v=>v.trim()).includes(title)))continue;
+        const times=all(row,'a[href] time[datetime]').filter(own);
+        let url=null,at=NaN,published=null,fromTime=false;
+        if(times.length===1){
+          url=times[0].closest("a").href;at=Date.parse(times[0].dateTime);published=times[0].dateTime;fromTime=true;
+        }else{
+          const links=all(row,'a[href]').filter(a=>own(a)&&a.href.startsWith(profile+"/status/"));
+          if(links.length===1){
+            url=links[0].href;
+            const sid=url.slice(profile.length+8);
+            if(/^[1-9][0-9]{14,19}$/.test(sid)){
+              at=Number((BigInt(sid)>>22n)+1288834974657n);
+              published=new Date(at).toISOString();
+            }
+          }
+        }
+        if(!url||!Number.isFinite(at)||at>Date.now())continue;
         const id=url.startsWith(profile+"/status/")?url.slice(profile.length+8):"";
-        if(!/^[1-9][0-9]{14,19}$/.test(id)||!Number.isFinite(at)||at>Date.now())continue;
+        if(!/^[1-9][0-9]{14,19}$/.test(id))continue;
         const stamp=Number((BigInt(id)>>22n)+1288834974657n);
-        if(stamp<intent-2000||stamp>Date.now()||Number.isFinite(end)&&stamp>end||Math.abs(at-stamp)>=60000)continue;
-        matches.set(url,{url,published_at:stamps[0].dateTime});
+        if(stamp<intent-2000||stamp>Date.now()||Number.isFinite(end)&&stamp>end)continue;
+        if(fromTime&&Math.abs(at-stamp)>=60000)continue;
+        matches.set(url,{url,published_at:published});
       }
       if(matches.size>1)return report("profile_match_ambiguous");
       if(matches.size===1)return report("profile_candidate",{candidate:matches.values().next().value});
@@ -457,7 +483,29 @@
       actual.id===prior.id&&actual.loaded===true&&actual.after===prior.after);
     const publicBody = input.scene==="public" || input.scene==="preview";
     if (publicBody) {
-      const viewer=only(primary,'[data-testid="twitterArticleRichTextView"]');
+      // 12-20 testid 灭绝重建：twitterArticleRichTextView→内容锚定（material
+      // 在手时逐候选 snapshot 全等块签名，取最紧容器）→结构兜底（作用域内
+      // 最长叶容器）。viewer 拿错只会让 blocks 对不上→下游 unconfirmed，
+      // fail closed 不会误判。
+      const articleViewer=()=>{
+        const legacy=only(primary,'[data-testid="twitterArticleRichTextView"]');
+        if(legacy)return legacy;
+        const cards=all(primary,'article').filter(r=>!r.parentElement?.closest('article'));
+        const scopes=cards.length?cards:[primary];
+        const cands=[];
+        for(const scope of scopes)for(const el of scope.querySelectorAll('div,section,article'))
+          if(visible(el)&&(el.innerText||"").trim().length>=20)cands.push(el);
+        const pack=input.material;
+        if(pack?.blocks?.length){
+          const hits=cands.filter(el=>{try{const snap=snapshot(el);return snap.blocks.length>0&&blocksEquivalent(snap.blocks,pack.blocks);}catch{return false;}});
+          if(hits.length){hits.sort((a,b)=>(a.innerText||"").length-(b.innerText||"").length);return hits[0];}
+        }
+        const leaves=cands.filter(el=>!cands.some(o=>o!==el&&el.contains(o)));
+        const pool=leaves.length?leaves:cands;
+        pool.sort((a,b)=>(b.innerText||"").length-(a.innerText||"").length);
+        return pool[0]||null;
+      };
+      const viewer=articleViewer();
       if (!viewer) return report("article_body_unconfirmed");
       const found=snapshot(viewer);
       const {blocks,images}=found;
@@ -534,7 +582,8 @@
           if(!visible(el)||!before(el))continue;
           const tc=clean(el.textContent||"").trim();
           if(tc!==want)continue;
-          if(clean(el.innerText).trim()!==want)continue;
+          const it=clean(el.innerText);
+          if(it.trim()!==want&&!it.split("\n").map(v=>v.trim()).includes(want))continue;
           hits.push(el);
         }
         return hits.filter(el=>!hits.some(other=>other!==el&&el.contains(other)));
@@ -564,36 +613,66 @@
         titleNode=candidates[0];via="structural_single";
       }
       const title=clean(titleNode.innerText).trim();
-      const cardSelector='article[data-testid="tweet"]';
-      const card=viewer.closest(cardSelector);
-      const scope=card&&primary.contains(card)?card:primary;
-      const own=node=>!node.closest('[data-testid="quoteTweet"]')&&
-        (scope===card?node.closest(cardSelector)===card:before(node)&&!node.closest(cardSelector));
+      // 12-20 testid 灭绝重建：tweet/quoteTweet→article 顶层行+role=link 引用卡
+      // 排除；time[datetime] 缺席时 status 锚 snowflake 反解 published_at。
+      const cardSel='article[data-testid="tweet"],article';
+      const topCards=all(primary,cardSel).filter(r=>!r.parentElement?.closest('article'));
+      const viewerCard=viewer.closest('article');
+      const card=viewerCard&&topCards.includes(viewerCard)?viewerCard:(topCards.length===1?topCards[0]:null);
+      const scope=card||primary;
+      const own=node=>!node.closest('[data-testid="quoteTweet"],[role="link"]')&&
+        (card?node.closest('article')===card:before(node)&&!node.closest('article'));
       const ownAuthor=a=>a.origin===origin&&a.pathname.toLowerCase()==="/"+input.account.slice(1).toLowerCase()&&!a.search&&!a.hash;
       const authorLinks=all(scope,"a[href]").filter(a=>own(a)&&!viewer.contains(a)&&ownAuthor(a));
-      const stamps=all(scope,"time[datetime]").filter(el=>{
+      const stampTimes=all(scope,"time[datetime]").filter(el=>{
         if(!own(el)||viewer.contains(el))return false;
         const link=el.closest("a[href]");
         return !!link&&own(link)&&link.origin===origin&&link.pathname.toLowerCase()===location.pathname.toLowerCase()&&!link.search&&!link.hash;
       });
-      if (!authorLinks.length||stamps.length!==1||!Number.isFinite(Date.parse(stamps[0].dateTime)))
+      let stampCount=stampTimes.length,publishedAt=stampTimes.length===1?stampTimes[0].dateTime:null;
+      if(stampTimes.length!==1){
+        const links=all(scope,"a[href]").filter(a=>{
+          if(!own(a)||viewer.contains(a))return false;
+          return a.origin===origin&&a.pathname.toLowerCase()===location.pathname.toLowerCase()&&!a.search&&!a.hash;
+        });
+        if(links.length===1){
+          const m=links[0].pathname.match(/\/status\/([0-9]{15,20})$/i);
+          if(m){stampCount=1;publishedAt=new Date(Number((BigInt(m[1])>>22n)+1288834974657n)).toISOString();}
+        }
+      }
+      if (!authorLinks.length||stampCount!==1||!publishedAt)
         return report("public_identity_unconfirmed",{page_state:{...pageState(),public_identity:{
-          same_post_card:scope===card,author_links:authorLinks.length,time_links:stamps.length,
-          time_valid:stamps.length===1&&Number.isFinite(Date.parse(stamps[0].dateTime))
+          same_post_card:scope===card,author_links:authorLinks.length,time_links:stampCount,
+          time_valid:stampCount===1&&!!publishedAt
         }}});
-      return report("observed",{observed:{url:exact,account:input.account,published_at:stamps[0].dateTime,title,blocks,
+      return report("observed",{observed:{url:exact,account:input.account,published_at:publishedAt,title,blocks,
         media:{cover_count:covers.length,cover_id:covers.length===1?knownId(covers[0]):null,
           inline:images.map(({id,after})=>({id,after}))}}});
     }
 
     const handle=account();
     if (handle!==input.account) return report(handle?"wrong_account":"account_unconfirmed",{identity_proof:account.proof});
-    const editors=all(primary,'[contenteditable="true"][data-testid="composer"],[contenteditable="true"][data-testid="articleBody"],.public-DraftEditor-content[contenteditable="true"],[contenteditable="true"][data-testid="longformRichTextComponent"]');
-    const leaves=editors.filter(el=>!editors.some(other=>other!==el&&el.contains(other)));
-    const editor=leaves.length===1?leaves[0]:null;
+    // 12-20 testid 灭绝重建：composer/articleBody/DraftEditor/longform/articleTitle
+    // 全灭。编辑器=contenteditable 叶，data-block/DraftEditor 签名优先 exactly-1，
+    // 无签名时唯一叶 contenteditable；多候选无签名→null 判存疑。
+    // 标题=legacy textarea/input/testid 并联 → aria-label/placeholder 含 title
+    // 语义的非编辑器 contenteditable exactly-1 → 剩余唯一 contenteditable 兜底。
+    const ces=all(primary,'[contenteditable="true"]');
+    const ceLeaves=ces.filter(el=>!ces.some(o=>o!==el&&el.contains(o)));
+    const ceSigned=ceLeaves.filter(el=>el.querySelector('[data-block="true"]')||/DraftEditor/.test(String(el.className||"")));
+    const editor=ceSigned.length===1?ceSigned[0]:(ceSigned.length===0&&ceLeaves.length===1?ceLeaves[0]:null);
     const titles=all(primary,'textarea[placeholder="Add title"],textarea[placeholder="Add a title"],input[placeholder="Add a title"],textarea[placeholder="添加标题"],textarea[placeholder="新增標題"],input[placeholder="添加标题"],[data-testid="articleTitle"]');
-    const titleField=titles.length===1?titles[0]:null;
-    if (!editor||!titleField) return report("editor_controls_unconfirmed",{title_found:!!titleField,body_candidates:leaves.length,page_state:pageState()});
+    let titleField=titles.length===1?titles[0]:null;
+    if(!titleField){
+      const labeled=ces.filter(el=>el!==editor&&!(editor&&editor.contains(el))&&
+        /title|标题|標題/i.test(String(el.getAttribute("aria-label")||"")+String(el.getAttribute("placeholder")||"")));
+      if(labeled.length===1)titleField=labeled[0];
+      else if(editor){
+        const rest=ces.filter(el=>el!==editor&&!editor.contains(el));
+        if(rest.length===1)titleField=rest[0];
+      }
+    }
+    if (!editor||!titleField) return report("editor_controls_unconfirmed",{title_found:!!titleField,body_candidates:ceLeaves.length,page_state:pageState()});
     const title=clean(typeof titleField.value==="string"?titleField.value:titleField.innerText).trim();
     const found=snapshot(editor);
     const {blocks,images,anchors,rows}=found;
@@ -751,7 +830,8 @@
             /^(?:正在上传媒体|正在处理媒体|正在上傳媒體|正在處理媒體|Uploading media|Processing media)(?:\b|[ .…。]|$)/i.test(label(n)))},
         editor_ready:document.readyState==="complete"&&!editor.closest('[aria-busy="true"]')&&
           !titleField.closest('[aria-busy="true"]')&&!all(editor,'[role="progressbar"],[aria-busy="true"]').length}:{}),
-      cover_crop_open:dialogs.some(d=>!!only(d,'button[data-testid="applyButton"]')),
+      cover_crop_open:dialogs.some(d=>all(d,'button,[role="button"]').filter(el=>enabled(el)&&
+        /^(?:Apply|应用|套用)$/i.test(label(el))).length===1),
       dialogs_open:dialogs.length,
       creation_marker:globalThis.ymtArticleCreation?.operation===input.operation&&
         globalThis.ymtArticleCreation?.home===origin+"/compose/articles",
@@ -1333,7 +1413,16 @@
         !images.every((img,i)=>sameMedia(img,prior.images[i])))) return report("article_media_changed");
     if (input.action==="cover_file") {
       if (cover||dialogs.length||coverControl.length!==1) return report("cover_slot_unconfirmed");
-      const fields=coverControl[0].parentElement.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]');
+      // 12-20 testid 灭绝重建：fileInput→testid 优先，缺席时同容器 accept*=image
+      // 兜底，再缺席时文档级 accept*=image exactly-1；多候选 attach(null) 判缺。
+      const fileScopes=[coverControl[0].parentElement,coverControl[0].closest('form,section,article,[role="dialog"]')||document,document];
+      let fields=[];
+      for(const scope of fileScopes){
+        if(!scope)continue;
+        const hits=[...scope.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')];
+        const use=hits.length?hits:[...scope.querySelectorAll('input[type="file"][accept*="image"]')];
+        if(use.length){fields=use;break;}
+      }
       mark("cover","input_sent");
       return attach(fields.length===1?fields[0]:null,input.file);
     }

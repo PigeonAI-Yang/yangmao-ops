@@ -568,6 +568,17 @@ async function inspect(phase, expected) {
       return url.pathname.replace(/_(?:normal|bigger|mini|400x400)(?=\.[a-z]+$)/i,"");
     }catch{return null;}
   };
+  // status_id snowflake 毫秒位推导 posted_at（12-20 testid 灭绝重建，
+  // 与 x-lists.js 同法实证）：X 改版把 time 元素从 canonical 链接及
+  // article 内拆光（article_times=0），snowflake 是唯一稳定时间证据。
+  // ms=(id>>22)+1288834974657；非法/越界返回 null，调用方降级不终态。
+  const snowflakeMs=sid=>{
+    if(!/^\d{15,20}$/.test(String(sid||"")))return null;
+    try{
+      const ms=Number((BigInt(sid)>>22n)+1288834974657n);
+      return Number.isFinite(ms)&&ms>=1288834974657&&ms<=Date.now()+172800000?ms:null;
+    }catch{return null;}
+  };
   if(phase==="identity"||phase==="open_native"){
     if(location.href!==expected.startURL||dialogs().length)return {reason:"unexpected_home_or_modal"};
     // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：源码经
@@ -596,10 +607,20 @@ async function inspect(phase, expected) {
         display_name:Boolean(displayName)},
       identity_proof:proof};
     if(phase==="identity")return {proofReady:true,identity_proof:proof};
-    const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],nav a[href]')
-      .filter(node=>(node instanceof HTMLAnchorElement?node.href===expected.origin+expected.composePath:
-        node instanceof HTMLButtonElement&&node.dataset.testid==="SideNav_NewTweet_Button"&&!node.disabled)&&
-        node.getAttribute("aria-disabled")!=="true"&&!node.closest('[role="dialog"]'));
+    // testid-free 重建（12-20 灭绝）：compose 入口=a[href] 全量按
+    // composePath 精确匹配（job46 实证 /compose/articles|/compose/post
+    // 纯 a[href]）；按钮形态只认导航地标内 aria-label 中英双形态，
+    // exactly-1 门不变，时间线内联 Post 按钮够不到。
+    const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],a[href],nav button,nav [role="button"],[role="navigation"] button,[role="navigation"] [role="button"]')
+      .filter(node=>{
+        if(node instanceof HTMLAnchorElement)
+          return node.href===expected.origin+expected.composePath&&
+            node.getAttribute("aria-disabled")!=="true"&&!node.closest('[role="dialog"]');
+        if(node.disabled||node.getAttribute("aria-disabled")==="true"||node.closest('[role="dialog"]'))return false;
+        const label=(node.getAttribute("aria-label")||"").trim();
+        return node.dataset.testid==="SideNav_NewTweet_Button"||
+          /^(?:post|发帖|發帖|compose|写帖子|寫帖子)$/i.test(label);
+      });
     if(candidates.length!==1)return {reason:"native_compose_unconfirmed"};
     globalThis.__ymOwnComposer={nonce:expected.nonce,account:expected.account,displayName,
       portrait:proof.portrait||null};
@@ -689,9 +710,21 @@ async function inspect(phase, expected) {
     if(location.href!==(direct?expected.permalink:profileURL))return {reason:"public_target_changed"};
     const intentSecond=Math.floor(Date.parse(expected.intentAt)/1000)*1000;
     if(!Number.isFinite(intentSecond))return {reason:"public_intent_time_unconfirmed"};
-    const tweet='article[data-testid="tweet"]';
-    const cardSelector='[data-testid="card.wrapper"],[data-testid="cardWrapper"]';
+    // testid-free 重建（12-20 灭绝，x-lists 同法实证）：article/primaryColumn/
+    // User-Name/tweetText/tweetPhoto/quoteTweet/show-more 全族 testid 消失，
+    // time 元素拆光（article_times=0）→ status snowflake 毫秒位是唯一
+    // 稳定时间证据。读取面全只读，多形态并联+exactly-1/显著领先门，
+    // 存疑一律 not_verified 走重试，绝不误判已发。
+    const tweet='article';
+    const cardSelector='[data-testid="card.wrapper"],[data-testid="cardWrapper"],[role="link"]';
     const moreSelector='[data-testid="tweet-text-show-more-link"]';
+    const moreLabelRe=/^(?:show more|显示更多|顯示更多)$/i;
+    // show-more 控件：testid 兜底 + label 精确匹配的最内层元素
+    // （a/button/role=button/span/div 皆可），数量语义由调用方判定。
+    const moreControls=root=>{const list=[...root.querySelectorAll('a,button,[role="button"],[role="link"],span,div')]
+      .filter(el=>visible(el)&&moreLabelRe.test(text(el)));
+      return list.filter(el=>!list.some(o=>o!==el&&el.contains(o)));};
+    const isMoreNode=node=>node.nodeType===1&&moreLabelRe.test(text(node));
     let readbackReason="original_post_not_verified";
     let oldestPost=null;
     let emojiObservation=null, bodyDifference=null;
@@ -764,7 +797,7 @@ async function inspect(phase, expected) {
           return true;
         }
         if(node!==copy){
-          if(skipMore&&node.matches(moreSelector))return true;
+          if(skipMore&&isMoreNode(node))return true;
           if(node.matches('[hidden],[inert]')||getComputedStyle(node).display==="none")return false;
           // BR is an explicit break; WBR is only an optional wrapping point.
           if(node.tagName==="IMG"){
@@ -847,8 +880,9 @@ async function inspect(phase, expected) {
         if(!evidence.some(link=>link.approved_text===literal&&link.target===target.href))
           evidence.push({approved_text:literal,target:target.href,source});
       };
+      const moreSet=moreControls(copy);
       for(const a of pick(copy,'a[href]')){
-        if(a.closest(moreSelector))continue;
+        if(moreSet.some(m=>m===a||m.contains(a)))continue;
         const resolved=linkTarget(a,true);
         const approved=resolved&&matchingLink(resolved);
         if(!approved){
@@ -868,7 +902,14 @@ async function inspect(phase, expected) {
         body=structured;
         bodyReadback="semantic_text_nodes";
       }
-      const cards=inRow(cardSelector);
+      // cardSelector 并联了 [role="link"]：引用卡也是 role=link，须用
+      // 「容器内确有解析到外链的锚」过滤——引用卡只链 x.com status
+      // 不算链接卡，外链锚缺席的 role=link 容器一律不计。
+      const cards=inRow(cardSelector).filter(c=>{
+        if(c.matches('[data-testid="card.wrapper"],[data-testid="cardWrapper"]'))return true;
+        const anchors=c.matches('a[href]')?[c]:pick(c,'a[href]');
+        return anchors.some(a=>{const t=linkTarget(a);return t&&t.origin!==expected.origin;});
+      });
       if(cards.length>1)return null;
       let cardTargetVerified=null;
       if(cards.length===1){
@@ -887,33 +928,104 @@ async function inspect(phase, expected) {
       return {body,evidence,cardCount:cards.length,cardTargetVerified,bodyReadback};
     }
     function matchesPost(pick,scanMarks){
-      const columns=pick(document,'[data-testid="primaryColumn"]');
+      // primaryColumn testid 灭绝：testid→main→role=main 两段式
+      // exactly-1，找不到/多个含糊都按无列处理（not_verified 重试）。
+      let columns=pick(document,'[data-testid="primaryColumn"]');
+      if(columns.length!==1)columns=pick(document,'main,[role="main"]');
       if(columns.length!==1)return [];
       return pick(columns[0],tweet).flatMap(row=>{
+        if(row.parentElement?.closest('article'))return [];  // 嵌套引文卡不是时间线行
         const inRow=(selector)=>pick(row,selector).filter(node=>node.closest(tweet)===row);
         const mark=(cat)=>{if(scanMarks&&scanMarks.length<12)scanMarks.push({via:cat});};
         const authors=inRow('[data-testid="User-Name"]');
-        const author=authors.length===1?authors[0]:null;
+        let author=authors.length===1?authors[0]:null;
+        if(!author){
+          // testid-free 身份块（job46 实证 header 与正文已拆兄弟叶块）：
+          // 同时含本号主页规范链接与 @handle 文本的最深块级元素，
+          // exactly-1 叶级候选；找不到/多个含糊都按 author 缺席处理。
+          const blocks=pick(row,'div,span,header').filter(el=>
+            visible(el)&&el.closest('article')===row&&
+            pick(el,'a[href]').some(a=>a.href.toLowerCase()===profileURL)&&
+            handles(el).includes(expected.account));
+          const leaf=blocks.filter(el=>!blocks.some(o=>o!==el&&el.contains(o)));
+          author=leaf.length===1?leaf[0]:null;
+        }
         if(!author||!pick(author,'a[href]').some(a=>a.href.toLowerCase()===profileURL)||
            !handles(author).includes(expected.account)){mark("author");return [];}
-        const copies=inRow('[data-testid="tweetText"]');
+        let copies=inRow('[data-testid="tweetText"]');
+        if(copies.length!==1){
+          // testid-free 正文块（x-lists extractNode 同法实证）：候选=
+          // 非交互祖先内的 div[lang]/div/span，剥「显示名 @handle 日期
+          // 翻译行」header 前缀后按净文本排名，叶子优先+lang 块优先。
+          // picked 元素本身即正文容器；本段全只读，选错顶多
+          // not_verified 绝不误判已发。
+          const HEAD_TAIL_RE="(?:\\d{1,2}月|\\d{4}年|\\d+[:：]|\\d+\\s*(?:秒|分钟|小时|天|周)|翻译|译自|显示原文|查看原文|translat|show original|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+          const NAME_HANDLE_RE=new RegExp("^\\s*[^@\\n]{1,60}?[ \\t\\n]+@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+          const LONE_HANDLE_RE=new RegExp("^\\s*@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+          const DATE_LINE_RE=/^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;
+          const TRANSLATE_RE=/翻译|译自|显示原文|查看原文|translat|show original|view original/i;
+          const stripHeaderPrefix=s=>{
+            const src=String(s||"");
+            if(!NAME_HANDLE_RE.test(src)&&!LONE_HANDLE_RE.test(src))return src.replace(/\s+/g," ").trim();
+            let out=src;
+            for(let i=0;i<6;i++){
+              const before=out;
+              out=out.replace(NAME_HANDLE_RE,"");
+              out=out.replace(LONE_HANDLE_RE,"");
+              out=out.replace(DATE_LINE_RE,"");
+              out=out.replace(/^\s*(?:翻译自[^\n]{0,30}?显示原文|译自[^\n]{0,30}?显示原文|翻译自[^\n]{0,30}|译自[^\n]{0,30}|显示原文|查看原文|translated from[^\n]{0,40}?show original|show original|view original|show translation)(?=[\s\n]|$)/i,"");
+              if(out===before)break;
+            }
+            return out.replace(/\s+/g," ").trim();
+          };
+          const excluded=el=>el.closest('a,button,[role="button"],[role="link"],[role="group"],[role="progressbar"]')!==null||
+            el.closest('article')!==row;
+          const raw=pick(row,'div[lang],div,span')
+            .map(el=>({el,text:excluded(el)?"":stripHeaderPrefix(el.innerText||"")}))
+            .filter(c=>c.text&&!(c.text.length<=80&&TRANSLATE_RE.test(c.text)));
+          const leaf=raw.filter(c=>!raw.some(o=>o.el!==c.el&&c.el.contains(o.el)));
+          const pool=(leaf.length?leaf:raw).slice().sort((a,b)=>b.text.length-a.text.length);
+          const lang=pool.find(c=>c.el.tagName==='DIV'&&c.el.hasAttribute('lang'));
+          const topLen=pool.length?pool[0].text.length:0;
+          const picked=(lang&&lang.text.length>=topLen*0.5)?lang:(pool[0]||null);
+          copies=picked?[picked.el]:[];
+        }
         if(copies.length!==1){mark("text_missing");return [];}
         let eligibleClock=false;
-        const clocks=inRow('time[datetime]').flatMap(clock=>{
-          const permalink=clock.closest('a[href]')?.href;
-          if(!permalink?.startsWith(profileURL+'/status/')||!/^[1-9]\d{14,19}$/.test(permalink.slice(profileURL.length+8))||
-             direct&&permalink!==expected.permalink)return [];
-          const published=Date.parse(clock.dateTime);
-          if(Number.isFinite(published)){
-            eligibleClock=true;
-            if(!direct)oldestPost=Math.min(oldestPost??published,published);
+        // 时钟双源：legacy time[datetime] 优先；testid-free 形态
+        // （time 元素已拆光）走 canonical status 锚+snowflake 毫秒位。
+        // 两源并存时 snowflake 与 datetime 冲突>60s 丢弃该候选（宁缺毋滥）。
+        const clockMap=new Map();
+        const consider=(href,publishedMs,publishedAt)=>{
+          const permalink=(href||'').split(/[?#]/)[0];
+          if(!permalink.startsWith(profileURL+'/status/'))return;
+          const idPart=permalink.slice(profileURL.length+8);
+          if(!/^[1-9]\d{14,19}$/.test(idPart))return;
+          if(direct&&permalink!==expected.permalink)return;
+          const snow=snowflakeMs(idPart);
+          const ms=Number.isFinite(publishedMs)?publishedMs:snow;
+          if(ms===null)return;
+          if(Number.isFinite(publishedMs)&&snow!==null&&Math.abs(publishedMs-snow)>60000)return;
+          eligibleClock=true;
+          if(!direct)oldestPost=Math.min(oldestPost??ms,ms);
+          if(ms<intentSecond-(direct?5000:0)||ms>Date.now()+5000)return;
+          if(expected.latestAt&&ms>Date.parse(expected.latestAt)+5000)return;
+          clockMap.set(permalink,{permalink,published_at:publishedAt||new Date(ms).toISOString()});
+        };
+        for(const clock of inRow('time[datetime]'))
+          consider(clock.closest('a[href]')?.href,Date.parse(clock.dateTime),clock.dateTime);
+        if(!clockMap.size){
+          const seen=new Set();
+          for(const a of inRow('a[href]')){
+            const href=(a.href||'').split(/[?#]/)[0];
+            if(seen.has(href))continue;
+            seen.add(href);
+            consider(href,snowflakeMs(href.startsWith(profileURL+'/status/')?href.slice(profileURL.length+8):''),null);
           }
-          if(!Number.isFinite(published)||published<intentSecond-(direct?5000:0)||published>Date.now()+5000)return [];
-          if(expected.latestAt&&published>Date.parse(expected.latestAt)+5000)return [];
-          return [{permalink,published_at:clock.dateTime}];
-        });
+        }
+        const clocks=[...clockMap.values()];
         if(clocks.length!==1){mark(expected.daily&&(!eligibleClock||clocks.length>1)?"time_missing":"time");return [];}
-        const more=inRow(moreSelector);
+        const more=moreControls(row).filter(n=>n.closest(tweet)===row&&!n.closest('[role="link"],[data-testid="quoteTweet"]'));
         if(!direct){
           const visibleBody=normalized(copies[0].innerText||"");
           // 正文核对同一已验证语义:innerText 精确命中照旧立即采用;
@@ -962,13 +1074,17 @@ async function inspect(phase, expected) {
         }
         // X can hide photo markup from the accessibility tree while still
         // displaying it. Count rendered photo elements only on the matched post.
-        const photoSelector='[data-testid="tweetPhoto"] img';
+        // tweetPhoto testid 灭绝：pbs.twimg.com/media 是 X 稳定 CDN
+        // 形态（x-lists mediaImgs 同法）；quote/链接卡内的图经
+        // quoteTweet+role=link 与 cardSelector 双重排除，不计入配图。
+        const photoSelector='[data-testid="tweetPhoto"] img,img[src*="pbs.twimg.com/media/"]';
+        const notQuoted=img=>!img.closest('[data-testid="quoteTweet"],[role="link"]');
         const imgs=(expected.daily&&direct?Array.from(row.querySelectorAll(photoSelector))
-          .filter(img=>img.closest(tweet)===row&&rendered(img)&&!img.closest('[data-testid="quoteTweet"]')):inRow(photoSelector))
+          .filter(img=>img.closest(tweet)===row&&rendered(img)&&notQuoted(img)):inRow(photoSelector).filter(notQuoted))
           .filter(img=>!img.closest(cardSelector));
         if(expected.daily&&direct&&(expected.expectsImage||expected.orderedCount)&&
            (!imgs.length||imgs.some(img=>!img.complete||!img.naturalWidth))){
-          const photo=row.querySelector('[data-testid="tweetPhoto"]');
+          const photo=row.querySelector('[data-testid="tweetPhoto"]')||row.querySelector('img[src*="pbs.twimg.com/media/"]');
           if(photo&&photo.closest(tweet)===row&&!photo.closest(cardSelector)){
             const rect=photo.getBoundingClientRect();
             if(rect.top>=innerHeight||rect.bottom<=0)photo.scrollIntoView({block:"center",behavior:"instant"});
@@ -1002,7 +1118,7 @@ async function inspect(phase, expected) {
     if(!direct){
       if(dialogs().length)return {reason:"profile_read_unconfirmed"};
       if(phase==="published_profile_scroll"){
-        if(all(document,'[data-testid="primaryColumn"] article[data-testid="tweet"]').length===0)return {moved:false};
+        if(all(document,'article').length===0)return {moved:false};
         const y=scrollY;scrollBy(0,Math.floor(innerHeight*.8));return {moved:scrollY!==y};
       }
       // 行级诊断:逐行标记作者/时间/折叠/正文核对的失败点随回执上交,
