@@ -190,12 +190,16 @@ async function nightReviewCommand(message,sender,run){
   const reconciling=ctx.status==="reconciliation_only";
   const limited=(await chrome.storage.local.get(holdKey))[holdKey];
   let close=false, why="awaiting_operation", intentAttempted=false, watch=null;
-  let h=await loadFollowTab(key,sender.tab.windowId,ctx,nightLane,automatic);
+  // 12-21 分窗：窗口归 lane 自有窗，永不采纳 sender.tab.windowId
+  // （自动路径的合成 sender 也只是借道，窗口选择统一走 relationshipLaneWindow）。
+  const laneWindowId=await relationshipLaneWindow(nightLane).catch(()=>null);
+  if(!Number.isSafeInteger(laneWindowId)||laneWindowId<0)return {status:"profile_unconfirmed"};
+  let h=await loadFollowTab(key,laneWindowId,ctx,nightLane,automatic);
   if(run)run.handle=h;
   if(h?.blocked)return {status:h.blocked};
   if(!h&&(reconciling||execute&&!automatic))return {status:"original_document_unconfirmed"};
   if(!h&&limited)return limited;
-  if(!h)h=await openFollowTab(key,sender.tab.windowId,ctx.profile_url,nightLane);
+  if(!h)h=await openFollowTab(key,laneWindowId,ctx.profile_url,nightLane);
   if(run)run.handle=h;
   const b=h.binding, tabId=b.tab_id;
   try{
@@ -411,9 +415,9 @@ async function pollScheduledUnfollow(){
   try{
     const token=await pairingToken();
     if(!token)return;
-    const window=await chrome.windows.getLastFocused({windowTypes:["normal"]}).catch(()=>null);
-    if(window?.incognito||!Number.isSafeInteger(window?.id)||window.id<0)return;
-    if(await relationshipEditorBusy(window.id))return;
+    const windowId=await relationshipLaneWindow(nightLane).catch(()=>null);
+    if(!Number.isSafeInteger(windowId)||windowId<0)return;
+    if(await relationshipEditorBusy(windowId))return;
     const call=async (action,fields={})=>{
       // 传输失败/应答非 JSON（如 axum extractor 层纯文本拒答）不是业务结论：
       // 服务端状态未变，必须当可重试未知态分类，而不是让 handler_interrupted
@@ -453,7 +457,7 @@ async function pollScheduledUnfollow(){
     key=local;
     nightReviewJobs.add(key);
     const v=await nightReviewCommand({day:job.day,id:job.task,actor:"采集",command:"night_execute"},
-      {tab:{windowId:window.id}},run);
+      {tab:{windowId:windowId}},run);
     const mapped={confirmed:"relationship_readback_confirmed",pending_reconciliation:"result_pending",
       profile_request_stopped:"profile_request_limited",not_submitted:"decision_not_eligible"};
     reason=mapped[v?.status]||(/^[a-z_]{1,70}$/.test(v?.status||"")?v.status:"result_unconfirmed");

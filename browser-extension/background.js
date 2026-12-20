@@ -1539,8 +1539,12 @@ async function pickWindow(workbench){
       // 撰写器(12-06 job 93 车祸实证)。扫描窗可见但不抢焦点,
       // 两车道物理分窗后 tab.active 按窗口各算各的,互不相干。
       const laneTabs=await chrome.tabs.query({windowId:last.id}).catch(()=>[]);
-      const isScanLane=(laneTabs||[]).some(t=>
-        typeof t?.url==="string"&&t.url.includes("/reader-blank#ym-growth-reader-"));
+      // 12-21 车道分窗补齐：#ym-lane-* 是 follow/unfollow 关系车道专属窗，
+      // 与 #ym-growth-reader- 同级——发布撰写器同样绝不进关系车道窗，
+      // 否则撰写 tab 激活会把关系车道 tab 压后台重演同窗互饿。
+      const isLaneWindow=(list)=>(list||[]).some(t=>
+        typeof t?.url==="string"&&(t.url.includes("/reader-blank#ym-growth-reader-")||t.url.includes("/reader-blank#ym-lane-")));
+      const isScanLane=isLaneWindow(laneTabs);
       if(!isScanLane)return last.id;
       // 落在扫描窗时改选任一非扫描的普通窗口(优先有前台活动的);
       // No normal window means no launch.
@@ -1548,7 +1552,7 @@ async function pickWindow(workbench){
       for(const w of allWins||[]){
         if(w.incognito||w.id===last.id)continue;
         const ts=await chrome.tabs.query({windowId:w.id}).catch(()=>[]);
-        if(!(ts||[]).some(t=>typeof t?.url==="string"&&t.url.includes("/reader-blank#ym-growth-reader-")))
+        if(!isLaneWindow(ts))
           return w.id;
       }
       // A single managed Chrome instance can legitimately have only the
