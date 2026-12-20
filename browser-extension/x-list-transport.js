@@ -429,12 +429,13 @@
           // x_list_handoff.rs finish capture 分支）,每次一张量小。
           try{
             const [snap]=await chrome.scripting.executeScript({
-              target:{tabId:id,documentIds:[documentId]},
+              target:{tabId,documentIds:[documentId]},
               func:globalThis.YangmaoIdentityProof?.domForensics,
               args:[{basics:false,census:false,links:false,aria:false,skeleton:true,compose:false}]})
-              .catch(()=>null);
+              .catch(e=>[{error:String(e?.message||e).slice(0,120)}]);
             capture.dom_forensics={article_skeleton:snap?.result?.article_skeleton||null,
-              identity_proof_trace:identity?.proof||identity?.controls||null};
+              identity_proof_trace:identity?.proof||identity?.controls||null,
+              ...(snap?.error?{execute_error:snap.error}:{})};
           }catch(e){
             capture.dom_forensics={article_skeleton:null,
               identity_proof_trace:identity?.proof||identity?.controls||null,
