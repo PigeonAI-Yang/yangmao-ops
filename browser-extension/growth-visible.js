@@ -1,4 +1,4 @@
-async function chromeGrowthVisible(expected, identitySrc) {
+async function chromeGrowthVisible(expected, identitySrc, proof) {
   const out=(status,fields={})=>JSON.stringify({status,...fields});
   const visible=e=>e?.isConnected && e.getClientRects().length && !e.closest('[hidden],[aria-hidden="true"]') &&
     getComputedStyle(e).visibility==="visible";
@@ -25,12 +25,14 @@ async function chromeGrowthVisible(expected, identitySrc) {
   if(denied)return denied;
   if(document.readyState==="loading")return out("loading");
   // ===== 12-20 testid 灭绝重建（job44 census：全档案 data-testid=0）=====
-  // 身份闸：identity-proof.js 单一事实源（SW importScripts 装载，
-  // identitySrc=YangmaoIdentityProof.source 随 args 传入页内 eval——与
-  // relfix-r87 同一通道零副本）。legacy testid 组并联作辅助证据：X 放量
-  // 不同步，新旧 markup 可能并存。判定矩阵：任一矛盾（proof wrong 或
-  // legacy 锚指向异账号）→ account_mismatch；proof confirmed（≥2 独立
-  // 命中+零矛盾+无弹层）或 legacy 三锚齐 → 放行；其余（uncertain/
+  // 身份闸：identity-proof.js 单一事实源。12-21 CSP 修复：x.com 禁
+  // unsafe-eval，页内 eval 构建 identityFn 恒被拒——改由 SW 侧 func
+  // 直引 YangmaoIdentityProof.inPage 取 proof 对象作第3参传入（与
+  // relfix-r87/deathEvidence 同通道零副本）；identitySrc 字符串仅作
+  // 旧调用/测试回落。legacy testid 组并联作辅助证据：X 放量不同步，
+  // 新旧 markup 可能并存。判定矩阵：任一矛盾（proof wrong 或 legacy
+  // 锚指向异账号）→ account_mismatch；proof confirmed（≥2 独立命中+
+  // 零矛盾+无弹层）或 legacy 三锚齐 → 放行；其余（uncertain/
   // unconfirmed/proof 缺失）→ account_unconfirmed，走 settling 重试
   // 不判死。proof==null（通道缺失/执行异常）绝不凭空放行，但 legacy
   // 证据仍可独立承担闸门——双通道缺一即存疑。
@@ -39,7 +41,8 @@ async function chromeGrowthVisible(expected, identitySrc) {
     if(typeof identitySrc==="string"&&identitySrc.length>100&&identitySrc.length<40000)
       identityFn=(0,eval)("("+identitySrc+")");
   }catch{identityFn=null;}
-  const proof=(()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
+  const proofResult=proof&&typeof proof==="object"&&typeof proof.verdict==="string"?proof:
+    (()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
   const legacyIdentity=()=>{
     const switcher=one(document,'[data-testid="SideNav_AccountSwitcher_Button"]');
     const accountText=(switcher?.innerText||"").trim();
@@ -56,10 +59,10 @@ async function chromeGrowthVisible(expected, identitySrc) {
     if(!own||(!accountText&&(avatars.length!==1||!avatarLabels.length)))return "unconfirmed";
     return "ok";
   };
-  const iHits=proof?proof.hits:0,iContra=proof?proof.contradictions:0,iDialogs=proof?proof.dialogs:0;
-  const proofOk=!!proof&&iHits>=2&&iContra===0&&iDialogs===0;
+  const iHits=proofResult?proofResult.hits:0,iContra=proofResult?proofResult.contradictions:0,iDialogs=proofResult?proofResult.dialogs:0;
+  const proofOk=!!proofResult&&iHits>=2&&iContra===0&&iDialogs===0;
   const legacy=legacyIdentity();
-  if(proof?.verdict==="wrong"||iContra>0||legacy==="mismatch")return out("account_mismatch");
+  if(proofResult?.verdict==="wrong"||iContra>0||legacy==="mismatch")return out("account_mismatch");
   if(!proofOk&&legacy!=="ok")return out("account_unconfirmed");
   // 主列容器：primaryColumn testid 优先（旧形态），其次 main/[role=main]
   // 地标（排除 nav/header 内嵌），再退到「有 article 时用 body」——宁可
