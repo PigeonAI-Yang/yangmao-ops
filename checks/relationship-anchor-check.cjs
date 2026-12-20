@@ -14,9 +14,14 @@ const {JSDOM} = require(path.join(__dirname, "harness-env", "node_modules", "jsd
 const EXT = path.join(__dirname, "..", "browser-extension");
 const src = fs.readFileSync(path.join(EXT, "relationship-follow.js"), "utf8");
 const a = src.indexOf("function relationFollowRead(");
-const b = src.indexOf("async function relationFollowCommand(");
-if (a < 0 || b < 0) { console.error("relationFollowRead extraction failed"); process.exit(1); }
-const FN_SRC = src.slice(a, b).trim();
+// 页内函数体止于 SW 侧 helper 段（const/async 声明不能进 "(...)" eval 包裹）。
+const bPage = src.indexOf("// ===== 12-21 身份通道修复");
+const bSw = src.indexOf("async function relationFollowCommand(");
+if (a < 0 || bPage < 0 || bSw < 0) { console.error("relationFollowRead extraction failed"); process.exit(1); }
+const FN_SRC = src.slice(a, bPage).trim();
+// SW 侧段：relationFollowRead + identity helpers + relationFollowReadAuto，
+// 整体进 vm 沙箱（同一脚本作用域，const 跨函数可见）。
+const SW_SEG = src.slice(a, bSw);
 
 // identity-proof 模块装载（与 identity-proof-check.cjs 同法）。
 const ipSrc = fs.readFileSync(path.join(EXT, "identity-proof.js"), "utf8");
@@ -85,10 +90,11 @@ function makeDom(html, url) {
     Object.defineProperty(w.document, "readyState", {value: "complete", configurable: true});
   return dom;
 }
-function runRead(dom, expected, dispatch, night, capture, identitySrc) {
+function runRead(dom, expected, dispatch, night, capture, identitySrc, identityProof) {
   const fn = dom.window.eval("(" + FN_SRC + ")");
   return fn(expected || EXPECTED, dispatch || null, night || null,
-    capture === undefined ? true : capture, identitySrc === undefined ? MOD.source : identitySrc);
+    capture === undefined ? true : capture, identitySrc === undefined ? MOD.source : identitySrc,
+    identityProof === undefined ? null : identityProof);
 }
 function page(chrome, mainExtra = "") {
   return `${NAV}${VIEWER}${profileMain(mainExtra)}`;
@@ -416,5 +422,181 @@ function page(chrome, mainExtra = "") {
   ck("AD loading", runRead(dom).status === "loading");
 }
 
-console.log(`relationship-anchor-check: ${pass} passed, ${failn} failed`);
-process.exit(failn ? 1 : 0);
+// ============ AE. 12-21 身份通道矩阵（eval CSP 拒的生产实证修复）============
+// 通道优先级：identityProof（SW func 直引）> identitySrc（页内 eval）。
+// eval 死时必须显式记账 identity_eval_error，不静默；func proof 照常判定。
+{
+  // AE1 eval 正常 → channel=eval、eval_error=null
+  const dom = makeDom(page("", head(`<div class="actions"><button>Follow</button></div>`)));
+  const r = runRead(dom);
+  const ac = r.account_controls || {};
+  ck("AE1 observed", r.status === "observed", r.status);
+  ck("AE1 channel eval", ac.identity_channel === "eval", ac.identity_channel);
+  ck("AE1 eval_error null", ac.identity_eval_error === null, ac.identity_eval_error);
+  ck("AE1 identity_src true", ac.identity_src === true);
+}
+{
+  // AE2 eval 被 CSP 拒 → 显式降级记账（不静默），绝不放行点击
+  const dom = makeDom(page("", head(`<div class="actions"><button>Follow</button></div>`)));
+  const fn = dom.window.eval("(" + FN_SRC + ")");
+  Object.defineProperty(dom.window, "eval", {value: () => {
+    throw new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script");
+  }, configurable: true});
+  const r = fn(EXPECTED, null, null, true, MOD.source, null);
+  const ac = r.account_controls || {};
+  ck("AE2 eval死 account_unconfirmed", r.status === "account_unconfirmed", r.status);
+  ck("AE2 identity_src false", ac.identity_src === false);
+  ck("AE2 channel null", ac.identity_channel === null, ac.identity_channel);
+  ck("AE2 eval_error 非空", typeof ac.identity_eval_error === "string" && ac.identity_eval_error.length > 0,
+    ac.identity_eval_error);
+  ck("AE2 eval_error 含 CSP 字样", /unsafe-eval|Refused/i.test(ac.identity_eval_error || ""), ac.identity_eval_error);
+  ck("AE2 不点击", !r.clicked_at);
+}
+{
+  // AE3 生产形态：eval 死 + func proof 直引 → observed（scripting_func 通道）
+  const dom = makeDom(page("", head(`<div class="actions"><button>Follow</button></div>`)));
+  dom.window.eval(ipSrc);
+  const proof = dom.window.YangmaoIdentityProof.inPage(ACCOUNT, `https://x.com/${TARGET}`);
+  ck("AE3 proof confirmed", proof && proof.verdict === "confirmed", proof && proof.verdict);
+  const fn = dom.window.eval("(" + FN_SRC + ")");
+  Object.defineProperty(dom.window, "eval", {value: () => {
+    throw new Error("Refused to evaluate a string as JavaScript");
+  }, configurable: true});
+  const r = fn(EXPECTED, null, null, true, MOD.source, proof);
+  const ac = r.account_controls || {};
+  ck("AE3 func proof observed", r.status === "observed", r.status);
+  ck("AE3 channel scripting_func", ac.identity_channel === "scripting_func", ac.identity_channel);
+  ck("AE3 eval_error 仍记账", typeof ac.identity_eval_error === "string", ac.identity_eval_error);
+  ck("AE3 verdict confirmed", ac.identity_verdict === "confirmed", ac.identity_verdict);
+}
+{
+  // AE4 func proof 判 wrong → wrong_account（func 通道不放宽矛盾判定）
+  const html = `${NAV_WRONG}${VIEWER_WRONG}${profileMain(`<div>${IDLINE}${COUNTS}<div class="actions"><button>Follow</button></div></div>`)}`;
+  const dom = makeDom(html);
+  dom.window.eval(ipSrc);
+  const proof = dom.window.YangmaoIdentityProof.inPage(ACCOUNT, `https://x.com/${TARGET}`);
+  ck("AE4 proof wrong", proof && proof.verdict === "wrong", proof && proof.verdict);
+  const r = runRead(dom, EXPECTED, null, null, true, MOD.source, proof);
+  ck("AE4 wrong_account", r.status === "wrong_account", r.status);
+  ck("AE4 channel scripting_func", (r.account_controls || {}).identity_channel === "scripting_func");
+}
+{
+  // AE5 func proof 存疑（单锚 hits=1）→ account_unconfirmed，不盲信
+  const html = `${NAV}${profileMain(`<div>${IDLINE}${COUNTS}<div class="actions"><button>Follow</button></div></div>`)}`;
+  const dom = makeDom(html);
+  dom.window.eval(ipSrc);
+  const proof = dom.window.YangmaoIdentityProof.inPage(ACCOUNT, `https://x.com/${TARGET}`);
+  const r = runRead(dom, EXPECTED, null, null, true, MOD.source, proof);
+  const ac = r.account_controls || {};
+  ck("AE5 单锚 proof 存疑", r.status === "account_unconfirmed", r.status);
+  ck("AE5 hits===1", ac.identity_hits === 1, ac.identity_hits);
+  ck("AE5 channel scripting_func", ac.identity_channel === "scripting_func", ac.identity_channel);
+}
+
+// ============ AF. SW 侧 relationFollowReadAuto（惰性取证+缓存+钉 documentId）============
+// chrome.scripting 桩：func=inPage → 页内 inPage 直取（等价 CDP func 注入，
+// 不经页内 eval）；func=relationFollowRead → 页内真身执行（window.eval 已按
+// 场景封死时内部 (0,eval) 走 CSP 拒绝路径，与生产同形）。
+function makeSwWorld({blockEval, html}) {
+  const dom = makeDom(html || page("", head(`<div class="actions"><button>Follow</button></div>`)));
+  const w = dom.window;
+  w.eval(ipSrc);
+  w.eval(FN_SRC);
+  if (blockEval) {
+    Object.defineProperty(w, "eval", {value: () => {
+      throw new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script");
+    }, configurable: true});
+  }
+  const calls = [];
+  const chrome = {scripting: {executeScript: async ({target, func, args}) => {
+    calls.push(func && func.name);
+    const documentId = target.documentIds ? target.documentIds[0] : "doc-1";
+    if (func === w.YangmaoIdentityProof.inPage || (func && func.name === "identityProofInPage")) {
+      return [{frameId: 0, documentId, result: w.YangmaoIdentityProof.inPage(args[0], args[1])}];
+    }
+    if (func && func.name === "relationFollowRead") {
+      return [{frameId: 0, documentId, result: w.relationFollowRead(...args)}];
+    }
+    return [{frameId: 0, documentId, result: null}];
+  }}};
+  const sandbox = {chrome, console, Date, Map, Set, JSON, Math, Number, Boolean, String,
+    Array, Object, RegExp, Promise, Error, TypeError, YangmaoIdentityProof: w.YangmaoIdentityProof};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(SW_SEG, sandbox);
+  return {sandbox, w, calls};
+}
+
+(async () => {
+  // AF1 eval 死的生产形态：首读 unconfirmed → 惰性取证 → 重读 observed → 缓存后 1 跳
+  {
+    const {sandbox, calls} = makeSwWorld({blockEval: true});
+    const tabId = 501, url = `https://x.com/${TARGET}`;
+    const target = {tabId, documentIds: ["doc-1"]};
+    const r1 = await sandbox.relationFollowReadAuto(tabId, target, [EXPECTED, null, null, true], url);
+    ck("AF1 首读后 observed", r1.result && r1.result.status === "observed", r1.result && r1.result.status);
+    ck("AF1 channel scripting_func",
+      r1.entry && r1.entry.result && r1.entry.result.account_controls
+        && r1.entry.result.account_controls.identity_channel === "scripting_func",
+      r1.entry && r1.entry.result && r1.entry.result.account_controls
+        && r1.entry.result.account_controls.identity_channel);
+    ck("AF1 首轮 3 跳（读+取证+重读）", calls.length === 3, calls.length);
+    calls.length = 0;
+    const r2 = await sandbox.relationFollowReadAuto(tabId, target, [EXPECTED, null, null, true], url);
+    ck("AF2 缓存后 observed", r2.result && r2.result.status === "observed", r2.result && r2.result.status);
+    ck("AF2 缓存后 1 跳", calls.length === 1, calls.length);
+  }
+  // AF3 eval 活：eval 通道直接过，不取证不重读（1 跳）
+  {
+    const {sandbox, calls} = makeSwWorld({blockEval: false});
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, documentIds: ["doc-1"]},
+      [EXPECTED, null, null, true], `https://x.com/${TARGET}`);
+    ck("AF3 eval活 observed", r.result && r.result.status === "observed", r.result && r.result.status);
+    ck("AF3 channel eval",
+      r.entry && r.entry.result && r.entry.result.account_controls
+        && r.entry.result.account_controls.identity_channel === "eval",
+      r.entry && r.entry.result && r.entry.result.account_controls
+        && r.entry.result.account_controls.identity_channel);
+    ck("AF3 1 跳零取证", calls.length === 1, calls.length);
+  }
+  // AF4 非身份失败不取证（wrong_page → 1 跳）
+  {
+    const {sandbox, calls} = makeSwWorld({blockEval: true});
+    const badExpected = Object.assign({}, EXPECTED, {target: "otherhandle"});
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, frameIds: [0]},
+      [badExpected, null, null, true], `https://x.com/${TARGET}`);
+    ck("AF4 wrong_page 不取证", r.result && r.result.status === "wrong_page" && calls.length === 1,
+      (r.result && r.result.status) + "/" + calls.length);
+  }
+  // AF5 frameIds 首读（无 docId 钉住）→ unconfirmed → 取证钉 documentId → observed
+  {
+    const {sandbox, calls} = makeSwWorld({blockEval: true});
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, frameIds: [0]},
+      [EXPECTED, null, null, true], `https://x.com/${TARGET}`);
+    ck("AF5 frameIds 首读 observed", r.result && r.result.status === "observed", r.result && r.result.status);
+    ck("AF5 3 跳", calls.length === 3, calls.length);
+    ck("AF5 documentId doc-1", r.entry && r.entry.documentId === "doc-1", r.entry && r.entry.documentId);
+  }
+  // AF6 eval 死 + proof wrong → wrong_account（func 通道矛盾判定不放宽）
+  {
+    const html = `${NAV_WRONG}${VIEWER_WRONG}${profileMain(`<div>${IDLINE}${COUNTS}<div class="actions"><button>Follow</button></div></div>`)}`;
+    const {sandbox, calls} = makeSwWorld({blockEval: true, html});
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, documentIds: ["doc-1"]},
+      [EXPECTED, null, null, true], `https://x.com/${TARGET}`);
+    ck("AF6 wrong_account", r.result && r.result.status === "wrong_account", r.result && r.result.status);
+    ck("AF6 3 跳", calls.length === 3, calls.length);
+  }
+  // AF7 profile_unconfirmed 不浪费 func 往返（proof 已供证时 func 重取同 DOM 同判）
+  {
+    const html = page("", head(`<div class="actions"><button>Follow</button></div>`) + SHEET_EN);
+    const {sandbox, calls} = makeSwWorld({blockEval: false, html});
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, documentIds: ["doc-1"]},
+      [EXPECTED, null, null, true], `https://x.com/${TARGET}`);
+    ck("AF7 弹层在场 profile_unconfirmed", r.result && r.result.status === "profile_unconfirmed",
+      r.result && r.result.status);
+    ck("AF7 1 跳不取证", calls.length === 1, calls.length);
+  }
+
+  console.log(`relationship-anchor-check: ${pass} passed, ${failn} failed`);
+  process.exit(failn ? 1 : 0);
+})().catch(e => { console.error("harness crashed:", e); process.exit(1); });
