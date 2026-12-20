@@ -287,7 +287,18 @@ function recordHomeOpening(job,stage,tab,document="none",documentId){
   const before=trace.at(-1);
   if(before&&!["hydration_refresh","hydration_retries_exhausted"].includes(event.stage)&&
      ["stage","route","pending","document","status","restarts"].every(key=>before[key]===event[key]))return;
-  if(trace.length===16)trace.splice(8,1);
+  if(trace.length===48){
+    // 滑动窗逐出规则（12-21 forensics 修复，CTO 批准）：上限 16→48；
+    // hydration_refresh/hydration_retries_exhausted 两类稀疏关键事件永久
+    // 豁免逐出——refresh 恰好落在滑动窗中段会被 splice 吃掉，死亡取证
+    // 永远看不到重试轨迹（batch3-5 实证：complete 后 30s 宽限即死、
+    // opening 里零 refresh，无法分辨是重试未发生还是被逐出）。
+    let evict=-1;
+    for(let i=8;i<trace.length;i++){
+      if(!["hydration_refresh","hydration_retries_exhausted"].includes(trace[i].stage)){evict=i;break;}
+    }
+    trace.splice(evict>=0?evict:8,1);
+  }
   trace.push(event);
 }
 
