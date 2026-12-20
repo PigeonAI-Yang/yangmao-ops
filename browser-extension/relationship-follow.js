@@ -728,13 +728,19 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     const link=e.closest('a[href]');
     if(link){try{const u=new URL(link.href);
       if(u.origin===location.origin&&selfLinkRe.test(u.pathname.toLowerCase().replace(/\/+$/,"")||"/"))return null;}catch{}}
+    let bareHit=null;
     for(const n of ownText(e)){
       const t=n.trim().replace(/\s+/g," ");if(!t)continue;
       let m=FOLLOWING_LABEL.exec(t);
-      if(m)return{el:e,state:"following",named:!m[1]||m[1].toLowerCase()===expected.target,label:t.slice(0,60)};
+      if(m){const named=!m[1]||m[1].toLowerCase()===expected.target;
+        if(m[1])return{el:e,state:"following",named,label:t.slice(0,60)};
+        if(!bareHit)bareHit={el:e,state:"following",named,label:t.slice(0,60),bare:true};}
       m=FOLLOW_LABEL.exec(t);
-      if(m)return{el:e,state:"not_following",named:!m[1]||m[1].toLowerCase()===expected.target,label:t.slice(0,60)};
+      if(m){const named=!m[1]||m[1].toLowerCase()===expected.target;
+        if(m[1])return{el:e,state:"not_following",named,label:t.slice(0,60)};
+        if(!bareHit)bareHit={el:e,state:"not_following",named,label:t.slice(0,60),bare:true};}
     }
+    if(bareHit)return bareHit;
     return null;
   };
   function dedupeActionTwins(nodes){
@@ -754,7 +760,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   }
   const actionNodes=dedupeActionTwins(all(pageScope,actionSel).map(classify)
     .filter(c=>c&&c.named&&!c.el.closest(dialogSel)));
-  probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label);
+  probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label+(c.bare?":bare":""));
   if(actionNodes.length!==1){
     probe.action_probe=[...headerBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
       tag:(el.tagName||"").toLowerCase(),
