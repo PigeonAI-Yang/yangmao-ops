@@ -737,7 +737,23 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     }
     return null;
   };
-  const actionNodes=all(headerBox,actionSel).map(classify).filter(c=>c&&c.named);
+  function dedupeActionTwins(nodes){
+    const kept=[];
+    const slots=new Map();
+    const normalizedLabel=node=>String(node?.label||"").trim().replace(/\s+/g," ").toLowerCase();
+    const strongVisible=node=>Boolean(node?.el&&visible(node.el)&&node.el.getClientRects().length>0);
+    const visiblePass=node=>Boolean(node?.el&&visible(node.el));
+    for(const node of nodes){
+      const key=node.state+":"+normalizedLabel(node);
+      const at=slots.get(key);
+      if(at===undefined){slots.set(key,kept.length);kept.push(node);continue;}
+      const prior=kept[at];
+      if((!strongVisible(prior)&&strongVisible(node))||(!visiblePass(prior)&&visiblePass(node)))kept[at]=node;
+    }
+    return kept;
+  }
+  const actionNodes=dedupeActionTwins(all(pageScope,actionSel).map(classify)
+    .filter(c=>c&&c.named&&!c.el.closest(dialogSel)));
   probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label);
   if(actionNodes.length!==1){
     probe.action_probe=[...headerBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({

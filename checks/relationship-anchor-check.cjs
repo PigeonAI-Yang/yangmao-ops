@@ -209,7 +209,7 @@ function page(chrome, mainExtra = "") {
 // ============ H3. follow_button_scan：头区外的 Follow 控件也入证 ============
 {
   const dom = makeDom(page("", profileMain(`<div>${IDLINE}${COUNTS}</div>`,
-    `<button aria-label="Follow @${TARGET}">Follow</button>`)));
+    `<button aria-label="Follow @otheruser">Follow @otheruser</button>`)));
   const r = runRead(dom);
   const scan = r.account_controls && r.account_controls.follow_button_scan;
   ck("H3 follow_button_scan failure status", r.status === "uid_unconfirmed", r.status);
@@ -217,6 +217,61 @@ function page(chrome, mainExtra = "") {
   ck("H3 follow_button_scan captures outside button", Array.isArray(scan) &&
     scan.some(d => d.aria.includes("Follow") && d.in_headerbox === false && d.path_depth === -1),
     JSON.stringify(scan));
+}
+
+// ============ H4. pageScope action：头区外真按钮也可观察 ============
+{
+  const html = `${NAV}${VIEWER}${profileMain(`<div>${IDLINE}${COUNTS}</div>`,
+    `<button aria-label="Follow @${TARGET}">Follow</button>`)}`;
+  const r = runRead(makeDom(html));
+  ck("H4 outside action observed", r.status === "observed", r.status);
+  ck("H4 outside not_following", r.viewer_relationship === "not_following", r.viewer_relationship);
+}
+
+// ============ H5. 响应式同 aria 双份折叠为一个逻辑动作 ============
+{
+  const dom = makeDom(page("", head(`<div class="actions">
+    <button aria-label="Following">Following</button>
+    <button aria-label="Following"></button>
+  </div>`)));
+  const r = runRead(dom);
+  ck("H5 responsive twin observed", r.status === "observed", r.status);
+  ck("H5 twin following", r.viewer_relationship === "following", r.viewer_relationship);
+  ck("H5 twin action candidate folded", (r.account_controls || {}).action_candidates.length === 1,
+    JSON.stringify((r.account_controls || {}).action_candidates));
+}
+
+// ============ H6. 推荐位错号 Follow @other 不入选 ============
+{
+  const html = `${NAV}${VIEWER}${profileMain(`<div>${IDLINE}${COUNTS}
+    <div class="actions"><button>Follow</button></div></div>`,
+    `<section aria-label="Recommended"><button>Follow @otheruser</button></section>`)}`;
+  const r = runRead(makeDom(html));
+  ck("H6 recommendation wrong handle ignored", r.status === "observed", r.status);
+  ck("H6 real header action retained", r.viewer_relationship === "not_following", r.viewer_relationship);
+}
+
+// ============ H7. 推文卡同 handle + 真按钮并存 → 安全闸继续拒绝 ============
+{
+  const html = `${NAV}${VIEWER}${profileMain(`<div>${IDLINE}${COUNTS}
+    <div class="actions"><button id="real-follow">Follow</button></div></div>`,
+    `<article><button>Follow @${TARGET}</button></article>`)}`;
+  const dom = makeDom(html);
+  let clicked = false;
+  dom.window.document.getElementById("real-follow").addEventListener("click", () => { clicked = true; });
+  const r = runRead(dom, EXPECTED, {issued_at: PAST, evidence_valid_until: FUTURE});
+  ck("H7 feed twin remains uid_unconfirmed", r.status === "uid_unconfirmed", r.status);
+  ck("H7 feed twin does not click", clicked === false, clicked);
+  ck("H7 feed twin candidates remain two", (r.account_controls || {}).action_candidates.length === 2,
+    JSON.stringify((r.account_controls || {}).action_candidates));
+}
+
+// ============ H8. headerBox 内旧形态 Follow 回归 ============
+{
+  const dom = makeDom(page("", head(`<div class="actions"><button>Follow</button></div>`)));
+  const r = runRead(dom);
+  ck("H8 header action observed", r.status === "observed", r.status);
+  ck("H8 header action not_following", r.viewer_relationship === "not_following", r.viewer_relationship);
 }
 
 // ============ I. 缺 counts 双链 → 头区块不可唯一解析 ============
