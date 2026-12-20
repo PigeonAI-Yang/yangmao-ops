@@ -40,12 +40,24 @@
 
   async function workWindow() {
     const windows=await chrome.windows.getAll({populate:true,windowTypes:["normal"]});
+    // reader-blank is a disposable tab, not a property of the whole Chrome
+    // window.  A workbench window may legitimately contain it alongside the
+    // page being collected.  Rejecting the whole window made the screenshot
+    // lane die as soon as that tab was left behind.
     const usable=windows.filter(w=>!w.incognito && Number.isSafeInteger(w.id) &&
-      w.tabs?.length && !w.tabs.some(t=>[t.url,t.pendingUrl].some(url=>url?.includes("/reader-blank#ym-"))));
+      w.tabs?.some(t=>![t.url,t.pendingUrl].some(url=>url?.includes("/reader-blank#ym-"))));
     const workbench=usable.find(w=>w.tabs.some(t=>t.url?.startsWith("http://127.0.0.1:8774/")));
     const selected=workbench || usable.find(w=>w.focused) || usable[0];
-    if(!selected)throw Error("managed_window_unavailable");
-    return selected;
+    if(selected)return selected;
+    // Recover inside the already-running, paired Chrome instance.  This does
+    // not launch another browser process; it only restores a normal window
+    // when Chrome currently has no usable one (for example after a window was
+    // closed by the watchdog or an OS restore).
+    try {
+      const restored=await chrome.windows.create({focused:true,type:"normal",url:"http://127.0.0.1:8774/browser-extension"});
+      if(restored && Number.isSafeInteger(restored.id))return restored;
+    } catch {}
+    throw Error("managed_window_unavailable");
   }
   globalThis.YangmaoDesktopIdentity = { create, shared: sharedIdentity, caller, workWindow };
 })();

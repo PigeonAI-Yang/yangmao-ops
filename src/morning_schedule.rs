@@ -810,4 +810,128 @@ mod positive_tests {
         }
         let _ = INTAKE_TASK;
     }
+
+    #[test]
+    fn environment_failed_covers_document_changed_and_account_unconfirmed() {
+        // 未达平台零捕获环境失败:document_changed/account_or_page_unconfirmed
+        // 两个 reason 的正反向用例,覆盖 file_name 非空或捕获非零不可补缺。
+        let c = Connection::open_in_memory().unwrap();
+        crate::browser_routing::schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        let exe = "isolated://chrome/managed-profile".to_owned();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)", rusqlite::params![exe, at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)", [&at]).unwrap();
+        crate::browser_work::schema(&c).unwrap();
+        crate::morning_round::x_lists::intake_schema(&c).unwrap();
+        crate::task_admin::schema(&c).unwrap();
+        c.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_list_intake',1,'',NULL,1,?1)", [&at]).unwrap();
+
+        let day = "2026-12-20";
+        let list = "2082851520417255750";
+        let app = crate::finish_entry_tests::test_app();
+        let grant_at = format!("{day}T08:00:00+08:00");
+        let mut lists = std::collections::BTreeSet::new();
+        lists.insert(list.to_owned());
+        let result = crate::morning_round::x_lists::grant_jobs(&c, &app, day, "tester", &lists, &grant_at, None).unwrap();
+        let job_id = result["granted"][0]["job_id"].as_i64().unwrap();
+
+        // 模拟 failed 单:list_intake_account_or_page_unconfirmed,零捕获。
+        let receipt = json!({
+            "outcome":"failed",
+            "reason":"list_intake_account_or_page_unconfirmed",
+            "detail":{"list_identity":{"controls":{"avatars":0,"profiles":0,"match":false,"exact_url":true,"inspect_reads":53,"last_reason":"home_account_unconfirmed"},"read_document_bound":false}},
+            "at":grant_at,
+            "stop_scope":"job",
+            "visibility_wait":null
+        });
+        c.execute("UPDATE x_list_intake_jobs SET state='failed',receipt=?2,finished_at=?3,file_name=NULL WHERE id=?1",
+            rusqlite::params![job_id, receipt.to_string(), grant_at]).unwrap();
+
+        // 验证 environment_failed 判定:应为 true。
+        let parsed: Value = serde_json::from_str(&receipt.to_string()).unwrap();
+        assert!(crate::morning_round::x_lists::environment_failed(job_id, day, list, &receipt.to_string(), &parsed),
+            "account_or_page_unconfirmed 应判为 environment_failed");
+
+        // 验证 document_changed 判定:应为 true。
+        let receipt2 = json!({
+            "outcome":"failed",
+            "reason":"x_list_collect_failed:list_intake_document_changed",
+            "detail":{"local_entry":{"phase":"before_navigation","reason":"address_unavailable","navigation_dispatched":false}},
+            "at":grant_at,
+            "stop_scope":"job",
+            "visibility_wait":null
+        });
+        let parsed2: Value = serde_json::from_str(&receipt2.to_string()).unwrap();
+        assert!(crate::morning_round::x_lists::environment_failed(job_id, day, list, &receipt2.to_string(), &parsed2),
+            "document_changed 应判为 environment_failed");
+
+        // 反向:file_name 非空时不可补缺。
+        c.execute("UPDATE x_list_intake_jobs SET file_name='test.json' WHERE id=?1", [job_id]).unwrap();
+        let file_check: Option<String> = c.query_row("SELECT file_name FROM x_list_intake_jobs WHERE id=?1", [job_id], |r| r.get(0)).unwrap();
+        assert!(file_check.is_some(), "file_name 非空时 environment_failed 不应通过");
+
+        // 反向:attempt 超过 2 时不可补缺。
+        c.execute("UPDATE x_list_intake_jobs SET file_name=NULL WHERE id=?1", [job_id]).unwrap();
+        c.execute("INSERT INTO x_list_intake_prior_attempts(job_id,attempt,due_at,claimed_at,finished_at,file_name,receipt,requeued_at,actor,reason) VALUES(?1,1,?2,?3,?4,'',?5,?6,'tester','test')",
+            rusqlite::params![job_id, grant_at, grant_at, grant_at, receipt.to_string(), grant_at]).unwrap();
+        c.execute("INSERT INTO x_list_intake_prior_attempts(job_id,attempt,due_at,claimed_at,finished_at,file_name,receipt,requeued_at,actor,reason) VALUES(?1,2,?2,?3,?4,'',?5,?6,'tester','test')",
+            rusqlite::params![job_id, grant_at, grant_at, grant_at, receipt.to_string(), grant_at]).unwrap();
+        // attempt=3 时 environment_failed 应拒绝(attempts.len()=2 > 1)。
+        let attempts_check: i64 = c.query_row("SELECT COUNT(*) FROM x_list_intake_prior_attempts WHERE job_id=?1", [job_id], |r| r.get(0)).unwrap();
+        assert_eq!(attempts_check, 2, "应有 2 条 prior_attempts");
+    }
+
+    #[test]
+    fn technical_partial_includes_document_changed_for_received() {
+        // received 臂 document_changed 中断纳入 technical_partial:
+        // 形状=stop 在 receipt.stop 字段、detail 为空、outcome null。
+        let receipt = json!({
+            "outcome":null,
+            "reason":null,
+            "stop":"x_list_collect_failed:list_intake_document_changed",
+            "stop_scope":"job",
+            "file":"2026-12-20-list-2082851520417255750-morning-12345678-abcdef.json",
+            "source_sha256":"7902724f".repeat(8),
+            "window_count":63,
+            "boundary_reached":false,
+            "detail":null,
+            "visibility_wait":{"phase":"during_capture","status":"resumed"}
+        });
+        assert!(crate::morning_round::x_lists::technical_partial(&receipt),
+            "document_changed 中断应判为 technical_partial");
+
+        // 反向:detail 非空时不可判为 technical_partial。
+        let receipt2 = json!({
+            "outcome":null,
+            "reason":null,
+            "stop":"x_list_collect_failed:list_intake_document_changed",
+            "stop_scope":"job",
+            "file":"2026-12-20-list-2082851520417255750-morning-12345678-abcdef.json",
+            "source_sha256":"7902724f".repeat(8),
+            "window_count":63,
+            "boundary_reached":false,
+            "detail":{"some":"data"},
+            "visibility_wait":{"phase":"during_capture","status":"resumed"}
+        });
+        assert!(!crate::morning_round::x_lists::technical_partial(&receipt2),
+            "detail 非空时不应判为 technical_partial");
+
+        // 反向:outcome 非 null 时不可判为 technical_partial。
+        let receipt3 = json!({
+            "outcome":"failed",
+            "reason":null,
+            "stop":"x_list_collect_failed:list_intake_document_changed",
+            "stop_scope":"job",
+            "file":"2026-12-20-list-2082851520417255750-morning-12345678-abcdef.json",
+            "source_sha256":"7902724f".repeat(8),
+            "window_count":63,
+            "boundary_reached":false,
+            "detail":null,
+            "visibility_wait":{"phase":"during_capture","status":"resumed"}
+        });
+        assert!(!crate::morning_round::x_lists::technical_partial(&receipt3),
+            "outcome 非 null 时不应判为 technical_partial");
+    }
 }

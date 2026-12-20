@@ -87,6 +87,14 @@
     }
     let busy = false;
     let sourcePage = null;
+    // hydration 激活纪律(intake 车道,2026-12-20 站长批准):
+    // 导航前激活 lane 窗口标签,22s 探测循环纳入失焦重激活守护,
+    // 结案归还前台。常量集中于此,每个带注释说明依据。
+    // INTAKE_FOCUS_REACTIVATE_MAX: 探测循环中失焦重激活上限。
+    //   依据: 与 publish 车道 FOCUS_REACTIVATE_MAX=3 同量级,
+    //   intake 窗口是独立 lane 窗,激活不抢工作台前台,可稍宽松。
+    const INTAKE_FOCUS_REACTIVATE_MAX=3;
+    const INTAKE_FOCUS_REACTIVATE_DELAYS_MS=[300,1000,2000];
     const pollDiag={calls:0,skipped:{},last:null,held:0,next_id:null,claim_id:null,error:null};
     const iso=()=>new Date().toISOString();
     const note=(result,extra)=>{pollDiag.last={at:iso(),result,...(extra||{})};};
@@ -116,6 +124,9 @@
       const deadline = Date.parse(job.deadline);
       let tabId = null;
       let windowId = null;
+      // hydration 激活纪律:导航前记录当时前台窗口,结案归还。
+      // intake 窗口是独立 lane 窗,激活不抢工作台前台,但仍需归还。
+      let foregroundWindowId = null;
       let documentId = null;
       let localDocumentId = null;
       let targetDocumentId = null;
@@ -267,13 +278,49 @@
           if(!await tabLedger.issueList(id,owner.expectedKey))throw new Error("list_intake_navigation_unrecorded");
           sourcePage={tab:id,window:win.id,url};
           navigationDispatched=true;
+          // hydration 激活纪律(intake):第二重 awaitVisible 通过后、
+          // 导航前激活 lane 窗口标签。窗口是独立 lane 窗(focused:false
+          // 创建),不激活则 renderer 可能冻结,导航永不 commit。
+          // 记录当时前台窗口,结案归还;激活窗口本身(focused:true)
+          // 才能让 renderer 真正解冻——tab.active 只管窗口内切换。
+          try{
+            const [fgWin]=await chrome.windows.getAll({windowTypes:["normal"],focused:true}).catch(()=>[]);
+            if(fgWin&&fgWin.id!==win.id)foregroundWindowId=fgWin.id;
+          }catch{}
+          try{
+            await chrome.windows.update(win.id,{focused:true}).catch(()=>{});
+            await chrome.tabs.update(id,{active:true}).catch(()=>{});
+          }catch{}
           await chrome.tabs.update(id, {url});
           const until = Math.min(deadline, Date.now() + 22000);
           identity={samples:0,inspect_reads:0,last_reason:null};
+          // hydration 激活纪律:22s 探测循环纳入失焦重激活守护。
+          // avatars/profiles 持续为零且 tab 失焦时有界重激活,
+          // 判死必须是「激活后重探测仍零渲染」的结论。
+          let focusRecoveries=0;
           while (Date.now() < until) {
             guardStop();
             const current = await chrome.tabs.get(id);
             if (current.incognito || current.windowId !== win.id) throw new Error("list_intake_tab_changed");
+            // 失焦守护:窗口被其他窗口遮挡或失焦时,renderer 可能冻结。
+            // 有界重激活(约 INTAKE_FOCUS_REACTIVATE_MAX 次),超限后不再抢。
+            if(focusRecoveries<INTAKE_FOCUS_REACTIVATE_MAX){
+              try{
+                const winState=await chrome.windows.get(win.id).catch(()=>null);
+                const tabActive=current.active===true;
+                const winFocused=winState&&winState.focused===true;
+                if(!tabActive||!winFocused){
+                  // 仅在探测持续零渲染时才重激活,避免健康路径抢焦点。
+                  const zeroRender=identity.inspect_reads>0&&
+                    identity.last_reason==="home_account_unconfirmed";
+                  if(zeroRender){
+                    focusRecoveries++;
+                    await chrome.windows.update(win.id,{focused:true}).catch(()=>{});
+                    await chrome.tabs.update(id,{active:true}).catch(()=>{});
+                  }
+                }
+              }catch{}
+            }
             Object.assign(identity,{samples:identity.samples+1,tab_status:current.status||null,
               exact_url:current.url===url,pending:!!current.pendingUrl});
             if ((!current.pendingUrl || current.pendingUrl === current.url) &&
@@ -357,6 +404,17 @@
         receiptFailure=error;
       } finally {
         if (tabId!==null) stops.delete(tabId);
+        // hydration 激活纪律:结案归还前台窗口(所有路径:成功/判死/异常)。
+        // 仅在我们激活过窗口时才归还;用户自己切走的不抢回。
+        if(foregroundWindowId!=null){
+          try{
+            const fg=await chrome.windows.get(foregroundWindowId).catch(()=>null);
+            if(fg&&fg.focused!==true){
+              await chrome.windows.update(foregroundWindowId,{focused:true}).catch(()=>{});
+            }
+          }catch{}
+          foregroundWindowId=null;
+        }
         if(reserved&&!ledgerAcquired)await tabLedger.listOpeningFailed(waitingPage).catch(()=>{});
         if(ledgerAcquired){
           await tabLedger.release(tabId);
