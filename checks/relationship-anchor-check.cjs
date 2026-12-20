@@ -206,6 +206,19 @@ function page(chrome, mainExtra = "") {
   ck("H2 action_probe captures hidden", Array.isArray(probe) && probe.some(d => d.visible_pass === false));
 }
 
+// ============ H3. follow_button_scan：头区外的 Follow 控件也入证 ============
+{
+  const dom = makeDom(page("", profileMain(`<div>${IDLINE}${COUNTS}</div>`,
+    `<button aria-label="Follow @${TARGET}">Follow</button>`)));
+  const r = runRead(dom);
+  const scan = r.account_controls && r.account_controls.follow_button_scan;
+  ck("H3 follow_button_scan failure status", r.status === "uid_unconfirmed", r.status);
+  ck("H3 follow_button_scan array", Array.isArray(scan));
+  ck("H3 follow_button_scan captures outside button", Array.isArray(scan) &&
+    scan.some(d => d.aria.includes("Follow") && d.in_headerbox === false && d.path_depth === -1),
+    JSON.stringify(scan));
+}
+
 // ============ I. 缺 counts 双链 → 头区块不可唯一解析 ============
 {
   const dom = makeDom(page("", profileMain(`<div>${IDLINE}<div class="actions"><button>Follow</button></div></div>`)));
