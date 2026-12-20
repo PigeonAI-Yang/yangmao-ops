@@ -701,8 +701,24 @@ async function growthProbe(job,read,args,sortStep) {
     const target=sortStep||args.threadAnchor||job.readerWindow&&bound?
       {tabId:tab.id,documentIds:[bound]}:{tabId:tab.id,frameIds:[0]};
     const accepted=args.mode==="thread"&&job.replyScan?.rebase?{...args,threadAnchor:undefined}:args;
+    // 12-21 CSP 修复：页内 eval 构建 identityFn 在 x.com 恒被拒（unsafe-eval
+    // 禁），身份闸退化为 legacy testid 组——testid 灭绝后恒 unconfirmed，
+    // 主扫描落 account_unconfirmed→settling 重试→hydration_retries_exhausted
+    // （batch1-11 全死同型）。改与 deathEvidence/relfix-r87 同手法：SW 侧
+    // func 直引 YangmaoIdentityProof.inPage 取 proof 对象（documentIds 钉
+    // bound 与主调用同 document，frameIds[0] 兜底），作第3参传入页内——
+    // chromeGrowthVisible 内 proof 优先、null 回落 eval。取不到传 null，
+    // 行为同现状绝不凭空放行。
+    let identityProof=null;
+    const proofFn=globalThis.YangmaoIdentityProof?.inPage;
+    if(typeof proofFn==="function"&&typeof accepted.account==="string"&&accepted.account){
+      const [p]=await chrome.scripting.executeScript({target,
+        func:proofFn,args:[accepted.account,tab.url||null]}).catch(()=>[]);
+      if(p?.result&&typeof p.result==="object"&&typeof p.result.verdict==="string")
+        identityProof=p.result;
+    }
     const [entry]=await chrome.scripting.executeScript({target,injectImmediately:threadRead||homeRead||rechecking,
-      func:chromeGrowthVisible,args:[{...accepted,sortStep},globalThis.YangmaoIdentityProof?.source]});
+      func:chromeGrowthVisible,args:[{...accepted,sortStep},globalThis.YangmaoIdentityProof?.source,identityProof]});
     if(entry?.frameId!==0||typeof entry.result!=="string")return {status:"page_unconfirmed"};
     const result=JSON.parse(entry.result);
     if(threadRead&&result.sortDiagnostic){

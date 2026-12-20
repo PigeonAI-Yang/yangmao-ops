@@ -40,9 +40,9 @@ function makeDom(html, url) {
   };
   return dom;
 }
-async function runVisible(dom, expected, identitySrc) {
+async function runVisible(dom, expected, identitySrc, proof) {
   const fn = dom.window.eval("(" + GV_SRC + ")");
-  const raw = await fn(expected, identitySrc === undefined ? MOD.source : identitySrc);
+  const raw = await fn(expected, identitySrc === undefined ? MOD.source : identitySrc, proof);
   return JSON.parse(raw);
 }
 
@@ -229,6 +229,36 @@ const THREAD_NEW = `${NAV}${CHIP}<main role="main">
     ck("death.identity.hits", proof.hits >= 2 && proof.contradictions === 0, {hits:proof.hits,contra:proof.contradictions});
   }
   ck("wire.probe_identity_src", GC_SRC.includes("globalThis.YangmaoIdentityProof?.source"), "");
+  // —— ⑦ SW 直引 proof 通道（12-21 CSP 修复回归门）——
+  {
+    // proof 对象由 SW func 直引产出（与页内 eval 同函数同参），优先于
+    // identitySrc——传入 confirmed proof 时 eval 结果被旁路。
+    const dom = makeDom(HOME_NEW, "https://x.com/home");
+    const swProof = dom.window.eval("(" + MOD.source + ")")("@ymtuanlive", "https://x.com/home");
+    ck("proof.src.confirmed", swProof.verdict === "confirmed" && swProof.hits >= 2, swProof);
+    const r1 = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"}, MOD.source, swProof);
+    ck("proof.passed_priority", r1.status === "home", r1);
+    // 传 null 回落 eval：identitySrc 有效时行为同现状（既有用例全走此径）。
+    const dom2 = makeDom(HOME_NEW, "https://x.com/home");
+    const r2 = await runVisible(dom2, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"}, MOD.source, null);
+    ck("proof.null_fallback_eval", r2.status === "home", r2);
+    // eval 死（CSP 形态：identitySrc 是死字符串）但 proof 在 → home 可达。
+    const dom3 = makeDom(HOME_NEW, "https://x.com/home");
+    const r3 = await runVisible(dom3, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"}, "deadbeef", swProof);
+    ck("proof.eval_dead_still_home", r3.status === "home", r3);
+    // eval 死且 proof 缺 → 双通道皆灭 → account_unconfirmed（存疑不判死）。
+    const dom4 = makeDom(HOME_NEW, "https://x.com/home");
+    const r4 = await runVisible(dom4, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"}, "deadbeef", null);
+    ck("proof.both_dead_unconfirmed", r4.status === "account_unconfirmed", r4);
+    // verdict=wrong → account_mismatch 优先（与 eval 路径同判定矩阵）。
+    const wrongProof = {...swProof, verdict:"wrong", contradictions:1};
+    const dom5 = makeDom(HOME_NEW, "https://x.com/home");
+    const r5 = await runVisible(dom5, {origin:"https://x.com",account:"@ymtuanlive",mode:"home",path:"/home"}, "deadbeef", wrongProof);
+    ck("proof.wrong_mismatch", r5.status === "account_mismatch", r5);
+  }
+  ck("wire.probe_identity_inpage", GC_SRC.includes("YangmaoIdentityProof?.inPage") &&
+    GC_SRC.includes("identityProof") && GC_SRC.includes("func:proofFn"), "");
+  ck("wire.probe_passes_proof", GC_SRC.includes("YangmaoIdentityProof?.source,identityProof"), "");
   ck("wire.death_census", GC_SRC.includes("census:deathCensus"), "");
   ck("wire.death_evidence_fn", GC_SRC.includes("growthHomeDeathEvidence"));
   ck("wire.death_forensics", GC_SRC.includes("YangmaoIdentityProof?.domForensics") &&
