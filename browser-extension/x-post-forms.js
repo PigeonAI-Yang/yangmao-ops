@@ -18,31 +18,46 @@
     const visible=node=>node instanceof Element&&node.getClientRects().length>0&&
       !node.closest('[hidden],[inert],[aria-hidden="true"]')&&getComputedStyle(node).visibility==="visible";
     const all=(root,sel)=>[...(root?.querySelectorAll(sel)||[])].filter(visible);
+    // 12-20 testid 灭绝重建：legacy testid 全部保留为并联辅助证据，
+    // 单锚失效降级不判死。编辑器锚=contenteditable+role=textbox+aria-label
+    // 中英并联；关联区=引用卡/回复上下文（role=link 需含 /status/ 链接或
+    // time[datetime] 才算）；主栏=primaryColumn legacy 或 main/[role=main]
+    // exactly-1；卡片=article。
     const related='[data-testid="replyingTo"],[data-testid="replyContext"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
-    const textArea='[data-testid="tweetTextarea_0"][role="textbox"][contenteditable="true"]';
+    const isQuoteBox=node=>node instanceof Element&&
+      (node.matches('[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')&&
+       (node.querySelector('a[href*="/status/"]')||node.querySelector('time[datetime]')||
+        node.querySelector('[data-testid="tweetText"],[data-testid="tweetPhoto"]')));
+    const textArea='[data-testid="tweetTextarea_0"][role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="true"],[contenteditable="true"],[role="dialog"] textarea';
+    const cardSel='article[data-testid="tweet"],article';
     if(scene==="compose") {
       const boxes=all(document,textArea);
-      const frame=boxes.length===1?boxes[0].closest('[role="dialog"],[data-testid="sheetDialog"]'):null;
-      if(!visible(frame)||all(frame,related+',article[data-testid="tweet"],[data-testid="card.wrapper"]').length)return false;
+      const frame=boxes.length===1?boxes[0].closest('[role="dialog"],[data-testid="sheetDialog"],[role="alertdialog"]'):null;
+      const relatedNodes=all(frame,related+',article[data-testid="tweet"],article,[data-testid="card.wrapper"],[role="link"]').filter(isQuoteBox);
+      if(!visible(frame)||relatedNodes.length)return false;
       // A native Reply/Quote composer is not a safe fallback for a new post.
-      return !all(frame,'[data-testid="tweetButton"],[data-testid="tweetButtonInline"]').some(node=>
-        /^(?:Reply|Quote|回复|回覆|引用)$/i.test((node.innerText||node.getAttribute("aria-label")||"").trim()));
+      const submitRe=/^(?:Reply|Quote|回复|回覆|引用)$/i;
+      return !all(frame,'[data-testid="tweetButton"],[data-testid="tweetButtonInline"],button,[role="button"]').some(node=>
+        submitRe.test((node.innerText||node.getAttribute("aria-label")||"").trim()));
     }
-    const columns=all(document,'[data-testid="primaryColumn"]');
+    const legacyCols=all(document,'[data-testid="primaryColumn"]');
+    const columns=legacyCols.length?legacyCols:all(document,'main,[role="main"]');
     if(columns.length!==1)return false;
-    const articles=all(columns[0],'article[data-testid="tweet"]').filter(row=>!row.parentElement?.closest('article[data-testid="tweet"]'));
+    const articles=all(columns[0],cardSel).filter(row=>!row.parentElement?.closest(cardSel));
     const matched=articles.filter(row=>all(row,"time[datetime]").some(clock=>
-      clock.closest('article[data-testid="tweet"]')===row&&clock.closest("a[href]")?.href===url));
+      clock.closest(cardSel)===row&&clock.closest("a[href]")?.href===url));
     if(matched.length!==1||articles[0]!==matched[0])return false;
     const root=matched[0];
-    if(all(root,related+',article[data-testid="tweet"]').length)return false;
+    const relatedInRoot=all(root,related+',article[data-testid="tweet"],article,[role="link"]').filter(isQuoteBox);
+    if(relatedInRoot.length)return false;
     // A quoted post has its own status link in the quote card, outside this
     // post's normal body text and timestamp. If ambiguous, do not settle a root.
     const links=all(root,"a[href]").filter(a=>a.href!==url&&
       /^https:\/\/x\.com\/[a-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}(?:[/?#]|$)/i.test(a.href)&&
-      !a.closest('[data-testid="tweetText"],[data-testid="tweetPhoto"]'));
+      !a.closest('[data-testid="tweetText"],[data-testid="tweetPhoto"],[role="link"]')&&
+      !relatedInRoot.some(q=>q.contains(a)));
     if(links.length)return false;
-    return !all(root,'[dir="auto"],[aria-label]').some(node=>!node.closest('[data-testid="tweetText"],[data-testid="User-Name"]')&&
+    return !all(root,'[dir="auto"],[aria-label]').some(node=>!node.closest('[data-testid="tweetText"],[data-testid="User-Name"],[data-testid="UserName"]')&&
       /^(?:Replying to|正在回复|回复给|回覆給)\s+@/i.test((node.getAttribute("aria-label")||node.innerText||"").trim()));
   }
 

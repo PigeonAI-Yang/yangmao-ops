@@ -1,36 +1,112 @@
 // 读页面扫描执行机（站长 12-12 亲裁，item 275）：
 // 个人主页回采 + 发帖核验 + 搜索扫描，与 X 列表扫描同构——打开页面、读内容、
 // 回传服务端。纯读取路径：不点、不写、不发任何东西。
-// 提取选择器与 x-lists.js captureBatchInPage 同族（生产实证件），
-// article[data-testid="tweet"] + a[href*="/status/"] 内 time 的 canonical 链接。
+// 提取选择器与 x-lists.js captureBatchInPage 同族（生产实证件）：
+// 12-20 testid 灭绝重建——article 即推文卡，canonical /status/ 链接枚举 +
+// time[datetime] 优先 + snowflake posted_at 推导，引用卡=div[role="link"]
+// 排除，正文=剥除 header 前缀的最长叶子块，媒体=img[src*="pbs.twimg.com/media/"]。
 (() => {
   // 在页面主世界执行的视口批量提取：每条 article 出 status_id/author/文本/时间。
+  // 函数体必须完全自包含（executeScript func 序列化注入,闭包不可达）。
   function readScanBatchInPage() {
     if (document.visibilityState !== "visible") return {read_scan_visibility_wait: true};
-    const nodes = [...document.querySelectorAll('article[data-testid="tweet"]')];
+    const CARD_SEL = 'article[data-testid="tweet"],article';
+    const QUOTEISH = '[role="link"],[data-testid="quoteTweet"]';
+    const quoteRoots = card => [...card.querySelectorAll(QUOTEISH)]
+      .filter(el => el.querySelector('a[href*="/status/"]') || el.querySelector('time[datetime]') ||
+        el.querySelector('[data-testid="tweetText"],[data-testid="quoteTweet"]'));
+    const inQuote = (card, node, quotes) => {
+      const q = node.closest(QUOTEISH);
+      return Boolean(q && card.contains(q) && quotes.includes(q));
+    };
+    // canonical/own 多级降级（与 x-lists 同族）：link_time → article_time → snowflake。
+    const snowflakePostedAt = sid => {
+      if (!/^\d{15,20}$/.test(String(sid || ""))) return "";
+      try {
+        const ms = Number((BigInt(sid) >> 22n) + 1288834974657n);
+        return Number.isFinite(ms) && ms >= 1288834974657 && ms <= Date.now() + 172800000 ?
+          new Date(ms).toISOString() : "";
+      } catch { return ""; }
+    };
+    // 正文叶子块（与 x-lists stripHeaderPrefix 同族正则,紧凑版）。
+    const TRANSLATE_RE = /(翻译自|译自|显示原文|查看原文|translated from|show original|view original|show translation)/i;
+    const CONTEXT_RE = /(转帖|转发|回复了|回复|推荐|推广|广告|retweet|repost|repl(?:y|ied)|recommend|promot|sponsor)/i;
+    const DATE_LINE_RE = /^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;
+    const HEAD_TAIL_RE = "(?:\\d{1,2}月|\\d{4}年|\\d+[:：]|\\d+\\s*(?:秒|分钟|小时|天|周)|翻译|译自|显示原文|查看原文|translat|show original|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+    const NAME_HANDLE_RE = new RegExp("^\\s*[^@\\n]{1,60}?[ \\t\\n]+@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+" + HEAD_TAIL_RE + ")", "i");
+    const LONE_HANDLE_RE = new RegExp("^\\s*@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+" + HEAD_TAIL_RE + ")", "i");
+    const stripHeaderPrefix = s => {
+      const src = String(s || "");
+      if (!NAME_HANDLE_RE.test(src) && !LONE_HANDLE_RE.test(src)) return src.replace(/\s+/g, " ").trim();
+      let out = src;
+      for (let i = 0; i < 6; i++) {
+        const before = out;
+        out = out.replace(NAME_HANDLE_RE, "").replace(LONE_HANDLE_RE, "").replace(DATE_LINE_RE, "")
+          .replace(/^\s*(?:翻译自[^\n]{0,30}?显示原文|译自[^\n]{0,30}?显示原文|翻译自[^\n]{0,30}|译自[^\n]{0,30}|显示原文|查看原文|translated from[^\n]{0,40}?show original|show original|view original|show translation)(?=[\s\n]|$)/i, "");
+        if (out === before) break;
+      }
+      return out.replace(/\s+/g, " ").trim();
+    };
+    const bodyTextOf = card => {
+      const textOf = el => el ? (el.innerText || el.textContent || "") : "";
+      const headerAnchor = card.querySelector('a[href*="/status/"] time, time[datetime]');
+      const headerBlock = headerAnchor ? headerAnchor.closest("div") : null;
+      const contextEl = [...card.querySelectorAll("div,span")].slice(0, 8).find(el => {
+        const t = textOf(el).trim();
+        return t.length > 0 && t.length <= 60 && CONTEXT_RE.test(t) &&
+          !el.closest('a,button,[role="button"],[role="group"],[role="link"]');
+      }) || null;
+      const excluded = el => {
+        if (el.closest('a,button,[role="button"],[role="link"],[role="group"],[role="progressbar"]')) return true;
+        for (const box of [headerBlock, contextEl]) {
+          if (box && (el === box || box.contains(el) || el.contains(box))) return true;
+        }
+        return false;
+      };
+      const raw = [...card.querySelectorAll("div,span")]
+        .map(el => ({ el, text: excluded(el) ? "" : stripHeaderPrefix(textOf(el)) }))
+        .filter(c => c.text && !(c.text.length <= 80 && TRANSLATE_RE.test(c.text)));
+      const leaf = raw.filter(c => { for (const o of raw) { if (o.el !== c.el && c.el.contains(o.el)) return false; } return true; });
+      const pool = (leaf.length ? leaf : raw).slice().sort((a, b) => b.text.length - a.text.length);
+      const langPick = pool.find(c => c.el.tagName === "DIV" && c.el.hasAttribute("lang"));
+      const topLen = pool.length ? pool[0].text.length : 0;
+      const picked = (langPick && langPick.text.length >= topLen * 0.5) ? langPick : (pool[0] || null);
+      if (picked) return picked.text;
+      const legacy = card.querySelector('[data-testid="tweetText"]');
+      return legacy ? (legacy.innerText || legacy.textContent || "").replace(/\s+/g, " ").trim() : "";
+    };
+    const nodes = [...document.querySelectorAll(CARD_SEL)];
     const posts = [];
     const probes = [];
     for (const node of nodes) {
-      const links = Array.from(node.querySelectorAll('a[href*="/status/"]')).map(link => {
+      const quotes = quoteRoots(node);
+      const links = Array.from(node.querySelectorAll('a[href*="/status/"]')).filter(link => !inQuote(node, link, quotes)).map(link => {
         const href = link.getAttribute("href") || "";
         const time = link.querySelector("time");
         const canonical = href.match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
         return {href, time: Boolean(time), datetime: time?.getAttribute("datetime") || "", canonical};
       });
       const timed = links.filter(link => link.time);
-      const own = timed.find(link => link.canonical);
-      if (!own) {
+      const canonicalLinks = links.filter(link => link.canonical);
+      const articleTime = node.querySelector("time[datetime]");
+      // own 选择：timed canonical 优先 → canonical 首个 → article time → snowflake。
+      const ownLink = timed.find(l => l.canonical) || canonicalLinks[0] || null;
+      const [, author, status_id] = ownLink?.canonical || [];
+      if (!status_id) {
         probes.push({status_link_count: links.length, timed_link_count: timed.length,
-          has_text: Boolean(node.querySelector('[data-testid="tweetText"]'))});
+          has_text: Boolean(bodyTextOf(node))});
         continue;
       }
-      const tweet = node.querySelector('[data-testid="tweetText"]');
-      const [, author, status_id] = own.canonical;
-      const photos = Array.from(node.querySelectorAll('[data-testid="tweetPhoto"] img'));
+      let postedAt = "";
+      if (ownLink.time && ownLink.datetime) postedAt = ownLink.datetime;
+      else if (articleTime) postedAt = articleTime.getAttribute("datetime") || "";
+      if (!postedAt) postedAt = snowflakePostedAt(status_id);
+      const photos = [...new Set([...node.querySelectorAll('img[src*="pbs.twimg.com/media/"],[data-testid="tweetPhoto"] img')]
+        .filter(img => !inQuote(node, img, quotes)))];
       posts.push({
         status_id, author, url: "https://x.com/" + author + "/status/" + status_id,
-        posted_at: own.datetime || "",
-        text: (tweet?.innerText || "").replace(/\s+/g, " ").trim(),
+        posted_at: postedAt,
+        text: bodyTextOf(node),
         image_count: photos.length,
         image_loaded: photos.length > 0 && photos.every(img => img.complete && img.naturalWidth > 0),
       });
@@ -46,28 +122,102 @@
     if (location.href.split(/[?#]/)[0].replace(/\/$/, "") !== expectedUrl.split(/[?#]/)[0].replace(/\/$/, ""))
       return {location_mismatch: location.href};
     const expected = expectedUrl.match(/\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
-    const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
+    const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')];
     const body = (document.body?.innerText || "").slice(0, 2000);
     const absence = articles.length === 0 &&
       /该页面不存在|this page doesn.?t exist|doesn.?t exist|try searching/i.test(body);
+    // 与批量提取同族的自包含正文/引用判定（executeScript func 序列化注入）。
+    const QUOTEISH = '[role="link"],[data-testid="quoteTweet"]';
+    const TRANSLATE_RE = /(翻译自|译自|显示原文|查看原文|translated from|show original|view original|show translation)/i;
+    const CONTEXT_RE = /(转帖|转发|回复了|回复|推荐|推广|广告|retweet|repost|repl(?:y|ied)|recommend|promot|sponsor)/i;
+    const DATE_LINE_RE = /^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;
+    const HEAD_TAIL_RE = "(?:\\d{1,2}月|\\d{4}年|\\d+[:：]|\\d+\\s*(?:秒|分钟|小时|天|周)|翻译|译自|显示原文|查看原文|translat|show original|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+    const NAME_HANDLE_RE = new RegExp("^\\s*[^@\\n]{1,60}?[ \\t\\n]+@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+" + HEAD_TAIL_RE + ")", "i");
+    const LONE_HANDLE_RE = new RegExp("^\\s*@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+" + HEAD_TAIL_RE + ")", "i");
+    const stripHeaderPrefix = s => {
+      const src = String(s || "");
+      if (!NAME_HANDLE_RE.test(src) && !LONE_HANDLE_RE.test(src)) return src.replace(/\s+/g, " ").trim();
+      let out = src;
+      for (let i = 0; i < 6; i++) {
+        const before = out;
+        out = out.replace(NAME_HANDLE_RE, "").replace(LONE_HANDLE_RE, "").replace(DATE_LINE_RE, "")
+          .replace(/^\s*(?:翻译自[^\n]{0,30}?显示原文|译自[^\n]{0,30}?显示原文|翻译自[^\n]{0,30}|译自[^\n]{0,30}|显示原文|查看原文|translated from[^\n]{0,40}?show original|show original|view original|show translation)(?=[\s\n]|$)/i, "");
+        if (out === before) break;
+      }
+      return out.replace(/\s+/g, " ").trim();
+    };
+    const bodyTextOf = card => {
+      const textOf = el => el ? (el.innerText || el.textContent || "") : "";
+      const headerAnchor = card.querySelector('a[href*="/status/"] time, time[datetime]');
+      const headerBlock = headerAnchor ? headerAnchor.closest("div") : null;
+      const contextEl = [...card.querySelectorAll("div,span")].slice(0, 8).find(el => {
+        const t = textOf(el).trim();
+        return t.length > 0 && t.length <= 60 && CONTEXT_RE.test(t) &&
+          !el.closest('a,button,[role="button"],[role="group"],[role="link"]');
+      }) || null;
+      const excluded = el => {
+        if (el.closest('a,button,[role="button"],[role="link"],[role="group"],[role="progressbar"]')) return true;
+        for (const box of [headerBlock, contextEl]) {
+          if (box && (el === box || box.contains(el) || el.contains(box))) return true;
+        }
+        return false;
+      };
+      const raw = [...card.querySelectorAll("div,span")]
+        .map(el => ({ el, text: excluded(el) ? "" : stripHeaderPrefix(textOf(el)) }))
+        .filter(c => c.text && !(c.text.length <= 80 && TRANSLATE_RE.test(c.text)));
+      const leaf = raw.filter(c => { for (const o of raw) { if (o.el !== c.el && c.el.contains(o.el)) return false; } return true; });
+      const pool = (leaf.length ? leaf : raw).slice().sort((a, b) => b.text.length - a.text.length);
+      const langPick = pool.find(c => c.el.tagName === "DIV" && c.el.hasAttribute("lang"));
+      const topLen = pool.length ? pool[0].text.length : 0;
+      const picked = (langPick && langPick.text.length >= topLen * 0.5) ? langPick : (pool[0] || null);
+      if (picked) return picked.text;
+      const legacy = card.querySelector('[data-testid="tweetText"]');
+      return legacy ? (legacy.innerText || legacy.textContent || "").replace(/\s+/g, " ").trim() : "";
+    };
+    const snowflakePostedAt = sid => {
+      if (!/^\d{15,20}$/.test(String(sid || ""))) return "";
+      try {
+        const ms = Number((BigInt(sid) >> 22n) + 1288834974657n);
+        return Number.isFinite(ms) && ms >= 1288834974657 && ms <= Date.now() + 172800000 ?
+          new Date(ms).toISOString() : "";
+      } catch { return ""; }
+    };
     let found = null;
     for (const node of articles) {
-      const links = Array.from(node.querySelectorAll('a[href*="/status/"]')).map(link => {
+      const quotes = [...node.querySelectorAll(QUOTEISH)]
+        .filter(el => el.querySelector('a[href*="/status/"]') || el.querySelector('time[datetime]') ||
+          el.querySelector('[data-testid="tweetText"],[data-testid="quoteTweet"]'));
+      const inQuote = n => {
+        const q = n.closest(QUOTEISH);
+        return Boolean(q && node.contains(q) && quotes.includes(q));
+      };
+      const links = Array.from(node.querySelectorAll('a[href*="/status/"]')).filter(l => !inQuote(l)).map(link => {
         const href = link.getAttribute("href") || "";
         const time = link.querySelector("time");
         const canonical = href.match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
         return {time: Boolean(time), datetime: time?.getAttribute("datetime") || "", canonical};
       });
-      const hit = links.find(l => l.time && l.canonical &&
-        expected && l.canonical[2] === expected[2]);
-      if (!hit) continue;
-      const tweet = node.querySelector('[data-testid="tweetText"]');
-      const photos = Array.from(node.querySelectorAll('[data-testid="tweetPhoto"] img'));
+      const timed = links.filter(l => l.time);
+      const hit = (timed.find(l => l.canonical && expected && l.canonical[2] === expected[2])) ||
+        links.find(l => l.canonical && expected && l.canonical[2] === expected[2] &&
+          l.datetime);
+      // 无 time 形态兜底：canonical id 命中即采，posted_at 走 snowflake。
+      const hitAny = hit || links.find(l => l.canonical && expected && l.canonical[2] === expected[2]);
+      if (!hitAny) continue;
+      const sid = hitAny.canonical[2];
+      let postedAt = hitAny.datetime || "";
+      if (!postedAt) {
+        const articleTime = node.querySelector("time[datetime]");
+        if (articleTime && !inQuote(articleTime)) postedAt = articleTime.getAttribute("datetime") || "";
+      }
+      if (!postedAt) postedAt = snowflakePostedAt(sid);
+      const photos = [...new Set([...node.querySelectorAll('img[src*="pbs.twimg.com/media/"],[data-testid="tweetPhoto"] img')]
+        .filter(img => !inQuote(img)))];
       found = {
-        status_id: hit.canonical[2], author: hit.canonical[1],
-        url: "https://x.com/" + hit.canonical[1] + "/status/" + hit.canonical[2],
-        posted_at: hit.datetime || "",
-        text: (tweet?.innerText || "").replace(/\s+/g, " ").trim(),
+        status_id: sid, author: hitAny.canonical[1],
+        url: "https://x.com/" + hitAny.canonical[1] + "/status/" + sid,
+        posted_at: postedAt,
+        text: bodyTextOf(node),
         image_count: photos.length,
         image_loaded: photos.length > 0 && photos.every(img => img.complete && img.naturalWidth > 0),
       };
