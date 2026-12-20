@@ -11,26 +11,71 @@
 function captureBatchInPage(){
   if(document.visibilityState!=="visible")return {list_intake_visibility_wait:true};
   const nodes=[...document.querySelectorAll('article[data-testid="tweet"],article')];
+  const textOf=el=>el?(el.innerText||el.textContent||""):"";
+  // 顶部上下文行模式（中英双形态）：转帖/回复/推荐/推广类提示短行。
+  const CONTEXT_RE=/(转帖|转发|回复了|回复|推荐|推广|广告|retweet|repost|repl(?:y|ied)|recommend|promot|sponsor)/i;
+  // 翻译行/显示原文行：不计入正文候选。
+  const TRANSLATE_RE=/(翻译自|译自|显示原文|查看原文|translated from|show original|view original|show translation)/i;
+  // 互动数 aria-label 解析（中英双形态）：捕获数字与本地单位，保留字符串，
+  // 由 normalizeBatch 的 metricValue 统一换算；解析失败留空串不 throw。
+  const METRIC_RES={
+    replies:[/(\d[\d.,]*\s*(?:万|千|百|億|亿)?)\s*条?\s*(?:回复|回覆)/,/(\d[\d.,]*\s*[KMBkmb]?)\s*repl(?:y|ies)\b/i],
+    reposts:[/(\d[\d.,]*\s*(?:万|千|百)?)\s*次?\s*(?:转帖|转发|分享)/,/(\d[\d.,]*[KMBkmb]?)\s*(?:reposts?|retweets?|shares?)\b/i],
+    likes:[/(\d[\d.,]*\s*(?:万|千|百)?)\s*次?\s*(?:点赞|喜欢|赞)/,/(\d[\d.,]*[KMBkmb]?)\s*likes?\b/i],
+    bookmarks:[/(\d[\d.,]*\s*(?:万|千|百)?)\s*次?\s*(?:收藏|书签)/,/(\d[\d.,]*[KMBkmb]?)\s*bookmarks?\b/i],
+    views:[/(\d[\d.,]*\s*(?:万|千|百|億|亿)?)\s*次?\s*(?:查看|浏览|观看)/,/(\d[\d.,]*[KMBkmb]?)\s*views?\b/i],
+  };
+  const parseGroupMetrics=aria=>{
+    const values={replies:"",reposts:"",likes:"",bookmarks:"",views:""};
+    const detail={};
+    const s=String(aria||"");
+    for(const key of Object.keys(METRIC_RES)){
+      for(const re of METRIC_RES[key]){
+        const m=s.match(re);
+        if(m&&m[1]){values[key]=m[1].replace(/\s+/g,"");detail[key]=m[0].trim();break}
+      }
+    }
+    return {values,detail};
+  };
   const records=nodes.map(node=>{
     const links=Array.from(node.querySelectorAll('a[href*="/status/"]')).map(link=>{
       const href=link.getAttribute("href")||"";
       const time=link.querySelector("time");
       const canonical=href.match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
-      return {href,time:Boolean(time),datetime:time?.getAttribute("datetime")||"",canonical};
+      return {el:link,href,time:Boolean(time),datetime:time?.getAttribute("datetime")||"",canonical};
     });
     const timed=links.filter(link=>link.time);
-    const own=timed.find(link=>link.canonical);
+    const canonicalLinks=links.filter(link=>link.canonical);
+    const articleTime=node.querySelector("time");
+    const articleTimes=node.querySelectorAll("time").length;
+    // canonical/own 多级降级：
+    //   link_time     canonical 链接内带 time（旧形态）
+    //   article_time  canonical 链接无 time，取 article 内首个 time[datetime]
+    //   none          无任何 time，仍出 record，posted_at_raw 为空
+    const own=timed.find(l=>l.canonical)||canonicalLinks[0]||null;
+    let postedAtRaw="",timeSource="none";
+    if(own){
+      if(own.time&&own.datetime){postedAtRaw=own.datetime;timeSource="link";}
+      else if(articleTime){
+        postedAtRaw=articleTime.getAttribute("datetime")||"";
+        timeSource=postedAtRaw?"article":"none";
+      }
+    }
     const tweet=node.querySelector('[data-testid="tweetText"]');
     const context=node.querySelector('[data-testid="socialContext"],[data-testid="placementTracking"]');
     const photos=Array.from(node.querySelectorAll('[data-testid="tweetPhoto"] img'));
+    const mediaImgs=Array.from(node.querySelectorAll('img[src*="pbs.twimg.com/media"]'));
+    const videoEl=node.querySelector("video");
     if(!own){
       return {probe:{
         timed_link_count:timed.length,
+        canonical_link_count:canonicalLinks.length,
+        article_times:articleTimes,
         dom_at_enumeration:{
           test_id:(node.getAttribute("data-testid")||"").slice(0,48),
-          has_tweet_text:Boolean(tweet),
+          has_tweet_text:Boolean(tweet||textOf(node.querySelector("div[lang]")).trim()),
           has_context:Boolean(context),
-          has_media:Boolean(photos.length||node.querySelector("video")),
+          has_media:Boolean(photos.length||mediaImgs.length||videoEl),
           has_progress:node.matches('[role="progressbar"]')||Boolean(node.querySelector('[role="progressbar"]')),
           status_link_count:links.length,
           status_links:links.slice(0,6).map(({href,time,canonical})=>({
@@ -42,27 +87,106 @@ function captureBatchInPage(){
         },
       }};
     }
-    const metric=name=>(node.querySelector('[data-testid="'+name+'"]')
+    // header 行：含 time（或其 canonical 链接）的最近块级祖先。
+    const headerAnchor=own.time?own.el:articleTime;
+    const headerBlock=headerAnchor?headerAnchor.closest("div"):null;
+    // socialContext 顶行：testid 辅助 + 顶部首个短文本命中转帖/回复/推荐类模式。
+    let contextEl=context||null,contextSource=context?"testid":null;
+    if(!contextEl){
+      const tops=[...node.querySelectorAll("div,span")].slice(0,8);
+      const hit=tops.find(el=>{
+        const t=textOf(el).trim();
+        return t.length>0&&t.length<=60&&CONTEXT_RE.test(t)&&
+          !el.closest('a,button,[role="button"],[role="group"]');
+      });
+      if(hit){contextEl=hit;contextSource="heuristic";}
+    }
+    const excludedForText=el=>{
+      if(el.closest('a,button,[role="button"],[role="link"],[role="group"],[role="progressbar"]'))return true;
+      for(const box of [headerBlock,contextEl]){
+        if(box&&(el===box||box.contains(el)||el.contains(box)))return true;
+      }
+      return false;
+    };
+    // 正文候选：非排除区的块级元素；叶子优先（不含其他候选），最长者中
+    // 优先带 lang 的 div。翻译行短文本同样排除。
+    const rawCands=[...node.querySelectorAll("div[lang],div,span")].filter(el=>{
+      const t=textOf(el).trim();
+      return t&&!excludedForText(el)&&!(t.length<=80&&TRANSLATE_RE.test(t));
+    });
+    const candSet=new Set(rawCands);
+    const leafCands=rawCands.filter(el=>{
+      for(const o of candSet){if(o!==el&&el.contains(o))return false;}
+      return true;
+    });
+    const pool=(leafCands.length?leafCands:rawCands)
+      .slice().sort((a,b)=>textOf(b).trim().length-textOf(a).trim().length);
+    const langPick=pool.find(el=>el.tagName==="DIV"&&el.hasAttribute("lang"));
+    const topLen=pool.length?textOf(pool[0]).trim().length:0;
+    const pickedEl=(langPick&&textOf(langPick).trim().length>=topLen*0.5)?langPick:(pool[0]||null);
+    let text=pickedEl?textOf(pickedEl).replace(/\s+/g," ").trim():"";
+    let textSource=pickedEl?(pickedEl.tagName==="DIV"&&pickedEl.hasAttribute("lang")?"lang_block":"leaf_block"):"none";
+    if(!text&&tweet){text=(textOf(tweet)).replace(/\s+/g," ").trim();textSource="testid";}
+    const textCandidates=pool.slice(0,3).map(el=>({
+      text_len:textOf(el).trim().length,
+      tag:el.tagName?el.tagName.toLowerCase():null,
+      lang:el.hasAttribute("lang")||null,
+      picked:el===pickedEl,
+    }));
+    // 互动数：div[role=group] aria-label 全文解析（中英双形态），
+    // 解析失败留空串不 throw；testid 锚作逐项辅助回退。
+    const metricTestid=name=>(node.querySelector('[data-testid="'+name+'"]')
       ??node.querySelector('[data-testid="un'+name+'"]'))?.getAttribute("aria-label")??"";
+    const metricValues={replies:"",reposts:"",likes:"",bookmarks:"",views:""};
+    let metricsAria=null,metricsParsed={},metricsNote=null;
+    for(const g of node.querySelectorAll('[role="group"]')){
+      const aria=g.getAttribute("aria-label")||"";
+      if(!aria)continue;
+      const {values,detail}=parseGroupMetrics(aria);
+      if(Object.values(values).some(v=>v)){
+        metricsAria=aria;
+        for(const k of Object.keys(values))if(values[k])metricValues[k]=values[k];
+        metricsParsed=detail;break;
+      }
+    }
+    if(metricsAria===null){
+      metricsNote=node.querySelector('[role="group"]')?"group_aria_unparsed":"group_absent";
+      if(!metricValues.replies)metricValues.replies=metricTestid("reply")||"";
+      if(!metricValues.reposts)metricValues.reposts=metricTestid("retweet")||"";
+      if(!metricValues.likes)metricValues.likes=metricTestid("like")||"";
+      if(metricValues.replies||metricValues.reposts||metricValues.likes)metricsNote="testid_fallback";
+    }
+    const imageSrcs=[...new Set(photos.concat(mediaImgs)
+      .map(img=>img.getAttribute("src")||"").filter(Boolean))];
     const [,author,status_id]=own.canonical;
     return {record:{
       status_id,author,url:"https://x.com/"+author+"/status/"+status_id,
-      posted_at_raw:own.datetime||"",
-      timeline_kind:context?"context":"original",
-      text:(tweet?.innerText||"").replace(/\s+/g," ").trim(),
+      posted_at_raw:postedAtRaw,
+      timeline_kind:contextEl?"context":"original",
+      text,
       // The list archives rendered text. Chrome's page marker and X's own
       // "show original" control are separate observations; neither recovers missing words.
       text_source:{
         layer:"visible_page_text",
         document_translation_opt_out:document.documentElement.translate===false&&Boolean(document.head?.querySelector('meta[name="google"][content="notranslate"]')),
-        element_lang:tweet?.getAttribute("lang")||null,
+        element_lang:pickedEl?.getAttribute("lang")||tweet?.getAttribute("lang")||null,
         chrome_page_translated:["translated-ltr","translated-rtl"].some(c=>document.documentElement.classList.contains(c)),
         x_show_original:[...node.querySelectorAll('button,[role="button"]')].some(el=>
           el.closest("article")===node&&el.getClientRects().length>0&&
           /^(?:show original|view original|显示原文|查看原文)$/i.test((el.innerText||"").trim()))
       },
-      images:photos.map(img=>img.getAttribute("src")||""),
-      likes:metric("like"),reposts:metric("retweet"),replies:metric("reply"),
+      images:imageSrcs,
+      has_video:Boolean(videoEl),
+      metrics_raw:{aria:metricsAria,parsed:metricsParsed,note:metricsNote},
+      likes:metricValues.likes,reposts:metricValues.reposts,replies:metricValues.replies,
+    },probe:{
+      time_source:timeSource,
+      degraded:timeSource==="none",
+      text_source:textSource,
+      text_candidates:textCandidates,
+      context_source:contextSource,
+      has_video:Boolean(videoEl),
+      metrics_note:metricsNote,
     }};
   });
   const root=document.scrollingElement;
@@ -91,13 +215,15 @@ function scrollTopInPage(){
 
 // —— 度量与图片处理,对应 _metric_value / _largest_variant ——
 function metricValue(label){
-  const match=String(label||"").match(/([\d,.]+)\s*(万|K|M)?/i);
+  const match=String(label||"").match(/([\d,.]+)\s*(万|千|百|億|亿|K|M|B)?/i);
   if(!match)return null;
   let value=parseFloat(match[1].replace(/,/g,""));
   if(!Number.isFinite(value))return null;
   const unit=(match[2]||"").toUpperCase();
-  if(unit==="K")value*=1000;
+  if(unit==="K"||unit==="千")value*=1000;
+  else if(unit==="百")value*=100;
   else if(unit==="M")value*=1000000;
+  else if(unit==="B"||unit==="亿"||unit==="億")value*=100000000;
   else if(unit==="万")value*=10000;
   return Math.round(value);
 }
@@ -119,7 +245,7 @@ function normalizeBatch(items){
     if(record){
       for(const field of ["likes","reposts","replies"])record[field]=metricValue(record[field]);
       record.images=[...new Set(record.images.filter(src=>src.includes("pbs.twimg.com")))].map(largestVariant);
-      return {record,probe:{}};
+      return {record,probe:item.probe||{}};
     }
     return {record:null,probe:item.probe||{}};
   });
@@ -524,5 +650,7 @@ async function run(grant,adapter){
   return result;
 }
 
-globalThis.YangmaoLists={run};
+// captureBatchInPage/captureSource 供 harness 与诊断通道按源码字符串取回，
+// 与 identity-proof.js 的 source 导出同构；消费方仍只调 run()。
+globalThis.YangmaoLists={run,captureBatchInPage,captureSource:captureBatchInPage.toString()};
 })();
