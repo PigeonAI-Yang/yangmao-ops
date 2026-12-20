@@ -302,9 +302,15 @@ async function captureBatchInPage(){
   // 行位对齐天然保证 id 稳定）。重试枚举选单行重读而非整屏重枚举：节点
   // 引用在页内直持，虚拟化重挂载由 isConnected 兜底；整屏重枚举在滚动后
   // 行位漂移，无法把重试结果归因回原行号，只会引入 resolveBatch 式合并复杂度。
-  const HYDRATION_RETRY_MAX_ROUNDS=2;
-  const HYDRATION_RETRY_WAIT_MIN_MS=500;
-  const HYDRATION_RETRY_WAIT_MAX_MS=800;
+  // 重试预算第一轮增量（item 463 / P0 修复二）：原预算 2 轮×500-800ms
+  // 上限约 1.6s，07:20 补采真链数据显示媒体卡水合竞速远超该窗——含媒体卡
+  // 水合壳（正文齐、零 canonical 锚、role 仅 img）在同一推内邻居行全部
+  // 正常提取，altryne 成功+失败并存证明是概率性竞速而非结构死态。现预算
+  // 提到 4 轮×1500-2500ms（单 batch 上限约 8s+一次主循环重读），为原预算
+  // 约 5 倍；真链数据是本轮调参依据，勿当终值，仍待真链验证回收。
+  const HYDRATION_RETRY_MAX_ROUNDS=4;
+  const HYDRATION_RETRY_WAIT_MIN_MS=1500;
+  const HYDRATION_RETRY_WAIT_MAX_MS=2500;
   // 「有实质正文但零 canonical 链接」判据（全部取自 census 实测字段）：
   //   canonical_link_count=0 且 timed_link_count=0   零锚=未水合壳特征
   //   status_link_count=0                            有 /status/ 锚但非
