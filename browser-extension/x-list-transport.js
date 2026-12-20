@@ -442,8 +442,43 @@
           }
           finish = {outcome:"capture",capture};
         }
-        else finish = {outcome:accessReasons.has(reason) ? "stop" : "failed",
-          reason,detail:{network_evidence:capture.boundary?.network_stop_evidence || null}};
+        else {
+          const outcome=accessReasons.has(reason) ? "stop" : "failed";
+          const detail={network_evidence:capture.boundary?.network_stop_evidence || null};
+          // 失败路径取证补齐（12-20 三期裁决）：capture 已返回时上交
+          // boundary 摘要，死亡三族补跑临终 dom_forensics——此前 detail
+          // 只有 network_evidence，unextracted_rows/batches/scroll_trace
+          // 全部丢失。
+          if(outcome==="failed"&&capture&&typeof capture==="object"){
+            const b=capture.boundary||{};
+            const uex=b.unextracted_rows||{};
+            const batchesArr=Array.isArray(b.batches)?b.batches:[];
+            detail.capture_boundary={
+              stop_reason:b.stop_reason??null,
+              gap_reason:b.gap_reason??null,
+              count:capture.count??0,
+              unextracted_rows:{count:uex.count||0,
+                samples:(Array.isArray(uex.samples)?uex.samples:[]).slice(0,4)},
+              batches_shape:{batch_count:batchesArr.length,
+                rows_per_batch:batchesArr.slice(0,64).map(r=>Array.isArray(r)?r.length:0)},
+              scroll_trace_tail:Array.isArray(b.scroll_trace)?b.scroll_trace.slice(-3):[],
+            };
+            if(["timeline_gap","empty_timeline","scroll_stalled"].includes(reason)){
+              try{
+                const target=documentId?{tabId,documentIds:[documentId]}:{tabId,frameIds:[0]};
+                const [snap]=await chrome.scripting.executeScript({
+                  target,
+                  func:globalThis.YangmaoIdentityProof?.domForensics,
+                  args:[{basics:false,census:false,links:false,aria:false,skeleton:true,compose:false}]})
+                  .catch(e=>[{error:String(e?.message||e).slice(0,200)}]);
+                detail.dom_forensics=(snap&&snap.result!==undefined)?snap.result:(snap||{error:"no_result"});
+              }catch(e){
+                detail.dom_forensics={error:String(e?.message||e).slice(0,200)};
+              }
+            }
+          }
+          finish = {outcome,reason,detail};
+        }
       } catch (error) {
         finish = {outcome:error?.accessStop ? "stop" : "failed",reason:String(error?.message || error).slice(0,180),
           detail:{network_evidence:error?.networkEvidence || null,...(!proven&&identity?{list_identity:identity}:{})}};
