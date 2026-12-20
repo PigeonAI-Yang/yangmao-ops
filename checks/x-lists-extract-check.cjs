@@ -35,24 +35,37 @@ function runCapture(html){
   return fn();
 }
 
+// 真实 snowflake id（job44 原件）：posted_at_raw 一律取推导值,
+// DOM time 仅作 anomaly 对照——固件 DOM datetime 与推导值一致以免误触。
+const SID_A="2134564872880816145"; // -> 2026-12-20T08:21:38.649Z
+const SID_A_ISO="2026-12-20T08:21:38.649Z";
+const SID_B="2134564459683446831"; // -> 2026-12-20T08:20:00.135Z
+const SID_B_ISO="2026-12-20T08:20:00.135Z";
+const SID_C="2134563491839431049"; // -> 2026-12-20T08:16:09.383Z
+const SID_C_ISO="2026-12-20T08:16:09.383Z";
 const HEADER_LINK_TIME=`
   <div>
     <a href="/capcutapp">CapCut</a>
     <a href="/capcutapp">@capcutapp</a>
-    <a href="/capcutapp/status/1800000000000000001"><time datetime="2026-12-19T09:00:00.000Z">17小时</time></a>
+    <a href="/capcutapp/status/${SID_A}"><time datetime="2026-12-20T08:21:38.000Z">1分钟</time></a>
   </div>`;
 const HEADER_SIBLING_TIME=`
   <div>
     <a href="/capcutapp">CapCut</a>
     <a href="/capcutapp">@capcutapp</a>
-    <a href="/capcutapp/status/1800000000000000002">详情</a>
-    <time datetime="2026-12-19T10:00:00.000Z">17小时</time>
+    <a href="/capcutapp/status/${SID_B}">详情</a>
+    <time datetime="2026-12-20T08:20:00.000Z">1分钟</time>
   </div>`;
 const HEADER_NO_TIME=`
   <div>
     <a href="/capcutapp">CapCut</a>
     <a href="/capcutapp">@capcutapp</a>
-    <a href="/capcutapp/status/1800000000000000003">详情</a>
+    <a href="/capcutapp/status/${SID_C}">详情</a>
+  </div>`;
+const HEADER_BAD_SID=`
+  <div>
+    <a href="/capcutapp">CapCut</a>
+    <a href="/capcutapp/status/99999999999999999999999">详情</a>
   </div>`;
 const BODY_ZH='<div lang="zh"><span>我们很高兴能参与 ChatGPT for Marketing 的发布！使用 CapCut 插件把营销创意变成视频。</span></div>';
 const BODY_EN='<div lang="en"><span>Ship marketing videos faster with our plugin.</span></div>';
@@ -67,10 +80,12 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const r=runCapture(`<article>${HEADER_LINK_TIME}${TRANSLATE_ROW}${BODY_ZH}${GROUP_ZH}${IMG_TAG}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.form-link-time.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
-  check("A.form-link-time.status_id",rec?.status_id==="1800000000000000001",rec?.status_id);
+  check("A.form-link-time.status_id",rec?.status_id===SID_A,rec?.status_id);
   check("A.form-link-time.author",rec?.author==="capcutapp",rec?.author);
-  check("A.form-link-time.posted_at",rec?.posted_at_raw==="2026-12-19T09:00:00.000Z",rec?.posted_at_raw);
+  check("A.form-link-time.posted_at",rec?.posted_at_raw===SID_A_ISO,rec?.posted_at_raw);
   check("A.form-link-time.time_source",r.records?.[0]?.probe?.time_source==="link",JSON.stringify(r.records?.[0]?.probe));
+  check("A.form-link-time.posted_source",r.records?.[0]?.probe?.posted_at_source==="snowflake",JSON.stringify(r.records?.[0]?.probe));
+  check("A.form-link-time.no-anomaly",!r.records?.[0]?.probe?.posted_at_anomaly,JSON.stringify(r.records?.[0]?.probe?.posted_at_anomaly));
   check("A.form-link-time.timeline_kind",rec?.timeline_kind==="original",rec?.timeline_kind);
 }
 // —— 形态 (ii)：time 在链接外（同级兄弟，新形态）——
@@ -78,9 +93,30 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const r=runCapture(`<article>${HEADER_SIBLING_TIME}${BODY_EN}${GROUP_EN}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.form-sibling-time.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
-  check("A.form-sibling-time.status_id",rec?.status_id==="1800000000000000002",rec?.status_id);
-  check("A.form-sibling-time.posted_at",rec?.posted_at_raw==="2026-12-19T10:00:00.000Z",rec?.posted_at_raw);
+  check("A.form-sibling-time.status_id",rec?.status_id===SID_B,rec?.status_id);
+  check("A.form-sibling-time.posted_at",rec?.posted_at_raw===SID_B_ISO,rec?.posted_at_raw);
   check("A.form-sibling-time.time_source",r.records?.[0]?.probe?.time_source==="article",JSON.stringify(r.records?.[0]?.probe));
+  check("A.form-sibling-time.posted_source",r.records?.[0]?.probe?.posted_at_source==="snowflake",JSON.stringify(r.records?.[0]?.probe));
+}
+// —— snowflake：DOM time 与推导冲突记 anomaly 不静默 ——
+{
+  const r=runCapture(`<article><div>
+    <a href="/capcutapp">Cap</a>
+    <a href="/capcutapp/status/${SID_A}"><time datetime="2020-01-01T00:00:00.000Z">旧</time></a>
+    </div>${BODY_EN}</article>`);
+  const rec=r.records?.[0]?.record;
+  const probe=r.records?.[0]?.probe;
+  check("A.snowflake.anomaly-posted",rec?.posted_at_raw===SID_A_ISO,rec?.posted_at_raw);
+  check("A.snowflake.anomaly",probe?.posted_at_anomaly?.posted_at_dom==="2020-01-01T00:00:00.000Z"&&probe.posted_at_anomaly.posted_at_derived===SID_A_ISO,JSON.stringify(probe?.posted_at_anomaly));
+}
+// —— snowflake：status_id 位数异常降级为空 + probe 记账 ——
+{
+  const r=runCapture(`<article>${HEADER_BAD_SID}${BODY_EN}</article>`);
+  const rec=r.records?.[0]?.record;
+  const probe=r.records?.[0]?.probe;
+  check("A.snowflake.bad-id.record",!!rec&&rec.status_id==="99999999999999999999999");
+  check("A.snowflake.bad-id.empty",rec?.posted_at_raw==="",rec?.posted_at_raw);
+  check("A.snowflake.bad-id.probe",probe?.snowflake_invalid===true&&probe?.degraded===true,JSON.stringify(probe));
 }
 // —— 正文启发式：正文块必中；header/翻译行/互动条不得混入 ——
 {
@@ -124,7 +160,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const r=runCapture(`<article>${HEADER_LINK_TIME}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
-  check("A.degrade-no-text.record",!!rec&&rec.status_id==="1800000000000000001",JSON.stringify(r.records?.[0]).slice(0,200));
+  check("A.degrade-no-text.record",!!rec&&rec.status_id===SID_A,JSON.stringify(r.records?.[0]).slice(0,200));
   check("A.degrade-no-text.text-empty",rec?.text==="",rec?.text);
   check("A.degrade-no-text.probe",probe?.text_source==="none"||probe?.text_source==="testid",JSON.stringify(probe));
 }
@@ -132,7 +168,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 {
   const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_BAD}</article>`);
   const rec=r.records?.[0]?.record;
-  check("A.degrade-bad-aria.record",!!rec&&rec.status_id==="1800000000000000001");
+  check("A.degrade-bad-aria.record",!!rec&&rec.status_id===SID_A);
   check("A.degrade-bad-aria.metrics-empty",rec?.likes===""&&rec?.reposts===""&&rec?.replies==="",JSON.stringify({l:rec?.likes,r:rec?.reposts,p:rec?.replies}));
   check("A.degrade-bad-aria.probe",r.records?.[0]?.probe?.metrics_note==="group_aria_unparsed",JSON.stringify(r.records?.[0]?.probe));
 }
@@ -150,14 +186,14 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   check("A.degrade-no-img.record",!!rec);
   check("A.degrade-no-img.images-empty",Array.isArray(rec?.images)&&rec.images.length===0,JSON.stringify(rec?.images));
 }
-// —— 降级：article 无 time（L3）仍出 record + probe 降级标记 ——
+// —— 降级：article 无 time（L3）仍出 record，posted_at 走 snowflake 推导 ——
 {
   const r=runCapture(`<article>${HEADER_NO_TIME}${BODY_EN}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
-  check("A.degrade-no-time.record",!!rec&&rec.status_id==="1800000000000000003");
-  check("A.degrade-no-time.posted-empty",rec?.posted_at_raw==="",rec?.posted_at_raw);
-  check("A.degrade-no-time.probe",probe?.time_source==="none"&&probe?.degraded===true,JSON.stringify(probe));
+  check("A.degrade-no-time.record",!!rec&&rec.status_id===SID_C);
+  check("A.degrade-no-time.posted-derived",rec?.posted_at_raw===SID_C_ISO,rec?.posted_at_raw);
+  check("A.degrade-no-time.probe",probe?.time_source==="none"&&probe?.posted_at_source==="snowflake"&&probe?.degraded===false,JSON.stringify(probe));
 }
 // —— 无 canonical 链接行：仅 probe 行，dom_at_enumeration 保留 ——
 {
@@ -172,6 +208,261 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const rec=r.records?.[0]?.record;
   check("A.img.media-hit",rec?.images?.length===1&&rec.images[0].includes("pbs.twimg.com/media"),JSON.stringify(rec?.images));
   check("A.img.has-video",rec?.has_video===true&&r.records?.[0]?.probe?.has_video===true);
+}
+// —— 正文污染（job44 posts[2] 实证形态）：header/翻译行与正文并进同一
+//    叶子块（无 time 元素 → headerBlock 缺失路径），剥前缀后只留正文 ——
+{
+  const polluted=`
+    <article><div>
+      <div><a href="/AYi_AInotes">AYi</a> <a href="/AYi_AInotes/status/${SID_C}">详情</a></div>
+      <div>Addy Osmani @addyosmani 12月19日 翻译自 英语 显示原文 端到端（E2E）测试非常适合配合你的智能体，检查用户从开始到结束的完整操作流程。Claude Code 可以启动你的应用，并像用户一样逐步点击操作。</div>
+    </div></article>`;
+  const r=runCapture(polluted);
+  const rec=r.records?.[0]?.record;
+  check("A.pollution-merged.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
+  check("A.pollution-merged.body-only",!!rec&&rec.text.startsWith("端到端（E2E）测试"),rec?.text?.slice(0,60));
+  check("A.pollution-merged.no-header",!!rec&&!rec.text.includes("@addyosmani")&&!rec.text.includes("Addy Osmani"),rec?.text?.slice(0,80));
+  check("A.pollution-merged.no-date",!!rec&&!rec.text.includes("12月19日"),rec?.text?.slice(0,80));
+  check("A.pollution-merged.no-translate",!!rec&&!rec.text.includes("翻译自")&&!rec.text.includes("显示原文"),rec?.text?.slice(0,80));
+}
+// —— 正文对照（job44 posts[0] 干净形态）：分离 header + lang 正文，正文不剥 ——
+{
+  const clean=`
+    <article><div>
+      <div><a href="/qihang_zeng6688">曾启航</a> <a href="/qihang_zeng6688">@qihang_zeng6688</a> <a href="/qihang_zeng6688/status/${SID_A}"><time datetime="2026-12-20T08:21:38.000Z">1分钟</time></a></div>
+      <div lang="zh">马斯克买下X的后劲越来越明显 独立自媒体记者Nick Shirley在台上演讲时说得很直接</div>
+    </div></article>`;
+  const r=runCapture(clean);
+  const rec=r.records?.[0]?.record;
+  check("A.clean.body",!!rec&&rec.text.startsWith("马斯克买下X"),rec?.text?.slice(0,60));
+  check("A.clean.no-header",!!rec&&!rec.text.includes("@qihang_zeng6688"),rec?.text?.slice(0,80));
+}
+// —— 叶子优先反例：父块同时含 header 与正文时不得选父块 ——
+{
+  const r=runCapture(`<article><div>
+    <div>
+      <div>Some Name @somehandle 12月19日</div>
+      <div lang="zh">端到端测试非常适合配合你的智能体检查完整操作流程。</div>
+    </div>
+    <div><a href="/capcutapp">Cap</a> <a href="/capcutapp/status/${SID_A}">详情</a></div>
+  </div></article>`);
+  const rec=r.records?.[0]?.record;
+  check("A.leaf.parent-not-picked",!!rec&&rec.text.startsWith("端到端测试"),rec?.text?.slice(0,80));
+  check("A.leaf.parent-no-header",!!rec&&!rec.text.includes("@somehandle"),rec?.text?.slice(0,80));
+}
+// —— 防误剥：@提及 开头但无日期签名的正文原样保留 ——
+{
+  const r=runCapture(`<article>${HEADER_NO_TIME}<div lang="zh">@friend 这个观点很有意思值得细看研究</div></article>`);
+  const rec=r.records?.[0]?.record;
+  check("A.mention.not-stripped",!!rec&&rec.text.startsWith("@friend")&&rec.text.includes("值得细看"),rec?.text?.slice(0,80));
+}
+
+// ============================ Part C: executeScript target 作用域静态检查 ============================
+// 病害类（job44 实证）：executeScript target 对象字面量引用未声明变量——
+// {tabId:id,...} 中 id 只在 navigate 形参里存在，run() 作用域无声明，
+// 运行期 ReferenceError 被下游 catch 静默吞掉，取证链空转。
+// 方法：词法剥离注释/字符串/正则字面量 → 函数作用域树 → 每处
+// executeScript 的 target 表达式标识符须在祖先作用域链有声明。
+const GLOBALS=new Set(["chrome","document","window","globalThis","location","fetch",
+  "setTimeout","clearTimeout","setInterval","JSON","Math","Date","Promise","Number",
+  "String","Boolean","Array","Object","RegExp","Map","Set","Intl","console","Buffer",
+  "URL","URLSearchParams","navigator","history","self","undefined","null","true","false",
+  "Error","TypeError","eval","BigInt","parseInt","parseFloat","isNaN","isFinite"]);
+
+function stripSource(src){
+  let out="",i=0;const n=src.length;
+  while(i<n){
+    const c=src[i];
+    if(c==="/"&&src[i+1]==="/"){let j=src.indexOf("\n",i);if(j<0)j=n;out+=" ".repeat(j-i);i=j;continue;}
+    if(c==="/"&&src[i+1]==="*"){let j=src.indexOf("*/",i+2);if(j<0)j=n-2;j+=2;out+=" ".repeat(j-i);i=j;continue;}
+    if(c==="'"||c==='"'||c==="`"){
+      let j=i+1;while(j<n&&src[j]!==c){if(src[j]==="\\")j++;j++;}
+      j=Math.min(j+1,n);
+      out+=src.slice(i,j).replace(/[^\n]/g," ");i=j;continue;
+    }
+    if(c==="/"){
+      // 正则字面量判定：前一有效字符非表达式结尾时视为正则
+      let k=out.length-1;while(k>=0&&/\s/.test(out[k]))k--;
+      const p=k>=0?out[k]:"";
+      if(!/[\w$)\]}]/.test(p)){
+        let j=i+1,cls=false;
+        while(j<n){
+          if(src[j]==="\\"){j+=2;continue;}
+          if(src[j]==="[")cls=true;
+          else if(src[j]==="]")cls=false;
+          else if(src[j]==="/"&&!cls){j++;break;}
+          else if(src[j]==="\n")break;
+          j++;
+        }
+        while(j<n&&/[a-z]/i.test(src[j]))j++;
+        out+=" ".repeat(j-i);i=j;continue;
+      }
+    }
+    out+=c;i++;
+  }
+  return out;
+}
+const splitParams=s=>String(s||"").split(",").map(p=>p.trim().replace(/^[.{[]+/,"").replace(/[}\]=].*$/,"").trim()).filter(p=>/^[A-Za-z_$][\w$]*$/.test(p));
+function matchBrace(clean,pos){
+  let depth=0;
+  for(let i=pos;i<clean.length;i++){
+    if(clean[i]==="{")depth++;
+    else if(clean[i]==="}"){depth--;if(depth===0)return i;}
+  }
+  return clean.length-1;
+}
+function matchParenBack(clean,closePos){
+  let depth=0;
+  for(let i=closePos;i>=0;i--){
+    if(clean[i]===")")depth++;
+    else if(clean[i]==="("){depth--;if(depth===0)return i;}
+  }
+  return -1;
+}
+// 块级作用域树：每个 `{` 一块，函数体块带形参；let/const/catch/for 绑定
+// 块内可见，var 与具名 function 提升到最近函数块。必须块级——job44 病害
+// 形态正是「同名 const 声明在兄弟 try 块内」，函数级提升会把它掩盖。
+function buildBlockTree(clean){
+  const blocks=[{start:0,end:clean.length-1,parent:-1,params:[],isFunc:true,local:new Set(),varNames:[]}]; // 模块根视作函数
+  const stack=[0];
+  for(let i=0;i<clean.length;i++){
+    if(clean[i]==="{"){
+      let j=i-1;while(j>=0&&/\s/.test(clean[j]))j--;
+      let params=[],isFunc=false;
+      if(clean[j]!==")"){
+        const am=clean.slice(0,j+1).match(/([A-Za-z_$][\w$]*)\s*=>$/);
+        if(am){params=[am[1]];isFunc=true;}
+      }else{
+        const open=matchParenBack(clean,j);
+        const paramsText=open>=0?clean.slice(open+1,j):"";
+        let h=open-1;while(h>=0&&/\s/.test(clean[h]))h--;
+        const hm=clean.slice(0,h+1).match(/([A-Za-z_$][\w$]*)\s*$/);
+        const head=hm?hm[1]:"";
+        const after=clean.slice(j+1,i).trim();
+        if(after.startsWith("=>")||head==="function"||(head&&/function\s*$/.test(clean.slice(0,hm.index)))){params=splitParams(paramsText);isFunc=true;}
+        else if(head==="for"||head==="catch"){params=splitParams(paramsText);} // 块内绑定
+        else if(head&&!["if","while","switch"].includes(head)){params=splitParams(paramsText);isFunc=true;} // 方法简写
+      }
+      const parent=stack[stack.length-1];
+      blocks.push({start:i,end:clean.length-1,parent,params,isFunc,local:new Set(),varNames:[]});
+      stack.push(blocks.length-1);
+    }else if(clean[i]==="}"){
+      const top=stack.pop();
+      if(top!==undefined)blocks[top].end=i;
+    }
+  }
+  // 块自身文本（剔除子块区间）扫 let/const/var/具名 function/表达式箭头形参；
+  // var 与具名 function 提升归属最近函数块。
+  const declRe=/(?:\b(let|const|var)\s+)(\{[^}]*\}|\[[^\]]*\]|[A-Za-z_$][\w$]*)/g;
+  const fnRe=/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g;
+  const arrowRe=/(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*=>(?!\s*\{)/g;
+  const identRe=/[A-Za-z_$][\w$]*/g;
+  const addAll=(set,raw)=>{if(!raw)return;for(const mm of String(raw).matchAll(identRe))set.add(mm[0]);};
+  for(let bi=0;bi<blocks.length;bi++){
+    const b=blocks[bi];
+    const region=clean.slice(b.start+1,b.end);
+    const mask=new Array(region.length).fill(false);
+    for(const k of blocks)if(k.parent===bi)for(let p=k.start-b.start-1;p<=k.end-b.start-1&&p<region.length;p++)if(p>=0)mask[p]=true;
+    let m;
+    while((m=declRe.exec(region))){
+      if(mask[m.index])continue;
+      if(m[1]==="var")b.varNames.push(m[2]);
+      else addAll(b.local,m[2]);
+    }
+    while((m=fnRe.exec(region))){if(!mask[m.index])b.varNames.push(m[1]);}
+    while((m=arrowRe.exec(region))){if(!mask[m.index])addAll(b.local,m[1]??m[2]);}
+    for(const p of b.params)b.local.add(p);
+  }
+  for(let bi=0;bi<blocks.length;bi++){
+    const b=blocks[bi];
+    if(!b.varNames.length)continue;
+    let f=bi;
+    while(f!==-1&&!blocks[f].isFunc)f=blocks[f].parent;
+    if(f===-1)f=0;
+    for(const nm of b.varNames)blocks[f].local.add(nm);
+  }
+  return blocks;
+}
+function declaredAt(blocks,pos){
+  const declared=new Set(GLOBALS);
+  let inner=-1,best=Infinity;
+  for(let i=0;i<blocks.length;i++){
+    const d=blocks[i].end-blocks[i].start;
+    if(blocks[i].start<=pos&&blocks[i].end>=pos&&d<best){best=d;inner=i;}
+  }
+  for(let i=inner;i!==-1&&i<blocks.length;i=blocks[i].parent){
+    for(const d of blocks[i].local)declared.add(d);
+    for(const p of blocks[i].params)declared.add(p);
+    if(i===0)break;
+  }
+  return declared;
+}
+function targetIdents(expr){
+  const ids=new Set();
+  let m;
+  const pats=[
+    /tabId\s*:\s*([A-Za-z_$][\w$]*)/g,
+    /documentIds\s*:\s*\[\s*([A-Za-z_$][\w$]*)\s*\]/g,
+    /frameIds\s*:\s*\[\s*([A-Za-z_$][\w$]*)\s*\]/g,
+    /[{,]\s*([A-Za-z_$][\w$]*)\s*(?=[,}])/g,      // 速记属性 {tabId,...}
+    /(?:^|[=:(;]\s*)([A-Za-z_$][\w$]*)\s*\?\s*\{/g, // 三元条件 ident?{…}
+  ];
+  for(const re of pats){while((m=re.exec(expr)))ids.add(m[1]);}
+  return ids;
+}
+function executeTargetScopeErrors(src){
+  const clean=stripSource(src);
+  const blocks=buildBlockTree(clean);
+  const errors=[];
+  const re=/chrome\.scripting\.executeScript\s*\(/g;
+  let m;
+  while((m=re.exec(clean))){
+    const pos=m.index;
+    const argStart=clean.indexOf("{",re.lastIndex-1);
+    if(argStart<0)continue;
+    const argEnd=matchBrace(clean,argStart);
+    const arg=clean.slice(argStart,argEnd+1);
+    // target 值：内联对象 / target 变量解析
+    let expr="";
+    const tm=/target\s*:\s*/.exec(arg);
+    if(tm){
+      const rest=arg.slice(tm.index+tm[0].length);
+      if(rest.startsWith("{"))expr=rest.slice(0,matchBrace(rest,0)+1);
+      else{
+        const vm=rest.match(/^([A-Za-z_$][\w$]*)/);
+        if(vm&&vm[1]==="target")expr="";
+        else if(vm){
+          // 变量引用：向上找 const target = <expr>
+          const vd=new RegExp("(?:const|let|var)\\s+"+vm[1]+"\\s*=\\s*([^;]+)","g");
+          let last=null,mm;while((mm=vd.exec(clean))){if(mm.index<pos)last=mm;}
+          expr=last?last[1]:"";
+        }
+      }
+    }else{
+      // 速记 target / target 变量
+      const sm=arg.match(/(?:^|\{|\s,)target\s*[,}]/);
+      if(sm){
+        const vd=/(?:const|let|var)\s+target\s*=\s*([^;]+)/g;
+        let last=null,mm;while((mm=vd.exec(clean))){if(mm.index<pos)last=mm;}
+        expr=last?last[1]:"";
+      }
+    }
+    if(!expr)continue;
+    const declared=declaredAt(blocks,pos);
+    for(const name of targetIdents(expr)){
+      if(!declared.has(name))
+        errors.push({pos,ident:name,expr:expr.slice(0,80)});
+    }
+  }
+  return errors;
+}
+
+{ // Part C 断言：现源必须零违规；反插病灶源必须报出 id 未声明。
+  const errs=executeTargetScopeErrors(transportSrc);
+  check("C.transport.scope-clean",errs.length===0,JSON.stringify(errs).slice(0,300));
+  const poisoned=transportSrc.replace("target:{tabId,documentIds:[documentId]}","target:{tabId:id,documentIds:[documentId]}");
+  const pErrs=executeTargetScopeErrors(poisoned);
+  check("C.transport.catches-bug",pErrs.some(e=>e.ident==="id"),JSON.stringify(pErrs).slice(0,300));
 }
 
 // ============================ Part B: transport 失败取证自证 ============================
@@ -314,6 +605,27 @@ async function scenarioFailure(stopReason,label){
     const fin=await scenarioFailure("x_captcha_required","captcha");
     check("B.stop.outcome-stop",fin[0]?.body?.outcome==="stop",fin[0]?.body?.outcome);
     check("B.stop.no-capture_boundary",!fin[0]?.body?.detail?.capture_boundary,Object.keys(fin[0]?.body?.detail||{}).join(","));
+  }
+  // B4: 成功路径 dom_forensics 真实落 capture（job44 ReferenceError 回归：
+  // executeScript target 必须解析到 run() 作用域变量,而非 navigate 参数 id）
+  {
+    const world=makeFailWorld([makeJob("auth-ok")]);
+    globalThis.YangmaoLists={run:async(args,helpers)=>{
+      await helpers.navigate(args.tabId,args.packet.list_url);
+      return{count:3,boundary:{stop_reason:"coverage_window_met",network_stop_evidence:null},
+        window:args.packet.window};
+    }};
+    delete globalThis.YangmaoListTransport;
+    eval(transportSrc);
+    const t=globalThis.YangmaoListTransport;
+    const lane=makeLane(t,makeLedger(),world);
+    try{await lane.poll();}catch(e){results.push("POLLERR-ok "+String(e&&e.stack||e).slice(0,300));}
+    const fin=world.calls.filter(c=>c.action==="finish");
+    check("B.ok.outcome-capture",fin[0]?.body?.outcome==="capture",fin[0]?.body?.outcome);
+    check("B.ok.dom_forensics",fin[0]?.body?.capture?.dom_forensics?.article_skeleton?.items===2,
+      JSON.stringify(fin[0]?.body?.capture?.dom_forensics).slice(0,160));
+    check("B.ok.no-execute-error",!fin[0]?.body?.capture?.dom_forensics?.error&&!fin[0]?.body?.capture?.dom_forensics?.execute_error,
+      JSON.stringify(fin[0]?.body?.capture?.dom_forensics).slice(0,160));
   }
 
   console.log(results.join("\n"));

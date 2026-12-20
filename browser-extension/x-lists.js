@@ -37,6 +37,20 @@ function captureBatchInPage(){
     }
     return {values,detail};
   };
+  // posted_at snowflake 推导（12-20 四期裁决）：X 改版把 time 元素从
+  // canonical 链接及 article 内拆光（article_times=0 实证）后，status_id
+  // 的 snowflake 毫秒位是唯一稳定时间证据,直接采信为 posted_at_raw。
+  // ms = (id >> 22) + 1288834974657 → RFC3339/ISO,与 postTime() 口径衔接。
+  // 非纯数字、位数异常或超出合理区间（twitter epoch ~ 现在+2天）返回 null,
+  // 调用方降级为空串+probe 记账,不 throw。
+  const snowflakePostedAt=sid=>{
+    if(!/^\d{15,20}$/.test(String(sid||"")))return null;
+    try{
+      const ms=Number((BigInt(sid)>>22n)+1288834974657n);
+      if(!Number.isFinite(ms)||ms<1288834974657||ms>Date.now()+172800000)return null;
+      return new Date(ms).toISOString();
+    }catch{return null;}
+  };
   const records=nodes.map(node=>{
     const links=Array.from(node.querySelectorAll('a[href*="/status/"]')).map(link=>{
       const href=link.getAttribute("href")||"";
@@ -108,30 +122,56 @@ function captureBatchInPage(){
       }
       return false;
     };
-    // 正文候选：非排除区的块级元素；叶子优先（不含其他候选），最长者中
-    // 优先带 lang 的 div。翻译行短文本同样排除。
-    const rawCands=[...node.querySelectorAll("div[lang],div,span")].filter(el=>{
-      const t=textOf(el).trim();
-      return t&&!excludedForText(el)&&!(t.length<=80&&TRANSLATE_RE.test(t));
-    });
-    const candSet=new Set(rawCands);
-    const leafCands=rawCands.filter(el=>{
-      for(const o of candSet){if(o!==el&&el.contains(o))return false;}
+    // header 前缀剥除（12-20 四期/job44 实证）：time 元素拆光后 headerBlock
+    // 定位不到,X 新形态把「显示名 @handle 日期 翻译行」与正文并进同一块
+    // 叶子元素（posts[2] 污染案例）。候选文本若以「显示名 @handle」或
+    // 「@handle+日期」签名开头,逐轮剥掉 header 前缀;剥后为空者退出候选
+    // （整块就是 header/翻译行）。无签名者原样保留——日期/提及开头的
+    // 正常正文不误伤。
+    const DATE_LINE_RE=/^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;
+    // header 签名：@handle 后须紧跟日期/翻译标记——防「短词 @提及 正文」
+    // 被整段误剥。
+    const HEAD_TAIL_RE="(?:\\d{1,2}月|\\d{4}年|\\d+[:：]|\\d+\\s*(?:秒|分钟|小时|天|周)|翻译|译自|显示原文|查看原文|translat|show original|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+    const NAME_HANDLE_RE=new RegExp("^\\s*[^@\\n]{1,60}?[ \\t\\n]+@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+    const LONE_HANDLE_RE=new RegExp("^\\s*@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+    const stripHeaderPrefix=s=>{
+      const src=String(s||"");
+      const hasSig=NAME_HANDLE_RE.test(src)||LONE_HANDLE_RE.test(src);
+      if(!hasSig)return src.replace(/\s+/g," ").trim();
+      let out=src;
+      for(let i=0;i<6;i++){
+        const before=out;
+        out=out.replace(NAME_HANDLE_RE,"");
+        out=out.replace(LONE_HANDLE_RE,"");
+        out=out.replace(DATE_LINE_RE,"");
+        out=out.replace(/^\s*(?:翻译自[^\n]{0,30}?显示原文|译自[^\n]{0,30}?显示原文|翻译自[^\n]{0,30}|译自[^\n]{0,30}|显示原文|查看原文|translated from[^\n]{0,40}?show original|show original|view original|show translation)(?=[\s\n]|$)/i,"");
+        if(out===before)break;
+      }
+      return out.replace(/\s+/g," ").trim();
+    };
+    // 正文候选：非排除区的块级元素,按剥除 header 前缀后的净文本排名;
+    // 叶子优先（不含其他候选）,lang div 优先。翻译行短文本同样排除。
+    const rawCands=[...node.querySelectorAll("div[lang],div,span")]
+      .map(el=>({el,text:excludedForText(el)?"":stripHeaderPrefix(textOf(el))}))
+      .filter(c=>c.text&&!(c.text.length<=80&&TRANSLATE_RE.test(c.text)));
+    const leafCands=rawCands.filter(c=>{
+      for(const o of rawCands){if(o.el!==c.el&&c.el.contains(o.el))return false;}
       return true;
     });
     const pool=(leafCands.length?leafCands:rawCands)
-      .slice().sort((a,b)=>textOf(b).trim().length-textOf(a).trim().length);
-    const langPick=pool.find(el=>el.tagName==="DIV"&&el.hasAttribute("lang"));
-    const topLen=pool.length?textOf(pool[0]).trim().length:0;
-    const pickedEl=(langPick&&textOf(langPick).trim().length>=topLen*0.5)?langPick:(pool[0]||null);
-    let text=pickedEl?textOf(pickedEl).replace(/\s+/g," ").trim():"";
-    let textSource=pickedEl?(pickedEl.tagName==="DIV"&&pickedEl.hasAttribute("lang")?"lang_block":"leaf_block"):"none";
+      .slice().sort((a,b)=>b.text.length-a.text.length);
+    const langPick=pool.find(c=>c.el.tagName==="DIV"&&c.el.hasAttribute("lang"));
+    const topLen=pool.length?pool[0].text.length:0;
+    const picked=(langPick&&langPick.text.length>=topLen*0.5)?langPick:(pool[0]||null);
+    const pickedEl=picked?.el||null;
+    let text=picked?picked.text:"";
+    let textSource=picked?(pickedEl.tagName==="DIV"&&pickedEl.hasAttribute("lang")?"lang_block":"leaf_block"):"none";
     if(!text&&tweet){text=(textOf(tweet)).replace(/\s+/g," ").trim();textSource="testid";}
-    const textCandidates=pool.slice(0,3).map(el=>({
-      text_len:textOf(el).trim().length,
-      tag:el.tagName?el.tagName.toLowerCase():null,
-      lang:el.hasAttribute("lang")||null,
-      picked:el===pickedEl,
+    const textCandidates=pool.slice(0,3).map(c=>({
+      text_len:c.text.length,
+      tag:c.el.tagName?c.el.tagName.toLowerCase():null,
+      lang:c.el.hasAttribute("lang")||null,
+      picked:c===picked,
     }));
     // 互动数：div[role=group] aria-label 全文解析（中英双形态），
     // 解析失败留空串不 throw；testid 锚作逐项辅助回退。
@@ -159,9 +199,27 @@ function captureBatchInPage(){
     const imageSrcs=[...new Set(photos.concat(mediaImgs)
       .map(img=>img.getAttribute("src")||"").filter(Boolean))];
     const [,author,status_id]=own.canonical;
+    // posted_at 口径：snowflake 推导值直接采信；DOM time（若有）仅作
+    // anomaly 对照——两者冲突记 probe.anomaly 不静默。status_id 异常时
+    // 回退 DOM 值，仍无则空串 + probe 记账。
+    const domPosted=postedAtRaw;
+    const derived=snowflakePostedAt(status_id);
+    let finalPosted="",postedAtSource="none",postedAnomaly=null;
+    if(derived){
+      finalPosted=derived;postedAtSource="snowflake";
+      if(domPosted){
+        const domMs=Date.parse(domPosted),devMs=Date.parse(derived);
+        if(Number.isFinite(domMs)&&Math.abs(domMs-devMs)>60000)
+          postedAnomaly={posted_at_dom:domPosted,posted_at_derived:derived,
+            diff_ms:Math.round(domMs-devMs)};
+      }
+    }else if(domPosted){
+      finalPosted=domPosted;
+      postedAtSource=timeSource==="link"?"dom_link":"dom_article";
+    }
     return {record:{
       status_id,author,url:"https://x.com/"+author+"/status/"+status_id,
-      posted_at_raw:postedAtRaw,
+      posted_at_raw:finalPosted,
       timeline_kind:contextEl?"context":"original",
       text,
       // The list archives rendered text. Chrome's page marker and X's own
@@ -181,7 +239,11 @@ function captureBatchInPage(){
       likes:metricValues.likes,reposts:metricValues.reposts,replies:metricValues.replies,
     },probe:{
       time_source:timeSource,
-      degraded:timeSource==="none",
+      posted_at_source:postedAtSource,
+      posted_at_dom:domPosted||null,
+      posted_at_anomaly:postedAnomaly,
+      snowflake_invalid:derived===null,
+      degraded:finalPosted==="",
       text_source:textSource,
       text_candidates:textCandidates,
       context_source:contextSource,

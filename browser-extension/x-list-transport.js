@@ -53,7 +53,7 @@
       let displays = [];
       try {
         displays = await chrome.system.display.getInfo();
-      } catch {}
+      } catch {} // 显示器枚举失败仅退化为默认几何池,窗口落点由创建后回读断言兜底,静默正确
       const pool = [];
       if (displays.length) {
         // 副屏优先（暴露面小），主屏兜底；显示器按是否主屏排序，副屏在前。
@@ -135,6 +135,14 @@
         dom_forensics: null,  // 判死路径临终 DOM 取证
       };
       let finish;
+      // 裸吞审计（12-20 四期裁决）：有记账价值的静默 catch 一律进 swallowLog,
+      // 随 finish detail（失败单）或 capture 原文（成功单）上交；收尾阶段
+      // （finish 已寄出后）的记账走 note() 进 pollDiag 心跳诊断。
+      const swallowLog=[];
+      const swallow=(site,e)=>{
+        if(swallowLog.length<8)
+          swallowLog.push({site,error:String(e?.message||e).slice(0,120)});
+      };
       const waitingPage = newLocalEntry();
       let localEntryUnavailable = false;
       const assertWindow = () => {
@@ -163,7 +171,7 @@
             const current=Number.isSafeInteger(id) && await chrome.tabs.get(id);
             if(current && current.windowId===win.id && current.url===waitingPage &&
                !current.pinned && !current.incognito && !current.pendingUrl) await chrome.tabs.remove(id);
-          } catch {}
+          } catch {} // 判死前的 best-effort 清场,主因已由下方 throw 上交,清理成败无记账价值
           throw new Error("list_intake_window_geometry_rejected");
         }
         windowId = win.id;
@@ -229,7 +237,7 @@
                 if(view.frameId!==0||localDocumentId&&view.documentId!==localDocumentId)
                   throw new Error("list_intake_document_changed");
                 localDocumentId=boundDocument=view.documentId;
-                if(tabLedger)await tabLedger.annotate(id,{document_id:localDocumentId},owner).catch(()=>{});
+                if(tabLedger)await tabLedger.annotate(id,{document_id:localDocumentId},owner).catch(e=>swallow("annotate_await_visible",e));
               }
               if (view.result === "visible") {
                 if (reported) await call(token,{action:"visibility",id:job.id,lease,phase,status:"resumed"},ep);
@@ -283,11 +291,13 @@
           // 才能让 renderer 真正解冻——tab.active 只管窗口内切换。
           // 导航前激活遥测:记录激活前后窗口/标签实读状态与 API 成败。
           try{
-            const [fgWin]=await chrome.windows.getAll({windowTypes:["normal"],focused:true}).catch(()=>[]);
+            const [fgWin]=await chrome.windows.getAll({windowTypes:["normal"],focused:true}).catch(e=>{swallow("pre_nav_get_all",e);return[]});
             if(fgWin&&fgWin.id!==win.id)foregroundWindowId=fgWin.id;
             activationTelemetry.pre_nav={at:Date.now(),foreground_window_id:fgWin?.id??null};
           }catch(e){activationTelemetry.pre_nav={at:Date.now(),error:String(e?.message||e).slice(0,120)};}
           try{
+            // 实读探针失败即产生 null,null 本身落进下方 pre_nav/recoveries
+            // 遥测字段构成记账——故 catch 不再另记,避免重复证据。
             const winBefore=await chrome.windows.get(win.id).catch(()=>null);
             const tabBefore=await chrome.tabs.get(id).catch(()=>null);
             activationTelemetry.pre_nav={...activationTelemetry.pre_nav||{},
@@ -365,7 +375,7 @@
                   identity.preproof_document_changed=true;
                 if(!targetDocumentId){
                   targetDocumentId=entry.documentId;
-                  if(tabLedger)await tabLedger.annotate(id,{url,document_id:targetDocumentId},owner).catch(()=>{});
+                  if(tabLedger)await tabLedger.annotate(id,{url,document_id:targetDocumentId},owner).catch(e=>swallow("annotate_document",e));
                 }
               }
               if(result?.reason==="home_account_unconfirmed" && entry?.documentId){
@@ -429,12 +439,13 @@
           // x_list_handoff.rs finish capture 分支）,每次一张量小。
           try{
             const [snap]=await chrome.scripting.executeScript({
-              target:{tabId:id,documentIds:[documentId]},
+              target:{tabId,documentIds:[documentId]},
               func:globalThis.YangmaoIdentityProof?.domForensics,
               args:[{basics:false,census:false,links:false,aria:false,skeleton:true,compose:false}]})
-              .catch(()=>null);
+              .catch(e=>[{error:String(e?.message||e).slice(0,120)}]);
             capture.dom_forensics={article_skeleton:snap?.result?.article_skeleton||null,
-              identity_proof_trace:identity?.proof||identity?.controls||null};
+              identity_proof_trace:identity?.proof||identity?.controls||null,
+              ...(snap?.error?{execute_error:snap.error}:{})};
           }catch(e){
             capture.dom_forensics={article_skeleton:null,
               identity_proof_trace:identity?.proof||identity?.controls||null,
@@ -493,6 +504,11 @@
       if(finish?.outcome==="failed"||finish?.reason==="list_intake_account_or_page_unconfirmed"){
         finish.detail.activation=activationTelemetry;
       }
+      // 裸吞审计上交：成功单挂 capture 原文,其余挂 finish detail。
+      if(swallowLog.length){
+        if(finish.outcome==="capture")finish.capture.transport_swallow_log=swallowLog;
+        else {finish.detail=finish.detail||{};finish.detail.swallow_log=swallowLog;}
+      }
       sourcePage=null;
       // A lost receipt affects delivery status, not the lifetime of the reader.
       let settled=false, receipt=null, receiptFailure=null;
@@ -510,18 +526,25 @@
           try{
             const fg=await chrome.windows.get(foregroundWindowId).catch(()=>null);
             if(fg&&fg.focused!==true){
-              await chrome.windows.update(foregroundWindowId,{focused:true}).catch(()=>{});
+              await chrome.windows.update(foregroundWindowId,{focused:true})
+                .catch(e=>note("swallow_foreground_restore",{error:String(e?.message||e).slice(0,120)}));
             }
-          }catch{}
+          }catch(e){note("swallow_foreground_restore",{error:String(e?.message||e).slice(0,120)});}
           foregroundWindowId=null;
         }
-        if(reserved&&!ledgerAcquired)await tabLedger.listOpeningFailed(waitingPage).catch(()=>{});
+        if(reserved&&!ledgerAcquired)
+          await tabLedger.listOpeningFailed(waitingPage)
+            .catch(e=>note("swallow_ledger_open_failed",{error:String(e?.message||e).slice(0,120)}));
         if(ledgerAcquired){
           await tabLedger.release(tabId);
           const closeOptions={...owner,windowId,urls:[waitingPage,packet.list_url],
             reason:[finish.outcome,finish.reason,!settled?"unrecorded":receipt?.stop].filter(Boolean).join(":")};
-          if(typeof tabLedger.finishAuto==="function")await tabLedger.finishAuto(tabId,closeOptions).catch(()=>{});
-          else await tabLedger.closeOwned(tabId,owner).catch(()=>{});
+          if(typeof tabLedger.finishAuto==="function")
+            await tabLedger.finishAuto(tabId,closeOptions)
+              .catch(e=>note("swallow_ledger_release",{error:String(e?.message||e).slice(0,120)}));
+          else
+            await tabLedger.closeOwned(tabId,owner)
+              .catch(e=>note("swallow_ledger_release",{error:String(e?.message||e).slice(0,120)}));
         }
       }
       if(receiptFailure)throw receiptFailure;
