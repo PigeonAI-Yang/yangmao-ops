@@ -20,7 +20,7 @@ TOOLS = [HERE / name for name in (
     "daily_run.py", "daily_picture.py", "assemble_daily.py", "openmotion_packaging.py",
     "openmotion_summary.py", "openmotion_daily_gate.py", "check_packaging_cues.py",
     "daily_storyboard.py", "daily_visual_check.py", "screen_copy_gate.py", "common.py",
-    "verify_render_input.py", "render-edition.mjs")] + [SCANNER]
+    "verify_render_input.py", "caption_transcribe.py", "render-edition.mjs")] + [SCANNER]
 LOCK = HERE / "daily-tools.sha256.json"
 PACKAGING = [assembly.MASTER / name for name in (
     "index.html","daily.css","compositions/opening-animation.html","compositions/masthead.html",
