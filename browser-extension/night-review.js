@@ -123,7 +123,7 @@ async function nightPage(h,ctx,stage,expires){
   const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
     // captureAccountControls 常开（站主 12-13 亲批三修单）：失败时 DOM 现场
     // （控件存在性/可见性/可见域）随 finish 落库，不再写死 false。
-    func:relationFollowRead,args:[ctx,null,{stage:stage||null,expires:expires||null},true]}).catch(()=>[]);
+    func:relationFollowRead,args:[ctx,null,{stage:stage||null,expires:expires||null},true,globalThis.YangmaoIdentityProof?.source]}).catch(()=>[]);
   if(entry?.frameId!==0||typeof entry.documentId!=="string"||
      b.document_id&&entry.documentId!==b.document_id)return {result:{status:"document_unconfirmed"}};
   if(!b.document_id&&matching){

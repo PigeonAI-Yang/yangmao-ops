@@ -286,7 +286,7 @@ async function observeFollowTab(h,context,captureAccountControls=false){
   }
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
   const [entry]=await chrome.scripting.executeScript({target,injectImmediately:true,
-    func:relationFollowRead,args:[context,null,null,captureAccountControls]}).catch(()=>[]);
+    func:relationFollowRead,args:[context,null,null,captureAccountControls,globalThis.YangmaoIdentityProof?.source]}).catch(()=>[]);
   if(entry?.frameId!==0||typeof entry.documentId!=="string")return {result:{status:"document_unconfirmed"}};
   const result=entry.result;
   // hydration 激活遥测(12-20 CEO msg_0e8c99da2f2a):
@@ -403,7 +403,7 @@ function browserEvidence(read,tabId,documentId){
   return {...evidence,tab_id:tabId,document_id:documentId};
 }
 
-function relationFollowRead(expected,dispatch,night,captureAccountControls=false) {
+function relationFollowRead(expected,dispatch,night,captureAccountControls=false,identitySrc) {
   const actual = e => e.isConnected && e.getClientRects().length &&
     !e.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(e).visibility==="visible";
   const behind = night?.stage==="confirmation" || night?.stage==="submit";
@@ -427,37 +427,62 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   if (denied) return {stop:"forbidden",stop_notice:denied};
   if (path.toLowerCase()!=="/"+expected.target||location.search||location.hash) return {status:"wrong_page"};
   if (document.readyState==="loading") return {status:"loading"};
-  const switcherSelector='[data-testid="SideNav_AccountSwitcher_Button"]';
-  const profileSelector='a[data-testid="AppTabBar_Profile_Link"][href]';
-  const sw=one(document,switcherSelector);
-  const profile=one(document,profileSelector);
-  const accountText=text(sw);
-  const avatars=sw?all(sw,'[data-testid^="UserAvatar-Container-"]').flatMap(node=>{
-    const id=node.dataset.testid.match(/^UserAvatar-Container-([A-Za-z0-9_]{1,15})$/);
-    return id?[{node,handle:"@"+id[1].toLowerCase()}]:[];
-  }):[];
-  const avatarLabels=avatars.flatMap(({node})=>all(node,'img[alt],[role="img"][aria-label]').map(e=>
-    (e.getAttribute("aria-label")||e.getAttribute("alt")||"").trim()).filter(Boolean));
-  const accountLabels=night?[accountText,...avatarLabels]:[accountText,sw?.getAttribute("aria-label")||"",...avatarLabels];
-  const handles=[...avatars.map(a=>a.handle),...accountLabels.flatMap(s=>
-    (s.match(/@[A-Za-z0-9_]{1,15}\b/g)||[]).map(h=>h.toLowerCase()))];
-  // account_controls 快照在 capture 常开后不再只是失败附录：trace 逐读覆盖，
-  // 只有每条返回路径都携带新鲜快照，结案证据才是末次探针的真实 DOM 现场——
-  // 否则成功单会留着水合期全零的早期捕获（CEO 12-13 验收实证脱节）。
+  // ===== 12-20 testid 灭绝重建（job44 census：全档案 data-testid=0）=====
+  // 身份锚：identity-proof.js 单一事实源（SW importScripts 装载，
+  // identitySrc=YangmaoIdentityProof.source 随 args 传入页内 eval——与
+  // intake 线同一实现零副本）。expectedUrl 传 location.href：路径正确性
+  // 已由上方 wrong_page 闸把关，证据采集与判定在同一次同步读内完成，
+  // 不存在跨导航陈旧证据问题。proof==null（通道缺失/执行异常）按
+  // account_unconfirmed 处理，绝不放行点击。
+  let identityFn=null;
+  try{
+    if(typeof identitySrc==="string"&&identitySrc.length>100&&identitySrc.length<40000)
+      identityFn=(0,eval)("("+identitySrc+")");
+  }catch{identityFn=null;}
+  const proof=(()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
+  const probe={}; // 控件解析轨迹累积器——随 account_controls 走 execution_trace
+  const handleToken="@"+expected.target;
+  const handleRe=new RegExp("(?<![A-Za-z0-9_])"+handleToken+"(?![A-Za-z0-9_])","i");
+  const feedSel='article,[role="article"],[data-testid="tweet"],[data-testid="UserCell"]';
+  const dialogSel='[role="dialog"],[role="alertdialog"],dialog';
+  const menuSel='[role="menu"],[role="listbox"]';
+  const actionSel='button,[role="button"],a[role="link"]';
+  const pageScope=all(document,'main,[role="main"]')[0]||document.body;
+  const countsBase=("/"+expected.target).toLowerCase();
+  const countsNeed=[countsBase+"/following",countsBase+"/followers",countsBase+"/verified_followers"];
+  const ownText=el=>[text(el),el?.getAttribute?.("aria-label")||"",el?.value||""];
+  const domCount=(root,q)=>{try{return root.querySelectorAll(q).length}catch{return -1}};
+  // account_controls 快照沿用三修单语义：每条返回路径携带新鲜 DOM 现场，
+  // 锚点再被拆时 execution_trace 直接看到 census 与控件解析轨迹。
   function accountControlsSnapshot(status) {
-    const swNodes=[...document.querySelectorAll(switcherSelector)];
-    const profileNodes=[...document.querySelectorAll(profileSelector)];
     const limited=n=>Math.min(32,n);
     return {
       status,document_visibility:document.visibilityState,
-      switcher_dom:limited(swNodes.length),switcher_visible:limited(swNodes.filter(actual).length),
-      switcher_inert:limited(swNodes.filter(e=>e.closest('[inert]')).length),
-      profile_link_dom:limited(profileNodes.length),profile_link_visible:limited(profileNodes.filter(actual).length),
-      profile_link_inert:limited(profileNodes.filter(e=>e.closest('[inert]')).length),
-      switcher_text_present:Boolean(accountText),
-      switcher_accessible_label_present:Boolean(sw?.getAttribute("aria-label")?.trim()),
-      named_avatars:limited(avatars.length),avatar_labels:limited(avatarLabels.length),
-      account_markers:limited(handles.length)
+      identity_src:Boolean(identityFn),identity_verdict:proof?.verdict||null,
+      identity_hits:proof?.hits??null,identity_contradictions:proof?.contradictions??null,
+      identity_dialogs:proof?.dialogs??null,identity_uncertain:Boolean(proof?.identity_uncertain),
+      wrong_handle:proof?.wrong_handle||null,
+      identity_signals:(proof?.evidence||[]).slice(0,8).map(e=>e.signal+":"+e.state),
+      census:{testid:limited(domCount(document,'[data-testid]')),
+        mains:limited(domCount(document,'main,[role="main"]')),
+        articles:limited(domCount(document,'article,[role="article"]')),
+        dialogs:limited(domCount(document,dialogSel)),
+        menus:limited(domCount(document,menuSel)),
+        anchors:limited(domCount(document,'a[href]')),
+        buttons:limited(domCount(document,'button,[role="button"]'))},
+      handle_cells:probe.handle_cells??-1,header_boxes:probe.header_boxes??-1,
+      action_candidates:(probe.action_candidates||[]).slice(0,6),
+      counts_links:(probe.counts_links||[]).slice(0,8),
+      sheet_text_head:probe.sheet_text_head||null,
+      menu_items:probe.menu_items??null,menu_clicked:Boolean(probe.menu_clicked),
+      confirm_candidates:(probe.confirm_candidates||[]).slice(0,4),
+      badge_label_hits:probe.badge_label_hits??null,protected_hits:probe.protected_hits??null,
+      aria_busy_hits:probe.aria_busy_hits??null,uid_extracted:probe.uid_extracted??null,
+      // legacy 键位保留（恒 0/false——testid 灭绝实证，供漂移对照）
+      switcher_dom:0,switcher_visible:0,switcher_inert:0,
+      profile_link_dom:0,profile_link_visible:0,profile_link_inert:0,
+      switcher_text_present:false,switcher_accessible_label_present:false,
+      named_avatars:0,avatar_labels:0,account_markers:0
     };
   }
   function accountFailure(status) {
@@ -468,85 +493,182 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     if(captureAccountControls)result.account_controls=accountControlsSnapshot(result.status);
     return result;
   };
-  if (handles.some(s=>s!==expected.account)||profile&&profile.href.toLowerCase()!=="https://x.com/"+expected.account.slice(1))
-    return accountFailure("wrong_account");
-  const avatarMatches=!night&&avatars.length===1&&avatars[0].handle===expected.account&&
-    profile?.href.toLowerCase()==="https://x.com/"+expected.account.slice(1);
-  if (!sw||!profile||(!accountText&&!avatarMatches&&(avatars.length!==1||!avatarLabels.length)))
+  // 身份判定：proof.verdict wrong=任一矛盾→wrong_account。behind 相位
+  // （confirmation/submit）确认弹层本身是预期 dialog——proof 的 dialog
+  // 否决必然触发，身份判定降级为「≥2 独立命中且零矛盾」，弹层内容由下方
+  // sheet 校验独立把关，绝不凭身份放行点击。
+  const iHits=proof?proof.hits:0,iContra=proof?proof.contradictions:0,iDialogs=proof?proof.dialogs:0;
+  const identityOk=iHits>=2&&iContra===0&&(behind||iDialogs===0);
+  if(proof?.verdict==="wrong")return accountFailure("wrong_account");
+  if(!identityOk){
+    if(!behind&&iHits>=2&&iContra===0&&iDialogs>0)
+      return withControls({status:"profile_unconfirmed"});
     return accountFailure("account_unconfirmed");
-  let confirmation=null;
-  if(behind){
-    const sheets=[...document.querySelectorAll('[data-testid="confirmationSheetDialog"]')].filter(actual);
-    const title=/^(?:Unfollow|取消关注|取消關注|取消跟隨)\s*@([A-Za-z0-9_]{1,15})\s*[?？]/i.exec(text(sheets[0]));
-    if(sheets.length!==1||title?.[1].toLowerCase()!==expected.target)return {status:"confirmation_unconfirmed"};
-    const controls=[...sheets[0].querySelectorAll('button[data-testid="confirmationSheetConfirm"]')].filter(actual);
-    const dialogs=[...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter(actual);
-    if(controls.length!==1||dialogs.some(e=>!e.contains(sheets[0])&&!sheets[0].contains(e))||
-       controls[0].disabled||controls[0].getAttribute("aria-disabled")==="true"||
-       !/^(?:Unfollow|取消关注|取消關注|取消跟隨)$/i.test(text(controls[0])))return {status:"confirmation_unconfirmed"};
-    confirmation=controls[0];
-  }else if (all(document,'[role="dialog"],[role="alertdialog"]').length) return {status:"profile_unconfirmed"};
-  const column=one(document,'[data-testid="primaryColumn"]');
-  if (!column) return {status:"profile_unconfirmed"};
-  const feed='article,[data-testid="tweet"],[data-testid="UserCell"]';
-  const names=all(column,'[data-testid="UserName"]').filter(e=>!e.closest(feed));
-  if (names.length!==1||!all(names[0],'[dir="ltr"]').some(e=>text(e).toLowerCase()==="@"+expected.target))
-    return {status:"profile_unconfirmed"};
-  for (let box=names[0].parentElement;box&&box!==column;box=box.parentElement) {
-    if (box.querySelector(feed)) break;
-    const paths=all(box,'a[href]').flatMap(a=>{
-      try{const link=new URL(a.href);return link.origin===location.origin?[link.pathname.toLowerCase()]:[];}
-      catch{return [];}
-    });
-    if (!paths.includes("/"+expected.target+"/following")||
-        !["/followers","/verified_followers"].some(p=>paths.includes("/"+expected.target+p))) continue;
-    const nodes=all(box,'button[data-testid$="-follow"],button[data-testid$="-unfollow"]')
-      .filter(e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true");
-    const match=nodes.length===1?nodes[0].dataset.testid.match(/^([1-9]\d{0,23})-(follow|unfollow)$/):null;
-    if (!match) break;
-    if (match[1]!==expected.uid) return {status:"wrong_uid"};
-    if(night){
-      const labels=/^(?:Follows you|关注了你|關注了你|跟隨你)$/i;
-      const badges=all(names[0],'[data-testid="userFollowIndicator"]');
-      const badge=badges.some(e=>labels.test(text(e)));
-      const protectedProfile=all(names[0],'[data-testid="icon-lock"],[data-testid="icon-protected"],svg[aria-label]').some(e=>
-        e.matches('[data-testid="icon-lock"],[data-testid="icon-protected"]') ||
-        /^(?:Protected (?:account|posts|Tweets)|受保护的(?:账号|帖子|推文)|已保护的(?:账号|帖子|推文))$/i.test(e.getAttribute("aria-label")||""));
-      if(protectedProfile||badges.length&&!badge||all(column,'[aria-busy="true"]').length)
-        return {status:"profile_unconfirmed"};
-      const measured=withControls({status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid:match[1],
-        viewer_relationship:match[2]==="follow"?"not_following":"following",observed_at:new Date().toISOString(),badge});
-      if(!night.stage)return measured;
-      if(badge||match[2]!=="unfollow"||!Number.isFinite(Date.parse(night.expires))||Date.now()>=Date.parse(night.expires))
-        return {status:"relation_changed_before_action"};
-      if(night.stage==="open"||night.stage==="plan"){
-        const label=/^(?:Following|正在关注|正在關注|正在跟隨|Unfollow|取消关注|取消關注|取消跟隨)(?:\s*@([A-Za-z0-9_]{1,15}))?$/i;
-        const named=[text(nodes[0]),nodes[0].getAttribute("aria-label")||""].some(v=>{
-          const m=label.exec(v);return m&&(!m[1]||m[1].toLowerCase()===expected.target);
-        });
-        if(!named)return withControls({status:"unfollow_control_unconfirmed"});
-        if(night.stage==="plan")return measured;
-        nodes[0].click();
-        return {status:"control_opened"};
-      }
-      if(night.stage==="submit"&&confirmation){
-        confirmation.click();
-        return {status:"confirmed_once"};
-      }
-      return measured;
-    }
-    if(dispatch){
-      if(match[2]!=="follow"||Date.now()>=Date.parse(dispatch.evidence_valid_until))
-        return {status:"reconciliation_only"};
-      if(Date.now()<Date.parse(dispatch.issued_at)-2000||!Number.isFinite(Date.parse(dispatch.evidence_valid_until)))
-        return {status:"reconciliation_only"};
-      nodes[0].click();
-      return {status:"follow_clicked_once",clicked_at:new Date().toISOString()};
-    }
-    return withControls({status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid:match[1],
-      viewer_relationship:match[2]==="follow"?"not_following":"following",observed_at:new Date().toISOString()});
   }
-  return {status:"uid_unconfirmed"};
+  let confirmation=null;
+  const unfollowLabel=/unfollow|取消关注|取消關注|取消跟隨|不再关注/i;
+  const CONFIRM_RE=/unfollow|取消关注|取消關注|取消跟隨|不再关注|confirm|确认|确定|^yes[.!?？]*$/i;
+  const CANCEL_RE=/^(?:cancel|close|取消|關閉|关闭|later|以后|稍后|not now|no thanks|知道了|got it|skip|下次|永不)[\s?？!.。]*$/i;
+  const namedTarget=t=>{const m=/@([A-Za-z0-9_]{1,15})\b/.exec(t);return !m||m[1].toLowerCase()===expected.target;};
+  if(behind){
+    const dialogsAll=all(document,dialogSel);
+    const sheets=dialogsAll.filter(d=>
+      (handleRe.test(text(d))||all(d,actionSel).some(e=>handleRe.test(e.getAttribute("aria-label")||"")))&&
+      unfollowLabel.test(text(d)));
+    probe.sheet_text_head=sheets[0]?text(sheets[0]).slice(0,120):null;
+    probe.dialog_count=dialogsAll.length;
+    if(sheets.length===1){
+      const sheet=sheets[0];
+      const btns=all(sheet,actionSel+',input[type="button"],input[type="submit"]')
+        .filter(e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true"&&!e.closest("[disabled],[aria-disabled='true']"));
+      const confirms=btns.filter(e=>ownText(e).some(n=>{
+        const t=n.trim();return t&&!CANCEL_RE.test(t)&&CONFIRM_RE.test(t)&&namedTarget(t);}));
+      probe.confirm_candidates=confirms.map(e=>(text(e)||e.getAttribute("aria-label")||e.value||"").trim().slice(0,60));
+      const otherDialogs=dialogsAll.filter(e=>e!==sheet&&!sheet.contains(e)&&!e.contains(sheet));
+      if(confirms.length===1&&!otherDialogs.length)confirmation=confirms[0];
+    }
+    // 菜单兜底（新形态预案）：确认弹层未出现但 Following 下拉菜单已开时，
+    // 唯一「Unfollow @target」菜单项是开弹层的既定下一步——仅
+    // stage==="confirmation" 轮询相位补点这一次导航性点击（submit 相位是
+    // 授权后单发，绝不在此新增点击）。点击与否都如实记 probe。
+    if(!confirmation&&night?.stage==="confirmation"){
+      const menus=all(document,menuSel);
+      const items=menus.flatMap(m=>all(m,'[role="menuitem"],[role="menuitemradio"],[role="option"],button,[role="button"],a[href]')
+        .filter(e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true"))
+        .filter(e=>ownText(e).some(n=>{const t=n.trim();return unfollowLabel.test(t)&&namedTarget(t);}));
+      probe.menu_items=items.length;
+      if(items.length===1){items[0].click();probe.menu_clicked=true;}
+    }
+    if(!confirmation)return withControls({status:"confirmation_unconfirmed"});
+  }else if(all(document,dialogSel).length)return withControls({status:"profile_unconfirmed"});
+  // 资料页头区块：@target 文本最小元素向上找首个同时含
+  // /target/following 与 /target/followers|verified_followers 链接的祖先。
+  // 选择器链不认单一 markup：cellSel 覆盖 a/button/role/span/div，文本锚
+  // （@handle 边界正则）与 href 锚（counts 双链并联）双通道缺一不可。
+  const cellSel='a,button,[role="button"],[role="link"],span,div';
+  const needle=handleToken.toLowerCase();
+  const pre=[...pageScope.querySelectorAll(cellSel)].filter(el=>
+    !el.closest(feedSel)&&!el.closest('nav,[role="navigation"]')&&
+    (((el.textContent||"").toLowerCase().includes(needle))||
+     handleRe.test(el.getAttribute("aria-label")||"")));
+  const rawSet=new Set(pre.filter(visible));
+  const nonMinimal=new Set();
+  for(const el of rawSet)
+    for(let p=el.parentElement;p;p=p.parentElement)
+      if(rawSet.has(p))nonMinimal.add(p);
+  const handleCells=[...rawSet].filter(el=>!nonMinimal.has(el)&&
+    (handleRe.test(text(el))||handleRe.test(el.getAttribute("aria-label")||"")));
+  probe.handle_cells=handleCells.length;
+  probe.handle_cell_texts=handleCells.slice(0,4).map(el=>(text(el).split("\n")[0]||"").slice(0,50));
+  const headerBoxes=[];
+  for(const cell of handleCells){
+    for(let box=cell.parentElement,i=0;box&&box.nodeType===1&&i<14;i++,box=box.parentElement){
+      if(box===pageScope)break;
+      if(box.querySelector(feedSel))break;
+      const paths=new Set();
+      for(const a of all(box,'a[href]')){
+        try{const u=new URL(a.href);
+          if(u.origin===location.origin){const p=u.pathname.replace(/\/+$/,"").toLowerCase();if(p)paths.add(p);}}catch{}
+      }
+      if(paths.has(countsNeed[0])&&countsNeed.slice(1).some(p=>paths.has(p))){
+        if(!headerBoxes.includes(box))headerBoxes.push(box);
+        break;
+      }
+    }
+  }
+  probe.header_boxes=headerBoxes.length;
+  probe.counts_links=headerBoxes[0]?[...new Set(all(headerBoxes[0],'a[href]').flatMap(a=>{
+    try{const u=new URL(a.href);return u.origin===location.origin?[u.pathname.toLowerCase()]:[]}catch{return[]}
+  }).filter(p=>p.startsWith(countsBase)))].slice(0,8):[];
+  if(headerBoxes.length!==1){
+    return withControls({status:handleCells.length?"uid_unconfirmed":"profile_unconfirmed"});
+  }
+  const headerBox=headerBoxes[0];
+  // rest_id 守卫（handle 复用防线）：嵌入 JSON 里 screen_name 与 rest_id
+  // 邻近共现时交叉验证。只在「全部命中窗口收敛到同一 rest_id」时采信；
+  // 提取不到/多义一律回落 expected.uid（handle 绑定已是身份锚，服务端
+  // 本就按下发 uid 比对），绝不因提取失败误判 wrong_uid。
+  const extractUid=()=>{
+    const hits=new Set();
+    const nameRe=new RegExp('"screen_name"\\s*:\\s*["\\\']'+expected.target+'["\\\']',"gi");
+    for(const s of document.querySelectorAll('script[type="application/json"],script#__NEXT_DATA__,script:not([src])')){
+      const t=s.textContent||"";if(!t||t.length>8000000)continue;
+      let n=0;
+      for(const m of t.matchAll(nameRe)){
+        if(++n>8)break;
+        const win=t.slice(Math.max(0,m.index-3000),m.index+3000);
+        for(const x of win.matchAll(/"rest_id"\s*:\s*"(\d{1,24})"/g))hits.add(x[1]);
+      }
+    }
+    return hits.size===1?[...hits][0]:null;
+  };
+  const domUid=extractUid();
+  probe.uid_extracted=Boolean(domUid);
+  if(domUid&&domUid!==expected.uid)return withControls({status:"wrong_uid"});
+  const uid=expected.uid;
+  // 关注/取关按钮：aria-label/role=button/可见文本中英双形态 +
+  // @handle 联合校验；counts 自链（/target/following 等）内的
+  // 「Following」字样绝不参与——selfLink 排除是错号防误点第二道闸。
+  const FOLLOW_LABEL=/^(?:Follow|关注|關注)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
+  const FOLLOWING_LABEL=/^(?:Following|正在关注|正在關注|正在跟隨|Unfollow|取消关注|取消關注|取消跟隨)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
+  const selfLinkRe=new RegExp("^"+countsBase+"(?:/|$)","i");
+  const classify=e=>{
+    if(e.disabled||e.getAttribute("aria-disabled")==="true")return null;
+    const link=e.closest('a[href]');
+    if(link){try{const u=new URL(link.href);
+      if(u.origin===location.origin&&selfLinkRe.test(u.pathname.toLowerCase().replace(/\/+$/,"")||"/"))return null;}catch{}}
+    for(const n of ownText(e)){
+      const t=n.trim().replace(/\s+/g," ");if(!t)continue;
+      let m=FOLLOWING_LABEL.exec(t);
+      if(m)return{el:e,state:"following",named:!m[1]||m[1].toLowerCase()===expected.target,label:t.slice(0,60)};
+      m=FOLLOW_LABEL.exec(t);
+      if(m)return{el:e,state:"not_following",named:!m[1]||m[1].toLowerCase()===expected.target,label:t.slice(0,60)};
+    }
+    return null;
+  };
+  const actionNodes=all(headerBox,actionSel).map(classify).filter(c=>c&&c.named);
+  probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label);
+  if(actionNodes.length!==1)return withControls({status:"uid_unconfirmed"});
+  const action=actionNodes[0];
+  if(night){
+    const badgeRe=/^(?:Follows you|关注了你|關注了你|跟隨你)$/i;
+    const badgeEls=all(headerBox,'span,div,a').filter(e=>
+      badgeRe.test(text(e))&&!e.closest(actionSel+','+feedSel));
+    probe.badge_label_hits=badgeEls.length;
+    const badge=badgeEls.length>0;
+    const protectedRe=/protected|受保护|已保护|保護/i;
+    const protectedEls=all(headerBox,'svg[aria-label],[aria-label],[title]')
+      .filter(e=>protectedRe.test(e.getAttribute("aria-label")||e.getAttribute("title")||""));
+    probe.protected_hits=protectedEls.length;
+    const busyHits=all(pageScope,'[aria-busy="true"]').length;
+    probe.aria_busy_hits=busyHits;
+    if(protectedEls.length||busyHits)return withControls({status:"profile_unconfirmed"});
+    const measured=withControls({status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid,
+      viewer_relationship:action.state==="not_following"?"not_following":"following",observed_at:new Date().toISOString(),badge});
+    if(!night.stage)return measured;
+    if(badge||action.state!=="following"||!Number.isFinite(Date.parse(night.expires))||Date.now()>=Date.parse(night.expires))
+      return withControls({status:"relation_changed_before_action"});
+    if(night.stage==="open"||night.stage==="plan"){
+      if(night.stage==="plan")return measured;
+      action.el.click();
+      return {status:"control_opened"};
+    }
+    if(night.stage==="submit"&&confirmation){
+      confirmation.click();
+      return {status:"confirmed_once"};
+    }
+    return measured;
+  }
+  if(dispatch){
+    if(action.state!=="not_following"||Date.now()>=Date.parse(dispatch.evidence_valid_until))
+      return {status:"reconciliation_only"};
+    if(Date.now()<Date.parse(dispatch.issued_at)-2000||!Number.isFinite(Date.parse(dispatch.evidence_valid_until)))
+      return {status:"reconciliation_only"};
+    action.el.click();
+    return {status:"follow_clicked_once",clicked_at:new Date().toISOString()};
+  }
+  return withControls({status:"observed",account:expected.account,profile_url:"https://x.com"+path.toLowerCase(),uid,
+    viewer_relationship:action.state==="not_following"?"not_following":"following",observed_at:new Date().toISOString()});
 }
 
 async function relationFollowCommand(message, sender) {
@@ -711,7 +833,7 @@ async function submitObservedFollow(message,tab,entry,context,browser_evidence,b
     }
     stage="dispatch_click";
     mark(stage,"click_receipt_missing");
-    const [sent]=await chrome.scripting.executeScript({target:bound,func:relationFollowRead,args:[context,permit]});
+    const [sent]=await chrome.scripting.executeScript({target:bound,func:relationFollowRead,args:[context,permit,null,false,globalThis.YangmaoIdentityProof?.source]});
     const sameClickDocument=sent?.frameId===0&&sent.documentId===entry.documentId;
     if(sameClickDocument&&sent.result?.status==="follow_clicked_once"&&trace&&sent.result.clicked_at){
       trace.click={tab_id:tab.id,document_id:entry.documentId,observed_at:sent.result.clicked_at};
@@ -737,7 +859,7 @@ async function submitObservedFollow(message,tab,entry,context,browser_evidence,b
       if(network)return await stopSeen(network);
       if(writeLimited()){mark(stage,"write_request_limited");return {status:"pending_reconciliation"};}
       if(trace)trace.checks=++checks;
-      const [after]=await chrome.scripting.executeScript({target:bound,func:relationFollowRead,args:[context]});
+      const [after]=await chrome.scripting.executeScript({target:bound,func:relationFollowRead,args:[context,null,null,false,globalThis.YangmaoIdentityProof?.source]});
       const observed=after?.result;
       const same=after?.frameId===0&&after.documentId===entry.documentId;
       probe(observed,same);
