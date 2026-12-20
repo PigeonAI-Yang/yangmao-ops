@@ -160,9 +160,10 @@ def extract_scene_text_chunks(html_src):
     body = _re.sub(r"<script[\s\S]*?</script>", "", html_src, flags=_re.I)
     body = _re.sub(r"<style[\s\S]*?</style>", "", body, flags=_re.I)
     body = _re.sub(r"<!--[\s\S]*?-->", "", body)
+    from html import unescape
     chunks = []
     for piece in _re.split(r"<[^>]+>", body):
-        piece = piece.strip()
+        piece = unescape(piece).strip()
         if piece:
             chunks.append(piece)
     return chunks

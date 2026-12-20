@@ -76,9 +76,45 @@ def _progress(shot, color):
             f'background:{color};border-radius:7px"></div>')
 
 
+def _est_em(text):
+    """估算文本宽度的 em 数：CJK/全角按 1em，ASCII 与半角按 0.55em。"""
+    import unicodedata as _ud
+    total = 0.0
+    for ch in text:
+        total += 1.0 if _ud.east_asian_width(ch) in ("W", "F") else 0.55
+    return total
+
+
+def _fit_sizes(shot, width_px, pad, detail_base, focus_base):
+    """确定性字号烘焙：按文本量估算行数，确保焦点+逐字细节完整落在面板内。
+    输入侧计算、生成期定值——不做运行期量测改写（版式法则）。"""
+    detail = shot.get("fields", {}).get("detail", "") or ""
+    focus = shot.get("focus") or ""
+    content_w = max(width_px - pad - 48, 200)
+    avail_h = 784 - pad * 2 - 64  # 扣除 kicker 胶囊与进度条的固定占位
+    focus_size = focus_base
+    for _ in range(30):
+        focus_lines = max(1, -(-int(_est_em(focus) * focus_size) // content_w)) if focus else 0
+        focus_h = focus_lines * focus_size * 1.2 + (34 if focus else 0)
+        detail_h_avail = avail_h - focus_h - 54  # detail 上间距与分隔线
+        best = detail_base
+        for _ in range(40):
+            # 行数按 em 总量/每行 em 容量估算，每行 em 容量 = content_w/best
+            cap = content_w / best
+            lines = max(1, -(-int(_est_em(detail)) // int(cap))) if detail else 0
+            if lines * best * 1.32 <= detail_h_avail or best <= 26:
+                break
+            best -= 2
+        if focus_lines <= 2 or focus_size <= 40:
+            return focus_size, best
+        focus_size -= 6
+    return focus_size, best
+
+
 def _text_column(shot, color, width_px, pad=54, detail_size=46, focus_size=64):
     """Shared text column: kicker chip, focus phrase, verbatim detail, progress."""
     sid = shot["id"]
+    focus_size, detail_size = _fit_sizes(shot, width_px, pad, detail_size, focus_size)
     key = escape(shot.get("captions_key") or "")
     focus = escape(shot.get("focus") or "")
     body = _focus_markup(shot, color)

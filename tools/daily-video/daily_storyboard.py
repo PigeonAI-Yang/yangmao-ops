@@ -1,5 +1,6 @@
 """Structural validation of body shots against the actual caption clock."""
 import hashlib
+import re
 import json
 from pathlib import Path
 
@@ -93,7 +94,11 @@ def verify_mounts(project, rows, mounts):
             path = (project / m["data-composition-src"]).resolve()
             need(path == project / "compositions" / row["composition"] and path.is_file(),
                  f"{sid}: invalid editorial composition path")
-            doc = BeautifulSoup(path.read_text(encoding="utf-8"), "html.parser")
+            # <template> 在 html.parser 下内容被当作不透明片段，get_text() 读不到
+            # 节点内可见文字（bs4 4.13 行为）。包装 <template> 只是运输容器，
+            # 校验语义针对正文 DOM，这里剥壳再解析。
+            comp_src = re.sub(r"</?template\s*>", "", path.read_text(encoding="utf-8"))
+            doc = BeautifulSoup(comp_src, "html.parser")
             node = doc.find(attrs={"data-composition-id": sid})
             need(node is not None and abs(float(node["data-duration"]) - (row["end"] - row["start"])) < .000002,
                  f"{sid}: editorial composition duration differs")
@@ -106,7 +111,7 @@ def verify_mounts(project, rows, mounts):
                 # evidence. Validate the timeline registration and that every
                 # referenced media file lives inside the project body assets.
                 need(timeline_js, f"{sid}: scene 缺少 gsap 时间轴注册")
-                need(node.get_text(strip=True, types=None) or media, f"{sid}: scene 为空场景")
+                need(node.get_text(strip=True) or media, f"{sid}: scene 为空场景")
                 for el in media:
                     rel = el.get("src", "")
                     actual = (project / rel).resolve()
@@ -123,12 +128,12 @@ def verify_mounts(project, rows, mounts):
                      and sha256(actual) == sha256(source),
                      f"{sid}: mounted media does not match its source")
                 if kind == "crop":
-                    need(not node.get_text(strip=True, types=None), f"{sid}: crop 应纯画面无文字")
+                    need(not node.get_text(strip=True), f"{sid}: crop 应纯画面无文字")
                 if kind == "video":
                     need(media[0].get("data-has-audio") == "false" and media[0].has_attr("muted"),
                          f"{sid}: 演示视频必须静音且不进音轨")
             else:
-                need(not media and node.get_text(strip=True, types=None) and timeline_js,
+                need(not media and node.get_text(strip=True) and timeline_js,
                      f"{sid}: no original animated scene")
             continue
         raise ValueError(f"{sid}: 非 editorial-body 模板已废除（注册模板体系删除）")

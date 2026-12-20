@@ -373,19 +373,36 @@ def build(args):
         if chars(ps[0]) == chars(fixed_intro) and tim["captions"][0]["text"] == ps[0]:
             intro_caption = 0
             body_caption = 1
-            body_para = 2
         elif len(tim.get("captions", [])) >= 3 and chars(ps[0]) == chars(
                 tim["captions"][0]["text"] + tim["captions"][1]["text"]
         ) and chars(tim["captions"][1]["text"]) == chars(fixed_intro):
             intro_caption = 1
             body_caption = 2
-            body_para = 1
         else:
             raise ValueError("Unexpected daily intro")
     else:
         intro_caption = 0
         body_caption = 1
-        body_para = 2 if chars(ps[0]) == chars("以下是今天的主要内容。") else 1
+
+    # 正文首段必须锚定在摘要口播结束之后，而摘要段落索引只能从签发件
+    # 语义推导——summary_para 由摘要条目的 cue 段落（或签发显式声明）给出。
+    # 历史事故：12-19 a26c94f 把 joined_intro 形态的 body_para 写死成 1，
+    # 假定该形态没有摘要段；实际签发件欢迎句并入 ps[0] 后摘要仍在 ps[1]，
+    # 于是 summary-to-body 纸带锚在摘要开始处而非结束处——摘要卡只存活
+    # 转场动画本身的 3 秒、正文画面全部提前约 32 秒压住摘要口播（12-19
+    # 与 12-20 daily-v8 两期成片中招）。用签发语义修正并加硬闸防回归。
+    configured_summary = plan.get("summary_para")
+    cue_paras = [e["cue"]["para"] for e in plan.get("entries") or []
+                 if isinstance(e, dict) and isinstance(e.get("cue"), dict)]
+    summary_para = configured_summary if isinstance(configured_summary, int) else (
+        cue_paras[0] if cue_paras and all(p == cue_paras[0] for p in cue_paras) else None)
+    if summary_para is None:
+        # 无签发摘要锚点可用的旧形态：开场 0、摘要 1、正文 2；
+        # ps[0] 仅含引导句时正文结构不变。
+        summary_para = 1
+    body_para = summary_para + 1
+    if body_para >= len(ps) - 1 or not chars(ps[summary_para]):
+        raise ValueError("签发口播结构缺少摘要或正文段落，无法锚定摘要转场")
     closing_para = len(ps)-3 if plan.get("closing_sections") == ["tools", "community"] else len(ps)-2
     anchors = {0: "opening-animation", p0[body_para]: "summary-to-body", p0[closing_para]: "savings-to-news"}
     opening_resume = quiet_resume_frame(raw, 0, fps=fps)
@@ -424,6 +441,19 @@ def build(args):
         clock, narration, tim["captions"][intro_caption]["text"], tim["captions"][body_caption]["start"])
     close = frame(shift(times[p0[len(ps)-1]]))  # 片尾固定邀请句起点=正文结束，段落数随期数变
     dur = math.ceil(max(close + 8.6, len(narration)/RATE)*fps)/fps
+
+    # 摘要模块存活期硬闸（站长 12-20 定案的事故防线）：
+    # summary-to-body 纸带的隐藏切换点是正文画面首次可见的时刻。
+    # 它必须落在正文口播起点之后；落在摘要口播当中就意味着摘要卡
+    # 被提前切走、正文画面压住摘要——每期摘要长度不同，这条闸必须
+    # 按本期实际口播时钟动态验证，不许假定固定时长。
+    summary_covered = (windows["summary-to-body"]["start_frame"]
+                       + windows["summary-to-body"]["hidden_cut_frame"]) / fps
+    body_out_start = clock.frame(shift(times[p0[body_para]])) / fps
+    if summary_covered < body_out_start - 0.05:
+        raise ValueError(
+            f"摘要模块被提前跳过：隐藏切换点 {summary_covered:.2f}s 早于正文口播起点 "
+            f"{body_out_start:.2f}s——摘要转场锚点错误，拒绝装配")
 
     spans = None
     if plan.get("closing_sections") == ["tools", "community"]:
