@@ -84,6 +84,7 @@ IDIOMS = sorted([
     "千年", "唯一", "零数据", "一分钱",
     "另一家", "另一款", "另一条", "另一件", "另一边",
     "第三方", "二次", "两岸", "两可",
+    "喜加一",
     "十几", "几十", "数百", "数千", "数万", "几百", "几千", "几万",
     "一个", "一条", "一批", "一项", "一张", "一份", "一套", "一遍",
 ], key=len, reverse=True)
@@ -141,6 +142,13 @@ def transcribe(text):
         single = len(token) == 1
         has_unit = any(c in "十百千万亿" for c in token)
 
+        # A bare 万/亿 with value 0 is not a number at all: it is the display
+        # unit suffix of an already-arabic coefficient (4,100 亿, 200 多万).
+        # parse_cjk_number reads the lone suffix as (0, ""), which would otherwise
+        # be rewritten to "0" and corrupt a correct caption. Skip it entirely.
+        if single and token in "万亿" and value == 0:
+            continue
+
         # Year digit-reading: 二零二七年 -> 2027 年
         if re.fullmatch(r"[零一二三四五六七八九]{4}", token) and nxt == "年":
             edits.append((start, end, "".join(str(ONES[c]) for c in token)))
@@ -170,7 +178,9 @@ def transcribe(text):
             edits.append((start, end, _fmt(value, trailing)))
             continue
         # Single digit cardinal only when measured or a duration/time
-        if single and (nxt in _MEASURE or any(work[end:].startswith(u) for u in _TIME_WORDS)):
+        # (nxt must be non-empty: "" is a substring of every string, so a trailing
+        # single-digit number at end-of-line would always look "measured".)
+        if single and ((nxt and nxt in _MEASURE) or any(work[end:].startswith(u) for u in _TIME_WORDS)):
             edits.append((start, end, str(value)))
             continue
         if single and nxt == "点":

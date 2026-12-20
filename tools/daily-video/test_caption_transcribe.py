@@ -80,6 +80,30 @@ class TestUnitsTight(unittest.TestCase):
                          "每天 200 多万 token 的免费额度")
 
 
+class TestNoOpOnCorrectArabic(unittest.TestCase):
+    """The guard runs on caption_display too, so correct arabic lines must pass
+    through untouched. A lone 万/亿 suffixing an arabic coefficient is a display
+    unit, not a number — it must never be rewritten to a bare 0."""
+
+    def test_arabic_yi_preserved(self):
+        self.assertEqual(transcribe("这次的模型总参数 4,100 亿"), "这次的模型总参数 4,100 亿")
+
+    def test_arabic_yi_small(self):
+        self.assertEqual(transcribe("每次推理只激活 116 亿"), "每次推理只激活 116 亿")
+
+    def test_xijiaoyi_idiom(self):
+        # 喜加一 is a fixed gaming-community term (epic 喜加一), not a quantity.
+        self.assertEqual(transcribe("圣诞游戏喜加一"), "圣诞游戏喜加一")
+
+    def test_lone_wan_suffix(self):
+        self.assertEqual(transcribe("每天 200 多万 token"), "每天 200 多万 token")
+
+    def test_empty_string_measure_trap(self):
+        # "" is a substring of every string; a trailing single digit at EOL must
+        # not be treated as measured purely because nxt is empty.
+        self.assertEqual(transcribe("三件"), "3 件")
+
+
 class TestRealSignedLines(unittest.TestCase):
     """Directly from 2026-12-20 signed caption_display — must already match."""
 
