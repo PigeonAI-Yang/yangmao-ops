@@ -607,7 +607,10 @@ async function inspect(phase, expected) {
     return {opened:true};
   }
   if(phase==="hint"){
-    const controls=all(document,'[data-testid="toast"] a[href]');
+    // toast testid 灭绝重建（12-20）：legacy toast 并联 + 通用实况区
+    // （role=alert/status、aria-live 容器）内的链接。permalink 过滤与
+    // exactly-1 闸不变——实况区里混入的其他链接不改变判定。
+    const controls=all(document,'[data-testid="toast"] a[href],[role="alert"] a[href],[role="status"] a[href],[aria-live] a[href]');
     const urls=[...new Set([location.href,...controls.map(a=>a.href)]
       .filter(u=>u.startsWith(profileURL+"/status/")&&/^[1-9]\d{14,19}$/.test(u.slice(profileURL.length+8))))];
     return {permalink:urls.length===1?urls[0]:null};
@@ -615,12 +618,17 @@ async function inspect(phase, expected) {
   // 发后删除流程(两段式核验的失败去向):同一永久链接页面上分四步走,
   // 每步只做一件事、结果可独立复核——打开 caret 菜单、选中删除项、确认
   // 弹窗、核验帖子已消失。任何一步找不到唯一控件就如实失败,不猜不盲点。
-  // 菜单项与确认按钮按 data-testid 和角色定位,文案只作交叉印证(账号是
-  // 中文界面,但绝不依赖单一语言文案)。
+  // 菜单项与确认按钮按 data-testid（并联辅助）+ 角色 + 中英文案定位,
+  // 文案只作交叉印证(账号是中文界面,但绝不依赖单一语言文案)。
+  // 12-20 testid 灭绝重建：article 即推文卡（引用是 div[role=link] 不是
+  // 嵌套 article）；主栏=main/[role=main] exactly-1；caret/菜单/确认钮
+  // 全部 exactly-1 闸,多候选零候选一律判存疑停下,绝不盲点。
   if(/^delete_(open|pick|confirm|verify)$/.test(phase)){
     if(location.href!==expected.permalink)return {reason:"public_target_changed"};
-    const tweetRoot='article[data-testid="tweet"]';
-    const columns=[...document.querySelectorAll('[data-testid="primaryColumn"]')];
+    const tweetRoot='article[data-testid="tweet"],article';
+    const legacyColumns=[...document.querySelectorAll('[data-testid="primaryColumn"]')].filter(node=>visible(node));
+    const columns=legacyColumns.length?legacyColumns:
+      [...document.querySelectorAll('main,[role="main"]')].filter(node=>visible(node));
     if(columns.length!==1)return {reason:"delete_layout_unconfirmed"};
     const rows=[...columns[0].querySelectorAll(tweetRoot)];
     // 目标帖本体:永久链接的数值状态 ID 对应的那一行。删除核验时它
@@ -628,7 +636,9 @@ async function inspect(phase, expected) {
     const targetRow=rows.find(row=>{
       const clock=row.querySelector('time[datetime]');
       const link=clock?.closest('a[href]')?.href;
-      return link===expected.permalink;
+      if(link===expected.permalink)return true;
+      // time 锚缺席时退到行内 canonical 锚直配（permalink 全链比对）。
+      return [...row.querySelectorAll('a[href]')].some(a=>a.href===expected.permalink);
     });
     if(phase==="delete_verify"){
       if(!targetRow)return {deleted:true};
@@ -638,22 +648,37 @@ async function inspect(phase, expected) {
     }
     if(!targetRow)return {reason:"delete_target_missing"};
     if(phase==="delete_open"){
-      const carets=[...targetRow.querySelectorAll('[data-testid="caret"]')].filter(node=>visible(node));
+      // caret=testid 并联 + 行内「更多」类按钮（aria-label/文本中英）。
+      // 「Show more/显示更多」是正文展开钮不是菜单钮,显式排除——误点它
+      // 只展开文本,但会让菜单步如实落空,故宁可排除也不冒名。
+      const caretLabel=/more|更多|操作|管理|选项|caret|ellipsis|options?/i;
+      const caretBlock=/show more|显示更多|查看更多|more replies|更多回复|展开|view more/i;
+      const carets=[...targetRow.querySelectorAll('[data-testid="caret"],button,[role="button"]')]
+        .filter(node=>visible(node)&&(node.getAttribute("data-testid")==="caret"||(()=>{
+          const label=((node.getAttribute("aria-label")||"").trim()||(node.innerText||node.textContent||"").trim());
+          return caretLabel.test(label)&&!caretBlock.test(label);
+        })()));
       if(carets.length!==1)return {reason:"delete_caret_unconfirmed",caret_count:carets.length};
       carets[0].click();
       return {delete_open_clicked:true};
     }
     if(phase==="delete_pick"){
-      const items=[...document.querySelectorAll('[role="menu"] [role="menuitem"],[data-testid="Dropdown"] [role="menuitem"]')]
+      const items=[...document.querySelectorAll('[role="menu"] [role^="menuitem"],[role="menu"] [role="button"],[role="menu"] button,[data-testid="Dropdown"] [role^="menuitem"],[data-testid="Dropdown"] [role="button"],[data-testid="Dropdown"] button')]
         .filter(node=>visible(node));
-      const delLabel=/^(删除|刪除|Delete)$/;
+      const delLabel=/^(?:删除|刪除|delete(?:\s+post)?|remove(?:\s+post)?|删除推文|刪除貼文)$/i;
       const hits=items.filter(node=>delLabel.test((node.innerText||"").trim())||delLabel.test(node.getAttribute("aria-label")||""));
       if(hits.length!==1)return {reason:"delete_menu_item_unconfirmed",menu_count:items.length,hit_count:hits.length};
       hits[0].click();
       return {delete_pick_clicked:true};
     }
     if(phase==="delete_confirm"){
-      const confirms=[...document.querySelectorAll('[data-testid="confirmationSheetConfirm"]')].filter(node=>visible(node));
+      // confirmationSheetConfirm testid 并联 + alertdialog/dialog 内删除系
+      // 按钮（aria-label/文本中英）。Cancel/取消 不匹配删除正则,exactly-1
+      // 闸不变——找不到唯一删除钮就判存疑,绝不盲点。
+      const delRe=/删除|刪除|delete|remove/i;
+      const confirms=[...document.querySelectorAll('[data-testid="confirmationSheetConfirm"],[role="alertdialog"] button,[role="alertdialog"] [role="button"],[role="dialog"] button,[role="dialog"] [role="button"]')]
+        .filter(node=>visible(node)&&(node.getAttribute("data-testid")==="confirmationSheetConfirm"||
+          delRe.test((node.getAttribute("aria-label")||"").trim())||delRe.test((node.innerText||node.textContent||"").trim())));
       if(confirms.length!==1)return {reason:"delete_confirm_unconfirmed",confirm_count:confirms.length};
       confirms[0].click();
       return {delete_confirm_clicked:true};
@@ -1043,15 +1068,39 @@ async function inspect(phase, expected) {
   { const ip=(()=>{try{const fn=(0,eval)("("+(expected.identity_src||"")+")");
     return fn(expected.account,null)||{};}catch{return {};}})();
     if(ip.verdict==="wrong")return {reason:"wrong_account"}; }
-  const candidates=[...document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
+  // 编辑器锚 testid-free 重建（12-20 灭绝）：legacy tweetTextarea_0 并联
+  // + 全量 contenteditable 锚（role=textbox 语义锚与裸 contenteditable
+  // 都收）+ dialog 内 textarea 兜底。writable() 的 role 门与 pageRoot
+  // 绑定、exactly-1 闸不变——compose 页出现第二个可写框仍判存疑,
+  // 绝不盲点。
+  const editorSelector='[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="plaintext-only"],[contenteditable="true"],[contenteditable="plaintext-only"],[role="dialog"] textarea';
+  const rawCandidates=[...document.querySelectorAll(editorSelector)];
+  // contenteditable 嵌套去重：新编辑器若把 textbox 套在另一层
+  // contenteditable 里,只保留最外层候选——内层继承外层可写性,
+  // 两者并存会把唯一编辑器误判成 composer_ambiguous。
+  const rawSet=new Set(rawCandidates);
+  const candidates=rawCandidates.filter(n=>{
+    for(let p=n.parentElement;p;p=p.parentElement)if(rawSet.has(p))return false;
+    return true;
+  });
   const dialogList=dialogs();
   const interactive='[hidden],[aria-hidden="true"],[inert],[aria-disabled="true"]';
   // On the exact dedicated route, bind the unique writable field and the
   // author/submit controls in its own main region. Back and drafts are optional
   // navigation controls, not ownership of this composer.
   const pageRegion='main,[role="main"]';
-  const pageSubmit='button[data-testid="tweetButton"],button[data-testid="tweetButtonInline"]';
-  const writable=node=>visible(node)&&node.getAttribute("role")==="textbox"&&node.isContentEditable&&
+  const legacySubmitSel='button[data-testid="tweetButton"],button[data-testid="tweetButtonInline"]';
+  // 发表钮 testid-free 重建：legacy testid 并联 + button/[role=button] 按
+  // 中英文案 exact-match。写入动作 exactly-1 闸不变,多候选/零候选判存疑。
+  const submitLabelRe=/^(?:post|publish|发帖|發帖|发推文|發推文|发布|發佈|帖子)$/i;
+  const submitBlockRe=/schedule|定时|draft|草稿|later|close|关闭|取消|cancel/i;
+  const submitLabelOf=node=>[node.getAttribute("aria-label"),(node.innerText||node.textContent||"")]
+    .map(s=>String(s||"").replace(/\s+/g," ").trim()).filter(Boolean);
+  const isSubmitNode=node=>node.matches(legacySubmitSel)||
+    ((node instanceof HTMLButtonElement||node.tagName==="BUTTON"||node.getAttribute("role")==="button")&&
+     submitLabelOf(node).some(l=>submitLabelRe.test(l)&&!submitBlockRe.test(l)));
+  const writable=node=>visible(node)&&node.isContentEditable&&
+    (node.getAttribute("role")==="textbox"||!node.getAttribute("role"))&&
     !node.closest(interactive+', [aria-readonly="true"]');
   const reachable=node=>{
     if(!node)return false;
@@ -1079,14 +1128,14 @@ async function inspect(phase, expected) {
           new URL(a.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;
       }catch{return false;}}).length===1||
       activeScope("img").filter(img=>proof?.portrait&&portrait(img)===proof.portrait).length===1);
-    const controls=activeScope(pageSubmit);
+    const submitNodes=activeScope('button,[role="button"]').filter(isSubmitNode);
     const bound=proof?.pageRoot===main&&field&&proof.editor===field;
     const accessible=Boolean(bound||reachable(field));
     pageEvidence={writable_fields:fields.length,own_region:Boolean(main&&visible(main)),
-      author_count:authors.length,author_matched:author,submit_count:controls.length,
+      author_count:authors.length,author_matched:author,submit_count:submitNodes.length,
       back_count:activeScope('button[data-testid="app-bar-back"]').length,
       drafts_count:activeScope('button[data-testid="unsentButton"]').length,editor_reachable:accessible};
-    if(pageEvidence.own_region&&author&&controls.length===1&&accessible&&(!readPrepared||bound))
+    if(pageEvidence.own_region&&author&&submitNodes.length===1&&accessible&&(!readPrepared||bound))
       pageRoot=main;
   }
   const checks=candidates.map(node=>{
@@ -1099,7 +1148,7 @@ async function inspect(phase, expected) {
   });
   const editors=checks.filter(item=>!item.reason);
   const topology=dialogList.slice(0,8).map(d=>{
-    const areas=[...d.querySelectorAll('[data-testid="tweetTextarea_0"]')];
+    const areas=[...d.querySelectorAll(editorSelector)];
     return {role:d.getAttribute("role"),nested_child:Boolean(d.querySelector('[role="dialog"],[role="alertdialog"]')),
       inside_ancestor_dialog:Boolean(d.parentElement?.closest('[role="dialog"],[role="alertdialog"]')),
       contains_textarea:areas.length,aria_hidden_ancestor:Boolean(d.closest('[aria-hidden="true"]')),
@@ -1143,8 +1192,15 @@ async function inspect(phase, expected) {
     node.closest(dialogSelector)===root;
   const controls=selector=>all(root,selector).filter(owns);
   const singleControl=selector=>{const matches=controls(selector);return matches.length===1?matches[0]:null;};
-  const submitSelector=fullPage?pageSubmit:'button[data-testid="tweetButton"]';
-  const draftContaminated=()=>controls('[data-testid="attachments"],[data-testid="tweetPhoto"],img[src^="blob:"]').length>0||
+  // 发表钮收集器：legacy testid 与中英文案锚并联去重,exactly-1 由
+  // singleControl 语义保留——多候选返回 null 判存疑,绝不盲点。
+  const submitButtons=()=>{const seen=new Set(),out=[];
+    for(const node of controls('button,[role="button"]')){
+      if(seen.has(node))continue;
+      if(isSubmitNode(node)){seen.add(node);out.push(node);}
+    }return out;};
+  const submitButton=()=>{const matches=submitButtons();return matches.length===1?matches[0]:null;};
+  const draftContaminated=()=>controls('[data-testid="attachments"],[data-testid="tweetPhoto"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').length>0||
     [...root.querySelectorAll('input[type="file"]')].some(node=>owns(node)&&node.files?.length);
   const avatars=controls('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"],[data-testid^="UserAvatar-Container-"],[role="img"][aria-label],a[href],img[alt]');
   const authorProven=avatars.some(node=>
@@ -1156,7 +1212,13 @@ async function inspect(phase, expected) {
     node instanceof HTMLImageElement&&proof?.portrait&&portrait(node)===proof.portrait);
   const draft=one(editor,'[data-contents="true"]');
   const readDraftText=()=>{
-    if(!draft)return null;
+    if(!draft){
+      // Draft.js data-* 缺席兜底（12-20 灭绝重建）：编辑器仍是
+      // contenteditable,按渲染文本读取。空判定与逐字比对语义不变——
+      // 渲染层换行差异只会让 textMatches 如实失败,绝不误判一致。
+      const raw=typeof editor.innerText==="string"?editor.innerText:(editor.textContent||"");
+      return raw.replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"").replace(/\n+$/,"");
+    }
     const blocks=all(draft,'[data-block="true"]');
     if(!blocks.length||blocks.some(block=>block.parentElement.closest('[data-block="true"]')))return null;
     const blockSet=new Set(blocks);
@@ -1194,7 +1256,7 @@ async function inspect(phase, expected) {
     if(nativeAvatars.length>1||(!nativeAvatars.length&&!linkedAuthor))
       return {reason:"composer_author_unconfirmed",diagnostics};
     if(dialogList.some(dialog=>dialog!==root&&!dialog.contains(root))||
-       !singleControl(submitSelector))return {reason:"composer_unconfirmed",diagnostics};
+       !submitButton())return {reason:"composer_unconfirmed",diagnostics};
     if(value===null)return {reason:"draft_blocks_unconfirmed",diagnostics};
     if(value!==""||draftContaminated())
       return {reason:"draft_already_populated",diagnostics};
@@ -1217,7 +1279,8 @@ async function inspect(phase, expected) {
       };
       if(checkFocus())return {editor:true,focused:true,text:value};
       const leafNodes=draft?all(draft,'[data-text="true"]').filter(node=>node.closest('[contenteditable="true"]')===editor):[];
-      const leaf=leafNodes[leafNodes.length-1];
+      // 无 Draft.js 块结构兜底：光标落到编辑器内容末尾（追加输入位）。
+      const leaf=leafNodes[leafNodes.length-1]||(!draft?editor:null);
       const selection=document.getSelection();
       if(!leaf||!selection)return {editor:true,focused:false,text:value};
       editor.focus({preventScroll:true});
@@ -1233,6 +1296,17 @@ async function inspect(phase, expected) {
     if(phase==="paste_mention_break"){
       if(!focused()||value!==expected.prior||typeof expected.piece!=="string"||
          !/^\n{1,2}[^\r\n]$/u.test(expected.piece))return {reason:"mention_break_unconfirmed"};
+      if(!draft){
+        // 无 Draft.js 块结构兜底（12-20 灭绝重建）：逐字输入语义下光标
+        // 即在输入末尾,块级定位退化为「光标在编辑器内且折叠」,由逐字
+        // 复验把关——定位不了块边界时如实 unconfirmed,绝不盲贴。
+        const sel0=document.getSelection();
+        if(!sel0?.isCollapsed||!editor.contains(sel0.anchorNode))return {reason:"mention_break_caret_unconfirmed"};
+        const transfer0=new DataTransfer();
+        transfer0.setData("text/plain",expected.piece);
+        editor.dispatchEvent(new ClipboardEvent("paste",{clipboardData:transfer0,bubbles:true,cancelable:true,composed:true}));
+        return {dispatched:true};
+      }
       const sel=document.getSelection(), block=Array.from(draft.querySelectorAll('[data-block="true"]')).pop();
       if(!block||!block.contains(sel.anchorNode))return {reason:"mention_break_caret_unconfirmed"};
       const rest=document.createRange();
@@ -1245,9 +1319,9 @@ async function inspect(phase, expected) {
       return {dispatched:true};
     }
     if(phase==="restore_empty_focus"&&!focused()){
-      if(value!==""||proof.restoredInitialFocus||controls('[data-testid="attachments"]').length)
+      if(value!==""||proof.restoredInitialFocus||controls('[data-testid="attachments"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').length)
         return {editor:true,focused:false,text:value};
-      const leaf=draft.querySelector('[data-text="true"]')||draft.querySelector('[data-block="true"]');
+      const leaf=draft?(draft.querySelector('[data-text="true"]')||draft.querySelector('[data-block="true"]')):editor;
       const selected=document.getSelection();
       if(!leaf||!selected)return {editor:true,focused:false,text:value};
       proof.restoredInitialFocus=true;
@@ -1258,8 +1332,29 @@ async function inspect(phase, expected) {
     return {editor:true,focused:focused(),text:value};
   }
   const account=expected.account;
-  const attachments=controls('[data-testid="attachments"]');
-  const leaves=draft&&all(draft,'[data-text="true"]').filter(node=>node.closest('[contenteditable="true"]')===editor);
+  // 附件容器 testid-free 重建：legacy attachments 优先；缺席时以
+  // 「包含全部预览图的最近公共祖先」合成容器,保持 attachments.length
+  // ===1 → images 提取的既有语义。预览图=blob:/pbs media 且不在
+  // 链接/role=link 内(排除链接卡缩略图与引用媒体)。
+  const previewImgs=controls('img[src^="blob:"],img[src*="pbs.twimg.com/media/"]')
+    .filter(img=>{try{if(new URL(img.currentSrc||img.src).pathname.startsWith("/profile_images/"))return false;}catch{}
+      return !img.closest('a[href],[role="link"]');});
+  const legacyAttachments=controls('[data-testid="attachments"]');
+  let attachments=legacyAttachments;
+  if(!attachments.length&&previewImgs.length){
+    // 公共祖先从首图父级起算——attachments[0] 自身是 img 时
+    // all(attachments[0],'img...') 查不到后代,images 恒空。
+    let container=previewImgs[0].parentElement;
+    for(const img of previewImgs.slice(1)){
+      while(container&&!container.contains(img))container=container.parentElement;
+      if(!container)break;
+    }
+    // 公共祖先越出撰写器根时回落到首图父级——removers 的
+    // attachments[0].contains(node) 判定依赖容器不外溢。
+    if(!container||!root.contains(container))container=previewImgs[0].parentElement;
+    attachments=[container||previewImgs[0]];
+  }
+  const leaves=draft?all(draft,'[data-text="true"]').filter(node=>node.closest('[contenteditable="true"]')===editor):[editor];
   let strayText=false;
   if(value!==""&&draft){
     const walker=document.createTreeWalker(editor,NodeFilter.SHOW_TEXT);
@@ -1274,7 +1369,7 @@ async function inspect(phase, expected) {
   const textMatches=value===expected.body&&Boolean(leaves?.length)&&!strayText;
   const uploadError=all(document,'[role="alert"],[data-testid="toast"],[data-testid="error-detail"]').some(node=>
     /(?:failed to upload|upload failed|could not upload|media failed|上传.{0,10}失败|无法上传)/i.test(text(node)));
-  const images=attachments.length===1?all(attachments[0],'[data-testid="tweetPhoto"] img,img[src^="blob:"]').filter(owns): [];
+  const images=attachments.length===1?all(attachments[0],'[data-testid="tweetPhoto"] img,img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').filter(img=>owns(img)&&(legacyAttachments.length>0||previewImgs.includes(img))): [];
   const image=images.length===1&&images[0].complete&&images[0].naturalWidth>0&&images[0].naturalHeight>0?images[0]:null;
   // 有序多图预览事实采集:只有本单是 v2 形状(expected.orderedSha)才发生。
   // 节点身份用 DOM expando 键——同一节点跨注入保留,React 换节点即换键,
@@ -1347,10 +1442,10 @@ async function inspect(phase, expected) {
   const imageShape=Boolean(image&&expected.media?.width>0&&expected.media?.height>0&&
     Math.abs((image.naturalWidth/image.naturalHeight)/(expected.media.width/expected.media.height)-1)<=0.02);
   const previewSrc=image?.currentSrc||image?.src||null;
-  const button=singleControl(submitSelector);
+  const button=submitButton();
   if(readPrepared){
-    const removers=controls('button[data-testid="removeMedia"],[role="button"][data-testid="removeMedia"],button[aria-label]')
-      .filter(node=>node.dataset.testid==="removeMedia"||
+    const removers=controls('button[data-testid="removeMedia"],[role="button"][data-testid="removeMedia"],button[aria-label],[role="button"][aria-label]')
+      .filter(node=>node.getAttribute("data-testid")==="removeMedia"||
         (attachments[0]?.contains(node)&&/^(remove( (media|image|photo))?|移除(图片|媒体|照片)?|删除(图片|媒体|照片)|移除(圖片|媒體)|刪除(圖片|媒體))$/i.test(node.getAttribute("aria-label")||"")));
     const remove=removers.length===1&&!removers[0].disabled&&removers[0].getAttribute("aria-disabled")!=="true"?removers[0]:null;
     const diag={...diagnostics,author_matched:Boolean(authorProven),text_matches:textMatches,
@@ -1368,7 +1463,9 @@ async function inspect(phase, expected) {
   }
   if(phase==="prepare_text"){
     if(value!==""||(fullPage?draftContaminated():attachments.length))return {reason:"draft_already_populated"};
-    const leaf=draft?.querySelector('[data-text="true"]')||draft?.querySelector('[data-block="true"]');
+    // 无 Draft.js 块结构兜底（12-20 灭绝重建）：光标落到编辑器内容
+    // 起点,逐字键入语义不变——空文档起止等价,净增长复验把关。
+    const leaf=draft?.querySelector('[data-text="true"]')||draft?.querySelector('[data-block="true"]')||(!draft?editor:null);
     if(!leaf||proof.editor)return {reason:"draft_input_handler_unconfirmed"};
     editor.focus({preventScroll:true});
     const range=document.createRange();range.selectNodeContents(leaf);range.collapse(true);
@@ -1391,7 +1488,7 @@ async function inspect(phase, expected) {
     // 一位不符即未绑定,绝不派发 change。
     if(Array.isArray(expected.orderedMedia)){
       if(proof.orderedSent||attachments.length||uploadError)return {reason:"image_target_already_used"};
-      const fields2=[...root.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')].filter(owns);
+      const fields2=[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns);
       if(fields2.length!==1||fields2[0].disabled||fields2[0].files.length)return {reason:"image_field_unconfirmed"};
       const field=fields2[0];
       const transfer=new DataTransfer();
@@ -1414,7 +1511,7 @@ async function inspect(phase, expected) {
         boundFiles.push({position:i+1,sha256:hex});
       }
       if(!field.isConnected||field.files!==assigned||!editor.isConnected||
-        readDraftText()!==expected.body||controls('[data-testid="attachments"]').length)
+        readDraftText()!==expected.body||attachments.length)
         return {reason:"original_file_or_editor_changed"};
       proof.orderedSent=true;
       proof.orderedBoundSha=boundFiles.map(f=>f.sha256);
@@ -1427,7 +1524,7 @@ async function inspect(phase, expected) {
         injected_files:{count:assigned.length,retained_count:field.files?field.files.length:0,retained}};
     }
     if(!expected.media||proof.imageSent||attachments.length||uploadError)return {reason:"image_target_already_used"};
-    const fields=[...root.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')].filter(owns);
+    const fields=[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns);
     if(fields.length!==1||fields[0].disabled||fields[0].files.length)return {reason:"image_field_unconfirmed"};
     const bytes=Uint8Array.from(atob(expected.media.base64),c=>c.charCodeAt(0));
     const ext={ "image/png":"png","image/jpeg":"jpg","image/webp":"webp" }[expected.media.mime];
@@ -1441,7 +1538,7 @@ async function inspect(phase, expected) {
     const fingerprint=[...new Uint8Array(await crypto.subtle.digest("SHA-256",await file.arrayBuffer()))]
       .map(b=>b.toString(16).padStart(2,"0")).join("");
     if(fingerprint!==expected.media.sha||!field.isConnected||field.files!==assigned||!editor.isConnected||
-      readDraftText()!==expected.body||controls('[data-testid="attachments"]').length)
+      readDraftText()!==expected.body||attachments.length)
       return {reason:"original_file_or_editor_changed"};
     proof.imageSent=true;
     proof.uploadedSha=fingerprint;
@@ -1489,8 +1586,8 @@ async function inspect(phase, expected) {
     ...(expected.orderedSha?{orderedDiag:{
       containers:attachments.length,
       tileImages:images.length,
-      inputFiles:[...root.querySelectorAll('input[type="file"][data-testid="fileInput"]')].filter(owns).map(f=>f.files?f.files.length:0),
-      inputCount:[...root.querySelectorAll('input[type="file"][data-testid="fileInput"]')].filter(owns).length,
+      inputFiles:[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns).map(f=>f.files?f.files.length:0),
+      inputCount:[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns).length,
       alertText:(all(document,'[role="alert"]').map(n=>text(n)).filter(Boolean).join("|")||"").slice(0,160),
     }}:{}),
     ...(orderedTiles?{orderedTiles,orderedReady:orderedOk}:{})};
@@ -2286,7 +2383,7 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
   const editorState=expected=>{
     if(location.href!==expected||document.readyState!=="complete")return "uncertain";
     const editors=Array.from(document.querySelectorAll(
-      '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
+      '[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="plaintext-only"],[contenteditable="true"],[contenteditable="plaintext-only"],[role="dialog"] textarea'
     )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
     if(editors.some(e=>String(e.value??e.textContent??"").replace(/[\s\u200b\uFEFF]/g,"")))return "has_draft";
     const editorRoot=editors[0]?.closest('[role="dialog"],[data-testid="tweetEditor"],[data-testid="compose"]')||
@@ -2294,9 +2391,9 @@ async function closeFinishedWorkTab(tabId,windowId,documentId,url,scope={}){
     const inEditor=e=>!e.closest('article,[data-testid="tweet"]')&&
       Boolean(editorRoot)&&(editorRoot===e||typeof editorRoot?.contains==="function"&&editorRoot.contains(e));
     const attachments=Array.from(document.querySelectorAll(
-      '[data-testid="attachments"],[data-testid="mediaPreview"],[data-testid="uploadProgress"],[data-testid="gifPreview"]'
+      '[data-testid="attachments"],[data-testid="mediaPreview"],[data-testid="uploadProgress"],[data-testid="gifPreview"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]'
     )).filter(inEditor);
-    if(attachments.some(e=>e.matches('[data-testid="uploadProgress"],[data-testid="gifPreview"]')||
+    if(attachments.some(e=>e.matches('[data-testid="uploadProgress"],[data-testid="gifPreview"],img,video,canvas,[role="progressbar"]')||
        e.querySelector('img,video,canvas,[role="progressbar"]')))return "has_draft";
     if(Array.from(document.querySelectorAll('input[type="file"]')).filter(inEditor)
        .some(e=>Number(e.files?.length)>0))return "has_draft";
@@ -2425,15 +2522,15 @@ function shortFailurePageState(url,possiblyDirty,expectedAccount){
   if(!/^https:\/\/x\.com\/(?:home|compose\/post)$/.test(url)&&!profilePage)return "uncertain";
   const visible=e=>e.getClientRects().length>0&&!e.closest('[hidden],[aria-hidden="true"]');
   const editor=Array.from(document.querySelectorAll(
-    '[data-testid="tweetTextarea_0"],[role="dialog"] [contenteditable="true"],[role="dialog"] textarea'
+    '[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="plaintext-only"],[contenteditable="true"],[contenteditable="plaintext-only"],[role="dialog"] textarea'
   )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
   if(editor.some(e=>String(e.value??e.textContent??"").replace(/[\s\u200b\uFEFF]/g,"")))
     return "has_draft";
   const activeEditor=editor.filter(visible);
   const attachments=Array.from(document.querySelectorAll(
-    '[data-testid="attachments"],[data-testid="mediaPreview"],[data-testid="uploadProgress"],[data-testid="gifPreview"]'
+    '[data-testid="attachments"],[data-testid="mediaPreview"],[data-testid="uploadProgress"],[data-testid="gifPreview"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]'
   )).filter(e=>!e.closest('article,[data-testid="tweet"]'));
-  if(attachments.some(e=>e.matches('[data-testid="uploadProgress"],[data-testid="gifPreview"]')||
+  if(attachments.some(e=>e.matches('[data-testid="uploadProgress"],[data-testid="gifPreview"],img,video,canvas,[role="progressbar"]')||
        e.querySelector('img,video,canvas,[role="progressbar"]')))return "has_draft";
   if(Array.from(document.querySelectorAll('input[type="file"]')).some(e=>e.files?.length&&
       !e.closest('article,[data-testid="tweet"]')))return "has_draft";
@@ -3786,7 +3883,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
               try{
                 const [probe]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},
                   injectImmediately:true,
-                  func:()=>document.querySelector('article[data-testid="tweet"]')?1:0});
+                  func:()=>document.querySelector('article')?1:0});
                 if(probe?.frameId===0&&probe.result===1)return {ok:true};
                 if(probe?.frameId===0&&probe.result===0&&live&&live.status==="complete")return {ok:true};
               }catch{}

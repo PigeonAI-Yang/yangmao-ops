@@ -55,7 +55,7 @@
               target: {tabId, frameIds: [0]},
               func: () => ({
                 href: location.href,
-                article: Boolean(document.querySelector('article[data-testid="tweet"]')),
+                article: Boolean(document.querySelector('article')),
                 text_head: (document.body?.innerText || "").slice(0, 300),
                 visibility: document.visibilityState,
               }),
