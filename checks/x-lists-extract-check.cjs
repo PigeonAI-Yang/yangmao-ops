@@ -26,6 +26,15 @@ const ListsModule=globalThis.YangmaoLists;
 const captureSource=globalThis.YangmaoLists.captureSource;
 check("A.captureSource-exported",typeof captureSource==="string"&&captureSource.includes("captureBatchInPage"));
 
+// —— 修复一回归闸：captureBatchInPage 函数体内不得出现 scrollIntoView ——
+// 12-21 P0：对 pending 行逐轮 scrollIntoView 会把行拽出稳定停留态、抵消主滚动，
+// retry resolved 恒 0 且 batch 数归零。源码级断言，直接查函数体文本。
+{
+  const fnBody=globalThis.YangmaoLists.captureSource;
+  const scrollHit=fnBody?fnBody.includes("scrollIntoView"):true;
+  check("A.no-scrollintoview",!scrollHit,scrollHit?"captureBatchInPage 仍含 scrollIntoView":"ok");
+}
+
 // 六期起 captureBatchInPage 为 async（页内水合重试含真实等待），
 // runCapture 必须 await；setup(dom) 钩子供水合恢复固件在轮询窗内
 // 定时改写 DOM 模拟 X 水合完成。
@@ -337,9 +346,9 @@ const CENSUS_KEYS=["child_div_count","role_distribution","aria_labels","text_hea
 
 // ============================ Part A'': 六期水合重试 ============================
 // job44 census 实锤形态：内容壳（innerText 有、零锚零控件）首轮枚举不判死，
-// scrollIntoView+等待+单行重读给水合一次机会；枯竭行记 hydration_retry
-// 供 run() 走 anomaly 台账。jsdom 无布局，scrollIntoView 走 typeof 守卫
-// 跳过，水合由 fixture 定时器在轮询窗内注入 canonical 链接模拟。
+// 原地静置等待+单行重读给水合一次机会；枯竭行记 hydration_retry
+// 供 run() 走 anomaly 台账。jsdom 无布局，视口滚动干预不存在；
+// 水合由 fixture 定时器在轮询窗内注入 canonical 链接模拟。
 // —— 水合恢复：首轮壳、轮询窗内注入 canonical 链接 → 正常提取+resolved ——
 {
   const SID_H="2134574544761278571"; // 有效 snowflake
