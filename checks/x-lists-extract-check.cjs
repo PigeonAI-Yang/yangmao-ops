@@ -35,24 +35,37 @@ function runCapture(html){
   return fn();
 }
 
+// 真实 snowflake id（job44 原件）：posted_at_raw 一律取推导值,
+// DOM time 仅作 anomaly 对照——固件 DOM datetime 与推导值一致以免误触。
+const SID_A="2134564872880816145"; // -> 2026-12-20T08:21:38.649Z
+const SID_A_ISO="2026-12-20T08:21:38.649Z";
+const SID_B="2134564459683446831"; // -> 2026-12-20T08:20:00.135Z
+const SID_B_ISO="2026-12-20T08:20:00.135Z";
+const SID_C="2134563491839431049"; // -> 2026-12-20T08:16:09.383Z
+const SID_C_ISO="2026-12-20T08:16:09.383Z";
 const HEADER_LINK_TIME=`
   <div>
     <a href="/capcutapp">CapCut</a>
     <a href="/capcutapp">@capcutapp</a>
-    <a href="/capcutapp/status/1800000000000000001"><time datetime="2026-12-19T09:00:00.000Z">17小时</time></a>
+    <a href="/capcutapp/status/${SID_A}"><time datetime="2026-12-20T08:21:38.000Z">1分钟</time></a>
   </div>`;
 const HEADER_SIBLING_TIME=`
   <div>
     <a href="/capcutapp">CapCut</a>
     <a href="/capcutapp">@capcutapp</a>
-    <a href="/capcutapp/status/1800000000000000002">详情</a>
-    <time datetime="2026-12-19T10:00:00.000Z">17小时</time>
+    <a href="/capcutapp/status/${SID_B}">详情</a>
+    <time datetime="2026-12-20T08:20:00.000Z">1分钟</time>
   </div>`;
 const HEADER_NO_TIME=`
   <div>
     <a href="/capcutapp">CapCut</a>
     <a href="/capcutapp">@capcutapp</a>
-    <a href="/capcutapp/status/1800000000000000003">详情</a>
+    <a href="/capcutapp/status/${SID_C}">详情</a>
+  </div>`;
+const HEADER_BAD_SID=`
+  <div>
+    <a href="/capcutapp">CapCut</a>
+    <a href="/capcutapp/status/99999999999999999999999">详情</a>
   </div>`;
 const BODY_ZH='<div lang="zh"><span>我们很高兴能参与 ChatGPT for Marketing 的发布！使用 CapCut 插件把营销创意变成视频。</span></div>';
 const BODY_EN='<div lang="en"><span>Ship marketing videos faster with our plugin.</span></div>';
@@ -67,10 +80,12 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const r=runCapture(`<article>${HEADER_LINK_TIME}${TRANSLATE_ROW}${BODY_ZH}${GROUP_ZH}${IMG_TAG}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.form-link-time.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
-  check("A.form-link-time.status_id",rec?.status_id==="1800000000000000001",rec?.status_id);
+  check("A.form-link-time.status_id",rec?.status_id===SID_A,rec?.status_id);
   check("A.form-link-time.author",rec?.author==="capcutapp",rec?.author);
-  check("A.form-link-time.posted_at",rec?.posted_at_raw==="2026-12-19T09:00:00.000Z",rec?.posted_at_raw);
+  check("A.form-link-time.posted_at",rec?.posted_at_raw===SID_A_ISO,rec?.posted_at_raw);
   check("A.form-link-time.time_source",r.records?.[0]?.probe?.time_source==="link",JSON.stringify(r.records?.[0]?.probe));
+  check("A.form-link-time.posted_source",r.records?.[0]?.probe?.posted_at_source==="snowflake",JSON.stringify(r.records?.[0]?.probe));
+  check("A.form-link-time.no-anomaly",!r.records?.[0]?.probe?.posted_at_anomaly,JSON.stringify(r.records?.[0]?.probe?.posted_at_anomaly));
   check("A.form-link-time.timeline_kind",rec?.timeline_kind==="original",rec?.timeline_kind);
 }
 // —— 形态 (ii)：time 在链接外（同级兄弟，新形态）——
@@ -78,9 +93,30 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const r=runCapture(`<article>${HEADER_SIBLING_TIME}${BODY_EN}${GROUP_EN}</article>`);
   const rec=r.records?.[0]?.record;
   check("A.form-sibling-time.record",!!rec,JSON.stringify(r.records?.[0]).slice(0,200));
-  check("A.form-sibling-time.status_id",rec?.status_id==="1800000000000000002",rec?.status_id);
-  check("A.form-sibling-time.posted_at",rec?.posted_at_raw==="2026-12-19T10:00:00.000Z",rec?.posted_at_raw);
+  check("A.form-sibling-time.status_id",rec?.status_id===SID_B,rec?.status_id);
+  check("A.form-sibling-time.posted_at",rec?.posted_at_raw===SID_B_ISO,rec?.posted_at_raw);
   check("A.form-sibling-time.time_source",r.records?.[0]?.probe?.time_source==="article",JSON.stringify(r.records?.[0]?.probe));
+  check("A.form-sibling-time.posted_source",r.records?.[0]?.probe?.posted_at_source==="snowflake",JSON.stringify(r.records?.[0]?.probe));
+}
+// —— snowflake：DOM time 与推导冲突记 anomaly 不静默 ——
+{
+  const r=runCapture(`<article><div>
+    <a href="/capcutapp">Cap</a>
+    <a href="/capcutapp/status/${SID_A}"><time datetime="2020-01-01T00:00:00.000Z">旧</time></a>
+    </div>${BODY_EN}</article>`);
+  const rec=r.records?.[0]?.record;
+  const probe=r.records?.[0]?.probe;
+  check("A.snowflake.anomaly-posted",rec?.posted_at_raw===SID_A_ISO,rec?.posted_at_raw);
+  check("A.snowflake.anomaly",probe?.posted_at_anomaly?.posted_at_dom==="2020-01-01T00:00:00.000Z"&&probe.posted_at_anomaly.posted_at_derived===SID_A_ISO,JSON.stringify(probe?.posted_at_anomaly));
+}
+// —— snowflake：status_id 位数异常降级为空 + probe 记账 ——
+{
+  const r=runCapture(`<article>${HEADER_BAD_SID}${BODY_EN}</article>`);
+  const rec=r.records?.[0]?.record;
+  const probe=r.records?.[0]?.probe;
+  check("A.snowflake.bad-id.record",!!rec&&rec.status_id==="99999999999999999999999");
+  check("A.snowflake.bad-id.empty",rec?.posted_at_raw==="",rec?.posted_at_raw);
+  check("A.snowflake.bad-id.probe",probe?.snowflake_invalid===true&&probe?.degraded===true,JSON.stringify(probe));
 }
 // —— 正文启发式：正文块必中；header/翻译行/互动条不得混入 ——
 {
@@ -124,7 +160,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   const r=runCapture(`<article>${HEADER_LINK_TIME}${GROUP_ZH}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
-  check("A.degrade-no-text.record",!!rec&&rec.status_id==="1800000000000000001",JSON.stringify(r.records?.[0]).slice(0,200));
+  check("A.degrade-no-text.record",!!rec&&rec.status_id===SID_A,JSON.stringify(r.records?.[0]).slice(0,200));
   check("A.degrade-no-text.text-empty",rec?.text==="",rec?.text);
   check("A.degrade-no-text.probe",probe?.text_source==="none"||probe?.text_source==="testid",JSON.stringify(probe));
 }
@@ -132,7 +168,7 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
 {
   const r=runCapture(`<article>${HEADER_LINK_TIME}${BODY_EN}${GROUP_BAD}</article>`);
   const rec=r.records?.[0]?.record;
-  check("A.degrade-bad-aria.record",!!rec&&rec.status_id==="1800000000000000001");
+  check("A.degrade-bad-aria.record",!!rec&&rec.status_id===SID_A);
   check("A.degrade-bad-aria.metrics-empty",rec?.likes===""&&rec?.reposts===""&&rec?.replies==="",JSON.stringify({l:rec?.likes,r:rec?.reposts,p:rec?.replies}));
   check("A.degrade-bad-aria.probe",r.records?.[0]?.probe?.metrics_note==="group_aria_unparsed",JSON.stringify(r.records?.[0]?.probe));
 }
@@ -150,14 +186,14 @@ const IMG_TAG='<img src="https://pbs.twimg.com/media/GabcXYZ?format=jpg&name=sma
   check("A.degrade-no-img.record",!!rec);
   check("A.degrade-no-img.images-empty",Array.isArray(rec?.images)&&rec.images.length===0,JSON.stringify(rec?.images));
 }
-// —— 降级：article 无 time（L3）仍出 record + probe 降级标记 ——
+// —— 降级：article 无 time（L3）仍出 record，posted_at 走 snowflake 推导 ——
 {
   const r=runCapture(`<article>${HEADER_NO_TIME}${BODY_EN}</article>`);
   const rec=r.records?.[0]?.record;
   const probe=r.records?.[0]?.probe;
-  check("A.degrade-no-time.record",!!rec&&rec.status_id==="1800000000000000003");
-  check("A.degrade-no-time.posted-empty",rec?.posted_at_raw==="",rec?.posted_at_raw);
-  check("A.degrade-no-time.probe",probe?.time_source==="none"&&probe?.degraded===true,JSON.stringify(probe));
+  check("A.degrade-no-time.record",!!rec&&rec.status_id===SID_C);
+  check("A.degrade-no-time.posted-derived",rec?.posted_at_raw===SID_C_ISO,rec?.posted_at_raw);
+  check("A.degrade-no-time.probe",probe?.time_source==="none"&&probe?.posted_at_source==="snowflake"&&probe?.degraded===false,JSON.stringify(probe));
 }
 // —— 无 canonical 链接行：仅 probe 行，dom_at_enumeration 保留 ——
 {

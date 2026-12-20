@@ -37,6 +37,20 @@ function captureBatchInPage(){
     }
     return {values,detail};
   };
+  // posted_at snowflake 推导（12-20 四期裁决）：X 改版把 time 元素从
+  // canonical 链接及 article 内拆光（article_times=0 实证）后，status_id
+  // 的 snowflake 毫秒位是唯一稳定时间证据,直接采信为 posted_at_raw。
+  // ms = (id >> 22) + 1288834974657 → RFC3339/ISO,与 postTime() 口径衔接。
+  // 非纯数字、位数异常或超出合理区间（twitter epoch ~ 现在+2天）返回 null,
+  // 调用方降级为空串+probe 记账,不 throw。
+  const snowflakePostedAt=sid=>{
+    if(!/^\d{15,20}$/.test(String(sid||"")))return null;
+    try{
+      const ms=Number((BigInt(sid)>>22n)+1288834974657n);
+      if(!Number.isFinite(ms)||ms<1288834974657||ms>Date.now()+172800000)return null;
+      return new Date(ms).toISOString();
+    }catch{return null;}
+  };
   const records=nodes.map(node=>{
     const links=Array.from(node.querySelectorAll('a[href*="/status/"]')).map(link=>{
       const href=link.getAttribute("href")||"";
@@ -159,9 +173,27 @@ function captureBatchInPage(){
     const imageSrcs=[...new Set(photos.concat(mediaImgs)
       .map(img=>img.getAttribute("src")||"").filter(Boolean))];
     const [,author,status_id]=own.canonical;
+    // posted_at 口径：snowflake 推导值直接采信；DOM time（若有）仅作
+    // anomaly 对照——两者冲突记 probe.anomaly 不静默。status_id 异常时
+    // 回退 DOM 值，仍无则空串 + probe 记账。
+    const domPosted=postedAtRaw;
+    const derived=snowflakePostedAt(status_id);
+    let finalPosted="",postedAtSource="none",postedAnomaly=null;
+    if(derived){
+      finalPosted=derived;postedAtSource="snowflake";
+      if(domPosted){
+        const domMs=Date.parse(domPosted),devMs=Date.parse(derived);
+        if(Number.isFinite(domMs)&&Math.abs(domMs-devMs)>60000)
+          postedAnomaly={posted_at_dom:domPosted,posted_at_derived:derived,
+            diff_ms:Math.round(domMs-devMs)};
+      }
+    }else if(domPosted){
+      finalPosted=domPosted;
+      postedAtSource=timeSource==="link"?"dom_link":"dom_article";
+    }
     return {record:{
       status_id,author,url:"https://x.com/"+author+"/status/"+status_id,
-      posted_at_raw:postedAtRaw,
+      posted_at_raw:finalPosted,
       timeline_kind:contextEl?"context":"original",
       text,
       // The list archives rendered text. Chrome's page marker and X's own
@@ -181,7 +213,11 @@ function captureBatchInPage(){
       likes:metricValues.likes,reposts:metricValues.reposts,replies:metricValues.replies,
     },probe:{
       time_source:timeSource,
-      degraded:timeSource==="none",
+      posted_at_source:postedAtSource,
+      posted_at_dom:domPosted||null,
+      posted_at_anomaly:postedAnomaly,
+      snowflake_invalid:derived===null,
+      degraded:finalPosted==="",
       text_source:textSource,
       text_candidates:textCandidates,
       context_source:contextSource,
