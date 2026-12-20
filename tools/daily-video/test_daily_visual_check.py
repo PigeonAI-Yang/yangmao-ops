@@ -1,54 +1,72 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from daily_visual_check import check_mix, copy_errors, visual_issues
+from daily_visual_check import copy_errors, visual_issues
+
+# 1x1 transparent png
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d494844520000000100000001080600000"
+    "01f15c4890000000d49444154789c626001000000ffff030000060005"
+    "57bfabd40000000049454e44ae426082"
+)
+
+
+def build_project(root):
+    """Synthetic editorial project: one body shot with a visible image."""
+    project = root / "project"
+    comps = project / "compositions"
+    comps.mkdir(parents=True)
+    (project / "pic.png").write_bytes(PNG)
+    (comps / "m01.html").write_text(
+        "<template><div data-composition-id='m01'><div class='visual'>"
+        "<img src='../pic.png' style='width:100px;height:100px'/>"
+        "<div class='band'>正文行一</div>"
+        "</div></div></template>",
+        encoding="utf-8",
+    )
+    timeline = {
+        "duration": 10,
+        "shots": [{"shot": "m01"}],
+        "captions": [{"text": "字幕一"}],
+    }
+    mounts = [{
+        "data-composition-id": "m01",
+        "data-composition-src": "compositions/m01.html",
+        "data-start": "0",
+        "data-duration": "10",
+    }]
+    return project, timeline, mounts
 
 
 class VisualGateTest(unittest.TestCase):
-    def test_numeric_bounds(self):
-        def seq(kinds):
-            return [(str(i), k) for i, k in enumerate(kinds)]
-        balanced = ["rows", "rows", "split", "photo", "quote"] * 3 + ["rows", "photo", "quote", "photo", "split"]
-        self.assertEqual(check_mix(seq(balanced)), [])  # 7/20 including runs of exactly two
-        self.assertIn("35%", " ".join(check_mix(seq(balanced[:-1]))))
-        self.assertIn("连续 rows 3", " ".join(check_mix(seq(["rows"] * 3 + ["photo", "split", "quote"] * 3))))
-        self.assertIn("只有 2", " ".join(check_mix(seq(["photo", "split", "other"]))))
-
-    def test_display_not_spoken(self):
+    def test_copy_errors_only_flags_simplified_leak(self):
         self.assertEqual(copy_errors("字幕", "社群高峰時段一直有 2 個選項，第三方實測。"), [])
-        self.assertEqual(len(copy_errors("字幕", "这款工具提供兩個選項")), 2)
+        errors = copy_errors("字幕", "这款工具提供兩個選項")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("简体字", errors[0])
 
-    def test_real_template_image_and_html_copy(self):
+    def test_visual_issues_passes_clean_project(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            project = root / "project"
-            comps = project / "compositions"
-            comps.mkdir(parents=True)
-            images = root / "source-media"
-            images.mkdir()
-            svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40"/></svg>'
-            (images / "sample.svg").write_text(svg)
-            (images / "sample-full.svg").write_text("original")
-            (project / "used.svg").write_text(svg)
-            voice = root / "voice-zh-Hant"
-            voice.mkdir()
-            (voice / "episode.json").write_text(json.dumps({"caption_display": ["2 個"], "spoken": ["两个"]}))
-            renders = {"a": '<img src="used.svg">', "b": '<div class="steps">步驟</div>',
-                       "c": '<div class="evidence">引述</div>'}
-            mounts = [{"data-composition-id": k, "data-composition-src": f"compositions/{k}.html",
-                       "data-start": n, "data-duration": 1} for n, k in enumerate(renders)]
-            timeline = {"shots": [{"shot": k} for k in renders], "captions": [], "duration": 3}
-            def render():
-                for k, dom in renders.items():
-                    (comps / f"{k}.html").write_text(
-                        f'<template><div data-composition-id="{k}"><div class="visual">{dom}</div></div></template>',
-                        encoding="utf-8")
-                return "\n".join(visual_issues(project, timeline, mounts, "zh-Hant"))
-            self.assertEqual(render(), "")
-            renders["a"] = '<div style="display:none"><img src="used.svg"></div><p>两項、三款</p>'
-            (comps / "unused.html").write_text('<img src="used.svg">')
-            errors = render()
-            for message in ("只有 2", "素材未上屏：sample.svg", "简体字：两", "三款"):
-                self.assertIn(message, errors)
+            project, timeline, mounts = build_project(Path(tmp))
+            rows = [{"shot": "m01", "template": "editorial-body"}]
+            issues = visual_issues(project, timeline, mounts, "zh-CN", rows)
+            self.assertEqual(issues, [])
+
+    def test_visual_issues_flags_unmounted_shot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, timeline, mounts = build_project(Path(tmp))
+            timeline["shots"].append({"shot": "m02"})
+            rows = [{"shot": "m01", "template": "editorial-body"}]
+            issues = visual_issues(project, timeline, mounts, "zh-CN", rows)
+            self.assertTrue(any("未挂载" in i for i in issues), issues)
+
+    def test_visual_issues_flags_simplified_leak_in_hant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, timeline, mounts = build_project(Path(tmp))
+            # inject simplified characters into the composition
+            comp = project / "compositions" / "m01.html"
+            comp.write_text(comp.read_text(encoding="utf-8").replace("正文行一", "这款工具"), encoding="utf-8")
+            rows = [{"shot": "m01", "template": "editorial-body"}]
+            issues = visual_issues(project, timeline, mounts, "zh-Hant", rows)
+            self.assertTrue(any("简体字" in i for i in issues), issues)

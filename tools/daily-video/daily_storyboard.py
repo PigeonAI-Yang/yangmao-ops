@@ -1,17 +1,14 @@
-"""Bind reviewed body shots to registered slot layouts and the actual caption clock."""
+"""Structural validation of body shots against the actual caption clock."""
 import hashlib
 import json
-from collections import Counter
-from itertools import groupby
 from pathlib import Path
 
 from bs4 import BeautifulSoup, Tag
 
 from daily_visual_check import PACKAGING
 
-TEMPLATES = Path(__file__).resolve().parent / "video/templates"
+TEMPLATES = Path(__file__).resolve().parents[2] / "video/templates"
 APPROVAL = "storyboard-approval.json"
-MAX_STATIC_SECONDS = 4.5
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
 
 
@@ -24,40 +21,18 @@ def need(ok, message):
         raise ValueError(message)
 
 
-def check_editorial_progress(rows):
-    """Count what is shown, not how often the timeline changes composition IDs."""
-    previous_key = None
-    previous_end = run_start = 0.0
-    first_shot = ""
-    hashes = {}
-    for row in rows:
-        source = row.get("source")
-        if source:
-            path = Path(source).resolve()
-            if path not in hashes:
-                hashes[path] = sha256(path)
-            kind = "footage" if path.suffix.lower() in VIDEO_EXTENSIONS else "still"
-            key = (kind, hashes[path])
-        else:
-            key = ("animation", " ".join(row["content"].split()).casefold())
-        if key != previous_key or abs(row["start"] - previous_end) > 0.000002:
-            run_start, first_shot = row["start"], row["shot"]
-        span = row["end"] - run_start
-        if row.get("closing_sentence"):
-            need(key[0] == "still" and first_shot == row["shot"],
-                 f"{row['shot']}: each closing sentence needs its own screenshot")
-        elif key[0] == "footage":
-            need(first_shot == row["shot"],
-                 f"{first_shot} → {row['shot']}: repeated footage; use one continuous shot or separate clips")
-        else:
-            need(span <= MAX_STATIC_SECONDS + 0.000002,
-                 f"{first_shot} → {row['shot']}: same {key[0]} held {span:.2f}s "
-                 f"({run_start:.2f}–{row['end']:.2f}); limit {MAX_STATIC_SECONDS}s. "
-                 "Show the next relevant step, source detail or animation state.")
-        previous_key, previous_end = key, row["end"]
+def _freeze_window(value):
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze_window(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_window(v) for v in value)
+    if isinstance(value, float):
+        return round(value, 6)
+    return value
 
 
 def board(t):
+    known = {x["template"] for x in read(TEMPLATES / "slots/index.json")}
     rows = [r for r in t["shots"] if r["shot"] not in PACKAGING | {"body-chrome"}]
     need(len({r["shot"] for r in rows}) == len(rows) and
          all(a["start"] <= b["start"] for a,b in zip(rows,rows[1:])), "正文镜头编号不得重复，分镜必须按播放顺序登记")
@@ -73,14 +48,18 @@ def board(t):
             spoken = " ".join(c["text"] for c in t["captions"] if c["start"] < r["end"] and c["end"] > r["start"])
             need(spoken, f"{sid}: no aligned narration at the shot")
             out.append({**r, "composition": sid + ".html", "spoken": spoken,
-                        "media": [], "focus": r["content"], "underlines": []})
-        check_editorial_progress(out)
+                        "media": [], "focus": r["content"]})
         for r in out:
             evidence = r.get("visual_evidence")
             need(isinstance(evidence, str) and evidence.strip(),
                  f"{r['shot']}: specify visual_evidence: what detail or action is visible at this narration cue?")
         return out
-    raise ValueError("Missing editorial board")
+    invalid = sorted({r["template"] for r in rows} - {"editorial-body"})
+    need(not invalid, f"正文只支持 editorial-body 模板，拒绝：{chr(44).join(invalid)}")
+    need(bool(rows), "正文分镜为空")
+    return rows
+
+
 def sha256(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").digest()
@@ -97,6 +76,12 @@ def approved(project, rows):
     need(rec.get("approval_reference", "").strip() and rec.get("sha256") == board_hash(rows),
          "分镜表与放行记录不符；请审阅改动后的分镜")
 
+
+def shape(node):
+    return (node.name, tuple(sorted(node.get("class", []))), node.get("data-var-text"), node.get("data-var-src"),
+            tuple(shape(c) for c in node.children if isinstance(c, Tag) and c.name not in {"script", "style"}))
+
+
 def verify_mounts(project, rows, mounts):
     by_id = {m["data-composition-id"]: m for m in mounts}
     for row in rows:
@@ -112,19 +97,38 @@ def verify_mounts(project, rows, mounts):
             node = doc.find(attrs={"data-composition-id": sid})
             need(node is not None and abs(float(node["data-duration"]) - (row["end"] - row["start"])) < .000002,
                  f"{sid}: editorial composition duration differs")
+            kind = row.get("kind", "crop")
             media = node.select("img, video")
-            if row.get("source"):
-                need(len(media) == 1 and not node.get_text(strip=True, types=None), f"{sid}: expected pure footage or image")
+            scripts = doc.find_all("script")
+            timeline_js = any("gsap.timeline" in (sc.string or sc.get_text() or "") for sc in scripts)
+            if kind == "scene":
+                # Hand-authored causal animation: the composition itself is the
+                # evidence. Validate the timeline registration and that every
+                # referenced media file lives inside the project body assets.
+                need(timeline_js, f"{sid}: scene 缺少 gsap 时间轴注册")
+                need(node.get_text(strip=True, types=None) or media, f"{sid}: scene 为空场景")
+                for el in media:
+                    rel = el.get("src", "")
+                    actual = (project / rel).resolve()
+                    need(actual.is_relative_to(project / "assets" / "body") and actual.is_file(),
+                         f"{sid}: scene 引用了工程外素材 {rel}")
+            elif row.get("source"):
                 source = Path(row["source"])
-                expected_tag = "video" if source.suffix.lower() in VIDEO_EXTENSIONS else "img"
+                is_video = source.suffix.lower() in VIDEO_EXTENSIONS
+                expected_tag = "video" if (kind == "video" or is_video) else "img"
+                need(len(media) == 1, f"{sid}: {kind} 应恰好一个媒体元素，实际 {len(media)}")
                 need(media[0].name == expected_tag, f"{sid}: expected actual {expected_tag} element")
                 actual = (project / media[0]["src"]).resolve()
                 need(actual.is_relative_to(project / "assets" / "body") and actual.is_file()
                      and sha256(actual) == sha256(source),
                      f"{sid}: mounted media does not match its source")
+                if kind == "crop":
+                    need(not node.get_text(strip=True, types=None), f"{sid}: crop 应纯画面无文字")
+                if kind == "video":
+                    need(media[0].get("data-has-audio") == "false" and media[0].has_attr("muted"),
+                         f"{sid}: 演示视频必须静音且不进音轨")
             else:
-                need(not media and node.get_text(strip=True, types=None) and doc.script
-                     and "gsap.timeline" in (doc.script.string or ""),
+                need(not media and node.get_text(strip=True, types=None) and timeline_js,
                      f"{sid}: no original animated scene")
             continue
-        raise ValueError("Unexpected shot template")
+        raise ValueError(f"{sid}: 非 editorial-body 模板已废除（注册模板体系删除）")

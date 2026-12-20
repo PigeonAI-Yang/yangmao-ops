@@ -22,7 +22,7 @@ from daily_storyboard import APPROVAL, approved as approved_board, board, board_
 from openmotion_packaging import fixed_opening_lines, read_packaging
 
 
-MASTER = Path(__file__).resolve().parent / "video/templates/daily-openmotion-v1/index.html"
+MASTER = Path(__file__).resolve().parents[2] / "video/templates/daily-openmotion-v1/index.html"
 WIPES = {"summary-to-body", "savings-to-news", "news-to-site"}
 RATE = 48000
 REVIEW = "openmotion-review.json"
@@ -188,7 +188,7 @@ def timeline_check(project):
                     fail(f"missing or shifted approved sound {sound['id']}"))
             sample = round((start / fps + rel) * RATE) - a
             asset = project / track["src"]
-            require(digest(asset) == digest(Path("J:/PigeonYang/yangmao-web/video/templates/daily-openmotion-v1") / sound["src"]), fail(f"approved sound asset changed: {track['id']}"))
+            require(digest(asset) == digest(MASTER.parent / sound["src"]), fail(f"approved sound asset changed: {track['id']}"))
             data = pcm(asset)[:round(float(sound["data-duration"]) * RATE)].astype(float)
             data *= float(sound["data-volume"])
             fade = round(float(sound["data-fade-out"]) * RATE)
@@ -311,8 +311,10 @@ def phone_review_sheet(video, rows, fps):
     for row in rows:
         start, end = row["start"], row["end"]
         times = [(start + end) / 2]
-        if end - start > 4.5:
-            count = math.ceil((end - start) / 3)
+        # Phone review sampling density: one extra frame roughly every 3 seconds
+        # inside long shots so the reviewer sees progression, not a gate decision.
+        if end - start > 3.0:
+            count = math.ceil((end - start) / 3.0)
             times = [start + (i + .5) * (end - start) / count for i in range(count)]
         for when in times:
             first = math.ceil(start * fps - 1e-5)
@@ -397,9 +399,11 @@ def run_x(project, standard, cover, output):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=["storyboard", "approve-storyboard", "check", "preview", "approve", "export", "x", "encoded"])
+    p.add_argument("stage", choices=["storyboard", "approve-storyboard", "check", "build", "preview", "approve", "export", "x", "encoded"])
     p.add_argument("project", type=Path)
     p.add_argument("--approval-reference")
+    p.add_argument("--builder", type=Path)
+    p.add_argument("--locale", choices=["zh-CN", "zh-Hant"])
     p.add_argument("--preview", type=Path)
     p.add_argument("--renderer", type=Path)
     p.add_argument("--workers", type=int, default=5)
@@ -440,6 +444,10 @@ def main():
         require(args.video and args.standard and args.cover, "Supply --video, --standard and --cover")
         run_x(project, args.standard, args.cover, args.video.resolve())
     else:
+        if args.stage == "build":
+            require(args.builder and args.locale, "Supply --builder and --locale")
+            builder = args.builder.resolve()
+            subprocess.run([sys.executable, "-X", "utf8", str(builder), args.locale], check=True, cwd=builder.parent)
         if args.stage in {"preview", "approve"}:
             approved_board(project, board(read(project / "timeline.json")))
         windows = timeline_check(project)

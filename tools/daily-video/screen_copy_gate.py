@@ -151,3 +151,35 @@ if __name__ == "__main__":
             print("  -", p)
         sys.exit(1)
     print("屏显文案校验通过")
+
+def extract_scene_text_chunks(html_src):
+    """Extract visible text chunks from a hand-authored scene file for verbatim
+    validation. Script/style contents are ignored; pure-symbol or latin brand
+    noise is skipped by the caller."""
+    import re as _re
+    body = _re.sub(r"<script[\s\S]*?</script>", "", html_src, flags=_re.I)
+    body = _re.sub(r"<style[\s\S]*?</style>", "", body, flags=_re.I)
+    body = _re.sub(r"<!--[\s\S]*?-->", "", body)
+    chunks = []
+    for piece in _re.split(r"<[^>]+>", body):
+        piece = piece.strip()
+        if piece:
+            chunks.append(piece)
+    return chunks
+
+
+def scene_text_problems(html_src, corpus_lines, sid):
+    """Verbatim validation for scene kind: every meaningful visible text chunk
+    must be a substring of the declared signed lines (normalized)."""
+    problems = []
+    corpus = norm("".join(corpus_lines))
+    for chunk in extract_scene_text_chunks(html_src):
+        n = norm(chunk)
+        if len(n) < 2:
+            continue
+        # pure ascii/number noise (units, latin brands) shorter than 4 chars is layout furniture
+        if n.isascii() and len(n) < 4:
+            continue
+        if n not in corpus:
+            problems.append(f"{sid}: 场景文字不是签发原文组成部分: {chunk[:40]!r}")
+    return problems
