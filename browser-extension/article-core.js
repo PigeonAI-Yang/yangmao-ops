@@ -5,9 +5,27 @@
 // 编辑器是 Draft.js：通过 React fiber 拿到 editorState / onChange，直接操作内容；文字和图片用模拟粘贴写入。
 function xEngine(cmd, arg) {
   const ZW = '​';
-  const composer = () => document.querySelector('[data-testid="composer"]');
+  // 12-20 testid 灭绝重建：composer→testid 优先，缺席时 contenteditable
+  // 兜底——含 data-block/DraftEditor 签名的叶 exactly-1 优先，其次唯一叶
+  // contenteditable；多候选一律 null（draft() 随之判缺，fail closed）。
+  const composer = () => {
+    const legacy = document.querySelector('[data-testid="composer"]');
+    if (legacy) return legacy;
+    const ces = [...document.querySelectorAll('[contenteditable="true"]')];
+    const leaves = ces.filter(el => !ces.some(o => o !== el && el.contains(o)));
+    const signed = leaves.filter(el => el.querySelector('[data-block="true"]') || /DraftEditor/.test(String(el.className || "")));
+    if (signed.length === 1) return signed[0];
+    return leaves.length === 1 ? leaves[0] : null;
+  };
   const titleBox = () => [...document.querySelectorAll('textarea')].find(t => t.placeholder === 'Add a title' || t.placeholder === '添加标题' || /title/i.test(t.placeholder || '') || /标题/.test(t.placeholder || ''));
-  const coverInput = () => document.querySelector('input[data-testid="fileInput"]');
+  const coverInput = () => {
+    const legacy = document.querySelector('input[data-testid="fileInput"]');
+    if (legacy) return legacy;
+    const files = [...document.querySelectorAll('input[type="file"]')];
+    const img = files.filter(i => /image/i.test(i.accept || ""));
+    if (img.length === 1) return img[0];
+    return files.length === 1 ? files[0] : null;
+  };
   const button = (label, root = document) =>
     [...root.querySelectorAll('[role=button],button')].find(b => { const t = (b.getAttribute('aria-label') || b.innerText || '').trim(); return t === label || t === ({'Apply': '应用', 'Remove photo': '移除照片'}[label] || label); });
 
@@ -525,9 +543,11 @@ const LIVE_COVER_MARKER = "b014_live_cover_read";
 
 function liveCoverExpression() {
   return `/*${LIVE_COVER_MARKER}*/(() => {
-    const readView = document.querySelector('[data-testid=twitterArticleReadView]');
+    const readView = document.querySelector('[data-testid=twitterArticleReadView]')
+      || document.querySelector('article')
+      || document.querySelector('main,[role="main"]');
     if (!readView) return { found: false, readView: false, url: location.href };
-    const title = readView.querySelector('[data-testid=twitter-article-title]');
+    const title = readView.querySelector('[data-testid=twitter-article-title],h1,h2,h3,[role="heading"]');
     const mediaImgs = [...readView.querySelectorAll('img')]
       .filter(i => ((i.currentSrc || i.src) || '').includes('pbs.twimg.com/media/'));
     const beforeTitle = (img) => {

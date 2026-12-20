@@ -40,15 +40,35 @@
       const b=buttons(document).find(b=>b.getAttribute("aria-label")==="create");
       if(b){b.click();return true;}
       const a=document.querySelector('a[data-testid="empty_state_button_text"]');
-      if(!a)return false;
-      const r=a.getBoundingClientRect();
-      for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
-        a.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
+      if(a){
+        const r=a.getBoundingClientRect();
+        for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
+          a.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
+        return true;
+      }
+      // 12-20 testid 灭绝重建：compose/articles 目的地 exactly-1 优先（与
+      // open_native 同一合同），其次 main/nav 内 create 语义控件 exactly-1。
+      // 多候选一律 false 不动作——create 是写入路径，绝不盲点。
+      const composePath=/^\/compose\/articles(?:[/?#]|$)/;
+      const pathOf=el=>{try{return new URL(el.getAttribute("href")||"",location.href).pathname;}catch{return "";}};
+      const scoped=[...document.querySelectorAll('main a[href],main button,main [role="button"],nav a[href],nav button,nav [role="button"],[role="navigation"] a[href],[role="navigation"] button,[role="navigation"] [role="button"]')];
+      const dest=scoped.filter(el=>composePath.test(pathOf(el)));
+      const createLabel=/^(?:create|write|new article|撰写|撰寫|创建|創建|新建|写文章|寫文章|compose articles?)$/i;
+      const labeled=scoped.filter(el=>createLabel.test(label(el)));
+      if(dest.length>1)return false;
+      const target=dest.length===1?dest[0]:(labeled.length===1?labeled[0]:null);
+      if(!target)return false;
+      if(target instanceof HTMLAnchorElement){
+        const r=target.getBoundingClientRect();
+        for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
+          target.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
+      }else target.click();
       return true;
     }
     if(action==="cover"){
-      const view=document.querySelector('[data-testid="twitterArticleReadView"]');
-      const title=view?.querySelector('[data-testid="twitter-article-title"]');
+      const view=document.querySelector('[data-testid="twitterArticleReadView"]')||
+        document.querySelector('article')||document.querySelector('main,[role="main"]');
+      const title=view?.querySelector('[data-testid="twitter-article-title"],h1,h2,h3,[role="heading"]');
       const img=title&&[...view.querySelectorAll("img")].find(i=>
         (i.currentSrc||i.src).includes("pbs.twimg.com/media/")&&(i.compareDocumentPosition(title)&Node.DOCUMENT_POSITION_FOLLOWING));
       return {readView:!!view,confirmed:!!img,coverBeforeTitle:!!img,coverUrl:img?.currentSrc||img?.src||null};
