@@ -37,7 +37,7 @@
       // space」校验拒收（shadow job4/5/6 三连失败实证）。新规则：逐显示器
       // 枚举四角候选，窗口中心必须落在该显示器矩形内才可用；首槽优先用
       // 副屏（用户主屏焦点暴露面最小），全部失败退主屏右下。
-      const width = 800, height = 600;
+      const width = 800, height = 1000;
       function cornerCandidates(d, vw, vh) {
         const { left, top } = d.bounds, w = d.bounds.width, h = d.bounds.height;
         return [

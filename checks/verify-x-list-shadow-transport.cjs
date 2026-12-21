@@ -276,17 +276,17 @@ function makeLane(t, ledger, world) {
     const lane = makeLane(t, makeLedger(), world);
     try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
     const w = world.createdWindows[0];
-    // per-display-center rule: mock lacks isPrimary so first display wins; slot0=右下角 800x600
+    // per-display-center rule: mock lacks isPrimary so first display wins; slot0=右下角 800x1000
     // r29 修订：屏外被 chrome.windows 硬拒（"50% within visible screen space"），
     // 合法位置钳回完全可见——断言完全落在并集内且不重叠角落才是正确纪律。
     check("S4.create-state-normal", w && w.state === "normal", w && w.state);
     check("S4.corner-slot0-left", w && w.left === 1096, w && String(w.left));
-    check("S4.corner-slot0-top", w && w.top === 416, w && String(w.top));
+    check("S4.corner-slot0-top", w && w.top === 16, w && String(w.top));
     check("S4.inside-union", w && w.left + w.width <= 3640 && w.top + w.height <= 1440,
       w && `${w.left}+${w.width} ${w.top}+${w.height}`);
     check("S4.not-focused", w && w.focused === false);
     check("S4.not-incognito", w && w.incognito === false);
-    check("S4.explicit-size", w && w.width === 800 && w.height === 600, w && `${w.width}x${w.height}`);
+    check("S4.explicit-size", w && w.width === 800 && w.height === 1000, w && `${w.width}x${w.height}`);
   }
 
   // ---- S5: geometry fallback when display info unavailable ----
@@ -298,7 +298,7 @@ function makeLane(t, ledger, world) {
     const lane = makeLane(t, makeLedger(), world);
     try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
     const w = world.createdWindows[0];
-    check("S5.fallback-left", w && w.left === 1096 && w.top === 416, w && `${w.left},${w.top}`);
+    check("S5.fallback-left", w && w.left === 1096 && w.top === 16, w && `${w.left},${w.top}`);
   }
 
   // ---- S6: artifact shift echo in x-lists.js capture output ----
@@ -336,9 +336,9 @@ function makeLane(t, ledger, world) {
     const lane = makeLane(t, makeLedger(), world);
     try { await lane.poll(); } catch(e) { results.push("POLLERR "+String(e&&e.stack||e).slice(0,300)); }
     const w = world.createdWindows[0];
-    // secondary-first ordering: slot0 = secondary bottom-right corner 800x600
+    // secondary-first ordering: slot0 = secondary bottom-right corner 800x1000
     check("S8.lshape-slot0-left", w && w.left === 653 + 1920 - 800 - 24, w && String(w.left));
-    check("S8.lshape-slot0-top", w && w.top === 1440 + 1080 - 600 - 64, w && String(w.top));
+    check("S8.lshape-slot0-top", w && w.top === 1440 + 1080 - 1000 - 64, w && String(w.top));
     // window must be fully inside secondary monitor rect
     check("S8.inside-secondary", w && w.left >= 653 && w.top >= 1440 && w.left + w.width <= 2573 && w.top + w.height <= 2520,
       w && `${w.left},${w.top},${w.width},${w.height}`);
