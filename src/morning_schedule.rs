@@ -613,8 +613,9 @@ mod positive_tests {
         assert_eq!(rt_nolease_live["state"], "claimed");
 
         // 与真实扩展回交同一形状的完整到界原件:窗口身份、计数、边界证据
-        // (complete/timeline_gap/older_tail 六见证跨两批、时间单调不增)、
+        // (complete/timeline_gap/older_tail 1 条有效旧区原帖见证)、
         // 逐帖原始字段;少任何一项 inspect_x 都判不出 boundary_reached。
+        // 2026-12-21 判停合同:旧区第 1 条有效 original 原帖即认,不再凑条数/跨批。
         let packet: Value = {
             let c = crate::connection(&db).unwrap();
             serde_json::from_str(&c.query_row(
@@ -627,15 +628,12 @@ mod positive_tests {
         let day_m2 = (chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").unwrap()
             - chrono::Duration::days(2)).to_string();
         let author = "ymtuanlive";
-        let old_ids = ["9100000000000000011","9100000000000000022","9100000000000000033",
-            "9100000000000000044","9100000000000000055","9100000000000000066"];
+        let old_id = "9100000000000000011";
         let mut posts = Vec::new();
-        for (i, id) in old_ids.iter().enumerate() {
-            posts.push(json!({"status_id":id,"author":author,
-                "url":format!("https://x.com/{author}/status/{id}"),
-                "text":format!("boundary witness {i}"),"timeline_kind":"original",
-                "posted_at_raw":format!("{day_m2}T{:02}:30:00+08:00",20 - i)}));
-        }
+        posts.push(json!({"status_id":old_id,"author":author,
+            "url":format!("https://x.com/{author}/status/{old_id}"),
+            "text":"boundary witness 0","timeline_kind":"original",
+            "posted_at_raw":format!("{day_m2}T20:30:00+08:00")}));
         let win_id = "9200000000000000077";
         posts.push(json!({"status_id":win_id,"author":author,
             "url":format!("https://x.com/{author}/status/{win_id}"),
@@ -649,10 +647,8 @@ mod positive_tests {
             "boundary":{"until":win["start"],"stop_reason":"boundary_reached",
                 "timeline_url_verified":true,"network_stop_evidence":null,
                 "complete":true,"timeline_gap":false,
-                "batches":[[old_ids[0],old_ids[1],old_ids[2]],[old_ids[3],old_ids[4],old_ids[5],win_id]],
-                "older_tail":[
-                    {"batch":0,"status_id":old_ids[0]},{"batch":0,"status_id":old_ids[1]},{"batch":0,"status_id":old_ids[2]},
-                    {"batch":1,"status_id":old_ids[3]},{"batch":1,"status_id":old_ids[4]},{"batch":1,"status_id":old_ids[5]}]},
+                "batches":[[win_id,old_id]],
+                "older_tail":[{"batch":0,"status_id":old_id}]},
             "posts":posts
         });
         let finished = crate::morning_round::x_lists::intake_apply(
@@ -660,6 +656,8 @@ mod positive_tests {
             axum::Json(json!({"action":"finish","id":job_id,"lease":claimed["job"]["lease"],
                 "outcome":"capture","capture":capture}))).await;
         assert!(finished.is_ok(), "finish 必须接受配对租约: {:?}", finished.err().map(|e| e.1));
+        let receipt=finished.as_ref().map(|j|j.0["receipt"].clone()).unwrap_or(Value::Null);
+        assert_eq!(receipt["boundary_reached"], true, "单条有效旧区见证须被 inspect_x 认作完整到界: {receipt}");
         {
             let c = crate::connection(&db).unwrap();
             let (state, file_name): (String, Option<String>) = c.query_row(

@@ -226,7 +226,7 @@ pub(crate) fn technical_partial(receipt:&Value)->bool{
         // document_changed 中断纳入 technical_partial 族(2026-12-20 站长批准):
         // 形状=stop 在 receipt.stop 字段、detail 为空、outcome null(job42 实证)。
         // 原 four 滚动停点保持不变,新增 document_changed 族。
-        (matches!(receipt["stop"].as_str(),Some("scroll_stalled"|"scroll_failed"|"scroll_limit"|"timeline_gap"))
+        (matches!(receipt["stop"].as_str(),Some("scroll_stalled"|"scroll_failed"|"scroll_limit"|"timeline_gap"|"time_budget"))
          || (receipt["stop"].as_str()==Some("x_list_collect_failed:list_intake_document_changed")
              && receipt["detail"].is_null() && receipt["outcome"].is_null()))
 }
