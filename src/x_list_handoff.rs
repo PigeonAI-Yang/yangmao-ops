@@ -274,6 +274,34 @@ fn known_preproof_prior(c:&Connection,id:i64)->anyhow::Result<bool>{
 // 未达平台零捕获(无 capture.count>0 的原件)、receipt 形状精确可判。
 // 用类别自证(形状判定),不用哈希绑定——与 local_entry_failure 的 6 条
 // LEGACY 哈希不同,本类覆盖所有日期的同型失败。
+// 2026-12-21 增补 signal timed out 的 activation 零捕获形状(job52 续办通道):
+// pre_nav 激活阶段 API 抛错、连时间线都没采起来才可续办;真采了一半的超时
+// (count>0 或 batch_count>0)不属于环境失败。
+fn activation_zero_capture(detail:&Value)->bool{
+    if !detail.is_object() || !detail["network_evidence"].is_null(){return false;}
+    let cb=&detail["capture_boundary"];
+    if !cb.is_object(){return false;}
+    // 零捕获:一条帖子都没采到、一个批次都没跑完,也没有未提取/异常行。
+    if cb["count"].as_i64()!=Some(0){return false;}
+    if cb["batches_shape"]["batch_count"].as_i64()!=Some(0){return false;}
+    if cb["unextracted_rows"]["count"].as_i64().unwrap_or(0)!=0{return false;}
+    if cb["anomaly_rows"]["count"].as_i64().unwrap_or(0)!=0{return false;}
+    let stop=cb["stop_reason"].as_str().unwrap_or("");
+    if stop.strip_prefix("x_list_collect_failed:").unwrap_or(stop)!="signal timed out"{return false;}
+    // activation 证据必须落在 pre_nav 阶段且确实失败:pre_nav 记账存在,
+    // 且窗口/标签激活 API 明确抛错或失败。仅 win_focused_before=false 不算——
+    // 那是正常的「激活前未聚焦」,激活成功后照样能采。
+    let act=&detail["activation"];
+    if !act.is_object(){return false;}
+    let pre=&act["pre_nav"];
+    if !pre.is_object(){return false;}
+    let has_error=|v:&Value|v.as_str().is_some_and(|s|!s.trim().is_empty());
+    let api_error=has_error(&pre["error"]) || has_error(&act["window_birth"]["error"]);
+    let update_failed=pre["win_update_ok"].as_bool()==Some(false)
+        || pre["tab_update_ok"].as_bool()==Some(false);
+    api_error||update_failed
+}
+
 pub(crate) fn environment_failed(id:i64,_day:&str,_list:&str,_raw:&str,receipt:&Value)->bool{
     if receipt["outcome"]!="failed" || receipt["stop_scope"]!="job"{
         return false;
@@ -300,6 +328,7 @@ pub(crate) fn environment_failed(id:i64,_day:&str,_list:&str,_raw:&str,receipt:&
                 identity["controls"]["avatars"].is_number() &&
                 identity["controls"]["profiles"].is_number()
         },
+        "signal timed out"=>activation_zero_capture(&receipt["detail"]),
         _=>false,
     }
 }
