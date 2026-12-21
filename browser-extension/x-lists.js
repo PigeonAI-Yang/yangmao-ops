@@ -450,14 +450,24 @@ function resolveBatch(before,after){
 }
 
 // —— 边界证明,对应 ListBoundary:重叠批次、连续时间尾部、上下文桥 ——
+// 判停锚在目标窗口本身(2026-12-21 判停修复,经 job47 干净数据校准):
+// 判停证据只认有效 original 原帖(text 非空且 posted_at_raw 可解析);context
+// (回复上下文链/转帖头/广告)与水合失败行一律不作判停证据。
+// 在 (windowStart, windowEnd] 见过 ≥1 条有效 original 记 seenInWindow;之后
+// 滚动中出现第 1 条 ≤windowStart 的有效旧帖即停。干净 original 子序列里
+// 进入旧区后连贯不跳回,无需凑多条/跨批;凑数正是旧版滚到 300+ 批的元凶。
+const OLD_REGION_CONFIRMATIONS=1;
 class ListBoundary{
-  constructor(cutoff){
-    this.cutoff=cutoff;  // ms epoch
+  constructor(cutoff,windowStart=cutoff,windowEnd=Infinity){
+    this.cutoff=cutoff;           // 旧区上限 ms epoch(服务端 tail() 的 cut)
+    this.windowStart=windowStart; // 窗口起点(exclusive);旧区 = stamp<=windowStart
+    this.windowEnd=windowEnd;     // 窗口终点(inclusive);防比窗口更新的帖误当窗口证据
     this.previous=[];
     this.previousNormal=new Set();
     this.shifted=new Set();
     this.pendingContext=null;
     this.seen=new Set();
+    this.seenInWindow=false;
     this.tail=[];
     this.hasGap=false;
     this.gapReason=null;
@@ -491,7 +501,7 @@ class ListBoundary{
     this.previous=ordered;
     this.previousNormal=normal;
   }
-  observe(batch,rows){
+  observe(batch,rows,{unresolvedSubstantive=false}={}){
     const timed=new Map();
     for(const row of rows){
       if((row.timeline_kind==="original"||row.timeline_kind==="context")&&postTime(row.posted_at_raw)!==null){
@@ -508,12 +518,22 @@ class ListBoundary{
       this.seen.add(key);
       if(!normal.has(key))continue;
       const stamp=postTime(row.posted_at_raw);
-      if(stamp>this.cutoff){this.tail=[];continue}
+      // 判停证据须为有效 original 原帖:text 非空(否则不是成员发帖正文)且时间有效。
+      if(stamp===null||typeof row.text!=="string"||row.text.trim().length===0)continue;
+      if(stamp>this.windowStart){
+        if(stamp<=this.windowEnd)this.seenInWindow=true;
+        this.tail=[];
+        continue;
+      }
       if(this.tail.length&&stamp>this.tail[this.tail.length-1][2])this.tail=[];
       this.tail.push([batch,key,stamp]);
     }
-    return !this.hasGap&&this.pendingContext===null&&this.tail.length>=6
-      &&new Set(this.tail.map(x=>x[0])).size>=2;
+    // 本批有实质正文行水合耗尽(时间与位置未知):不能据此确认边界,清空旧区尾部。
+    if(unresolvedSubstantive)this.tail=[];
+    if(this.hasGap||this.pendingContext!==null||unresolvedSubstantive)return null;
+    const confirmed=this.tail.length>=OLD_REGION_CONFIRMATIONS;
+    if(!confirmed)return null;
+    return this.seenInWindow?"boundary_reached":"empty_window";
   }
   evidence(){return this.tail.map(([n,key])=>({batch:n,status_id:key}))}
 }
@@ -543,7 +563,8 @@ async function run(grant,adapter,onBatch){
   if(!listUrl||!Number.isSafeInteger(tabId))throw new Error("采集指令缺名单地址或标签绑定");
   const until=Date.parse(win.start);            // 搜索边界(最早未达窗口起点)
   const dailyUntil=Date.parse(win.daily_start); // 收据窗起点
-  if(!Number.isFinite(until)||!Number.isFinite(dailyUntil)||dailyUntil<until){
+  const winEnd=Date.parse(win.end);            // 窗口终点(inclusive)
+  if(!Number.isFinite(until)||!Number.isFinite(dailyUntil)||!Number.isFinite(winEnd)||dailyUntil<until||winEnd<=until){
     throw new Error("采集指令的窗口无效");
   }
   const evaluated=(fn)=>adapter.evalIn(tabId,fn);
@@ -573,8 +594,8 @@ async function run(grant,adapter,onBatch){
   const seen=new Map();         // status_id -> record
   const batches=[];
   const scrollTrace=[];         // 与旧版一致:deque(maxlen=8)
-  const boundary=new ListBoundary(until);
-  const daily=new ListBoundary(dailyUntil);
+  const boundary=new ListBoundary(until,until,winEnd);
+  const daily=new ListBoundary(dailyUntil,dailyUntil,winEnd);
   let dailyProof=null;
   let recoveredViewports=0;
   let scrollDiscontinuity=null;
@@ -635,8 +656,14 @@ async function run(grant,adapter,onBatch){
     const EMPTY_ROUNDS_BEFORE_CONTENT=8;
     const STALLED_ROUNDS_AFTER_CONTENT=3;
     const MAX_BATCHES=1500;  // 极端长窗口的保险丝;正常回补远低于此。
+    // 45 分钟总采集预算(2026-12-21 判停修复):从进入批次循环前起算,覆盖旧班
+    // 实测 5-35 分钟的合法耗时并留 10 分钟余量;超时保留已采数据收尾,不 throw。
+    const MAX_COLLECT_MINUTES=45;
+    const collectDeadline=Date.now()+MAX_COLLECT_MINUTES*60_000;
+    const budgetExpired=()=>Date.now()>=collectDeadline;
 
     for(let batch=0;batch<MAX_BATCHES;batch++){
+      if(budgetExpired()){stop="time_budget";break}
       await checkAccess();
       let foundThisRound=0;
       const rows=[];
@@ -679,6 +706,7 @@ async function run(grant,adapter,onBatch){
         }
       }
       lastCommand=null;
+      let unresolvedSubstantive=false;
       for(let rowNumber=0;rowNumber<records.length;rowNumber++){
         const {record,probe}=records[rowNumber];
         if(!record){
@@ -687,6 +715,8 @@ async function run(grant,adapter,onBatch){
             // 水合枯竭行：提取失败记台账续滚，不杀批——
             // timeline_gap 只留给 no_continuous_batch_overlap / post_time_missing
             // 与高度停涨兜底，滚动始终由 stalled/高度机制决定何时真到底。
+            // 但本批有实质正文真帖行时间未知,不能当作已滚到边界:否决本批判停。
+            unresolvedSubstantive=true;
             const anomaly={batch,row:rowNumber+1,skipped_reason:"hydration_exhausted",
               article_count:records.length,
               previous_status_id:rows.length?rows[rows.length-1].status_id:null,
@@ -742,13 +772,14 @@ async function run(grant,adapter,onBatch){
       if(loadedEndY!==null)traceEntry.loaded_end_y=loadedEndY;
       pushTrace(traceEntry);
       batches.push(ids);
-      if(!dailyProof&&daily.observe(batch,rows)){
+      const dailyStop=daily.observe(batch,rows,{unresolvedSubstantive});
+      if(!dailyProof&&(dailyStop==="boundary_reached"||dailyStop==="empty_window")){
         dailyProof={until:new Date(dailyUntil).toISOString(),complete:true,timeline_gap:false,
-          through_batch:batch,older_tail:daily.evidence()};
+          through_batch:batch,older_tail:daily.evidence(),stop_reason:dailyStop};
       }
       const oldNormal=new Set(boundary.previousNormal);
       const oldIds=new Set(boundary.previous);
-      const complete=boundary.observe(batch,rows);
+      const boundaryStop=boundary.observe(batch,rows,{unresolvedSubstantive});
       const switches=new Set([...oldNormal].filter(x=>!boundary.previousNormal.has(x))
         .concat([...boundary.previousNormal].filter(x=>!oldNormal.has(x))));
       const changed=[...switches].filter(key=>oldIds.has(key)&&boundary.previous.includes(key));
@@ -756,8 +787,9 @@ async function run(grant,adapter,onBatch){
         traceEntry.role_changes=changed.sort().map(key=>({status_id:key,
           to:boundary.previousNormal.has(key)?"original":"context"}));
       }
-      if(complete){stop="boundary_reached";break}
+      if(boundaryStop){stop=boundaryStop;break}
       if(boundary.hasGap){stop="timeline_gap";break}
+      if(budgetExpired()){stop="time_budget";break}
 
       if(foundThisRound===0){
         stalled+=1;
@@ -847,7 +879,7 @@ async function run(grant,adapter,onBatch){
     },
     boundary:{
       until:win.start,
-      complete:stop==="boundary_reached",
+      complete:stop==="boundary_reached"||stop==="empty_window",
       stop_reason:stop,
       timeline_gap:boundary.hasGap,
       gap_reason:boundary.gapReason,
