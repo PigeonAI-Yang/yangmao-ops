@@ -873,6 +873,9 @@ async function scenarioFailure(stopReason,label){
         window:{start:"2026-12-20T00:00:00.000Z",daily_start:"2026-12-20T00:00:00.000Z",
           end:"2026-12-20T23:59:59.000Z",date:"2026-12-20",shift:"morning"}}};
     const ISO_OLD="2026-12-19T10:00:00.000Z";
+    // 窗口内时间（RUN_GRANT 窗口 2026-12-20T00:00Z~23:59:59Z）。判停修复后全旧帖会第一批
+    // 即 empty_window 收尾；D3(非候选 null 行)/E(onBatch) 夹具用窗口内帖保持原滚动路径与两批语义。
+    const ISO_WINDOW="2026-12-20T12:00:00.000Z";
     function makeRunAdapter(snapshots){
       const dom=new JSDOM(`<html><body><div>harness</div></body></html>`,
         {url:"https://x.com/i/lists/123456",runScripts:"outside-only"});
@@ -936,8 +939,8 @@ async function scenarioFailure(stopReason,label){
           has_time_pattern:false,role_distribution:{},text_head_80:"短文本残行",
           child_div_count:3,test_id:"",has_tweet_text:false,has_context:false,
           has_media:false,has_progress:false,aria_labels:[]}}};
-      const snap=mkSnap([mkRecord("4001",ISO_OLD,"first"),nonCand,
-        mkRecord("4002",ISO_OLD,"second"),mkRecord("4003",ISO_OLD,"third")]);
+      const snap=mkSnap([mkRecord("4001",ISO_WINDOW,"first"),nonCand,
+        mkRecord("4002",ISO_WINDOW,"second"),mkRecord("4003",ISO_WINDOW,"third")]);
       const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
       const b=res.boundary||{};
       check("D.orig.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
@@ -982,8 +985,10 @@ async function scenarioFailure(stopReason,label){
     // E1: 每批解析完 rows 立刻回调一次（边沿在下一批 capture 之前），args 为该批
     // rows；onBatch 抛错静默降级不杀采集；finish/结果仍是去重全集。
     {
-      const snapA=mkSnap([mkRecord("7001",ISO_OLD,"a"),mkRecord("7002",ISO_OLD,"b"),mkRecord("7003",ISO_OLD,"c")]);
-      const snapB=mkSnap([mkRecord("7002",ISO_OLD,"b"),mkRecord("7003",ISO_OLD,"c"),mkRecord("7004",ISO_OLD,"d")]);
+      // 判停修复（1 条有效旧帖即停）后，全旧帖夹具会在第一批 empty_window 即停；
+      // E 段改用窗口内时间（RUN_GRANT 窗口 2026-12-20T00:00Z ~ 23:59:59Z），维持两批 onBatch 语义。
+      const snapA=mkSnap([mkRecord("7001",ISO_WINDOW,"a"),mkRecord("7002",ISO_WINDOW,"b"),mkRecord("7003",ISO_WINDOW,"c")]);
+      const snapB=mkSnap([mkRecord("7002",ISO_WINDOW,"b"),mkRecord("7003",ISO_WINDOW,"c"),mkRecord("7004",ISO_WINDOW,"d")]);
       const dom=new JSDOM(`<html><body><div>harness</div></body></html>`,
         {url:"https://x.com/i/lists/123456",runScripts:"outside-only"});
       Object.defineProperty(dom.window.document,"visibilityState",{get:()=>"visible",configurable:true});
