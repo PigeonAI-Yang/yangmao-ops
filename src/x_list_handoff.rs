@@ -71,6 +71,10 @@ pub(crate) fn intake_schema(c:&Connection)->anyhow::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS x_list_intake_reservations(
       day TEXT NOT NULL,list_id TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,recorded_at TEXT NOT NULL,
       PRIMARY KEY(day,list_id))")?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS x_list_intake_batches(
+      job_id INTEGER,batch_no INTEGER,rows_json TEXT,row_count INTEGER,
+      first_id TEXT,last_id TEXT,sha256 TEXT,received_at TEXT,
+      UNIQUE(job_id,batch_no))")?;
     let mut cols=std::collections::BTreeSet::new();
     { let mut pragma=c.prepare("PRAGMA table_info(x_list_intake_jobs)")?;
       for name in pragma.query_map([],|r|r.get::<_,String>(1))?{cols.insert(name?);} }
@@ -84,6 +88,23 @@ pub(crate) fn intake_schema(c:&Connection)->anyhow::Result<()>{
 }
 
 fn no(m:&str)->crate::ApiError{invalid(StatusCode::CONFLICT,m)}
+
+enum FrozenBrowser{Unchanged,Missing,Changed}
+
+// finish 与 batch 共用同一套浏览器冻结比对：领取时冻结的三元组必须与当前
+// 受管 Chrome 快照一致，否则原单不落账，也绝不换实例续采。
+fn frozen_browser_state(tx:&Connection,id:i64,snap:Option<&Value>)->anyhow::Result<FrozenBrowser>{
+    let Some(snap)=snap else{return Ok(FrozenBrowser::Unchanged)};
+    let stored:Option<(Option<String>,Option<String>,Option<i64>)>=tx.query_row(
+        "SELECT browser_engine,browser_instance_id,browser_config_version FROM x_list_intake_jobs WHERE id=?1",
+        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(anyhow::Error::from)?;
+    Ok(match stored {
+        Some((None,None,None))=>FrozenBrowser::Missing,
+        Some((Some(engine),Some(instance),Some(version)))
+            if engine==snap["engine"] && instance==snap["instance_id"] && version==snap["config_version"] =>FrozenBrowser::Unchanged,
+        _=>FrozenBrowser::Changed,
+    })
+}
 
 fn handed_over_lists(v:&Value)->ApiResult<BTreeSet<String>>{
     let mut selected=BTreeSet::new();
@@ -600,7 +621,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     // 动作分两层与短帖同构：授单/授予/维护只在工作台页面；领取、交回原件
     // 与只读查询允许已配对扩展。本通道永远只读时间线，没有任何写平台动作。
     let action_field=v["action"].as_str().unwrap_or("");
-    if matches!(action_field,"claim"|"finish") {
+    if matches!(action_field,"claim"|"finish"|"batch") {
         crate::extension_jobs::require_paired(&app,&h)?;
     } else if matches!(action_field,"next"|"visibility"|"reader_terminal") {
         crate::extension_jobs::host_or_paired(&app,&h)?;
@@ -630,7 +651,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
-    let browser_snapshot=if matches!(action_field,"next"|"claim"|"finish") {
+    let browser_snapshot=if matches!(action_field,"next"|"claim"|"finish"|"batch") {
         Some(crate::browser_routing::browser_snapshot(&tx,"x-intake").map_err(|e|no(&e.to_string()))?)
     } else { None };
     // 先结算届满在办单：任何后续串行判定看到的世界都必须已经释放掉
@@ -862,6 +883,44 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 .map_err(anyhow::Error::from)?;
             json!({"id":id,"visibility_wait":evidence})
         },
+        "batch"=>{
+            let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+            let lease=v["lease"].as_str().unwrap_or("");
+            let row:Option<(String,)>=tx.query_row(
+                "SELECT state FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
+                rusqlite::params![id,lease],|r|Ok((r.get(0)?,))).optional().map_err(|e|anyhow::Error::from(e))?;
+            let Some((state,))=row else{return Err(no("采集单或租约不符"))};
+            match frozen_browser_state(&tx,id,browser_snapshot.as_ref()).map_err(anyhow::Error::from)?{
+                FrozenBrowser::Unchanged=>{}
+                FrozenBrowser::Missing=>return Err(no("原采集单没有冻结浏览器实例，不能接收批次")),
+                FrozenBrowser::Changed=>return Err(no("浏览器实例或配置已变化；本批次不落账，未重复采集")),
+            }
+            if state!="claimed"&&state!="capturing"{
+                return Err(no("这份采集单不在采集状态，不接收批次"));
+            }
+            let batch_no=v["batch_no"].as_i64().ok_or_else(||no("缺批次编号"))?;
+            if batch_no<0{return Err(no("批次编号必须是非负整数"))}
+            let rows=v["rows"].as_array().ok_or_else(||no("批次 rows 必须是数组"))?;
+            // rows_json 存原始 rows 数组，不在批次层做解析校验：解析判据
+            // 只留在 finish 的 inspect_x，避免双轨漂移。
+            let rows_json=serde_json::to_string(rows).map_err(anyhow::Error::from)?;
+            let row_count=rows.len() as i64;
+            let first_id=v["first_id"].as_str().map(str::to_owned);
+            let last_id=v["last_id"].as_str().map(str::to_owned);
+            let sha256=digest(rows_json.as_bytes());
+            // UNIQUE(job_id,batch_no) 幂等：重复重交同一个批次直接吞掉，
+            // 不改写首次落盘的内容。
+            let changed=tx.execute("INSERT INTO x_list_intake_batches(
+                    job_id,batch_no,rows_json,row_count,first_id,last_id,sha256,received_at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(job_id,batch_no) DO NOTHING",
+                rusqlite::params![id,batch_no,rows_json,row_count,first_id,last_id,sha256,at])
+                .map_err(|e|anyhow::Error::from(e))?;
+            if changed==0{
+                json!({"ok":true,"idempotent":true,"id":id,"batch_no":batch_no})
+            }else{
+                json!({"ok":true,"id":id,"batch_no":batch_no,"row_count":row_count,"sha256":sha256})
+            }
+        },
         "finish"=>{
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
             let lease=v["lease"].as_str().unwrap_or("");
@@ -869,15 +928,10 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",rusqlite::params![id,lease],
                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|anyhow::Error::from(e))?;
             let Some((day,list_id,state,package,visibility_wait))=row else{return Err(no("采集单或租约不符"))};
-            if let Some(snap)=browser_snapshot.as_ref(){
-                let stored:Option<(Option<String>,Option<String>,Option<i64>)>=tx.query_row(
-                    "SELECT browser_engine,browser_instance_id,browser_config_version FROM x_list_intake_jobs WHERE id=?1",
-                    [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(anyhow::Error::from)?;
-                match stored {
-                    Some((None,None,None))=>return Err(no("原采集单没有冻结浏览器实例，不能按新实例交回")),
-                    Some((Some(engine),Some(instance),Some(version))) if engine==snap["engine"] && instance==snap["instance_id"] && version==snap["config_version"] =>{}
-                    _=>return Err(no("浏览器实例或配置已变化；本次交回不落账，未重复采集")),
-                }
+            match frozen_browser_state(&tx,id,browser_snapshot.as_ref()).map_err(anyhow::Error::from)?{
+                FrozenBrowser::Unchanged=>{}
+                FrozenBrowser::Missing=>return Err(no("原采集单没有冻结浏览器实例，不能按新实例交回")),
+                FrozenBrowser::Changed=>return Err(no("浏览器实例或配置已变化；本次交回不落账，未重复采集")),
             }
             let visibility_wait=visibility_wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
             if state=="received"{
@@ -970,10 +1024,14 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                     // 账户级停点照样持有车道——局部材料不因为车道持有而丢弃。
                     let cap_reason=parsed["boundary"]["stop_reason"].as_str().unwrap_or("unknown");
                     let cap_scope=stop_scope(cap_reason,&parsed["boundary"]["network_stop_evidence"]);
+                    let batches_received:i64=tx.query_row(
+                        "SELECT COUNT(*) FROM x_list_intake_batches WHERE job_id=?1",
+                        [id],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
                     let receipt=json!({"file":name,"source_sha256":sha_full,
                         "window_count":window_count,"boundary_reached":complete,
                         "stop":parsed["boundary"]["stop_reason"].clone(),
-                        "stop_scope":cap_scope,"received_at":at,"visibility_wait":visibility_wait});
+                        "stop_scope":cap_scope,"batches_received":batches_received,
+                        "received_at":at,"visibility_wait":visibility_wait});
                     tx.execute("UPDATE x_list_intake_jobs SET state='received',receipt=?2,file_name=?3,finished_at=?4
                         WHERE id=?1",rusqlite::params![id,receipt.to_string(),name,at])
                         .map_err(|e|anyhow::Error::from(e))?;
@@ -1165,4 +1223,257 @@ pub(crate) async fn receive(State(app):State<Arc<App>>,Path(day):Path<String>,h:
         project(&*(crate::connection(&app.db)?),&app,&day,true)
     }).await.map_err(anyhow::Error::from)??;
     Ok(Json(v))
+}
+
+#[cfg(test)]
+mod batch_tests{
+    use super::*;
+    use axum::extract::State;
+    use axum::http::{header,HeaderMap,HeaderValue};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const LIST:&str="2082851520417255750";
+    const LEASE:&str="0123456789abcdef0123456789abcdef";
+    const TOKEN:&str="batch-test-token";
+    const DAY:&str="2026-12-20";
+
+    // 共享一个临时库、模块内串行：每个新路径首次 connection() 都会跑一遍
+    // 全库 DDL（全局 SCHEMA_DONE 锁），逐测试建新库会给并行套件增加写锁竞争。
+    static LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+    struct Fixture{app:Arc<App>}
+
+    fn headers(token:Option<&str>)->HeaderMap{
+        let mut h=HeaderMap::new();
+        h.insert(header::HOST,HeaderValue::from_static("127.0.0.1:8774"));
+        h.insert(header::ORIGIN,HeaderValue::from_static("http://127.0.0.1:8774"));
+        if let Some(token)=token{
+            h.insert("x-ym-extension-pairing",HeaderValue::from_str(token).unwrap());
+        }
+        h
+    }
+
+    fn package()->Value{
+        json!({"list_id":LIST,"list_url":format!("https://x.com/i/lists/{LIST}"),
+            "account":"@ymtuanlive","readonly":true,
+            "window":{"date":DAY,"start":"2026-12-19T03:30:00+08:00",
+                "daily_start":"2026-12-19T03:30:00+08:00","end":format!("{DAY}T03:30:00+08:00"),
+                "previous_receipt":null,"history_gaps_before_read":[]}})
+    }
+
+    fn fixture(state:&str,frozen:bool)->Fixture{
+        let dir=std::env::temp_dir().join(format!("ym-xlist-batch-{}",std::process::id()));
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        let mut base=(*crate::finish_entry_tests::test_app()).clone();
+        base.db=dir.join("ops.sqlite3");
+        base.docs=dir.join("docs");
+        let app=Arc::new(base);
+        let at=chrono::Utc::now().to_rfc3339();
+        let exe="isolated://chrome/managed-profile";
+        let c=crate::connection(&app.db).unwrap();
+        for table in ["x_list_intake_batches","x_list_intake_jobs","browser_extension_pairing",
+            "desktop_browser_preferences","desktop_browser_identities","desktop_browser_config_versions"]{
+            c.execute(&format!("DELETE FROM {table}"),[]).unwrap();
+        }
+        c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,?1,?2)",
+            params![TOKEN,at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)",[&at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_identities VALUES('global','managed-chrome','managed-chrome-profile',?1,'yangmao-ops',?2)",
+            params![exe,at]).unwrap();
+        c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','managed-chrome','managed-chrome-profile',?1)",
+            [&at]).unwrap();
+        let snap=crate::browser_routing::browser_snapshot(&c,"x-intake").unwrap();
+        let (engine,instance,version)=if frozen{
+            (Some(snap["engine"].as_str().unwrap().to_owned()),
+             Some(snap["instance_id"].as_str().unwrap().to_owned()),
+             Some(snap["config_version"].as_i64().unwrap()))
+        }else{(None,None,None)};
+        let claimed=(chrono::Utc::now()-chrono::Duration::minutes(5)).to_rfc3339();
+        let deadline=(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339();
+        c.execute("INSERT INTO x_list_intake_jobs(id,day,list_id,actor,package,state,granted_at,due_at,deadline,claimed_at,lease,browser_engine,browser_instance_id,browser_config_version)
+            VALUES(1,?1,?2,'tester',?3,?4,?5,?5,?6,?5,?7,?8,?9,?10)",
+            params![DAY,LIST,package().to_string(),state,claimed,deadline,LEASE,engine,instance,version]).unwrap();
+        Fixture{app}
+    }
+
+    async fn post_batch(app:&Arc<App>,h:HeaderMap,body:Value)->ApiResult<Json<Value>>{
+        intake_apply(State(app.clone()),h,Json(body)).await
+    }
+
+    fn batch_body(batch_no:i64,rows:&Value)->Value{
+        let first=rows.as_array().and_then(|r|r.first()).and_then(|r|r["status_id"].as_str());
+        let last=rows.as_array().and_then(|r|r.last()).and_then(|r|r["status_id"].as_str());
+        json!({"action":"batch","id":1,"lease":LEASE,"batch_no":batch_no,"rows":rows,
+            "first_id":first,"last_id":last})
+    }
+
+    fn batch_count(app:&Arc<App>)->i64{
+        let c=crate::connection(&app.db).unwrap();
+        c.query_row("SELECT COUNT(*) FROM x_list_intake_batches WHERE job_id=1",[],|r|r.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_accepts_capturing_job_and_persists_raw_rows(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("capturing",true);
+        let rows=json!([
+            {"status_id":"9001","author":"tester","text":"first"},
+            {"status_id":"9002","author":"tester","text":"second","images":["https://pbs.twimg.com/media/a?format=jpg&name=large"]}
+        ]);
+        let out=post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&rows)).await;
+        assert!(out.is_ok(),"合法批次必须接收: {:?}",out.err().map(|e|e.1));
+        let v=out.unwrap().0;
+        assert_eq!(v["ok"],json!(true));
+        assert_eq!(v["row_count"],json!(2));
+        assert!(v.get("idempotent").is_none(),"首次接收不是幂等重交: {v}");
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            let (rows_json,row_count,first_id,last_id,sha,received_at):(String,i64,Option<String>,Option<String>,String,String)=c.query_row(
+                "SELECT rows_json,row_count,first_id,last_id,sha256,received_at FROM x_list_intake_batches WHERE job_id=1 AND batch_no=0",
+                [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&rows_json).unwrap(),rows,"rows_json 必须存原始 rows 数组");
+            assert_eq!(row_count,2);
+            assert_eq!(first_id.as_deref(),Some("9001"));
+            assert_eq!(last_id.as_deref(),Some("9002"));
+            assert_eq!(sha,digest(rows_json.as_bytes()),"sha256 必须对应落盘 rows_json 字节");
+            assert!(!received_at.is_empty());
+        }
+        // 第二批正常追加，与批次号一一对应。
+        let rows1=json!([{"status_id":"9003","author":"tester","text":"third"}]);
+        let out1=post_batch(&f.app,headers(Some(TOKEN)),batch_body(1,&rows1)).await;
+        assert!(out1.is_ok(),"后续批次必须接收: {:?}",out1.err().map(|e|e.1));
+        assert_eq!(batch_count(&f.app),2);
+    }
+
+    #[tokio::test]
+    async fn batch_repeat_is_idempotent_and_keeps_first_payload(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let first=json!([{"status_id":"9101","text":"first"}]);
+        let a=post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&first)).await.unwrap().0;
+        assert_eq!(a["ok"],json!(true));
+        let sha_first=a["sha256"].as_str().unwrap().to_owned();
+        let again=json!([{"status_id":"9999","text":"different payload"}]);
+        let b=post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&again)).await.unwrap().0;
+        assert_eq!(b["ok"],json!(true));
+        assert_eq!(b["idempotent"],json!(true),"重复批次号必须按幂等吞掉: {b}");
+        assert_eq!(batch_count(&f.app),1,"重复批次不得新增行");
+        let c=crate::connection(&f.app.db).unwrap();
+        let (rows_json,sha):(String,String)=c.query_row(
+            "SELECT rows_json,sha256 FROM x_list_intake_batches WHERE job_id=1 AND batch_no=0",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&rows_json).unwrap(),first,"幂等重交不得覆盖首次内容");
+        assert_eq!(sha,sha_first);
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_wrong_lease_or_job(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("capturing",true);
+        let rows=json!([{"status_id":"9201"}]);
+        let bad_lease=json!({"action":"batch","id":1,"lease":"f".repeat(32),"batch_no":0,"rows":rows,
+            "first_id":"9201","last_id":"9201"});
+        assert!(post_batch(&f.app,headers(Some(TOKEN)),bad_lease).await.is_err(),"错 lease 必须拒");
+        let bad_id=json!({"action":"batch","id":99,"lease":LEASE,"batch_no":0,"rows":rows,
+            "first_id":"9201","last_id":"9201"});
+        assert!(post_batch(&f.app,headers(Some(TOKEN)),bad_id).await.is_err(),"错单号必须拒");
+        let no_lease=json!({"action":"batch","id":1,"batch_no":0,"rows":rows,
+            "first_id":"9201","last_id":"9201"});
+        assert!(post_batch(&f.app,headers(Some(TOKEN)),no_lease).await.is_err(),"缺 lease 必须拒");
+        assert_eq!(batch_count(&f.app),0,"被拒批次不得落表");
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_terminal_and_non_capturing_states(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        for state in ["received","failed","undelivered","queued"]{
+            let f=fixture(state,true);
+            let rows=json!([{"status_id":"9301"}]);
+            let out=post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&rows)).await;
+            assert!(out.is_err(),"状态 {state} 不得接收批次");
+            assert_eq!(batch_count(&f.app),0,"状态 {state} 不得落表");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_requires_pairing_and_matching_frozen_browser(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let rows=json!([{"status_id":"9401"}]);
+        assert!(post_batch(&f.app,headers(None),batch_body(0,&rows)).await.is_err(),"未配对请求必须拒");
+        assert!(post_batch(&f.app,headers(Some("wrong-token")),batch_body(0,&rows)).await.is_err(),"错令牌必须拒");
+        assert_eq!(batch_count(&f.app),0);
+        let ok=post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&rows)).await;
+        assert!(ok.is_ok(),"配对且冻结浏览器一致时必须放行: {:?}",ok.err().map(|e|e.1));
+
+        let changed=fixture("claimed",true);
+        {
+            let c=crate::connection(&changed.app.db).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET browser_config_version=-1 WHERE id=1",[]).unwrap();
+        }
+        assert!(post_batch(&changed.app,headers(Some(TOKEN)),batch_body(0,&rows)).await.is_err(),
+            "冻结浏览器三元组变化必须拒");
+        assert_eq!(batch_count(&changed.app),0);
+
+        let missing=fixture("claimed",false);
+        assert!(post_batch(&missing.app,headers(Some(TOKEN)),batch_body(0,&rows)).await.is_err(),
+            "未冻结浏览器身份的原单不得接收批次");
+        assert_eq!(batch_count(&missing.app),0);
+    }
+
+    #[tokio::test]
+    async fn batch_table_unique_constraint_is_enforced(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let c=crate::connection(&f.app.db).unwrap();
+        let insert=|job:i64,batch:i64|->rusqlite::Result<usize>{
+            c.execute("INSERT INTO x_list_intake_batches(job_id,batch_no,rows_json,row_count,first_id,last_id,sha256,received_at)
+                VALUES(?1,?2,'[]',0,NULL,NULL,'x','2026-12-20T00:00:00+00:00')",params![job,batch])
+        };
+        insert(1,0).unwrap();
+        let dup=insert(1,0);
+        assert!(dup.is_err(),"UNIQUE(job_id,batch_no) 必须拦截重复行");
+        assert!(insert(1,1).is_ok(),"同单不同批次号必须允许");
+        assert!(insert(2,0).is_ok(),"不同采集单的同批次号必须允许");
+    }
+
+    #[tokio::test]
+    async fn finish_capture_receipt_reports_batches_received(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let rows0=json!([{"status_id":"9501","author":"tester","text":"a"},
+            {"status_id":"9502","author":"tester","text":"b"}]);
+        let rows1=json!([{"status_id":"9502","author":"tester","text":"b"},
+            {"status_id":"9503","author":"tester","text":"c"}]);
+        assert!(post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&rows0)).await.is_ok());
+        assert!(post_batch(&f.app,headers(Some(TOKEN)),batch_body(1,&rows1)).await.is_ok());
+        // 幂等重交不计入已收批次。
+        let dup=post_batch(&f.app,headers(Some(TOKEN)),batch_body(0,&rows0)).await.unwrap().0;
+        assert_eq!(dup["idempotent"],json!(true));
+        let pkg=package();
+        let win=&pkg["window"];
+        let capture=json!({
+            "list_url":format!("https://x.com/i/lists/{LIST}"),
+            "account":"@ymtuanlive","success":true,"count":1,
+            "collected_at":chrono::Utc::now().to_rfc3339(),
+            "final_url":format!("https://x.com/i/lists/{LIST}"),
+            "morning":{"date":win["date"],"start":win["start"],"daily_start":win["daily_start"],"end":win["end"]},
+            "boundary":{"until":win["start"],"stop_reason":"boundary_reached","complete":true,
+                "timeline_gap":false,"timeline_url_verified":true,"network_stop_evidence":null,
+                "batches":[["9501","9502"],["9502","9503"]],"older_tail":[]},
+            "posts":[{"status_id":"9501","author":"tester","url":"https://x.com/tester/status/9501",
+                "text":"a","timeline_kind":"original","posted_at_raw":"2026-12-19T01:00:00+08:00"}]
+        });
+        let finished=post_batch(&f.app,headers(Some(TOKEN)),json!({
+            "action":"finish","id":1,"lease":LEASE,"outcome":"capture","capture":capture
+        })).await;
+        assert!(finished.is_ok(),"finish capture 必须成功: {:?}",finished.err().map(|e|e.1));
+        let receipt=&finished.unwrap().0["receipt"];
+        assert_eq!(receipt["batches_received"],json!(2),"receipt 必须报告已收批次数: {receipt}");
+        assert_eq!(batch_count(&f.app),2);
+        // 终态后迟到/续发批次一律拒收。
+        let late_rows=json!([{"status_id":"9504"}]);
+        let late=post_batch(&f.app,headers(Some(TOKEN)),batch_body(2,&late_rows)).await;
+        assert!(late.is_err(),"received 终态不得接收新批次");
+        assert_eq!(batch_count(&f.app),2);
+    }
 }

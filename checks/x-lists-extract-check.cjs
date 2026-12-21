@@ -4,6 +4,8 @@
 //      互动数中英 aria、context 顶行、三类降级形态（正文缺/aria 不可解/零图片）。
 //   B. transport 失败路径自证——模拟 timeline_gap 结束，finish detail 必须
 //      同时带 capture_boundary 摘要与 dom_forensics（站长硬门：缺键即红）。
+//   C. 批次级增量落盘——transport 每批 POST action=batch（失败静默降级、
+//      finish 仍交全集），run() 每批解析后触发一次 onBatch。
 // Chrome APIs 全 fake；YangmaoLists.run 在 B 段 stub。
 const fs=require("fs");
 const path=require("path");
@@ -797,6 +799,54 @@ async function scenarioFailure(stopReason,label){
     check("B.ok.no-execute-error",!fin[0]?.body?.capture?.dom_forensics?.error&&!fin[0]?.body?.capture?.dom_forensics?.execute_error,
       JSON.stringify(fin[0]?.body?.capture?.dom_forensics).slice(0,160));
   }
+  // B5: 批次级增量落盘——transport 把 onBatch 传给 run()，每批一次 POST
+  // action=batch（body 形状/首末 id 精确），上行失败静默降级（note 记账）
+  // 不杀采集，finish 仍交权威全集。
+  {
+    const job=makeJob("batch-stream");
+    const world=makeFailWorld([job]);
+    const rowsA=[{status_id:"8101",text:"a"},{status_id:"8102",text:"b"}];
+    const rowsB=[{status_id:"8201",text:"c"},{status_id:"8202",text:"d"}];
+    const baseFetch=globalThis.fetch;
+    let batchAttempt=0;
+    globalThis.fetch=async(url,init)=>{
+      const body=JSON.parse(init.body);
+      if(body.action==="batch"){
+        world.calls.push({url,action:body.action,body});
+        batchAttempt++;
+        // 第二批模拟服务端 503：必须静默降级并继续 finish。
+        if(batchAttempt===2)return{ok:false,status:503,json:async()=>({ok:false})};
+        return{ok:true,status:200,json:async()=>({ok:true,id:body.id,batch_no:body.batch_no,row_count:body.rows.length})};
+      }
+      return baseFetch(url,init);
+    };
+    let onBatchType="missing";
+    let pollError=null;
+    globalThis.YangmaoLists={run:async(args,helpers,onBatch)=>{
+      onBatchType=typeof onBatch;
+      await helpers.navigate(args.tabId,args.packet.list_url);
+      await onBatch(0,rowsA);
+      await onBatch(1,rowsB);
+      return{count:2,posts:[...rowsA,...rowsB],
+        boundary:{stop_reason:"boundary_reached",network_stop_evidence:null},
+        window:args.packet.window};
+    }};
+    delete globalThis.YangmaoListTransport;
+    eval(transportSrc);
+    const t=globalThis.YangmaoListTransport;
+    const lane=makeLane(t,makeLedger(),world);
+    try{await lane.poll();}catch(e){pollError=String(e&&e.stack||e).slice(0,300);}
+    const bcalls=world.calls.filter(c=>c.action==="batch");
+    check("B.batch.onBatch-passed",onBatchType==="function",onBatchType);
+    check("B.batch.two-posts",bcalls.length===2,bcalls.length);
+    const b0=bcalls[0]?.body||{},b1=bcalls[1]?.body||{};
+    check("B.batch.shape-0",b0.action==="batch"&&b0.id===job.id&&b0.lease===job.lease&&b0.batch_no===0&&JSON.stringify(b0.rows)===JSON.stringify(rowsA)&&b0.first_id==="8101"&&b0.last_id==="8102",JSON.stringify(b0).slice(0,240));
+    check("B.batch.shape-1",b1.action==="batch"&&b1.id===job.id&&b1.lease===job.lease&&b1.batch_no===1&&JSON.stringify(b1.rows)===JSON.stringify(rowsB)&&b1.first_id==="8201"&&b1.last_id==="8202",JSON.stringify(b1).slice(0,240));
+    const fin=world.calls.filter(c=>c.action==="finish");
+    check("B.batch.failure-silent",!pollError&&fin.length===1,pollError||`finish=${fin.length}`);
+    check("B.batch.note-recorded",lane.diagnostics()?.last?.result==="batch_upload_failed",JSON.stringify(lane.diagnostics()?.last));
+    check("B.batch.finish-full-set",fin[0]?.body?.outcome==="capture"&&fin[0]?.body?.capture?.posts?.length===4,JSON.stringify(fin[0]?.body?.capture?.posts?.length));
+  }
 
   // ============================ Part D: run() anomaly 台账（六期） ============================
   // scripted evalIn：captureBatchInPage 回喂预制 snapshot（probe 带
@@ -926,6 +976,52 @@ async function scenarioFailure(stopReason,label){
       check("D.stall.stop",b.stop_reason==="scroll_stalled",b.stop_reason);
       check("D.stall.anomaly",b.anomaly_rows?.length===1,b.anomaly_rows?.length);
       check("D.stall.unextracted-or-anomaly",(b.anomaly_rows?.length||0)+(b.unextracted_rows?.count||0)>=1,JSON.stringify({a:b.anomaly_rows?.length,u:b.unextracted_rows?.count}));
+    }
+
+    // ============================ Part E: onBatch 增量落盘 ============================
+    // E1: 每批解析完 rows 立刻回调一次（边沿在下一批 capture 之前），args 为该批
+    // rows；onBatch 抛错静默降级不杀采集；finish/结果仍是去重全集。
+    {
+      const snapA=mkSnap([mkRecord("7001",ISO_OLD,"a"),mkRecord("7002",ISO_OLD,"b"),mkRecord("7003",ISO_OLD,"c")]);
+      const snapB=mkSnap([mkRecord("7002",ISO_OLD,"b"),mkRecord("7003",ISO_OLD,"c"),mkRecord("7004",ISO_OLD,"d")]);
+      const dom=new JSDOM(`<html><body><div>harness</div></body></html>`,
+        {url:"https://x.com/i/lists/123456",runScripts:"outside-only"});
+      Object.defineProperty(dom.window.document,"visibilityState",{get:()=>"visible",configurable:true});
+      const events=[];
+      let snapIdx=0,scrollCalls=0;
+      const adapter={evalIn:async(id,fn,args)=>{
+          if(fn===CAPFN){
+            events.push("capture:"+snapIdx);
+            const s=[snapA,snapB][Math.min(snapIdx,1)];
+            snapIdx++;
+            return s;
+          }
+          const f=dom.window.eval("("+fn.toString()+")");
+          return await f(...(args||[]));
+        },
+        navigate:async()=>{},
+        scroll:async()=>{
+          events.push("scroll:"+scrollCalls);
+          if(scrollCalls++===0)return{from:100,to:500};
+          throw new Error("harness_scroll_stop");
+        },
+        guard:async()=>{},
+        networkStops:async()=>({full:null,narrow:[]}),
+      };
+      const batches=[];
+      const onBatch=async(batchNo,rows)=>{
+        batches.push({batchNo,ids:rows.map(r=>r.status_id),snapAtCall:snapIdx});
+        events.push("batch:"+batchNo);
+        if(batchNo===0)throw new Error("harness_batch_upload_failed");
+      };
+      const res=await ListsRun(RUN_GRANT,adapter,onBatch);
+      const b=res.boundary||{};
+      check("E.batch.count",batches.length===2,batches.length);
+      check("E.batch.args-0",batches[0]?.batchNo===0&&JSON.stringify(batches[0]?.ids)==='["7001","7002","7003"]'&&batches[0]?.snapAtCall===1,JSON.stringify(batches[0]));
+      check("E.batch.args-1",batches[1]?.batchNo===1&&JSON.stringify(batches[1]?.ids)==='["7002","7003","7004"]'&&batches[1]?.snapAtCall===2,JSON.stringify(batches[1]));
+      check("E.batch.timing",JSON.stringify(events)==='["capture:0","batch:0","scroll:0","capture:1","batch:1","scroll:1"]',JSON.stringify(events));
+      check("E.batch.failure-silent",b.stop_reason==="scroll_failed",b.stop_reason);
+      check("E.batch.finish-full-set",res.count===4&&res.posts?.length===4&&["7001","7002","7003","7004"].every(id=>res.posts.some(p=>p.status_id===id)),JSON.stringify({count:res.count,ids:(res.posts||[]).map(p=>p.status_id)}));
     }
   }
 
