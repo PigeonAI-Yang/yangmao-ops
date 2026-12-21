@@ -884,6 +884,103 @@ mod positive_tests {
     }
 
     #[test]
+    fn environment_failed_signal_timeout_requires_zero_capture_and_pre_nav_failure() {
+        // job52(2026-12-21)形状:signal timed out + 零捕获 + pre_nav activation
+        // 抛错。正形纳入 environment_failed;任何有部分捕获或 activation 正常
+        // 的 timeout 都不得放行。file_name IS NULL 由调用方(intake_lists/
+        // continue)把关,环境判定只看 receipt 形状。
+        let job_id = 52;
+        let day = "2026-12-21";
+        let list = "2102660574173606223";
+        let base = || json!({
+            "outcome":"failed",
+            "reason":"x_list_collect_failed:signal timed out",
+            "stop_scope":"job",
+            "at":"2026-12-20T23:23:57.346893800+00:00",
+            "detail":{
+                "network_evidence":null,
+                "capture_boundary":{
+                    "stop_reason":"x_list_collect_failed:signal timed out",
+                    "gap_reason":null,
+                    "count":0,
+                    "anomaly_rows":{"count":0,"samples":[]},
+                    "unextracted_rows":{"count":0,"samples":[]},
+                    "batches_shape":{"batch_count":0,"rows_per_batch":[]},
+                    "scroll_trace_tail":[]
+                },
+                "activation":{
+                    "dom_forensics":null,
+                    "focus_recoveries":0,
+                    "last_error":null,
+                    "pre_nav":{"at":1797809025736i64,
+                        "error":"Error in invocation of windows.getAll(optional windows.QueryOptions queryOptions, optional function callback): Error at ",
+                        "tab_active_after":true,"tab_active_before":true,"tab_update_ok":true,
+                        "win_focused_after":true,"win_focused_before":false,"win_update_ok":true},
+                    "recoveries":[],
+                    "window_birth":{"at":1797809025615i64,
+                        "error":"Error in invocation of windows.getAll(optional windows.QueryOptions queryOptions, optional function callback): Error at "}
+                },
+                "list_identity":{"controls":{"avatars":0,"profiles":0,"match":true},"exact_url":true,
+                    "inspect_reads":1,"last_reason":"home_account_unconfirmed","read_document_bound":true}
+            },
+            "visibility_wait":{"phase":"during_capture","status":"waiting"}
+        });
+        let judge = |receipt: &Value| {
+            crate::morning_round::x_lists::environment_failed(
+                job_id, day, list, &receipt.to_string(), receipt)
+        };
+        // 正形:job52 原样(带 x_list_collect_failed: 前缀)。
+        assert!(judge(&base()), "signal timed out + 零捕获 + pre_nav 抛错应判 environment_failed");
+        // 正形:裸 reason 形态。
+        let mut bare = base();
+        bare["reason"] = json!("signal timed out");
+        assert!(judge(&bare), "裸 reason 形态应同样识别");
+        // 正形:pre_nav 未记 error 但窗口激活 API 明确失败。
+        let mut update_failed = base();
+        update_failed["detail"]["activation"]["pre_nav"] = json!({
+            "at":1797809025736i64,"win_focused_before":false,"win_focused_after":false,
+            "tab_active_before":true,"tab_active_after":true,"win_update_ok":false,"tab_update_ok":true});
+        assert!(judge(&update_failed), "pre_nav 窗口激活 API 失败应判 environment_failed");
+
+        // 反形:真采了一半的超时(count>0 或 batch_count>0)——绝不放行。
+        for (count, batches) in [(3i64, 1i64), (0, 1), (1, 0)] {
+            let mut partial = base();
+            partial["detail"]["capture_boundary"]["count"] = json!(count);
+            partial["detail"]["capture_boundary"]["batches_shape"]["batch_count"] = json!(batches);
+            assert!(!judge(&partial),
+                "有捕获(count={count},batch_count={batches})的超时不得判 environment_failed");
+        }
+        // 反形:零捕获但 activation 正常(未聚焦但激活成功,无 error)。
+        let mut healthy = base();
+        healthy["detail"]["activation"] = json!({
+            "dom_forensics":null,"focus_recoveries":0,"last_error":null,"recoveries":[],
+            "pre_nav":{"at":1797809025736i64,"tab_active_after":true,"tab_active_before":true,
+                "tab_update_ok":true,"win_focused_after":true,"win_focused_before":false,
+                "win_update_ok":true},
+            "window_birth":{"at":1797809025615i64,"foreground_window_id":77}});
+        assert!(!judge(&healthy), "activation 健康的零捕获超时不是 pre_nav 环境失败");
+        // 反形:零捕获但已有未提取行证据(批次跑过)。
+        let mut unextracted = base();
+        unextracted["detail"]["capture_boundary"]["unextracted_rows"]["count"] = json!(1);
+        assert!(!judge(&unextracted), "有未提取行的超时不得判 environment_failed");
+        // 反形:带网络访问证据。
+        let mut network = base();
+        network["detail"]["network_evidence"] = json!({"http_status":429});
+        assert!(!judge(&network), "带网络证据的失败不得判 environment_failed");
+        // 反形:capture_boundary 停点与 receipt 不一致。
+        let mut mismatch = base();
+        mismatch["detail"]["capture_boundary"]["stop_reason"] = json!("timeline_gap");
+        assert!(!judge(&mismatch), "capture_boundary 停点不符不得判 environment_failed");
+        // 反形:非 failed / 非 job 级。
+        let mut received = base();
+        received["outcome"] = json!("received");
+        assert!(!judge(&received), "非 failed 不得判 environment_failed");
+        let mut account = base();
+        account["stop_scope"] = json!("account");
+        assert!(!judge(&account), "account 级停点不得判 environment_failed");
+    }
+
+    #[test]
     fn technical_partial_includes_document_changed_for_received() {
         // received 臂 document_changed 中断纳入 technical_partial:
         // 形状=stop 在 receipt.stop 字段、detail 为空、outcome null。

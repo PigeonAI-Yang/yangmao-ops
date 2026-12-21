@@ -860,7 +860,10 @@ async function scenarioFailure(stopReason,label){
       check("D.skip.stop",b.stop_reason==="scroll_failed",b.stop_reason);
       check("D.skip.trace-hydration",(b.scroll_trace||[]).some(t=>t.hydration_retry?.candidates===2&&t.hydration_retry?.exhausted===2),JSON.stringify((b.scroll_trace||[]).map(t=>t.hydration_retry)).slice(0,160));
     }
-    // D2: 6 条枯竭超阈值 → markGap timeline_gap（批量性病灶不许跳过蒙混）。
+    // D2: 6 条枯竭超阈值 → 提取失败只进 anomaly 台账续滚，不再 markGap 杀批
+    //     （2026-12-21 CEO 裁决 b：timeline_gap 只留给时间线空洞与高度停涨，
+    //     提取失败由 stalled/高度机制决定何时真到底）。首批后 scroll 即抛错，
+    //     故 stop 落在 scroll_failed——关键断言是 timeline_gap 必须为 false。
     {
       const recs=[mkRecord("3001",ISO_OLD,"anchor post")];
       for(let i=0;i<6;i++)recs.push(mkExhausted(`exhausted shell row ${i+1} 有实质正文但零锚`));
@@ -869,12 +872,13 @@ async function scenarioFailure(stopReason,label){
       const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
       const b=res.boundary||{};
       check("D.over.anomaly-count",b.anomaly_rows?.length===6,b.anomaly_rows?.length);
-      check("D.over.gap",b.timeline_gap===true&&b.gap_reason==="post_not_extracted",b.gap_reason);
-      check("D.over.stop",b.stop_reason==="timeline_gap",b.stop_reason);
-      check("D.over.daily-gap",res.daily_boundary?.timeline_gap===true,JSON.stringify(res.daily_boundary));
+      check("D.over.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
+      check("D.over.stop",b.stop_reason==="scroll_failed",b.stop_reason);
+      check("D.over.daily-no-gap",!res.daily_boundary||res.daily_boundary.timeline_gap!==true,JSON.stringify(res.daily_boundary));
       check("D.over.no-unextracted",!b.unextracted_rows||b.unextracted_rows.count===0,JSON.stringify(b.unextracted_rows?.count));
     }
-    // D3: 非候选 null 行（无 hydration_retry）→ 原 markGap+unextracted 路径不变。
+    // D3: 非候选 null 行（无 hydration_retry）→ 同样只进 unextracted 台账续滚，
+    //     不 markGap——提取不出锚不是时间线空洞。
     {
       const nonCand={record:null,probe:{
         timed_link_count:0,canonical_link_count:0,article_times:0,
@@ -886,10 +890,42 @@ async function scenarioFailure(stopReason,label){
         mkRecord("4002",ISO_OLD,"second"),mkRecord("4003",ISO_OLD,"third")]);
       const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
       const b=res.boundary||{};
-      check("D.orig.gap",b.timeline_gap===true&&b.gap_reason==="post_not_extracted",b.gap_reason);
-      check("D.orig.stop",b.stop_reason==="timeline_gap",b.stop_reason);
+      check("D.orig.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
+      check("D.orig.stop",b.stop_reason==="scroll_failed",b.stop_reason);
       check("D.orig.unextracted",b.unextracted_rows?.count===1,JSON.stringify(b.unextracted_rows?.count));
       check("D.orig.no-anomaly",!b.anomaly_rows||b.anomaly_rows.length===0,JSON.stringify(b.anomaly_rows));
+    }
+    // D4: 提取失败行 + 高度停涨 → 由 stalled/高度机制收工 scroll_stalled，
+    //     timeline_gap 依旧为 false。这是裁决 b 的端到端证明：滚动有新帖但
+    //     页面高度连续多批不再增长时才收工，而非提取失败触发。
+    {
+      const recs=[mkRecord("5001",ISO_OLD,"anchor post"),
+        mkExhausted("exhausted shell row 有实质正文但零锚")];
+      const mkSnapFlat=(records)=>({records,geometry:{y:100,height:5000,viewport:800},visibility:"visible"});
+      // 适配器：前 2 批喂含提取失败行的快照（foundThisRound>0 建 seen），
+      // 之后同批重复（foundThisRound=0,高度恒定）触发 stalled→scroll_stalled。
+      // scroll 返回固定位移让 lastScrollAdvanced 在首个 scroll 批后为 false
+      // （geometry.y 恒定 → 不再 advance → loadedEndY 不置 → geometry_unavailable）。
+      const dom=new JSDOM(`<html><body><div>harness</div></body></html>`,
+        {url:"https://x.com/i/lists/123456",runScripts:"outside-only"});
+      Object.defineProperty(dom.window.document,"visibilityState",{get:()=>"visible",configurable:true});
+      const snap=mkSnapFlat(recs);
+      const adapter={evalIn:async(id,fn,args)=>{
+          if(fn===CAPFN)return snap;
+          const f=dom.window.eval("("+fn.toString()+")");
+          return await f(...(args||[]));
+        },
+        navigate:async()=>{},
+        scroll:async()=>({from:100,to:100}),
+        guard:async()=>{},
+        networkStops:async()=>({full:null,narrow:[]}),
+      };
+      const res=await ListsRun(RUN_GRANT,adapter);
+      const b=res.boundary||{};
+      check("D.stall.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
+      check("D.stall.stop",b.stop_reason==="scroll_stalled",b.stop_reason);
+      check("D.stall.anomaly",b.anomaly_rows?.length===1,b.anomaly_rows?.length);
+      check("D.stall.unextracted-or-anomaly",(b.anomaly_rows?.length||0)+(b.unextracted_rows?.count||0)>=1,JSON.stringify({a:b.anomaly_rows?.length,u:b.unextracted_rows?.count}));
     }
   }
 

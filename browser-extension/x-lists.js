@@ -583,13 +583,12 @@ async function run(grant,adapter){
   // —— 六期：anomaly 台账 ——
   // 水合枯竭行（重试后仍无 canonical 链接的实质正文行）不 markGap 杀批,
   // 按非帖记账进 anomaly_rows 续滚——规则会反复过期,台账是发现规则过期
-  // 的唯一机制。阈值 5:job44 census 实测首屏枯竭 3/12≈25%,单批 5 条已
-  // 是同量级批量性病灶信号;零星个案走台账,成批失效必须 markGap 杀批,
-  // 不允许靠跳过蒙混（CEO 约束二「宁可漏真帖」与「错杀整批」的分寸用
-  // 真结构数据量,不用拍脑袋）。
+  // 的唯一机制。提取失败是提取层问题而非时间线空洞,不该触发 timeline_gap;
+  // 滚动由 stalled/高度机制兜底,滚到高度真停涨才收工（2026-12-21 CEO 裁决 b:
+  // timeline_gap 只能在「滚动推进且页面高度连续多批不再增长」时触发）。
+  // anomaly 台账只作发现规则过期的证据,不设杀批阈值。
   const anomalyRows=[];
   const anomalyRowKeys=new Set();
-  const ANOMALY_ROW_GAP_THRESHOLD=5;
   let finalUrl="";
   let timelineUrlVerified=false;
   let stop="scroll_limit";
@@ -677,8 +676,9 @@ async function run(grant,adapter){
         if(!record){
           const retry=probe?.hydration_retry;
           if(retry&&!retry.resolved){
-            // 水合枯竭行：不 markGap 杀批,按非帖记账进 anomaly 台账续滚;
-            // 超阈值退回 markGap——批量性病灶不许跳过蒙混。
+            // 水合枯竭行：提取失败记台账续滚，不杀批——
+            // timeline_gap 只留给 no_continuous_batch_overlap / post_time_missing
+            // 与高度停涨兜底，滚动始终由 stalled/高度机制决定何时真到底。
             const anomaly={batch,row:rowNumber+1,skipped_reason:"hydration_exhausted",
               article_count:records.length,
               previous_status_id:rows.length?rows[rows.length-1].status_id:null,
@@ -694,13 +694,10 @@ async function run(grant,adapter){
               anomalyRows.push(anomaly);
             }
             awaitingNeighbor.push(anomaly);
-            if(anomalyRows.length>ANOMALY_ROW_GAP_THRESHOLD){
-              boundary.markGap("post_not_extracted");
-              daily.markGap("post_not_extracted");
-            }
             continue;
           }
-          boundary.markGap("post_not_extracted");
+          // 非 retry 提取失败：同样只进 unextracted 台账续滚，不 markGap——
+          // 提取不出锚不是时间线空洞，真到底由高度停涨机制收工。
           unextracted.count+=1;
           if(unextracted.samples.length<4){
             const sample={batch,row:rowNumber+1,article_count:records.length,
@@ -709,7 +706,6 @@ async function run(grant,adapter){
             unextracted.samples.push(sample);
             awaitingNeighbor.push(sample);
           }
-          daily.markGap("post_not_extracted");
           continue;
         }
         if(postTime(record.posted_at_raw)===null){
