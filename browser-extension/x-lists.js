@@ -588,6 +588,7 @@ async function run(grant,adapter){
   // 不允许靠跳过蒙混（CEO 约束二「宁可漏真帖」与「错杀整批」的分寸用
   // 真结构数据量,不用拍脑袋）。
   const anomalyRows=[];
+  const anomalyRowKeys=new Set();
   const ANOMALY_ROW_GAP_THRESHOLD=5;
   let finalUrl="";
   let timelineUrlVerified=false;
@@ -687,7 +688,11 @@ async function run(grant,adapter){
               inner_text_len:probe?.dom_at_enumeration?.inner_text_len??null,
               role_distribution:probe?.dom_at_enumeration?.role_distribution||{},
               retry_rounds:retry.rounds,waited_ms:retry.waited_ms};
-            anomalyRows.push(anomaly);
+            const anomalyKey=(anomaly.text_head_80||"")+"|"+(anomaly.inner_text_len??"")+"|"+(anomaly.has_time_pattern??"");
+            if(!anomalyRowKeys.has(anomalyKey)){
+              anomalyRowKeys.add(anomalyKey);
+              anomalyRows.push(anomaly);
+            }
             awaitingNeighbor.push(anomaly);
             if(anomalyRows.length>ANOMALY_ROW_GAP_THRESHOLD){
               boundary.markGap("post_not_extracted");
