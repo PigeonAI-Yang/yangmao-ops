@@ -535,7 +535,7 @@ const rand=(min,max)=>Math.floor(min+Math.random()*(max-min+1));
 //     http_stop 映射一致),不像发帖通道那样把子请求 429 降级为旁证。
 //     共享后台未接线该方法时,本模块照样工作,但在回执里如实标注
 //     network_stops:"adapter_not_wired",绝不冒充已核。
-async function run(grant,adapter){
+async function run(grant,adapter,onBatch){
   const packet=grant.packet||{};
   const win=packet.window||{};
   const listUrl=packet.list_url;
@@ -594,6 +594,14 @@ async function run(grant,adapter){
   let stop="scroll_limit";
   let networkEvidence=null;
   const pushTrace=entry=>{scrollTrace.push(entry);if(scrollTrace.length>8)scrollTrace.shift();};
+  // 批次级增量上行（legacy CheckpointWriter 语义，设计 (a)）：每个 batch
+  // 解析出 rows 后立刻交给 transport 落盘；上行只是崩溃保险，失败静默降级，
+  // 不影响采集正确性，finish 仍是权威全集。
+  const emitBatch=async(batchNo,batchRows)=>{
+    if(typeof onBatch!=="function")return;
+    try{await onBatch(batchNo,batchRows);}
+    catch{/* 传输层在 onBatch 内记 note()；采集正确性不依赖批次上行 */}
+  };
 
   try{
     // 打开名单并确认到达目标文档。
@@ -720,6 +728,7 @@ async function run(grant,adapter){
         seen.set(key,record);
         foundThisRound+=1;
       }
+      await emitBatch(batch,rows);
       await checkAccess();
       const ids=rows.map(r=>r.status_id);
       const geometry=snapshot.geometry;

@@ -483,8 +483,33 @@
           }, [distance,packet.list_url]);
         }
 
+        // 批次级增量落盘（设计 a）：每批一次上行，失败只记 note() 静默降级，
+        // 不 throw、不重试到阻塞采集；finish 仍是权威全集。
+        async function onBatch(batchNo, batchRows) {
+          const rows = Array.isArray(batchRows) ? batchRows : [];
+          const idOf = row => {
+            const id = row?.status_id ?? row?.id;
+            return typeof id === "string" || typeof id === "number" ? String(id) : null;
+          };
+          try {
+            const result = await call(token, {
+              action: "batch", id: job.id, lease, batch_no: batchNo, rows,
+              first_id: idOf(rows[0]), last_id: idOf(rows[rows.length - 1]),
+            }, ep);
+            if (result?.ok !== true) {
+              note("batch_rejected", {id:job.id, batch_no:batchNo, rows:rows.length});
+            } else {
+              note(result.idempotent ? "batch_idempotent" : "batch_stored",
+                {id:job.id, batch_no:batchNo, rows:rows.length});
+            }
+          } catch (error) {
+            note("batch_upload_failed", {id:job.id, batch_no:batchNo,
+              error:String(error?.message || error).slice(0,120)});
+          }
+        }
+
         const capture = await globalThis.YangmaoLists.run({jobId:job.id,lease,packet,tabId},
-          {evalIn,navigate,scroll,guard,networkStops});
+          {evalIn,navigate,scroll,guard,networkStops}, onBatch);
         const reason = capture.boundary?.stop_reason || "list_intake_readback_missing";
         if (proven && capture.count > 0) {
           // 成功路径遥测（规格增补）：身份修复后探针单跑通不再死,死亡路径
