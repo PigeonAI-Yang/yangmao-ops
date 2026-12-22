@@ -266,6 +266,12 @@ function growthUrl(url) {
   } catch { return null; }
 }
 
+// 12-22 实证（7186 wrong 诊断）：X 会把 handle 规范成站点大写形态（moonquakes_ai →
+// Moonquakes_ai?sort_replies=recency），URL 只差大小写。导航见证/所有权证明按字面
+// 比较会把它当冲突（openingConflict → 30 秒表面探针恒 wrong_page）。同址判定按
+// 大小写不敏感。
+function growthSameUrl(a,b){return typeof a==="string"&&typeof b==="string"&&(a===b||a.toLowerCase()===b.toLowerCase());}
+
 function growthHomeRoute(url){
   if(!url)return "none";
   if(url===WORKBENCH||url.startsWith(WORKBENCH+"#growth-reader-"))return "workbench";
@@ -312,11 +318,11 @@ function trackGrowthOpening(job,reader,tab,expected){
   const matches=live=>!live.incognito&&live.windowId===job.windowId;
   witness.capture=live=>{
     if(!witness.committed||witness.conflict||witness.probe||witness.bound||
-       !matches(live)||live.url!==expected||live.pendingUrl)return;
+       !matches(live)||!growthSameUrl(live.url,expected)||live.pendingUrl)return;
     witness.captureAt=Date.now();
     witness.probe=chrome.scripting.executeScript({
       target:{tabId:tab.id,frameIds:[0]},injectImmediately:true,
-      func:url=>location.href===url&&window===window.top,args:[expected]
+      func:url=>location.href.toLowerCase()===String(url).toLowerCase()&&window===window.top,args:[expected]
     }).then(([view])=>{
       if(!witness.conflict&&growthOpenings.get(tab.id)===witness&&view?.frameId===0&&
          view.result===true&&typeof view.documentId==="string"){
@@ -338,9 +344,9 @@ function trackGrowthOpening(job,reader,tab,expected){
       if(change.status==="complete")witness.localComplete=true;
       return;
     }
-    if(live.pendingUrl&&live.pendingUrl!==expected){witness.conflict=true;return;}
-    if(witness.committed&&live.url===expected&&!live.pendingUrl&&
-       (!change.url||change.url===expected)&&(change.status==="loading"||change.url===expected)){
+    if(live.pendingUrl&&!growthSameUrl(live.pendingUrl,expected)){witness.conflict=true;return;}
+    if(witness.committed&&growthSameUrl(live.url,expected)&&!live.pendingUrl&&
+       (!change.url||growthSameUrl(change.url,expected))&&(change.status==="loading"||growthSameUrl(change.url,expected))){
       // Same-URL load restarts are how X and the browser recover a stalled load:
       // the SPA connectivity watchdog reloads the document and the network stack
       // retries slow resources. They are recovery events, not hostile navigation,
@@ -360,7 +366,7 @@ function trackGrowthOpening(job,reader,tab,expected){
       witness.capture(live);
       return;
     }
-    if(change.status==="loading"&&(witness.committed||live.pendingUrl===expected||live.url===expected)){
+    if(change.status==="loading"&&(witness.committed||growthSameUrl(live.pendingUrl,expected)||growthSameUrl(live.url,expected))){
       if(witness.committed){witness.conflict=true;return;}
       // Repeated status signals while the one requested navigation is still pending
       // do not identify another navigation or a different document.
@@ -368,10 +374,10 @@ function trackGrowthOpening(job,reader,tab,expected){
     }
     if(change.url){
       if((witness.trace&&reader.localDocument||reader.ledgerManaged)&&!witness.committed&&change.url===reader.waitUrl&&
-         live.url===reader.waitUrl&&live.pendingUrl===expected&&change.status!=="loading")return;
+         live.url===reader.waitUrl&&growthSameUrl(live.pendingUrl,expected)&&change.status!=="loading")return;
       if(witness.committed&&!live.pendingUrl&&growthUrl(change.url)===growthUrl(expected)&&
          change.status!=="loading")return;
-      if(change.url!==expected||witness.committed){witness.conflict=true;return;}
+      if(!growthSameUrl(change.url,expected)||witness.committed){witness.conflict=true;return;}
       witness.committed=true;
       recordHomeOpening(job,"target_committed",live);
     }
@@ -401,7 +407,7 @@ function growthOpeningProof(job,read,live){
 async function probeGrowthDocument(tabId,url,bound,ms){
   const target=bound?{tabId,documentIds:[bound]}:{tabId,frameIds:[0]};
   const probe=chrome.scripting.executeScript({target,injectImmediately:true,
-    func:expected=>window===window.top&&location.href===expected,args:[url]}).catch(()=>[]);
+    func:expected=>window===window.top&&location.href.toLowerCase()===String(expected).toLowerCase(),args:[url]}).catch(()=>[]);
   const [entry]=await Promise.race([probe,waiting(ms).then(()=>[])]);
   return entry?.frameId===0&&entry.result===true&&typeof entry.documentId==="string"?entry.documentId:null;
 }
@@ -451,7 +457,7 @@ async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
       if(epoch!==witness.loadEpoch)return "loading";
       owned=proof?.mine===true&&proof.entry.lane===growthReaderLane&&proof.entry.key===job.readerKey&&
         proof.tab.id===tab.id&&proof.tab.windowId===job.windowId&&
-        proof.tab.url===witness.expected&&!proof.tab.pendingUrl;
+        growthSameUrl(proof.tab.url,witness.expected)&&!proof.tab.pendingUrl;
     }
     if(!mayFollow||!owned){
       read.openingConflict=true;

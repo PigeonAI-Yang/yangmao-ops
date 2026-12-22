@@ -10,7 +10,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
   const path=location.pathname.replace(/\/$/,"");
   if(/^\/(?:login|i\/flow\/login)(?:\/|$)/.test(path))return out("login");
   if(/^\/account\/access(?:\/|$)/.test(path))return out("challenge");
-  if(location.origin!==expected.origin||path.toLowerCase()!==expected.path)return out("wrong_page");
+  if(location.origin!==expected.origin||path.toLowerCase()!==String(expected.path||"").toLowerCase())return out("wrong_page");
   const alerts=all(document,'[role="alert"],[role="dialog"] h1,[role="dialog"] h2,main h1,main h2').map(text);
   const notice=(status,pattern,structural=false)=>{
     const message=alerts.find(s=>pattern.test(s));
