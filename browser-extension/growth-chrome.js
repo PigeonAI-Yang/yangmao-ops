@@ -4,6 +4,8 @@ const growthStops = new Set(["login","challenge","forbidden","rate_limit"]);
 // 经 reportTelemetry 的 diagnostics.growth_surface 落到 browser_extension_runtime（服务端 JSON 透传）。
 let growthSurfaceDiag=null;
 function chromeGrowthSurfaceDiagnostics(){return growthSurfaceDiag;}
+let growthProfileDiag=null;
+function chromeGrowthProfileDiagnostics(){return growthProfileDiag;}
 const growthTerminal = new Set(["captured","stopped","access_stop"]);
 const growthSettling = new Set(["loading","account_unconfirmed","page_unconfirmed",
   "profile_unconfirmed","uid_unconfirmed","thread_unconfirmed","latest_sort_unconfirmed"]);
@@ -1483,6 +1485,7 @@ async function chromeGrowthCommand(message,sender) {
         const args={...expected,mode:"profile",path:"/"+author+"/with_replies",handle:author};
         read.nextProbeAt=Date.now()+growthRest(750,1050);
         const result=await growthProbe(job,read,args);
+        if(result.detail&&result.status!=="profile")growthProfileDiag={at:new Date().toISOString(),author,status:result.status,detail:result.detail};
         if(result.document){read.document=result.document;read.seenUrl=result.seenUrl;}
         const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
         if(stop)return finish("stop",stop);
