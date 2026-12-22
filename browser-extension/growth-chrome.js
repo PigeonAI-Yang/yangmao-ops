@@ -803,6 +803,30 @@ async function drainGrowthHomeShadow(tabId){
   return null;
 }
 
+// 12-23 首页 SSR 兜底（item 518）：12-20 X 改版后 HomeTimeline XHR 停发，
+// shadow 水合捕获恒空。照 Thread SSR 同族机制，从 x.com/home SSR HTML 的
+// Relay 内嵌载荷取回整条首页时间线。每批只 fetch 一次（本函数由 home 流程
+// 单点调用），MAIN world executeScript 与 drain 同通道。跨批去重靠 service
+// worker 侧累计已交付 post ID 传入——MAIN world 每次注入是新闭包，不持状态。
+// 返回与 drain 同形状的 {batches:[...]}，批次内 transport 如实记 ssr_embedded。
+// ssr_absent/parse_failed/异常一律返回 null（本轮 SSR 增量跳过，不阻断上报）。
+async function fetchGrowthHomeSsrBatch(tabId,seenPostIds){
+  let entry;
+  try{
+    [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},
+      world:"MAIN",func:chromeGrowthHomeSsrBatch,args:[seenPostIds||[]]});
+  }catch{
+    return null;
+  }
+  if(!entry||typeof entry.result!=="string")return null;
+  try{
+    const result=JSON.parse(entry.result);
+    if(result&&result.status==="batch"&&result.batch&&typeof result.batch==="object")
+      return {batches:[result.batch],template:null};
+  }catch{/* 解析失败按 null 处理 */}
+  return null;
+}
+
 // XHR 二期回复扫描：整帖扫描在 MAIN world 一次完成（growth-api.js 的
 // chromeGrowthApiScan），service worker 只做注入、结果核验与节奏。平台侧真相：
 // hidden 标签的首屏 hydration 照发（模板来源可靠）、回复区懒加载挂载才是被
@@ -1701,7 +1725,31 @@ async function growthHome(day,run,batch,job){
     // 立即收口，不再滚动、不再等待观察窗——批次节奏由服务端既有下游消费
     // 条件（busy/间隔）控制，与退役前生产实测节奏同形。
     if(!job.homeReadDispatched){job.homeReadDispatched=true;await save();}
-    const shadow=await drainGrowthHomeShadow(job.root.tab);
+    // 12-23 SSR 兜底（item 518）：drain 拿不到水合批次时（12-20 起 XHR 停发，
+    // 恒空），从 SSR HTML 内嵌载荷取整条首页时间线。drain 有货时 SSR 不跑——
+    // XHR 捕获恢复即回到原通路，两条供给线不重复入库（服务端 source_used 幂等
+    // 也兜住）。跨批已见 post ID 累计在 job.homeSsrSeen，随 job 持久化。
+    let shadow=await drainGrowthHomeShadow(job.root.tab);
+    if(!shadow){
+      const seenIds=Array.isArray(job.homeSsrSeen)?job.homeSsrSeen:[];
+      const ssr=await fetchGrowthHomeSsrBatch(job.root.tab,seenIds);
+      if(ssr){
+        shadow=ssr;
+        // 累计本批新交付的 post ID 供跨批去重；容量有界（3000），超出淘汰最旧一半。
+        const batch=ssr.batches[0];
+        if(batch&&Array.isArray(batch.candidates)){
+          const fresh=batch.candidates.map(c=>{
+            const m=String(c&&c.url||"").match(/\/status\/(\d{1,25})/);
+            return m?m[1]:null;
+          }).filter(Boolean);
+          const merged=[...seenIds];
+          for(const id of fresh){if(!merged.includes(id))merged.push(id);}
+          if(merged.length>3000)merged.splice(0,merged.length-1500);
+          job.homeSsrSeen=merged;
+          await save();
+        }
+      }
+    }
     const roots=Array.isArray(job.homeRoots)?job.homeRoots.slice(0,60):[];
     const report=await growthCall(day,"home_scan",{...core,viewport:1,roots,shadow});
     seen=report.viewports;
