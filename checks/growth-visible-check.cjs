@@ -306,6 +306,29 @@ const SSR_LEO_CASE = SSR_LEO_HTML.replace('\\"screen_name\\":\\"leo114119\\"','\
     ck("rows.timestamps", Object.values(byId).every(x=>Number.isFinite(Date.parse(x.timestamp))),
       Object.values(byId).map(x=>x.timestamp));
   }
+  {
+    // 12-22 xuanbai350 实证：新版 with_replies 无连接线、无 "Replying to" 文案；
+    // 父帖与本人回复同处一个 LI 容器（ul>li 内 2 个 article）→ 前一个 article 作者即 peer。
+    const parentArt = `<article role="none"><div>
+      <div><a href="/allinsemi"><span>借个火</span></a><a href="/allinsemi"><span>@allinsemi</span></a>
+        <a href="/allinsemi/status/1901234567890123470"><span>13h</span></a></div>
+      <div lang="en">Parent post body.</div></div></article>`;
+    const ownReply = `<article role="none"><div>
+      <div><a href="/ymtuanlive"><span>ymtuanlive name</span></a><a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+        <a href="/ymtuanlive/status/1901234567890123471"><span>5s</span></a></div>
+      <div lang="en">Own reply body text.</div></div></article>`;
+    const dom = makeDom(`${NAV}${CHIP}<main role="main">
+      <div id="ph"><div>Test User <span>@ymtuanlive</span></div>
+        <a href="/ymtuanlive/following">1 Following</a><a href="/ymtuanlive/followers">2 Followers</a><button>Follow</button></div>
+      <ul class="convo"><li><div>${parentArt}</div><div>${ownReply}</div></li></ul>
+    </main><script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456"}</script>`,
+      "https://x.com/ymtuanlive/with_replies");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"profile",
+      path:"/ymtuanlive/with_replies",handle:"ymtuanlive"});
+    const row = (r.rows||[]).find(x=>x.id==="1901234567890123471");
+    ck("rows.container_reply", r.status === "profile" && row && row.reply === true && row.peer === "allinsemi",
+      {status:r.status, row});
+  }
 // —— ⑤ hydration 死亡取证（census 数据源行为级 + 接线静态断言）
 
   {

@@ -426,6 +426,16 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
         }
         return null;
     };
+    // 12-22 xuanbai350 实证：新版 with_replies 不再画连接线（头像 lane 仅 1 子、无细竖线 div），
+    // 回复与被回复原帖同处一个 LI 容器（article → div[role=article] → div → li，li 含 2 个 article）。
+    const containerParent = article => {
+      let n = article.parentElement;
+      while (n && n.querySelectorAll('article').length < 2) n = n.parentElement;
+      if (!n) return null;
+      const list = [...n.querySelectorAll('article')];
+      const i = list.indexOf(article);
+      return i > 0 ? list[i - 1] : null;
+    };
     const rows = articles.map(article => {
     const card = parseArticleCard(article);
     if (!card || card.pinned) return null;
@@ -450,7 +460,14 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
             connected = Boolean(continued && (!lower || (upper.paint === lower.paint &&
                 Math.abs(upper.x - lower.x) <= 2)));
         }
-        const peer = row.repost ? null : row.explicitPeer || (connected ? parent.author : null);
+        let peer = row.repost ? null : row.explicitPeer || (connected ? parent.author : null);
+        if (!peer && !row.repost) {
+            const prev = containerParent(row.article);
+            if (prev) {
+                const pc = parseArticleCard(prev);
+                if (pc && pc.handle && pc.handle !== handle && !pc.repost) peer = pc.handle;
+            }
+        }
         return [{id: row.id, timestamp: row.timestamp, reply: Boolean(peer), peer, repost: row.repost}];
     });
   }
