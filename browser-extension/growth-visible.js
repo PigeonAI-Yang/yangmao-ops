@@ -211,7 +211,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
   // 双形态+selfLink 排除恰 1 候选 → followback=徽标叶子元素文本中英
   // 正则。任一环节缺席走存疑（profile_unconfirmed/uid_unconfirmed），
   // 进 settling 重试不判死。
-  function profileRelationship(handle, expectedUid) {
+  async function profileRelationship(handle, expectedUid) {
     const h=String(handle||"").toLowerCase().replace(/^@/,"");
     const countsBase=("/"+h).toLowerCase();
     const countsNeed=[countsBase+"/following",countsBase+"/followers",countsBase+"/verified_followers"];
@@ -269,7 +269,36 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
       return hits.size===1?[...hits][0]:null;
     };
     const domUid=extractUid();
-    const uid=domUid||expectedUid||null;
+    // 12-22 leo114119 实证：新版资料页 DOM 里已无 rest_id（整页 HTML 出现 0 次，
+    // inline script 仅 3 个、无 screen_name），用户对象只在 SSR HTML 的转义 JSON 里：
+    // \"user_result_by_screen_name\" → \"core\":{\"screen_name\":\"h\"} 后 3000 字内
+    // \"rest_id\":\"<uid>\"（同段 \"id\":\"VXNlcjo…\" base64 解出 User:<uid> 交叉一致）。
+    // domUid/expectedUid 都缺席时同源 fetch 本页 HTML 兜底；候选多值/缺失一律 null（宁缺勿猜）。
+    const ssrUid=async()=>{
+      try{
+        const res=await fetch(location.href,{credentials:"include"});
+        if(res.status!==200)return null;
+        const t=await res.text();
+        if(!t||t.length>4000000)return null;
+        const restRe=/(?:\\"|")rest_id(?:\\"|"):(?:\\"|")(\d{1,24})(?:\\"|")/g;
+        const idRe=/(?:\\"|")id(?:\\"|"):(?:\\"|")(VXNlcjo[A-Za-z0-9+/=]+)(?:\\"|")/g;
+        const hits=new Set();
+        for(const form of ['\\"screen_name\\":\\"'+h+'\\"','"screen_name":"'+h+'"']){
+          let from=0;
+          for(let n=0;n<6;n++){
+            const at=t.indexOf(form,from);if(at<0)break;from=at+form.length;
+            for(const m of t.slice(at,at+3000).matchAll(restRe))hits.add(m[1]);
+            for(const m of t.slice(at,at+400).matchAll(idRe)){
+              try{const mm=/^User:(\d{1,24})$/.exec(atob(m[1]));if(mm)hits.add(mm[1]);}catch{}
+            }
+          }
+        }
+        return hits.size===1?[...hits][0]:null;
+      }catch{return null;}
+    };
+    let uid=domUid||expectedUid||null;
+    let uidSource=domUid?"dom_script":expectedUid?"expected":"none";
+    if(!uid){const s=await ssrUid();if(s){uid=s;uidSource="ssr_html";}}
     if(!uid)return {status:"uid_unconfirmed"};
     const FOLLOW_LABEL=/^(?:Follow|关注|關注)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
     const FOLLOWING_LABEL=/^(?:Following|正在关注|正在關注|正在跟隨|Unfollow|取消关注|取消關注|取消跟隨)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
@@ -315,7 +344,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
       viewer_relationship:action.state==="following"?"following":"not_following",
       followback:badgeLeaves.length===1?"confirmed":"unknown",
       followback_label:badgeLeaves.length===1?text(badgeLeaves[0]).slice(0,60):null,
-      follow_control:"present",uid_source:domUid?"dom_script":expectedUid?"expected":"none"};
+      follow_control:"present",uid_source:uidSource};
   }
   // 瞬时滚动：后台/遮挡标签里合成器停帧，smooth 动画根本不跑，400ms 后
   // 瞎读 from==to 会把活的滚动误判成 feed_end（2026-12-09 生产 121/146 批
@@ -413,7 +442,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
     });
   }
   if(expected.mode==="relationship"){
-    const {status,...observation}=profileRelationship(expected.handle,expected.uid);
+    const {status,...observation}=await profileRelationship(expected.handle,expected.uid);
     return out(status,observation);
   }
   const mounted=[...column.querySelectorAll("article")].filter(a=>!a.parentElement.closest("article"));
@@ -452,7 +481,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
   }
   if(expected.mode==="profile"){
     const handle=expected.handle;
-    const relation=profileRelationship(handle,expected.uid);
+    const relation=await profileRelationship(handle,expected.uid);
     if(relation.status!=="relationship")return out(relation.status);
     if(relation.viewer_relationship==="following")return out("already_followed");
     if(expected.sortStep==="activity_scroll"){

@@ -134,6 +134,17 @@ const PROFILE_NEW_OUTSIDE = `${NAV}${CHIP}<main role="main">
 </main>
 <script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456","name":"Test User"}</script>`;
 
+// 12-22 leo114119 实证：资料页 DOM 已无任何 rest_id（整页 HTML 0 次），但
+// verified_followers 替代 /followers 仍能收敛 headerBox；uid 只能从 SSR HTML 取。
+const PROFILE_SSR_UID = `${NAV}${CHIP}<main role="main">
+  <div id="ph">
+    <div>LeoChenX <span>@leo114119</span></div>
+    <a href="/leo114119/following">9,537 正在关注</a><a href="/leo114119/verified_followers">1.6万 关注者</a>
+  </div>
+  <div id="actions"><button aria-label="Follow @leo114119">Follow</button></div>
+  <div id="tl">${TWEET_NEW("leo114119","1901234567890999999","My own post body.")}</div>
+</main>`;
+const SSR_LEO_HTML = String.raw`<html><body><script>self.__r={kind:0,value:"{\"data\":{\"user_result_by_screen_name\":{\"id\":\"VXNlclJlc3VsdHM6MTY0Nzk1ODUzMTQ2MTQ4MDQ0OA==\",\"result\":{\"__typename\":\"User\",\"core\":{\"screen_name\":\"leo114119\"},\"id\":\"VXNlcjoxNjQ3OTU4NTMxNDYxNDgwNDQ4\",\"legacy\":{\"withheld_scope\":\"\"},\"relationship_perspectives\":{\"muting\":false},\"rest_id\":\"1647958531461480448\"}}}}"}};</script></body></html>`;
 (async () => {
 // —— ① 新 markup 四 mode
 
@@ -182,6 +193,21 @@ const PROFILE_NEW_OUTSIDE = `${NAV}${CHIP}<main role="main">
     ck("rel.outside.uid", r.uid === "1901234567890123456", r);
     ck("rel.outside.viewer", r.viewer_relationship === "not_following", r);
     ck("rel.outside.followback", r.followback === "unknown", r);
+  }
+  {
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119");
+    dom.window.fetch = async () => ({status: 200, text: async () => SSR_LEO_HTML});
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119",handle:"leo114119"});
+    ck("rel.ssruid.status", r.status === "relationship", r);
+    ck("rel.ssruid.uid", r.uid === "1647958531461480448", r);
+    ck("rel.ssruid.source", r.uid_source === "ssr_html", r);
+    ck("rel.ssruid.control", r.viewer_relationship === "not_following" && r.follow_control === "present", r);
+  }
+  {
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119");
+    dom.window.fetch = async () => ({status: 404, text: async () => ""});
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119",handle:"leo114119"});
+    ck("rel.ssruid.fetch404", r.status === "uid_unconfirmed", r);
   }
   {
     const dom = makeDom(THREAD_NEW, "https://x.com/author1/status/1901234567890123456");
