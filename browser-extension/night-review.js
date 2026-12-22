@@ -39,6 +39,42 @@ function nightRequestTiming(headers,now){
   return {request_type:"page_api",observed_at:now,retry_after:field("retry-after",true),reset:field("x-rate-limit-reset",false)};
 }
 
+// 12-22 X 主页停发 UserByScreenName XHR 兜底（followback_unknown 根因）：
+// 主页 SSR HTML 仍内嵌当前账号视角的关系对象——
+// \"relationship_perspectives\":{...\"followed_by\":false...},\"rest_id\":\"<uid>\"
+// nightWatch（debugger 抓 XHR）取不到信号时，页内重取同一 URL 的 SSR 文本按 uid 精确
+// 取值。多条记录值冲突、字段缺失或非 200 一律不给信号（宁缺勿猜）。
+async function nightSsrSignal(tabId,ctx,seen){
+  try{
+    const [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},injectImmediately:true,
+      func:async uid=>{
+        try{
+          const response=await fetch(location.href,{credentials:"include"});
+          if(response.status!==200)return null;
+          const html=await response.text();
+          if(typeof html!=="string"||html.length<1024||html.length>4194304)return null;
+          const row=/\\"relationship_perspectives\\":\{([^{}]*)\},\\"rest_id\\":\\"(\d+)\\"/g;
+          let value=null,hit;
+          while((hit=row.exec(html))!==null){
+            if(hit[2]!==uid)continue;
+            const found=/\\"followed_by\\":(true|false)/.exec(hit[1]);
+            if(!found)continue;
+            const v=found[1]==="true";
+            if(value===null)value=v;
+            else if(value!==v)return null;
+          }
+          if(value===null)return null;
+          return {uid,followed_by:value,observed_at:new Date().toISOString()};
+        }catch{return null;}
+      },args:[ctx.uid]});
+    if(!entry||entry.frameId!==0)return null;
+    if(seen?.entry?.documentId&&entry.documentId!==seen.entry.documentId)return null;
+    const v=entry.result;
+    if(!v||v.uid!==ctx.uid||typeof v.followed_by!=="boolean"||typeof v.observed_at!=="string")return null;
+    return {uid:v.uid,followed_by:v.followed_by,observed_at:v.observed_at};
+  }catch{return null;}
+}
+
 async function nightWatch(tabId,ctx){
   const debug={tabId}, requests=new Map();
   const cmd=(method,p)=>chrome.debugger.sendCommand(debug,method,p);
@@ -265,6 +301,7 @@ async function nightReviewCommand(message,sender,run){
     // 航一轮再上报，导航失败不再一锤定终态。
     const until=Date.now()+22000;
     let renavigated=false;
+    let ssrTried=null;
     do{
       seen=await read();
       const pause=nightStop(tabId,seen.result);
@@ -284,6 +321,13 @@ async function nightReviewCommand(message,sender,run){
         }
         if(seen.result?.status!=="observed"||!seen.result.badge)return result;
         signal=null;  // The positive on-page badge can still be retained.
+      }
+      // 12-22 SSR 兜底：X 停发 UserByScreenName XHR 后 nightWatch 恒无信号。
+      if(!signal&&!reconciling&&seen.result?.status==="observed"&&!seen.result.badge&&
+         seen.entry?.documentId&&ssrTried!==seen.entry.documentId){
+        ssrTried=seen.entry.documentId;
+        signal=await nightSsrSignal(tabId,ctx,seen);
+        if(trace)trace.ssr_signal=signal?{followed_by:signal.followed_by}:null;
       }
       if(seen.result?.status==="observed"&&(!watch||signal||data?.stop||seen.result.badge))break;
       if(["wrong_account","wrong_uid","wrong_page"].includes(seen.result?.status)||execute&&!automatic||reconciling)break;
