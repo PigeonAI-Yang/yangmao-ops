@@ -269,6 +269,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
       return hits.size===1?[...hits][0]:null;
     };
     const domUid=extractUid();
+    const uidDiag={h,hc:handleCells.length,hb:headerBoxes.length,dom:!!domUid};
     // 12-22 leo114119 实证：新版资料页 DOM 里已无 rest_id（整页 HTML 出现 0 次，
     // inline script 仅 3 个、无 screen_name），用户对象只在 SSR HTML 的转义 JSON 里：
     // \"user_result_by_screen_name\" → \"core\":{\"screen_name\":\"h\"} 后 3000 字内
@@ -277,8 +278,10 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
     const ssrUid=async()=>{
       try{
         const res=await fetch(location.href,{credentials:"include"});
+        uidDiag.fs=res.status;
         if(res.status!==200)return null;
         const t=await res.text();
+        uidDiag.tl=t.length;
         if(!t||t.length>4000000)return null;
         const restRe=/(?:\\"|")rest_id(?:\\"|"):(?:\\"|")(\d{1,24})(?:\\"|")/g;
         const idRe=/(?:\\"|")id(?:\\"|"):(?:\\"|")(VXNlcjo[A-Za-z0-9+/=]+)(?:\\"|")/g;
@@ -293,13 +296,14 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
             }
           }
         }
+        uidDiag.hits=[...hits].slice(0,4);
         return hits.size===1?[...hits][0]:null;
-      }catch{return null;}
+      }catch(e){uidDiag.err=String(e&&e.message||e).slice(0,120);return null;}
     };
     let uid=domUid||expectedUid||null;
     let uidSource=domUid?"dom_script":expectedUid?"expected":"none";
     if(!uid){const s=await ssrUid();if(s){uid=s;uidSource="ssr_html";}}
-    if(!uid)return {status:"uid_unconfirmed"};
+    if(!uid)return {status:"uid_unconfirmed",detail:uidDiag};
     const FOLLOW_LABEL=/^(?:Follow|关注|關注)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
     const FOLLOWING_LABEL=/^(?:Following|正在关注|正在關注|正在跟隨|Unfollow|取消关注|取消關注|取消跟隨)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
     const selfLinkRe=new RegExp("^"+escapeRe(countsBase)+"(?:/|$)","i");
@@ -482,7 +486,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
   if(expected.mode==="profile"){
     const handle=expected.handle;
     const relation=await profileRelationship(handle,expected.uid);
-    if(relation.status!=="relationship")return out(relation.status);
+    if(relation.status!=="relationship")return out(relation.status,relation.detail?{detail:relation.detail}:{});
     if(relation.viewer_relationship==="following")return out("already_followed");
     if(expected.sortStep==="activity_scroll"){
       if(relation.uid!==expected.uid)return out("uid_unconfirmed");
