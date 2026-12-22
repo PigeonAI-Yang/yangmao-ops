@@ -656,9 +656,11 @@ async function run(grant,adapter,onBatch){
     const EMPTY_ROUNDS_BEFORE_CONTENT=8;
     const STALLED_ROUNDS_AFTER_CONTENT=3;
     const MAX_BATCHES=1500;  // 极端长窗口的保险丝;正常回补远低于此。
-    // 45 分钟总采集预算(2026-12-21 判停修复):从进入批次循环前起算,覆盖旧班
+    // 总采集预算(2026-12-21 判停修复):从进入批次循环前起算,原 45 分钟覆盖旧班
     // 实测 5-35 分钟的合法耗时并留 10 分钟余量;超时保留已采数据收尾,不 throw。
-    const MAX_COLLECT_MINUTES=45;
+    // 2026-12-22 站长令放宽到 120 分钟:45 分钟实测仅覆盖约 10.5 小时滚动深度
+    // (job53 顶格收尾),不足以触及 24 小时窗口边界。
+    const MAX_COLLECT_MINUTES=120;
     const collectDeadline=Date.now()+MAX_COLLECT_MINUTES*60_000;
     const budgetExpired=()=>Date.now()>=collectDeadline;
 

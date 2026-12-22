@@ -8,7 +8,7 @@
 //      context 旧帖后出现有效 original 旧帖才停；同批旧帖后又出现窗口帖会清尾。
 //   B. 空窗口：未见窗口内有效 original 但出现第 1 条有效旧帖 → empty_window，
 //      不再滚进更早年份；context 旧帖/文字空窗口帖不触发误停。
-//   C. 45 分钟总预算：循环头与 observe 后两处检查，超时保留已采数据（time_budget）；
+//   C. 120 分钟总预算：循环头与 observe 后两处检查，超时保留已采数据（time_budget）；
 //      同批既到界又到点时正常边界优先。
 //   D. 水合失败否决：实质正文行 record:null 阻断本批判停并清 tail；
 //      posted_at_raw 缺失仍 fail-closed 为 timeline_gap("post_time_missing")。
@@ -67,7 +67,7 @@ const WINDOW_END = "2026-12-21T03:30:00+08:00";
 const T0 = Date.parse(WINDOW_START);
 const T1 = Date.parse(WINDOW_END);
 const BASE_NOW = Date.parse("2026-12-21T09:00:00+08:00");
-const BUDGET_MS = 45 * 60_000;
+const BUDGET_MS = 120 * 60_000;
 const NEWER = T1 + 2 * 3600_000;                 // 比窗口更新(>win.end)
 const IN1 = T0 + 2 * 3600_000;                   // 窗口内
 const IN2 = T0 + 3 * 3600_000;                   // 窗口内
@@ -381,16 +381,20 @@ function postIds(result) {
     check("B3.tail", tailIds(res).join() === O1.record.status_id, JSON.stringify(tailIds(res)));
   });
 
-  // ============================ C. 45 分钟时间预算 ============================
-  // C1: 循环头检查：第 5 次 scroll 把假时钟推到 45 分钟整，下一批循环头即停，
-  //     保留已采 5 批数据，不再读第 6 批、不再 scroll。
+  // ============================ C. 120 分钟时间预算 ============================
+  // C1: 循环头检查：第 5 次 scroll 推到旧 45 分钟预算仍继续，
+  //     第 8 次 scroll 把假时钟推到 120 分钟整，下一批循环头即停，
+  //     保留已采 8 批数据，不再读第 9 批、不再 scroll。
   await section("C1", async () => {
     fakeNow = BASE_NOW;
     const anchor = orig("1100000000000000181", NEWER);
     const fresh = (i) => orig(`11000000000000002${String(i).padStart(2, "0")}`, NEWER + i * 1000);
     const snaps = Array.from({ length: 12 }, (_, i) => snap([anchor, fresh(i)]));
     const h = makeAdapter(snaps, {
-      onScroll: (n) => { if (n === 5) fakeNow = BASE_NOW + BUDGET_MS; },
+      onScroll: (n) => {
+        if (n === 5) fakeNow = BASE_NOW + 45 * 60_000;
+        if (n === 8) fakeNow = BASE_NOW + BUDGET_MS;
+      },
     });
     const batchesSeen = [];
     const res = await ListsRun(makeGrant(), h.adapter, async (batch, rows) => {
@@ -400,10 +404,10 @@ function postIds(result) {
     check("C1.stop", b.stop_reason === "time_budget", b.stop_reason);
     check("C1.not-complete", b.complete === false && !/collect_failed/.test(b.stop_reason), `${b.complete} ${b.stop_reason}`);
     check("C1.no-gap", b.timeline_gap === false, b.gap_reason);
-    check("C1.reads-scrolls", h.stats.reads === 5 && h.stats.scrolls === 5, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
-    check("C1.keeps-collected", res.count === 6 && postIds(res).includes(fresh(4).record.status_id), `count=${res.count}`);
-    check("C1.onbatch", batchesSeen.length === 5 && batchesSeen[4].batch === 4, `len=${batchesSeen.length}`);
-    check("C1.batches", b.batches.length === 5 && b.scroll_trace.length === 5, `batches=${b.batches.length} trace=${b.scroll_trace.length}`);
+    check("C1.reads-scrolls", h.stats.reads === 8 && h.stats.scrolls === 8, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
+    check("C1.keeps-collected", res.count === 9 && postIds(res).includes(fresh(7).record.status_id), `count=${res.count}`);
+    check("C1.onbatch", batchesSeen.length === 8 && batchesSeen[7].batch === 7, `len=${batchesSeen.length}`);
+    check("C1.batches", b.batches.length === 8 && b.scroll_trace.length === 8, `batches=${b.batches.length} trace=${b.scroll_trace.length}`);
     check("C1.daily-not-complete", res.daily_boundary.complete === false, JSON.stringify(res.daily_boundary));
   });
 
