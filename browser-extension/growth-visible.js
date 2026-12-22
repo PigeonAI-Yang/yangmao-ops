@@ -283,19 +283,23 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
         const t=await res.text();
         uidDiag.tl=t.length;
         if(!t||t.length>4000000)return null;
-        const restRe=/(?:\\"|")rest_id(?:\\"|"):(?:\\"|")(\d{1,24})(?:\\"|")/g;
-        const idRe=/(?:\\"|")id(?:\\"|"):(?:\\"|")(VXNlcjo[A-Za-z0-9+/=]+)(?:\\"|")/g;
-        const hits=new Set();
+        // 12-22 leo114119 /with_replies 实证：screen_name 在 SSR 里出现 8 次，
+        // 后几次 3000 字窗口内混入别的 rest_id（推文 id/其他用户 id）→ 旧的全窗口
+        // 收集恒多值返 null。改为只认用户对象自身两枚锚：紧跟 core 的 base64 id
+        // （\"id\":\"VXNlcjo…\" → User:<uid>）与 relationship_perspectives 之后 300
+        // 字内的 rest_id；全部命中收敛到同一 uid 才采信。
+        const hits=new Set();let occ=0;
         for(const form of ['\\"screen_name\\":\\"'+h+'\\"','"screen_name":"'+h+'"']){
           let from=0;
-          for(let n=0;n<6;n++){
-            const at=t.indexOf(form,from);if(at<0)break;from=at+form.length;
-            for(const m of t.slice(at,at+3000).matchAll(restRe))hits.add(m[1]);
-            for(const m of t.slice(at,at+400).matchAll(idRe)){
-              try{const mm=/^User:(\d{1,24})$/.exec(atob(m[1]));if(mm)hits.add(mm[1]);}catch{}
-            }
+          for(let n=0;n<8;n++){
+            const at=t.indexOf(form,from);if(at<0)break;from=at+form.length;occ++;
+            const idm=/(?:\\"|")id(?:\\"|"):(?:\\"|")(VXNlcjo[A-Za-z0-9+/=]+)(?:\\"|")/.exec(t.slice(at,at+300));
+            if(idm){try{const mm=/^User:(\d{1,24})$/.exec(atob(idm[1]));if(mm)hits.add(mm[1]);}catch{}}
+            const w=t.slice(at,at+3000);const rp=w.indexOf("relationship_perspectives");
+            if(rp>=0){const m=/(?:\\"|")rest_id(?:\\"|"):(?:\\"|")(\d{1,24})(?:\\"|")/.exec(w.slice(rp,rp+300));if(m)hits.add(m[1]);}
           }
         }
+        uidDiag.occ=occ;
         uidDiag.hits=[...hits].slice(0,4);
         return hits.size===1?[...hits][0]:null;
       }catch(e){uidDiag.err=String(e&&e.message||e).slice(0,120);return null;}
