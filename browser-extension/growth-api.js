@@ -31,6 +31,13 @@ function growthShadowParseEpoch(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+// 12-23 X 改版后 GraphQL 请求路径从 /i/api/graphql/<id>/<op> 变为
+// /graphql/<id>/<op>（api.x.com 域）；旧路径仍兼容。顶层函数供 harness 直测。
+function growthOpOf(url) {
+  const match = /\/(?:i\/api\/)?graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})/.exec(String(url));
+  return match ? match[1] : null;
+}
+
 // 真实响应形状实证（2026-12-09 ht-full-body.json，357KB 真实水合响应）：
 // data.home.home_timeline_urt.instructions → TimelineAddEntries → entries。
 // entryId 四种：cursor-top/bottom-*（content 直接含 cursorType/value）、
@@ -157,10 +164,7 @@ function growthInstallApiCapture() {
       return null;
     },
   };
-  const opOf = url => {
-    const match = /\/i\/api\/graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})/.exec(String(url));
-    return match ? match[1] : null;
-  };
+  const opOf = growthOpOf;
   const record = (url, method, status, text) => {
     const op = opOf(url);
     if (!op) return;
@@ -735,6 +739,7 @@ async function chromeGrowthApiScan(options) {
 if (typeof globalThis !== "undefined") {
   globalThis.chromeGrowthApiScan = chromeGrowthApiScan;
   globalThis.growthInstallApiCapture = growthInstallApiCapture;
+  globalThis.growthOpOf = growthOpOf;
 }
 
 // shadow 测产 drain：service worker 在 MAIN world 注入执行，取走缓冲全部批次

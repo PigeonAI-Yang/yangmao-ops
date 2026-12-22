@@ -204,7 +204,7 @@ const growthReadOperations=new Map([
   ["TweetDetail","thread"],["UserTweetsAndReplies","profile"]
 ]);
 const growthOperation=event=>typeof event.endpoint==="string"?
-  /^\/i\/api\/graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(event.endpoint)?.[1]:undefined;
+  /^\/(?:i\/api\/)?graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(event.endpoint)?.[1]:undefined;
 function growthRequestRelation(job,read,event){
   const operation=growthOperation(event);
   const owner=growthReadOperations.get(operation);
