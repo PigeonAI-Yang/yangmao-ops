@@ -107,42 +107,59 @@ async function nightWatch(tabId,ctx){
 }
 
 async function nightPage(h,ctx,stage,expires){
-  const b=h.binding, tab=await chrome.tabs.get(b.tab_id).catch(()=>null);
-  if(!tab||tab.incognito||tab.windowId!==b.window_id||tab.pinned||tab.pendingUrl||!tab.url||
-     !tab.url.startsWith("https://x.com/")||b.navigationConflict)return {result:{status:"loading"}};
+  const b=h.binding;
+  let tab=await chrome.tabs.get(b.tab_id).catch(()=>null);
+  if(!tab||tab.incognito||tab.windowId!==b.window_id||tab.pinned)return {result:{status:"loading"}};
+  // 与 observeFollowTab 同一激活纪律：未激活页的渲染管线可能冻结，失焦时有界重激活后再读。
+  if(!tab.active&&Number.isSafeInteger(b.window_id)){
+    const reactivations=b.focus_reactivations||0;
+    if(reactivations<RELATIONSHIP_FOCUS_REACTIVATE_MAX){
+      b.focus_reactivations=reactivations+1;
+      const cancel=h.ledger?.noteSelfActivation?.(tab.id,b.window_id,1500);
+      try{await chrome.tabs.update(tab.id,{active:true});}
+      catch{cancel?.();}
+      await waiting(800);
+      await saveFollowTab(h);
+      tab=await chrome.tabs.get(b.tab_id).catch(()=>tab);
+    }
+  }
+  const activation={focus_reactivations:b.focus_reactivations||0};
+  const out=(result,entry)=>({result,entry,activation});
+  if(!tab||tab.pendingUrl||!tab.url||!tab.url.startsWith("https://x.com/")||b.navigationConflict)
+    return out({status:"loading"});
   const matching=followProfileRoute(tab.url)===ctx.profile_url;
   if(b.document_id&&(!matching||!sameFollowTab(h,await h.ledger.verifyMine(tab.id))))
-    return {result:{status:"document_unconfirmed"}};
+    return out({status:"document_unconfirmed"});
   if(b.document_id){
     const [top]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},injectImmediately:true,
       func:href=>window===window.top&&location.href===href,args:[tab.url]}).catch(()=>[]);
-    if(top?.documentId!==b.document_id||top.result!==true)return {result:{status:"document_unconfirmed"}};
+    if(top?.documentId!==b.document_id||top.result!==true)return out({status:"document_unconfirmed"});
   }
   const target=b.document_id?{tabId:tab.id,documentIds:[b.document_id]}:{tabId:tab.id,frameIds:[0]};
-  if(stage&&!b.document_id)return {result:{status:"document_unconfirmed"}};
+  if(stage&&!b.document_id)return out({status:"document_unconfirmed"});
   // captureAccountControls 常开（站主 12-13 亲批三修单）：失败时 DOM 现场
   // （控件存在性/可见性/可见域）随 finish 落库，不再写死 false。
   // relationFollowReadAuto：eval 通道死时自动补 func 直引 proof（12-21 修复）。
   const {entry}=await relationFollowReadAuto(tab.id,target,
     [ctx,null,{stage:stage||null,expires:expires||null},true],tab.url);
   if(entry?.frameId!==0||typeof entry.documentId!=="string"||
-     b.document_id&&entry.documentId!==b.document_id)return {result:{status:"document_unconfirmed"}};
+     b.document_id&&entry.documentId!==b.document_id)return out({status:"document_unconfirmed"});
   if(!b.document_id&&matching){
     const owned=await h.ledger.verifyMine(tab.id).catch(()=>null);
     const [origin]=await chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[entry.documentId]},
       func:href=>window===window.top&&location.href===href,args:[tab.url]}).catch(()=>[]);
     const live=await chrome.tabs.get(tab.id).catch(()=>null);
     if(origin?.documentId!==entry.documentId||origin.result!==true||live?.url!==tab.url||
-       !await followOpeningReservation(h,live,ctx))return {result:{status:"document_unconfirmed"}};
+       !await followOpeningReservation(h,live,ctx))return out({status:"document_unconfirmed"});
     if(["tabfix-r48","tabfix-r49"].includes(owned?.entry?.managed)){
       if(!await h.ledger.settleTemporary(tab.id,{url:tab.url,documentId:entry.documentId},
         {expectedLane:h.lane,expectedKey:h.caseKey}))
-        return {result:{status:"document_unconfirmed"}};
+        return out({status:"document_unconfirmed"});
     }else await h.ledger.annotate(tab.id,{url:tab.url,document_id:entry.documentId});
     b.document_id=entry.documentId;
     await saveFollowTab(h);
   }
-  return {result:entry.result,entry};
+  return out(entry.result,entry);
 }
 
 function nightStop(tabId,result){
@@ -228,6 +245,7 @@ async function nightReviewCommand(message,sender,run){
         trace.checks=(trace.checks||0)+1;
         trace.last_probe=page?.result?.status||"no_result";
         if(page?.result?.account_controls)trace.account_controls=page.result.account_controls;
+        if(page?.activation)trace.activation=page.activation;
         if(stage)trace.stage=stage;
       }
       return page;

@@ -350,6 +350,17 @@ fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_lega
                         "original_observation":item.original_observation,"request_hold":stop}));
                     continue;
                 }
+                if let Some((task,execution,requeued))=relationship::unfollow_queue::reuse_by_uid(
+                    c,&origin,s.due.with_timezone(&Utc),now)
+                    .map_err(|e| anyhow::anyhow!("取关队列按 UID 去重失败：{e}"))? {
+                    let row=json!({"task":task,"target":item.case.target,"uid":origin.uid,
+                        "original_task":item.original_task,"original_observation":item.original_observation,
+                        "execution":execution,"reused":true});
+                    if requeued {assigned.push(row);}
+                    else {skipped.push(json!({"target":item.case.target,"uid":origin.uid,
+                        "task":task,"reason":execution,"reused":true}));}
+                    continue;
+                }
             }
             let brief=if origin.is_some() {"零点班核同 UID、当前关注与回关；明确符合旧规则才自动办理，结果回到此单。"}
                 else {&item.brief};

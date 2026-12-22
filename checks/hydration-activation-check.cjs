@@ -10,6 +10,9 @@
 // 断言粒度:调用序列顺序、调用次数上限、归还条件。
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
 
 // —— 常量镜像(与生产文件逐字同形)——
 const FOCUS_REACTIVATE_MAX = 3;
@@ -501,6 +504,53 @@ async function relationshipFlow({ tabActive = false, reactivations = 0, probeRes
     const successReceipt = { outcome: 'capture', detail: { capture: { count: 12 } } };
     t('census:成功路径 detail 无 activation', !('activation' in successReceipt.detail));
     t('census:成功路径无 dom_forensics', JSON.stringify(successReceipt).indexOf('testid_census') === -1);
+  }
+
+  // 断言 20: 取关 nightPage 真实源码——失焦后先激活再读，有界且遥测可见
+  {
+    const nightSrc = fs.readFileSync(path.join(__dirname, "..", "browser-extension", "night-review.js"), "utf8");
+    const start = nightSrc.indexOf("async function nightPage(");
+    const end = nightSrc.indexOf("\nfunction nightStop(");
+    t('nightPage 源码提取', start >= 0 && end > start);
+    const fnSrc = nightSrc.slice(start, end);
+    const calls = [];
+    const tab = {id: 77, windowId: 3, incognito: false, pinned: false, active: false,
+      url: "https://x.com/targetuser", pendingUrl: "", status: "complete"};
+    const binding = {tab_id: 77, window_id: 3, profile_url: "https://x.com/targetuser",
+      document_id: "doc-1", focus_reactivations: 0};
+    const h = {binding, lane: "x-unfollow", key: "day:1",
+      ledger: {noteSelfActivation: () => () => {}, verifyMine: async () => ({mine: true, entry: {}}),
+        annotate: async () => {}, settleTemporary: async () => true}};
+    const sandbox = {
+      RELATIONSHIP_FOCUS_REACTIVATE_MAX: 3,
+      chrome: {
+        tabs: {get: async () => ({...tab}), update: async (id, patch) => {
+          calls.push({id, patch}); if (patch.active) tab.active = true; return {...tab};
+        }},
+        scripting: {executeScript: async () => [{frameId: 0, documentId: "doc-1", result: true}]},
+      },
+      waiting: async () => {}, saveFollowTab: async () => calls.push("saved"),
+      followProfileRoute: () => "https://x.com/targetuser",
+      sameFollowTab: () => true, followOpeningReservation: async () => true,
+      relationFollowReadAuto: async () => ({entry: {frameId: 0, documentId: "doc-1",
+        result: {status: "observed", viewer_relationship: "following"}}}),
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(fnSrc + "\n;globalThis.__nightPage=nightPage;", sandbox);
+    const out = await sandbox.__nightPage(h, {profile_url: "https://x.com/targetuser"}, null, null);
+    t('nightPage 失焦激活', calls.some(c => c && c.patch && c.patch.active === true));
+    t('nightPage 激活计数=1', out.activation && out.activation.focus_reactivations === 1,
+      JSON.stringify(out.activation));
+    t('nightPage 重激活后读到 observed', out.result && out.result.status === "observed");
+    const before = calls.filter(c => c && c.patch).length;
+    await sandbox.__nightPage(h, {profile_url: "https://x.com/targetuser"}, null, null);
+    t('nightPage 已激活不重复激活', calls.filter(c => c && c.patch).length === before);
+    binding.focus_reactivations = 3; tab.active = false;
+    const capped = await sandbox.__nightPage(h, {profile_url: "https://x.com/targetuser"}, null, null);
+    t('nightPage 超上限不再激活', calls.filter(c => c && c.patch).length === before &&
+      capped.activation.focus_reactivations === 3);
+    t('nightReviewCommand trace 记录 activation', nightSrc.includes("trace.activation=page.activation"));
   }
 
   // === metrics 车道(说明理由) ===
