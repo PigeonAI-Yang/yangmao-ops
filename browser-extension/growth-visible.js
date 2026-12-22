@@ -232,7 +232,10 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
         if(rawSet.has(p))nonMinimal.add(p);
     const handleCells=[...rawSet].filter(el=>!nonMinimal.has(el)&&
       (handleRe.test(text(el))||handleRe.test(el.getAttribute("aria-label")||"")));
-    if(handleCells.length!==1)return {status:"profile_unconfirmed"};
+    // 12-22 资料页新版 DOM：@handle 会同时出现在 handle 行 / 关注按钮 aria-label /
+    // 简介文本等多个最小命中（实测 roy_gtt 3 个），不再硬要求恰好 1 个；改由下方
+    // headerBoxes（同时含 /handle/following 与 /handle/followers 双链）收敛。
+    if(!handleCells.length)return {status:"profile_unconfirmed"};
     const headerBoxes=[];
     for(const cell of handleCells){
       for(let box=cell.parentElement,i=0;box&&box.nodeType===1&&i<14;i++,box=box.parentElement){
@@ -249,7 +252,7 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
         }
       }
     }
-    if(headerBoxes.length!==1)return {status:"uid_unconfirmed"};
+    if(!headerBoxes.length)return {status:"uid_unconfirmed"};
     const headerBox=headerBoxes[0];
     const extractUid=()=>{
       const hits=new Set();
