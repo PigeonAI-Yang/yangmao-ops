@@ -103,6 +103,23 @@ const THREAD_NEW = `${NAV}${CHIP}<main role="main">
   ${TWEET_NEW("author2","1901234567890123457","Nice post reply body.")}
 </main>`;
 
+// 12-22 新版资料页：@handle 同时出现在 handle 行 / bio / 关注按钮 aria-label 三处
+// （roy_gtt 实证 handleCells=3），headerBox（双 counts 链收敛）仍唯一。
+const PROFILE_NEW_MULTICELL = `${NAV}${CHIP}<main role="main">
+  <div id="ph">
+    <div>Test User <span>@ymtuanlive</span></div>
+    <a href="/ymtuanlive">avatar</a>
+    <div>bio text mentioning @ymtuanlive here</div>
+    <a href="/ymtuanlive/following">123 Following</a>
+    <a href="/ymtuanlive/followers">456 Followers</a>
+    <button aria-label="关注 @ymtuanlive">Follow</button><span>Follows you</span>
+  </div>
+  <div id="tl">
+    ${TWEET_NEW("ymtuanlive","1901234567890123456","My own post body.")}
+  </div>
+</main>
+<script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456","name":"Test User"}</script>`;
+
 (async () => {
 // —— ① 新 markup 四 mode
 
@@ -135,6 +152,14 @@ const THREAD_NEW = `${NAV}${CHIP}<main role="main">
     ck("rel.new.viewer", r.viewer_relationship === "not_following", r);
     ck("rel.new.followback", r.followback === "confirmed" && r.followback_label === "Follows you", r);
     ck("rel.new.control", r.follow_control === "present", r);
+  }
+  {
+    const dom = makeDom(PROFILE_NEW_MULTICELL, "https://x.com/ymtuanlive");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/ymtuanlive",handle:"ymtuanlive"});
+    ck("rel.multicell.status", r.status === "relationship", r);
+    ck("rel.multicell.uid", r.uid === "1901234567890123456", r);
+    ck("rel.multicell.viewer", r.viewer_relationship === "not_following", r);
+    ck("rel.multicell.followback", r.followback === "confirmed" && r.followback_label === "Follows you", r);
   }
   {
     const dom = makeDom(THREAD_NEW, "https://x.com/author1/status/1901234567890123456");
