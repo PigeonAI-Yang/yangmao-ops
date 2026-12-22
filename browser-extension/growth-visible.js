@@ -289,13 +289,18 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
         // （\"id\":\"VXNlcjo…\" → User:<uid>）与 relationship_perspectives 之后 300
         // 字内的 rest_id；全部命中收敛到同一 uid 才采信。
         const hits=new Set();let occ=0;
-        for(const form of ['\\"screen_name\\":\\"'+h+'\\"','"screen_name":"'+h+'"']){
+        // 12-22 jjbrainloot 实证：作者名（小写）与 SSR 规范大小写（@JJBrainLoot）不同，
+        // 精确 indexOf 恒 occ=0。改用 toLowerCase 副本定位（索引与原串一致，锚点仍从原串取，保 base64 大小写）。
+        const lower=t.toLowerCase(),hl=h.toLowerCase();
+        for(const form of ['\\"screen_name\\":\\"'+hl,'"screen_name":"'+hl]){
           let from=0;
           for(let n=0;n<8;n++){
-            const at=t.indexOf(form,from);if(at<0)break;from=at+form.length;occ++;
+            const at=lower.indexOf(form,from);if(at<0)break;from=at+form.length;
+            const next=t[from];if(next!=='"'&&next!=='\\')continue;
+            occ++;
             const idm=/(?:\\"|")id(?:\\"|"):(?:\\"|")(VXNlcjo[A-Za-z0-9+/=]+)(?:\\"|")/.exec(t.slice(at,at+300));
             if(idm){try{const mm=/^User:(\d{1,24})$/.exec(atob(idm[1]));if(mm)hits.add(mm[1]);}catch{}}
-            const w=t.slice(at,at+3000);const rp=w.indexOf("relationship_perspectives");
+            const w=t.slice(at,at+3000);const rp=w.toLowerCase().indexOf("relationship_perspectives");
             if(rp>=0){const m=/(?:\\"|")rest_id(?:\\"|"):(?:\\"|")(\d{1,24})(?:\\"|")/.exec(w.slice(rp,rp+300));if(m)hits.add(m[1]);}
           }
         }
