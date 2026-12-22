@@ -131,6 +131,7 @@ jobs:
           test -f checks/verify-x-list-shadow-transport.cjs
           test -f checks/lane-window-check.cjs
           test -f checks/night-ssr-signal-check.cjs
+          test -f checks/growth-ssr-thread-check.cjs
       - name: Run isolated tab-pileup recovery simulation
         run: node checks/tab-pileup-recovery-20261215.cjs
       - name: Verify closeout retry and draft protection
@@ -141,6 +142,8 @@ jobs:
         run: node checks/lane-window-check.cjs
       - name: Verify night review SSR fallback signal extraction
         run: node checks/night-ssr-signal-check.cjs
+      - name: Verify growth thread SSR fallback scan
+        run: node checks/growth-ssr-thread-check.cjs
       - name: Upload isolated report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
