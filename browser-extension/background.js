@@ -3997,7 +3997,7 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{list_transport:listTransport.diagnostics?.()}});
+      diagnostics:{list_transport:listTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
