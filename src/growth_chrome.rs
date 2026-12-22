@@ -1030,7 +1030,11 @@ fn reply_scan(thread:&Value,replies:usize)->Result<Option<Value>>{
 // 一致。任何一格对不上都整单作废——这里没有「部分可信」。
 fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
     let Some(scan)=thread.get("api_scan") else {return Ok(None)};
-    ensure!(scan["transport"].as_str()==Some("api_synthetic"),"缺合成传输声明");
+    // 12-22: X Thread 页改 SSR 不再发 TweetDetail XHR——扩展改读页内 SSR 内嵌的
+    // GraphQL 响应（同形数据、rankingMode=Recency），transport 如实记 ssr_embedded。
+    let transport=scan["transport"].as_str()
+        .filter(|t|matches!(*t,"api_synthetic"|"ssr_embedded"))
+        .context("缺合成传输声明")?;
     ensure!(scan["ranking_mode"].as_str()==Some("Recency"),"缺 Recency 排序证据");
     // 2026-12-09 修复 B：合成扫描恢复分页（每页最多 3 次重试、最多 3 页），
     // fetches 记真实网络尝试数上限放宽到 6；first_screen_recency 废弃——
@@ -1055,7 +1059,7 @@ fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
     // 重试是传输噪声不进咬合域——retry_attempts 可选有界透传，只作诊断。
     let retry_attempts=scan["retry_attempts"].as_u64().unwrap_or(0);
     ensure!(retry_attempts<=12,"重试计数越界");
-    Ok(Some(json!({"transport":"api_synthetic","ranking_mode":"Recency",
+    Ok(Some(json!({"transport":transport,"ranking_mode":"Recency",
         "fetches":fetches,"entries_seen":entries_seen,"reason":reason,
         "retry_attempts":retry_attempts,
         "promoted_skipped":scan["promoted_skipped"].as_u64().unwrap_or(0),

@@ -834,6 +834,8 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
     if(result.status==="rate_limit")return {stop:"rate_limit"};
     if(result.status==="api_scan_unconfirmed")return {stop:"thread_unconfirmed"};
     if(result.status!=="scanned")return {stop:"thread_unconfirmed"};
+    // 12-22: 模板缺席改读 SSR 内嵌 GraphQL 响应；如实记 transport（不冒充合成请求）
+    scan.transport=result.transport==="ssr_embedded"?"ssr_embedded":"api_synthetic";
     if(!result.root||typeof result.root.text!=="string"||!result.root.text)
       return {stop:"thread_unconfirmed"};
     scan.text=result.root.text;
@@ -870,7 +872,7 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
     const evidence={url:job.source,account:job.account,text:scan.text,sort:"latest_confirmed",
       replies,context_unconfirmed:scan.context,
       api_scan:{
-        transport:"api_synthetic",
+        transport:scan.transport==="ssr_embedded"?"ssr_embedded":"api_synthetic",
         ranking_mode:"Recency",
         fetches:Math.max(1,scan.diags.fetches||1),
         entries_seen:scan.diags.entries_seen||0,
@@ -1347,7 +1349,8 @@ async function chromeGrowthCommand(message,sender) {
     if(!job.threadEvidence){
       if(!job.root?.tab)return finish("stop","original_tab_unconfirmed");
       const surfaceArgs={...expected,mode:"surface",path:new URL(job.source).pathname};
-      const surfaceDeadline=Date.now()+15000;
+      // 12-22 复测：水合 7-12s + 每次 before()/growthProbe 往返，15s 门限余量过薄（12-22 样本 29/52 在 15s 内没拿到 surface → wrong_page）。放宽到 30s，判据不变。
+      const surfaceDeadline=Date.now()+30000;
       let surface=null;
       while(Date.now()<surfaceDeadline){
         if(!await before())return interrupted;

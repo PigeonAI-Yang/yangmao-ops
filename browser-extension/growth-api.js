@@ -266,6 +266,61 @@ function growthInstallApiCapture() {
   };
 }
 
+// 12-22 SSR 兜底：Thread 页 HTML 的 Relay 流里带完整 TweetDetail GraphQL 响应字符串
+// （value:"{\"data\":{\"threaded_conversation_with_injections_v2\"...}}"）。取回反转义
+// 成对象；entry_id/sort_index/cursor_type 归一成 camelCase，供既有解析共用。
+// 形状不符/没有焦点帖条目一律 false/null，绝不造数据。
+function growthSsrNormalizeThread(data, focalId) {
+  const instructions = data?.data?.threaded_conversation_with_injections_v2?.instructions;
+  if (!Array.isArray(instructions)) return false;
+  let found = false;
+  for (const item of instructions) {
+    if (!item || item.__typename !== "TimelineAddEntries" || !Array.isArray(item.entries)) continue;
+    if (!item.type) item.type = "TimelineAddEntries";
+    for (const entry of item.entries) {
+      if (!entry) continue;
+      if (entry.entry_id && !entry.entryId) entry.entryId = entry.entry_id;
+      if (entry.sort_index !== undefined && entry.sortIndex === undefined) entry.sortIndex = entry.sort_index;
+      if (entry.content && entry.content.cursor_type && !entry.content.cursorType)
+        entry.content.cursorType = entry.content.cursor_type;
+      if (String(entry.entryId || "").startsWith("tweet-" + focalId)) found = true;
+    }
+  }
+  return found;
+}
+
+async function growthSsrThreadPayload(focalId) {
+  try {
+    const response = await fetch(location.href, { credentials: "include" });
+    if (response.status !== 200) return null;
+    const html = await response.text();
+    if (typeof html !== "string" || html.length < 2048 || html.length > 8388608) return null;
+    const marker = '\\"threaded_conversation_with_injections_v2\\"';
+    let at = html.indexOf(marker);
+    while (at >= 0) {
+      const v = html.lastIndexOf('value:"', at);
+      if (v >= 0 && at - v < 40000 && html[v + 6] === '"') {
+        const start = v + 6;
+        let j = start + 1, closed = false;
+        while (j < html.length) {
+          const c = html.charCodeAt(j);
+          if (c === 92) { j += 2; continue; }
+          if (c === 34) { closed = true; break; }
+          j++;
+        }
+        if (closed) {
+          try {
+            const data = JSON.parse(JSON.parse(html.slice(start, j + 1)));
+            if (growthSsrNormalizeThread(data, focalId)) return data;
+          } catch {}
+        }
+      }
+      at = html.indexOf(marker, at + 1);
+    }
+  } catch {}
+  return null;
+}
+
 // 在 MAIN world 执行的完整一帖扫描：等模板（真实 hydration 捕获）→合成 recency 请求→
 // 解析 entries。返回 JSON 字符串（executeScript 结果传输形状与 ISOLATED 探针一致）。
 // 失败一律返回结构化 status，绝不抛给页面。
@@ -278,35 +333,44 @@ async function chromeGrowthApiScan(options) {
   const focalId = String(options.focalTweetId);
   const templateDeadline = Date.now() + 26000;
   let template = hook.template(focalId);
-  while (!template && Date.now() < templateDeadline) {
+  // 12-22 X 改版后 Thread 页不再发 TweetDetail XHR（模板恒缺席）。改为先读同一页面
+  // SSR 内嵌的 GraphQL 响应（结构与 API 响应一致；?sort_replies=recency 的 Recency
+  // 变量落在 SSR 载荷里）。只有真的合成 API 请求才记 api_synthetic，SSR 路径如实
+  // 记 transport=ssr_embedded，不冒充。
+  const ssrPayload = template ? null : await growthSsrThreadPayload(focalId);
+  const ssrMode = Boolean(ssrPayload);
+  while (!template && !ssrPayload && Date.now() < templateDeadline) {
     await sleeping(600);
     template = hook.template(focalId);
   }
-  if (!template) return out("template_timeout");
-  let base;
-  try {
-    base = new URL(template.url);
-  } catch {
-    return out("template_malformed");
+  if (!template && !ssrPayload) return out("template_timeout");
+  let base = null;
+  let headers = null;
+  if (template) {
+    try {
+      base = new URL(template.url);
+    } catch {
+      return out("template_malformed");
+    }
+    let variables;
+    try {
+      variables = JSON.parse(base.searchParams.get("variables") || "{}");
+    } catch {
+      return out("template_malformed");
+    }
+    variables.focalTweetId = focalId;
+    variables.rankingMode = "Recency";
+    delete variables.cursor;
+    base.searchParams.set("variables", JSON.stringify(variables));
+    const ct0 = (document.cookie.match(/(?:^|; )ct0=([^;]+)/) || [])[1];
+    if (!ct0) return out("credentials_unconfirmed");
+    headers = {
+      "authorization": "Bearer " + decodeURIComponent(bearer),
+      "x-csrf-token": ct0,
+      "x-twitter-active-user": "yes",
+      "x-twitter-auth-type": "OAuth2Session",
+    };
   }
-  let variables;
-  try {
-    variables = JSON.parse(base.searchParams.get("variables") || "{}");
-  } catch {
-    return out("template_malformed");
-  }
-  variables.focalTweetId = focalId;
-  variables.rankingMode = "Recency";
-  delete variables.cursor;
-  base.searchParams.set("variables", JSON.stringify(variables));
-  const ct0 = (document.cookie.match(/(?:^|; )ct0=([^;]+)/) || [])[1];
-  if (!ct0) return out("credentials_unconfirmed");
-  const headers = {
-    "authorization": "Bearer " + decodeURIComponent(bearer),
-    "x-csrf-token": ct0,
-    "x-twitter-active-user": "yes",
-    "x-twitter-auth-type": "OAuth2Session",
-  };
   // 分页化（2026-12-09 修复 B）：首屏之外沿 TimelineTimelineCursor(Bottom) 继续拉取。
   // 「回传游标的第二页恒为空」的旧设计结论由生产证据终审——终止原因逐页落诊断：
   // 若游标确为死路，每帖将在第二页零新回复即停，pages 诊断留证，不空转。
@@ -342,7 +406,13 @@ async function chromeGrowthApiScan(options) {
     }
     return null;
   };
-  const first = await fetchPage(base.toString());
+  let first = null;
+  if (ssrMode) {
+    first = ssrPayload;
+    successFetches = 1; // SSR 首屏一页证据（fetches 语义=成功拿到的页数）
+  } else {
+    first = await fetchPage(base.toString());
+  }
   if (!first) {
     const statuses = fetchErrors.map(e => e.http_status).filter(Number.isSafeInteger);
     if (statuses.length && statuses.every(s => s === 401 || s === 403))
@@ -375,14 +445,23 @@ async function chromeGrowthApiScan(options) {
     if (!tweet.rest_id) return;
     if (itemContent.promotedMetadata) { promoted++; return; }
     const legacy = tweet.legacy || {};
+    const details = tweet.details || {};
     const user = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
     const screenName = user && user.core && user.core.screen_name;
-    const text = typeof legacy.full_text === "string" ? legacy.full_text : "";
-    const epoch = parseEpoch(legacy.created_at);
+    // 12-22 新形状（SSR 内嵌响应即此形）：正文 details.full_text、时间 details.created_at_ms、
+    // 蓝标 verification.is_blue_verified；旧 API 形状 legacy.full_text/created_at 继续认。
+    const text = typeof legacy.full_text === "string" ? legacy.full_text
+      : typeof details.full_text === "string" ? details.full_text : "";
+    const createdMs = typeof details.created_at_ms === "number" && Number.isFinite(details.created_at_ms)
+      ? details.created_at_ms : null;
+    const epoch = parseEpoch(legacy.created_at) ?? createdMs;
+    const createdAt = legacy.created_at || (createdMs !== null ? new Date(createdMs).toISOString() : null);
+    const verified = Boolean(user && (user.is_blue_verified === true ||
+      (user.verification && user.verification.is_blue_verified === true)));
     if (String(tweet.rest_id) === focalId) {
       root = {
         text: text.slice(0, 2000),
-        created_at: legacy.created_at || null,
+        created_at: createdAt,
       };
       return;
     }
@@ -394,7 +473,7 @@ async function chromeGrowthApiScan(options) {
     replies.push({
       url: "https://x.com/" + screenName + "/status/" + tweet.rest_id,
       text,
-      verified: user.is_blue_verified === true,
+      verified,
       epoch,
     });
   };
@@ -464,6 +543,7 @@ async function chromeGrowthApiScan(options) {
     // 首屏零新回复也沿游标试一次——recency 首屏为空不等于无回复；
     // 但后续页零新增立即停（死游标实证）。
     if (pageReplies === 0 && pageIndex > 0) { paginationEnd = "cursor_dead_end"; break; }
+    if (ssrMode) { paginationEnd = "ssr_embedded_first_page"; break; }
     const next = await fetchPage(pageUrl(cursor));
     if (!next) { paginationEnd = "page_fetch_failed"; break; }
     payload = next;
@@ -473,6 +553,7 @@ async function chromeGrowthApiScan(options) {
   return out("scanned", {
     root,
     replies: stripped,
+    transport: ssrMode ? "ssr_embedded" : "api_synthetic",
     diagnostics: {
       promoted,
       unrelated,
