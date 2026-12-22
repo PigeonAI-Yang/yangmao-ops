@@ -45,9 +45,12 @@ function growthParseHomeEntries(entries, out) {
     const tweet = result.tweet || result;
     if (!tweet.rest_id) { out.malformed++; return; }
     const legacy = tweet.legacy || {};
+    const details = tweet.details || {};
     const user = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
     const screenName = user && user.core && user.core.screen_name;
-    const text = typeof legacy.full_text === "string" ? legacy.full_text : "";
+    // 12-20 新形状正文在 details.full_text；旧 API 形状 legacy.full_text 继续认。
+    const text = typeof legacy.full_text === "string" ? legacy.full_text
+      : typeof details.full_text === "string" ? details.full_text : "";
     if (!screenName || !text) { out.malformed++; return; }
     if (out.seenIds.has(tweet.rest_id)) { out.duplicates++; return; }
     out.seenIds.add(tweet.rest_id);
@@ -83,6 +86,12 @@ function growthParseHomeEntries(entries, out) {
 function growthParseHomeTimelineBody(text, shadow) {
   let data;
   try { data = JSON.parse(text); } catch { return null; }
+  return growthParseHomeTimelineData(data, shadow);
+}
+
+// 已 parse 对象的共用入口：XHR 路径经 growthParseHomeTimelineBody 调本函数，
+// SSR 路径（对象已在内存）直接调本函数，不重复序列化。
+function growthParseHomeTimelineData(data, shadow) {
   const instructions = data && data.data && data.data.home &&
     data.data.home.home_timeline_urt && data.data.home.home_timeline_urt.instructions;
   if (!Array.isArray(instructions)) return null;
@@ -319,6 +328,158 @@ async function growthSsrThreadPayload(focalId) {
     }
   } catch {}
   return null;
+}
+
+// MAIN world 一次性 SSR 批次：fetch 当前 home 页 SSR HTML，解析出与 XHR shadow
+// 批次同形状的 {op,status,bytes,entries,candidates,...}。op 如实标注
+// HomeTimeline，加 transport 字段标明 ssr_embedded，不冒充 XHR 水合捕获。
+// 与 chromeGrowthHomeShadowDrain 同为 executeScript world MAIN 注入目标；
+// 每批只 fetch 一次（service worker 控制节奏），绝不循环拉取。
+// seenIds 跨批次去重靠调用方传入的已见 ID 列表（MAIN world 闭包不持状态）。
+// 函数体完全自包含：executeScript func 序列化注入，闭包不可达——
+// SSR 提取、蛇形归一、entries 解析三步全部内联，与 content script 加载时序解耦。
+async function chromeGrowthHomeSsrBatch(seenPostIds) {
+  const out = (status, fields = {}) => JSON.stringify({ status, ...fields });
+  // ---- 内联 growthSsrHomePayload：fetch SSR HTML 提取内嵌 home_timeline_urt 载荷 ----
+  let data = null;
+  let htmlBytes = 0;
+  try {
+    const response = await fetch(location.href, { credentials: "include" });
+    if (response.status !== 200) return out("ssr_absent");
+    const html = await response.text();
+    if (typeof html !== "string" || html.length < 2048 || html.length > 8388608) return out("ssr_absent");
+    htmlBytes = html.length;
+    const marker = '\\"home_timeline_urt\\"';
+    let at = html.indexOf(marker);
+    while (at >= 0 && !data) {
+      const v = html.lastIndexOf('value:"', at);
+      if (v >= 0 && at - v < 40000 && html[v + 6] === '"') {
+        const start = v + 6;
+        let j = start + 1, closed = false;
+        while (j < html.length) {
+          const c = html.charCodeAt(j);
+          if (c === 92) { j += 2; continue; }
+          if (c === 34) { closed = true; break; }
+          j++;
+        }
+        if (closed) {
+          try {
+            const parsed = JSON.parse(JSON.parse(html.slice(start, j + 1)));
+            // ---- 内联 growthSsrNormalizeHome：蛇形→camelCase + 形状校验 ----
+            const instructions = parsed?.data?.home?.home_timeline_urt?.instructions;
+            if (Array.isArray(instructions)) {
+              let hasAddEntries = false;
+              let posts = 0;
+              const normalizeEntry = (entry) => {
+                if (!entry) return;
+                if (entry.entry_id && !entry.entryId) entry.entryId = entry.entry_id;
+                if (entry.sort_index !== undefined && entry.sortIndex === undefined) entry.sortIndex = entry.sort_index;
+                if (entry.content && entry.content.cursor_type && !entry.content.cursorType)
+                  entry.content.cursorType = entry.content.cursor_type;
+              };
+              for (const item of instructions) {
+                if (!item || !Array.isArray(item.entries)) continue;
+                if (item.__typename === "TimelineAddEntries" || item.type === "TimelineAddEntries") {
+                  hasAddEntries = true;
+                  if (!item.type) item.type = "TimelineAddEntries";
+                }
+                for (const entry of item.entries) {
+                  normalizeEntry(entry);
+                  const entryId = String(entry && entry.entryId || "");
+                  if (entryId.startsWith("tweet-") || entryId.startsWith("promoted-tweet-")) posts++;
+                  if (entryId.startsWith("home-conversation-") && entry.content && Array.isArray(entry.content.items)) {
+                    for (const sub of entry.content.items) {
+                      normalizeEntry(sub);
+                      if (sub && sub.item) normalizeEntry(sub.item);
+                    }
+                  }
+                }
+              }
+              if (hasAddEntries && posts > 0) data = parsed;
+            }
+          } catch {}
+        }
+      }
+      at = html.indexOf(marker, at + 1);
+    }
+  } catch {}
+  if (!data) return out("ssr_absent");
+  // ---- 内联 growthParseHomeTimelineData：从已归一对象解析候选 ----
+  const seenIds = new Set(Array.isArray(seenPostIds) ? seenPostIds.map(String) : []);
+  const instructions = data?.data?.home?.home_timeline_urt?.instructions;
+  if (!Array.isArray(instructions)) return out("parse_failed");
+  const addEntries = instructions.find(i => i && i.type === "TimelineAddEntries");
+  if (!addEntries || !Array.isArray(addEntries.entries)) return out("parse_failed");
+  const out2 = {
+    seenIds, candidates: [], promoted: 0, malformed: 0, duplicates: 0,
+    cursors: 0, conversations: 0, postEntries: 0, overflow: 0,
+  };
+  const collect = (itemContent) => {
+    if (!itemContent) return;
+    if (itemContent.promotedMetadata) { out2.promoted++; return; }
+    const result = itemContent.tweet_results && itemContent.tweet_results.result;
+    if (!result) return;
+    const tweet = result.tweet || result;
+    if (!tweet.rest_id) { out2.malformed++; return; }
+    const legacy = tweet.legacy || {};
+    const details = tweet.details || {};
+    const user = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
+    const screenName = user && user.core && user.core.screen_name;
+    // 12-20 新形状正文在 details.full_text；旧 API 形状 legacy.full_text 继续认。
+    const text = typeof legacy.full_text === "string" ? legacy.full_text
+      : typeof details.full_text === "string" ? details.full_text : "";
+    if (!screenName || !text) { out2.malformed++; return; }
+    if (out2.seenIds.has(tweet.rest_id)) { out2.duplicates++; return; }
+    out2.seenIds.add(tweet.rest_id);
+    if (out2.seenIds.size > 3000) {
+      const drop = Math.floor(3000 / 2);
+      let i = 0;
+      for (const id of out2.seenIds) { if (i++ >= drop) break; out2.seenIds.delete(id); }
+    }
+    if (out2.candidates.length >= 80) { out2.overflow++; return; }
+    out2.postEntries++;
+    out2.candidates.push({
+      url: "https://x.com/" + screenName + "/status/" + tweet.rest_id,
+      text: text.slice(0, 2000),
+    });
+  };
+  for (const entry of addEntries.entries) {
+    const entryId = String(entry && entry.entryId || "");
+    const content = entry && entry.content || {};
+    if (entryId.startsWith("cursor-")) { out2.cursors++; continue; }
+    if (entryId.startsWith("home-conversation-")) {
+      out2.conversations++;
+      for (const item of (content.items || [])) {
+        collect(item && item.item && item.item.itemContent);
+      }
+      continue;
+    }
+    if (entryId.startsWith("tweet-") || entryId.startsWith("promoted-tweet-")) {
+      collect(content.itemContent);
+    }
+  }
+  return out("batch", {
+    batch: {
+      op: "HomeTimeline",
+      transport: "ssr_embedded",
+      status: 200,
+      bytes: htmlBytes, // SSR HTML 全文节长——与水合响应体长同域不同物，transport 字段可分解。
+      entries: addEntries.entries.length,
+      post_entries: out2.postEntries,
+      promoted: out2.promoted,
+      malformed: out2.malformed,
+      duplicates: out2.duplicates,
+      cursors: out2.cursors,
+      conversations: out2.conversations,
+      overflow: out2.overflow,
+      candidates: out2.candidates,
+      collected_at: Date.now(),
+    },
+  });
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.chromeGrowthHomeSsrBatch = chromeGrowthHomeSsrBatch;
 }
 
 // 在 MAIN world 执行的完整一帖扫描：等模板（真实 hydration 捕获）→合成 recency 请求→
