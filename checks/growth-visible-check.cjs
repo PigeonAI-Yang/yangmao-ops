@@ -145,6 +145,9 @@ const PROFILE_SSR_UID = `${NAV}${CHIP}<main role="main">
   <div id="tl">${TWEET_NEW("leo114119","1901234567890999999","My own post body.")}</div>
 </main>`;
 const SSR_LEO_HTML = String.raw`<html><body><script>self.__r={kind:0,value:"{\"data\":{\"user_result_by_screen_name\":{\"id\":\"VXNlclJlc3VsdHM6MTY0Nzk1ODUzMTQ2MTQ4MDQ0OA==\",\"result\":{\"__typename\":\"User\",\"core\":{\"screen_name\":\"leo114119\"},\"id\":\"VXNlcjoxNjQ3OTU4NTMxNDYxNDgwNDQ4\",\"legacy\":{\"withheld_scope\":\"\"},\"relationship_perspectives\":{\"muting\":false},\"rest_id\":\"1647958531461480448\"}}}}"}};</script></body></html>`;
+// /with_replies 实测：screen_name 出现 8 次，后几次 3000 字窗口混入别的 rest_id；
+// 旧逻辑全窗口收集 → hits>1 → null；新逻辑只认 core 后 base64 id 与 relationship_perspectives 后的 rest_id。
+const SSR_LEO_NOISY = SSR_LEO_HTML.replace("</script>", ',"screen_name\\":\\"leo114119\\",\\"rest_id\\":\\"2135355124323397650\\"</script>');
 (async () => {
 // —— ① 新 markup 四 mode
 
@@ -193,6 +196,12 @@ const SSR_LEO_HTML = String.raw`<html><body><script>self.__r={kind:0,value:"{\"d
     ck("rel.outside.uid", r.uid === "1901234567890123456", r);
     ck("rel.outside.viewer", r.viewer_relationship === "not_following", r);
     ck("rel.outside.followback", r.followback === "unknown", r);
+  }
+  {
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119/with_replies");
+    dom.window.fetch = async () => ({status: 200, text: async () => SSR_LEO_NOISY});
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119/with_replies",handle:"leo114119"});
+    ck("rel.ssruid.noisy", r.status === "relationship" && r.uid === "1647958531461480448" && r.uid_source === "ssr_html", r);
   }
   {
     const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119");
