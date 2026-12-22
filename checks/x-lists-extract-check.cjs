@@ -940,8 +940,14 @@ async function scenarioFailure(stopReason,label){
           has_media:false,has_progress:false,aria_labels:[]}}};
       const snap=mkSnap([mkRecord("4001",ISO_WINDOW,"first"),nonCand,
         mkRecord("4002",ISO_WINDOW,"second"),mkRecord("4003",ISO_WINDOW,"third")]);
-      const res=await ListsRun(RUN_GRANT,makeRunAdapter([snap,snap]));
+      const inner=makeRunAdapter([snap,snap]);
+      let capReads=0;
+      const capAdapter={...inner,evalIn:async(id,fn,args)=>{if(fn===CAPFN)capReads++;return inner.evalIn(id,fn,args);}};
+      const res=await ListsRun(RUN_GRANT,capAdapter);
       const b=res.boundary||{};
+      // 2026-12-22 站长令(二):非候选 null 行(无 hydration_retry)不再触发整屏重抓——
+      // 该场景旧行为会 sleep(5-8s)+再抓一次(captures=2);整屏重抓退役后只抓 1 次。
+      check("D.orig.no-regrab",capReads===1,`captures=${capReads}`);
       check("D.orig.no-gap",b.timeline_gap===false&&!b.gap_reason,String(b.gap_reason||""));
       check("D.orig.stop",b.stop_reason==="scroll_failed",b.stop_reason);
       check("D.orig.unextracted",b.unextracted_rows?.count===1,JSON.stringify(b.unextracted_rows?.count));

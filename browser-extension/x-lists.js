@@ -426,27 +426,6 @@ function normalizeBatch(items){
     return {record:null,probe:item.probe||{}};
   });
 }
-function resolveBatch(before,after){
-  const known=rows=>rows.filter(r=>r.record).map(r=>r.record.status_id);
-  const anchors=known(before);
-  if(new Set(anchors).size<2||after.some(r=>!r.record))return before;
-  if(before.length===after.length&&before.every((row,i)=>{
-    const current=after[i];
-    if(row.record)return row.record.status_id===current.record?.status_id;
-    const links=row.probe?.dom_at_enumeration?.status_links||[];
-    const ids=new Set(links.map(l=>l.status_id).filter(Boolean));
-    return ids.size===1&&ids.has(current.record?.status_id)
-      &&!anchors.includes(current.record.status_id)&&postTime(current.record.posted_at_raw)!==null;
-  }))return after;
-  const loading=probe=>{
-    const shape=probe?.dom_at_enumeration||{};
-    return shape.has_progress&&shape.test_id!=="tweet"&&shape.status_link_count===0
-      &&!(shape.has_tweet_text||shape.has_context||shape.has_media);
-  };
-  if(known(after).join()===anchors.join()&&before.every(r=>r.record||loading(r.probe)))return after;
-  return before;
-}
-
 // —— 边界证明,对应 ListBoundary:重叠批次、连续时间尾部、上下文桥 ——
 // 判停锚在目标窗口本身(2026-12-21 判停修复,经 job47 干净数据校准):
 // 判停证据只认有效 original 原帖(text 非空且 posted_at_raw 可解析);context
@@ -672,14 +651,11 @@ async function run(grant,adapter,onBatch){
       let records=normalizeBatch(snapshot.records);
       // 2026-12-22 站长令：已 hydration_retry 枯竭（resolved===false）行不再触发
       // sleep(5-8s)+整屏重抓（同一壳重抓仍 resolved=0，纯白等）；非候选失败行照旧。
-      if(records.some(r=>!r.record && r.probe?.hydration_retry?.resolved!==false)){
-        await sleep(rand(5000,8000));
-        await checkAccess();
-        const refreshed=await evaluated(captureBatchInPage);
-        await checkAccess();
-        const resolved=resolveBatch(records,normalizeBatch(refreshed.records));
-        if(resolved!==records){snapshot=refreshed;records=resolved;recoveredViewports+=1;}
-      }
+      // 2026-12-22 站长令（二）：整屏重抓退役。触发它的只是带 role=group 的媒体/视频
+      // 未提取行（被水合候选过滤排除,无 hydration_retry,永远满足旧条件）；job53 全
+      // 260 批 recovered_viewports=0（重抓一条都没救回）。候选行已在
+      // captureBatchInPage 内做过 1 轮定点重试,这里再 sleep(5-8s)+重抓整屏纯属每批白等。
+      // 字段 recovered_viewports 保留恒 0 以兼容回执契约。
       const postedIds=items=>items.flatMap(({record})=>record&&postTime(record.posted_at_raw)!==null?[record.status_id]:[]);
       const geometryAfter=snapshot.geometry;
       if(lastCommand&&geometryAfter&&boundary.previous.length&&
