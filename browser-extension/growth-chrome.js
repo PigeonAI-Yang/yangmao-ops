@@ -1,5 +1,9 @@
 const chromeGrowthJobs = new Set();
 const growthStops = new Set(["login","challenge","forbidden","rate_limit"]);
+// 12-22 wrong_page 调查：记录 thread_pending surface 循环的 probe 状态直方图，
+// 经 reportTelemetry 的 diagnostics.growth_surface 落到 browser_extension_runtime（服务端 JSON 透传）。
+let growthSurfaceDiag=null;
+function chromeGrowthSurfaceDiagnostics(){return growthSurfaceDiag;}
 const growthTerminal = new Set(["captured","stopped","access_stop"]);
 const growthSettling = new Set(["loading","account_unconfirmed","page_unconfirmed",
   "profile_unconfirmed","uid_unconfirmed","thread_unconfirmed","latest_sort_unconfirmed"]);
@@ -1352,9 +1356,14 @@ async function chromeGrowthCommand(message,sender) {
       // 12-22 复测：水合 7-12s + 每次 before()/growthProbe 往返，15s 门限余量过薄（12-22 样本 29/52 在 15s 内没拿到 surface → wrong_page）。放宽到 30s，判据不变。
       const surfaceDeadline=Date.now()+30000;
       let surface=null;
+      const surfaceSeen={};let surfaceTries=0;let surfaceLast=null;
+      const surfaceStarted=Date.now();
       while(Date.now()<surfaceDeadline){
         if(!await before())return interrupted;
         const result=await growthProbe(job,job.root,surfaceArgs);
+        const sstatus=String(result?.status||"none");
+        surfaceSeen[sstatus]=(surfaceSeen[sstatus]||0)+1;surfaceTries++;
+        surfaceLast={status:sstatus,data:JSON.stringify(result||null).slice(0,300)};
         const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
         if(stop)return finish("stop",stop);
         if(result.status==="account_mismatch")return finish("stop","wrong_account");
@@ -1362,6 +1371,8 @@ async function chromeGrowthCommand(message,sender) {
         if(result.status==="browser_tab_error")return finish("stop","browser_tab_error");
         await waiting(450);
       }
+      growthSurfaceDiag={at:new Date().toISOString(),source:job.source,ok:!!surface,
+        wait_ms:Date.now()-surfaceStarted,tries:surfaceTries,statuses:surfaceSeen,last:surfaceLast};
       if(!surface)return finish("stop","wrong_page");
       if(!job.replyScan){
         job.replyScan={document:null,href:job.source,text:"",context:0,replies:{},
