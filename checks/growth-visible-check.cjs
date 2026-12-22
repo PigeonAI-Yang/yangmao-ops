@@ -120,6 +120,20 @@ const PROFILE_NEW_MULTICELL = `${NAV}${CHIP}<main role="main">
 </main>
 <script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456","name":"Test User"}</script>`;
 
+// 12-22 bufcapy 实证：计数链（following/followers）收敛出的头部 box 不含关注按钮
+// （box 只有 bio/地点 153 字），按钮在另一个容器。全 pageScope 扫动作后应放行。
+const PROFILE_NEW_OUTSIDE = `${NAV}${CHIP}<main role="main">
+  <div id="ph">
+    <div>Test User <span>@ymtuanlive</span></div>
+    <div id="counts"><a href="/ymtuanlive/following">123 Following</a><a href="/ymtuanlive/followers">456 Followers</a></div>
+  </div>
+  <div id="actions"><button>Follow</button></div>
+  <div id="tl">
+    ${TWEET_NEW("ymtuanlive","1901234567890123456","My own post body.")}
+  </div>
+</main>
+<script type="application/json">{"screen_name":"ymtuanlive","rest_id":"1901234567890123456","name":"Test User"}</script>`;
+
 (async () => {
 // —— ① 新 markup 四 mode
 
@@ -160,6 +174,14 @@ const PROFILE_NEW_MULTICELL = `${NAV}${CHIP}<main role="main">
     ck("rel.multicell.uid", r.uid === "1901234567890123456", r);
     ck("rel.multicell.viewer", r.viewer_relationship === "not_following", r);
     ck("rel.multicell.followback", r.followback === "confirmed" && r.followback_label === "Follows you", r);
+  }
+  {
+    const dom = makeDom(PROFILE_NEW_OUTSIDE, "https://x.com/ymtuanlive");
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/ymtuanlive",handle:"ymtuanlive"});
+    ck("rel.outside.status", r.status === "relationship", r);
+    ck("rel.outside.uid", r.uid === "1901234567890123456", r);
+    ck("rel.outside.viewer", r.viewer_relationship === "not_following", r);
+    ck("rel.outside.followback", r.followback === "unknown", r);
   }
   {
     const dom = makeDom(THREAD_NEW, "https://x.com/author1/status/1901234567890123456");

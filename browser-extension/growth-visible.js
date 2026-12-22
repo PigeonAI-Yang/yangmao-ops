@@ -290,7 +290,21 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
       }
       return null;
     };
-    const actionNodes=all(headerBox,actionSel).map(classify).filter(c=>c&&c.named);
+    // 12-22 bufcapy 实证：关注按钮可能不在「计数链收敛 box」内（box 只有 bio 等 153 字）。
+    // 与 relationship-follow.js 12-21 重建同口径：全 pageScope 扫关注动作 + 同标签双胞胎去重，
+    // 排除 dialog，仍要求恰好 1 个 named 命中。
+    const dedupeActionTwins=nodes=>{
+      const kept=[],slots=new Map();
+      for(const node of nodes){
+        const key=node.state+":"+String(node.label||"").trim().replace(/\s+/g," ").toLowerCase();
+        const at=slots.get(key);
+        if(at===undefined){slots.set(key,kept.length);kept.push(node);continue;}
+        if(!visible(kept[at].el)&&visible(node.el))kept[at]=node;
+      }
+      return kept;
+    };
+    const actionNodes=dedupeActionTwins(all(pageScope,actionSel).map(classify)
+      .filter(c=>c&&c.named&&!c.el.closest('[role="dialog"],[role="alertdialog"],dialog')));
     if(actionNodes.length!==1)return {status:"uid_unconfirmed"};
     const action=actionNodes[0];
     const badgeRe=/^(?:Follows you|关注了你|已关注你|關注了你|已關注你|跟隨你)[.!。]?$/i;
