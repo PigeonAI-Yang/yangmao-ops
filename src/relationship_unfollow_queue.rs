@@ -27,7 +27,8 @@ pub(super) fn schema(c:&Connection)->anyhow::Result<()> {
         finished_at TEXT, reason TEXT, detail TEXT, request_evidence TEXT
     );
     CREATE INDEX IF NOT EXISTS relationship_unfollow_due ON relationship_unfollow_queue(state,due_at,task);
-    CREATE INDEX IF NOT EXISTS relationship_unfollow_episode ON relationship_unfollow_queue(original_observation);")?;
+    CREATE INDEX IF NOT EXISTS relationship_unfollow_episode ON relationship_unfollow_queue(original_observation);
+    CREATE INDEX IF NOT EXISTS relationship_unfollow_uid ON relationship_unfollow_queue(uid,task);")?;
     // retry_count marks how many times a transiently failed job was requeued.
     // SQLite predates ALTER TABLE ADD COLUMN IF NOT EXISTS, so check pragma first.
     let columns=c.prepare("PRAGMA table_info(relationship_unfollow_queue)")?
@@ -123,6 +124,10 @@ pub(crate) fn origin(c:&Connection,target:&str,task:Option<i64>,seq:Option<i64>)
 
 pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,now:DateTime<Utc>)->anyhow::Result<&'static str>{
     // Called only by creation of a managed normal round, never by a queue backfill.
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue WHERE uid=?1)",
+        [&original.uid],|r|r.get::<_,bool>(0))? {
+        return Ok("existing_uid");
+    }
     let deadline=due+Duration::days(1);
     c.execute("INSERT INTO relationship_unfollow_queue
         (task,original_task,original_observation,uid,target,due_at,deadline,created_at,state)
@@ -130,6 +135,43 @@ pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,no
         params![id,original.task,original.observation,original.uid,original.target,due.to_rfc3339(),
             deadline.to_rfc3339(),now.to_rfc3339()])?;
     Ok("queued_for_paired_chrome")
+}
+
+// 入队按 UID 幂等：已有行时不再创建新 task。活跃或已产生事实的行保持原状；
+// 未提交行原地回到 queued 并累计 retry_count，保留原 task 与 request_evidence。
+// 返回 (task, execution, requeued_existing)。
+pub(crate) fn reuse_by_uid(c:&Connection,original:&Origin,due:DateTime<Utc>,now:DateTime<Utc>)
+    ->anyhow::Result<Option<(i64,&'static str,bool)>>{
+    let existing:Option<(i64,String)>=c.query_row(
+        "SELECT task,state FROM relationship_unfollow_queue WHERE uid=?1
+         ORDER BY CASE WHEN state IN ('queued','leased') THEN 0 WHEN state='confirmed' THEN 1
+             WHEN state='unknown' THEN 2 ELSE 3 END,task DESC LIMIT 1",
+        [&original.uid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((task,state))=existing else{return Ok(None);};
+    if matches!(state.as_str(),"queued"|"leased"){
+        return Ok(Some((task,"already_queued",false)));
+    }
+    if state=="confirmed"{return Ok(Some((task,"already_confirmed",false)));}
+    if state=="unknown"{return Ok(Some((task,"already_unknown",false)));}
+    if state!="not_submitted"{return Ok(Some((task,"existing_terminal",false)));}
+    let deadline=due+Duration::days(1);
+    let stamp=now.to_rfc3339();
+    let changed=c.execute(
+        "UPDATE relationship_unfollow_queue SET original_task=?2,original_observation=?3,
+            uid=?4,target=?5,due_at=?6,deadline=?7,state='queued',lease=NULL,claimed_at=NULL,
+            claimed_until=NULL,navigation_at=NULL,finished_at=NULL,reason=NULL,detail=NULL,
+            retry_count=retry_count+1
+         WHERE task=?1 AND state='not_submitted'",
+        params![task,original.task,original.observation,&original.uid,&original.target,
+            due.to_rfc3339(),deadline.to_rfc3339()])?;
+    if changed==0{
+        return Ok(Some((task,"requeue_raced",false)));
+    }
+    c.execute("UPDATE role_work SET state='assigned'
+        WHERE id=?1 AND state IN ('received','delivered')",[task])?;
+    c.execute("INSERT OR IGNORE INTO role_work_events VALUES(?1,'auto_unfollow_requeue_uid',?2,?3)",
+        params![task,ACTOR,stamp])?;
+    Ok(Some((task,"requeued_same_uid",true)))
 }
 
 fn settle(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<()>{
@@ -563,7 +605,8 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
 
 #[cfg(test)]
 mod tests {
-    use super::{origin_chain, requeue_instead, retryable_unconfirmed, schema, Job, Origin};
+    use super::{enqueue, origin_chain, requeue_instead, retryable_unconfirmed, reuse_by_uid, schema,
+        Job, Origin};
     use chrono::{Duration, Utc};
     use rusqlite::Connection;
 
@@ -654,6 +697,55 @@ mod tests {
         }
         for r in ["access_stop","wrong_account","wrong_uid","relation_changed_before_action","already_not_following","expired_before_claim","workbench_rejected","handler_interrupted"]{
             assert!(!retryable_unconfirmed(r),"{r} must stay terminal");
+        }
+    }
+
+    #[test]
+    fn enqueue_is_idempotent_by_uid() {
+        let db=test_db();
+        seed(&db,20,"queued");
+        let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into()};
+        let due=Utc::now()+Duration::minutes(5);
+        assert_eq!(enqueue(&db,21,&original,due,Utc::now()).unwrap(),"existing_uid");
+        let rows:i64=db.query_row(
+            "SELECT count(*) FROM relationship_unfollow_queue WHERE uid='11'",[],|r|r.get(0)).unwrap();
+        assert_eq!(rows,1);
+    }
+
+    #[test]
+    fn reuse_by_uid_accumulates_retry_on_original_row() {
+        let db=test_db();
+        seed(&db,22,"not_submitted");
+        db.execute("UPDATE role_work SET state='received' WHERE id=22",[]).unwrap();
+        db.execute("UPDATE relationship_unfollow_queue SET reason='profile_unconfirmed',retry_count=0 WHERE task=22",[]).unwrap();
+        let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into()};
+        let due=Utc::now()+Duration::minutes(10);
+        assert_eq!(reuse_by_uid(&db,&original,due,Utc::now()).unwrap(),
+            Some((22,"requeued_same_uid",true)));
+        assert_eq!(queue_row(&db,22).0,"queued");
+        assert_eq!(queue_row(&db,22).2,1);
+        let role:String=db.query_row("SELECT state FROM role_work WHERE id=22",[],|r|r.get(0)).unwrap();
+        assert_eq!(role,"assigned");
+        assert_eq!(reuse_by_uid(&db,&original,due,Utc::now()).unwrap(),
+            Some((22,"already_queued",false)));
+        db.execute("UPDATE relationship_unfollow_queue SET state='not_submitted',reason='uid_unconfirmed' WHERE task=22",[]).unwrap();
+        db.execute("UPDATE role_work SET state='received' WHERE id=22",[]).unwrap();
+        assert_eq!(reuse_by_uid(&db,&original,due,Utc::now()).unwrap(),
+            Some((22,"requeued_same_uid",true)));
+        let rows:i64=db.query_row("SELECT count(*) FROM relationship_unfollow_queue WHERE uid='11'",[],|r|r.get(0)).unwrap();
+        assert_eq!(rows,1);
+        assert_eq!(queue_row(&db,22).2,2);
+    }
+
+    #[test]
+    fn reuse_by_uid_does_not_requeue_confirmed_or_unknown() {
+        for (state,expected) in [("confirmed","already_confirmed"),("unknown","already_unknown")]{
+            let db=test_db();
+            seed(&db,23,state);
+            let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into()};
+            assert_eq!(reuse_by_uid(&db,&original,Utc::now()+Duration::minutes(5),Utc::now()).unwrap(),
+                Some((23,expected,false)));
+            assert_eq!(queue_row(&db,23).0,state);
         }
     }
 

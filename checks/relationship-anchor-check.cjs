@@ -314,6 +314,23 @@ function page(chrome, mainExtra = "") {
     JSON.stringify((r.account_controls || {}).action_candidates));
 }
 
+// ============ H12. 响应式多个资料头副本 + 唯一动作 → 仍可观察 ============
+{
+  const html = `${NAV}${VIEWER}<main>
+    <div class="hdr-a"><div class="idline"><span>@${TARGET}</span></div>${COUNTS}</div>
+    <div class="hdr-b"><div class="idline"><span>@${TARGET}</span></div>${COUNTS}</div>
+    <div class="hdr-c"><div class="idline"><span>@${TARGET}</span></div>${COUNTS}
+      <div class="actions"><button>正在关注</button></div></div>
+    <article>post body</article></main>`;
+  const r = runRead(makeDom(html));
+  ck("H12 multi-header status observed", r.status === "observed", r.status);
+  ck("H12 multi-header following", r.viewer_relationship === "following", r.viewer_relationship);
+  ck("H12 multi-header census=3", (r.account_controls || {}).header_boxes === 3,
+    (r.account_controls || {}).header_boxes);
+  ck("H12 multi-header unique candidate", (r.account_controls || {}).action_candidates.length === 1,
+    JSON.stringify((r.account_controls || {}).action_candidates));
+}
+
 // ============ I. 缺 counts 双链 → 头区块不可唯一解析 ============
 {
   const dom = makeDom(page("", profileMain(`<div>${IDLINE}<div class="actions"><button>Follow</button></div></div>`)));

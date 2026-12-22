@@ -691,10 +691,11 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   probe.counts_links=headerBoxes[0]?[...new Set(all(headerBoxes[0],'a[href]').flatMap(a=>{
     try{const u=new URL(a.href);return u.origin===location.origin?[u.pathname.toLowerCase()]:[]}catch{return[]}
   }).filter(p=>p.startsWith(countsBase)))].slice(0,8):[];
-  if(headerBoxes.length!==1){
+  if(!headerBoxes.length){
     return withControls({status:handleCells.length?"uid_unconfirmed":"profile_unconfirmed"});
   }
-  const headerBox=headerBoxes[0];
+  const probeBox=headerBoxes[0];
+  let headerBox=probeBox;
   // rest_id 守卫（handle 复用防线）：嵌入 JSON 里 screen_name 与 rest_id
   // 邻近共现时交叉验证。只在「全部命中窗口收敛到同一 rest_id」时采信；
   // 提取不到/多义一律回落 expected.uid（handle 绑定已是身份锚，服务端
@@ -762,7 +763,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     .filter(c=>c&&c.named&&!c.el.closest(dialogSel)));
   probe.action_candidates=actionNodes.map(c=>c.state+":"+c.label+(c.bare?":bare":""));
   if(actionNodes.length!==1){
-    probe.action_probe=[...headerBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
+    probe.action_probe=[...probeBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
       tag:(el.tagName||"").toLowerCase(),
       role:el.getAttribute("role")||"",
       text_inner:String(el.innerText||"").slice(0,60),
@@ -795,6 +796,27 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     return withControls({status:"uid_unconfirmed"});
   }
   const action=actionNodes[0];
+  // 新版资料页可能保留多个响应式头部副本；按「包含唯一关系动作的最紧头区块」
+  // 收敛，避免 headerBoxes>1 在扫描按钮前误退 uid_unconfirmed。
+  const actionBoxes=headerBoxes.filter(box=>box.contains(action.el));
+  const selectedHeaderBox=actionBoxes.length?
+    actionBoxes.slice().sort((a,b)=>a.querySelectorAll('*').length-b.querySelectorAll('*').length)[0]:
+    (headerBoxes.length===1?headerBoxes[0]:null);
+  if(!selectedHeaderBox){
+    probe.action_probe=[...probeBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
+      tag:(el.tagName||"").toLowerCase(),
+      role:el.getAttribute("role")||"",
+      text_inner:String(el.innerText||"").slice(0,60),
+      aria:String(el.getAttribute("aria-label")||"").slice(0,60),
+      textContent_head:String(el.textContent||"").slice(0,60),
+      rect_count:el.getClientRects().length,
+      visible_pass:Boolean(visible(el)),
+      disabled:el.disabled===true,
+      aria_disabled:el.getAttribute("aria-disabled")==="true"
+    }));
+    return withControls({status:"uid_unconfirmed"});
+  }
+  headerBox=selectedHeaderBox;
   if(night){
     const badgeRe=/^(?:Follows you|关注了你|關注了你|跟隨你)$/i;
     const badgeEls=all(headerBox,'span,div,a').filter(e=>
