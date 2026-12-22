@@ -74,7 +74,8 @@ function growthParseHomeEntries(entries, out) {
     });
   };
   for (const entry of entries) {
-    const entryId = String(entry && entry.entryId || "");
+    // 12-23 新形状 entries 用 snake_case entry_id（旧 camelCase entryId 兼容）。
+    const entryId = String(entry && (entry.entryId || entry.entry_id) || "");
     const content = entry && entry.content || {};
     if (entryId.startsWith("cursor-")) { out.cursors++; continue; }
     if (entryId.startsWith("home-conversation-")) {
@@ -102,7 +103,8 @@ function growthParseHomeTimelineData(data, shadow) {
   const instructions = data && data.data && data.data.home &&
     data.data.home.home_timeline_urt && data.data.home.home_timeline_urt.instructions;
   if (!Array.isArray(instructions)) return null;
-  const addEntries = instructions.find(i => i && i.type === "TimelineAddEntries");
+  // 12-23 新形状 instructions 只有 __typename 没有 type 字段（旧形状有 type，兼容保留）。
+  const addEntries = instructions.find(i => i && (i.type === "TimelineAddEntries" || i.__typename === "TimelineAddEntries"));
   if (!addEntries || !Array.isArray(addEntries.entries)) return null;
   const out = {
     seenIds: shadow.seenIds,
