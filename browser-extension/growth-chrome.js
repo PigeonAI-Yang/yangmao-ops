@@ -1509,6 +1509,14 @@ async function chromeGrowthCommand(message,sender) {
   return finish("complete");
 }
 
+// 12-23 提速：样本完成即续跑，不等 30 秒 alarm 周期；每次 alarm 重置计数，上限 20 次防空转。
+let growthAutoPoll=0;
+function growthPollFromAlarm(){growthAutoPoll=0;return pollGrowthObservation();}
+function growthScheduleNextPoll(){
+  if(reloading||growthAutoPoll>=20)return;
+  growthAutoPoll++;
+  setTimeout(()=>{void pollGrowthObservation().catch(()=>{});},300);
+}
 async function pollGrowthObservation(){
   if(reloading||chromeGrowthJobs.size||engine()!=="chrome")return;
   const lock="growth_dispatch";
@@ -1529,12 +1537,14 @@ async function pollGrowthObservation(){
       }
       if(key.startsWith(growthHomePrefix)){
         await growthHome(businessDay,Number(id),Number(batch||1),saved);
+        growthScheduleNextPoll();
         return;
       }
       const candidate=businessDay+":"+id;
       if(chromeGrowthJobs.has(candidate))return;
       permit=candidate;chromeGrowthJobs.add(permit);
       await chromeGrowthCommand({day:businessDay,id:Number(id),command:"dispatch"},null);
+      growthScheduleNextPoll();
       return;
     }
     await sweepGrowthReader();
@@ -1543,6 +1553,7 @@ async function pollGrowthObservation(){
     if(answer.business_day!==day||reloading)return;
     if(Number.isSafeInteger(answer.home?.run)&&Number.isSafeInteger(answer.home.batch)&&answer.home.batch>0){
       await growthHome(day,answer.home.run,answer.home.batch,null);
+      growthScheduleNextPoll();
       return;
     }
     if(!Number.isSafeInteger(answer.job?.id))return;
@@ -1550,6 +1561,7 @@ async function pollGrowthObservation(){
     if(chromeGrowthJobs.has(candidate))return;
     permit=candidate;chromeGrowthJobs.add(permit);
     await chromeGrowthCommand({day,id:answer.job.id,phase:answer.job.phase,command:"dispatch"},null);
+    growthScheduleNextPoll();
   }finally{
     if(permit)chromeGrowthJobs.delete(permit);
     chromeGrowthJobs.delete(lock);

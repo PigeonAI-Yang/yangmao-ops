@@ -4075,5 +4075,5 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   await pollScheduledFollow().catch(()=>{});
   await pollPendingFollowReadback().catch(()=>{});
   await pollScheduledUnfollow().catch(()=>{});
-  void pollGrowthObservation().catch(()=>{});
+  void growthPollFromAlarm().catch(()=>{});
 });
