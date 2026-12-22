@@ -63,6 +63,7 @@ pub(super) fn budget_version(c:&Connection,task:i64)->rusqlite::Result<Option<i6
         [task],|r|r.get(0)).optional()
 }
 
+#[allow(dead_code)]
 pub(crate) fn next_action_time(c:&Connection)->rusqlite::Result<Option<DateTime<Utc>>>{
     pacing::next_at(c)
 }
