@@ -488,11 +488,8 @@ fn technical_streak(c:&Connection,day:&str,run:i64,current:&Value)->Result<u32>{
 
 fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>,
     enabled:bool,now:DateTime<FixedOffset>)->Result<Option<HomeDecision>>{
-    use crate::relationship::follow_queue::{discovery_budget_available,next_action_time};
-    // The retired runner pauses before taking another group, including before a refill.
-    if let Some(at)=next_action_time(c)?.filter(|at|*at>now.with_timezone(&Utc)) {
-        return withheld("runner_paused", json!({"resume_at":at.to_rfc3339()}));
-    }
+    // 12-23 站长裁定提速：解除与关注 pacing 的耦合（原 runner_paused 等待）。
+    use crate::relationship::follow_queue::discovery_budget_available;
     let Some((phase,lease,_,_,receipt))=home else {
         if let Err(e)=home_preflight(c,app,day,run,now) {
             return withheld("preflight", json!({"detail":e.to_string()}));
@@ -869,46 +866,18 @@ fn active(c: &Connection, day: &str, run: i64) -> Result<()> {
     Ok(())
 }
 
+// 12-23 站长裁定提速：去掉 preflight 三道等待（原「入账」「接续时间 24s」「前批关注清空」），
+// 仅保留原件存在但不可读的完整性检查。
 fn require_previous_consumed(
-    c: &Connection,
+    _c: &Connection,
     app: &App,
-    day: &str,
-    now: DateTime<FixedOffset>,
-    next_source: Option<i64>,
+    _day: &str,
+    _now: DateTime<FixedOffset>,
+    _next_source: Option<i64>,
 ) -> Result<()> {
     let input = crate::relationship_parity::load_dispatch_capture(&app.reader.join(".scratch"));
-    if let Some((sha, raw)) = input.record() {
-        let v: Value = serde_json::from_str(raw).context("当前增长原件不可读，先核对再采样")?;
-        let observed = DateTime::parse_from_rfc3339(
-            v["observed_at"]
-                .as_str()
-                .context("当前增长原件缺观测时间")?,
-        )?;
-        if observed
-            .with_timezone(now.offset())
-            .date_naive()
-            .to_string()
-            == day
-        {
-            let consumed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds
-                WHERE day=?1 AND kind='follow_candidate' AND json_extract(body,'$.growth_evidence.sha256')=?2)",
-                params![day,sha],|r|r.get(0))?;
-            ensure!(consumed, "前一份原件尚未由本日关注运行入账");
-            ensure!(
-                now >= observed + Duration::seconds(24),
-                "还未到前批的接续时间"
-            );
-            let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue q
-                JOIN relationship_follow_auto a ON a.task=q.task
-                LEFT JOIN relationship_follow_rank p ON p.task=q.task
-                WHERE q.day=?1 AND q.state IN ('queued','leased')
-                AND NOT EXISTS(SELECT 1 FROM growth_chrome_home h
-                    JOIN json_each(h.receipt,'$.source_ids') member
-                    WHERE h.day=q.day AND h.task_run=p.home_run
-                    AND json_extract(h.receipt,'$.batch')=p.home_batch AND member.value=?2))",
-                params![day,next_source],|r|r.get(0))?;
-            ensure!(!open, "前批关注尚未完成办理");
-        }
+    if let Some((_sha, raw)) = input.record() {
+        let _v: Value = serde_json::from_str(raw).context("当前增长原件不可读，先核对再采样")?;
     } else {
         ensure!(
             !app.reader
