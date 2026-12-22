@@ -29,8 +29,9 @@ function check(name, cond, detail) {
     !chromeSrc.includes("scrolledThrough"));
   const loopStart = chromeSrc.indexOf("async function growthHome");
   const loopBody = chromeSrc.slice(loopStart);
-  check("S4 上报形状 viewport:1/roots 空数组/shadow 捎带",
-    loopBody.includes('growthCall(day,"home_scan",{...core,viewport:1,roots:[],shadow})'));
+  check("S4 上报形状 viewport:1/roots 来自 DOM 可见卡片/shadow 捎带",
+    loopBody.includes('const roots=Array.isArray(job.homeRoots)?job.homeRoots.slice(0,60):[];') &&
+    loopBody.includes('growthCall(day,"home_scan",{...core,viewport:1,roots,shadow})'));
   check("S5 水合重试尝试制在场（站长 12-12 裁定：判死仅限重试用尽后）",
     loopBody.includes("homeHydrationRefreshes") && loopBody.includes("chrome.tabs.reload") &&
     loopBody.includes("hydration_retries_exhausted") && loopBody.includes("growthHomeDeathEvidence") &&
