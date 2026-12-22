@@ -1356,7 +1356,7 @@ async function chromeGrowthCommand(message,sender) {
       // 12-22 复测：水合 7-12s + 每次 before()/growthProbe 往返，15s 门限余量过薄（12-22 样本 29/52 在 15s 内没拿到 surface → wrong_page）。放宽到 30s，判据不变。
       const surfaceDeadline=Date.now()+30000;
       let surface=null;
-      const surfaceSeen={};let surfaceTries=0;let surfaceLast=null;
+      const surfaceSeen={};let surfaceTries=0;let surfaceLast=null;let surfaceWrong=null;
       const surfaceStarted=Date.now();
       while(Date.now()<surfaceDeadline){
         if(!await before())return interrupted;
@@ -1364,6 +1364,14 @@ async function chromeGrowthCommand(message,sender) {
         const sstatus=String(result?.status||"none");
         surfaceSeen[sstatus]=(surfaceSeen[sstatus]||0)+1;surfaceTries++;
         surfaceLast={status:sstatus,data:JSON.stringify(result||null).slice(0,300)};
+        if(sstatus==="wrong_page"&&!surfaceWrong){
+          try{
+            const live=await chrome.tabs.get(job.root.tab);
+            surfaceWrong={url:live.url||null,pendingUrl:live.pendingUrl||null,status:live.status,active:live.active,
+              windowId:live.windowId,jobWindowId:job.windowId,openingConflict:!!job.root.openingConflict,
+              document:job.root.document||null,openedDocument:job.root.openedDocument||null,expectedPath:surfaceArgs.path};
+          }catch(e){surfaceWrong={error:String(e&&e.message||e).slice(0,160),jobWindowId:job.windowId,expectedPath:surfaceArgs.path};}
+        }
         const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
         if(stop)return finish("stop",stop);
         if(result.status==="account_mismatch")return finish("stop","wrong_account");
@@ -1372,7 +1380,7 @@ async function chromeGrowthCommand(message,sender) {
         await waiting(450);
       }
       growthSurfaceDiag={at:new Date().toISOString(),source:job.source,ok:!!surface,
-        wait_ms:Date.now()-surfaceStarted,tries:surfaceTries,statuses:surfaceSeen,last:surfaceLast};
+        wait_ms:Date.now()-surfaceStarted,tries:surfaceTries,statuses:surfaceSeen,last:surfaceLast,wrong:surfaceWrong};
       if(!surface)return finish("stop","wrong_page");
       if(!job.replyScan){
         job.replyScan={document:null,href:job.source,text:"",context:0,replies:{},
