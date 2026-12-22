@@ -148,6 +148,8 @@ const SSR_LEO_HTML = String.raw`<html><body><script>self.__r={kind:0,value:"{\"d
 // /with_replies 实测：screen_name 出现 8 次，后几次 3000 字窗口混入别的 rest_id；
 // 旧逻辑全窗口收集 → hits>1 → null；新逻辑只认 core 后 base64 id 与 relationship_perspectives 后的 rest_id。
 const SSR_LEO_NOISY = SSR_LEO_HTML.replace("</script>", ',"screen_name\\":\\"leo114119\\",\\"rest_id\\":\\"2135355124323397650\\"</script>');
+// 12-22 jjbrainloot 实证：作者名小写、SSR 规范大小写（JJBrainLoot）；旧 indexOf 精确匹配 occ=0。
+const SSR_LEO_CASE = SSR_LEO_HTML.replace('\\"screen_name\\":\\"leo114119\\"','\\"screen_name\\":\\"Leo114119\\"');
 (async () => {
 // —— ① 新 markup 四 mode
 
@@ -196,6 +198,12 @@ const SSR_LEO_NOISY = SSR_LEO_HTML.replace("</script>", ',"screen_name\\":\\"leo
     ck("rel.outside.uid", r.uid === "1901234567890123456", r);
     ck("rel.outside.viewer", r.viewer_relationship === "not_following", r);
     ck("rel.outside.followback", r.followback === "unknown", r);
+  }
+  {
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119/with_replies");
+    dom.window.fetch = async () => ({status: 200, text: async () => SSR_LEO_CASE});
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119/with_replies",handle:"leo114119"});
+    ck("rel.ssruid.case", r.status === "relationship" && r.uid === "1647958531461480448" && r.uid_source === "ssr_html", r);
   }
   {
     const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119/with_replies");
