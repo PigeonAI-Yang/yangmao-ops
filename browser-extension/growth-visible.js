@@ -415,7 +415,23 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
     const selectedFeed=selection.length===1?selection[0]:null;
     if(!selectedFeed)return out("page_unconfirmed",{column_source:columnSource||"unknown",feed_candidates:selection.length});
     if(!mounted.length||!rendered.length)return out("loading",{column_source:columnSource||"unknown",article_count:mounted.length});
-    return out("home",{selected_feed:selectedFeed,article_count:mounted.length,column_source:columnSource||"unknown"});
+    // 2026-12-22 恢复关注线供给（站长令）：HomeTimeline XHR 自 12-20 起不再稳定
+    // 发出（shadow entries_total 恒 0）。把可见时间线卡片的 status URL+正文作为
+    // roots 交服务端「原班首页自动发现」入池（HomeScan roots 通道原样保留）。
+    const roots=[],rootSeen=new Set();
+    for(const article of rendered){
+      if(roots.length>=60)break;
+      let card=null;
+      try{card=parseArticleCard(article);}catch{card=null;}
+      if(!card||!card.path||!card.id)continue;
+      const url="https://x.com"+card.path;
+      if(rootSeen.has(url))continue;
+      const body=String(card.text||"").trim();
+      if(!body)continue;
+      rootSeen.add(url);
+      roots.push({url,text:body});
+    }
+    return out("home",{selected_feed:selectedFeed,article_count:mounted.length,column_source:columnSource||"unknown",roots});
   }
   if(expected.mode==="profile"){
     const handle=expected.handle;

@@ -1606,7 +1606,7 @@ async function growthHome(day,run,batch,job){
     if(result.document){
       if(job.root.document&&job.root.document!==result.document){await finish("wrong_page");return;}
       job.root.document=result.document;job.root.seenUrl=result.seenUrl;
-      if(result.status==="home")job.root.homeFeed=result.selected_feed||null;
+      if(result.status==="home"){job.root.homeFeed=result.selected_feed||null;if(Array.isArray(result.roots))job.homeRoots=result.roots;}
     }
     const stop=growthNetworkStop(job)||(growthStops.has(result.status)?result.status:null);
     if(stop){await finish(stop);return;}
@@ -1659,7 +1659,8 @@ async function growthHome(day,run,batch,job){
     // 条件（busy/间隔）控制，与退役前生产实测节奏同形。
     if(!job.homeReadDispatched){job.homeReadDispatched=true;await save();}
     const shadow=await drainGrowthHomeShadow(job.root.tab);
-    const report=await growthCall(day,"home_scan",{...core,viewport:1,roots:[],shadow});
+    const roots=Array.isArray(job.homeRoots)?job.homeRoots.slice(0,60):[];
+    const report=await growthCall(day,"home_scan",{...core,viewport:1,roots,shadow});
     seen=report.viewports;
     await finish("observation_window_elapsed");return;
   }

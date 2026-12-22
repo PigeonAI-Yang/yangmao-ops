@@ -113,6 +113,7 @@ const THREAD_NEW = `${NAV}${CHIP}<main role="main">
     ck("home.new.feed", r.selected_feed === "for_you", r);
     ck("home.new.articles", r.article_count === 2, r);
     ck("home.new.column_source", r.column_source === "main_landmark", r);
+    ck("home.new.roots", Array.isArray(r.roots) && r.roots.length === 2 && r.roots[0].url === "https://x.com/author1/status/1901234567890123456" && /First post body text\./.test(r.roots[0].text || ""), JSON.stringify(r.roots));
   }
   {
     const dom = makeDom(PROFILE_NEW, "https://x.com/ymtuanlive/with_replies");
