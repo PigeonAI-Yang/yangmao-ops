@@ -138,7 +138,7 @@ function exhausted(head) {
   return {
     record: null,
     probe: {
-      hydration_retry: { rounds: 4, waited_ms: 8200, resolved: false },
+      hydration_retry: { rounds: 1, waited_ms: 2000, resolved: false },
       dom_at_enumeration: {
         text_head_80: head || "substantive body without canonical anchor",
         inner_text_len: 147, has_time_pattern: true, role_distribution: { img: 3 },
@@ -461,7 +461,7 @@ function postIds(result) {
     const snapFail = snap([W1, O1, EXH, O2]);
     const snaps = [
       snap([N1, W1]),
-      snapFail, snapFail,          // 初次 + resolveBatch 触发的一次重读
+      snapFail,                    // 枯竭行不触发整屏重抓（2026-12-22 站长令）
       snap([O2, O3]),
     ];
     const h = makeAdapter(snaps);
@@ -473,11 +473,11 @@ function postIds(result) {
     check("D1.no-gap", b.timeline_gap === false && b.gap_reason === null, b.gap_reason);
     check("D1.anomaly-row", Array.isArray(b.anomaly_rows) && b.anomaly_rows.length === 1
       && b.anomaly_rows[0].skipped_reason === "hydration_exhausted"
-      && b.anomaly_rows[0].batch === 1 && b.anomaly_rows[0].retry_rounds === 4
+      && b.anomaly_rows[0].batch === 1 && b.anomaly_rows[0].retry_rounds === 1
       && b.anomaly_rows[0].previous_status_id === O1.record.status_id
       && b.anomaly_rows[0].next_status_id === O2.record.status_id, JSON.stringify(b.anomaly_rows));
     check("D1.no-unextracted", !b.unextracted_rows || b.unextracted_rows.count === 0, JSON.stringify(b.unextracted_rows && b.unextracted_rows.count));
-    check("D1.reads", h.stats.reads === 4 && h.stats.scrolls === 2, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
+    check("D1.reads", h.stats.reads === 3 && h.stats.scrolls === 2, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
     check("D1.count", res.count === 5, res.count);
   });
 
@@ -490,7 +490,7 @@ function postIds(result) {
     const O1 = orig("1300000000000000511", oldAt(0));
     const WEXH = exhausted("the only window post failed hydration");
     const snapFail = snap([N2, O1, WEXH]);
-    const snaps = [snap([N1, N2]), snapFail, snapFail];
+    const snaps = [snap([N1, N2]), snapFail];
     const h = makeAdapter(snaps, { throwOnScroll: 2 });
     const res = await ListsRun(makeGrant(), h.adapter);
     const b = res.boundary;
@@ -499,7 +499,7 @@ function postIds(result) {
     check("D2.tail-cleared", tailIds(res).length === 0, JSON.stringify(tailIds(res)));
     check("D2.anomaly", Array.isArray(b.anomaly_rows) && b.anomaly_rows.length === 1
       && b.anomaly_rows[0].skipped_reason === "hydration_exhausted", JSON.stringify(b.anomaly_rows));
-    check("D2.reads", h.stats.reads === 3 && h.stats.scrolls === 2, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
+    check("D2.reads", h.stats.reads === 2 && h.stats.scrolls === 2, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
     check("D2.count", res.count === 3, res.count);
   });
 

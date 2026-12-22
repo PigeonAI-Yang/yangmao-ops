@@ -302,13 +302,11 @@ async function captureBatchInPage(){
   // 行位对齐天然保证 id 稳定）。重试枚举选单行重读而非整屏重枚举：节点
   // 引用在页内直持，虚拟化重挂载由 isConnected 兜底；整屏重枚举在滚动后
   // 行位漂移，无法把重试结果归因回原行号，只会引入 resolveBatch 式合并复杂度。
-  // 重试预算第一轮增量（item 463 / P0 修复二）：原预算 2 轮×500-800ms
-  // 上限约 1.6s，07:20 补采真链数据显示媒体卡水合竞速远超该窗——含媒体卡
-  // 水合壳（正文齐、零 canonical 锚、role 仅 img）在同一推内邻居行全部
-  // 正常提取，altryne 成功+失败并存证明是概率性竞速而非结构死态。现预算
-  // 提到 4 轮×1500-2500ms（单 batch 上限约 8s+一次主循环重读），为原预算
-  // 约 5 倍；真链数据是本轮调参依据，勿当终值，仍待真链验证回收。
-  const HYDRATION_RETRY_MAX_ROUNDS=4;
+  // 水合重试预算：2026-12-22 站长令砍白等（job53/56 实测 4 轮×1500-2500ms
+  // 每批均等 8.1s、resolved=0 全枯竭；叠加 run() 整屏重抓与滚动等待每批约
+  // 29 秒 vs 干净名单 7.8 秒），压回 1 轮×1500-2500ms（上限约 2.5s）给真实
+  // 竞速留一次机会，枯竭行直接记 hydration_retry.resolved=false 续滚。
+  const HYDRATION_RETRY_MAX_ROUNDS=1;
   const HYDRATION_RETRY_WAIT_MIN_MS=1500;
   const HYDRATION_RETRY_WAIT_MAX_MS=2500;
   // 「有实质正文但零 canonical 链接」判据（全部取自 census 实测字段）：
@@ -672,7 +670,9 @@ async function run(grant,adapter,onBatch){
       let awaitingNeighbor=[];
       let snapshot=await evaluated(captureBatchInPage);
       let records=normalizeBatch(snapshot.records);
-      if(records.some(r=>!r.record)){
+      // 2026-12-22 站长令：已 hydration_retry 枯竭（resolved===false）行不再触发
+      // sleep(5-8s)+整屏重抓（同一壳重抓仍 resolved=0，纯白等）；非候选失败行照旧。
+      if(records.some(r=>!r.record && r.probe?.hydration_retry?.resolved!==false)){
         await sleep(rand(5000,8000));
         await checkAccess();
         const refreshed=await evaluated(captureBatchInPage);
