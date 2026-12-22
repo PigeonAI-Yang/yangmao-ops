@@ -14,7 +14,7 @@ function followOperation(e){
   if(typeof path!=="string")return null;
   if(/^\/(?:i\/api\/)?1\.1\/friendships\/create\.json$/.test(path))return "FriendshipsCreate";
   if(/^\/(?:i\/api\/)?1\.1\/friendships\/destroy\.json$/.test(path))return "FriendshipsDestroy";
-  return /^\/i\/api\/graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(path)?.[1]||null;
+  return /^\/(?:i\/api\/)?graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(path)?.[1]||null;
 }
 
 function followRequestEvidence(e){
