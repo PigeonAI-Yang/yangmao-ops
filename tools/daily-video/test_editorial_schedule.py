@@ -23,7 +23,7 @@ class EditorialScheduleTest(unittest.TestCase):
             schedule = editorial_schedule(ps, 1, 2, starts, windows, 13187/30, 30,
                                           lambda p, line: starts[p]+int(line)*200, manifest)
         self.assertEqual([(s["first"], s["stop"]) for s in schedule[:2]],
-                         [(1128, 9677), (9719, 9934)])
+                         [(1128, 9719), (9719, 9934)])
         self.assertEqual(Path(schedule[2]["media"]).name, "快讯1.png")
         self.assertEqual(Path(schedule[-1]["media"]).name, "速览5.png")
         self.assertEqual(schedule[-1]["stop"], 13187)

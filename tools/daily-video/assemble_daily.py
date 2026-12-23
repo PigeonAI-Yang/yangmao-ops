@@ -257,7 +257,9 @@ def editorial_schedule(ps, body, closing, starts, windows, close, fps, line_fram
             a = covered("savings-to-news")
         z = starts[para+1] if para+1 < len(ps)-1 else round(close*fps)
         if para+1 == closing:
-            z = windows["savings-to-news"]["start_frame"]
+            # covered-cut: 纸带盖住后才切画面，上一镜要活到 hidden-cut，
+            # 这样 0.52s 推卡滑入期底下有画面、不留空白（与摘要段一致）。
+            z = covered("savings-to-news")
         lines = ps[para].splitlines() if para >= closing else [ps[para]]
         cuts = [a] + [line_frame(para, line) for line in lines[1:]] + [z]
         for i, line in enumerate(lines):
@@ -649,8 +651,8 @@ def build(args):
             cov_here = next((cov for ws, we, cov in tape_covs if abs(ws - ts) < 1e-6), None)
             if ts - 1e-6 <= a < te and (cov_here is None or abs(a - cov_here) > 0.02):
                 raise ValueError(f"{shot_id}: 镜头起点 {a:.2f} 落入纸带窗口 {ts:.2f}-{te:.2f}（非 covered 锚位）——needle 锚点或边界检测异常，停下检查")
-            if a < ts < b:
-                b = ts
+            if a < cov_here < b:
+                b = cov_here
         media = shot.get("media")
         kind = shot.get("kind") or "crop"
         if abs(shot["end"]-b) > 1e-6 or abs(shot["duration"]-(b-a)) > 1e-6:
