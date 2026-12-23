@@ -460,6 +460,11 @@ fn needs_run(c:&Connection,s:&Slot)->Result<bool>{
 
 pub(crate) struct PreparedFollowCapture {
     evidence:Value, version:i64, automatic:bool, browser_batch:Option<(i64,Value)>,
+    screened:Vec<Value>, skipped:Vec<Value>, planned:Vec<PlannedFollowItem>,
+}
+
+struct PlannedFollowItem {
+    item:Item, row:Value, uid:String, reply:String, source:String,
 }
 
 // 外部增长原件解码、策略快照与候选筛选在读池完成；调用方随后才开短写事务。
@@ -494,7 +499,55 @@ pub(crate) fn prepare_follow_capture(
         let (version,policy,_)=crate::growth_policy::active(c)?;(version,policy)
     };
     let evidence=crate::relationship_parity::dispatch_capture(&dir,&input,day,now,&policy);
-    Ok(Some(PreparedFollowCapture{evidence,version,automatic:browser_batch.is_some(),browser_batch}))
+    let automatic=browser_batch.is_some();
+    let mut skipped=evidence["skipped"].as_array().cloned().unwrap_or_default();
+    let mut screened=evidence["candidates"].as_array().cloned().unwrap_or_default();
+    if automatic {
+        screened.sort_by(|a,b|{
+            let count=|row:&Value,key:&str|row[key].as_u64().unwrap_or(0);
+            count(b,"recent_replies").cmp(&count(a,"recent_replies"))
+                .then_with(||count(b,"recent_days").cmp(&count(a,"recent_days")))
+                .then_with(||{
+                    let left=count(b,"replies")*count(a,"sampled").max(1);
+                    let right=count(a,"replies")*count(b,"sampled").max(1);
+                    left.cmp(&right)
+                })
+        });
+    }
+    let mut planned=Vec::new();
+    if let Some(source)=evidence["thread"].as_str().filter(|_|evidence["status"]=="available"){
+        for row in &screened {
+            let verdict=row["verdict"].as_str().unwrap_or("profile_or_relationship_unconfirmed");
+            let target=row["handle"].as_str().context("增长证据缺对象")?;
+            if verdict!="high" {
+                skipped.push(json!({"target":target,"reply":row["reply"],"reason":verdict}));
+                continue;
+            }
+            let uid=row["uid"].as_str().context("合格对象缺已核 UID")?;
+            let reply=row["reply"].as_str().context("合格对象缺原回复")?;
+            let previous:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds rounds,
+                json_each(rounds.body,'$.assigned') item
+                WHERE rounds.kind='follow_candidate' AND json_type(rounds.body,'$.growth_evidence')='object'
+                AND (json_extract(item.value,'$.uid')=?1 OR json_extract(item.value,'$.target')=?2))",
+                params![uid,target],|r|r.get(0))?;
+            if previous||planned.iter().any(|p:&PlannedFollowItem|p.uid==uid) {
+                skipped.push(json!({"target":target,"reply":reply,"reason":"growth_target_already_dispatched"}));
+                continue;
+            }
+            let item=Item{case:Draft{intent:"follow_candidate".into(),target:target.into(),source:source.into(),
+                rationale:format!("AI 原帖最新评论候选。证据 {}，策略版本 {version}，活跃回复样本 {}/{}。",
+                    evidence["sha256"].as_str().unwrap_or_default(),row["replies"],row["sampled"])},
+                fact:None,original_task:None,original_observation:None,
+                brief:if automatic{format!("原班策略按原帖 {source} 与原回复 {reply} 选出 UID {uid}。工作台按开关和额度办理，回执以实际读回为准。")}
+                    else{format!("对照原帖 {source} 与原回复 {reply}，核对对象 UID {uid}、关系和候选资格。只派人工复核，本单不授权关注。")}};
+            if let Some(reason)=skip(c,&date,&item)? {
+                skipped.push(json!({"target":target,"reply":reply,"reason":reason}));
+                continue;
+            }
+            planned.push(PlannedFollowItem{item,row:row.clone(),uid:uid.to_string(),reply:reply.to_string(),source:source.to_string()});
+        }
+    }
+    Ok(Some(PreparedFollowCapture{evidence,version,automatic,browser_batch,screened,skipped,planned}))
 }
 
 pub(crate) fn run_managed(
@@ -526,7 +579,7 @@ pub(crate) fn run_managed(
             .optional()?
             .map(|(rev, body)| Ok::<_, anyhow::Error>((rev, serde_json::from_str(&body)?)))
             .transpose()?;
-        let Some(PreparedFollowCapture{evidence,version,automatic,browser_batch})=prepared else {
+        let Some(PreparedFollowCapture{evidence,version,automatic,browser_batch,screened,skipped,planned})=prepared else {
             if let Some((_,note))=&prior {
                 let mut note=note.clone();
                 note["prior_slot"]=true.into();
@@ -535,72 +588,20 @@ pub(crate) fn run_managed(
             anyhow::bail!("缺增长捕获读池预计算结果");
         };
         let growth_sha=evidence["sha256"].as_str().unwrap_or_default();
-        let mut skipped = evidence["skipped"].as_array().cloned().unwrap_or_default();
-        let mut screened = evidence["candidates"].as_array().cloned().unwrap_or_default();
-        if automatic {
-            // Stable sort: tied scores retain the original reply encounter order.
-            screened.sort_by(|a,b| {
-                let count=|row:&Value,key:&str|row[key].as_u64().unwrap_or(0);
-                count(b,"recent_replies").cmp(&count(a,"recent_replies"))
-                    .then_with(|| count(b,"recent_days").cmp(&count(a,"recent_days")))
-                    .then_with(|| {
-                        let left=count(b,"replies")*count(a,"sampled").max(1);
-                        let right=count(a,"replies")*count(b,"sampled").max(1);
-                        left.cmp(&right)
-                    })
-            });
-        }
         let mut assigned: Vec<Value> = vec![];
-        if let Some(source) = evidence["thread"]
-            .as_str()
-            .filter(|_| evidence["status"] == "available")
-        {
-            for row in &screened {
-                let verdict = row["verdict"]
-                    .as_str()
-                    .unwrap_or("profile_or_relationship_unconfirmed");
-                let target = row["handle"].as_str().context("增长证据缺对象")?;
-                if verdict != "high" {
-                    skipped.push(json!({"target":target,"reply":row["reply"],"reason":verdict}));
-                    continue;
-                }
-                let uid = row["uid"].as_str().context("合格对象缺已核 UID")?;
-                let reply = row["reply"].as_str().context("合格对象缺原回复")?;
-                let previous:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds rounds,
-                    json_each(rounds.body,'$.assigned') item
-                    WHERE rounds.kind='follow_candidate' AND json_type(rounds.body,'$.growth_evidence')='object'
-                    AND (json_extract(item.value,'$.uid')=?1 OR json_extract(item.value,'$.target')=?2))",
-                    params![uid,target],|r|r.get(0))?;
-                if previous || assigned.iter().any(|item| item["uid"] == uid) {
-                    skipped.push(json!({"target":target,"reply":reply,"reason":"growth_target_already_dispatched"}));
-                    continue;
-                }
-                let item=Item { case:Draft{intent:"follow_candidate".into(),target:target.into(),source:source.into(),
-                    rationale:format!("AI 原帖最新评论候选。证据 {}，策略版本 {version}，活跃回复样本 {}/{}。",
-                        evidence["sha256"].as_str().unwrap_or_default(),row["replies"],row["sampled"])},
-                    fact:None,original_task:None,original_observation:None,
-                    brief:if automatic {
-                        format!("原班策略按原帖 {source} 与原回复 {reply} 选出 UID {uid}。工作台按开关和额度办理，回执以实际读回为准。")
-                    } else { format!("对照原帖 {source} 与原回复 {reply}，核对对象 UID {uid}、关系和候选资格。只派人工复核，本单不授权关注。") }};
-                if let Some(reason) = skip(c, &date, &item)? {
-                    skipped.push(json!({"target":target,"reply":reply,"reason":reason}));
-                    continue;
-                }
-                let id = work_handoffs::assign_relationship(
-                    c,
-                    &date,
-                    &now.to_rfc3339(),
-                    &item.case,
-                    None,
-                    &item.brief,
-                )
-                .map_err(|e| anyhow::anyhow!("增长复核单写入失败：{}", e.1))?;
-                assigned.push(
-                    json!({"task":id,"target":target,"uid":uid,"source":source,"reply":reply,
-                        "quality":{"recent_replies":row["recent_replies"],"recent_days":row["recent_days"],
-                            "replies":row["replies"],"sampled":row["sampled"]}}),
-                );
-            }
+        for planned in planned {
+            // 唯一键是最终防重复写闸；规划及昂贵的 JSON/历史检查已在读池完成。
+            let key=format!("relationship:follow_candidate:{}",planned.item.case.target);
+            let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM role_work WHERE day=?1 AND request_key=?2)",
+                params![date,key],|r|r.get(0))?;
+            if exists{continue;}
+            let id=work_handoffs::assign_relationship(
+                c,&date,&now.to_rfc3339(),&planned.item.case,None,&planned.item.brief)
+                .map_err(|e|anyhow::anyhow!("增长复核单写入失败：{}",e.1))?;
+            assigned.push(json!({"task":id,"target":planned.item.case.target,"uid":planned.uid,
+                "source":planned.source,"reply":planned.reply,
+                "quality":{"recent_replies":planned.row["recent_replies"],"recent_days":planned.row["recent_days"],
+                    "replies":planned.row["replies"],"sampled":planned.row["sampled"]}}));
         }
         let newly_assigned = assigned.clone();
         if let Some((_, note)) = &prior {

@@ -1497,27 +1497,42 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         tx=fresh_connection.as_mut().unwrap()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut save = tx.savepoint()?;
+        let managed_meter=crate::tx_meter::TxMeter::enter("task_admin.relationship_managed");
         let result = prepared_capture.and_then(|prepared|{
             crate::relationship_schedule::run_managed(
                 &save,&app.reader,task_day,kind,at,Utc::now(),prepared,
                 app.relationship_legacy_baseline)
         });
-        let (status, reason, body) = match result {
+        let outcome = match result {
             Ok(mut note) => {
                 save.commit()?;
+                tx.commit()?;
+                managed_meter.committed();
+                drop(fresh_connection.take());
                 if kind == "follow_candidate" {
-                    note["browser_observation"] = observation
-                        .or(crate::growth_observation::latest_status(&tx, &day,note["growth_evidence"]["sha256"].as_str())?)
-                        .unwrap_or(Value::Null);
+                    let latest=if observation.is_some(){
+                        observation
+                    }else{
+                        let reader=crate::connection_read(&app.db)?;
+                        crate::growth_observation::latest_status(
+                            &reader,&day,note["growth_evidence"]["sha256"].as_str())?
+                    };
+                    note["browser_observation"]=latest.unwrap_or(Value::Null);
                 }
-                assignment_result(&day, &note)
+                assignment_result(&day,&note)
             }
             Err(error) => {
                 save.rollback()?;
                 drop(save);
+                tx.commit()?;
+                managed_meter.committed();
+                drop(fresh_connection.take());
                 dispatch_failure(&error)
             }
         };
+        let mut final_connection=connection(&app.db)?;
+        let tx=final_connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (status, reason, body)=outcome;
         finish(&tx, id, &stamp(Utc::now()), status, reason, body)?;
         tx.commit()?;
     }
