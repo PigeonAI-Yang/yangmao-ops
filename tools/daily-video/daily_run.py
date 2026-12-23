@@ -62,7 +62,9 @@ def check_tools():
 
 def split_frames(a, z, cues):
     # Same nearest-caption cut policy as the accepted 12-15 plan.
-    require(z-a >= 60, f"正文不足两秒：{a}–{z}")
+    # A signed section opener can be shorter than two seconds; keep it as one
+    # shot at 1.5 seconds, and only reject segments too short to read.
+    require(z-a >= 45, f"正文不足一点五秒：{a}–{z}")
     count = max((z-a+134)//135, round((z-a)/98))
     cuts = [a]
     for j in range(1, count):
@@ -74,12 +76,13 @@ def split_frames(a, z, cues):
     return cuts+[z]
 
 
-MAINLINE_CAPTIONS_KEYS = {2: "主线01", 3: "主线02", 4: "主线03", 5: "主线04"}
-
-
-def captions_key_for_para(para):
+def captions_key_for_para(para, first_body_para):
     """Return the signed content key; para 1 is the cross-topic teaser."""
-    return MAINLINE_CAPTIONS_KEYS.get(para, "摘要" if para == 1 else "")
+    if para == 1:
+        return "摘要"
+    if para >= first_body_para:
+        return f"主线{para - first_body_para + 1:02}"
+    return ""
 
 
 def layout(plan, timing, budget):
@@ -89,6 +92,9 @@ def layout(plan, timing, budget):
     ps = plan["paragraphs"]
     captions = timing["captions"]
     require(len(frames) == len(captions) == len(plan["caption_display"]), "字幕数不一致")
+    closing_start = len(ps) - 3
+    first_body_para = min((span["para"] for span in budget["editorial_spans"]
+                           if span["para"] < closing_start), default=2)
     shots = []
     for span in budget["editorial_spans"]:
         a, z, para = span["first"], span["stop"], span["para"]
@@ -113,7 +119,7 @@ def layout(plan, timing, budget):
                 title = "免费实用工具" if para == len(ps)-3 else "社区资讯和福利"
                 row.update(section=title, items=len(ps[para].splitlines())-1, focus=title)
             else:
-                row["captions_key"] = captions_key_for_para(para)
+                row["captions_key"] = captions_key_for_para(para, first_body_para)
                 require(row["captions_key"], f"第 {para} 段没有已签发的主线归属")
             shots.append(row)
     return shots

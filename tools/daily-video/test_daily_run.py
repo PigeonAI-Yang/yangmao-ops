@@ -37,17 +37,40 @@ def mainlinesources(count=4):
 
 
 class FixedDailyTest(unittest.TestCase):
+    def test_layout_supports_six_mainlines(self):
+        paragraphs = ["欢迎", "摘要"] + [f"正文{i}" for i in range(1, 7)] + [
+            "免费工具\n第一", "社区资讯\n第一", "片尾"]
+        captions = [{"text": f"正文{i}"} for i in range(1, 7)]
+        plan = {
+            "closing_sections": ["tools", "community"],
+            "paragraphs": paragraphs,
+            "caption_display": [c["text"] for c in captions],
+        }
+        timing = {"key": "clock", "captions": captions}
+        budget = {
+            "alignment_key": "clock",
+            "caption_frames": [i * 60 for i in range(6)],
+            "editorial_spans": [
+                {"first": i * 60, "stop": (i + 1) * 60, "para": i + 2, "sentence": False}
+                for i in range(6)
+            ],
+        }
+        shots = run.layout(plan, timing, budget)
+        self.assertEqual([s["captions_key"] for s in shots],
+                         [f"主线{i:02}" for i in range(1, 7)])
+
     def test_all_main_cuts_fit_program_frames(self):
-        for length in range(60, 2000):
+        for length in range(45, 2000):
             cuts = run.split_frames(1128, 1128 + length, range(1128, 3128, 47))
             self.assertEqual((cuts[0], cuts[-1]), (1128, 1128 + length))
-            self.assertTrue(all(60 <= b - a <= 135 for a, b in zip(cuts, cuts[1:])))
+            self.assertTrue(all(45 <= b - a <= 135 for a, b in zip(cuts, cuts[1:])))
 
     def test_short_section_stays_one_shot_and_too_short_is_misuse(self):
-        # 66-134 帧的短段不切；低于 60 帧的段不可能出现在正文（快切段不走 split_frames），按误用拒绝。
+        # 62-134 帧的短段不切；签发分段开场可短到 1.5 秒，更短按误用拒绝。
         self.assertEqual(run.split_frames(9279, 9400, range(9279, 9500, 47)), [9279, 9400])
-        with self.assertRaisesRegex(ValueError, "不足两秒"):
-            run.split_frames(9279, 9335, range(9279, 9400, 47))
+        self.assertEqual(run.split_frames(9279, 9338, range(9279, 9400, 47)), [9279, 9338])
+        with self.assertRaisesRegex(ValueError, "不足一点五秒"):
+            run.split_frames(9279, 9323, range(9279, 9400, 47))
 
     def test_manifest_media_entries_parse_markdown_and_table(self):
         """归一化清单解析器：markdown 列表行与竖线表格行都要解出（12-20 连环修复的归一点）。"""
