@@ -1137,6 +1137,21 @@ mod tests {
 
     fn shot_db() -> Connection { shot_db_engine("chrome") }
 
+    // 测试薄封装：按生产 finish 同款顺序走「事务外预核对+落盘 → 事务内 finalize」，
+    // 签名保持拆分前的形态，逐个用例不必改写。
+    fn finish_shot_request(c: &Connection, docs: &Path, id: i64, engine: &str, instance: &str,
+        profile: &str, ok: bool, data: Option<&[u8]>, v: &Value, at: &str) -> Result<Value> {
+        let prepared = if ok {
+            let row_state = shot_request_row(c, id)?.map(|r| (r.day, r.state));
+            match row_state {
+                Some((day, state)) if state == "claimed" =>
+                    prepare_shot_finish(docs, id, &day, ok, data.map(|b| b.to_vec()), v)?,
+                Some(_) | None => None,
+            }
+        } else { None };
+        finalize_shot_request(c, id, engine, instance, profile, ok, prepared, v, at)
+    }
+
     fn temp_docs(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ym-shot-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&dir);
@@ -1798,8 +1813,63 @@ fn shot_reject(c: &Connection, id: i64, lease: Option<i64>, msg: &str, at: &str)
     Ok(json!({"ok":true,"state":"shot_failed","id":id,"error":msg}))
 }
 
-fn finish_shot_request(c: &Connection, docs: &Path, id: i64, engine: &str, instance: &str,
-    profile: &str, ok: bool, data: Option<&[u8]>, v: &Value, at: &str) -> Result<Value> {
+struct ShotPayload {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    rel: String,
+    sha256: String,
+}
+
+enum ShotFinishPreparation {
+    Reject(String),
+    Ready(ShotPayload),
+}
+
+// 截图完成的成功载荷预核对：尺寸/格式、来源与时间校验以及文件落盘全部在
+// 写事务外做。Reject 携带明确业务拒收原因，事务内补记 shot_failed；
+// Err 表示文件 IO 故障，语义与原先同事务落盘失败相同——整体回滚，
+// 由超时 settle 兜底。
+fn prepare_shot_payload(docs: &Path, id: i64, day: &str,
+    bytes: &[u8], v: &Value) -> Result<ShotFinishPreparation> {
+    if bytes.is_empty() {
+        return Ok(ShotFinishPreparation::Reject("截图数据为空".into()));
+    }
+    if bytes.len() > SHOT_FILE_MAX_BYTES {
+        return Ok(ShotFinishPreparation::Reject("截图超过大小上限".into()));
+    }
+    let Some((width, height)) = png_size(bytes) else {
+        return Ok(ShotFinishPreparation::Reject("截图不是有效的 PNG 图像".into()));
+    };
+    let source_url = v["source_url"].as_str().unwrap_or("");
+    if let Err(m) = browser_http_url(source_url) {
+        return Ok(ShotFinishPreparation::Reject(format!("来源网址不可截图:{m}")));
+    }
+    if DateTime::parse_from_rfc3339(v["captured_at"].as_str().unwrap_or("")).is_err() {
+        return Ok(ShotFinishPreparation::Reject("截图时间格式无效".into()));
+    }
+    let (rel, _name) = write_shot_file(docs, day, id, bytes).context("截图落盘失败")?;
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    Ok(ShotFinishPreparation::Ready(ShotPayload { bytes: bytes.to_vec(), width, height, rel, sha256 }))
+}
+
+// 截图完成的大payload预核对：base64 已在调用方解码，这里把尺寸/格式、
+// 来源与时间校验以及文件落盘全部放在写事务外。调用实例身份未核验前不
+// 读库判 day、不落盘：ok=false 返回 None(None)；原单不存在时仅在有可
+// 核验载荷时落盘，事务内仍会如实报 404。
+fn prepare_shot_finish(docs: &Path, id: i64, day: &str, ok: bool,
+    data: Option<Vec<u8>>, v: &Value) -> Result<Option<ShotFinishPreparation>> {
+    if !ok { return Ok(None); }
+    let Some(bytes) = data.filter(|b| !b.is_empty()) else {
+        return Ok(Some(ShotFinishPreparation::Reject("截图数据为空".into())));
+    };
+    Ok(Some(prepare_shot_payload(docs, id, day, &bytes, v)?))
+}
+
+// 事务内 finalize 假定文件已经存在，只负责身份/状态核验、元数据入账与租约关闭。
+// 文件先落盘、数据库后标记：若写库失败会留下孤儿文件，但不会留下指向不存在文件的行。
+fn finalize_shot_request(c: &Connection, id: i64, engine: &str, instance: &str,
+    profile: &str, ok: bool, prepared: Option<ShotFinishPreparation>, v: &Value, at: &str) -> Result<Value> {
     let r = shot_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "截图请求不存在"))?;
     ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)
         && r.profile_id.as_deref() == Some(profile), "截图请求与调用实例不符");
@@ -1811,39 +1881,24 @@ fn finish_shot_request(c: &Connection, docs: &Path, id: i64, engine: &str, insta
         mark_shot_failed(c, id, r.lease_id, &error, at)?;
         return Ok(json!({"ok":true,"state":"shot_failed","id":id}));
     }
-    // 成功路径的所有校验失败都落 shot_failed 并提交,不让请求滞留在途;
-    // 落盘等意外 IO 错误才走 Err 回滚,由 settle 超时兜底。
-    let Some(bytes) = data.filter(|b| !b.is_empty()) else {
-        return shot_reject(c, id, r.lease_id, "截图数据为空", at);
+    let payload = match prepared {
+        Some(ShotFinishPreparation::Reject(msg)) => {
+            return shot_reject(c, id, r.lease_id, &msg, at);
+        },
+        Some(ShotFinishPreparation::Ready(payload)) => payload,
+        None => {
+            return shot_reject(c, id, r.lease_id, "截图载荷未通过预核对", at);
+        },
     };
-    if bytes.len() > SHOT_FILE_MAX_BYTES {
-        return shot_reject(c, id, r.lease_id, "截图超过大小上限", at);
-    }
-    let Some((w, h)) = png_size(bytes) else {
-        return shot_reject(c, id, r.lease_id, "截图不是有效的 PNG 图像", at);
-    };
-    let source_url = v["source_url"].as_str().unwrap_or("");
-    if let Err(m) = browser_http_url(source_url) {
-        return shot_reject(c, id, r.lease_id, &format!("来源网址不可截图:{m}"), at);
-    }
-    let captured_at = v["captured_at"].as_str().unwrap_or("");
-    if DateTime::parse_from_rfc3339(captured_at).is_err() {
-        return shot_reject(c, id, r.lease_id, "截图时间格式无效", at);
-    }
-    let (rel, _name) = match write_shot_file(docs, &r.day, id, bytes) {
-        Ok(x) => x,
-        Err(e) => return Err(e.context("截图落盘失败")),
-    };
-    let digest = format!("{:x}", Sha256::digest(bytes));
     c.execute(
         "UPDATE desktop_browser_shot_requests SET state='shot_done',finished_at=?2,tab_id=?3,
          source_url=?4,captured_at=?5,mime='image/png',width=?6,height=?7,sha256=?8,path=?9,bytes=?10,error=NULL
          WHERE id=?1 AND state='claimed'",
-        params![id, at, v["tab_id"].as_i64(), source_url, captured_at,
-            w as i64, h as i64, digest, rel, bytes.len() as i64]).map_err(anyhow::Error::from)?;
+        params![id, at, v["tab_id"].as_i64(), v["source_url"].as_str().unwrap_or(""), v["captured_at"].as_str().unwrap_or(""),
+            payload.width as i64, payload.height as i64, payload.sha256, payload.rel, payload.bytes.len() as i64]).map_err(anyhow::Error::from)?;
     if let Some(l) = r.lease_id { close_lease(c, l, "opened")?; }
-    Ok(json!({"ok":true,"state":"shot_done","id":id,"path":rel,"sha256":digest,
-        "width":w,"height":h,"bytes":bytes.len()}))
+    Ok(json!({"ok":true,"state":"shot_done","id":id,"path":payload.rel,"sha256":payload.sha256,
+        "width":payload.width,"height":payload.height,"bytes":payload.bytes.len()}))
 }
 
 pub(crate) async fn shot_create(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
@@ -1879,6 +1934,33 @@ pub(crate) async fn shot_jobs(State(app): State<Arc<App>>, h: HeaderMap, Json(v)
     if !crate::daily_database(&app.db) {
         return Err(invalid(StatusCode::FORBIDDEN, "正式截图派发只能从原日常工作台办理"));
     }
+    let prepared_finish = if action == "finish" {
+        let ok = v["ok"] == true;
+        let data = if ok {
+            let b64 = v["data_base64"].as_str().unwrap_or("");
+            if b64.len() > SHOT_B64_MAX {
+                return Err(invalid(StatusCode::PAYLOAD_TOO_LARGE, "截图数据超过大小上限"));
+            }
+            Some(B64.decode(b64).map_err(|_| invalid(StatusCode::BAD_REQUEST, "截图数据不是有效 base64"))?)
+        } else { None };
+        // 原单归档日决定落盘目录，读池一次取出;原单不存在时事务内会如实 404,
+        // 不为不存在或失败的原单先落一个孤儿文件。
+        let prepared = if ok && data.is_some() {
+            let id = v["id"].as_i64().ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺截图请求编号"))?;
+            // 行状态一并取出:非 claimed(重复交回/已结算)的行不再重复落盘,
+            // 交给事务内 finalize 走 late 幂等返回。
+            let row_state = {
+                let reader = crate::connection_read(&app.db)?;
+                shot_request_row(&reader, id)?.map(|r| (r.day, r.state))
+            };
+            match row_state {
+                Some((day, state)) if state == "claimed" =>
+                    prepare_shot_finish(&app.docs, id, &day, ok, data, &v)?,
+                Some(_) | None => None,
+            }
+        } else { None };
+        Some((ok, prepared))
+    } else { None };
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
     let at = Utc::now().to_rfc3339();
@@ -1901,15 +1983,10 @@ pub(crate) async fn shot_jobs(State(app): State<Arc<App>>, h: HeaderMap, Json(v)
         "finish" => {
             if !live_ok { return Err(invalid(StatusCode::FORBIDDEN, "调用实例不是活跃受管实例")); }
             let id = v["id"].as_i64().ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺截图请求编号"))?;
-            let ok = v["ok"] == true;
-            let data = if ok {
-                let b64 = v["data_base64"].as_str().unwrap_or("");
-                if b64.len() > SHOT_B64_MAX {
-                    return Err(invalid(StatusCode::PAYLOAD_TOO_LARGE, "截图数据超过大小上限"));
-                }
-                Some(B64.decode(b64).map_err(|_| invalid(StatusCode::BAD_REQUEST, "截图数据不是有效 base64"))?)
-            } else { None };
-            finish_shot_request(&tx, &app.docs, id, engine, instance, profile, ok, data.as_deref(), &v, &at)?
+            let Some((ok, prepared)) = prepared_finish else {
+                return Err(invalid(StatusCode::BAD_REQUEST, "截图完成载荷未预备"));
+            };
+            finalize_shot_request(&tx, id, engine, instance, profile, ok, prepared, &v, &at)?
         },
         _ => return Err(invalid(StatusCode::BAD_REQUEST, "未知动作")),
     };

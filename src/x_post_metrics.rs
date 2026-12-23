@@ -525,6 +525,56 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
         let c=crate::connection_read(&app.db)?;
         return Ok(Json(visibility_value(&c,&at)?));
     }
+    let grant_precalc = if action_field=="grant" {
+        let post_job = v["post_job"].as_i64().ok_or_else(|| no("缺发布单编号"))?;
+        let reader=crate::connection_read(&app.db)?;
+        let posts = eligible_posts(&reader)?;
+        let post = posts.iter().find(|p| p["job"].as_i64() == Some(post_job)).cloned();
+        let prepared = if let Some(post) = post {
+            let media_expectation = expected_media(&reader, &post);
+            let receipt: Option<String> = reader.query_row(
+                "SELECT receipt FROM browser_extension_jobs WHERE id=?1", [post_job],
+                |r| r.get(0),
+            ).optional().map_err(anyhow::Error::from)?.flatten();
+            let known_status = receipt.as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|r| first_status_id(&r));
+            Some((post, media_expectation, known_status))
+        } else { None };
+        Some(prepared)
+    } else { None };
+    // next 的决策性只读预判：held/busy/读取端就绪/候选 id 全部走读池。
+    // queue_daily_short_checks 是写(含 UPDATE 与停点记录),仍留写事务内
+    // 先于最终状态确认执行;预判与写事务间隙的状态漂移由写事务内重跑
+    // 的 held/busy/可用性复核兜底,不会把不该派的单派出去。
+    let next_precalc = if action_field=="next" {
+        let reader=crate::connection_read(&app.db)?;
+        let capable=v["daily_reconcile"]==true;
+        let held=daily_blocked(&reader)?;
+        let cleanup_ready=capable&&reader_ready(&reader,now,112)?;
+        let mention_ready=capable&&v["inline_mention_readback"]==true&&reader_ready(&reader,now,113)?;
+        let lane_held=crate::browser_work::held_for(&reader,ACCOUNT,"x-metrics")?.is_some();
+        let busy: bool = reader.query_row(
+            "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1))",
+            [at.as_str()], |r| r.get(0),
+        ).map_err(|e| anyhow::Error::from(e))?;
+        let candidate: Option<i64> = if busy||lane_held { None } else {
+            reader.query_row(
+                "SELECT id FROM x_post_metrics_jobs WHERE state='queued' AND julianday(target_at)<=julianday(?1) AND julianday(deadline)>julianday(?1)
+                 AND (json_type(packet,'$.lookup') IS NOT 'object' OR ?2)
+                 AND (json_type(packet,'$.daily_reconcile') IS NOT 'object' OR (?3
+                    AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=x_post_metrics_jobs.post_job)
+                    AND NOT EXISTS(
+                    SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=x_post_metrics_jobs.post_job
+                    AND e.kind='manual_public_readback' AND julianday(e.at)>julianday(?1,'-2 minutes'))))
+                 AND ((json_type(packet,'$.retry_of') IS NULL AND json_type(packet,'$.resume_of') IS NULL) OR ?4)
+                 AND (json_extract(packet,'$.repair') IS NOT 'inline_mention_markup' OR ?5)
+                 ORDER BY target_at,id LIMIT 1",
+                params![at.as_str(),v["profile_lookup"]==true,capable&&!held,cleanup_ready,mention_ready], |r| r.get(0),
+            ).optional().map_err(|e| anyhow::Error::from(e))?
+        };
+        Some((held, cleanup_ready, mention_ready, lane_held, busy, candidate))
+    } else { None };
     let mut c = crate::connection(&app.db)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| anyhow::Error::from(e))?;
     settle_expired(&tx, &at)?;
@@ -551,8 +601,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             if !crate::task_admin::dispatch_enabled(&tx, "x-post-metrics").map_err(|e| anyhow::Error::from(e))? {
                 return Err(no("X 帖子指标回采车道未开启,未授单"));
             }
-            let posts = eligible_posts(&tx)?;
-            let Some(post) = posts.iter().find(|p| p["job"].as_i64() == Some(post_job)) else {
+            let Some(Some((post, media_expectation, known_status))) = grant_precalc else {
                 return Err(no("该单缺少自有作品链接或带提交意图的冻结稿，不能回采"));
             };
             let existing: Option<(i64, String)> = tx.query_row(
@@ -567,15 +616,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             // 执行窗:目标时刻起 2 小时。窗口长度是实现选择(同短帖执行窗),
             // 过期结算不补采,与短帖同纪律。
             let deadline = (target_dt + chrono::Duration::hours(2)).to_rfc3339();
-            let media_expectation = expected_media(&tx, post);
-            let receipt: Option<String> = tx.query_row(
-                "SELECT receipt FROM browser_extension_jobs WHERE id=?1", [post_job],
-                |r| r.get(0),
-            ).optional().map_err(|e| anyhow::Error::from(e))?.flatten();
-            let known_status = receipt.as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|r| first_status_id(&r));
-            let packet = freeze_packet_with_status(post, media_expectation, known_status.clone());
+            let packet = freeze_packet_with_status(&post, media_expectation, known_status.clone());
             tx.execute(
                 "INSERT INTO x_post_metrics_jobs(post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
                  VALUES(?1,?2,?3,?4,?5,'queued',?6,?7,?8)",
@@ -591,32 +632,35 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                 json!({"job": null, "channel_enabled": false})
             } else {
                 let capable=v["daily_reconcile"]==true;
+                // 预判取自读池,写事务内只重核会改变派单结局的停点与占位;
+                // queue_daily_short_checks 必须先在写事务内跑,它可能新排
+                // 每日对账单或落停点,影响候选可用性。
+                let Some((.., candidate_precalc)) = next_precalc else {
+                    return Err(no("候选预判缺失"));
+                };
                 let held=daily_blocked(&tx)?;
-                let cleanup_ready=capable&&reader_ready(&tx,now,112)?;
-                let mention_ready=capable&&v["inline_mention_readback"]==true&&reader_ready(&tx,now,113)?;
                 if capable&&!held { queue_daily_short_checks(&tx,now)?; }
                 if crate::browser_work::held_for(&tx,ACCOUNT,"x-metrics")?.is_some() {
                     tx.commit().map_err(anyhow::Error::from)?;
                     return Ok(Json(json!({"job":null,"access_stop":true})))
                 }
-                let busy: bool = tx.query_row(
+                let busy_now: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1))",
                     [at.as_str()], |r| r.get(0),
                 ).map_err(|e| anyhow::Error::from(e))?;
-                let id: Option<i64> = if busy { None } else {
-                    tx.query_row(
-                        "SELECT id FROM x_post_metrics_jobs WHERE state='queued' AND julianday(target_at)<=julianday(?1) AND julianday(deadline)>julianday(?1)
-                         AND (json_type(packet,'$.lookup') IS NOT 'object' OR ?2)
-                         AND (json_type(packet,'$.daily_reconcile') IS NOT 'object' OR (?3
-                            AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=x_post_metrics_jobs.post_job)
-                            AND NOT EXISTS(
-                            SELECT 1 FROM browser_extension_preparation_events e WHERE e.job=x_post_metrics_jobs.post_job
-                            AND e.kind='manual_public_readback' AND julianday(e.at)>julianday(?1,'-2 minutes'))))
-                         AND ((json_type(packet,'$.retry_of') IS NULL AND json_type(packet,'$.resume_of') IS NULL) OR ?4)
-                         AND (json_extract(packet,'$.repair') IS NOT 'inline_mention_markup' OR ?5)
-                         ORDER BY target_at,id LIMIT 1",
-                        params![at.as_str(),v["profile_lookup"]==true,capable&&!held,cleanup_ready,mention_ready], |r| r.get(0),
-                    ).optional().map_err(|e| anyhow::Error::from(e))?
+                // 候选按读池预判为准,写事务内只确认它仍排队可用；
+                // 预判为空的间隙不补查——下一跳(秒级)会带着新快照再来。
+                let id: Option<i64> = if busy_now { None } else {
+                    match candidate_precalc {
+                        None=>None,
+                        Some(id)=>{
+                            let still: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE id=?1 AND state='queued' AND julianday(target_at)<=julianday(?2) AND julianday(deadline)>julianday(?2))",
+                                params![id, at.as_str()], |r| r.get(0),
+                            ).map_err(|e| anyhow::Error::from(e))?;
+                            still.then_some(id)
+                        },
+                    }
                 };
                 match id {
                     Some(id) => json!({"job": {"id": id}}),
