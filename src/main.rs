@@ -2294,6 +2294,9 @@ mod fixproof_tests {
 }
 
 #[cfg(test)]
+mod writeprop_soak_tests;
+
+#[cfg(test)]
 mod write_lane_tests {
     use super::*;
     use axum::http::Method;

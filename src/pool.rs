@@ -32,6 +32,8 @@ use std::time::Duration;
 // 超时后另开写者只会在 SQLite 文件锁层制造第二轮竞争。读池保留既有直连回退。
 pub(crate) static POOL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static POOL_WRITE_OVERLOADS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_SLOW_WRITE_CHECKOUTS: AtomicU64 = AtomicU64::new(0);
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 type Pooled = r2d2::PooledConnection<SqliteConnectionManager>;
@@ -51,6 +53,9 @@ thread_local! {
     // HTTP 写请求在 spawn_blocking 线程里执行；该线程不是固定的时钟线程，
     // 因此不能沿用 WRITE_ROLE 的永久标记。由中间件为一次请求建立短生命周期
     // 的写角色，保证 HTTP 写与时钟写共享同一个 max=1 写池。
+    // Tokio blocking 线程不继承 thread-local：handler 若再 spawn_blocking，
+    // 内层闭包必须自行用 enter_http_write_role 建立同范围角色，否则写连接
+    // 会误从 8 条读池取得，与唯一写池形成多写者。
     static HTTP_WRITE_ROLE: Cell<bool> = const { Cell::new(false) };
     static WRITE_OPERATION: RefCell<String> = RefCell::new(String::from("background-write"));
 }
@@ -240,6 +245,10 @@ fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
     checkout_start: std::time::Instant) -> Result<Conn> {
     let pooled = pool.get();
     let checkout_ms = checkout_start.elapsed().as_millis();
+    #[cfg(test)]
+    if as_writer && checkout_ms >= 1000 {
+        TEST_SLOW_WRITE_CHECKOUTS.fetch_add(1, AtomicOrdering2::Relaxed);
+    }
     if checkout_ms >= 2000 {
         if as_writer {
             crate::tx_meter::record_slow(
@@ -405,6 +414,11 @@ fn wal_sidecar(db: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn test_slow_write_checkouts() -> u64 {
+    TEST_SLOW_WRITE_CHECKOUTS.load(AtomicOrdering2::Relaxed)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -457,5 +471,28 @@ mod tests {
         drop(held);
         drop(pool);
         let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn nested_tokio_blocking_thread_requires_its_own_scoped_write_role() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap();
+        let (lost, guarded) = runtime.block_on(async {
+            tokio::task::spawn_blocking(|| {
+                let _outer = enter_http_write_role("outer write request");
+                assert!(write_role());
+                let handle = tokio::runtime::Handle::current();
+                handle.block_on(async {
+                    let lost = tokio::task::spawn_blocking(|| write_role()).await.unwrap();
+                    let guarded = tokio::task::spawn_blocking(|| {
+                        let _inner = enter_http_write_role("nested handler");
+                        (write_role(), write_operation())
+                    }).await.unwrap();
+                    (lost, guarded)
+                })
+            }).await.unwrap()
+        });
+        assert!(!lost, "Tokio blocking workers do not inherit thread-local HTTP_WRITE_ROLE");
+        assert_eq!(guarded, (true, "nested handler".to_string()));
     }
 }

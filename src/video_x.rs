@@ -519,6 +519,7 @@ pub(crate) async fn capture_api(
     }
     let id = format!("manual-x-{}", request.run_key);
     let value = tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/x");
         let episode = NaiveDate::parse_from_str(&request.episode, "%Y-%m-%d")?;
         ensure!(episode.to_string() == request.episode, "无效交付期次");
         let (rows, hash) = catalogue(&app.docs)?;

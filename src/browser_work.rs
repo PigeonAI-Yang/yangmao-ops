@@ -1582,9 +1582,12 @@ pub async fn draft(
 ) -> ApiResult<([(header::HeaderName, &'static str); 1], Json<Value>)> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    let result = tokio::task::spawn_blocking(move || match action {
-        DraftAction::ArticleWorkbench { actor, command } => article_workbench::apply(&app,&day,id,&actor,command),
-        action => draft_action(&app, &day, id, action),
+    let result = tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/role-work/:id/browser/draft");
+        match action {
+            DraftAction::ArticleWorkbench { actor, command } => article_workbench::apply(&app,&day,id,&actor,command),
+            action => draft_action(&app, &day, id, action),
+        }
     })
         .await
         .map_err(anyhow::Error::from)??;

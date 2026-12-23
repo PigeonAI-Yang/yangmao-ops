@@ -368,6 +368,7 @@ pub(crate) async fn capture_api(State(app):State<Arc<App>>,Route((day,p)):Route<
         return Err(invalid(StatusCode::BAD_REQUEST,"手动采样键仅接受英数、短横线或下划线"));
     }
     let result=tokio::task::spawn_blocking(move||->Result<Value>{
+        let _write_role=crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/:platform");
         if !app.video_creator_live {return Ok(missing("not_enabled"));}
         let c=connection(&app.db)?;
         let Some(b)=load(&c,p,&request.episode,fixture(&app))? else {

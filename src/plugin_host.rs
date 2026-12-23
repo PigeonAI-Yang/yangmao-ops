@@ -522,6 +522,7 @@ pub(crate) async fn set_config(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     block(move || {
+        let _write_role = crate::pool::enter_http_write_role("PUT /api/install/config");
         let input = body
             .as_object()
             .filter(|v| !v.is_empty())
@@ -585,6 +586,7 @@ pub(crate) async fn install(
     same_host(&app, &h)?;
     let m = parse(body.get("manifest").cloned().unwrap_or(body))?;
     block(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/plugins");
         let _guard = app
             .plugin_runtime
             .0
@@ -636,6 +638,7 @@ pub(crate) async fn action(
         ));
     }
     block(move||{
+        let _write_role = crate::pool::enter_http_write_role("POST /api/plugins/:id/:action");
         let mut runtime=app.plugin_runtime.0.lock().map_err(|_|anyhow::anyhow!("插件监护不可用"))?;
         let mut c=connection(&app.db)?;
         let (m,state)=records(&c)?.into_iter().find(|(m,_)|m.id==id).ok_or_else(||invalid(StatusCode::NOT_FOUND,"插件未登记"))?;

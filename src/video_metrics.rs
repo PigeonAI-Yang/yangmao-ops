@@ -1232,10 +1232,13 @@ pub(crate) async fn capture_bili_api(
         if request.inspect_account {
             return Err(crate::invalid(StatusCode::CONFLICT, "Chrome 补采只读取原班作品"));
         }
-        return tokio::task::spawn_blocking(move || bili_chrome::prepare_manual(
-            &app, &day, source, &request.run_key, &request.episode, &request.url,
-            Path::new(&request.delivery_receipt),request.continuation_of)
-            .map(Json).map_err(|err|crate::invalid(StatusCode::CONFLICT,&err.to_string())))
+        return tokio::task::spawn_blocking(move || {
+            let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/bilibili");
+            bili_chrome::prepare_manual(
+                &app, &day, source, &request.run_key, &request.episode, &request.url,
+                Path::new(&request.delivery_receipt),request.continuation_of)
+                .map(Json).map_err(|err|crate::invalid(StatusCode::CONFLICT,&err.to_string()))
+        })
             .await.map_err(anyhow::Error::from)?;
     }
     if request.continuation_of.is_some() {
@@ -1264,6 +1267,7 @@ pub(crate) async fn capture_bili_api(
         flags.push("--inspect-account".into());
     }
     let result = tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/bilibili");
         capture_bili_inner(&app.db, &flags, &day, Some(&app), None)
     })
     .await

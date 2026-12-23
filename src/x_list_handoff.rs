@@ -1220,6 +1220,7 @@ pub(crate) async fn receive(State(app):State<Arc<App>>,Path(day):Path<String>,h:
     crate::same_host(&app,&h)?;crate::valid_day(&day)?;
     if req.actor!="采集"{return Err(crate::invalid(StatusCode::FORBIDDEN,"由原采集岗签收名单材料"));}
     let v=tokio::task::spawn_blocking(move||->anyhow::Result<Value>{
+        let _write_role=crate::pool::enter_http_write_role("POST x-list-handoff");
         project(&*(crate::connection(&app.db)?),&app,&day,true)
     }).await.map_err(anyhow::Error::from)??;
     Ok(Json(v))
