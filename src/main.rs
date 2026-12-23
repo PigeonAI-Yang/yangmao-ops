@@ -401,7 +401,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     Ok(c)
 }
 
-fn connection_read(db: &Path) -> Result<pool::Conn> {
+pub(crate) fn connection_read(db: &Path) -> Result<pool::Conn> {
     if let Some(dir) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }

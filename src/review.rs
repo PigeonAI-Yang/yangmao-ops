@@ -420,3 +420,44 @@ pub async fn receipt(
         invalid(StatusCode::NOT_FOUND, "此版本还没有已对账的模拟回执")
     })?))
 }
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{params, Connection};
+
+    // min_images 必须计入 approved_fingerprint:同稿同正文,只改声明,
+    // digest 必须变。否则纯文声明稿(无图无 relation 仅 min_images)改声明
+    // 指纹不变,已审定指纹不失效,硬拦可被旧审核绕过。
+    #[test]
+    fn min_images_declaration_changes_approved_fingerprint() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE draft_versions(
+                day TEXT,fact TEXT,channel TEXT,rev INTEGER,title TEXT,body TEXT,saved_at TEXT);
+            CREATE TABLE draft_layouts(
+                day TEXT,fact TEXT,channel TEXT,rev INTEGER,body TEXT);
+            CREATE TABLE draft_reviews(
+                day TEXT,fact TEXT,channel TEXT,rev INTEGER,decision TEXT,note TEXT,reviewed_at TEXT);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_versions VALUES('2026-12-24','F-1','x',1,'标题','正文','2026-12-24T01:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_reviews VALUES('2026-12-24','F-1','x',1,'approved','通过','2026-12-24T01:30:00Z')",
+            [],
+        )
+        .unwrap();
+        let key = ("2026-12-24".to_owned(), "F-1".to_owned(), "x".to_owned());
+        let without = super::approved_fingerprint(&c, &key, 1).unwrap();
+        c.execute(
+            "INSERT INTO draft_layouts VALUES('2026-12-24','F-1','x',1,?1)",
+            params![r#"{"cover":null,"images":[],"min_images":2}"#],
+        )
+        .unwrap();
+        let with = super::approved_fingerprint(&c, &key, 1).unwrap();
+        assert_ne!(without, with, "声明入指纹是硬拦不可绕过的承重墙");
+    }
+}

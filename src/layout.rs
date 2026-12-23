@@ -35,6 +35,11 @@ pub(crate) struct Layout {
     images: Vec<Placement>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     post_relation: Option<post_relation::Relation>,
+    // 写手登记的应配图下限（2026-12-24 配图硬拦）：None=未声明，走帖型默认。
+    // 该字段计入 has_revision_content——纯文声明稿改 min_images 必须改变审定指纹,
+    // 否则「该配图却声明 0」可以绕过重审直接放行。
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    min_images: Option<u64>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +51,7 @@ struct Placement {
 
 impl Layout {
     pub(crate) fn article_markdown(cover: String, images: Vec<(String,usize,String)>) -> Self {
-        Self {cover:Some(cover),images:images.into_iter().map(|(media,after,alt)|Placement{media,after,alt}).collect(),post_relation:None}
+        Self {cover:Some(cover),images:images.into_iter().map(|(media,after,alt)|Placement{media,after,alt}).collect(),post_relation:None,min_images:None}
     }
     pub(crate) fn media_ids(&self) -> impl Iterator<Item = &str> {
         self.cover
@@ -64,14 +69,15 @@ impl Layout {
     pub(crate) fn from_short_attachments(input:&Value)->ApiResult<Value> {
         let ids:Vec<String>=serde_json::from_value(input.clone()).map_err(|_|invalid(StatusCode::BAD_REQUEST,"附件须按顺序填写本选题的图片 ID"))?;
         let mut ids=ids.into_iter();
-        let layout=Self {cover:ids.next(),images:ids.map(|media|Placement{media,after:0,alt:String::new()}).collect(),post_relation:None};
+        let layout=Self {cover:ids.next(),images:ids.map(|media|Placement{media,after:0,alt:String::new()}).collect(),post_relation:None,min_images:None};
         layout.short_ids()?;
         serde_json::to_value(layout).map_err(|e|anyhow::Error::from(e).into())
     }
     pub(crate) fn empty(&self) -> bool {
         self.cover.is_none() && self.images.is_empty()
     }
-    pub(crate) fn has_revision_content(&self)->bool{!self.empty()||self.post_relation.is_some()}
+    pub(crate) fn has_revision_content(&self)->bool{!self.empty()||self.post_relation.is_some()||self.min_images.is_some()}
+    pub(crate) fn min_images(&self)->Option<u64>{self.min_images}
     pub(crate) fn post_relation(&self)->Option<&post_relation::Relation>{self.post_relation.as_ref()}
     pub(crate) fn read(
         db: &Connection,
@@ -241,4 +247,25 @@ pub async fn read_media(
         row.1,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Layout;
+
+    // 防绕过回退测试：Layout JSON 只要带 min_images 就必须被 digest 看见。
+    // 这一固定点保证「纯文声明稿改下限→layout 序列化变→approved_fingerprint 变→
+    // 已审定指纹失效需重审」，审核不能靠旧指纹混过。
+    #[test]
+    fn min_images_changes_revision_content_and_serialization() {
+        let plain: Layout = serde_json::from_str(r#"{"cover":null,"images":[]}"#).unwrap();
+        let declared: Layout =
+            serde_json::from_str(r#"{"cover":null,"images":[],"min_images":2}"#).unwrap();
+        assert!(!plain.has_revision_content());
+        assert!(declared.has_revision_content());
+        assert_ne!(
+            serde_json::to_string(&plain).unwrap(),
+            serde_json::to_string(&declared).unwrap()
+        );
+    }
 }
