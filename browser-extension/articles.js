@@ -335,8 +335,9 @@
     const account = () => {
       let proof;
       try{
-        const fn=(0,eval)("("+(input.identity_src||"")+")");
-        proof=fn(input.account,exact)||{verdict:"unconfirmed"};
+        if(input.identity_proof&&typeof input.identity_proof==="object"&&typeof input.identity_proof.verdict==="string")proof=input.identity_proof;
+        else{const fn=(0,eval)("("+(input.identity_src||"")+")");
+        proof=fn(input.account,exact)||{verdict:"unconfirmed"};}
       }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
       account.proof=proof;
       if(proof.verdict==="confirmed")return input.account;
@@ -1716,8 +1717,13 @@ const stable=obs=>Object.fromEntries(Object.entries(obs).filter(([key])=>key!=="
       async inspect(action="read",attributes={},documentId=null) {
         await guard(adapter,{...scope,action,...(attributes.expires_at?{expires_at:attributes.expires_at}:{})});
         const target=documentId?{tabId,documentIds:[documentId]}:{tabId,frameIds:[0]};
+        let identity_proof=null;
+        try{
+          const [pr]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},func:globalThis.YangmaoIdentityProof.inPage,args:[input.account,input.url]});
+          if(pr&&pr.result&&typeof pr.result==="object")identity_proof=pr.result;
+        }catch(e){}
         const [entry]=await chrome.scripting.executeScript({target,func:page,
-          args:[{...input,action,...attributes,identity_src:globalThis.YangmaoIdentityProof?.source||""}]});
+          args:[{...input,action,...attributes,identity_src:globalThis.YangmaoIdentityProof?.source||"",identity_proof}]});
         if(!entry?.result||entry.frameId!==0||!entry.documentId||documentId&&documentId!==entry.documentId)
           fail("article_document_unconfirmed");
         const r=entry.result;

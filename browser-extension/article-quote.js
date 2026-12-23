@@ -2,7 +2,7 @@
   // Fixed operations on one new tab. A missing readback never triggers another click.
   // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
   // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
-  function page(action,url,text,identitySrc){
+  function page(action,url,text,identitySrc,identityProof){
     // TextPattern/UIA and Draft.js may represent empty paragraphs differently.
     // Keep the meaningful lines and their order strict, while ignoring layout
     // only blank blocks.
@@ -10,6 +10,7 @@
       .split("\n").filter(line=>line.trim()!=="").join("\n");
     if(location.href!==url)throw Error("quote_location_changed");
     const proof=(()=>{try{
+      if(identityProof&&typeof identityProof==="object"&&typeof identityProof.verdict==="string")return identityProof;
       const fn=(0,eval)("("+(identitySrc||"")+")");
       return fn("@ymtuanlive",url)||{verdict:"unconfirmed"};
     }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
@@ -142,7 +143,12 @@
       if(t.pendingUrl||t.status!=="complete")return null;
       if(["paste","submit","closed"].includes(action)&&
         (t.url===postUrl||t.url==="https://x.com/compose/post"))owned.set(id,t.url);
-      const result=await invoke(id,page,action,owned.get(id),text,globalThis.YangmaoIdentityProof?.source||"");
+      let proof=null;
+      try{
+        const [r]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func:globalThis.YangmaoIdentityProof.inPage,args:["@ymtuanlive",owned.get(id)]});
+        if(r&&r.result&&typeof r.result==="object")proof=r.result;
+      }catch(e){}
+      const result=await invoke(id,page,action,owned.get(id),text,globalThis.YangmaoIdentityProof?.source||"",proof);
       if(action==="scan"&&(!result||result.pending)){scanState=result?.pending||"page_unconfirmed";return null;}
       return result;
     };

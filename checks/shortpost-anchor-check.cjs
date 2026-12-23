@@ -1,6 +1,8 @@
-// shortpost-anchor harness（12-20 testid 灭绝重建回归门）。
+// shortpost-anchor harness（12-20 testid 灭绝重建回归门，12-23 r127 起改指
+// background.js 生产同构源——r126 生产快照的 composer 段是纯 testid 绑定，
+// r78 旧快照留档不代表现役）。
 // 覆盖三件套：
-//  1) background-sw-r78.js 内联 inspect() 的短帖 composer/delete/hint 区段
+//  1) background.js 内联 inspect() 的短帖 composer/delete/hint 区段
 //     （函数体与生产 executeScript 序列化通道同源，整段 eval 进 jsdom）。
 //  2) x-post-metrics-reader.js 整模块（readPermalink 新 DOM 卡片解析）。
 //  3) x-read-scan.js 整模块（readScanBatchInPage/readScanStatusInPage）。
@@ -11,7 +13,7 @@ const path = require("path");
 const {JSDOM} = require(path.join(__dirname, "harness-env", "node_modules", "jsdom"));
 
 const EXT = path.join(__dirname, "..", "browser-extension");
-const SW = path.join(EXT, "background-sw-r78.js");
+const SW = path.join(EXT, "background.js");
 const swSrc = fs.readFileSync(SW, "utf8");
 const i0 = swSrc.indexOf("async function inspect(phase, expected)");
 const i1 = swSrc.indexOf("\nconst bytesOf=", i0);
@@ -187,6 +189,193 @@ async function main() {
     ck("A6 full_page observed", r.reason === "composer_observed", r.reason);
     ck("A6 surface full_page", r.diagnostics && r.diagnostics.composer_surface === "full_page",
       r.diagnostics && r.diagnostics.composer_surface);
+  }
+
+  // ============ A-TA. 12-23 r127：/compose/post 新 textarea 撰写器 ============
+  // job501 实机形状：dialog 内 0 个 data-testid；编辑器=原生 textarea
+  // （无 role/contenteditable）；发表钮=纯 button 文本/aria-label「发帖」,
+  // 空稿 disabled。旁边控件「预排期帖子/草稿/关闭/更多」不得被误收。
+  const DIALOG_TA = `
+<div role="dialog" aria-label="发帖">
+  <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+  <textarea placeholder="有什么新鲜事？" aria-label="有什么新鲜事？" rows="4"></textarea>
+  <input type="file" accept="image/*" multiple hidden>
+  <button aria-label="关闭">×</button>
+  <button aria-label="草稿">草稿</button>
+  <button aria-label="添加媒体">媒体</button>
+  <button aria-label="添加 GIF">GIF</button>
+  <button aria-label="添加表情符号">表情</button>
+  <button aria-label="添加投票">投票</button>
+  <button aria-label="预排期帖子">排期</button>
+  <button aria-label="内容披露">披露</button>
+  <button aria-label="添加位置">位置</button>
+  <button aria-label="谁可以回复：每个人">谁可以回复</button>
+  <button aria-label="发帖" disabled>发帖</button>
+</div>`;
+
+  // —— TA1 diagnose：textarea 候选 composer_observed，形状记 textarea ——
+  {
+    const dom = makeDom(DIALOG_TA, COMPOSE);
+    const inspect = loadInspect(dom);
+    const r = await inspect("diagnose", EXPECTED_BASE);
+    ck("TA1 composer_observed", r.reason === "composer_observed", r.reason);
+    ck("TA1 writable_count 1", r.diagnostics && r.diagnostics.writable_count === 1,
+      r.diagnostics && r.diagnostics.writable_count);
+    ck("TA1 candidate_count 1", r.diagnostics && r.diagnostics.candidate_count === 1,
+      r.diagnostics && r.diagnostics.candidate_count);
+    ck("TA1 surface dialog", r.diagnostics && r.diagnostics.composer_surface === "dialog",
+      r.diagnostics && r.diagnostics.composer_surface);
+    ck("TA1 form textarea", r.diagnostics && r.diagnostics.composer_editor_form === "textarea",
+      r.diagnostics && r.diagnostics.composer_editor_form);
+    ck("TA1 empty", r.diagnostics && r.diagnostics.empty === true, r.diagnostics && r.diagnostics.empty);
+    ck("TA1 author_matched", r.diagnostics && r.diagnostics.author_matched === true);
+  }
+
+  // —— TA2 prepare_text→写入→read_text→act 全链（发帖钮 enabled 后点击）——
+  {
+    const dom = makeDom(DIALOG_TA, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const prep = await inspect("prepare_text", EXPECTED_BASE);
+    ck("TA2 prepare focused", prep.focused === true && prep.composerSurface === "dialog", prep);
+    const ta = w.document.querySelector("textarea");
+    ta.value = "你好 世界\n第二行";
+    const rt = await inspect("read_text", EXPECTED_BASE);
+    ck("TA2 read_text exact", rt.editor === true && rt.text === "你好 世界\n第二行", rt);
+    ck("TA2 read focused", rt.focused === true, rt);
+    const btn = [...w.document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "发帖");
+    btn.disabled = false;
+    btn.addEventListener("click", () => { w.__clicked = (w.__clicked || 0) + 1; });
+    const act = await inspect("act", {...EXPECTED_BASE, body: "你好 世界\n第二行"});
+    ck("TA2 act clicked", act.clicked === true, act);
+    ck("TA2 click count 1", w.__clicked === 1, w.__clicked);
+  }
+
+  // —— TA3 发帖钮 disabled：ready=false act 不动作 ——
+  {
+    const dom = makeDom(DIALOG_TA, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    await inspect("prepare_text", EXPECTED_BASE);
+    const ta = w.document.querySelector("textarea");
+    ta.value = "你好";
+    const btn = [...w.document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "发帖");
+    btn.disabled = true;
+    btn.addEventListener("click", () => { w.__clicked = (w.__clicked || 0) + 1; });
+    const act = await inspect("act", {...EXPECTED_BASE, body: "你好"});
+    ck("TA3 act refused", act.clicked !== true, act);
+    ck("TA3 no click", !w.__clicked, w.__clicked);
+  }
+
+  // —— TA4 排期/草稿/关闭等近义控件不得误收为发表钮 ——
+  {
+    // 移除真正的发帖钮，只留干扰控件：act 必须不动作（exactly-1 闸）。
+    const noPost = DIALOG_TA.replace('<button aria-label="发帖" disabled>发帖</button>', "");
+    const dom = makeDom(noPost, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    await inspect("prepare_text", EXPECTED_BASE);
+    const ta = w.document.querySelector("textarea");
+    ta.value = "你好";
+    w.document.querySelectorAll("button").forEach(b =>
+      b.addEventListener("click", () => { w.__clicked = (w.__clicked || 0) + 1; }));
+    const act = await inspect("act", {...EXPECTED_BASE, body: "你好"});
+    ck("TA4 act refused", act.clicked !== true, act);
+    ck("TA4 no click", !w.__clicked, w.__clicked);
+  }
+
+  // —— TA5 两个「发帖」候选：exactly-1 闸不动作 ——
+  {
+    const two = DIALOG_TA.replace('<button aria-label="发帖" disabled>发帖</button>',
+      '<button aria-label="发帖">发帖</button><button>发帖</button>');
+    const dom = makeDom(two, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    await inspect("prepare_text", EXPECTED_BASE);
+    const ta = w.document.querySelector("textarea");
+    ta.value = "你好";
+    w.document.querySelectorAll("button").forEach(b =>
+      b.addEventListener("click", () => { w.__clicked = (w.__clicked || 0) + 1; }));
+    const act = await inspect("act", {...EXPECTED_BASE, body: "你好"});
+    ck("TA5 act refused", act.clicked !== true, act);
+    ck("TA5 no click", !w.__clicked, w.__clicked);
+  }
+
+  // —— TA6 readonly textarea 不算 writable ——
+  {
+    const ro = DIALOG_TA.replace("<textarea ", "<textarea readonly ");
+    const dom = makeDom(ro, COMPOSE);
+    const inspect = loadInspect(dom);
+    const r = await inspect("diagnose", EXPECTED_BASE);
+    ck("TA6 readonly unconfirmed", r.reason === "composer_unconfirmed", r.reason);
+    ck("TA6 writable 0", r.diagnostics && r.diagnostics.writable_count === 0,
+      r.diagnostics && r.diagnostics.writable_count);
+  }
+
+  // —— TA7 restore_focus：textarea 光标置末尾 ——
+  {
+    const dom = makeDom(DIALOG_TA, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    await inspect("prepare_text", EXPECTED_BASE);
+    const ta = w.document.querySelector("textarea");
+    ta.value = "hello";
+    ta.blur();
+    const rf = await inspect("restore_focus", EXPECTED_BASE);
+    ck("TA7 restored", rf.editor === true && rf.restored === true, rf);
+    ck("TA7 caret at end", ta.selectionStart === 5 && ta.selectionEnd === 5,
+      [ta.selectionStart, ta.selectionEnd]);
+  }
+
+  // —— TA8 paste_mention_break：textarea 末尾插入 + input 事件 ——
+  {
+    const dom = makeDom(DIALOG_TA, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    await inspect("prepare_text", EXPECTED_BASE);
+    const ta = w.document.querySelector("textarea");
+    ta.value = "@ymtuanlive";
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    let inputSeen = 0;
+    ta.addEventListener("input", () => inputSeen++);
+    const r = await inspect("paste_mention_break", {...EXPECTED_BASE, prior: "@ymtuanlive", piece: "\n下"});
+    ck("TA8 dispatched", r.dispatched === true, r);
+    ck("TA8 value appended", ta.value === "@ymtuanlive\n下", ta.value);
+    ck("TA8 input event", inputSeen === 1, inputSeen);
+  }
+
+  // —— TA9 bind_composer_document 采纳相位（textarea 空稿）——
+  {
+    const page = `<main>
+      <nav><a href="/ymtuanlive">Profile</a></nav>
+      <textarea id="ed" placeholder="有什么新鲜事？" aria-label="有什么新鲜事？"></textarea>
+      <button aria-label="Post">Post</button>
+    </main>`;
+    const dom = makeDomReachable(page, COMPOSE, w => w.document.getElementById("ed"));
+    const inspect = loadInspect(dom);
+    const r = await inspect("bind_composer_document", EXPECTED_BASE);
+    ck("TA9 rebound", r.editor === true && r.rebound === true, r);
+    ck("TA9 handoff stashed", dom.window.__ymOwnComposer &&
+      dom.window.__ymOwnComposer.handoffEditor === dom.window.document.getElementById("ed"));
+  }
+
+  // —— TA10 草稿已有内容：prepare_text 拒写 draft_already_populated ——
+  {
+    const dom = makeDom(DIALOG_TA, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const ta = w.document.querySelector("textarea");
+    ta.value = "别人留下的草稿";
+    const prep = await inspect("prepare_text", EXPECTED_BASE);
+    ck("TA10 populated refused", prep.reason === "draft_already_populated", prep);
   }
 
   // —— A7 bind_composer_document 采纳相位 ——

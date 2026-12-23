@@ -1,7 +1,7 @@
 (() => {
   const home="https://x.com/compose/articles";
-  const editor=/^https:\/\/x\.com\/compose\/articles\/edit\/(\d{15,20})$/;
-  const published=/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i;
+  const editor=/^https:\/\/x\.com\/compose\/articles\/edit\/(\d{15,20})(?:[?#].*)?$/;
+  const published=/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}(?:[?#].*)?$/i;
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   async function until(read,ms,reason){
     const end=Date.now()+ms;
@@ -18,16 +18,17 @@
   // Serialized by chrome.scripting. No caller-supplied selectors or expressions.
   // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
   // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
-  function page(action,url,identitySrc){
-    if(location.href!==url)throw Error("page_changed");
+  function page(action,url,identitySrc,identityProof){
+    if(location.href!==url&&!location.href.startsWith(url+"?")&&!location.href.startsWith(url+"#"))throw Error("page_changed");
     const buttons=root=>[...root.querySelectorAll("button,[role=button]")];
     const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
     const dialogs=document.querySelectorAll('[role="dialog"]');
     if(["create","publish","confirm"].includes(action)){
       let proof;
       try{
-        const fn=(0,eval)("("+(identitySrc||"")+")");
-        proof=fn("@ymtuanlive",url)||{verdict:"unconfirmed"};
+        if(identityProof&&typeof identityProof==="object"&&typeof identityProof.verdict==="string")proof=identityProof;
+        else{const fn=(0,eval)("("+(identitySrc||"")+")");
+        proof=fn("@ymtuanlive",location.href)||{verdict:"unconfirmed"};}
       }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
       if(proof.verdict==="wrong")throw Error("wrong_account");
       // Compact navigation hides the handle but retains the signed-in profile link.
@@ -46,14 +47,18 @@
           a.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
         return true;
       }
-      // 12-20 testid 灭绝重建：compose/articles 目的地 exactly-1 优先（与
-      // open_native 同一合同），其次 main/nav 内 create 语义控件 exactly-1。
+      // 12-23 新 DOM（testid 灭绝）：文章列表页主区有唯一「撰写」按钮。
+      // 主区 create 语义按钮 exactly-1 优先（nav 的「文章」链接指向本页，点了原地无操作）。
+      // 其次回溯 12-20 逻辑：compose/articles 目的地 exactly-1、再 main/nav 语义控件 exactly-1。
       // 多候选一律 false 不动作——create 是写入路径，绝不盲点。
+      const createLabel=/^(?:create|write|new article|撰写|撰寫|创建|創建|新建|写文章|寫文章|compose articles?)$/i;
+      const mainScope=[...document.querySelectorAll('main button,main [role="button"],main a[href],[role="main"] button,[role="main"] [role="button"],[role="main"] a[href]')].filter(el=>!el.closest("nav"));
+      const mainCreate=mainScope.filter(el=>createLabel.test(label(el)));
+      if(mainCreate.length===1){mainCreate[0].click();return true;}
       const composePath=/^\/compose\/articles(?:[/?#]|$)/;
       const pathOf=el=>{try{return new URL(el.getAttribute("href")||"",location.href).pathname;}catch{return "";}};
       const scoped=[...document.querySelectorAll('main a[href],main button,main [role="button"],nav a[href],nav button,nav [role="button"],[role="navigation"] a[href],[role="navigation"] button,[role="navigation"] [role="button"]')];
       const dest=scoped.filter(el=>composePath.test(pathOf(el)));
-      const createLabel=/^(?:create|write|new article|撰写|撰寫|创建|創建|新建|写文章|寫文章|compose articles?)$/i;
       const labeled=scoped.filter(el=>createLabel.test(label(el)));
       if(dest.length>1)return false;
       const target=dest.length===1?dest[0]:(labeled.length===1?labeled[0]:null);
@@ -102,6 +107,8 @@
     const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[],
       env:{window:{id:win.id,focused:win.focused===true}}};
     let main;
+    const sameUrl=(cur,want)=>!!cur&&!!want&&(cur===want||cur.startsWith(want+"?")||cur.startsWith(want+"#"));
+    const canonUrl=u=>typeof u==="string"?u.replace(/\?+$/,""):u;
     async function open(url){
       const tab=await chrome.tabs.create({windowId:win.id,url,active:true});
       owned.set(tab.id,url);
@@ -143,19 +150,40 @@
       owned.delete(id);
       stops.delete(id);
     }
+    async function ensureActive(id){
+      let t=await inspect(id);
+      for(let k=0;k<3&&!t.pendingUrl&&sameUrl(t.url,owned.get(id))&&!t.active;k++){
+        try{await chrome.tabs.update(id,{active:true});}catch(e){}
+        await sleep(180);
+        t=await inspect(id);
+      }
+      return t;
+    }
     async function invoke(id,func,...args){
-      const t=await inspect(id);
-      if(t.pendingUrl||t.url!==owned.get(id)||!t.active)throw Error("tab_changed");
+      const t=await ensureActive(id);
+      if(t.pendingUrl||!sameUrl(t.url,owned.get(id))||!t.active)throw Error("tab_changed");
       const [res]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func,args});
       if(res?.result===null&&quote)return null;
       if(res?.result==null||res.result?.ok===false)throw Error("editor_action_failed:"+args[0]);
       return res.result;
     }
     const exec=(id,cmd,arg=null)=>invoke(id,xEngine,cmd,arg);
-    const act=action=>invoke(main,page,action,owned.get(main),globalThis.YangmaoIdentityProof?.source||"");
+    const act=async action=>{
+      let proof=null;
+      try{
+        const cur=await chrome.tabs.get(main).then(t=>t.url).catch(()=>null);
+        const [r]=await chrome.scripting.executeScript({target:{tabId:main,frameIds:[0]},world:"MAIN",func:globalThis.YangmaoIdentityProof.inPage,args:["@ymtuanlive",cur||owned.get(main)]});
+        if(r&&r.result&&typeof r.result==="object")proof=r.result;
+      }catch(e){}
+      if(action==="create"){
+        const p=proof||{};
+        outcome.createProof={v:p.verdict||null,ex:p.exact_url??null,d:p.dialogs??null,h:p.hits??null,c:p.contradictions??null,u:p.url||null};
+      }
+      return invoke(main,page,action,owned.get(main),globalThis.YangmaoIdentityProof?.source||"",proof);
+    };
     async function ready(id){
       const t=await inspect(id);
-      return t.url===owned.get(id)&&!t.pendingUrl&&t.status==="complete";
+      return sameUrl(t.url,owned.get(id))&&!t.pendingUrl&&t.status==="complete";
     }
     try{
       if(quote){
@@ -183,10 +211,24 @@
         return Object.assign(outcome,{ok:true,stage:"verified"});
       }
       main=(await open(home)).id;
-      await until(async()=>await ready(main)&&await act("create"),30000,"no_create");
+      let createDiag={};
+      try{
+        await until(async()=>{
+          const t=await inspect(main).catch(()=>null);
+          createDiag={u:t?.url||null,p:t?.pendingUrl||null,s:t?.status||null,a:t?.active??null,called:!!createDiag.called};
+          if(!t||!sameUrl(t.url,owned.get(main))||t.pendingUrl||t.status!=="complete")return false;
+          let ok=false;
+          try{ok=await act("create");}catch(e){createDiag.err=String(e.message||e).slice(0,60);throw e;}
+          createDiag.called=true;createDiag.act=ok;
+          return ok;
+        },30000,"no_create");
+      }catch(e){
+        if(e.message==="no_create")throw Error(e.message+"@"+JSON.stringify({...createDiag,proof:outcome.createProof||null}));
+        throw e;
+      }
       const draftUrl=await until(async()=>{
         const t=await inspect(main);
-        return !t.pendingUrl&&editor.test(t.url)&&t.url;
+        return !t.pendingUrl&&editor.test(t.url)&&canonUrl(t.url);
       },30000,"no_editor");
       owned.set(main,draftUrl);
       outcome.draftUrl=draftUrl;
@@ -213,11 +255,23 @@
           await sleep(2000);
         }
       }
-      const initial=await until(async()=>{
-        if(!await ready(main))return false;
-        const s=await state();
-        return s.composer&&s.draftOk&&s;
-      },30000,"editor_not_ready");
+      let loadDiag={}, initial;
+      try{
+        initial=await until(async()=>{
+          const rdy=await ready(main);
+          let s=null;
+          try{s=await state();}catch(e){loadDiag.stateErr=String(e.message||e).slice(0,80);return false;}
+          loadDiag={ready:rdy,url:s.url||null,composer:s.composer??null,draftOk:s.draftOk??null,blocks:s.blocks??null,dialogs:s.dialogs??null,busy:s.busy??null};
+          return rdy&&s.composer&&s.draftOk&&s;
+        },30000,"editor_not_ready");
+      }catch(e){
+        if(e.message==="editor_not_ready"){
+          let d=null;
+          try{d=await exec(main,"diag");}catch(x){d={diagErr:String(x.message||x).slice(0,80)};}
+          throw Error(e.message+"@"+JSON.stringify({load:loadDiag,diag:d}).slice(0,700));
+        }
+        throw e;
+      }
       if(initial.textBlocks||initial.title||initial.imgs||initial.hasCover)throw Error("not_blank");
       await check();
       outcome.windowFocus=await focusWindow();
@@ -325,7 +379,7 @@
       outcome.verify={...outcome.client,cover_ok:!cover||probe.state.hasCover,observed_imgs:probe.state.imgs,
         expected_inline:images.length,cover_evidence:cover?"server_probe_readback":"no_cover",server_probe_tries:probe.tries.length};
       await check();
-      if(!(await inspect(main)).active)throw Error("editor_no_longer_active");
+      if(!(await ensureActive(main)).active)throw Error("editor_no_longer_active");
       await verifyEditor();
       if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
       outcome.stage="publish";
@@ -338,7 +392,7 @@
       await act("confirm");
       const postUrl=await until(async()=>{
         const t=await inspect(main);
-        return !t.pendingUrl&&published.test(t.url)&&t.url;
+        return !t.pendingUrl&&published.test(t.url)&&canonUrl(t.url);
       },30000,"post_unknown");
       owned.set(main,postUrl);
       outcome.postUrl=postUrl;
