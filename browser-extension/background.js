@@ -106,7 +106,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "hydration-20261220T0326Z-r78";
+const BUILD_ID = "shortcompose-20261223T0118Z-r126";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -558,6 +558,7 @@ async function inspect(phase, expected) {
     // 证据项并联：nav 资料锚/账号行 href/账号行 @handle 文本/legacy
     // testid 组；≥2 命中 confirmed，单命中 uncertain，矛盾判 wrong。
     const proof=(()=>{try{
+      if(expected.identity_proof&&typeof expected.identity_proof==="object"&&typeof expected.identity_proof.verdict==="string")return expected.identity_proof;
       const fn=(0,eval)("("+(expected.identity_src||"")+")");
       return fn(expected.account,expected.startURL)||{verdict:"unconfirmed"};
     }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
@@ -579,7 +580,7 @@ async function inspect(phase, expected) {
         display_name:Boolean(displayName)},
       identity_proof:proof};
     if(phase==="identity")return {proofReady:true,identity_proof:proof};
-    const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],nav a[href]')
+    const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],a[href]')
       .filter(node=>(node instanceof HTMLAnchorElement?node.href===expected.origin+expected.composePath:
         node instanceof HTMLButtonElement&&node.dataset.testid==="SideNav_NewTweet_Button"&&!node.disabled)&&
         node.getAttribute("aria-disabled")!=="true"&&!node.closest('[role="dialog"]'));
@@ -1023,7 +1024,7 @@ async function inspect(phase, expected) {
   // 撰写期错号检测走同一证据模型（12-20 testid 灭绝重建）：矛盾证据
   // （nav/账号行指向他人、legacy 组异号）判 wrong；证据缺席不算矛盾,
   // 撰写器归属本就有 __ymOwnComposer nonce 闸。
-  { const ip=(()=>{try{const fn=(0,eval)("("+(expected.identity_src||"")+")");
+  { const ip=(()=>{try{if(expected.identity_proof&&typeof expected.identity_proof==="object"&&expected.identity_proof.verdict)return expected.identity_proof;const fn=(0,eval)("("+(expected.identity_src||"")+")");
     return fn(expected.account,null)||{};}catch{return {};}})();
     if(ip.verdict==="wrong")return {reason:"wrong_account"}; }
   const candidates=[...document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
@@ -3107,6 +3108,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           if(phase==="act"&&(!trackedEntry||jobs.get(job.id)!==trackedEntry||
              trackedEntry.lease!==job.lease||trackedEntry.finishUsed||trackedEntry.force_closing||
              finishSealed.has(job.id)))return {reason:"execution_closed_before_click"};
+          if((phase==="identity"||phase==="open_native")&&globalThis.YangmaoIdentityProof&&globalThis.YangmaoIdentityProof.inPage){
+            try{
+              const [pr]=await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},func:globalThis.YangmaoIdentityProof.inPage,args:[expected.account,expected.startURL]});
+              if(pr&&pr.result&&typeof pr.result==="object")expected.identity_proof=pr.result;
+            }catch(e){}
+          }
           const injected=await runInjection(
             chrome.scripting.executeScript({target,func:inspect,args:[phase,input]}),phase);
           [entry]=injected;
@@ -3338,7 +3345,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         possibleDraftEdit=true;
         typing=await typeComposerBody(tab.id,expected.body,{stopCheck:checked,
           documentId:fill.documentId,identity:{origin:expected.origin,composePath:expected.composePath,
-            account:expected.account,nonce:expected.nonce,identity_src:expected.identity_src}});
+            account:expected.account,nonce:expected.nonce,identity_src:expected.identity_src,identity_proof:expected.identity_proof}});
       }catch(error){
         return finish("not_submitted",{reason:"input_debugger_unavailable",stage:"text",
           detail:String(error?.message||error).slice(0,180)});

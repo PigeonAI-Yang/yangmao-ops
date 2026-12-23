@@ -18,7 +18,7 @@
   // Serialized by chrome.scripting. No caller-supplied selectors or expressions.
   // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
   // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
-  function page(action,url,identitySrc){
+  function page(action,url,identitySrc,identityProof){
     if(location.href!==url)throw Error("page_changed");
     const buttons=root=>[...root.querySelectorAll("button,[role=button]")];
     const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
@@ -26,8 +26,9 @@
     if(["create","publish","confirm"].includes(action)){
       let proof;
       try{
-        const fn=(0,eval)("("+(identitySrc||"")+")");
-        proof=fn("@ymtuanlive",url)||{verdict:"unconfirmed"};
+        if(identityProof&&typeof identityProof==="object"&&typeof identityProof.verdict==="string")proof=identityProof;
+        else{const fn=(0,eval)("("+(identitySrc||"")+")");
+        proof=fn("@ymtuanlive",url)||{verdict:"unconfirmed"};}
       }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
       if(proof.verdict==="wrong")throw Error("wrong_account");
       // Compact navigation hides the handle but retains the signed-in profile link.
@@ -143,8 +144,17 @@
       owned.delete(id);
       stops.delete(id);
     }
+    async function ensureActive(id){
+      let t=await inspect(id);
+      for(let k=0;k<3&&!t.pendingUrl&&t.url===owned.get(id)&&!t.active;k++){
+        try{await chrome.tabs.update(id,{active:true});}catch(e){}
+        await sleep(180);
+        t=await inspect(id);
+      }
+      return t;
+    }
     async function invoke(id,func,...args){
-      const t=await inspect(id);
+      const t=await ensureActive(id);
       if(t.pendingUrl||t.url!==owned.get(id)||!t.active)throw Error("tab_changed");
       const [res]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func,args});
       if(res?.result===null&&quote)return null;
@@ -152,7 +162,14 @@
       return res.result;
     }
     const exec=(id,cmd,arg=null)=>invoke(id,xEngine,cmd,arg);
-    const act=action=>invoke(main,page,action,owned.get(main),globalThis.YangmaoIdentityProof?.source||"");
+    const act=async action=>{
+      let proof=null;
+      try{
+        const [r]=await chrome.scripting.executeScript({target:{tabId:main,frameIds:[0]},world:"MAIN",func:globalThis.YangmaoIdentityProof.inPage,args:["@ymtuanlive",owned.get(main)]});
+        if(r&&r.result&&typeof r.result==="object")proof=r.result;
+      }catch(e){}
+      return invoke(main,page,action,owned.get(main),globalThis.YangmaoIdentityProof?.source||"",proof);
+    };
     async function ready(id){
       const t=await inspect(id);
       return t.url===owned.get(id)&&!t.pendingUrl&&t.status==="complete";
@@ -325,7 +342,7 @@
       outcome.verify={...outcome.client,cover_ok:!cover||probe.state.hasCover,observed_imgs:probe.state.imgs,
         expected_inline:images.length,cover_evidence:cover?"server_probe_readback":"no_cover",server_probe_tries:probe.tries.length};
       await check();
-      if(!(await inspect(main)).active)throw Error("editor_no_longer_active");
+      if(!(await ensureActive(main)).active)throw Error("editor_no_longer_active");
       await verifyEditor();
       if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
       outcome.stage="publish";
