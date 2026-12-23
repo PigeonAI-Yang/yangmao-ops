@@ -97,6 +97,11 @@ fn write_operation() -> String {
     WRITE_OPERATION.with(|slot| slot.borrow().clone())
 }
 
+#[cfg(test)]
+pub(crate) fn test_write_operation() -> String {
+    write_operation()
+}
+
 /// 写池排队超时时向上抛出的过载形状。API 边界把它映射为 503；
 /// 与 SQLite 的 `sqlite-busy` 500 不同，后者仍由原幂等重放逻辑处理。
 #[derive(Debug)]

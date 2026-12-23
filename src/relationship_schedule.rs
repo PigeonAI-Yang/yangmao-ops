@@ -447,6 +447,56 @@ fn run(c: &Connection, reader: &Path, s: &Slot, now: DateTime<Utc>, include_lega
     Ok(())
 }
 
+fn needs_run(c:&Connection,s:&Slot)->Result<bool>{
+    let day=s.day.to_string();
+    let due=s.due.to_rfc3339();
+    let snap=c.query_row("SELECT rev FROM snapshots WHERE day=?1",[&day],|r|r.get::<_,i64>(0)).optional()?;
+    let key=if s.kind=="follow_candidate"{snap.unwrap_or(0)}else{0};
+    let old:Option<String>=c.query_row(
+        "SELECT state FROM relationship_rounds WHERE kind=?1 AND due=?2 AND snapshot_rev=?3",
+        params![s.kind,due,key],|r|r.get(0)).optional()?;
+    Ok(old.is_none_or(|state|matches!(state.as_str(),"awaiting_material"|"account_held")))
+}
+
+pub(crate) struct PreparedFollowCapture {
+    evidence:Value, version:i64, automatic:bool, browser_batch:Option<(i64,Value)>,
+}
+
+// 外部增长原件解码、策略快照与候选筛选在读池完成；调用方随后才开短写事务。
+pub(crate) fn prepare_follow_capture(
+    c:&Connection,reader:&Path,day:NaiveDate,due:DateTime<FixedOffset>,now:DateTime<Utc>,
+    growth_update:Option<crate::relationship_parity::DispatchCapture>,
+)->Result<Option<PreparedFollowCapture>>{
+    let date=day.to_string();
+    let plan=due.to_rfc3339();
+    let prior:Option<(i64,Value)>=c.query_row(
+        "SELECT snapshot_rev,body FROM relationship_rounds
+         WHERE day=?1 AND kind='follow_candidate' AND due=?2 AND json_type(body,'$.growth_evidence')='object'
+         ORDER BY snapshot_rev DESC LIMIT 1",params![date,plan],
+        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))
+        .optional()?.map(|(rev,body)|Ok::<_,anyhow::Error>((rev,serde_json::from_str(&body)?))).transpose()?;
+    if growth_update.is_none()&&prior.is_some(){return Ok(None);}
+    let dir=reader.join(".scratch");
+    let input=growth_update.unwrap_or_else(||crate::relationship_parity::load_dispatch_capture(&dir));
+    let browser_batch:Option<(i64,Value)>=c.query_row("SELECT CAST(json_extract(body,'$.policy_version') AS INTEGER),body
+        FROM growth_browser_batches WHERE day=?1 AND finished_at IS NOT NULL
+        AND json_extract(body,'$.sha256')=?2 AND json_extract(body,'$.status')='captured'
+        AND json_extract(body,'$.source')='workbench_chrome' AND json_extract(body,'$.follow_mode')='automatic_uid_policy'
+        ORDER BY finished_at DESC LIMIT 1",params![date,input.sha.as_deref().unwrap_or_default()],
+        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?
+        .map(|(version,body)|Ok::<_,anyhow::Error>((version,serde_json::from_str(&body)?))).transpose()?;
+    let (version,policy)=if let Some((version,_))=&browser_batch{
+        (*version,crate::growth_policy::at_version(c,*version)?)
+    }else if let Some((_,note))=&prior{
+        let version=note["strategy_version"].as_i64().context("原增长班缺策略版本")?;
+        (version,crate::growth_policy::at_version(c,version)?)
+    }else{
+        let (version,policy,_)=crate::growth_policy::active(c)?;(version,policy)
+    };
+    let evidence=crate::relationship_parity::dispatch_capture(&dir,&input,day,now,&policy);
+    Ok(Some(PreparedFollowCapture{evidence,version,automatic:browser_batch.is_some(),browser_batch}))
+}
+
 pub(crate) fn run_managed(
     c: &Connection,
     reader: &Path,
@@ -454,7 +504,7 @@ pub(crate) fn run_managed(
     kind: &'static str,
     due: DateTime<FixedOffset>,
     now: DateTime<Utc>,
-    growth_update: Option<crate::relationship_parity::DispatchCapture>,
+    prepared: Option<PreparedFollowCapture>,
     include_legacy: bool,
 ) -> Result<Value> {
     let revision: i64 = c.query_row(
@@ -476,40 +526,15 @@ pub(crate) fn run_managed(
             .optional()?
             .map(|(rev, body)| Ok::<_, anyhow::Error>((rev, serde_json::from_str(&body)?)))
             .transpose()?;
-        if growth_update.is_none() {
-            if let Some((_, note)) = &prior {
-                let mut note = note.clone();
-                note["prior_slot"] = true.into();
+        let Some(PreparedFollowCapture{evidence,version,automatic,browser_batch})=prepared else {
+            if let Some((_,note))=&prior {
+                let mut note=note.clone();
+                note["prior_slot"]=true.into();
                 return Ok(note);
             }
-        }
-        let dir = reader.join(".scratch");
-        let input = growth_update
-            .unwrap_or_else(|| crate::relationship_parity::load_dispatch_capture(&dir));
-        // Only the committed browser receipt can set the policy version used for its capture.
-        let browser_batch: Option<(i64,Value)>=c.query_row("SELECT CAST(json_extract(body,'$.policy_version') AS INTEGER),body
-            FROM growth_browser_batches WHERE day=?1 AND finished_at IS NOT NULL
-            AND json_extract(body,'$.sha256')=?2 AND json_extract(body,'$.status')='captured'
-            AND json_extract(body,'$.source')='workbench_chrome'
-            AND json_extract(body,'$.follow_mode')='automatic_uid_policy'
-            ORDER BY finished_at DESC LIMIT 1",
-            params![date,input.sha.as_deref().unwrap_or_default()],
-            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?
-            .map(|(version,body)| Ok::<_,anyhow::Error>((version,serde_json::from_str(&body)?))).transpose()?;
-        let (version, policy) = if let Some((version,_)) = &browser_batch {
-            (*version, crate::growth_policy::at_version(c, *version)?)
-        } else if let Some((_, note)) = &prior {
-            let version = note["strategy_version"]
-                .as_i64()
-                .context("原增长班缺策略版本")?;
-            (version, crate::growth_policy::at_version(c, version)?)
-        } else {
-            let (version, policy, _) = crate::growth_policy::active(c)?;
-            (version, policy)
+            anyhow::bail!("缺增长捕获读池预计算结果");
         };
-        let evidence = crate::relationship_parity::dispatch_capture(&dir, &input, day, now, &policy);
         let growth_sha=evidence["sha256"].as_str().unwrap_or_default();
-        let automatic=browser_batch.is_some();
         let mut skipped = evidence["skipped"].as_array().cloned().unwrap_or_default();
         let mut screened = evidence["candidates"].as_array().cloned().unwrap_or_default();
         if automatic {
@@ -704,12 +729,18 @@ pub(crate) fn tick(db: &Path, reader: &Path, config: &Clock) -> Result<()> {
     if slots.is_empty() {
         return Ok(());
     }
-    let mut c = crate::connection(db)?;
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for s in slots {
+        let needed={
+            let reader=crate::connection_read(db)?;
+            needs_run(&reader,&s)?
+        };
+        if !needed{continue;}
+        let _slot_role=crate::pool::enter_http_write_role(format!("clock:relationship-schedule:{}",s.kind));
+        let mut c = crate::connection(db)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         run(&tx, reader, &s, now,false,false)?;
+        tx.commit()?;
     }
-    tx.commit()?;
     Ok(())
 }
 

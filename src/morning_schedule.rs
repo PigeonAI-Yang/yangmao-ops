@@ -336,6 +336,11 @@ mod tests {
         assert!(err.contains("不是受管浏览器"), "{err}");
     }
 }
+pub(crate) fn with_clock_role<T>(name:&str,f:impl FnOnce()->T)->T{
+    let _role=crate::pool::enter_http_write_role(format!("clock:{name}"));
+    f()
+}
+
 pub(crate) fn spawn(
     app: std::sync::Arc<crate::App>,
     db: PathBuf,
@@ -350,7 +355,6 @@ pub(crate) fn spawn(
     Ok(thread::Builder::new()
         .name("operations-clock".into())
         .spawn(move || {
-            crate::pool::enter_write_role();
             let _lifetime=clock_lifetime;
             let mut last_relationship = None;
             let mut w1_audit=None;
@@ -360,39 +364,39 @@ pub(crate) fn spawn(
                     let local=chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap());
                     let key=(local.date_naive(),local.time()>=chrono::NaiveTime::from_hms_opt(7,45,0).unwrap());
                     if w1_audit!=Some(key) {
-                        if let Err(e)={crate::morning_w1::record_missed(&app,w1_audit.is_none())} {
+                        if let Err(e)=with_clock_role("w1-audit",||crate::morning_w1::record_missed(&app,w1_audit.is_none())) {
                             eprintln!("W1 离线班次：{e:#}");
                         }
                         w1_audit=Some(key);
                     }
                     // 每个写 tick 单独过单写闸门：闸门只串行写事务本身，
                     // tick 之间无嵌套调用，blocking_acquire 不会自死锁。
-                    if let Err(err) = {crate::task_admin::tick(&app)} {
+                    if let Err(err) = with_clock_role("task-admin",||crate::task_admin::tick(&app)) {
                         eprintln!("工作台任务时钟：{err:#}");
                     }
-                    if let Err(err) = {crate::x_dispatch::tick(&app)} {
+                    if let Err(err) = with_clock_role("x-dispatch",||crate::x_dispatch::tick(&app)) {
                         eprintln!("X 本机排期时钟：{err:#}");
                     }
-                    if let Err(err) = {crate::extension_jobs::tick(&app)} {
+                    if let Err(err) = with_clock_role("extension-jobs",||crate::extension_jobs::tick(&app)) {
                         eprintln!("扩展短帖过窗结算：{err:#}");
                     }
-                    if let Err(err) = {crate::relationship::follow_queue::tick(&app)} {
+                    if let Err(err) = with_clock_role("follow-settle",||crate::relationship::follow_queue::tick(&app)) {
                         eprintln!("关注过窗结算：{err:#}");
                     }
-                    if let Err(err) = {crate::relationship::unfollow_queue::tick(&app)} {
+                    if let Err(err) = with_clock_role("unfollow-settle",||crate::relationship::unfollow_queue::tick(&app)) {
                         eprintln!("取关过窗结算：{err:#}");
                     }
-                    if let Err(err) = {crate::morning_w1::tick(&app)} {
+                    if let Err(err) = with_clock_role("morning-w1",||crate::morning_w1::tick(&app)) {
                         eprintln!("W1 官网来源：{err:#}");
                     }
-                    if let Err(err) = {crate::morning_round::native::tick(&app)} {
+                    if let Err(err) = with_clock_role("morning-round-native",||crate::morning_round::native::tick(&app)) {
                         eprintln!("论坛/W2 原班：{err:#}");
                     }
-                    if let Err(err)={x_list_inbox.tick(&app)}{ eprintln!("X 名单原件收件：{err:#}"); }
-                    if let Err(err)={crate::morning_round::x_shadow::tick(&app)}{ eprintln!("X 名单影子车道授单：{err:#}"); }
+                    if let Err(err)=with_clock_role("x-list-inbox",||x_list_inbox.tick(&app)){ eprintln!("X 名单原件收件：{err:#}"); }
+                    if let Err(err)=with_clock_role("x-shadow",||crate::morning_round::x_shadow::tick(&app)){ eprintln!("X 名单影子车道授单：{err:#}"); }
                 }
                 if morning {
-                    if let Err(err) = {tick(&app,&db)} {
+                    if let Err(err) = with_clock_role("morning-schedule",||tick(&app,&db)) {
                         eprintln!("晨班时钟：{err:#}");
                     }
                 }
@@ -401,13 +405,13 @@ pub(crate) fn spawn(
                         at.elapsed() >= Duration::from_secs(10)
                     }) {
                         last_relationship = Some(std::time::Instant::now());
-                        if let Err(err) = {crate::relationship_schedule::tick(&db, &app.reader, config)} {
+                        if let Err(err) = with_clock_role("relationship-schedule",||crate::relationship_schedule::tick(&db, &app.reader, config)) {
                             eprintln!("关系日历：{err:#}");
                         }
                     }
                 }
                 if videos {
-                    if let Err(err) = {crate::video_metrics::tick(&db)} {
+                    if let Err(err) = with_clock_role("video-metrics",||crate::video_metrics::tick(&db)) {
                         eprintln!("视频归集：{err:#}");
                     }
                 }
@@ -425,6 +429,25 @@ mod positive_tests {
     use crate::morning_round::x_lists::INTAKE_TASK;
     use axum::http::{header, HeaderMap, HeaderValue};
     use serde_json::json;
+
+    #[test]
+    fn clock_roles_are_scoped_and_restore_after_nested_tick_or_failure() {
+        let original=crate::pool::test_write_operation();
+        with_clock_role("task-admin:42",||{
+            assert_eq!(crate::pool::test_write_operation(),"clock:task-admin:42");
+            with_clock_role("task-admin:43",||{
+                assert_eq!(crate::pool::test_write_operation(),"clock:task-admin:43");
+            });
+            assert_eq!(crate::pool::test_write_operation(),"clock:task-admin:42");
+        });
+        assert_eq!(crate::pool::test_write_operation(),original);
+        let failed=std::panic::catch_unwind(||{
+            with_clock_role("exploding-tick",||panic!("simulated tick failure"));
+        });
+        assert!(failed.is_err());
+        assert_eq!(crate::pool::test_write_operation(),original,
+            "a failed tick must not leak its role into the next tick");
+    }
 
     fn business_day_for_test(now: &chrono::DateTime<Utc>) -> String {
         (*now - chrono::Duration::minutes(210)).with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive().to_string()
