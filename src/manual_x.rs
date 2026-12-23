@@ -42,11 +42,41 @@ fn err(e: rusqlite::Error) -> crate::ApiError {
     anyhow::Error::from(e).into()
 }
 
-fn claimed_publish_tasks(c: &Connection, day: &str, fact: &str, actor: &str) -> rusqlite::Result<Vec<i64>> {
+// 授权只认「交付包对应当前授权 rev」的发布单:signed_assignment 取包本就要求
+// p.rev=max(rev),旧 rev 发布单天然对不上当前版本,不再与新版单挤在同一份
+// 返回里误挡授权。但旧 rev 单一旦在平台侧留下证据——扩展队列已有提交意图,
+// 或人工台账已在其他 rev 排期/发出——仍计入返回,让唯一性检查继续硬挡。
+// 排期授权目前只有 x 短帖通道(见 AuthorizeSchedule 的 key.2 校验),故按
+// x/short 的交接关系核对。
+fn claimed_publish_tasks(c: &Connection, day: &str, fact: &str, actor: &str, rev: i64) -> rusqlite::Result<Vec<i64>> {
     let mut q = c.prepare("SELECT id FROM role_work WHERE day=?1 AND fact=?2 AND kind='publish'
-        AND assignee=?3 AND state='claimed' AND artifact IS NOT NULL")?;
-    let rows = q.query_map(params![day, fact, actor], |r| r.get(0))?;
-    rows.collect()
+        AND assignee=?3 AND state='claimed' AND artifact IS NOT NULL ORDER BY id")?;
+    let candidates = q
+        .query_map(params![day, fact, actor], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut tasks = Vec::new();
+    for task in candidates {
+        let current = crate::article_delivery::signed_assignment(c, day, task, actor, "x", "short")?
+            .is_some_and(|(_, _, _, revision)| revision == rev);
+        let blocking = !current && {
+            let intent: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM browser_extension_jobs WHERE task=?1 AND intent_at IS NOT NULL)",
+                [task],
+                |r| r.get(0),
+            )?;
+            let posted: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2 AND channel='x'
+                    AND rev<>?3 AND (planned_at IS NOT NULL OR post_id IS NOT NULL))",
+                params![day, fact, rev],
+                |r| r.get(0),
+            )?;
+            intent || posted
+        };
+        if current || blocking {
+            tasks.push(task);
+        }
+    }
+    Ok(tasks)
 }
 
 // A writeoff is evidence about this exact attempt. Keep its intent and receipt
@@ -630,7 +660,7 @@ pub async fn apply(
             }
             // 两种发布路径均需原发布单和访问准入，失败时回滚放行。
             let publish_tasks:Vec<i64>={
-                claimed_publish_tasks(&tx, &key.0, &key.1, actor.trim()).map_err(err)?
+                claimed_publish_tasks(&tx, &key.0, &key.1, actor.trim(), rev).map_err(err)?
             };
             let &[publish_task]=publish_tasks.as_slice() else{
                 return Err(conflict("找不到这位负责人已领取的唯一原发布单，未排期;请先按原接单关系领取发布单"));
@@ -915,35 +945,150 @@ mod tests {
     use super::claimed_publish_tasks;
     use rusqlite::Connection;
 
+    // signed_assignment 的发布单核对链:publish 单 request_key 形如
+    // writing:<handoff>:publish、artifact=<handoff>;短帖交付单 request_key 为
+    // writing:<handoff>:delivery,其 role_work_packages 行按 rev 交接并被签收。
+    // fixture 按这个真实形状造数,rev 过滤的回归才有意义。
+    fn chain_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE role_work(
+                id INTEGER PRIMARY KEY, day TEXT, fact TEXT, kind TEXT,
+                assignee TEXT, state TEXT, artifact TEXT, request_key TEXT, recipient TEXT
+            );
+            CREATE TABLE role_work_packages(
+                task_id INTEGER, seq INTEGER, day TEXT, fact TEXT, channel TEXT,
+                rev INTEGER, received_by TEXT, received_at TEXT
+            );
+            CREATE TABLE draft_versions(day TEXT, fact TEXT, channel TEXT, rev INTEGER);
+            CREATE TABLE browser_extension_jobs(task INTEGER, intent_at TEXT);
+            CREATE TABLE manual_x_handoffs(
+                day TEXT, fact TEXT, channel TEXT, rev INTEGER,
+                planned_at TEXT, post_id TEXT
+            );",
+        )
+        .unwrap();
+        c
+    }
+
+    // 造一条完整交接链:handoff 标识的 short 交付单 + 已签收 rev 包。
+    fn deliver_chain(c: &Connection, day: &str, fact: &str, handoff: &str, delivery_id: i64, rev: i64) {
+        c.execute(
+            "INSERT INTO role_work VALUES (?1,?2,?3,'short','采集','received',NULL,?4,'CEO')",
+            rusqlite::params![
+                delivery_id,
+                day,
+                fact,
+                format!("writing:{handoff}:delivery")
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO role_work_packages VALUES (?1,1,?2,?3,'x',?4,'CEO','2026-12-23T01:00:00Z')",
+            rusqlite::params![delivery_id, day, fact, rev],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_versions VALUES (?1,?2,'x',?3)",
+            rusqlite::params![day, fact, rev],
+        )
+        .unwrap();
+    }
+
+    fn publish_task(c: &Connection, day: &str, fact: &str, handoff: &str, id: i64) {
+        c.execute(
+            "INSERT INTO role_work VALUES (?1,?2,?3,'publish','CEO','claimed',?4,?5,'采集')",
+            rusqlite::params![
+                id,
+                day,
+                fact,
+                handoff,
+                format!("writing:{handoff}:publish")
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn authorize_ignores_claimed_manual_publish_duplicates_without_artifact() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE role_work(
-            id INTEGER PRIMARY KEY, day TEXT, fact TEXT, kind TEXT,
-            assignee TEXT, state TEXT, artifact TEXT
-        );
-        INSERT INTO role_work VALUES
-            (7972,'2026-12-19','D-20261219-0002','publish','CEO','claimed',NULL),
-            (7934,'2026-12-19','D-20261219-0002','publish','CEO','claimed','WH-20261219-0002');")
-            .unwrap();
+        let c = chain_db();
+        let (day, fact) = ("2026-12-19", "D-20261219-0002");
+        deliver_chain(&c, day, fact, "WH-20261219-0002", 7900, 3);
+        publish_task(&c, day, fact, "WH-20261219-0002", 7934);
+        // artifact 为空的重复领取单不算正式链发布单,不计入唯一性核对。
+        c.execute(
+            "INSERT INTO role_work VALUES (7972,?1,?2,'publish','CEO','claimed',NULL,NULL,'采集')",
+            rusqlite::params![day, fact],
+        )
+        .unwrap();
         assert_eq!(
-            claimed_publish_tasks(&c, "2026-12-19", "D-20261219-0002", "CEO").unwrap(),
+            claimed_publish_tasks(&c, day, fact, "CEO", 3).unwrap(),
             vec![7934]
         );
     }
 
     #[test]
     fn authorize_still_requires_a_claimed_publish_with_artifact() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE role_work(
-            id INTEGER PRIMARY KEY, day TEXT, fact TEXT, kind TEXT,
-            assignee TEXT, state TEXT, artifact TEXT
-        );
-        INSERT INTO role_work VALUES
-            (7972,'2026-12-19','D-20261219-0002','publish','CEO','claimed',NULL);")
-            .unwrap();
-        assert!(claimed_publish_tasks(&c, "2026-12-19", "D-20261219-0002", "CEO")
+        let c = chain_db();
+        let (day, fact) = ("2026-12-19", "D-20261219-0002");
+        deliver_chain(&c, day, fact, "WH-20261219-0002", 7900, 3);
+        c.execute(
+            "INSERT INTO role_work VALUES (7972,?1,?2,'publish','CEO','claimed',NULL,NULL,'采集')",
+            rusqlite::params![day, fact],
+        )
+        .unwrap();
+        assert!(claimed_publish_tasks(&c, day, fact, "CEO", 3)
             .unwrap()
             .is_empty());
+    }
+
+    // D-20261223-0030 rev5 重排被误挡的回归:rev4 与 rev5 两条交接链各有
+    // claimed 发布单,对 rev5 授权时只有 rev5 的发布单对得上当前交付包,
+    // rev4 单不得再挤进返回把唯一性检查撞成 409。
+    #[test]
+    fn authorize_returns_only_the_publish_task_of_the_authorized_revision() {
+        let c = chain_db();
+        let (day, fact) = ("2026-12-23", "D-20261223-0030");
+        deliver_chain(&c, day, fact, "WH-20261223-0030-r4", 9500, 4);
+        deliver_chain(&c, day, fact, "WH-20261223-0030-r5", 9600, 5);
+        publish_task(&c, day, fact, "WH-20261223-0030-r4", 9576);
+        publish_task(&c, day, fact, "WH-20261223-0030-r5", 9654);
+        assert_eq!(
+            claimed_publish_tasks(&c, day, fact, "CEO", 5).unwrap(),
+            vec![9654]
+        );
+    }
+
+    // 旧 rev 单一旦在平台侧留下证据——扩展队列已有提交意图,或人工台账
+    // 已在其他 rev 排期/发出——仍计入返回,唯一性检查继续硬挡授权。
+    #[test]
+    fn authorize_still_blocks_when_the_old_revision_has_platform_evidence() {
+        let (day, fact) = ("2026-12-23", "D-20261223-0030");
+        for (label, evidence) in [
+            (
+                "intent_at",
+                "INSERT INTO browser_extension_jobs VALUES (9576,'2026-12-23T02:00:00Z')",
+            ),
+            (
+                "handoff post_id",
+                "INSERT INTO manual_x_handoffs VALUES ('2026-12-23','D-20261223-0030','x',4,NULL,'post-1')",
+            ),
+            (
+                "handoff planned_at",
+                "INSERT INTO manual_x_handoffs VALUES ('2026-12-23','D-20261223-0030','x',4,'2026-12-23T03:00:00Z',NULL)",
+            ),
+        ] {
+            let c = chain_db();
+            deliver_chain(&c, day, fact, "WH-20261223-0030-r4", 9500, 4);
+            deliver_chain(&c, day, fact, "WH-20261223-0030-r5", 9600, 5);
+            publish_task(&c, day, fact, "WH-20261223-0030-r4", 9576);
+            publish_task(&c, day, fact, "WH-20261223-0030-r5", 9654);
+            c.execute(evidence, []).unwrap();
+            assert_eq!(
+                claimed_publish_tasks(&c, day, fact, "CEO", 5).unwrap(),
+                vec![9576, 9654],
+                "{label} 证据下旧 rev 单仍须挡住授权"
+            );
+        }
     }
 }
