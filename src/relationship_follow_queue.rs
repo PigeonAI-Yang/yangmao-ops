@@ -91,6 +91,22 @@ pub(super) fn schema(c:&Connection)->anyhow::Result<()> {
        CREATE INDEX IF NOT EXISTS relationship_follow_rank_home ON relationship_follow_rank(home_run,home_batch,task);
        CREATE TABLE IF NOT EXISTS relationship_follow_network(
        task INTEGER PRIMARY KEY,body TEXT NOT NULL,FOREIGN KEY(task) REFERENCES relationship_follow_queue(task));")?;
+    // 增长派单热查询按 day+state 判断关注队列是否空闲；迁移与统计刷新同一事务，
+    // 已有索引的后续启动不重复写 sqlite_stat1。
+    let missing: bool = c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+             AND name='relationship_follow_day_state')",
+        [], |r| r.get(0),
+    )?;
+    if missing {
+        let tx = c.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS relationship_follow_day_state
+                 ON relationship_follow_queue(day,state,task);
+             ANALYZE relationship_follow_queue;",
+        )?;
+        tx.commit()?;
+    }
     pacing::schema(c)?;
     readback::schema(c)?;
     trace::schema(c)
