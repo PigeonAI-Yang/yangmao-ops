@@ -439,25 +439,96 @@ fn reader_cleanup_status(c: &Connection, request: &Value) -> ApiResult<Value> {
     Ok(json!({"terminal":terminal}))
 }
 
+fn needs_settle(c:&Connection,at:&str)->ApiResult<bool>{
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs
+          WHERE receipt IS NULL AND (
+            ((state IN ('claimed','reading') OR (state='queued' AND json_type(packet,'$.daily_reconcile')='object'))
+              AND julianday(deadline)<=julianday(?1))
+            OR (state='claimed' AND claimed_at IS NOT NULL AND julianday(claimed_at)<=julianday(?1,'-15 minutes'))))",
+        [at],|r|r.get(0),
+    ).map_err(Into::into)
+}
+
+fn settle_if_due(app:&App,action:&str,at:&str)->ApiResult<()>{
+    let needed={
+        let c=crate::connection_read(&app.db)?;
+        needs_settle(&c,at)?
+    };
+    if !needed{return Ok(());}
+    let _settle_role=crate::pool::enter_http_write_role(
+        format!("POST /api/x-post-metrics/{action}#settle"));
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+    let meter=crate::tx_meter::TxMeter::enter("x_post_metrics.settle");
+    settle_expired(&tx,at)?;
+    tx.commit().map_err(anyhow::Error::from)?;
+    meter.committed();
+    Ok(())
+}
+
+fn scan_value(c:&Connection)->ApiResult<Value>{
+    let posts=eligible_posts(c)?;
+    let mut rows=Vec::new();
+    for post in &posts {
+        let job_id=post["job"].as_i64().unwrap_or(0);
+        let mut stmt=c.prepare("SELECT id, state, target_at, deadline, receipt FROM x_post_metrics_jobs
+            WHERE post_job=?1 ORDER BY id DESC LIMIT 6").map_err(anyhow::Error::from)?;
+        let runs:Vec<Value>=stmt.query_map([job_id],|r|Ok(json!({
+            "id":r.get::<_,i64>(0)?,"state":r.get::<_,String>(1)?,
+            "target_at":r.get::<_,String>(2)?,"deadline":r.get::<_,String>(3)?,
+            "receipt":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
+        }))).map_err(anyhow::Error::from)?.filter_map(|x|x.ok()).collect();
+        rows.push(json!({"post":post,"runs":runs}));
+    }
+    Ok(json!({"posts":rows,"channel_enabled":crate::task_admin::dispatch_enabled(c,"x-post-metrics").unwrap_or(false)}))
+}
+
+fn visibility_value(c:&Connection,at:&str)->ApiResult<Value>{
+    let active:Option<Value>=c.query_row(
+        "SELECT id, state, deadline FROM x_post_metrics_jobs WHERE state IN ('claimed','reading')
+         AND julianday(deadline)>julianday(?1) LIMIT 1",[at],
+        |r|Ok(json!({"id":r.get::<_,i64>(0)?,"state":r.get::<_,String>(1)?,"deadline":r.get::<_,String>(2)?}))
+    ).optional().map_err(anyhow::Error::from)?;
+    let next_due:Option<String>=c.query_row(
+        "SELECT target_at FROM x_post_metrics_jobs WHERE state='queued' AND julianday(deadline)>julianday(?1)
+         ORDER BY target_at LIMIT 1",[at],|r|r.get(0)
+    ).optional().map_err(anyhow::Error::from)?.flatten();
+    Ok(json!({"channel_enabled":crate::task_admin::dispatch_enabled(c,"x-post-metrics").unwrap_or(false),
+        "active":active,"next_due_at":next_due}))
+}
+
 pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     // 与短帖/名单同构:授单/维护只在工作台页面,领取/交回/可见性允许已配对扩展。
     const EXTENSION_ACTIONS: [&str; 4] = ["next", "claim", "visibility", "finish"];
     let action_field = v["action"].as_str().unwrap_or("");
     if action_field=="reader_cleanup_status" {
         crate::extension_jobs::require_paired(&app,&h)?;
-        return Ok(Json(reader_cleanup_status(&*(crate::connection(&app.db)?),&v)?));
+        return Ok(Json(reader_cleanup_status(&*(crate::connection_read(&app.db)?),&v)?));
     }
     if EXTENSION_ACTIONS.contains(&action_field) {
         crate::extension_jobs::host_or_paired(&app, &h)?;
     } else {
         crate::same_host(&app, &h)?;
     }
-    let mut c = crate::connection(&app.db)?;
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| anyhow::Error::from(e))?;
+    let _action_role=crate::pool::enter_http_write_role(
+        format!("POST /api/x-post-metrics/{action_field}"));
     let now = chrono::Utc::now();
     let at = now.to_rfc3339();
+    if action_field=="scan" {
+        settle_if_due(&app,action_field,&at)?;
+        let c=crate::connection_read(&app.db)?;
+        return Ok(Json(scan_value(&c)?));
+    }
+    if action_field=="visibility" {
+        settle_if_due(&app,action_field,&at)?;
+        let c=crate::connection_read(&app.db)?;
+        return Ok(Json(visibility_value(&c,&at)?));
+    }
+    let mut c = crate::connection(&app.db)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| anyhow::Error::from(e))?;
     settle_expired(&tx, &at)?;
-    let action = v["action"].as_str().unwrap_or("");
+    let action = action_field;
     let response = match action {
         "resume_daily_after_worker_failure" => {
             if !crate::task_admin::dispatch_enabled(&tx,"x-post-metrics")? {return Err(no("X 指标回采车道未开启"))}
@@ -466,27 +537,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             };
             json!({"readonly":true,"resumed":resume_daily_after_worker_failure(&tx,now,mention)?})
         },
-        "scan" => {
-            // 工作台可见的候选盘点:每篇已确认自有帖及其回采状态。
-            let posts = eligible_posts(&tx)?;
-            let mut rows = Vec::new();
-            for post in &posts {
-                let job_id = post["job"].as_i64().unwrap_or(0);
-                let mut stmt = tx.prepare(
-                    "SELECT id, state, target_at, deadline, receipt FROM x_post_metrics_jobs
-                     WHERE post_job=?1 ORDER BY id DESC LIMIT 6",
-                ).map_err(|e| anyhow::Error::from(e))?;
-                let runs: Vec<Value> = stmt.query_map([job_id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?, "state": r.get::<_, String>(1)?,
-                        "target_at": r.get::<_, String>(2)?, "deadline": r.get::<_, String>(3)?,
-                        "receipt": r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-                    }))
-                }).map_err(|e| anyhow::Error::from(e))?.filter_map(|x| x.ok()).collect();
-                rows.push(json!({"post": post, "runs": runs}));
-            }
-            json!({"posts": rows, "channel_enabled": crate::task_admin::dispatch_enabled(&tx, "x-post-metrics").unwrap_or(false)})
-        },
+        "scan" => unreachable!("scan uses read pool"),
         "grant" => {
             // 授单:对已确认自有帖排一次只读回采。目标时间必须在未来,
             // 同一帖同一目标时刻幂等(唯一键),重复授单返回已有单不重复排。
@@ -621,20 +672,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             return Ok(Json(json!({"job": {"id": id, "lease": lease, "claimed_at":at,"post_job":post_job,"packet": packet_json,
                 "target_at": target_at, "deadline": deadline}})));
         },
-        "visibility" => {
-            // 可见性:本通道的下一单/在办状态,供扩展决定是否值得开工。
-            // 访问停点不阻塞纯本地查询,只如实上报。
-            let active: Option<Value> = tx.query_row(
-                "SELECT id, state, deadline FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1) LIMIT 1",
-                [at.as_str()], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "state": r.get::<_, String>(1)?, "deadline": r.get::<_, String>(2)?})),
-            ).optional().map_err(|e| anyhow::Error::from(e))?;
-            let next_due: Option<String> = tx.query_row(
-                "SELECT target_at FROM x_post_metrics_jobs WHERE state='queued' AND julianday(deadline)>julianday(?1) ORDER BY target_at LIMIT 1",
-                [at.as_str()], |r| r.get(0),
-            ).optional().map_err(|e| anyhow::Error::from(e))?.flatten();
-            json!({"channel_enabled": crate::task_admin::dispatch_enabled(&tx, "x-post-metrics").unwrap_or(false),
-                "active": active, "next_due_at": next_due})
-        },
+        "visibility" => unreachable!("visibility uses read pool"),
         "finish" => {
             let id = v["id"].as_i64().ok_or_else(|| no("缺编号"))?;
             let lease = v["lease"].as_str().unwrap_or("");
