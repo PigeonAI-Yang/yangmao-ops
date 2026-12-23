@@ -106,7 +106,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "shortcompose-20261223T0118Z-r126";
+const BUILD_ID = "articlefocus-20261223T0139Z-r127";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -551,6 +551,17 @@ async function inspect(phase, expected) {
       return url.pathname.replace(/_(?:normal|bigger|mini|400x400)(?=\.[a-z]+$)/i,"");
     }catch{return null;}
   };
+  // status_id snowflake 毫秒位推导 posted_at（12-20 testid 灭绝重建，
+  // 与 x-lists.js 同法实证）：X 改版把 time 元素从 canonical 链接及
+  // article 内拆光（article_times=0），snowflake 是唯一稳定时间证据。
+  // ms=(id>>22)+1288834974657；非法/越界返回 null，调用方降级不终态。
+  const snowflakeMs=sid=>{
+    if(!/^\d{15,20}$/.test(String(sid||"")))return null;
+    try{
+      const ms=Number((BigInt(sid)>>22n)+1288834974657n);
+      return Number.isFinite(ms)&&ms>=1288834974657&&ms<=Date.now()+172800000?ms:null;
+    }catch{return null;}
+  };
   if(phase==="identity"||phase==="open_native"){
     if(location.href!==expected.startURL||dialogs().length)return {reason:"unexpected_home_or_modal"};
     // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：源码经
@@ -558,7 +569,6 @@ async function inspect(phase, expected) {
     // 证据项并联：nav 资料锚/账号行 href/账号行 @handle 文本/legacy
     // testid 组；≥2 命中 confirmed，单命中 uncertain，矛盾判 wrong。
     const proof=(()=>{try{
-      if(expected.identity_proof&&typeof expected.identity_proof==="object"&&typeof expected.identity_proof.verdict==="string")return expected.identity_proof;
       const fn=(0,eval)("("+(expected.identity_src||"")+")");
       return fn(expected.account,expected.startURL)||{verdict:"unconfirmed"};
     }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
@@ -580,10 +590,20 @@ async function inspect(phase, expected) {
         display_name:Boolean(displayName)},
       identity_proof:proof};
     if(phase==="identity")return {proofReady:true,identity_proof:proof};
-    const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],a[href]')
-      .filter(node=>(node instanceof HTMLAnchorElement?node.href===expected.origin+expected.composePath:
-        node instanceof HTMLButtonElement&&node.dataset.testid==="SideNav_NewTweet_Button"&&!node.disabled)&&
-        node.getAttribute("aria-disabled")!=="true"&&!node.closest('[role="dialog"]'));
+    // testid-free 重建（12-20 灭绝）：compose 入口=a[href] 全量按
+    // composePath 精确匹配（job46 实证 /compose/articles|/compose/post
+    // 纯 a[href]）；按钮形态只认导航地标内 aria-label 中英双形态，
+    // exactly-1 门不变，时间线内联 Post 按钮够不到。
+    const candidates=all(document,'[data-testid="SideNav_NewTweet_Button"],a[href],nav button,nav [role="button"],[role="navigation"] button,[role="navigation"] [role="button"]')
+      .filter(node=>{
+        if(node instanceof HTMLAnchorElement)
+          return node.href===expected.origin+expected.composePath&&
+            node.getAttribute("aria-disabled")!=="true"&&!node.closest('[role="dialog"]');
+        if(node.disabled||node.getAttribute("aria-disabled")==="true"||node.closest('[role="dialog"]'))return false;
+        const label=(node.getAttribute("aria-label")||"").trim();
+        return node.dataset.testid==="SideNav_NewTweet_Button"||
+          /^(?:post|发帖|發帖|compose|写帖子|寫帖子)$/i.test(label);
+      });
     if(candidates.length!==1)return {reason:"native_compose_unconfirmed"};
     globalThis.__ymOwnComposer={nonce:expected.nonce,account:expected.account,displayName,
       portrait:proof.portrait||null};
@@ -591,7 +611,10 @@ async function inspect(phase, expected) {
     return {opened:true};
   }
   if(phase==="hint"){
-    const controls=all(document,'[data-testid="toast"] a[href]');
+    // toast testid 灭绝重建（12-20）：legacy toast 并联 + 通用实况区
+    // （role=alert/status、aria-live 容器）内的链接。permalink 过滤与
+    // exactly-1 闸不变——实况区里混入的其他链接不改变判定。
+    const controls=all(document,'[data-testid="toast"] a[href],[role="alert"] a[href],[role="status"] a[href],[aria-live] a[href]');
     const urls=[...new Set([location.href,...controls.map(a=>a.href)]
       .filter(u=>u.startsWith(profileURL+"/status/")&&/^[1-9]\d{14,19}$/.test(u.slice(profileURL.length+8))))];
     return {permalink:urls.length===1?urls[0]:null};
@@ -599,12 +622,17 @@ async function inspect(phase, expected) {
   // 发后删除流程(两段式核验的失败去向):同一永久链接页面上分四步走,
   // 每步只做一件事、结果可独立复核——打开 caret 菜单、选中删除项、确认
   // 弹窗、核验帖子已消失。任何一步找不到唯一控件就如实失败,不猜不盲点。
-  // 菜单项与确认按钮按 data-testid 和角色定位,文案只作交叉印证(账号是
-  // 中文界面,但绝不依赖单一语言文案)。
+  // 菜单项与确认按钮按 data-testid（并联辅助）+ 角色 + 中英文案定位,
+  // 文案只作交叉印证(账号是中文界面,但绝不依赖单一语言文案)。
+  // 12-20 testid 灭绝重建：article 即推文卡（引用是 div[role=link] 不是
+  // 嵌套 article）；主栏=main/[role=main] exactly-1；caret/菜单/确认钮
+  // 全部 exactly-1 闸,多候选零候选一律判存疑停下,绝不盲点。
   if(/^delete_(open|pick|confirm|verify)$/.test(phase)){
     if(location.href!==expected.permalink)return {reason:"public_target_changed"};
-    const tweetRoot='article[data-testid="tweet"]';
-    const columns=[...document.querySelectorAll('[data-testid="primaryColumn"]')];
+    const tweetRoot='article[data-testid="tweet"],article';
+    const legacyColumns=[...document.querySelectorAll('[data-testid="primaryColumn"]')].filter(node=>visible(node));
+    const columns=legacyColumns.length?legacyColumns:
+      [...document.querySelectorAll('main,[role="main"]')].filter(node=>visible(node));
     if(columns.length!==1)return {reason:"delete_layout_unconfirmed"};
     const rows=[...columns[0].querySelectorAll(tweetRoot)];
     // 目标帖本体:永久链接的数值状态 ID 对应的那一行。删除核验时它
@@ -612,7 +640,9 @@ async function inspect(phase, expected) {
     const targetRow=rows.find(row=>{
       const clock=row.querySelector('time[datetime]');
       const link=clock?.closest('a[href]')?.href;
-      return link===expected.permalink;
+      if(link===expected.permalink)return true;
+      // time 锚缺席时退到行内 canonical 锚直配（permalink 全链比对）。
+      return [...row.querySelectorAll('a[href]')].some(a=>a.href===expected.permalink);
     });
     if(phase==="delete_verify"){
       if(!targetRow)return {deleted:true};
@@ -622,22 +652,37 @@ async function inspect(phase, expected) {
     }
     if(!targetRow)return {reason:"delete_target_missing"};
     if(phase==="delete_open"){
-      const carets=[...targetRow.querySelectorAll('[data-testid="caret"]')].filter(node=>visible(node));
+      // caret=testid 并联 + 行内「更多」类按钮（aria-label/文本中英）。
+      // 「Show more/显示更多」是正文展开钮不是菜单钮,显式排除——误点它
+      // 只展开文本,但会让菜单步如实落空,故宁可排除也不冒名。
+      const caretLabel=/more|更多|操作|管理|选项|caret|ellipsis|options?/i;
+      const caretBlock=/show more|显示更多|查看更多|more replies|更多回复|展开|view more/i;
+      const carets=[...targetRow.querySelectorAll('[data-testid="caret"],button,[role="button"]')]
+        .filter(node=>visible(node)&&(node.getAttribute("data-testid")==="caret"||(()=>{
+          const label=((node.getAttribute("aria-label")||"").trim()||(node.innerText||node.textContent||"").trim());
+          return caretLabel.test(label)&&!caretBlock.test(label);
+        })()));
       if(carets.length!==1)return {reason:"delete_caret_unconfirmed",caret_count:carets.length};
       carets[0].click();
       return {delete_open_clicked:true};
     }
     if(phase==="delete_pick"){
-      const items=[...document.querySelectorAll('[role="menu"] [role="menuitem"],[data-testid="Dropdown"] [role="menuitem"]')]
+      const items=[...document.querySelectorAll('[role="menu"] [role^="menuitem"],[role="menu"] [role="button"],[role="menu"] button,[data-testid="Dropdown"] [role^="menuitem"],[data-testid="Dropdown"] [role="button"],[data-testid="Dropdown"] button')]
         .filter(node=>visible(node));
-      const delLabel=/^(删除|刪除|Delete)$/;
+      const delLabel=/^(?:删除|刪除|delete(?:\s+post)?|remove(?:\s+post)?|删除推文|刪除貼文)$/i;
       const hits=items.filter(node=>delLabel.test((node.innerText||"").trim())||delLabel.test(node.getAttribute("aria-label")||""));
       if(hits.length!==1)return {reason:"delete_menu_item_unconfirmed",menu_count:items.length,hit_count:hits.length};
       hits[0].click();
       return {delete_pick_clicked:true};
     }
     if(phase==="delete_confirm"){
-      const confirms=[...document.querySelectorAll('[data-testid="confirmationSheetConfirm"]')].filter(node=>visible(node));
+      // confirmationSheetConfirm testid 并联 + alertdialog/dialog 内删除系
+      // 按钮（aria-label/文本中英）。Cancel/取消 不匹配删除正则,exactly-1
+      // 闸不变——找不到唯一删除钮就判存疑,绝不盲点。
+      const delRe=/删除|刪除|delete|remove/i;
+      const confirms=[...document.querySelectorAll('[data-testid="confirmationSheetConfirm"],[role="alertdialog"] button,[role="alertdialog"] [role="button"],[role="dialog"] button,[role="dialog"] [role="button"]')]
+        .filter(node=>visible(node)&&(node.getAttribute("data-testid")==="confirmationSheetConfirm"||
+          delRe.test((node.getAttribute("aria-label")||"").trim())||delRe.test((node.innerText||node.textContent||"").trim())));
       if(confirms.length!==1)return {reason:"delete_confirm_unconfirmed",confirm_count:confirms.length};
       confirms[0].click();
       return {delete_confirm_clicked:true};
@@ -648,9 +693,21 @@ async function inspect(phase, expected) {
     if(location.href!==(direct?expected.permalink:profileURL))return {reason:"public_target_changed"};
     const intentSecond=Math.floor(Date.parse(expected.intentAt)/1000)*1000;
     if(!Number.isFinite(intentSecond))return {reason:"public_intent_time_unconfirmed"};
-    const tweet='article[data-testid="tweet"]';
-    const cardSelector='[data-testid="card.wrapper"],[data-testid="cardWrapper"]';
+    // testid-free 重建（12-20 灭绝，x-lists 同法实证）：article/primaryColumn/
+    // User-Name/tweetText/tweetPhoto/quoteTweet/show-more 全族 testid 消失，
+    // time 元素拆光（article_times=0）→ status snowflake 毫秒位是唯一
+    // 稳定时间证据。读取面全只读，多形态并联+exactly-1/显著领先门，
+    // 存疑一律 not_verified 走重试，绝不误判已发。
+    const tweet='article';
+    const cardSelector='[data-testid="card.wrapper"],[data-testid="cardWrapper"],[role="link"]';
     const moreSelector='[data-testid="tweet-text-show-more-link"]';
+    const moreLabelRe=/^(?:show more|显示更多|顯示更多)$/i;
+    // show-more 控件：testid 兜底 + label 精确匹配的最内层元素
+    // （a/button/role=button/span/div 皆可），数量语义由调用方判定。
+    const moreControls=root=>{const list=[...root.querySelectorAll('a,button,[role="button"],[role="link"],span,div')]
+      .filter(el=>visible(el)&&moreLabelRe.test(text(el)));
+      return list.filter(el=>!list.some(o=>o!==el&&el.contains(o)));};
+    const isMoreNode=node=>node.nodeType===1&&moreLabelRe.test(text(node));
     let readbackReason="original_post_not_verified";
     let oldestPost=null;
     let emojiObservation=null, bodyDifference=null;
@@ -723,7 +780,7 @@ async function inspect(phase, expected) {
           return true;
         }
         if(node!==copy){
-          if(skipMore&&node.matches(moreSelector))return true;
+          if(skipMore&&isMoreNode(node))return true;
           if(node.matches('[hidden],[inert]')||getComputedStyle(node).display==="none")return false;
           // BR is an explicit break; WBR is only an optional wrapping point.
           if(node.tagName==="IMG"){
@@ -806,8 +863,9 @@ async function inspect(phase, expected) {
         if(!evidence.some(link=>link.approved_text===literal&&link.target===target.href))
           evidence.push({approved_text:literal,target:target.href,source});
       };
+      const moreSet=moreControls(copy);
       for(const a of pick(copy,'a[href]')){
-        if(a.closest(moreSelector))continue;
+        if(moreSet.some(m=>m===a||m.contains(a)))continue;
         const resolved=linkTarget(a,true);
         const approved=resolved&&matchingLink(resolved);
         if(!approved){
@@ -827,7 +885,14 @@ async function inspect(phase, expected) {
         body=structured;
         bodyReadback="semantic_text_nodes";
       }
-      const cards=inRow(cardSelector);
+      // cardSelector 并联了 [role="link"]：引用卡也是 role=link，须用
+      // 「容器内确有解析到外链的锚」过滤——引用卡只链 x.com status
+      // 不算链接卡，外链锚缺席的 role=link 容器一律不计。
+      const cards=inRow(cardSelector).filter(c=>{
+        if(c.matches('[data-testid="card.wrapper"],[data-testid="cardWrapper"]'))return true;
+        const anchors=c.matches('a[href]')?[c]:pick(c,'a[href]');
+        return anchors.some(a=>{const t=linkTarget(a);return t&&t.origin!==expected.origin;});
+      });
       if(cards.length>1)return null;
       let cardTargetVerified=null;
       if(cards.length===1){
@@ -846,33 +911,104 @@ async function inspect(phase, expected) {
       return {body,evidence,cardCount:cards.length,cardTargetVerified,bodyReadback};
     }
     function matchesPost(pick,scanMarks){
-      const columns=pick(document,'[data-testid="primaryColumn"]');
+      // primaryColumn testid 灭绝：testid→main→role=main 两段式
+      // exactly-1，找不到/多个含糊都按无列处理（not_verified 重试）。
+      let columns=pick(document,'[data-testid="primaryColumn"]');
+      if(columns.length!==1)columns=pick(document,'main,[role="main"]');
       if(columns.length!==1)return [];
       return pick(columns[0],tweet).flatMap(row=>{
+        if(row.parentElement?.closest('article'))return [];  // 嵌套引文卡不是时间线行
         const inRow=(selector)=>pick(row,selector).filter(node=>node.closest(tweet)===row);
         const mark=(cat)=>{if(scanMarks&&scanMarks.length<12)scanMarks.push({via:cat});};
         const authors=inRow('[data-testid="User-Name"]');
-        const author=authors.length===1?authors[0]:null;
+        let author=authors.length===1?authors[0]:null;
+        if(!author){
+          // testid-free 身份块（job46 实证 header 与正文已拆兄弟叶块）：
+          // 同时含本号主页规范链接与 @handle 文本的最深块级元素，
+          // exactly-1 叶级候选；找不到/多个含糊都按 author 缺席处理。
+          const blocks=pick(row,'div,span,header').filter(el=>
+            visible(el)&&el.closest('article')===row&&
+            pick(el,'a[href]').some(a=>a.href.toLowerCase()===profileURL)&&
+            handles(el).includes(expected.account));
+          const leaf=blocks.filter(el=>!blocks.some(o=>o!==el&&el.contains(o)));
+          author=leaf.length===1?leaf[0]:null;
+        }
         if(!author||!pick(author,'a[href]').some(a=>a.href.toLowerCase()===profileURL)||
            !handles(author).includes(expected.account)){mark("author");return [];}
-        const copies=inRow('[data-testid="tweetText"]');
+        let copies=inRow('[data-testid="tweetText"]');
+        if(copies.length!==1){
+          // testid-free 正文块（x-lists extractNode 同法实证）：候选=
+          // 非交互祖先内的 div[lang]/div/span，剥「显示名 @handle 日期
+          // 翻译行」header 前缀后按净文本排名，叶子优先+lang 块优先。
+          // picked 元素本身即正文容器；本段全只读，选错顶多
+          // not_verified 绝不误判已发。
+          const HEAD_TAIL_RE="(?:\\d{1,2}月|\\d{4}年|\\d+[:：]|\\d+\\s*(?:秒|分钟|小时|天|周)|翻译|译自|显示原文|查看原文|translat|show original|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+          const NAME_HANDLE_RE=new RegExp("^\\s*[^@\\n]{1,60}?[ \\t\\n]+@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+          const LONE_HANDLE_RE=new RegExp("^\\s*@[A-Za-z0-9_]{1,15}(?=[\\s\\n]+"+HEAD_TAIL_RE+")","i");
+          const DATE_LINE_RE=/^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;
+          const TRANSLATE_RE=/翻译|译自|显示原文|查看原文|translat|show original|view original/i;
+          const stripHeaderPrefix=s=>{
+            const src=String(s||"");
+            if(!NAME_HANDLE_RE.test(src)&&!LONE_HANDLE_RE.test(src))return src.replace(/\s+/g," ").trim();
+            let out=src;
+            for(let i=0;i<6;i++){
+              const before=out;
+              out=out.replace(NAME_HANDLE_RE,"");
+              out=out.replace(LONE_HANDLE_RE,"");
+              out=out.replace(DATE_LINE_RE,"");
+              out=out.replace(/^\s*(?:翻译自[^\n]{0,30}?显示原文|译自[^\n]{0,30}?显示原文|翻译自[^\n]{0,30}|译自[^\n]{0,30}|显示原文|查看原文|translated from[^\n]{0,40}?show original|show original|view original|show translation)(?=[\s\n]|$)/i,"");
+              if(out===before)break;
+            }
+            return out.replace(/\s+/g," ").trim();
+          };
+          const excluded=el=>el.closest('a,button,[role="button"],[role="link"],[role="group"],[role="progressbar"]')!==null||
+            el.closest('article')!==row;
+          const raw=pick(row,'div[lang],div,span')
+            .map(el=>({el,text:excluded(el)?"":stripHeaderPrefix(el.innerText||"")}))
+            .filter(c=>c.text&&!(c.text.length<=80&&TRANSLATE_RE.test(c.text)));
+          const leaf=raw.filter(c=>!raw.some(o=>o.el!==c.el&&c.el.contains(o.el)));
+          const pool=(leaf.length?leaf:raw).slice().sort((a,b)=>b.text.length-a.text.length);
+          const lang=pool.find(c=>c.el.tagName==='DIV'&&c.el.hasAttribute('lang'));
+          const topLen=pool.length?pool[0].text.length:0;
+          const picked=(lang&&lang.text.length>=topLen*0.5)?lang:(pool[0]||null);
+          copies=picked?[picked.el]:[];
+        }
         if(copies.length!==1){mark("text_missing");return [];}
         let eligibleClock=false;
-        const clocks=inRow('time[datetime]').flatMap(clock=>{
-          const permalink=clock.closest('a[href]')?.href;
-          if(!permalink?.startsWith(profileURL+'/status/')||!/^[1-9]\d{14,19}$/.test(permalink.slice(profileURL.length+8))||
-             direct&&permalink!==expected.permalink)return [];
-          const published=Date.parse(clock.dateTime);
-          if(Number.isFinite(published)){
-            eligibleClock=true;
-            if(!direct)oldestPost=Math.min(oldestPost??published,published);
+        // 时钟双源：legacy time[datetime] 优先；testid-free 形态
+        // （time 元素已拆光）走 canonical status 锚+snowflake 毫秒位。
+        // 两源并存时 snowflake 与 datetime 冲突>60s 丢弃该候选（宁缺毋滥）。
+        const clockMap=new Map();
+        const consider=(href,publishedMs,publishedAt)=>{
+          const permalink=(href||'').split(/[?#]/)[0];
+          if(!permalink.startsWith(profileURL+'/status/'))return;
+          const idPart=permalink.slice(profileURL.length+8);
+          if(!/^[1-9]\d{14,19}$/.test(idPart))return;
+          if(direct&&permalink!==expected.permalink)return;
+          const snow=snowflakeMs(idPart);
+          const ms=Number.isFinite(publishedMs)?publishedMs:snow;
+          if(ms===null)return;
+          if(Number.isFinite(publishedMs)&&snow!==null&&Math.abs(publishedMs-snow)>60000)return;
+          eligibleClock=true;
+          if(!direct)oldestPost=Math.min(oldestPost??ms,ms);
+          if(ms<intentSecond-(direct?5000:0)||ms>Date.now()+5000)return;
+          if(expected.latestAt&&ms>Date.parse(expected.latestAt)+5000)return;
+          clockMap.set(permalink,{permalink,published_at:publishedAt||new Date(ms).toISOString()});
+        };
+        for(const clock of inRow('time[datetime]'))
+          consider(clock.closest('a[href]')?.href,Date.parse(clock.dateTime),clock.dateTime);
+        if(!clockMap.size){
+          const seen=new Set();
+          for(const a of inRow('a[href]')){
+            const href=(a.href||'').split(/[?#]/)[0];
+            if(seen.has(href))continue;
+            seen.add(href);
+            consider(href,snowflakeMs(href.startsWith(profileURL+'/status/')?href.slice(profileURL.length+8):''),null);
           }
-          if(!Number.isFinite(published)||published<intentSecond-(direct?5000:0)||published>Date.now()+5000)return [];
-          if(expected.latestAt&&published>Date.parse(expected.latestAt)+5000)return [];
-          return [{permalink,published_at:clock.dateTime}];
-        });
+        }
+        const clocks=[...clockMap.values()];
         if(clocks.length!==1){mark(expected.daily&&(!eligibleClock||clocks.length>1)?"time_missing":"time");return [];}
-        const more=inRow(moreSelector);
+        const more=moreControls(row).filter(n=>n.closest(tweet)===row&&!n.closest('[role="link"],[data-testid="quoteTweet"]'));
         if(!direct){
           const visibleBody=normalized(copies[0].innerText||"");
           // 正文核对同一已验证语义:innerText 精确命中照旧立即采用;
@@ -921,13 +1057,17 @@ async function inspect(phase, expected) {
         }
         // X can hide photo markup from the accessibility tree while still
         // displaying it. Count rendered photo elements only on the matched post.
-        const photoSelector='[data-testid="tweetPhoto"] img';
+        // tweetPhoto testid 灭绝：pbs.twimg.com/media 是 X 稳定 CDN
+        // 形态（x-lists mediaImgs 同法）；quote/链接卡内的图经
+        // quoteTweet+role=link 与 cardSelector 双重排除，不计入配图。
+        const photoSelector='[data-testid="tweetPhoto"] img,img[src*="pbs.twimg.com/media/"]';
+        const notQuoted=img=>!img.closest('[data-testid="quoteTweet"],[role="link"]');
         const imgs=(expected.daily&&direct?Array.from(row.querySelectorAll(photoSelector))
-          .filter(img=>img.closest(tweet)===row&&rendered(img)&&!img.closest('[data-testid="quoteTweet"]')):inRow(photoSelector))
+          .filter(img=>img.closest(tweet)===row&&rendered(img)&&notQuoted(img)):inRow(photoSelector).filter(notQuoted))
           .filter(img=>!img.closest(cardSelector));
         if(expected.daily&&direct&&(expected.expectsImage||expected.orderedCount)&&
            (!imgs.length||imgs.some(img=>!img.complete||!img.naturalWidth))){
-          const photo=row.querySelector('[data-testid="tweetPhoto"]');
+          const photo=row.querySelector('[data-testid="tweetPhoto"]')||row.querySelector('img[src*="pbs.twimg.com/media/"]');
           if(photo&&photo.closest(tweet)===row&&!photo.closest(cardSelector)){
             const rect=photo.getBoundingClientRect();
             if(rect.top>=innerHeight||rect.bottom<=0)photo.scrollIntoView({block:"center",behavior:"instant"});
@@ -961,7 +1101,7 @@ async function inspect(phase, expected) {
     if(!direct){
       if(dialogs().length)return {reason:"profile_read_unconfirmed"};
       if(phase==="published_profile_scroll"){
-        if(all(document,'[data-testid="primaryColumn"] article[data-testid="tweet"]').length===0)return {moved:false};
+        if(all(document,'article').length===0)return {moved:false};
         const y=scrollY;scrollBy(0,Math.floor(innerHeight*.8));return {moved:scrollY!==y};
       }
       // 行级诊断:逐行标记作者/时间/折叠/正文核对的失败点随回执上交,
@@ -1024,19 +1164,56 @@ async function inspect(phase, expected) {
   // 撰写期错号检测走同一证据模型（12-20 testid 灭绝重建）：矛盾证据
   // （nav/账号行指向他人、legacy 组异号）判 wrong；证据缺席不算矛盾,
   // 撰写器归属本就有 __ymOwnComposer nonce 闸。
-  { const ip=(()=>{try{if(expected.identity_proof&&typeof expected.identity_proof==="object"&&expected.identity_proof.verdict)return expected.identity_proof;const fn=(0,eval)("("+(expected.identity_src||"")+")");
+  { const ip=(()=>{try{const fn=(0,eval)("("+(expected.identity_src||"")+")");
     return fn(expected.account,null)||{};}catch{return {};}})();
     if(ip.verdict==="wrong")return {reason:"wrong_account"}; }
-  const candidates=[...document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
+  // 编辑器锚 testid-free 重建（12-20 灭绝）：legacy tweetTextarea_0 并联
+  // + 全量 contenteditable 锚（role=textbox 语义锚与裸 contenteditable
+  // 都收）+ dialog 内 textarea 兜底。writable() 的 role 门与 pageRoot
+  // 绑定、exactly-1 闸不变——compose 页出现第二个可写框仍判存疑,
+  // 绝不盲点。
+  // textarea 候选扩展（12-23）：dialog 内 textarea 之外，dedicated compose
+  // 路由的 full_page 形态把编辑器直接挂在 main 里、无 dialog 祖先。锚点是
+  // 撰写语义本身——aria-label/placeholder 命中「有什么新鲜事？」族撰写提示,
+  // exactly-1 与 writable 闸不变,裸无关 textarea（搜索/私信）因缺一票
+  // 提示文案不进候选,多候选照旧 composer_ambiguous 不动作。
+  const editorSelector='[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="plaintext-only"],[contenteditable="true"],[contenteditable="plaintext-only"],[role="dialog"] textarea,main textarea[aria-label],main textarea[placeholder]';
+  const rawCandidates=[...document.querySelectorAll(editorSelector)];
+  // contenteditable 嵌套去重：新编辑器若把 textbox 套在另一层
+  // contenteditable 里,只保留最外层候选——内层继承外层可写性,
+  // 两者并存会把唯一编辑器误判成 composer_ambiguous。
+  const rawSet=new Set(rawCandidates);
+  const candidates=rawCandidates.filter(n=>{
+    for(let p=n.parentElement;p;p=p.parentElement)if(rawSet.has(p))return false;
+    return true;
+  });
   const dialogList=dialogs();
   const interactive='[hidden],[aria-hidden="true"],[inert],[aria-disabled="true"]';
   // On the exact dedicated route, bind the unique writable field and the
   // author/submit controls in its own main region. Back and drafts are optional
   // navigation controls, not ownership of this composer.
   const pageRegion='main,[role="main"]';
-  const pageSubmit='button[data-testid="tweetButton"],button[data-testid="tweetButtonInline"]';
-  const writable=node=>visible(node)&&node.getAttribute("role")==="textbox"&&node.isContentEditable&&
-    !node.closest(interactive+', [aria-readonly="true"]');
+  const legacySubmitSel='button[data-testid="tweetButton"],button[data-testid="tweetButtonInline"]';
+  // 发表钮 testid-free 重建：legacy testid 并联 + button/[role=button] 按
+  // 中英文案 exact-match。写入动作 exactly-1 闸不变,多候选/零候选判存疑。
+  const submitLabelRe=/^(?:post|publish|发帖|發帖|发推文|發推文|发布|發佈|帖子)$/i;
+  const submitBlockRe=/schedule|定时|draft|草稿|later|close|关闭|取消|cancel/i;
+  const submitLabelOf=node=>[node.getAttribute("aria-label"),(node.innerText||node.textContent||"")]
+    .map(s=>String(s||"").replace(/\s+/g," ").trim()).filter(Boolean);
+  const isSubmitNode=node=>node.matches(legacySubmitSel)||
+    ((node instanceof HTMLButtonElement||node.tagName==="BUTTON"||node.getAttribute("role")==="button")&&
+     submitLabelOf(node).some(l=>submitLabelRe.test(l)&&!submitBlockRe.test(l)));
+  const writable=node=>{
+    // textarea 兼容（12-23 compose 灭绝重建）：新编辑器是普通
+    // <textarea>，无 contenteditable 与 role=textbox。可见、未 disabled、
+    // 未 readonly 即可写；readonly 同时覆盖元素属性与 aria 祖先闸。
+    if(node instanceof HTMLTextAreaElement||node.tagName==="TEXTAREA")
+      return visible(node)&&!node.disabled&&!node.readOnly&&
+        !node.closest(interactive+', [aria-readonly="true"]');
+    return visible(node)&&node.isContentEditable&&
+      (node.getAttribute("role")==="textbox"||!node.getAttribute("role"))&&
+      !node.closest(interactive+', [aria-readonly="true"]');
+  };
   const reachable=node=>{
     if(!node)return false;
     const r=node.getBoundingClientRect(), l=Math.max(0,r.left), t=Math.max(0,r.top),
@@ -1060,30 +1237,33 @@ async function inspect(phase, expected) {
     const author=authors.length===1&&authors[0].getAttribute("data-testid")==="UserAvatar-Container-"+expected.account.slice(1)||
       !authors.length&&(activeScope("a[href]").filter(a=>{try{
         return new URL(a.href).origin===expected.origin&&
-          a.pathname!==undefined&&new URL(a.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;
+          new URL(a.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;
       }catch{return false;}}).length===1||
       activeScope("img").filter(img=>proof?.portrait&&portrait(img)===proof.portrait).length===1);
-    const controls=activeScope(pageSubmit);
+    const submitNodes=activeScope('button,[role="button"]').filter(isSubmitNode);
     const bound=proof?.pageRoot===main&&field&&proof.editor===field;
     const accessible=Boolean(bound||reachable(field));
     pageEvidence={writable_fields:fields.length,own_region:Boolean(main&&visible(main)),
-      author_count:authors.length,author_matched:author,submit_count:controls.length,
+      author_count:authors.length,author_matched:author,submit_count:submitNodes.length,
       back_count:activeScope('button[data-testid="app-bar-back"]').length,
       drafts_count:activeScope('button[data-testid="unsentButton"]').length,editor_reachable:accessible};
-    if(pageEvidence.own_region&&author&&controls.length===1&&accessible&&(!readPrepared||bound))
+    if(pageEvidence.own_region&&author&&submitNodes.length===1&&accessible&&(!readPrepared||bound))
       pageRoot=main;
   }
   const checks=candidates.map(node=>{
     const dialog=node.closest(dialogSelector);
     const root=dialog||(node.closest(pageRegion)===pageRoot?pageRoot:null);
     const blocked=node.closest(interactive+', [aria-readonly="true"]');
-    const reason=blocked?"hidden_inert_disabled_or_readonly":!node.isContentEditable?"not_writable":
+    const isTa=node instanceof HTMLTextAreaElement||node.tagName==="TEXTAREA";
+    const ceWritable=node.isContentEditable;
+    const taWritable=isTa&&!node.disabled&&!node.readOnly;
+    const reason=blocked?"hidden_inert_disabled_or_readonly":!(ceWritable||taWritable)?"not_writable":
       !visible(node)?"not_visible":!root?"no_owning_composer":!visible(root)?"owning_composer_not_visible":null;
-    return {node,root,reason,role:node.getAttribute("role")==="textbox"?"textbox":null};
+    return {node,root,reason,role:isTa?"textarea":node.getAttribute("role")==="textbox"?"textbox":null};
   });
   const editors=checks.filter(item=>!item.reason);
   const topology=dialogList.slice(0,8).map(d=>{
-    const areas=[...d.querySelectorAll('[data-testid="tweetTextarea_0"]')];
+    const areas=[...d.querySelectorAll(editorSelector)];
     return {role:d.getAttribute("role"),nested_child:Boolean(d.querySelector('[role="dialog"],[role="alertdialog"]')),
       inside_ancestor_dialog:Boolean(d.parentElement?.closest('[role="dialog"],[role="alertdialog"]')),
       contains_textarea:areas.length,aria_hidden_ancestor:Boolean(d.closest('[aria-hidden="true"]')),
@@ -1127,8 +1307,15 @@ async function inspect(phase, expected) {
     node.closest(dialogSelector)===root;
   const controls=selector=>all(root,selector).filter(owns);
   const singleControl=selector=>{const matches=controls(selector);return matches.length===1?matches[0]:null;};
-  const submitSelector=fullPage?pageSubmit:'button[data-testid="tweetButton"]';
-  const draftContaminated=()=>controls('[data-testid="attachments"],[data-testid="tweetPhoto"],img[src^="blob:"]').length>0||
+  // 发表钮收集器：legacy testid 与中英文案锚并联去重,exactly-1 由
+  // singleControl 语义保留——多候选返回 null 判存疑,绝不盲点。
+  const submitButtons=()=>{const seen=new Set(),out=[];
+    for(const node of controls('button,[role="button"]')){
+      if(seen.has(node))continue;
+      if(isSubmitNode(node)){seen.add(node);out.push(node);}
+    }return out;};
+  const submitButton=()=>{const matches=submitButtons();return matches.length===1?matches[0]:null;};
+  const draftContaminated=()=>controls('[data-testid="attachments"],[data-testid="tweetPhoto"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').length>0||
     [...root.querySelectorAll('input[type="file"]')].some(node=>owns(node)&&node.files?.length);
   const avatars=controls('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"],[data-testid^="UserAvatar-Container-"],[role="img"][aria-label],a[href],img[alt]');
   const authorProven=avatars.some(node=>
@@ -1140,7 +1327,17 @@ async function inspect(phase, expected) {
     node instanceof HTMLImageElement&&proof?.portrait&&portrait(node)===proof.portrait);
   const draft=one(editor,'[data-contents="true"]');
   const readDraftText=()=>{
-    if(!draft)return null;
+    // textarea 兼容（12-23）：textarea 无 innerText 渲染层与 data-contents,
+    // .value 是唯一权威文本。归一化口径与 contenteditable 兜底一致。
+    if(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA")
+      return String(editor.value||"").replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"").replace(/\n+$/,"");
+    if(!draft){
+      // Draft.js data-* 缺席兜底（12-20 灭绝重建）：编辑器仍是
+      // contenteditable,按渲染文本读取。空判定与逐字比对语义不变——
+      // 渲染层换行差异只会让 textMatches 如实失败,绝不误判一致。
+      const raw=typeof editor.innerText==="string"?editor.innerText:(editor.textContent||"");
+      return raw.replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"").replace(/\n+$/,"");
+    }
     const blocks=all(draft,'[data-block="true"]');
     if(!blocks.length||blocks.some(block=>block.parentElement.closest('[data-block="true"]')))return null;
     const blockSet=new Set(blocks);
@@ -1159,6 +1356,7 @@ async function inspect(phase, expected) {
   const value=readDraftText();
   if(phase==="diagnose")return {reason:authorProven?"composer_observed":"composer_author_unconfirmed",diagnostics:{
     ...diagnostics,author_matched:Boolean(authorProven),empty:value===null?null:value==="",
+    composer_editor_form:(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA")?"textarea":"contenteditable",
     owning_dialog_visible:!fullPage&&Boolean(visible(root)),draft_markup:Boolean(draft)
   }};
   if(adopting){
@@ -1178,7 +1376,7 @@ async function inspect(phase, expected) {
     if(nativeAvatars.length>1||(!nativeAvatars.length&&!linkedAuthor))
       return {reason:"composer_author_unconfirmed",diagnostics};
     if(dialogList.some(dialog=>dialog!==root&&!dialog.contains(root))||
-       !singleControl(submitSelector))return {reason:"composer_unconfirmed",diagnostics};
+       !submitButton())return {reason:"composer_unconfirmed",diagnostics};
     if(value===null)return {reason:"draft_blocks_unconfirmed",diagnostics};
     if(value!==""||draftContaminated())
       return {reason:"draft_already_populated",diagnostics};
@@ -1195,13 +1393,24 @@ async function inspect(phase, expected) {
       // 位置语义=「追加输入的位置」,末尾正是逐字输入的继续点;
       // 恢复后由 expectComposerText 逐字比对把关,位置万一不对,
       // 文本对不上照样如实失败,不存在打错地方的风险敞口。
+      // textarea 兼容（12-23）：textarea 的折叠光标不走 DOM Selection，
+      // 用 activeElement+selectionStart/End 判定；恢复=focus+光标置末尾。
+      const isTaEditor=editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA";
       const checkFocus=()=>{
+        if(isTaEditor)return document.activeElement===editor&&editor.selectionStart===editor.selectionEnd;
         const selection=document.getSelection();
         return document.activeElement===editor&&Boolean(selection?.isCollapsed&&editor.contains(selection.anchorNode));
       };
       if(checkFocus())return {editor:true,focused:true,text:value};
+      if(isTaEditor){
+        editor.focus({preventScroll:true});
+        const end=editor.value.length;
+        editor.setSelectionRange(end,end);
+        return {editor:true,focused:checkFocus(),text:value,restored:true};
+      }
       const leafNodes=draft?all(draft,'[data-text="true"]').filter(node=>node.closest('[contenteditable="true"]')===editor):[];
-      const leaf=leafNodes[leafNodes.length-1];
+      // 无 Draft.js 块结构兜底：光标落到编辑器内容末尾（追加输入位）。
+      const leaf=leafNodes[leafNodes.length-1]||(!draft?editor:null);
       const selection=document.getSelection();
       if(!leaf||!selection)return {editor:true,focused:false,text:value};
       editor.focus({preventScroll:true});
@@ -1211,12 +1420,35 @@ async function inspect(phase, expected) {
       return {editor:true,focused:checkFocus(),text:value,restored:true};
     }
     const focused=()=>{
+      if(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA")
+        return document.activeElement===editor&&editor.selectionStart===editor.selectionEnd;
       const selection=document.getSelection();
       return document.activeElement===editor&&Boolean(selection?.isCollapsed&&editor.contains(selection.anchorNode));
     };
     if(phase==="paste_mention_break"){
       if(!focused()||value!==expected.prior||typeof expected.piece!=="string"||
          !/^\n{1,2}[^\r\n]$/u.test(expected.piece))return {reason:"mention_break_unconfirmed"};
+      if(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA"){
+        // textarea 兼容（12-23）：@提及换行块的贴入退化为在光标处
+        // setRangeText 插入并派发 input——X 的受控组件经 input 事件收下
+        // 文本,发帖钮随之转 enabled。光标不在末尾时如实 unconfirmed。
+        if(editor.selectionStart!==editor.selectionEnd||editor.selectionStart!==editor.value.length)
+          return {reason:"mention_break_caret_unconfirmed"};
+        editor.setRangeText(expected.piece,editor.selectionStart,editor.selectionEnd,"end");
+        editor.dispatchEvent(new Event("input",{bubbles:true}));
+        return {dispatched:true};
+      }
+      if(!draft){
+        // 无 Draft.js 块结构兜底（12-20 灭绝重建）：逐字输入语义下光标
+        // 即在输入末尾,块级定位退化为「光标在编辑器内且折叠」,由逐字
+        // 复验把关——定位不了块边界时如实 unconfirmed,绝不盲贴。
+        const sel0=document.getSelection();
+        if(!sel0?.isCollapsed||!editor.contains(sel0.anchorNode))return {reason:"mention_break_caret_unconfirmed"};
+        const transfer0=new DataTransfer();
+        transfer0.setData("text/plain",expected.piece);
+        editor.dispatchEvent(new ClipboardEvent("paste",{clipboardData:transfer0,bubbles:true,cancelable:true,composed:true}));
+        return {dispatched:true};
+      }
       const sel=document.getSelection(), block=Array.from(draft.querySelectorAll('[data-block="true"]')).pop();
       if(!block||!block.contains(sel.anchorNode))return {reason:"mention_break_caret_unconfirmed"};
       const rest=document.createRange();
@@ -1229,9 +1461,15 @@ async function inspect(phase, expected) {
       return {dispatched:true};
     }
     if(phase==="restore_empty_focus"&&!focused()){
-      if(value!==""||proof.restoredInitialFocus||controls('[data-testid="attachments"]').length)
+      if(value!==""||proof.restoredInitialFocus||controls('[data-testid="attachments"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').length)
         return {editor:true,focused:false,text:value};
-      const leaf=draft.querySelector('[data-text="true"]')||draft.querySelector('[data-block="true"]');
+      if(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA"){
+        proof.restoredInitialFocus=true;
+        editor.focus({preventScroll:true});
+        editor.setSelectionRange(0,0);
+        return {editor:true,focused:focused(),text:value};
+      }
+      const leaf=draft?(draft.querySelector('[data-text="true"]')||draft.querySelector('[data-block="true"]')):editor;
       const selected=document.getSelection();
       if(!leaf||!selected)return {editor:true,focused:false,text:value};
       proof.restoredInitialFocus=true;
@@ -1242,8 +1480,29 @@ async function inspect(phase, expected) {
     return {editor:true,focused:focused(),text:value};
   }
   const account=expected.account;
-  const attachments=controls('[data-testid="attachments"]');
-  const leaves=draft&&all(draft,'[data-text="true"]').filter(node=>node.closest('[contenteditable="true"]')===editor);
+  // 附件容器 testid-free 重建：legacy attachments 优先；缺席时以
+  // 「包含全部预览图的最近公共祖先」合成容器,保持 attachments.length
+  // ===1 → images 提取的既有语义。预览图=blob:/pbs media 且不在
+  // 链接/role=link 内(排除链接卡缩略图与引用媒体)。
+  const previewImgs=controls('img[src^="blob:"],img[src*="pbs.twimg.com/media/"]')
+    .filter(img=>{try{if(new URL(img.currentSrc||img.src).pathname.startsWith("/profile_images/"))return false;}catch{}
+      return !img.closest('a[href],[role="link"]');});
+  const legacyAttachments=controls('[data-testid="attachments"]');
+  let attachments=legacyAttachments;
+  if(!attachments.length&&previewImgs.length){
+    // 公共祖先从首图父级起算——attachments[0] 自身是 img 时
+    // all(attachments[0],'img...') 查不到后代,images 恒空。
+    let container=previewImgs[0].parentElement;
+    for(const img of previewImgs.slice(1)){
+      while(container&&!container.contains(img))container=container.parentElement;
+      if(!container)break;
+    }
+    // 公共祖先越出撰写器根时回落到首图父级——removers 的
+    // attachments[0].contains(node) 判定依赖容器不外溢。
+    if(!container||!root.contains(container))container=previewImgs[0].parentElement;
+    attachments=[container||previewImgs[0]];
+  }
+  const leaves=draft?all(draft,'[data-text="true"]').filter(node=>node.closest('[contenteditable="true"]')===editor):[editor];
   let strayText=false;
   if(value!==""&&draft){
     const walker=document.createTreeWalker(editor,NodeFilter.SHOW_TEXT);
@@ -1258,7 +1517,7 @@ async function inspect(phase, expected) {
   const textMatches=value===expected.body&&Boolean(leaves?.length)&&!strayText;
   const uploadError=all(document,'[role="alert"],[data-testid="toast"],[data-testid="error-detail"]').some(node=>
     /(?:failed to upload|upload failed|could not upload|media failed|上传.{0,10}失败|无法上传)/i.test(text(node)));
-  const images=attachments.length===1?all(attachments[0],'[data-testid="tweetPhoto"] img,img[src^="blob:"]').filter(owns): [];
+  const images=attachments.length===1?all(attachments[0],'[data-testid="tweetPhoto"] img,img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').filter(img=>owns(img)&&(legacyAttachments.length>0||previewImgs.includes(img))): [];
   const image=images.length===1&&images[0].complete&&images[0].naturalWidth>0&&images[0].naturalHeight>0?images[0]:null;
   // 有序多图预览事实采集:只有本单是 v2 形状(expected.orderedSha)才发生。
   // 节点身份用 DOM expando 键——同一节点跨注入保留,React 换节点即换键,
@@ -1331,10 +1590,10 @@ async function inspect(phase, expected) {
   const imageShape=Boolean(image&&expected.media?.width>0&&expected.media?.height>0&&
     Math.abs((image.naturalWidth/image.naturalHeight)/(expected.media.width/expected.media.height)-1)<=0.02);
   const previewSrc=image?.currentSrc||image?.src||null;
-  const button=singleControl(submitSelector);
+  const button=submitButton();
   if(readPrepared){
-    const removers=controls('button[data-testid="removeMedia"],[role="button"][data-testid="removeMedia"],button[aria-label]')
-      .filter(node=>node.dataset.testid==="removeMedia"||
+    const removers=controls('button[data-testid="removeMedia"],[role="button"][data-testid="removeMedia"],button[aria-label],[role="button"][aria-label]')
+      .filter(node=>node.getAttribute("data-testid")==="removeMedia"||
         (attachments[0]?.contains(node)&&/^(remove( (media|image|photo))?|移除(图片|媒体|照片)?|删除(图片|媒体|照片)|移除(圖片|媒體)|刪除(圖片|媒體))$/i.test(node.getAttribute("aria-label")||"")));
     const remove=removers.length===1&&!removers[0].disabled&&removers[0].getAttribute("aria-disabled")!=="true"?removers[0]:null;
     const diag={...diagnostics,author_matched:Boolean(authorProven),text_matches:textMatches,
@@ -1352,7 +1611,19 @@ async function inspect(phase, expected) {
   }
   if(phase==="prepare_text"){
     if(value!==""||(fullPage?draftContaminated():attachments.length))return {reason:"draft_already_populated"};
-    const leaf=draft?.querySelector('[data-text="true"]')||draft?.querySelector('[data-block="true"]');
+    // 无 Draft.js 块结构兜底（12-20 灭绝重建）：光标落到编辑器内容
+    // 起点,逐字键入语义不变——空文档起止等价,净增长复验把关。
+    if(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA"){
+      if(proof.editor)return {reason:"draft_input_handler_unconfirmed"};
+      editor.focus({preventScroll:true});
+      editor.setSelectionRange(0,0);
+      if(document.activeElement!==editor||editor.selectionStart!==0||editor.selectionEnd!==0)
+        return {reason:"text_focus_unconfirmed"};
+      proof.editor=editor;
+      if(fullPage)proof.pageRoot=root;
+      return {focused:true,composerSurface:fullPage?"full_page":"dialog"};
+    }
+    const leaf=draft?.querySelector('[data-text="true"]')||draft?.querySelector('[data-block="true"]')||(!draft?editor:null);
     if(!leaf||proof.editor)return {reason:"draft_input_handler_unconfirmed"};
     editor.focus({preventScroll:true});
     const range=document.createRange();range.selectNodeContents(leaf);range.collapse(true);
@@ -1375,7 +1646,7 @@ async function inspect(phase, expected) {
     // 一位不符即未绑定,绝不派发 change。
     if(Array.isArray(expected.orderedMedia)){
       if(proof.orderedSent||attachments.length||uploadError)return {reason:"image_target_already_used"};
-      const fields2=[...root.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')].filter(owns);
+      const fields2=[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns);
       if(fields2.length!==1||fields2[0].disabled||fields2[0].files.length)return {reason:"image_field_unconfirmed"};
       const field=fields2[0];
       const transfer=new DataTransfer();
@@ -1398,7 +1669,7 @@ async function inspect(phase, expected) {
         boundFiles.push({position:i+1,sha256:hex});
       }
       if(!field.isConnected||field.files!==assigned||!editor.isConnected||
-        readDraftText()!==expected.body||controls('[data-testid="attachments"]').length)
+        readDraftText()!==expected.body||attachments.length)
         return {reason:"original_file_or_editor_changed"};
       proof.orderedSent=true;
       proof.orderedBoundSha=boundFiles.map(f=>f.sha256);
@@ -1411,7 +1682,7 @@ async function inspect(phase, expected) {
         injected_files:{count:assigned.length,retained_count:field.files?field.files.length:0,retained}};
     }
     if(!expected.media||proof.imageSent||attachments.length||uploadError)return {reason:"image_target_already_used"};
-    const fields=[...root.querySelectorAll('input[type="file"][data-testid="fileInput"][accept*="image"]')].filter(owns);
+    const fields=[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns);
     if(fields.length!==1||fields[0].disabled||fields[0].files.length)return {reason:"image_field_unconfirmed"};
     const bytes=Uint8Array.from(atob(expected.media.base64),c=>c.charCodeAt(0));
     const ext={ "image/png":"png","image/jpeg":"jpg","image/webp":"webp" }[expected.media.mime];
@@ -1425,7 +1696,7 @@ async function inspect(phase, expected) {
     const fingerprint=[...new Uint8Array(await crypto.subtle.digest("SHA-256",await file.arrayBuffer()))]
       .map(b=>b.toString(16).padStart(2,"0")).join("");
     if(fingerprint!==expected.media.sha||!field.isConnected||field.files!==assigned||!editor.isConnected||
-      readDraftText()!==expected.body||controls('[data-testid="attachments"]').length)
+      readDraftText()!==expected.body||attachments.length)
       return {reason:"original_file_or_editor_changed"};
     proof.imageSent=true;
     proof.uploadedSha=fingerprint;
@@ -1473,8 +1744,8 @@ async function inspect(phase, expected) {
     ...(expected.orderedSha?{orderedDiag:{
       containers:attachments.length,
       tileImages:images.length,
-      inputFiles:[...root.querySelectorAll('input[type="file"][data-testid="fileInput"]')].filter(owns).map(f=>f.files?f.files.length:0),
-      inputCount:[...root.querySelectorAll('input[type="file"][data-testid="fileInput"]')].filter(owns).length,
+      inputFiles:[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns).map(f=>f.files?f.files.length:0),
+      inputCount:[...root.querySelectorAll('input[type="file"][accept*="image"],input[type="file"][data-testid="fileInput"]')].filter(owns).length,
       alertText:(all(document,'[role="alert"]').map(n=>text(n)).filter(Boolean).join("|")||"").slice(0,160),
     }}:{}),
     ...(orderedTiles?{orderedTiles,orderedReady:orderedOk}:{})};

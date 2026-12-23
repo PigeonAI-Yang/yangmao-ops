@@ -40,9 +40,9 @@ function slice(file,startRe,endRe){
 }
 const SRC={
   articles:slice('articles.js',/function page\(input\) \{/,/function expected\(packet\) \{/),
-  shell:slice('article-shell.js',/function page\(action,url,identitySrc\)\{/,/async function execute\(packet,check,stops\)\{/),
-  quote:slice('article-quote.js',/function page\(action,url,text,identitySrc\)\{/,/async function run\(\{postUrl,text\}/),
-  inspect:slice('background-sw-r78.js',/async function inspect\(phase, expected\) \{/,/const bytesOf=/),
+  shell:slice('article-shell.js',/function page\(action,url,identitySrc(?:,identityProof)?\)\{/,/async function execute\(packet,check,stops\)\{/),
+  quote:slice('article-quote.js',/function page\(action,url,text,identitySrc(?:,identityProof)?\)\{/,/async function run\(\{postUrl,text\}/),
+  inspect:slice('background.js',/async function inspect\(phase, expected\) \{/,/const bytesOf=/),
 };
 for(const [k,v] of Object.entries(SRC))assert.ok(v.length>500,k+' slice too small: '+v.length);
 
