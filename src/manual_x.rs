@@ -38,6 +38,52 @@ pub fn schema(db: &Connection) -> anyhow::Result<()> {
 const SHORT: &str = "https://x.com/compose/post";
 const ARTICLE: &str = "https://x.com/compose/articles";
 
+// 配图硬拦的帖型默认下限（2026-12-24 CEO/站长亲批新闸）。集中成常量，
+// 后续配置化只改这一处；不在各拦点散写 magic number。
+const DEFAULT_MIN_IMAGES_X_SHORT: u64 = 1;
+const DEFAULT_MIN_IMAGES_X_RELATION: u64 = 0;
+const DEFAULT_MIN_IMAGES_X_ARTICLE: u64 = 0;
+const DEFAULT_MIN_IMAGES_OTHER: u64 = 0;
+
+// 应配图数=帖型服务端默认下限与写手登记下限取高。关系稿（引用/文章回复）
+// 默认 0——引用转述与文章回复按现行约束本就合法纯文；普通 X 短帖默认 1,
+// 装版期「该配图却没配」不再能被当纯文放行。x_article 封面必填由装版约束
+// 承担,内联图不额外加码。
+pub(crate) fn effective_min_images(
+    channel: &str,
+    relation: Option<&Relation>,
+    layout: &crate::layout::Layout,
+) -> u64 {
+    let default = match (channel, relation.is_some()) {
+        ("x", true) => DEFAULT_MIN_IMAGES_X_RELATION,
+        ("x", false) => DEFAULT_MIN_IMAGES_X_SHORT,
+        ("x_article", _) => DEFAULT_MIN_IMAGES_X_ARTICLE,
+        _ => DEFAULT_MIN_IMAGES_OTHER,
+    };
+    default.max(layout.min_images().unwrap_or(0))
+}
+
+fn conflict_with(message: String) -> crate::ApiError {
+    invalid(StatusCode::CONFLICT, &message)
+}
+
+// 实配图不足的 409 判定。入队前调用；返回 Err 时写事务回滚,
+// 授权行不落账——授权未被消费,补齐配图或登记纯文声明后可原路重办。
+pub(crate) fn ensure_min_images(
+    channel: &str,
+    relation: Option<&Relation>,
+    layout: &crate::layout::Layout,
+) -> ApiResult<()> {
+    let effective = effective_min_images(channel, relation, layout);
+    let actual = layout.media_ids().count() as u64;
+    if actual < effective {
+        return Err(conflict_with(format!(
+            "本稿应配至少 {effective} 张图，实配 {actual} 张；请补足配图或由写手登记纯文声明"
+        )));
+    }
+    Ok(())
+}
+
 fn err(e: rusqlite::Error) -> crate::ApiError {
     anyhow::Error::from(e).into()
 }
@@ -449,6 +495,65 @@ pub async fn apply(
         handoff_key(input)?
     }else{key(input,&app,&h)?};
     let mut c = connection(&app.db)?;
+    // 写事务拆解（2026-12-24，热点 manual_x apply）：组包要逐图 SELECT
+    // local_media 读 BLOB,是授权路径上最大的纯读活。这里用读池连接在
+    // BEGIN IMMEDIATE 之前预取冻结包——它只依赖「稿版+交付单+图片字节」
+    // 这些审稿后即不可变的内容。写事务内不再重做 BLOB 读取,而是以
+    // approved_fingerprint 重算 digest、复核授权行 digest 与包 fingerprint
+    // 一致来把关:任何稿版/正文/配图/声明变化都会改变 digest,预取包的
+    // fingerprint 随之对不上,授权在复核处被拒。因此本路径没有使用过期
+    // 快照放行的窗口,却能把逐图大读移出写闸。预取失败(签收/审定前提未
+    // 备齐)时按未预取处理,写事务内走原样组包,报错形状与旧路径一致。
+    let mut prefetched_package: Option<Value> = None;
+    if let Action::AuthorizeSchedule { actor, .. } = &action {
+        if key.2 == "x" {
+            if let Ok(reader) = crate::connection_read(&app.db) {
+                let _ = reader.busy_timeout(std::time::Duration::from_secs(2));
+                let actor = actor.trim();
+                let tasks = claimed_publish_tasks(&reader, &key.0, &key.1, actor, rev)
+                    .unwrap_or_default();
+                if let [task] = tasks.as_slice() {
+                    let layout = crate::layout::Layout::read(&reader, &key.0, &key.1, &key.2, rev);
+                    let assembled = layout.ok().and_then(|layout| {
+                        if let Some(rel) = layout.post_relation() {
+                            crate::article_delivery::short_package_with_relation(
+                                &reader, &key.0, *task, actor, rel,
+                            )
+                            .ok()
+                        } else {
+                            // 冻结分流与写事务内原路径一致:v1 纯文/单图优先,
+                            // v1 对 2–4 张明确拒绝时才落 v2 有序多图。
+                            match crate::article_delivery::short_package(&reader, &key.0, *task, actor) {
+                                Ok(mut p) => {
+                                    if let Some(m) = p["media"].as_object_mut() {
+                                        m.remove("data");
+                                    }
+                                    if let Some(id) = p["media"]["id"].as_str() {
+                                        p["media"]["href"] =
+                                            json!(format!("/api/days/{}/media/{}/{id}", key.0, key.1));
+                                    }
+                                    Some(p)
+                                }
+                                Err(v1err) => {
+                                    let v2 = crate::article_delivery::short_package_v2(
+                                        &reader, &key.0, *task, actor,
+                                    )
+                                    .ok()?;
+                                    if v2["images"].as_array().map(|a| a.len() <= 1) == Some(true) {
+                                        let _ = v1err;
+                                        None
+                                    } else {
+                                        Some(v2)
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    prefetched_package = assembled;
+                }
+            }
+        }
+    }
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
@@ -670,7 +775,16 @@ pub async fn apply(
             }
             if let Some(rel)=relation{
                 // 关系稿由 begin_related 办理；普通队列不接受带关系目标的包。
-                let package=crate::article_delivery::short_package_with_relation(&tx,&key.0,publish_task,actor.trim(),rel)?;
+                // 关系稿默认纯文合法,但写手可在 layout.min_images 调高下限;
+                // 在授权落账/提前返回之前同一硬拦必须覆盖这条分支。
+                ensure_min_images(&key.2,relation,&layout)?;
+                // 预取包只在与本稿形态一致时复用:关系稿包带 post_relation 对象,
+                // 普通短帖包不带该键(v1 纯文/单图)或为 v2 数组形状——绝不能用
+                // 「键是否存在」当判据,否则纯文 v1 会被误弃,拆解失效。
+                let package=match prefetched_package.as_ref().filter(|p|p.get("post_relation").is_some()) {
+                    Some(p)=>p.clone(),
+                    None=>crate::article_delivery::short_package_with_relation(&tx,&key.0,publish_task,actor.trim(),rel)?,
+                };
                 if package["fingerprint"]!=hash{
                     return Err(conflict("引用或回复稿包与已审定版本不一致，未放行"));
                 }
@@ -678,24 +792,30 @@ pub async fn apply(
                 tx.commit().map_err(err)?;
                 return Ok(Json(outcome));
             }
+            // 配图硬拦主拦点:普通短帖入队前,实配图数低于应配下限即 409,
+            // 事务回滚不落授权行。
+            ensure_min_images(&key.2,relation,&layout)?;
             // 冻结分流与 /browser-extension 的 grant 一致:先试 v1——纯文/单图
             // 保持 v1 形状逐字不变;v1 对 2–4 张明确拒绝时才落 v2 有序多图形状,
             // v1 的其他拒绝(未签收、未审定、关系稿)原样上抛,不能被 v2 吞掉。
-            let package=match crate::article_delivery::short_package(&tx,&key.0,publish_task,actor.trim()){
-                Ok(mut p)=>{
-                    if let Some(m)=p["media"].as_object_mut(){m.remove("data");}
-                    if let Some(id)=p["media"]["id"].as_str(){
-                        p["media"]["href"]=json!(format!("/api/days/{}/media/{}/{id}",key.0,key.1));
-                    }
-                    p
-                },
-                Err(v1err)=>{
-                    let v2=crate::article_delivery::short_package_v2(&tx,&key.0,publish_task,actor.trim())?;
-                    if v2["images"].as_array().map(|a|a.len()<=1)==Some(true){
-                        return Err(v1err);
-                    }
-                    v2
-                },
+            let package=match prefetched_package.as_ref().filter(|p|p.get("post_relation").is_none()) {
+                Some(p)=>p.clone(),
+                None=>match crate::article_delivery::short_package(&tx,&key.0,publish_task,actor.trim()){
+                    Ok(mut p)=>{
+                        if let Some(m)=p["media"].as_object_mut(){m.remove("data");}
+                        if let Some(id)=p["media"]["id"].as_str(){
+                            p["media"]["href"]=json!(format!("/api/days/{}/media/{}/{id}",key.0,key.1));
+                        }
+                        p
+                    },
+                    Err(v1err)=>{
+                        let v2=crate::article_delivery::short_package_v2(&tx,&key.0,publish_task,actor.trim())?;
+                        if v2["images"].as_array().map(|a|a.len()<=1)==Some(true){
+                            return Err(v1err);
+                        }
+                        v2
+                    },
+                }
             };
             if package["fingerprint"]!=hash{
                 return Err(conflict("稿图包与已审定版本不一致，未排期"));
@@ -942,8 +1062,77 @@ pub async fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::claimed_publish_tasks;
+    use super::{claimed_publish_tasks, effective_min_images, ensure_min_images};
+    use crate::layout::Layout;
     use rusqlite::Connection;
+
+    fn layout_from(value: serde_json::Value) -> Layout {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn quote_relation() -> crate::layout::post_relation::Relation {
+        serde_json::from_value(serde_json::json!({
+            "kind":"quote","target_url":"https://x.com/someone/status/1234567890123456789"
+        }))
+        .unwrap()
+    }
+
+    // 硬拦主路径:普通 X 短帖默认应配 1 张,实配 0 必须在入队判定处 409,
+    // 错误文案须同时带应配与实配数字,操作者能直接看出缺几张。
+    #[test]
+    fn min_images_gate_blocks_plain_short_without_media() {
+        let layout = layout_from(serde_json::json!({"cover":null,"images":[]}));
+        assert_eq!(effective_min_images("x", None, &layout), 1);
+        let error = ensure_min_images("x", None, &layout).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(message.contains("应配至少 1 张"), "{message}");
+        assert!(message.contains("实配 0 张"), "{message}");
+    }
+
+    // 合法纯文:引用/文章回复关系稿默认下限 0,实配 0 放行。
+    #[test]
+    fn min_images_gate_allows_relation_pure_text() {
+        let layout = layout_from(serde_json::json!({"cover":null,"images":[]}));
+        let relation = quote_relation();
+        assert_eq!(effective_min_images("x", Some(&relation), &layout), 0);
+        ensure_min_images("x", Some(&relation), &layout).unwrap();
+    }
+
+    // 写手调高下限后,关系稿也被同一判定覆盖:声明 3 实配 2 拦,实配 3 放行。
+    // cover 计入实配数(media_ids 含封面),与装版包内 images 口径一致。
+    #[test]
+    fn min_images_gate_honors_writer_declared_raise() {
+        let shortage = layout_from(serde_json::json!({
+            "cover":"img-1",
+            "images":[{"media":"img-2","after":0,"alt":""}],
+            "min_images":3
+        }));
+        let relation = quote_relation();
+        assert_eq!(effective_min_images("x", Some(&relation), &shortage), 3);
+        let error = ensure_min_images("x", Some(&relation), &shortage).unwrap_err();
+        assert!(format!("{error:?}").contains("实配 2 张"), "{error:?}");
+        let enough = layout_from(serde_json::json!({
+            "cover":"img-1",
+            "images":[
+                {"media":"img-2","after":0,"alt":""},
+                {"media":"img-3","after":0,"alt":""}
+            ],
+            "min_images":3
+        }));
+        ensure_min_images("x", Some(&relation), &enough).unwrap();
+    }
+
+    // 旧库行 JSON 没有 min_images 字段:deny_unknown_fields 下带 default 的
+    // 可选字段必须能正常反序列化为 None,回退/旧数据不留残渣。
+    #[test]
+    fn layout_without_min_images_deserializes_as_none() {
+        let layout = layout_from(serde_json::json!({"cover":null,"images":[]}));
+        assert_eq!(layout.min_images(), None);
+        assert!(!layout.has_revision_content());
+        let declared = layout_from(serde_json::json!({"cover":null,"images":[],"min_images":0}));
+        assert_eq!(declared.min_images(), Some(0));
+        assert!(declared.has_revision_content(), "即使声明 0 也是审定内容,须进指纹");
+    }
 
     // signed_assignment 的发布单核对链:publish 单 request_key 形如
     // writing:<handoff>:publish、artifact=<handoff>;短帖交付单 request_key 为
