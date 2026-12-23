@@ -113,13 +113,14 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
     {
         let stx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| anyhow::Error::from(e))?;
-        let _sm = crate::tx_meter::TxMeter::enter("x_read_scan.settle");
+        let sm = crate::tx_meter::TxMeter::enter("x_read_scan.settle");
         settle_expired(&stx, &at)?;
         stx.commit().map_err(|e| anyhow::Error::from(e))?;
+        sm.committed();
     }
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| anyhow::Error::from(e))?;
-    let _m = crate::tx_meter::TxMeter::enter("x_read_scan.apply");
+    let meter = crate::tx_meter::TxMeter::enter("x_read_scan.apply");
     let action = v["action"].as_str().unwrap_or("");
     let response = match action {
         "order" => {
@@ -187,6 +188,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
             if stored_lease.as_deref() != Some(lease) || lease.len() != 32 { return Err(no("扫描单或租约不符")); }
             if state == "done" || state == "failed" {
                 tx.commit().map_err(|e| anyhow::Error::from(e))?;
+                meter.committed();
                 return Ok(Json(json!({"ok": true, "idempotent": true})));
             }
             if state != "claimed" { return Err(no("这份扫描单不在交回状态")); }
@@ -238,6 +240,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
         _ => return Err(no("未知动作")),
     };
     tx.commit().map_err(|e| anyhow::Error::from(e))?;
+    meter.committed();
     Ok(Json(response))
 }
 

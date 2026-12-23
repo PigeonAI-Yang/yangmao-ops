@@ -82,11 +82,19 @@ fn sender() -> &'static std::sync::mpsc::Sender<SlowRecord> {
         std::thread::Builder::new()
             .name("tx-meter-writer".into())
             .spawn(move || {
-                // 默认生产路径；隔离验证用 YMA_TX_SLOW_LOG 指到测试目录，
-                // 避免测试条目污染生产取证日志。
+                // Tests must never append to the production evidence file by
+                // default. Explicit YMA_TX_SLOW_LOG still selects a test path.
+                #[cfg(test)]
+                let default_path = std::env::temp_dir().join(
+                    format!("yangmao-tx-test-{}.log", std::process::id())
+                );
+                #[cfg(not(test))]
+                let default_path = std::path::PathBuf::from(
+                    "J:/PigeonYang/yangmao-ops/state/runtime/tx-slow.log"
+                );
                 let path: std::path::PathBuf = std::env::var("YMA_TX_SLOW_LOG")
                     .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|_| "J:/PigeonYang/yangmao-ops/state/runtime/tx-slow.log".into());
+                    .unwrap_or(default_path);
                 while let Ok(rec) = rx.recv() {
                     let line = format!(
                         "{} {} held={}ms committed={}\n",
