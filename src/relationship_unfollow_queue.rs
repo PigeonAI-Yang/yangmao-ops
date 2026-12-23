@@ -1,12 +1,12 @@
-use super::{at_or_before, claim_role, conflict, execution, manual_status, night_observation, preflight,
-    prepare_inner, reconcile_inner, save_observation, sql, FollowBrowserRead, NightRead, ACCOUNT};
+use super::{at_or_before, claim_role, commit_prepare, conflict, execution, manual_status, night_observation,
+    plan_prepare_inner, preflight, reconcile_inner, save_observation, sql, FollowBrowserRead, NightRead, ACCOUNT};
 use crate::{ApiResult, App};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 const ACTOR: &str = "工作台取关班";
 const ROLE: &str = "采集";
@@ -245,11 +245,118 @@ pub(crate) async fn serve(
     crate::extension_jobs::require_paired(&app,&headers)?;
     if !app.daily{return Err(crate::invalid(StatusCode::FORBIDDEN,"取关派发仅在原日常工作台办理"));}
     let v=tokio::task::spawn_blocking(move||{
-        let _write_role=crate::pool::enter_http_write_role("POST /api/relationship-unfollow-dispatch");
-        let mut c=crate::connection(&app.db)?;
-        dispatch(&mut c,&app.reader,command)
+        let action=match &command {
+            Command::Next=>"next",Command::Navigate{..}=>"navigate",Command::Observe{..}=>"observe",
+            Command::TargetRequestStop{..}=>"target_request_stop",Command::Begin{..}=>"begin",
+            Command::Confirm{..}=>"confirm",Command::Readback{..}=>"readback",Command::Finish{..}=>"finish",
+        };
+        let _write_role=crate::pool::enter_http_write_role(
+            format!("POST /api/relationship-unfollow-dispatch/{action}"));
+        match command {
+            Command::Next=>serve_next(&app),
+            Command::Begin{task,lease,browser_evidence}=>
+                serve_begin(&app,task,&lease,browser_evidence),
+            Command::Confirm{task,lease,browser_evidence}=>
+                serve_confirm(&app,task,&lease,browser_evidence),
+            other=>{
+                settle_unfollow_if_due(&app,Utc::now())?;
+                let mut c=crate::connection(&app.db)?;
+                dispatch(&mut c,other)
+            }
+        }
     }).await.map_err(anyhow::Error::from)??;
     Ok(Json(v))
+}
+
+fn serve_begin(app:&App,task:i64,lease:&str,browser_evidence:FollowBrowserRead)->ApiResult<Value>{
+    settle_unfollow_if_due(app,Utc::now())?;
+    let plan={
+        let reader=crate::connection_read(&app.db)?;
+        let job=leased(&reader,task,lease)?;
+        guard(&reader,&job)?;
+        let before=crate::growth_observation::case_readback(&reader,task)?.unwrap_or_default();
+        if manual_status(&reader,task)?.is_some()||before["source"]!="workbench_chrome_night_review"||
+            before["observer"]!=ACTOR||!same_read(&job,&before,&browser_evidence,Utc::now()){
+            return Err(conflict("原单已登记意图，或当前文档、对象及关系不一致"));
+        }
+        plan_prepare_inner(&reader,&app.reader,&job.day,task,ROLE,before,"chrome_unfollow_round",Some(json!({
+            "actor":ACTOR,"source":"scheduled_unfollow_policy","original_observation":job.origin.observation,
+            "round_due":job.due,"scheduled_claim_expires_at":job.until
+        })))?
+    };
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_unfollow_queue.begin_commit");
+    let job=leased(&tx,task,lease)?;
+    guard(&tx,&job)?;
+    if manual_status(&tx,task)?.is_some(){return Err(conflict("原单已有意图，只能对账"));}
+    let result=commit_prepare(&tx,&plan)?;
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(result)
+}
+
+fn serve_confirm(app:&App,task:i64,lease:&str,browser_evidence:FollowBrowserRead)->ApiResult<Value>{
+    let now=Utc::now();
+    settle_unfollow_if_due(app,now)?;
+    {
+        let reader=crate::connection_read(&app.db)?;
+        let job=leased(&reader,task,lease)?;
+        guard(&reader,&job)?;
+        let action=manual_status(&reader,task)?.ok_or_else(||conflict("缺本单取关意图"))?;
+        if action["status"]!="pending_reconciliation"||action["execution_config_at_intent"]["mode"]!="chrome_unfollow_round"||
+            action["actor"]!=ROLE||!same_read(&job,&action["before"],&browser_evidence,now) {
+            return Err(conflict("原意图、同一 UID 或确认窗前态不再匹配"));
+        }
+        // 外部保护表/legacy 核验只在读池执行；写事务只复核原单与意图仍是同一版。
+        preflight(&reader,&app.reader,task,&action["before"])?;
+    }
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_unfollow_queue.confirm_commit");
+    let job=leased(&tx,task,lease)?;
+    guard(&tx,&job)?;
+    let action=manual_status(&tx,task)?.ok_or_else(||conflict("缺本单取关意图"))?;
+    if action["status"]!="pending_reconciliation"||action["execution_config_at_intent"]["mode"]!="chrome_unfollow_round"||
+        action["actor"]!=ROLE||!same_read(&job,&action["before"],&browser_evidence,now) {
+        return Err(conflict("原意图、同一 UID 或确认窗前态不再匹配"));
+    }
+    let changed=tx.execute("UPDATE relationship_manual_actions
+        SET decision_evidence=json_set(decision_evidence,'$.chrome_unfollow_confirmation_requested_at',?2)
+        WHERE task=?1 AND confirmed_at IS NULL
+          AND julianday(json_extract(decision_evidence,'$.handoff.evidence_valid_until'))>julianday(?2)
+          AND json_type(decision_evidence,'$.chrome_unfollow_confirmation_requested_at') IS NULL",
+        params![task,now.to_rfc3339()]).map_err(sql)?;
+    let result=json!({"status":if changed==1{"confirmation_allowed"}else{"reconciliation_only"},"intent_id":task});
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(result)
+}
+
+fn cleanup_needed(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<bool>{
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue
+          WHERE (state='queued' AND julianday(deadline)<=julianday(?1))
+             OR (state='leased' AND julianday(claimed_until)<=julianday(?1)))",
+        [now.to_rfc3339()],|r|r.get(0),
+    )
+}
+
+fn settle_unfollow_if_due(app:&App,now:DateTime<Utc>)->ApiResult<()>{
+    let needed={
+        let reader=crate::connection_read(&app.db)?;
+        cleanup_needed(&reader,now).map_err(sql)?
+    };
+    if !needed{return Ok(());}
+    let _cleanup_role=crate::pool::enter_http_write_role(
+        "POST /api/relationship-unfollow-dispatch/settle");
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_unfollow_queue.settle");
+    settle(&tx,now).map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(())
 }
 
 struct Job {
@@ -396,12 +503,16 @@ fn requeue_instead(c:&Connection,id:i64,reason:&str,last_detail:Option<&str>,evi
     Ok(changed>0)
 }
 
-fn next(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
+struct ClosePlan{job:Job,state:&'static str,reason:&'static str,detail:Option<String>}
+
+struct NextPlan{closes:Vec<ClosePlan>,job:Option<Job>}
+
+fn plan_next(c:&Connection,now:DateTime<Utc>)->ApiResult<NextPlan>{
     let lane=execution::lane("unfollow_review").unwrap().view(c).map_err(sql)?;
     let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue WHERE state='leased')",[],|r|r.get(0)).map_err(sql)?;
     if busy||lane["enabled"]!=true||lane["local_spacing_until"].is_string()||
         crate::browser_work::held_for(c,ACCOUNT,LANE)?.is_some() {
-        return Ok(json!({"job":null}));
+        return Ok(NextPlan{closes:Vec::new(),job:None});
     }
     let jobs=c.prepare("SELECT q.task,w.day,q.target,q.uid,q.original_task,q.original_observation,q.due_at,q.deadline,w.state
         FROM relationship_unfollow_queue q JOIN role_work w ON w.id=q.task
@@ -411,43 +522,91 @@ fn next(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
             origin:Origin{target:r.get(2)?,uid:r.get(3)?,task:r.get(4)?,observation:r.get(5)?},
             due:r.get(6)?,until:r.get(7)?},r.get::<_,String>(8)?))).map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
-    for (mut job,role_state) in jobs{
+    let mut closes=Vec::new();
+    for (job,role_state) in jobs{
         if role_state!="assigned" {
             // An existing claimed case is not the browser's to finish or re-adopt.
-            c.execute("UPDATE relationship_unfollow_queue SET state='not_submitted',reason='role_state_changed',finished_at=?2
-                WHERE task=?1",params![job.task,now.to_rfc3339()]).map_err(sql)?;
+            closes.push(ClosePlan{job,state:"not_submitted",reason:"role_state_changed",detail:None});
             continue;
         }
         if let Some(stop)=target_read_hold(c,&job.origin.uid)? {
             let detail=format!("此 UID 的主页关系请求停点 #{} 尚未恢复",stop["id"]);
-            close(c,job.task,"not_submitted","target_profile_request_held",Some(&detail),&[],now).map_err(sql)?;
+            closes.push(ClosePlan{job,state:"not_submitted",reason:"target_profile_request_held",detail:Some(detail)});
             continue;
         }
         match job.verify_origin(c) {
             Ok(())=>{}
             Err(crate::ApiError(StatusCode::CONFLICT,detail))=>{
-                close(c,job.task,"not_submitted","original_relationship_changed",Some(&detail),&[],now).map_err(sql)?;
+                closes.push(ClosePlan{job,state:"not_submitted",reason:"original_relationship_changed",detail:Some(detail)});
                 continue;
             }
             Err(e)=>return Err(e),
         }
         if manual_status(c,job.task)?.is_some() {
-            close(c,job.task,"unknown","result_pending",None,&[],now).map_err(sql)?;
+            closes.push(ClosePlan{job,state:"unknown",reason:"result_pending",detail:None});
             continue;
         }
-        let lease:String=c.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(sql)?;
+        return Ok(NextPlan{closes,job:Some(job)});
+    }
+    Ok(NextPlan{closes,job:None})
+}
+
+fn commit_next(tx:&Connection,plan:NextPlan,now:DateTime<Utc>)->ApiResult<Value>{
+    for pending in plan.closes {
+        let still_invalid=match pending.reason {
+            "role_state_changed"=>tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM role_work WHERE id=?1 AND state='assigned')",
+                [pending.job.task],|r|r.get::<_,bool>(0)).map_err(sql)?,
+            "target_profile_request_held"=>target_read_hold(tx,&pending.job.origin.uid)?.is_some(),
+            "original_relationship_changed"=>matches!(pending.job.verify_origin(tx),
+                Err(crate::ApiError(StatusCode::CONFLICT,_))),
+            "result_pending"=>manual_status(tx,pending.job.task)?.is_some(),
+            _=>false,
+        };
+        let queued:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue WHERE task=?1 AND state='queued')",
+            [pending.job.task],|r|r.get(0)).map_err(sql)?;
+        if still_invalid&&queued {
+            close(tx,pending.job.task,pending.state,pending.reason,pending.detail.as_deref(),&[],now).map_err(sql)?;
+        }
+    }
+    let Some(mut job)=plan.job else{return Ok(json!({"job":null}));};
+    let available:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue q JOIN role_work w ON w.id=q.task
+         WHERE q.task=?1 AND q.state='queued' AND w.state='assigned'
+           AND julianday(q.due_at)<=julianday(?2) AND julianday(q.deadline)>julianday(?2))",
+        params![job.task,now.to_rfc3339()],|r|r.get(0)).map_err(sql)?;
+    if !available||target_read_hold(tx,&job.origin.uid)?.is_some()||manual_status(tx,job.task)?.is_some()||
+        job.verify_origin(tx).is_err() {
+        return Ok(json!({"job":null}));
+    }
+    let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(sql)?;
         let deadline=DateTime::parse_from_rfc3339(&job.until).map_err(anyhow::Error::from)?.with_timezone(&Utc);
         job.until=(now+Duration::seconds(75)).min(deadline).to_rfc3339();
         let stamp=now.to_rfc3339();
-        c.execute("UPDATE role_work SET state='claimed' WHERE id=?1 AND state='assigned'",[job.task]).map_err(sql)?;
-        c.execute("INSERT OR IGNORE INTO role_work_events VALUES(?1,'auto_unfollow_claim',?2,?3)",params![job.task,ACTOR,stamp]).map_err(sql)?;
-        c.execute("UPDATE relationship_unfollow_queue SET state='leased',lease=?2,claimed_at=?3,claimed_until=?4
+        let claimed=tx.execute("UPDATE role_work SET state='claimed' WHERE id=?1 AND state='assigned'",[job.task]).map_err(sql)?;
+        if claimed!=1{return Ok(json!({"job":null}));}
+        tx.execute("INSERT OR IGNORE INTO role_work_events VALUES(?1,'auto_unfollow_claim',?2,?3)",params![job.task,ACTOR,stamp]).map_err(sql)?;
+        let leased=tx.execute("UPDATE relationship_unfollow_queue SET state='leased',lease=?2,claimed_at=?3,claimed_until=?4
             WHERE task=?1 AND state='queued'",params![job.task,lease,stamp,job.until]).map_err(sql)?;
+        if leased!=1{return Err(conflict("取关候选已被并发改变"));}
         let mut context=job.context();
         context["lease"]=json!(lease);
-        return Ok(json!({"job":context}));
-    }
-    Ok(json!({"job":null}))
+        Ok(json!({"job":context}))
+}
+
+fn serve_next(app:&App)->ApiResult<Value>{
+    let now=Utc::now();
+    settle_unfollow_if_due(app,now)?;
+    let plan={
+        let reader=crate::connection_read(&app.db)?;
+        plan_next(&reader,now)?
+    };
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_unfollow_queue.next_commit");
+    let result=commit_next(&tx,plan,now)?;
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(result)
 }
 
 fn record_target_request_stop(c:&Connection,job:&Job,raw:&Value)->ApiResult<Option<Value>> {
@@ -472,12 +631,11 @@ fn record_target_request_stop(c:&Connection,job:&Job,raw:&Value)->ApiResult<Opti
     target_read_hold(c,&job.origin.uid)
 }
 
-fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
+fn dispatch(c:&mut Connection,command:Command)->ApiResult<Value>{
     let now=Utc::now();
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    settle(&tx,now).map_err(sql)?;
     let result=match command {
-        Command::Next=>next(&tx,now)?,
+        Command::Next=>unreachable!("Next must use serve_next"),
         Command::Navigate{task,lease}=>{
             let j=leased(&tx,task,&lease)?;
             guard(&tx,&j)?;
@@ -513,36 +671,8 @@ fn dispatch(c:&mut Connection,reader:&Path,command:Command)->ApiResult<Value>{
             let j=leased(&tx,task,&lease)?;
             json!({"status":"target_request_stop_recorded","stop":record_target_request_stop(&tx,&j,&evidence)?})
         }
-        Command::Begin{task,lease,browser_evidence}=>{
-            let j=leased(&tx,task,&lease)?;
-            guard(&tx,&j)?;
-            let before=crate::growth_observation::case_readback(&tx,task)?.unwrap_or_default();
-            if manual_status(&tx,task)?.is_some()||before["source"]!="workbench_chrome_night_review"||
-                before["observer"]!=ACTOR||!same_read(&j,&before,&browser_evidence,now){
-                return Err(conflict("原单已登记意图，或当前文档、对象及关系不一致"));
-            }
-            prepare_inner(&tx,reader,&j.day,task,ROLE,before,"chrome_unfollow_round",Some(json!({
-                "actor":ACTOR,"source":"scheduled_unfollow_policy","original_observation":j.origin.observation,
-                "round_due":j.due,"scheduled_claim_expires_at":j.until
-            })))?
-        }
-        Command::Confirm{task,lease,browser_evidence}=>{
-            let j=leased(&tx,task,&lease)?;
-            guard(&tx,&j)?;
-            let action=manual_status(&tx,task)?.ok_or_else(||conflict("缺本单取关意图"))?;
-            if action["status"]!="pending_reconciliation"||action["execution_config_at_intent"]["mode"]!="chrome_unfollow_round"||
-                action["actor"]!=ROLE||!same_read(&j,&action["before"],&browser_evidence,now) {
-                return Err(conflict("原意图、同一 UID 或确认窗前态不再匹配"));
-            }
-            preflight(&tx,reader,task,&action["before"])?;
-            let changed=tx.execute("UPDATE relationship_manual_actions
-                SET decision_evidence=json_set(decision_evidence,'$.chrome_unfollow_confirmation_requested_at',?2)
-                WHERE task=?1 AND confirmed_at IS NULL
-                  AND julianday(json_extract(decision_evidence,'$.handoff.evidence_valid_until'))>julianday(?2)
-                  AND json_type(decision_evidence,'$.chrome_unfollow_confirmation_requested_at') IS NULL",
-                params![task,now.to_rfc3339()]).map_err(sql)?;
-            json!({"status":if changed==1{"confirmation_allowed"}else{"reconciliation_only"},"intent_id":task})
-        }
+        Command::Begin{..}=>unreachable!("Begin must use serve_begin"),
+        Command::Confirm{..}=>unreachable!("Confirm must use serve_confirm"),
         Command::Readback{task,lease,night_read}=>{
             let j=leased(&tx,task,&lease)?;
             let read=night_observation(&j.context(),task,ACTOR,night_read)?;
@@ -838,5 +968,67 @@ mod tests {
         dead_case(&db,4373,"shitunote",&future);
         assert!(probe_job(5300).verify_origin(&db).is_err(),
             "deadline 未过的挂起动作必须拦截新单");
+    }
+
+    #[test]
+    fn overlapping_unfollow_next_issues_one_lease_and_retry_is_empty(){
+        use super::{serve_next,ACCOUNT};
+        use rusqlite::params;
+        use serde_json::Value;
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("yma-unfollow-next-{}-{nonce}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db=root.join("ops.sqlite3");
+        drop(crate::connection(&db).unwrap());
+        let now=Utc::now();
+        let at=now.to_rfc3339();
+        let due=(now-Duration::seconds(1)).to_rfc3339();
+        let deadline=(now+Duration::hours(1)).to_rfc3339();
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at)
+                VALUES('relationship_review',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')",[]).unwrap();
+            c.execute("INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                VALUES(9549,'2026-12-22','r9549','relationship','原关注','测试','工作台日历','采集','采集','received',?1)",[&at]).unwrap();
+            c.execute("INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                VALUES(9530,'2026-12-23','r9530','relationship','取关候选','测试','工作台日历','采集','采集','assigned',?1)",[&at]).unwrap();
+            c.execute("INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+                VALUES(9530,?1,'bob','unfollow_review','test','test')",[ACCOUNT]).unwrap();
+            c.execute("INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence,confirmed_at)
+                VALUES(9549,?1,'bob','follow_candidate','采集','123456789',?2,'{}','{}',?2)",params![ACCOUNT,at]).unwrap();
+            c.execute("INSERT INTO relationship_observations(seq,task,account,target,key,actor,outcome,at,evidence)
+                VALUES(1,9549,?1,'bob','followed','采集','followed_manually',?2,'test')",params![ACCOUNT,at]).unwrap();
+            c.execute("INSERT INTO relationship_unfollow_queue
+                (task,original_task,original_observation,uid,target,due_at,deadline,created_at,state)
+                VALUES(9530,9549,1,'123456789','bob',?1,?2,?3,'queued')",params![due,deadline,at]).unwrap();
+        }
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=db.clone();
+        let app=std::sync::Arc::new(fixture);
+        let barrier=std::sync::Arc::new(std::sync::Barrier::new(12));
+        let mut threads=Vec::new();
+        for _ in 0..12 {
+            let app=app.clone();
+            let barrier=barrier.clone();
+            threads.push(std::thread::spawn(move||{
+                let _role=crate::pool::enter_http_write_role("test unfollow Next");
+                barrier.wait();
+                serve_next(&app)
+            }));
+        }
+        let replies:Vec<Value>=threads.into_iter().map(|thread|{
+            thread.join().unwrap().unwrap_or_else(|e|panic!("unfollow Next failed: {e:?}"))
+        }).collect();
+        assert_eq!(replies.iter().filter(|v|v["job"].is_object()).count(),1,
+            "overlapping unfollow clients must share one CAS winner: {replies:?}");
+        let c=crate::connection(&db).unwrap();
+        let (state,count):(String,i64)=c.query_row(
+            "SELECT state,(SELECT COUNT(*) FROM relationship_unfollow_queue WHERE state='leased')
+             FROM relationship_unfollow_queue WHERE task=9530",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!((state.as_str(),count),("leased",1));
+        drop(c);
+        let _role=crate::pool::enter_http_write_role("test unfollow retry");
+        let retry=serve_next(&app).unwrap();
+        assert!(retry["job"].is_null(),"unfollow retry must not issue a second lease: {retry}");
     }
 }

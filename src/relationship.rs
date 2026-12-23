@@ -972,8 +972,28 @@ pub(crate) fn prepare(c: &mut Connection, reader: &Path, day: &str, id: i64, act
     Ok(result)
 }
 
+pub(super) struct PreparePlan {
+    id:i64, target:String, intent:String, actor:String, uid:String, prepared_at:String,
+    before:String, decision_evidence:String, status:String, handoff:Value,
+}
+
+pub(super) fn commit_prepare(c:&Connection,plan:&PreparePlan)->ApiResult<Value>{
+    c.execute("INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![plan.id,ACCOUNT,plan.target,plan.intent,plan.actor,plan.uid,plan.prepared_at,
+            plan.before,plan.decision_evidence]).map_err(sql)?;
+    let result=manual_status(c,plan.id)?;
+    Ok(json!({"status":plan.status,"action":result,"execution_handoff":plan.handoff}))
+}
+
 fn prepare_inner(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str,before:Value,
     mode:&str,chrome_approval:Option<Value>)->ApiResult<Value>{
+    let plan=plan_prepare_inner(c,reader,day,id,actor,before,mode,chrome_approval)?;
+    commit_prepare(c,&plan)
+}
+
+pub(super) fn plan_prepare_inner(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str,before:Value,
+    mode:&str,chrome_approval:Option<Value>)->ApiResult<PreparePlan>{
     let scheduled=chrome_approval.as_ref().and_then(|v|v["scheduled_claim_expires_at"].as_str())
         .and_then(|at|DateTime::parse_from_rfc3339(at).ok()).map(|at|at.with_timezone(&Utc));
     if scheduled.is_none()&&follow_queue::active(c,id).map_err(sql)?{
@@ -1030,13 +1050,12 @@ fn prepare_inner(c:&Connection,reader:&Path,day:&str,id:i64,actor:&str,before:Va
             Some("workbench_chrome_night_review")=>"observe_night_review",_=>"reconcile"}});
     let mut permit=evidence;
     permit["handoff"]=handoff.clone();
-    c.execute("INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![id,ACCOUNT,who,case["intent"].as_str(),actor,uid,
-            issued_at.to_rfc3339(),before.to_string(),permit.to_string()]).map_err(sql)?;
-    let result=manual_status(c,id)?;
-    Ok(json!({"status":if chrome_once{mode}else{"manual_step_ready"},
-        "action":result,"execution_handoff":handoff}))
+    Ok(PreparePlan{
+        id,target:who.to_string(),intent:case["intent"].as_str().unwrap_or_default().to_string(),
+        actor:actor.to_string(),uid:uid.to_string(),prepared_at:issued_at.to_rfc3339(),
+        before:before.to_string(),decision_evidence:permit.to_string(),
+        status:if chrome_once{mode}else{"manual_step_ready"}.to_string(),handoff,
+    })
 }
 
 pub(crate) fn reconcile(c: &mut Connection, day: &str, id: i64, actor: &str, after: Value) -> ApiResult<Value> {

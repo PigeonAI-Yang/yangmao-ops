@@ -1,4 +1,5 @@
-use super::{conflict,execution,follow_browser_evidence,follow_identity,manual_status,prepare_inner,sql,FollowBrowserRead,ACCOUNT};
+use super::{commit_prepare,conflict,execution,follow_browser_evidence,follow_identity,manual_status,
+    plan_prepare_inner,sql,FollowBrowserRead,ACCOUNT};
 use crate::{invalid,App,ApiResult};
 use axum::{extract::State,http::{HeaderMap,StatusCode},Json};
 use chrono::{DateTime,Duration,FixedOffset,Utc};
@@ -293,13 +294,47 @@ pub(crate) async fn serve(State(app):State<Arc<App>>,headers:HeaderMap,Json(inpu
             format!("POST /api/relationship-follow-dispatch/{action}"));
         match input {
             Command::Next{policy_auto}=>serve_next(&app,policy_auto),
+            Command::NextReadback=>serve_readback_next(&app),
+            Command::Begin{task,lease,browser_evidence}=>
+                serve_begin(&app,task,&lease,browser_evidence),
             other=>{
+                settle_follow_if_due(&app,Utc::now())?;
                 let mut c=crate::connection(&app.db)?;
-                dispatch(&mut c,&app.reader,other)
+                dispatch(&mut c,other)
             }
         }
     }).await.map_err(anyhow::Error::from)??;
     Ok(Json(result))
+}
+
+fn serve_begin(app:&App,task:i64,lease:&str,browser_evidence:FollowBrowserRead)->ApiResult<Value>{
+    let now=Utc::now();
+    settle_follow_if_due(app,now)?;
+    let plan={
+        let reader=crate::connection_read(&app.db)?;
+        let (day,actor,uid,_at,_until)=leased(&reader,task,lease)?;
+        if manual_status(&reader,task)?.is_some(){return Err(conflict("原单已有意图，只能对账"));}
+        let before=follow_browser_evidence(&reader,&day,task,&actor,browser_evidence)?;
+        if before["uid"]!=uid{return Err(conflict("浏览器对象不是本单放行对象"));}
+        let automatic=view(&reader,task).map_err(sql)?.is_some_and(|v|v["automatic"]==true);
+        if automatic&&!bound_policy(&reader,task).map_err(sql)?{
+            return Err(conflict("本单的原策略证据或开关版本已变，未登记关注意图"));
+        }
+        plan_prepare_inner(&reader,&app.reader,&day,task,&actor,before,"chrome_follow_once",Some(json!({
+            "actor":if automatic{"工作台关注班"}else{&actor},
+            "source":if automatic{"automatic_uid_policy"}else{"assignee_scheduled_chrome_follow"},
+            "authorized_at":_at,"scheduled_claim_expires_at":_until
+        })))?
+    };
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.begin_commit");
+    leased(&tx,task,lease)?;
+    if manual_status(&tx,task)?.is_some(){return Err(conflict("原单已有意图，只能对账"));}
+    let result=commit_prepare(&tx,&plan)?;
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(result)
 }
 
 fn cleanup_needed(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<bool>{
@@ -311,23 +346,29 @@ fn cleanup_needed(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<bool>{
     Ok(queue||readback::needs_settle(c,now)?)
 }
 
+fn settle_follow_if_due(app:&App,now:DateTime<Utc>)->ApiResult<()>{
+    let needed={
+        let reader=crate::connection_read(&app.db)?;
+        cleanup_needed(&reader,now).map_err(sql)?
+    };
+    if !needed{return Ok(());}
+    let _cleanup_role=crate::pool::enter_http_write_role(
+        "POST /api/relationship-follow-dispatch/settle");
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.settle");
+    settle_expired(&tx).map_err(sql)?;
+    readback::settle(&tx,now).map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(())
+}
+
 // Next 先做独立的到期清理短事务，再把全部候选/配额决策放到读池。legacy reader
 // 文件读取与数据库计算不在写池 checkout 内进行；最终领取只做短 Immediate CAS。
 fn serve_next(app:&App,policy_auto:bool)->ApiResult<Value>{
     let now=Utc::now();
-    let needs_cleanup={
-        let reader=crate::connection_read(&app.db)?;
-        cleanup_needed(&reader,now).map_err(sql)?
-    };
-    if needs_cleanup {
-        let mut c=crate::connection(&app.db)?;
-        let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-        let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.settle");
-        settle_expired(&tx).map_err(sql)?;
-        readback::settle(&tx,now).map_err(sql)?;
-        tx.commit().map_err(sql)?;
-        meter.committed();
-    }
+    settle_follow_if_due(app,now)?;
     let reader=crate::connection_read(&app.db)?;
     let plan=plan_next(&reader,&app.reader,policy_auto,now)?;
     drop(reader);
@@ -338,6 +379,23 @@ fn serve_next(app:&App,policy_auto:bool)->ApiResult<Value>{
         NextPlan::Unknown(task,reason)=>finish_next_unknown(&app.db,task,&reason,now),
         NextPlan::Commit(plan)=>commit_next(&app.db,plan,now),
     }
+}
+
+fn serve_readback_next(app:&App)->ApiResult<Value>{
+    let now=Utc::now();
+    settle_follow_if_due(app,now)?;
+    let plan={
+        let reader=crate::connection_read(&app.db)?;
+        readback::plan_next(&reader)?
+    };
+    let Some(plan)=plan else{return Ok(json!({"job":null}));};
+    let mut c=crate::connection(&app.db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.next_readback_commit");
+    let result=readback::commit_next(&tx,&plan,now)?;
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(result)
 }
 
 struct NextJobPlan {
@@ -548,35 +606,18 @@ fn commit_next(db:&Path,plan:NextJobPlan,now:DateTime<Utc>)->ApiResult<Value>{
         "request_pacing":authorized["request_pacing"],"execution_trace_supported":true}}))
 }
 
-fn dispatch(c:&mut Connection,reader:&Path,input:Command)->ApiResult<Value>{
+fn dispatch(c:&mut Connection,input:Command)->ApiResult<Value>{
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let now=Utc::now();
-    if cleanup_needed(&tx,now).map_err(sql)? {
-        settle_expired(&tx).map_err(sql)?;
-        readback::settle(&tx,now).map_err(sql)?;
-    }
     let result=match input {
-        Command::NextReadback=>readback::next(&tx,now)?,
+        Command::NextReadback=>unreachable!("NextReadback must use serve_readback_next"),
         Command::NextRecordedReadbackCleanup=>readback::next_recorded_cleanup(&tx,now)?,
         Command::FinishReadback{task,lease,reason,browser_evidence}=>
             readback::finish(&tx,now,task,&lease,&reason,browser_evidence)?,
         Command::ReadbackCleanup{task,lease,status}=>readback::record_cleanup(&tx,now,task,&lease,&status)?,
         // Next 在 serve_next 中先用读池完成决策，再以短事务 CAS 领取。
         Command::Next{..}=>unreachable!("Next must use serve_next"),
-        Command::Begin{task,lease,browser_evidence}=>{
-            let (day,actor,uid,at,until)=leased(&tx,task,&lease)?;
-            if manual_status(&tx,task)?.is_some(){return Err(conflict("原单已有意图，只能对账"));}
-            let before=follow_browser_evidence(&tx,&day,task,&actor,browser_evidence)?;
-            if before["uid"]!=uid{return Err(conflict("浏览器对象不是本单放行对象"));}
-            let automatic=view(&tx,task).map_err(sql)?.is_some_and(|v|v["automatic"]==true);
-            if automatic && !bound_policy(&tx,task).map_err(sql)?{
-                return Err(conflict("本单的原策略证据或开关版本已变，未登记关注意图"));
-            }
-            prepare_inner(&tx,reader,&day,task,&actor,before,"chrome_follow_once",Some(json!({
-                "actor":if automatic{"工作台关注班"}else{&actor},
-                "source":if automatic{"automatic_uid_policy"}else{"assignee_scheduled_chrome_follow"},"authorized_at":at,
-                "scheduled_claim_expires_at":until})))?
-        }
+        Command::Begin{..}=>unreachable!("Begin must use serve_begin"),
         Command::Permit{task,lease}=>{
             let (day,actor,uid,_,_)=leased(&tx,task,&lease)?;
             let (_,current_uid)=follow_identity(&tx,&day,task,&actor)?;
@@ -644,7 +685,7 @@ mod tests {
     use std::time::{SystemTime,UNIX_EPOCH};
 
     #[test]
-    fn overlapping_next_clients_issue_exactly_one_lease_and_retry_is_empty() {
+    fn overlapping_next_and_readback_clients_issue_one_lease_and_retry_is_empty() {
         let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root=std::env::temp_dir().join(format!("yma-follow-next-{}-{nonce}",std::process::id()));
         std::fs::create_dir_all(root.join(".scratch")).unwrap();
@@ -720,5 +761,50 @@ mod tests {
         let _role=crate::pool::enter_http_write_role("test follow retry");
         let retry=serve_next(&app,false).unwrap();
         assert!(retry["job"].is_null(),"client timeout retry must not issue a second lease: {retry}");
+
+        // 下一条已产生未知关注意图，进入只读回扫候选；同样只允许一个租约。
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute("UPDATE relationship_follow_queue SET state='not_submitted',lease=NULL,claimed_until=NULL WHERE task=9520",[]).unwrap();
+            c.execute(
+                "INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                 VALUES(9521,'2026-12-23','r9521','relationship','关注回扫','测试','工作台日历','采集','采集','claimed',?1)",
+                [&at]).unwrap();
+            c.execute("INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+                VALUES(9521,?1,'bob','follow_candidate','test','test')",[ACCOUNT]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_follow_queue(task,day,actor,uid,due_at,deadline,authorized_at,state)
+                 VALUES(9521,'2026-12-23','采集','987654321',?1,?2,?3,'unknown')",
+                params![due,deadline,at]).unwrap();
+            c.execute("INSERT INTO relationship_follow_auto(task,growth_sha,policy_version,config_version,click_released_at)
+                VALUES(9521,'sha',1,1,?1)",[&at]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence)
+                 VALUES(9521,?1,'bob','follow_candidate','采集','987654321',?2,?3,'{}')",
+                params![ACCOUNT,at,json!({"browser":{"tab_id":1,"document_id":"readback-tab"}}).to_string()]).unwrap();
+        }
+        let barrier=Arc::new(std::sync::Barrier::new(12));
+        let mut threads=Vec::new();
+        for _ in 0..12 {
+            let app=app.clone();
+            let barrier=barrier.clone();
+            threads.push(std::thread::spawn(move||{
+                let _role=crate::pool::enter_http_write_role("test follow NextReadback");
+                barrier.wait();
+                serve_readback_next(&app)
+            }));
+        }
+        let replies:Vec<Value>=threads.into_iter().map(|thread|{
+            thread.join().unwrap().unwrap_or_else(|e|panic!("NextReadback failed: {e:?}"))
+        }).collect();
+        assert_eq!(replies.iter().filter(|v|v["job"].is_object()).count(),1,
+            "overlapping readback clients must share one CAS winner: {replies:?}");
+        let c=crate::connection(&db).unwrap();
+        let readbacks:i64=c.query_row("SELECT COUNT(*) FROM relationship_follow_readback",[],|r|r.get(0)).unwrap();
+        assert_eq!(readbacks,1);
+        drop(c);
+        let _role=crate::pool::enter_http_write_role("test follow readback retry");
+        let retry=serve_readback_next(&app).unwrap();
+        assert!(retry["job"].is_null(),"readback retry must not issue a second lease: {retry}");
     }
 }
