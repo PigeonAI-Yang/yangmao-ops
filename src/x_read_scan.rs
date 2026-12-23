@@ -49,6 +49,29 @@ fn settle_expired(tx: &Connection, at: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn needs_settle(c: &Connection, at: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM x_read_scan_jobs
+        WHERE state IN ('queued','claimed') AND julianday(deadline)<=julianday(?1))",
+        [at], |r| r.get(0))?)
+}
+
+fn settle_if_due(app: &App, at: &str) -> anyhow::Result<()> {
+    let needed = {
+        let reader = crate::connection_read(&app.db)?;
+        needs_settle(&reader, at)?
+    };
+    if !needed { return Ok(()); }
+    let _settle_role = crate::pool::enter_http_write_role("POST /api/x-read-scan#settle");
+    let mut c = crate::connection(&app.db)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(anyhow::Error::from)?;
+    let meter = crate::tx_meter::TxMeter::enter("x_read_scan.settle");
+    settle_expired(&tx, at)?;
+    tx.commit().map_err(anyhow::Error::from)?;
+    meter.committed();
+    Ok(())
+}
+
 // 手工下单载荷校验: kind/status_verify 要求 x.com 单帖 URL;
 // timeline_scan 要求 x.com 搜索或主页 URL, fingerprint 可选但用于核验时必填。
 fn validate_packet(v: &Value) -> Result<Value, crate::ApiError> {
@@ -107,17 +130,12 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
     } else {
         crate::same_host(&app, &h)?;
     }
+    let at = chrono::Utc::now().to_rfc3339();
+    let now = chrono::DateTime::parse_from_rfc3339(&at)
+        .map_err(|e| crate::invalid(StatusCode::INTERNAL_SERVER_ERROR, &format!("本地时钟格式无效:{e}")))?
+        .with_timezone(&chrono::Utc);
+    settle_if_due(&app, &at).map_err(|e| crate::invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let mut c = crate::connection(&app.db)?;
-    let now = chrono::Utc::now();
-    let at = now.to_rfc3339();
-    {
-        let stx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| anyhow::Error::from(e))?;
-        let sm = crate::tx_meter::TxMeter::enter("x_read_scan.settle");
-        settle_expired(&stx, &at)?;
-        stx.commit().map_err(|e| anyhow::Error::from(e))?;
-        sm.committed();
-    }
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| anyhow::Error::from(e))?;
     let meter = crate::tx_meter::TxMeter::enter("x_read_scan.apply");
@@ -511,6 +529,19 @@ mod tests {
             "undelivered,undelivered,done,queued");
         assert_eq!(rows("SELECT group_concat(kind) FROM (SELECT kind FROM x_read_scan_events ORDER BY job_id)"),
             "queue_expired,claim_expired");
+    }
+
+    #[test]
+    fn settle_need_probe_distinguishes_idle_and_due_queues() {
+        let c=Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        c.execute("INSERT INTO x_read_scan_jobs(ordered_at,due_at,deadline,packet,state,ordered_by)
+            VALUES('','','2026-12-17T16:36:04Z','{}','queued','test')",[]).unwrap();
+        assert!(!needs_settle(&c,"2026-12-17T16:36:03Z").unwrap(),
+            "无到期单时预判必须为 false,调用方才跳得过 settle 写事务");
+        c.execute("INSERT INTO x_read_scan_jobs(ordered_at,due_at,deadline,packet,state,ordered_by)
+            VALUES('','','2026-12-17T16:36:03Z','{}','claimed','test')",[]).unwrap();
+        assert!(needs_settle(&c,"2026-12-17T16:36:03Z").unwrap());
     }
 
     fn memdb() -> Connection {

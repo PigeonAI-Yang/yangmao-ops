@@ -1255,6 +1255,18 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             .map_err(|_|no("执行步骤格式不符"))?;
         return crate::browser_work::article_workbench::apply_transport(&app,day,task_id,&actor,typed,Some((operation,action,supplied_attempt(&v)?))).map(Json);
     }
+    // derive 的重查询链(装版账、回执相位、各续办授权、到点提交)全是只读,
+    // 先走读池跑出候选;写事务只留浏览器复核、driver 心跳、不变量复核、
+    // 派单 INSERT 与授权 CAS。预判到派单间隙的状态漂移由写事务内的复核
+    // 与 CAS 兜底——授权被并发领走或新写入出现时安全回退不派单,空缺只
+    // 留到客户端下一跳(秒级)带上新快照补齐。
+    let next_precalc=if v["action"].as_str()==Some("next"){
+        let pre_at=chrono::Utc::now().to_rfc3339();
+        let reader=crate::connection_read(&app.db)?;
+        Some(derive(&reader,&pre_at,v["attempt_echo"]==true,v["profile_readback"]==true,v["public_identity_recheck"]==true,
+             v["layout_resume"]==LAYOUT_RESUME_CAPABILITY,v["stream_layout_resume"]==STREAM_RESUME_CAPABILITY,v["picker_layout_resume"]==PICKER_RESUME_CAPABILITY,v["picker_binding_recheck"]==PICKER_RECHECK_CAPABILITY,v["stream_media_persistence"]==STREAM_PERSISTENCE_CAPABILITY,v["stream_saved_media_visibility"]==SAVED_MEDIA_VISIBILITY_CAPABILITY,v["stream_saved_editor_hydration"]==SAVED_EDITOR_HYDRATION_CAPABILITY,v["stream_visual_media"]==STREAM_VISUAL_MEDIA_CAPABILITY,v["stream_checkpoint"]==STREAM_CHECKPOINT_CAPABILITY,v["stream_persisted_side"]==PERSISTED_CHECKPOINT_CAPABILITY,v["editor_snapshot"]=="article-editor-read-only-v1",v["editor_snapshot_ordered"]=="article-editor-order-v1",
+             v["editor_slot_repair"]==SLOT_REPAIR_CAPABILITY,v["editor_model_inventory"]=="article-editor-model-inventory-v1")?)
+    } else { None };
     let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql)?;
     let at=chrono::Utc::now().to_rfc3339();
@@ -1272,9 +1284,27 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 params![version,at]).map_err(sql)?;
             let hold=crate::browser_work::held_for(&tx,ACCOUNT,LANE)?;
             let enabled=crate::task_admin::dispatch_enabled(&tx,"x_article")?;
-            match derive(&tx,&at,v["attempt_echo"]==true,v["profile_readback"]==true,v["public_identity_recheck"]==true,
-                 v["layout_resume"]==LAYOUT_RESUME_CAPABILITY,v["stream_layout_resume"]==STREAM_RESUME_CAPABILITY,v["picker_layout_resume"]==PICKER_RESUME_CAPABILITY,v["picker_binding_recheck"]==PICKER_RECHECK_CAPABILITY,v["stream_media_persistence"]==STREAM_PERSISTENCE_CAPABILITY,v["stream_saved_media_visibility"]==SAVED_MEDIA_VISIBILITY_CAPABILITY,v["stream_saved_editor_hydration"]==SAVED_EDITOR_HYDRATION_CAPABILITY,v["stream_visual_media"]==STREAM_VISUAL_MEDIA_CAPABILITY,v["stream_checkpoint"]==STREAM_CHECKPOINT_CAPABILITY,v["stream_persisted_side"]==PERSISTED_CHECKPOINT_CAPABILITY,v["editor_snapshot"]=="article-editor-read-only-v1",v["editor_snapshot_ordered"]=="article-editor-order-v1",
-                 v["editor_slot_repair"]==SLOT_REPAIR_CAPABILITY,v["editor_model_inventory"]=="article-editor-model-inventory-v1")?{
+            let derived=next_precalc.flatten();
+            let candidate=match derived{
+                Some(job)=>{
+                    // 读池预判与写事务间隙,开关或停点可能已变:任一关键不变量
+                    // 失守都安全回退不派单,等下一跳重算。
+                    if !enabled||hold.is_some(){None}
+                    else{
+                        let operation=job["operation"].as_str().unwrap_or("");
+                        let act=job["action"].as_str().unwrap_or("");
+                        let stopped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs
+                            WHERE operation=?1 AND json_extract(result,'$.status')='access_stop')",
+                            [operation],|r|r.get(0)).map_err(sql)?;
+                        let inflight:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM article_transport_runs
+                            WHERE operation=?1 AND action=?2 AND finished_at IS NULL)",
+                            params![operation,act],|r|r.get(0)).map_err(sql)?;
+                        if stopped||inflight{None}else{Some(job)}
+                    }
+                },
+                None=>None,
+            };
+            match candidate{
                 Some(job)=>{
                     let operation=job["operation"].as_str().unwrap_or("").to_string();
                     let act=job["action"].as_str().unwrap_or("").to_string();
