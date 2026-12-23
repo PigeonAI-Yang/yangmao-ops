@@ -179,6 +179,22 @@ impl Lane {
         now: DateTime<Utc>,
         follow_version: Option<i64>,
     ) -> ApiResult<Value> {
+        let legacy = legacy_state(reader, target, uid, self, now)
+            .map_err(|_| conflict("原关系底账不可核，保留本单待查"))?;
+        self.authorize_with_legacy(c, &legacy, target, uid, now, follow_version)
+    }
+
+    // 调用方在只读池算出 legacy 底账后，用同一份外部证据在短写事务里复核
+    // 数据库配额与开关；不再于持写连接时打开 legacy SQLite 文件。
+    pub(super) fn authorize_with_legacy(
+        self,
+        c: &Connection,
+        legacy: &LegacyState,
+        target: &str,
+        uid: &str,
+        now: DateTime<Utc>,
+        follow_version: Option<i64>,
+    ) -> ApiResult<Value> {
         let (enabled, at, version) = self.config(c).map_err(sql)?;
         if !enabled {
             return Err(conflict("本车道已关闭；已登记的操作仍可回原单对账"));
@@ -195,9 +211,7 @@ impl Lane {
             return Err(conflict("同一对象已有未决动作，只能回原单对账"));
         }
 
-        let legacy = legacy_state(reader, target, uid, self, now)
-            .map_err(|_| conflict("原关系底账不可核，保留本单待查"))?;
-        if let Some(id) = legacy.pending {
+        if let Some(id) = legacy.pending.as_deref() {
             return Err(conflict(&format!(
                 "原关系流水 {id} 尚未对账，本对象不能再办理"
             )));
@@ -240,13 +254,14 @@ impl Lane {
     }
 }
 
-struct LegacyState {
-    pending: Option<String>,
-    last: Option<DateTime<Utc>>,
-    follow_attempts: Vec<(String, f64)>,
+#[derive(Clone)]
+pub(super) struct LegacyState {
+    pub(super) pending: Option<String>,
+    pub(super) last: Option<DateTime<Utc>>,
+    pub(super) follow_attempts: Vec<(String, f64)>,
 }
 
-fn legacy_state(
+pub(super) fn legacy_state(
     reader: &Path,
     target: &str,
     uid: &str,

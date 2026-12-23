@@ -282,103 +282,287 @@ pub(crate) async fn serve(State(app):State<Arc<App>>,headers:HeaderMap,Json(inpu
     crate::extension_jobs::require_paired(&app,&headers)?;
     if !app.daily{return Err(invalid(StatusCode::FORBIDDEN,"关注派发仅在原日常工作台办理"));}
     let result=tokio::task::spawn_blocking(move || {
-        let _write_role=crate::pool::enter_http_write_role("POST /api/relationship-follow-dispatch");
-        let mut c=crate::connection(&app.db)?;
-        dispatch(&mut c,&app.reader,input)
+        let action=match &input {
+            Command::Next{..}=>"next",Command::NextReadback=>"next_readback",
+            Command::NextRecordedReadbackCleanup=>"next_recorded_readback_cleanup",
+            Command::FinishReadback{..}=>"finish_readback",Command::ReadbackCleanup{..}=>"readback_cleanup",
+            Command::Begin{..}=>"begin",Command::Permit{..}=>"permit",
+            Command::ClickObserved{..}=>"click_observed",Command::Finish{..}=>"finish",
+        };
+        let _write_role=crate::pool::enter_http_write_role(
+            format!("POST /api/relationship-follow-dispatch/{action}"));
+        match input {
+            Command::Next{policy_auto}=>serve_next(&app,policy_auto),
+            other=>{
+                let mut c=crate::connection(&app.db)?;
+                dispatch(&mut c,&app.reader,other)
+            }
+        }
     }).await.map_err(anyhow::Error::from)??;
     Ok(Json(result))
 }
 
+fn cleanup_needed(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<bool>{
+    let queue:bool=c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relationship_follow_queue
+          WHERE (state='queued' AND julianday(deadline)<=julianday(?1))
+             OR (state='leased' AND julianday(claimed_until)<=julianday(?1)))",
+        [now.to_rfc3339()],|r|r.get(0))?;
+    Ok(queue||readback::needs_settle(c,now)?)
+}
+
+// Next 先做独立的到期清理短事务，再把全部候选/配额决策放到读池。legacy reader
+// 文件读取与数据库计算不在写池 checkout 内进行；最终领取只做短 Immediate CAS。
+fn serve_next(app:&App,policy_auto:bool)->ApiResult<Value>{
+    let now=Utc::now();
+    let needs_cleanup={
+        let reader=crate::connection_read(&app.db)?;
+        cleanup_needed(&reader,now).map_err(sql)?
+    };
+    if needs_cleanup {
+        let mut c=crate::connection(&app.db)?;
+        let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+        let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.settle");
+        settle_expired(&tx).map_err(sql)?;
+        readback::settle(&tx,now).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        meter.committed();
+    }
+    let reader=crate::connection_read(&app.db)?;
+    let plan=plan_next(&reader,&app.reader,policy_auto,now)?;
+    drop(reader);
+    match plan {
+        NextPlan::Return(value)=>Ok(value),
+        NextPlan::SourceChanged(task)=>finish_next_source_changed(&app.db,task,now),
+        NextPlan::PolicyChanged(task)=>finish_next_policy_changed(&app.db,task,now),
+        NextPlan::Unknown(task,reason)=>finish_next_unknown(&app.db,task,&reason,now),
+        NextPlan::Commit(plan)=>commit_next(&app.db,plan,now),
+    }
+}
+
+struct NextJobPlan {
+    task:i64,day:String,actor:String,uid:String,target:String,deadline:String,
+    budget_version:Option<i64>,automatic:bool,
+    policy_auto:bool,legacy:execution::LegacyState,
+}
+
+enum NextPlan {
+    Return(Value),
+    SourceChanged(i64),
+    PolicyChanged(i64),
+    Unknown(i64,String),
+    Commit(NextJobPlan),
+}
+
+fn plan_next(c:&Connection,reader:&Path,policy_auto:bool,now:DateTime<Utc>)->ApiResult<NextPlan>{
+    let lane=execution::lane("follow_candidate").unwrap();
+    let settings=lane.view(c).map_err(sql)?;
+    let running:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE state='leased')",
+        [],|r|r.get(0)).map_err(sql)?;
+    if running||settings["enabled"]!=true||settings["local_spacing_until"].is_string()||
+        crate::browser_work::held_for(c,ACCOUNT,"x-follow")?.is_some(){
+        return Ok(NextPlan::Return(json!({"job":null})));
+    }
+    let today=now.with_timezone(&FixedOffset::east_opt(28_800).unwrap()).date_naive().to_string();
+    let job=c.query_row("SELECT q.task,q.day,q.actor,q.uid,q.deadline FROM relationship_follow_queue q
+        LEFT JOIN relationship_follow_rank p ON p.task=q.task
+        WHERE q.state='queued' AND julianday(q.due_at)<=julianday(?1)
+        AND (?2 OR NOT EXISTS(SELECT 1 FROM relationship_follow_auto a WHERE a.task=q.task))
+        AND NOT EXISTS(SELECT 1 FROM growth_chrome_home h
+            JOIN json_each(h.receipt,'$.source_ids') member
+            JOIN growth_chrome_samples s ON s.id=member.value AND s.day=h.day AND s.task_run=h.task_run
+            WHERE h.day=q.day AND q.day=?3 AND h.task_run=p.home_run AND json_extract(h.receipt,'$.batch')=p.home_batch
+            AND (s.phase IN ('authorized','thread_pending','profiles_pending')
+                OR (s.phase='captured' AND NOT EXISTS(SELECT 1 FROM json_each(h.receipt,'$.consumed_source_ids') done WHERE done.value=s.id))))
+        ORDER BY coalesce((SELECT min(julianday(anchor.due_at)) FROM relationship_follow_rank pr
+            JOIN relationship_follow_queue anchor ON anchor.task=pr.task
+            WHERE pr.home_run=p.home_run AND pr.home_batch=p.home_batch),julianday(q.due_at)),
+            coalesce((SELECT min(pr.task) FROM relationship_follow_rank pr
+            WHERE pr.home_run=p.home_run AND pr.home_batch=p.home_batch),q.task),
+            p.recent DESC,p.recent_days DESC,CAST(p.replies AS REAL)/nullif(p.sampled,0) DESC,q.task LIMIT 1",
+        params![now.to_rfc3339(),policy_auto,today],|r|Ok((r.get::<_,i64>(0)?,
+            r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))
+        .optional().map_err(sql)?;
+    let Some((task,day,actor,uid,deadline))=job else {
+        return Ok(NextPlan::Return(json!({"job":null})));
+    };
+    let (target,read_uid)=match follow_identity(c,&day,task,&actor){
+        Ok(value)=>value,
+        Err(crate::ApiError(StatusCode::CONFLICT,_))=>return Ok(NextPlan::SourceChanged(task)),
+        Err(e)=>return Err(e),
+    };
+    if read_uid!=uid||manual_status(c,task)?.is_some(){
+        return Ok(NextPlan::SourceChanged(task));
+    }
+    let budget_version=budget_version(c,task).map_err(sql)?;
+    let automatic=budget_version.is_some();
+    if automatic&&!bound_policy(c,task).map_err(sql)?{
+        return Ok(NextPlan::PolicyChanged(task));
+    }
+    let legacy=execution::legacy_state(reader,&target,&uid,lane,now)
+        .map_err(|_| conflict("原关系底账不可核，保留本单待查"))?;
+    match lane.authorize_with_legacy(
+        c,&legacy,&target,&uid,now,budget_version
+    ){
+        Ok(_)=>{},
+        Err(crate::ApiError(StatusCode::CONFLICT,reason))=>{
+            if automatic&&(reason.starts_with("同一对象已有未决动作")||reason.starts_with("原关系流水")){
+                return Ok(NextPlan::Unknown(task,reason));
+            }
+            return Ok(NextPlan::Return(json!({"job":null,"waiting_reason":reason})));
+        }
+        Err(e)=>return Err(e),
+    };
+    Ok(NextPlan::Commit(NextJobPlan{task,day,actor,uid,target,deadline,
+        budget_version,automatic,policy_auto,legacy}))
+}
+
+fn finish_next_source_changed(db:&Path,task:i64,now:DateTime<Utc>)->ApiResult<Value>{
+    let mut c=crate::connection(db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.next_commit");
+    tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+        reason='source_order_changed' WHERE task=?1 AND state='queued'",
+        params![task,now.to_rfc3339()]).map_err(sql)?;
+    tx.commit().map_err(sql)?;meter.committed();
+    Ok(json!({"job":null}))
+}
+
+fn finish_next_policy_changed(db:&Path,task:i64,now:DateTime<Utc>)->ApiResult<Value>{
+    let mut c=crate::connection(db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.next_commit");
+    let changed=tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+        reason='policy_or_switch_authorization_changed' WHERE task=?1 AND state='queued'",
+        params![task,now.to_rfc3339()]).map_err(sql)?;
+    if changed==1{
+        tx.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state='claimed'",[task]).map_err(sql)?;
+    }
+    tx.commit().map_err(sql)?;meter.committed();
+    Ok(json!({"job":null,"waiting_reason":"policy_or_switch_authorization_changed"}))
+}
+
+fn finish_next_unknown(db:&Path,task:i64,reason:&str,now:DateTime<Utc>)->ApiResult<Value>{
+    let mut c=crate::connection(db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.next_commit");
+    tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+        reason='relationship_result_unknown' WHERE task=?1 AND state='queued'",
+        params![task,now.to_rfc3339()]).map_err(sql)?;
+    tx.commit().map_err(sql)?;meter.committed();
+    Ok(json!({"job":null,"waiting_reason":reason}))
+}
+
+fn commit_next(db:&Path,plan:NextJobPlan,now:DateTime<Utc>)->ApiResult<Value>{
+    let mut c=crate::connection(db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.next_commit");
+    let lane=execution::lane("follow_candidate").unwrap();
+    let settings=lane.view(&tx).map_err(sql)?;
+    let running:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE state='leased')",
+        [],|r|r.get(0)).map_err(sql)?;
+    if running||settings["enabled"]!=true||settings["local_spacing_until"].is_string()||
+        crate::browser_work::held_for(&tx,ACCOUNT,"x-follow")?.is_some(){
+        tx.commit().map_err(sql)?;
+        meter.committed();
+        return Ok(json!({"job":null}));
+    }
+    let current:Option<(String,String,String,String)>=tx.query_row(
+        "SELECT day,actor,uid,deadline FROM relationship_follow_queue q
+         WHERE task=?1 AND state='queued' AND julianday(due_at)<=julianday(?2)
+           AND (?3 OR NOT EXISTS(SELECT 1 FROM relationship_follow_auto a WHERE a.task=q.task))",
+        params![plan.task,now.to_rfc3339(),plan.policy_auto],|r|Ok((
+            r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))
+    ).optional().map_err(sql)?;
+    let Some((day,actor,uid,deadline))=current else {
+        tx.commit().map_err(sql)?;meter.committed();
+        return Ok(json!({"job":null}));
+    };
+    if (day.as_str(),actor.as_str(),uid.as_str(),deadline.as_str())
+        !=(plan.day.as_str(),plan.actor.as_str(),plan.uid.as_str(),plan.deadline.as_str()){
+        tx.commit().map_err(sql)?;meter.committed();
+        return Ok(json!({"job":null}));
+    }
+    let (target,read_uid)=match follow_identity(&tx,&day,plan.task,&actor){
+        Ok(v)=>v,
+        Err(crate::ApiError(StatusCode::CONFLICT,_))=>{
+            tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+                reason='source_order_changed' WHERE task=?1 AND state='queued'",
+                params![plan.task,now.to_rfc3339()]).map_err(sql)?;
+            tx.commit().map_err(sql)?;meter.committed();
+            return Ok(json!({"job":null}));
+        }
+        Err(e)=>return Err(e),
+    };
+    if read_uid!=uid||target!=plan.target||manual_status(&tx,plan.task)?.is_some(){
+        tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+            reason='source_order_changed' WHERE task=?1 AND state='queued'",
+            params![plan.task,now.to_rfc3339()]).map_err(sql)?;
+        tx.commit().map_err(sql)?;meter.committed();
+        return Ok(json!({"job":null}));
+    }
+    if plan.automatic&&!bound_policy(&tx,plan.task).map_err(sql)?{
+        let changed=tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+            reason='policy_or_switch_authorization_changed' WHERE task=?1 AND state='queued'",
+            params![plan.task,now.to_rfc3339()]).map_err(sql)?;
+        if changed==1{
+            tx.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state='claimed'",[plan.task]).map_err(sql)?;
+        }
+        tx.commit().map_err(sql)?;meter.committed();
+        return Ok(json!({"job":null,"waiting_reason":"policy_or_switch_authorization_changed"}));
+    }
+    let authorized=match lane.authorize_with_legacy(&tx,&plan.legacy,&target,&uid,now,plan.budget_version){
+        Ok(config)=>config,
+        Err(crate::ApiError(StatusCode::CONFLICT,reason))=>{
+            if plan.automatic&&(reason.starts_with("同一对象已有未决动作")||reason.starts_with("原关系流水")){
+                tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+                    reason='relationship_result_unknown' WHERE task=?1 AND state='queued'",
+                    params![plan.task,now.to_rfc3339()]).map_err(sql)?;
+            }
+            tx.commit().map_err(sql)?;meter.committed();
+            return Ok(json!({"job":null,"waiting_reason":reason}));
+        }
+        Err(e)=>return Err(e),
+    };
+    let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(sql)?;
+    let lease_end=now+Duration::seconds(60);
+    let until=if plan.automatic {lease_end} else {
+        lease_end.min(DateTime::parse_from_rfc3339(&deadline)
+            .map_err(anyhow::Error::from)?.with_timezone(&Utc))
+    }.to_rfc3339();
+    let changed=tx.execute("UPDATE relationship_follow_queue SET state='leased',lease=?2,claimed_until=?3
+        WHERE task=?1 AND state='queued' AND uid=?4 AND day=?5",
+        params![plan.task,lease,until,uid,day]).map_err(sql)?;
+    if changed!=1{
+        tx.rollback().map_err(sql)?;
+        return Ok(json!({"job":null}));
+    }
+    if let Some(version)=plan.budget_version {
+        pacing::claim(&tx,plan.task,version,&authorized["budget_before_intent"]).map_err(sql)?;
+    }
+    tx.commit().map_err(sql)?;
+    meter.committed();
+    Ok(json!({"job":{"task":plan.task,"day":day,"actor":actor,"uid":uid,"target":target,
+        "profile_url":format!("https://x.com/{target}"),"account":ACCOUNT,"lease":lease,
+        "automatic":plan.automatic,"budget_parameter_version":plan.budget_version,
+        "request_pacing":authorized["request_pacing"],"execution_trace_supported":true}}))
+}
+
 fn dispatch(c:&mut Connection,reader:&Path,input:Command)->ApiResult<Value>{
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    settle_expired(&tx).map_err(sql)?;
     let now=Utc::now();
-    readback::settle(&tx,now).map_err(sql)?;
+    if cleanup_needed(&tx,now).map_err(sql)? {
+        settle_expired(&tx).map_err(sql)?;
+        readback::settle(&tx,now).map_err(sql)?;
+    }
     let result=match input {
         Command::NextReadback=>readback::next(&tx,now)?,
         Command::NextRecordedReadbackCleanup=>readback::next_recorded_cleanup(&tx,now)?,
         Command::FinishReadback{task,lease,reason,browser_evidence}=>
             readback::finish(&tx,now,task,&lease,&reason,browser_evidence)?,
         Command::ReadbackCleanup{task,lease,status}=>readback::record_cleanup(&tx,now,task,&lease,&status)?,
-        Command::Next{policy_auto}=>{
-            let lane=execution::lane("follow_candidate").unwrap();
-            let settings=lane.view(&tx).map_err(sql)?;
-            let running:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE state='leased')",
-                [],|r|r.get(0)).map_err(sql)?;
-            if running||settings["enabled"]!=true||settings["local_spacing_until"].is_string()||
-                crate::browser_work::held_for(&tx,ACCOUNT,"x-follow")?.is_some(){
-                tx.commit().map_err(sql)?;
-                return Ok(json!({"job":null}));
-            }
-            let today=now.with_timezone(&FixedOffset::east_opt(28_800).unwrap()).date_naive().to_string();
-            let job=tx.query_row("SELECT q.task,q.day,q.actor,q.uid,q.deadline FROM relationship_follow_queue q
-                LEFT JOIN relationship_follow_rank p ON p.task=q.task
-                WHERE q.state='queued' AND julianday(q.due_at)<=julianday(?1)
-                AND (?2 OR NOT EXISTS(SELECT 1 FROM relationship_follow_auto a WHERE a.task=q.task))
-                AND NOT EXISTS(SELECT 1 FROM growth_chrome_home h
-                    JOIN json_each(h.receipt,'$.source_ids') member
-                    JOIN growth_chrome_samples s ON s.id=member.value AND s.day=h.day AND s.task_run=h.task_run
-                    WHERE h.day=q.day AND q.day=?3 AND h.task_run=p.home_run AND json_extract(h.receipt,'$.batch')=p.home_batch
-                    AND (s.phase IN ('authorized','thread_pending','profiles_pending')
-                        OR (s.phase='captured' AND NOT EXISTS(SELECT 1 FROM json_each(h.receipt,'$.consumed_source_ids') done WHERE done.value=s.id))))
-                ORDER BY coalesce((SELECT min(julianday(anchor.due_at)) FROM relationship_follow_rank pr
-                    JOIN relationship_follow_queue anchor ON anchor.task=pr.task
-                    WHERE pr.home_run=p.home_run AND pr.home_batch=p.home_batch),julianday(q.due_at)),
-                    coalesce((SELECT min(pr.task) FROM relationship_follow_rank pr
-                    WHERE pr.home_run=p.home_run AND pr.home_batch=p.home_batch),q.task),
-                    p.recent DESC,p.recent_days DESC,CAST(p.replies AS REAL)/nullif(p.sampled,0) DESC,q.task LIMIT 1",
-                params![now.to_rfc3339(),policy_auto,today],|r|Ok((r.get::<_,i64>(0)?,
-                    r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))
-                .optional().map_err(sql)?;
-            if let Some((task,day,actor,uid,deadline))=job{
-                match follow_identity(&tx,&day,task,&actor){
-                    Ok((target,read_uid)) if read_uid==uid&&manual_status(&tx,task)?.is_none()=>{
-                        let budget_version=budget_version(&tx,task).map_err(sql)?;
-                        let automatic=budget_version.is_some();
-                        if automatic && !bound_policy(&tx,task).map_err(sql)?{
-                            tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
-                                reason='policy_or_switch_authorization_changed' WHERE task=?1",params![task,now.to_rfc3339()]).map_err(sql)?;
-                            tx.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state='claimed'",[task]).map_err(sql)?;
-                            tx.commit().map_err(sql)?;
-                            return Ok(json!({"job":null,"waiting_reason":"policy_or_switch_authorization_changed"}));
-                        }
-                        let (budget,request_pacing)=match lane.authorize_with_follow_version(&tx,reader,&target,&uid,now,budget_version){
-                            Ok(config)=>(config["budget_before_intent"].clone(),config["request_pacing"].clone()),
-                            Err(crate::ApiError(StatusCode::CONFLICT,reason))=>{
-                                if automatic&&(reason.starts_with("同一对象已有未决动作")||reason.starts_with("原关系流水")){
-                                    tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
-                                        reason='relationship_result_unknown' WHERE task=?1",params![task,now.to_rfc3339()]).map_err(sql)?;
-                                }
-                                tx.commit().map_err(sql)?;
-                                return Ok(json!({"job":null,"waiting_reason":reason}));
-                            }
-                            Err(e)=>return Err(e),
-                        };
-                        if let Some(version)=budget_version {
-                            pacing::claim(&tx,task,version,&budget).map_err(sql)?;
-                        }
-                        let lease:String=tx.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(sql)?;
-                        let lease_end=now+Duration::seconds(60);
-                        let until=if automatic {lease_end} else {
-                            lease_end.min(DateTime::parse_from_rfc3339(&deadline)
-                                .map_err(anyhow::Error::from)?.with_timezone(&Utc))
-                        }.to_rfc3339();
-                        tx.execute("UPDATE relationship_follow_queue SET state='leased',lease=?2,claimed_until=?3 WHERE task=?1",
-                            params![task,lease,until]).map_err(sql)?;
-                        json!({"job":{"task":task,"day":day,"actor":actor,"uid":uid,"target":target,
-                            "profile_url":format!("https://x.com/{target}"),"account":ACCOUNT,"lease":lease,"automatic":automatic,
-                            "budget_parameter_version":budget_version,"request_pacing":request_pacing,
-                            "execution_trace_supported":true}})
-                    }
-                    Ok(_)|Err(crate::ApiError(StatusCode::CONFLICT,_))=>{
-                        tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
-                            reason='source_order_changed' WHERE task=?1",params![task,now.to_rfc3339()]).map_err(sql)?;
-                        json!({"job":null})
-                    }
-                    Err(e)=>return Err(e),
-                }
-            }else{json!({"job":null})}
-        }
+        // Next 在 serve_next 中先用读池完成决策，再以短事务 CAS 领取。
+        Command::Next{..}=>unreachable!("Next must use serve_next"),
         Command::Begin{task,lease,browser_evidence}=>{
             let (day,actor,uid,at,until)=leased(&tx,task,&lease)?;
             if manual_status(&tx,task)?.is_some(){return Err(conflict("原单已有意图，只能对账"));}
@@ -452,4 +636,89 @@ fn leased(c:&Connection,task:i64,lease:&str)->ApiResult<(String,String,String,St
         WHERE task=?1 AND lease=?2 AND state='leased' AND julianday(claimed_until)>julianday('now')",
         params![task,lease],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
         .optional().map_err(sql)?.ok_or_else(||conflict("没有有效的原单领取；不重复办理"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime,UNIX_EPOCH};
+
+    #[test]
+    fn overlapping_next_clients_issue_exactly_one_lease_and_retry_is_empty() {
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("yma-follow-next-{}-{nonce}",std::process::id()));
+        std::fs::create_dir_all(root.join(".scratch")).unwrap();
+        let db=root.join("ops.sqlite3");
+        let reader=root.join("reader");
+        std::fs::create_dir_all(reader.join(".scratch")).unwrap();
+        // Initialize the isolated database through the same production schema.
+        drop(crate::connection(&db).unwrap());
+        {
+            let legacy=Connection::open(reader.join(".scratch/x_executor.sqlite3")).unwrap();
+            legacy.execute_batch(
+                "CREATE TABLE follow_action(id INTEGER PRIMARY KEY,verdict TEXT,button_id TEXT,
+                    handle TEXT,pressed_at REAL);").unwrap();
+        }
+        {
+            let review=Connection::open(reader.join(".scratch/firefox_nightly_review.sqlite3")).unwrap();
+            review.execute_batch(
+                "CREATE TABLE target(id INTEGER PRIMARY KEY,handle TEXT);
+                 CREATE TABLE review_submit(id INTEGER PRIMARY KEY,target_id INTEGER,account TEXT,
+                    uid TEXT,confirmed_at TEXT,cancelled_at TEXT,dispatched_at TEXT,intended_at TEXT);").unwrap();
+        }
+        let now=Utc::now();
+        let at=now.to_rfc3339();
+        let due=(now-Duration::seconds(1)).to_rfc3339();
+        let deadline=(now+Duration::minutes(10)).to_rfc3339();
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute(
+                "INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at)
+                 VALUES('relationship_follow',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')",[]).unwrap();
+            c.execute(
+                "INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                 VALUES(9520,'2026-12-23','r9520','relationship','关注候选','测试','工作台日历','采集','采集','claimed',?1)",
+                [&at]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+                 VALUES(9520,?1,'alice','follow_candidate','test','test')",[ACCOUNT]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_rounds(day,kind,due,snapshot_rev,state,body)
+                 VALUES('2026-12-23','follow_candidate','08:00',1,'closed',?1)",
+                [json!({"assigned":[{"task":9520,"target":"alice","uid":"123456789"}]}).to_string()]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_follow_queue(task,day,actor,uid,due_at,deadline,authorized_at,state)
+                 VALUES(9520,'2026-12-23','采集','123456789',?1,?2,?3,'queued')",
+                params![due,deadline,at]).unwrap();
+        }
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=db.clone();
+        fixture.reader=reader;
+        let app=Arc::new(fixture);
+        let barrier=Arc::new(std::sync::Barrier::new(12));
+        let mut threads=Vec::new();
+        for _ in 0..12 {
+            let app=app.clone();
+            let barrier=barrier.clone();
+            threads.push(std::thread::spawn(move||{
+                let _role=crate::pool::enter_http_write_role("test follow Next");
+                barrier.wait();
+                serve_next(&app,false)
+            }));
+        }
+        let replies:Vec<Value>=threads.into_iter().map(|thread|{
+            thread.join().unwrap().unwrap_or_else(|e|panic!("Next failed: {e:?}"))
+        }).collect();
+        let leased=replies.iter().filter(|v|v["job"].is_object()).count();
+        assert_eq!(leased,1,"overlapping clients must share one CAS winner: {replies:?}");
+        let c=crate::connection(&db).unwrap();
+        let (state,count):(String,i64)=c.query_row(
+            "SELECT state,(SELECT COUNT(*) FROM relationship_follow_queue WHERE state='leased')
+             FROM relationship_follow_queue WHERE task=9520",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!((state.as_str(),count),("leased",1));
+        drop(c);
+        let _role=crate::pool::enter_http_write_role("test follow retry");
+        let retry=serve_next(&app,false).unwrap();
+        assert!(retry["job"].is_null(),"client timeout retry must not issue a second lease: {retry}");
+    }
 }
