@@ -19,7 +19,7 @@
 use anyhow::{Context, Result};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -28,9 +28,10 @@ use std::sync::atomic::Ordering as AtomicOrdering2;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-// 真实物理连接打开次数之外的对照观测：池化后 checkout 成功不应伴随物理开闭。
-// POOL_FALLBACKS 统计回退直连次数，正常生产应为 0。
+// 写池超时绝不回退直连：SQLite 单写者由池内那一条持久化写连接保证，
+// 超时后另开写者只会在 SQLite 文件锁层制造第二轮竞争。读池保留既有直连回退。
 pub(crate) static POOL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static POOL_WRITE_OVERLOADS: AtomicU64 = AtomicU64::new(0);
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 type Pooled = r2d2::PooledConnection<SqliteConnectionManager>;
@@ -51,6 +52,7 @@ thread_local! {
     // 因此不能沿用 WRITE_ROLE 的永久标记。由中间件为一次请求建立短生命周期
     // 的写角色，保证 HTTP 写与时钟写共享同一个 max=1 写池。
     static HTTP_WRITE_ROLE: Cell<bool> = const { Cell::new(false) };
+    static WRITE_OPERATION: RefCell<String> = RefCell::new(String::from("background-write"));
 }
 
 // 时钟线程入口调用一次。此后本线程所有 connection() 走写池。
@@ -64,21 +66,60 @@ fn write_role() -> bool {
 
 pub(crate) struct HttpWriteRoleGuard {
     previous: bool,
+    previous_operation: String,
 }
 
-pub(crate) fn enter_http_write_role() -> HttpWriteRoleGuard {
+pub(crate) fn enter_http_write_role(operation: impl Into<String>) -> HttpWriteRoleGuard {
     let previous = HTTP_WRITE_ROLE.with(|w| {
         let previous = w.get();
         w.set(true);
         previous
     });
-    HttpWriteRoleGuard { previous }
+    let operation = operation.into();
+    let previous_operation = WRITE_OPERATION.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), operation));
+    HttpWriteRoleGuard { previous, previous_operation }
 }
 
 impl Drop for HttpWriteRoleGuard {
     fn drop(&mut self) {
         HTTP_WRITE_ROLE.with(|w| w.set(self.previous));
+        let previous = std::mem::take(&mut self.previous_operation);
+        WRITE_OPERATION.with(|slot| *slot.borrow_mut() = previous);
     }
+}
+
+fn write_operation() -> String {
+    WRITE_OPERATION.with(|slot| slot.borrow().clone())
+}
+
+/// 写池排队超时时向上抛出的过载形状。API 边界把它映射为 503；
+/// 与 SQLite 的 `sqlite-busy` 500 不同，后者仍由原幂等重放逻辑处理。
+#[derive(Debug)]
+pub(crate) struct WritePoolOverload {
+    pub(crate) operation: String,
+    pub(crate) waited_ms: u128,
+}
+
+impl std::fmt::Display for WritePoolOverload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "本地写队列繁忙，请按原单稍后重试[workbench-overload] op={} waited_ms={} fallback=0",
+            self.operation, self.waited_ms)
+    }
+}
+
+impl std::error::Error for WritePoolOverload {}
+
+pub(crate) fn is_write_overload(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<WritePoolOverload>().is_some())
+}
+
+pub(crate) fn health() -> serde_json::Value {
+    serde_json::json!({
+        "checkout_timeout_ms": POOL_CHECKOUT_TIMEOUT.as_millis() as u64,
+        "write_overloads": POOL_WRITE_OVERLOADS.load(AtomicOrdering2::Relaxed),
+        "write_fallbacks": 0u64,
+        "read_fallbacks": POOL_FALLBACKS.load(AtomicOrdering2::Relaxed),
+    })
 }
 
 // 池化初战生产事故实证（2026-12-13 凌晨）：r2d2 新建连接不走 connection()
@@ -126,7 +167,9 @@ fn write_lane_clear() {
     }
 }
 
-fn build_pool(db: &Path, size: u32) -> Result<Pool> {
+const POOL_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn build_pool(db: &Path, size: u32, timeout: Duration) -> Result<Pool> {
     // 池连接创建即注册 interrupt 句柄（看门狗死刑执行名单）。对空闲连接
     // interrupt 是 no-op，注册零行为代价；句柄由看门狗侧 Arc 持有，
     // 连接销毁后调用空转无害。
@@ -144,7 +187,7 @@ fn build_pool(db: &Path, size: u32) -> Result<Pool> {
         // 排队上限 30 秒（2026-12-13 生产事故实证）：风暴窗口内查询被慢盘拖到
         // 数秒时，5 秒超时会批量触发回退直连、重新制造"每次调用新建物理连接"
         // 的原始病灶。30 秒宁可让请求排队，也不放大风暴。
-        .connection_timeout(Duration::from_secs(30))
+        .connection_timeout(timeout)
         .build(manager)
         .with_context(|| format!("连接池初始化失败 {}", db.display()))
 }
@@ -190,10 +233,49 @@ impl Drop for Conn {
 }
 
 // 从池取一条连接。写角色线程走写池（max 1），其余走读池（max 8）。
-// 取池失败（排队 30 秒超时等）回退直连并记日志——行为退化为池化前的
-// 新建连接，不因池化本身引入新故障域。
+// 读池排队超时回退直连并记日志；写池超时显式返回过载，绝不回退直连。
 // 2026-12-13 v4：checkout 排队耗时纳入慢日志遥测——stall 窗口内是谁在
 // 排队、排多久，事后直接读 tx-slow.log 可证，不再靠猜。
+fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
+    checkout_start: std::time::Instant) -> Result<Conn> {
+    let pooled = pool.get();
+    let checkout_ms = checkout_start.elapsed().as_millis();
+    if checkout_ms >= 2000 {
+        if as_writer {
+            crate::tx_meter::record_slow(
+                format!("pool.checkout.write op={} fallback=0", write_operation()), checkout_ms);
+        } else {
+            crate::tx_meter::record_slow("pool.checkout.read".to_owned(), checkout_ms);
+        }
+    }
+    match pooled {
+        Ok(p) => {
+            if as_writer { write_lane_mark(); }
+            Ok(Conn::Pooled(p, as_writer))
+        }
+        Err(err) if as_writer => {
+            // 写池 max=1 是 SQLite 单写者的应用层边界。超时后再开直连写者会
+            // 绕过此边界，和仍在执行的持连接事务争 SQLite 文件锁，形成二次风暴。
+            let operation = write_operation();
+            POOL_WRITE_OVERLOADS.fetch_add(1, AtomicOrdering2::Relaxed);
+            crate::tx_meter::record_slow(
+                format!("pool.write_overload op={} fallback=0", operation), checkout_ms);
+            eprintln!("[pool] write overload op={} waited_ms={} fallback=0 db={} err={err:#}",
+                operation, checkout_ms, db.display());
+            Err(anyhow::Error::new(WritePoolOverload { operation, waited_ms: checkout_ms }))
+        }
+        Err(err) => {
+            // 读池不承担单写者语义；保留既有直连回退，避免把只读路径误禁。
+            POOL_FALLBACKS.fetch_add(1, AtomicOrdering2::Relaxed);
+            eprintln!("[pool] read checkout fallback=direct {}：{err:#}", db.display());
+            let mut c = Connection::open(db)?;
+            init_connection(&mut c)?;
+            crate::tx_watchdog::register(key, &c);
+            Ok(Conn::Direct(c, false))
+        }
+    }
+}
+
 fn connect_with_role(db: &Path, as_writer: bool) -> Result<Conn> {
     // SQLite 的 `:memory:` 每个物理连接本应是独立数据库。把它放进按路径
     // 注册的全局池会让并行单测共享同一份内存状态，造成彼此污染；生产库
@@ -218,8 +300,8 @@ fn connect_with_role(db: &Path, as_writer: bool) -> Result<Conn> {
             std::collections::hash_map::Entry::Vacant(e) => {
                 // 读池 8（原 4）：PocketBase 的读池是 CPUx2，本机并发抓取代理+
                 // 工作台 UI+遥测上报同时打读端点，4 条在慢盘窗口内必然耗尽。
-                let read = build_pool(db, 8)?;
-                let write = build_pool(db, 1)?;
+                let read = build_pool(db, 8, POOL_CHECKOUT_TIMEOUT)?;
+                let write = build_pool(db, 1, POOL_CHECKOUT_TIMEOUT)?;
                 eprintln!("[pool] init {} read=8 write=1", key.display());
                 e.insert(Pools { read, write })
             }
@@ -230,31 +312,7 @@ fn connect_with_role(db: &Path, as_writer: bool) -> Result<Conn> {
             pools.read.clone()
         }
     };
-    let pooled = pool.get();
-    let checkout_ms = checkout_start.elapsed().as_millis();
-    if checkout_ms >= 2000 {
-        let lane = if as_writer { "write" } else { "read" };
-        crate::tx_meter::record_slow(format!("pool.checkout.{lane}"), checkout_ms);
-    }
-    match pooled {
-        Ok(p) => {
-            if as_writer {
-                write_lane_mark();
-            }
-            Ok(Conn::Pooled(p, as_writer))
-        }
-        Err(err) => {
-            POOL_FALLBACKS.fetch_add(1, AtomicOrdering2::Relaxed);
-            eprintln!("[pool] checkout 失败回退直连 {}：{err:#}", db.display());
-            let mut c = Connection::open(db)?;
-            init_connection(&mut c)?;
-            crate::tx_watchdog::register(&key, &c);
-            if as_writer {
-                write_lane_mark();
-            }
-            Ok(Conn::Direct(c, as_writer))
-        }
-    }
+    checkout_pool(&pool, db, &key, as_writer, checkout_start)
 }
 
 pub(crate) fn connect(db: &Path) -> Result<Conn> {
@@ -277,6 +335,9 @@ pub(crate) fn connect_read(db: &Path) -> Result<Conn> {
 // 不照抄 Litestream 的 =0（那是复制场景专用，附录二格4更正）。
 pub(crate) fn checkpoint_custodian(db: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::Ordering;
+    // wal_checkpoint 会写库/WAL，必须与所有写者共用唯一写连接，不能在读池里
+    // 执行写操作或超时后另开直连。忙时 pool 返回过载，本线程记录后下分钟重试。
+    enter_write_role();
     let mut starving_since: Option<std::time::Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -341,4 +402,60 @@ fn wal_sidecar(db: &Path) -> PathBuf {
     let mut s = db.as_os_str().to_os_string();
     s.push("-wal");
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ym-pool-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ops.sqlite3");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE probe(v INTEGER); INSERT INTO probe VALUES(1);").unwrap();
+        db
+    }
+
+    #[test]
+    fn write_timeout_is_overload_and_never_falls_back_to_direct_writer() {
+        let db = scratch_db("write-overload");
+        let pool = build_pool(&db, 1, Duration::from_millis(80)).unwrap();
+        let held = pool.get().unwrap();
+        let overloads = POOL_WRITE_OVERLOADS.load(AtomicOrdering2::Relaxed);
+        let error = match checkout_pool(&pool, &db, &db, true, std::time::Instant::now()) {
+            Ok(_) => panic!("已借出唯一写连接时必须过载，不能回退直连"),
+            Err(error) => error,
+        };
+        assert!(is_write_overload(&error));
+        assert!(error.to_string().contains("workbench-overload"));
+        assert!(POOL_WRITE_OVERLOADS.load(AtomicOrdering2::Relaxed) >= overloads + 1);
+        assert_eq!(health()["write_fallbacks"], 0);
+        assert_eq!(pool.state().connections, 1, "过载不得偷偷新增物理写连接");
+        drop(held);
+        let recovered = checkout_pool(&pool, &db, &db, true, std::time::Instant::now()).unwrap();
+        let value: i64 = recovered.query_row("SELECT v FROM probe", [], |r| r.get(0)).unwrap();
+        assert_eq!(value, 1, "写者归还后同一池正常恢复");
+        drop(recovered);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn read_timeout_keeps_existing_direct_read_fallback() {
+        let db = scratch_db("read-fallback");
+        let pool = build_pool(&db, 1, Duration::from_millis(80)).unwrap();
+        let held = pool.get().unwrap();
+        let before = POOL_FALLBACKS.load(AtomicOrdering2::Relaxed);
+        let conn = checkout_pool(&pool, &db, &db, false, std::time::Instant::now()).unwrap();
+        assert!(matches!(conn, Conn::Direct(_, false)), "读池仍允许既有直连回退");
+        assert!(POOL_FALLBACKS.load(AtomicOrdering2::Relaxed) >= before + 1);
+        let value: i64 = conn.query_row("SELECT v FROM probe", [], |r| r.get(0)).unwrap();
+        assert_eq!(value, 1);
+        drop(conn);
+        drop(held);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
 }

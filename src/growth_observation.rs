@@ -191,7 +191,14 @@ fn record_stop(c: &Connection, task: i64, scope:&str, result: &Value, label: &st
     Ok(())
 }
 
-fn persist(c: &Connection, directory: &Path, value: &Value) -> Result<String> {
+struct StagedPersist {
+    sha: String,
+    data: Vec<u8>,
+    temporary: PathBuf,
+    dest: PathBuf,
+}
+
+fn stage_persist(directory: &Path, value: &Value) -> Result<StagedPersist> {
     let scratch = directory.join(".scratch");
     let scratch_path = scratch.canonicalize()?;
     ensure!(
@@ -210,7 +217,6 @@ fn persist(c: &Connection, directory: &Path, value: &Value) -> Result<String> {
     let data = serde_json::to_vec_pretty(value)?;
     ensure!(data.len() <= 2 * 1024 * 1024, "观察回执超出原消费者上限");
     let sha = format!("{:x}", Sha256::digest(&data));
-    c.execute("INSERT OR IGNORE INTO growth_browser_artifacts VALUES(?1,?2)", params![sha,data])?;
     let name = format!(
         ".growth-observation-{}-{}.tmp",
         std::process::id(),
@@ -224,8 +230,18 @@ fn persist(c: &Connection, directory: &Path, value: &Value) -> Result<String> {
     file.write_all(&data)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(temporary, dest)?;
-    Ok(sha)
+    Ok(StagedPersist { sha, data, temporary, dest })
+}
+
+fn finish_persist(c: &Connection, staged: &StagedPersist) -> Result<String> {
+    c.execute("INSERT OR IGNORE INTO growth_browser_artifacts VALUES(?1,?2)",
+        params![&staged.sha, &staged.data])?;
+    fs::rename(&staged.temporary, &staged.dest)?;
+    Ok(staged.sha.clone())
+}
+
+fn persist(c: &Connection, directory: &Path, value: &Value) -> Result<String> {
+    finish_persist(c, &stage_persist(directory, value)?)
 }
 
 enum Next {

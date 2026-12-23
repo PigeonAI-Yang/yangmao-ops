@@ -223,11 +223,12 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
             let req = Request::from_parts(parts.clone(), axum::body::Body::from(body_bytes.clone()));
             let next_clone = next.clone();
             let h = handle.clone();
+            let operation = format!("{} {}", drive_method, drive_path);
             let result = tokio::task::spawn_blocking(move || {
                 // HTTP 写请求必须和时钟写共享写池。过去这里只拿全局闸门，
                 // 但 connection() 仍走读池，导致时钟写池与多条读池连接在
                 // SQLite 层竞争，生产出现 locked 风暴和读池 checkout 超时。
-                let _http_write_role = crate::pool::enter_http_write_role();
+                let _http_write_role = crate::pool::enter_http_write_role(operation);
                 h.block_on(next_clone.run(req))
             }).await;
             // busy 判定需要读响应体：500 + 错误体含 rusqlite busy 哨兵
@@ -600,6 +601,9 @@ impl IntoResponse for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         eprintln!("{e:#}");
+        if crate::pool::is_write_overload(&e) {
+            return Self(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+        }
         // sqlite-busy 哨兵（2026-12-13）：写闸门中间件按此标记决定是否重放
         // 请求。只对 rusqlite 锁竞争错误附加，其余错误文案保持原样——客户端
         // 看到的中文消息不变，哨兵以方括号附尾不影响人读。
@@ -1604,6 +1608,7 @@ async fn main() -> Result<()> {
     .route("/api/browser-extension/health",get(extension_jobs::health))
         .route("/api/browser-extension/window-health",get(extension_jobs::window_health))
     .route("/api/browser-extension/tx-active",get(|| async { axum::Json(crate::tx_meter::active_snapshot()) }))
+    .route("/api/browser-extension/pool-health",get(|| async { axum::Json(crate::pool::health()) }))
     .route("/api/browser-extension/postverify-policy",get(extension_jobs::postverify_policy_get).post(extension_jobs::postverify_policy_set))
                 .route("/browser-extension",get(extension_jobs::page))
                 .route("/browser-extension/reader-blank",get(|| async {
@@ -2302,5 +2307,18 @@ mod write_lane_tests {
         assert!(write_lane(Method::POST, "/api/article-shell/extra"));
         assert!(write_lane(Method::PUT, "/api/days/2026-12-19/topics/x"));
         assert!(write_lane(Method::DELETE, "/api/article-shell"));
+    }
+
+    #[test]
+    fn write_pool_overload_is_explicit_503() {
+        let error = anyhow::Error::new(crate::pool::WritePoolOverload {
+            operation: "POST /api/x-list-intake".into(),
+            waited_ms: 30000,
+        });
+        let api: ApiError = error.into();
+        assert_eq!(api.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(api.1.contains("workbench-overload"));
+        assert!(api.1.contains("POST /api/x-list-intake"));
+        assert!(api.1.contains("fallback=0"));
     }
 }
