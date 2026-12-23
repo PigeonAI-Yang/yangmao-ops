@@ -114,7 +114,7 @@ fn mixed_growth_follow_clock_soak_never_uses_read_pool_for_writes() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     runtime.block_on(async {
         let mut workers = Vec::new();
-        for kind in ["growth", "growth", "growth", "follow", "follow", "unfollow"] {
+        for kind in ["growth", "growth", "growth", "follow", "follow", "next_readback", "unfollow", "unfollow"] {
             let app = app.clone();
             let day = day.clone();
             let headers = headers.clone();
@@ -138,6 +138,9 @@ fn mixed_growth_follow_clock_soak_never_uses_read_pool_for_writes() {
                         "follow" => through_write_middleware(move || relationship::follow_queue::serve(
                             axum::extract::State(call_app), call_headers,
                             axum::Json(relationship::follow_queue::Command::Next { policy_auto:false }))).await,
+                        "next_readback" => through_write_middleware(move || relationship::follow_queue::serve(
+                            axum::extract::State(call_app), call_headers,
+                            axum::Json(relationship::follow_queue::Command::NextReadback))).await,
                         _ => through_write_middleware(move || relationship::unfollow_queue::serve(
                             axum::extract::State(call_app), call_headers,
                             axum::Json(relationship::unfollow_queue::Command::Next))).await,

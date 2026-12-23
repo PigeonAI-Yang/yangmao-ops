@@ -43,11 +43,16 @@ pub(super) fn needs_settle(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<bo
     )
 }
 
-pub(super) fn next(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
+pub(super) struct NextPlan{
+    pub(super) task:i64,pub(super) day:String,pub(super) actor:String,pub(super) uid:String,
+    pub(super) target:String,pub(super) browser:Value,
+}
+
+pub(super) fn plan_next(c:&Connection)->ApiResult<Option<NextPlan>>{
     let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE state='leased')
         OR EXISTS(SELECT 1 FROM relationship_follow_readback WHERE finished_at IS NULL)",[],|r|r.get(0)).map_err(sql)?;
     if busy||crate::browser_work::held_for(c,ACCOUNT,"x-follow")?.is_some(){
-        return Ok(json!({"job":null}));
+        return Ok(None);
     }
     let picked=c.query_row("SELECT q.task,q.day,q.actor,q.uid,k.target,m.before_state
         FROM relationship_follow_queue q JOIN relationship_follow_auto a ON a.task=q.task
@@ -61,14 +66,30 @@ pub(super) fn next(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
             r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,
             r.get::<_,String>(4)?,r.get::<_,String>(5)?
         ))).optional().map_err(sql)?;
-    let Some((task,day,actor,uid,target,raw))=picked else{return Ok(json!({"job":null}));};
+    let Some((task,day,actor,uid,target,raw))=picked else{return Ok(None);};
     let before:Value=serde_json::from_str(&raw).unwrap_or_default();
+    Ok(Some(NextPlan{task,day,actor,uid,target,browser:before["browser"].clone()}))
+}
+
+pub(super) fn commit_next(c:&Connection,plan:&NextPlan,now:DateTime<Utc>)->ApiResult<Value>{
+    let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE state='leased')
+        OR EXISTS(SELECT 1 FROM relationship_follow_readback WHERE finished_at IS NULL)",[],|r|r.get(0)).map_err(sql)?;
+    let still_queued:bool=c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relationship_follow_queue q JOIN relationship_follow_auto a ON a.task=q.task
+         JOIN relationship_manual_actions m ON m.task=q.task JOIN relationship_cases k ON k.task=q.task
+         JOIN role_work w ON w.id=q.task AND w.day=q.day AND w.assignee=q.actor AND w.state='claimed'
+         LEFT JOIN relationship_follow_readback b ON b.task=q.task
+         WHERE q.task=?1 AND q.state='unknown' AND b.task IS NULL AND a.click_released_at IS NOT NULL
+           AND m.confirmed_at IS NULL AND k.account=?2 AND k.intent='follow_candidate'
+           AND m.intent=k.intent AND m.account=k.account AND m.target=k.target AND m.uid=q.uid
+           AND m.actor=q.actor)",params![plan.task,ACCOUNT],|r|r.get(0)).map_err(sql)?;
+    if busy||!still_queued{return Ok(json!({"job":null}));}
     let lease:String=c.query_row("SELECT lower(hex(randomblob(24)))",[],|r|r.get(0)).map_err(sql)?;
     c.execute("INSERT INTO relationship_follow_readback(task,lease,claimed_at,expires_at) VALUES(?1,?2,?3,?4)",
-        params![task,lease,now.to_rfc3339(),(now+Duration::seconds(45)).to_rfc3339()]).map_err(sql)?;
-    Ok(json!({"job":{"task":task,"day":day,"actor":actor,"uid":uid,"target":target,
-        "account":ACCOUNT,"profile_url":format!("https://x.com/{target}"),"lease":lease,
-        "browser":before["browser"]}}))
+        params![plan.task,lease,now.to_rfc3339(),(now+Duration::seconds(45)).to_rfc3339()]).map_err(sql)?;
+    Ok(json!({"job":{"task":plan.task,"day":plan.day,"actor":plan.actor,"uid":plan.uid,"target":plan.target,
+        "account":ACCOUNT,"profile_url":format!("https://x.com/{}",plan.target),"lease":lease,
+        "browser":plan.browser}}))
 }
 
 fn safe_label(s:&str)->bool {
