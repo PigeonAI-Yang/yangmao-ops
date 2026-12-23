@@ -151,18 +151,18 @@ fn init_connection(conn: &mut Connection) -> rusqlite::Result<()> {
 // 时长即时钟写事务的最长可能持窗。借出超龄=时钟写卡死的确证——比等待
 // 事务计量更快，也覆盖无计量的 autocommit 写。写池=1 序列化借出，同一
 // 时刻至多一个借用者，覆盖写不构成代际错乱；借出归还在 Drop 处清零。
-static WRITE_LANE_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static WRITE_LANE_SINCE: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
 
 pub(crate) fn write_lane_checkout_age_ms() -> Option<u128> {
     WRITE_LANE_SINCE
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|since| since.elapsed().as_millis()))
+        .and_then(|g| g.as_ref().map(|(since, _)| since.elapsed().as_millis()))
 }
 
 fn write_lane_mark() {
     if let Ok(mut g) = WRITE_LANE_SINCE.lock() {
-        *g = Some(std::time::Instant::now());
+        *g = Some((std::time::Instant::now(), write_operation()));
     }
 }
 
@@ -170,6 +170,14 @@ fn write_lane_clear() {
     if let Ok(mut g) = WRITE_LANE_SINCE.lock() {
         *g = None;
     }
+}
+
+fn write_lane_owner() -> String {
+    WRITE_LANE_SINCE.lock().ok().and_then(|g| {
+        g.as_ref().map(|(since, owner)| {
+            format!("{owner} age_ms={}", since.elapsed().as_millis())
+        })
+    }).unwrap_or_else(|| "none".to_string())
 }
 
 const POOL_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -243,6 +251,9 @@ impl Drop for Conn {
 // 排队、排多久，事后直接读 tx-slow.log 可证，不再靠猜。
 fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
     checkout_start: std::time::Instant) -> Result<Conn> {
+    // Capture before waiting: the current holder may release the connection
+    // before pool.get returns, clearing the live owner on Conn::drop.
+    let waited_owner = if as_writer { write_lane_owner() } else { String::new() };
     let pooled = pool.get();
     let checkout_ms = checkout_start.elapsed().as_millis();
     #[cfg(test)]
@@ -252,7 +263,8 @@ fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
     if checkout_ms >= 2000 {
         if as_writer {
             crate::tx_meter::record_slow(
-                format!("pool.checkout.write op={} fallback=0", write_operation()), checkout_ms);
+                format!("pool.checkout.write op={} fallback=0 owner={}",
+                    write_operation(), waited_owner), checkout_ms);
         } else {
             crate::tx_meter::record_slow("pool.checkout.read".to_owned(), checkout_ms);
         }

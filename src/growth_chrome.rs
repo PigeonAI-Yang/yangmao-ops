@@ -91,10 +91,11 @@ pub(super) struct HomeRoot {
 
 impl Input {
     pub(super) fn paired(&self) -> bool {
-        !matches!(
-            self,
-            Self::Status | Self::Authorize { .. } | Self::Close { .. }
-        )
+        // Status is a read-only extension probe.  The installed growth
+        // recovery path uses it after a Chrome restart to locate a pending
+        // sample.  Pairing still proves the extension identity and host_header_ok
+        // still restricts the caller to the local workbench.
+        !matches!(self, Self::Authorize { .. } | Self::Close { .. })
     }
 }
 
@@ -2226,6 +2227,16 @@ mod tests {
     use super::{process_home_shadow, schema};
     use chrono::{FixedOffset, Utc};
     use rusqlite::Connection;
+
+    #[test]
+    fn paired_status_probe_uses_extension_pairing_without_granting_host_writes() {
+        let status = super::Input::Status;
+        assert!(status.paired(), "installed r148 extension uses Status after restart");
+        assert!(!super::Input::Authorize {
+            source_url: String::new(), approval_reference: String::new()
+        }.paired());
+        assert!(!super::Input::Close { id: 1 }.paired());
+    }
     use serde_json::{json, Value};
     use crate::growth_policy::GrowthPolicy;
 
