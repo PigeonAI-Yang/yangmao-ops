@@ -543,7 +543,10 @@ pub(crate) async fn apply(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    let result = tokio::task::spawn_blocking(move || execute(&app, &day, task, action))
+    let result = tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/role-work/:id/article-repair");
+        execute(&app, &day, task, action)
+    })
         .await
         .map_err(anyhow::Error::from)??;
     Ok(Json(result))

@@ -1140,6 +1140,7 @@ pub(crate) async fn api(
         return Err(crate::invalid(StatusCode::CONFLICT, "B 站原视频班未启用 Chrome 执行"));
     }
     tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/video-metrics/bilibili/chrome");
         transport(&app, action)
             .map(Json)
             .map_err(|e| crate::invalid(StatusCode::CONFLICT, &e.to_string()))

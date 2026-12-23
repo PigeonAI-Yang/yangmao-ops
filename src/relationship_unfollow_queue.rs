@@ -245,6 +245,7 @@ pub(crate) async fn serve(
     crate::extension_jobs::require_paired(&app,&headers)?;
     if !app.daily{return Err(crate::invalid(StatusCode::FORBIDDEN,"取关派发仅在原日常工作台办理"));}
     let v=tokio::task::spawn_blocking(move||{
+        let _write_role=crate::pool::enter_http_write_role("POST /api/relationship-unfollow-dispatch");
         let mut c=crate::connection(&app.db)?;
         dispatch(&mut c,&app.reader,command)
     }).await.map_err(anyhow::Error::from)??;

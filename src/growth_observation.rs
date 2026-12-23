@@ -522,7 +522,10 @@ pub(crate) async fn run(
             "观察仅限启用观察功能的当前北京时间业务日",
         ));
     }
-    let result = tokio::task::spawn_blocking(move || observe(&app, &day))
+    let result = tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/growth-observation");
+        observe(&app, &day)
+    })
         .await
         .map_err(anyhow::Error::from)?;
     result
@@ -549,7 +552,10 @@ pub(crate) async fn run_next(
     if let Some(input)=batch.chrome {
         if input.paired() { crate::extension_jobs::require_paired(&app,&headers)?; }
         else { same_host(&app,&headers)?; }
-        return tokio::task::spawn_blocking(move || chrome::apply(&app,&day,&batch.actor,input).map(Json))
+        return tokio::task::spawn_blocking(move || {
+            let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/growth-observation/next");
+            chrome::apply(&app,&day,&batch.actor,input).map(Json)
+        })
             .await.map_err(anyhow::Error::from)?;
     }
     same_host(&app, &headers)?;
@@ -560,7 +566,10 @@ pub(crate) async fn run_next(
         !batch.batch_key.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-' || b==b'_') {
         return Err(invalid(StatusCode::BAD_REQUEST,"请提供有效的新批次编号"));
     }
-    tokio::task::spawn_blocking(move || observe_batch(&app,&day,Trigger::Manual(&batch.batch_key))).await
+    tokio::task::spawn_blocking(move || {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/growth-observation/next");
+        observe_batch(&app,&day,Trigger::Manual(&batch.batch_key))
+    }).await
         .map_err(anyhow::Error::from)?
         .map(Json).map_err(|e|invalid(StatusCode::CONFLICT,&e.to_string()))
 }
@@ -773,6 +782,7 @@ pub(crate) async fn run_case(
     }
     valid_day(&day)?;
     tokio::task::spawn_blocking(move || -> ApiResult<Json<Value>> {
+        let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/role-work/:id/browser/relationship");
         let mut c=crate::connection(&app.db)?;
         let actor=input.actor.trim();
         let read=||observe_case(&app,&day,task,actor)
