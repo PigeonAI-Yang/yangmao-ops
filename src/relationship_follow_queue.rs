@@ -255,10 +255,16 @@ fn settle_expired(c:&Connection)->rusqlite::Result<usize>{
 
 pub(crate) fn tick(app:&App)->anyhow::Result<()> {
     if app.daily {
+        let now=Utc::now();
+        let needed={
+            let reader=crate::connection_read(&app.db)?;
+            cleanup_needed(&reader,now)?
+        };
+        if !needed{return Ok(());}
         let mut c=crate::connection(&app.db)?;
         let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         settle_expired(&tx)?;
-        readback::settle(&tx,Utc::now())?;
+        readback::settle(&tx,now)?;
         tx.commit()?;
     }
     Ok(())

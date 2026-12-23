@@ -810,15 +810,19 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
     // 不进写事务。时钟每秒一轮，健康期 99% 的轮次都落空，跳过即消灭
     // 每秒一次的空 BEGIN IMMEDIATE。有一秒内新到期的单由事务内复查兜住，
     // 最坏晚一秒结算，与 tick 节拍同精度。
-    let mut c=connection(&app.db)?;
     let at=Utc::now().to_rfc3339();
-    let before:usize=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs
-        WHERE intent_at IS NULL AND receipt IS NULL AND state IN ('queued','preparing')
-        AND julianday(deadline)<=julianday(?1)",[&at],|r|r.get(0))?;
-    let expired_stops:usize=c.query_row("SELECT COUNT(*) FROM firefox_account_stops
-        WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
-        AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
+    let (before,expired_stops)={
+        let c=crate::connection_read(&app.db)?;
+        let before:usize=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs
+            WHERE intent_at IS NULL AND receipt IS NULL AND state IN ('queued','preparing')
+            AND julianday(deadline)<=julianday(?1)",[&at],|r|r.get(0))?;
+        let expired_stops:usize=c.query_row("SELECT COUNT(*) FROM firefox_account_stops
+            WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
+            AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
+        (before,expired_stops)
+    };
     if before==0&&expired_stops==0{return Ok(0);}
+    let mut c=connection(&app.db)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     browser_work::release_short_rate_limit_stops(&tx,chrono::DateTime::parse_from_rfc3339(&at).unwrap().with_timezone(&Utc))?;
     settle_expired(&tx,&at)?;

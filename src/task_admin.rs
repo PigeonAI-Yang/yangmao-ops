@@ -1174,17 +1174,23 @@ pub(crate) fn tick(app: &App) -> Result<()> {
     let now = Utc::now();
     let wall = now.with_timezone(&beijing());
     let date = wall.date_naive();
-    let mut c = connection(&app.db)?;
     // Settle already-owned work even if a new host no longer selects Chrome.
-    if let Err(error) = settle_waiting_chrome_video(&mut c, now) {
-        eprintln!("B 站原班回执读取失败：{error:#}");
+    {
+        let _role=crate::pool::enter_http_write_role("clock:task-admin:video-settle");
+        let mut c = connection(&app.db)?;
+        if let Err(error) = settle_waiting_chrome_video(&mut c, now) {
+            eprintln!("B 站原班回执读取失败：{error:#}");
+        }
     }
     for t in TASKS.iter().filter(|t| t.integration == CONNECTED&&t.id!=crate::w1_control::TASK) {
+        let _task_role=crate::pool::enter_http_write_role(format!("clock:task-admin:{}",t.id));
+        let mut c = connection(&app.db)?;
         let video_slot = t.video_slot();
         if video_slot.is_some() && !app.video_clock {
             continue;
         }
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut fresh_connection;
+        let mut tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if t.id==backup_task::ID && (!app.daily || !backup_task::owns(&tx,date)?) {
             tx.commit()?;
             continue;
@@ -1287,6 +1293,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
             };
             if status != "waiting" && increment.is_none() && growth_update.is_none() {
                 tx.commit()?;
+                drop(c);
                 if t.relationship == Some("follow_candidate")
                     && growth_evidence
                     && matches!(status.as_str(), "success" | "partial" | "empty")
@@ -1402,18 +1409,21 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         };
         if t.id==offers_task::ID {
             tx.commit()?;
+            drop(c);
             offers_task::launch(app,id,day,at)?;
             continue;
         }
         if t.id==backup_task::ID {
             let settings=backup_task::policy(&tx)?;
             tx.commit()?;
+            drop(c);
             backup_task::launch(app,id,day,settings)?;
             continue;
         }
         if let Some(slot) = video_slot {
             let chrome = app.video_bili_chrome && crate::video_metrics::bili_chrome::selected(&tx)?;
             tx.commit()?;
+            drop(c);
             let planned = at.to_rfc3339();
             let x_before_bili = (!chrome).then(|| crate::video_x::scheduled(app, &day, slot, &planned));
             let capture = if chrome {
@@ -1425,7 +1435,8 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                             youtube: SavedCapture::freeze(crate::video_creator::scheduled(app, crate::video_creator::Platform::Youtube, &day, slot, &planned)),
                             wechat: SavedCapture::freeze(crate::video_creator::scheduled(app, crate::video_creator::Platform::Wechat, &day, slot, &planned)),
                         };
-                        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let mut c2=connection(&app.db)?;
+                        let tx = c2.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         bili_chrome::park(&tx, id, &siblings)?;
                         let when = stamp(Utc::now());
                         let body = json!({"step":"video_creator_capture","slot":slot,"summary":"等待原视频班的 Chrome B 站采样回执","bilibili_executor":"chrome"});
@@ -1448,17 +1459,17 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                 merge_creator_video(&mut aggregate,platform,crate::video_creator::scheduled(app,platform,&day,slot,&planned));
             }
             let (status, reason, body) = aggregate;
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut c2=connection(&app.db)?;
+            let tx = c2.transaction_with_behavior(TransactionBehavior::Immediate)?;
             finish(&tx, id, &stamp(Utc::now()), status, &reason, body)?;
             tx.commit()?;
             continue;
         }
         let kind = t.relationship.context("任务没有配置执行器")?;
         let mut observation = None;
-        let mut tx = if growth_update.is_some() {
-            tx
-        } else {
-            tx.commit()?;
+        tx.commit()?;
+        drop(c);
+        if growth_update.is_none() {
             if kind == "follow_candidate"
                 && app.growth_observer
                 && !crate::relationship_parity::has_current_growth_capture(
@@ -1473,19 +1484,24 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                     ),
                 );
             }
-            c.transaction_with_behavior(TransactionBehavior::Immediate)?
+        }
+        let task_day=NaiveDate::parse_from_str(&day,"%Y-%m-%d")?;
+        let prepared_capture=if kind=="follow_candidate"{
+            let reader=crate::connection_read(&app.db)?;
+            crate::relationship_schedule::prepare_follow_capture(
+                &reader,&app.reader,task_day,at,Utc::now(),growth_update)
+        }else{
+            Ok(None)
         };
+        fresh_connection=Some(connection(&app.db)?);
+        tx=fresh_connection.as_mut().unwrap()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut save = tx.savepoint()?;
-        let result = crate::relationship_schedule::run_managed(
-            &save,
-            &app.reader,
-            NaiveDate::parse_from_str(&day, "%Y-%m-%d")?,
-            kind,
-            at,
-            Utc::now(),
-            growth_update,
-            app.relationship_legacy_baseline,
-        );
+        let result = prepared_capture.and_then(|prepared|{
+            crate::relationship_schedule::run_managed(
+                &save,&app.reader,task_day,kind,at,Utc::now(),prepared,
+                app.relationship_legacy_baseline)
+        });
         let (status, reason, body) = match result {
             Ok(mut note) => {
                 save.commit()?;
