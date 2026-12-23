@@ -33,6 +33,16 @@ pub(super) fn settle(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<()>{
     Ok(())
 }
 
+pub(super) fn needs_settle(c:&Connection,now:DateTime<Utc>)->rusqlite::Result<bool>{
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relationship_follow_readback
+          WHERE (finished_at IS NULL AND julianday(expires_at)<=julianday(?1))
+             OR (cleanup='closing' AND julianday(cleanup_at)<=julianday(?2)))",
+        params![now.to_rfc3339(),(now-Duration::seconds(45)).to_rfc3339()],
+        |r|r.get(0),
+    )
+}
+
 pub(super) fn next(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
     let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE state='leased')
         OR EXISTS(SELECT 1 FROM relationship_follow_readback WHERE finished_at IS NULL)",[],|r|r.get(0)).map_err(sql)?;
