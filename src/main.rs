@@ -53,6 +53,7 @@ mod video_creator;
 mod video_delivery_lookup;
 mod prefill;
 mod process;
+mod process_priority;
 mod public_read;
 mod publish_work;
 mod relationship;
@@ -1337,6 +1338,7 @@ async fn main() -> Result<()> {
             morning_x::execute(&db,&args,date)?
         },
         Some("serve") => {
+            process_priority::restore_normal();
             let installed = args
                 .iter()
                 .any(|arg| arg == "--installed")

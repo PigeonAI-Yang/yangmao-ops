@@ -27,7 +27,7 @@ if ($Action -eq 'Register') {
     $options = @{
         MultipleInstances='IgnoreNew'; ExecutionTimeLimit=[TimeSpan]::Zero; RestartCount=$config.scheduler_retry_limit
         RestartInterval=(New-TimeSpan -Minutes $config.scheduler_retry_minutes); StartWhenAvailable=$true
-        AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true
+        AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true; Priority=4
     }
     $settings = New-ScheduledTaskSettingsSet @options
     Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
