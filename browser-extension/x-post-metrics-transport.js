@@ -126,6 +126,12 @@
             throw Error("metrics_target_changed");
           }
           if(tab.pendingUrl&&tab.pendingUrl!==exact)throw Error("metrics_target_changed");
+          if(tab.pendingUrl){await delay();continue}
+          if(method==="readAnalyticsDetail"){
+            if(changed||focused.has(created.id)||!tab.active||tab.pinned||tab.groupId>=0||
+               tab.windowId!==created.id||tab.incognito)throw Error("metrics_reader_in_use");
+            if(tab.status!=="complete"){await delay();continue}
+          }
           atTarget++;
           if(!doc){
             const [installed]=await chrome.scripting.executeScript({target:{tabId},files:["x-post-metrics-reader.js"]});
@@ -133,6 +139,11 @@
             doc=installed.documentId;
             if(!await tabLedger.settleTemporary(tabId,{url:exact,documentId:doc},owner))
               throw Error("metrics_owner_changed");
+            if(method==="readAnalyticsDetail"){
+              ownedUrl=exact;
+              await ensureReader();
+              guard(method);
+            }
           }
           const [obs]=await chrome.scripting.executeScript({target:{tabId,documentIds:[doc]},
             func:(op,p,url)=>location.href===url?globalThis.YangmaoPostMetrics[op](p):{reason:"metrics_target_changed"},
@@ -237,23 +248,25 @@
         }
         const href=reading.metrics.analytics_href;
         if(href===packet.permalink+"/analytics"){
-          // The real link opens the author's analytics sheet in the same document.
+          // The link can reload the document. Keep the original binding for the
+          // single click, then bind the reader to the exact analytics page.
           await ensureReader();
+          guard("openAnalytics");
           navigation=href;
-          const start=await read("openAnalytics",packet.permalink,1);
-          if(start.opened){
-            let atAnalytics=false;
-            for(let i=0;i<10&&!atAnalytics;i++){
-              const live=await chrome.tabs.get(tabId).catch(()=>null);
-              if(live?.url===href){atAnalytics=true;break;}
-              await delay();
-            }
-            if(!atAnalytics)throw Error("metrics_target_changed");
-            ownedUrl=href;navigation=null;
-            if(!await tabLedger.settleTemporary(tabId,{url:href,documentId:doc},owner))
-              throw Error("metrics_owner_changed");
+          if(!await tabLedger.beginTemporaryNavigation(tabId,href,owner))throw Error("metrics_owner_changed");
+          let start;
+          try{
+            start=await read("openAnalytics",packet.permalink,1);
+          }catch(error){
+            // Chrome can drop the click's reply during navigation. Never click twice.
+            if(error.stop||!/No document with id|No frame with id|document (?:was )?unloaded/i.test(error.message))throw error;
+            start={navigationPending:true};
+          }
+          if(start.opened||start.navigationPending){
+            doc=null;
             const result=await read("readAnalyticsDetail",href,36,roundShots);
             guard("readAnalyticsDetail");
+            if(result.numbers&&result.backend_url!==href)throw Error("metrics_target_changed");
             const values=result.numbers||{};
             reading.metrics.author_analytics=values;
             reading.evidence.backend_url=result.backend_url||null;
@@ -265,6 +278,7 @@
               reading.metrics.impressions_unavailable=null;
             }else reading.metrics.impressions_unavailable=result.reason||"not_shown_in_post_analytics";
           }else reading.metrics.impressions_unavailable=start.reason||"analytics_entry_not_opened";
+          navigation=null;
         }
         reading.evidence.round_snapshots=roundShots.slice(-80);
         const netLedger=globalThis.YangmaoNetLedger?.snapshot(tabId)||[];

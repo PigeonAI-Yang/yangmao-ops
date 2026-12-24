@@ -308,6 +308,24 @@ function postIds(result) {
       `batches=${b.batches.length} scrolls=${h.stats.scrolls} reads=${h.stats.reads}`);
   });
 
+  // 同屏先出现转帖上下文，再出现同 ID 的原帖副本。两个顺序都不得截断本轮。
+  await section("A6-duplicate", async () => {
+    for (const reversed of [false, true]) {
+      fakeNow = BASE_NOW;
+      const W1 = orig("2135558760420778410", IN1);
+      const id = "2133863334109950221";
+      const mixed = [ctx(id, oldAt(110)), orig(id, oldAt(110))];
+      if (reversed) mixed.reverse();
+      const W2 = orig("2135558668678803656", IN2);
+      const O1 = orig("1300000000000000353", oldAt(1));
+      const h = makeAdapter([snap([W1, ...mixed]), snap([W1, ...mixed, W2, O1])]);
+      const res = await ListsRun(makeGrant(), h.adapter);
+      check("mixed.reads-next-post", h.stats.reads === 2 && res.posts.some(p => p.status_id === W2.record.status_id), h.stats.reads);
+      check("mixed.proof", tailIds(res).join() === O1.record.status_id &&
+        res.daily_boundary.older_tail[0].status_id === O1.record.status_id, JSON.stringify(tailIds(res)));
+    }
+  });
+
   // A7: 坏窗口（win.end 不可解析或 <= win.start）fail-closed。
   await section("A7", async () => {
     fakeNow = BASE_NOW;

@@ -1,5 +1,5 @@
 use super::{
-    local, published_bili_receipt, resolve_bili_target, scheduled_slot, stamp, write_bili_capture,
+    local, published_bili_receipt, scheduled_slot, stamp, write_bili_capture,
     AutoTarget, BiliProbe, BILI_ACCOUNT,
 };
 use crate::{ApiResult, App};
@@ -105,6 +105,49 @@ fn parent_enabled(c: &Connection, job: &Job) -> Result<bool> {
         params![job.task_run,logical_slot(&job.slot)?,job.day,job.planned_at,job.slot],|r|r.get(0))?)
 }
 
+enum Prepared {
+    Search(String, Vec<String>),
+    Published(super::BiliTarget, Value),
+    Immediate(Option<Value>),
+}
+
+fn select_delivery(
+    root: &Path,
+    day: &str,
+    due: DateTime<chrono::FixedOffset>,
+    bound: Option<&super::BiliTarget>,
+    archive: Option<&crate::video_delivery_lookup::Archive>,
+) -> Result<Prepared> {
+    let target = if let Some(target)=bound {
+        target.clone()
+    } else {
+        let candidates=crate::video_delivery_lookup::scan(root,day,false,"bilibili",Some(BILI_ACCOUNT),archive,true)?;
+        let title=crate::video_delivery_lookup::first_title(&candidates)?;
+        let selected=super::select_bili_receipt(candidates,due)?;
+        if let Some((episode,titles))=title {
+            if matches!(&selected, AutoTarget::Missing)
+                || matches!(&selected, AutoTarget::Found(t) if t.episode<episode) {
+                return Ok(Prepared::Search(episode,titles));
+            }
+        }
+        match selected {
+            AutoTarget::Found(target)=>target,
+            AutoTarget::Missing=>return Ok(Prepared::Immediate(None)),
+            AutoTarget::Unconfirmed{episode,reason}=>return Ok(Prepared::Immediate(Some(
+                json!({"target_resolution":{"status":"target_unconfirmed","episode":episode,"reason":reason}})))),
+        }
+    };
+    ensure!(target.account==BILI_ACCOUNT&&super::bid(&target.url)==Some(&target.work_id),
+        "原班账号或作品绑定失效");
+    let mut delivery=published_bili_receipt(&target.episode,Path::new(&target.file),&target.work_id)?;
+    ensure!(delivery["receipt_sha256"]==target.sha256&&delivery["url"]==target.url,
+        "发布助手原件已变更，同班不采样");
+    ensure!(stamp(delivery["published_at"].as_str().unwrap_or("")).is_some_and(|when|when<=due),
+        "作品不属于计划时刻前的已发原件");
+    delivery["target_selection"]=json!(target.selection);
+    Ok(Prepared::Published(target,delivery))
+}
+
 pub(crate) fn prepare(
     app: &App,
     task_run: i64,
@@ -131,6 +174,14 @@ pub(crate) fn prepare(
         .context("业务日时区不明确")?;
     ensure!((1..=60).contains(&window_minutes), "缺原班领取窗");
     let closes = (due + Duration::minutes(window_minutes)).min(midnight);
+    // Neither traversal nor file reads may occupy the sole write connection.
+    let (bound,archive) = {
+        let c=crate::connection_read(&app.db)?;
+        let bound=super::bili_target(&c,day,slot)?;
+        let archive=if bound.is_none() {crate::video_delivery_lookup::registered(&c,day,"B站")?} else {None};
+        (bound,archive)
+    };
+    let prepared=select_delivery(Path::new(super::DELIVERY_ROOT),day,due.fixed_offset(),bound.as_ref(),archive.as_ref());
     let mut c = crate::connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(selected(&tx)?, "B 站统计未明确选择 Chrome");
@@ -155,77 +206,51 @@ pub(crate) fn prepare(
     if let Some(previous) = child_for(&tx, day, child)? {
         return Ok(Start::Immediate(Some(previous)));
     }
-    // Explicit slot assignment wins. Otherwise a newer delivery without a URL is
-    // looked up in this account's submissions, not silently replaced with an older video.
-    let search=if super::bili_target(&tx,day,slot)?.is_some(){None}else{
-        let root=Path::new(super::DELIVERY_ROOT);
-        let catalog=crate::video_delivery_lookup::find(root,day,false,"bilibili")?;
-        match (&catalog,super::auto_bili_target(root,due.fixed_offset())?) {
-            (Some((ep,_)),AutoTarget::Found(t)) if t.episode < *ep=>catalog,
-            (Some(_),AutoTarget::Missing)=>catalog,
-            _=>None,
+    ensure!(super::bili_target(&tx,day,slot)?==bound,"原班作品已换版");
+    if bound.is_none() {
+        ensure!(crate::video_delivery_lookup::registered(&tx,day,"B站")?==archive,
+            "视频归档已变化，请核对原班");
+    }
+    let (episode,work_id,delivery)=match prepared? {
+        Prepared::Immediate(receipt)=>return Ok(Start::Immediate(receipt)),
+        Prepared::Published(target,receipt)=>{
+            if bound.is_none() {super::bind_automatic(&tx,day,slot,&target)?;}
+            (target.episode,target.work_id,receipt)
         }
-    };
-    let (episode,work_id,delivery)=if let Some((ep,titles))=search {
-        // A previous terminal row may carry a BV found by the managed creator-list
-        // path. Reuse it only when it is still the same episode, account and
-        // delivery title; absence must still allow a first discovery below.
-        let mut prior_rows=Vec::new();
-        {
-            let mut rows=tx.prepare("SELECT work_id,delivery FROM video_bili_chrome_transport
-                WHERE state='terminal' AND json_extract(delivery,'$.target_selection')='creator_list'
-                AND json_extract(delivery,'$.episode')=?1 AND work_id!='' ORDER BY task_run DESC")?;
-            let mapped=rows.query_map([&ep],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
-            for row in mapped {
-                let (id,raw)=row?;
-                let prior:Value=serde_json::from_str(&raw)?;
-                if prior["account"]!=BILI_ACCOUNT {continue}
-                if prior["url"]!=format!("https://www.bilibili.com/video/{id}") {continue}
-                if !titles.iter().any(|s|prior["discovered_title"]==*s) {continue}
-                if !prior_rows.iter().any(|(known,_):&(String,Value)|known==&id) {
-                    prior_rows.push((id,prior));
+        Prepared::Search(ep,titles)=>{
+            // A previous terminal row may carry a BV found by the managed creator-list
+            // path. Reuse it only when it is still the same episode, account and
+            // delivery title; absence must still allow a first discovery below.
+            let mut prior_rows=Vec::new();
+            {
+                let mut rows=tx.prepare("SELECT work_id,delivery FROM video_bili_chrome_transport
+                    WHERE state='terminal' AND json_extract(delivery,'$.target_selection')='creator_list'
+                    AND json_extract(delivery,'$.episode')=?1 AND work_id!='' ORDER BY task_run DESC")?;
+                let mapped=rows.query_map([&ep],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                for row in mapped {
+                    let (id,raw)=row?;
+                    let prior:Value=serde_json::from_str(&raw)?;
+                    if prior["account"]!=BILI_ACCOUNT {continue}
+                    if prior["url"]!=format!("https://www.bilibili.com/video/{id}") {continue}
+                    if !titles.iter().any(|s|prior["discovered_title"]==*s) {continue}
+                    if !prior_rows.iter().any(|(known,_):&(String,Value)|known==&id) {
+                        prior_rows.push((id,prior));
+                    }
                 }
             }
+            if prior_rows.len()==1 {
+                let (id,prior)=prior_rows.remove(0);
+                (ep,id,prior)
+            }else if prior_rows.len()>1 {
+                tx.commit()?;
+                return Ok(Start::Immediate(Some(json!({"target_resolution":{
+                    "status":"target_unconfirmed","episode":ep,"titles":titles,
+                    "reason":"creator_list_ambiguous"}}))));
+            }else{
+                let packet=json!({"episode":ep,"titles":titles,"target_selection":"creator_list","account":BILI_ACCOUNT});
+                (ep,String::new(),packet)
+            }
         }
-        if prior_rows.len()==1 {
-            let (id,prior)=prior_rows.remove(0);
-            (ep,id,prior)
-        }else if prior_rows.len()>1 {
-            tx.commit()?;
-            return Ok(Start::Immediate(Some(json!({"target_resolution":{
-                "status":"target_unconfirmed","episode":ep,"titles":titles,
-                "reason":"creator_list_ambiguous"}}))));
-        }else{
-            let packet=json!({"episode":ep,"titles":titles,"target_selection":"creator_list","account":BILI_ACCOUNT});
-            (ep,String::new(),packet)
-        }
-    }else{
-    let target = match resolve_bili_target(&tx, day, slot, planned_at)? {
-        AutoTarget::Found(target) => target,
-        AutoTarget::Missing => {
-            tx.commit()?;
-            return Ok(Start::Immediate(None));
-        }
-        AutoTarget::Unconfirmed { episode, reason } => {
-            tx.commit()?;
-            return Ok(Start::Immediate(Some(
-                json!({"target_resolution":{"status":"target_unconfirmed",
-                "episode":(!episode.is_empty()).then_some(episode),"reason":reason}}),
-            )));
-        }
-    };
-    let mut delivery =
-        published_bili_receipt(&target.episode, Path::new(&target.file), &target.work_id)?;
-    ensure!(
-        delivery["receipt_sha256"] == target.sha256,
-        "发布助手原件已变更，同班不采样"
-    );
-    ensure!(
-        stamp(delivery["published_at"].as_str().unwrap_or("")).is_some_and(|when| when <= due),
-        "作品不属于计划时刻前的已发原件"
-    );
-    delivery["target_selection"] = target.selection.into();
-        (target.episode,target.work_id,delivery)
     };
     let frozen=json!({"episode":episode,"work_id":work_id,"titles":delivery["titles"],
         "delivery_sha":delivery["receipt_sha256"],"account":BILI_ACCOUNT,"engine":"chrome"});
@@ -248,6 +273,8 @@ pub(super) fn prepare_manual(app:&App,day:&str,source:i64,key:&str,episode:&str,
     ensure!(app.daily&&app.video_clock&&app.video_bili_chrome,"正式视频班还未启用 Chrome");
     ensure!(now.with_timezone(&local()).date_naive().to_string()==day,"补采归实际北京时间业务日");
     ensure!((1..=48).contains(&key.len())&&key.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'),"手动班次仅接受英数及短横线");
+    let id=super::bid(url).context("缺 B 站作品编号")?;
+    let mut delivery=published_bili_receipt(episode,path,id)?;
     let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let original=load(&tx,source)?.context("没有对应的原 Chrome 视频班")?;
@@ -257,7 +284,7 @@ pub(super) fn prepare_manual(app:&App,day:&str,source:i64,key:&str,episode:&str,
         params![source,task_type,original.day,original.planned_at],|r|r.get(0))?;
     ensure!(old&&original.state=="terminal"&&!original.work_id.is_empty()&&
         original.delivery["episode"]==episode&&original.delivery["url"]==url,"只接原班已核实身份且没得到完整后台样本的原作品");
-    let mut delivery=published_bili_receipt(episode,path,&original.work_id)?;
+    ensure!(original.work_id==id,"原班作品编号已变");
     ensure!(delivery["receipt_sha256"]==original.delivery["receipt_sha256"]&&delivery["url"]==url,
         "发布回执与原班冻结的作品或指纹不一致");
     delivery["target_selection"]="manual_original_run".into();
@@ -731,6 +758,18 @@ fn parse_surface(job: &Job, input: &Value, analysis: bool, now: DateTime<Utc>) -
     result["backend_url"] = url.into();
     result["observed_at"] = observed.to_rfc3339().into();
     result["metrics"] = json!(readings);
+    if analysis && input["display_label"]=="总播放" {
+        let title=input["title"].as_str().filter(|s|!s.is_empty()&&s.chars().count()<=200)
+            .context("总播放缺稿件标题")?;
+        ensure!(url==format!("{LIST}/data/{}",job.work_id)
+            && job.delivery["discovered_title"].as_str().is_none_or(|expected| expected==title)
+            && readings.iter().any(|v|v["label"]=="播放量"
+                && (v["unit"].is_null()||v["unit"]=="次")
+                && v["value"].as_str().is_some_and(|s|s.bytes().all(|b|b.is_ascii_digit()))),
+            "数据中心总播放与作品或标题不符");
+        result["display_label"]="总播放".into();
+        result["title"]=title.into();
+    }
     if !analysis {
         if let Some(title) = input["title"].as_str().filter(|s| s.chars().count() <= 200) {
             result["title"] = title.into();
@@ -957,8 +996,9 @@ fn leased(c: &Connection, task_run: i64, lease: &str, now: DateTime<Utc>) -> Res
 
 fn transport(app: &App, action: Action) -> Result<Value> {
     ensure!(app.daily && app.video_clock, "此实例没有接管原视频班");
-    let mut c = crate::connection(&app.db)?;
-    let mut tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let read_only=matches!(action,Action::Guard{..});
+    let mut c=if read_only {crate::connection_read(&app.db)?} else {crate::connection(&app.db)?};
+    let mut tx=c.transaction_with_behavior(if read_only {TransactionBehavior::Deferred} else {TransactionBehavior::Immediate})?;
     let now = Utc::now();
     let answer = match action {
         Action::Claim { manual_supplement, identity_protocol, browser } => {
@@ -1139,7 +1179,7 @@ pub(crate) async fn api(
     if !app.video_bili_chrome {
         return Err(crate::invalid(StatusCode::CONFLICT, "B 站原视频班未启用 Chrome 执行"));
     }
-    tokio::task::spawn_blocking(move || {
+    crate::pool::spawn_blocking(move || {
         let _write_role = crate::pool::enter_http_write_role("POST /api/video-metrics/bilibili/chrome");
         transport(&app, action)
             .map(Json)
@@ -1152,6 +1192,51 @@ pub(crate) async fn api(
 #[cfg(test)]
 mod metrics_profile_lookup_checks {
     use super::*;
+    #[test]
+    fn delayed_list_and_creator_total_reach_business_view_once() -> Result<()> {
+        let mut owned = crate::finish_entry_tests::test_app();
+        let app = Arc::get_mut(&mut owned).unwrap();
+        let now = Utc::now();
+        app.db = std::env::temp_dir().join(format!("video-discovery-{}-{}.sqlite3",
+            std::process::id(), now.timestamp_nanos_opt().unwrap()));
+        app.video_clock = true;
+        app.video_bili_chrome = true;
+        let _role = crate::pool::enter_http_write_role("B站数据中心");
+        let day = now.with_timezone(&local()).date_naive().to_string();
+        let slot = "scheduled-bili-evening";
+        let due = (now-Duration::minutes(2)).to_rfc3339();
+        let close = (now+Duration::minutes(5)).to_rfc3339();
+        let delivery = json!({"episode":day,"titles":["已签发标题"],"target_selection":"creator_list","account":BILI_ACCOUNT});
+        let c = crate::connection(&app.db)?;
+        c.execute("INSERT INTO video_collection_jobs(day,slot,due,scheduled_for,source_day,site,state) VALUES(?1,?2,?3,?3,?1,'bilibili','running')",
+            params![day,slot,due])?;
+        c.execute("INSERT INTO video_bili_chrome_transport(task_run,day,slot,state,planned_at,closes_at,delivery,work_id,lease,claimed_at)
+            VALUES(123,?1,?2,'claimed',?3,?4,?5,'','example',?3)",params![day,slot,due,close,delivery.to_string()])?;
+        drop(c);
+        let id = "BV1841tztEE3";
+        let result = json!({"status":"metric_unconfirmed","uid":BILI_ACCOUNT,"bvid":id,
+            "identity_source":"creator_own_work_list_bv_match","source":"bilibili_creator_visible_work_row",
+            "backend_url":LIST,"published_row":true,"discovered_title":"已签发标题",
+            "discovered_url":format!("https://www.bilibili.com/video/{id}"),
+            "analysis":{"status":"observed","backend_url":format!("{LIST}/data/{id}"),"uid":BILI_ACCOUNT,"bvid":id,
+                "title":"已签发标题","display_label":"总播放","identity_source":"creator_own_work_list_bv_match",
+                "observed_at":now.to_rfc3339(),"source":"bilibili_creator_analysis",
+                "metrics":[{"label":"播放量","value":"126","unit":null,"raw":"126"}]}});
+        let submit = || transport(app,Action::Finish{task_run:123,lease:"example".into(),result:result.clone()});
+        let completed=submit()?;
+        assert_eq!(completed["state"], "creator_observed", "{completed}");
+        assert!(submit().is_err());
+        let c=crate::connection_read(&app.db)?;
+        let view=super::super::view(&c,&day)?;
+        let samples=view["samples"].as_array().unwrap();
+        assert_eq!(samples.len(),1,"{completed}");
+        assert_eq!(samples[0]["metric"],"bilibili_creator_plays");
+        assert_eq!(samples[0]["value"],126);
+        assert_eq!(samples[0]["work_id"],id);
+        assert_eq!(samples[0]["title"],"已签发标题");
+        assert_eq!(samples[0]["precision"],"creator_exact");
+        Ok(())
+    }
     #[test]
     fn bv_discovery_and_public_zero_are_separate_from_creator_failure(){
         let mut c=Connection::open_in_memory().unwrap();super::super::schema(&c).unwrap();

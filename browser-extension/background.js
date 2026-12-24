@@ -46,11 +46,11 @@ recoverInterruptedJobs().catch(()=>{});
 // 暴露在遥测里,落注记不靠运气。
 const finishSealed = new Set();
 let lastZombie = null;
-const jobs = new Map(); // id -> {entered_at,last_progress_at,last_mark,lease,finish,force_closing,finishUsed}
+const jobs = new Map(); // id -> {entered_at,last_progress_at,last_mark,lease,finish,force_closing,finishUsed,terminalBooked}
 const JOBS_STALL_MS = 5*60*1000;
 function jobsTrack(id){
   if(!jobs.has(id))jobs.set(id,{entered_at:Date.now(),last_progress_at:Date.now(),last_mark:null,
-    lease:null,finish:null,force_closing:false,finishUsed:false});
+    lease:null,finish:null,force_closing:false,finishUsed:false,terminalBooked:false});
 }
 function jobsProgress(id,step){
   const entry=jobs.get(id);
@@ -71,14 +71,25 @@ function jobsTelemetry(){
 async function jobsWatchdog(){
   const now=Date.now();
   for(const [id,entry] of [...jobs.entries()]){
-    if(entry.force_closing||!entry.finish||!entry.lease)continue;
+    if(entry.force_closing||!entry.finish||!entry.lease||finishSealed.has(id))continue;
+    // finish 已成功落账、只是 execute 的收尾挂住：终态证据已 durable，可以
+    // 封口并释放内存条目；失败重试中的 finishUsed 尚未 terminalBooked，
+    // 绝不能把下一次 discarded 当成成功。
+    if(entry.finishUsed){
+      if(entry.terminalBooked&&now-entry.last_progress_at>=JOBS_STALL_MS){
+        finishSealed.add(id);jobs.delete(id);
+      }
+      continue;
+    }
     if(now-entry.last_progress_at<JOBS_STALL_MS)continue;
     entry.force_closing=true;
     try{
-      await entry.finish("unknown",{reason:"execute_watchdog_stall",
+      const booked=await entry.finish("unknown",{reason:"execute_watchdog_stall",
         last_mark:entry.last_mark,
         stall_ms:now-entry.last_progress_at,
         note:"进步心跳停滞超时,看门狗强制结案;僵尸 continuation 若苏醒再 finish 会被单发令牌丢弃"});
+      if(!(booked?.recorded===true||booked?.terminal_refusal===true))
+        throw new Error("watchdog finish not durable");
       // 结案写盘成功:封口+释放条目——车道闸门(pollDue 的 jobs.size
       // 检查)随之重开,一条悬挂单不再永久掐死发布车道。僵尸帧仍在
       // 内存里(JS 无法杀死 promise),但它的 finish 已被墓碑拦截。
@@ -89,6 +100,11 @@ async function jobsWatchdog(){
       entry.force_closing=false;
     }
   }
+}
+function jobsRelease(id){
+  const entry=jobs.get(id);
+  if(entry?.force_closing)return false;
+  jobs.delete(id);return true;
 }
 const stops = new Map();
 const ORIGIN = "http://127.0.0.1:8774";
@@ -106,7 +122,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "articlefocus-20261223T0139Z-r127";
+const BUILD_ID = "recovery-568-20261224-r149";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -551,6 +567,18 @@ async function inspect(phase, expected) {
       return url.pathname.replace(/_(?:normal|bigger|mini|400x400)(?=\.[a-z]+$)/i,"");
     }catch{return null;}
   };
+  const portraitOf=node=>{
+    // 12-23 r141：头像可能是 img，也可能是 role=img/div 的 background-image（无 alt）。
+    if(!node)return null;
+    if(node.tagName==="IMG")return portrait(node);
+    try{
+      const bg=getComputedStyle(node).backgroundImage||"";
+      const m=bg.match(/url\(["']?(https:\/\/pbs\.twimg\.com\/profile_images\/[^"')]+)["']?\)/);
+      if(!m)return null;
+      const u=new URL(m[1]);
+      return u.origin==="https://pbs.twimg.com"?u.pathname.replace(/_(?:normal|bigger|mini|400x400)(?=\.[a-z]+$)/i,""):null;
+    }catch{return null;}
+  };
   // status_id snowflake 毫秒位推导 posted_at（12-20 testid 灭绝重建，
   // 与 x-lists.js 同法实证）：X 改版把 time 元素从 canonical 链接及
   // article 内拆光（article_times=0），snowflake 是唯一稳定时间证据。
@@ -569,6 +597,9 @@ async function inspect(phase, expected) {
     // 证据项并联：nav 资料锚/账号行 href/账号行 @handle 文本/legacy
     // testid 组；≥2 命中 confirmed，单命中 uncertain，矛盾判 wrong。
     const proof=(()=>{try{
+      // 12-23 r138 回归修复：SW 已用 executeScript(world:MAIN) 取回 identity_proof（不受页 CSP 限制），
+      // 短路复用；只有缺席才回退页内 eval（新 X 页面 CSP 会拦 eval）。
+      if(expected.identity_proof&&typeof expected.identity_proof==="object"&&typeof expected.identity_proof.verdict==="string")return expected.identity_proof;
       const fn=(0,eval)("("+(expected.identity_src||"")+")");
       return fn(expected.account,expected.startURL)||{verdict:"unconfirmed"};
     }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
@@ -910,16 +941,22 @@ async function inspect(phase, expected) {
         !evidence.some(link=>link.approved_text===literal)))return null;
       return {body,evidence,cardCount:cards.length,cardTargetVerified,bodyReadback};
     }
+    // 12-23 r145：public_readback 失败诊断（只读）。r144 job513 已发但 receipt 只有 original_post_not_verified，
+    // 没有行级原因/图片计数；这里只为 direct=true 收集容量有界的行列失败点与媒体样本，成功路径不改变。
+    let directColumns=null;
+    const directMarks=[];
     function matchesPost(pick,scanMarks){
       // primaryColumn testid 灭绝：testid→main→role=main 两段式
       // exactly-1，找不到/多个含糊都按无列处理（not_verified 重试）。
       let columns=pick(document,'[data-testid="primaryColumn"]');
       if(columns.length!==1)columns=pick(document,'main,[role="main"]');
+      if(direct)directColumns=columns.length;
       if(columns.length!==1)return [];
-      return pick(columns[0],tweet).flatMap(row=>{
+      return pick(columns[0],tweet).flatMap((row,rowIndex)=>{
         if(row.parentElement?.closest('article'))return [];  // 嵌套引文卡不是时间线行
         const inRow=(selector)=>pick(row,selector).filter(node=>node.closest(tweet)===row);
-        const mark=(cat)=>{if(scanMarks&&scanMarks.length<12)scanMarks.push({via:cat});};
+        const mark=(cat)=>{if(scanMarks&&scanMarks.length<12)scanMarks.push({via:cat});
+          if(direct&&directMarks.length<32&&!directMarks.some(m=>m.row===rowIndex+1&&m.via===cat))directMarks.push({row:rowIndex+1,via:cat});};
         const authors=inRow('[data-testid="User-Name"]');
         let author=authors.length===1?authors[0]:null;
         if(!author){
@@ -1033,7 +1070,7 @@ async function inspect(phase, expected) {
           mark(hit?"match_clipped":"body");
           return hit?[{candidate_url:clocks[0].permalink}]:[];
         }
-        if(more.length){readbackReason="original_body_truncated";return [];}
+        if(more.length){mark("body_truncated");readbackReason="original_body_truncated";return [];}
         if(expected.daily)emojiObservation=[...copies[0].querySelectorAll("img[alt]")].slice(0,20).map(node=>{
           let url=null;
           try{
@@ -1044,10 +1081,10 @@ async function inspect(phase, expected) {
           return {alt:(node.alt||"").slice(0,24),url,loaded:!!(node.complete&&node.naturalWidth),visible:!!visible(node)};
         });
         const checked=bodyWithLinks(copies[0],inRow,pick);
-        if(!checked){readbackReason="original_link_unconfirmed";return [];}
-        if(checked.unconfirmed){readbackReason=checked.unconfirmed;return [];}
+        if(!checked){mark("link_unconfirmed");readbackReason="original_link_unconfirmed";return [];}
+        if(checked.unconfirmed){mark(checked.unconfirmed);readbackReason=checked.unconfirmed;return [];}
         if(checked.body!==expected.body){
-          readbackReason="original_body_mismatch";
+          mark("body_mismatch");readbackReason="original_body_mismatch";
           if(expected.daily){
             let i=0;
             while(i<Math.min(checked.body.length,expected.body.length)&&checked.body[i]===expected.body[i])i++;
@@ -1062,9 +1099,30 @@ async function inspect(phase, expected) {
         // quoteTweet+role=link 与 cardSelector 双重排除，不计入配图。
         const photoSelector='[data-testid="tweetPhoto"] img,img[src*="pbs.twimg.com/media/"]';
         const notQuoted=img=>!img.closest('[data-testid="quoteTweet"],[role="link"]');
-        const imgs=(expected.daily&&direct?Array.from(row.querySelectorAll(photoSelector))
+        const expectsImageEarly=expected.expectsImage===true;
+        const orderedEarly=Number.isSafeInteger(expected.orderedCount)?expected.orderedCount:null;
+        // 12-23 r145：纯文字短帖若正文含裸域名（job513: mistral.ai），X 可能生成外链预览卡；改版后卡片外层
+        // <a href> 不再带显式 role=link/testid，原过滤器会把卡片缩略图(img[src*=pbs.twimg.com/media/])误算成作者附图，
+        // 导致纯文 expected expectsImage=false 时 imgs.length!==0 → media_verified=false → original_post_not_verified。
+        // 仅对「非 daily、纯文字、非有序多图」应用：排除位于外链/t.co/非本号 /photo/ 链接内的图片；本号 /photo/ 包装仍算真实附图（防漏掉意外真图）。
+        const pureTextDirect=direct&&!expected.daily&&!expectsImageEarly&&orderedEarly==null;
+        const previewCardImage=img=>{
+          if(!pureTextDirect)return false;
+          if(img.closest('[data-testid="card.wrapper"],[data-testid="cardWrapper"]'))return true;
+          const a=img.closest('a[href]');
+          if(!a)return false;
+          try{
+            const u=new URL(a.href);
+            if(u.origin===expected.origin)
+              return !/^\/[A-Za-z0-9_]{1,15}\/status\/\d{1,25}\/(?:photo|video)\/\d+\/?$/.test(u.pathname);
+            return true;
+          }catch{return false;}
+        };
+        const rawImgs=(expected.daily&&direct?Array.from(row.querySelectorAll(photoSelector))
           .filter(img=>img.closest(tweet)===row&&rendered(img)&&notQuoted(img)):inRow(photoSelector).filter(notQuoted))
           .filter(img=>!img.closest(cardSelector));
+        const previewImgs=rawImgs.filter(previewCardImage);
+        const imgs=rawImgs.filter(img=>!previewCardImage(img));
         if(expected.daily&&direct&&(expected.expectsImage||expected.orderedCount)&&
            (!imgs.length||imgs.some(img=>!img.complete||!img.naturalWidth))){
           const photo=row.querySelector('[data-testid="tweetPhoto"]')||row.querySelector('img[src*="pbs.twimg.com/media/"]');
@@ -1095,6 +1153,11 @@ async function inspect(phase, expected) {
         media_verified:orderedCount!=null?
           (imgs.length===orderedCount&&mediaItems.every(item=>item.loaded)):
           expectsImage?(imgs.length===1&&Boolean(image)):imgs.length===0,
+        ...(previewImgs.length?{preview_images_excluded:previewImgs.length}:{}),
+        ...((orderedCount!=null?(imgs.length!==orderedCount||!mediaItems.every(item=>item.loaded)):
+             expectsImage?(imgs.length!==1||!image):imgs.length!==0)?{media_samples:imgs.slice(0,6).map(node=>({
+               src:String(node.currentSrc||node.src||"").slice(0,160),alt:String(node.alt||"").slice(0,48),
+               anchor:node.closest("a[href]")?.href?.slice(0,160)||null,loaded:Boolean(node.complete&&node.naturalWidth)}))}:{}),
         ...(mediaItems?{media_items:mediaItems}:{})}];
       });
     }
@@ -1134,11 +1197,17 @@ async function inspect(phase, expected) {
     if(normal.length===1&&normal[0].media_verified)return normal[0];
     if(expected.daily&&normal.length===1)return {reason:"original_media_unconfirmed",
       image_count:normal[0].image_count,image_loaded:normal[0].image_loaded,emoji_observation:emojiObservation,body_difference:bodyDifference};
+    if(direct&&normal.length===1)return {reason:"original_media_unconfirmed",media_verified:false,
+      image_count:normal[0].image_count,image_loaded:normal[0].image_loaded,image_width:normal[0].image_width,image_height:normal[0].image_height,
+      link_card_count:normal[0].link_card_count,link_card_target_verified:normal[0].link_card_target_verified,
+      body_readback:normal[0].body_readback,preview_images_excluded:normal[0].preview_images_excluded||0,
+      media_samples:normal[0].media_samples||[],public_diagnostics:{columns:directColumns,row_marks:directMarks,normal_count:normal.length}};
     const shown=dialogs();
     const leaves=shown.filter(root=>!shown.some(other=>other!==root&&root.contains(other)));
     const prompt=leaves.length===1?leaves[0]:null;
     if(!prompt||!shown.every(root=>root===prompt||root.contains(prompt)))return {reason:readbackReason,
-      ...(expected.daily?{emoji_observation:emojiObservation,body_difference:bodyDifference}:{})};
+      ...(expected.daily?{emoji_observation:emojiObservation,body_difference:bodyDifference}:{}),
+      ...(direct?{public_diagnostics:{columns:directColumns,row_marks:directMarks,normal_count:normal.length}}:{})};
     const hasLine=(value,pattern)=>value.split(/\n+/).some(line=>pattern.test(line.trim()));
     const heading=/^(?:尝试推广这个帖子|Try promoting this post)[!！.]?$/i;
     const later=/^(?:以后再说|Not now|Maybe later)$/i;
@@ -1153,6 +1222,11 @@ async function inspect(phase, expected) {
   }
   if(path!==expected.composePath)return {reason:"wrong_composer"};
   const proof=globalThis.__ymOwnComposer;
+  // 12-23 r141：top_level 全页导航到 /compose/post 时新文档没有 globalThis.__ymOwnComposer；
+  // bind_composer_document 只能用 identity 阶段 SW 取回的 expected.identity_proof 当作者锚（display_name/portrait）。
+  const idProof=expected.identity_proof&&typeof expected.identity_proof==="object"&&expected.identity_proof.verdict==="confirmed"?expected.identity_proof:null;
+  const authorDisplayName=(proof&&proof.displayName)||(idProof&&idProof.display_name)||null;
+  const authorPortrait=(proof&&proof.portrait)||(idProof&&idProof.portrait)||null;
   const readPrepared=(phase==="observe_prepared"||phase==="rebind_prepared")&&expected.reuse===true;
   const adopting=phase==="bind_composer_document";
   if(adopting&&(location.href!==expected.origin+expected.composePath||proof))return {reason:"composer_handoff_unconfirmed"};
@@ -1164,7 +1238,7 @@ async function inspect(phase, expected) {
   // 撰写期错号检测走同一证据模型（12-20 testid 灭绝重建）：矛盾证据
   // （nav/账号行指向他人、legacy 组异号）判 wrong；证据缺席不算矛盾,
   // 撰写器归属本就有 __ymOwnComposer nonce 闸。
-  { const ip=(()=>{try{const fn=(0,eval)("("+(expected.identity_src||"")+")");
+  { const ip=(()=>{try{if(expected.identity_proof&&typeof expected.identity_proof==="object"&&expected.identity_proof.verdict)return expected.identity_proof;const fn=(0,eval)("("+(expected.identity_src||"")+")");
     return fn(expected.account,null)||{};}catch{return {};}})();
     if(ip.verdict==="wrong")return {reason:"wrong_account"}; }
   // 编辑器锚 testid-free 重建（12-20 灭绝）：legacy tweetTextarea_0 并联
@@ -1317,20 +1391,32 @@ async function inspect(phase, expected) {
   const submitButton=()=>{const matches=submitButtons();return matches.length===1?matches[0]:null;};
   const draftContaminated=()=>controls('[data-testid="attachments"],[data-testid="tweetPhoto"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').length>0||
     [...root.querySelectorAll('input[type="file"]')].some(node=>owns(node)&&node.files?.length);
-  const avatars=controls('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"],[data-testid^="UserAvatar-Container-"],[role="img"][aria-label],a[href],img[alt]');
+  const avatars=controls('[data-testid="Tweet-User-Avatar"],[data-testid="tweetAvatar"],[data-testid^="UserAvatar-Container-"],[role="img"][aria-label],a[href],img[alt],img,[role="img"]');
+  const avatarLabelMatch=node=>Boolean(authorDisplayName)&&[node.getAttribute("alt"),node.getAttribute("aria-label"),node.getAttribute("title")]
+    .some(value=>typeof value==="string"&&value.trim()===authorDisplayName);
+  const avatarPortraitMatch=node=>Boolean(authorPortrait)&&portraitOf(node)===authorPortrait;
+  const avatarAnchorOwn=node=>node instanceof HTMLAnchorElement&&(node.href.toLowerCase()===profileURL||
+    (()=>{try{return new URL(node.href).origin===expected.origin&&
+      new URL(node.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;}catch{return false;}})());
   const authorProven=avatars.some(node=>
-    node instanceof HTMLAnchorElement&&(node.href.toLowerCase()===profileURL||
-      (()=>{try{return new URL(node.href).origin===expected.origin&&
-        new URL(node.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;}catch{return false;}})())||
+    avatarAnchorOwn(node)||
     node.getAttribute("data-testid")==="UserAvatar-Container-"+expected.account.slice(1)||
-    proof?.displayName&&[node.getAttribute("alt"),node.getAttribute("aria-label")].some(value=>value?.trim()===proof.displayName)||
-    node instanceof HTMLImageElement&&proof?.portrait&&portrait(node)===proof.portrait);
+    avatarLabelMatch(node)||avatarPortraitMatch(node));
+  const authorCheckDiag=()=>({id_proof:Boolean(idProof),has_display_name:Boolean(authorDisplayName),has_portrait:Boolean(authorPortrait),
+    avatar_nodes:avatars.length,anchor_hits:avatars.filter(avatarAnchorOwn).length,label_hits:avatars.filter(avatarLabelMatch).length,
+    portrait_hits:avatars.filter(avatarPortraitMatch).length,
+    samples:avatars.slice(0,14).map(node=>({tag:node.tagName.toLowerCase(),role:node.getAttribute("role")||null,
+      label:(node.getAttribute("aria-label")||node.getAttribute("alt")||"").trim().slice(0,32),
+      anchor:node.tagName==="A"?(node.getAttribute("href")||"").slice(0,48):null,
+      portrait:portraitOf(node)?true:false}))});
   const draft=one(editor,'[data-contents="true"]');
   const readDraftText=()=>{
     // textarea 兼容（12-23）：textarea 无 innerText 渲染层与 data-contents,
     // .value 是唯一权威文本。归一化口径与 contenteditable 兜底一致。
     if(editor instanceof HTMLTextAreaElement||editor.tagName==="TEXTAREA")
-      return String(editor.value||"").replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"").replace(/\n+$/,"");
+      // 12-23 r139：textarea 不裁剪尾部换行——逐字输入验证要看到每个 \n 的净增长（r138 实测：
+      // 输入到段落间第一个 \n 时 value 是 96 字（含 \n），旧口径去掉尾部 \n→读回 95→text_not_landing）。
+      return String(editor.value||"").replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"");
     if(!draft){
       // Draft.js data-* 缺席兜底（12-20 灭绝重建）：编辑器仍是
       // contenteditable,按渲染文本读取。空判定与逐字比对语义不变——
@@ -1373,8 +1459,9 @@ async function inspect(phase, expected) {
       }catch{return false;}})())||
       avatars.some(node=>node instanceof HTMLImageElement&&proof?.portrait&&portrait(node)===proof.portrait);
     if(nativeAvatars.some(node=>node.dataset.testid!==matchingAvatar))return {reason:"wrong_account",diagnostics};
-    if(nativeAvatars.length>1||(!nativeAvatars.length&&!linkedAuthor))
-      return {reason:"composer_author_unconfirmed",diagnostics};
+    if(nativeAvatars.length>1||(!nativeAvatars.length&&!linkedAuthor&&!authorProven))
+      return {reason:"composer_author_unconfirmed",diagnostics:{...diagnostics,adopting:true,
+        native_avatars:nativeAvatars.length,linked_author:Boolean(linkedAuthor),author_check:authorCheckDiag()}};
     if(dialogList.some(dialog=>dialog!==root&&!dialog.contains(root))||
        !submitButton())return {reason:"composer_unconfirmed",diagnostics};
     if(value===null)return {reason:"draft_blocks_unconfirmed",diagnostics};
@@ -1383,7 +1470,7 @@ async function inspect(phase, expected) {
     globalThis.__ymOwnComposer={nonce:expected.nonce,account:expected.account,handoffEditor:editor,handoffRoot:root};
     return {editor:true,rebound:true,diagnostics};
   }
-  if(!authorProven)return {reason:"composer_author_unconfirmed",diagnostics};
+  if(!authorProven)return {reason:"composer_author_unconfirmed",diagnostics:{...diagnostics,adopting:false,author_check:authorCheckDiag()}};
   if(value===null)return {reason:"draft_blocks_unconfirmed",diagnostics};
   if(phase==="read_text"||phase==="restore_empty_focus"||phase==="restore_focus"||phase==="paste_mention_break"){
     if(proof.editor!==editor)return {reason:"editor_changed_after_text_input"};
@@ -2812,11 +2899,18 @@ async function closeoutShortTab(ledger,tab,job,state){
   return {disposition:"release_confirmed"};
 }
 
+// r146：MV3 预算等待唤醒器。waiting(4000) 的定时器尾帧在 r144/r145 两次实证悬住
+// (job500/501/512、job514 prepared 后永远不重发 intent)；改由既有 POLL alarm 驱动。
+const budgetTickWaiters=new Set();
+function waitForBudgetTick(id){return new Promise(resolve=>budgetTickWaiters.add({id,resolve}));}
+function wakeBudgetTickWaiters(){
+  for(const waiter of [...budgetTickWaiters]){budgetTickWaiters.delete(waiter);waiter.resolve();}
+}
 // 提交意图等待与点击授权闸门。抽取为共享生产函数，隔离测试必须调用它并
 // 用真实返回值驱动，不允许测试自行推断是否允许点击。
 async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evidence,
   orderedApproved,orderedTileFacts,buildOrderedEvidence,windowEnd,checked,view,waiting,
-  finish,job,trackedEntry,finishSealed,getJobsEntry=()=>trackedEntry}){
+  finish,job,trackedEntry,finishSealed,getJobsEntry=()=>trackedEntry,progress=()=>{}}){
   const active=()=>{
     const current=getJobsEntry();
     return current && current===trackedEntry && current.lease===job.lease &&
@@ -2871,7 +2965,13 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
         orderedTileFacts.splice(0,orderedTileFacts.length,...still.orderedTiles);
         evidence=buildOrderedEvidence();
       }
-      await waiting(4000);
+      // r146：不再用长 setTimeout 在事件尾帧里盲等；挂起到全局 alarm 唤醒集合，
+      // 由每30秒 POLL alarm 回调统一 resolve，让 async 续体在新事件里继续重发 intent。
+      progress("budget_wait");
+      await waitForBudgetTick(job.id);
+      // 只有 alarm 真正唤醒了这个续体才记进步；alarm 自己打点会让同步死循环
+      // 仍被误判存活。连续等待的 tick 在 trace 内折叠为一条并累加 count。
+      progress("budget_wait_tick");
       continue;
     }
     if(!response||typeof response!=="object"||response.recorded!==true||response.id!==job.id||
@@ -2967,7 +3067,14 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
   if(publicPost.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",{...publicPost.stop,permalink:known})};
   if(!publicPost.media_verified)return {doc:publicDocument,booked:await finishOnce("unknown",{reason:publicPost.reason||"original_post_not_verified",permalink:known,
     stage:"public",exception:publicPost.exception,...(daily?{emoji_observation:publicPost.emoji_observation,body_difference:publicPost.body_difference,
-      image_count:publicPost.image_count,image_loaded:publicPost.image_loaded}:{})})};
+      image_count:publicPost.image_count,image_loaded:publicPost.image_loaded}:{}),
+    ...(publicPost.public_diagnostics?{public_diagnostics:publicPost.public_diagnostics}:{}),
+    ...(publicPost.media_samples?{media_samples:publicPost.media_samples}:{}),
+    ...(publicPost.image_count!==undefined?{image_count:publicPost.image_count,image_loaded:publicPost.image_loaded,
+      image_width:publicPost.image_width,image_height:publicPost.image_height}:{}),
+    ...(publicPost.link_card_count!==undefined?{link_card_count:publicPost.link_card_count,link_card_target_verified:publicPost.link_card_target_verified}:{}),
+    ...(publicPost.preview_images_excluded?{preview_images_excluded:publicPost.preview_images_excluded}:{}),
+    ...(publicPost.body_readback?{body_readback:publicPost.body_readback}:{})})};
   if(publicPost.documentId)publicDocument=publicPost.documentId;
   if(isOrdered){
     if(job.purpose!=="reconcile")mergeBindings();
@@ -3220,14 +3327,25 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 回收的前提——证据全部进了数据库,浏览器里的页面不再是唯一
         // 副本。幂等拒答(discarded/terminal_refusal)不算:那个结局
         // 说明写账链没走通,标签照旧保留。
-        if(booked?.recorded===true){if(!daily)void clearInflight(job.id);durableTerminal=true;}
+        if(booked?.recorded===true){
+          if(trackedEntry)trackedEntry.terminalBooked=true;
+          if(!daily)void clearInflight(job.id);durableTerminal=true;
+        }else if(trackedEntry&&jobs.get(job.id)===trackedEntry&&!trackedEntry.terminalBooked){
+          // 非 durable 的成功应答不得吞掉单发令牌；看门狗仍需能重试。
+          trackedEntry.finishUsed=false;
+        }
         return booked;
       },error=>{
         // 「已有终态」是服务端幂等终局护栏的正常应答,不是故障:本单已被
         // 原结账、看门狗结案或人工核销,重复 finish 不可能改变账本。抛给
         // 上层只会在 chrome://extensions 累积无害噪音条目,还会让看门狗
         // 每拍重试同一具尸体。按已丢弃吞掉,语义与僵尸单发令牌一致。
-        if(/已有终态/.test(String(error?.message||"")))return {discarded:true,terminal_refusal:true};
+        if(/已有终态/.test(String(error?.message||""))){
+          if(trackedEntry)trackedEntry.terminalBooked=true;
+          return {discarded:true,terminal_refusal:true};
+        }
+        if(trackedEntry&&jobs.get(job.id)===trackedEntry&&!trackedEntry.terminalBooked)
+          trackedEntry.finishUsed=false;
         throw error;
       });
     finishPromise=booking;
@@ -3427,9 +3545,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 语义,相位判定只看原有键。
         return entry?.result?{...entry.result,documentId:entry.documentId}:{reason:"script_result_missing",phase};
       }catch(error){
+        let tabObservation=null;
+        try{const ownTab=await chrome.tabs.get(tab.id);tabObservation={url:ownTab.url||null,pendingUrl:ownTab.pendingUrl||null,status:ownTab.status||null,active:ownTab.active===true};}catch(e){tabObservation={err:String(e?.message||e).slice(0,80)};}
         return {reason:"script_dispatch_exception",exception:{
           phase,name:String(error?.name||"Error").slice(0,80),message:String(error?.message||error).slice(0,220)
-        }};
+        },tab_observation:tabObservation};
       }
     }
     async function until(phase,predicate,input=expected,limit=24){
@@ -3494,6 +3614,17 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       }else{
       await chrome.tabs.update(tab.id,{url:expected.startURL});
       if(tabLedger)await tabLedger.annotate(tab.id,{url:expected.startURL}).catch(()=>{});
+      // 12-23 r137：确认导航真的发起（最长30s，url 离开 about:blank 或出现 pendingUrl 即通过）；
+      // 没发起则早退并带 tab 实况，不再空转 120 轮身份等待。
+      try{
+        let navSeen=false,lastTab=null;
+        for(let k=0;k<60;k++){
+          await waiting(500);
+          lastTab=await chrome.tabs.get(tab.id);
+          if((lastTab.url&&lastTab.url!=="about:blank")||lastTab.pendingUrl){navSeen=true;break;}
+        }
+        if(!navSeen)return finish("not_submitted",{reason:"tab_navigation_not_started",stage:"identity",tab_observation:{url:lastTab?.url||null,pendingUrl:lastTab?.pendingUrl||null,status:lastTab?.status||null}});
+      }catch(e){}
       // 身份相位的等待与初始撰写挂载同一先例(#11:首页应用壳在伴随性
       // 子请求受限下可能迟渲染,固定 24 轮约 12 秒不足以容纳;但慢渲染
       // 是假设不是实锤,故等待只是给它空间,不作根因断言)。边界与撰写
@@ -3776,7 +3907,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       const gate=await resolveIntentForAct({send,core,expected,
         ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id},
         media,isOrdered,evidence,orderedApproved,orderedTileFacts,buildOrderedEvidence,
-        windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,
+        windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,progress:mark,
         getJobsEntry:()=>jobs.get(job.id)});
       if(gate.outcome==="finish")return gate.value;
       const sent=gate.intent;
@@ -3940,7 +4071,11 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         let found=null,halted=null;
         for(let round=1;round<=SCAN_ROUNDS&&!found&&!halted;round++){
           if(checked()){halted={stop:checked()};break;}
-          const pre=globalThis.YangmaoPostverifyCore.scanControllerRound(scanCtl,{round,now:Date.now()});
+          // 12-23 r144：预检不能把 prevArticles 冲成 null。旧调用不带 articles_seen，scanControllerRound
+          // 会把 prevArticles 写为 null；随后正式调用的 6 !== null 每轮都被当「内容面变化」刷新 lastChangeRound，
+          // 导致 stalledFor 永远 0、控制器永不发 reload（job499 实证 rounds96/reloads0）。预检复用上一轮读数。
+          const pre=globalThis.YangmaoPostverifyCore.scanControllerRound(scanCtl,{round,now:Date.now(),
+            articles_seen:Number.isSafeInteger(lastScan?.articles_seen)?lastScan.articles_seen:null});
           if(pre.action==="halt"){halted={reason:pre.halt.reason,controller:pre.halt};break;}
           await waiting(500);
           const r=await scanRound();
@@ -4215,7 +4350,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
       if(!await pairingToken())throw Error("请先在原工作台配对当前浏览器");
       // A business-page message can only enter the existing reconcile path.
       return execute({id:message.id,permalink:message.permalink},sender.tab,true);
-    })().then(respond,error=>respond({error:error.message})).finally(()=>jobs.delete(message.id));
+    })().then(respond,error=>respond({error:error.message})).finally(()=>jobsRelease(message.id));
     return true;
   }
   let maintenance;
@@ -4251,7 +4386,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
   if(jobs.has(message.id)){respond({error:"这一张单正在办理。"});return;}
   jobsTrack(message.id);
   const action=execute(message,sender.tab);
-  action.then(respond,error=>respond({error:error.message})).finally(()=>jobs.delete(message.id));
+  action.then(respond,error=>respond({error:error.message})).finally(()=>jobsRelease(message.id));
   return true;
 });
 
@@ -4275,31 +4410,40 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{list_transport:listTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null}});
+      diagnostics:{list_transport:listTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
   }
 }
+let pollDueBusy=false;
 async function pollDue(){
-  // One in-flight publish job must not suppress the next server clock tick.
-  // The server lease and per-job idempotency remain the duplicate guard; this
-  // local gate only prevents the same id from being started twice.
-  let answer;
+  // 12-23 r146：短帖投递串行闸。旧版每个30秒alarm都问next并立刻claim；前一单在预算等待(preparing)时
+  // 仍会继续领下一单，r144实证同一SW并发claim了job500/501/512/513四张，三张旧实例遗留preparing。
+  // jobs 只记录本SW内存中真正在办的execute（含预算等待，watchdog结案后删除；不把旧SW遗留的DB preparing算入，
+  // 因此不会因旧实例孤儿阻塞新实例）。pollDueBusy 封住 next 请求在途期间的重入；有在办任务时不再领新单，
+  // 任务完成/失败 finally 删除后，下个30秒alarm自然恢复领取。
+  if(pollDueBusy||jobs.size)return;
+  pollDueBusy=true;
   try{
-    answer=await directCall({action:"next",ordered_media:true});
-  }catch(error){
-    // 失败要能在工作台看到,不吞异常:心跳状态随握手回执暴露给页面。
-    lastPollNote={at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
-    return;
+    let answer;
+    try{
+      answer=await directCall({action:"next",ordered_media:true});
+    }catch(error){
+      // 失败要能在工作台看到,不吞异常:心跳状态随握手回执暴露给页面。
+      lastPollNote={at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
+      return;
+    }
+    lastPollNote={at:new Date().toISOString(),error:null};
+    const target=answer?.job||null;
+    if(!target||!Number.isSafeInteger(target.id))return;
+    jobsTrack(target.id);
+    execute({id:target.id,permalink:null},null)
+      .catch(error=>{lastPollNote={at:new Date().toISOString(),id:target.id,
+        error:String(error?.message||error).slice(0,160)};}).finally(()=>jobsRelease(target.id));
+  }finally{
+    pollDueBusy=false;
   }
-  lastPollNote={at:new Date().toISOString(),error:null};
-  const target=answer?.job||null;
-  if(!target||!Number.isSafeInteger(target.id))return;
-  jobsTrack(target.id);
-  execute({id:target.id,permalink:null},null)
-    .catch(error=>{lastPollNote={at:new Date().toISOString(),id:target.id,
-      error:String(error?.message||error).slice(0,160)};}).finally(()=>jobs.delete(target.id));
 }
 const listTransport = YangmaoListTransport.create({engine,pairingToken,stops,inspect,waiting,reloading:()=>reloading,tabLedger});
 const articleShell = YangmaoArticleShell.create({engine,pairingToken,stops,reloading:()=>reloading});
@@ -4310,7 +4454,7 @@ const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabL
     if(jobs.has(id))return {error:"原发布单正在办理"};
     jobsTrack(id);
     try{return await execute({id},null,true,metricsReconcile);}
-    finally{jobs.delete(id);}
+    finally{jobsRelease(id);}
   }});
 const biliTransport = YangmaoBiliTransport.create({engine,pairingToken,reloading:()=>reloading});
 const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
@@ -4324,6 +4468,10 @@ chrome.alarms.create(POLL,{periodInMinutes:0.5});
 void reportTelemetry();
 chrome.alarms.onAlarm.addListener(async alarm=>{
   if(alarm.name!==POLL)return;
+  wakeBudgetTickWaiters();
+  // 让被唤醒的真实续体先执行 jobsProgress；之后再跑 watchdog，避免同一
+  // alarm 里先按旧时间戳误杀，也避免只由 alarm 自身打点掩盖续体卡死。
+  await Promise.resolve();
   void reportTelemetry();
   void jobsWatchdog().catch(()=>{});
   void pollDue();

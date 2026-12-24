@@ -2,7 +2,7 @@
 (()=>{
 // 在 X 长文编辑页的页面主环境（world: 'MAIN'）里执行。
 // chrome.scripting.executeScript 会把函数序列化后注入，所以这个函数必须自包含，不能引用外部变量。
-// 编辑器是 Draft.js：通过 React fiber 拿到 editorState / onChange，直接操作内容；文字和图片用模拟粘贴写入。
+// Lexical exposes the article through its DOM. Older pages use a committed Draft.js editorState.
 function xEngine(cmd, arg) {
   const ZW = '​';
   // 12-20 testid 灭绝重建：composer→testid 优先，缺席时 contenteditable
@@ -18,16 +18,110 @@ function xEngine(cmd, arg) {
     return leaves.length === 1 ? leaves[0] : null;
   };
   const titleBox = () => [...document.querySelectorAll('textarea')].find(t => t.placeholder === 'Add a title' || t.placeholder === '添加标题' || /title/i.test(t.placeholder || '') || /标题/.test(t.placeholder || ''));
-  const coverInput = () => {
-    const legacy = document.querySelector('input[data-testid="fileInput"]');
-    if (legacy) return legacy;
-    const files = [...document.querySelectorAll('input[type="file"]')];
-    const img = files.filter(i => /image/i.test(i.accept || ""));
-    if (img.length === 1) return img[0];
-    return files.length === 1 ? files[0] : null;
+  const label = el => (el.getAttribute('aria-label') || el.innerText || '').trim();
+  const outsideBody = (el, editor) =>
+    !editor.contains(el) && !el.closest('[role="dialog"],[role="alertdialog"],[data-testid="attachments"],[data-testid="tweetPhoto"]');
+  const coverStatus = editor => {
+    const images = [...document.querySelectorAll('img[alt]')].filter(el =>
+      /^(?:文章封面图片|文章封面圖片|文章封面|Article cover image|Article cover)$/i.test(el.alt) && outsideBody(el, editor));
+    if (images.length) return images.length === 1 && images[0].complete && images[0].naturalWidth ? 'cover_image' : 'unconfirmed';
+    const controls = [...document.querySelectorAll('[role=button],button')].filter(el =>
+      /^(?:Remove photo|Remove cover(?: photo| image)?|移除照片|移除封面(?:图片|圖片)?|移除相片)$/i.test(label(el)) && outsideBody(el, editor));
+    return controls.length === 1 ? 'remove_control' : controls.length ? 'unconfirmed' : null;
   };
-  const button = (label, root = document) =>
-    [...root.querySelectorAll('[role=button],button')].find(b => { const t = (b.getAttribute('aria-label') || b.innerText || '').trim(); return t === label || t === ({'Apply': '应用', 'Remove photo': '移除照片'}[label] || label); });
+  const hasCover = editor => ['cover_image', 'remove_control'].includes(coverStatus(editor));
+  const coverInput = editor => {
+    const files = [...document.querySelectorAll('input[type=file]')].filter(el =>
+      !el.disabled && !el.multiple && outsideBody(el, editor));
+    const named = files.filter(el => /封面|cover/i.test([label(el), el.title, el.name,
+      ...[...el.labels].map(label)].join(' ')));
+    if (named.length) return named.length === 1 && !/video/i.test(named[0].accept) ? { input: named[0], via: 'label' } : null;
+    // A post media input may carry fileInput too. Only the cover field accepts
+    // still images alone on the multi-input article page.
+    const still = files.filter(el => el.accept && el.accept.split(',').every(type =>
+      /^(?:image\/(?:jpe?g|png|webp|\*)|\.(?:jpe?g|png|webp))$/i.test(type.trim())));
+    if (still.length) return still.length === 1 ? { input: still[0], via: 'image_only' } : null;
+    if (files.length === 1 && files[0].dataset.testid === 'fileInput' && !/video/i.test(files[0].accept))
+      return { input: files[0], via: 'legacy' };
+    return null;
+  };
+
+  // 12-23 新文章编辑器 = Lexical（单个 contenteditable.x-article-editor，role=textbox，
+  // aria-label 文章正文；无 Draft.js editorState）。以下 DOM 分支仅当 .x-article-editor
+  // 恰为 1 个时启用；旧 Draft.js 分支原样保留。
+  const lexRoot = () => {
+    const xs = [...document.querySelectorAll('.x-article-editor')];
+    return xs.length === 1 ? xs[0] : null;
+  };
+  const lexText = el => (el.innerText != null ? el.innerText : (el.textContent || ''));
+  const lexBlocks = () => {
+    const ed = lexRoot();
+    if (!ed) return [];
+    const out = [];
+    for (const node of ed.children) {
+      const tag = (node.tagName || '').toLowerCase();
+      // 12-23：图片等装饰节点 <div data-lexical-decorator="true">（内含编辑等界面按钮），
+      // 不是正文文本块——跳过（否则 texts 会多出"编辑"）。
+      if (node.getAttribute('data-lexical-decorator') === 'true') continue;
+      if (tag === 'ul' || tag === 'ol') {
+        for (const li of node.querySelectorAll(':scope > li'))
+          out.push({ key: '', type: tag === 'ul' ? 'unordered-list-item' : 'ordered-list-item', text: lexText(li) });
+      } else if (tag === 'p' || tag === 'div') {
+        out.push({ key: '', type: 'unstyled', text: lexText(node) });
+      } else if (/^h[1-6]$/.test(tag)) {
+        out.push({ key: '', type: tag === 'h2' ? 'header-two' : tag === 'h3' ? 'header-three' : 'header-' + tag, text: lexText(node) });
+      } else if (tag === 'blockquote') {
+        out.push({ key: '', type: 'blockquote', text: lexText(node) });
+      } else if (tag === 'pre' || tag === 'code') {
+        out.push({ key: '', type: 'code-block', text: lexText(node) });
+      } else {
+        out.push({ key: '', type: tag === 'figure' ? 'atomic' : 'unstyled', text: lexText(node) });
+      }
+    }
+    return out;
+  };
+  const lexCaretEnd = () => {
+    const ed = lexRoot();
+    ed.focus();
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.selectNodeContents(ed);
+    r.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return ed;
+  };
+  const lexPaste = async (dt) => {
+    const ed = lexCaretEnd();
+    ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 150));
+    return { ok: true, editor: 'lexical' };
+  };
+  const lexState = () => {
+    const ed = lexRoot();
+    if (!ed) return { composer: false };
+    const blocks = lexBlocks();
+    const ae = document.activeElement;
+    const domSel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    const aeLabel = ae ? (ae === ed ? 'composer' : (ae.getAttribute && ae.getAttribute('data-testid')) || ae.tagName.toLowerCase()) : null;
+    return {
+      composer: true, draftOk: ed.children.length > 0, editor: 'lexical',
+      blocks: blocks.length,
+      imgs: ed.querySelectorAll('img').length,
+      busy: !!document.querySelector('[role=progressbar]'),
+      textBlocks: blocks.filter(b => (b.text || '').replace(/\u200b/g, '').trim()).length,
+      hasCover: hasCover(ed),
+      dialogs: document.querySelectorAll('[role=dialog],[role=alertdialog]').length,
+      title: (titleBox() || {}).value || '',
+      url: location.href,
+      focus: { docHasFocus: document.hasFocus(), activeElement: aeLabel,
+        activeInComposer: !!(ae && ed.contains(ae)),
+        domSelCollapsed: domSel ? domSel.isCollapsed : null,
+        domSelInComposer: !!(domSel && domSel.anchorNode && ed.contains(domSel.anchorNode)),
+        draftHasFocus: null, draftCollapsed: null, draftAnchorKey: null, draftAnchorOffset: null,
+        lastBlockKey: null, lastBlockType: null, lastBlockLen: null },
+    };
+  };
 
   const draft = () => {
     const ed = composer();
@@ -144,8 +238,8 @@ function xEngine(cmd, arg) {
       imgs: ed.querySelectorAll('img').length,
       busy: !!document.querySelector('[role=progressbar]'),
       textBlocks: blocks.filter(b => b.innerText.trim()).length,
-      hasCover: !!button('Remove photo'),
-      dialogs: document.querySelectorAll('[role=dialog]').length,
+      hasCover: hasCover(ed),
+      dialogs: document.querySelectorAll('[role=dialog],[role=alertdialog]').length,
       title: (titleBox() || {}).value || '',
       url: location.href,
       // 四层焦点证据（image_changed_text 诊断）：窗口级 focused 由外壳层
@@ -170,6 +264,7 @@ function xEngine(cmd, arg) {
 
   switch (cmd) {
     case 'state':
+      if (lexRoot()) return lexState();
       return state();
 
     case 'setTitle': {
@@ -181,6 +276,12 @@ function xEngine(cmd, arg) {
     }
 
     case 'pasteHTML': {
+      if (lexRoot()) {
+        const dt = new DataTransfer();
+        dt.setData('text/html', arg);
+        dt.setData('text/plain', arg.replace(/<br\s*\/?>/g, '\n').replace(/<[^>]+>/g, '\n').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').split('\n').filter(l => l.trim()).join('\n'));
+        return lexPaste(dt);
+      }
       // 先垫一个零宽占位段落：片段第一块会并入光标所在块并继承它的格式，占位块替真正的内容吃掉这次合并
       const html = `<p>${ZW}</p>` + arg;
       const dt = new DataTransfer();
@@ -195,32 +296,44 @@ function xEngine(cmd, arg) {
     }
 
     case 'pasteImage': {
+      if (lexRoot()) { const dt = new DataTransfer(); dt.items.add(fileFrom(arg)); return lexPaste(dt); }
       const dt = new DataTransfer();
       dt.items.add(fileFrom(arg));
       return paste(dt, true);
     }
 
     case 'setCover': {
-      const rm = button('Remove photo');
-      if (rm) rm.click();
-      const inp = coverInput();
-      if (!inp) return { ok: false, error: '找不到封面上传入口' };
+      const editor = lexRoot() || composer();
+      if (!editor || coverStatus(editor) || document.querySelector('[role=dialog],[role=alertdialog]'))
+        return { ok: false, error: 'cover_slot_not_empty' };
+      const field = coverInput(editor);
+      if (!field) return { ok: false, error: 'cover_field_unconfirmed' };
       const dt = new DataTransfer();
       dt.items.add(fileFrom(arg));
-      setTimeout(() => { inp.files = dt.files; inp.dispatchEvent(new Event('change', { bubbles: true })); }, rm ? 600 : 0);
-      return { ok: true };
+      const inp = field.input;
+      inp.files = dt.files;
+      if (inp.files.length !== 1 || inp.files[0].size !== dt.files[0].size)
+        return { ok: false, error: 'cover_file_not_selected' };
+      inp.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true, via: field.via };
     }
 
     case 'applyDialog': {
-      // 封面若弹出裁剪框，确认应用
-      const ds = [...document.querySelectorAll('[role=dialog]')];
-      const d = ds[ds.length - 1];
-      const b = d && button('Apply', d);
-      if (b) { b.click(); return { ok: true, clicked: true }; }
-      return { ok: true, clicked: false };
+      const dialogs = [...document.querySelectorAll('[role=dialog],[role=alertdialog]')];
+      const dialog = dialogs.length === 1 && dialogs[0];
+      if (!dialog || !dialog.querySelector('canvas,img,[role=slider],input[type=range]'))
+        return { ok: true, clicked: false };
+      const apply = [...dialog.querySelectorAll('[role=button],button')].filter(b =>
+        /^(?:Apply|应用|套用|應用|Done|完成)$/i.test(label(b)) && b.getClientRects().length &&
+        !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+      if (apply.length !== 1) return { ok: true, clicked: false };
+      apply[0].click();
+      return { ok: true, clicked: true };
     }
 
     case 'cleanup': {
+      if (lexRoot()) return { ok: true, stripped: 0, removed: 0, editor: 'lexical' };
       // 去掉零宽占位字符和多余空段落（保留最后一块）
       let stripped = 0, removed = 0;
       push((bm) => {
@@ -242,6 +355,7 @@ function xEngine(cmd, arg) {
     }
 
     case 'undo': {
+      if (lexRoot()) { let ok = false; try { ok = document.execCommand('undo'); } catch (e) {} return { ok: !!ok }; }
       const p = draft(), es = p.editorState;
       if (!es.getUndoStack().size) return { ok: false };
       p.onChange(es.constructor.undo(es));
@@ -249,6 +363,7 @@ function xEngine(cmd, arg) {
     }
 
     case 'ensureTail': {
+      if (lexRoot()) { lexCaretEnd(); return { ok: true }; }
       // 图片等原子块可能顶在末尾，光标无处安放、粘贴事件被丢弃；
       // 末尾不是空文本块时垫一个（已是空 unstyled 则无操作）。
       appendEmpty();
@@ -256,6 +371,7 @@ function xEngine(cmd, arg) {
     }
 
     case 'texts': {
+      if (lexRoot()) return lexBlocks();
       const p = draft();
       return p.editorState.getCurrentContent().getBlocksAsArray().map(b => ({ key: b.getKey(), type: b.getType(), text: b.getText() }));
     }
@@ -288,6 +404,29 @@ function xEngine(cmd, arg) {
         return bm.set(nb.getKey(), nb);
       });
       return { ok: true };
+    }
+
+    case 'diag': {
+      const out = { ok: true, href: location.href, title: document.title, ce: 0, ceLeaves: 0, ceInfo: [], ta: [], draftClass: 0, dataBlocks: 0, textbox: 0, buttons: 0, dialogs: 0, text: '' };
+      try {
+        const ces = [...document.querySelectorAll('[contenteditable="true"]')];
+        const leaves = ces.filter(el => !ces.some(o => o !== el && el.contains(o)));
+        out.ce = ces.length; out.ceLeaves = leaves.length;
+        out.ceInfo = leaves.slice(0, 3).map(e => {
+          const key = Object.keys(e).find(k => k.startsWith('__reactFiber'));
+          let propKeys = null, fiberOk = false;
+          try { if (key) { let f = e[key]; for (let i = 0; f && i < 15; i++, f = f.return) { if (f.memoizedProps && (f.memoizedProps.editorState || f.memoizedProps.onChange)) { propKeys = Object.keys(f.memoizedProps).slice(0, 14).join(','); fiberOk = true; break; } } } } catch (x) {}
+          return { cls: String(e.className || '').slice(0, 90), block: e.querySelectorAll('[data-block="true"]').length, role: e.getAttribute('role') || '', al: (e.getAttribute('aria-label') || '').slice(0, 40), key: key || null, fiberOk, propKeys };
+        });
+        out.ta = [...document.querySelectorAll('textarea')].slice(0, 6).map(t => ({ al: (t.getAttribute('aria-label') || '').slice(0, 40), ph: (t.placeholder || '').slice(0, 40), len: (t.value || '').length }));
+        out.draftClass = document.querySelectorAll('[class*="DraftEditor"]').length;
+        out.dataBlocks = document.querySelectorAll('[data-block="true"]').length;
+        out.textbox = document.querySelectorAll('[role="textbox"]').length;
+        out.buttons = document.querySelectorAll('button').length;
+        out.dialogs = document.querySelectorAll('[role="dialog"]').length;
+        out.text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 240);
+      } catch (x) { out.err = String(x && x.message || x).slice(0, 120); }
+      return out;
     }
 
     default:
@@ -577,6 +716,7 @@ async function readLiveCover(evaluateFn, tabId, timeoutMs = 25000, intervalMs = 
     try {
       last = await evaluateFn(tabId, expr);
     } catch (e) {
+      if (e.message === "access_stopped") throw e;
       last = { found: false, error: String(e).slice(0, 120) };
     }
     if (last && last.readView && last.coverBeforeTitle) return { ...last, confirmed: true };
@@ -611,14 +751,17 @@ async function probeServerReadback({
   try {
     for (let a = 1; a <= attempts; a++) {
       // 激活探针标签：前台激活与焦点模拟是水合前提，对探针零风险
-      if (reactivateFn) { try { await reactivateFn(probeTabId); } catch { /* 尽力而为 */ } }
+      if (reactivateFn) { try { await reactivateFn(probeTabId); } catch (e) { if (e.message === "access_stopped") throw e; } }
       const end = Date.now() + hydrateTimeoutMs;
       let st = null;
       while (Date.now() < end) {
         try {
           const s = await execFn(probeTabId, "state");
           if (s && s.composer && s.draftOk) { st = s; break; }
-        } catch { /* 导航/水合进行中 execution context 销毁重建，正常 */ }
+        } catch (e) {
+          if (e.message === "access_stopped") throw e;
+          // The execution context may have been replaced during navigation.
+        }
         await new Promise(r => setTimeout(r, 1000));
       }
       let missingCount = null, mismatchedCount = null, titleOk = null;
@@ -626,7 +769,7 @@ async function probeServerReadback({
         lastSt = st;
         // 文本逐字核对（算法与 publish-article.mjs 客户端核对逐字一致）
         let texts = null;
-        try { texts = await execFn(probeTabId, "texts"); } catch { texts = null; }
+        try { texts = await execFn(probeTabId, "texts"); } catch (e) { if (e.message === "access_stopped") throw e; }
         if (texts) lastTexts = texts;
         if (texts && expect && expect.texts && expect.texts.length) {
           const { missing, mismatched } = compareBlocks(expect.texts, texts);
@@ -662,7 +805,7 @@ async function probeServerReadback({
       if (a < attempts) {
         // reload 的是探针标签：它没有任何未保存编辑，重载零代价，
         // 只是重新从服务端水合一遍拿更新的持久化快照
-        try { await evaluateFn(probeTabId, "location.reload()"); } catch { /* 导航竞态忽略 */ }
+        try { await evaluateFn(probeTabId, "location.reload()"); } catch (e) { if (e.message === "access_stopped") throw e; }
         await new Promise(r => setTimeout(r, retryGapMs));
       }
     }

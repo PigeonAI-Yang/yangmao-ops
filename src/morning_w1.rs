@@ -75,6 +75,8 @@ pub(crate) fn schema(db: &Connection) -> Result<()> {
         queued_ids TEXT NOT NULL, archive_ids TEXT NOT NULL, eligible INTEGER NOT NULL,
         state TEXT NOT NULL, release TEXT, claimed_at TEXT, started_at TEXT, result TEXT,
         PRIMARY KEY(day,id),UNIQUE(day,url));
+      CREATE INDEX IF NOT EXISTS w1_pending ON w1_groups(state,day,claimed_at,id);
+      CREATE INDEX IF NOT EXISTS w1_started ON w1_groups(started_at) WHERE started_at IS NOT NULL;
       CREATE TABLE IF NOT EXISTS w1_sources(
         day TEXT NOT NULL,source TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(day,source));
       CREATE TABLE IF NOT EXISTS w1_materials(
@@ -579,8 +581,7 @@ impl<'a> Archive<'a> {
     }
 }
 
-fn transfer_gate(db: &Connection, archive: &Archive<'_>, url: &str, origin: Option<&str>) -> Result<Option<Value>> {
-    let day=archive.day;
+fn recorded_gate(db: &Connection, day: &str, url: &str, origin: Option<&str>) -> Result<Option<Value>> {
     let held:Option<String>=db.query_row("SELECT evidence FROM w1_origin_holds WHERE origin=?2 AND (day=?1 OR
         (day<?1 AND (json_extract(evidence,'$.reason')='protected_stop'
           OR json_extract(evidence,'$.http_status') IN (401,403,407,429)))) ORDER BY day DESC LIMIT 1",
@@ -595,14 +596,15 @@ fn transfer_gate(db: &Connection, archive: &Archive<'_>, url: &str, origin: Opti
     }
     let saved:Option<String>=db.query_row("SELECT body FROM w1_archive_gates WHERE day=?1 AND url=?2",
         params![day,url],|r|r.get(0)).optional()?;
-    if let Some(saved)=saved {
-        let proof=parsed(saved.as_bytes())?;
-        if proof["reason"]=="protected_stop" {
-            return Ok(Some(proof));
-        }
-        return Ok(archive.group_gate(url,archive.original_today(url,&Value::Null)?.as_ref())?.or(Some(proof)));
+    saved.map(|body| parsed(body.as_bytes())).transpose()
+}
+
+fn transfer_gate(db: &Connection, archive: &Archive<'_>, url: &str, origin: Option<&str>) -> Result<Option<Value>> {
+    let saved = recorded_gate(db, archive.day, url, origin)?;
+    if saved.as_ref().is_some_and(|p| matches!(p["reason"].as_str(), Some("protected_stop" | "request_outcome_unknown"))) {
+        return Ok(saved);
     }
-    archive.group_gate(url,archive.original_today(url,&Value::Null)?.as_ref())
+    Ok(archive.group_gate(url,archive.original_today(url,&Value::Null)?.as_ref())?.or(saved))
 }
 
 #[derive(Default)]
@@ -994,7 +996,7 @@ fn view(db: &Connection, docs: &Path, day: &str) -> Result<Value> {
             "automatic":automatic}));
     };
     let root=docs.canonicalize()?;
-    let live=Archive::current(db,&root,day)?;
+    let mut live = None;
     let meta=parsed(m.as_bytes())?;
     let opening_current=meta["opening_confirmed"]==true
         && frozen_queue(db,&root,day,meta["queue_kind"]=="fixture").ok()
@@ -1019,12 +1021,26 @@ fn view(db: &Connection, docs: &Path, day: &str) -> Result<Value> {
         })?;
         raw.map(|r|->Result<Value>{
             let (id,url,queued,archive,ok,state,release,claim,start,body,origin)=r?;
-            let gate=transfer_gate(db,&live,&url,origin.as_deref())?;
+            let result=body.as_deref().map(|v|parsed(v.as_bytes())).transpose()?;
+            // Settled groups cannot be claimed again. Display their recorded evidence;
+            // only actionable groups need a fresh scan of the source archive.
+            let gate = if state == "settled" {
+                recorded_gate(db, day, &url, origin.as_deref())?.or_else(|| {
+                    let prior = result.as_ref()?.get("prior_hold")?;
+                    matches!(prior["reason"].as_str(), Some("protected_stop" | "already_observed" |
+                        "unverified_archive" | "request_outcome_unknown")).then(|| prior.clone())
+                })
+            } else {
+                if live.is_none() {
+                    live = Some(Archive::current(db, &root, day)?);
+                }
+                transfer_gate(db, live.as_ref().unwrap(), &url, origin.as_deref())?
+            };
             Ok(json!({"id":id,"url":url,"source_ids":parsed(queued.as_bytes())?,"archived_source_ids":parsed(archive.as_bytes())?,
                 "eligible_for_release":ok && state=="legacy_owned" && opening_current && gate.is_none(),
                 "archive_gate":gate,"state":state,"owner":if state=="legacy_owned"{"legacy"}else{"yangmao-ops"},
                 "release":release.as_deref().map(|v|parsed(v.as_bytes())).transpose()?,"claimed_at":claim,
-                "started_at":start,"result":body.as_deref().map(|v|parsed(v.as_bytes())).transpose()?}))
+                "started_at":start,"result":result}))
         }).collect::<Result<Vec<_>>>()?
     };
     let mut st = db.prepare("SELECT body FROM w1_sources WHERE day=?1 ORDER BY source")?;
@@ -1311,7 +1327,9 @@ pub async fn apply(
             Action::ImportArchive|Action::OpenRound => unreachable!(),
         }
     }
-    Ok(Json(view(&db, &app.docs, &day)?))
+    drop(db);
+    let reader = crate::connection_read(&app.db)?;
+    Ok(Json(view(&reader, &app.docs, &day)?))
 }
 
 fn finish(db: &Connection, day: &str, id: &str, result: &Value) -> Result<()> {
@@ -1376,23 +1394,23 @@ fn archived_marker(archive:&Archive<'_>,prior:&BTreeMap<String,Vec<(String,Value
     Ok(None)
 }
 
-fn accept_automatic(db:&mut Connection,docs:&Path,day:&str)->Result<()> {
+fn accept_automatic(path:&Path,docs:&Path,day:&str)->Result<()> {
     let root=docs.canonicalize()?;
-    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if auto_row(&tx,day)?.is_some(){return Ok(());}
-    let Some((grant_sha,grant))=automatic_authority(&tx,&root,day)? else{return Ok(());};
-    let accepted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM w1_release_head WHERE day=?1)",[day],|r|r.get(0))?;
+    let reader=crate::connection_read(path)?;
+    if auto_row(&reader,day)?.is_some(){return Ok(());}
+    let Some((grant_sha,grant))=automatic_authority(&reader,&root,day)? else{return Ok(());};
+    let accepted:bool=reader.query_row("SELECT EXISTS(SELECT 1 FROM w1_release_head WHERE day=?1)",[day],|r|r.get(0))?;
     ensure!(!accepted,"本日已有另一份 W1 交接，不能自动替换");
-    let (raw,_,kind)=frozen_queue(&tx,&root,day,false)?;
+    let (raw,_,kind)=frozen_queue(&reader,&root,day,false)?;
     let queue=sha(&raw);
-    let (saved,opening):(String,bool)=tx.query_row(
+    let (saved,opening):(String,bool)=reader.query_row(
         "SELECT queue_sha,json_extract(meta,'$.opening_confirmed') IS 1 FROM w1_rounds WHERE day=?1",
         [day],|r|Ok((r.get(0)?,r.get(1)?)))?;
     ensure!(opening&&kind!="refresh_only"&&saved==queue,"W1 自动接收必须绑定本班实际冻结队列");
-    let live=Archive::current(&tx,&root,day)?;
+    let live=Archive::current(&reader,&root,day)?;
     let prior=prior_read_index(&live)?;
     let groups={
-        let mut q=tx.prepare("SELECT id,url,queued_ids,origin,eligible,state FROM w1_groups
+        let mut q=reader.prepare("SELECT id,url,queued_ids,origin,eligible,state FROM w1_groups
             WHERE day=?1 AND queued_ids<>'[]' ORDER BY url")?;
         let rows=q.query_map([day],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?,r.get::<_,String>(5)?)))?;
@@ -1404,7 +1422,7 @@ fn accept_automatic(db:&mut Connection,docs:&Path,day:&str)->Result<()> {
     for (id,url,members,origin,eligible,state) in groups {
         ensure!(state=="legacy_owned","已有来源组运行记录，不能再自动领取");
         let ids=parsed(members.as_bytes())?;
-        let displaced=transfer_gate(&tx,&live,&url,origin.as_deref())?.or_else(||
+        let displaced=transfer_gate(&reader,&live,&url,origin.as_deref())?.or_else(||
             (!eligible||origin.is_none()).then(||json!({"reason":"not_eligible_for_this_reader"})));
         let proof=if displaced.is_none(){archived_marker(&live,&prior,&url)?}else{None};
         if let Some(evidence)=proof {
@@ -1414,8 +1432,20 @@ fn accept_automatic(db:&mut Connection,docs:&Path,day:&str)->Result<()> {
             parked.push((id,json!({"url":url,"source_ids":ids,"disposition":why})));
         }
     }
-    // The operator's original reservation stays immutable; the digest of that
-    // document binds this observed queue and all per-group decisions to it.
+    // Historical indexes and page bodies can take seconds to inspect. Recheck
+    // ownership and the frozen queue on the writer after that work has finished.
+    drop(reader);
+    let mut db=connection(path)?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if auto_row(&tx,day)?.is_some(){return Ok(());}
+    let unchanged:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM w1_rounds WHERE day=?1 AND queue_sha=?2
+            AND json_extract(meta,'$.opening_confirmed') IS 1)
+         AND NOT EXISTS(SELECT 1 FROM w1_release_head WHERE day=?1)
+         AND NOT EXISTS(SELECT 1 FROM w1_groups WHERE day=?1 AND queued_ids<>'[]' AND state<>'legacy_owned')",
+        params![day,queue],|r|r.get(0))?;
+    ensure!(unchanged && sha(&frozen_queue(&tx,&root,day,false)?.0)==queue,
+        "W1 队列或交接在接收期间变化，未领取");
     ensure!(automatic_authority(&tx,&root,day)?.is_some_and(|(sha,_)|sha==grant_sha),
         "W1 班前授权在接收期间变化，未领取");
     let at=now();
@@ -1432,8 +1462,10 @@ fn accept_automatic(db:&mut Connection,docs:&Path,day:&str)->Result<()> {
         let proof=json!({"release_sha256":digest,"previous_owner":"legacy-w1","owner":"yangmao-ops",
             "released_by":grant["released_by"],"released_at":grant["released_at"],"legacy_excluded":true,
             "markers":row["markers"],"marker_evidence":row["marker_evidence"]});
-        tx.execute("UPDATE w1_groups SET state='claimed',release=?3,claimed_at=?4 WHERE day=?1 AND id=?2",
+        let changed=tx.execute("UPDATE w1_groups SET state='claimed',release=?3,claimed_at=?4
+            WHERE day=?1 AND id=?2 AND state='legacy_owned' AND eligible=1",
             params![day,id,proof.to_string(),at])?;
+        ensure!(changed==1,"W1 领取资格已变，未领取");
     }
     for (id,row) in &parked {finish_without_request(&tx,day,id,&row["disposition"])?;}
     let receipt=json!({"state":"accepted","day":day,"planned_at":scheduled(day)?.to_rfc3339(),
@@ -1457,53 +1489,108 @@ fn authority_matches(db:&Connection,root:&Path,day:&str,raw:&[u8])->Result<bool>
     }
 }
 
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn idle_w1_never_queues_behind_a_writer_and_recovers_interrupted_work() {
+        let mut app = crate::finish_entry_tests::test_app();
+        let config = Arc::get_mut(&mut app).unwrap();
+        config.w1 = Execution::Fixture;
+        config.db.set_file_name("w1-clock.sqlite3");
+        let db = connection(&app.db).unwrap();
+        db.execute_batch("WITH RECURSIVE history(n) AS (
+            SELECT 1 UNION ALL SELECT n+1 FROM history WHERE n<4155
+        ) INSERT INTO w1_groups(day,id,url,queued_ids,archive_ids,eligible,state,started_at)
+          SELECT '2026-12-24',n,'local:'||n,'[]','[]',0,'settled','2026-01-01T00:00:00Z' FROM history;").unwrap();
+        drop(db);
+
+        let (release, wait) = std::sync::mpsc::channel();
+        let (ready, started) = std::sync::mpsc::channel();
+        let path = app.db.clone();
+        let writer = thread::spawn(move || {
+            let _role = crate::pool::enter_http_write_role("business-write");
+            let _conn = connection(&path).unwrap();
+            ready.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+        });
+        started.recv().unwrap();
+        let start = std::time::Instant::now();
+        crate::morning_schedule::with_clock_role("morning-w1", || tick(&app)).unwrap();
+        eprintln!("idle clock with write connection occupied: {:?}", start.elapsed());
+        let _ = release.send(());
+        assert!(writer.join().unwrap(), "empty polls must not wait for the writer");
+
+        let db = connection(&app.db).unwrap();
+        db.execute("UPDATE w1_groups SET state='in_flight',origin='local' WHERE id='1'", []).unwrap();
+        crate::morning_schedule::with_clock_role("morning-w1", || tick(&app)).unwrap();
+        let state: (String, String) = db.query_row(
+            "SELECT state,json_extract(result,'$.outcome') FROM w1_groups WHERE id='1'",
+            [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state, ("settled".into(), "interrupted".into()));
+    }
+}
+
 pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
     if app.w1 == Execution::Disabled || app.w1_busy.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut db = connection(&app.db)?;
     let cn = Utc::now().with_timezone(&FixedOffset::east_opt(28800).unwrap());
     let day = cn.format("%Y-%m-%d").to_string();
     let due = cn.time() >= chrono::NaiveTime::from_hms_opt(7, 30, 0).unwrap();
-    if app.w1==Execution::Native {
-        let root=app.docs.canonicalize()?;
-        if opening_window(cn) {
-            // Planning/claiming is separate from the request worker below.
-            let handoff=authority_path(&root,&day);
-            if handoff.try_exists()? || automatic_authority(&db,&root,&day)?.is_some() {
-                let planned=(||{
-                    if !available(&db,&day)?{import(&mut db,&app.docs,&day,app.w1,true,None)?;}
-                    accept_automatic(&mut db,&app.docs,&day)
-                })();
-                if let Err(e)=planned {eprintln!("W1 交接待核：{e:#}");}
-            }
-        }
+    // An empty poll must never reserve the single writer. This is only a hint:
+    // the transaction below still checks the current state and dispatch interval.
+    let reader = crate::connection_read(&app.db)?;
+    let plan = app.w1 == Execution::Native && opening_window(cn) && auto_row(&reader, &day)?.is_none()
+        && (authority_path(&app.docs, &day).try_exists()? || automatic_authority(&reader, &app.docs.canonicalize()?, &day)?.is_some());
+    let (recover, pending): (bool, bool) = reader.query_row(
+        "SELECT EXISTS(SELECT 1 FROM w1_groups WHERE state='in_flight'),
+            EXISTS(SELECT 1 FROM w1_groups WHERE state='claimed' AND (?1 OR day=?2))",
+        params![app.w1 == Execution::Fixture, day], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if !recover && !pending && !plan {
+        return Ok(());
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let interrupted = {
-        let mut stmt = tx.prepare("SELECT day,id,origin FROM w1_groups WHERE state='in_flight'")?;
-        let pending = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        pending
-    };
-    for (stopped_day, id, origin) in interrupted {
-        let result = json!({"outcome":"interrupted","reason":"原进程未确认结果，只留待核，不重发",
-            "request_sent":null,"observed_at":now(),"recipient":"采集"});
-        tx.execute(
-            "INSERT OR IGNORE INTO w1_origin_holds VALUES (?1,?2,?3,?4)",
-            params![stopped_day, origin, now(), result.to_string()],
-        )?;
-        finish(&tx, &stopped_day, &id, &result)?;
+    let needs_import = plan && !available(&reader,&day)?;
+    drop(reader);
+    if plan {
+        let planned=(||{
+            if needs_import {
+                let mut db=connection(&app.db)?;
+                import(&mut db,&app.docs,&day,app.w1,true,None)?;
+            }
+            accept_automatic(&app.db,&app.docs,&day)
+        })();
+        if let Err(e)=planned {eprintln!("W1 交接待核：{e:#}");}
+    }
+    if recover {
+        let mut db = connection(&app.db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let interrupted = {
+            let mut stmt = tx.prepare("SELECT day,id,origin FROM w1_groups WHERE state='in_flight'")?;
+            let pending = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            pending
+        };
+        for (stopped_day, id, origin) in interrupted {
+            let result = json!({"outcome":"interrupted","reason":"原进程未确认结果，只留待核，不重发",
+                "request_sent":null,"observed_at":now(),"recipient":"采集"});
+            tx.execute(
+                "INSERT OR IGNORE INTO w1_origin_holds VALUES (?1,?2,?3,?4)",
+                params![stopped_day, origin, now(), result.to_string()],
+            )?;
+            finish(&tx, &stopped_day, &id, &result)?;
+        }
+        tx.commit()?;
     }
     if app.w1 == Execution::Native && !due {
-        tx.commit()?;
         return Ok(());
     }
     let delay = if app.w1 == Execution::Fixture {
@@ -1511,7 +1598,8 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
     } else {
         8000
     };
-    let last: Option<String> = tx.query_row(
+    let reader = crate::connection_read(&app.db)?;
+    let last: Option<String> = reader.query_row(
         "SELECT max(started_at) FROM w1_groups WHERE started_at IS NOT NULL",
         [],
         |r| r.get(0),
@@ -1521,10 +1609,9 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .is_some_and(|s| Utc::now().signed_duration_since(s).num_milliseconds() < delay)
     {
-        tx.commit()?;
         return Ok(());
     }
-    let selected = tx
+    let selected = reader
         .query_row(
             "SELECT day,id,url,origin,queued_ids,release FROM w1_groups
         WHERE state='claimed' AND (?1=1 OR day=?2) ORDER BY claimed_at,id LIMIT 1",
@@ -1542,12 +1629,20 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         )
         .optional()?;
     let Some((day, id, url, origin, members, release)) = selected else {
-        tx.commit()?;
         return Ok(());
     };
     let docs = app.docs.canonicalize()?;
-    let live=Archive::current(&tx,&docs,&day)?;
-    if let Some(hold) = transfer_gate(&tx,&live,&url,Some(&origin))? {
+    let live=Archive::current(&reader,&docs,&day)?;
+    let hold=transfer_gate(&reader,&live,&url,Some(&origin))?;
+    drop(reader);
+    let mut db=connection(&app.db)?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let still_claimed:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM w1_groups WHERE day=?1 AND id=?2 AND state='claimed' AND release=?3)
+           AND (SELECT max(started_at) FROM w1_groups WHERE started_at IS NOT NULL) IS ?4",
+        params![day,id,release,last], |r|r.get(0))?;
+    if !still_claimed { return Ok(()); }
+    if let Some(hold) = hold {
         finish_without_request(&tx,&day,&id,&hold)?;
         tx.commit()?;
         return Ok(());
@@ -1560,26 +1655,34 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         [&day],
         |r| Ok((r.get(0)?,r.get(1)?)),
     )?;
-    let accepted: Option<String> = tx
-        .query_row(
-            "SELECT sha FROM w1_release_head WHERE day=?1",
-            [&day],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let document: Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT body FROM w1_release_documents WHERE day=?1 AND sha=?2",
-            params![day, proof["release_sha256"].as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let authority_ok=document.as_deref().is_some_and(|raw|authority_matches(&tx,&docs,&day,raw).unwrap_or(false));
-    if !authority_ok
-        || accepted.as_deref() != proof["release_sha256"].as_str()
-        || document.as_deref().map(sha).as_deref() != proof["release_sha256"].as_str()
-        || !opening || source_queue.as_deref() != Some(&frozen_queue)
-    {
+    // An incremental handoff moves the head but does not replace an earlier
+    // group's signed markers. Verify both the original grant and the live head.
+    let accepted: Option<(String,Vec<u8>)> = tx.query_row(
+        "SELECT h.sha,d.body FROM w1_release_head h JOIN w1_release_documents d
+         ON d.day=h.day AND d.sha=h.sha WHERE h.day=?1",
+        [&day], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let dispatch_document = accepted.filter(|(digest,raw)| {
+        sha(raw) == *digest && authority_matches(&tx,&docs,&day,raw).unwrap_or(false)
+    });
+    let original = proof["release_sha256"].as_str();
+    let authorized = match (&dispatch_document, original) {
+        (Some((head,_)), Some(digest)) if head == digest => true,
+        (Some((_,raw)), Some(digest)) => {
+            let head = parsed(raw)?;
+            let prior: Option<Vec<u8>> = tx.query_row(
+                "SELECT body FROM w1_release_documents WHERE day=?1 AND sha=?2",
+                params![day, digest], |r| r.get(0)).optional()?;
+            let prior = prior.filter(|bytes| sha(bytes) == digest)
+                .map(|bytes| parsed(&bytes)).transpose()?;
+            head["phase"].is_null() && head["date"] == day && head["queue_sha256"] == frozen_queue
+                && head["legacy_remaining_urls"].as_array().is_some_and(|urls| !urls.iter().any(|u| u == &url))
+                && prior.is_some_and(|doc| doc["phase"].is_null() && doc["date"] == day
+                    && doc["queue_sha256"] == frozen_queue && doc["groups"].as_array().is_some_and(|groups|
+                        groups.iter().any(|g| g["url"] == url && g["markers"] == proof["markers"])))
+        }
+        _ => false,
+    };
+    if !authorized || !opening || source_queue.as_deref() != Some(&frozen_queue) {
         let reason = "原队列或交接凭证变化，等待原采集核对";
         tx.execute(
             "UPDATE w1_groups SET result=?3 WHERE day=?1 AND id=?2
@@ -1597,10 +1700,11 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         return Ok(());
     }
     let markers: Vec<String> = serde_json::from_value(proof["markers"].clone())?;
-    let dispatch_document=document.context("缺本次领取的授权原件")?;
+    let (_,dispatch_document)=dispatch_document.context("缺本次领取的授权原件")?;
     tx.execute("UPDATE w1_groups SET state='in_flight',started_at=?3 WHERE day=?1 AND id=?2 AND state='claimed'",
         params![day,id,now()])?;
     tx.commit()?;
+    drop(db);
     let owned = app.clone();
     app.w1_busy.store(true, Ordering::Release);
     thread::Builder::new()
@@ -1608,33 +1712,32 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         .spawn(move || {
             let worked = (|| -> Result<()> {
                 let is_fixture = owned.w1 == Execution::Fixture;
-                // The official source read can spend seconds in browser/network
-                // I/O.  Keep its short ledger writes on the read-pool facade so
-                // this worker never occupies the single clock write lane while
-                // the external page is being fetched.
-                let mut db = crate::connection_read(&owned.db)?;
-                {
+                let hold = {
+                    let reader = crate::connection_read(&owned.db)?;
+                    let live = Archive::current(&reader, &docs, &day)?;
+                    let gate = transfer_gate(&reader, &live, &url, Some(&origin))?;
+                    if !authority_matches(&reader, &docs, &day, &dispatch_document).unwrap_or(false) {
+                        Some(json!({"reason":"authority_changed"}))
+                    } else { gate }
+                };
+                // Network I/O holds neither a connection nor a transaction. All
+                // receipt writes, including a pre-request stop, use the same writer.
+                let _role = crate::pool::enter_http_write_role("clock:morning-w1:receipt");
+                if let Some(hold) = hold {
+                    let mut db = connection(&owned.db)?;
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    if !authority_matches(&tx,&docs,&day,&dispatch_document).unwrap_or(false) {
-                        finish_without_request(&tx,&day,&id,&json!({"reason":"authority_changed"}))?;
-                        tx.commit()?;
-                        return Ok(());
-                    }
-                    let live = Archive::current(&tx,&docs,&day)?;
-                    if let Some(hold)=transfer_gate(&tx,&live,&url,Some(&origin))? {
-                        finish_without_request(&tx,&day,&id,&hold)?;
-                        tx.commit()?;
-                        return Ok(());
-                    }
+                    finish_without_request(&tx,&day,&id,&hold)?;
                     tx.commit()?;
+                    return Ok(());
                 }
                 let (mut outcome, raw, stopped) =
                     public_read::official_w1_one(&url, &markers, is_fixture)?;
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mode = if is_fixture { "fixture" } else { "native" };
                 let sources: Vec<String> = serde_json::from_str(&members)?;
                 let at = outcome["observed_at"].as_str().unwrap_or("").to_owned();
                 let status = outcome["outcome"].as_str().unwrap_or("").to_owned();
+                let mut db = connection(&owned.db)?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if let Some(bytes) = raw {
                     outcome["original"] = save(
                         &tx,

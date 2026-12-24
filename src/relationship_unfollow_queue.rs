@@ -250,7 +250,7 @@ pub(crate) async fn serve(
 )->ApiResult<Json<Value>>{
     crate::extension_jobs::require_paired(&app,&headers)?;
     if !app.daily{return Err(crate::invalid(StatusCode::FORBIDDEN,"取关派发仅在原日常工作台办理"));}
-    let v=tokio::task::spawn_blocking(move||{
+    let v=crate::pool::spawn_blocking(move||{
         let action=match &command {
             Command::Next=>"next",Command::Navigate{..}=>"navigate",Command::Observe{..}=>"observe",
             Command::TargetRequestStop{..}=>"target_request_stop",Command::Begin{..}=>"begin",

@@ -1344,4 +1344,5 @@ async function main(){
   process.exit(failed.length?1:0);
 }
 
-main().catch(error=>{console.error(error);process.exit(1);});
+if(require.main===module) main().catch(error=>{console.error(error);process.exit(1);});
+else module.exports={FakeClock,ChromeWorld,makeSandbox,makeJob,response};

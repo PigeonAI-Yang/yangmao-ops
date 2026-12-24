@@ -1535,6 +1535,11 @@ async function chromeGrowthCommand(message,sender) {
 
 // 12-23 提速：样本完成即续跑，不等 30 秒 alarm 周期；每次 alarm 重置计数，上限 20 次防空转。
 let growthAutoPoll=0;
+let growthPollDiag=null;
+function growthPollNote(stage,detail={}){
+  growthPollDiag={at:new Date().toISOString(),stage,...detail};
+}
+function growthPollDiagnostics(){return growthPollDiag;}
 function growthPollFromAlarm(){growthAutoPoll=0;return pollGrowthObservation();}
 function growthScheduleNextPoll(){
   if(reloading||growthAutoPoll>=20)return;
@@ -1542,12 +1547,16 @@ function growthScheduleNextPoll(){
   setTimeout(()=>{void pollGrowthObservation().catch(()=>{});},300);
 }
 async function pollGrowthObservation(){
-  if(reloading||chromeGrowthJobs.size||engine()!=="chrome")return;
+  if(reloading||chromeGrowthJobs.size||engine()!=="chrome"){
+    growthPollNote("skipped",{reason:reloading?"reloading":chromeGrowthJobs.size?"busy":"not_chrome"});
+    return;
+  }
   const lock="growth_dispatch";
   chromeGrowthJobs.add(lock);
   let permit;
   try{
-    if(!await pairingToken())return;
+    growthPollNote("started");
+    if(!await pairingToken()){growthPollNote("unpaired");return;}
     const day=growthDate();
     const stored=(await chrome.storage.session.getKeys())
       .filter(key=>key.startsWith(growthPrefix)||key.startsWith(growthHomePrefix));
@@ -1560,6 +1569,7 @@ async function pollGrowthObservation(){
         continue;
       }
       if(key.startsWith(growthHomePrefix)){
+        growthPollNote("resume_stored",{key});
         await growthHome(businessDay,Number(id),Number(batch||1),saved);
         growthScheduleNextPoll();
         return;
@@ -1567,25 +1577,52 @@ async function pollGrowthObservation(){
       const candidate=businessDay+":"+id;
       if(chromeGrowthJobs.has(candidate))return;
       permit=candidate;chromeGrowthJobs.add(permit);
+      growthPollNote("resume_stored",{key,id:Number(id)});
       await chromeGrowthCommand({day:businessDay,id:Number(id),command:"dispatch"},null);
       growthScheduleNextPoll();
       return;
     }
     await sweepGrowthReader();
+    // r148：Chrome/SW 重启会清空 session 里的进行中任务。服务端 Next 对
+    // authorized 固定优先，若还有 thread_pending/profiles_pending，Next 会
+    // 一直给 authorized，claim 又因已有在办被拒，恢复链永远到不了旧任务。
+    // 先只读 status 找在办样本并续读/正式收口；没有在办才向 Next 领新任务。
+    const snapshot=await growthCall(day,"status");
+    const active=(Array.isArray(snapshot.samples)?snapshot.samples:[]).find(sample=>
+      sample&&Number.isSafeInteger(sample.id)&&
+      (sample.phase==="thread_pending"||sample.phase==="profiles_pending"));
+    if(active){
+      const candidate=day+":"+active.id;
+      if(chromeGrowthJobs.has(candidate))return;
+      permit=candidate;chromeGrowthJobs.add(permit);
+      growthPollNote("resume_active",{id:active.id,phase:active.phase});
+      const resumed=await chromeGrowthCommand({day,id:active.id,phase:active.phase,command:"dispatch"},null);
+      growthPollNote("resume_active_result",{id:active.id,status:resumed?.status||null});
+      growthScheduleNextPoll();
+      return;
+    }
+    growthPollNote("next_request");
     const answer=await growthCall(day,"next",{home_refill:true});
     if(answer.request_pacing){await YangmaoXRequestPacer.config(answer.request_pacing);}
     if(answer.business_day!==day||reloading)return;
+    if(answer.stop){growthPollNote("next_stop",{status:answer.stop.status||null});return;}
     if(Number.isSafeInteger(answer.home?.run)&&Number.isSafeInteger(answer.home.batch)&&answer.home.batch>0){
       await growthHome(day,answer.home.run,answer.home.batch,null);
       growthScheduleNextPoll();
       return;
     }
-    if(!Number.isSafeInteger(answer.job?.id))return;
+    if(!Number.isSafeInteger(answer.job?.id)){growthPollNote("next_empty");return;}
     const candidate=day+":"+answer.job.id;
     if(chromeGrowthJobs.has(candidate))return;
     permit=candidate;chromeGrowthJobs.add(permit);
-    await chromeGrowthCommand({day,id:answer.job.id,phase:answer.job.phase,command:"dispatch"},null);
+    growthPollNote("dispatch",{id:answer.job.id,phase:answer.job.phase});
+    const dispatched=await chromeGrowthCommand({day,id:answer.job.id,phase:answer.job.phase,command:"dispatch"},null);
+    growthPollNote("dispatch_result",{id:answer.job.id,phase:answer.job.phase,status:dispatched?.status||null});
     growthScheduleNextPoll();
+  }catch(error){
+    growthPollNote("error",{message:String(error?.message||error).slice(0,180),
+      status:Number.isFinite(error?.status)?error.status:null});
+    throw error;
   }finally{
     if(permit)chromeGrowthJobs.delete(permit);
     chromeGrowthJobs.delete(lock);

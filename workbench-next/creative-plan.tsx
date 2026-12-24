@@ -14,7 +14,8 @@ import {CellEditor,cpCount,type EditorSchemaField} from "./cell-editors";
 // 注册表优先消费服务端 field_schema 元数据，缺失时回退到 CTO 冻结的同形状冻结表。
 // 未知历史枚举值原样展示并标 invalid，编辑时只允许选规范值；保存其他字段不覆盖它。
 
-type DraftRef={fact:string;channel:string;revision:number};
+type DraftRef={fact:string;channel:string;revision:number;image_count?:number;media_gap?:number;
+ received_by?:string|null;publish_task?:number|null;publish_state?:string|null};
 type ScheduleRef={job_id:number;due_at?:string;state:string;note?:string};
 type Row={
  plan_item_id?:string;plan_item_version?:number;request_key:string;
@@ -556,7 +557,12 @@ function ScheduleCell({row,date,actor,onDone,onError}:{row:Row;date:string;actor
  if(st==="publish_unknown")return <span className="cp-state warn" title={row.unknown_reason||""}>待对账</span>;
  if(row.schedule?.note)return <span className="dim" title={row.schedule.note}>未投出</span>;
  if(!row.draft||row.draft.channel!=="x")return <span className="dim">—</span>;
+ if(row.draft.media_gap)return <span className="cp-state warn" title="请将图片挂到原稿，保存新版后重新送审">缺 {row.draft.media_gap} 张图</span>;
  if(st!=="delivered")return <span className="dim" title="签发并完成交接签收后可在行内排期">未就绪</span>;
+ if(row.draft.publish_task&&row.draft.publish_state==="assigned")
+  return <a href={`/?view=work&date=${date}&task=${row.draft.publish_task}`} onClick={e=>e.stopPropagation()}>待领取发布单 #{row.draft.publish_task}</a>;
+ if(!actor.trim()||actor.trim()!==row.draft.received_by)
+  return <span className="dim">{row.draft.received_by?`由 ${row.draft.received_by} 排期`:"请核对签收人"}</span>;
  const submit=async(e:React.MouseEvent)=>{
   e.stopPropagation();
   if(!at){setMsg("先选时间");return}
@@ -564,9 +570,11 @@ function ScheduleCell({row,date,actor,onDone,onError}:{row:Row;date:string;actor
   try{
    const when=new Date(at);
    if(Number.isNaN(when.getTime()))throw new Error("时间无效");
-   await api(`/api/days/${date}/drafts/${encodeURIComponent(row.draft!.fact)}/x/x-handoff/${row.draft!.revision}`,{
+   const handoff=`/api/days/${date}/drafts/${encodeURIComponent(row.draft!.fact)}/x/x-handoff/${row.draft!.revision}`;
+   await api(handoff,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"prepare"})});
+   await api(handoff,{
     method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({action:"authorize_schedule",at:when.toISOString(),actor:actor.trim()||"CEO",evidence:`每日创作清单行内排期（清单行 ${row.plan_item_id}）`}),
+    body:JSON.stringify({action:"authorize_schedule",at:when.toISOString(),actor:actor.trim(),evidence:`每日创作清单行内排期（清单行 ${row.plan_item_id}）`}),
    });
    onDone();
   }catch(err){

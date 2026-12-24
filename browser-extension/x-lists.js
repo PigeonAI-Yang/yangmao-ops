@@ -482,7 +482,9 @@ class ListBoundary{
     const timed=new Map();
     for(const row of rows){
       if((row.timeline_kind==="original"||row.timeline_kind==="context")&&postTime(row.posted_at_raw)!==null){
-        timed.set(row.status_id,row.timeline_kind);
+        // 同一 ID 同屏既有转帖上下文又有原帖时，不能按后一个副本判停。
+        // 归档保留首次出现的记录；相互矛盾的副本只参与视口重叠判断。
+        if(timed.get(row.status_id)!=="context")timed.set(row.status_id,row.timeline_kind);
       }
     }
     const normal=new Set([...timed].filter(([,kind])=>kind==="original").map(([key])=>key));

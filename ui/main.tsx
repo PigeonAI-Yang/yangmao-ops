@@ -51,7 +51,7 @@ type ReviewFlow = {versions:ReviewStep[]};
 type ReviewAction = "approve"|"approve_layout"|"request_changes"|"simulate"|"reconcile";
 type Prefill = {revision:number;title:string;body:string;channel:"x"|"x_article";cover:{src:string}|null;
   blocks:({kind:"text";paragraph:number;text:string}|{kind:"image";src:string;alt:string;id:string;after:number})[];post_relation?:PostRelation|null};
-type XHandoffState = {account:string;editor:string;channel:string;revision:number;online_hold?:unknown;receipt:null|{
+type XHandoffState = {account:string;editor:string;channel:string;revision:number;media_gap?:number;online_hold?:unknown;receipt:null|{
   state:"prepared"|"platform_schedule_reported"|"reported"|"verified"|"text_verified_media_pending"|"schedule_authorized"|"schedule_reconciliation_required"|"schedule_withdrawn";url?:string;post_id?:string;
   approved_fingerprint?:string;
   schedule_authorization?:{role_task:number;target_at:string;authorized_at?:string;actor:string;state:string;platform_evidence?:string|null;digest?:string};
@@ -142,7 +142,7 @@ function time(value?:string) {
 }
 const compact = (text:string) => text.replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").replace(/`/g,"");
 const urlOkay = (s:string) => /^https?:\/\//.test(s);
-const layoutKey = (v:Layout=emptyLayout) => JSON.stringify([v.cover,v.images.map(img=>[img.media,img.after,img.alt]),
+const layoutKey = (v:Layout=emptyLayout) => JSON.stringify([v.cover,v.min_images,v.images.map(img=>[img.media,img.after,img.alt]),
   (v as {post_relation?:PostRelation|null}).post_relation||null]);
 async function load<T>(url:string, init?:RequestInit):Promise<T> {
   const r=await fetch(url,init); const result=await r.json();
@@ -384,7 +384,7 @@ function XHandoff({url,revision}:{url:string;revision:number}){
     &&!gate.platform_evidence&&digestMatches&&queueIdle;
   const canWithdraw=short&&receipt?.can_withdraw_schedule&&!!gate?.authorized_at&&!!queue?.job_id&&!!queue.target_at;
   const showDelivery=short&&!gate&&(!receipt||receipt.state==="prepared");
-  const canAuthorize=showDelivery&&!!deliveryActor&&receipt?.state==="prepared";
+  const canAuthorize=showDelivery&&!info.media_gap&&!!deliveryActor&&receipt?.state==="prepared";
   const activeActor=canReschedule?authority:deliveryActor;
   // X 短帖走工作台排期队列，区域与说明按实际办理方式命名；
   // 长文等确为人工交接的渠道保留各自文案。
@@ -416,7 +416,8 @@ function XHandoff({url,revision}:{url:string;revision:number}){
       {info.related_intent&&<p className="dim">已有执行意图：{info.related_intent.actor} · {new Date(info.related_intent.started_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}；结果以原帖回执为准。</p>}
       {!!info.online_hold&&info.related_browser_readback&&<p role="status">本渠道有访问停点，暂不能回读原帖。</p>}
     </div>}
-    {showDelivery&&<ShortDelivery day={workDay} fact={workFact} revision={revision} onReady={setDeliveryActor}/>}
+    {showDelivery&&!!info.media_gap&&<p role="status">本版还缺 {info.media_gap} 张图。文案可交接，排期前请在原稿补图，保存新版并重新送审。</p>}
+    {showDelivery&&<ShortDelivery day={workDay} fact={workFact} revision={revision} mediaGap={info.media_gap} onReady={setDeliveryActor}/>}
     <div className="tabs">
       {!receipt&&(!short||deliveryActor)&&<button type="button" disabled={busy} onClick={()=>apply({action:"prepare"})}>登记本版交接</button>}
       <button type="button" onClick={copy}>复制交接链接</button>
@@ -683,6 +684,46 @@ function useEditorBuffer<T>(shared:ReturnType<typeof editStore<T>>|undefined,key
   }
   return {value:pending?.fields??fields,base:pending?.base??fields,baseRevision:pending?.revision??revision,dirty:!!pending,edit,rebase,saved};
 }
+type DraftPlan={plan_item_id:string;plan_item_version:number;title:string;carrier:string};
+type DraftChoices={items:DraftPlan[];bound_version:number|null};
+function useDraftPlan(date:string,channel:Channel,fact?:string,revision=0,open=true){
+  const [attempt,reload]=useState(0);
+  const key=JSON.stringify([date,channel,fact,revision,attempt,open]);
+  const [data,setData]=useState<{key:string;choices?:DraftChoices;selection?:string;error?:string}>();
+  useEffect(()=>{
+    if(!open){setData(undefined);return}
+    const abort=new AbortController();
+    const query=new URLSearchParams({channel});
+    if(fact)query.set("fact",fact);
+    load<DraftChoices>(`/api/days/${date}/draft-slots?${query}`,{signal:abort.signal})
+      .then(choices=>{if(!abort.signal.aborted)setData({key,choices})})
+      .catch(error=>{if(!abort.signal.aborted)setData({key,error:error.message})});
+    return ()=>abort.abort();
+  },[key]);
+  const current=data?.key===key?data:undefined;
+  const choices=current?.choices;
+  const rows=choices?.items||[];
+  const bound=choices?.bound_version;
+  const locked=!!bound&&rows.length===1&&rows[0].plan_item_version===bound;
+  const item=locked?rows[0]:rows.find(r=>r.plan_item_id===current?.selection);
+  const binding=item&&{plan_item_id:item.plan_item_id,plan_item_version:item.plan_item_version};
+  const label=(row:DraftPlan)=>[row.title,row.carrier,`第 ${row.plan_item_version} 版`].filter(Boolean).join(" · ");
+  const picker=<div className="draft-plan">
+    {locked?<span title={label(rows[0])}>清单：{label(rows[0])}</span>
+      :current?.error?<span role="alert">{current.error}</span>
+      :!choices?<span role="status">正在读取创作清单…</span>
+      :!rows.length?<span role="status">{bound?"原选题已撤回或不适用于本渠道，请核对清单。":"当天没有适用选题，请先填写创作清单。"}</span>
+      :<label>{bound?"清单有更新，请确认":"创作清单"}
+        <select required value={item?.plan_item_id||""} onChange={e=>setData({key,choices,selection:e.target.value})}>
+          <option value="">请选择本稿选题</option>
+          {rows.map((r,i)=><option key={r.plan_item_id} value={r.plan_item_id}>{i+1}. {label(r)}</option>)}
+        </select>
+      </label>}
+    <button type="button" className="button" onClick={()=>reload(n=>n+1)}>刷新清单</button>
+  </div>;
+  return {picker,binding};
+}
+
 type DraftEditorProps={day:Day;id:string;title:string;channel:Channel;onSaved:(draft:Draft)=>void;rememberEdits?:boolean};
 export function DraftEditor(props:DraftEditorProps) {
   if(props.channel==="x_thread")return <ThreadEditor key={`${props.day.date}:${props.id}:x_thread`} {...props}/>;
@@ -755,6 +796,7 @@ function DraftConflict({day,id,channel,baseRevision,serverRevision,relation,acce
 }
 function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,rememberEdits}:DraftEditorProps) {
   const draft=day.drafts.find(r=>r.fact===id && r.channel===channel);
+  const plan=useDraftPlan(day.date,channel,id,draft?.revision);
   const fieldsFrom=(d?:Draft):TextFields=>({title:d?.title||fallbackTitle,body:d?.body||"",layout:d?.layout||emptyLayout});
   const buffer=useEditorBuffer(rememberEdits?textEdits:undefined,JSON.stringify([day.date,id,channel]),draft?.revision||0,
     fieldsFrom(draft),
@@ -784,7 +826,7 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
   const xPermalink=(value:string)=>/^https:\/\/x\.com\/[A-Za-z0-9_]{1,15}\/status\/[1-9]\d{14,19}$/.test(value.trim());
   const identity=draftIdentity(day.date,id,channel,baseRevision);
   return <><form className="draft" aria-label={`编辑草稿 · ${identity}`} onChange={()=>setMessage("")} onSubmit={async e=>{
-    e.preventDefault();if(busy||needsReload)return;setMessage("");setBusy(true);
+    e.preventDefault();if(!plan.binding||busy||needsReload)return;setMessage("");setBusy(true);
     if(channel==="x"&&savedRelation){
       if(savedRelation.kind==="quote"&&!xPermalink(savedRelation.target_url)){setBusy(false);setMessage("引用目标须为 X 原帖永久链接（https://x.com/账号/status/数字，不含参数）");return}
       if(savedRelation.kind==="article_reply"){
@@ -794,7 +836,7 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
     }
     try {
       const result=await load<Draft>(`/api/days/${day.date}/drafts/${id}/${channel}`,{
-        method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({title,body,layout,expected_revision:baseRevision}),
+        method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({...plan.binding,title,body,layout,expected_revision:baseRevision}),
       });
       onSaved(result);buffer.saved(result.revision,fieldsFrom(result));
       setMessage(`已保存 · 第 ${result.revision} 版`);
@@ -807,6 +849,7 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
     {/* 空槽（revision=0）显示「待创建」而非「第 0 版」；版本号只有写过首版才存在。 */}
     <h3>{channel==="web"?"网站草稿":channel==="x"?"X 草稿":"X 长文草稿"} <small>{draft&&draft.revision>0 ? `第 ${draft.revision} 版 · ${draft.owner}` : "待创建"}</small></h3>
     <p className="dim">{identity}</p>
+    {plan.picker}
     <div className="draft-field"><label htmlFor="draft-title">标题</label><input id="draft-title" required maxLength={300} value={title} onChange={e=>setTitle(e.target.value)}/></div>
     <div className="draft-field"><label htmlFor="draft-body">正文</label><textarea id="draft-body" rows={7} value={body} onChange={e=>setBody(e.target.value)}/></div>
     {channel==="x"&&<EditorTool title="引用与回复"><fieldset className="post-relation">
@@ -846,7 +889,7 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
       setConflict(false);
     }}/>}
     <div className="draft-save"><span role="status">{message || (compact?(buffer.dirty?"未保存":baseRevision?"r"+baseRevision+" · 已保存":"未写首版"):"")}</span>
-      <button className={compact?"button primary":undefined} type="submit" disabled={busy||needsReload}>{busy?"保存中…":compact?"保存草稿":"保存本地草稿"}</button></div>
+      <button className={compact?"button primary":undefined} type="submit" disabled={!plan.binding||busy||needsReload}>{busy?"保存中…":compact?"保存草稿":"保存本地草稿"}</button></div>
   </form>
   {/* 空槽（revision=0）不渲染审核面板：版本号还不存在，workflow 没有任何可审版本。
       写过首版后自然出现审核与模拟发布。 */}
@@ -871,6 +914,7 @@ function emptySegment(){return{body:"",media_ids:[]} as {body:string;media_ids:s
 const threadMediaMemory=new Map<string,{id:string;mime:string}[]>();
 function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEditorProps) {
   const draft=day.drafts.find(r=>r.fact===id && r.channel==="x_thread");
+  const plan=useDraftPlan(day.date,"x_thread",id,draft?.revision);
   const fieldsFrom=(d?:Draft):ThreadFields=>({title:d?.title||fallbackTitle,segments:d?.segments&&d.segments.length>=2
     ?d.segments.map(s=>({body:s.body,media_ids:[...s.media_ids]})):[emptySegment(),emptySegment()]});
   const buffer=useEditorBuffer(rememberEdits?threadEdits:undefined,JSON.stringify([day.date,id,"x_thread"]),draft?.revision||0,
@@ -934,7 +978,7 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEd
   const hasProblem=allProblems.some(p=>p.length);
   const identity=draftIdentity(day.date,id,"x_thread",baseRevision);
   return <><form className="draft thread-form" aria-label={`编辑草稿 · ${identity}`} onChange={()=>setMessage("")} onSubmit={async e=>{
-    e.preventDefault();if(busy||needsReload)return;setMessage("");
+    e.preventDefault();if(!plan.binding||busy||needsReload)return;setMessage("");
     if(segments.length<2){setMessage("串帖至少 2 段");return}
     if(segments.length>25){setMessage("串帖最多 25 段");return}
     if(hasProblem){setMessage("请先修正各段标出的问题再保存");return}
@@ -942,7 +986,7 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEd
     try{
       const result=await load<Draft>(`/api/days/${day.date}/drafts/${id}/x_thread`,{
         method:"PUT",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({title,expected_revision:baseRevision,segments:segments.map(s=>({body:s.body,media_ids:s.media_ids}))}),
+        body:JSON.stringify({...plan.binding,title,expected_revision:baseRevision,segments:segments.map(s=>({body:s.body,media_ids:s.media_ids}))}),
       });
       onSaved(result);buffer.saved(result.revision,fieldsFrom(result));setMessage(`已保存 · 第 ${result.revision} 版`);
     }catch(e){
@@ -954,6 +998,7 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEd
     <h3>X 串帖草稿 <small>{draft&&draft.revision>0?`第 ${draft.revision} 版 · ${draft.owner}`:"待创建"}</small></h3>
     <p className="dim">{identity}</p>
     <p className="dim">配图经本选题原媒体入口登记；同一文件重传即恢复同一图片，不会重复。执行时逐段由发布岗按下一段，自动回复上一段核过的原帖，保持原顺序。</p>
+    {plan.picker}
     <div className="draft-field"><label htmlFor="thread-title">标题</label><input id="thread-title" required maxLength={300} value={title} onChange={e=>setTitle(e.target.value)}/></div>
     {compact&&<div className="bar"><label>段落 <select value={currentSegment} onChange={e=>selectSegment(Number(e.target.value))}>{segments.map((_,i)=><option key={i} value={i}>第 {i+1} 段 / {segments.length}</option>)}</select></label><button type="button" className="button" disabled={segments.length>=25} onClick={appendSegment}>＋ 添加一段</button></div>}
     {segments.map((segment,index)=>{
@@ -999,7 +1044,7 @@ function ThreadEditor({day,id,title:fallbackTitle,onSaved,rememberEdits}:DraftEd
     {needsReload&&<DraftConflict day={day.date} id={id} channel="x_thread" baseRevision={baseRevision} serverRevision={draft?.revision||0} accept={latest=>{
       onSaved(latest);buffer.rebase(latest.revision,fieldsFrom(latest));setConflict(false);
     }}/>}
-    <button type="submit" disabled={busy||uploading||needsReload}>{busy?"保存中…":"保存串帖草稿"}</button> <span role="status">{message||(compact&&buffer.dirty?"未保存":"")}</span>
+    <button type="submit" disabled={!plan.binding||busy||uploading||needsReload}>{busy?"保存中…":"保存串帖草稿"}</button> <span role="status">{message||(compact&&buffer.dirty?"未保存":"")}</span>
   </form>
   {draft && draft.revision>0 && <EditorTool title="稿件审核" handoffRevision={draft.revision}><ReviewPanel key={`${day.date}:${id}:x_thread:${draft.revision}`}
     day={day.date} draft={draft} daily={!!day.daily} prefill={false}
@@ -1038,6 +1083,8 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
   onPick:(slot:string)=>void;onMinted:(row:Draft)=>void;
 }){
   const [minting,setMinting]=useState(false);
+  const [choosing,choose]=useState(false);
+  const plan=useDraftPlan(date,channel,undefined,0,choosing);
   const [mintMessage,setMintMessage]=useState<{kind:"error"|"created";text:string;key?:string}|null>(null);
   // 归组元组（CTO 契约）：source_day 与 source_key 同时比较，跨日同号不混。
   // 存量旧稿 slot_source 为空，等价于 (稿所在日, 稿号本身)；铸造稿按
@@ -1063,14 +1110,15 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
   if(groupDay===date && !rows.some(r=>r.fact===groupKey))slotRows.push({key:"",slot:1,draft:null});
   for(const r of rows)slotRows.push({key:(groupDay===date&&r.fact===groupKey)?"":r.fact,slot:r.slot_index||1,draft:r});
   async function mint(){
-    if(minting)return;
+    if(minting||!plan.binding)return;
     setMinting(true);setMintMessage(null);
     try{
       const result=await load<{key:string;revision:number;slot_index:number;reused:boolean;
         slot_source:{source_day:string;source_key:string};source:Fact}>(`/api/days/${date}/draft-slots`,{
         method:"PUT",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({channel,source_day:compact?groupDay:sourceDay,source_key:sourceKey}),
+        body:JSON.stringify({...plan.binding,channel,source_day:compact?groupDay:sourceDay,source_key:sourceKey}),
       });
+      choose(false);
       if(compact){
         if(!rows.some(d=>d.fact===result.key))onMinted({fact:result.key,channel,owner:"",title:"",body:"",revision:0,saved_at:"",source:result.source,slot_index:result.slot_index,slot_source:result.slot_source});
         onPick(result.key);return;
@@ -1087,10 +1135,15 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
       setMintMessage({kind:"error",text:String((e as Error).message)});
     }finally{setMinting(false)}
   }
+  const newSlot=choosing?<div className="draft-plan-new">
+    {plan.picker}
+    <button type="button" className="button" disabled={minting||!plan.binding} onClick={mint}>{minting?"打开中…":"打开新稿"}</button>
+    <button type="button" className="button" disabled={minting} onClick={()=>{choose(false);setMintMessage(null)}}>取消</button>
+  </div>:<button type="button" className="button slot-mint" onClick={()=>choose(true)}>{compact?"＋ 新稿":"+ 另写一篇（独立稿号）"}</button>;
   if(compact){
     const title=(r:typeof slotRows[number])=>(r.slot===1?"主稿":"稿 "+r.slot)+(r.draft?.revision?" r"+r.draft.revision:"");
     return <div className="draft-slots" role="group" aria-label={`本素材下的独立稿 · ${date} · ${channelName[channel]}`}><div className="controls">{slotRows.length<=3?slotRows.map(r=><button key={r.key} type="button" className="button slot" aria-label={`${title(r)} · ${r.key}`} title={[r.key,r.draft?.title].filter(Boolean).join(" · ")} aria-pressed={draftSlot===r.key} onClick={()=>onPick(r.key)}>{title(r)}</button>):<select aria-label="稿位" value={draftSlot} onChange={e=>onPick(e.target.value)}>{slotRows.map(r=><option key={r.key} value={r.key}>{title(r)} · {r.key}</option>)}</select>}
-      <button type="button" className="button" disabled={minting} onClick={mint}>{minting?"打开中…":"＋ 新稿"}</button>{mintMessage?.kind==="error"&&<span role="alert">{mintMessage.text}</span>}</div>
+      {newSlot}{mintMessage?.kind==="error"&&<span role="alert">{mintMessage.text}</span>}</div>
     </div>;
   }
   return <div className="draft-slots" aria-label="本素材下的独立稿">
@@ -1109,9 +1162,7 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
         </li>;
       })}
     </ul>
-    <button type="button" className="slot-mint" disabled={minting} onClick={mint}>
-      {minting?"正在创建…":"+ 另写一篇（独立稿号）"}
-    </button>
+    {newSlot}
     <p className="slot-mint-source">
       来源业务日 <input type="date" value={sourceDay} onChange={e=>setSourceDay(e.target.value||date)} aria-label="来源业务日"/>
       {sourceDay!==date?<>（跨日来源按归档只读解析）</>:<>（当日快照）</>}
@@ -1136,11 +1187,12 @@ export function NewDraftFromSource({date,onOpen,compact=false}:{
   const [srcDay,setSrcDay]=useState(date);
   const [srcKey,setSrcKey]=useState("");
   const [ch,setCh]=useState<Channel>("x");
+  const plan=useDraftPlan(date,ch);
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState<{kind:"error"|"ok";text:string}|null>(null);
   async function mint(e:React.FormEvent){
     e.preventDefault();
-    if(busy)return;
+    if(busy||!plan.binding)return;
     const key=srcKey.trim();
     if(!key){setMessage({kind:"error",text:"请填写原卡号（如 P-20261129-01 或 C-20261129-10）"});return}
     setBusy(true);setMessage(null);
@@ -1148,7 +1200,7 @@ export function NewDraftFromSource({date,onOpen,compact=false}:{
       const result=await load<{key:string;revision:number;slot_index:number;reused:boolean;
         slot_source:{source_day:string;source_key:string};source:Fact}>(`/api/days/${date}/draft-slots`,{
         method:"PUT",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({channel:ch,source_day:srcDay,source_key:key}),
+        body:JSON.stringify({...plan.binding,channel:ch,source_day:srcDay,source_key:key}),
       });
       setMessage({kind:"ok",text:result.reused?`已有未写内容的空槽 ${result.key}，直接打开`:`已创建独立稿 ${result.key}（同素材第 ${result.slot_index} 篇）`});
       onOpen(result.key,ch,result.slot_source,result.slot_index,result.source);
@@ -1165,7 +1217,8 @@ export function NewDraftFromSource({date,onOpen,compact=false}:{
       <label>渠道 <select value={ch} onChange={e=>setCh(e.target.value as Channel)}>
         {editChannels.map(c=><option key={c} value={c}>{c==="x"?"X 短帖":channelName[c]}</option>)}
       </select></label>
-      <button type="submit" disabled={busy}>{busy?"正在打开…":"打开编辑器"}</button>
+      {plan.picker}
+      <button type="submit" disabled={busy||!plan.binding}>{busy?"正在打开…":"打开编辑器"}</button>
     </form>
     {message&&<p className={message.kind==="error"?"slot-mint-msg error":"slot-mint-msg"} role={message.kind==="error"?"alert":"status"}>{message.text}</p>}
   </>;

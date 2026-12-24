@@ -62,7 +62,7 @@ test("a stale editor branch cannot overwrite the committed article during cleanu
   old.alternate = live;
   live.alternate = old;
   const node = {__reactFiberFixture:{return:old}};
-  globalThis.document = {querySelector:()=>node}; t.after(()=>{delete globalThis.document;});
+  globalThis.document = {querySelector:()=>node,querySelectorAll:()=>[]}; t.after(()=>{delete globalThis.document;});
   assert.equal(xEngine("texts")[0].text, "after");
   root.stateNode.current = root;
   assert.equal(xEngine("texts")[0].text, "before");
@@ -84,7 +84,7 @@ test("paste waits for the committed tail instead of replacing selected blocks", 
     setTimeout(()=>{collapsed=true;},10);
   }}};
   const ed={__reactFiberTest:root.child,focus(){},dispatchEvent(){assert.ok(collapsed);count++;}};
-  const mocks={document:{querySelector:()=>ed},DataTransfer:class{setData(){}},ClipboardEvent:class{}};
+  const mocks={document:{querySelector:()=>ed,querySelectorAll:()=>[]},DataTransfer:class{setData(){}},ClipboardEvent:class{}};
   for(const [name,value] of Object.entries(mocks)){
     const old=globalThis[name];globalThis[name]=value;
     t.after(()=>{if(old===undefined)delete globalThis[name];else globalThis[name]=old;});

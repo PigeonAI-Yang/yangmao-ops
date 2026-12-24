@@ -22,7 +22,7 @@ BIN = Path(os.environ.get("YANGMAO_OPS_TEST_BIN", ROOT / "target/loop/debug/yang
 ASSETS = Path(os.environ.get("YANGMAO_OPS_TEST_ASSETS", ROOT / "target/loop-ui"))
 LIVE_OBSERVATION_DB = os.environ.get("YANGMAO_OPS_OBSERVATION_DB")
 EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
-SITE = ROOT.parent / "yangmao-web"
+SITE = ROOT.parents[1] / "yangmao-web"
 DAY = "2026-11-28"
 FACT = "P-20261128-01"
 SECOND = "P-20261128-07"
@@ -43,9 +43,11 @@ def port():
 
 
 @contextmanager
-def server(db, port_number, site=SITE, clock=False):
+def server(db, port_number, site=SITE, clock=False, *, isolated_daily=False, assets=ASSETS):
     flags = ["--simulation-clock"] if clock else []
-    args = [BIN, "serve", "--db", db, "--site", site, "--port", str(port_number), "--assets", ASSETS, *flags]
+    if isolated_daily:
+        flags += ["--daily", "--isolated-api"]
+    args = [BIN, "serve", "--db", db, "--site", site, "--port", str(port_number), "--assets", assets, *flags]
     with subprocess.Popen(args, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW) as proc:
         try:
@@ -84,8 +86,44 @@ def draft(fact, channel):
     return f"{API}/drafts/{fact}/{channel}"
 
 
+def seed_plan(call, facts_channels):
+    """Create the daily-list rows required by the current draft contract."""
+    items = []
+    seen = set()
+    for fact, channel in facts_channels:
+        key = (fact, channel)
+        if key in seen:
+            continue
+        seen.add(key)
+        is_web = channel == "web"
+        items.append({
+            "request_key": f"fixture-{fact}-{channel}",
+            "priority": "P1",
+            "format": "长文" if channel == "x_article" else "短帖",
+            "section": "网站" if is_web else "X",
+            "title": f"隔离测试 {fact} {channel}",
+            "direction": "隔离回放",
+            "materials": [fact],
+            "carrier": "网站" if is_web else "X",
+            "gate": None,
+            "withdrawn": False,
+            "superseded_by": None,
+        })
+    if items:
+        call("PUT", f"{API}/creative-plan", {
+            "actor": "隔离测试",
+            "items": items,
+            "reason": "为现行稿件绑定契约建立隔离清单行",
+        })
+
+
 def create(call, fact, channel, title, rev=0, layout=None):
     body = {"title":title, "body":"第一段：先核对适用人群。\n\n第二段：再看入口。", "expected_revision":rev}
+    choices = call("GET", f"{API}/draft-slots?channel={channel}&fact={fact}")
+    assert choices["items"], (fact, channel, choices)
+    selected = choices["items"][0]
+    body.update({"plan_item_id": selected["plan_item_id"],
+                 "plan_item_version": selected["plan_item_version"]})
     if layout is not None:
         body["layout"] = layout
     return call("PUT", draft(fact, channel), body)
@@ -105,6 +143,25 @@ def schedule(call, fact, channel, action, version=1, status=200, **extra):
 
 def note(call, fact, body, status=200):
     return call("POST", f"{API}/topics/{fact}/feedback", body, status)
+
+
+def render_fixture(base, entry):
+    script = """require('esbuild').buildSync({
+  stdin:{contents:require('fs').readFileSync(0,'utf8'),loader:'tsx',resolveDir:process.cwd()},
+  platform:'browser',bundle:true,loader:{'.svg':'dataurl','.png':'dataurl'},outfile:process.argv[1]
+ });"""
+    subprocess.run(
+        ["node", "-e", script, str(base / "assets/fixture.js")],
+        cwd=ROOT,
+        input=entry,
+        text=True,
+        encoding="utf8",
+        check=True,
+    )
+    (base / "index.html").write_text(
+        '<!doctype html><meta charset="UTF-8"><link rel="stylesheet" href="/assets/fixture.css"><div id="root"></div><script src="/assets/fixture.js"></script>',
+        encoding="utf8",
+    )
 
 
 def isolated_browser(pw, port_number):
@@ -142,6 +199,7 @@ def intake(output):
         real_run = (SITE / "docs/operations/runs" / DAY / "intake.md").read_text(encoding="utf-8-sig")
         assert "09:31:02" in real_run and "## 10:30 Apps" in real_run
         call("PUT", f"{API}/topics/{FACT}", {"revision":0,"audience":"开源贡献者","question":"怎么判断能否申请？","owner":"本地验收"})
+        seed_plan(call, [(FACT, "web"), (FACT, "x")])
         create(call, FACT, "web", "独立网站稿")
         create(call, FACT, "x", "独立 X 短稿")
     file.write_text(primary, encoding="utf-8")
@@ -172,13 +230,15 @@ def delivery(output):
             assert src.execute("SELECT mode FROM morning_jobs WHERE day=?",(DAY,)).fetchone()==("public_observation",)
             assert src.execute("SELECT count(*) FROM morning_public_material WHERE day=?",(DAY,)).fetchone()[0]>=1
             src.backup(dest)
-    cli("import", "--date", DAY, "--db", db)
+    cli("import", "--date", DAY, "--db", db, "--site", SITE)
     p = port()
     call = request(p)
     with sync_playwright() as pw:
         browser,page,base = isolated_browser(pw,p)
         try:
             with server(db,p) as first_pid:
+                seed_plan(call, [(FACT, "web"), (FACT, "x"), (FACT, "x_article"),
+                                 (SECOND, "web"), (SECOND, "x"), (SECOND, "x_article")])
                 live_evidence=None
                 if LIVE_OBSERVATION_DB:
                     live_evidence=next(item for item in call("GET",API)["native_material"] if item["source"]=="raycast-black-friday-2026")
@@ -208,6 +268,7 @@ def delivery(output):
                 ]:
                     create(call,fact,"x_article",title,layout=data)
                     page.goto(f"{base}?date={DAY}&fact={fact}&channel=x_article")
+                    page.get_by_role("button",name="封面与配图",exact=True).click()
                     page.get_by_role("button",name="预览成稿").click()
                     preview=page.get_by_label("预览成稿",exact=True)
                     expect(preview.get_by_role("heading",name=title)).to_be_visible()
@@ -228,6 +289,7 @@ def delivery(output):
                     assert pack["cover"]["id"]==data["cover"]
                     assert [r["id"] for r in pack["blocks"] if r["kind"]=="image"]==[r["media"] for r in data["images"]]
                     page.goto(f"{base}?date={DAY}&fact={fact}&channel=x_article")
+                    page.get_by_role("button",name="稿件审核",exact=True).click()
                     page.get_by_role("button",name="发稿预览",exact=True).click()
                     handoff=page.get_by_label("X 发稿预览",exact=True)
                     expect(handoff.get_by_role("heading",name=title,exact=True)).to_be_visible()
@@ -272,6 +334,7 @@ def delivery(output):
                 schedule(call,SECOND,"x_article","run_due")
                 review(call,SECOND,"x_article","simulate")
                 page.goto(f"{base}?date={DAY}&fact={SECOND}&channel=x_article")
+                page.get_by_role("button",name="稿件审核",exact=True).click()
                 expect(page.get_by_text("待对账",exact=True)).to_be_visible()
                 page.get_by_role("button",name="对账",exact=True).click()
                 expect(page.get_by_text("模拟已确认",exact=True)).to_be_visible()

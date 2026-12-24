@@ -31,8 +31,12 @@
         proof=fn("@ymtuanlive",location.href)||{verdict:"unconfirmed"};}
       }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
       if(proof.verdict==="wrong")throw Error("wrong_account");
-      // Compact navigation hides the handle but retains the signed-in profile link.
-      if(proof.verdict!=="confirmed"){
+      // The shared reader marks any modal unconfirmed. At this step exactly
+      // one dialog is expected; still require both live account signals.
+      const expectedConfirm=action==="confirm"&&dialogs.length===1&&proof.dialogs===1&&
+        proof.verdict==="unconfirmed"&&proof.account==="@ymtuanlive"&&proof.exact_url===true&&
+        proof.url===location.href&&proof.hits>=2&&proof.contradictions===0;
+      if(proof.verdict!=="confirmed"&&!expectedConfirm){
         if(action==="create")return false;
         throw Error(proof.verdict==="uncertain"?"account_uncertain":"account_unconfirmed");
       }
@@ -81,7 +85,7 @@
     if(action==="dialog")return dialogs.length===1;
     if(action==="publish"||action==="confirm"){
       if(dialogs.length!==(action==="publish"?0:1))throw Error("unexpected_dialog");
-      const candidates=buttons(dialogs[0]||document).filter(b=>["发布","Publish"].includes(label(b))&&b.offsetParent!==null&&!b.disabled);
+      const candidates=buttons(dialogs[0]||document).filter(b=>["发布","Publish"].includes(label(b))&&b.offsetParent!==null&&!b.disabled&&b.getAttribute("aria-disabled")!=="true");
       if(candidates.length!==1)throw Error("publish_control_not_unique");
       candidates[0].click();
       return true;
@@ -162,8 +166,20 @@
     async function invoke(id,func,...args){
       const t=await ensureActive(id);
       if(t.pendingUrl||!sameUrl(t.url,owned.get(id))||!t.active)throw Error("tab_changed");
-      const [res]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func,args});
+      let res;
+      try{
+        [res]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func,args});
+      }catch(error){
+        if(args[0]!=="confirm"||!/frame.*removed|context.*destroyed|document.*unloaded/i.test(error.message))throw error;
+      }
       if(res?.result===null&&quote)return null;
+      if(res?.result==null&&args[0]==="confirm"){
+        // Navigation can discard the result of a click. Resolve it by URL, never a second click.
+        outcome.confirmResultLost=true;
+        return true;
+      }
+      if(args[0]==="setCover"&&res?.result?.ok===false&&/^cover_\w+$/.test(res.result.error))
+        throw Error(res.result.error);
       if(res?.result==null||res.result?.ok===false)throw Error("editor_action_failed:"+args[0]);
       return res.result;
     }
@@ -214,7 +230,7 @@
       let createDiag={};
       try{
         await until(async()=>{
-          const t=await inspect(main).catch(()=>null);
+          const t=await inspect(main);
           createDiag={u:t?.url||null,p:t?.pendingUrl||null,s:t?.status||null,a:t?.active??null,called:!!createDiag.called};
           if(!t||!sameUrl(t.url,owned.get(main))||t.pendingUrl||t.status!=="complete")return false;
           let ok=false;
@@ -277,11 +293,24 @@
       outcome.windowFocus=await focusWindow();
       await exec(main,"setTitle",parsed.title);
       if(cover){
-        await exec(main,"setCover",cover);
-        await sleep(1500);
-        const crop=await until(async()=>{const s=await state();return (s.hasCover||s.dialogs)&&s;},20000,"cover_missing");
-        if(crop.dialogs)await exec(main,"applyDialog");
-        await until(async()=>{const s=await state();return s.hasCover&&!s.busy&&!s.dialogs;},30000,"cover_pending");
+        const upload=await exec(main,"setCover",cover);
+        const evidence=outcome.coverUpload={via:upload.via,cropSeen:false,applied:false};
+        let stableAt;
+        // A preview may render before the crop dialog or its enabled button.
+        await until(async()=>{
+          const s=await state();
+          if(s.dialogs){
+            stableAt=undefined;
+            evidence.cropSeen=true;
+            if(!evidence.applied&&s.dialogs===1)
+              evidence.applied=(await exec(main,"applyDialog")).clicked===true;
+            return false;
+          }
+          if(!s.hasCover||s.busy){stableAt=undefined;return false;}
+          if(evidence.cropSeen&&!evidence.applied)return false;
+          stableAt??=Date.now();
+          return Date.now()-stableAt>=2000;
+        },30000,"cover_pending");
       }
       const loaded=[];
       for(const [index,seg] of parsed.segments.entries()){
@@ -356,7 +385,8 @@
         const result=compareBlocks(expected,await exec(main,"texts"));
         const s=await state();
         outcome.client={expected:expected.length,actual:result.actual.length,missing:result.missing.length,
-          mismatched:result.mismatched.length,title_ok:s.title===parsed.title};
+          mismatched:result.mismatched.length,title_ok:s.title===parsed.title,cover_ok:!cover||s.hasCover};
+        if(!outcome.client.cover_ok)throw Error("cover_missing");
         if(result.missing.length||result.mismatched.length||s.title!==parsed.title||s.imgs!==images.length||s.busy)
           throw Error("editor_mismatch");
       }
@@ -375,7 +405,12 @@
           catch(e){probeError=e;throw e;}
         },evaluateFn:async id=>{if(!probeError&&await ready(id))await chrome.tabs.reload(id);}});
       outcome.tries=probe.tries;
-      if(probeError||!probe.ok||probe.state.imgs!==images.length)throw probeError||Error("server_mismatch");
+      if(probeError||!probe.ok||probe.state.imgs!==images.length){
+        const last=probe.tries.findLast(t=>t.hydrated);
+        const coverOnly=cover&&last?.hasCover===false&&last.title_ok&&last.imgs===images.length&&
+          last.missing===0&&last.mismatched===0;
+        throw probeError||Error(coverOnly?"server_cover_missing":"server_mismatch");
+      }
       outcome.verify={...outcome.client,cover_ok:!cover||probe.state.hasCover,observed_imgs:probe.state.imgs,
         expected_inline:images.length,cover_evidence:cover?"server_probe_readback":"no_cover",server_probe_tries:probe.tries.length};
       await check();
@@ -393,7 +428,7 @@
       const postUrl=await until(async()=>{
         const t=await inspect(main);
         return !t.pendingUrl&&published.test(t.url)&&canonUrl(t.url);
-      },30000,"post_unknown");
+      },60000,"post_unknown");
       owned.set(main,postUrl);
       outcome.postUrl=postUrl;
       if(cover){
