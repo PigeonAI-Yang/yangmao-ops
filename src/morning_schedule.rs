@@ -1002,6 +1002,17 @@ mod positive_tests {
     }
 
     #[test]
+    fn disproved_boundary_claim_can_be_recollected() {
+        let mut receipt=json!({"boundary_reached":false,"stop_scope":"job","stop":"boundary_reached"});
+        assert!(crate::morning_round::x_lists::technical_partial(&receipt));
+        receipt["boundary_reached"]=json!(true);
+        assert!(!crate::morning_round::x_lists::technical_partial(&receipt));
+        receipt["boundary_reached"]=json!(false);
+        receipt["stop_scope"]=json!("account");
+        assert!(!crate::morning_round::x_lists::technical_partial(&receipt));
+    }
+
+    #[test]
     fn technical_partial_includes_document_changed_for_received() {
         // received 臂 document_changed 中断纳入 technical_partial:
         // 形状=stop 在 receipt.stop 字段、detail 为空、outcome null。
