@@ -1,6 +1,7 @@
 const nightReviewJobs = new Set();
 let unfollowDispatchBusy=false;
 const nightLane = "x-unfollow";
+const NIGHT_REVIEW_REPLY_MS = 23000;
 
 function nightProfileRequest(raw, expected){
   try{
@@ -394,6 +395,7 @@ async function nightReviewCommand(message,sender,run){
     why="pending_reconciliation";
     intentAttempted=true;
     let permit;
+    mark("begin","intent_response_unknown");
     try {
       const browser_evidence=nightEvidence(h,seen).browser;
       permit=run?await run.send("begin",{browser_evidence}):
@@ -401,8 +403,10 @@ async function nightReviewCommand(message,sender,run){
     }catch(error) {
       // Only an explicit rejection on the original loopback endpoint is a
       // known refusal. A timeout/network failure may have committed an intent.
-      if([400,401,403,409].includes(error?.workbenchStatus))
+      if([400,401,403,409].includes(error?.workbenchStatus)){
+        mark("begin","intent_rejected");
         return {status:"not_submitted",reason:"intent_rejected",detail:error.message};
+      }
       return {status:"pending_reconciliation",reason:"intent_response_unknown"};
     }
     if(permit.status!==(automatic?"chrome_unfollow_round":"chrome_unfollow_once"))return permit;
@@ -411,30 +415,54 @@ async function nightReviewCommand(message,sender,run){
       handoff.target!==ctx.target||handoff.browser?.tab_id!==tabId||handoff.browser?.document_id!==b.document_id||
       !Number.isFinite(Date.parse(handoff.evidence_valid_until)))return {status:"pending_reconciliation"};
     const expires=handoff.evidence_valid_until;
-    await read("open",expires);
-    let dispatch="not_dispatched", sheetSeen=false;
-    do{
+    if(Date.now()>=Date.parse(expires)||writeStop())return {status:"pending_reconciliation",reason:"open_not_permitted"};
+    mark("open","open_unconfirmed");
+    const opened=await read("open",expires);
+    const openingStop=nightStop(tabId,opened.result);
+    if(openingStop)return report(openingStop);
+    let dispatch="not_dispatched", sheetSeen=false, menuAttempted=false;
+    // 丢失打开回执也可能已直接改变关系，只读回查，不能再推进确认。
+    while(opened.result?.status==="control_opened"&&Date.now()<Date.parse(expires)&&!writeStop()){
+      mark("confirmation","sheet_unconfirmed");
       const checked=await read("confirmation",expires);
       const stop=nightStop(tabId,checked.result);
       if(stop)return report(stop);
       if(writeStop())break;
+      if(checked.result?.status==="menu_available"&&!menuAttempted){
+        menuAttempted=true;
+        if(trace)trace.menu_attempted=true;
+        const menu=await read("menu",expires);
+        const menuStop=nightStop(tabId,menu.result);
+        if(menuStop)return report(menuStop);
+        if(menu.result?.status!=="menu_opened")break;
+      }
       if(checked.result?.status==="observed"){
         sheetSeen=true;
+        if(trace)trace.confirmation_observed=true;
         const browser_evidence=nightEvidence(h,checked).browser;
+        mark("confirm","permit_unconfirmed");
         const grant=run?await run.send("confirm",{browser_evidence}):
           await call("confirm_chrome_unfollow",{browser_evidence});
-        if(grant?.status!=="confirmation_allowed"||grant.intent_id!==message.id||writeStop())break;
+        if(grant?.status!=="confirmation_allowed"||grant.intent_id!==message.id||writeStop()||
+           Date.now()>=Date.parse(expires))break;
         // Do not loop over submit. This call can have acted even if its reply is lost.
+        mark("submit","click_unconfirmed");
         const confirmation=await read("submit",expires);
+        const submitStop=nightStop(tabId,confirmation.result);
+        if(submitStop)return report(submitStop);
         dispatch=confirmation.result?.status==="confirmed_once"?"acknowledged":
           confirmation.result?.status==="document_unconfirmed"?"unknown":"not_dispatched";
+        if(trace)trace.confirm_dispatch=dispatch;
         break;
       }
-      if(checked.result?.status==="relation_changed_before_action")break;
+      if(!["menu_available","confirmation_unconfirmed"].includes(checked.result?.status))break;
       seen=await read();
+      const interimStop=nightStop(tabId,seen.result);
+      if(interimStop)return report(interimStop);
       if(seen.result?.viewer_relationship==="not_following")break;
       await waiting(300);
-    }while(Date.now()<Date.parse(expires));
+    }
+    mark("observe_after","readback_unconfirmed");
     const verifyUntil=Date.now()+3300;
     do{
       seen=await read();
@@ -442,7 +470,9 @@ async function nightReviewCommand(message,sender,run){
       if(stop)return report(stop);
       if(seen.result?.status==="observed"&&seen.result.viewer_relationship==="not_following"){
         const night_read=nightEvidence(h,seen);
+        mark("save_readback","readback_response_unknown");
         const r=run?await run.send("readback",{night_read}):await call("observe_night_review",{night_read});
+        if(r.status==="confirmed")mark("confirmed","confirmed");
         close=r.status==="confirmed"; why=r.status; return r;
       }
       await waiting(350);
@@ -481,13 +511,10 @@ async function pollScheduledUnfollow(){
     if(!Number.isSafeInteger(windowId)||windowId<0)return;
     if(await relationshipEditorBusy(windowId))return;
     const call=async (action,fields={})=>{
-      // 传输失败/应答非 JSON（如 axum extractor 层纯文本拒答）不是业务结论：
-      // 服务端状态未变，必须当可重试未知态分类，而不是让 handler_interrupted
-      // 一锤终态（v0.1.10 八单全灭实证）。只有拿到了服务端结构化 JSON 错误
-      // 的拒答才是已知拒绝。
+      // 传输失败不能据以推断是否登记。由原单结算核对意图和平台回执。
       let response,result;
       try{
-        response=await fetch(ORIGIN+"/api/relationship-unfollow-dispatch",{method:"POST",cache:"no-store",signal:AbortSignal.timeout(8000),
+        response=await fetch(ORIGIN+"/api/relationship-unfollow-dispatch",{method:"POST",cache:"no-store",signal:AbortSignal.timeout(NIGHT_REVIEW_REPLY_MS),
           headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
           body:JSON.stringify({action,...fields})});
         result=await response.json();
@@ -532,7 +559,7 @@ async function pollScheduledUnfollow(){
     try{
       if(run){
         if(run.trace){
-          run.trace.code=run.trace.code==="not_started"?reason:run.trace.code;
+          if(["not_started","not_observed"].includes(run.trace.code)||run.stop)run.trace.code=reason;
           run.trace.final_reason=reason;
           if(detail)run.trace.detail=String(detail).slice(0,200);
           run.trace.elapsed_ms=Math.max(0,Date.now()-started);

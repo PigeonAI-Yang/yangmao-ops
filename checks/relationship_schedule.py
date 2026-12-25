@@ -1,6 +1,6 @@
 """Exercise scheduled assignments with a real Beijing wall clock and an isolated store."""
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from tempfile import mkdtemp
@@ -22,7 +22,9 @@ SAMPLE_ID="P-20261128-02"
 
 @contextmanager
 def server(db, number, clock=()):
-    cmd=[BIN,"serve","--daily","--port",str(number),"--db",db,"--assets",ASSETS,*clock]
+    reader=Path(db).parent/"reader"
+    cmd=[BIN,"serve","--daily","--port",str(number),"--db",db,"--assets",ASSETS,
+         "--reader",reader,*clock]
     with subprocess.Popen(cmd, cwd=ROOT,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW) as proc:
         try:
@@ -36,7 +38,7 @@ def server(db, number, clock=()):
 
 
 def read_live_backup(dest):
-    source=ROOT/"state/ops.sqlite3"
+    source=ROOT.parent/"state/ops.sqlite3"
     with sqlite3.connect(source.as_uri()+"?mode=ro",uri=True) as live, sqlite3.connect(dest) as clone:
         live.backup(clone)
         assert clone.execute("PRAGMA quick_check").fetchone()==("ok",)
@@ -51,7 +53,6 @@ def fixture_assignment(call, day, target, intent="follow_candidate", observed=Tr
     task=next(r["id"] for r in rows if r["title"]==target)
     if observed:
         call("POST",endpoint,{"action":"claim","actor":"采集","id":task})
-        observe(call, day, task, "followed_manually")
     return task
 
 
@@ -67,10 +68,23 @@ def run():
     older=(date-timedelta(days=2)).isoformat()
     path=f"/api/days/{day}/role-work"
     db=folder/"verification.sqlite3"
+    reader=folder/"reader"
+    scratch=reader/".scratch"
+    scratch.mkdir(parents=True)
+    with sqlite3.connect(scratch/"firefox_nightly_review.sqlite3") as con:
+        con.execute("CREATE TABLE review_grace(handle TEXT NOT NULL, until_at TEXT NOT NULL)")
     read_live_backup(db)
     with sqlite3.connect(db) as con:
+        # The shared source DB contains many historical relationship receipts.
+        # Keep the one archive assertion used by this fixture and remove the
+        # unrelated history so the review round has deterministic candidates.
+        con.execute("DELETE FROM relationship_observations WHERE task<>11")
         raw,rev=con.execute("SELECT body,rev FROM snapshots WHERE day=?",(ARCHIVE,)).fetchone()
         snapshot=json.loads(raw)
+        for fact in snapshot["facts"]:
+            for link in fact.get("links",[]):
+                if link.get("url","").startswith("https://x.com/zcode_ai/status/"):
+                    link["url"]=link["url"].replace("/zcode_ai/", "/zcode_test/")
         source=next(item for item in snapshot["facts"] if item["id"]==SAMPLE_ID)
         source["links"].append({"label":"Kimi 官号","url":"https://x.com/Kimi_Moonshot/status/2126154696947871760"})
         con.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)",(day,json.dumps(snapshot,ensure_ascii=False),rev))
@@ -84,9 +98,33 @@ def run():
         back=fixture_assignment(call,older,"fixture_back")
         unknown=fixture_assignment(call,older,"fixture_unclear")
         conflict=fixture_assignment(call,older,"capcutapp","unfollow_review",False)
+
+    # A confirmed manual action is deliberately not creatable through the
+    # public observation API: that endpoint rejects text pretending to be a
+    # platform action. Seed only this historical state in the cloned test DB,
+    # then use the formal API for all subsequent observations and scheduling.
+    with sqlite3.connect(db) as con:
+        for task in (aged,young,back,unknown):
+            account,target=con.execute(
+                "SELECT account,target FROM relationship_cases WHERE task=?",(task,)
+            ).fetchone()
+            con.execute(
+                "INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (task,account,target,f"fixture:followed:{task}","采集","followed_manually",
+                 datetime.now(timezone.utc).isoformat(),"历史人工动作回执的隔离种子"),
+            )
+            if task==unknown:
+                con.execute(
+                    "INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (task,account,target,f"fixture:unknown:{task}","采集","action_unknown",
+                     datetime.now(timezone.utc).isoformat(),"历史未知结局的隔离种子"),
+                )
+
+    with server(db,numeric):
         observe(call,older,aged,"no_followback_observed")
         observe(call,older,back,"followback_confirmed")
-        observe(call,older,unknown,"action_unknown")
         for task in (aged,young,back,unknown):
             call("POST",f"/api/days/{older}/role-work",{"action":"deliver","actor":"采集","id":task,
                 "result":"隔离证据","artifact":None,"binding":None})
@@ -104,7 +142,7 @@ def run():
         assert all(datetime.fromisoformat(row["checked_at"])>=due for row in records)
         follow=next(r for r in records if r["kind"]=="follow_candidate")
         review=next(r for r in records if r["kind"]=="unfollow_review")
-        assert [r["target"] for r in follow["assigned"]]==["zcode_ai"],follow
+        assert [r["target"] for r in follow["assigned"]]==["zcode_test"],follow
         assert {r["target"] for r in follow["skipped"]}=={"kimi_moonshot","capcutapp"},follow
         assert [r["target"] for r in review["assigned"]]==["fixture_aged"],review
         assert [r["target"] for r in review["skipped"]]==["fixture_unclear"],review
@@ -117,19 +155,19 @@ def run():
         assert {r["id"] for r in inbox}==set(new_ids)
         target=review["assigned"][0]["task"]
         call("POST",path,{"action":"claim","actor":"采集","id":target})
-        assert "本张" in observe(call,day,target,"unfollowed_manually",409)["error"]
+        assert "文字不能替代执行" in observe(call,day,target,"unfollowed_manually",409)["error"]
         observe(call,day,target,"observation_unknown")
         observe(call,day,target,"unfollowed_manually",409)
         with sync_playwright() as pw:
             browser,page,base=isolated_browser(pw,numeric)
             try:
-                page.goto(base+f"?date={day}")
-                page.get_by_role("button",name="收件箱",exact=True).click()
+                page.goto(base+f"?date={day}&view=work")
                 expect(page.get_by_role("heading",name="关系待办")).to_be_visible()
-                expect(page.get_by_text("到期取关复核｜@fixture_aged",exact=False)).to_be_visible()
-                page.get_by_role("button",name="打开待办",exact=True).click()
+                expect(page.get_by_text("到期取关复核｜@fixture_aged",exact=False).first).to_be_visible()
+                page.get_by_role("button",name="派单回执",exact=True).click()
                 expect(page.get_by_role("heading",name="关系派单回执")).to_be_visible()
                 expect(page.get_by_text("关注候选 · 已派给采集",exact=False)).to_be_visible()
+                expect(page.get_by_text("零点到期复核 · 已派给采集",exact=False)).to_be_visible()
                 page.screenshot(path=folder/"inbox.png")
                 page.goto(base+f"?date={ARCHIVE}&view=timeline")
                 expect(page.get_by_text("复核 @kimi_moonshot · 本轮不新增关注",exact=True)).to_be_visible(timeout=12000)
@@ -144,7 +182,7 @@ def run():
         inbox=call("GET",f"/api/days/{day}")["relationship_inbox"]
         assert {r["id"] for r in inbox}==set(new_ids)
     with sqlite3.connect(db) as con:
-        assert con.execute("SELECT count(*) FROM role_work WHERE request_key LIKE 'relationship:%'").fetchone()==(2,)
+        assert con.execute("SELECT count(*) FROM role_work WHERE day=? AND request_key LIKE 'relationship:%'",(day,)).fetchone()==(2,)
         assert con.execute("SELECT count(*) FROM relationship_observations WHERE outcome='unfollowed_manually'").fetchone()==(0,)
     empty=folder/"empty.sqlite3"
     empty_due=(datetime.now(CN)+timedelta(seconds=4)).replace(microsecond=0)
@@ -161,6 +199,9 @@ def run():
     midnight=folder/"no-snapshot.sqlite3"
     read_live_backup(midnight)
     with sqlite3.connect(midnight) as con:
+        con.execute("DELETE FROM relationship_observations WHERE task<>11")
+        con.execute("DELETE FROM relationship_cases WHERE task<>11")
+        con.execute("DELETE FROM relationship_rounds WHERE day=?",(day,))
         con.execute("INSERT OR IGNORE INTO snapshots VALUES (?,?,1)",(older,"{}"))
         con.execute("DELETE FROM snapshots WHERE day=?",(day,))
     with server(midnight,numeric):
@@ -169,6 +210,12 @@ def run():
         call("POST",f"/api/days/{older}/role-work",{"action":"receive","actor":"统筹","id":prior})
     midnight_due=(datetime.now(CN)+timedelta(seconds=4)).replace(microsecond=0)
     with sqlite3.connect(midnight) as con:
+        account,target=con.execute("SELECT account,target FROM relationship_cases WHERE task=?",(prior,)).fetchone()
+        con.execute(
+            "INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence) VALUES (?,?,?,?,?,?,?,?)",
+            (prior,account,target,f"fixture:followed:{prior}","采集","followed_manually",
+             datetime.now(timezone.utc).isoformat(),"历史人工动作回执的隔离种子"),
+        )
         con.execute("UPDATE relationship_observations SET at=? WHERE task=?",
                     ((midnight_due-timedelta(hours=25)).isoformat(),prior))
     with server(midnight,numeric,["--relationship-from",day,"--relationship-test-at",midnight_due.isoformat()]):

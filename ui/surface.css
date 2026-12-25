@@ -869,6 +869,21 @@ img.asset-image{display:block;max-width:340px;width:100%;border-radius:.5rem;bor
 
 /* ---------- ???? ? ???? ----------
    ????/????????????????????????? */
+.draft-plan,.draft-plan-new {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px;
+  min-width:0;
+  max-width:100%;
+}
+.draft-plan>label,.draft-plan>span {
+  flex:1 1 14em;
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+.draft-plan select {width:100%;max-width:100%}
+.draft-plan-new .draft-plan {flex:1 1 18em}
 .draft-slots {
   margin: 0.75rem 0 1rem;
   padding: 0.65rem 0.8rem;

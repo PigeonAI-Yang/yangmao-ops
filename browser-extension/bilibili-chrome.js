@@ -153,6 +153,20 @@
       const raw=await read(tab,doc,selfSpace?.status==="matched"?{...args,self_space_uid:want.account}:args,BiliChromeView);
       return raw.identity_source==="creator_self_space_redirect"?{...raw,self_space:selfSpace}:raw;
     };
+    const waitForRender=async(tab,doc,args)=>{
+      // Only the pinned document may settle. Each read checks the lease, route and access stops.
+      const until=Math.min(Date.now()+10000,Date.parse(packet.deadline)||Infinity);
+      for(;;){
+        const raw=await readCreator(tab,doc,args);
+        const pending=raw.status==="page_unconfirmed"||
+          (raw.status==="work_unconfirmed"&&!(raw.matching_works>1)&&!(raw.work_diagnostic?.target_data_links>1))||
+          (raw.status==="metric_unconfirmed"&&raw.analysis_entry?.status!=="identified")||
+          raw.status==="analysis_work_unconfirmed"||
+          (raw.status==="analysis_metrics_unconfirmed"&&!raw.ambiguous_labels?.length);
+        if(!pending||Date.now()+500>=until)return raw;
+        await new Promise(resolve=>setTimeout(resolve,500));
+      }
+    };
     const observed=(raw,url)=>({...raw,backend_url:url,observed_at:new Date().toISOString(),engine:"chrome"});
     let ownedTab=null;
     async function publicPage(tab){
@@ -184,54 +198,30 @@
       const first=await opened(tab,LIST);
       if(first.error)return stopEarly(first.error);
       const doc=first.document_id;
-      const args={url:LIST,fixture:false,background:true,uid:want.account,bvid:want.work_id,titles:want.titles,surface:"work_list"};
-      list=await readCreator(tab,doc,args);
+      const args={url:LIST,fixture:false,background:true,uid:want.account,bvid:want.work_id,titles:want.titles,
+        episode:want.episode,planned_at:packet.planned_at,surface:"work_list"};
+      const legacy=packet.manual_supplement===true&&
+        ["bili-self-space-v1","bili-creator-row-v1","bili-ready-row-v1"].includes(packet.identity_protocol);
+      list=legacy?await readCreator(tab,doc,args):await waitForRender(tab,doc,args);
       if(STOP.has(list.status))return stopEarly(observed(list,LIST));
       if(list.status==="account_mismatch")return stopEarly(observed(list,LIST));
-      if(["bili-self-space-v1","bili-creator-row-v1","bili-ready-row-v1"].includes(packet.identity_protocol)||list.status==="account_unconfirmed"){
+      if(legacy){
         if(typeof adapter.openSelfSpace!=="function")return stopEarly(observed(list,LIST));
-        let point=null,hoverAttempted=false;
-        // A completed top-level navigation can precede the SPA header mount.
-        // Only re-read the already owned, document-pinned page; never re-open it.
+        let point=null;
         for(let n=0;n<=20;n++){
-          if(STOP.has(list.status)||list.status==="account_mismatch"||
-            (list.diagnostic?.creator_avatar_controls??0)>1)break;
-          // The bound popover may mount after the first document read.
-          // Scheduled and manual reads share the same single identity probe.
-          if(!packet.identity_protocol&&!hoverAttempted&&list.status==="account_unconfirmed"&&list.may_hover_avatar){
-            hoverAttempted=true;
-            const menu=await readCreator(tab,doc,{...args,action:"avatar_hover_once"});
-            if(menu.status!=="account_unconfirmed")return stopEarly(observed(menu,LIST));
-            if(menu.menu_action==="dispatched"){
-              for(let i=0;i<6&&list.status==="account_unconfirmed";i++){
-                await new Promise(resolve=>setTimeout(resolve,250));
-                list=await readCreator(tab,doc,args);
-              }
-              if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
-              if(list.uid===want.account&&IDENTITY.has(list.identity_source))break;
-              if(list.status!=="account_unconfirmed"||(list.diagnostic?.creator_avatar_controls??0)>1)break;
-            }
-          }
+          if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
+          if((list.diagnostic?.creator_avatar_controls??0)>1)break;
           point=await read(tab,doc,args,boundSelfAvatarPoint);
           if(point?.status)return stopEarly(observed(point,LIST));
-          if(point?.href===SPACE||n===20||
-             (!packet.identity_protocol&&list.uid===want.account&&IDENTITY.has(list.identity_source)))break;
+          if(point?.href===SPACE||n===20)break;
           await new Promise(resolve=>setTimeout(resolve,500));
           list=await readCreator(tab,doc,args);
         }
-        if(STOP.has(list.status)||list.status==="account_mismatch")return stopEarly(observed(list,LIST));
-        if(packet.identity_protocol||list.uid!==want.account||!IDENTITY.has(list.identity_source)){
-          selfSpace=point?.href===SPACE?await adapter.openSelfSpace(tab,doc,want.account,point):
-            {status:"control_unconfirmed",creator_url:LIST};
-          if(selfSpace.stop)return stopEarly({...list,...selfSpace.stop});
-          if(selfSpace.status!=="matched")return stopEarly({...list,status:selfSpace.status==="mismatch"?"account_mismatch":"account_unconfirmed"});
-          list=await readCreator(tab,doc,args);
-        }
-        for(let n=0;n<20&&["work_unconfirmed","metric_unconfirmed"].includes(list.status);n++){
-          // Wait for the current document's list to render; never navigate again.
-          await new Promise(resolve=>setTimeout(resolve,500));
-          list=await readCreator(tab,doc,args);
-        }
+        selfSpace=point?.href===SPACE?await adapter.openSelfSpace(tab,doc,want.account,point):
+          {status:"control_unconfirmed",creator_url:LIST};
+        if(selfSpace.stop)return stopEarly({...list,...selfSpace.stop});
+        if(selfSpace.status!=="matched")return stopEarly({...list,status:selfSpace.status==="mismatch"?"account_mismatch":"account_unconfirmed"});
+        list=await waitForRender(tab,doc,args);
       }
       if(STOP.has(list.status))return stopEarly(observed(list,LIST));
       if(list.identity_source==="creator_navigation_space_link")
@@ -255,12 +245,6 @@
       }
       const entry=list.analysis_entry;
       const link=entry?.status==="identified"?analysisUrl(entry.url,want.work_id):null;
-      if(["work_unconfirmed","metric_unconfirmed"].includes(list.status)&&!link&&!["bili-self-space-v1","bili-creator-row-v1","bili-ready-row-v1"].includes(packet.identity_protocol)){
-        const archives=await readCreator(tab,doc,{...args,action:"archives_once"});
-        if(STOP.has(archives.status))return stopEarly({...list,status:archives.status,http_status:archives.http_status,
-          archive_status:archives.status});
-        list.archive_lookup=archives;
-      }
       if(!link)return result(list,entry?.status==="identified"?
         {status:"analysis_entry_unconfirmed"}:(entry||absent(list.status)));
       surface="analysis";
@@ -268,7 +252,8 @@
       if(guardBeforeAnalysis)return result(list,guardBeforeAnalysis);
       const analysis=await opened(tab,link);
       if(analysis.error)return result(list,analysis.error);
-      const raw=await readCreator(tab,analysis.document_id,{...args,url:link,surface:"analysis"});
+      const raw=await waitForRender(tab,analysis.document_id,{...args,url:link,surface:"analysis",
+        verified_list_title:list.discovered_title||want.verified_list_title||list.title});
       return result(list,observed(validNumbers(raw,want,"analysis"),link));
     }catch {
       const failure={status:"observer_error",phase:surface};

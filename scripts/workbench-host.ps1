@@ -151,7 +151,7 @@ switch ($Action) {
         $principal = New-ScheduledTaskPrincipal -UserId $cfg.user -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
             -RestartCount 4 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable `
-            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DisallowHardTerminate
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DisallowHardTerminate -Priority 4
         Register-ScheduledTask -TaskName $taskName -Action $job -Trigger $onLogon -Principal $principal -Settings $settings
     }
     'Status' {

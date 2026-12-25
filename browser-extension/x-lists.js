@@ -434,6 +434,11 @@ function normalizeBatch(items){
 // 滚动中出现第 1 条 ≤windowStart 的有效旧帖即停。干净 original 子序列里
 // 进入旧区后连贯不跳回,无需凑多条/跨批;凑数正是旧版滚到 300+ 批的元凶。
 const OLD_REGION_CONFIRMATIONS=1;
+// A row that never hydrates (often an ad) vetoes stopping because its time is
+// unknown. Such rows can stay on screen for hundreds of batches, so the veto
+// ends once this many distinct older originals passed with none in the window.
+// Recorded shifts never had more than 2 before an in-window post reappeared.
+const OLD_RUN_SETTLED=8;
 class ListBoundary{
   constructor(cutoff,windowStart=cutoff,windowEnd=Infinity){
     this.cutoff=cutoff;           // 旧区上限 ms epoch(服务端 tail() 的 cut)
@@ -446,6 +451,7 @@ class ListBoundary{
     this.seen=new Set();
     this.seenInWindow=false;
     this.tail=[];
+    this.oldRun=0;
     this.hasGap=false;
     this.gapReason=null;
     this.contextBridges=0;
@@ -482,7 +488,9 @@ class ListBoundary{
     const timed=new Map();
     for(const row of rows){
       if((row.timeline_kind==="original"||row.timeline_kind==="context")&&postTime(row.posted_at_raw)!==null){
-        timed.set(row.status_id,row.timeline_kind);
+        // 同一 ID 同屏既有转帖上下文又有原帖时，不能按后一个副本判停。
+        // 归档保留首次出现的记录；相互矛盾的副本只参与视口重叠判断。
+        if(timed.get(row.status_id)!=="context")timed.set(row.status_id,row.timeline_kind);
       }
     }
     const normal=new Set([...timed].filter(([,kind])=>kind==="original").map(([key])=>key));
@@ -500,14 +508,17 @@ class ListBoundary{
       if(stamp>this.windowStart){
         if(stamp<=this.windowEnd)this.seenInWindow=true;
         this.tail=[];
+        this.oldRun=0;
         continue;
       }
+      this.oldRun+=1;
       if(this.tail.length&&stamp>this.tail[this.tail.length-1][2])this.tail=[];
       this.tail.push([batch,key,stamp]);
     }
     // 本批有实质正文行水合耗尽(时间与位置未知):不能据此确认边界,清空旧区尾部。
-    if(unresolvedSubstantive)this.tail=[];
-    if(this.hasGap||this.pendingContext!==null||unresolvedSubstantive)return null;
+    const vetoed=unresolvedSubstantive&&this.oldRun<OLD_RUN_SETTLED;
+    if(vetoed)this.tail=[];
+    if(this.hasGap||this.pendingContext!==null||vetoed)return null;
     const confirmed=this.tail.length>=OLD_REGION_CONFIRMATIONS;
     if(!confirmed)return null;
     return this.seenInWindow?"boundary_reached":"empty_window";

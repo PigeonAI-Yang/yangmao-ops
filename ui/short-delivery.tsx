@@ -6,9 +6,18 @@ const steps=["派短帖交付单","领取交付单","交付并绑定当前稿版
 type Ledger={tasks:Task[]};
 
 export function shortDeliveryProgress(tasks:Task[],fact:string,revision:number,owner=""){
-  const deliveries=tasks.filter(t=>t.kind==="short"&&(t.fact===fact||t.packages.some(p=>p.fact===fact&&p.channel==="x")));
-  const publishes=tasks.filter(t=>t.kind==="publish"&&t.fact===fact);
+  // Proof, sign-off, registration and delivery can all be "short" tasks.
+  // Match the signed revision and the actual delivery step of its chain.
+  const formal=tasks.filter(t=>t.writing_handoff?.fact===fact&&t.writing_handoff.channel==="x");
+  const currentStep=(t:Task,action:string)=>{
+    const h=t.writing_handoff;
+    return h&&(h.final_revision??h.revision)===revision&&h.steps.some(s=>s.task_id===t.id&&s.action===action);
+  };
+  const deliveries=formal.length?formal.filter(t=>currentStep(t,"deliver_version"))
+    :tasks.filter(t=>t.kind==="short"&&(t.fact===fact||t.packages.some(p=>p.fact===fact&&p.channel==="x")));
   const delivery=deliveries.length===1?deliveries[0]:undefined;
+  const publishes=formal.length?formal.filter(t=>currentStep(t,"publisher_claim")&&t.writing_handoff?.chain_id===delivery?.writing_handoff?.chain_id)
+    :tasks.filter(t=>t.kind==="publish"&&t.fact===fact);
   const publish=publishes.length===1?publishes[0]:undefined;
   const pkg=delivery?.packages[0];
   const ownerRole=delivery?.recipient||publish?.assignee||owner.trim();
@@ -17,6 +26,8 @@ export function shortDeliveryProgress(tasks:Task[],fact:string,revision:number,o
   const current=Boolean(pkg?.current&&sameDraft&&pkg.revision===revision);
   const signed=current&&delivery?.state==="received"&&pkg?.received_by===ownerRole&&Boolean(pkg.received_at);
   const blocker=deliveries.length>1||publishes.length>1?"这份稿关联了多张原单，请先在岗位任务核对。"
+    :formal.length&&!delivery?"本版尚无正式交付单，请在写作交接中核对签发版本和登记进度。"
+    :formal.length&&signed&&!publish?"本版已签收，请在原交接单核对发布单。"
     :publish&&delivery&&publish.assignee!==delivery.recipient?"发布单负责人和交付签收人不同，请核对原岗位单。"
     :pkg&&!sameDraft?"原交付单已绑定其他稿件，请核对原单。"
     :delivery?.state==="delivered"&&!pkg?"原交付尚未绑定稿版，请在原单确认。"
@@ -32,7 +43,7 @@ export function shortDeliveryProgress(tasks:Task[],fact:string,revision:number,o
   return {delivery,publish,pkg,ownerRole,writer,blocker,next,binding,actor,step:steps[next]};
 }
 
-export function ShortDelivery({day,fact,revision,onReady}:{day:string;fact:string;revision:number;
+export function ShortDelivery({day,fact,revision,onReady,mediaGap=0}:{day:string;fact:string;revision:number;mediaGap?:number;
   onReady:(actor:string)=>void}){
   const url=`/api/days/${day}/role-work`;
   const workUrl=`/?date=${day}&view=work`;
@@ -49,7 +60,7 @@ export function ShortDelivery({day,fact,revision,onReady}:{day:string;fact:strin
   },[url,refresh]);
 
   const {delivery,publish,pkg,ownerRole,writer,blocker,next,binding}=shortDeliveryProgress(ledger?.tasks||[],fact,revision,owner);
-  const ready=ledger&&!blocker&&next===6?ownerRole:"";
+  const ready=ledger&&!blocker&&!mediaGap&&next===6?ownerRole:"";
   useEffect(()=>onReady(ready),[onReady,ready]);
 
   async function run(){
@@ -80,8 +91,10 @@ export function ShortDelivery({day,fact,revision,onReady}:{day:string;fact:strin
       </li>)}</ol>
       {!delivery&&!publish&&<label>排期负责人 <input value={owner} maxLength={100} onChange={e=>setOwner(e.target.value)}/></label>}
       {blocker?<p role="alert">{blocker}</p>:next<6
-        ?<button type="button" disabled={busy||!ownerRole} onClick={()=>void run()}>{steps[next]}</button>
-        :<p role="status">交付已签收，发布单 #{publish?.id} 已领取。可以登记本版交接并放行排期。</p>}
+        ?delivery?.writing_handoff
+          ?<a href={`${workUrl}&task=${next===5?publish?.id:delivery.id}`}>到岗位原单办理：{steps[next]}</a>
+          :<button type="button" disabled={busy||!ownerRole} onClick={()=>void run()}>{steps[next]}</button>
+        :<p role="status">交付已签收，发布单 #{publish?.id} 已领取。{mediaGap?"配图未齐，暂不能排期。":"可以登记本版交接并放行排期。"}</p>}
       {delivery&&<a href={`${workUrl}&task=${delivery.id}`}>交付原单 #{delivery.id} ↗</a>}{" "}
       {publish&&<a href={`${workUrl}&task=${publish.id}`}>发布原单 #{publish.id} ↗</a>}
     </>}

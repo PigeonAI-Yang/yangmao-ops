@@ -45,6 +45,7 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS writing_handoffs_day ON writing_handoffs(day,state);
         CREATE INDEX IF NOT EXISTS writing_handoff_events_handoff ON writing_handoff_events(handoff_id,seq);
         CREATE INDEX IF NOT EXISTS writing_handoff_chains_day ON writing_handoff_chains(day,state);
+        CREATE INDEX IF NOT EXISTS writing_steps_task ON writing_handoff_chain_steps(task_id,step);
         UPDATE role_work SET recipient='CEO'
           WHERE id IN (SELECT task_id FROM writing_handoff_chain_steps
                        WHERE action='ceo_register' AND recipient='CEO')
@@ -496,10 +497,12 @@ fn notifications(c: &Connection, handoff_id: &str) -> Result<Vec<Value>> {
 }
 
 fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
+    let handoff_id = chain_id.strip_prefix("writing:").unwrap_or(chain_id);
     let row = c.query_row(
-        "SELECT chain_id,source_task,day,fact,channel,revision,state,created_at,updated_at
+        "SELECT chain_id,source_task,day,fact,channel,revision,state,created_at,updated_at,
+            (SELECT final_revision FROM writing_handoffs WHERE handoff_id=?2)
          FROM writing_handoff_chains WHERE chain_id=?1",
-        [chain_id],
+        [chain_id, handoff_id],
         |r| {
             Ok(json!({
                 "chain_id": r.get::<_, String>(0)?,
@@ -511,6 +514,7 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
                 "state": r.get::<_, String>(6)?,
                 "created_at": r.get::<_, String>(7)?,
                 "updated_at": r.get::<_, String>(8)?,
+                "final_revision": r.get::<_, Option<i64>>(9)?,
             }))
         },
     )?;
@@ -532,7 +536,6 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let handoff_id: String = chain_id.trim_start_matches("writing:").to_owned();
     // 前四步时间取本原单的业务事件；后六步状态与事件时间回读正式 role_work 任务。
     for step in &mut steps {
         let action = step["action"].as_str().unwrap_or_default().to_owned();
@@ -585,19 +588,21 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
 }
 
 pub(crate) fn attach(c: &Connection, tasks: &mut [Value]) -> Result<()> {
+    let mut chains = std::collections::HashMap::<String, Value>::new();
+    let mut find = c.prepare("SELECT chain_id FROM writing_handoff_chain_steps WHERE task_id=?1 LIMIT 1")?;
     for task in tasks.iter_mut() {
         let Some(task_id) = task["id"].as_i64() else {
             continue;
         };
-        let chain_id: Option<String> = c
-            .query_row(
-                "SELECT chain_id FROM writing_handoff_chain_steps WHERE task_id=?1 LIMIT 1",
-                [task_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let chain_id: Option<String> = find.query_row([task_id], |r| r.get(0)).optional()?;
         if let Some(chain_id) = chain_id {
-            task["writing_handoff"] = chain_view(c, &chain_id)?;
+            task["writing_handoff"] = match chains.entry(chain_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let view = chain_view(c, e.key())?;
+                    e.insert(view).clone()
+                }
+            };
         }
     }
     Ok(())
@@ -1357,6 +1362,15 @@ pub(crate) fn advance_for_role_work(
     task_id: i64,
     req: &Value,
 ) -> ApiResult<Value> {
+    // A claim and its session, or a receipt and the resulting publish task,
+    // must either both survive an interruption or both roll back.
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let result = advance_in_tx(&tx, day, task_id, req)?;
+    tx.commit().map_err(sql)?;
+    Ok(result)
+}
+
+fn advance_in_tx(c: &Connection, day: &str, task_id: i64, req: &Value) -> ApiResult<Value> {
     let action = req.get("action").and_then(Value::as_str).unwrap_or_default();
     let actor = req.get("actor").and_then(Value::as_str).unwrap_or_default().trim();
     let session = req.get("session").and_then(Value::as_str).unwrap_or_default().trim();
@@ -1428,7 +1442,7 @@ pub(crate) fn advance_for_role_work(
             .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "签收必须指定交付包序号"))?;
         payload["package"] = json!(package_req);
     }
-    let result = crate::work_handoffs::apply_local_in_tx(
+    crate::work_handoffs::apply_local_in_tx(
         c,
         std::path::Path::new("."),
         std::path::Path::new("."),
@@ -1442,7 +1456,8 @@ pub(crate) fn advance_for_role_work(
         ensure_publish_task_for_delivery(c, day, task_id, &handoff_id)
             .map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     }
-    Ok(json!({"advanced": true, "stage": stage, "role_work": result["tasks"].as_array().and_then(|a| a.iter().find(|t| t["id"] == task_id)).cloned().unwrap_or(Value::Null)}))
+    let task = crate::work_handoffs::one_task(c, day, task_id, crate::publish_work::Observation::live())?;
+    Ok(json!({"advanced": true, "stage": stage, "role_work": task}))
 }
 
 fn canonical_action(action: &str) -> &str {
@@ -1827,6 +1842,22 @@ mod tests {
         assert!(!auto_event, "回退时不得残留自动 ceo_register 事件");
         let delivery_exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM role_work WHERE request_key=?1)", [format!("writing:{id}:delivery")], |r| r.get(0)).unwrap();
         assert!(!delivery_exists, "回退时不得残留自动交付单");
+    }
+
+    #[test]
+    fn failed_claim_does_not_reserve_the_task_for_a_dead_session() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题", "试点正文");
+        let first = submit(&mut c, "atomic-claim", 1, "试点标题", "试点正文");
+        let task = task_id(&c, first["handoff"]["handoff_id"].as_str().unwrap(), "submit_for_review");
+        c.execute_batch("CREATE TEMP TRIGGER interrupt_claim BEFORE UPDATE OF state ON role_work
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").unwrap();
+        let claim = |session: &str| json!({"actor":"校对","action":"claim","session":session});
+        assert!(advance_for_role_work(&mut c, "2026-12-15", task, &claim("first")).is_err());
+        c.execute_batch("DROP TRIGGER interrupt_claim;").unwrap();
+        let retry = advance_for_role_work(&mut c, "2026-12-15", task, &claim("second")).unwrap();
+        assert_eq!(retry["role_work"]["state"], "claimed");
+        assert_eq!(retry["role_work"]["id"], task);
     }
 
     #[test]

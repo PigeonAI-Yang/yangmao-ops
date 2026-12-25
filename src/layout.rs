@@ -103,6 +103,7 @@ impl Layout {
         db: &Connection,
         day: &str,
         fact: &str,
+        channel: &str,
         replacement: Option<&Value>,
         old: Self,
         body: &str,
@@ -112,6 +113,7 @@ impl Layout {
                 let mut next=serde_json::from_value::<Self>(v.clone())
                     .map_err(|_| invalid(StatusCode::BAD_REQUEST, "封面、配图或帖文关系格式无效"))?;
                 if v.get("post_relation").is_none(){next.post_relation=old.post_relation;}
+                if channel=="x" && v.get("min_images").is_none(){next.min_images=old.min_images;}
                 next
             },
             None => old,

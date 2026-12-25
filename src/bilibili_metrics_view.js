@@ -1,17 +1,24 @@
 (function (expected) {
-  const visible = node => node instanceof HTMLElement &&
+  const visible = node => !!node?.ownerDocument?.defaultView && node.nodeType===1 &&
     node.getClientRects().length && !node.closest('[hidden],[aria-hidden="true"]') &&
-    getComputedStyle(node).visibility === "visible";
+    node.ownerDocument.defaultView.getComputedStyle(node).visibility === "visible";
   const found = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
   const result = (status, fields={}) => JSON.stringify({status,...fields});
   if(location.href!==expected.url || !expected.background && document.visibilityState!=="visible" ||
     document.readyState==="loading") return result("page_unconfirmed");
   const text=node=>(node.innerText||"").replace(/\s+/g," ").trim();
-  const messages=found(document,'[role="alert"],[role="dialog"] h1,[role="dialog"] h2,main h1,main h2').map(text);
-  if(messages.some(s=>/^(?:安全验证|访问验证|请完成验证|验证码|访问受限)[。！!]?$/.test(s)))
-    return result("verification_required");
-  if(found(document,'[role="dialog"] input[type="password"],[role="dialog"] [class*="qrcode" i]').length ||
-    messages.some(s=>/^(?:扫码登录|请先登录|登录后查看)[。！!]?$/.test(s))) return result("login_required");
+  const pageStop=doc=>{
+    const messages=found(doc,'[role="alert"],[role="dialog"],[role="dialog"] h1,[role="dialog"] h2,main h1,main h2')
+      .map(n=>text(n).split(/[，,。！!：:\s]/,1)[0]);
+    if(messages.some(s=>/^(?:安全验证|访问验证|请完成验证|验证码|访问受限)[。！!]?$/.test(s)))return "verification_required";
+    if(messages.some(s=>/^(?:请求过于频繁|访问过于频繁)[。！!]?$/.test(s)))return "rate_limit";
+    if(messages.some(s=>/^(?:无权访问(?:该页面|此页面)?|访问被拒绝)$/.test(s)))return "forbidden";
+    if(found(doc,'[role="dialog"] input[type="password"],[role="dialog"] [class*="qrcode" i]').length ||
+      messages.some(s=>/^(?:扫码登录|请先登录|登录后查看)[。！!]?$/.test(s)))return "login_required";
+    return null;
+  };
+  const stop=pageStop(document);
+  if(stop)return result(stop);
   const navigation=found(document,expected.fixture?"header":'header,[role="banner"],.bcc-header,.header')
     .filter(n=>!n.parentElement?.closest("header,[role='banner'],.bcc-header,.header"));
   const accountValue=value=>{
@@ -196,78 +203,125 @@
   };
   const canonicalLink=a=>{
     const url=new URL(a.href);
-    return url.origin==="https://www.bilibili.com" &&
+    return url.origin==="https://www.bilibili.com" && !url.username && !url.password &&
       url.pathname.replace(/\/$/,"").match(/^\/video\/(BV[a-zA-Z0-9]{10})$/)?.[1];
   };
+  const dataBase=location.origin+"/platform/upload-manager/article/data/";
   if(expected.surface==="analysis"){
+    const fail=(status="analysis_work_unconfirmed",extra={})=>result(status,{...identity,bvid:expected.bvid,...extra});
+    const frames=found(document,"iframe").filter(node=>{
+      const src=new URL(node.src||"about:blank");
+      return src.origin===location.origin && src.pathname==="/york/data-center-web/dataCenter/archive/play";
+    });
+    if(frames.length){
+      if(frames.length!==1||location.href!==dataBase+expected.bvid)return fail();
+      const declared=new URL(frames[0].src).searchParams.getAll("bvid");
+      if(declared.length&&(declared.length!==1||declared[0]!==expected.bvid))return fail();
+      const doc=frames[0].contentDocument;
+      if(!doc?.body||doc.readyState==="loading")return fail();
+      const stop=pageStop(doc);
+      if(stop)return result(stop);
+      const url=new URL(doc.URL), ids=url.searchParams.getAll("bvid");
+      if(url.origin!==location.origin||url.pathname!=="/york/data-center-web/dataCenter/archive/play"||
+          ids.length!==1||ids[0]!==expected.bvid)return fail();
+      const titles=expected.verified_list_title?[expected.verified_list_title]:expected.titles||[];
+      const nodes=found(doc,"h1,h2,h3,h4,a,div,p,span,dt,dd,strong,b,em,[title]");
+      const matches=nodes.filter(node=>titles.includes(text(node)));
+      if(matches.filter(node=>!matches.some(n=>n!==node&&node.contains(n))).length!==1)return fail();
+      // Artwork and the summary strip also contain bare numbers. Only the labelled total counts.
+      const totals=new Set();
+      for(const node of nodes){
+        const raw=text(node);
+        let number=raw.match(/^总播放\s*[:：]\s*(.+)$/)?.[1];
+        if(/^总播放\s*[:：]$/.test(raw)&&visible(node.nextElementSibling))number=text(node.nextElementSibling);
+        const reading=number&&exact("播放量",number);
+        if(reading&&/^\d+$/.test(reading.value)&&[null,"次"].includes(reading.unit))totals.add(number);
+      }
+      if(totals.size!==1)return fail("analysis_metrics_unconfirmed",
+        totals.size?{ambiguous_labels:["播放量"]}:{unconfirmed_labels:["播放量"]});
+      return result("observed",{...identity,bvid:expected.bvid,source:"bilibili_creator_analysis",
+        title:text(matches[0]),display_label:"总播放",metrics:[exact("播放量",[...totals][0])]});
+    }
     const workRoots=found(document,'main,[role="main"]').filter(n=>!n.parentElement?.closest('main,[role="main"]'));
     const workRoot=workRoots.length===1?workRoots[0]:null;
-    if(!workRoot)return result("analysis_work_unconfirmed",{...identity,bvid:expected.bvid});
+    if(!workRoot)return fail();
     const explicitWorks=new Set([
       workRoot.getAttribute("data-bvid"),
       ...found(workRoot,'[data-bvid]').map(node=>node.getAttribute("data-bvid")),
       ...found(workRoot,'a[href]').map(canonicalLink)
     ].filter(Boolean));
     if(explicitWorks.size!==1||!explicitWorks.has(expected.bvid))
-      return result("analysis_work_unconfirmed",{...identity,bvid:expected.bvid,visible_work_ids:explicitWorks.size});
+      return fail("analysis_work_unconfirmed",{visible_work_ids:explicitWorks.size});
     const values=collect(workRoot);
     return result(values.metrics.length?"observed":"analysis_metrics_unconfirmed",
       {...identity,bvid:expected.bvid,source:"bilibili_creator_analysis",...values});
   }
-  let discovery={};
-  if(!expected.bvid){
-    const hits=new Map();
-    for(const a of found(document,"a[href]")){
-      const id=canonicalLink(a),row=a.closest('tr,[role="row"],[data-bvid],.article-item,.video-item');
-      const name=(a.getAttribute("title")||text(a)).trim();
-      if(!id||!row||!expected.titles.includes(name))continue;
-      if(row.getAttribute("data-bvid")&&row.getAttribute("data-bvid")!==id)continue;
-      const published=found(row,".status,.state,.article-status,[data-status],span").some(el=>/^(已发布|已通过|已开放浏览|开放浏览|已投稿通过)$/.test(text(el)));
-      if(!published)continue;
-      hits.set(id,name);
-    }
-    if(hits.size!==1)return result("work_unconfirmed",{...identity,matching_works:hits.size});
-    const [[id,title]]=hits; expected={...expected,bvid:id};
-    discovery={discovered_url:"https://www.bilibili.com/video/"+id,discovered_title:title,published_row:true};
+  const links=found(document,"a[href]");
+  const label=a=>(a.getAttribute("title")||text(a)).trim();
+  const search=!expected.bvid;
+  if(search){
+    const hits=links.filter(a=>canonicalLink(a)&&expected.titles.includes(label(a)));
+    if(hits.length!==1)return result("work_unconfirmed",{...identity,matching_works:hits.length});
+    expected={...expected,bvid:canonicalLink(hits[0])};
   }
-  const anchors=found(document,'a[href]').filter(a=>canonicalLink(a)===expected.bvid);
-  const dataPath="/platform/upload-manager/article/data/"+expected.bvid;
-  const dataHref=location.origin+dataPath;
-  const dataLinks=confirmedSelf?found(document,"a[href]").filter(a=>a.href===dataHref):[];
-  const candidates=new Map();
-  if(confirmedSelf&&dataLinks.length===1&&anchors.length){
-    // Cover and title may sit in different inner wrappers. Begin at the
-    // unique Data control and find their common row, excluding other BVs.
-    for(let row=dataLinks[0].parentElement,hops=0;row&&hops<12;row=row.parentElement,hops++){
-      if(!anchors.every(a=>row.contains(a)))continue;
-      const all=found(row,"a[href]");
-      if(all.some(a=>{
-        const id=canonicalLink(a);
-        return id&&id!==expected.bvid||a.href.startsWith(location.origin+"/platform/upload-manager/article/data/")&&a.href!==dataHref;
-      }))break;
-      if(!row.getAttribute("data-bvid")||row.getAttribute("data-bvid")===expected.bvid)
-        candidates.set(row,anchors.find(a=>text(a))||anchors[0]);
+  const anchors=links.filter(a=>canonicalLink(a)===expected.bvid);
+  const dataHref=dataBase+expected.bvid;
+  const dataLinks=links.filter(a=>a.href===dataHref);
+  const rows=new Set();
+  if(dataLinks.length===1&&anchors.length){
+    // Cover, title and data control can have three different wrappers within one submission.
+    for(let n=dataLinks[0].parentElement;n&&n!==document.body;n=n.parentElement){
+      if(!anchors.every(a=>n.contains(a)))continue;
+      rows.add(n);
       break;
     }
-  }else if(!confirmedSelf){
+  }else if(!dataLinks.length&&!confirmedSelf){
     for(const a of anchors){
       const row=a.closest('tr,[role="row"],[data-bvid],.article-item,.video-item');
-      if(row&&visible(row)&&(!row.getAttribute("data-bvid")||row.getAttribute("data-bvid")===expected.bvid))
-        candidates.set(row,a);
+      if(row)rows.add(row);
     }
   }
-  const workDiagnostic={target_links:anchors.length,target_data_links:dataLinks.length,matching_rows:candidates.size};
-  // 站长 12-14 裁定:BV 精确唯一匹配即身份证据;匹配不到或受限即停,
-  // 不做头像/UID/个人空间任何核对。target_bv_matches 如实上报锚点数——
-  // 零是「列表未见此稿」,二是「重复/撞号」,两者都不再深挖页面其他区域。
-  const bvProof={target_bv_matches:anchors.length};
-  if(candidates.size!==1) return result("work_unconfirmed",{...identity,bvid:expected.bvid,work_diagnostic:workDiagnostic,...bvProof});
-  const [row,link]=[...candidates][0];
-  const values=collect(row,confirmedSelf);
+  const workDiagnostic={target_links:anchors.length,target_data_links:dataLinks.length,matching_rows:rows.size};
+  const proof={...identity,bvid:expected.bvid,work_diagnostic:workDiagnostic,target_bv_matches:anchors.length};
+  const unconfirmed=()=>result("work_unconfirmed",proof);
+  if(rows.size!==1)return unconfirmed();
+  const [row]=rows;
+  if(!anchors.every(a=>row.contains(a))||
+     [row,...found(row,"[data-bvid]")].some(n=>n.dataset.bvid&&n.dataset.bvid!==expected.bvid)||
+     found(row,"a[href]").some(a=>{
+       const id=canonicalLink(a);
+       return id&&id!==expected.bvid||a.href.startsWith(dataBase)&&a.href!==dataHref;
+     }))return unconfirmed();
+  const link=anchors.find(a=>expected.titles?.includes(label(a)))||
+    anchors.find(a=>label(a)&&!/^\d+:\d+(?::\d+)?$/.test(label(a)))||anchors[0];
+  let discovery={};
+  if(search){
+    const name=label(link);
+    if(!expected.titles.includes(name))return unconfirmed();
+    const states=found(row,".status,.state,.article-status,[data-status],span").map(text);
+    const published=states.some(v=>/^(已发布|已通过|已开放浏览|开放浏览|已投稿通过)$/.test(v));
+    const rowText=text(row);
+    if(/已退回|审核中|未通过|定时发布|定时投稿|已下架|已锁定|已删除|仅自己可见/.test(rowText.replace(name,"")))return unconfirmed();
+    const date=rowText.match(/(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d\d:\d\d:\d\d)/);
+    if(date){
+      const day=[date[1],date[2].padStart(2,"0"),date[3].padStart(2,"0")].join("-");
+      const time=Date.parse(day+"T"+date[4]+"+08:00");
+      if(!Number.isFinite(time)||day<expected.episode||time>Date.parse(expected.planned_at))return unconfirmed();
+    }
+    if(!published){
+      if(!date||dataLinks.length!==1)return unconfirmed();
+      const tabs=found(document,'a,button,[role="tab"],li,span,div').map(n=>text(n).replace(/[\s()（）]/g,""));
+      if(!tabs.some(s=>/^已发布[1-9]\d*$/.test(s))||
+         !tabs.includes("进行中0")||!tabs.includes("未通过0")||
+         tabs.some(s=>/^(?:进行中|未通过)[1-9]\d*$/.test(s)))return unconfirmed();
+    }
+    discovery={discovered_url:"https://www.bilibili.com/video/"+expected.bvid,discovered_title:name,published_row:true};
+  }
+  const values=collect(row,true);
   const plays=values.metrics.find(m=>m.label==="播放量"&&/^\d+$/.test(m.value)&&[null,"次"].includes(m.unit));
   const entryName=/^(?:数据分析|稿件分析|稿件数据|数据详情|查看数据)$/;
   const entries=found(row,'a[href],button,[role="button"]').filter(a=>entryName.test(named(a))||
-    confirmedSelf&&a.href===dataHref&&named(a).replace(/[-]/g,"").trim()==="数据");
+    a.href===dataHref&&named(a).replace(/[\uE000-\uF8FF]/g,"").trim()==="数据");
   const analysisUrls=[...new Set(entries.filter(a=>a.matches('a[href]')).flatMap(a=>{
     const url=new URL(a.href);
     const ids=[...url.searchParams].filter(([key])=>key.toLowerCase()==="bvid").map(([,value])=>value);
@@ -277,8 +331,8 @@
       ids.length>0&&ids.every(id=>id===expected.bvid)?[url.href]:[];
   }))];
   return result(values.metrics.length?"observed":"metric_unconfirmed",
-    {...identity,bvid:expected.bvid,...(plays?{label:plays.label,value:plays.value}:{}),
-      ...discovery,work_diagnostic:workDiagnostic,...bvProof,title:discovery.discovered_title||text(link).slice(0,200),source:"bilibili_creator_visible_work_row",...values,
+    {...proof,...(plays?{label:plays.label,value:plays.value}:{}),
+      ...discovery,title:discovery.discovered_title||label(link).slice(0,200),source:"bilibili_creator_visible_work_row",...values,
       analysis_entry:entries.length===1&&analysisUrls.length===1?
         {status:"identified",url:analysisUrls[0]}:{status:entries.length?"analysis_entry_unconfirmed":"analysis_entry_not_visible",
           visible_controls:entries.length,safe_links:analysisUrls.length}});

@@ -389,7 +389,14 @@ pub(crate) async fn read_one(
     let obs = app.observation();
     let c = Connection::open_with_flags(&app.db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
     let tx = c.unchecked_transaction().map_err(sql)?;
-    let mut task = tasks_with_obs_for_test(&tx, &day, Some(id), obs)?
+    let task = one_task(&tx, &day, id, obs)?;
+    Ok(Json(json!({"date":day,"task":task,"scope":"local_handoff_only"})))
+}
+
+pub(crate) fn one_task(
+    c: &Connection, day: &str, id: i64, obs: crate::publish_work::Observation,
+) -> ApiResult<Value> {
+    let mut task = tasks_with_obs_for_test(c, day, Some(id), obs)?
         .pop()
         .ok_or_else(|| {
             if obs.replay {
@@ -402,10 +409,8 @@ pub(crate) async fn read_one(
                 invalid(StatusCode::NOT_FOUND, "该业务日没有这张任务单")
             }
         })?;
-    crate::publish_work::attach_publication(&tx, std::slice::from_mut(&mut task), obs, Some(&day))?;
-    Ok(Json(
-        json!({"date":day,"task":task,"scope":"local_handoff_only"}),
-    ))
+    crate::publish_work::attach_publication(c, std::slice::from_mut(&mut task), obs, Some(day))?;
+    Ok(task)
 }
 
 #[derive(Deserialize)]
@@ -468,14 +473,10 @@ pub(crate) fn apply_local(c: &mut Connection, reader: &std::path::Path, docs: &s
             return Err(conflict("写作交接请使用原单 advance-writing，避免重复办理"));
         }
     }
-    let result = apply_local_in_tx(&tx, reader, docs, day, action);
-    match result {
-        Ok(value) => {
-            tx.commit().map_err(sql)?;
-            Ok(value)
-        }
-        Err(error) => Err(error),
-    }
+    apply_local_in_tx(&tx, reader, docs, day, action)?;
+    let result = view(&tx, day)?;
+    tx.commit().map_err(sql)?;
+    Ok(result)
 }
 
 pub(crate) fn apply_local_in_tx(
@@ -484,7 +485,7 @@ pub(crate) fn apply_local_in_tx(
     docs: &std::path::Path,
     day: &str,
     action: Action,
-) -> ApiResult<Value> {
+) -> ApiResult<()> {
     let exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)",
@@ -617,7 +618,7 @@ pub(crate) fn apply_local_in_tx(
                 {
                     return Err(conflict("此派单编号已用于另一件事"));
                 }
-                return Ok(view(&tx, day)?);
+                return Ok(());
             }
             let id = insert_assignment(
                 &tx,
@@ -643,7 +644,7 @@ pub(crate) fn apply_local_in_tx(
             observation,
         } => {
             crate::relationship::record(&tx, reader, day, id, actor.trim(), &now, observation)?;
-            return Ok(view(&tx, day)?);
+            return Ok(());
         }
         other => {
             let (id, actor, event, before, after, result, artifact, binding, expected_package) =
@@ -734,7 +735,7 @@ pub(crate) fn apply_local_in_tx(
                             prior,
                         )?;
                     }
-                    return Ok(view(&tx, day)?);
+                    return Ok(());
                 }
                 if requires_draft(&row.5) && row.0 == "claimed" {
                     return Err(conflict("请把交付绑定到已保存的稿件版本"));
@@ -757,7 +758,7 @@ pub(crate) fn apply_local_in_tx(
                         )
                         .map_err(sql)?;
                     }
-                    return Ok(view(&tx, day)?);
+                    return Ok(());
                 }
                 if requires_draft(&row.5) && row.0 == "delivered" {
                     return Err(conflict("历史交付未绑定稿版，请负责人先在原任务补交版本"));
@@ -774,7 +775,7 @@ pub(crate) fn apply_local_in_tx(
                 if event == "deliver" && (row.3 != result || row.4 != artifact) {
                     return Err(conflict("交付已登记；需要改动时另开返修任务"));
                 }
-                return Ok(view(&tx, day)?);
+                return Ok(());
             }
             if row.0 != before {
                 return Err(conflict("请先完成上一环节"));
@@ -808,7 +809,7 @@ pub(crate) fn apply_local_in_tx(
         params![event_id, event, actor, now],
     )
     .map_err(sql)?;
-    Ok(view(&tx, day)?)
+    Ok(())
 }
 
 pub(crate) fn apply_local_value(

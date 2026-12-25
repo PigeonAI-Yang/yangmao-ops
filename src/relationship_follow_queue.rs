@@ -288,7 +288,7 @@ pub(crate) enum Command {
 pub(crate) async fn serve(State(app):State<Arc<App>>,headers:HeaderMap,Json(input):Json<Command>)->ApiResult<Json<Value>>{
     crate::extension_jobs::require_paired(&app,&headers)?;
     if !app.daily{return Err(invalid(StatusCode::FORBIDDEN,"关注派发仅在原日常工作台办理"));}
-    let result=tokio::task::spawn_blocking(move || {
+    let result=crate::pool::spawn_blocking(move || {
         let action=match &input {
             Command::Next{..}=>"next",Command::NextReadback=>"next_readback",
             Command::NextRecordedReadbackCleanup=>"next_recorded_readback_cleanup",

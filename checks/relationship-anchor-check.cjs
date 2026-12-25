@@ -433,20 +433,62 @@ function page(chrome, mainExtra = "") {
   ck("R zh confirm clicked", confirmClicked === true);
 }
 
-// ============ S. 菜单兜底：confirmation 相位见菜单→补点导航项 ============
+// 观察弹层时只读，菜单导航是单独的一次操作。
 {
   const inner = `<div>${IDLINE}${COUNTS}<div class="actions"><button>Following</button></div></div>`;
   const dom = makeDom(page("", profileMain(inner) + MENU));
-  let menuClicked = false;
+  let menuClicks = 0;
   [...dom.window.document.querySelectorAll('[role="menuitem"]')].forEach(el => {
     if ((el.textContent || "").includes("Unfollow"))
-      el.addEventListener("click", () => { menuClicked = true; });
+      el.addEventListener("click", () => { menuClicks++; });
   });
-  const r = runRead(dom, EXPECTED, null, {stage: "confirmation", expires: FUTURE});
-  ck("S menu→confirmation_unconfirmed", r.status === "confirmation_unconfirmed", r.status);
-  ck("S menu item clicked", menuClicked === true);
+  for (let n=0;n<2;n++) {
+    const read=runRead(dom, EXPECTED, null, {stage:"confirmation",expires:FUTURE});
+    ck("S menu observation never clicks",read.status==="menu_available"&&menuClicks===0,menuClicks);
+  }
+  const r = runRead(dom, EXPECTED, null, {stage: "menu", expires: FUTURE});
+  ck("S menu item clicked once", r.status==="menu_opened"&&menuClicks===1, menuClicks);
   ck("S probe menu_clicked", (r.account_controls || {}).menu_clicked === true);
   ck("S probe menu_items 1", (r.account_controls || {}).menu_items === 1, (r.account_controls || {}).menu_items);
+}
+
+for(const [name,menu,extra,expires] of [
+  ["anonymous",MENU.replace("Unfollow @"+TARGET,"Unfollow"),"",FUTURE],
+  ["expired",MENU,"",PAST],
+  ["badge",MENU,"<span>Follows you</span>",FUTURE],
+  ["protected",MENU,'<svg aria-label="Protected"></svg>',FUTURE],
+  ["uid",MENU,'<script type="application/json">{"screen_name":"targetuser","rest_id":"7890"}</script>',FUTURE],
+  ["other dialog",MENU+'<div role="dialog">Another action</div>',"",FUTURE]
+]){
+  const dom=makeDom(page("",head(extra+"<button>Following</button>")+menu));
+  let clicked=0;
+  dom.window.document.addEventListener("click",()=>clicked++);
+  for(const stage of ["confirmation","menu"])runRead(dom,EXPECTED,null,{stage,expires});
+  ck("S never opens menu: "+name,clicked===0,clicked);
+}
+
+for(const [name,sheet] of [
+  ["different target", SHEET_EN.replace("Unfollow @"+TARGET+"?", "Unfollow @other? @"+TARGET)],
+  ["hidden", SHEET_EN.replace('<button>Unfollow','<button aria-hidden="true">Unfollow')],
+  ["negative",SHEET_EN.replace("<button>Unfollow","<button>Don't unfollow")],
+  ["wrong aria",SHEET_EN.replace("<button>Unfollow",'<button aria-label="Unfollow @other">Unfollow')]
+]){
+  const dom=makeDom(page("",head("<button>Following</button>")+sheet));
+  let clicks=0;
+  dom.window.document.addEventListener("click",()=>clicks++);
+  runRead(dom,EXPECTED,null,{stage:"submit",expires:FUTURE});
+  ck("S reject confirmation: "+name,clicks===0,clicks);
+}
+
+for(const [name,html] of [
+  ["feed",'<article><button>Follow</button></article>'],
+  ["bare recommendation",'<section><button>Follow</button></section>']
+]){
+  const dom=makeDom(NAV+VIEWER+profileMain("<div>"+IDLINE+COUNTS+"</div>",html));
+  let clicks=0;
+  dom.window.document.addEventListener("click",()=>clicks++);
+  const r=runRead(dom,EXPECTED,{issued_at:PAST,evidence_valid_until:FUTURE});
+  ck("S reject unrelated follow: "+name,r.status==="uid_unconfirmed"&&clicks===0,r.status);
 }
 
 // ============ T. 菜单+弹层并存 → 弹层优先，不点菜单 ============

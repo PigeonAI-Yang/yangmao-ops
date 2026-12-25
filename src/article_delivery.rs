@@ -353,13 +353,35 @@ pub(crate) fn short_package_v2(db:&Connection,day:&str,task:i64,actor:&str)->Api
     ordered_short(db,day,pack,&layout)
 }
 
-pub(crate) fn short_package_with_relation(db:&Connection,day:&str,task:i64,actor:&str,
-    expected:&layout::post_relation::Relation)->ApiResult<Value>{
-    let (pack,layout)=short_source(db,day,task,actor)?;
-    if layout.post_relation()!=Some(expected){return Err(conflict("请按明确的引用或回复目标读取原审定稿包"));}
-    let mut pack=ordered_short(db,day,pack,&layout)?;
-    pack["post_relation"]=json!(expected);
-    Ok(pack)
+// New grants and schedules use the same signed version and image floor.
+// Preserve the single-image wire shape without encoding then discarding the bytes.
+pub(crate) fn scheduled_short_package(db:&Connection,day:&str,task:i64,actor:&str)->ApiResult<Value>{
+    let (mut pack,layout)=short_source(db,day,task,actor)?;
+    crate::manual_x::ensure_min_images("x",layout.post_relation(),&layout)?;
+    if let Some(relation)=layout.post_relation(){
+        let mut pack=ordered_short(db,day,pack,&layout)?;
+        pack["post_relation"]=json!(relation);
+        return Ok(pack);
+    }
+    let ids=layout.short_ids()?;
+    if let [id]=ids.as_slice(){
+        let fact=pack["fact"].as_str().unwrap_or_default();
+        let (mime,_)=short_image(db,day,fact,id,SHORT_IMAGE_BYTES)?;
+        pack["media"]=json!({"id":id,"mime":mime,"href":format!("/api/days/{day}/media/{fact}/{id}")});
+        Ok(pack)
+    }else{
+        ordered_short(db,day,pack,&layout)
+    }
+}
+
+// A digest identifies a draft, not its current recipient or delivery sequence.
+pub(crate) fn check_short_assignment(db:&Connection,day:&str,task:i64,actor:&str,pack:&Value)->ApiResult<()> {
+    let signed=signed_assignment(db,day,task,actor,"x","short").map_err(anyhow::Error::from)?;
+    if !signed.is_some_and(|(source,seq,fact,rev)| pack["source_task"]==source && pack["package"]==seq
+        && pack["fact"]==fact && pack["revision"]==rev) {
+        return Err(conflict("短帖签收单或稿版已变化，请核对原单"));
+    }
+    Ok(())
 }
 
 fn ordered_short(db:&Connection,day:&str,mut pack:Value,layout:&layout::Layout)->ApiResult<Value>{

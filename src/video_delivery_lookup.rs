@@ -1,5 +1,6 @@
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use chrono::NaiveDate;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::Digest;
 use std::{
@@ -25,6 +26,54 @@ pub(crate) enum PublicationEvidence {
     },
     Missing,
     Conflict(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Archive {
+    episode: String,
+    directory: PathBuf,
+}
+
+// A subsequent cut can reuse the delivery directory. The record locates a
+// signed title, never proof of which video bytes the platform received.
+pub(crate) fn registered(c: &Connection, day: &str, platform: &str) -> Result<Option<Archive>> {
+    let row: Option<(String, String, String)> = c.query_row(
+        "SELECT e.day, coalesce(json_extract(e.snapshot,'$.outputs.简体标准.file.path'),''),
+                 coalesce(json_extract(e.snapshot,?2||'.archive_ref'),'')
+         FROM daily_production_events e
+         WHERE e.day<=?1 AND e.seq=(SELECT max(f.seq) FROM daily_production_events f WHERE f.day=e.day)
+           AND json_extract(e.snapshot,'$.status')='制作已验收'
+           AND json_extract(e.snapshot,?2||'.archived')=1
+         ORDER BY e.day DESC LIMIT 1",
+        [day, &format!("$.platforms.{platform}")],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional()?;
+    let Some((episode, video, receipt))=row else {return Ok(None)};
+    let reference=Path::new(receipt.split(['；',';','\n']).next().unwrap_or("").trim());
+    let directory=if reference.is_absolute() {
+        if reference.extension().is_some() {reference.parent()} else {Some(reference)}
+    } else {
+        Path::new(&video).parent().filter(|p| p.is_absolute())
+    };
+    Ok(directory.map(|path| Archive {episode, directory:path.to_owned()}))
+}
+
+fn archive_files(base:&Path, root:&Path, archive:&Archive) -> Result<Vec<PathBuf>> {
+    let path=&archive.directory;
+    ensure!(path.starts_with(root.join(format!("{}-daily",archive.episode)))
+        && !path.components().any(|part|part==std::path::Component::ParentDir),
+        "归档路径与日报日期不符");
+    let directory=path.canonicalize().context("日报归档目录不可读")?;
+    ensure!(directory.starts_with(base.canonicalize()?), "归档目录不在本期");
+    let mut files=vec![];
+    for name in ["publish.json","发布记录.json"] {
+        let file=directory.join(name);
+        if name=="发布记录.json"&&!file.try_exists()? {continue;}
+        let file=file.canonicalize().context("归档缺少交付清单")?;
+        ensure!(file.parent()==Some(&directory), "交付清单不在归档目录");
+        files.push(file);
+    }
+    Ok(files)
 }
 
 fn decode(bytes: &[u8]) -> Result<Value> {
@@ -60,6 +109,10 @@ fn delivery_files(base: &Path, root: &Path, depth: usize) -> Result<Vec<PathBuf>
     let mut files = Vec::new();
     for item in fs::read_dir(base)? {
         let item = item?;
+        let kind = item.file_type()?;
+        if kind.is_file() && item.file_name()!="publish.json" && item.file_name()!="发布记录.json" {
+            continue;
+        }
         let path = item.path().canonicalize()?;
         if !path.starts_with(root) {
             continue;
@@ -156,9 +209,22 @@ pub(crate) fn candidates(
     platform: &str,
     account: Option<&str>,
 ) -> Result<Vec<DeliveryCandidate>> {
+    scan(root, day, exact, platform, account, None, false)
+}
+
+pub(crate) fn scan(
+    root: &Path,
+    day: &str,
+    exact: bool,
+    platform: &str,
+    account: Option<&str>,
+    archive: Option<&Archive>,
+    latest_only: bool,
+) -> Result<Vec<DeliveryCandidate>> {
     if !root.is_dir() {
         return Ok(Vec::new());
     }
+    let supplied_root = root;
     let root = fs::canonicalize(root)?;
     let mut episodes = Vec::new();
     for item in fs::read_dir(&root)? {
@@ -170,6 +236,10 @@ pub(crate) fn candidates(
         }
     }
     episodes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let archive=archive.filter(|a|!exact||a.episode==day);
+    if let Some(a)=archive {
+        ensure!(episodes.iter().any(|(day,_)|day==&a.episode),"本期日报归档缺失");
+    }
 
     let mut out = Vec::new();
     for (episode, base) in episodes {
@@ -177,7 +247,16 @@ pub(crate) fn candidates(
         let mut publications = Vec::new();
         let mut has_delivery = false;
         let mut unreadable = false;
-        for file in delivery_files(&base, &root, 0)? {
+        let registered=archive.filter(|a| a.episode==episode);
+        let mut files=delivery_files(&base, &root, 0)?;
+        if let Some(a)=registered {
+            // Keep conflicting publication receipts, but only the registered edition's title.
+            files.retain(|file|file.file_name().is_some_and(|name|name=="发布记录.json"));
+            files.extend(archive_files(&base,supplied_root,a)?);
+            files.sort();
+            files.dedup();
+        }
+        for file in files {
             let oversized = file.metadata().map(|m| m.len() > 128 * 1024).unwrap_or(true);
             let bytes = if oversized {
                 unreadable = true;
@@ -200,6 +279,10 @@ pub(crate) fn candidates(
             };
             let is_manifest = manifest(&data);
             let is_receipt = receipt_shaped(&data, platform);
+            if registered.is_some()&&file.file_name().is_some_and(|name|name=="publish.json"){
+                ensure!(is_manifest&&data["id"].as_str().is_some_and(|id|id.ends_with(&episode))
+                    &&data["video"].is_string(), "归档交付清单与本期不符");
+            }
             if !is_manifest && !is_receipt {
                 continue;
             }
@@ -249,29 +332,26 @@ pub(crate) fn candidates(
                     PublicationEvidence::Missing
                 }
             };
+            let last=latest_only&&(!titles.is_empty()||matches!(publication,PublicationEvidence::Conflict(_)));
             out.push(DeliveryCandidate {
                 episode,
                 titles,
                 publication,
             });
+            if last {break;}
         }
     }
     Ok(out)
 }
 
-pub(crate) fn find(
-    root: &Path,
-    day: &str,
-    exact: bool,
-    platform: &str,
-) -> Result<Option<(String, Vec<String>)>> {
-    for candidate in candidates(root, day, exact, platform, None)? {
-        if !candidate.titles.is_empty() {
-            return Ok(Some((candidate.episode, candidate.titles)));
-        }
+pub(crate) fn first_title(rows: &[DeliveryCandidate]) -> Result<Option<(String, Vec<String>)>> {
+    for candidate in rows {
         // 当期交付文件损坏时 fail closed：不回退到更旧期次的标题去发现作品。
         if matches!(candidate.publication, PublicationEvidence::Conflict("receipt_invalid")) {
             return Err(anyhow::anyhow!("交付发布记录不可读"));
+        }
+        if !candidate.titles.is_empty() {
+            return Ok(Some((candidate.episode.clone(), candidate.titles.clone())));
         }
     }
     Ok(None)
@@ -280,6 +360,9 @@ pub(crate) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn find(root:&Path,day:&str,exact:bool,platform:&str)->Result<Option<(String, Vec<String>)>> {
+        first_title(&scan(root,day,exact,platform,None,None,true)?)
+    }
 
     const ACCOUNT: &str = "3747586991197374";
 
@@ -357,6 +440,35 @@ mod tests {
         assert_eq!(found.0, "2026-12-17");
         assert_eq!(found.1, vec!["同一期标题".to_string()]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archived_cut_is_a_title_only_and_does_not_admit_other_drafts() -> Result<()> {
+        let root=fixture("registered");
+        let c=Connection::open_in_memory()?;
+        crate::daily_production::schema(&c)?;
+        let day="2026-12-23";
+        let rel="2026-12-23-daily/daily-v7/fixed/cut03/daily-v7/delivery";
+        put(&root, "2026-12-20-daily/delivery/publish.json",
+            &manifest("yangmao-daily-2026-12-20","早一期"));
+        put(&root, &format!("{rel}/publish.json"), &manifest("yangmao-daily-2026-12-23","本期签发"));
+        put(&root, &format!("{}/publish.json",rel.replace("cut03","cut04")),
+            &manifest("yangmao-daily-2026-12-23","草稿"));
+        let snapshot=serde_json::json!({"status":"制作已验收","platforms":{"B站":{
+            "archived":true,"archive_ref":format!("{}；留存件",root.join(rel).display())}}});
+        c.execute("INSERT INTO daily_production_events VALUES(?1,1,'test','','{}',?2)",rusqlite::params![day,snapshot.to_string()])?;
+        assert_eq!(find(&root,"2026-12-24",false,"bilibili")?.unwrap().0,"2026-12-20");
+        let archive=registered(&c,"2026-12-24","B站")?.unwrap();
+        let lookup=|a:&Archive|scan(&root,"2026-12-24",false,"bilibili",Some(ACCOUNT),Some(a),true);
+        let current=lookup(&archive)?;
+        assert_eq!(first_title(&current)?,Some((day.to_owned(),vec!["本期签发".to_owned()])));
+        assert_eq!(current[0].publication,PublicationEvidence::Missing);
+        assert!(registered(&c,"2026-12-24","视频号")?.is_none());
+        let wrong=Archive{episode:day.into(),directory:root.join("2026-12-20-daily/delivery")};
+        assert!(lookup(&wrong).is_err());
+        put(&root,&format!("{rel}/publish.json"),&manifest("yangmao-daily-2026-12-20","错期"));
+        assert!(lookup(&archive).is_err());
+        Ok(())
     }
 
     #[test]

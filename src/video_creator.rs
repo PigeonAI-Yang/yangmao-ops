@@ -166,7 +166,7 @@ fn configured_account(c:&Connection,p:Platform,is_fixture:bool)->Result<Option<S
 fn observe(app:&App,request:Read)->Result<Value> {
     let p=request.platform;
     if let Some(stop)=request.stop(&app.db)? {return Ok(stop);}
-    let c=connection(&app.db)?;
+    let c=crate::connection_read(&app.db)?;
     let Some(account)=configured_account(&c,p,fixture(app))? else {return Ok(json!({"status":"account_unconfigured","navigation_sent":false}));};
     if account!=request.account {return Ok(json!({"status":"profile_account_mismatch","navigation_sent":false}));}
     let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM firefox_slots WHERE lane=?1 AND state IN ('reserved','attached','human','reconcile'))",
@@ -175,6 +175,7 @@ fn observe(app:&App,request:Read)->Result<Value> {
     let Some((group,path,exe))=browser_routing::shared_profile(&c,p.lane())? else {
         return Ok(json!({"status":"shared_profile_unconfigured","navigation_sent":false}));
     };
+    drop(c);
     let base=app.firefox_observer.as_ref().context("没有受管 Firefox")?;
     let cfg=base.with_executable(&exe,&app.db)?;
     cfg.check_profile(&path,&app.db)?;
@@ -190,7 +191,9 @@ fn observe(app:&App,request:Read)->Result<Value> {
     let window=&windows[&group];
     ensure!(window.profile==path,"共享统计窗口的配置已变化");
     let result=window.creator(&app.db,request.clone())?;
+    drop(windows);
     if matches!(result["status"].as_str(),Some("login"|"login_required"|"challenge"|"verification_required"|"forbidden"|"rate_limit")) {
+        let c=connection(&app.db)?;
         c.execute(crate::browser_work::INSERT_STOP,
             params![request.account,0,result["status"].as_str(),format!("{} 创作后台访问停止{}",p.id(),
                 result["http_status"].as_u64().map(|n|format!(" HTTP {n}")).unwrap_or_default()),now(),Option::<String>::None])?;
@@ -291,6 +294,7 @@ fn capture(app:&App,p:Platform,day:&str,slot:&str,episode:&str,b:&Binding,planne
         params![day,slot,planned.unwrap_or(&started),episode,format!("{}-creator",p.id()),started])?;
     tx.execute("INSERT INTO video_creator_runs VALUES(?1,?2,?3)",params![day,slot,fingerprint])?;
     tx.commit()?;
+    drop(c);
     let read=|public|observe(app,Read{platform:p,account:b.account.clone(),work_id:b.work_id.clone(),titles:vec![],public})
         .unwrap_or_else(|e|json!({"status":"observer_error","reason":e.to_string()}));
     let public=if p==Platform::Youtube {Some(read(true))}else{None};
@@ -299,6 +303,7 @@ fn capture(app:&App,p:Platform,day:&str,slot:&str,episode:&str,b:&Binding,planne
         _=>read(false)
     };
     result["public_surface"]=public.unwrap_or_else(||json!({"status":"public_surface_unavailable"}));
+    let mut c=connection(&app.db)?;
     let receipt=finish(&mut c,p,day,slot,episode,b,fixture(app),result).or_else(|e|finish(&mut c,p,day,slot,episode,b,
         fixture(app),json!({"status":"sample_conflict","reason":e.to_string()})))?;
     Ok(json!({"deduplicated":false,"receipt":receipt}))
@@ -322,13 +327,20 @@ fn preflight(c:&Connection,p:Platform,is_fixture:bool)->Result<Option<Value>> {
 }
 
 fn catalog(app:&App,p:Platform,day:&str,exact:bool)->Result<Option<(String,Vec<String>)>>{
+    use crate::video_delivery_lookup::{first_title, registered, scan};
     let base=if fixture(app){app.db.parent().context("无副本目录")?.join("video-deliveries")}else{"G:/Yangmao-Media/video".into()};
-    crate::video_delivery_lookup::find(&base,day,exact,p.id())
+    let archive=if fixture(app){None}else{
+        let c=crate::connection_read(&app.db)?;
+        registered(&c,day,match p {Platform::Youtube=>"YouTube",Platform::Wechat=>"视频号"})?
+    };
+    first_title(&scan(&base,day,exact,p.id(),None,archive.as_ref(),true)?)
 }
 
-fn find_and_capture(app:&App,c:&Connection,p:Platform,day:&str,slot:&str,ep:&str,titles:Vec<String>,planned:Option<&str>)->Result<Value>{
-    if let Some(status)=preflight(c,p,fixture(app))?{return Ok(status)}
-    let account=configured_account(c,p,fixture(app))?.context("缺统计账号")?;
+fn find_and_capture(app:&App,p:Platform,day:&str,slot:&str,ep:&str,titles:Vec<String>,planned:Option<&str>)->Result<Value>{
+    let c=crate::connection_read(&app.db)?;
+    if let Some(status)=preflight(&c,p,fixture(app))?{return Ok(status)}
+    let account=configured_account(&c,p,fixture(app))?.context("缺统计账号")?;
+    drop(c);
     let result=observe(app,Read{platform:p,account:account.clone(),work_id:String::new(),titles:titles.clone(),public:false})?;
     let id=result["work_id"].as_str().unwrap_or_default(); let title=result["title"].as_str().unwrap_or_default();
     if result["status"]!="work_discovered" || result["account"]!=account || !p.work_valid(id) || !titles.iter().any(|s|s==title){
@@ -344,9 +356,12 @@ fn find_and_capture(app:&App,c:&Connection,p:Platform,day:&str,slot:&str,ep:&str
         actor:"creator_list".into(),evidence:"创作者作品列表：账号、已发布作品、交付标题与唯一作品 ID".into(),
         public_url:if p==Platform::Youtube{Some(format!("https://youtu.be/{id}"))}else{result["public_url"].as_str().filter(|s|wechat_share(s)).map(str::to_owned)},
         studio_reference:if p==Platform::Youtube{format!("{}/video/{id}/edit",p.origin())}else{p.list(p.origin(),&account)}};
+    let c=connection(&app.db)?;
+    ensure!(configured_account(&c,p,fixture(app))?.as_deref()==Some(&account),"统计账号已变更");
     c.execute("INSERT OR IGNORE INTO video_creator_targets VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![p.id(),ep,account,id,published,fixture(app),serde_json::to_string(&b)?])?;
-    let Some(actual)=load(c,p,ep,fixture(app))? else{return Ok(missing("work_bound_to_another_episode"))};
+    let Some(actual)=load(&c,p,ep,fixture(app))? else{return Ok(missing("work_bound_to_another_episode"))};
+    drop(c);
     if actual.account!=account || actual.work_id!=id{return Ok(missing("work_identity_ambiguous"))}
     capture(app,p,day,slot,ep,&actual,planned)
 }
@@ -367,17 +382,19 @@ pub(crate) async fn capture_api(State(app):State<Arc<App>>,Route((day,p)):Route<
     if !(1..=48).contains(&request.run_key.len()) || !safe_id(&request.run_key) {
         return Err(invalid(StatusCode::BAD_REQUEST,"手动采样键仅接受英数、短横线或下划线"));
     }
-    let result=tokio::task::spawn_blocking(move||->Result<Value>{
+    let result=crate::pool::spawn_blocking(move||->Result<Value>{
         let _write_role=crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/:platform");
         if !app.video_creator_live {return Ok(missing("not_enabled"));}
-        let c=connection(&app.db)?;
+        let c=crate::connection_read(&app.db)?;
         let Some(b)=load(&c,p,&request.episode,fixture(&app))? else {
             if let Some(block)=preflight(&c,p,fixture(&app))? {return Ok(block)}
+            drop(c);
             if let Some((ep,titles))=catalog(&app,p,&request.episode,true)? {
-                return find_and_capture(&app,&c,p,&day,&format!("manual-{}-{}",p.id(),request.run_key),&ep,titles,None);
+                return find_and_capture(&app,p,&day,&format!("manual-{}-{}",p.id(),request.run_key),&ep,titles,None);
             }
             return Ok(missing("no_bound_work"));
         };
+        drop(c);
         capture(&app,p,&day,&format!("manual-{}-{}",p.id(),request.run_key),&request.episode,&b,None)
     }).await.map_err(anyhow::Error::from)?.map_err(error)?;
     Ok(Json(result))
@@ -385,14 +402,15 @@ pub(crate) async fn capture_api(State(app):State<Arc<App>>,Route((day,p)):Route<
 
 pub(crate) fn scheduled(app:&App,p:Platform,day:&str,name:&str,planned:&str)->Result<Option<Value>> {
     if !app.video_creator_live {return Ok(None);}
-    let c=connection(&app.db)?;
+    let c=crate::connection_read(&app.db)?;
     if let Some(block)=preflight(&c,p,fixture(app))? {return Ok(Some(block));}
     let target=c.query_row("SELECT episode,body FROM video_creator_targets
         WHERE platform=?1 AND episode<=?2 AND fixture=?3 AND (published='' OR julianday(published)<=julianday(?4))
         ORDER BY episode DESC,julianday(published) DESC LIMIT 1",
         params![p.id(),day,fixture(app),planned],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    drop(c);
     if let Some((ep,titles))=catalog(app,p,day,false)?{
-        if target.as_ref().is_none_or(|(existing,_)|existing<&ep){return Ok(Some(find_and_capture(app,&c,p,day,&p.slot(name),&ep,titles,Some(planned))?))}
+        if target.as_ref().is_none_or(|(existing,_)|existing<&ep){return Ok(Some(find_and_capture(app,p,day,&p.slot(name),&ep,titles,Some(planned))?))}
     }
     let Some((episode,raw))=target else {return Ok(Some(missing("no_bound_work")));};
     Ok(Some(capture(app,p,day,&p.slot(name),&episode,&serde_json::from_str(&raw)?,Some(planned))?))

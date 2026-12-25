@@ -41,7 +41,7 @@ function slice(file,startRe,endRe){
 const SRC={
   articles:slice('articles.js',/function page\(input\) \{/,/function expected\(packet\) \{/),
   shell:slice('article-shell.js',/function page\(action,url,identitySrc(?:,identityProof)?\)\{/,/async function execute\(packet,check,stops\)\{/),
-  quote:slice('article-quote.js',/function page\(action,url,text,identitySrc(?:,identityProof)?\)\{/,/async function run\(\{postUrl,text\}/),
+  quote:slice('article-quote.js',/function page\(action,url,text,identitySrc,identityProof,postUrl\)\{/,/async function run\(\{postUrl,text\}/),
   inspect:slice('background.js',/async function inspect\(phase, expected\) \{/,/const bytesOf=/),
 };
 for(const [k,v] of Object.entries(SRC))assert.ok(v.length>500,k+' slice too small: '+v.length);
@@ -343,13 +343,17 @@ console.log('article-quote.js page()');
     const {w}=boot(`<main>${row}</main>`,PERMALINK);
     assert.equal(call(w,SRC.quote,'menu',PERMALINK,'',IDENTITY),true);
   });
-  t('quote/menu/two repost candidates → null（不动作）',()=>{
+  t('quote/menu/two repost candidates → diagnostic, no clicks',()=>{
     const row=`<article>
       <div><a href="${PROFILE}">羊毛团</a> @ymtuanlive</div>
       <a href="${PERMALINK}"><time datetime="${new Date(POST_MS).toISOString()}"></time></a>
       <button aria-label="Repost">🔁</button><button aria-label="Repost">🔁</button></article>`;
     const {w}=boot(`<main>${row}</main>`,PERMALINK);
-    assert.equal(call(w,SRC.quote,'menu',PERMALINK,'',IDENTITY),null);
+    let clicks=0;
+    w.document.querySelectorAll("article button").forEach(button=>button.addEventListener("click",()=>clicks++));
+    const r=call(w,SRC.quote,'menu',PERMALINK,'',IDENTITY);
+    assert.equal(clicks,0);
+    assert.equal(r?.diag?.reason,"repost_control_not_found");
   });
   t('quote/submit/dialog+data-block+回复 → true（写入 exactly-1）',()=>{
     const html=`<div role="dialog"><div contenteditable="true"><div data-block="true">${QUOTE_TEXT}</div></div><button>回复</button></div>`;

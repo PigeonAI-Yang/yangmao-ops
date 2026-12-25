@@ -6,7 +6,7 @@ export type Channel="web"|"x"|"x_article"|"x_thread";
 export const channels:Channel[]=["web","x","x_article"];
 export const editChannels:Channel[]=["web","x","x_article","x_thread"];
 export const channelName:Record<Channel,string>={web:"网站",x:"X 短帖",x_article:"X 长文",x_thread:"X 串帖"};
-export type Layout={cover:string|null;images:{media:string;after:number;alt:string}[];post_relation?:PostRelation|null};
+export type Layout={cover:string|null;images:{media:string;after:number;alt:string}[];post_relation?:PostRelation|null;min_images?:number|null};
 export const emptyLayout:Layout={cover:null,images:[]};
 /*
  * X 短帖稿版的引用/回复关系（post_relation）：

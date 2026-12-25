@@ -32,7 +32,7 @@ export type Task={
     received_by:string|null;received_at:string|null;current:boolean;review:string|null;media_ids:string[]}[];
 };
 export type WritingHandoff={
-  chain_id:string;source_task:number;day:string;fact:string;channel:string;revision:number;
+  chain_id:string;source_task:number;day:string;fact:string;channel:string;revision:number;final_revision?:number|null;
   state:string;created_at:string;updated_at:string;
   steps:{step:number;action:string;request_key:string;task_id:number|null;state:string;recipient:string;
     created_at:string;completed_at:string|null;task_state?:string}[];
@@ -1269,6 +1269,21 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
   async function act(action:object){
     setBusy(true);setError("");
     try {
+      const {id,action:operation}=action as {id?:number;action?:string};
+      const task=tasks.find(t=>t.id===id);
+      if(task?.writing_handoff && ["claim","deliver","receive"].includes(operation||"")){
+        const key=JSON.stringify(["writing",date,task.id,actor.trim()]);
+        let session=sessionStorage.getItem(key);
+        if(!session){
+          session=crypto.randomUUID();
+          sessionStorage.setItem(key,session);
+        }
+        const reply=await jsonRequest<{advanced:boolean;role_work:Task;note?:string}>(
+          `${endpoint}/${task.id}/advance-writing`,"POST",{...action,actor:actor.trim(),session});
+        if(!reply.advanced||!reply.role_work)throw new Error(reply.note||"请回读原单确认办理结果");
+        setTasks(rows=>rows.map(row=>row.id===task.id?reply.role_work:row));
+        return true;
+      }
       const response=await jsonRequest<Data>(endpoint,"POST",{...action,actor:actor.trim()});
       setTasks(response.tasks);setRounds(response.relationship_rounds||[]);
       return true;
@@ -1378,7 +1393,7 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
         :"x";
       return <article key={t.id} data-task-id={t.id} className="pagefit-item">
       <h3>#{t.id} · {t.title}</h3>
-      <p className="dim">{kinds[t.kind]} · {states[t.state]} · {t.dispatcher} → {t.assignee} → {t.recipient}</p>
+      <p className="dim">{t.kind==="daily_video"?"日报制作":kinds[t.kind]} · {states[t.state]} · {t.dispatcher} → {t.assignee} → {t.recipient}</p>
       <p>{t.brief}</p>
       {t.publication&&<PublicationView p={t.publication}/>}
       {t.writing_handoff&&<WritingHandoffView h={t.writing_handoff}/>}
@@ -1401,12 +1416,12 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
         {p.media_ids.map((id,i)=><p key={i}><a href={`/api/days/${date}/media/${p.fact}/${id}`} target="_blank" rel="noreferrer">打开本版图片 {i+1} ↗</a></p>)}
       </div>)}
       <small>{t.events.map(e=>`${events[e.action]} ${e.actor} ${new Date(e.at).toLocaleTimeString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}`).join("；")}</small>
-      <div className="tabs">
+      {t.kind==="daily_video"?<a className="link-button" href={`?view=daily-production&date=${date}`}>到本期日报办理领取、交付和验收 ›</a>:<div className="tabs">
         {t.state==="assigned"&&t.assignee===actor.trim()&&<button disabled={busy} onClick={()=>act({action:"claim",id:t.id})}>领取</button>}
         {canDeliver&&t.assignee===actor.trim()&&<button disabled={busy} onClick={()=>{setDelivering(t.id);setResult("");setArtifact("");setVersion("")}}>{t.state==="claimed"?"交付产物":"补交当前版本"}</button>}
         {t.state==="delivered"&&t.recipient===actor.trim()&&<button disabled={busy||(hasVersions&&!active?.current)}
           onClick={()=>act({action:"receive",id:t.id,package:active?.sequence??null})}>签收</button>}
-      </div>
+      </div>}
       {delivering===t.id&&canDeliver&&<form className="ops-form" onSubmit={async e=>{
         e.preventDefault();
         const chosen=options.find(d=>draftKey(d)===version);
