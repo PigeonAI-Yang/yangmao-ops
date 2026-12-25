@@ -1,7 +1,7 @@
 {
-  "base_css_sha256": "7d203c08668d7e0c95aa3fa15384087cfc62ab1c1d7385d85f4319ba04e61062",
-  "css_sha256": "7d203c08668d7e0c95aa3fa15384087cfc62ab1c1d7385d85f4319ba04e61062",
+  "base_css_sha256": "cd68442bc5abf7b8ebefc71349256b9d0ee22ff92a325f08091a962ad45c3540",
+  "css_sha256": "cd68442bc5abf7b8ebefc71349256b9d0ee22ff92a325f08091a962ad45c3540",
   "css_edits": [],
   "css_append": [],
-  "note": "2026-12-25 workbench recovery: candidate CSS includes the reviewed .draft-plan layout rules from this release; no release-only delta is required. base == final == candidate sha. Previous rule record was v0.1.23."
+  "note": "2026-12-26 UI design system phase 1: unified tokens.css (light+dark semantic tokens) and primitives.css (.ds-* core Lego primitives) imported after workbench.css; no release-only CSS delta required."
 }

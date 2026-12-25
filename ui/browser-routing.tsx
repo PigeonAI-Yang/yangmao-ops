@@ -903,67 +903,74 @@ export function ScreenshotPanel({preview}: {preview?: boolean}) {
   }
 
   return (
-    <section className="br-group" aria-label="资料页截图">
-      <h2>资料页截图</h2>
-      <p className="dim">
-        在受管浏览器的当前标签页截取原图；也可以填任意可由该浏览器打开的 http/https 网址，优先复用已打开的同址标签，
-        没有则由受管实例临时开页、截完即关。截图只在已配对的受管 Chrome 实例上执行，
-        原图保存在当天运行目录 tool-shots，来源、时间、尺寸与摘要见下方记录。
-      </p>
-      <div className="br-shotbar">
-        <label className="br-field">
-          <span>网址（可选，留空截当前标签页）</span>
-          <input
-            type="url"
-            inputMode="url"
-            placeholder="https://…"
-            value={url}
-            disabled={busy || preview}
-            onChange={e => setUrl(e.target.value)}
-          />
-        </label>
-        <button type="button" className="br-save" disabled={busy || preview}
-          onClick={() => void shoot()}>
-          {busy ? "提交中…" : "截图当前标签页"}
-        </button>
-        <button type="button" className="br-save" disabled={busy || preview || !url.trim()}
-          onClick={() => void shoot(url.trim())}>
-          截图该网址
-        </button>
-        <button type="button" className="br-save" disabled={busy || preview}
-          onClick={() => { polls.current = 0; void reload(); }}>
-          重新读取
-        </button>
+    <section className="ds-panel" aria-label="资料页截图">
+      <header className="ds-panel__head">
+        <div className="ds-panel__head-lead">
+          <h2 className="ds-panel__title">资料页截图</h2>
+          <span className="ds-badge">{shots.length} 条记录</span>
+        </div>
+      </header>
+      <div className="ds-panel__body">
+        <p className="ds-note">
+          在受管 Chrome 当前标签页截取原图，或输入 http/https 网址临时开页截取（截完即关）。原图保存在当天 tool-shots 目录。
+        </p>
+        <div className="ds-shotbar">
+          <label className="ds-shotbar__field">
+            <span>网址（可选）</span>
+            <input
+              type="url"
+              inputMode="url"
+              placeholder="留空则截当前标签页，或填 https://…"
+              value={url}
+              disabled={busy || preview}
+              onChange={e => setUrl(e.target.value)}
+            />
+          </label>
+          <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" disabled={busy || preview}
+            onClick={() => void shoot()}>
+            {busy ? "提交中…" : "截图当前标签页"}
+          </button>
+          <button type="button" className="ds-btn ds-btn--sm" disabled={busy || preview || !url.trim()}
+            onClick={() => void shoot(url.trim())}>
+            截图该网址
+          </button>
+          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" disabled={busy || preview}
+            onClick={() => { polls.current = 0; void reload(); }}>
+            重新读取
+          </button>
+        </div>
+        {note && <p className={note.kind === "err" ? "ds-note ds-note--danger" : "ds-note ds-note--success"} role={note.kind === "err" ? "alert" : "status"}>{note.text}</p>}
+        {error && <p className="ds-note ds-note--danger" role="alert">{error}</p>}
+        {pending && polls.current > 45 && (
+          <p className="ds-note">截图仍在等待受管浏览器处理，可点上方「重新读取」稍后核对；服务端会在超时后如实记为超时。</p>
+        )}
       </div>
-      {note && <p className={`br-msg br-msg--${note.kind}`} role={note.kind === "err" ? "alert" : "status"}>{note.text}</p>}
-      {error && <p className="br-msg br-msg--err" role="alert">{error}</p>}
-      {pending && polls.current > 45 && (
-        <p className="dim">截图仍在等待受管浏览器处理，可点上方「重新读取」稍后核对；服务端会在超时后如实记为超时。</p>
-      )}
       {shots.length > 0 && (
-        <DataTable label="截图记录" data={shots} rowKey={r => String(r.id)}
-          cols={[
-            {key: "time", label: "时间", weight: 4},
-            {key: "day", label: "业务日", weight: 3},
-            {key: "source", label: "来源", weight: 6},
-            {key: "state", label: "状态", weight: 4},
-            {key: "size", label: "大小", weight: 3},
-            {key: "view", label: "查看", weight: 2},
-          ]}
-          cell={(s, k) => {
-            if (k.key === "time") return new Date(s.requested_at).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
-            if (k.key === "day") return s.day;
-            if (k.key === "source") return <>{s.source_url || s.requested_url || "当前标签页"}{s.error ? <><br /><small className="dim">{s.error}</small></> : null}</>;
-            if (k.key === "state") return <>{SHOT_STATE_LABEL[s.state] || s.state}{s.width && s.height ? ` · ${s.width}×${s.height}` : ""}</>;
-            if (k.key === "size") return s.bytes ? `${Math.round(s.bytes / 1024)} KB` : "—";
-            if (k.key === "view") return s.state === "shot_done" && s.path
-              ? <a href={`/api/browser-routing/shots/${s.id}/file`} target="_blank" rel="noreferrer">打开原图</a>
-              : "—";
-            return null;
-          }}/>
+        <div className="ds-panel__body ds-panel__body--flush">
+          <DataTable label="截图记录" data={shots} rowKey={r => String(r.id)}
+            cols={[
+              {key: "time", label: "时间", weight: 4},
+              {key: "day", label: "业务日", weight: 3},
+              {key: "source", label: "来源", weight: 6},
+              {key: "state", label: "状态", weight: 4},
+              {key: "size", label: "大小", weight: 3},
+              {key: "view", label: "查看", weight: 2},
+            ]}
+            cell={(s, k) => {
+              if (k.key === "time") return new Date(s.requested_at).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
+              if (k.key === "day") return s.day;
+              if (k.key === "source") return <>{s.source_url || s.requested_url || "当前标签页"}{s.error ? <><br /><small className="dim">{s.error}</small></> : null}</>;
+              if (k.key === "state") return <>{SHOT_STATE_LABEL[s.state] || s.state}{s.width && s.height ? ` · ${s.width}×${s.height}` : ""}</>;
+              if (k.key === "size") return s.bytes ? `${Math.round(s.bytes / 1024)} KB` : "—";
+              if (k.key === "view") return s.state === "shot_done" && s.path
+                ? <a className="ds-btn ds-btn--link ds-btn--sm" href={`/api/browser-routing/shots/${s.id}/file`} target="_blank" rel="noreferrer">打开原图 ›</a>
+                : "—";
+              return null;
+            }}/>
+        </div>
       )}
-      {shots.length === 0 && !preview && <p className="dim">还没有截图记录。</p>}
-      {preview && <p className="dim">预览模式不发起截图。</p>}
+      {shots.length === 0 && !preview && <p className="ds-empty">还没有截图记录。</p>}
+      {preview && <p className="ds-empty">预览模式不发起截图。</p>}
     </section>
   );
 }

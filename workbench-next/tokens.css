@@ -1,0 +1,179 @@
+/* ============================================================================
+ * Yangmao Operations Workbench — Single Source of Truth Design Tokens
+ *
+ * ALL colors, surfaces, borders, radii, spacing, typography, elevation, motion,
+ * and z-index values live here. Restyling the entire workbench means editing
+ * ONLY this file.
+ *
+ * Guarded mechanically by checks/ui-design-system-check.cjs: raw hex/rgb colors
+ * are forbidden outside this file in all governed and newly added UI files.
+ * ============================================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* --- Surfaces (3-tier restrained desktop neutral stack) --- */
+  --ds-bg-rail: #eeeff3;
+  --ds-bg-canvas: #f5f6f8;
+  --ds-bg-surface: #ffffff;
+  --ds-bg-subtle: #f8f9fb;
+  --ds-bg-control: #ffffff;
+  --ds-bg-input: #ffffff;
+  --ds-bg-hover: rgba(17, 24, 39, 0.04);
+  --ds-bg-active: rgba(17, 24, 39, 0.075);
+  --ds-bg-selected: rgba(37, 99, 235, 0.08);
+  --ds-bg-zebra: rgba(17, 24, 39, 0.018);
+
+  /* --- Borders --- */
+  --ds-border: rgba(17, 24, 39, 0.10);
+  --ds-border-strong: rgba(17, 24, 39, 0.16);
+  --ds-border-subtle: rgba(17, 24, 39, 0.065);
+
+  /* --- Text (verified >= 4.5:1 contrast on light surfaces) --- */
+  --ds-ink: #16181d;
+  --ds-ink-secondary: #434956;
+  --ds-ink-muted: #5b6270;
+  --ds-ink-faint: #6f7685;
+  --ds-ink-on-accent: #ffffff;
+
+  /* --- Brand & Semantic States (Restrained: accent <= 10% surface) --- */
+  --ds-accent: #1f2430;
+  --ds-accent-hover: #2f3647;
+  --ds-link: #2554c7;
+  --ds-link-hover: #1a3f9e;
+
+  --ds-success: #137333;
+  --ds-success-bg: rgba(19, 115, 51, 0.10);
+  --ds-warning: #9a5500;
+  --ds-warning-bg: rgba(154, 85, 0, 0.11);
+  --ds-danger: #b91c1c;
+  --ds-danger-bg: rgba(185, 28, 28, 0.10);
+  --ds-info: #1d4ed8;
+  --ds-info-bg: rgba(29, 78, 216, 0.09);
+  --ds-neutral-bg: rgba(17, 24, 39, 0.055);
+
+  /* --- Typography (fixed rem/px product scale, single sans stack) --- */
+  --ds-font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --ds-font-mono: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  --ds-text-title: 19px;
+  --ds-text-heading: 14px;
+  --ds-text-body: 13px;
+  --ds-text-meta: 12px;
+  --ds-text-micro: 11px;
+
+  /* --- Spacing rhythm --- */
+  --ds-space-1: 4px;
+  --ds-space-2: 8px;
+  --ds-space-3: 12px;
+  --ds-space-4: 16px;
+  --ds-space-5: 20px;
+
+  /* --- Geometry (max 12px on dialogs, 10px on panels, 6px on controls) --- */
+  --ds-radius-xs: 4px;
+  --ds-radius-sm: 6px;
+  --ds-radius-md: 10px;
+  --ds-radius-lg: 12px;
+  --ds-radius-pill: 999px;
+
+  /* --- Subtle elevation (never wide ghost-card shadows with borders) --- */
+  --ds-shadow-control: 0 1px 2px rgba(17, 24, 39, 0.05);
+  --ds-shadow-overlay: 0 8px 24px rgba(17, 24, 39, 0.14);
+
+  /* --- Motion --- */
+  --ds-duration-fast: 140ms;
+  --ds-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* --- Semantic z-index scale --- */
+  --ds-z-base: 0;
+  --ds-z-sticky: 10;
+  --ds-z-drawer: 20;
+  --ds-z-modal: 30;
+  --ds-z-toast: 40;
+
+  /* --- Legacy CSS variable bridge so unmigrated pages inherit unified tokens --- */
+  --rail-bg: var(--ds-bg-rail);
+  --canvas: var(--ds-bg-canvas);
+  --panel: var(--ds-bg-surface);
+  --th-bg: var(--ds-bg-subtle);
+  --btn-bg: var(--ds-bg-control);
+  --input-bg: var(--ds-bg-input);
+  --frame: var(--ds-border);
+  --input-frame: var(--ds-border-strong);
+  --line: var(--ds-border-subtle);
+  --ink: var(--ds-ink);
+  --muted: var(--ds-ink-muted);
+  --faint: var(--ds-ink-faint);
+  --accent: var(--ds-accent);
+  --link: var(--ds-link);
+  --hover: var(--ds-bg-hover);
+  --zebra: var(--ds-bg-zebra);
+  --selected: var(--ds-bg-active);
+  --sel-row: var(--ds-bg-selected);
+  --sel-item: var(--ds-bg-active);
+  --tab-on: var(--ds-bg-active);
+  --chip-bg: var(--ds-neutral-bg);
+  --green: var(--ds-success);
+  --green-bg: var(--ds-success-bg);
+  --amber: var(--ds-warning);
+  --amber-bg: var(--ds-warning-bg);
+  --red: var(--ds-danger);
+  --red-bg: var(--ds-danger-bg);
+  --blue-bg: var(--ds-info-bg);
+  --chip-blue: var(--ds-info);
+  --chart-bar: #4b5563;
+  --prog-bg: var(--ds-neutral-bg);
+  --prog-bg2: var(--ds-neutral-bg);
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ds-bg-rail: #141519;
+  --ds-bg-canvas: #1a1c21;
+  --ds-bg-surface: #22252b;
+  --ds-bg-subtle: #282c34;
+  --ds-bg-control: #2a2e37;
+  --ds-bg-input: #1d2026;
+  --ds-bg-hover: rgba(255, 255, 255, 0.055);
+  --ds-bg-active: rgba(255, 255, 255, 0.10);
+  --ds-bg-selected: rgba(96, 165, 250, 0.14);
+  --ds-bg-zebra: rgba(255, 255, 255, 0.025);
+
+  --ds-border: rgba(255, 255, 255, 0.10);
+  --ds-border-strong: rgba(255, 255, 255, 0.16);
+  --ds-border-subtle: rgba(255, 255, 255, 0.07);
+
+  --ds-ink: #f1f3f7;
+  --ds-ink-secondary: #cfd5e0;
+  --ds-ink-muted: #9da5b4;
+  --ds-ink-faint: #7d8594;
+  --ds-ink-on-accent: #141519;
+
+  --ds-accent: #e5e8f0;
+  --ds-accent-hover: #ffffff;
+  --ds-link: #7cb3ff;
+  --ds-link-hover: #a6cbff;
+
+  --ds-success: #4ade80;
+  --ds-success-bg: rgba(74, 222, 128, 0.14);
+  --ds-warning: #fbbf24;
+  --ds-warning-bg: rgba(251, 191, 36, 0.15);
+  --ds-danger: #f87171;
+  --ds-danger-bg: rgba(248, 113, 113, 0.15);
+  --ds-info: #60a5fa;
+  --ds-info-bg: rgba(96, 165, 250, 0.14);
+  --ds-neutral-bg: rgba(255, 255, 255, 0.08);
+
+  --ds-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --ds-shadow-overlay: 0 10px 28px rgba(0, 0, 0, 0.45);
+  --chart-bar: #9da5b4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
