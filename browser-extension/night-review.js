@@ -356,7 +356,7 @@ async function nightReviewCommand(message,sender,run){
       const r=await call("observe_night_review",{night_read:nightEvidence(h,seen,reconciling?null:signal)});
       close=r.status==="confirmed"||!reconciling&&
         !(r.viewer_relationship==="following"&&r.followback==="explicitly_not_seen");
-      why=r.status;
+      why=close?r.status:"awaiting_operation";
       return r;
     }
     let proofEnd=ctx.evidence_valid_until;
