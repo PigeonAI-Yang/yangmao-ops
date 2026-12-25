@@ -938,6 +938,15 @@ fn record_proof(
     let chain_id = chain_id_for(handoff_id);
     let proof_task = chain_task_id(c, &chain_id, "submit_for_review")
         .ok_or_else(|| anyhow::anyhow!("送校任务尚未绑定原单"))?;
+    ensure_task_delivered_with_package(
+        c,
+        proof_task,
+        actor,
+        key,
+        expected_revision,
+        "校对一步直交",
+        handoff_id,
+    )?;
     let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [proof_task], |r| r.get(0))?;
     if !matches!(state.as_str(), "delivered" | "received") {
         return Err(anyhow::anyhow!("请先用校对角色在正式工作台领取并交付送校单"));
@@ -962,7 +971,7 @@ fn record_proof(
         &format!("writing:{handoff_id}:signoff"),
         "short",
         &format!("{} · 终审签发", key.fact),
-        &format!("依据校对两栏对 rev{} 终审，签发后交 CEO 登记", delivered_revision),
+        &format!("依据校对两栏对 rev{} 终审，签发后自动闭环入排期", delivered_revision),
         &key.fact,
         "校对",
         "哈基米",
@@ -1043,6 +1052,15 @@ fn sign_off(
     let chain_id = chain_id_for(handoff_id);
     let sign_task = chain_task_id(c, &chain_id, "sign_off")
         .ok_or_else(|| anyhow::anyhow!("终审任务尚未绑定原单"))?;
+    ensure_task_delivered_with_package(
+        c,
+        sign_task,
+        actor,
+        key,
+        final_revision,
+        "终审签发一步直交",
+        handoff_id,
+    )?;
     let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [sign_task], |r| r.get(0))?;
     if !matches!(state.as_str(), "delivered" | "received") {
         return Err(anyhow::anyhow!("请先用哈基米角色在正式工作台领取并交付终审单"));
@@ -1075,7 +1093,7 @@ fn sign_off(
     // 再回退人工通道——否则已落账的 approve/ceo_register 事件会与
     // 人工补办的 assigned 登记单互相打架。签发落账本身在 savepoint 之外,
     // 不受自动交接成败影响。
-    let auto = key.channel == "x" && {
+    let auto = {
         c.execute_batch("SAVEPOINT signoff_auto_handoff")?;
         let outcome = auto_formal_handoff(c, key, handoff_id, final_revision);
         match outcome {
@@ -1119,6 +1137,59 @@ fn sign_off(
 /// `writing:{handoff_id}:delivery` / `:publish`,否则 authorize 的唯一性
 /// 检查与 signed_assignment 的排除逻辑取不到这条单。返回 Err 时调用方
 /// 回退到人工 ceo_register 通道,不写任何自动交接痕迹。
+fn ensure_task_delivered_with_package(
+    c: &Connection,
+    task_id: i64,
+    actor: &str,
+    key: &Key,
+    revision: i64,
+    summary: &str,
+    artifact: &str,
+) -> Result<()> {
+    let state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [task_id], |r| r.get(0))?;
+    if matches!(state.as_str(), "delivered" | "received") {
+        return Ok(());
+    }
+    if !matches!(state.as_str(), "assigned" | "claimed") {
+        return Err(anyhow::anyhow!("关联任务状态异常（{state}），请回读原单"));
+    }
+    let at = now();
+    if state == "assigned" {
+        c.execute(
+            "INSERT INTO role_work_events VALUES (?1,'claim',?2,?3)",
+            params![task_id, actor, at],
+        )?;
+    }
+    let next_seq: i64 = c.query_row(
+        "SELECT COALESCE(MAX(seq),0)+1 FROM role_work_packages WHERE task_id=?1",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    c.execute(
+        "INSERT INTO role_work_packages(task_id,seq,day,fact,channel,rev,result,artifact,delivered_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![task_id, next_seq, key.day, key.fact, key.channel, revision, summary, artifact, at],
+    )?;
+    c.execute(
+        "INSERT INTO role_work_events VALUES (?1,'deliver',?2,?3)",
+        params![task_id, actor, at],
+    )?;
+    c.execute(
+        "UPDATE role_work SET state='delivered',result=?2,artifact=?3 WHERE id=?1",
+        params![task_id, summary, artifact],
+    )?;
+    Ok(())
+}
+
+fn target_platform_for_channel(channel: &str) -> &str {
+    match channel {
+        "x" | "x_article" | "x_thread" => "X",
+        "web" | "website" | "blog" => "Website",
+        "daily" => "Daily",
+        other => other,
+    }
+}
+
 fn handoff_request_key(c: &Connection, handoff_id: &str) -> Result<String> {
     c.query_row(
         "SELECT request_key FROM writing_handoffs WHERE handoff_id=?1",
@@ -1169,7 +1240,7 @@ fn auto_formal_handoff(
         Some(final_revision),
         &handoff_request_key(c, handoff_id)?,
         json!({
-            "target_platform": "X",
+            "target_platform": target_platform_for_channel(&key.channel),
             "existing_authorization": "签发自动登记",
             "receipt_ref": handoff_id,
             "receive_package_owner": "CEO",
@@ -2067,5 +2138,109 @@ mod tests {
             audience: None, cover_text: Some("仅社区口径参考".into()),
         }).unwrap_err();
         assert!(sign_err.1.contains("仅社区口径"), "unexpected sign_off err: {}", sign_err.1);
+    }
+
+    #[test]
+    fn one_call_proof_and_sign_off_skips_boilerplate_claim_deliver() {
+        let mut c = db();
+        save(&mut c, 1, "一步直交测试 r1", "正文内容清晰完整。");
+        let submitted = submit(&mut c, "wh-onecall-01", 1, "一步直交测试 r1", "正文内容清晰完整。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+
+        let proofed = apply_local(&mut c, &key(), Action::RecordProof {
+            actor: "校对".into(),
+            handoff_id: id.clone(),
+            expected_revision: 1,
+            hard_errors: vec![],
+            fact_bottom_lines: vec!["事实已核实".into()],
+            scope: "全文+配图".into(),
+            checked_media: vec!["img-1".into()],
+            evidence_refs: vec!["官方页 2026-12-26".into()],
+            actual_result: None,
+            reason: None,
+            repair_notification_only: false,
+        }).unwrap();
+        assert_eq!(proofed["handoff"]["state"], "proofed");
+
+        save(&mut c, 2, "一步直交测试 r2", "哈基米终审润色后的清晰正文。");
+        let signed = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(),
+            handoff_id: id.clone(),
+            expected_revision: 1,
+            final_revision: 2,
+            title: "一步直交测试 r2".into(),
+            body: "哈基米终审润色后的清晰正文。".into(),
+            change_category: "wording".into(),
+            basis: "依据校对两栏润色定稿".into(),
+            signed_scope: "X 短帖".into(),
+            audience: None,
+            cover_text: None,
+        }).unwrap();
+        assert_eq!(signed["handoff"]["state"], "registered");
+        assert_eq!(signed["chain"]["state"], "formal_handoff");
+        let pub_task = task_id(&c, &id, "publisher_claim");
+        let pub_state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [pub_task], |r| r.get(0)).unwrap();
+        assert_eq!(pub_state, "claimed");
+    }
+
+    #[test]
+    fn x_article_sign_off_auto_completes_post_signoff_handoff() {
+        let mut c = db();
+        let art_key = Key { day: "2026-12-15".into(), fact: "P-TEST-WH-01".into(), channel: "x_article".into() };
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','x_article','写手','{}')", []).unwrap();
+            tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x_article',1,'长文实测标题','长文正文内容详细完整。','2026-12-15T01:00:00Z')", []).unwrap();
+            creative_plan::bind_draft(&tx, "2026-12-15", "P-TEST-WH-01", "x_article", 1, "PLAN-WH-01", 1).unwrap();
+            tx.commit().unwrap();
+        }
+        let submitted = apply_local(&mut c, &art_key, Action::SubmitForReview {
+            actor: "写手".into(),
+            request_key: "wh-art-01".into(),
+            revision: 1,
+            title: "长文实测标题".into(),
+            body: "长文正文内容详细完整。".into(),
+            source_task: 7002,
+            layout: None,
+            media_ids: vec![],
+            material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap();
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        apply_local(&mut c, &art_key, Action::RecordProof {
+            actor: "校对".into(),
+            handoff_id: id.clone(),
+            expected_revision: 1,
+            hard_errors: vec![],
+            fact_bottom_lines: vec!["事实已核".into()],
+            scope: "全文".into(),
+            checked_media: vec![],
+            evidence_refs: vec!["官方页".into()],
+            actual_result: None,
+            reason: None,
+            repair_notification_only: false,
+        }).unwrap();
+        let signed = apply_local(&mut c, &art_key, Action::SignOff {
+            actor: "哈基米".into(),
+            handoff_id: id.clone(),
+            expected_revision: 1,
+            final_revision: 1,
+            title: "长文实测标题".into(),
+            body: "长文正文内容详细完整。".into(),
+            change_category: "wording".into(),
+            basis: "依据校对记录终审签发".into(),
+            signed_scope: "X 长文".into(),
+            audience: None,
+            cover_text: None,
+        }).unwrap();
+        assert_eq!(signed["handoff"]["state"], "registered");
+        assert_eq!(signed["chain"]["state"], "formal_handoff");
+        let reg_body: String = c.query_row(
+            "SELECT body FROM writing_handoff_events WHERE handoff_id=?1 AND action='ceo_register'",
+            [&id],
+            |r| r.get(0),
+        ).unwrap();
+        let parsed: Value = serde_json::from_str(&reg_body).unwrap();
+        assert_eq!(parsed["target_platform"], "X");
+        assert_eq!(parsed["auto_handoff"], true);
     }
 }
