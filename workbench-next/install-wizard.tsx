@@ -304,7 +304,7 @@ function ReaderStep(){
    /* 宿主首版只有集合健康端点（按插件 GET 返回 405）；从集合里取本插件条目。
       sidecar 健康上报端点尚未实现，reader.reported 恒为空时如实说「未上报」，不当作可读取。 */
    const all=await apiGet<{plugins:{id:string;status?:string;missing?:{dependency:string;required?:string|null;reason?:string|null}[];reader?:{reported?:boolean;can_read?:boolean|null;reason?:string|null;version?:string|null;last_successful_read_at?:string|null;browser_provider?:string|null;profile_id?:string|null}|null}[]}>("/api/plugins/health");
-   const d=(all.plugins||[]).find(x=>x.id===readerRow.id)||{status:"未上报",missing:[]};
+   const d=(all.plugins||[]).find(x=>x.id===readerRow.id)||{id:readerRow.id,status:"未上报",missing:[],reader:null};
    setRev(v=>v+1);
    if(d.status==="healthy"&&d.reader?.reported&&d.reader.can_read===true){
     setHealthNote(`健康检查通过：可读取。版本 ${d.reader.version||"未上报"}，最近成功读取 ${bjTimeFull(d.reader.last_successful_read_at)}。`);

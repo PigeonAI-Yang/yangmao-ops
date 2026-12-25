@@ -67,14 +67,13 @@ pub(crate) fn resolve(db: &Connection, docs: &Path, day: &str, key: &str) -> Res
         .optional()?
     {
         let resolved_day = source_day.as_deref().unwrap_or(day);
-        let mut found: Option<Value> = if resolved_day == day {
-            resolve(db, docs, resolved_day, &source_key)?
-        } else if db
-            .query_row("SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)", [resolved_day], |r| {
-                r.get::<_, bool>(0)
-            })
-            .unwrap_or(false)
-        {
+        let in_db = resolved_day == day
+            || db
+                .query_row("SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)", [resolved_day], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .unwrap_or(false);
+        let mut found: Option<Value> = if in_db {
             resolve(db, docs, resolved_day, &source_key)?
         } else {
             match crate::import::archived_writing_source(docs, resolved_day, &source_key) {

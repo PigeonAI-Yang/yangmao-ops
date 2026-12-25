@@ -84,6 +84,7 @@ export type OpenWorkSummary = {
     without_due_record?: number;
     without_due_record_note?: string;
     overdue_task_ids?: number[];
+    historical_expired_unclaimed?: number;
   };
 };
 export function useOpenWork() {

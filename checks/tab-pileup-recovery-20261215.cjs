@@ -1286,10 +1286,10 @@ async function main(){
     await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
     return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
   });
-  const sourcePaths={before:"browser-extension/background-sw-r48.js",
+  const sourcePaths={before:"checks/fixtures/background-sw-r48.js",
     after:path.relative(ROOT,CANDIDATE).replace(/\\/g,"/"),build:CANDIDATE_BUILD,
     manifest_version:MANIFEST.version};
-  const beforeSource=fs.readFileSync(path.join(EXT,"background-sw-r48.js"),"utf8");
+  const beforeSource=fs.readFileSync(path.join(ROOT,"checks","fixtures","background-sw-r48.js"),"utf8");
   const afterSource=fs.readFileSync(CANDIDATE,"utf8");
   const xListSource=fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8");
   const confirmedCloseWiring='if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{';

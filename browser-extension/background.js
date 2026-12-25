@@ -4278,7 +4278,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         }
       },
       annotate:async(url,t,ledger)=>{publicDocument=publicDocument||null;},
-      now:Date.now,waiting,view,checked,
+      now:Date.now,waiting,view,
       orderedTileFacts,orderedApproved,
       tab,tabLedger,
     });

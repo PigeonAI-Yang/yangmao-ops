@@ -121,12 +121,9 @@ fn next_queue_entry(tx: &Connection, at: &str) -> anyhow::Result<Option<i64>> {
 
 pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     const EXTENSION_ACTIONS: [&str; 3] = ["next", "claim", "finish"];
-    const HOST_ACTIONS: [&str; 2] = ["order", "list"];
     let action_field = v["action"].as_str().unwrap_or("");
     if EXTENSION_ACTIONS.contains(&action_field) {
         crate::extension_jobs::host_or_paired(&app, &h)?;
-    } else if HOST_ACTIONS.contains(&action_field) {
-        crate::same_host(&app, &h)?;
     } else {
         crate::same_host(&app, &h)?;
     }

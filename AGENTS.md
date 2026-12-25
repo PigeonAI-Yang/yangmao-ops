@@ -1,5 +1,22 @@
-# Yangmao operations repository rules
+# yangmao-ops
 
-Read [the worktree policy](docs/operations/WORKTREE-POLICY.md) before starting implementation work. Existing worktrees are reused by default; a new one needs a documented isolation reason and cleanup condition. Do not force-remove dirty worktrees without an archive, and keep production release authorization separate from development and acceptance.
+Single source of truth for the Yangmaotuan workbench (`src/` Rust server, `ui/` + `workbench-next/` React UI, `browser-extension/` Chrome extension).
 
-For workbench feature requests and desktop releases, follow the [request-to-release workflow](docs/operations/2026-12-07-request-to-release.md). Resume from the existing request item: check its owner, acceptance criteria, authorized actions, latest verified result, and next action before repeating work. Keep implementation, remote merge, release, and installation verification distinct. Report an update as available only after reading back the signed release from the client's configured update source. If delivery stops, record the failed step, who owns recovery, and what resumes it.
+## Mandatory gate (run before any commit / PR)
+
+```powershell
+pwsh -File scripts/check-all.ps1
+```
+
+All rules below are enforced mechanically — do not duplicate them in prose:
+- `checks/repo-guardrails.cjs`: blocks duplicate extension dirs, historical snapshots, stale `background-sw-r*.js`, scratch scripts in `checks/`, un-audited `chrome.tabs/windows.create`, blocking IO inside Rust `Immediate` write transactions, and un-ignored local-machine test paths.
+- `npm run lint:ext`: ESLint runtime bug checks on `browser-extension/*.js`.
+- `npm run typecheck` + `npm run build:next`: TypeScript check (`tsconfig.json`) and Vite build.
+- `cargo clippy --locked --bin yangmao-ops`: denies `correctness`, `suspicious`, `await_holding_lock`, `await_holding_refcell_ref`, and `if_same_then_else` (see `[lints.clippy]` in `Cargo.toml`).
+- `cargo test --locked --bin yangmao-ops` + 15 extension behavior suites.
+
+## Human-judgment boundaries (cannot be linted)
+
+- Reuse existing worktrees; archive before removing dirty ones (`docs/operations/WORKTREE-POLICY.md`).
+- Keep development, remote merge, signed release, and production swap authorization separate (`docs/operations/2026-12-07-request-to-release.md`).
+- Never leave temporary debug scripts or copy-pasted directory snapshots in the repository.

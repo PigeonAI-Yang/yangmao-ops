@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "allowJs": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "types": ["vite/client"],
+    "strict": false,
+    "noImplicitAny": false,
+    "noUnusedLocals": false
+  },
+  "include": [
+    "ui/**/*.ts",
+    "ui/**/*.tsx",
+    "workbench-next/**/*.ts",
+    "workbench-next/**/*.tsx"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "dist-next",
+    "ui/preview/**"
+  ]
+}

@@ -830,10 +830,12 @@ fn import(db: &mut Connection, docs: &Path, day: &str, execution: Execution, ope
         let proof = original.as_ref().filter(|r|r["source_ids"].as_array().is_none_or(|ids| ids.iter().any(|v|v==id)));
         let observed = proof.map_or(Value::Null, |r|json!({"observation":r}));
         let state = if let Some(proof)=proof {
-            if proof["outcome"]=="read" && proof["body"].as_str().is_none_or(str::is_empty)
-                && proof["snippets"].as_array().is_none_or(Vec::is_empty) {
-                "unverified_archive"
-            } else if hold_observation(proof) && gate.as_ref().is_none_or(|v| v["reason"]!="protected_stop") {
+            let empty_read = proof["outcome"]=="read"
+                && proof["body"].as_str().is_none_or(str::is_empty)
+                && proof["snippets"].as_array().is_none_or(Vec::is_empty);
+            let held_unstopped = hold_observation(proof)
+                && gate.as_ref().is_none_or(|v| v["reason"]!="protected_stop");
+            if empty_read || held_unstopped {
                 "unverified_archive"
             } else {
                 disposition(&observed,active.is_some())

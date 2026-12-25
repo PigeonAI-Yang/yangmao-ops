@@ -74,8 +74,12 @@ const PLATFORM_ICON: Record<string, {icon: string; color: string}> = {
 };
 
 const fmt = (n: number | null | undefined) => (n == null ? "—" : n.toLocaleString("zh-CN"));
-const compact = (n: number | null | undefined) =>
-  n == null ? "—" : n >= 10000 ? Number((n / 10000).toFixed(1)) + "万" : fmt(n);
+const compact = (n: number | string | null | undefined) => {
+  if (n == null) return "—";
+  const num = typeof n === "number" ? n : Number(n);
+  if (!Number.isFinite(num)) return String(n);
+  return num >= 10000 ? Number((num / 10000).toFixed(1)) + "万" : fmt(num);
+};
 const signed = (n: number | null | undefined) => (n == null ? "—" : (n >= 0 ? "+" : "") + fmt(n));
 
 export function accountMetricsOf(p: Platform): AccountMetrics | undefined {

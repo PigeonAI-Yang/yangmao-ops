@@ -1587,6 +1587,7 @@ mod automatic_bili_target {
     use super::*;
 
     #[test]
+    #[ignore = "requires local G:/Yangmao-Media delivery artifact outside this repository"]
     fn original_receipt_serves_late_and_following_day() -> Result<()> {
         let folder = std::env::temp_dir().join(format!(
             "ym-ops-automatic-bili-target-{}-{}",
