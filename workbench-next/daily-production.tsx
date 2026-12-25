@@ -1,6 +1,7 @@
 import React,{useRef,useState} from "react";
 import type {FrameProps} from "../ui/main";
 import {Sheet,bjTime,useRead} from "./controls";
+import {Badge,Button,EmptyState,PageHeader,Panel} from "./primitives";
 
 type DailyRoleTask={id:number;state:string;session?:string;review?:string;preview?:string};
 type DailyFile={path:string;sha256:string};
@@ -159,15 +160,17 @@ function RequestForm({state,onDone}:{state:DailyState;onDone:()=>void}){
   };
   return <div className="dp-form">
     {state.status!=="视频已取消"&&<>
-      {!imported&&<button type="button" disabled={busy} onClick={()=>setImported(p?{...p,approval:"",signoff:""}:emptyPackage(state.day))}>{p?"登记哈基米重签的新版本":"从真实签发包建单"}</button>}
+      {!imported&&<Button size="sm" disabled={busy} onClick={()=>setImported(p?{...p,approval:"",signoff:""}:emptyPackage(state.day))}>{p?"登记哈基米重签的新版本":"从真实签发包建单"}</Button>}
       {imported&&<><ImportedPackage day={state.day} draft={imported} busy={busy} setBusy={setBusy} onChange={d=>{setMissing([]);setImported(d)}}/>
-        {missing.length?<p role="alert">缺件未补齐：{missing.join("；")}</p>:null}
-        <button disabled={busy} onClick={submitPackage}>{p?"登记已重签的新版本":"建单并派设计与剪辑"}</button>
-        <button disabled={busy} onClick={()=>setImported(null)}>取消登记</button></>}
+        {missing.length?<p className="ds-note ds-note--danger" role="alert">缺件未补齐：{missing.join("；")}</p>:null}
+        <div className="ds-inline-actions">
+          <Button size="sm" variant="primary" disabled={busy} onClick={submitPackage}>{p?"登记已重签的新版本":"建单并派设计与剪辑"}</Button>
+          <Button size="sm" disabled={busy} onClick={()=>setImported(null)}>取消登记</Button>
+        </div></>}
     </>}
     {p&&state.status!=="视频已取消"&&<><h3>CEO 记录取消</h3>
       <label>取消依据（站长明确指令）<input value={approval} onChange={e=>setApproval(e.target.value)}/></label>
-      <button disabled={busy||!approval.trim()} onClick={()=>post({action:"cancel",actor:"CEO",request_key:stableKey("daily",state.day,"cancel",approval),evidence:approval})}>记录视频取消</button>
+      <Button size="sm" variant="danger" disabled={busy||!approval.trim()} onClick={()=>post({action:"cancel",actor:"CEO",request_key:stableKey("daily",state.day,"cancel",approval),evidence:approval})}>记录视频取消</Button>
     </>}
     {error&&<p role="alert">{error}</p>}
   </div>;
@@ -209,24 +212,24 @@ function RoleCard({date,state,role,task,onDone}:{date:string;state:DailyState;ro
     <p>状态：{STATE_LABEL[task.state]||task.state}{task.session?` · 领取会话 ${task.session}`:""}</p>
     {task.review&&<p className="dim">验收依据：{task.review}</p>}{task.preview&&<p className="dim">预览：{task.preview}</p>}
     <label>我的办理会话<input value={session} onChange={e=>setSession(e.target.value)} placeholder="例：bot-3 / 会话 C1"/></label>
-    {task.state==="assigned"&&<button disabled={busy||!session.trim()} onClick={()=>send("claim")}>领取</button>}
+    {task.state==="assigned"&&<Button size="sm" variant="primary" disabled={busy||!session.trim()} onClick={()=>send("claim")}>领取</Button>}
     {task.state==="claimed"&&!task.session&&<>
       <label>本人恢复领取依据<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="说明原单、重签依据与本人会话"/></label>
-      <button disabled={busy||!session.trim()||!evidence.trim()} onClick={()=>send("claim_recover",{evidence},"claim-recover")}>本人恢复领取</button>
+      <Button size="sm" disabled={busy||!session.trim()||!evidence.trim()} onClick={()=>send("claim_recover",{evidence},"claim-recover")}>本人恢复领取</Button>
     </>}
     {task.state==="claimed"&&task.session&&<>
       {part&&<><label>检查点产物<select value={part} onChange={e=>{setPart(e.target.value);setFile(null);setEvidence("")}}>{readyParts.map(p=><option key={p}>{p}</option>)}</select></label>
       <label>选择该产物的真实文件<input key={part} type="file" onChange={e=>void readFile(e.currentTarget)}/></label></>}
       <label>检查证据<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="实际目检或校验依据"/></label>
-      {session.trim()&&!sameSession&&<p role="alert">请用原领取会话办理。</p>}
-      {part?<button disabled={busy||!sameSession||file?.part!==part||!evidence.trim()} onClick={()=>send("checkpoint",{part,file:file?.ref,evidence},`checkpoint-${part}`)}>登记检查点 {part}</button>:<>
+      {session.trim()&&!sameSession&&<p className="ds-note ds-note--danger" role="alert">请用原领取会话办理。</p>}
+      {part?<Button size="sm" variant="primary" disabled={busy||!sameSession||file?.part!==part||!evidence.trim()} onClick={()=>send("checkpoint",{part,file:file?.ref,evidence},`checkpoint-${part}`)}>登记检查点 {part}</Button>:<>
         <label>交付预览文件<input type="file" onChange={e=>setPreview(e.target.files?.[0]?.name||"")}/></label>
-        <button disabled={busy||!sameSession||!preview||!evidence.trim()} onClick={()=>send("deliver",{preview,evidence})}>交付待 CEO 验收</button>
+        <Button size="sm" variant="primary" disabled={busy||!sameSession||!preview||!evidence.trim()} onClick={()=>send("deliver",{preview,evidence})}>交付待 CEO 验收</Button>
       </>}</>}
     {task.state==="delivered"&&<>
       {CHECK_ITEMS[role]?.map(name=><label key={name}><input type="checkbox" checked={!!checks[name]} onChange={e=>setChecks({...checks,[name]:e.target.checked})}/>{name}</label>)}
       <label>逐项验收证据<input value={acceptEvidence} onChange={e=>setAcceptEvidence(e.target.value)} placeholder="验收人看到的具体依据"/></label>
-      <button disabled={busy||!acceptEvidence.trim()||CHECK_ITEMS[role]?.some(n=>!checks[n])} onClick={()=>post({action:"receive",actor:"CEO",request_key:stableKey("daily",date,"receive",role,task.id,state.package?.revision||""),role,task_id:task.id,checks,evidence:acceptEvidence})}>CEO 逐项验收</button></>}
+      <Button size="sm" variant="primary" disabled={busy||!acceptEvidence.trim()||CHECK_ITEMS[role]?.some(n=>!checks[n])} onClick={()=>post({action:"receive",actor:"CEO",request_key:stableKey("daily",date,"receive",role,task.id,state.package?.revision||""),role,task_id:task.id,checks,evidence:acceptEvidence})}>CEO 逐项验收</Button></>}
     <p className="dim">具体制作按[日报制作 Skill](../yangmao-web/skills/yangmao-daily-video/SKILL.md) 和 tools/daily-video/daily_run.py 办理；工作台只登记状态与回执。</p>
     {error&&<p role="alert">{error}</p>}
   </div>;
@@ -265,12 +268,12 @@ function PlatformRegistry({state,onDone}:{state:DailyState;onDone:()=>void}){
       }catch(e){setError((e as Error).message)}finally{setBusy(false)}
     }} disabled={busy}/></label>
     <label>或填写已实际归档的目录与回执<input value={archive} onChange={e=>setArchive(e.target.value)} placeholder="G:/Yangmao-Media/video/…/delivery"/></label>
-    <button disabled={busy||!session.trim()||!state.tasks[EDIT]||state.tasks[EDIT].session!==session||(!archiveFile&&!archive.trim())} onClick={()=>submit("archive")}>剪辑师本人登记归档</button>
-    {!state.tasks[EDIT]?.session&&<p className="dim">请先回读剪辑师当前领取会话；未领取时不能登记归档。</p>}
-    {state.tasks[EDIT]?.session&&session.trim()&&state.tasks[EDIT].session!==session&&<p role="alert">会话与当前领取人不符，不能代登记。</p>}
+    <Button size="sm" variant="primary" disabled={busy||!session.trim()||!state.tasks[EDIT]||state.tasks[EDIT].session!==session||(!archiveFile&&!archive.trim())} onClick={()=>submit("archive")}>剪辑师本人登记归档</Button>
+    {!state.tasks[EDIT]?.session&&<p className="ds-note">请先回读剪辑师当前领取会话；未领取时不能登记归档。</p>}
+    {state.tasks[EDIT]?.session&&session.trim()&&state.tasks[EDIT].session!==session&&<p className="ds-note ds-note--danger" role="alert">会话与当前领取人不符，不能代登记。</p>}
     {!confirmed&&<><label>平台结果<select value={result} onChange={e=>setResult(e.target.value)}>{["待核","已排","已确认"].map(v=><option key={v}>{v}</option>)}</select></label>
     <label>平台证据（已确认必须填真实链接）<input value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="https://…"/></label>
-    <button disabled={busy||!evidence.trim()} onClick={()=>submit("platform")}>登记平台结果</button></>}
+    <Button size="sm" variant="primary" disabled={busy||!evidence.trim()} onClick={()=>submit("platform")}>登记平台结果</Button></>}
     {error&&<p role="alert">{error}</p>}
   </div>;
 }
@@ -279,40 +282,44 @@ export function DailyProductionView({date,state:s,onDone:done}:{date:string;stat
   const [sheet,setSheet]=useState("");
   const missing=s.missing||[];
   return <div className="view" data-view="daily-production">
-    <div className="bar"><h1 className="view-title">日报制作协作</h1><div className="controls"><small>{date} · 北京时间</small><button className="button" onClick={done}>回读</button></div></div>
-    <section className="group"><div className="head"><h2>本期状态</h2><span className="chip">{s.status}</span></div>
+    <PageHeader
+      title="日报制作协作"
+      subtitle={`${date} · 北京时间`}
+      actions={<Button variant="primary" size="sm" onClick={done}>回读刷新</Button>}
+    />
+    <Panel title="本期状态" meta={<Badge tone={s.status==="制作已验收"?"success":s.status==="视频已取消"?"danger":"info"} dot>{s.status}</Badge>}>
       <p>{s.package?`签发包 ${s.package.revision} · 依据 ${s.package.approval}`:"还没有办理正式签发包。"}</p>
-      <p className="dim">{s.package?`文件指纹 ${Object.values(s.package.files).map(f=>sha(f.sha256)).join(" · ")}`:"先由 CEO 从哈基米终审消息或附件建单，不猜最新文件。"}</p>
-      <p className="dim">步骤 {s.seq} · 最近更新 {bj(s.updated_at)}</p>
-      {s.invalidated?.length?<p>本版重做：{s.invalidated.join("、")}</p>:null}
-      {s.cancel_evidence&&<p role="note">视频取消依据：{s.cancel_evidence}。文字版与历史证据保留。</p>}
-    </section>
-    <div className="columns two">
-      <section className="panel"><div className="head"><h2>岗位领取与交付</h2></div>
+      <p className="ds-note">{s.package?`文件指纹 ${Object.values(s.package.files).map(f=>sha(f.sha256)).join(" · ")}`:"先由 CEO 从哈基米终审消息或附件建单，不猜最新文件。"}</p>
+      <p className="ds-note">步骤 {s.seq} · 最近更新 {bj(s.updated_at)}</p>
+      {s.invalidated?.length?<p className="ds-note ds-note--danger">本版重做：{s.invalidated.join("、")}</p>:null}
+      {s.cancel_evidence&&<p className="ds-note" role="note">视频取消依据：{s.cancel_evidence}。文字版与历史证据保留。</p>}
+    </Panel>
+    <div className="ds-grid-2">
+      <Panel title="岗位领取与交付">
         {s.status!=="视频已取消"&&ROLES.map(([role])=><RoleCard key={`${role}:${s.tasks[role]?.id}:${s.package?.revision}`} date={date} state={s} role={role} task={s.tasks[role]} onDone={done}/>)}
-        <p className="dim">同一动作只由原领取会话办理；换会话先回读当前负责人和版本，不覆盖在制成果。</p>
-      </section>
-      <section className="panel"><div className="head"><h2>缺件与产物</h2><button className="link-button" onClick={()=>setSheet("matrix")}>查看变更矩阵 ›</button></div>
-        {missing.length?<ul>{missing.map((m,i)=><li key={i}>{m}</li>)}</ul>:<p className="dim">签发包已列入画面清单；成片内容仍须剪辑师逐图目检。</p>}
-        <table><thead><tr><th>产物</th><th>责任岗</th><th>状态</th></tr></thead><tbody>{OUTPUTS.map(o=>{
+        <p className="ds-note">同一动作只由原领取会话办理；换会话先回读当前负责人和版本，不覆盖在制成果。</p>
+      </Panel>
+      <Panel title="缺件与产物" actions={<Button variant="link" size="sm" onClick={()=>setSheet("matrix")}>查看变更矩阵 ›</Button>}>
+        {missing.length?<ul>{missing.map((m,i)=><li key={i}>{m}</li>)}</ul>:<p className="ds-note">签发包已列入画面清单；成片内容仍须剪辑师逐图目检。</p>}
+        <table className="tbl data-table"><thead><tr><th>产物</th><th>责任岗</th><th>状态</th></tr></thead><tbody>{OUTPUTS.map(o=>{
           const out=s.outputs?.[o];const role=ROLE_OUTPUT["平面设计师"]?.includes(o)?ROLE_LABEL["平面设计师"]:ROLE_LABEL["剪辑师"];
           return <tr key={o}><td>{o}{out?` · ${sha(out.file.sha256)}`:""}</td><td>{role}</td><td>{out?`同版 ${out.revision} · ${bj(out.at)}`:"未交"}</td></tr>;
         })}</tbody></table>
-      </section>
+      </Panel>
     </div>
-    <section className="group"><div className="head"><h2>平台收尾</h2></div>
+    <Panel title="平台收尾">
       {s.status==="制作已验收"&&<PlatformRegistry key={s.tasks[EDIT]?.id} state={s} onDone={done}/>}
-      <table><thead><tr><th>平台</th><th>归档</th><th>平台结果</th><th>下一步</th></tr></thead><tbody>{PLATFORMS.map(p=>{
+      <table className="tbl data-table"><thead><tr><th>平台</th><th>归档</th><th>平台结果</th><th>下一步</th></tr></thead><tbody>{PLATFORMS.map(p=>{
         const row=s.platforms?.[p]||{state:"待交付"};return <tr key={p}><td>{p}</td>
           <td>{row.archived?`已归档 · ${row.archive_ref||"—"} · ${bj(row.archive_at)}`:"未归档"}</td>
-          <td>{PLATFORM_LABEL[row.state]||row.state}{(row.publication_ref||row.evidence)?` · ${row.publication_ref||row.evidence}`:""}</td>
+          <td><Badge tone={row.state==="已确认"?"success":row.state==="待核"?"warning":"neutral"}>{PLATFORM_LABEL[row.state]||row.state}</Badge>{(row.publication_ref||row.evidence)?` · ${row.publication_ref||row.evidence}`:""}</td>
           <td>{row.state==="已交付"?"等站长手动发布后登记平台证据；归档不触发发帖":row.state==="待核"?"平台侧核实，禁止重发":"按岗位手册办理"}</td></tr>;
       })}</tbody></table>
-      <p className="dim">归档由剪辑师本人完成并只通知 CEO。平台发布由站长手动进行；平台未知不当作已发，归档也不要求先发帖。</p>
-    </section>
+      <p className="ds-note">归档由剪辑师本人完成并只通知 CEO。平台发布由站长手动进行；平台未知不当作已发，归档也不要求先发帖。</p>
+    </Panel>
     <RequestForm key={s.package?.revision||"new"} state={s} onDone={done}/>
     {sheet==="matrix"&&<Sheet title="D03 变更与恢复矩阵" close={()=>setSheet("")}>
-      <table><thead><tr><th>触发</th><th>重做</th><th>保留</th></tr></thead><tbody>
+      <table className="tbl data-table"><thead><tr><th>触发</th><th>重做</th><th>保留</th></tr></thead><tbody>
         <tr><td>口播改版</td><td>先重签；配音对齐、简体标准、X版、繁体YouTube</td><td>未变化的已核原图</td></tr>
         <tr><td>只换某张图</td><td>画面及依赖它的成片</td><td>口播与对齐</td></tr>
         <tr><td>只换平台封面</td><td>封面与嵌入它的版本</td><td>不依赖该封面的成片</td></tr>
@@ -328,8 +335,8 @@ export function DailyProduction({date}:Pick<FrameProps,"date">){
   const {data,error}=useRead<DailyData>(`/api/days/${date}/daily-production`,tick);
   const s=asDailyState(data);
   const done=()=>refresh(v=>v+1);
-  if(error)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">{error}</p></div>;
-  if(!data||(s&&s.day!==date))return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p className="dim">正在读取日报协作状态…</p></div>;
-  if(!s)return <div className="view" data-view="daily-production"><h1>日报制作协作</h1><p role="alert">日报接口返回缺少 day/status/seq/tasks，已停止加载；请核对 API 形状，不会无限等待。</p></div>;
+  if(error)return <div className="view" data-view="daily-production"><PageHeader title="日报制作协作" subtitle={date}/><Panel><p className="ds-note ds-note--danger" role="alert">{error}</p></Panel></div>;
+  if(!data||(s&&s.day!==date))return <div className="view" data-view="daily-production"><PageHeader title="日报制作协作" subtitle={date}/><Panel><EmptyState text="正在读取日报协作状态…"/></Panel></div>;
+  if(!s)return <div className="view" data-view="daily-production"><PageHeader title="日报制作协作" subtitle={date}/><Panel><p className="ds-note ds-note--danger" role="alert">日报接口返回缺少 day/status/seq/tasks，已停止加载；请核对 API 形状，不会无限等待。</p></Panel></div>;
   return <DailyProductionView key={date} date={date} state={s} onDone={done}/>;
 }

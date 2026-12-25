@@ -1,11 +1,12 @@
 import React from "react";
 import {DailyScriptPanel,type FrameProps} from "../ui/main";
 import {route} from "./controls";
+import {Badge,EmptyState,LinkAction,PageHeader,Panel} from "./primitives";
 
 type Day=NonNullable<FrameProps["day"]>;
 
 export function EvidenceLink({href,label="打开原件"}:{href?:string|null;label?:string}){
-  return href?.startsWith("/api/")?<a href={href} target="_blank" rel="noreferrer">{label} ↗</a>:null;
+  return href?.startsWith("/api/")?<LinkAction variant="link" size="sm" href={href} target="_blank" rel="noreferrer">{label} ↗</LinkAction>:null;
 }
 
 export const evidenceHref=(date:string,id?:string|null)=>id?`/api/days/${date}/evidence/${encodeURIComponent(id)}`:undefined;
@@ -19,57 +20,134 @@ export function WriterRecords({day,date,error,tab}:{day:Day|null|undefined;date:
   const daily=tab==="daily-script";
   const rows=day?.inbox.filter(r=>daily?r.kind==="daily_script":
     r.kind!=="daily_script"&&r.kind!=="morning_source"&&!r.evidence_url?.endsWith("/morning-w1"))||[];
-  return <div className="view" data-view="write-records">
-    <header className="bar"><h1>{daily?"日报审定与留存稿":"写手交接与事实版本"}</h1><p>业务日 {date}</p></header>
-    <nav className="tabs" aria-label="写稿入口">
-      <a href={route("write",date)}>写稿</a>
-      <a aria-current={!daily?"page":undefined} href={writerRecords(date)}>写手交接与事实版本</a>
-      <a aria-current={daily?"page":undefined} href={dailyScriptLink(date)}>日报审定与留存稿</a>
-    </nav>
-    {error&&<p role="alert">{error}</p>}
-    {rows.length===0&&!error&&<p>{!day?"正在读取业务日…":daily?"本业务日没有可查的日报审定记录。":"本业务日没有可查的写手交接。"}</p>}
-    {rows.map(r=><article className="panel" key={r.id} aria-label={r.title}>
-      <h2>{r.title}</h2><p>{r.status}</p><p>{r.summary}</p>
-      {r.daily_script?<><p>当前版本：{r.daily_script.current_revision} · {r.daily_script.versions.length} 条审定记录</p>
-        <DailyScriptPanel ds={r.daily_script}/></>:<EvidenceLink href={r.source_href||r.evidence_url||evidenceHref(date,r.evidence)}/>}
-      <div className="tabs">{r.fact_ids.map(id=><a key={id} href={route("write",date,{fact:id})}>{id}</a>)}
-        {r.candidate_ids?.map(id=><a key={id} href={route("write",date,{candidate:id})}>{id}</a>)}</div>
-    </article>)}
-    {!daily&&<section className="panel" aria-label="工作台收到的事实版本"><h2>工作台收到的事实版本</h2>
-      {(day?.material_handoff||[]).map(r=><article key={r.fact+":"+r.digest}>
-        <h3>{r.title}</h3><p>{r.fact} · {r.status} · 快照 {r.snapshot_revision} · <time dateTime={r.first_seen_at}>{r.first_seen_at}</time></p>
-        {r.summary&&<p>{r.summary}</p>}<p>SHA-256 <code>{r.digest}</code></p>
-        {day?.facts.some(f=>f.id===r.fact)&&<a href={route("write",date,{fact:r.fact})}>打开事实卡 {r.fact} ↗</a>}
-      </article>)}</section>}
-    {!daily&&Boolean(day?.drafts.length)&&<section className="panel" aria-label="本地草稿"><h2>本地草稿</h2>
-      <ul>{day?.drafts.map(r=><li key={r.fact+":"+r.channel}>
-        <a href={route("write",date,{[/^C-/.test(r.fact)?"candidate":"fact"]:r.fact,channel:r.channel})}>{r.title||"未写首版"} · {r.fact}</a>
-        {" · "}{r.channel} · {r.revision?`第 ${r.revision} 版`:"空槽"}{r.owner&&` · ${r.owner}`}
-      </li>)}</ul></section>}
-  </div>;
+
+  return (
+    <div className="view" data-view="write-records">
+      <PageHeader
+        title={daily?"日报审定与留存稿":"写手交接与事实版本"}
+        subtitle={`业务日 ${date}`}
+        actions={
+          <nav className="ds-subnav" aria-label="写稿入口">
+            <a href={route("write",date)}>写稿</a>
+            <a aria-current={!daily?"page":undefined} href={writerRecords(date)}>写手交接与事实版本</a>
+            <a aria-current={daily?"page":undefined} href={dailyScriptLink(date)}>日报审定与留存稿</a>
+          </nav>
+        }
+      />
+
+      {error&&<p className="ds-note ds-note--danger" role="alert">{error}</p>}
+      {rows.length===0&&!error&&(
+        <Panel>
+          <EmptyState text={!day?"正在读取业务日…":daily?"本业务日没有可查的日报审定记录。":"本业务日没有可查的写手交接。"}/>
+        </Panel>
+      )}
+
+      {rows.map(r=>(
+        <Panel key={r.id} title={r.title} meta={<Badge>{r.status}</Badge>}>
+          <p className="ds-note">{r.summary}</p>
+          {r.daily_script?(
+            <>
+              <p className="ds-note">当前版本：{r.daily_script.current_revision} · {r.daily_script.versions.length} 条审定记录</p>
+              <DailyScriptPanel ds={r.daily_script}/>
+            </>
+          ):(
+            <EvidenceLink href={r.source_href||r.evidence_url||evidenceHref(date,r.evidence)}/>
+          )}
+          <div className="ds-inline-actions">
+            {r.fact_ids.map(id=><LinkAction key={id} variant="secondary" size="sm" href={route("write",date,{fact:id})}>{id}</LinkAction>)}
+            {r.candidate_ids?.map(id=><LinkAction key={id} variant="secondary" size="sm" href={route("write",date,{candidate:id})}>{id}</LinkAction>)}
+          </div>
+        </Panel>
+      ))}
+
+      {!daily&&(
+        <Panel title="工作台收到的事实版本" meta={<Badge>{(day?.material_handoff||[]).length} 项</Badge>}>
+          {!(day?.material_handoff||[]).length&&<EmptyState text="暂无事实版本记录。"/>}
+          {(day?.material_handoff||[]).map(r=>(
+            <div className="ds-kv-row" key={r.fact+":"+r.digest}>
+              <div className="ds-kv-row__label">
+                <span className="ds-kv-row__title">{r.title}</span>
+                <span className="ds-kv-row__hint">{r.fact} · {r.status} · 快照 {r.snapshot_revision} · {r.first_seen_at}</span>
+                {r.summary&&<span className="ds-kv-row__hint">{r.summary}</span>}
+              </div>
+              {day?.facts.some(f=>f.id===r.fact)&&(
+                <LinkAction variant="link" size="sm" href={route("write",date,{fact:r.fact})}>打开事实卡 {r.fact} ›</LinkAction>
+              )}
+            </div>
+          ))}
+        </Panel>
+      )}
+
+      {!daily&&Boolean(day?.drafts.length)&&(
+        <Panel title="本地草稿" meta={<Badge>{day?.drafts.length} 篇</Badge>}>
+          {day?.drafts.map(r=>(
+            <div className="ds-kv-row" key={r.fact+":"+r.channel}>
+              <div className="ds-kv-row__label">
+                <LinkAction variant="link" size="sm" href={route("write",date,{[/^C-/.test(r.fact)?"candidate":"fact"]:r.fact,channel:r.channel})}>
+                  {r.title||"未写首版"} · {r.fact}
+                </LinkAction>
+                <span className="ds-kv-row__hint">{r.channel} · {r.revision?`第 ${r.revision} 版`:"空槽"}{r.owner?` · ${r.owner}`:""}</span>
+              </div>
+            </div>
+          ))}
+        </Panel>
+      )}
+    </div>
+  );
 }
 
 export function ProductionRecords({day}:{day:Day}){
-  return <section className="panel" aria-label="历史制作记录">
-    <h2>历史制作记录</h2><p>业务日 {day.date}。历史送达记录只供查证，不作为制作授权。</p>
-    {day.work.length===0&&<p>本业务日没有制作记录。</p>}
-    {day.work.map((r,i)=><article key={i}><h3>{r.role}</h3><p>{r.summary}</p><EvidenceLink href={evidenceHref(day.date,r.evidence)}/></article>)}
-  </section>;
+  return (
+    <Panel title="历史制作记录" meta={<Badge>{day.date}</Badge>}>
+      <p className="ds-note">历史送达记录只供查证，不作为制作授权。</p>
+      {day.work.length===0&&<EmptyState text="本业务日没有制作记录。"/>}
+      {day.work.map((r,i)=>(
+        <div className="ds-kv-row" key={i}>
+          <div className="ds-kv-row__label">
+            <span className="ds-kv-row__title">{r.role}</span>
+            <span className="ds-kv-row__hint">{r.summary}</span>
+          </div>
+          <EvidenceLink href={evidenceHref(day.date,r.evidence)}/>
+        </div>
+      ))}
+    </Panel>
+  );
 }
 
 export function RelationshipInboxLinks({day,date}:{day?:Day|null;date:string}){
   if(!day)return null;
   const rows=day.relationship_inbox||[];
-  return <section className="panel" aria-label="关系待办"><h2>关系待办</h2>
-    <p>业务日 {date} · 领取、交付或签收在「派单与交接」的原单办理。</p>
-    {rows.length===0?<p>本日没有关系待办投影。</p>:<ul>{rows.map(r=><li key={r.id}><a href={route("work",date,{task:String(r.id)})}>打开关系原单 #{r.id}</a> · {r.title} · {r.assignee}</li>)}</ul>}
-  </section>;
+  if(rows.length===0)return null;
+  return (
+    <Panel title="关系待办" meta={<Badge tone="info">{rows.length} 项</Badge>}>
+      <details className="ds-details">
+        <summary>
+          业务日 {date} · 共 {rows.length} 条关系待办（如 {rows[0].title}）— 点击展开办理入口
+        </summary>
+        {rows.map(r=>(
+          <div className="ds-kv-row" key={r.id}>
+            <div className="ds-kv-row__label">
+              <span className="ds-kv-row__title">{r.title}</span>
+              <span className="ds-kv-row__hint">经办：{r.assignee}</span>
+            </div>
+            <LinkAction variant="link" size="sm" href={route("work",date,{task:String(r.id)})}>打开关系原单 #{r.id} ›</LinkAction>
+          </div>
+        ))}
+      </details>
+    </Panel>
+  );
 }
 
 export function LegacyInboxNotice({date}:{date:string}){
-  return <aside className="panel" role="status">旧收件箱入口已迁移，业务日 {date} 保留。
-    <ul><li>口播稿：<a href={dailyScriptLink(date)}>写稿 → 日报审定与留存稿</a></li>
-      <li>采集原件：<a href={morningLink(date)}>任务管理 → 资讯晨采</a></li>
-      <li><a href={writerRecords(date)}>写手交接与事实版本</a> · <a href={relationshipsLink(date)}>关系待办</a> · <a href={productionRecords(date)}>历史制作记录</a></li></ul>
-  </aside>;
+  return (
+    <Panel title="旧收件箱入口已迁移" meta={<Badge>{date}</Badge>}>
+      <div className="ds-inline-actions">
+        <LinkAction variant="secondary" size="sm" href={dailyScriptLink(date)}>日报审定与留存稿</LinkAction>
+        <LinkAction variant="secondary" size="sm" href={morningLink(date)}>资讯晨采</LinkAction>
+        <LinkAction variant="secondary" size="sm" href={writerRecords(date)}>写手交接与事实版本</LinkAction>
+        <LinkAction variant="secondary" size="sm" href={relationshipsLink(date)}>关系待办</LinkAction>
+        <LinkAction variant="secondary" size="sm" href={productionRecords(date)}>历史制作记录</LinkAction>
+      </div>
+    </Panel>
+  );
 }

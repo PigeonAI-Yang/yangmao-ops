@@ -4,6 +4,7 @@ import {DiagnosticView,statusLabel,type RunDetail,type TaskAdminIndex,type TaskR
 import {bjTime,bjDay,Sheet,useRead} from "./controls";
 import {DataTable} from "./data-table";
 import {collectionDiagnostics} from "./process-events";
+import {Badge,Button,EmptyState,LinkAction,Panel,Segmented} from "./primitives";
 import "./system-diagnostics.css";
 
 type Props=Pick<FrameProps,"date"|"day"|"error">;
@@ -11,8 +12,7 @@ export const diagnosticsLink=(date:string,extra:Record<string,string>={})=>"?"+n
 
 function Collection({date,day,error}:Props){
  const rows=day?.date===date?collectionDiagnostics(day):[];
- return <section className="group diag-list" aria-label="采集来源与缺口">
- <div className="diag-toolbar"><h2>采集来源与缺口</h2><small className="dim">{date||"业务日未选定"}</small></div>
+ return <Panel title="采集来源与缺口" flush meta={<Badge>{date||"业务日未选定"}</Badge>}>
  <DataTable label="采集来源与缺口" data={rows} rowKey={row=>row.kind+"|"+row.label} resetKey={date}
   cols={[
     {key:"kind",label:"类型",weight:4},
@@ -21,13 +21,13 @@ function Collection({date,day,error}:Props){
     {key:"evidence",label:"证据",weight:4},
   ]}
   cell={(row,c)=>{
-    if(c.key==="kind")return row.kind;
+    if(c.key==="kind")return <Badge>{row.kind}</Badge>;
     if(c.key==="label")return row.label;
-    if(c.key==="status")return row.status||"\u2014";
-    return row.href?<a className="link-button" href={row.href} target="_blank" rel="noreferrer">查看原件 ↗</a>:"\u2014";
+    if(c.key==="status")return row.status||"—";
+    return row.href?<LinkAction variant="link" size="sm" href={row.href} target="_blank" rel="noreferrer">查看原件 ↗</LinkAction>:"—";
   }}
   emptyText={error||(!day?"正在读取业务日…":"该业务日没有登记采集来源或缺口。")}/>
- </section>
+ </Panel>
 }
 
 function RunHistory({date}:Pick<Props,"date">){
@@ -43,12 +43,13 @@ function RunHistory({date}:Pick<Props,"date">){
  const rows=history.data||[];
  const fail=index.error||history.error;
  const close=()=>{setPicked("");if(params.has("run")){const url=new URL(location.href);url.searchParams.delete("run");window.history.replaceState(null,"",url)}};
- return <section className="group diag-list" aria-label="任务诊断记录">
- <div className="diag-toolbar">
- <label>任务<select value={chosen||""} disabled={!tasks.length} onChange={e=>setTask(e.target.value)}>{!tasks.length&&<option value="">等待任务</option>}{tasks.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
- <label>状态<select value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部</option>{Object.entries(statusLabel).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
- <label><input type="checkbox" checked={currentDay} disabled={!date} onChange={e=>setCurrentDay(e.target.checked)}/>仅 {date||"当前业务日"}</label>
- <button className="link-button" onClick={()=>setRefresh(v=>v+1)}>刷新记录</button>
+ return <Panel title="任务诊断记录" flush meta={<Badge>{rows.length} 条</Badge>} actions={<Button variant="link" size="sm" onClick={()=>setRefresh(v=>v+1)}>刷新记录</Button>}>
+ <div className="ds-table-toolbar">
+  <div className="ds-inline-actions">
+   <label className="ds-note">任务 <select value={chosen||""} disabled={!tasks.length} onChange={e=>setTask(e.target.value)}>{!tasks.length&&<option value="">等待任务</option>}{tasks.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+   <label className="ds-note">状态 <select value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部</option>{Object.entries(statusLabel).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+   <label className="ds-note"><input type="checkbox" checked={currentDay} disabled={!date} onChange={e=>setCurrentDay(e.target.checked)}/> 仅 {date||"当前业务日"}</label>
+  </div>
  </div>
  <DataTable label="任务诊断记录" data={rows} rowKey={run=>run.run_id} resetKey={(chosen||"")+"|"+status+"|"+currentDay}
   cols={[
@@ -59,13 +60,13 @@ function RunHistory({date}:Pick<Props,"date">){
   ]}
   cell={(run,c)=>{
     if(c.key==="at")return <>{run.date} {bjTime(run.finished_at||run.started_at||undefined)}</>;
-    if(c.key==="status")return statusLabel[run.status]||run.status;
-    if(c.key==="summary")return <span className="dt-text" title={run.summary||""}>{run.summary||"\u2014"}</span>;
-    return <button type="button" className="link-button" onClick={()=>setPicked(run.run_id)}>查看诊断 ›</button>;
+    if(c.key==="status")return <Badge tone={run.status==="succeeded"||run.status==="ok"?"success":run.status==="failed"?"danger":"neutral"}>{statusLabel[run.status]||run.status}</Badge>;
+    if(c.key==="summary")return <span className="dt-text" title={run.summary||""}>{run.summary||"—"}</span>;
+    return <Button variant="link" size="sm" onClick={()=>setPicked(run.run_id)}>查看诊断 ›</Button>;
   }}
   emptyText={fail||(!index.data||chosen&&!history.data?"正在读取班次记录…":"没有符合条件的班次记录。")}/>
  {picked&&<Sheet title="班次诊断" close={close}><div className="diag-detail"><DiagnosticView detail={detail.data} loading={!detail.data&&!detail.error} error={detail.error||""}/></div></Sheet>}
- </section>
+ </Panel>
 }
 
 // item 264 移植（item 271 合并回发行候选）：各窗口健康。口径与服务端
@@ -81,7 +82,7 @@ type WindowHealth={
 const healthLabel:Record<string,string>={ok:"正常",warn:"留意",bad:"异常"};
 function healthBadge(status?:string){
  const key=status||"warn";
- return <strong className={"wh-badge wh-"+key}>{healthLabel[key]||"未知"}</strong>;
+ return <Badge tone={key==="ok"?"success":key==="bad"?"danger":"warning"} dot>{healthLabel[key]||"未知"}</Badge>;
 }
 function age(min?:number|null){
  if(min==null)return "无记录";
@@ -91,8 +92,7 @@ function age(min?:number|null){
 }
 type HealthRow={label:string;value:React.ReactNode};
 function HealthCard({title,status,rows}:{title:React.ReactNode;status?:string;rows:HealthRow[]}){
- return <div className="wh-card">
-  <div className="wh-card-head">{title} {healthBadge(status)}</div>
+ return <Panel title={title} actions={healthBadge(status)} flush className="wh-card">
   <DataTable label={typeof title==="string"?title:"窗口健康"} data={rows} rowKey={r=>r.label} rowHeight={30}
    cols={[
     {key:"label",label:"项目",weight:3},
@@ -100,7 +100,7 @@ function HealthCard({title,status,rows}:{title:React.ReactNode;status?:string;ro
    ]}
    cell={(r,c)=>c.key==="label"?<span className="wh-key">{r.label}</span>:r.value}
    emptyText=""/>
- </div>
+ </Panel>
 }
 function Windows(){
  const [refresh,setRefresh]=useState(0);
@@ -109,12 +109,14 @@ function Windows(){
  const p=h?.posting,a=h?.attention,c=h?.collection;
  const outcomes=Object.entries(p?.outcomes_24h||{}).filter(([,n])=>n>0);
  const states=Object.entries(c?.states_24h||{}).filter(([,n])=>n>0);
- return <section className="group diag-list wh" aria-label="各窗口健康">
- <div className="diag-toolbar"><h2>各窗口健康</h2>
- <small className="dim">{h?.now?bjDay(h.now)+" "+bjTime(h.now):"读取中…"}</small>
- <button className="link-button" onClick={()=>setRefresh(v=>v+1)}>刷新</button></div>
- {read.error&&<p role="alert" className="wh-error">读取失败：{read.error}</p>}
- {!h&&!read.error&&<p role="status">正在读取各窗口状态…</p>}
+ return <Panel
+  title="各窗口健康"
+  meta={h?.now?bjDay(h.now)+" "+bjTime(h.now):"读取中…"}
+  actions={<Button size="sm" variant="link" onClick={()=>setRefresh(v=>v+1)}>刷新</Button>}
+  className="diag-list wh"
+ >
+ {read.error&&<p role="alert" className="ds-note ds-note--danger">读取失败：{read.error}</p>}
+ {!h&&!read.error&&<EmptyState text="正在读取各窗口状态…"/>}
  {h&&<div className="wh-grid">
   <HealthCard title="发帖窗口" status={p?.status} rows={[
    {label:"扩展心跳",value:p?.heartbeat_age_min!=null?age(p.heartbeat_age_min):"读不到"},
@@ -138,8 +140,8 @@ function Windows(){
    {label:"占用闸",value:c?.lane_hold_until?"占用至 "+bjTime(c.lane_hold_until)+(c?.lane_hold_reason?"（"+c.lane_hold_reason+"）":""):"空闲"},
   ]}/>
  </div>}
- {h&&<p className="wh-note dim">说明：扫描「供给」取自逐帖实测数量（shadow 口径）。空数组不等于断供——12-11 曾用旧字段误判，此页已按修正后的口径展示。</p>}
- </section>
+ {h&&<p className="ds-note">说明：扫描「供给」取自逐帖实测数量（shadow 口径）。空数组不等于断供——12-11 曾用旧字段误判，此页已按修正后的口径展示。</p>}
+ </Panel>
 }
 
 export function SystemDiagnostics(props:Props){
@@ -148,8 +150,13 @@ export function SystemDiagnostics(props:Props){
  function change(value:string){
   select(value);const url=new URL(location.href);url.searchParams.set("section",value);url.searchParams.delete("run");window.history.replaceState(null,"",url);
  }
- return <div className="diagnostics">
-  <div className="tabs" role="group" aria-label="诊断类型">{[["tasks","任务班次"],["collection","采集来源与缺口"],["windows","各窗口健康"]].map(([key,label])=><button className="tab" key={key} aria-pressed={section===key} onClick={()=>change(key)}>{label}</button>)}</div>
+ return <div className="diagnostics ds-stack">
+  <Segmented
+   label="诊断类型"
+   value={section}
+   onChange={change}
+   options={[{value:"tasks",label:"任务班次"},{value:"collection",label:"采集来源与缺口"},{value:"windows",label:"各窗口健康"}]}
+  />
   {section==="collection"?<Collection key={props.date} {...props}/>:section==="windows"?<Windows/>:<RunHistory date={props.date}/>}
  </div>
 }

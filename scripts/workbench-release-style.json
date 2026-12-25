@@ -1,7 +1,7 @@
 {
-  "base_css_sha256": "cd68442bc5abf7b8ebefc71349256b9d0ee22ff92a325f08091a962ad45c3540",
-  "css_sha256": "cd68442bc5abf7b8ebefc71349256b9d0ee22ff92a325f08091a962ad45c3540",
+  "note": "2026-12-26 UI design system phase 2: all 14 workbench pages migrated to unified tokens.css (incl. platform brand tokens) and primitives.css (.ds-bar-row, .ds-progress, .ds-grid-2, [data-brand]); 22 governed UI files enforced by ui-design-system-check.cjs.",
+  "css_sha256": "beffead88bd6ea0854f3e3d35fdaa1a98e0966b3621470945d9d2c958001c5e1",
   "css_edits": [],
   "css_append": [],
-  "note": "2026-12-26 UI design system phase 1: unified tokens.css (light+dark semantic tokens) and primitives.css (.ds-* core Lego primitives) imported after workbench.css; no release-only CSS delta required."
+  "base_css_sha256": "beffead88bd6ea0854f3e3d35fdaa1a98e0966b3621470945d9d2c958001c5e1"
 }

@@ -4,13 +4,12 @@ import {Pager} from "./controls";
 import {CREATOR_GROUPS,fillStudio} from "../ui/platform-detail";
 import {Trend,type Point} from "./trend";
 import {Icon} from "./icons";
+import {Badge,Button,EmptyState,PageHeader,Segmented,type BadgeTone} from "./primitives";
 import "./social.css";
 
 const marks:Record<string,string>={x:"x",bilibili:"bili",youtube:"ytbrand",wechat:"channels",douyin:"douyin",xiaohongshu:"redbook",wechat_official:"wxpub"};
-const brands:Record<string,[string,string]>={x:["#000000","#1D9BF0"],bilibili:["#00AEEC","#00AEEC"],youtube:["#FF0033","#FF0033"],wechat:["#FA9D3B","#F08A00"],douyin:["#111111","#FE2C55"],xiaohongshu:["#FF2442","#FF2442"],wechat_official:["#07C160","#07C160"]};
-const brandVars=(id:string)=>({"--tile":brands[id]?.[0]||"#8a8f98","--brand":brands[id]?.[1]||""}) as React.CSSProperties;
-function Tile({id}:{id:string}){return <span className="brand-tile" data-brand={id} style={brandVars(id)}><Icon name={marks[id]}/></span>}
-const tone:Record<string,string>={已记录:"ok",完成:"ok",成功:"ok",部分完成:"warn",执行中:"info",需登录:"warn",失败:"bad"};
+function Tile({id}:{id:string}){return <span className="brand-tile" data-brand={id}><Icon name={marks[id]}/></span>}
+const toneMap:Record<string,BadgeTone>={已记录:"success",完成:"success",成功:"success",部分完成:"warning",执行中:"info",需登录:"warning",失败:"danger"};
 const states:Record<string,string>={partial:"部分完成",complete:"完成",completed:"完成",login_required:"需登录",failed:"失败",success:"成功",observed:"已记录",running:"执行中"};
 const fmt=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
 const stamp=(at?:string|null,day?:string)=>at?Date.parse(at):day?Date.parse(day+"T00:00:00+08:00"):NaN;
@@ -52,10 +51,10 @@ function Details({p,theme,days,setDays}:{p:Platform;theme:string;days:number;set
   const accountUrl=p.account?.url;
   useEffect(()=>{if(!full)return;const k=(e:KeyboardEvent)=>{if(e.key==="Escape")open(false)};addEventListener("keydown",k);return ()=>removeEventListener("keydown",k)},[full]);
   if(full)return <FullView p={p} sum={sum} days={days} setDays={setDays} close={()=>open(false)} groups={groups} series={series} select={select} graph={graph} last={last} previous={previous} formatValue={formatValue} accountUrl={accountUrl}/>;
-  return <section className="group platform-inspector" style={brandVars(p.id)} aria-label={p.name+" 检查详情"}>
+  return <section className="ds-panel platform-inspector" data-brand={p.id} aria-label={p.name+" 检查详情"}>
     <header className="platform-heading">
       <Tile id={p.id}/><h2>{p.name}</h2>
-      <button className="link-button" aria-expanded={false} onClick={()=>open(true)}>平台数据 <Icon name="right"/></button>
+      <Button variant="link" size="sm" aria-expanded={false} onClick={()=>open(true)}>平台数据 <Icon name="right"/></Button>
       <p className="stamp">{sum.number?<><span>平台最近采样</span><time>{sum.latest}</time></>:sum.state}</p>
     </header>
     <section className="metric-block" aria-label="指标与趋势">
@@ -76,25 +75,30 @@ function Details({p,theme,days,setDays}:{p:Platform;theme:string;days:number;set
     </section>
     <section className="run-block" aria-label="工作记录">
       <header><h3>工作记录</h3>{accountUrl&&/^https?:\/\//i.test(accountUrl)&&<a href={accountUrl} target="_blank" rel="noreferrer">查看账号 ↗</a>}</header>
-      {runs.length?<><ul>{runs.slice(page*3,(page+1)*3).map(r=><li key={r.id}><time>{when(r.finished_at||r.started_at,r.day)}</time><span className="run-id" title={r.id}>{r.work_id||r.id}</span>{(()=>{const s=states[r.result||""]||states[r.state||""]||r.result||r.state||"—";return <span className="run-state" data-tone={tone[s]||"none"}>{s}</span>})()}</li>)}</ul>
+      {runs.length?<><ul>{runs.slice(page*3,(page+1)*3).map(r=><li key={r.id}><time>{when(r.finished_at||r.started_at,r.day)}</time><span className="run-id" title={r.id}>{r.work_id||r.id}</span>{(()=>{const s=states[r.result||""]||states[r.state||""]||r.result||r.state||"—";return <Badge tone={toneMap[s]||"neutral"} dot>{s}</Badge>})()}</li>)}</ul>
         <Pager n={page} count={pages} go={setPage} label="工作记录"/></>:<p className="social-empty">本时段没有班次记录。</p>}
     </section>
   </section>
 }
-const creatorText:Record<string,[string,string]>={observed:["后台有样本","ok"],no_samples:["后台无样本","warn"],not_integrated:["后台未接入","warn"]};
+const creatorText:Record<string,[string,BadgeTone]>={observed:["后台有样本","success"],no_samples:["后台无样本","warning"],not_integrated:["后台未接入","warning"]};
 function FullView({p,sum,days,setDays,close,groups,series,select,graph,last,previous,formatValue,accountUrl}:any){
   const [tab,setTab]=useState(0);
   const sets:Array<[string,string]>=CREATOR_GROUPS[p.id]||CREATOR_GROUPS.x,group=sets[Math.min(tab,sets.length-1)];
   const integrated=p.integration!=="not_integrated";
   const readings=group[1].split("|").map((name:string)=>({name,value:integrated?fillStudio(p,name):"—"}));
   const filled=readings.filter((r:any)=>r.value!=="—").length;
-  const cs=p.work_metrics?.creator_state,badge=cs?creatorText[cs]||[cs,"none"]:null;
+  const cs=p.work_metrics?.creator_state,badge=cs?creatorText[cs]||[cs,"neutral" as BadgeTone]:null;
   const dir=last&&previous?(last.value>previous.value?"up":last.value<previous.value?"down":"flat"):null;
-  return <section className="group platform-inspector is-full" style={brandVars(p.id)} aria-label={p.name+" 平台数据"}>
+  return <section className="ds-panel platform-inspector is-full" data-brand={p.id} aria-label={p.name+" 平台数据"}>
     <header className="platform-heading full-heading">
-      <button className="back-button" onClick={close}><Icon name="left"/>返回</button>
+      <Button size="sm" onClick={close}><Icon name="left"/>返回</Button>
       <Tile id={p.id}/><h2>{p.name} 平台数据</h2>
-      <div className="tabs" role="group" aria-label="统计时段">{[7,30,90].map(d=><button className="tab" key={d} aria-pressed={days===d} onClick={()=>setDays(d)}>{d} 天</button>)}</div>
+      <Segmented
+        label="统计时段"
+        value={String(days)}
+        onChange={v=>setDays(Number(v))}
+        options={[7,30,90].map(d=>({value:String(d),label:`${d} 天`}))}
+      />
       <p className="stamp">{sum.number?<><span>平台最近采样</span><time>{sum.latest}</time></>:sum.state}</p>
     </header>
     <div className="full-body">
@@ -115,19 +119,24 @@ function FullView({p,sum,days,setDays,close,groups,series,select,graph,last,prev
       <aside className="full-facts" aria-label="账号概况">
         <h3>账号概况</h3>
         <dl>
-          <div><dt>平台接入</dt><dd><span className="run-state" data-tone={integrated?"ok":"warn"}>{integrated?"已接入":"未接入"}</span></dd></div>
-          {badge&&<div><dt>创作者后台</dt><dd><span className="run-state" data-tone={badge[1]}>{badge[0]}</span></dd></div>}
+          <div><dt>平台接入</dt><dd><Badge tone={integrated?"success":"warning"} dot>{integrated?"已接入":"未接入"}</Badge></dd></div>
+          {badge&&<div><dt>创作者后台</dt><dd><Badge tone={badge[1]} dot>{badge[0]}</Badge></dd></div>}
           <div><dt>平台最近采样</dt><dd><time>{sum.number?sum.latest:"—"}</time></dd></div>
           <div><dt>本指标采样</dt><dd><time>{last?.label||"—"}</time></dd></div>
           {previous&&<div><dt>上次读数</dt><dd>{formatValue(previous.value)}<small>{previous.label}</small></dd></div>}
           <div><dt>读数条数</dt><dd>{sum.number}</dd></div>
         </dl>
-        {accountUrl&&/^https?:\/\//i.test(accountUrl)&&<a className="link-button account-link" href={accountUrl} target="_blank" rel="noreferrer">查看账号 ↗</a>}
+        {accountUrl&&/^https?:\/\//i.test(accountUrl)&&<a className="ds-btn ds-btn--link ds-btn--sm account-link" href={accountUrl} target="_blank" rel="noreferrer">查看账号 ↗</a>}
       </aside>
       <section className="full-studio" aria-label={p.name+" 创作者数据"}>
         <header>
           <div><h3>{p.name} 创作者数据</h3><p>{group[0]} · {filled} / {readings.length} 项有读数</p></div>
-          <div className="tabs" role="group" aria-label="创作者数据分类">{sets.map(([label],i)=><button className="tab" key={label} aria-pressed={i===tab} onClick={()=>setTab(i)}>{label}</button>)}</div>
+          <Segmented
+            label="创作者数据分类"
+            value={String(tab)}
+            onChange={v=>setTab(Number(v))}
+            options={sets.map(([label],i)=>({value:String(i),label}))}
+          />
         </header>
         <ul className="studio-tiles">{readings.map((r:any)=><li key={r.name} data-empty={r.value==="—"||undefined}><small>{r.name}</small><strong>{r.value==="—"?"—":r.value}</strong>{r.value==="—"&&<em>{integrated?"暂无读数":"平台未接入"}</em>}</li>)}</ul>
         <p className="footnote"><Icon name="info"/>{!integrated?"该平台未接入，暂无创作者数据。":"单帖读数不代表账号总量；“暂无读数”表示暂无该字段数据或未核对账号权限。"}</p>
@@ -141,9 +150,14 @@ export function Social({date,theme}:{date:string;theme:string}){
   const [short,compact]=useState(()=>matchMedia("(max-height:700px)").matches),[n,go]=useState<number|null>(null);
   useEffect(()=>{const mq=matchMedia("(max-height:700px)"),sync=()=>compact(mq.matches);mq.addEventListener("change",sync);return ()=>mq.removeEventListener("change",sync)},[]);
   const list=data?.platforms||[],size=short?5:7,count=Math.ceil(list.length/size),pg=Math.min(n??Math.max(0,Math.floor(list.findIndex(p=>p.id===selected)/size)),Math.max(0,count-1)),rows=list.slice(pg*size,pg*size+size),active=rows.find(p=>p.id===selected)||rows[0];
-  return <div className="view" data-view="social"><header className="social-toolbar"><div><h1 className="view-title">社媒总览</h1><p>{data?.range?data.range.from+" 至 "+data.range.to:"截至 "+date+" · 近 "+days+" 天"}</p></div><button className="button" disabled={loading} onClick={()=>reload(n=>n+1)}><Icon name="refresh"/>{loading?"读取中…":"刷新数据"}</button></header>
-    {error?<p role="alert">{error}</p>:!data?<p role="status">正在读取平台记录…</p>:<div className="platform-split">
-      <section className="group platform-directory" aria-label="平台列表"><header><h2>平台</h2><span>{list.length} 个</span></header>
+  return <div className="view" data-view="social">
+    <PageHeader
+      title="社媒总览"
+      subtitle={data?.range?data.range.from+" 至 "+data.range.to:"截至 "+date+" · 近 "+days+" 天"}
+      actions={<Button size="sm" disabled={loading} onClick={()=>reload(n=>n+1)}><Icon name="refresh"/>{loading?"读取中…":"刷新数据"}</Button>}
+    />
+    {error?<p role="alert" className="ds-note ds-note--danger">{error}</p>:!data?<EmptyState text="正在读取平台记录…"/>:<div className="platform-split">
+      <section className="ds-panel platform-directory" aria-label="平台列表"><header><h2>平台</h2><span>{list.length} 个</span></header>
         <ul>{rows.map(p=>{const s=summarize(p);return <li key={p.id}><button type="button" className="platform-row" aria-pressed={p===active} aria-label={"查看"+p.name+"详情"} onClick={()=>setSelected(p.id)}>
           <Tile id={p.id}/><span className="platform-label"><strong>{p.name}</strong>{!!s.number&&<small>{s.latest} · {s.number} 条读数</small>}</span><span className="platform-state">{s.state}</span></button></li>})}</ul>
         {!list.length&&<p className="social-empty">所选时段没有平台记录。</p>}
