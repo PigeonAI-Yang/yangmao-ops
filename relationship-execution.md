@@ -6,7 +6,7 @@
 - 岗位单沿用 `POST /api/days/:date/role-work/:id/browser/relationship`。先用 `observe` 保存前态；取关用 `approve_unfollow` 放行。首次成功的 `prepare_human` 返回 `status=manual_step_ready` 与 `execution_handoff`。后端先登记意图和前态，再返回业务日、岗位单、账号、UID、固定目标主页、车道、开关版本、当前及预期关系、证据到期时间。
 - 浏览器方仅接受本次响应里的 `execution_handoff`，供当单操作者在目标页人工办理。它不是脱离原岗位或扩展权限的令牌，不能用任务详情重造。重复准备仅返回已记意图的状态，响应丢失、证据过期或不能证明结果时，回同单用 `reconcile` 读回，同一 UID 只保留同一意图；新的当前关系证据才可能确认。车道关闭仍可对账现有意图。实际登录、验证或拒绝由原 `report_stop` 记录在对应车道；账户级停点沿用原账。
 
-沿旧正式班次的基础间隔：关注 120–270 秒、取关 20–55 秒，整秒随机；关注继续计滚动一小时 20 和北京时间每天 400，原提交与本台意图保守计入。办理节奏不改变平台操作方式或停点，也不会因等待结束而重做未决对象。
+沿旧正式班次的基础间隔：关注 120–270 秒、取关 20–55 秒，整秒随机；关注继续计滚动一小时 20 和北京时间每天 400，原提交与本台意图保守计入。办理节奏不改变平台操作方式或停点，也不会因等待结束而重做未决对象。人工车道基础间隔不是写死的：关注车道走原运行参数（任务管理 → 运行参数 → relationship_follow 的 manual_gap_min_seconds / manual_gap_max_seconds，默认 120/270，与历史一致）；取关车道如有 relationship_review 的版本行同样读取，无版本行时沿默认 20/55。
 
 首次登记意图时，服务端在同一事务保存本次抽得的间隔和下次许可时间，放在 `execution_handoff.config.pacing_decision`；原单之后可从 `manual_action.execution_config_at_intent` 查回。每条车道的 `pacing_policy`、`last_pacing_decision` 和 `next_local_permit_at` 随原关系单及岗位收件箱返回，刷新、重复办理或重启不会重抽。较晚确认的回执仍可触发原最低间隔，新旧账同时纳入放行核验；本地节奏到点不代表账号停点已解除，也不代表额度或对象审批通过。旧记录无随机值时沿原最低间隔，不补写历史。
 

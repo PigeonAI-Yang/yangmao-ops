@@ -66,7 +66,18 @@ pub(crate) struct Follow {
     pub hydration_retries: i64,
     #[serde(default = "default_hydration_load_cap_seconds")]
     pub hydration_load_cap_seconds: i64,
+    // 人工办理车道的基础间隔（秒）：关系单每次成功确认后，下一次人工
+    // 办理最少要等这么久，抽取区间含两端整秒。历史硬编码为 120/270，
+    // 与现状默认值完全一致；不涉及取关车道（取关突发节奏另由车道内
+    // 部按 4-6 连办后 80-180 秒停顿控制）。
+    #[serde(default = "default_manual_gap_min_seconds")]
+    pub manual_gap_min_seconds: i64,
+    #[serde(default = "default_manual_gap_max_seconds")]
+    pub manual_gap_max_seconds: i64,
 }
+
+fn default_manual_gap_min_seconds() -> i64 { 120 }
+fn default_manual_gap_max_seconds() -> i64 { 270 }
 
 fn default_hydration_grace_seconds() -> i64 { 30 }
 fn default_hydration_retries() -> i64 { 3 }
@@ -123,6 +134,8 @@ impl Default for Follow {
             hydration_grace_seconds: default_hydration_grace_seconds(),
             hydration_retries: default_hydration_retries(),
             hydration_load_cap_seconds: default_hydration_load_cap_seconds(),
+            manual_gap_min_seconds: default_manual_gap_min_seconds(),
+            manual_gap_max_seconds: default_manual_gap_max_seconds(),
         }
     }
 }
@@ -144,7 +157,9 @@ impl Follow {
             "publish_hold_before_seconds":[0,3600],"publish_hold_after_seconds":[0,3600],
             "technical_retry_max_seconds":[60,Self::MAX_WAIT_SECONDS],
             "hydration_grace_seconds":[5,300],"hydration_retries":[0,10],
-            "hydration_load_cap_seconds":[15,600]})
+            "hydration_load_cap_seconds":[15,600],
+            "manual_gap_min_seconds":[1,Self::MAX_WAIT_SECONDS],
+            "manual_gap_max_seconds":[1,Self::MAX_WAIT_SECONDS]})
     }
 
     fn valid(&self) -> bool {
@@ -164,6 +179,8 @@ impl Follow {
             && (5..=300).contains(&self.hydration_grace_seconds)
             && (0..=10).contains(&self.hydration_retries)
             && (15..=600).contains(&self.hydration_load_cap_seconds)
+            && (1..=Self::MAX_WAIT_SECONDS).contains(&self.manual_gap_min_seconds)
+            && (self.manual_gap_min_seconds..=Self::MAX_WAIT_SECONDS).contains(&self.manual_gap_max_seconds)
     }
 
     pub(crate) fn valid_recorded_wait(seconds: i64) -> bool {
@@ -507,4 +524,62 @@ pub(crate) async fn put(
     .map_err(anyhow::Error::from)?;
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(show(&c, &task)?))
+}
+
+#[cfg(test)]
+mod manual_gap_tests {
+    use super::*;
+
+    // 验收规格：新增 manual_gap_min/max_seconds 走 task_parameter_versions
+    // 版本行；旧版本行（无这两个字段）必须能读出且与历史硬编码同值。
+    #[test]
+    fn legacy_version_rows_without_manual_gap_still_decode() {
+        let body = serde_json::to_string(&json!({
+            "daily_limit":300,"rolling_hour_limit":20,
+            "empty_discovery_min_seconds":55,"empty_discovery_max_seconds":90,
+        }))
+        .unwrap();
+        let follow: Follow = serde_json::from_str(&body).unwrap();
+        assert_eq!(follow.manual_gap_min_seconds, 120, "缺省必须与历史硬编码一致");
+        assert_eq!(follow.manual_gap_max_seconds, 270, "缺省必须与历史硬编码一致");
+        assert!(follow.valid());
+    }
+
+    #[test]
+    fn defaults_match_legacy_hardcoded_gap() {
+        let follow = Follow::default();
+        assert_eq!(follow.manual_gap_min_seconds, 120);
+        assert_eq!(follow.manual_gap_max_seconds, 270);
+        assert!(follow.valid());
+    }
+
+    #[test]
+    fn configured_gap_roundtrips_and_validates() {
+        let mut follow = Follow::default();
+        follow.manual_gap_min_seconds = 90;
+        follow.manual_gap_max_seconds = 300;
+        assert!(follow.valid());
+        let body = serde_json::to_string(&follow).unwrap();
+        let back: Follow = serde_json::from_str(&body).unwrap();
+        assert_eq!(back.manual_gap_min_seconds, 90);
+        assert_eq!(back.manual_gap_max_seconds, 300);
+    }
+
+    #[test]
+    fn inverted_or_zero_gap_rejected() {
+        let mut follow = Follow::default();
+        follow.manual_gap_min_seconds = 300;
+        follow.manual_gap_max_seconds = 100;
+        assert!(!follow.valid(), "下限大于上限必须拒绝");
+        let mut zero = Follow::default();
+        zero.manual_gap_min_seconds = 0;
+        assert!(!zero.valid(), "零下限必须拒绝");
+    }
+
+    #[test]
+    fn ranges_advertise_manual_gap() {
+        let ranges = Follow::ranges();
+        assert_eq!(ranges["manual_gap_min_seconds"], json!([1, 86_400]));
+        assert_eq!(ranges["manual_gap_max_seconds"], json!([1, 86_400]));
+    }
 }

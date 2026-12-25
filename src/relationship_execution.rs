@@ -20,8 +20,6 @@ pub(super) struct Lane {
     task: &'static str,
     intent: &'static str,
     scheduled_at: &'static str,
-    minimum_gap_seconds: i64,
-    maximum_gap_seconds: i64,
     expected_after: &'static str,
 }
 
@@ -31,23 +29,61 @@ pub(super) fn lane(intent: &str) -> Option<Lane> {
             task: "relationship_follow",
             intent: "follow_candidate",
             scheduled_at: "09:30",
-            minimum_gap_seconds: 120,
-            maximum_gap_seconds: 270,
             expected_after: "following",
         }),
         "unfollow_review" => Some(Lane {
             task: "relationship_review",
             intent: "unfollow_review",
             scheduled_at: "00:00",
-            minimum_gap_seconds: 20,
-            maximum_gap_seconds: 55,
             expected_after: "not_following",
         }),
         _ => None,
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ManualGap {
+    minimum_seconds: i64,
+    maximum_seconds: i64,
+}
+
+// 人工车道基础间隔取的是 task_parameter_versions 里本车道任务
+// （relationship_follow / relationship_review）最新版本行的
+// manual_gap_min_seconds / manual_gap_max_seconds；查不到版本行、行内缺字段
+// 或配置非法时沿站长原定的关注 120-270 秒、取关 20-55 秒默认值
+// （与历史硬编码完全一致）。
 impl Lane {
+    fn default_manual_gap(self) -> ManualGap {
+        match self.intent {
+            "follow_candidate" => ManualGap { minimum_seconds: 120, maximum_seconds: 270 },
+            _ => ManualGap { minimum_seconds: 20, maximum_seconds: 55 },
+        }
+    }
+
+    pub(super) fn manual_gap(self, c: &Connection) -> rusqlite::Result<ManualGap> {
+        let body: Option<String> = c
+            .query_row(
+                "SELECT body FROM task_parameter_versions WHERE task=?1
+                 ORDER BY version DESC LIMIT 1",
+                [self.task],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(body) = body else {
+            return Ok(self.default_manual_gap());
+        };
+        let gap = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                let min = v["manual_gap_min_seconds"].as_i64()?;
+                let max = v["manual_gap_max_seconds"].as_i64()?;
+                (min >= 1 && max >= min && max <= 86_400)
+                    .then_some(ManualGap { minimum_seconds: min, maximum_seconds: max })
+            })
+            .unwrap_or_else(|| self.default_manual_gap());
+        Ok(gap)
+    }
+
     fn config(self, c: &Connection) -> rusqlite::Result<(bool, String, i64)> {
         Ok(c.query_row(
             "SELECT enabled,at,version FROM task_configs WHERE task=?1",
@@ -88,7 +124,7 @@ impl Lane {
             count=0;
             burst=draw(4,6)?;
             draw(80,180)?
-        }else{draw(self.minimum_gap_seconds,self.maximum_gap_seconds)?};
+        }else{let gap=self.manual_gap(c).map_err(sql)?;draw(gap.minimum_seconds,gap.maximum_seconds)?};
         Ok(json!({"business_day":day,"reason":if boundary{"burst_completed"}else{"unfollow_confirmed"},
             "burst_size":burst,"successes_in_burst":count,"interval_seconds":seconds,
             "confirmed_at":now,"next_allowed_at":now+Duration::seconds(seconds)}))
@@ -104,9 +140,10 @@ impl Lane {
         Ok(latest.and_then(DateTime::from_timestamp_millis))
     }
 
-    pub(super) fn pacing_policy(self) -> Value {
-        json!({"method":"uniform_seconds","minimum_seconds":self.minimum_gap_seconds,
-            "maximum_seconds":self.maximum_gap_seconds,"anchor":"manual_intent"})
+    pub(super) fn pacing_policy(self, c: &Connection) -> rusqlite::Result<Value> {
+        let gap = self.manual_gap(c)?;
+        Ok(json!({"method":"uniform_seconds","minimum_seconds":gap.minimum_seconds,
+            "maximum_seconds":gap.maximum_seconds,"anchor":"manual_intent"}))
     }
 
     fn last_pacing_decision(self, c: &Connection) -> rusqlite::Result<Option<PacingDecision>> {
@@ -127,15 +164,17 @@ impl Lane {
         let success=self.unfollow_success(c,None)?.and_then(|v|v["next_allowed_at"].as_str()
             .and_then(|at|DateTime::parse_from_rfc3339(at).ok()).map(|at|at.with_timezone(&Utc)));
         let grouped=if self.intent=="follow_candidate" {super::follow_queue::pacing::next_at(c)?}else{None};
-        Ok(self.latest_local(c)?.map(|at|at+Duration::seconds(self.minimum_gap_seconds))
+        let gap = self.manual_gap(c)?;
+        Ok(self.latest_local(c)?.map(|at|at+Duration::seconds(gap.minimum_seconds))
             .into_iter().chain(saved.map(|decision|decision.next_allowed_at)).chain(success).chain(grouped).max())
     }
 
     pub(super) fn choose_pacing(self, c: &Connection, task: i64, issued_at: DateTime<Utc>) -> ApiResult<Value> {
-        let width = self.maximum_gap_seconds - self.minimum_gap_seconds + 1;
+        let gap = self.manual_gap(c).map_err(sql)?;
+        let width = gap.maximum_seconds - gap.minimum_seconds + 1;
         let interval_seconds: i64 = c.query_row(
             "SELECT ?1 + ((random() % ?2) + ?2) % ?2",
-            params![self.minimum_gap_seconds,width], |r|r.get(0),
+            params![gap.minimum_seconds,width], |r|r.get(0),
         ).map_err(sql)?;
         Ok(json!(PacingDecision {task,anchor_at:issued_at,interval_seconds,
             next_allowed_at:issued_at+Duration::seconds(interval_seconds)}))
@@ -146,11 +185,13 @@ impl Lane {
         let saved = self.last_pacing_decision(c)?;
         let next = self.next_local_permit(c,saved.as_ref())?;
         let follow = self.intent == "follow_candidate";
+        let gap = self.manual_gap(c)?;
         let mut view=json!({"lane":intent_scope(self.intent),"task":self.task,"enabled":enabled,"schedule_at":(!follow).then_some(at),
             "schedule_kind":if follow {"continuous"} else {"fixed"},
             "follow_execution":if follow {super::follow_queue::continuous_policy(c)?} else {Value::Null},
-            "config_version":version,"minimum_gap_seconds":self.minimum_gap_seconds,
-            "pacing_policy":self.pacing_policy(),"last_pacing_decision":saved,"next_local_permit_at":next,
+            "config_version":version,"minimum_gap_seconds":gap.minimum_seconds,
+            "maximum_gap_seconds":gap.maximum_seconds,
+            "pacing_policy":self.pacing_policy(c)?,"last_pacing_decision":saved,"next_local_permit_at":next,
             "local_spacing_until":next.filter(|at|*at>Utc::now()),"mode":"manual_platform_action_only"});
         if !follow {
             view["last_unfollow_pacing"]=json!(self.unfollow_success(c,None)?);
@@ -217,11 +258,12 @@ impl Lane {
             )));
         }
         let saved = self.last_pacing_decision(c).map_err(sql)?;
+        let gap = self.manual_gap(c).map_err(sql)?;
         let next = self
             .next_local_permit(c,saved.as_ref())
             .map_err(sql)?
             .into_iter()
-            .chain(legacy.last.map(|last| last + Duration::seconds(self.minimum_gap_seconds)))
+            .chain(legacy.last.map(|last| last + Duration::seconds(gap.minimum_seconds)))
             .max();
         if let Some(next) = next.filter(|time| *time > now) {
             let local = FixedOffset::east_opt(28_800).unwrap();
@@ -237,8 +279,9 @@ impl Lane {
         };
         let mut result=json!({"lane":intent_scope(self.intent),"task_config":self.task,
             "schedule_at":(self.intent!="follow_candidate").then_some(at),
-            "schedule_version":version,"minimum_gap_seconds":self.minimum_gap_seconds,
-            "expected_after":self.expected_after,"pacing_policy":self.pacing_policy(),"budget_before_intent":budget});
+            "schedule_version":version,"minimum_gap_seconds":gap.minimum_seconds,
+            "maximum_gap_seconds":gap.maximum_seconds,
+            "expected_after":self.expected_after,"pacing_policy":self.pacing_policy(c).map_err(sql)?,"budget_before_intent":budget});
         if self.intent=="follow_candidate" {
             let (parameter_version,settings)=match follow_version {
                 Some(v)=>(v,crate::task_parameters::follow_at_version(c,v).map_err(sql)?),
@@ -405,4 +448,86 @@ fn check_follow_budget(
         json!({"rolling_hour":in_hour,"rolling_hour_limit":settings.rolling_hour_limit,
         "beijing_day":in_day,"beijing_day_limit":settings.daily_limit,"parameter_version":version}),
     )
+}
+
+#[cfg(test)]
+mod manual_gap_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE task_parameter_versions(
+            task TEXT NOT NULL, version INTEGER NOT NULL, saved_at TEXT NOT NULL,
+            actor TEXT NOT NULL, reason TEXT NOT NULL, body TEXT NOT NULL,
+            PRIMARY KEY(task,version));").unwrap();
+        db
+    }
+
+    // 验收规格：无版本行（现状生产库）时，两条车道沿历史硬编码默认值——
+    // 关注 120-270、取关 20-55，行为不得因本次改造改变。
+    #[test]
+    fn defaults_match_legacy_hardcoded_when_no_version_rows() {
+        let c = db();
+        let follow = lane("follow_candidate").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((follow.minimum_seconds, follow.maximum_seconds), (120, 270));
+        let unfollow = lane("unfollow_review").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((unfollow.minimum_seconds, unfollow.maximum_seconds), (20, 55));
+    }
+
+    // 验收规格：旧版本行没有 manual_gap 字段时同样沿默认（向后兼容）。
+    #[test]
+    fn legacy_version_row_without_manual_gap_fields_falls_back() {
+        let c = db();
+        c.execute("INSERT INTO task_parameter_versions VALUES
+            ('relationship_follow',1,'2026-01-01T00:00:00Z','CEO','init',
+             '{\"daily_limit\":300,\"rolling_hour_limit\":20}')", []).unwrap();
+        let gap = lane("follow_candidate").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((gap.minimum_seconds, gap.maximum_seconds), (120, 270));
+    }
+
+    // 验收规格：站长经运行参数页保存后，车道必须读到配置值而不是硬编码。
+    #[test]
+    fn configured_gap_is_read_from_parameter_versions() {
+        let c = db();
+        c.execute("INSERT INTO task_parameter_versions VALUES
+            ('relationship_follow',1,'2026-01-01T00:00:00Z','CEO','拉宽间隔防限流',
+             '{\"manual_gap_min_seconds\":90,\"manual_gap_max_seconds\":400}')", []).unwrap();
+        let gap = lane("follow_candidate").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((gap.minimum_seconds, gap.maximum_seconds), (90, 400));
+        // 最新版本优先：v2 覆盖 v1。
+        c.execute("INSERT INTO task_parameter_versions VALUES
+            ('relationship_follow',2,'2026-01-02T00:00:00Z','CEO','回调',
+             '{\"manual_gap_min_seconds\":150,\"manual_gap_max_seconds\":300}')", []).unwrap();
+        let gap = lane("follow_candidate").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((gap.minimum_seconds, gap.maximum_seconds), (150, 300));
+    }
+
+    // 验收规格：写入非法配置（倒序/越界）不许让车道崩掉或采纳，沿默认保底。
+    #[test]
+    fn invalid_configured_gap_falls_back_to_defaults() {
+        let c = db();
+        c.execute("INSERT INTO task_parameter_versions VALUES
+            ('relationship_follow',1,'2026-01-01T00:00:00Z','CEO','坏行',
+             '{\"manual_gap_min_seconds\":500,\"manual_gap_max_seconds\":100}')", []).unwrap();
+        let gap = lane("follow_candidate").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((gap.minimum_seconds, gap.maximum_seconds), (120, 270));
+        c.execute("INSERT INTO task_parameter_versions VALUES
+            ('relationship_follow',2,'2026-01-02T00:00:00Z','CEO','乱码',
+             'not-json-at-all')", []).unwrap();
+        let gap = lane("follow_candidate").unwrap().manual_gap(&c).unwrap();
+        assert_eq!((gap.minimum_seconds, gap.maximum_seconds), (120, 270));
+    }
+
+    // 验收规格：节奏策略面向前端/扩展公示的区间必须与配置值一致。
+    #[test]
+    fn pacing_policy_reflects_configured_gap() {
+        let c = db();
+        c.execute("INSERT INTO task_parameter_versions VALUES
+            ('relationship_follow',1,'2026-01-01T00:00:00Z','CEO','测试',
+             '{\"manual_gap_min_seconds\":100,\"manual_gap_max_seconds\":200}')", []).unwrap();
+        let policy = lane("follow_candidate").unwrap().pacing_policy(&c).unwrap();
+        assert_eq!(policy["minimum_seconds"], json!(100));
+        assert_eq!(policy["maximum_seconds"], json!(200));
+        assert_eq!(policy["method"], json!("uniform_seconds"));
+    }
 }
