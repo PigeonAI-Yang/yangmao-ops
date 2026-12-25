@@ -163,6 +163,81 @@ async function verifyTuning(){
   }catch{return {...VERIFY_TUNING_DEFAULTS};}
 }
 
+// 标签用完即关三件套之三:独立孤儿扫描调参(2026-12-26 站长亲令,
+// 工程铁律可配置)。chrome.storage.local 键 ym_tab_closeout 可按需覆盖,
+// 未设置或非法值一律按字段回落默认(与 verify_tuning 同一裁决口径)。
+// 参数语义与合法范围:
+//   enabled           周期扫描总开关(默认 true;false 时只剩启动一次性清扫)
+//   interval_minutes  chrome.alarms 周期(默认 15 分钟,合法 5-120)
+//   marker_min_age_ms 无台账占位残渣的最小龄(默认 30 分钟,合法 5-360 分钟)
+//                     ——新开的占位可能正在 attach 途中,龄不够绝不碰
+//   zombie_min_age_ms 台账僵尸 in_progress 的最小龄(默认 2 小时,合法 30 分钟-12 小时)
+//   lanes             纳入收割的车道白名单(数组;默认纯读车道四+占位残渣三,
+//                     写单车道 short 永远排除——SW 重启丢引用后按时间收割必误关
+//                     在途写单,12-13 CTO 裁定此危险已实证)
+const TAB_CLOSEOUT_DEFAULTS={
+  enabled:true,
+  interval_minutes:15,
+  marker_min_age_ms:30*60*1000,
+  zombie_min_age_ms:2*60*60*1000,
+  desktop_open_hold_ms:2*60*60*1000,
+  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","x-screenshot","desktop-open"],
+};
+const TAB_CLOSEOUT_BOUNDS={
+  interval_minutes:[5,120],
+  marker_min_age_ms:[5*60*1000,6*60*60*1000],
+  zombie_min_age_ms:[30*60*1000,12*60*60*1000],
+  desktop_open_hold_ms:[30*60*1000,24*60*60*1000],
+};
+async function tabCloseoutTuning(){
+  try{
+    const {ym_tab_closeout}=await chrome.storage.local.get("ym_tab_closeout");
+    const out={...TAB_CLOSEOUT_DEFAULTS};
+    if(ym_tab_closeout&&typeof ym_tab_closeout==="object"){
+      if(typeof ym_tab_closeout.enabled==="boolean")out.enabled=ym_tab_closeout.enabled;
+      for(const k of Object.keys(TAB_CLOSEOUT_BOUNDS)){
+        const v=ym_tab_closeout[k];
+        const [min,max]=TAB_CLOSEOUT_BOUNDS[k];
+        if(Number.isInteger(v)&&v>=min&&v<=max)out[k]=v;
+      }
+      if(Array.isArray(ym_tab_closeout.lanes)&&ym_tab_closeout.lanes.length&&
+         ym_tab_closeout.lanes.every(l=>typeof l==="string"&&/^[a-z0-9-]{1,40}$/.test(l)&&l!=="short"))
+        out.lanes=[...new Set(ym_tab_closeout.lanes)];
+    }
+    return out;
+  }catch{return {...TAB_CLOSEOUT_DEFAULTS};}
+}
+// 孤儿扫描入口:启动一次+周期 alarm,共用一个执行体。sinceMs 用 BOOTED_AT
+// 的真实换装边界——本版 worker 启动前产生的僵尸登记不自动碰(在途老单
+// 可能是别的版本引用的,证据面归人工审计),本版之后产生的才按超龄收割。
+const CLOSEOUT_ALARM="ym-tab-closeout-sweep";
+const bootMs=Date.parse(BOOTED_AT);
+async function runOrphanSweep(trigger){
+  if(!tabLedger||typeof tabLedger.sweepOrphanedTabs!=="function")return null;
+  const cfg=await tabCloseoutTuning();
+  const result=await tabLedger.sweepOrphanedTabs({
+    markerMinAgeMs:cfg.marker_min_age_ms,
+    zombieMinAgeMs:cfg.zombie_min_age_ms,
+    zombieIntervalMs:Math.max(5*60*1000,cfg.interval_minutes*60*1000),
+    desktopOpenHoldMs:cfg.desktop_open_hold_ms,
+    lanes:cfg.lanes,
+    sinceMs:Number.isFinite(bootMs)?bootMs:0,
+  }).catch(()=>null);
+  // evidence 孤儿重扫随周期走(12-13 三修单同款,原只跑启动一次——新产生
+  // 的 evidence 滞留也要收,证据早进数据库,浏览器不留尸体)。
+  if(typeof tabLedger.sweepEvidenceOrphans==="function")
+    await tabLedger.sweepEvidenceOrphans().catch(()=>{});
+  if(result&&(result.results?.length||result.zombies?.swept))
+    console.log("孤儿扫描["+trigger+"]: 收",result.results?.length||0,"僵尸",result.zombies?.swept||0);
+  return result;
+}
+async function armOrphanSweep(){
+  const cfg=await tabCloseoutTuning();
+  if(cfg.enabled)chrome.alarms.create(CLOSEOUT_ALARM,{periodInMinutes:cfg.interval_minutes});
+}
+void armOrphanSweep().catch(()=>{});
+void runOrphanSweep("boot").catch(()=>{});
+
 // 冻结三件套之一(2026-12-09 站长亲令修复,实证根因=beforeunload 对话框
 // 冻结全实例 JS 面):executeScript 注入绝不能无限等——页面被 beforeunload
 // 模态/卡死帧冻结时注入 promise 永不 settle,catch 无效,车道单线程饿死。
@@ -4323,6 +4398,10 @@ const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine
 chrome.alarms.create(POLL,{periodInMinutes:0.5});
 void reportTelemetry();
 chrome.alarms.onAlarm.addListener(async alarm=>{
+  if(alarm.name===CLOSEOUT_ALARM){
+    if(!reloading)void runOrphanSweep("periodic").catch(()=>{});
+    return;
+  }
   if(alarm.name!==POLL)return;
   void reportTelemetry();
   void jobsWatchdog().catch(()=>{});
@@ -4335,12 +4414,10 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void postMetrics.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});
-  // 僵尸 in_progress 自动收割本批禁用(CTO 12-13 二次评审裁):全车道
-  // 仅凭内存 refs+时间关闭的危险已证实——SW 重启丢引用后,在途写单
-  // 的 refs 归零,可能被误关;写死的构建时截断也早于实际换装时刻,
-  // 会把换装前产生的行误纳入。函数保留在台账里供显式调用,重新启用
-  // 需要:逐车道白名单+在途租约核实+真实换装边界注入,三件套齐才开。
-  // 12-13 存量尸体照旧不自动碰,等站主清扫裁决。
+  // 僵尸 in_progress 收割已启用(12-26 三件套裁):走 CLOSEOUT_ALARM 独立
+  // 通道,三件套齐——逐车道白名单(short 写单车道永远排除,SW 重启丢引用后
+  // 按时间收割必误关在途写单)+真实换装边界(BOOTED_AT)+closeOwned 完整
+  // 归属核验。换装前的存量尸体照旧不自动碰,等站主清扫裁决。
   // A relationship task activates its own tab. Keep it out of the editor's foreground interval.
   if(!articleTransport.busy()&&!articleShell.busy()&&!followDispatchBusy&&!unfollowDispatchBusy&&
      !followReadbackBusy&&!followJobs.size&&!nightReviewJobs.size){

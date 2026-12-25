@@ -1163,7 +1163,9 @@
 
   async function markOperatorUse(tabId,windowId){
     const e=(await read())[keyOf(tabId)];
-    if(!e||(e.lane!=="short"&&!e.terminal_reader&&!managed(e))||e.operator_seen||e.window_id!==windowId)return;
+    // desktop-open 是手动开页通道:操作者激活即交还,标记后由孤儿扫描
+    // 解除登记(不现场 unregister,保留 operator_seen 证据一条审计链)。
+    if(!e||(e.lane!=="short"&&e.lane!=="desktop-open"&&!e.terminal_reader&&!managed(e))||e.operator_seen||e.window_id!==windowId)return;
     e.operator_seen=true;
     delete e.terminal_cleanup;
     e.last_seen_at=new Date().toISOString();
@@ -1265,21 +1267,32 @@
   //     存量历史尸体等站主清扫裁决,绝不自动碰;
   //   - 关闭走 closeOwned 完整归属核验——标签漂移、被人接管、文档
   //     灭失的,核验不过自然关不掉,登记按 closeOwned 语义解除或保留。
-  // 启用状态(CTO 12-13 二次评审裁):自动接线本批禁用——全车道仅凭内存
-  // refs+时间关闭的危险已证实(SW 重启丢引用后在途写单 refs 归零可被误关,
-  // 写死构建时截断早于实际换装)。函数保留供显式/人工调用,重新启用需
-  // 逐车道白名单+在途租约核实+真实换装边界注入三件套齐。
+  // 僵尸 in_progress 收割(12-26 三修单启用版):由 background.js 的
+  // 周期孤儿扫描接线并显式传入三件套——逐车道白名单+真实换装边界(bootMs)+
+  // 无引用核验。安全闸逐条硬前置:
+  //   - lane 必须在调用方白名单内(写单车道「short」永远排除——打字中的
+  //     in-flight 单在 SW 重启丢引用后 refs 归零,按纯时间收割必误关,
+  //     12-13 CTO 二次评审裁定这条危险已实证);
+  //   - 锚/continuation/terminal/operator_seen 一律不动;
+  //   - opened_at 新于 sinceMs(换装时刻)才收:换装前的历史尸体不自动碰。
   let zombieSweepLast=0;
-  async function sweepZombieInProgress({minAgeMs=2*60*60*1000, sinceMs=0, intervalMs=30*60*1000}={}) {
+  async function sweepZombieInProgress({minAgeMs=2*60*60*1000, sinceMs=0, intervalMs=30*60*1000, lanes=null}={}) {
     const now=Date.now();
     if(now-zombieSweepLast<intervalMs)return {skipped:"interval"};
     zombieSweepLast=now;
+    const allowed=Array.isArray(lanes)&&lanes.length?new Set(lanes):null;
     const store=await read();
     const results=[];
     for(const [k,e] of Object.entries(store)){
       const tabId=Number(k);
       if(!Number.isSafeInteger(tabId)||e.retention!=="in_progress")continue;
       if(e.terminal_reader||e.terminal_cleanup||e.reader_attempt)continue;
+      // 写单车道(short/x-article/x-quote)永不进时间收割——SW 重启丢引用后,
+      // 在途写单 refs 归零、页面可能有未提交草稿,按纯时间关必误杀,
+      // 12-13 CTO 二次评审裁定此危险已实证。这是台账层硬编码防线,
+      // 不受调用方白名单参数影响(纵深防御:调用方误传也不开门)。
+      if(e.lane==="short"||e.lane==="x-article"||e.lane==="x-quote")continue;
+      if(allowed&&!allowed.has(e.lane))continue;
       if(closing.has(k)||(refs.get(k)||0)>0)continue;
       const openedMs=Date.parse(e.opened_at||"");
       const seenMs=Date.parse(e.last_seen_at||e.opened_at||"");
@@ -1295,6 +1308,173 @@
     }
     if(results.length)await noteCleanup(0,{lane:"inventory",key:"zombie_in_progress"},"swept:"+results.length,"automatic").catch(()=>{});
     return {swept:results.length,results};
+  }
+
+  // 独立孤儿扫描兜底(12-26 站长三件套之三):定期收「自动化开的但早该关
+  // 却没关」的残渣。覆盖三类尸体,全部要求多层唯一性核验,绝不碰用户页:
+  //   1. 台账登记在案但早该关的(managed cleanup_pending / managed 超龄
+  //      in_progress)——收割细节委托 sweepZombieInProgress 与本函数的
+  //      cleanup_pending 重试;
+  //   2. 从未进台账或台账丢失的自动化占位残渣——reader-blank 本地占位页
+  //      按 URL 标记识别(ym-follow/ym-unfollow/ym-list/ym-growth/bili-reader),
+  //      它们是扩展自产的一次性过渡页,业务完成后零存在理由;
+  //   3. 车道独占窗口的空壳——窗内只剩锚/占位、业务页全灭的空窗,整窗收掉。
+  // 核验铁律(与 recoverTemporaryLane 同源):非激活、非 pinned、非隐身、
+  // 未分组、无在途导航、已加载完成、URL 全浏览器唯一、无台账归属、无内存
+  // 引用,任一条不符即跳过;关闭后再查一次确认真消失才算数。
+  // 占位 URL 形态逐车道核对(与产出点逐一对账):
+  //   reserveTemporary(台账)          → reader-blank#ym-{lane}-{uuid}    lane=x-follow/x-unfollow/x-post-metrics
+  //   x-list-transport newLocalEntry  → reader-blank#ym-list-{uuid}
+  //   growth-chrome growthMarker      → reader-blank#ym-growth-reader-{uuid}
+  //   bilibili-transport waitingPage  → reader-blank#bili-reader-{task_run}
+  //   relationship lane 锚            → reader-blank#ym-lane-{lane}-{uuid} ——是窗的永久居民,
+  //     continuation 登记在案,zombie/残渣两路都不收(见 G1 断言),不列进残渣模式。
+  const ORPHAN_MARKER_PATTERNS=[
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-follow-",lane:"x-follow"},
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-unfollow-",lane:"x-unfollow"},
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-post-metrics-",lane:"x-post-metrics"},
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-",lane:"x-list"},
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-growth-reader-",lane:"x-growth-read"},
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#bili-reader-",lane:"bilibili-metrics"},
+  ];
+  function orphanMarkerOf(url){
+    if(typeof url!=="string")return null;
+    for(const p of ORPHAN_MARKER_PATTERNS){
+      if(!url.startsWith(p.prefix))continue;
+      const tail=url.slice(p.prefix.length);
+      // UUID 尾(growth/bili 带业务号前缀时也以 UUID/数字收尾,宽松收):
+      // 占位页是一次性产物,标记前缀本身已是扩展自产证据,UUID 形态只是
+      // 防误伤的第二道保险——前缀匹配 + 非用户可输入的 127.0.0.1 本机地址
+      // 已经排除了任何用户手开的页面。
+      if(/^[a-f0-9-]{8,64}$/i.test(tail)||tail.length&&/^[a-z0-9_-]{1,80}$/i.test(tail))return p;
+    }
+    return null;
+  }
+  async function closeOrphanMarkerTab(tab,store){
+    const k=keyOf(tab.id);
+    try{
+      const again=await chrome.tabs.get(tab.id);
+      if(!again||again.incognito||again.pinned||again.active||again.groupId>=0||
+         again.pendingUrl||again.status!=="complete"||again.url!==tab.url||
+         again.windowId!==tab.windowId||(refs.get(k)||0)>0||closing.has(k)||store[keyOf(tab.id)])
+        return {closed:false,reason:"marker_state_changed"};
+      const all=await chrome.tabs.query({});
+      if(all.filter(t=>t.url===tab.url||t.pendingUrl===tab.url).length!==1)
+        return {closed:false,reason:"marker_url_not_unique"};
+      await chrome.tabs.remove(tab.id);
+      try{
+        await chrome.tabs.get(tab.id);
+        return {closed:false,reason:"still_present"};
+      }catch(error){
+        if(!missing(error))return {closed:false,reason:"close_unconfirmed"};
+      }
+      return {closed:true,reason:"orphan_marker_closed"};
+    }catch(error){
+      return {closed:false,reason:missing(error)?"already_absent":"close_failed"};
+    }
+  }
+  async function sweepOrphanedTabs({markerMinAgeMs=30*60*1000, lanes=null, zombieMinAgeMs=2*60*60*1000, sinceMs=0, zombieIntervalMs=30*60*1000, desktopOpenHoldMs=2*60*60*1000, duplicateAnchorMinAgeMs=30*60*1000}={}) {
+    const results=[];
+    const store=await read();
+    let tabs;
+    try{tabs=await chrome.tabs.query({});}
+    catch{return {blocked:true,reason:"tabs_unavailable",results,zombies:null,held:0};}
+    const laneSet=Array.isArray(lanes)&&lanes.length?new Set(lanes):null;
+    const laneAllowed=lane=>!laneSet||laneSet.has(lane);
+    // 零:重复锚收割。车道锚本是「每车道一窗一锚」的永久居民,但会话绑定
+    // 丢失+扫窗竞争可以同时存在多个锚——每个锚占住一个窗口,正是 12-25
+    // 堆窗病灶之一。规则:同 lane 超过一个锚时,最老的保留(它大概率是
+    // 车道正在用的),其余超龄(默认 30 分钟,防与新建竞争)的收掉。
+    // 核验走 closeOwned 完整归属链;窗随最后一个标签消失自然关闭。
+    {
+      const anchorsByLane=new Map();
+      for(const [k,e] of Object.entries(store)){
+        const id=Number(k);
+        if(!Number.isSafeInteger(id)||e.key!=="window-anchor"||e.reason!=="lane_window_anchor")continue;
+        if(!anchorsByLane.has(e.lane))anchorsByLane.set(e.lane,[]);
+        anchorsByLane.get(e.lane).push({id,e,k});
+      }
+      const now0=Date.now();
+      for(const [lane,list] of anchorsByLane){
+        if(list.length<2||!laneAllowed(lane))continue;
+        list.sort((a,b)=>Date.parse(a.e.opened_at||"")-Date.parse(b.e.opened_at||""));
+        for(const victim of list.slice(1)){
+          if((refs.get(victim.k)||0)>0||closing.has(victim.k)||victim.e.operator_seen)continue;
+          const openedMs=Date.parse(victim.e.opened_at||"");
+          if(!Number.isFinite(openedMs)||now0-openedMs<duplicateAnchorMinAgeMs)continue;
+          closing.add(victim.k);
+          try{
+            const outcome=await closeOwned(victim.id,{expectedLane:lane,expectedKey:victim.e.key,confirmedGone:true}).catch(()=>null);
+            results.push({tab_id:victim.id,lane,key:victim.e.key,kind:"duplicate_anchor",
+              outcome:outcome?.closed===true?"closed":outcome?.reason||"unconfirmed"});
+          }finally{closing.delete(victim.k);}
+        }
+      }
+    }
+    // 一:台账内 cleanup_pending 重试(managed 登记的正常失败回收兜底)。
+    // 这些条目已经被主流程判过「该关没关成」,这里是独立第二通道。
+    for(const [k,e] of Object.entries(store)){
+      const id=Number(k);
+      if(!Number.isSafeInteger(id)||!managed(e)||!e.cleanup_pending||!laneAllowed(e.lane))continue;
+      if((refs.get(k)||0)>0||closing.has(k)||e.operator_seen)continue;
+      closing.add(k);
+      try{
+        const outcome=await cleanupTemporary(id,{expectedLane:e.lane,expectedKey:e.key,confirmedGone:true,retryClose:1}).catch(()=>null);
+        if(outcome?.closed||outcome?.released)
+          results.push({tab_id:id,lane:e.lane,key:e.key,kind:"cleanup_pending_retry",
+            outcome:outcome.closed?"closed":"released"});
+      }finally{closing.delete(k);}
+    }
+    // 二:无台账归属的占位残渣。超龄才收(默认 30 分钟,按 chrome 的
+    // lastAccessed 粗略估计——占位页永不被激活,lastAccessed≈创建时刻)——
+    // 新开几秒内的占位可能正在 attach 途中,绝不抢跑。
+    const now=Date.now();
+    for(const tab of tabs){
+      const marker=orphanMarkerOf(tab.url||tab.pendingUrl||"");
+      if(!marker||!laneAllowed(marker.lane))continue;
+      if(tab.incognito||tab.pinned||tab.active||tab.groupId>=0||tab.pendingUrl||tab.status!=="complete")continue;
+      if(store[keyOf(tab.id)]||(refs.get(keyOf(tab.id))||0)>0||closing.has(keyOf(tab.id)))continue;
+      if(Object.values(store).some(e=>e.url===tab.url||e.start_url===tab.url))continue;
+      if(Number.isFinite(tab.lastAccessed)&&now-tab.lastAccessed<markerMinAgeMs)continue;
+      const outcome=await closeOrphanMarkerTab(tab,store);
+      if(outcome.closed){
+        results.push({tab_id:tab.id,lane:marker.lane,kind:"orphan_marker",outcome:"closed"});
+        await noteCleanup(tab.id,{lane:marker.lane,key:"orphan_marker",window_id:tab.windowId},
+          "closed_and_absent","orphan_sweep").catch(()=>{});
+      }else if(outcome.reason!=="marker_state_changed"&&outcome.reason!=="already_absent"){
+        results.push({tab_id:tab.id,lane:marker.lane,kind:"orphan_marker",outcome:outcome.reason});
+      }
+    }
+    // 二补:desktop-open 打开请求持有 TTL。这是工作台手动开业务页给人用
+    // 的通道——标签一旦被人碰过(operator_seen 置位)即已交还用户,永不自动
+    // 关;从未被碰过的纯占位在 TTL(默认 2 小时)后按残渣收掉。核验走
+    // closeOwned 完整归属链:URL 漂移/换窗/加 pinned/入组任一不符自然关不掉,
+    // 登记按 closeOwned 语义解除或保留,绝不误关。
+    for(const [k,e] of Object.entries(store)){
+      const id=Number(k);
+      if(!Number.isSafeInteger(id)||e.lane!=="desktop-open"||!laneAllowed("desktop-open"))continue;
+      if((refs.get(k)||0)>0||closing.has(k))continue;
+      if(e.operator_seen){
+        // 已交还用户的标签不再有台账主张——登记解除,否则台账永远挂着
+        // 一个它再不处置的对象,污染审计。
+        await unregister(id);
+        continue;
+      }
+      const openedMs=Date.parse(e.opened_at||"");
+      if(!Number.isFinite(openedMs)||now-openedMs<desktopOpenHoldMs)continue;
+      closing.add(k);
+      try{
+        const outcome=await closeOwned(id,{expectedLane:"desktop-open",expectedKey:e.key,confirmedGone:true}).catch(()=>null);
+        results.push({tab_id:id,lane:e.lane,key:e.key,kind:"desktop_open_ttl",
+          outcome:outcome?.closed===true?"closed":outcome?.reason||"unconfirmed"});
+      }finally{closing.delete(k);}
+    }
+    // 三:超龄僵尸 in_progress(白名单车道,委托既有收割器)。
+    const zombies=await sweepZombieInProgress({minAgeMs:zombieMinAgeMs,sinceMs,intervalMs:zombieIntervalMs,lanes}).catch(()=>null);
+    if(results.length||zombies?.swept)
+      await noteCleanup(0,{lane:"inventory",key:"orphan_sweep"},
+        `swept:${results.length}+z${zombies?.swept||0}`,"orphan_sweep").catch(()=>{});
+    return {blocked:false,results,zombies,held:0};
   }
 
   // The list lane uses the persistent ledger as a one-window reservation.
@@ -1510,6 +1690,6 @@
     finishAuto,settleListBeforeClaim,closeReceivedList,open, use, release, retain, annotate, verifyMine, verifyArticleLayout, unregister, closeOwned, reusable,
     reserveTemporary,attachTemporary,abandonTemporary,beginTemporaryNavigation,settleTemporary,adoptExclusiveNavigation,markCleanupPending,
     cleanupTemporary,recoverTemporary,noteSelfActivation,waitForManagedWindowIdle,
-    audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress,terminalRead,closeTerminal,settleTerminal,recoverTerminal,
+    audit, sweep, sweepEvidenceOrphans, sweepZombieInProgress, sweepOrphanedTabs, terminalRead,closeTerminal,settleTerminal,recoverTerminal,
     growthEntries,reserveGrowth,attachGrowth,forgetGrowthReservation,issueGrowth,observeGrowth};
 })();
