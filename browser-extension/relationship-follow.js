@@ -1021,22 +1021,21 @@ async function relationFollowCommand(message, sender) {
       await submitObservedFollow(message,tab,entry,context,browser_evidence,
         evidence=>relationFollowCall(message,"begin_chrome_follow",{browser_evidence:evidence})):
       await relationFollowCall(message,context.status==="reconciliation_only"?"reconcile_follow":"observe_follow",{browser_evidence});
-    // A managed relationship tab is a disposable execution resource.  Once
-    // this command has produced its business result (including a known stop,
-    // not-submitted, or unknown result), its evidence is already in the
-    // receipt and the tab must not become a continuation/evidence page.  Keep
-    // operator-owned tabs under the stricter confirmed-only rule.
-    close=Boolean(handle.binding.managed)||outcome.status==="confirmed";
-    reason=close?"relationship_readback_confirmed":
-      outcome.status==="observed"?"awaiting_operation":
+    // 人工两步关注（observe -> execute/focus）在 observe 返回 observed 时必须
+    // 保留原标签供下一步执行或聚焦，不能在第一步刚观察完就把标签关掉。
+    // 其余已出终态结果的托管标签仍按随用随关立即关闭。
+    const awaitingManual=message.command==="observe"&&outcome.status==="observed";
+    close=!awaitingManual&&(Boolean(handle.binding.managed)||outcome.status==="confirmed");
+    reason=awaitingManual?"awaiting_operation":
+      close?"relationship_readback_confirmed":
       ["access_stop","platform_stop_recorded"].includes(outcome.status)?"access_stop":"result_pending";
     return outcome;
   }finally{
     // Early exits (network stop, profile mismatch, or an interrupted
     // observation) return before the normal outcome branch.  A managed
-    // execution tab is still disposable in those cases; only the explicit
-    // focus command keeps it for operator work.
-    if(!close&&message.command!=="focus"&&handle?.binding?.managed){
+    // execution tab is still disposable in those cases; only explicit
+    // focus or observe awaiting step 2 keeps it for operator work.
+    if(!close&&message.command!=="focus"&&reason!=="awaiting_operation"&&handle?.binding?.managed){
       close=true;
       if(reason==="result_pending")reason="managed_task_finished";
     }
