@@ -1259,10 +1259,10 @@ function attentionRank(kind: AttentionKind) {
  * 接口可能尚未接入：GET 失败时不渲染任何假面板。
  * 排队/待办/准备中的单不扣额度；used = confirmed + unresolved，只有 confirmed 是已核实发布。 */
 type ShortPostBudgetData = {
-  defaults?: Record<string, unknown>;
+  defaults?: {rolling_24h_limit?: number; rolling_1h_limit?: number; min_interval_seconds?: number};
   latest?: {parameters?: {rolling_24h_limit?: number; rolling_1h_limit?: number; min_interval_seconds?: number}; version?: number; saved_at?: string; actor?: string; reason?: string};
   history?: unknown[];
-  limits?: {rolling_24h_limit?: number; rolling_1h_limit?: number; min_interval_seconds?: number};
+  limits?: {rolling_24h_limit?: [number, number]; rolling_1h_limit?: [number, number]; min_interval_seconds?: [number, number]};
   budget?: {
     queued?: number;
     due?: number;
@@ -1309,10 +1309,16 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
   if (preview || missing || !data) return null;
 
   const latest = data.latest?.parameters;
-  const limits = {
-    rolling_24h_limit: latest?.rolling_24h_limit ?? data.limits?.rolling_24h_limit,
-    rolling_1h_limit: latest?.rolling_1h_limit ?? data.limits?.rolling_1h_limit,
-    min_interval_seconds: latest?.min_interval_seconds ?? data.limits?.min_interval_seconds,
+  const defaults = data.defaults;
+  const ranges = {
+    rolling_24h_limit: data.limits?.rolling_24h_limit ?? ([1, 60] as [number, number]),
+    rolling_1h_limit: data.limits?.rolling_1h_limit ?? ([1, 20] as [number, number]),
+    min_interval_seconds: data.limits?.min_interval_seconds ?? ([180, 86400] as [number, number]),
+  };
+  const currentValues = {
+    rolling_24h_limit: latest?.rolling_24h_limit ?? defaults?.rolling_24h_limit,
+    rolling_1h_limit: latest?.rolling_1h_limit ?? defaults?.rolling_1h_limit,
+    min_interval_seconds: latest?.min_interval_seconds ?? defaults?.min_interval_seconds,
   };
   const budget = data.budget || {};
   const version = Number(data.latest?.version ?? 0);
@@ -1321,9 +1327,9 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
   function openEdit() {
     setForm(current => ({
       ...current,
-      rolling_24h_limit: String(limits.rolling_24h_limit ?? ""),
-      rolling_1h_limit: String(limits.rolling_1h_limit ?? ""),
-      min_interval_seconds: String(limits.min_interval_seconds ?? ""),
+      rolling_24h_limit: String(currentValues.rolling_24h_limit ?? ""),
+      rolling_1h_limit: String(currentValues.rolling_1h_limit ?? ""),
+      min_interval_seconds: String(currentValues.min_interval_seconds ?? ""),
     }));
   }
 
@@ -1336,8 +1342,26 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
         const h24 = Number(form.rolling_24h_limit);
         const h1 = Number(form.rolling_1h_limit);
         const gap = Number(form.min_interval_seconds);
-        if (!Number.isFinite(h24) || !Number.isFinite(h1) || !Number.isFinite(gap) || h24 <= 0 || h1 <= 0 || gap <= 0) {
-          setMessage("三个参数都要填正数。");
+        if (!Number.isInteger(h24) || !Number.isInteger(h1) || !Number.isInteger(gap)) {
+          setMessage("三个参数都必须填整数。");
+          setBusy(false);
+          return;
+        }
+        const [min24, max24] = ranges.rolling_24h_limit;
+        const [min1, max1] = ranges.rolling_1h_limit;
+        const [minGap, maxGap] = ranges.min_interval_seconds;
+        if (h24 < min24 || h24 > max24) {
+          setMessage(`24 小时上限须在 ${min24}–${max24} 之间。`);
+          setBusy(false);
+          return;
+        }
+        if (h1 < min1 || h1 > max1) {
+          setMessage(`1 小时上限须在 ${min1}–${max1} 之间。`);
+          setBusy(false);
+          return;
+        }
+        if (gap < minGap || gap > maxGap) {
+          setMessage(`最小间隔须在 ${minGap}–${maxGap} 秒之间。`);
           setBusy(false);
           return;
         }
@@ -1380,7 +1404,7 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
         <div className="ta-budget__item">
           <span className="dim">滚动 24 小时</span>
           <strong>
-            {budget.windows?.rolling_24h?.used ?? "—"} / {limits.rolling_24h_limit ?? "—"}
+            {budget.windows?.rolling_24h?.used ?? "—"} / {currentValues.rolling_24h_limit ?? "—"}
           </strong>
           <small className="dim">
             已核实 {budget.windows?.rolling_24h?.confirmed ?? "—"} · 未明占用 {budget.windows?.rolling_24h?.unresolved ?? "—"}
@@ -1389,7 +1413,7 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
         <div className="ta-budget__item">
           <span className="dim">滚动 1 小时</span>
           <strong>
-            {budget.windows?.rolling_1h?.used ?? "—"} / {limits.rolling_1h_limit ?? "—"}
+            {budget.windows?.rolling_1h?.used ?? "—"} / {currentValues.rolling_1h_limit ?? "—"}
           </strong>
           <small className="dim">
             已核实 {budget.windows?.rolling_1h?.confirmed ?? "—"} · 未明占用 {budget.windows?.rolling_1h?.unresolved ?? "—"}
@@ -1397,7 +1421,7 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
         </div>
         <div className="ta-budget__item">
           <span className="dim">最小间隔</span>
-          <strong>{limits.min_interval_seconds != null ? `${limits.min_interval_seconds} 秒` : "—"}</strong>
+          <strong>{currentValues.min_interval_seconds != null ? `${currentValues.min_interval_seconds} 秒` : "—"}</strong>
           <small className="dim">队列 {budget.queued ?? 0} · 到点 {budget.due ?? 0} · 准备 {budget.preparing ?? 0}</small>
         </div>
         <div className="ta-budget__item">
@@ -1412,9 +1436,9 @@ function ShortPostBudgetPanel({preview}: {preview?: boolean}) {
       <details className="ta-budget__edit" onToggle={event => { if ((event.target as HTMLDetailsElement).open) openEdit(); }}>
         <summary>调整额度参数（版本 {version}）</summary>
         <div className="ta-budget__form">
-          <label>24 小时上限<input inputMode="numeric" value={form.rolling_24h_limit} onChange={event => setForm({...form, rolling_24h_limit: event.target.value})} /></label>
-          <label>1 小时上限<input inputMode="numeric" value={form.rolling_1h_limit} onChange={event => setForm({...form, rolling_1h_limit: event.target.value})} /></label>
-          <label>最小间隔（秒）<input inputMode="numeric" value={form.min_interval_seconds} onChange={event => setForm({...form, min_interval_seconds: event.target.value})} /></label>
+          <label>24 小时上限（{ranges.rolling_24h_limit[0]}–{ranges.rolling_24h_limit[1]}）<input type="number" min={ranges.rolling_24h_limit[0]} max={ranges.rolling_24h_limit[1]} value={form.rolling_24h_limit} onChange={event => setForm({...form, rolling_24h_limit: event.target.value})} /></label>
+          <label>1 小时上限（{ranges.rolling_1h_limit[0]}–{ranges.rolling_1h_limit[1]}）<input type="number" min={ranges.rolling_1h_limit[0]} max={ranges.rolling_1h_limit[1]} value={form.rolling_1h_limit} onChange={event => setForm({...form, rolling_1h_limit: event.target.value})} /></label>
+          <label>最小间隔（{ranges.min_interval_seconds[0]}–{ranges.min_interval_seconds[1]} 秒）<input type="number" min={ranges.min_interval_seconds[0]} max={ranges.min_interval_seconds[1]} value={form.min_interval_seconds} onChange={event => setForm({...form, min_interval_seconds: event.target.value})} /></label>
           <label>办理人<input value={form.actor} onChange={event => setForm({...form, actor: event.target.value})} placeholder="办理人" /></label>
           <label className="ta-budget__reason">原因<input value={form.reason} onChange={event => setForm({...form, reason: event.target.value})} placeholder="为什么调整" /></label>
         </div>

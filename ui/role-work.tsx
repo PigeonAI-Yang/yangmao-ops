@@ -191,16 +191,22 @@ const HANDOFF_STEP_TEXT:Record<string,string>={
 
 function WritingHandoffView({h}:{h:WritingHandoff}){
   const done=h.steps.filter(s=>s.state==="completed").length;
+  const allDone=h.steps.length>0&&done===h.steps.length;
+  const summary=allDone
+    ?"签发后已自动完成交接、审定与发布准备，可直接放行排期"
+    :h.state==="formal_handoff"
+    ?"交接进行中（签发后自动完成后续交接与审定）"
+    :h.state;
   return <div className="previous-review writing-handoff">
     <h3>写作交接 · 原单 #{h.source_task} · {h.fact} 第 {h.revision} 版</h3>
-    <p className="dim">当前 {h.state==="formal_handoff"?"正式六步交接中，等待岗位领取；不自动放行":h.state} · 完成 {done}/{h.steps.length}</p>
+    <p className="dim">当前 {summary} · 完成 {done}/{h.steps.length}</p>
     <ol>{h.steps.map(s=><li key={s.step}>
       {HANDOFF_STEP_TEXT[s.action]||s.action} · {s.recipient}
       {s.task_id?` · 原单 #${s.task_id}`:""}
       {s.task_state?`（工作台 ${s.task_state}）`:""}
-      {s.state==="completed"?" · 已完成":" · 待该岗在实际工作台办理"}
+      {s.state==="completed"?" · 已完成":" · 待办理"}
     </li>)}</ol>
-    <p className="dim">签发后只复用正式交接六步；这里不提供校对签发、CEO 代审或发布按钮。</p>
+    <p className="dim">签发即自动完成交接与审定；在途历史单仍可沿原步骤续办。</p>
   </div>;
 }
 

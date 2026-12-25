@@ -384,7 +384,9 @@ function XHandoff({url,revision}:{url:string;revision:number}){
     &&!gate.platform_evidence&&digestMatches&&queueIdle;
   const canWithdraw=short&&receipt?.can_withdraw_schedule&&!!gate?.authorized_at&&!!queue?.job_id&&!!queue.target_at;
   const showDelivery=short&&!gate&&(!receipt||receipt.state==="prepared");
-  const canAuthorize=showDelivery&&!info.media_gap&&!!deliveryActor&&receipt?.state==="prepared";
+  // PR #159/#163 契约：X 短帖签发即自动完成交接与审定，授权排期时后端自动补 prepare，
+  // 无需再强制人工先点「登记本版交接」。
+  const canAuthorize=showDelivery&&!info.media_gap&&!!deliveryActor;
   const activeActor=canReschedule?authority:deliveryActor;
   // X 短帖走工作台排期队列，区域与说明按实际办理方式命名；
   // 长文等确为人工交接的渠道保留各自文案。
@@ -419,10 +421,11 @@ function XHandoff({url,revision}:{url:string;revision:number}){
     {showDelivery&&!!info.media_gap&&<p role="status">本版还缺 {info.media_gap} 张图。文案可交接，排期前请在原稿补图，保存新版并重新送审。</p>}
     {showDelivery&&<ShortDelivery day={workDay} fact={workFact} revision={revision} mediaGap={info.media_gap} onReady={setDeliveryActor}/>}
     <div className="tabs">
-      {!receipt&&(!short||deliveryActor)&&<button type="button" disabled={busy} onClick={()=>apply({action:"prepare"})}>登记本版交接</button>}
+      {!receipt&&!short&&<button type="button" disabled={busy} onClick={()=>apply({action:"prepare"})}>登记本版交接</button>}
       <button type="button" onClick={copy}>复制交接链接</button>
     </div>
     {copier&&<p role="status">{copier}</p>}
+    {short&&canAuthorize&&!receipt&&<p className="dim">签发后已就绪，可直接选择北京时间目标时刻放行入队（后台将自动登记交接并入队）。</p>}
     {receipt && <>
       {canOpen && (info.online_hold?<p role="status">本渠道有访问停点，请先核实恢复。</p>:firefox?<div className="tabs"><label><input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)}/> 已在 Firefox 确认 {info.account}</label>
         {checked&&<><a href={info.editor} target="_blank" rel="noreferrer">打开 X 编辑器 ↗</a>
@@ -453,29 +456,6 @@ function XHandoff({url,revision}:{url:string;revision:number}){
       {short&&!relation&&gate&&receipt.local_target_elapsed_without_platform_receipt&&
         (!enqueued||queue!.state==="not_enqueued")&&
         <p role="alert">放行目标时间已过，本篇从未入队，也没有平台排期或原帖；工作台不会自动补发，需人工重新安排。</p>}
-      {short&&(canAuthorize||canReschedule)&&<form className="ops-form" onSubmit={e=>{
-        e.preventDefault();
-        const at=schedule+":00+08:00";
-        if(!(Date.parse(at)>Date.now())){setProblem("目标时刻须晚于现在（北京时间）。");return;}
-        void apply({action:"authorize_schedule",at,actor:activeActor.trim(),evidence:authorization.trim()});
-      }}>
-        {canReschedule&&<p className="dim">
-          {relation
-            ?"更新本版的放行时间，原审核目标不变。专用发布通道尚未接入。"
-            :withdrawn
-            ?"如需再发，请由原负责人明确放行新的时间。原撤销记录会保留。"
-            :terminalUnsubmitted
-            ?"原队列单确未提交（无提交意图），授权已退回。改期就地更新同一放行决定并按新时刻重新入队，旧窗轨迹留台账，不会重复发帖。"
-            :"原放行从未入队。重新放行会就地更新同一授权记录并排入队列，不新建第二份授权。"}
-        </p>}
-        <label>目标时刻（北京）<input required type="datetime-local" value={schedule} onChange={e=>setSchedule(e.target.value)}/></label>
-        <label>签收负责人<input required readOnly={!canReschedule} value={activeActor} onChange={e=>setAuthority(e.target.value)}/></label>
-        <label>本版排期的放行依据<input required maxLength={2000} value={authorization} onChange={e=>setAuthorization(e.target.value)}/></label>
-        {canReschedule&&gate?.actor&&authority.trim()!==gate.actor.trim()&&
-          <p className="dim">改期须由原签收负责人 {gate.actor} 办理；他人请走原岗交接。</p>}
-        <button type="submit" disabled={busy||(canReschedule&&!!gate?.actor&&authority.trim()!==gate.actor.trim())}>
-          {relation?(canReschedule?"更新关系稿放行时间":"登记关系稿放行"):(canReschedule?"放行新时刻":"放行并加入队列")}</button>
-      </form>}
       {short&&gate&&<p className="dim">#{gate.role_task} · 目标 {new Date(gate.target_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}</p>}
       {short&&gate&&receipt.state==="schedule_reconciliation_required"&&
         <p className="dim">{relation?"已有提交意图，只核对原帖及其引用或回复目标。":gate.state==="submitting"?"若还未提交，在已打开的 X 编辑器确认一次；如果已经点过，只核对排期列表或原帖。":"到 X 排期列表或公开原帖核对本版。"}</p>}
@@ -508,8 +488,31 @@ function XHandoff({url,revision}:{url:string;revision:number}){
           }catch(error){setProblem((error as Error).message)}
         }}/></label>}
     </>}
+    {short&&(canAuthorize||canReschedule)&&<form className="ops-form" onSubmit={e=>{
+      e.preventDefault();
+      const at=schedule+":00+08:00";
+      if(!(Date.parse(at)>Date.now())){setProblem("目标时刻须晚于现在（北京时间）。");return;}
+      void apply({action:"authorize_schedule",at,actor:activeActor.trim(),evidence:authorization.trim()});
+    }}>
+      {canReschedule&&<p className="dim">
+        {relation
+          ?"更新本版的放行时间，原审核目标不变。专用发布通道尚未接入。"
+          :withdrawn
+          ?"如需再发，请由原负责人明确放行新的时间。原撤销记录会保留。"
+          :terminalUnsubmitted
+          ?"原队列单确未提交（无提交意图），授权已退回。改期就地更新同一放行决定并按新时刻重新入队，旧窗轨迹留台账，不会重复发帖。"
+          :"原放行从未入队。重新放行会就地更新同一授权记录并排入队列，不新建第二份授权。"}
+      </p>}
+      <label>目标时刻（北京）<input required type="datetime-local" value={schedule} onChange={e=>setSchedule(e.target.value)}/></label>
+      <label>签收负责人<input required readOnly={!canReschedule} value={activeActor} onChange={e=>setAuthority(e.target.value)}/></label>
+      <label>本版排期的放行依据<input required maxLength={2000} value={authorization} onChange={e=>setAuthorization(e.target.value)}/></label>
+      {canReschedule&&gate?.actor&&authority.trim()!==gate.actor.trim()&&
+        <p className="dim">改期须由原签收负责人 {gate.actor} 办理；他人请走原岗交接。</p>}
+      <button type="submit" disabled={busy||(canReschedule&&!!gate?.actor&&authority.trim()!==gate.actor.trim())}>
+        {relation?(canReschedule?"更新关系稿放行时间":"登记关系稿放行"):(canReschedule?"放行新时刻":"放行并加入队列")}</button>
+    </form>}
     {problem&&<div role="alert"><p>{problem}</p>
-      {showDelivery&&<p>{receipt?"请刷新交付进度，核对签收人已领取本稿的唯一发布单，并检查目标时刻。":"请先确认当前稿版通过审核，交付已签收、发布单已领取，再登记本版交接。"}</p>}
+      {showDelivery&&<p>请刷新交付进度，核对当前稿版已通过审定、无配图缺口，并检查目标时刻是否晚于当前北京时间。</p>}
     </div>}
   </section>;
 }
@@ -824,9 +827,16 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
     setLayout({...layout,post_relation:{...savedRelation,...patch} as PostRelation});
   };
   const xPermalink=(value:string)=>/^https:\/\/x\.com\/[A-Za-z0-9_]{1,15}\/status\/[1-9]\d{14,19}$/.test(value.trim());
+  const X_ARTICLE_TITLE_MAX_CHARS=100;
+  const FORBIDDEN_VERIFICATION_TAGS=["未实测","未独立实测","未核一手","未经官方确认","官方自报","仅社区口径","来源未核","属社区个案汇总","为作者自述口径"];
+  const titleChars=charCount(title.trim());
+  const articleTitleTooLong=channel==="x_article"&&titleChars>X_ARTICLE_TITLE_MAX_CHARS;
+  const forbiddenTagHits=FORBIDDEN_VERIFICATION_TAGS.filter(tag=>title.includes(tag)||body.includes(tag));
   const identity=draftIdentity(day.date,id,channel,baseRevision);
   return <><form className="draft" aria-label={`编辑草稿 · ${identity}`} onChange={()=>setMessage("")} onSubmit={async e=>{
     e.preventDefault();if(!plan.binding||busy||needsReload)return;setMessage("");setBusy(true);
+    if(articleTitleTooLong){setBusy(false);setMessage(`X 长文标题不得超过 ${X_ARTICLE_TITLE_MAX_CHARS} 字符（当前 ${titleChars} 字符），请精简标题后再保存。`);return}
+    if(forbiddenTagHits.length>0){setBusy(false);setMessage(`正文或标题包含禁止对读者展示的内部核验标签（${forbiddenTagHits.join("、")}），请移至随稿核验记录。`);return}
     if(channel==="x"&&savedRelation){
       if(savedRelation.kind==="quote"&&!xPermalink(savedRelation.target_url)){setBusy(false);setMessage("引用目标须为 X 原帖永久链接（https://x.com/账号/status/数字，不含参数）");return}
       if(savedRelation.kind==="article_reply"){
@@ -850,8 +860,11 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
     <h3>{channel==="web"?"网站草稿":channel==="x"?"X 草稿":"X 长文草稿"} <small>{draft&&draft.revision>0 ? `第 ${draft.revision} 版 · ${draft.owner}` : "待创建"}</small></h3>
     <p className="dim">{identity}</p>
     {plan.picker}
-    <div className="draft-field"><label htmlFor="draft-title">标题</label><input id="draft-title" required maxLength={300} value={title} onChange={e=>setTitle(e.target.value)}/></div>
+    <div className="draft-field"><label htmlFor="draft-title">{channel==="x_article"?`标题（${titleChars}/${X_ARTICLE_TITLE_MAX_CHARS} 字）`:"标题"}</label><input id="draft-title" required maxLength={channel==="x_article"?X_ARTICLE_TITLE_MAX_CHARS:300} value={title} onChange={e=>setTitle(e.target.value)}/></div>
+    {articleTitleTooLong&&<p role="alert">X 长文标题不得超过 {X_ARTICLE_TITLE_MAX_CHARS} 字符（当前 {titleChars} 字符），请精简标题后再保存或提交。</p>}
+    {forbiddenTagHits.length>0&&<p role="alert">检测到内部核验标签（{forbiddenTagHits.join("、")}），不得直接出现在读者可见标题或正文中，请移至核验说明。</p>}
     <div className="draft-field"><label htmlFor="draft-body">正文</label><textarea id="draft-body" rows={7} value={body} onChange={e=>setBody(e.target.value)}/></div>
+    {channel==="x"&&relationMode!=="article_reply"&&layout.images.length===0&&<p className="dim">短帖送审与签发前至少需配置 1 张正文配图（当前 0 张，可在下方「封面与配图」上传）。</p>}
     {channel==="x"&&<EditorTool title="引用与回复"><fieldset className="post-relation">
       <legend>引用或回复关系（可选）</legend>
       <div className="draft-field"><label htmlFor="relation-mode">帖文关系</label>

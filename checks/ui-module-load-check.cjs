@@ -21,6 +21,10 @@ const MODULES=[
   "ui/open-work.tsx",
   "workbench-next/today.tsx",
   "workbench-next/work.tsx",
+  "workbench-next/follow-parameters.tsx",
+  "workbench-next/task-parameters-panel.tsx",
+  "workbench-next/settings.tsx",
+  "workbench-next/jobs.tsx",
 ];
 
 let pass=0,failn=0;

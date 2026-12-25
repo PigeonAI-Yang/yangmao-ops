@@ -17,7 +17,16 @@ const groups:readonly {label:string;nested?:boolean;rows:readonly ParameterRow[]
   ["请求最小间隔","秒",["request_min_interval_seconds","请求最小间隔（秒）"]],
   ["请求随机延迟上限","秒",["request_jitter_max_seconds","请求随机延迟上限（秒）"]],
   ["主页最小间隔","秒",["profile_min_gap_seconds","主页最小间隔（秒）"]],
-  ["每小时请求上限","次",["hourly_x_request_budget","每小时请求预算"]]]}
+  ["每小时请求上限","次",["hourly_x_request_budget","每小时请求预算"]]]},
+ {label:"人工车道与避让",rows:[
+  ["人工办理基础间隔","秒",["manual_gap_min_seconds","人工办理最小间隔（秒）"],["manual_gap_max_seconds","人工办理最大间隔（秒）"]],
+  ["发布前避让窗","秒",["publish_hold_before_seconds","发布前避让窗（秒）"]],
+  ["发布后避让窗","秒",["publish_hold_after_seconds","发布后避让窗（秒）"]]]},
+ {label:"水合与退避",rows:[
+  ["首页水合宽限","秒",["hydration_grace_seconds","首页水合宽限（秒）"]],
+  ["页面加载上限","秒",["hydration_load_cap_seconds","页面加载上限（秒）"]],
+  ["水合刷新重试","次",["hydration_retries","水合刷新重试次数"]],
+  ["技术退避上限","秒",["technical_retry_max_seconds","技术死亡退避上限（秒）"]]]}
 ];
 type Params<T>=Record<string,T|Record<string,T>> & {action_pacing:Record<string,T>};
 type Config={latest:{parameters:Params<number>;version:number};limits:Params<[number,number]>};
