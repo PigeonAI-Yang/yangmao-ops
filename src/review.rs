@@ -194,7 +194,7 @@ pub(crate) fn scheduled_simulation(tx: &Transaction<'_>, key: &Key, rev: i64) ->
     )
 }
 
-fn perform(tx: &Transaction<'_>, key: &Key, request: Request, scheduled: bool) -> ApiResult<()> {
+fn perform(tx: &Connection, key: &Key, request: Request, scheduled: bool) -> ApiResult<()> {
     let rev = request.revision;
     let (title, body, current) = draft_version(tx, key, rev)?;
     let decision: Option<String> = tx
@@ -350,6 +350,34 @@ fn perform(tx: &Transaction<'_>, key: &Key, request: Request, scheduled: bool) -
         }
     }
     Ok(())
+}
+
+/// Approve-or-already-approved entry for in-transaction callers such as
+/// writing_handoff sign-off auto approval.  This is the single non-test
+/// approve path shared with the HTTP layer: it reuses `perform` so the
+/// one-vote-per-revision rule, the latest-revision gate and the binding
+/// gate all stay in force.  When the revision is already approved the call
+/// is a no-op success, which makes repeated sign-off/authorize replays
+/// idempotent.  It never overrides a `changes_requested` decision — that
+/// still returns the original conflict, forcing a new revision.
+pub(crate) fn perform_approve_tx(
+    tx: &Connection,
+    key: &Key,
+    rev: i64,
+    note: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    perform(
+        tx,
+        key,
+        Request {
+            action: Action::Approve,
+            revision: rev,
+            note: note.to_owned(),
+            actor: actor.to_owned(),
+        },
+        false,
+    )
 }
 
 #[cfg(test)]

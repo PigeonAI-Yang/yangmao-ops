@@ -1045,17 +1045,166 @@ fn sign_off(
     }))?;
     c.execute("UPDATE writing_handoffs SET state='signed',final_revision=?2 WHERE handoff_id=?1", params![handoff_id, final_revision])?;
     complete_chain_action(c, &chain_id, "sign_off", sign_task)?;
+    // 方案 B(签发即自动交接):x 渠道短帖在签发落账的同一事务内自动完成
+    // ceo_register 登记、交付单闭环与发布单领取,把链直接推进到
+    // 「publish 单 claimed + 包已签收」状态。失败时回退到原人工通道
+    // (建 assigned 态 ceo_register 单并通知 CEO),签发本身不被下游卡死。
+    // 其他渠道(长文/串帖/web)仍走原人工登记流程。
+    // savepoint 隔离:自动交接中途失败时回滚本段、不留半截入库,
+    // 再回退人工通道——否则已落账的 approve/ceo_register 事件会与
+    // 人工补办的 assigned 登记单互相打架。签发落账本身在 savepoint 之外,
+    // 不受自动交接成败影响。
+    let auto = key.channel == "x" && {
+        c.execute_batch("SAVEPOINT signoff_auto_handoff")?;
+        let outcome = auto_formal_handoff(c, key, handoff_id, final_revision);
+        match outcome {
+            Ok(()) => {
+                c.execute_batch("RELEASE signoff_auto_handoff")?;
+                true
+            }
+            Err(_) => {
+                let _ = c.execute_batch("ROLLBACK TO signoff_auto_handoff");
+                let _ = c.execute_batch("RELEASE signoff_auto_handoff");
+                false
+            }
+        }
+    };
+    if !auto {
+        let ceo_task = insert_role_work_task(
+            c, &key.day, &format!("writing:{handoff_id}:ceo-register"), "short",
+            &format!("{} · CEO 登记签收", key.fact),
+            &format!("登记签发 rev{final_revision} 的审核依据、目标平台与交付包"),
+            &key.fact, "哈基米", "CEO", "CEO", "assigned",
+            Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
+            Some(handoff_id), None,
+        )?;
+        bind_chain_task(c, &chain_id, "ceo_register", ceo_task)?;
+        notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), Some(ceo_task))?;
+    }
+    view(c, handoff_id)
+}
+
+/// 方案 B1+B2a:签发成功后,在同一事务内自动完成 T1-T5 的人肉倒手。
+///
+/// 步骤(全部复用现有积木,request_key 与人工通道逐字一致):
+///   B2a. 若签发稿版尚无 approved 决定,自动 approve(签发即审定);
+///   1.  自动登记 ceo_register 事件(固定模板值),handoff 置 registered,
+///       并以代码闭环 ceo_register role_work 单(保持台账完整、审计可见);
+///   2.  自动建 delivery 单并直建 received 态(绑定签发稿版交付包);
+///   3.  自动建 publish 单并以 CEO 名义 claim(authorize 的硬前置);
+///   4.  bind_shared_tasks + complete_chain_action 把链步 5-11 标记完成。
+///
+/// 关键约束:delivery/publish 的 request_key 必须精确为
+/// `writing:{handoff_id}:delivery` / `:publish`,否则 authorize 的唯一性
+/// 检查与 signed_assignment 的排除逻辑取不到这条单。返回 Err 时调用方
+/// 回退到人工 ceo_register 通道,不写任何自动交接痕迹。
+fn auto_formal_handoff(
+    c: &Connection,
+    key: &Key,
+    handoff_id: &str,
+    final_revision: i64,
+) -> Result<()> {
+    let chain_id = chain_id_for(handoff_id);
+    let review_key = (key.day.clone(), key.fact.clone(), key.channel.clone());
+
+    // B2a 签发即审定:尚无 approved 决定时自动 approve。一版一票已决不改——
+    // 已 approved 视为幂等成功;已 changes_requested 则由 perform 原样报错,
+    // 整个自动交接失败并回退人工通道。
+    crate::review::perform_approve_tx(c, &review_key, final_revision, "签发即审定:终审签发覆盖审定实质", "CEO")
+        .map_err(|e| anyhow::anyhow!("自动审定失败:{}", e.1))?;
+
+    // 第 1 步:自动登记 ceo_register 事件(固定模板值)并闭环登记单。
     let ceo_task = insert_role_work_task(
-        c, &key.day, &format!("writing:{handoff_id}:ceo-register"), "short",
+        c,
+        &key.day,
+        &format!("writing:{handoff_id}:ceo-register"),
+        "short",
         &format!("{} · CEO 登记签收", key.fact),
         &format!("登记签发 rev{final_revision} 的审核依据、目标平台与交付包"),
-        &key.fact, "哈基米", "CEO", "CEO", "assigned",
-        Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
-        Some(handoff_id), None,
+        &key.fact,
+        "哈基米",
+        "CEO",
+        "CEO",
+        "received",
+        Some("签发自动登记:审核依据、目标平台与交付包一并落账"),
+        Some(handoff_id),
+        Some((key.fact.as_str(), key.channel.as_str(), final_revision)),
     )?;
     bind_chain_task(c, &chain_id, "ceo_register", ceo_task)?;
-    notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), Some(ceo_task))?;
-    view(c, handoff_id)
+    record_event(
+        c,
+        handoff_id,
+        "ceo_register",
+        "CEO",
+        Some(final_revision),
+        "auto-signoff",
+        json!({
+            "target_platform": "X",
+            "existing_authorization": "签发自动登记",
+            "receipt_ref": handoff_id,
+            "receive_package_owner": "CEO",
+            "text_signer": "哈基米",
+            "ledger_actor": "CEO",
+            "auto_handoff": true,
+        }),
+    )?;
+    c.execute("UPDATE writing_handoffs SET state='registered' WHERE handoff_id=?1", [handoff_id])?;
+    complete_chain_action(c, &chain_id, "ceo_register", ceo_task)?;
+
+    // 第 2 步:自动建 delivery 单并直建 received 态。insert_role_work_task
+    // 在 received 态自动补齐 assign/claim/deliver/receive 事件与已签收交付包。
+    let delivery_task = insert_role_work_task(
+        c,
+        &key.day,
+        &format!("writing:{handoff_id}:delivery"),
+        "short",
+        &format!("{} · 正式交付单", key.fact),
+        &format!("按签发 rev{final_revision} 自动交付并签收当前稿版"),
+        &key.fact,
+        "CEO",
+        "写手",
+        "CEO",
+        "received",
+        Some("签发自动交付:签发稿版连写带配图一次交接"),
+        Some(handoff_id),
+        Some((key.fact.as_str(), key.channel.as_str(), final_revision)),
+    )?;
+    bind_shared_tasks(
+        c,
+        &chain_id,
+        &[
+            "dispatch_delivery",
+            "writer_claim",
+            "deliver_version",
+            "ceo_receive",
+            "delivery_package",
+        ],
+        delivery_task,
+    )?;
+    for action in ["dispatch_delivery", "writer_claim", "deliver_version", "delivery_package"] {
+        complete_chain_action(c, &chain_id, action, delivery_task)?;
+    }
+    record_chain_receive(c, &chain_id, "ceo_receive", delivery_task)?;
+
+    // 第 3 步:自动建 publish 单并以 CEO 名义 claim。ensure_publish_task_for_delivery
+    // 以 assigned 态建单,随后立即补 claim 事件并置 claimed——这正是 authorize 的
+    // 「publish 单被签收负责人本人 claim」硬条件。
+    let publish_task = ensure_publish_task_for_delivery(c, &key.day, delivery_task, handoff_id)?;
+    let at = now();
+    c.execute(
+        "INSERT INTO role_work_events VALUES (?1,'claim','CEO',?2)",
+        params![publish_task, at],
+    )?;
+    c.execute(
+        "UPDATE role_work SET state='claimed' WHERE id=?1 AND state='assigned'",
+        [publish_task],
+    )?;
+    for action in ["dispatch_publish", "publisher_claim", "publish_package"] {
+        complete_chain_action(c, &chain_id, action, publish_task)?;
+    }
+
+    c.execute("UPDATE writing_handoff_chains SET state='formal_handoff',updated_at=?2 WHERE chain_id=?1", params![chain_id, now()])?;
+    Ok(())
 }
 
 fn ceo_register(
@@ -1423,16 +1572,6 @@ mod tests {
         let (title,body)=c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=?1",[final_rev],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
         apply_local(c,&key(),Action::SignOff{actor:"哈基米".into(),handoff_id:id.into(),expected_revision:rev,final_revision:final_rev,title,body,change_category:category.into(),basis:"依据校对两栏改写，保持价格不变".into(),signed_scope:"X 短帖标题、正文与配图顺序".into(),audience:None,cover_text:None})
     }
-    fn register(c: &mut Connection, id: &str, rev: i64) -> Result<Value,ApiError> {
-        let t=task_id(c,id,"ceo_register");
-        let state: String=c.query_row("SELECT state FROM role_work WHERE id=?1",[t],|r|r.get(0)).unwrap();
-        if state == "assigned" { role_act(c,t,"claim","CEO",rev); }
-        let state: String=c.query_row("SELECT state FROM role_work WHERE id=?1",[t],|r|r.get(0)).unwrap();
-        if state == "claimed" { role_act(c,t,"deliver","CEO",rev); }
-        role_act_receive(c,t,"CEO",1);
-        apply_local(c,&key(),Action::CeoRegister{actor:"CEO".into(),handoff_id:id.into(),expected_revision:rev,target_platform:"X".into(),existing_authorization:"沿用当日排期授权".into(),receipt_ref:"CEO-RECEIPT-01".into(),receive_package_owner:"CEO".into()})
-    }
-
     #[test]
     fn day_read_filters_other_dates_and_preserves_detail() {
         let mut c = db();
@@ -1475,16 +1614,12 @@ mod tests {
         assert_eq!(submitted["notifications"][0]["recipient"],"校对");
         proof(&mut c,&id,1,vec![]).unwrap();
         save(&mut c,2,"试点标题 r2","试点正文 r2");
-        sign(&mut c,&id,1,2,"wording").unwrap();
-        let reg = task_id(&c,&id,"ceo_register");
-        role_act(&mut c,reg,"claim","CEO",2);
-        role_act(&mut c,reg,"deliver","CEO",2);
-        c.execute("UPDATE role_work SET recipient='发布' WHERE id=?1",[reg]).unwrap();
-        schema(&c).unwrap();
-        let registered=register(&mut c,&id,2).unwrap();
-        assert_eq!(registered["handoff"]["state"],"registered");
-        assert_eq!(registered["chain"]["state"],"formal_handoff");
-        let steps=registered["chain"]["steps"].as_array().unwrap();
+        // 方案 B 验收线:签发落地同事务自动完成交接——不再需要任何
+        // ceo_register/交付/领取的人肉倒手,链直接走到可放行状态。
+        let signed=sign(&mut c,&id,1,2,"wording").unwrap();
+        assert_eq!(signed["handoff"]["state"],"registered");
+        assert_eq!(signed["chain"]["state"],"formal_handoff");
+        let steps=signed["chain"]["steps"].as_array().unwrap();
         assert_eq!(steps.len(),12);
         let mut ids_by_action: std::collections::BTreeMap<String, Vec<i64>> = std::collections::BTreeMap::new();
         for s in steps {
@@ -1497,8 +1632,6 @@ mod tests {
 
         let delivery_request = format!("writing:{}:delivery", id);
         let delivery_task: i64 = c.query_row("SELECT id FROM role_work WHERE day='2026-12-15' AND request_key=?1", [&delivery_request], |r| r.get(0)).unwrap();
-        let publish_task=chain_task_id(&c,&chain_id_for(&id),"publish_package");
-        assert!(publish_task.is_none());
         let delivery_actions: i64 = c.query_row(
             "SELECT COUNT(*) FROM writing_handoff_chain_steps WHERE task_id=?1 AND action IN ('dispatch_delivery','writer_claim','deliver_version','ceo_receive','delivery_package')",
             [delivery_task], |r| r.get(0),
@@ -1506,16 +1639,22 @@ mod tests {
         assert_eq!(delivery_actions, 5);
         assert_eq!(steps[3]["state"],"completed");
         assert!(steps[3]["completed_at"].as_str().is_some());
+        // 签发即交接:publish 单在签发落地时已自动建好并被 CEO 领取,
+        // signed_assignment 立即可取——这是 authorize 直接放行的硬前提。
+        let publication=task_id(&c,&id,"publisher_claim");
+        assert!(publication > 0);
+        let pub_state: String = c.query_row("SELECT state FROM role_work WHERE id=?1",[publication],|r|r.get(0)).unwrap();
+        assert_eq!(pub_state,"claimed");
         let open=work_handoffs::tasks_with_obs_for_test(&c,"2026-12-15",None,crate::publish_work::Observation::live()).unwrap();
         for step in steps { if let Some(tid)=step["task_id"].as_i64() { assert!(open.iter().any(|t|t["id"]==tid)); } }
-        assert!(publish_task.is_none());
-        role_act(&mut c,delivery_task,"claim","写手",2);
-        role_act(&mut c,delivery_task,"deliver","写手",2);
-        role_act_receive(&mut c,delivery_task,"CEO",1);
-        let publication=task_id(&c,&id,"publisher_claim");
-        role_act(&mut c,publication,"claim","CEO",2);
+        // 交付单已闭环(收到态),publish 单已领取,无需任何人肉动作。
+        let del_state: String = c.query_row("SELECT state FROM role_work WHERE id=?1",[delivery_task],|r|r.get(0)).unwrap();
+        assert_eq!(del_state,"received");
         let binding=crate::article_delivery::signed_assignment(&c,"2026-12-15",publication,"CEO","x","short").unwrap().unwrap();
         assert_eq!(binding.0,delivery_task);
+        // 签发即审定:签发稿版应已落 approved 决定,审定指纹可算。
+        let approved: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=2 AND decision='approved')",[],|r|r.get(0)).unwrap();
+        assert!(approved,"签发即审定:签发稿版必须落 approved 决定");
     }
 
     #[test]
@@ -1528,35 +1667,15 @@ mod tests {
         save(&mut c, 2, "试点标题 r2", "试点正文 r2");
         sign(&mut c, &id, 1, 2, "wording").unwrap();
 
-        // CEO registration creates a received package, while sign-off has a
-        // separate package shape. Both are bookkeeping packages and must not
-        // compete with the actual delivery package used by publishing.
-        let ceo_task = task_id(&c, &id, "ceo_register");
-        role_act(&mut c, ceo_task, "claim", "CEO", 2);
-        role_act(&mut c, ceo_task, "deliver", "CEO", 2);
-        role_act_receive(&mut c, ceo_task, "CEO", 1);
+        // 方案 B 下,签发自动交接已把 ceo_register 登记单与交付单都闭环成
+        // received 包。register/signoff 是记账性包,绝不能与真正的交付包竞争。
+        // 这里额外把 signoff 单也补成已签收,凑齐两类记账包同时在场的最强形态。
         let sign_task = task_id(&c, &id, "sign_off");
         c.execute(
             "UPDATE role_work_packages SET received_by='CEO',received_at='2026-12-15T02:00:00Z' WHERE task_id=?1",
             [sign_task],
         )
         .unwrap();
-
-        let reg = apply_local(
-            &mut c,
-            &key(),
-            Action::CeoRegister {
-                actor: "CEO".into(),
-                handoff_id: id.clone(),
-                expected_revision: 2,
-                target_platform: "X".into(),
-                existing_authorization: "沿用当日排期授权".into(),
-                receipt_ref: "CEO-RECEIPT-01".into(),
-                receive_package_owner: "CEO".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(reg["handoff"]["state"], "registered");
 
         let delivery_request = format!("writing:{id}:delivery");
         let delivery_task: i64 = c
@@ -1566,9 +1685,6 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        role_act(&mut c, delivery_task, "claim", "写手", 2);
-        role_act(&mut c, delivery_task, "deliver", "写手", 2);
-        role_act_receive(&mut c, delivery_task, "CEO", 1);
         let publication = task_id(&c, &id, "publisher_claim");
         let binding = signed_assignment(&c, "2026-12-15", publication, "CEO", "x", "short")
             .unwrap()
@@ -1582,6 +1698,97 @@ mod tests {
         assert!(signed_assignment(&c, "2026-12-15", publication, "CEO", "x", "short")
             .unwrap()
             .is_none());
+    }
+
+    // 方案 B 验收线(端到端):签发出炉后,AuthorizeSchedule 的全部前置在
+    // 同一事务落地后即刻满足——CEO 在写稿页只做一次「放行并加入队列」。
+    // 本测试逐字复核 manual_x AuthorizeSchedule 的四道承重墙:
+    //   1. 审定指纹可算(签发即审定,approved+最新版);
+    //   2. 唯一已签收交付单(排除 register/signoff 记账包后恰好一条);
+    //   3. 唯一已领取 publish 单(signed_assignment 指向当前 rev);
+    //   4. signed_assignment 立即可取且 rev=签发版。
+    #[test]
+    fn sign_off_makes_authorize_preconditions_all_true() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
+        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &id, 1, vec![]).unwrap();
+        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
+        sign(&mut c, &id, 1, 2, "wording").unwrap();
+
+        // 1. 审定指纹可算(approved_fingerprint 是 authorize 的第一道硬校验)。
+        let key3 = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+        let hash = crate::review::approved_fingerprint(&c, &key3, 2)
+            .expect("签发即审定:审定指纹必须可算");
+        assert!(!hash.is_empty());
+
+        // 2. authorize 的唯一交付单查询(与 manual_x.rs 逐字一致)必须恰好一条。
+        let mut q = c.prepare("SELECT p.task_id FROM role_work_packages p JOIN role_work w ON p.task_id=w.id
+            WHERE w.day=?1 AND w.kind='short' AND w.state='received' AND p.day=?1 AND p.fact=?2
+            AND w.request_key NOT LIKE 'writing:%:ceo-register' AND w.request_key NOT LIKE 'writing:%:signoff'
+            AND p.channel='x' AND p.rev=?3 AND p.received_at IS NOT NULL AND p.received_by=?4 AND w.recipient=?4").unwrap();
+        let rows = q.query_map(rusqlite::params!["2026-12-15", "P-TEST-WH-01", 2, "CEO"], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "authorize 要求唯一已签收交付单,实际 {rows:?}");
+        drop(q);
+
+        // 3+4. 唯一 claimed publish 单且 signed_assignment 指向当前 rev。
+        let publication = task_id(&c, &id, "publisher_claim");
+        let binding = signed_assignment(&c, "2026-12-15", publication, "CEO", "x", "short")
+            .unwrap()
+            .expect("signed_assignment 必须在签发后立即可取");
+        assert_eq!(binding.0, rows[0], "signed_assignment 必须指向唯一交付单");
+        assert_eq!(binding.3, 2, "signed_assignment 必须指向签发版 rev");
+
+        // 发布单必须处于 claimed(authorize 的 claimed_publish_tasks 硬条件)。
+        let pub_state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [publication], |r| r.get(0)).unwrap();
+        assert_eq!(pub_state, "claimed");
+        let pub_artifact: Option<String> = c.query_row("SELECT artifact FROM role_work WHERE id=?1", [publication], |r| r.get(0)).unwrap();
+        assert_eq!(pub_artifact.as_deref(), Some(id.as_str()), "publish 单 artifact 必须指向交接单(claimed_publish_tasks 过滤 artifact IS NOT NULL)");
+    }
+
+    // 回退通道:自动交接失败(本版已有 changes_requested 决定,签发即审定
+    // 撞上一版一票已决不改)时签发本身仍落账,并回退到原人工 ceo_register
+    // 通道——建 assigned 登记单、handoff 停在 signed、不留自动交接的半截数据。
+    #[test]
+    fn sign_off_falls_back_to_manual_channel_when_auto_handoff_cannot_approve() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
+        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &id, 1, vec![]).unwrap();
+        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
+        // 先在签发版上落 changes_requested:自动 approve 必然冲突,自动交接失败。
+        {
+            let k = (key().day, key().fact, key().channel);
+            let mut tx = c.transaction().unwrap();
+            crate::review::perform_for_test(&mut tx, &k, 2, "changes_requested", "退回改图", "CEO").unwrap();
+            tx.commit().unwrap();
+        }
+        // sign 帮助函数里的 approve 会因已决不改而失败,所以这里手工走签发
+        // (不再预 approve),直接调 SignOff。
+        let t = task_id(&c, &id, "sign_off");
+        role_act(&mut c, t, "claim", "哈基米", 2);
+        role_act(&mut c, t, "deliver", "哈基米", 2);
+        let (title, body) = c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=2", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        let signed = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.clone(), expected_revision: 1, final_revision: 2,
+            title, body, change_category: "wording".into(), basis: "依据校对两栏改写".into(),
+            signed_scope: "X 短帖".into(), audience: None, cover_text: None,
+        }).expect("自动交接失败不得阻断签发落账");
+        // 回退到人工通道:handoff 停在 signed,登记单为 assigned 态等待 CEO。
+        assert_eq!(signed["handoff"]["state"], "signed", "回退时不得进入 registered");
+        let ceo_task = task_id(&c, &id, "ceo_register");
+        let ceo_state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [ceo_task], |r| r.get(0)).unwrap();
+        assert_eq!(ceo_state, "assigned", "回退必须重建 assigned 态登记单供人工办理");
+        // 不留自动交接半截数据:不得有 ceo_register 事件、不得有交付单/发布单。
+        let auto_event: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM writing_handoff_events WHERE handoff_id=?1 AND action='ceo_register')", [&id], |r| r.get(0)).unwrap();
+        assert!(!auto_event, "回退时不得残留自动 ceo_register 事件");
+        let delivery_exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM role_work WHERE request_key=?1)", [format!("writing:{id}:delivery")], |r| r.get(0)).unwrap();
+        assert!(!delivery_exists, "回退时不得残留自动交付单");
     }
 
     #[test]
@@ -1620,8 +1827,11 @@ mod tests {
         save(&mut c,2,"试点标题 r2","试点正文 r2");
         let row=proof(&mut c,id,1,vec![]).unwrap();
         assert_eq!(row["handoff"]["review_revision"],1);
-        sign(&mut c,id,1,2,"wording").unwrap();
-        assert_eq!(register(&mut c,id,2).unwrap()["handoff"]["final_revision"],2);
+        // 方案 B:签发即自动交接登记,final_revision 随签发落账,
+        // 不再需要 CEO 人工 register 动作。
+        let signed=sign(&mut c,id,1,2,"wording").unwrap();
+        assert_eq!(signed["handoff"]["final_revision"],2);
+        assert_eq!(signed["handoff"]["state"],"registered");
     }
 
     #[test]
@@ -1637,8 +1847,9 @@ mod tests {
         assert_eq!(row["handoff"]["review_revision"],1);
         assert_eq!(row["events"][1]["revision"],2);
         proof(&mut c,id,1,vec![]).unwrap();
-        sign(&mut c,id,1,2,"wording").unwrap();
-        assert_eq!(register(&mut c,id,2).unwrap()["handoff"]["final_revision"],2);
+        let signed=sign(&mut c,id,1,2,"wording").unwrap();
+        assert_eq!(signed["handoff"]["final_revision"],2);
+        assert_eq!(signed["handoff"]["state"],"registered");
     }
 
     #[test]
@@ -1706,6 +1917,7 @@ mod tests {
         proof(&mut c,new_id,2,vec![]).unwrap();
         save(&mut c,3,"试点标题 r3","试点正文 r3");
         let signed=sign(&mut c,new_id,2,3,"wording").unwrap();
-        assert_eq!(signed["handoff"]["state"],"signed");
+        // 方案 B:签发即审定+自动交接,签发后直接进入 registered。
+        assert_eq!(signed["handoff"]["state"],"registered");
     }
 }
