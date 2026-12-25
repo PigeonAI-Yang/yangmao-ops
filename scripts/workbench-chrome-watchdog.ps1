@@ -1,6 +1,7 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Register','Run')][string]$Action
+    [Parameter(Mandatory)][ValidateSet('Register','Run')][string]$Action,
+    [int]$ParentPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,7 @@ function Write-Status([string]$state,$browserPid,$detail,[int]$launchSeconds=0) 
     [IO.File]::Move($pending,$statusPath,$true)
 }
 try {
-    Write-Event 'watchdog_started' @{pid=$PID}
+    Write-Event 'watchdog_started' @{pid=$PID; parent_pid=$ParentPid}
     $previousPid = $null
     $failure = $null
     $authStop = $null
@@ -61,6 +62,10 @@ try {
     $nextStart = $null
     $activation = $null
     while ($true) {
+        if ($ParentPid -gt 0 -and !(Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+            Write-Event 'parent_exited' @{pid=$PID; parent_pid=$ParentPid}
+            break
+        }
         $config = Read-Config
         $pauseSeconds = [int]$config.poll_seconds
         if ($pauseSeconds -lt 1) { throw 'Invalid Chrome watchdog check interval.' }
