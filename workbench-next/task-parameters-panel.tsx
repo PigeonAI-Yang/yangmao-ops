@@ -1,5 +1,6 @@
 import React,{useState} from "react";
 import {useRead} from "./controls";
+import {Badge,Button,EmptyState,Panel} from "./primitives";
 
 type ParamEnvelope<P,L=Record<string,[number,number]|string>>={
   task:string;
@@ -73,28 +74,42 @@ export function WriterIntakeGatePanel(){
 
   const p=data?.latest.parameters;
   const range=data?.limits?.min_active_items||[1,40];
-  return <section className="panel">
-    <div className="head"><div><h2>写手取料硬闸</h2>{data&&<small className="dim">版本 {data.latest.version} · 立即生效</small>}</div>
-      {data&&!editing&&<button type="button" className="link-button" onClick={()=>{say("");edit(true)}}>编辑参数</button>}</div>
-    <p className="dim">每日创作清单达到最少有效选题行前，写手候选接口保持拦截，防止抢跑写出作废稿。</p>
-    {error&&<p role="alert">{error}</p>}
-    {!data&&!error&&<p role="status">正在读取参数…</p>}
-    {data&&p&&<form key={data.latest.version+"-"+rev} onSubmit={submit}><fieldset disabled={busy}>
-      <table className="tbl data-table rel-param-table" aria-label="写手取料硬闸">
-        <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">硬闸开关</th><td>{editing?<label><input type="checkbox" name="enabled" defaultChecked={p.enabled}/> 启用拦截</label>:(p.enabled?"已启用":"已关闭")}</td></tr>
-          <tr><th scope="row">生效起始业务日</th><td>{editing?<input type="text" name="applies_from" defaultValue={p.applies_from} pattern="\d{4}-\d{2}-\d{2}" placeholder="YYYY-MM-DD" required/>:p.applies_from}</td></tr>
-          <tr><th scope="row">清单最少有效行（{range[0]}–{range[1]}）</th><td>{editing?<input type="number" name="min_active_items" defaultValue={p.min_active_items} min={range[0]} max={range[1]} required/>:`${p.min_active_items} 行`}</td></tr>
-        </tbody>
-      </table>
-      {editing&&<>
-        <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
-        <div className="controls"><button className="button" type="submit">保存写手闸参数</button><button className="button" type="button" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</button><button className="link-button" type="submit" value="restore_defaults">恢复默认</button></div>
-      </>}
-    </fieldset></form>}
-    {message&&<p role="status">{message}</p>}
-  </section>;
+  return (
+    <Panel
+      title="写手取料硬闸"
+      meta={data?<Badge tone={p?.enabled?"success":"neutral"} dot>版本 {data.latest.version} · {p?.enabled?"已启用":"已关闭"}</Badge>:undefined}
+      actions={data&&!editing?<Button size="sm" onClick={()=>{say("");edit(true)}}>编辑参数</Button>:undefined}
+    >
+      <p className="ds-note">每日创作清单达到最少有效选题行前，写手候选接口保持拦截，防止抢跑写出作废稿。</p>
+      {error&&<p className="ds-note ds-note--danger" role="alert">{error}</p>}
+      {!data&&!error&&<EmptyState text="正在读取参数…"/>}
+      {data&&p&&(
+        <form key={data.latest.version+"-"+rev} onSubmit={submit}>
+          <fieldset disabled={busy}>
+            <table className="tbl data-table rel-param-table" aria-label="写手取料硬闸">
+              <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">硬闸开关</th><td>{editing?<label><input type="checkbox" name="enabled" defaultChecked={p.enabled}/> 启用拦截</label>:(p.enabled?"已启用":"已关闭")}</td></tr>
+                <tr><th scope="row">生效起始业务日</th><td>{editing?<input type="text" name="applies_from" defaultValue={p.applies_from} pattern="\d{4}-\d{2}-\d{2}" placeholder="YYYY-MM-DD" required/>:p.applies_from}</td></tr>
+                <tr><th scope="row">清单最少有效行（{range[0]}–{range[1]}）</th><td>{editing?<input type="number" name="min_active_items" defaultValue={p.min_active_items} min={range[0]} max={range[1]} required/>:`${p.min_active_items} 行`}</td></tr>
+              </tbody>
+            </table>
+            {editing&&(
+              <div className="ds-stack">
+                <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
+                <div className="ds-inline-actions">
+                  <Button variant="primary" size="sm" type="submit">保存写手闸参数</Button>
+                  <Button size="sm" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</Button>
+                  <Button variant="link" size="sm" type="submit" value="restore_defaults">恢复默认</Button>
+                </div>
+              </div>
+            )}
+          </fieldset>
+        </form>
+      )}
+      {message&&<p className="ds-note ds-note--success" role="status">{message}</p>}
+    </Panel>
+  );
 }
 
 export function IntakeCloseoutGatePanel(){
@@ -132,30 +147,44 @@ export function IntakeCloseoutGatePanel(){
   }
 
   const p=data?.latest.parameters;
-  return <section className="panel">
-    <div className="head"><div><h2>采集收口硬闸</h2>{data&&<small className="dim">版本 {data.latest.version} · 立即生效</small>}</div>
-      {data&&!editing&&<button type="button" className="link-button" onClick={()=>{say("");edit(true)}}>编辑参数</button>}</div>
-    <p className="dim">当日采集在工作台确认收口前，禁止写入当日创作清单。</p>
-    {error&&<p role="alert">{error}</p>}
-    {!data&&!error&&<p role="status">正在读取参数…</p>}
-    {data&&p&&<form key={data.latest.version+"-"+rev} onSubmit={submit}><fieldset disabled={busy}>
-      <table className="tbl data-table rel-param-table" aria-label="采集收口硬闸">
-        <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">硬闸开关</th><td>{editing?<label><input type="checkbox" name="enabled" defaultChecked={p.enabled}/> 启用拦截</label>:(p.enabled?"已启用":"已关闭")}</td></tr>
-          <tr><th scope="row">生效起始业务日</th><td>{editing?<input type="text" name="applies_from" defaultValue={p.applies_from} pattern="\d{4}-\d{2}-\d{2}" placeholder="YYYY-MM-DD" required/>:p.applies_from}</td></tr>
-          <tr><th scope="row">收口须申报通道</th><td>{editing?<label><input type="checkbox" name="require_channels" defaultChecked={p.require_channels}/> 必须申报通道清单</label>:(p.require_channels?"必须申报":"不强制")}</td></tr>
-          <tr><th scope="row">允许部分收据收口</th><td>{editing?<label><input type="checkbox" name="allow_partial" defaultChecked={p.allow_partial}/> 允许 partial 通道收口</label>:(p.allow_partial?"允许":"禁止")}</td></tr>
-          <tr><th scope="row">已冻结已知通道</th><td>{editing?<input type="text" name="known_channels" defaultValue={(p.known_channels||[]).join(", ")} placeholder="逗号分隔；留空表示不限制"/>:(p.known_channels?.length?p.known_channels.join("、"):"不限制（空数组）")}</td></tr>
-        </tbody>
-      </table>
-      {editing&&<>
-        <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
-        <div className="controls"><button className="button" type="submit">保存收口闸参数</button><button className="button" type="button" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</button><button className="link-button" type="submit" value="restore_defaults">恢复默认</button></div>
-      </>}
-    </fieldset></form>}
-    {message&&<p role="status">{message}</p>}
-  </section>;
+  return (
+    <Panel
+      title="采集收口硬闸"
+      meta={data?<Badge tone={p?.enabled?"success":"neutral"} dot>版本 {data.latest.version} · {p?.enabled?"已启用":"已关闭"}</Badge>:undefined}
+      actions={data&&!editing?<Button size="sm" onClick={()=>{say("");edit(true)}}>编辑参数</Button>:undefined}
+    >
+      <p className="ds-note">当日采集在工作台确认收口前，禁止写入当日创作清单。</p>
+      {error&&<p className="ds-note ds-note--danger" role="alert">{error}</p>}
+      {!data&&!error&&<EmptyState text="正在读取参数…"/>}
+      {data&&p&&(
+        <form key={data.latest.version+"-"+rev} onSubmit={submit}>
+          <fieldset disabled={busy}>
+            <table className="tbl data-table rel-param-table" aria-label="采集收口硬闸">
+              <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">硬闸开关</th><td>{editing?<label><input type="checkbox" name="enabled" defaultChecked={p.enabled}/> 启用拦截</label>:(p.enabled?"已启用":"已关闭")}</td></tr>
+                <tr><th scope="row">生效起始业务日</th><td>{editing?<input type="text" name="applies_from" defaultValue={p.applies_from} pattern="\d{4}-\d{2}-\d{2}" placeholder="YYYY-MM-DD" required/>:p.applies_from}</td></tr>
+                <tr><th scope="row">收口须申报通道</th><td>{editing?<label><input type="checkbox" name="require_channels" defaultChecked={p.require_channels}/> 必须申报通道清单</label>:(p.require_channels?"必须申报":"不强制")}</td></tr>
+                <tr><th scope="row">允许部分收据收口</th><td>{editing?<label><input type="checkbox" name="allow_partial" defaultChecked={p.allow_partial}/> 允许 partial 通道收口</label>:(p.allow_partial?"允许":"禁止")}</td></tr>
+                <tr><th scope="row">已冻结已知通道</th><td>{editing?<input type="text" name="known_channels" defaultValue={(p.known_channels||[]).join(", ")} placeholder="逗号分隔；留空表示不限制"/>:(p.known_channels?.length?p.known_channels.join("、"):"不限制（空数组）")}</td></tr>
+              </tbody>
+            </table>
+            {editing&&(
+              <div className="ds-stack">
+                <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
+                <div className="ds-inline-actions">
+                  <Button variant="primary" size="sm" type="submit">保存收口闸参数</Button>
+                  <Button size="sm" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</Button>
+                  <Button variant="link" size="sm" type="submit" value="restore_defaults">恢复默认</Button>
+                </div>
+              </div>
+            )}
+          </fieldset>
+        </form>
+      )}
+      {message&&<p className="ds-note ds-note--success" role="status">{message}</p>}
+    </Panel>
+  );
 }
 
 const forumW2Rows:readonly [keyof ForumW2Params,string,string][]=[
@@ -197,36 +226,55 @@ export function ForumW2ParametersPanel(){
   }
 
   const p=data?.latest.parameters;
-  return <section className="panel">
-    <div className="head"><div><h2>晨采 W2 论坛采集参数</h2>{data&&<small className="dim">版本 {data.latest.version} · 下一未冻结班次生效</small>}</div>
-      {data&&!editing&&<button type="button" className="link-button" onClick={()=>{say("");edit(true)}}>编辑参数</button>}</div>
-    {error&&<p role="alert">{error}</p>}
-    {!data&&!error&&<p role="status">正在读取参数…</p>}
-    {data&&p&&<form key={data.latest.version+"-"+rev} onSubmit={submit}><fieldset disabled={busy}>
-      <table className="tbl data-table rel-param-table" aria-label="晨采 W2 参数">
-        <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
-        <tbody>
-          {forumW2Rows.map(([key,label,unit])=>{
-            const range=data.limits[key];
-            return <tr key={key}><th scope="row">{label}{range?`（${range[0]}–${range[1]}）`:""}</th><td>
-              {editing?<input type="number" name={key} defaultValue={p[key]} min={range?.[0]} max={range?.[1]} required/>:`${p[key]} ${unit}`}
-            </td></tr>;
-          })}
-        </tbody>
-      </table>
-      {editing&&<>
-        <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
-        <div className="controls"><button className="button" type="submit">保存 W2 参数</button><button className="button" type="button" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</button><button className="link-button" type="submit" value="restore_defaults">恢复默认</button></div>
-      </>}
-    </fieldset></form>}
-    {message&&<p role="status">{message}</p>}
-  </section>;
+  return (
+    <Panel
+      title="晨采 W2 论坛采集参数"
+      meta={data?<Badge>版本 {data.latest.version}</Badge>:undefined}
+      actions={data&&!editing?<Button size="sm" onClick={()=>{say("");edit(true)}}>编辑参数</Button>:undefined}
+    >
+      {error&&<p className="ds-note ds-note--danger" role="alert">{error}</p>}
+      {!data&&!error&&<EmptyState text="正在读取参数…"/>}
+      {data&&p&&(
+        <form key={data.latest.version+"-"+rev} onSubmit={submit}>
+          <fieldset disabled={busy}>
+            <table className="tbl data-table rel-param-table" aria-label="晨采 W2 参数">
+              <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
+              <tbody>
+                {forumW2Rows.map(([key,label,unit])=>{
+                  const range=data.limits[key];
+                  return (
+                    <tr key={key}>
+                      <th scope="row">{label}{range?`（${range[0]}–${range[1]}）`:""}</th>
+                      <td>{editing?<input type="number" name={key} defaultValue={p[key]} min={range?.[0]} max={range?.[1]} required/>:`${p[key]} ${unit}`}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {editing&&(
+              <div className="ds-stack">
+                <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
+                <div className="ds-inline-actions">
+                  <Button variant="primary" size="sm" type="submit">保存 W2 参数</Button>
+                  <Button size="sm" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</Button>
+                  <Button variant="link" size="sm" type="submit" value="restore_defaults">恢复默认</Button>
+                </div>
+              </div>
+            )}
+          </fieldset>
+        </form>
+      )}
+      {message&&<p className="ds-note ds-note--success" role="status">{message}</p>}
+    </Panel>
+  );
 }
 
 export function TaskParametersPanels(){
-  return <div className="stack">
-    <WriterIntakeGatePanel/>
-    <IntakeCloseoutGatePanel/>
-    <ForumW2ParametersPanel/>
-  </div>;
+  return (
+    <div className="ds-stack">
+      <WriterIntakeGatePanel/>
+      <IntakeCloseoutGatePanel/>
+      <ForumW2ParametersPanel/>
+    </div>
+  );
 }

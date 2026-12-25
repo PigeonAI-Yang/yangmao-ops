@@ -19,6 +19,7 @@ const ROOT=path.resolve(__dirname,"..");
 const MODULES=[
   "ui/role-work.tsx",
   "ui/open-work.tsx",
+  "workbench-next/primitives.tsx",
   "workbench-next/today.tsx",
   "workbench-next/work.tsx",
   "workbench-next/follow-parameters.tsx",

@@ -87,6 +87,8 @@ jobs:
         run: npm run lint:repo
       - name: Run backend<->frontend contract guardrail
         run: npm run lint:contract
+      - name: Run UI design-system guardrail
+        run: npm run lint:ds
       - name: Lint browser extension scripts
         run: npm run lint:ext
       - name: Parse every active extension script
