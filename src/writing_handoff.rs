@@ -1098,6 +1098,15 @@ fn sign_off(
 /// `writing:{handoff_id}:delivery` / `:publish`,否则 authorize 的唯一性
 /// 检查与 signed_assignment 的排除逻辑取不到这条单。返回 Err 时调用方
 /// 回退到人工 ceo_register 通道,不写任何自动交接痕迹。
+fn handoff_request_key(c: &Connection, handoff_id: &str) -> Result<String> {
+    c.query_row(
+        "SELECT request_key FROM writing_handoffs WHERE handoff_id=?1",
+        [handoff_id],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
 fn auto_formal_handoff(
     c: &Connection,
     key: &Key,
@@ -1137,7 +1146,7 @@ fn auto_formal_handoff(
         "ceo_register",
         "CEO",
         Some(final_revision),
-        "auto-signoff",
+        &handoff_request_key(c, handoff_id)?,
         json!({
             "target_platform": "X",
             "existing_authorization": "签发自动登记",
