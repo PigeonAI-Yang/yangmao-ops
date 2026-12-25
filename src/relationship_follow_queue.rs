@@ -31,7 +31,7 @@ pub(crate) fn continuous_policy(c:&Connection)->rusqlite::Result<Value> {
             "profile_min_gap_seconds":settings.profile_min_gap_seconds,
             "hourly_x_request_budget":settings.hourly_x_request_budget},
         "profile_check_cache_seconds":45*60,"action_pacing":settings.action_pacing,
-        "manual_action_pacing":execution::lane("follow_candidate").map(|lane|lane.pacing_policy()),
+        "manual_action_pacing":execution::lane("follow_candidate").map(|lane|lane.pacing_policy(c)).transpose()?,
         "next_group_action_at":pacing::next_at(c)?}))
 }
 
