@@ -452,8 +452,37 @@ async function finishFollowTab(h,close,reason){
   };
   if(b.managed){
     if(close){
-      const result=await h.ledger.finishAuto(tabId,{expectedLane:h.lane,expectedKey:h.caseKey,
+      let result=await h.ledger.finishAuto(tabId,{expectedLane:h.lane,expectedKey:h.caseKey,
         windowId:b.window_id,urls:[b.profile_url],reason}).catch(()=>({closed:false,reason:"close_unconfirmed"}));
+      // 随用随关死标准修复（12-26 站长亲令）：finishAuto 严核验要求 URL 与登记值
+      // 逐字符一致，X SPA 水合归一化 URL（剥查询/改写法）后正常结案的工作标签
+      // 核验失败、旧逻辑直接记 close_unconfirmed 永留。降级关闭的车道财产论证：
+      // 关注/取关车道窗是扩展自建专用窗（relationshipLaneWindow），窗内标签在
+      // 台账登记为本单 managed、未 pin、未入组、operator_seen 未置位（真人没碰
+      // 过）、还在原窗、当前仍是 x.com 页或本车道占位页——即自动化财产。真人
+      // 碰过（operator_seen）或跑出车道窗/非 x 页的一律坚决交还不碰。
+      if(!result.closed&&["url_changed","navigation_changed","close_failed","tab_still_present"].includes(result.reason)){
+        try{
+          const live=await chrome.tabs.get(tabId).catch(()=>null);
+          // 台账快照取 operator_seen/登记证据——audit 是全量读但只在失败路
+          // 径偶发调用，代价可接受；entry 必须仍登记为本车道本单。
+          const auditResult=await h.ledger.audit?.().catch(()=>null);
+          const rows=Array.isArray(auditResult)?auditResult:auditResult?.rows;
+          const row=(rows||[]).find(r=>r.tab_id===tabId);
+          const registered=row&&row.lane===h.lane&&row.key===h.caseKey&&row.operator_seen!==true;
+          const laneUrl=typeof live?.url==="string"&&
+            (/^https:\/\/(x|twitter)\.com\//.test(live.url)||live.url.includes("/reader-blank#ym-"));
+          const laneProperty=live&&!live.incognito&&!live.pinned&&!(live.groupId>=0)&&
+            live.windowId===b.window_id&&laneUrl&&!live.discarded&&!live.pendingUrl;
+          if(laneProperty&&registered&&b.managed===true){
+            const removed=await chrome.tabs.remove(tabId).then(()=>true,()=>false);
+            if(removed){
+              await h.ledger.unregister(tabId).catch(()=>{});
+              result={closed:true,reason:"lane_property_closed"};
+            }
+          }
+        }catch(_){/* 降级关闭失败不反哺异常，原 result 不动 */}
+      }
       await chrome.storage.session.remove(h.key).catch(()=>{});
       if(result.closed)stops.delete(tabId);
       b.cleanup={status:result.closed?"closed":result.released||result.reason==="ownership_changed"?"released":result.reason||"close_unconfirmed",

@@ -69,7 +69,14 @@ async function growthManagedWindow(job){
     const opened=await chrome.windows.create({type:"normal",url:marker,focused:false,incognito:false});
     if(opened.incognito||!Number.isSafeInteger(opened.id))throw Error("growth_reader_window_unconfirmed");
     const [tab,...other]=await chrome.tabs.query({windowId:opened.id});
-    if(other.length||!await ledger.attachGrowth(marker,tab))throw Error("growth_reader_anchor_unconfirmed");
+    if(other.length||!await ledger.attachGrowth(marker,tab)){
+      // 随用随关（12-26 站长亲令）：锚窗是本函数刚开的专属窗，attach 核验不过
+      // 时整窗当场收掉——不整窗收就会泄出一个无主窗口+无台账标签，正是
+      // 站长实证积出来的那批。窗收掉后预约条目由 recoverGrowthReservations
+      // 按无附着超龄（45s）清，不留台账尸体。
+      try{await chrome.windows.remove(opened.id);}catch(_){}
+      throw Error("growth_reader_anchor_unconfirmed");
+    }
     anchor=tab;
   }
   if(job.windowId!=null&&(job.windowId!==anchor.windowId||job.anchorTab!==anchor.id))
@@ -520,6 +527,32 @@ async function growthTab(job,reader,expected,save,before) {
   await save();
   if(!await before())return;
   let tab;
+  // 随用随关三件套之创建点兜底（12-26 站长实证标签积压亲令）：从 tabs.create
+  // 成功到「reader.tab/owned 落账、清理责任转移给 growthCleanup」之间的任何
+  // 异常/提前返回都必须当场关掉这个刚开的标签——否则它既不在读器登记里，
+  // 也没有任何回收路径认得它，只能泄积。handedOff 只在责任完成转移后量
+  // 为 true；在那之前退出本函数一律按孤儿当场关。关闭用台账 closeOwned
+  // （managed）或核验后 chrome.tabs.remove（非 managed 占位页），重复关幂等。
+  let handedOff=false;
+  const closeOrphanedCreated=async(candidate,ledgerManaged)=>{
+    if(!candidate||!Number.isSafeInteger(candidate.id))return;
+    try{
+      if(ledgerManaged){
+        const ledger=growthLedger();
+        if(ledger){
+          const result=await ledger.closeOwned(candidate.id,{expectedLane:growthReaderLane,expectedKey:job.readerKey}).catch(()=>null);
+          if(result?.closed||result?.reason==="tab_gone")return;
+        }
+      }
+      // 非 managed/台账关不掉：只收纯占位页（URL 还是等待页或 about:blank，
+      // 从未导航），动了的一律不碰——万一归属判断失误宁可留给孤儿扫描。
+      const live=await chrome.tabs.get(candidate.id).catch(()=>null);
+      if(live&&!live.incognito&&!live.pinned&&
+         (live.url===waitingPage||live.url==="about:blank")&&!live.pendingUrl)
+        await chrome.tabs.remove(candidate.id).catch(()=>{});
+    }catch(_){/* 兜底关闭绝不反哺异常 */}
+  };
+  try{
   if(managed){
     await growthManagedWindow(job);
     await save();
@@ -543,8 +576,12 @@ async function growthTab(job,reader,expected,save,before) {
     await save();
     const [first,...others]=await chrome.tabs.query({windowId:win.id});
     if(others.length||!first||first.incognito||!Number.isSafeInteger(first.id)||
-       (first.pendingUrl||first.url)!==waitingPage)
+       (first.pendingUrl||first.url)!==waitingPage){
+      // 窗口已开但归属核验失败：窗随标签都是本函数刚开的，核验不过就
+      // 整窗收掉（这窗除第一标签外本就该为空，多余标签也是本批产物）。
+      try{await chrome.windows.remove(win.id);}catch(_){}
       throw Error("growth_window_tab_unconfirmed");
+    }
     tab=first;
   } else {
     if(job.readerWindow&&!await growthOwnsActiveTab(job))throw Error("growth_window_tab_changed");
@@ -556,6 +593,9 @@ async function growthTab(job,reader,expected,save,before) {
   const witness=job.readerWindow?trackGrowthOpening(job,reader,tab,expected):null;
   if(witness)reader.openingWatched=true;
   await save();
+  // 落账完成=清理责任已转移给 growthCleanup（resume/terminal 链均以此为
+  // 据），创建点兜底自此不再碰这个标签。
+  handedOff=true;
   stops.set(tab.id,null);
   if(witness?.trace){
     const local=await settleGrowthHomeLocal(job,reader,witness);
@@ -600,6 +640,12 @@ async function growthTab(job,reader,expected,save,before) {
   // 只影响本窗口内前台页，不抢夺其他窗口焦点（与 profile 读者的既有 select 路径同规）。
   if(managed&&!select)await chrome.tabs.update(tab.id,{active:true}).catch(()=>{});
   await chrome.tabs.update(tab.id,{url:expected,...(select?{active:true}:{})});
+  }finally{
+    // 责任未转移前的任何退出（异常/before()中断/提前 return）当场收孤儿。
+    // handedOff 后标签归 growthCleanup 管，这里绝不重复关——重复关也是幂
+    // 等的，但权属分明才能审计。
+    if(!handedOff)await closeOrphanedCreated(tab,managed&&!!reader.ledgerManaged);
+  }
 }
 
 async function growthOwnsActiveTab(job,expected){
@@ -1182,64 +1228,113 @@ function legacyHomeCleanupEligible(job,key,read){
     after.some(e=>e.stage==="opening_conflict")&&after.every(e=>e.route==="x_home"&&e.pending==="none");
 }
 
+// 单读器关闭（12-26 随用随关亲令）：把 growthCleanup 循环体拆成独立函数，
+// 作业终态大扫与作者循环「用完即关」共用同一套归属核验——managed 走台账
+// closeOwned，非 managed 走文档/URL/窗口逐项证明，证明不了就标
+// ownership_unconfirmed 留给下轮，绝不动手。返回 true=已结清（关闭/失踪/
+// 交还），false=仍待重试。
+async function growthCleanupReader(job,save,key,read){
+  const legacy=legacyHomeCleanupEligible(job,key,read);
+  if(!read.owned||!read.tab||read.cleanup&&!legacy)return true;
+  if(read.ledgerManaged){
+    const ledger=growthLedger();
+    if(ledger&&growthLedgerReferences.delete(read.tab))await ledger.release(read.tab);
+    const result=await ledger?.closeOwned(read.tab,{expectedLane:growthReaderLane,expectedKey:job.readerKey});
+    if(!result)return false;
+    if(result.closed||result.reason==="tab_gone")read.cleanup=result.closed?"closed":"missing";
+    else if(["growth_not_owned","window_changed","incognito","unregistered","owner_changed"].includes(result.reason)){
+      // 随用随关死标准修复（12-26 站长实证「6 个全没关」亲令）：closeOwned 严
+      // 核验要求 URL 与登记 target 逐字符一致，但 X SPA 水合后会归一化 URL
+      // （剥查询参数/改大小写）——正常读完的标签因此核验失败、旧逻辑直接
+      // ownership_unconfirmed+detached 交还，标签永留，正是站长看到的那批。
+      // 降级关闭的车道财产论证：growth 车道窗是扩展自建的不聚焦后台专用窗，
+      // 窗内标签只要在台账里登记为本作业 page、未 pin、未被真人激活/聚焦过
+      // （operator_seen 未置位）、当前仍是 x.com 页面——用户在车道窗内没有
+      // 合法业务，此标签即自动化财产。漂移保护的本意是保护用户窗里的用户
+      // 标签，车道窗不适用。operator_seen 一旦置位（真人碰过）仍坚决交还。
+      if(result.reason==="growth_not_owned"&&ledger){
+        const live=await chrome.tabs.get(read.tab).catch(()=>null);
+        const rows=await ledger.growthEntries().catch(()=>[]);
+        const row=(rows||[]).find(r=>r.tabId===read.tab);
+        const entry=row?.entry;
+        // URL 双态皆可收：x.com 页面=读完/读一半的漂移页；仍停在 reader-blank
+        // 标记页=导航没来得及发出的纯占位，两者都是自动化财产。
+        const laneUrl=/^https:\/\/(x|twitter)\.com\//.test(live?.url||"")||
+          typeof live?.url==="string"&&live.url.includes("/reader-blank#ym-growth-reader-");
+        const laneProperty=live&&!live.incognito&&!live.pinned&&
+          entry&&entry.lane===growthReaderLane&&entry.key===job.readerKey&&
+          entry.growth?.role==="page"&&!entry.operator_seen&&
+          live.windowId===entry.window_id&&live.windowId===job.windowId&&
+          laneUrl&&!live.discarded&&!live.pendingUrl;
+        if(laneProperty){
+          const removed=await chrome.tabs.remove(read.tab).then(()=>true,()=>false);
+          if(removed){
+            await ledger.unregister(read.tab).catch(()=>{});
+            releaseGrowthOpening(job,read);read.cleanup="closed";await save();
+            return true;
+          }
+          // 关动作失败（瞬态）不判终态——返回 false 让作业保 cleanupPending，
+          // 下轮清扫重试，不把可关标签写成永久滞留。
+          return false;
+        }
+        // laneProperty 不成立时分两种：在途导航/稍纵即逝的瞬态（pendingUrl、
+        // discarded）不判终态留待重试；确定性的交还情形（operator_seen 真人
+        // 接管、漂移出窗、非 lane URL）才 detached+ownership_unconfirmed。
+        if(live&&(live.pendingUrl||live.discarded))return false;
+        await ledger.observeGrowth(read.tab,null,true);
+        read.cleanup="ownership_unconfirmed";
+      }else read.cleanup="ownership_unconfirmed";
+    }
+    if(read.cleanup){releaseGrowthOpening(job,read);await save();}
+    return !!read.cleanup;
+  }
+  const tab=await chrome.tabs.get(read.tab).catch(()=>null);
+  if(legacy){read.sameHomeCleanupReviewed=true;await save();}
+  if(!tab){releaseGrowthOpening(job,read);read.cleanup="missing";await save();return true;}
+  // Keep unproven/reassigned tabs and their binding; never close an adopted
+  // tab or a different document now occupying the same tab.
+  const url=tab.url;
+  const previouslyOpened=read.openedDocument;
+  const witness=growthOpeningProof(job,read,tab);
+  if(previouslyOpened!==read.openedDocument)await save();
+  if(witness?.probe&&!witness.settled&&!read.openingConflict&&Date.now()-witness.captureAt<5000)return false;
+  if(tab.pendingUrl&&growthUrl(tab.pendingUrl)===read.url)return false;
+  let proven=(!read.openingConflict||legacy)&&!tab.incognito&&tab.windowId===job.windowId&&!tab.pendingUrl;
+  const document=read.openingWatched?read.openedDocument:read.document;
+  const seenUrl=read.openingWatched?read.openedUrl:read.seenUrl;
+  if(proven&&(url==="about:blank"||url===read.waitUrl)&&!read.navRequested) {
+    proven=true;
+  } else if(proven&&document&&growthUrl(url)===read.url&&
+            (read.openingWatched?growthUrl(seenUrl)===read.url:url===seenUrl)) {
+    const verification=chrome.scripting.executeScript({target:{tabId:read.tab,documentIds:[document]},
+      injectImmediately:true,func:expected=>location.href===expected,args:[url]}).catch(()=>[]);
+    const entries=await Promise.race([verification,waiting(1250).then(()=>null)]);
+    if(!legacy&&(entries===null||!entries?.length&&tab.status==="loading")&&
+       !read.closeProofDeferred&&!witness?.conflict){
+      read.closeProofDeferred=true;
+      await save();
+      return false;
+    }
+    const [entry]=entries||[];
+    const activeDocument=legacy&&entry?.documentId===document?
+      await probeGrowthDocument(read.tab,url,null,750):document;
+    const latest=await chrome.tabs.get(read.tab).catch(()=>null);
+    proven=entry?.frameId===0&&entry.documentId===document&&entry.result===true&&activeDocument===document&&
+      latest?.url===url&&!latest.pendingUrl&&!latest.incognito&&latest.windowId===job.windowId&&!witness?.conflict;
+  } else if(proven&&!job.readerWindow&&!read.document&&growthUrl(url)===read.url) {
+    // A stop can be observed before a document can be injected. The original
+    // browser-owned tab, unchanged window and exact requested URL are the proof.
+    proven=read.navRequested===true;
+  } else proven=false;
+  if(!proven){releaseGrowthOpening(job,read);read.cleanup="ownership_unconfirmed";await save();return true;}
+  const removed=await chrome.tabs.remove(read.tab).then(()=>true,()=>false);
+  if(removed){releaseGrowthOpening(job,read);read.cleanup="closed";await save();}
+  return !!read.cleanup;
+}
+
 async function growthCleanup(job,save,key) {
   for(const read of growthReaders(job)){
-    const legacy=legacyHomeCleanupEligible(job,key,read);
-    if(!read.owned||!read.tab||read.cleanup&&!legacy)continue;
-    if(read.ledgerManaged){
-      const ledger=growthLedger();
-      if(ledger&&growthLedgerReferences.delete(read.tab))await ledger.release(read.tab);
-      const result=await ledger?.closeOwned(read.tab,{expectedLane:growthReaderLane,expectedKey:job.readerKey});
-      if(!result)continue;
-      if(result.closed||result.reason==="tab_gone")read.cleanup=result.closed?"closed":"missing";
-      else if(["growth_not_owned","window_changed","incognito","unregistered","owner_changed"].includes(result.reason)){
-        if(result.reason==="growth_not_owned")await ledger.observeGrowth(read.tab,null,true);
-        read.cleanup="ownership_unconfirmed";
-      }
-      if(read.cleanup){releaseGrowthOpening(job,read);await save();}
-      continue;
-    }
-    const tab=await chrome.tabs.get(read.tab).catch(()=>null);
-    if(legacy){read.sameHomeCleanupReviewed=true;await save();}
-    if(!tab){releaseGrowthOpening(job,read);read.cleanup="missing";await save();continue;}
-    // Keep unproven/reassigned tabs and their binding; never close an adopted
-    // tab or a different document now occupying the same tab.
-    const url=tab.url;
-    const previouslyOpened=read.openedDocument;
-    const witness=growthOpeningProof(job,read,tab);
-    if(previouslyOpened!==read.openedDocument)await save();
-    if(witness?.probe&&!witness.settled&&!read.openingConflict&&Date.now()-witness.captureAt<5000)continue;
-    if(tab.pendingUrl&&growthUrl(tab.pendingUrl)===read.url)continue;
-    let proven=(!read.openingConflict||legacy)&&!tab.incognito&&tab.windowId===job.windowId&&!tab.pendingUrl;
-    const document=read.openingWatched?read.openedDocument:read.document;
-    const seenUrl=read.openingWatched?read.openedUrl:read.seenUrl;
-    if(proven&&(url==="about:blank"||url===read.waitUrl)&&!read.navRequested) {
-      proven=true;
-    } else if(proven&&document&&growthUrl(url)===read.url&&
-              (read.openingWatched?growthUrl(seenUrl)===read.url:url===seenUrl)) {
-      const verification=chrome.scripting.executeScript({target:{tabId:read.tab,documentIds:[document]},
-        injectImmediately:true,func:expected=>location.href===expected,args:[url]}).catch(()=>[]);
-      const entries=await Promise.race([verification,waiting(1250).then(()=>null)]);
-      if(!legacy&&(entries===null||!entries?.length&&tab.status==="loading")&&
-         !read.closeProofDeferred&&!witness?.conflict){
-        read.closeProofDeferred=true;
-        await save();
-        continue;
-      }
-      const [entry]=entries||[];
-      const activeDocument=legacy&&entry?.documentId===document?
-        await probeGrowthDocument(read.tab,url,null,750):document;
-      const latest=await chrome.tabs.get(read.tab).catch(()=>null);
-      proven=entry?.frameId===0&&entry.documentId===document&&entry.result===true&&activeDocument===document&&
-        latest?.url===url&&!latest.pendingUrl&&!latest.incognito&&latest.windowId===job.windowId&&!witness?.conflict;
-    } else if(proven&&!job.readerWindow&&!read.document&&growthUrl(url)===read.url) {
-      // A stop can be observed before a document can be injected. The original
-      // browser-owned tab, unchanged window and exact requested URL are the proof.
-      proven=read.navRequested===true;
-    } else proven=false;
-    if(!proven){releaseGrowthOpening(job,read);read.cleanup="ownership_unconfirmed";await save();continue;}
-    const removed=await chrome.tabs.remove(read.tab).then(()=>true,()=>false);
-    if(removed){releaseGrowthOpening(job,read);read.cleanup="closed";await save();}
+    await growthCleanupReader(job,save,key,read);
   }
   const pending=growthReaders(job).some(read=>read.owned&&read.tab&&!read.cleanup);
   if(pending){
@@ -1459,6 +1554,12 @@ async function chromeGrowthCommand(message,sender) {
   const valid=author=>authorPattern.test(author)&&"@"+author!==job.account;
   if(!job.authors.every(valid))throw Error("回执的作者不属于本次资料范围");
   if(!Number.isInteger(job.sampleLimit)||job.sampleLimit<1||job.sampleLimit>40)throw Error("缺本班策略的活动样本上限");
+  // 随用随关（12-26 站长亲令）：帖子证据已交服务端、作者名册已确定，
+  // 根帖标签在资料阶段不再被读——owned 的立即关，不等全作业终态。
+  // readerWindow 首页批次的 root 是 home 供给标签，生命周期覆盖整个批次，
+  // 不在此提前关（home 批次的终态即收口，无此问题）。
+  if(!job.readerWindow&&job.root?.owned&&job.root.tab&&!job.root.cleanup)
+    await growthCleanupReader(job,save,key,job.root).catch(()=>{});
   const record=async()=>{
     const pending=job.authors.filter(author=>job.readers[author]?.result&&!job.readers[author]?.recorded);
     if(!pending.length)return;
@@ -1528,6 +1629,11 @@ async function chromeGrowthCommand(message,sender) {
     read.result??=read.activity?activityResult(read,false,"deadline"):{state:read.lastState||"response_incomplete"};
     await save();
     await record();
+    // 随用随关（12-26 站长亲令「为什么不是随用随关」）：本作者资料已落库，
+    // 标签使命完结立即关——不等全作业终态。归属核验不过（用户接管/漂移）
+    // 就按 ownership_unconfirmed 交还，收尾大扫仍兜底。
+    if(read.owned&&read.tab&&!read.cleanup)
+      await growthCleanupReader(job,save,key,read).catch(()=>{});
   }
   if(!await before())return interrupted;
   return finish("complete");
@@ -1535,6 +1641,11 @@ async function chromeGrowthCommand(message,sender) {
 
 // 12-23 提速：样本完成即续跑，不等 30 秒 alarm 周期；每次 alarm 重置计数，上限 20 次防空转。
 let growthAutoPoll=0;
+let growthPollDiag=null;
+function growthPollNote(stage,detail={}){
+  growthPollDiag={at:new Date().toISOString(),stage,...detail};
+}
+function growthPollDiagnostics(){return growthPollDiag;}
 function growthPollFromAlarm(){growthAutoPoll=0;return pollGrowthObservation();}
 function growthScheduleNextPoll(){
   if(reloading||growthAutoPoll>=20)return;
@@ -1542,12 +1653,16 @@ function growthScheduleNextPoll(){
   setTimeout(()=>{void pollGrowthObservation().catch(()=>{});},300);
 }
 async function pollGrowthObservation(){
-  if(reloading||chromeGrowthJobs.size||engine()!=="chrome")return;
+  if(reloading||chromeGrowthJobs.size||engine()!=="chrome"){
+    growthPollNote("skipped",{reason:reloading?"reloading":chromeGrowthJobs.size?"busy":"not_chrome"});
+    return;
+  }
   const lock="growth_dispatch";
   chromeGrowthJobs.add(lock);
   let permit;
   try{
-    if(!await pairingToken())return;
+    growthPollNote("started");
+    if(!await pairingToken()){growthPollNote("unpaired");return;}
     const day=growthDate();
     const stored=(await chrome.storage.session.getKeys())
       .filter(key=>key.startsWith(growthPrefix)||key.startsWith(growthHomePrefix));
@@ -1560,32 +1675,84 @@ async function pollGrowthObservation(){
         continue;
       }
       if(key.startsWith(growthHomePrefix)){
-        await growthHome(businessDay,Number(id),Number(batch||1),saved);
+        growthPollNote("resume_stored",{key});
+        try{
+          await growthHome(businessDay,Number(id),Number(batch||1),saved);
+        }catch(error){
+          // 随用随关死标准（12-26 站长亲令）：续跑彻底失败时标签不能跟着尸体
+          // 留存。服务端明确拒租（4xx=租约死了，不是网络抖动）即判定作业无
+          // 前路——就地终态化并立刻大扫，owned 标签全部走归属核验关闭。
+          // 网络错误（无 status）不动——短暂断网不应杀在途作业，下轮再续。
+          if(Number.isFinite(error?.status)&&error.status>=400&&error.status<500){
+            growthPollNote("resume_dead_force_cleanup",{key,status:error.status});
+            saved.terminal=saved.terminal||"resume_rejected";
+            await growthCleanup(saved,()=>chrome.storage.session.set({[key]:saved}),key).catch(()=>{});
+          }
+        }
         growthScheduleNextPoll();
         return;
       }
       const candidate=businessDay+":"+id;
       if(chromeGrowthJobs.has(candidate))return;
       permit=candidate;chromeGrowthJobs.add(permit);
-      await chromeGrowthCommand({day:businessDay,id:Number(id),command:"dispatch"},null);
+      growthPollNote("resume_stored",{key,id:Number(id)});
+      try{
+        await chromeGrowthCommand({day:businessDay,id:Number(id),command:"dispatch"},null);
+      }catch(error){
+        // 同上：服务端明确拒租才强制收口；网络错误留给下轮续跑。
+        if(Number.isFinite(error?.status)&&error.status>=400&&error.status<500){
+          const latest=(await chrome.storage.session.get(key))[key];
+          if(latest&&!latest.terminal){
+            growthPollNote("resume_dead_force_cleanup",{key,status:error.status});
+            latest.terminal="resume_rejected";
+            await growthCleanup(latest,()=>chrome.storage.session.set({[key]:latest}),key).catch(()=>{});
+          }
+        }
+      }
       growthScheduleNextPoll();
       return;
     }
     await sweepGrowthReader();
+    // r148：Chrome/SW 重启会清空 session 里的进行中任务。服务端 Next 对
+    // authorized 固定优先，若还有 thread_pending/profiles_pending，Next 会
+    // 一直给 authorized，claim 又因已有在办被拒，恢复链永远到不了旧任务。
+    // 先只读 status 找在办样本并续读/正式收口；没有在办才向 Next 领新任务。
+    const snapshot=await growthCall(day,"status");
+    const active=(Array.isArray(snapshot.samples)?snapshot.samples:[]).find(sample=>
+      sample&&Number.isSafeInteger(sample.id)&&
+      (sample.phase==="thread_pending"||sample.phase==="profiles_pending"));
+    if(active){
+      const candidate=day+":"+active.id;
+      if(chromeGrowthJobs.has(candidate))return;
+      permit=candidate;chromeGrowthJobs.add(permit);
+      growthPollNote("resume_active",{id:active.id,phase:active.phase});
+      const resumed=await chromeGrowthCommand({day,id:active.id,phase:active.phase,command:"dispatch"},null);
+      growthPollNote("resume_active_result",{id:active.id,status:resumed?.status||null});
+      growthScheduleNextPoll();
+      return;
+    }
+    growthPollNote("next_request");
     const answer=await growthCall(day,"next",{home_refill:true});
     if(answer.request_pacing){await YangmaoXRequestPacer.config(answer.request_pacing);}
     if(answer.business_day!==day||reloading)return;
+    if(answer.stop){growthPollNote("next_stop",{status:answer.stop.status||null});return;}
     if(Number.isSafeInteger(answer.home?.run)&&Number.isSafeInteger(answer.home.batch)&&answer.home.batch>0){
       await growthHome(day,answer.home.run,answer.home.batch,null);
       growthScheduleNextPoll();
       return;
     }
-    if(!Number.isSafeInteger(answer.job?.id))return;
+    if(!Number.isSafeInteger(answer.job?.id)){growthPollNote("next_empty");return;}
     const candidate=day+":"+answer.job.id;
     if(chromeGrowthJobs.has(candidate))return;
     permit=candidate;chromeGrowthJobs.add(permit);
-    await chromeGrowthCommand({day,id:answer.job.id,phase:answer.job.phase,command:"dispatch"},null);
+    growthPollNote("dispatch",{id:answer.job.id,phase:answer.job.phase});
+    const dispatched=await chromeGrowthCommand({day,id:answer.job.id,phase:answer.job.phase,command:"dispatch"},null);
+    growthPollNote("dispatch_result",{id:answer.job.id,phase:answer.job.phase,status:dispatched?.status||null});
     growthScheduleNextPoll();
+  }catch(error){
+    growthPollNote("error",{message:String(error?.message||error).slice(0,180),
+      status:Number.isFinite(error?.status)?error.status:null});
+    throw error;
   }finally{
     if(permit)chromeGrowthJobs.delete(permit);
     chromeGrowthJobs.delete(lock);
