@@ -16,7 +16,8 @@ custom-protocol = ["tauri/custom-protocol"]
 serde_json = "1"
 # unstable：多 webview（window.add_child）需要。顶栏与正文分属两个独立 webview，
 # 正文位置由几何计算保证，避免注入式标题栏遮挡工作台内容。
-tauri = { version = "2", features = ["unstable"] }
+# tray-icon：系统托盘常驻、右键状态与退出控制。
+tauri = { version = "2", features = ["unstable", "tray-icon"] }
 
 windows-numerics = "0.2"
 windows = { version = "0.61", features = [
