@@ -24,8 +24,10 @@ function Invoke-Step {
 }
 
 try {
-  Invoke-Step '1. Repo structural guardrails' {
+  Invoke-Step '1. Repo structural guardrails + Backend<->Frontend contract check' {
     node checks/repo-guardrails.cjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    node checks/fe-be-contract-check.cjs
   }
 
   Invoke-Step '2. Browser extension syntax (node --check)' {

@@ -13,6 +13,9 @@ try {
   node checks/repo-guardrails.cjs
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  node checks/fe-be-contract-check.cjs
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   $staged = git diff --cached --name-only
   if (-not $staged) { exit 0 }
 

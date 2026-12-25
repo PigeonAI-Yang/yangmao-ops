@@ -10,7 +10,7 @@ use source::{SOURCES,Row};
 
 pub(super) const ID:&str="offers";
 const CATALOG:&str="data/free-ai/catalog.sqlite3";
-const OWNER:&str="权益岗（Swe2-执行-中转站收录）";
+const OWNER:&str="采集";
 const MANUAL:&str="权益岗核第一方条款、价格、领取资格与中转站情况；目录观察不自动核价、改卡或发布";
 
 #[derive(Deserialize,Serialize)]

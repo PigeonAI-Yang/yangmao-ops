@@ -85,6 +85,8 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run repo structural guardrails
         run: npm run lint:repo
+      - name: Run backend<->frontend contract guardrail
+        run: npm run lint:contract
       - name: Lint browser extension scripts
         run: npm run lint:ext
       - name: Parse every active extension script

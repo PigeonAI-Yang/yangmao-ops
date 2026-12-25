@@ -9,6 +9,84 @@ import {UpdateCard} from "./update-center";
 // 发后核验策略(站长 2026-12-06 裁决):弱核验为现行默认——数量+逐位
 // 公开媒体键+顺序 DOM 核验通过即 confirmed;strict 为缺会话 ID 进删除流
 // 的强保证,留作增强目标切换回。策略存服务端单行配置,变更留审计事件。
+type ChromeWatchdogSettings={
+ enabled?:boolean;
+ poll_seconds?:number;
+ restart_delay_seconds?:number;
+ retry_limit?:number;
+ retry_delay_seconds?:number;
+ startup_timeout_seconds?:number;
+ health_timeout_seconds?:number;
+ status_max_age_seconds?:number;
+ startup_probe_milliseconds?:number;
+ scheduler_retry_limit?:number;
+ scheduler_retry_minutes?:number;
+ ui_refresh_seconds?:number;
+};
+type ChromeWatchdogData={
+ available?:boolean;
+ enabled?:boolean;
+ state?:string;
+ browser_pid?:number|null;
+ checked_at?:number|null;
+ detail?:string|null;
+ settings?:ChromeWatchdogSettings;
+};
+const watchdogFields:readonly [keyof ChromeWatchdogSettings,string,number,number,string][]=[
+ ["poll_seconds","巡检周期",1,60,"秒"],
+ ["restart_delay_seconds","掉线重拉延迟",0,120,"秒"],
+ ["retry_limit","连续重拉上限",1,20,"次"],
+ ["retry_delay_seconds","失败重试冷却",1,600,"秒"],
+ ["startup_timeout_seconds","启动确认超时",1,120,"秒"],
+ ["health_timeout_seconds","健康探测超时",1,120,"秒"],
+ ["status_max_age_seconds","心跳保鲜上限",5,600,"秒"],
+ ["startup_probe_milliseconds","启动轮询间隔",100,5000,"毫秒"],
+ ["ui_refresh_seconds","页面刷新间隔",1,60,"秒"],
+ ["scheduler_retry_limit","托管重试上限",1,999,"次"],
+ ["scheduler_retry_minutes","托管重试窗口",1,60,"分"],
+];
+function ChromeWatchdogCard(){
+ const [tick,reload]=useState(0),[busy,setBusy]=useState(false),[note,setNote]=useState("");
+ const {data,error}=useRead<ChromeWatchdogData>("/api/workbench-host/chrome-watchdog",tick);
+ const enabled=data?.enabled===true;
+ const stateText=data?.state==="running"?`运行中${data.browser_pid?`（PID ${data.browser_pid}）`:""}`
+  :data?.state==="starting"?"正在拉起受管 Chrome"
+  :data?.state==="blocked"?`已阻塞${data.detail?`：${data.detail}`:""}`
+  :data?.state==="disabled"?"已关闭"
+  :data?.state==="waiting"?"等待守护心跳"
+  :data?"状态未知":"读取中…";
+ async function patch(body:Record<string,unknown>,doneMsg:string){
+  setBusy(true);setNote("");
+  try{
+   const r=await fetch("/api/workbench-host/chrome-watchdog",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+   if(!r.ok)throw Error((await r.json().catch(()=>null))?.error||"接口返回 "+r.status);
+   await r.json();reload(k=>k+1);setNote(doneMsg);
+  }catch(e:any){setNote(e.message||"保存失败")}finally{setBusy(false)}
+ }
+ async function saveParams(e:React.FormEvent<HTMLFormElement>){
+  e.preventDefault();
+  const form=new FormData(e.currentTarget);
+  const body:Record<string,number>={};
+  for(const [key] of watchdogFields)body[key]=Number(form.get(key));
+  await patch(body,"保活参数已保存。");
+ }
+ return <section className="panel"><h2>受管 Chrome 守护保活</h2>
+  <div className="pref-row"><span>当前状态</span><strong>{stateText}</strong></div>
+  <p className="dim">由工作台桌面托盘程序在后台静默托管受管 Chrome；关闭保活不会强关当前浏览器窗口。</p>
+  <div className="seg" role="group" aria-label="受管 Chrome 守护开关">
+   <button className="seg-btn" aria-pressed={enabled} disabled={busy||!data?.available} onClick={()=>void patch({enabled:true},"已开启 Chrome 守护保活。")}>开启保活</button>
+   <button className="seg-btn" aria-pressed={!enabled&&Boolean(data)} disabled={busy||!data?.available} onClick={()=>void patch({enabled:false},"已关闭 Chrome 守护保活。")}>关闭保活</button>
+  </div>
+  {data?.checked_at&&<p className="dim">最近心跳 {new Date(data.checked_at*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})} · <a href="/browser-extension#chrome-watchdog">扩展维护详情 ›</a></p>}
+  {data?.settings&&<details><summary>高级保活参数</summary><form key={tick} onSubmit={saveParams}><fieldset disabled={busy}>
+   <table className="tbl data-table rel-param-table" aria-label="Chrome 守护参数"><tbody>
+    {watchdogFields.map(([key,label,min,max,unit])=><tr key={key}><th scope="row">{label}（{min}–{max} {unit}）</th><td><input type="number" name={key} defaultValue={data.settings?.[key] as number} min={min} max={max} required/></td></tr>)}
+   </tbody></table>
+   <div className="controls"><button className="button" type="submit">保存保活参数</button></div>
+  </fieldset></form></details>}
+  {(error||note)&&<p className="dim" role="status">{note||error}</p>}
+ </section>;
+}
 type PostverifyPolicy={policy?:string;updated_at?:string;updated_by?:string;change_events?:number;values?:string[]};
 function PostverifyPolicyCard(){
  const [tick,reload]=useState(0),[busy,setBusy]=useState(false),[note,setNote]=useState("");
@@ -57,7 +135,7 @@ export function Settings({theme,setTheme,font,setFont,date,day,dayError}:{theme:
  const [recentPage,setRecent]=useState(0),records=data?.desktop?.recent_open_requests||[],recentCount=Math.ceil(records.length/5),ri=Math.max(0,Math.min(recentPage,recentCount-1));
  function change(t:string){setTab(t);const u=new URL(location.href);u.searchParams.set("tab",Object.keys(tabs).find(k=>tabs[k]===t)||"routing");history.replaceState(null,"",u)}
  return <div className="view" data-view="settings"><div className="bar settings-heading"><h1 className="view-title">{tab}</h1><div className="settings-anchors controls">{Object.values(tabs).map(t=><button className="anchor-pill" key={t} aria-pressed={t===tab} onClick={()=>change(t)}>{t}</button>)}</div></div>
- {tab==="浏览器路由"&&<p><a href="/browser-extension#chrome-watchdog">受管 Chrome 保活设置 ›</a></p>}
+ {tab==="浏览器路由"&&<ChromeWatchdogCard/>}
  {tab==="浏览器路由"&&<PostverifyPolicyCard/>}
  {tab==="浏览器路由"&&<ScreenshotPanel/>}
  {tab==="浏览器路由"?<><section className="panel"><h2>全局默认</h2><div className="pref-row"><span>打开业务页面时使用</span><button className="button" onClick={()=>edit("desktop")}>{browser[data?.desktop?.default||""]||"选择浏览器"} ›</button></div></section><section className="group"><div className="pane-heading"><h2>业务专用路由</h2></div><DataTable label="业务路由" data={routes} rowKey={r=>r.lane}

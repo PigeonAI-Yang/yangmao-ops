@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "lint:ext": "eslint browser-extension/*.js",
     "lint:repo": "node checks/repo-guardrails.cjs",
-    "lint": "npm run lint:repo && npm run lint:ext && npm run typecheck"
+    "lint:contract": "node checks/fe-be-contract-check.cjs",
+    "lint": "npm run lint:repo && npm run lint:contract && npm run lint:ext && npm run typecheck"
   },
   "dependencies": {
     "react": "19.2.9",
