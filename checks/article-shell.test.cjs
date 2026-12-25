@@ -327,7 +327,7 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/background.js"),"utf8");
   let tick,release,busy=false;
   const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
-  const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",wakeBudgetTickWaiters(){},growthPollFromAlarm:noop,
+  const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",CLOSEOUT_ALARM:"ym-tab-closeout-sweep",wakeBudgetTickWaiters(){},growthPollFromAlarm:noop,
     jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
     readScanTransport:transport,desktopTransport:transport,screenshotTransport:transport,postMetrics:transport,articleTransport:transport,
     tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:true,followReadbackBusy:false,

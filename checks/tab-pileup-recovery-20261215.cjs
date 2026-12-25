@@ -1038,6 +1038,7 @@ async function main(){
       TextEncoder,TextDecoder,Promise,Map,Set,JSON,Math,Boolean,Number,String,Object,Array,Error,RegExp,
       setTimeout:(fn,ms)=>clock.setTimeout(fn,ms),clearTimeout:id=>clock.clearTimeout(id),
       waiting:async ms=>{clock.now+=ms;},
+      waitForBudgetTick:async()=>{clock.now+=4000;},
       AbortSignal:{timeout:ms=>({timeoutMs:ms})},
       finishSealed:new Set(closeExecution?[323]:[]),
       finish:async(state,receipt)=>({outcome:"finish",state,receipt}),
