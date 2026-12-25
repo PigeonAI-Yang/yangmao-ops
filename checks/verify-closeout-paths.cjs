@@ -21,7 +21,10 @@ if (cfStart < 0 || cfEnd < 0) { console.error("closeFinishedWorkTab extract fail
 const closeSpan = src.slice(cfStart, cfEnd);
 
 const growthSrc = fs.readFileSync(require("path").join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
-const gcStart = growthSrc.indexOf("async function growthCleanup(job,save,key)");
+// 12-26 随用随关重构后,growthCleanup 的循环体抽成了独立 growthCleanupReader
+// （随用随关与终态大扫共用同一套归属核验）,定义在 growthCleanup 之前。
+// 提取必须从 growthCleanupReader 起,否则沙箱里 growthCleanup 调用它时未定义。
+const gcStart = growthSrc.indexOf("async function growthCleanupReader(job,save,key,read)");
 const gcNext = growthSrc.indexOf("\nasync function chromeGrowthCommand(", gcStart);
 if (gcStart < 0 || gcNext < 0) { console.error("growthCleanup extract failed"); process.exit(1); }
 const growthSpan = growthSrc.slice(gcStart, gcNext);
