@@ -200,8 +200,10 @@ pub(crate) fn grant_jobs(
             rusqlite::params![day,list.0,actor,packet.to_string(),at,due,deadline,handover_record.to_string(),
                 snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()])?;
         let id=c.last_insert_rowid().max(0);
-        granted.push(json!({"job_id":id,"list_id":list.0,"start":start,"end":end,"due_at":due,
-            "deadline":deadline,"handover":handover_record,
+        granted.push(json!({"job_id":id,"list_id":list.0,"start":start,"end":end,
+            "due_at":due,"due_at_beijing":crate::content_gates::beijing_rfc3339(Some(&due)),
+            "deadline":deadline,"deadline_beijing":crate::content_gates::beijing_rfc3339(Some(&deadline)),
+            "handover":handover_record,
             "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],
                 "profile_id":snap["profile_id"],"config_version":snap["config_version"]}}));
     }

@@ -773,6 +773,15 @@ fn submit_for_review(
     if stored_media != media_ids {
         return Err(anyhow::anyhow!("素材图序与已保存版本不一致，请先保存装版"));
     }
+    if key.channel == "x_article" {
+        crate::content_gates::validate_x_article_title(title).map_err(|msg| anyhow::anyhow!(msg))?;
+    }
+    crate::content_gates::validate_no_verification_tags(title, body, None)
+        .map_err(|msg| anyhow::anyhow!(msg))?;
+    if key.channel == "x" {
+        crate::manual_x::ensure_min_images("x", stored_layout.post_relation(), &stored_layout)
+            .map_err(|e| anyhow::anyhow!("{}", e.1))?;
+    }
     let old: Option<(String, i64, i64)> = c
         .query_row(
             "SELECT handoff_id,review_revision,source_task FROM writing_handoffs WHERE day=?1 AND request_key=?2",
@@ -1004,11 +1013,18 @@ fn sign_off(
     }
     if key.channel=="x" {
         let layout=crate::layout::Layout::read(c,&key.day,&key.fact,&key.channel,final_revision)?;
+        crate::manual_x::ensure_min_images("x", layout.post_relation(), &layout)
+            .map_err(|e| anyhow::anyhow!("{}", e.1))?;
         let current=layout.media_ids().map(str::to_owned).collect::<Vec<_>>();
         let prior=events(c,handoff_id)?.into_iter().find(|e|e["action"]=="submit_for_review")
             .ok_or_else(||anyhow::anyhow!("缺送校图序"))?;
         anyhow::ensure!(prior["body"]["media_ids"]==json!(current),"配图或顺序已变化，请重新送校");
     }
+    if key.channel == "x_article" {
+        crate::content_gates::validate_x_article_title(title).map_err(|msg| anyhow::anyhow!(msg))?;
+    }
+    crate::content_gates::validate_no_verification_tags(title, body, cover_text)
+        .map_err(|msg| anyhow::anyhow!(msg))?;
     let proof = events(c, handoff_id)?.into_iter().find(|e| e["action"] == "record_proof")
         .ok_or_else(|| anyhow::anyhow!("没有可追溯的校对记录，不能签发"))?;
     let hard_errors = proof["body"]["hard_errors"].as_array().cloned().unwrap_or_default();
@@ -1988,5 +2004,68 @@ mod tests {
         let signed=sign(&mut c,new_id,2,3,"wording").unwrap();
         // 方案 B:签发即审定+自动交接,签发后直接进入 registered。
         assert_eq!(signed["handoff"]["state"],"registered");
+    }
+
+    #[test]
+    fn submit_for_review_rejects_text_only_short_post_and_allows_relation() {
+        let mut c = db();
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','x','写手','{}')", []).unwrap();
+            tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x',1,'无图短帖','只有纯文本没有配图','2026-12-15T01:00:00Z')", []).unwrap();
+            tx.execute("INSERT OR IGNORE INTO draft_layouts(day,fact,channel,rev,body) VALUES ('2026-12-15','P-TEST-WH-01','x',1,?1)", [r#"{"cover":null,"images":[]}"#]).unwrap();
+            creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","x",1,"PLAN-WH-01",1).unwrap();
+            tx.commit().unwrap();
+        }
+        let err = apply_local(&mut c, &key(), Action::SubmitForReview {
+            actor: "写手".into(), request_key: "wh-no-img".into(), revision: 1,
+            title: "无图短帖".into(), body: "只有纯文本没有配图".into(), source_task: 7001,
+            layout: Some(json!({"cover":null,"images":[]})), media_ids: vec![], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap_err();
+        assert!(err.1.contains("配图"), "expected image floor error, got: {}", err.1);
+
+        // Explicit post_relation (quote) pure-text short post must remain allowed
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x',2,'引用短帖','引用原帖补充说明','2026-12-15T01:05:00Z')", []).unwrap();
+            tx.execute("INSERT OR REPLACE INTO draft_layouts(day,fact,channel,rev,body) VALUES ('2026-12-15','P-TEST-WH-01','x',2,?1)", [r#"{"cover":null,"images":[],"post_relation":{"kind":"quote","target_url":"https://x.com/a/status/1234567890"}}"#]).unwrap();
+            creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","x",2,"PLAN-WH-01",1).unwrap();
+            tx.commit().unwrap();
+        }
+        let ok = apply_local(&mut c, &key(), Action::SubmitForReview {
+            actor: "写手".into(), request_key: "wh-quote-ok".into(), revision: 2,
+            title: "引用短帖".into(), body: "引用原帖补充说明".into(), source_task: 7001,
+            layout: None, media_ids: vec![], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap();
+        assert_eq!(ok["handoff"]["state"], "review");
+    }
+
+    #[test]
+    fn submit_and_sign_off_reject_internal_verification_tags() {
+        let mut c = db();
+        save(&mut c, 1, "实测报告", "该额度目前未实测，数据为官方自报。");
+        let err = apply_local(&mut c, &key(), Action::SubmitForReview {
+            actor: "写手".into(), request_key: "wh-tag-block".into(), revision: 1,
+            title: "实测报告".into(), body: "该额度目前未实测，数据为官方自报。".into(), source_task: 7001,
+            layout: Some(json!({"cover":null,"images":[{"media":"img-1","after":1,"alt":"图"}]})),
+            media_ids: vec!["img-1".into()], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap_err();
+        assert!(err.1.contains("未实测") && err.1.contains("verification-notes.md"), "unexpected err: {}", err.1);
+
+        // Clean revision passes submit, but dirty cover_text at sign_off is blocked
+        save(&mut c, 2, "实测报告", "官方公布了每日免费额度与使用方式。");
+        let submitted = submit(&mut c, "wh-clean-ok", 2, "实测报告", "官方公布了每日免费额度与使用方式。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
+        proof(&mut c, id, 2, vec![]).unwrap();
+        let t = task_id(&c, id, "sign_off");
+        role_act(&mut c, t, "claim", "哈基米", 2);
+        role_act(&mut c, t, "deliver", "哈基米", 2);
+        let sign_err = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.into(), expected_revision: 2, final_revision: 2,
+            title: "实测报告".into(), body: "官方公布了每日免费额度与使用方式。".into(),
+            change_category: "wording".into(), basis: "润色".into(), signed_scope: "X 短帖".into(),
+            audience: None, cover_text: Some("仅社区口径参考".into()),
+        }).unwrap_err();
+        assert!(sign_err.1.contains("仅社区口径"), "unexpected sign_off err: {}", sign_err.1);
     }
 }

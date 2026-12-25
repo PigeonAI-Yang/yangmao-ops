@@ -21,6 +21,7 @@ mod creative_plan;
 mod writer_intake_gate;
 mod intake_closeout;
 mod checks;
+mod content_gates;
 mod external_task_results;
 mod x_thread;
 mod firefox_identity;
@@ -832,6 +833,10 @@ async fn save_draft(
             !t.trim().is_empty() && t.chars().count() <= 300 && b.len() <= 128 * 1024 && *v >= 0
         })
         .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "请填写标题、正文和当前版本"))?;
+    if channel == "x_article" {
+        content_gates::validate_x_article_title(title)
+            .map_err(|msg| invalid(StatusCode::BAD_REQUEST, &msg))?;
+    }
     let mut c = connection(&app.db)?;
     let write = || -> ApiResult<()> {
         let tx = c

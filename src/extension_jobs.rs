@@ -427,10 +427,19 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
             // 包内 body/media 是只读稿件内容的原始材料,一并发给页面;
             // media.data 在入队时已被剥除,没有 base64 负荷。
             let package=serde_json::from_str::<Value>(&r.get::<_,String>(17)?).unwrap_or_default();
+            let due_at=r.get::<_,Option<String>>(5)?;
+            let granted_at=r.get::<_,String>(7)?;
+            let deadline=r.get::<_,String>(8)?;
+            let claimed_at=r.get::<_,Option<String>>(9)?;
+            let intent_at=r.get::<_,Option<String>>(10)?;
             Ok(json!({"id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"task":r.get::<_,i64>(2)?,
-            "purpose":r.get::<_,String>(3)?,"engine":r.get::<_,String>(4)?,"due_at":r.get::<_,Option<String>>(5)?,
-            "state":r.get::<_,String>(6)?,"granted_at":r.get::<_,String>(7)?,
-            "deadline":r.get::<_,String>(8)?,"claimed_at":r.get::<_,Option<String>>(9)?,"intent_at":r.get::<_,Option<String>>(10)?,
+            "purpose":r.get::<_,String>(3)?,"engine":r.get::<_,String>(4)?,
+            "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(due_at.as_deref()),
+            "state":r.get::<_,String>(6)?,
+            "granted_at":granted_at,"granted_at_beijing":crate::content_gates::beijing_rfc3339(Some(&granted_at)),
+            "deadline":deadline,"deadline_beijing":crate::content_gates::beijing_rfc3339(Some(&deadline)),
+            "claimed_at":claimed_at,"claimed_at_beijing":crate::content_gates::beijing_rfc3339(claimed_at.as_deref()),
+            "intent_at":intent_at,"intent_at_beijing":crate::content_gates::beijing_rfc3339(intent_at.as_deref()),
             "receipt":r.get::<_,Option<String>>(11)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
             "actor":r.get::<_,String>(12)?,
             "diagnostic":r.get::<_,Option<String>>(13)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
@@ -460,7 +469,7 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
     let next_after=(terminal.len() as i64>TERMINAL_PAGE).then(||
         terminal[TERMINAL_PAGE as usize-1]["id"].as_i64().unwrap_or(0)).filter(|id|*id>0);
     terminal.truncate(TERMINAL_PAGE as usize);
-    Ok(json!({"jobs":active,"terminal":terminal,"terminal_next_after":next_after,
+    Ok(json!({"timezone":"Asia/Shanghai","jobs":active,"terminal":terminal,"terminal_next_after":next_after,
         "extension_protocol":ACCOUNT_PROTOCOL,"grantable":grantable(c)?,
         "channel_enabled":crate::task_admin::dispatch_enabled(c,"x").unwrap_or(false)}))
 }

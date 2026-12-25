@@ -88,9 +88,13 @@ pub(super) fn view(c:&Connection,id:i64)->anyhow::Result<Option<Value>>{
         FROM relationship_unfollow_queue q LEFT JOIN relationship_manual_actions a ON a.task=q.task WHERE q.task=?1",
         [id],|r|{
             let requests:Option<String>=r.get(10)?;
+            let due_at=r.get::<_,String>(3)?;
+            let deadline=r.get::<_,String>(4)?;
             Ok(json!({"mode":"scheduled_unfollow_policy","original_task":r.get::<_,i64>(0)?,
-                "original_observation":r.get::<_,i64>(1)?,"uid":r.get::<_,String>(2)?,"due_at":r.get::<_,String>(3)?,
-                "deadline":r.get::<_,String>(4)?,"claimed_at":r.get::<_,Option<String>>(5)?,
+                "original_observation":r.get::<_,i64>(1)?,"uid":r.get::<_,String>(2)?,
+                "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(Some(&due_at)),
+                "deadline":deadline,"deadline_beijing":crate::content_gates::beijing_rfc3339(Some(&deadline)),
+                "claimed_at":r.get::<_,Option<String>>(5)?,
                 "finished_at":r.get::<_,Option<String>>(6)?,"state":r.get::<_,String>(7)?,
                 "reason":r.get::<_,Option<String>>(8)?,"detail":r.get::<_,Option<String>>(9)?,
                 "request_evidence":requests.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
