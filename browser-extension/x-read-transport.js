@@ -30,6 +30,14 @@
         const tab = await chrome.tabs.create({windowId:win.id,url:"about:blank",active:false});
         if (!tab || !Number.isSafeInteger(tab.id)) throw new Error("read_scan_tab_unavailable");
         tabId = tab.id;
+        // 开标签即登记(12-26 三修单):finishAuto 的 created:true 路径只在标签
+        // 从未进台账时才按纯创建物核验;提前登记让「中途崩溃/异常退出」也留
+        // 台账痕迹,周期孤儿扫描能按 x-read 车道把超龄僵尸收掉。导航后按业务
+        // 终态 annotate,归属核验全程精确。
+        if(typeof globalThis.YangmaoTabLedger?.open==="function")
+          await globalThis.YangmaoTabLedger.open(tabId,{lane:"x-read",key:String(job.id),url:"about:blank",
+            windowId:win.id,retention:"in_progress"}).catch(()=>{});
+        if(typeof globalThis.YangmaoTabLedger?.use==="function")await globalThis.YangmaoTabLedger.use(tabId).catch(()=>{});
         stops.set(tabId, null);
 
         // 访问停点守卫: 登录墙/验证码/cooldown 由共享 inspect 在导航后判读,
@@ -110,6 +118,9 @@
           },
         };
 
+        if(typeof globalThis.YangmaoTabLedger?.annotate==="function")
+          await globalThis.YangmaoTabLedger.annotate(tabId,{url:packet.url,document_id:documentId},
+            {expectedLane:"x-read",expectedKey:String(job.id)}).catch(()=>{});
         const scan = await globalThis.YangmaoReadScan.run({packet, deadline: job.deadline}, adapter);
         finish = {outcome: "read", scan};
       } catch (error) {
@@ -121,7 +132,8 @@
       } finally {
         if (tabId !== null) stops.delete(tabId);
         if (win && Number.isSafeInteger(tabId)) {
-          const options={created:true,windowId:win.id,expectedLane:"x-read",expectedKey:job.id,
+          if(typeof globalThis.YangmaoTabLedger?.release==="function")await globalThis.YangmaoTabLedger.release(tabId).catch(()=>{});
+          const options={created:true,windowId:win.id,expectedLane:"x-read",expectedKey:String(job.id),
             urls:["about:blank",packet.url],reason:finish?.reason||finish?.outcome};
           if(typeof globalThis.YangmaoTabLedger?.finishAuto==="function")await globalThis.YangmaoTabLedger.finishAuto(tabId,options).catch(()=>{});
           else {

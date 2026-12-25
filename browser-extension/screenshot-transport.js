@@ -137,6 +137,13 @@
             const created = await chrome.tabs.create({ windowId: win.id, url: wantUrl, active: true });
             createdTabId = created && Number.isSafeInteger(created.id) ? created.id : null;
             if (createdTabId == null) throw Error("临时标签创建失败");
+            // 开标签即登记(12-26 三修单):正常路径在 finally 里用后即关;
+            // 中途 SW 崩溃/异常漏关的,台账痕迹让周期孤儿扫描能收。
+            if (typeof globalThis.YangmaoTabLedger?.open === "function")
+              await globalThis.YangmaoTabLedger.open(createdTabId, {
+                lane: "x-screenshot", key: String(job.id), url: wantUrl,
+                windowId: win.id, retention: "in_progress",
+              }).catch(() => {});
             tab = created;
             await waitTabComplete(createdTabId);
             const fresh = await chrome.tabs.get(createdTabId).catch(() => null);
@@ -193,7 +200,14 @@
         }
       } finally {
         if (createdTabId != null) {
-          try { await chrome.tabs.remove(createdTabId); } catch {}
+          try {
+            await chrome.tabs.remove(createdTabId);
+            // 正常关闭即解除登记;关不掉的留台账,周期孤儿扫描按
+            // x-screenshot 车道超龄收割(关闭失败的标签已不在本单主张内,
+            // 但登记本身指向它,核验链仍完整)。
+            if (typeof globalThis.YangmaoTabLedger?.unregister === "function")
+              await globalThis.YangmaoTabLedger.unregister(createdTabId).catch(() => {});
+          } catch {}
         }
         busy = false;
       }
