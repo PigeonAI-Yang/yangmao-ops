@@ -557,7 +557,7 @@ pub async fn apply(
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
-    let receipt = state(&tx, &key, rev)?["receipt"].clone();
+    let mut receipt = state(&tx, &key, rev)?["receipt"].clone();
     let layout=crate::layout::Layout::read(&tx,&key.0,&key.1,&key.2,rev)?;
     let relation=layout.post_relation();
     let gate = if key.2 == "x" {
@@ -673,6 +673,21 @@ pub async fn apply(
                 return Err(conflict(
                     "目标时刻已过期：重排请选一个将来的时刻",
                 ));
+            }
+            // 方案 B3(签发即排期的最小一步):AuthorizeSchedule 开头若无本版
+            // manual_x_handoffs 行则自动 prepare。该行只承载 digest+prepared_at,
+            // 不带 planned_at/post_id,不会在 short_publish_conflicts 里制造伪冲突;
+            // INSERT OR IGNORE 保证重复放行/重排幂等。digest 用刚算出的审定指纹,
+            // 与下方 receipt["approved_fingerprint"]==hash 复核一致——稿版/正文/配图/
+            // 声明任何变化都会改变 hash,自动行随之对不上,授权在复核处被拒。
+            // 仅限 x 短帖;长文/其他渠道的 prepare 仍走原人工入口。
+            if key.2 == "x" {
+                tx.execute("INSERT OR IGNORE INTO manual_x_handoffs(day,fact,channel,rev,digest,prepared_at) VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![key.0,key.1,key.2,rev,hash,now.to_rfc3339()]).map_err(err)?;
+                // 自动行落账后重读 receipt,使下方指纹复核看到本版已交接状态。
+                if receipt["approved_fingerprint"].is_null() {
+                    receipt = state(&tx, &key, rev)?["receipt"].clone();
+                }
             }
             if key.2 != "x"
                 || receipt["approved_fingerprint"] != hash
