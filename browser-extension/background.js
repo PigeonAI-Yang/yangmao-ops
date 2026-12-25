@@ -181,7 +181,7 @@ const TAB_CLOSEOUT_DEFAULTS={
   marker_min_age_ms:30*60*1000,
   zombie_min_age_ms:2*60*60*1000,
   desktop_open_hold_ms:2*60*60*1000,
-  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","x-article","x-screenshot","desktop-open"],
+  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","x-screenshot","desktop-open"],
 };
 const TAB_CLOSEOUT_BOUNDS={
   interval_minutes:[5,120],
