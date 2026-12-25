@@ -1750,6 +1750,35 @@ mod tests {
         assert_eq!(pub_artifact.as_deref(), Some(id.as_str()), "publish 单 artifact 必须指向交接单(claimed_publish_tasks 过滤 artifact IS NOT NULL)");
     }
 
+    // B2a 正向路径:签发稿版无任何审定决定时,签发即审定必须自动补落
+    // approved(而非依赖事先人工 approve)。这是「一次终审」的核心——
+    // 签发的硬校验(无硬错/正文一致/配图序一致/事实变更有依据)已覆盖审定实质。
+    #[test]
+    fn sign_off_auto_approves_when_no_prior_decision() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题 r1", "试点正文 r1");
+        let submitted = submit(&mut c, "wh-x-01", 1, "试点标题 r1", "试点正文 r1");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &id, 1, vec![]).unwrap();
+        save(&mut c, 2, "试点标题 r2", "试点正文 r2");
+        // 不做任何事先 approve,直接走签发。
+        let t = task_id(&c, &id, "sign_off");
+        role_act(&mut c, t, "claim", "哈基米", 2);
+        role_act(&mut c, t, "deliver", "哈基米", 2);
+        let (title, body) = c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=2", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        let signed = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.clone(), expected_revision: 1, final_revision: 2,
+            title, body, change_category: "wording".into(), basis: "依据校对两栏改写".into(),
+            signed_scope: "X 短帖".into(), audience: None, cover_text: None,
+        }).expect("无事先 approve 时签发即审定应自动补落并完成交接");
+        assert_eq!(signed["handoff"]["state"], "registered");
+        let approved: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=2 AND decision='approved')", [], |r| r.get(0)).unwrap();
+        assert!(approved, "签发即审定:无事先决定时必须自动补落 approved");
+        // 审定指纹随之可算,authorize 第一道题硬校验通过。
+        let key3 = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+        assert!(crate::review::approved_fingerprint(&c, &key3, 2).is_ok());
+    }
+
     // 回退通道:自动交接失败(本版已有 changes_requested 决定,签发即审定
     // 撞上一版一票已决不改)时签发本身仍落账,并回退到原人工 ceo_register
     // 通道——建 assigned 登记单、handoff 停在 signed、不留自动交接的半截数据。
