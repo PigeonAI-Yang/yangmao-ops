@@ -196,7 +196,7 @@ fn observe(app: &App, binding: &Value) -> Result<Value> {
     if !app.video_x_live {
         return Ok(json!({"status":"not_enabled","navigation_sent":false}));
     }
-    let c = connection(&app.db)?;
+    let c = crate::connection_read(&app.db)?;
     let profile = c
         .query_row(
             "SELECT profile,account FROM firefox_profiles WHERE lane=?1",
@@ -229,6 +229,7 @@ fn observe(app: &App, binding: &Value) -> Result<Value> {
             crate::browser_routing::exclusive_executable(&c, LANE)?,
         )
     };
+    drop(c);
     let cfg = if let Some(exe) = exe {
         base.with_executable(&exe, &app.db)?
     } else {
@@ -281,6 +282,7 @@ fn observe(app: &App, binding: &Value) -> Result<Value> {
         result["status"].as_str(),
         Some("rate_limit" | "forbidden" | "login" | "login_required" | "verification_required")
     ) {
+        let c = connection(&app.db)?;
         browser_work::record_observed_stop(&c,ACCOUNT,0,result["status"].as_str().unwrap(),
             "x-metrics","x_video_analytics","X 原帖 analytics 停止",&result)?;
     }
@@ -475,8 +477,10 @@ fn capture(
         params![day, slot, fingerprint],
     )?;
     tx.commit()?;
+    drop(db);
     let result = observe(app, &binding)
         .unwrap_or_else(|e| json!({"status":"observer_error","reason":e.to_string()}));
+    let mut db = connection(&app.db)?;
     let receipt = match finish(&mut db, day, slot, &binding, result, fixture) {
         Ok(receipt) => receipt,
         Err(e) => finish(
@@ -489,6 +493,24 @@ fn capture(
         )?,
     };
     Ok(json!({"deduplicated":false,"receipt":receipt}))
+}
+
+#[test]
+fn video_capture_releases_writer_before_reading_profile() -> Result<()> {
+    let mut owned = crate::finish_entry_tests::test_app();
+    let app = std::sync::Arc::get_mut(&mut owned).unwrap();
+    app.db = std::env::temp_dir().join(format!("video-profile-{}-{}.sqlite3",
+        std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+    app.video_x_live = true;
+    let _role = crate::pool::enter_http_write_role("video capture test");
+    let day = &now()[..10];
+    let binding = json!({"episode":day,"work_id":"123","url":"https://x.com/ymtuanlive/status/123"});
+    let result = capture(app, day, "manual-x-check", None, binding.clone())?;
+    assert_eq!(result["receipt"]["result"]["status"], "profile_unconfigured", "{result}");
+    let repeat = capture(app, day, "manual-x-check", None, binding)?;
+    assert_eq!(repeat["deduplicated"], true);
+    assert_eq!(repeat["receipt"], result["receipt"]);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -518,7 +540,7 @@ pub(crate) async fn capture_api(
         ));
     }
     let id = format!("manual-x-{}", request.run_key);
-    let value = tokio::task::spawn_blocking(move || {
+    let value = crate::pool::spawn_blocking(move || {
         let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/x");
         let episode = NaiveDate::parse_from_str(&request.episode, "%Y-%m-%d")?;
         ensure!(episode.to_string() == request.episode, "无效交付期次");

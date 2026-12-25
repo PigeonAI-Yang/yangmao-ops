@@ -45,6 +45,7 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS writing_handoffs_day ON writing_handoffs(day,state);
         CREATE INDEX IF NOT EXISTS writing_handoff_events_handoff ON writing_handoff_events(handoff_id,seq);
         CREATE INDEX IF NOT EXISTS writing_handoff_chains_day ON writing_handoff_chains(day,state);
+        CREATE INDEX IF NOT EXISTS writing_steps_task ON writing_handoff_chain_steps(task_id,step);
         UPDATE role_work SET recipient='CEO'
           WHERE id IN (SELECT task_id FROM writing_handoff_chain_steps
                        WHERE action='ceo_register' AND recipient='CEO')
@@ -496,10 +497,12 @@ fn notifications(c: &Connection, handoff_id: &str) -> Result<Vec<Value>> {
 }
 
 fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
+    let handoff_id = chain_id.strip_prefix("writing:").unwrap_or(chain_id);
     let row = c.query_row(
-        "SELECT chain_id,source_task,day,fact,channel,revision,state,created_at,updated_at
+        "SELECT chain_id,source_task,day,fact,channel,revision,state,created_at,updated_at,
+            (SELECT final_revision FROM writing_handoffs WHERE handoff_id=?2)
          FROM writing_handoff_chains WHERE chain_id=?1",
-        [chain_id],
+        [chain_id, handoff_id],
         |r| {
             Ok(json!({
                 "chain_id": r.get::<_, String>(0)?,
@@ -511,6 +514,7 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
                 "state": r.get::<_, String>(6)?,
                 "created_at": r.get::<_, String>(7)?,
                 "updated_at": r.get::<_, String>(8)?,
+                "final_revision": r.get::<_, Option<i64>>(9)?,
             }))
         },
     )?;
@@ -532,7 +536,6 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let handoff_id: String = chain_id.trim_start_matches("writing:").to_owned();
     // 前四步时间取本原单的业务事件；后六步状态与事件时间回读正式 role_work 任务。
     for step in &mut steps {
         let action = step["action"].as_str().unwrap_or_default().to_owned();
@@ -585,19 +588,21 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
 }
 
 pub(crate) fn attach(c: &Connection, tasks: &mut [Value]) -> Result<()> {
+    let mut chains = std::collections::HashMap::<String, Value>::new();
+    let mut find = c.prepare("SELECT chain_id FROM writing_handoff_chain_steps WHERE task_id=?1 LIMIT 1")?;
     for task in tasks.iter_mut() {
         let Some(task_id) = task["id"].as_i64() else {
             continue;
         };
-        let chain_id: Option<String> = c
-            .query_row(
-                "SELECT chain_id FROM writing_handoff_chain_steps WHERE task_id=?1 LIMIT 1",
-                [task_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let chain_id: Option<String> = find.query_row([task_id], |r| r.get(0)).optional()?;
         if let Some(chain_id) = chain_id {
-            task["writing_handoff"] = chain_view(c, &chain_id)?;
+            task["writing_handoff"] = match chains.entry(chain_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let view = chain_view(c, e.key())?;
+                    e.insert(view).clone()
+                }
+            };
         }
     }
     Ok(())
@@ -767,6 +772,15 @@ fn submit_for_review(
     };
     if stored_media != media_ids {
         return Err(anyhow::anyhow!("素材图序与已保存版本不一致，请先保存装版"));
+    }
+    if key.channel == "x_article" {
+        crate::content_gates::validate_x_article_title(title).map_err(|msg| anyhow::anyhow!(msg))?;
+    }
+    crate::content_gates::validate_no_verification_tags(title, body, None)
+        .map_err(|msg| anyhow::anyhow!(msg))?;
+    if key.channel == "x" {
+        crate::manual_x::ensure_min_images("x", stored_layout.post_relation(), &stored_layout)
+            .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     }
     let old: Option<(String, i64, i64)> = c
         .query_row(
@@ -999,11 +1013,18 @@ fn sign_off(
     }
     if key.channel=="x" {
         let layout=crate::layout::Layout::read(c,&key.day,&key.fact,&key.channel,final_revision)?;
+        crate::manual_x::ensure_min_images("x", layout.post_relation(), &layout)
+            .map_err(|e| anyhow::anyhow!("{}", e.1))?;
         let current=layout.media_ids().map(str::to_owned).collect::<Vec<_>>();
         let prior=events(c,handoff_id)?.into_iter().find(|e|e["action"]=="submit_for_review")
             .ok_or_else(||anyhow::anyhow!("缺送校图序"))?;
         anyhow::ensure!(prior["body"]["media_ids"]==json!(current),"配图或顺序已变化，请重新送校");
     }
+    if key.channel == "x_article" {
+        crate::content_gates::validate_x_article_title(title).map_err(|msg| anyhow::anyhow!(msg))?;
+    }
+    crate::content_gates::validate_no_verification_tags(title, body, cover_text)
+        .map_err(|msg| anyhow::anyhow!(msg))?;
     let proof = events(c, handoff_id)?.into_iter().find(|e| e["action"] == "record_proof")
         .ok_or_else(|| anyhow::anyhow!("没有可追溯的校对记录，不能签发"))?;
     let hard_errors = proof["body"]["hard_errors"].as_array().cloned().unwrap_or_default();
@@ -1357,6 +1378,15 @@ pub(crate) fn advance_for_role_work(
     task_id: i64,
     req: &Value,
 ) -> ApiResult<Value> {
+    // A claim and its session, or a receipt and the resulting publish task,
+    // must either both survive an interruption or both roll back.
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let result = advance_in_tx(&tx, day, task_id, req)?;
+    tx.commit().map_err(sql)?;
+    Ok(result)
+}
+
+fn advance_in_tx(c: &Connection, day: &str, task_id: i64, req: &Value) -> ApiResult<Value> {
     let action = req.get("action").and_then(Value::as_str).unwrap_or_default();
     let actor = req.get("actor").and_then(Value::as_str).unwrap_or_default().trim();
     let session = req.get("session").and_then(Value::as_str).unwrap_or_default().trim();
@@ -1428,7 +1458,7 @@ pub(crate) fn advance_for_role_work(
             .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "签收必须指定交付包序号"))?;
         payload["package"] = json!(package_req);
     }
-    let result = crate::work_handoffs::apply_local_in_tx(
+    crate::work_handoffs::apply_local_in_tx(
         c,
         std::path::Path::new("."),
         std::path::Path::new("."),
@@ -1442,7 +1472,8 @@ pub(crate) fn advance_for_role_work(
         ensure_publish_task_for_delivery(c, day, task_id, &handoff_id)
             .map_err(|e| invalid(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     }
-    Ok(json!({"advanced": true, "stage": stage, "role_work": result["tasks"].as_array().and_then(|a| a.iter().find(|t| t["id"] == task_id)).cloned().unwrap_or(Value::Null)}))
+    let task = crate::work_handoffs::one_task(c, day, task_id, crate::publish_work::Observation::live())?;
+    Ok(json!({"advanced": true, "stage": stage, "role_work": task}))
 }
 
 fn canonical_action(action: &str) -> &str {
@@ -1830,6 +1861,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_claim_does_not_reserve_the_task_for_a_dead_session() {
+        let mut c = db();
+        save(&mut c, 1, "试点标题", "试点正文");
+        let first = submit(&mut c, "atomic-claim", 1, "试点标题", "试点正文");
+        let task = task_id(&c, first["handoff"]["handoff_id"].as_str().unwrap(), "submit_for_review");
+        c.execute_batch("CREATE TEMP TRIGGER interrupt_claim BEFORE UPDATE OF state ON role_work
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").unwrap();
+        let claim = |session: &str| json!({"actor":"校对","action":"claim","session":session});
+        assert!(advance_for_role_work(&mut c, "2026-12-15", task, &claim("first")).is_err());
+        c.execute_batch("DROP TRIGGER interrupt_claim;").unwrap();
+        let retry = advance_for_role_work(&mut c, "2026-12-15", task, &claim("second")).unwrap();
+        assert_eq!(retry["role_work"]["state"], "claimed");
+        assert_eq!(retry["role_work"]["id"], task);
+    }
+
+    #[test]
     fn duplicate_delivery_and_replayed_response_do_not_duplicate_evidence() {
         let mut c=db(); save(&mut c,1,"试点标题 r1","试点正文 r1");
         let first=submit(&mut c,"wh-x-01",1,"试点标题 r1","试点正文 r1");
@@ -1957,5 +2004,68 @@ mod tests {
         let signed=sign(&mut c,new_id,2,3,"wording").unwrap();
         // 方案 B:签发即审定+自动交接,签发后直接进入 registered。
         assert_eq!(signed["handoff"]["state"],"registered");
+    }
+
+    #[test]
+    fn submit_for_review_rejects_text_only_short_post_and_allows_relation() {
+        let mut c = db();
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','x','写手','{}')", []).unwrap();
+            tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x',1,'无图短帖','只有纯文本没有配图','2026-12-15T01:00:00Z')", []).unwrap();
+            tx.execute("INSERT OR IGNORE INTO draft_layouts(day,fact,channel,rev,body) VALUES ('2026-12-15','P-TEST-WH-01','x',1,?1)", [r#"{"cover":null,"images":[]}"#]).unwrap();
+            creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","x",1,"PLAN-WH-01",1).unwrap();
+            tx.commit().unwrap();
+        }
+        let err = apply_local(&mut c, &key(), Action::SubmitForReview {
+            actor: "写手".into(), request_key: "wh-no-img".into(), revision: 1,
+            title: "无图短帖".into(), body: "只有纯文本没有配图".into(), source_task: 7001,
+            layout: Some(json!({"cover":null,"images":[]})), media_ids: vec![], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap_err();
+        assert!(err.1.contains("配图"), "expected image floor error, got: {}", err.1);
+
+        // Explicit post_relation (quote) pure-text short post must remain allowed
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x',2,'引用短帖','引用原帖补充说明','2026-12-15T01:05:00Z')", []).unwrap();
+            tx.execute("INSERT OR REPLACE INTO draft_layouts(day,fact,channel,rev,body) VALUES ('2026-12-15','P-TEST-WH-01','x',2,?1)", [r#"{"cover":null,"images":[],"post_relation":{"kind":"quote","target_url":"https://x.com/a/status/1234567890"}}"#]).unwrap();
+            creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","x",2,"PLAN-WH-01",1).unwrap();
+            tx.commit().unwrap();
+        }
+        let ok = apply_local(&mut c, &key(), Action::SubmitForReview {
+            actor: "写手".into(), request_key: "wh-quote-ok".into(), revision: 2,
+            title: "引用短帖".into(), body: "引用原帖补充说明".into(), source_task: 7001,
+            layout: None, media_ids: vec![], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap();
+        assert_eq!(ok["handoff"]["state"], "review");
+    }
+
+    #[test]
+    fn submit_and_sign_off_reject_internal_verification_tags() {
+        let mut c = db();
+        save(&mut c, 1, "实测报告", "该额度目前未实测，数据为官方自报。");
+        let err = apply_local(&mut c, &key(), Action::SubmitForReview {
+            actor: "写手".into(), request_key: "wh-tag-block".into(), revision: 1,
+            title: "实测报告".into(), body: "该额度目前未实测，数据为官方自报。".into(), source_task: 7001,
+            layout: Some(json!({"cover":null,"images":[{"media":"img-1","after":1,"alt":"图"}]})),
+            media_ids: vec!["img-1".into()], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap_err();
+        assert!(err.1.contains("未实测") && err.1.contains("verification-notes.md"), "unexpected err: {}", err.1);
+
+        // Clean revision passes submit, but dirty cover_text at sign_off is blocked
+        save(&mut c, 2, "实测报告", "官方公布了每日免费额度与使用方式。");
+        let submitted = submit(&mut c, "wh-clean-ok", 2, "实测报告", "官方公布了每日免费额度与使用方式。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
+        proof(&mut c, id, 2, vec![]).unwrap();
+        let t = task_id(&c, id, "sign_off");
+        role_act(&mut c, t, "claim", "哈基米", 2);
+        role_act(&mut c, t, "deliver", "哈基米", 2);
+        let sign_err = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.into(), expected_revision: 2, final_revision: 2,
+            title: "实测报告".into(), body: "官方公布了每日免费额度与使用方式。".into(),
+            change_category: "wording".into(), basis: "润色".into(), signed_scope: "X 短帖".into(),
+            audience: None, cover_text: Some("仅社区口径参考".into()),
+        }).unwrap_err();
+        assert!(sign_err.1.contains("仅社区口径"), "unexpected sign_off err: {}", sign_err.1);
     }
 }

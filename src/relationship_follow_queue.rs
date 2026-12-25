@@ -119,10 +119,14 @@ pub(super) fn view(c:&Connection,id:i64)->rusqlite::Result<Option<Value>>{
         (SELECT body FROM relationship_follow_network n WHERE n.task=q.task)
         FROM relationship_follow_queue q WHERE task=?1",[id],|r|{
         let automatic=r.get::<_,Option<String>>(7)?.is_some();
+        let due_at=r.get::<_,String>(2)?;
         let stored_deadline=r.get::<_,String>(3)?;
+        let active_deadline=(!automatic).then_some(stored_deadline.as_str());
         Ok(json!({
-            "actor":r.get::<_,String>(0)?,"uid":r.get::<_,String>(1)?,"due_at":r.get::<_,String>(2)?,
-            "deadline":(!automatic).then_some(&stored_deadline),"state":r.get::<_,String>(4)?,
+            "actor":r.get::<_,String>(0)?,"uid":r.get::<_,String>(1)?,
+            "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(Some(&due_at)),
+            "deadline":active_deadline,"deadline_beijing":crate::content_gates::beijing_rfc3339(active_deadline),
+            "state":r.get::<_,String>(4)?,
             "reason":r.get::<_,Option<String>>(5)?,"finished_at":r.get::<_,Option<String>>(6)?,
             "automatic":automatic,
             "legacy_queue_deadline":(automatic&&stored_deadline!=NO_QUEUE_DEADLINE).then_some(&stored_deadline),
@@ -288,7 +292,7 @@ pub(crate) enum Command {
 pub(crate) async fn serve(State(app):State<Arc<App>>,headers:HeaderMap,Json(input):Json<Command>)->ApiResult<Json<Value>>{
     crate::extension_jobs::require_paired(&app,&headers)?;
     if !app.daily{return Err(invalid(StatusCode::FORBIDDEN,"关注派发仅在原日常工作台办理"));}
-    let result=tokio::task::spawn_blocking(move || {
+    let result=crate::pool::spawn_blocking(move || {
         let action=match &input {
             Command::Next{..}=>"next",Command::NextReadback=>"next_readback",
             Command::NextRecordedReadbackCleanup=>"next_recorded_readback_cleanup",

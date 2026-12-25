@@ -21,6 +21,7 @@ mod creative_plan;
 mod writer_intake_gate;
 mod intake_closeout;
 mod checks;
+mod content_gates;
 mod external_task_results;
 mod x_thread;
 mod firefox_identity;
@@ -53,6 +54,7 @@ mod video_creator;
 mod video_delivery_lookup;
 mod prefill;
 mod process;
+mod process_priority;
 mod public_read;
 mod publish_work;
 mod relationship;
@@ -160,8 +162,7 @@ fn write_lane(method: axum::http::Method, path: &str) -> bool {
 // 2026-12-18 高性能写泳道：HTTP 写请求在 spawn_blocking 内标记写角色，
 // 与时钟线程共同使用 max=1 写池。请求等待发生在连接池，不占 Tokio worker、
 // 不占读池连接，也不需要额外的全局信号量；读请求始终使用独立读池。
-async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let watchdog_db = app.db.clone();
+async fn blocking_write_gate(State(_app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let is_write = write_lane(method.clone(), &path);
@@ -180,31 +181,9 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
             }
         };
     }
-    // SQLITE_BUSY 应用层重试（2026-12-13 根治批续）：闸门只串行化 HTTP 写
-    // 之间，时钟线程写不经过此闸——两组写者在 SQLite 锁层碰撞，碰撞失败
-    // 形状是 SQLITE_BUSY（含 WAL 快照冲突 BUSY_SNAPSHOT，busy_timeout 对该
-    // 变体不重试直接报错）。busy 语义=事务未提交（冲突语句前已写的行随
-    // 事务回滚，不存在部分提交），整请求重放安全。该重试只兜底 busy 失败，
-    // 其他错误原样返回。请求体缓冲一次供重放——非幂等写（paper 型）在
-    // busy 下未落库，重放不产生重复副作用。
-    // 写请求墙钟死亡线（2026-12-13 item 273 方向 A 验收格一）：到点未完结
-    // 即宣判失败——闸门释放、客户端拿明确 500，spawn_blocking 上的执行
-    // 现场遗弃。这是根治「单写事务卡死拖死全部写」的承重墙：SQLite 层
-    // interrupt 无法打断 busy-timeout 旋转（3.45 pager/wal 锁重试循环无
-    // interrupt 检查，实测实证），操作系统层 IO 卡死同样不可中断——唯一
-    // 能确定性交付的语义是请求级死亡线。死亡线后该请求不再参与 busy
-    // 重放（循环已随 timeout 销毁），杜绝僵尸重写放大。
-    // 已知尾巴（审计随验收回执落）：死亡线杀的是响应不是事务——若孤儿
-    // 现场恢复后自己完成提交，客户端看到的是假失败。SQLITE_INTERRUPT/
-    // BUSY 的失败都在提交前（自动回滚保证），但 syscall 级卡死无此保证。
-    // 客户端重试依赖端点幂等形状（finish/intent 均天然幂等）兜底。
-    let deadline = Duration::from_millis(
-        std::env::var("YMA_TX_DEADLINE_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|ms| *ms >= 500)
-            .unwrap_or(20_000),
-    );
+    // Queueing, handler execution and existing busy retries share one budget.
+    // Only the watchdog can interrupt a writer, and only its current borrower.
+    let deadline = tx_watchdog::deadline();
     let drive_start = std::time::Instant::now();
     let drive_method = method.clone();
     let drive_path = path.clone();
@@ -225,11 +204,10 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
             let h = handle.clone();
             let operation = format!("{} {}", drive_method, drive_path);
             let result = tokio::task::spawn_blocking(move || {
-                // HTTP 写请求必须和时钟写共享写池。过去这里只拿全局闸门，
-                // 但 connection() 仍走读池，导致时钟写池与多条读池连接在
-                // SQLite 层竞争，生产出现 locked 风暴和读池 checkout 超时。
-                let _http_write_role = crate::pool::enter_http_write_role(operation);
-                h.block_on(next_clone.run(req))
+                pool::with_deadline(Some(drive_start + deadline), || {
+                    let _http_write_role = pool::enter_http_write_role(operation);
+                    h.block_on(next_clone.run(req))
+                })
             }).await;
             // busy 判定需要读响应体：500 + 错误体含 rusqlite busy 哨兵
             // （哨兵在 From<anyhow::Error> for ApiError 转换处写入）。
@@ -260,15 +238,12 @@ async fn blocking_write_gate(State(app): State<Arc<App>>, request: Request, next
     let driven = match tokio::time::timeout(deadline, write_drive).await {
         Ok(d) => d,
         Err(_) => {
-            // 死亡线触发：尽最大可能杀凶手（覆盖执行中语句可中断的
-            // 形态；busy 旋转与 syscall 卡死杀不动，但闸门已解放）。
-            crate::tx_watchdog::interrupt_all_pub(&watchdog_db);
             crate::tx_meter::record_slow(
-                format!("http_write.deadline_kill {} {}", method, path),
+                format!("http_write.timeout {} {}", method, path),
                 drive_start.elapsed().as_millis(),
             );
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-                "error": format!("本地记录写入超时，已放弃执行（{}ms 死亡线）", deadline.as_millis()),
+                "error": "本地写入超时，结果待核。请先查原单，勿重复提交。",
             }))).into_response();
         }
     };
@@ -309,8 +284,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     if let Some(dir) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    // v2 池化（A 格）：写角色线程（时钟）走写池 max1，其余走读池 max4，
-    // 连接永生——"最后连接关闭删 WAL"的 checkpoint starvation 循环物理消失。
+    // All callers share the same per-database pools.
     let c = pool::connect(db)?;
     CONN_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     c.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -859,6 +833,10 @@ async fn save_draft(
             !t.trim().is_empty() && t.chars().count() <= 300 && b.len() <= 128 * 1024 && *v >= 0
         })
         .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "请填写标题、正文和当前版本"))?;
+    if channel == "x_article" {
+        content_gates::validate_x_article_title(title)
+            .map_err(|msg| invalid(StatusCode::BAD_REQUEST, &msg))?;
+    }
     let mut c = connection(&app.db)?;
     let write = || -> ApiResult<()> {
         let tx = c
@@ -893,12 +871,18 @@ async fn save_draft(
             &tx,
             &date,
             &fact,
+            &channel,
             short_layout.as_ref().or_else(||req.get("layout")),
             previous_layout.clone(),
             body,
         )?;
         if channel=="x"{next_layout.short_ids()?;}
         if has_row && rev>0 && old_title == title && old_body == body && previous_layout == next_layout {
+            // Even an unchanged draft must validate the selected plan version.
+            // This also binds an older, previously unlinked draft without
+            // inventing a new content revision or invalidating its approval.
+            creative_plan::bind_draft(&tx, &date, &fact, &channel, rev, &plan_item_id, plan_item_version)?;
+            tx.commit().map_err(anyhow::Error::from)?;
             return Ok(());
         }
         if rev != expected {
@@ -1359,6 +1343,7 @@ async fn main() -> Result<()> {
             morning_x::execute(&db,&args,date)?
         },
         Some("serve") => {
+            process_priority::restore_normal();
             let installed = args
                 .iter()
                 .any(|arg| arg == "--installed")
@@ -1630,7 +1615,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/drafts/:fact/:channel/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
                 .route("/api/days/:date/drafts/:fact/x_article/markdown",axum::routing::post(article_markdown::import)
                     .layer(axum::extract::DefaultBodyLimit::max(article_markdown::MAX_REQUEST)))
-                .route("/api/days/:date/draft-slots",axum::routing::put(mint_draft_slot))
+                .route("/api/days/:date/draft-slots",get(creative_plan::draft_choices).put(mint_draft_slot))
                 .route("/api/days/:date/drafts/:fact/:channel/workflow",get(review::read).post(review::apply))
                 .route("/api/days/:date/drafts/:fact/:channel/prefill/:rev",get(prefill::read))
                 .route("/api/days/:date/drafts/:fact/:channel/x-handoff/:rev",get(manual_x::read).post(manual_x::apply))
@@ -1679,8 +1664,7 @@ async fn main() -> Result<()> {
         .spawn(move || pool::checkpoint_custodian(custodian_db, custodian_stop)) {
         eprintln!("checkpoint custodian 启动失败（不阻断服务，WAL 纪律退化）：{err:#}");
     }
-    // 写事务死亡线看门狗（item 273 方向 A）：单写事务卡死不再拖死全站——
-    // 20 秒死亡线，SQLite interrupt 强杀，凶手事务自动回滚、闸门立即释放。
+    // Interrupt only the overdue writer. Concurrent readers keep their results.
     tx_watchdog::spawn(app.db.clone(), stop.clone());
 }
             let clock=morning_schedule::spawn(app,clock_db,morning,if fixed_observation {None} else {legacy_test},closing,lock,stop.clone(),clock_lifetime)?;

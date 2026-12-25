@@ -308,6 +308,24 @@ function postIds(result) {
       `batches=${b.batches.length} scrolls=${h.stats.scrolls} reads=${h.stats.reads}`);
   });
 
+  // 同屏先出现转帖上下文，再出现同 ID 的原帖副本。两个顺序都不得截断本轮。
+  await section("A6-duplicate", async () => {
+    for (const reversed of [false, true]) {
+      fakeNow = BASE_NOW;
+      const W1 = orig("2135558760420778410", IN1);
+      const id = "2133863334109950221";
+      const mixed = [ctx(id, oldAt(110)), orig(id, oldAt(110))];
+      if (reversed) mixed.reverse();
+      const W2 = orig("2135558668678803656", IN2);
+      const O1 = orig("1300000000000000353", oldAt(1));
+      const h = makeAdapter([snap([W1, ...mixed]), snap([W1, ...mixed, W2, O1])]);
+      const res = await ListsRun(makeGrant(), h.adapter);
+      check("mixed.reads-next-post", h.stats.reads === 2 && res.posts.some(p => p.status_id === W2.record.status_id), h.stats.reads);
+      check("mixed.proof", tailIds(res).join() === O1.record.status_id &&
+        res.daily_boundary.older_tail[0].status_id === O1.record.status_id, JSON.stringify(tailIds(res)));
+    }
+  });
+
   // A7: 坏窗口（win.end 不可解析或 <= win.start）fail-closed。
   await section("A7", async () => {
     fakeNow = BASE_NOW;
@@ -501,6 +519,40 @@ function postIds(result) {
       && b.anomaly_rows[0].skipped_reason === "hydration_exhausted", JSON.stringify(b.anomaly_rows));
     check("D2.reads", h.stats.reads === 2 && h.stats.scrolls === 2, `reads=${h.stats.reads} scrolls=${h.stats.scrolls}`);
     check("D2.count", res.count === 3, res.count);
+  });
+
+  // D4: an unhydrated row on every screen must not keep the reader scrolling
+  //     forever: 7 old originals are still vetoed, the 8th ends the veto.
+  await section("D4", async () => {
+    fakeNow = BASE_NOW;
+    const W1 = orig("1200000000000000641", IN1);
+    const olds = Array.from({ length: 10 }, (_, i) => orig("13000000000000005" + (40 + i), oldAt(i)));
+    const EXH = exhausted("an advert that never hydrates");
+    const h = makeAdapter([
+      snap([W1, EXH, olds[0], olds[1]]),
+      snap([olds[0], olds[1], EXH, olds[2], olds[3], olds[4], olds[5], olds[6]]),
+      snap([olds[5], olds[6], EXH, olds[7]]),
+      snap([olds[6], olds[7], EXH, olds[8]]),
+    ]);
+    const res = await ListsRun(makeGrant(), h.adapter);
+    const b = res.boundary;
+    check("D4.stops-at-eighth", b.stop_reason === "boundary_reached" && b.batches.length === 3, `${b.stop_reason} batches=${b.batches.length}`);
+    check("D4.tail-is-old-original", tailIds(res).join() === olds[7].record.status_id, JSON.stringify(tailIds(res)));
+  });
+
+  // D5: an in-window original resets the run, so the veto holds again.
+  await section("D5", async () => {
+    fakeNow = BASE_NOW;
+    const W1 = orig("1200000000000000651", IN1);
+    const W2 = orig("1200000000000000652", IN1);
+    const olds = Array.from({ length: 8 }, (_, i) => orig("13000000000000005" + (60 + i), oldAt(i)));
+    const EXH = exhausted("an advert that never hydrates");
+    const h = makeAdapter([
+      snap([W1, EXH, ...olds.slice(0, 7)]),
+      snap([olds[5], olds[6], EXH, W2, olds[7]]),
+    ], { throwOnScroll: 2 });
+    const res = await ListsRun(makeGrant(), h.adapter);
+    check("D5.run-reset", res.boundary.stop_reason === "scroll_failed", res.boundary.stop_reason);
   });
 
   // D3: record 存在但 posted_at_raw 缺失/不可解析 → 仍 fail-closed 为

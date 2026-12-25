@@ -2,6 +2,8 @@
 // 控件探测相位失焦重激活上限——与 background-sw-r78.js 的 FOCUS_REACTIVATE_MAX 同值，
 // 依据=实测水合渲染在激活后 1-3 次内完成，超过 3 次仍零渲染判定为真死。
 const RELATIONSHIP_FOCUS_REACTIVATE_MAX = 3;
+// 让本机 20 秒写请求先返回确定结果。页面凭证和单次操作许可仍各自到期。
+const RELATIONSHIP_REPLY_MS = 23000;
 
 const followJobs = new Set();
 let followDispatchBusy=false;
@@ -517,7 +519,7 @@ async function relationFollowCall(message, action, extras = {}) {
   const token = await pairingToken();
   if (!token) throw Error("请先在原工作台配对当前 Chrome");
   const path = "/api/days/" + message.day + "/role-work/" + message.id + "/browser/relationship";
-  const response = await fetch(ORIGIN + path, {method:"POST", cache:"no-store",signal:AbortSignal.timeout(8000),
+  const response = await fetch(ORIGIN + path, {method:"POST", cache:"no-store",signal:AbortSignal.timeout(RELATIONSHIP_REPLY_MS),
     headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},
     body:JSON.stringify({actor:message.actor,action,...extras})});
   const result = await response.json();
@@ -541,7 +543,7 @@ function browserEvidence(read,tabId,documentId){
 function relationFollowRead(expected,dispatch,night,captureAccountControls=false,identitySrc,identityProof) {
   const actual = e => e.isConnected && e.getClientRects().length &&
     !e.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(e).visibility==="visible";
-  const behind = night?.stage==="confirmation" || night?.stage==="submit";
+  const behind = ["confirmation","menu","submit"].includes(night?.stage);
   const visible = e => actual(e) || (behind && e.isConnected && e.getClientRects().length &&
     !e.closest('[hidden]') && getComputedStyle(e).visibility==="visible");
   const all = (root,selector) => [...root.querySelectorAll(selector)].filter(visible);
@@ -645,41 +647,44 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       return withControls({status:"profile_unconfirmed"});
     return accountFailure("account_unconfirmed");
   }
-  let confirmation=null;
+  let confirmation=null,menuItem=null;
   const unfollowLabel=/unfollow|取消关注|取消關注|取消跟隨|不再关注/i;
-  const CONFIRM_RE=/unfollow|取消关注|取消關注|取消跟隨|不再关注|confirm|确认|确定|^yes[.!?？]*$/i;
-  const CANCEL_RE=/^(?:cancel|close|取消|關閉|关闭|later|以后|稍后|not now|no thanks|知道了|got it|skip|下次|永不)[\s?？!.。]*$/i;
-  const namedTarget=t=>{const m=/@([A-Za-z0-9_]{1,15})\b/.exec(t);return !m||m[1].toLowerCase()===expected.target;};
+  const UNFOLLOW_RE=/^(?:unfollow|取消关注|取消關注|取消跟隨|不再关注)(?:\s*@[A-Za-z0-9_]{1,15})?[.!?？。]*$/i;
+  const CONFIRM_RE=/^(?:confirm|确认|确定|確認|確定|yes)[.!?？。]*$/i;
+  const consistent=t=>[...t.matchAll(/@([A-Za-z0-9_]+)/g)].every(m=>m[1].toLowerCase()===expected.target);
+  const enabled=e=>actual(e)&&!e.disabled&&!e.closest("[disabled],[aria-disabled='true']");
+  const labels=e=>ownText(e).map(t=>t.trim()).filter(Boolean);
   if(behind){
     const dialogsAll=all(document,dialogSel);
     const sheets=dialogsAll.filter(d=>
+      actual(d)&&consistent(text(d))&&
       (handleRe.test(text(d))||all(d,actionSel).some(e=>handleRe.test(e.getAttribute("aria-label")||"")))&&
       unfollowLabel.test(text(d)));
     probe.sheet_text_head=sheets[0]?text(sheets[0]).slice(0,120):null;
     probe.dialog_count=dialogsAll.length;
     if(sheets.length===1){
       const sheet=sheets[0];
-      const btns=all(sheet,actionSel+',input[type="button"],input[type="submit"]')
-        .filter(e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true"&&!e.closest("[disabled],[aria-disabled='true']"));
-      const confirms=btns.filter(e=>ownText(e).some(n=>{
-        const t=n.trim();return t&&!CANCEL_RE.test(t)&&CONFIRM_RE.test(t)&&namedTarget(t);}));
+      const btns=all(sheet,actionSel+',input[type="button"],input[type="submit"]').filter(enabled);
+      const confirms=btns.filter(e=>{
+        const names=labels(e);
+        return names.length&&names.every(t=>consistent(t)&&(UNFOLLOW_RE.test(t)||CONFIRM_RE.test(t)));
+      });
       probe.confirm_candidates=confirms.map(e=>(text(e)||e.getAttribute("aria-label")||e.value||"").trim().slice(0,60));
       const otherDialogs=dialogsAll.filter(e=>e!==sheet&&!sheet.contains(e)&&!e.contains(sheet));
       if(confirms.length===1&&!otherDialogs.length)confirmation=confirms[0];
     }
-    // 菜单兜底（新形态预案）：确认弹层未出现但 Following 下拉菜单已开时，
-    // 唯一「Unfollow @target」菜单项是开弹层的既定下一步——仅
-    // stage==="confirmation" 轮询相位补点这一次导航性点击（submit 相位是
-    // 授权后单发，绝不在此新增点击）。点击与否都如实记 probe。
-    if(!confirmation&&night?.stage==="confirmation"){
+    // 观察轮询不点击。必须先完成下方资料页身份、保护和凭证复核。
+    if(!dialogsAll.length&&night.stage!=="submit"){
       const menus=all(document,menuSel);
       const items=menus.flatMap(m=>all(m,'[role="menuitem"],[role="menuitemradio"],[role="option"],button,[role="button"],a[href]')
-        .filter(e=>!e.disabled&&e.getAttribute("aria-disabled")!=="true"))
-        .filter(e=>ownText(e).some(n=>{const t=n.trim();return unfollowLabel.test(t)&&namedTarget(t);}));
+        .filter(enabled)).filter(e=>{
+          const names=labels(e);
+          return names.some(t=>handleRe.test(t))&&names.every(t=>consistent(t)&&UNFOLLOW_RE.test(t));
+        });
       probe.menu_items=items.length;
-      if(items.length===1){items[0].click();probe.menu_clicked=true;}
+      if(items.length===1)menuItem=items[0];
     }
-    if(!confirmation)return withControls({status:"confirmation_unconfirmed"});
+    if(!confirmation&&!menuItem)return withControls({status:"confirmation_unconfirmed"});
   }else if(all(document,dialogSel).length)return withControls({status:"profile_unconfirmed"});
   // 资料页头区块：@target 文本最小元素向上找首个同时含
   // /target/following 与 /target/followers|verified_followers 链接的祖先。
@@ -831,7 +836,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   const selectedHeaderBox=actionBoxes.length?
     actionBoxes.slice().sort((a,b)=>a.querySelectorAll('*').length-b.querySelectorAll('*').length)[0]:
     (headerBoxes.length===1?headerBoxes[0]:null);
-  if(!selectedHeaderBox){
+  if(!selectedHeaderBox || action.el.closest(feedSel) || (action.bare&&!actionBoxes.length)){
     probe.action_probe=[...probeBox.querySelectorAll(actionSel)].slice(0,12).map(el=>({
       tag:(el.tagName||"").toLowerCase(),
       role:el.getAttribute("role")||"",
@@ -864,6 +869,12 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
     if(!night.stage)return measured;
     if(badge||action.state!=="following"||!Number.isFinite(Date.parse(night.expires))||Date.now()>=Date.parse(night.expires))
       return withControls({status:"relation_changed_before_action"});
+    if(menuItem){
+      if(night.stage!=="menu")return withControls({status:"menu_available"});
+      menuItem.click();
+      probe.menu_clicked=true;
+      return withControls({status:"menu_opened"});
+    }
     if(night.stage==="open"||night.stage==="plan"){
       if(night.stage==="plan")return measured;
       action.el.click();
@@ -878,7 +889,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
   if(dispatch){
     if(action.state!=="not_following"||Date.now()>=Date.parse(dispatch.evidence_valid_until))
       return {status:"reconciliation_only"};
-    if(Date.now()<Date.parse(dispatch.issued_at)-2000||!Number.isFinite(Date.parse(dispatch.evidence_valid_until)))
+    if(!Number.isFinite(Date.parse(dispatch.issued_at))||Date.now()<Date.parse(dispatch.issued_at)-2000||!Number.isFinite(Date.parse(dispatch.evidence_valid_until)))
       return {status:"reconciliation_only"};
     action.el.click();
     return {status:"follow_clicked_once",clicked_at:new Date().toISOString()};
@@ -928,7 +939,9 @@ async function relationIdentityProof(tabId,documentId,account,url){
 async function relationFollowReadAuto(tabId,target,readArgs,url){
   const account=readArgs?.[0]?.account;
   const docId=target?.documentIds?.[0]||null;
-  const cached=docId?relationProofCached(docId):null;
+  // 同一文档可能已切换账号。点击前重新取证，不能复用上一次只读结果。
+  const acting=Boolean(readArgs[1])||["open","menu","submit"].includes(readArgs[2]?.stage);
+  const cached=docId&&!acting?relationProofCached(docId):null;
   const run=(proof,tgt)=>chrome.scripting.executeScript({target:tgt,injectImmediately:true,
     func:relationFollowRead,
     args:[readArgs[0],readArgs[1],readArgs[2],readArgs[3],
@@ -944,7 +957,7 @@ async function relationFollowReadAuto(tabId,target,readArgs,url){
   // 未带 proof 时先查 entry.documentId 的缓存（frameIds 首读拿不到 docId
   // 钉住时仍可能命中），再惰性补取 func 直引（钉同一 documentId 防陈旧）。
   if(identityPending&&account&&!cached){
-    const proof=relationProofCached(entry.documentId)||
+    const proof=(!acting&&relationProofCached(entry.documentId))||
       await relationIdentityProof(tabId,entry.documentId,account,url);
     if(proof){
       const docTarget={tabId,documentIds:[entry.documentId]};
@@ -1192,7 +1205,7 @@ async function pollScheduledFollow(){
     if(await relationshipEditorBusy(windowId))return;
     call=async data=>{
       const r=await fetch(ORIGIN+"/api/relationship-follow-dispatch",{method:"POST",cache:"no-store",
-        signal:AbortSignal.any([AbortSignal.timeout(5000),watchdog.signal]),
+        signal:AbortSignal.any([AbortSignal.timeout(RELATIONSHIP_REPLY_MS),watchdog.signal]),
         headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},body:JSON.stringify(data)});
       const result=await r.json();
       if(!r.ok){const error=Error(result.error||"关注排期未受理");error.workbenchStatus=r.status;throw error;}
@@ -1319,7 +1332,7 @@ async function pollPendingFollowReadback(){
     if(!token)return;
     call=async body=>{
       const r=await fetch(ORIGIN+"/api/relationship-follow-dispatch",{method:"POST",cache:"no-store",
-        signal:AbortSignal.any([AbortSignal.timeout(5000),watchdog.signal]),
+        signal:AbortSignal.any([AbortSignal.timeout(RELATIONSHIP_REPLY_MS),watchdog.signal]),
         headers:{"Content-Type":"application/json","X-YM-Extension-Pairing":token},body:JSON.stringify(body)});
       const reply=await r.json();
       if(!r.ok)throw Error(reply?.error||"关注只读对账未受理");

@@ -38,9 +38,11 @@ export const LIVE_COVER_MARKER = "b014_live_cover_read";
 
 export function liveCoverExpression() {
   return `/*${LIVE_COVER_MARKER}*/(() => {
-    const readView = document.querySelector('[data-testid=twitterArticleReadView]');
+    const readView = document.querySelector('[data-testid=twitterArticleReadView]')
+      || document.querySelector('article')
+      || document.querySelector('main,[role="main"]');
     if (!readView) return { found: false, readView: false, url: location.href };
-    const title = readView.querySelector('[data-testid=twitter-article-title]');
+    const title = readView.querySelector('[data-testid=twitter-article-title],h1,h2,h3,[role="heading"]');
     const mediaImgs = [...readView.querySelectorAll('img')]
       .filter(i => ((i.currentSrc || i.src) || '').includes('pbs.twimg.com/media/'));
     const beforeTitle = (img) => {
@@ -70,6 +72,7 @@ export async function readLiveCover(evaluateFn, tabId, timeoutMs = 25000, interv
     try {
       last = await evaluateFn(tabId, expr);
     } catch (e) {
+      if (e.message === "access_stopped") throw e;
       last = { found: false, error: String(e).slice(0, 120) };
     }
     if (last && last.readView && last.coverBeforeTitle) return { ...last, confirmed: true };
@@ -104,14 +107,17 @@ export async function probeServerReadback({
   try {
     for (let a = 1; a <= attempts; a++) {
       // 激活探针标签：前台激活与焦点模拟是水合前提，对探针零风险
-      if (reactivateFn) { try { await reactivateFn(probeTabId); } catch { /* 尽力而为 */ } }
+      if (reactivateFn) { try { await reactivateFn(probeTabId); } catch (e) { if (e.message === "access_stopped") throw e; } }
       const end = Date.now() + hydrateTimeoutMs;
       let st = null;
       while (Date.now() < end) {
         try {
           const s = await execFn(probeTabId, "state");
           if (s && s.composer && s.draftOk) { st = s; break; }
-        } catch { /* 导航/水合进行中 execution context 销毁重建，正常 */ }
+        } catch (e) {
+          if (e.message === "access_stopped") throw e;
+          // The execution context may have been replaced during navigation.
+        }
         await new Promise(r => setTimeout(r, 1000));
       }
       let missingCount = null, mismatchedCount = null, titleOk = null;
@@ -119,7 +125,7 @@ export async function probeServerReadback({
         lastSt = st;
         // 文本逐字核对（算法与 publish-article.mjs 客户端核对逐字一致）
         let texts = null;
-        try { texts = await execFn(probeTabId, "texts"); } catch { texts = null; }
+        try { texts = await execFn(probeTabId, "texts"); } catch (e) { if (e.message === "access_stopped") throw e; }
         if (texts) lastTexts = texts;
         if (texts && expect && expect.texts && expect.texts.length) {
           const { missing, mismatched } = compareBlocks(expect.texts, texts);
@@ -155,7 +161,7 @@ export async function probeServerReadback({
       if (a < attempts) {
         // reload 的是探针标签：它没有任何未保存编辑，重载零代价，
         // 只是重新从服务端水合一遍拿更新的持久化快照
-        try { await evaluateFn(probeTabId, "location.reload()"); } catch { /* 导航竞态忽略 */ }
+        try { await evaluateFn(probeTabId, "location.reload()"); } catch (e) { if (e.message === "access_stopped") throw e; }
         await new Promise(r => setTimeout(r, retryGapMs));
       }
     }

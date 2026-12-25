@@ -1,7 +1,7 @@
 {
-  "base_css_sha256": "948f6a7e22bfc010b99e8ace564ccc42d3a7c93e11d15bc89f4808892a2d9e32",
-  "css_sha256": "948f6a7e22bfc010b99e8ace564ccc42d3a7c93e11d15bc89f4808892a2d9e32",
+  "base_css_sha256": "7d203c08668d7e0c95aa3fa15384087cfc62ab1c1d7385d85f4319ba04e61062",
+  "css_sha256": "7d203c08668d7e0c95aa3fa15384087cfc62ab1c1d7385d85f4319ba04e61062",
   "css_edits": [],
   "css_append": [],
-  "note": "2026-12-15 rebased for item309 B 阶段发布单统一推导批（v0.1.23）：候选 CSS 已把本批新增的 31 条发布单推导与跨日汇总样式吸收进去，与在产 fe06e64a33618bc3 版逐规则比对为「新增 31 条、丢失 0 条」，既有规则一字未改，因此 release delta 仍为空。base == final == 候选 sha。前一个规则已备份为 .bak-20261215-item309。"
+  "note": "2026-12-25 workbench recovery: candidate CSS includes the reviewed .draft-plan layout rules from this release; no release-only delta is required. base == final == candidate sha. Previous rule record was v0.1.23."
 }

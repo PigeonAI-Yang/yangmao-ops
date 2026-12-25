@@ -85,20 +85,12 @@ fn media_shape(p:&Value)->MediaShape{
     if p["media"]["id"].is_string(){MediaShape::SingleV1}else{MediaShape::PureText}
 }
 
-// 取包并冻结:1 张及以下走 v1(剥除内联字节、补 href,与原 compact 一致),
-// 2–4 张走 v2(v2 自带 href 无内联字节,无需加工)。指纹与正文两处同源。
-fn frozen_short_package(tx:&Connection,day:&str,task:i64,actor:&str)->ApiResult<Value>{
-    let v1=article_delivery::short_package(tx,day,task,actor);
-    if let Ok(p)=&v1{
-        return Ok(compact(p.clone(),day));
+fn frozen_short_package(reader:&Connection,day:&str,task:i64,actor:&str)->ApiResult<Value>{
+    let pack=article_delivery::scheduled_short_package(reader,day,task,actor)?;
+    if pack.get("post_relation").is_some(){
+        return Err(no("引用帖或文章回复须从原稿按关系目标办理，未放行成普通短帖"));
     }
-    // v1 对 2–4 张明确拒绝;只有这条拒绝才落到 v2,其他错误原样上抛。
-    let v2=article_delivery::short_package_v2(tx,day,task,actor)?;
-    if v2["images"].as_array().map(|a|a.len()<=1)==Some(true){
-        // 单图/纯文必须保持 v1 形状:v1 拒绝的其他原因不能被 v2 吞掉。
-        return v1.map(|p|compact(p,day));
-    }
-    Ok(v2)
+    Ok(pack)
 }
 
 // 指纹复核的读取侧:与冻结形状无关,多图稿不能被 v1 的硬拒误中和。
@@ -435,10 +427,19 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
             // 包内 body/media 是只读稿件内容的原始材料,一并发给页面;
             // media.data 在入队时已被剥除,没有 base64 负荷。
             let package=serde_json::from_str::<Value>(&r.get::<_,String>(17)?).unwrap_or_default();
+            let due_at=r.get::<_,Option<String>>(5)?;
+            let granted_at=r.get::<_,String>(7)?;
+            let deadline=r.get::<_,String>(8)?;
+            let claimed_at=r.get::<_,Option<String>>(9)?;
+            let intent_at=r.get::<_,Option<String>>(10)?;
             Ok(json!({"id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"task":r.get::<_,i64>(2)?,
-            "purpose":r.get::<_,String>(3)?,"engine":r.get::<_,String>(4)?,"due_at":r.get::<_,Option<String>>(5)?,
-            "state":r.get::<_,String>(6)?,"granted_at":r.get::<_,String>(7)?,
-            "deadline":r.get::<_,String>(8)?,"claimed_at":r.get::<_,Option<String>>(9)?,"intent_at":r.get::<_,Option<String>>(10)?,
+            "purpose":r.get::<_,String>(3)?,"engine":r.get::<_,String>(4)?,
+            "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(due_at.as_deref()),
+            "state":r.get::<_,String>(6)?,
+            "granted_at":granted_at,"granted_at_beijing":crate::content_gates::beijing_rfc3339(Some(&granted_at)),
+            "deadline":deadline,"deadline_beijing":crate::content_gates::beijing_rfc3339(Some(&deadline)),
+            "claimed_at":claimed_at,"claimed_at_beijing":crate::content_gates::beijing_rfc3339(claimed_at.as_deref()),
+            "intent_at":intent_at,"intent_at_beijing":crate::content_gates::beijing_rfc3339(intent_at.as_deref()),
             "receipt":r.get::<_,Option<String>>(11)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
             "actor":r.get::<_,String>(12)?,
             "diagnostic":r.get::<_,Option<String>>(13)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
@@ -468,7 +469,7 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
     let next_after=(terminal.len() as i64>TERMINAL_PAGE).then(||
         terminal[TERMINAL_PAGE as usize-1]["id"].as_i64().unwrap_or(0)).filter(|id|*id>0);
     terminal.truncate(TERMINAL_PAGE as usize);
-    Ok(json!({"jobs":active,"terminal":terminal,"terminal_next_after":next_after,
+    Ok(json!({"timezone":"Asia/Shanghai","jobs":active,"terminal":terminal,"terminal_next_after":next_after,
         "extension_protocol":ACCOUNT_PROTOCOL,"grantable":grantable(c)?,
         "channel_enabled":crate::task_admin::dispatch_enabled(c,"x").unwrap_or(false)}))
 }
@@ -600,11 +601,6 @@ pub(crate) async fn page_script(State(app):State<Arc<App>>,h:HeaderMap)->ApiResu
     same_host(&app,&h)?;
     Ok(([(header::CACHE_CONTROL,"no-store"),(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],
         include_str!("../browser-extension/workbench.js")))
-}
-fn compact(mut p:Value,day:&str)->Value{
-    if let Some(m)=p["media"].as_object_mut(){m.remove("data");}
-    if let Some(id)=p["media"]["id"].as_str(){p["media"]["href"]=json!(format!("/api/days/{day}/media/{}/{id}",p["fact"].as_str().unwrap_or("")));}
-    p
 }
 fn browser_params(mode:&str)->Value{
     json!({"origin":"https://x.com","start_url":"https://x.com/home","compose_path":"/compose/post",
@@ -848,6 +844,16 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         return handle_telemetry(&app,&v);
     }
     if !crate::daily_database(&app.db){return Err(invalid(StatusCode::FORBIDDEN,"正式短帖只能从原日常工作台办理"));}
+    let grant=if action_field=="grant" {
+        let purpose=field(&v,"purpose")?;
+        if purpose!="publish"&&purpose!="prepare_only"{return Err(no("业务稿用途须为发布或预填"))}
+        let (day,task)=(field(&v,"day")?,v["task"].as_i64().ok_or_else(||no("缺任务"))?);
+        crate::valid_day(day)?;
+        let reader=crate::connection_read(&app.db)?;
+        let actor=current_assignee(&reader,day,task)?.ok_or_else(||no("原发布单尚无已领取的办理人"))?;
+        let package=frozen_short_package(&reader,day,task,&actor)?;
+        Some((purpose,day,task,actor,package))
+    }else{None};
     // 运行时遥测与业务动作必须共用同一条写连接。写池容量为 1；此前
     // 先借 rc 写 runtime_seen，再借 c 开事务，会让同一请求等待自己的
     // 连接归还，30 秒后才回退直连，继而拖死所有写请求和任务时钟。
@@ -924,14 +930,15 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         }else{
             json!({"job":null,"channel_enabled":false})
         }
-    }else if action=="grant"{
-        let purpose=field(&v,"purpose")?;
-        if purpose!="publish"&&purpose!="prepare_only"{return Err(no("业务稿用途须为发布或预填"))}
-        let (day,task)=(field(&v,"day")?,v["task"].as_i64().ok_or_else(||no("缺任务"))?);
-        crate::valid_day(day)?;
-        let actor=current_assignee(&tx,day,task)?.ok_or_else(||no("原发布单尚无已领取的办理人"))?;
+    }else if let Some((purpose,day,task,actor,p))=grant{
+        if current_assignee(&tx,day,task)?.as_ref()!=Some(&actor){return Err(no("原发布单办理人已变化"))}
         if browser_work::held_for(&tx,ACCOUNT,"x-short")?.is_some(){return Err(no("短帖有访问停点"))}
-        let p=frozen_short_package(&tx,day,task,&actor)?;
+        article_delivery::check_short_assignment(&tx,day,task,&actor,&p)?;
+        let key=(day.to_owned(),field(&p,"fact")?.to_owned(),"x".to_owned());
+        let revision=p["revision"].as_i64().ok_or_else(||no("缺短帖稿版"))?;
+        if p["fingerprint"]!=crate::review::approved_fingerprint(&tx,&key,revision)?{
+            return Err(no("稿图包与已审定版本不一致，未放行"));
+        }
         // 进队时刻与执行窗分离：可提前多天登记,到点才领单执行。发布单的到点
         // 时刻只能来自本版放行授权的目标时间,不取办理人输入,也绝不默认 now——
         // 否则一张目标时间已过的放行(如旧 19:00 单)会被登记后立即投递。
@@ -2320,5 +2327,75 @@ mod tests {
         assert!(!scan_preconfirmed_evidence("confirmed",true,Some(&no_time)));
         assert!(!scan_preconfirmed_evidence("confirmed",true,None),"无存执不豁免");
         assert!(!scan_preconfirmed_evidence("confirmed",true,Some("not json")),"坏存执不豁免");
+    }
+}
+
+#[cfg(test)]
+mod short_delivery_tests {
+    use super::*;
+    use crate::layout::{self, Layout};
+    use crate::article_delivery::signed_assignment;
+    use sha2::Sha256;
+
+    fn signed() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        layout::schema(&db).unwrap();
+        db.execute_batch("
+            CREATE TABLE draft_versions(day,fact,channel,rev,title,body,PRIMARY KEY(day,fact,channel,rev));
+            INSERT INTO draft_versions VALUES('day','D-1','x',2,'title','body');
+            CREATE TABLE draft_reviews(day,fact,channel,rev,decision);
+            INSERT INTO draft_reviews VALUES('day','D-1','x',2,'approved');
+            CREATE TABLE role_work(id,day,fact,kind,assignee,request_key,artifact);
+            INSERT INTO role_work VALUES(1,'day','D-1','short','writer','writing:WH-1:delivery',''),
+                (2,'day','D-1','publish','editor','writing:WH-1:publish','WH-1');
+            CREATE TABLE role_work_packages(task_id,seq,day,fact,channel,rev,received_by,received_at);
+            INSERT INTO role_work_packages VALUES(1,1,'day','D-1','x',2,'editor','now');
+        ").unwrap();
+        db
+    }
+
+    #[test]
+    fn missing_images_keep_assignment() {
+        let db = signed();
+        let error = frozen_short_package(&db, "day", 2, "editor").unwrap_err();
+        assert!(error.1.contains("实配 0"));
+        assert_eq!(signed_assignment(&db,"day",2,"editor","x","short").unwrap(),
+            Some((1,1,"D-1".into(),2)));
+    }
+
+    #[test]
+    fn attachment_order_and_minimum() {
+        let db = signed();
+        let ids: Vec<_> = [
+            include_bytes!("../desktop/icons/icon-48.png").as_slice(),
+            include_bytes!("../desktop/icons/icon-16.png").as_slice(),
+            include_bytes!("../desktop/icons/icon-32.png").as_slice(),
+        ].into_iter().map(|bytes| {
+            let id = format!("{:x}", Sha256::digest(&bytes));
+            db.execute("INSERT INTO local_media VALUES('day','D-1',?1,'image/png',?2)",
+                rusqlite::params![id,bytes]).unwrap();
+            id
+        }).collect();
+        let old = serde_json::from_value(json!({"cover":null,"images":[],"min_images":3})).unwrap();
+        let input = Layout::from_short_attachments(&json!(ids)).unwrap();
+        let layout = Layout::resolve(&db,"day","D-1","x",Some(&input),old,"body").unwrap();
+        layout.save(&db,"day","D-1","x",2).unwrap();
+        let pack = frozen_short_package(&db,"day",2,"editor").unwrap();
+        assert_eq!(pack["source_task"],1);
+        assert_eq!(pack["revision"],2);
+        assert_eq!(pack["images"].as_array().unwrap().len(),3);
+        for (i,id) in ids.iter().enumerate() {
+            assert_eq!(pack["images"][i]["id"],id.as_str());
+            assert_eq!(pack["images"][i]["position"],i+1);
+        }
+        assert_eq!(layout.min_images(),Some(3));
+        let input = Layout::from_short_attachments(&json!([ids[0]])).unwrap();
+        let short = Layout::resolve(&db,"day","D-1","x",Some(&input),layout,"body").unwrap();
+        db.execute_batch("INSERT INTO draft_versions VALUES('day','D-1','x',3,'title','body');
+            INSERT INTO draft_reviews VALUES('day','D-1','x',3,'approved');
+            UPDATE role_work_packages SET rev=3;").unwrap();
+        short.save(&db,"day","D-1","x",3).unwrap();
+        let error = frozen_short_package(&db,"day",2,"editor").unwrap_err();
+        assert!(error.1.contains("至少 3 张图，实配 1 张"));
     }
 }

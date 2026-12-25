@@ -344,6 +344,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local external corpus outside this repository"]
     fn november_28_first_list_boundaries() -> Result<()> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../yangmao-web/docs/operations/sources/x/raw/2026-11-28-list-2082851520417255750-morning-001117-1bffa1c0.json",

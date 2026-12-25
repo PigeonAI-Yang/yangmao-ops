@@ -500,7 +500,7 @@ fn fail(status: StatusCode, e: impl std::fmt::Display) -> crate::ApiError {
 async fn block<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
-    tokio::task::spawn_blocking(f)
+    crate::pool::spawn_blocking(f)
         .await
         .map_err(anyhow::Error::from)?
 }

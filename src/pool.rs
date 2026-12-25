@@ -1,21 +1,5 @@
-// 2026-12-12 8774 根治批（item 273 方案 v2，站长批准动工）：连接池化层。
-//
-// 病灶（docs/issue.md）：原 connection() 每次调用新建物理连接，operations-clock
-// 每秒一轮、一轮最多 11 个 tick、每 tick 第一行开新连接+BEGIN IMMEDIATE，健康
-// 空闲期实测 215 次/分钟连接开闭。每次"最后连接关闭"触发 SQLite 全量
-// checkpoint+删 WAL，而读者永远钉着导致 checkpoint 走不完，WAL 生灭轮回叠加
-// 写锁 convoy 自激雪崩——health 都超时而锁文件空闲。
-//
-// 外部对照（附录二）：PocketBase 双池（读 CPUx2/写 1）、Rails 池默认 5、
-// SQLite 官方 9.3 节 checkpoint starvation 药方=持久化连接+手动 checkpoint。
-//
-// 设计：双池按 db 路径注册——读池 4、写池 1。写池=1 即序列化机制（PocketBase
-// 同型），取代被删除的 write_gate 全局信号量，消除"中间件持闸等连接/tick 持
-// 连接等闸"的跨层死锁形状。排队上限 r2d2 connection_timeout=5s，故障显式化。
-//
-// 写角色路由：时钟线程经 enter_write_role() 标记 thread-local；HTTP 写请求由
-// 中间件在 spawn_blocking 内短暂标记 enter_http_write_role()。两者都走写池，
-// 读请求走独立读池，避免写请求在读池中旋转 busy_timeout 抽干读并发。
+// The clock and HTTP writes share one writer per database. Read operations
+// use a separate pool; a writer timeout never falls back to a direct connection.
 use anyhow::{Context, Result};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
@@ -152,79 +136,52 @@ fn init_connection(conn: &mut Connection) -> rusqlite::Result<()> {
     )
 }
 
-// 写泳道借出打点（2026-12-13 看门狗第三目）：写池 max=1，连接被借出的
-// 时长即时钟写事务的最长可能持窗。借出超龄=时钟写卡死的确证——比等待
-// 事务计量更快，也覆盖无计量的 autocommit 写。写池=1 序列化借出，同一
-// 时刻至多一个借用者，覆盖写不构成代际错乱；借出归还在 Drop 处清零。
-static WRITE_LANE_SINCE: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
-
-pub(crate) fn write_lane_checkout_age_ms() -> Option<u128> {
-    WRITE_LANE_SINCE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(since, _)| since.elapsed().as_millis()))
+// Propagate the HTTP budget through nested blocking handlers. Tokio does
+// not copy thread-local values when a task moves to another blocking thread.
+thread_local! {
+    static REQUEST_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
-fn write_lane_mark() {
-    if let Ok(mut g) = WRITE_LANE_SINCE.lock() {
-        *g = Some((std::time::Instant::now(), write_operation()));
+pub(crate) fn with_deadline<T>(deadline: Option<std::time::Instant>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) { REQUEST_DEADLINE.set(self.0); }
     }
+    let _restore = Restore(REQUEST_DEADLINE.replace(deadline));
+    f()
 }
 
-fn write_lane_clear() {
-    if let Ok(mut g) = WRITE_LANE_SINCE.lock() {
-        *g = None;
-    }
+pub(crate) fn spawn_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let deadline = REQUEST_DEADLINE.get();
+    tokio::task::spawn_blocking(move || with_deadline(deadline, f))
 }
-
-fn write_lane_owner() -> String {
-    WRITE_LANE_SINCE.lock().ok().and_then(|g| {
-        g.as_ref().map(|(since, owner)| {
-            format!("{owner} age_ms={}", since.elapsed().as_millis())
-        })
-    }).unwrap_or_else(|| "none".to_string())
-}
-
 const POOL_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn build_pool(db: &Path, size: u32, timeout: Duration) -> Result<Pool> {
-    // 池连接创建即注册 interrupt 句柄（看门狗死刑执行名单）。对空闲连接
-    // interrupt 是 no-op，注册零行为代价；句柄由看门狗侧 Arc 持有，
-    // 连接销毁后调用空转无害。
-    let db_owned = db.to_path_buf();
-    let init = move |conn: &mut Connection| {
-        init_connection(conn)?;
-        crate::tx_watchdog::register(&db_owned, conn);
-        Ok(())
-    };
-    let manager = SqliteConnectionManager::file(db).with_init(init);
+    let manager = SqliteConnectionManager::file(db).with_init(init_connection);
     Pool::builder()
         .max_size(size)
-        // 连接永生是 checkpoint starvation 药方的承重墙：空闲回收会把
-        // "最后连接关闭删 WAL"事件重新放出来，绝不设置 idle_timeout/max_lifetime。
-        // 排队上限 30 秒（2026-12-13 生产事故实证）：风暴窗口内查询被慢盘拖到
-        // 数秒时，5 秒超时会批量触发回退直连、重新制造"每次调用新建物理连接"
-        // 的原始病灶。30 秒宁可让请求排队，也不放大风暴。
+        .idle_timeout(None)
+        .max_lifetime(None)
         .connection_timeout(timeout)
         .build(manager)
         .with_context(|| format!("连接池初始化失败 {}", db.display()))
 }
 
-// 池化连接门脸：对调用方保持与 rusqlite::Connection 相同的使用形状，
-// Deref 直通，154 个调用点零改动。
-// 第二个载荷（bool）=是否写泳道借出：写泳道借出在看门狗有超龄打点义务，
-// Drop 时清零，归还先于打点消失，借出超龄语义=卡死而非慢。
 pub(crate) enum Conn {
-    Pooled(Pooled, bool),
-    Direct(Connection, bool),
+    // Rust drops fields in declaration order: unregister before checking in.
+    Pooled { _lease: Option<crate::tx_watchdog::Lease>, conn: Pooled },
+    Direct(Connection),
 }
 
 impl Deref for Conn {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         match self {
-            Conn::Pooled(p, _) => p,
-            Conn::Direct(c, _) => c,
+            Conn::Pooled { conn, .. } => conn,
+            Conn::Direct(c) => c,
         }
     }
 }
@@ -232,24 +189,11 @@ impl Deref for Conn {
 impl DerefMut for Conn {
     fn deref_mut(&mut self) -> &mut Connection {
         match self {
-            Conn::Pooled(p, _) => p,
-            Conn::Direct(c, _) => c,
+            Conn::Pooled { conn, .. } => conn,
+            Conn::Direct(c) => c,
         }
     }
 }
-
-impl Drop for Conn {
-    fn drop(&mut self) {
-        let write_lane = match self {
-            Conn::Pooled(_, w) => *w,
-            Conn::Direct(_, w) => *w,
-        };
-        if write_lane {
-            write_lane_clear();
-        }
-    }
-}
-
 // 从池取一条连接。写角色线程走写池（max 1），其余走读池（max 8）。
 // 读池排队超时回退直连并记日志；写池超时显式返回过载，绝不回退直连。
 // 2026-12-13 v4：checkout 排队耗时纳入慢日志遥测——stall 窗口内是谁在
@@ -258,8 +202,11 @@ fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
     checkout_start: std::time::Instant) -> Result<Conn> {
     // Capture before waiting: the current holder may release the connection
     // before pool.get returns, clearing the live owner on Conn::drop.
-    let waited_owner = if as_writer { write_lane_owner() } else { String::new() };
-    let pooled = pool.get();
+    let waited_owner = if as_writer { crate::tx_watchdog::owner(key) } else { String::new() };
+    let deadline = REQUEST_DEADLINE.get().filter(|_| as_writer);
+    let timeout = deadline.map_or(pool.connection_timeout(), |end|
+        end.saturating_duration_since(std::time::Instant::now()).min(pool.connection_timeout()));
+    let pooled = pool.get_timeout(timeout);
     let checkout_ms = checkout_start.elapsed().as_millis();
     #[cfg(test)]
     if as_writer && checkout_ms >= 1000 {
@@ -275,9 +222,15 @@ fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
         }
     }
     match pooled {
-        Ok(p) => {
-            if as_writer { write_lane_mark(); }
-            Ok(Conn::Pooled(p, as_writer))
+        Ok(_) if deadline.is_some_and(|end| std::time::Instant::now() >= end) => {
+            // A blocking task can wake after the client already saw a timeout.
+            // Never hand that expired request a writer, even if one is now idle.
+            POOL_WRITE_OVERLOADS.fetch_add(1, AtomicOrdering2::Relaxed);
+            Err(WritePoolOverload { operation: write_operation(), waited_ms: checkout_ms }.into())
+        }
+        Ok(conn) => {
+            let lease = as_writer.then(|| crate::tx_watchdog::register(key, &conn, write_operation(), deadline));
+            Ok(Conn::Pooled { _lease: lease, conn })
         }
         Err(err) if as_writer => {
             // 写池 max=1 是 SQLite 单写者的应用层边界。超时后再开直连写者会
@@ -296,8 +249,7 @@ fn checkout_pool(pool: &Pool, db: &Path, key: &Path, as_writer: bool,
             eprintln!("[pool] read checkout fallback=direct {}：{err:#}", db.display());
             let mut c = Connection::open(db)?;
             init_connection(&mut c)?;
-            crate::tx_watchdog::register(key, &c);
-            Ok(Conn::Direct(c, false))
+            Ok(Conn::Direct(c))
         }
     }
 }
@@ -309,10 +261,14 @@ fn connect_with_role(db: &Path, as_writer: bool) -> Result<Conn> {
     if db == Path::new(":memory:") {
         let mut c = Connection::open(db)?;
         init_connection(&mut c)?;
-        crate::tx_watchdog::register(db, &c);
-        return Ok(Conn::Direct(c, as_writer));
+        return Ok(Conn::Direct(c));
     }
-    let key = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());
+    // Before the first open Windows cannot canonicalize the new file. Resolve
+    // its directory so the next checkout does not create a second writer pool.
+    let key = db.canonicalize().unwrap_or_else(|_| {
+        db.parent().and_then(|p| p.canonicalize().ok()).zip(db.file_name())
+            .map(|(parent, name)| parent.join(name)).unwrap_or_else(|| db.to_path_buf())
+    });
     let checkout_start = std::time::Instant::now();
     // Clone the selected r2d2 pool while holding the registry lock, then wait
     // for a connection after releasing it.  `Pool::get` may wait up to
@@ -474,13 +430,49 @@ mod tests {
     }
 
     #[test]
+    fn first_open_and_late_nested_request_share_one_writer() {
+        let dir = std::env::temp_dir().join(format!("ym-new-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("first.sqlite3");
+        let _role = enter_http_write_role("holder");
+        let held = connect(&db).unwrap();
+        held.execute_batch("CREATE TABLE probe(v INTEGER)").unwrap();
+        let key = db.canonicalize().unwrap();
+        assert!(crate::tx_watchdog::owner(&key).starts_with("holder "));
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let expires = std::time::Instant::now() + Duration::from_millis(60);
+        let result = with_deadline(Some(expires), || runtime.block_on(async {
+            let db = key.clone();
+            spawn_blocking(move || -> Result<()> {
+                let _role = enter_http_write_role("nested request");
+                assert_eq!(REQUEST_DEADLINE.get(), Some(expires));
+                connect(&db)?.execute("INSERT INTO probe VALUES (1)", [])?;
+                Ok(())
+            }).await.unwrap()
+        }));
+        assert!(is_write_overload(&result.unwrap_err()));
+        assert!(crate::tx_watchdog::owner(&key).starts_with("holder "));
+        drop(held);
+        assert_eq!(crate::tx_watchdog::owner(&key), "none");
+        with_deadline(Some(std::time::Instant::now()), || assert!(connect(&db).is_err()));
+        assert_eq!(REQUEST_DEADLINE.get(), None);
+        let normal = connect(&db).unwrap();
+        assert_eq!(normal.query_row("SELECT count(*) FROM probe", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        normal.execute("INSERT INTO probe VALUES (2)", []).unwrap();
+        drop(normal);
+        registry().lock().unwrap().remove(&key);
+        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
     fn read_timeout_keeps_existing_direct_read_fallback() {
         let db = scratch_db("read-fallback");
         let pool = build_pool(&db, 1, Duration::from_millis(80)).unwrap();
         let held = pool.get().unwrap();
         let before = POOL_FALLBACKS.load(AtomicOrdering2::Relaxed);
         let conn = checkout_pool(&pool, &db, &db, false, std::time::Instant::now()).unwrap();
-        assert!(matches!(conn, Conn::Direct(_, false)), "读池仍允许既有直连回退");
+        assert!(matches!(conn, Conn::Direct(_)), "读池仍允许既有直连回退");
         assert!(POOL_FALLBACKS.load(AtomicOrdering2::Relaxed) >= before + 1);
         let value: i64 = conn.query_row("SELECT v FROM probe", [], |r| r.get(0)).unwrap();
         assert_eq!(value, 1);

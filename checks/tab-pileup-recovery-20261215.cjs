@@ -1038,6 +1038,7 @@ async function main(){
       TextEncoder,TextDecoder,Promise,Map,Set,JSON,Math,Boolean,Number,String,Object,Array,Error,RegExp,
       setTimeout:(fn,ms)=>clock.setTimeout(fn,ms),clearTimeout:id=>clock.clearTimeout(id),
       waiting:async ms=>{clock.now+=ms;},
+      waitForBudgetTick:async()=>{clock.now+=4000;},
       AbortSignal:{timeout:ms=>({timeoutMs:ms})},
       finishSealed:new Set(closeExecution?[323]:[]),
       finish:async(state,receipt)=>({outcome:"finish",state,receipt}),
@@ -1285,10 +1286,10 @@ async function main(){
     await env.sandbox.YangmaoTabLedger.open(tab.id,{lane:"short",key:"302",url:"about:blank",windowId:1,retention:"in_progress"});
     return {direct_close_owned:await env.sandbox.YangmaoTabLedger.closeOwned(tab.id,{expectedLane:"short",expectedKey:"302"})};
   });
-  const sourcePaths={before:"browser-extension/background-sw-r48.js",
+  const sourcePaths={before:"checks/fixtures/background-sw-r48.js",
     after:path.relative(ROOT,CANDIDATE).replace(/\\/g,"/"),build:CANDIDATE_BUILD,
     manifest_version:MANIFEST.version};
-  const beforeSource=fs.readFileSync(path.join(EXT,"background-sw-r48.js"),"utf8");
+  const beforeSource=fs.readFileSync(path.join(ROOT,"checks","fixtures","background-sw-r48.js"),"utf8");
   const afterSource=fs.readFileSync(CANDIDATE,"utf8");
   const xListSource=fs.readFileSync(path.join(EXT,"x-list-transport.js"),"utf8");
   const confirmedCloseWiring='if(!closed&&tabLedger)await closeoutShortTab(tabLedger,tab,job,{';
@@ -1344,4 +1345,5 @@ async function main(){
   process.exit(failed.length?1:0);
 }
 
-main().catch(error=>{console.error(error);process.exit(1);});
+if(require.main===module) main().catch(error=>{console.error(error);process.exit(1);});
+else module.exports={FakeClock,ChromeWorld,makeSandbox,makeJob,response};

@@ -920,6 +920,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires YANGMAO_GITHUB_REPLAY_OUTPUT and local external backup artifacts"]
     fn github_stars_replays_real_start_append_and_completion_when_requested() {
         let Ok(output) = std::env::var("YANGMAO_GITHUB_REPLAY_OUTPUT") else {
             return;

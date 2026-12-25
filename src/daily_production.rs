@@ -1,4 +1,4 @@
-use crate::{connection, invalid, same_host, valid_day, ApiResult, App};
+use crate::{connection, connection_read, invalid, same_host, valid_day, ApiResult, App};
 use anyhow::{ensure, Result};
 use axum::{
     extract::{Path, State},
@@ -332,15 +332,26 @@ fn advance(
     t["state"] = json!(after);
     Ok(())
 }
-fn finish_state(s: &mut Value, at: &str) -> Value {
-    if s["status"] != "视频已取消"
-        && s["tasks"][EDIT]["state"] == "received"
-        && s["tasks"][DESIGN]["state"] == "received"
-    {
-        s["status"] = json!("制作已验收")
+fn register_output(s: &mut Value, part: &str, value: &Value, at: &str, v: &Value, key: &str) -> Result<()> {
+    file(value)?;
+    let recorded = &s["outputs"][part];
+    if !recorded.is_null() {
+        ensure!(
+            text(&recorded["file"], "sha256")?.eq_ignore_ascii_case(text(value, "sha256")?),
+            "{part} 已登记其他文件，请由原领取会话更正产物"
+        );
+        return Ok(());
     }
-    s["updated_at"] = json!(at);
-    s.clone()
+    if part == "画面" {
+        ensure!(s["missing"].as_array().is_some_and(Vec::is_empty), "先补齐画面缺项");
+    }
+    for d in deps(part) {
+        ensure!(!s["outputs"][*d].is_null(), "缺少依赖：{d}");
+    }
+    s["outputs"][part] = json!({
+        "file":value,"revision":s["package"]["revision"],"at":at,"evidence":evidence(v,key)?
+    });
+    Ok(())
 }
 fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -405,8 +416,11 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                         .all(|p| p["state"] == "待交付"),
                     "有平台已交付，先核对平台，不自动重做"
                 );
-                let rev = |p: &Value| p["revision"].as_str().unwrap()[7..].parse::<u32>().unwrap();
-                ensure!(rev(p) > rev(&s["package"]), "修订必须使用更高签发版本");
+                let rev = |p: &Value| -> Result<u32> {
+                    Ok(text(p, "revision")?.strip_prefix("daily-v")
+                        .ok_or_else(|| anyhow::anyhow!("缺少日报签发版本"))?.parse()?)
+                };
+                ensure!(rev(p)? > rev(&s["package"])?, "修订必须使用更高签发版本");
             }
             let affected = invalidated(&s["package"], p);
             s["package"] = p.clone();
@@ -565,7 +579,6 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                     }
                     s["tasks"][role]["review"] = json!(evidence(&v, "evidence")?);
                     advance(&tx, &mut s, role, action, actor, &at)?;
-                    s = finish_state(&mut s, &at);
                 } else if action == "claim" {
                     let session = text(&v, "session")?;
                     advance(&tx, &mut s, role, action, actor, &at)?;
@@ -583,34 +596,16 @@ fn transact(c: &mut Connection, day: &str, v: Value) -> Result<Value> {
                             OUTPUTS.contains(&part) && owner(part) == role,
                             "产物岗位不符"
                         );
-                        if part == "画面" {
-                            ensure!(
-                                s["missing"].as_array().unwrap().is_empty(),
-                                "先补齐画面缺项"
-                            )
-                        }
-                        for d in deps(part) {
-                            ensure!(!s["outputs"][*d].is_null(), "缺少依赖：{d}")
-                        }
-                        let file_value=if let Some(all)=v["checkpoint_files"].as_object(){
-                            all.get(part).cloned().unwrap_or_else(|| v["file"].clone())
-                        }else{v["file"].clone()};
-                        file(&file_value)?;
-                        if s["outputs"][part].is_null(){
-                            s["outputs"][part] = json!({"file":file_value,"revision":s["package"]["revision"],"at":at,"evidence":evidence(&v,"evidence")?});
-                        }
+                        let value = v["checkpoint_files"].get(part).unwrap_or(&v["file"]);
+                        register_output(&mut s, part, value, &at, &v, "evidence")?;
                     } else {
                         ensure!(action == "deliver", "未知操作");
-                        if let Some(all)=v["checkpoint_files"].as_object(){
-                            for (part,f) in all{
-                                if OUTPUTS.contains(&part.as_str()) && owner(part)==role && s["outputs"][part].is_null(){
-                                    file(f)?;
-                                    s["outputs"][part] = json!({"file":f.clone(),"revision":s["package"]["revision"],"at":at,"evidence":evidence(&v,"checkpoint_evidence")?});
-                                }
-                            }
-                        }
                         for part in OUTPUTS {
                             if owner(part) == role {
+                                // OUTPUTS orders the dependencies before their consumers.
+                                if let Some(value) = v["checkpoint_files"].get(part) {
+                                    register_output(&mut s, part, value, &at, &v, "checkpoint_evidence")?;
+                                }
                                 ensure!(!s["outputs"][part].is_null(), "缺少产物：{part}")
                             }
                         }
@@ -643,7 +638,7 @@ pub async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    let c = connection(&app.db)?;
+    let c = connection_read(&app.db)?;
     Ok(Json(current(&c, &day)?))
 }
 pub async fn apply(
@@ -766,6 +761,36 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+    #[test]
+    fn daily_checkpoint_and_delivery_accept_only_the_registered_bytes() {
+        let (mut db, mut s) = fixture();
+        s = step(&mut db, &s, "claim", EDIT, "");
+        s = step(&mut db, &s, "checkpoint", EDIT, "配音对齐");
+        let alternate = json!({"path":"other","sha256":"d".repeat(64)});
+        let mut req = json!({"action":"checkpoint","role":EDIT,"actor":EDIT,
+            "task_id":s["tasks"][EDIT]["id"],"expected_seq":s["seq"],"request_key":"another",
+            "session":"A","part":"配音对齐","file":alternate,"evidence":"fixture evidence"});
+        assert!(transact(&mut db,DAY,req.clone()).unwrap_err().to_string().contains("其他文件"));
+        req["action"] = json!("deliver");
+        req["preview"] = json!("review.mp4");
+        req["checkpoint_evidence"] = json!("checked");
+        for part in OUTPUTS.into_iter().filter(|part| owner(part)==EDIT) {
+            req["checkpoint_files"][part] = alternate.clone();
+        }
+        assert!(transact(&mut db,DAY,req.clone()).unwrap_err().to_string().contains("其他文件"));
+        req["checkpoint_files"]["配音对齐"] = s["outputs"]["配音对齐"]["file"].clone();
+        assert!(transact(&mut db,DAY,req.clone()).unwrap_err().to_string().contains("封面"));
+        assert_eq!(current(&db, DAY).unwrap(), s);
+        s = step(&mut db, &s, "claim", DESIGN, "");
+        s = step(&mut db, &s, "checkpoint", DESIGN, "封面");
+        assert!(transact(&mut db,DAY,req.clone()).unwrap_err().to_string().contains("进度已变化"));
+        req["expected_seq"] = s["seq"].clone();
+        let done = transact(&mut db, DAY, req.clone()).unwrap();
+        assert_eq!(done["tasks"][EDIT]["state"],"delivered");
+        assert_eq!(done["outputs"]["配音对齐"],s["outputs"]["配音对齐"]);
+        assert_eq!(done["outputs"]["画面"]["file"],alternate);
+        assert_eq!(transact(&mut db, DAY, req).unwrap(), done);
     }
     #[test]
     fn correct_mistyped_session_before_work() {

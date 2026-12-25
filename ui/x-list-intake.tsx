@@ -63,11 +63,20 @@ const STOP_LABEL: Record<string, string> = {
   timeline_gap: "时间线有缺口",
   scroll_stalled: "滚动停滞",
   boundary_reached: "已到边界",
+  empty_window: "窗口内没有原帖",
   window_closed_before_claim: "窗口关闭前未领取",
   window_closed_while_waiting_for_visibility: "等待可见时窗口关闭",
   claim_expired_without_receipt: "领取后未交回",
   operator_revoked: "操作岗撤销",
 };
+
+function stopLabel(receipt: JobReceipt) {
+  const stop = receipt.stop ?? "";
+  if (receipt.boundary_reached === false && (stop === "boundary_reached" || stop === "empty_window")) {
+    return "浏览器已停读，原件未能证明到界";
+  }
+  return STOP_LABEL[stop] ?? stop;
+}
 
 // 六分法状态：已预留未派 / 已排队 / 已领取·等待窗口 / 已到账到界 / 未到界 / 停点或异常。
 function rowState(row: ListRow): {label: string; tone: string} {
@@ -310,7 +319,7 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
             fragments.push(<>
               交回 {beijingTime(receipt.received_at ?? job?.finished_at)}
               {receipt.window_count != null && <> · 窗口 {receipt.window_count}</>}
-              {receipt.stop && receipt.stop !== "boundary_reached" && <> · {STOP_LABEL[receipt.stop] ?? receipt.stop}</>}
+              {receipt.stop && (receipt.stop !== "boundary_reached" || !receipt.boundary_reached) && <> · {stopLabel(receipt)}</>}
               {" · "}
               {link
                 ? <a href={link} target="_blank" rel="noreferrer">{receipt.file ?? "原件"} ↗</a>
@@ -326,7 +335,7 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
             fragments.push(<>早前 {job!.prior_attempts!.length} 次：
               {job!.prior_attempts!.map((a, i) => {
                 const priorLink = receiptLink(a.receipt);
-                return <React.Fragment key={a.attempt ?? i}>{i > 0 ? "，" : ""}#{a.attempt} {a.receipt?.stop ? (STOP_LABEL[a.receipt.stop] ?? a.receipt.stop) : (a.reason ?? "未交回")}
+                return <React.Fragment key={a.attempt ?? i}>{i > 0 ? "，" : ""}#{a.attempt} {a.receipt?.stop ? stopLabel(a.receipt) : (a.reason ?? "未交回")}
                   {priorLink && <> <a href={priorLink} target="_blank" rel="noreferrer" aria-label={`查看第 ${a.attempt} 次原件`}>原件 ↗</a></>}
                 </React.Fragment>;
               })}

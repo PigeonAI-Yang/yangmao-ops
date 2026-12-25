@@ -49,7 +49,8 @@ fn compile(request:&Request)->ApiResult<Input> {
     let markdown=request.markdown.trim_start_matches('\u{feff}').replace("\r\n","\n");
     let mut lines=markdown.trim_start_matches('\n').split_inclusive('\n').peekable();
     let title=lines.next().and_then(|l|l.strip_prefix("# ")).map(str::trim)
-        .filter(|x|!x.is_empty()&&x.chars().count()<=300).ok_or_else(||bad("首行请用 # 标题，随后只交发布正文"))?.to_owned();
+        .filter(|x|!x.is_empty()).ok_or_else(||bad("首行请用 # 标题，随后只交发布正文"))?.to_owned();
+    crate::content_gates::validate_x_article_title(&title).map_err(|msg|bad(&msg))?;
     if lines.peek().is_some_and(|x|x.trim().is_empty()){lines.next();}
     let mut body=String::new();
     let mut marks=Vec::new();
@@ -74,6 +75,7 @@ fn compile(request:&Request)->ApiResult<Input> {
         }else{body.push_str(line);}
         previous_blank=trimmed.is_empty();
     }
+    crate::content_gates::validate_no_verification_tags(&title,&body,None).map_err(|msg|bad(&msg))?;
     let shape=blocks(&body)?;
     if marks.iter().any(|(_,_,prefix)|!shape.starts_with(prefix)){return Err(bad("图片切开了正文结构，无法保持原图位"));}
     if !relative(&request.cover)||marks.len()>24{return Err(bad("封面路径不合法或正文图超过 24 张"));}

@@ -68,7 +68,7 @@ fn conflict_with(message: String) -> crate::ApiError {
 }
 
 // 实配图不足的 409 判定。入队前调用；返回 Err 时写事务回滚,
-// 授权行不落账——授权未被消费,补齐配图或登记纯文声明后可原路重办。
+// 授权行不落账，补齐配图并重新送审后可原路办理。
 pub(crate) fn ensure_min_images(
     channel: &str,
     relation: Option<&Relation>,
@@ -78,7 +78,7 @@ pub(crate) fn ensure_min_images(
     let actual = layout.media_ids().count() as u64;
     if actual < effective {
         return Err(conflict_with(format!(
-            "本稿应配至少 {effective} 张图，实配 {actual} 张；请补足配图或由写手登记纯文声明"
+            "本稿应配至少 {effective} 张图，实配 {actual} 张；请在原稿补足配图并重新送审"
         )));
     }
     Ok(())
@@ -263,6 +263,10 @@ fn state(c: &Connection, key: &review::Key, rev: i64) -> ApiResult<Value> {
     let hold=crate::browser_work::held_for(c,crate::relationship::ACCOUNT,lane)?;
     let mut view=json!({"channel":key.2,"revision":rev,"account":"@ymtuanlive",
         "editor":if key.2=="x_article"{ARTICLE}else{SHORT},"receipt":receipt,"online_hold":hold});
+    if key.2 == "x" {
+        let minimum = effective_min_images("x", layout.post_relation(), &layout);
+        view["media_gap"] = minimum.saturating_sub(media as u64).into();
+    }
     if let Some(rel)=layout.post_relation(){
         view["editor"]=Value::Null;
         view["post_relation"]=json!(rel);
@@ -494,66 +498,16 @@ pub async fn apply(
         if !app.daily{return Err(invalid(StatusCode::FORBIDDEN,"原帖回读须使用正式工作台"));}
         handoff_key(input)?
     }else{key(input,&app,&h)?};
+    // Read and verify image bytes before taking the sole writer. Defer any
+    // package error until the original decision's idempotent readback is done.
+    let prefetched_package = if let Action::AuthorizeSchedule { actor, .. } = &action {
+        let reader=crate::connection_read(&app.db)?;
+        let tasks=claimed_publish_tasks(&reader,&key.0,&key.1,actor.trim(),rev).map_err(err)?;
+        if let [task]=tasks.as_slice() {
+            Some((*task,crate::article_delivery::scheduled_short_package(&reader,&key.0,*task,actor.trim())))
+        }else{None}
+    }else{None};
     let mut c = connection(&app.db)?;
-    // 写事务拆解（2026-12-24，热点 manual_x apply）：组包要逐图 SELECT
-    // local_media 读 BLOB,是授权路径上最大的纯读活。这里用读池连接在
-    // BEGIN IMMEDIATE 之前预取冻结包——它只依赖「稿版+交付单+图片字节」
-    // 这些审稿后即不可变的内容。写事务内不再重做 BLOB 读取,而是以
-    // approved_fingerprint 重算 digest、复核授权行 digest 与包 fingerprint
-    // 一致来把关:任何稿版/正文/配图/声明变化都会改变 digest,预取包的
-    // fingerprint 随之对不上,授权在复核处被拒。因此本路径没有使用过期
-    // 快照放行的窗口,却能把逐图大读移出写闸。预取失败(签收/审定前提未
-    // 备齐)时按未预取处理,写事务内走原样组包,报错形状与旧路径一致。
-    let mut prefetched_package: Option<Value> = None;
-    if let Action::AuthorizeSchedule { actor, .. } = &action {
-        if key.2 == "x" {
-            if let Ok(reader) = crate::connection_read(&app.db) {
-                let _ = reader.busy_timeout(std::time::Duration::from_secs(2));
-                let actor = actor.trim();
-                let tasks = claimed_publish_tasks(&reader, &key.0, &key.1, actor, rev)
-                    .unwrap_or_default();
-                if let [task] = tasks.as_slice() {
-                    let layout = crate::layout::Layout::read(&reader, &key.0, &key.1, &key.2, rev);
-                    let assembled = layout.ok().and_then(|layout| {
-                        if let Some(rel) = layout.post_relation() {
-                            crate::article_delivery::short_package_with_relation(
-                                &reader, &key.0, *task, actor, rel,
-                            )
-                            .ok()
-                        } else {
-                            // 冻结分流与写事务内原路径一致:v1 纯文/单图优先,
-                            // v1 对 2–4 张明确拒绝时才落 v2 有序多图。
-                            match crate::article_delivery::short_package(&reader, &key.0, *task, actor) {
-                                Ok(mut p) => {
-                                    if let Some(m) = p["media"].as_object_mut() {
-                                        m.remove("data");
-                                    }
-                                    if let Some(id) = p["media"]["id"].as_str() {
-                                        p["media"]["href"] =
-                                            json!(format!("/api/days/{}/media/{}/{id}", key.0, key.1));
-                                    }
-                                    Some(p)
-                                }
-                                Err(v1err) => {
-                                    let v2 = crate::article_delivery::short_package_v2(
-                                        &reader, &key.0, *task, actor,
-                                    )
-                                    .ok()?;
-                                    if v2["images"].as_array().map(|a| a.len() <= 1) == Some(true) {
-                                        let _ = v1err;
-                                        None
-                                    } else {
-                                        Some(v2)
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    prefetched_package = assembled;
-                }
-            }
-        }
-    }
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
@@ -703,22 +657,26 @@ pub async fn apply(
             // 原子放行:原业务页点一次即同时登记排期授权与队列时刻,
             // 不再去 /browser-extension 二次确认。同一决定幂等——重复点击
             // 看到相同的授权与已在办理的队列单时,照常返回成功状态。
-            let publish_task_lookup:Option<i64>=tx.query_row("SELECT id FROM role_work
-                WHERE day=?1 AND fact=?2 AND kind='publish' AND state IN ('claimed','received') ORDER BY id LIMIT 1",
-                params![key.0,key.1],|r|r.get(0)).optional().map_err(err)?;
-            let same_decision=gate.as_ref().is_some_and(|g|{
-                let existing_job=publish_task_lookup.and_then(|task|
-                    tx.query_row("SELECT id,state FROM browser_extension_jobs
-                        WHERE day=?1 AND task=?2 AND rev=?3 AND purpose='publish'",
-                        params![key.0,task,rev],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional().ok().flatten());
-                g["digest"]==hash&&g["actor"]==actor.trim()&&stamp(&g["target_at"])==Some(due)
-                    && if relation.is_some(){
-                        g["state"]=="authorized"&&g["platform_evidence"].is_null()&&existing_job.is_none()
-                    }else{
-                        g["state"]=="extension_dispatch"
-                            && existing_job.as_ref().is_some_and(|(_,s)|matches!(s.as_str(),"queued"|"preparing"))
-                    }
-            });
+            let same_decision=if let Some(g)=gate.as_ref().filter(|g|
+                g["digest"]==hash && g["actor"]==actor.trim() && stamp(&g["target_at"])==Some(due)) {
+                // A fact can have older publishing tasks. Match the actual frozen
+                // package, including its source delivery, not the first task id.
+                let (count,active):(i64,i64)=tx.query_row(
+                    "SELECT count(*),count(*) FILTER (WHERE j.state IN ('queued','preparing')
+                          AND j.intent_at IS NULL AND j.actor=?4
+                          AND json_extract(j.package,'$.source_task')=?5
+                          AND json_extract(j.package,'$.fingerprint')=?6)
+                     FROM browser_extension_jobs j JOIN role_work w ON w.id=j.task AND w.day=j.day
+                     WHERE j.day=?1 AND w.fact=?2 AND w.kind='publish' AND j.rev=?3
+                         AND j.purpose='publish' AND json_extract(j.package,'$.fact')=?2",
+                    params![key.0,key.1,rev,actor.trim(),g["role_task"].as_i64(),hash],
+                    |r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+                g["platform_evidence"].is_null() && if relation.is_some(){
+                    g["state"]=="authorized" && count==0
+                }else{
+                    g["state"]=="extension_dispatch" && count==1 && active==1
+                }
+            }else{false};
             if same_decision{
                 // 同一放行决定只回读，不改写原记录。
                 let outcome = state(&tx, &key, rev)?;
@@ -788,52 +746,19 @@ pub async fn apply(
             if crate::browser_work::held_for(&tx,crate::relationship::ACCOUNT,"x-short")?.is_some(){
                 return Err(conflict("短帖有访问停点，未排期"));
             }
-            if let Some(rel)=relation{
-                // 关系稿由 begin_related 办理；普通队列不接受带关系目标的包。
-                // 关系稿默认纯文合法,但写手可在 layout.min_images 调高下限;
-                // 在授权落账/提前返回之前同一硬拦必须覆盖这条分支。
-                ensure_min_images(&key.2,relation,&layout)?;
-                // 预取包只在与本稿形态一致时复用:关系稿包带 post_relation 对象,
-                // 普通短帖包不带该键(v1 纯文/单图)或为 v2 数组形状——绝不能用
-                // 「键是否存在」当判据,否则纯文 v1 会被误弃,拆解失效。
-                let package=match prefetched_package.as_ref().filter(|p|p.get("post_relation").is_some()) {
-                    Some(p)=>p.clone(),
-                    None=>crate::article_delivery::short_package_with_relation(&tx,&key.0,publish_task,actor.trim(),rel)?,
-                };
-                if package["fingerprint"]!=hash{
-                    return Err(conflict("引用或回复稿包与已审定版本不一致，未放行"));
-                }
+            let (_,package)=prefetched_package.filter(|(id,_)|*id==publish_task)
+                .ok_or_else(||conflict("原发布单已变化，请核对签收关系，未排期"))?;
+            let package=package?;
+            crate::article_delivery::check_short_assignment(&tx,&key.0,publish_task,actor.trim(),&package)?;
+            if package["fingerprint"]!=hash || package["source_task"]!=*task
+                || package["post_relation"]!=json!(relation) {
+                return Err(conflict("稿图包与已签收的审定版本不一致，未排期"));
+            }
+            if relation.is_some(){
+                // Related posts retain their separate, target-bound submission path.
                 let outcome=state(&tx,&key,rev)?;
                 tx.commit().map_err(err)?;
                 return Ok(Json(outcome));
-            }
-            // 配图硬拦主拦点:普通短帖入队前,实配图数低于应配下限即 409,
-            // 事务回滚不落授权行。
-            ensure_min_images(&key.2,relation,&layout)?;
-            // 冻结分流与 /browser-extension 的 grant 一致:先试 v1——纯文/单图
-            // 保持 v1 形状逐字不变;v1 对 2–4 张明确拒绝时才落 v2 有序多图形状,
-            // v1 的其他拒绝(未签收、未审定、关系稿)原样上抛,不能被 v2 吞掉。
-            let package=match prefetched_package.as_ref().filter(|p|p.get("post_relation").is_none()) {
-                Some(p)=>p.clone(),
-                None=>match crate::article_delivery::short_package(&tx,&key.0,publish_task,actor.trim()){
-                    Ok(mut p)=>{
-                        if let Some(m)=p["media"].as_object_mut(){m.remove("data");}
-                        if let Some(id)=p["media"]["id"].as_str(){
-                            p["media"]["href"]=json!(format!("/api/days/{}/media/{}/{id}",key.0,key.1));
-                        }
-                        p
-                    },
-                    Err(v1err)=>{
-                        let v2=crate::article_delivery::short_package_v2(&tx,&key.0,publish_task,actor.trim())?;
-                        if v2["images"].as_array().map(|a|a.len()<=1)==Some(true){
-                            return Err(v1err);
-                        }
-                        v2
-                    },
-                }
-            };
-            if package["fingerprint"]!=hash{
-                return Err(conflict("稿图包与已审定版本不一致，未排期"));
             }
             let snap=crate::browser_routing::browser_snapshot(&tx,"x-short").map_err(|_|conflict("选定的受管浏览器不可用；没有切换浏览器，未排期"))?;
             let engine=snap["engine"].as_str().unwrap_or_default().to_owned();

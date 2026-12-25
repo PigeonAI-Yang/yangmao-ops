@@ -2,12 +2,37 @@
   // Fixed operations on one new tab. A missing readback never triggers another click.
   // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
   // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
-  function page(action,url,text,identitySrc,identityProof){
+  function page(action,url,text,identitySrc,identityProof,postUrl){
     // TextPattern/UIA and Draft.js may represent empty paragraphs differently.
     // Keep the meaningful lines and their order strict, while ignoring layout
     // only blank blocks.
     const normalize=s=>String(s??"").replace(/\r\n/g,"\n").replace(/[\u00a0\u202f]/g," ")
       .split("\n").filter(line=>line.trim()!=="").join("\n");
+    // 12-23 r144：X 长引用帖在时间线/quotes 页只渲染前一段 +「显示更多」按钮；原 scan 要求 innerText 全文
+    // exact，r143 实证长文钩帖已发且出现在 @ymtuanlive 主页，但 readback 只回 /quotes 且无法匹配截断正文。
+    const flatText=s=>String(s??"").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"").replace(/\s+/g," ").trim();
+    const flatVisible=s=>{
+      let v=flatText(s);
+      for(let i=0;i<2;i++){
+        const before=v;
+        v=v.replace(/\s*(?:显示更多|顯示更多|Show more)\s*$/i,"").trim();
+        v=v.replace(/\s*(?:…|\.\.\.)\s*$/,"").trim();
+        if(v===before)break;
+      }
+      return v;
+    };
+    const matchQuoteText=body=>{
+      if(normalize(body)===normalize(text))return {kind:"exact"};
+      const shown=flatVisible(body),want=flatText(text);
+      if(shown&&want){
+        if(flatText(body)===want)return {kind:"exact_flat"};
+        if(shown.length>=40&&shown.length<want.length&&want.startsWith(shown))
+          return {kind:"clipped_prefix",shown_units:shown.length,want_units:want.length};
+      }
+      return null;
+    };
+    // 12-23 r143：点击「引用」后 X 把本 tab 导航到 /compose/post?quote_tweet_id=<目标帖id>，不是裸 /compose/post。
+    const isComposeUrl=u=>{try{const x=new URL(u);return x.origin==="https://x.com"&&x.pathname.replace(/\/+$/,"")==="/compose/post";}catch{return false;}};
     if(location.href!==url)throw Error("quote_location_changed");
     const proof=(()=>{try{
       if(identityProof&&typeof identityProof==="object"&&typeof identityProof.verdict==="string")return identityProof;
@@ -15,7 +40,14 @@
       return fn("@ymtuanlive",url)||{verdict:"unconfirmed"};
     }catch(e){return {verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}})();
     if(proof.verdict==="wrong")throw Error("quote_wrong_account");
-    if(proof.verdict!=="confirmed")return action==="scan"?{pending:"account"}:null;
+    // r143：引用编辑器是带 role=dialog 的 /compose/post?quote_tweet_id=… 页面，身份证明在该页必为 unconfirmed（有 dialog）。
+    // 进入这里的链已在本 tab 目标帖页由 confirmed 证明放行 menu+quote 点击；compose 页仅放行同一引用流内的编辑器动作/只读 closed，wrong 仍一票否决。
+    const onComposer=isComposeUrl(location.href);
+    const composerAction=onComposer&&["paste","ready","target","submit"].includes(action);
+    if(proof.verdict!=="confirmed"&&!composerAction&&action!=="closed"){
+      if(action==="readback")return {diag:{reason:"account_unconfirmed",verdict:proof.verdict||null,href:location.href.slice(0,120)}};
+      return action==="scan"?{pending:"account"}:null;
+    }
     // 12-20 testid 灭绝重建：primaryColumn→main/role=main exactly-1 兜底；
     // tweetText→testid 优先+叶块启发（x-lists 同法：排除交互祖先的最长叶）；
     // status 锚 time→a 优先，缺 time 时 canonical status 链接兜底。
@@ -23,7 +55,8 @@
       const mains=[...document.querySelectorAll('main,[role="main"]')].filter(e=>e.getClientRects().length);
       return mains.length===1?mains[0]:null;
     })();
-    if(!column&&(action==="scan"||action==="menu"))return action==="scan"?{pending:"column"}:null;
+    if(!column&&action==="scan")return {pending:"column"};
+    if(!column&&action==="readback")return {diag:{reason:"no_column",href:location.href.slice(0,120)}};
     const articles=column?[...column.querySelectorAll("article")].filter(a=>!a.parentElement?.closest("article")):[];
     const INTERACTIVE='a,button,[role="button"],[role="link"],[role="group"],time,[role="menu"],nav';
     const leafBody=article=>{
@@ -58,31 +91,94 @@
     };
     const label=el=>(el.getAttribute("aria-label")||el.innerText||"").trim();
     const repostControl=article=>{
-      if(!article)return null;
-      const cand=[...article.querySelectorAll('[data-testid="retweet"],button,[role="button"],[aria-label]')]
-        .filter(el=>el.closest('article')===article&&el.getClientRects().length&&
-          (el.getAttribute("data-testid")==="retweet"||
-           /^(?:repost|repost post|转帖|轉帖|转发|轉發|分享|share)$/i.test((el.getAttribute("aria-label")||"").trim())));
-      const uniq=[...new Set(cand)];
-      return uniq.length===1?uniq[0]:null;
+      // 12-23 r142：r141 实测新 DOM 同时有独立按钮「0 次转帖。转帖」与「分享」，把 分享/share 放进同一候选池
+      // 会得到 2 个根误判 ambiguous。改为分层：先只找 repost 专名（转帖/轉帖/转发/轉發/repost/testid=retweet）；
+      // 仅在专名一个都没有时才用「分享/share」作 legacy 兼容兜底；专名存在但歧义时绝不降级到分享。
+      if(!article)return {pick:null,diag:{reason:"no_article"}};
+      const lab=el=>(el.getAttribute("aria-label")||"").replace(/[\s\u200b\uFEFF]+$/g,"").trim();
+      const strict=el=>el.getAttribute("data-testid")==="retweet"||
+        /^(?:repost|repost post|转帖|轉帖|转发|轉發)$/i.test(lab(el))||
+        /(?:转帖|轉帖|转发|轉發|repost)\s*$/i.test(lab(el));
+      const shareOnly=el=>/^(?:分享|share)$/i.test(lab(el))||/(?:分享|share)\s*$/i.test(lab(el));
+      const query='[data-testid="retweet"],button,[role="button"],[aria-label]';
+      const all=[...new Set([...article.querySelectorAll(query)])];
+      const strictMatched=all.filter(strict);
+      const shareMatched=all.filter(el=>!strict(el)&&shareOnly(el));
+      const describe=el=>{const r=el.getClientRects().length;
+        return {tag:el.tagName.toLowerCase(),role:el.getAttribute("role")||null,label:lab(el).slice(0,48),rects:r,
+          visible:r>0&&!el.closest('[hidden],[aria-hidden="true"]'),closest_own:el.closest("article")===article,
+          in_article:article.contains(el),disabled:Boolean(el.disabled||el.getAttribute("aria-disabled")==="true")};};
+      const choose=uniq=>{
+        const vis=uniq.filter(el=>{const d=describe(el);return d.visible&&d.in_article&&!d.disabled;});
+        const own=vis.filter(el=>el.closest("article")===article);
+        const pool=own.length?own:vis;
+        const rects=pool.filter(el=>el.tagName==="BUTTON"||el.getAttribute("role")==="button");
+        const refined=rects.length?rects:pool;
+        let pick=null;
+        if(refined.length){
+          const roots=refined.filter(el=>!refined.some(o=>o!==el&&o.contains(el)));
+          if(roots.length===1){
+            const deepest=refined.filter(el=>!refined.some(o=>o!==el&&o.contains(el)));
+            pick=deepest.find(el=>el.tagName==="BUTTON"||el.getAttribute("role")==="button")||deepest[0];
+          }
+        }
+        return {pick,counts:{matched:uniq.length,visible:vis.length,own_article:own.length,button_role:rects.length}};
+      };
+      let tier="repost_specific",res=choose(strictMatched);
+      if(!res.pick&&strictMatched.length===0&&shareMatched.length){tier="share_fallback";res=choose(shareMatched);}
+      return {pick:res.pick,diag:{tier,...res.counts,strict_matched:strictMatched.length,share_matched:shareMatched.length,
+        items:[...new Set([...strictMatched,...shareMatched])].slice(0,6).map(describe)}};
     };
     const pickEditor=root=>{
+      // 12-23：新 composer 是普通 textarea（aria-label 有什么新鲜事？等）；旧 Draft contenteditable 保留。
+      const tas=[...root.querySelectorAll('textarea')].filter(el=>el.getClientRects().length);
+      if(tas.length===1)return {el:tas[0],kind:"textarea"};
       const ces=[...root.querySelectorAll('[contenteditable="true"]')];
       const signed=ces.filter(el=>el.querySelector('[data-block="true"]')||/DraftEditor/.test(String(el.className||"")));
       const pool=signed.length?signed:ces;
       const leaves=pool.filter(el=>!pool.some(o=>o!==el&&el.contains(o)));
-      return leaves.length===1?leaves[0]:null;
+      return leaves.length===1?{el:leaves[0],kind:"contenteditable"}:null;
     };
-    if(action==="scan"){
+    const quoteScan=()=>{
+      const rows=[],matches=new Set(),clipped=new Set();
+      const inQuotes=postUrl?url===postUrl+"/quotes":url.endsWith("/quotes");
+      const isDetail=/\/status\/\d+$/.test(url);
+      let ambiguous=false;
       for(const article of articles){
-        const body=leafBody(article);
-        if(!body?.includes(text.slice(0,15)))continue;
-        if(normalize(body)!==normalize(text))throw Error("quote_text_ambiguous");
+        const raw=leafBody(article)||"";
+        const match=matchQuoteText(raw);
         const link=statusHref(article);
-        if(!link||!/^https:\/\/x\.com\/ymtuanlive\/status\/\d+$/i.test(link)||url===link+"/quotes")
-          throw Error("quote_ambiguous");
-        return {url:link};
+        const prefix=Boolean(raw)&&raw.includes(text.slice(0,15));
+        rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
+          ...(match?.shown_units?{shown_units:match.shown_units}: {})});
+        if(!match)continue;
+        if(!link||!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
+          ambiguous=true;continue;
+        }
+        if(isDetail&&link!==url)continue;
+        // A matching post on the profile alone does not prove that it quotes
+        // this article. A detail URL is followed only from a scoped candidate.
+        if(!inQuotes&&!isDetail&&![...article.querySelectorAll('a[href]')].some(a=>
+          a.href.split(/[?#]/)[0]===postUrl))continue;
+        if(match.kind==="clipped_prefix")clipped.add(link);
+        else matches.add(link);
       }
+      const candidates=new Set([...matches,...clipped]);
+      if(ambiguous||candidates.size>1)return {ambiguous:true,rows};
+      return {hit:[...matches][0],candidate:[...clipped][0],rows};
+    };
+    if(action==="scan"||action==="readback"){
+      const scanned=quoteScan();
+      if(scanned.ambiguous){
+        if(action==="readback")return {diag:{reason:"quote_ambiguous",href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
+        throw Error("quote_ambiguous");
+      }
+      if(scanned.hit)return {url:scanned.hit};
+      if(scanned.candidate&&action==="readback")return {candidate:scanned.candidate};
+      const prefixed=scanned.rows.some(row=>row.prefix);
+      if(action==="readback")return {diag:{reason:prefixed?"body_mismatch":articles.length?"no_match":"no_articles",
+        href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
+      if(prefixed)throw Error("quote_text_ambiguous");
       if(articles.length||column.querySelector('[role="progressbar"],[aria-busy="true"],[role="alert"]'))return null;
       const empty=[...column.querySelectorAll('[data-testid="emptyStateHeader"],[data-testid="emptyState"],h1,h2,[role="heading"],span')]
         .some(e=>!e.closest('article,aside,[role="dialog"]')&&e.getClientRects().length&&
@@ -90,24 +186,45 @@
       return empty?{empty:true}:null;
     }
     if(action==="menu"){
-      const article=articles.find(a=>statusHref(a)===url);
-      const rt=repostControl(article);
-      if(!rt)return null;
-      rt.click();return true;
+      // 12-23 r140：不再依赖 column（main exactly-1）——全文档查目标 article，带诊断。
+      const allArticles=[...document.querySelectorAll('article')].filter(a=>!a.parentElement?.closest('article'));
+      const hrefs=allArticles.map(a=>statusHref(a));
+      const diag={articles:allArticles.length,hrefs:hrefs.map(h=>String(h||"null").slice(0,95)).slice(0,8),url:String(url).slice(0,95),mains:[...document.querySelectorAll('main,[role="main"]')].filter(e=>e.getClientRects().length).length};
+      const article=allArticles.find((a,i)=>hrefs[i]===url);
+      if(!article)return {diag:{...diag,reason:"article_not_found"}};
+      const rep=repostControl(article);
+      if(!rep||!rep.pick)return {diag:{...diag,reason:"repost_control_not_found",repost:rep?.diag,labels:[...article.querySelectorAll('button,[role="button"],[aria-label]')].map(e=>(e.getAttribute("aria-label")||"").trim()).filter(Boolean).slice(0,14)}};
+      rep.pick.click();return true;
     }
     if(action==="quote"){
-      const item=[...document.querySelectorAll('[role=menu] [role=menuitem], [role=menu] span')]
-        .find(b=>/^(引用|Quote)$/.test(b.innerText.trim()));
-      if(!item)return null;
+      // 12-23：菜单结构 testid-free 化，放宽到 [role=menu] 内任意可见元素（取最内层文本匹配 引用/Quote）
+      const menus=[...document.querySelectorAll('[role=menu]')];
+      const all=[...document.querySelectorAll('[role=menu] [role=menuitem], [role=menu] [role^="menuitem"], [role=menu] button, [role=menu] span, [role=menu] div')]
+        .filter(e=>e.getClientRects().length&&/^(引用|Quote)$/.test((e.innerText||"").trim()));
+      const item=all.find(e=>!all.some(o=>o!==e&&e.contains(o)))||all[0];
+      if(!item)return {diag:{menus:menus.length,menuText:(menus[0]?.innerText||"").slice(0,260),firstMenuButtons:menus[0]?[...menus[0].querySelectorAll('button,[role^="menuitem"],[role="button"]')].map(e=>(e.innerText||e.getAttribute('aria-label')||'').trim().slice(0,24)).slice(0,12):[]}};
       item.click();return true;
     }
     const dialogRoots=[...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')];
     const found=dialogRoots.map(d=>({d,ed:pickEditor(d)})).find(x=>x.ed);
     const dialog=found?.d||null;
-    const ed=found?.ed||null;
-    if(action==="closed")return !ed&&location.href!=="https://x.com/compose/post";
-    if(!ed)return null;
+    const editor=found?.ed||null;
+    const ed=editor?.el||null;
+    const kind=editor?.kind||null;
+    if(action==="closed")return !ed&&!isComposeUrl(location.href);
+    if(!ed){
+      if(action==="paste")return {diag:{dialogs:dialogRoots.length,dialogTexts:dialogRoots.map(d=>(d.innerText||"").slice(0,180)).slice(0,3),textareas:document.querySelectorAll('textarea').length}};
+      return null;
+    }
     if(action==="paste"){
+      if(kind==="textarea"){
+        if((ed.value||"").trim())throw Error("quote_not_blank");
+        ed.focus();
+        const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set;
+        setter.call(ed,text);
+        ed.dispatchEvent(new Event("input",{bubbles:true}));
+        return true;
+      }
       if(ed.innerText.trim())throw Error("quote_not_blank");
       ed.focus();
       const dt=new DataTransfer();
@@ -115,9 +232,13 @@
       ed.dispatchEvent(new ClipboardEvent("paste",{clipboardData:dt,bubbles:true,cancelable:true}));
       return true;
     }
-    if(action==="ready"||action==="submit"){
-      const blocks=[...ed.querySelectorAll('[data-block="true"]')];
-      const value=blocks.length?blocks.map(b=>b.textContent).join("\n"):ed.innerText;
+    if(action==="ready"||action==="submit"||action==="target"){
+      let value=null;
+      if(kind==="textarea")value=ed.value||"";
+      else{
+        const blocks=[...ed.querySelectorAll('[data-block="true"]')];
+        value=blocks.length?blocks.map(b=>b.textContent).join("\n"):ed.innerText;
+      }
       // UIA/DOM readers do not agree on empty Draft.js blocks: one reader
       // returns the blank paragraphs while another omits them.  Empty lines
       // are layout only; compare the actual text blocks and keep every
@@ -128,6 +249,11 @@
       const btn=buttons[0];
       if(buttons.length!==1||btn.disabled||btn.getAttribute("aria-disabled")==="true")return {pending:"button"};
       if(action==="submit")btn.click();
+      if(action==="target"){
+        btn.scrollIntoView({block:"center"});
+        const rect=btn.getBoundingClientRect();
+        return {x:Math.round(rect.x+rect.width/2),y:Math.round(rect.y+rect.height/2),w:Math.round(rect.width),h:Math.round(rect.height),label:label(btn).slice(0,20),kind};
+      }
       return true;
     }
     throw Error("unknown_quote_action");
@@ -136,19 +262,25 @@
   async function run({postUrl,text},{open,inspect,invoke,check,until,sleep,owned,markDirty}){
     if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(postUrl)||!text?.trim())throw Error("invalid_quote");
     const quotes=postUrl+"/quotes";
+    const statusId=postUrl.split("/").pop();
+    // r143：只接受本次目标帖的引用编辑器 URL（裸 /compose/post 兼容，带 quote_tweet_id 时必须等于目标帖 id）。
+    const composeForThisQuote=u=>{try{const x=new URL(u);if(x.origin!=="https://x.com"||x.pathname.replace(/\/+$/,"")!=="/compose/post")return false;const q=x.searchParams.get("quote_tweet_id");return !q||q===statusId;}catch{return false;}};
+    // 提交后 tab 可能回到目标帖、新引用帖、个人页或 home；closed 只读放行这些本号落点。
+    const postSubmitPage=u=>{try{const x=new URL(u);return x.origin==="https://x.com"&&(x.pathname==="/home"||x.pathname==="/ymtuanlive"||/^\/ymtuanlive\/status\/\d{15,20}(?:\/|$)/.test(x.pathname)||x.pathname===new URL(postUrl).pathname);}catch{return false;}};
     const id=(await open(quotes)).id;
     let scanState="loading";
     const act=async action=>{
       const t=await inspect(id);
       if(t.pendingUrl||t.status!=="complete")return null;
-      if(["paste","submit","closed"].includes(action)&&
-        (t.url===postUrl||t.url==="https://x.com/compose/post"))owned.set(id,t.url);
+      // r143：让 owned 跟随合法的本流程 URL——目标帖/引用列表/带 quote_tweet_id 的引用编辑器（以及提交后只读 closed 的本号落点）。
+      const cur=typeof t.url==="string"?t.url:"";
+      if(cur===postUrl||cur===quotes||composeForThisQuote(cur)||(action==="closed"&&postSubmitPage(cur)))owned.set(id,cur);
       let proof=null;
       try{
         const [r]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func:globalThis.YangmaoIdentityProof.inPage,args:["@ymtuanlive",owned.get(id)]});
         if(r&&r.result&&typeof r.result==="object")proof=r.result;
       }catch(e){}
-      const result=await invoke(id,page,action,owned.get(id),text,globalThis.YangmaoIdentityProof?.source||"",proof);
+      const result=await invoke(id,page,action,owned.get(id),text,globalThis.YangmaoIdentityProof?.source||"",proof,postUrl);
       if(action==="scan"&&(!result||result.pending)){scanState=result?.pending||"page_unconfirmed";return null;}
       return result;
     };
@@ -167,10 +299,20 @@
     if(existing.url)return {ok:true,quoteUrl:existing.url,dedup:true};
     await navigate(postUrl);
     await check();
-    await until(()=>act("menu"),60000,"quote_menu_missing");
-    await until(()=>act("quote"),10000,"quote_action_missing");
+    let menuDiag=null,quoteDiag=null,pasteDiag=null;
+    await until(async()=>{const r=await act("menu");if(r&&r.diag)menuDiag=r.diag;return r===true;},60000,"quote_menu_missing").catch(e=>{
+      if(e.message==="quote_menu_missing")throw Error(e.message+":"+JSON.stringify(menuDiag));
+      throw e;
+    });
+    await until(async()=>{const r=await act("quote");if(r&&r.diag)quoteDiag=r.diag;return r===true;},10000,"quote_action_missing").catch(e=>{
+      if(e.message==="quote_action_missing")throw Error(e.message+":"+JSON.stringify(quoteDiag));
+      throw e;
+    });
     markDirty(id,true);
-    await until(()=>act("paste"),20000,"quote_composer_missing");
+    await until(async()=>{const r=await act("paste");if(r&&r.diag)pasteDiag=r.diag;return r===true;},20000,"quote_composer_missing").catch(e=>{
+      if(e.message==="quote_composer_missing")throw Error(e.message+":"+JSON.stringify(pasteDiag));
+      throw e;
+    });
     let reason="editor";
     await until(async()=>{
       const state=await act("ready");
@@ -182,16 +324,67 @@
       throw e;
     });
     await check("confirm");
-    if(await act("submit")!==true)throw Error("quote_submit_unconfirmed");
+    // 12-23 r138：真实手势点击（chrome.debugger Input.dispatchMouseEvent）——r135-136 证实 script 注入的
+    // .click() 不会触发 X 的发布提交（缺 user activation）；失败才退回旧 synthetic（兼容旧 Draft 页）。
+    async function trustedClick(tabId,x,y){
+      const owner="article-quote";
+      const arb=(typeof debuggerSessions!=="undefined")?debuggerSessions:null;
+      let attachedHere=false;
+      if(arb&&typeof arb.acquire==="function"){await arb.acquire(tabId,owner);}
+      else{await chrome.debugger.attach({tabId},"1.3");attachedHere=true;}
+      try{
+        await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mouseMoved",x,y});
+        await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mousePressed",x,y,button:"left",clickCount:1});
+        await new Promise(r=>setTimeout(r,60));
+        await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mouseReleased",x,y,button:"left",clickCount:1});
+      }finally{
+        if(arb&&typeof arb.release==="function"){try{await arb.release(tabId,owner);}catch(e){}}
+        else if(attachedHere){try{await chrome.debugger.detach({tabId});}catch(e){}}
+      }
+    }
+    const target=await act("target");
+    if(target&&Number.isFinite(target.x)&&Number.isFinite(target.y)){
+      // A lost response can follow a delivered mouse release. Never click again.
+      try{await trustedClick(id,target.x,target.y);}
+      catch{throw Error("quote_submit_unknown");}
+    }else if(target===true){
+      if(await act("submit")!==true)throw Error("quote_submit_unconfirmed");
+    }else throw Error("quote_submit_unconfirmed");
     await until(()=>act("closed"),25000,"quote_submit_unknown");
     markDirty(id,false);
-    await navigate(quotes);
-    for(let i=0;i<6;i++){
-      const result=await act("scan");
-      if(result?.url)return {ok:true,quoteUrl:result.url};
-      if(i<5){await chrome.tabs.reload(id);await sleep(10000);}
+    // 12-23 r144：r143 实证新引用帖已公开在 @ymtuanlive 主页（status2135602362970730609），但 /quotes 回扫无果。
+    // 同时查自己的主页时间线和目标 /quotes；每个落点最多3次，间隔受控 reload，全部带诊断。
+    const profile=postUrl.replace(/\/status\/\d+$/i,"");
+    const readbackLog=[];
+    async function readback(target,label){
+      await navigate(target);
+      for(let i=0;i<3;i++){
+        let result=null;
+        for(let k=0;k<12&&!result;k++){
+          result=await act("readback");
+          if(!result)await sleep(500);
+        }
+        if(result?.url){readbackLog.push({page:label,round:i+1,found:true});return result.url;}
+        if(result?.candidate){
+          const candidate=result.candidate;
+          if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
+            throw Error("quote_ambiguous");
+          await navigate(candidate);
+          const detail=await act("readback");
+          if(detail?.url===candidate)return candidate;
+          readbackLog.push({page:"detail",round:i+1,reason:"quote_text_unconfirmed"});
+          return null;
+        }
+        if(result?.diag?.reason==="quote_ambiguous")throw Error("quote_ambiguous");
+        readbackLog.push({page:label,round:i+1,diag:result?.diag||null});
+        if(i<2){try{await chrome.tabs.reload(id);}catch(e){} await sleep(8000);}
+      }
+      return null;
     }
-    throw Error("quote_readback_unknown");
+    let quoteUrl=await readback(profile,"profile");
+    if(!quoteUrl)quoteUrl=await readback(quotes,"quotes");
+    if(quoteUrl)return {ok:true,quoteUrl};
+    throw Error("quote_readback_unknown:"+JSON.stringify(readbackLog).slice(0,1800));
   }
   globalThis.YangmaoArticleQuote={run};
 })();

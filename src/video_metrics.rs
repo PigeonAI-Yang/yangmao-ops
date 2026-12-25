@@ -733,7 +733,6 @@ struct BiliProbe {
 
 fn open_bili_probe(
     db: &Path,
-    c: &Connection,
     probe: &BiliProbe,
     app: Option<&crate::App>,
     fresh: bool,
@@ -742,6 +741,7 @@ fn open_bili_probe(
         probe.origin.is_none() || !crate::daily_database(db),
         "正式归集库不读取隔离样页"
     );
+    let c = crate::connection_read(db)?;
     let (profile, account): (String, String) = c
         .query_row(
             "SELECT profile,account FROM firefox_profiles WHERE lane='bilibili-metrics'",
@@ -771,7 +771,7 @@ fn open_bili_probe(
     if let Some(reason) = hold {
         return Ok(json!({"status":"account_stop","reason":reason}));
     }
-    let shared = crate::browser_routing::shared_profile(c, "bilibili-metrics")?;
+    let shared = crate::browser_routing::shared_profile(&c, "bilibili-metrics")?;
     if shared.is_some() && app.is_none() {
         anyhow::bail!("已配置共享统计窗口，须从同一工作台入口执行");
     }
@@ -782,8 +782,9 @@ fn open_bili_probe(
     let selected = if let Some((_, _, exe)) = &shared {
         Some(exe.clone())
     } else {
-        crate::browser_routing::exclusive_executable(c, "bilibili-metrics")?
+        crate::browser_routing::exclusive_executable(&c, "bilibili-metrics")?
     };
+    drop(c);
     let config = crate::firefox_observer::Config::new(
         selected
             .as_deref()
@@ -802,7 +803,7 @@ fn open_bili_probe(
     if lock.try_lock().is_err() {
         return Ok(json!({"status":"profile_reserved"}));
     }
-    let blocked: bool = c.query_row(
+    let blocked: bool = crate::connection_read(db)?.query_row(
         "SELECT EXISTS(SELECT 1 FROM firefox_effective_stops
         WHERE account=?1 AND cleared_at IS NULL AND scope IN ('account','bilibili-metrics'))",
         [&account],
@@ -854,7 +855,7 @@ fn open_bili_probe(
         stop["status"].as_str(),
         Some("forbidden" | "rate_limit" | "verification_required" | "login" | "login_required")
     ) {
-        c.execute(crate::browser_work::INSERT_STOP,
+        crate::connection(db)?.execute(crate::browser_work::INSERT_STOP,
             params![account,0,stop["status"].as_str().unwrap(),
               format!("B 站创作中心停止：{}{}",stop["status"],stop["http_status"].as_u64().map(|n|format!("（HTTP {n}）")).unwrap_or_default()),
               Utc::now().to_rfc3339(),Option::<String>::None])?;
@@ -886,8 +887,8 @@ pub(crate) fn bili_probe(db: &Path, args: &[String]) -> Result<Value> {
         "B 站后台读取候选尚未接管正式归集"
     );
     let probe = bili_probe_args(args, true)?;
-    let c = crate::connection(db)?;
-    let result = open_bili_probe(db, &c, &probe, None, false)?;
+    drop(crate::connection(db)?);
+    let result = open_bili_probe(db, &probe, None, false)?;
     Ok(json!({"scope":"isolated_bilibili_creator_candidate","result":result}))
 }
 
@@ -956,7 +957,7 @@ fn write_bili_capture(
         WHERE day=?1 AND slot=?2 AND state='running')",params![day,slot],|r|r.get(0))?;
     ensure!(running,"统计子单已结束，不能再写样本");
     let episode = delivery["episode"].as_str().context("样本无交付期次")?;
-    let mut samples = vec![];
+    let mut samples: Vec<Value> = vec![];
     let precision = if probe.origin.is_none() {
         "creator_exact"
     } else {
@@ -990,8 +991,8 @@ fn write_bili_capture(
                 .filter(|age| *age >= 0);
             ensure!(age.is_some() || (delivery["target_selection"]=="creator_list" && published.is_none()), "实发时间无效");
             let url = delivery["url"].as_str().context("缺交付链接")?;
-            let title = result["title"]
-                .as_str()
+            let title = delivery["discovered_title"].as_str().or_else(|| result["title"].as_str())
+                .or_else(|| observation["title"].as_str())
                 .filter(|t| !t.is_empty())
                 .unwrap_or(&probe.work_id);
             work(
@@ -1029,11 +1030,14 @@ fn write_bili_capture(
                     "value":field["value"],"unit":field["unit"],"raw":field["raw"],
                     "work_id":probe.work_id,"episode":episode,"observed_at":when,"original":id,
                     "original_url":original_url,"precision":precision});
-                if surface == "work_list"
-                    && field["label"] == "播放量"
-                    && observation["label"] == "播放量"
-                {
-                    let count = numeric(&observation["value"]).context("后台播放量不是确数")?;
+                let list_plays=surface=="work_list" && observation["label"]=="播放量";
+                let total=surface=="analysis" && observation["display_label"]=="总播放"
+                    && !samples.iter().any(|s|s["metric"]=="bilibili_creator_plays");
+                if field["label"]=="播放量" && (list_plays || total) {
+                    let count = numeric(&field["value"]).context("后台播放量不是确数")?;
+                    if list_plays {
+                        ensure!(Some(count)==numeric(&observation["value"]), "列表播放量与原显示不一致");
+                    }
                     if count <= i64::MAX as u64 {
                         sample(
                             &savepoint,
@@ -1191,8 +1195,10 @@ fn capture_bili_inner(
         params![day, slot, frozen],
     )?;
     tx.commit()?;
-    let result = open_bili_probe(db, &c, &probe, app, scheduled.is_some())
+    drop(c);
+    let result = open_bili_probe(db, &probe, app, scheduled.is_some())
         .unwrap_or_else(|err| json!({"status":"observer_error","reason":err.to_string()}));
+    let mut c = crate::connection(db)?;
     let receipt = match finish_bili_capture(&mut c, &probe, day, &slot, &delivery, result) {
         Ok(receipt) => receipt,
         Err(error) => finish_bili_capture(
@@ -1232,7 +1238,7 @@ pub(crate) async fn capture_bili_api(
         if request.inspect_account {
             return Err(crate::invalid(StatusCode::CONFLICT, "Chrome 补采只读取原班作品"));
         }
-        return tokio::task::spawn_blocking(move || {
+        return crate::pool::spawn_blocking(move || {
             let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/bilibili");
             bili_chrome::prepare_manual(
                 &app, &day, source, &request.run_key, &request.episode, &request.url,
@@ -1266,7 +1272,7 @@ pub(crate) async fn capture_bili_api(
     if request.inspect_account {
         flags.push("--inspect-account".into());
     }
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::pool::spawn_blocking(move || {
         let _write_role = crate::pool::enter_http_write_role("POST /api/days/:date/video-metrics/bilibili");
         capture_bili_inner(&app.db, &flags, &day, Some(&app), None)
     })
@@ -1283,7 +1289,7 @@ pub(crate) struct BiliTargetRequest {
     delivery_receipt: String,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct BiliTarget {
     episode: String,
     account: String,
@@ -1332,6 +1338,10 @@ fn auto_bili_target(root: &Path, planned: DateTime<FixedOffset>) -> Result<AutoT
     let root = root.canonicalize().context("发布助手交付库不可读")?;
     let day = planned.with_timezone(&local()).date_naive().to_string();
     let candidates = crate::video_delivery_lookup::candidates(&root, &day, false, "bilibili", Some(BILI_ACCOUNT))?;
+    select_bili_receipt(candidates, planned)
+}
+
+fn select_bili_receipt(candidates:Vec<crate::video_delivery_lookup::DeliveryCandidate>,planned: DateTime<FixedOffset>) -> Result<AutoTarget> {
     for candidate in candidates {
         use crate::video_delivery_lookup::PublicationEvidence;
         let (url, time, file, sha256) = match candidate.publication {
@@ -1373,7 +1383,7 @@ pub(crate) async fn read_bili_target(
     if scheduled_slot(&slot).is_none() {
         return Err(crate::invalid(StatusCode::NOT_FOUND, "没有该采样班次"));
     }
-    let c = crate::connection(&app.db)?;
+    let c = crate::connection_read(&app.db)?;
     Ok(Json(target_view(
         &day,
         &slot,
@@ -1449,13 +1459,31 @@ pub(crate) async fn bind_bili_target(
     Ok(Json(target_view(&day, &slot, Some(&target))))
 }
 
-fn resolve_bili_target(
+fn bind_automatic(
     c: &Connection,
+    day: &str,
+    slot: &str,
+    target: &BiliTarget,
+) -> Result<()> {
+    ensure!(target.account == BILI_ACCOUNT && bid(&target.url) == Some(&target.work_id),
+        "原班账号或作品绑定失效");
+    c.execute("INSERT OR IGNORE INTO video_bili_targets VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![day,slot,target.episode,target.account,target.work_id,target.url,target.file,target.sha256,target.selection])?;
+    ensure!(bili_target(c,day,slot)?.as_ref()==Some(target),"原班作品已换版");
+    Ok(())
+}
+
+fn resolve_bili_target(
+    db: &Path,
     day: &str,
     slot: &str,
     planned_at: &str,
 ) -> Result<AutoTarget> {
-    let target = if let Some(target) = bili_target(c, day, slot)? {
+    let existing = {
+        let c=crate::connection_read(db)?;
+        bili_target(&c,day,slot)?
+    };
+    let target = if let Some(target) = existing {
         target
     } else {
         let planned = stamp(planned_at).context("缺已核对的采样计划时间")?;
@@ -1468,20 +1496,8 @@ fn resolve_bili_target(
             Ok(result) => return Ok(result),
             Err(_) => return Ok(AutoTarget::Unconfirmed { episode:String::new(), reason:"delivery_catalogue_unreadable" }),
         };
-        c.execute(
-            "INSERT INTO video_bili_targets VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
-                day,
-                slot,
-                target.episode,
-                target.account,
-                target.work_id,
-                target.url,
-                target.file,
-                target.sha256,
-                target.selection
-            ],
-        )?;
+        let c=crate::connection(db)?;
+        bind_automatic(&c,day,slot,&target)?;
         target
     };
     ensure!(
@@ -1498,8 +1514,7 @@ pub(crate) fn scheduled_capture(
     planned_at: &str,
 ) -> Result<Option<Value>> {
     ensure!(app.video_clock, "此工作台未启后台归集时钟");
-    let c = crate::connection(&app.db)?;
-    let target=match resolve_bili_target(&c,day,slot,planned_at)? {
+    let target=match resolve_bili_target(&app.db,day,slot,planned_at)? {
         AutoTarget::Found(target)=>target,
         AutoTarget::Missing=>return Ok(None),
         AutoTarget::Unconfirmed{episode,reason}=>return Ok(Some(json!({"target_resolution":{
@@ -1572,6 +1587,7 @@ mod automatic_bili_target {
     use super::*;
 
     #[test]
+    #[ignore = "requires local G:/Yangmao-Media delivery artifact outside this repository"]
     fn original_receipt_serves_late_and_following_day() -> Result<()> {
         let folder = std::env::temp_dir().join(format!(
             "ym-ops-automatic-bili-target-{}-{}",
@@ -1819,8 +1835,9 @@ pub(crate) fn tick(db: &Path) -> Result<()> {
     if let Some(request) = bili {
         let probe: BiliProbe = serde_json::from_str(&request)?;
         tx.commit()?;
+        drop(c);
         let result = if stamp(&due).is_some_and(|due| now - due < Duration::minutes(10)) {
-            match open_bili_probe(db, &c, &probe, None, false) {
+            match open_bili_probe(db, &probe, None, false) {
                 Ok(observation) => observation,
                 Err(err) => json!({"status":"observer_error","reason":err.to_string()}),
             }
@@ -1836,7 +1853,7 @@ pub(crate) fn tick(db: &Path) -> Result<()> {
             "business_day":day,"slot":slot,"result":result,"platform_write_actions":0,"real_samples_inserted":0,
             "platforms":[{"platform":"bilibili","work_id":probe.work_id,"status":result["status"],
                 "samples":[],"scope":"fixture_only"}]});
-        c.execute(
+        crate::connection(db)?.execute(
             "UPDATE video_collection_jobs SET state=?3,finished_at=?4,detail=?5
             WHERE day=?1 AND slot=?2 AND state='running'",
             params![

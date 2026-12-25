@@ -211,8 +211,12 @@ const PLATFORM_ICON: Record<string, {icon: string; color: string}> = {
 };
 
 const fmt = (n: number | null | undefined) => (n == null ? "—" : n.toLocaleString("zh-CN"));
-const compact = (n: number | null | undefined) =>
-  n == null ? "—" : n >= 10000 ? Number((n / 10000).toFixed(1)) + "万" : fmt(n);
+const compact = (n: number | string | null | undefined) => {
+  if (n == null) return "—";
+  const num = typeof n === "number" ? n : Number(n);
+  if (!Number.isFinite(num)) return String(n);
+  return num >= 10000 ? Number((num / 10000).toFixed(1)) + "万" : fmt(num);
+};
 /* 单位拼接：百分比直接贴数字（32.5%），其余单位前留一个空格（25.5 秒）；无单位留空。 */
 const unitSuffix = (unit?: string | null) => (!unit ? "" : unit === "%" ? "%" : " " + unit);
 const signed = (n: number | null | undefined) => (n == null ? "—" : (n >= 0 ? "+" : "") + fmt(n));

@@ -2,9 +2,34 @@ const test=require("node:test"),assert=require("node:assert/strict"),vm=require(
 const fs=require("node:fs"),path=require("node:path");
 const draft="https://x.com/compose/articles/edit/1234567890123456789";
 const post="https://x.com/ymtuanlive/status/1234567890123456789";
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false}={}){
+// Exercise the same identity signals the service worker passes to the page.
+function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
+  class Element{
+    getClientRects(){return [{}];}
+    closest(){return null;}
+    getAttribute(name){return name==="href"?this.href:null;}
+    querySelectorAll(){return [];}
+  }
+  const anchors=links.map(href=>Object.assign(new Element(),{href}));
+  const nav=Object.assign(new Element(),{querySelectorAll:()=>anchors});
+  const switcher=Object.assign(new Element(),{innerText:handles});
+  const ctx={Element,URL,location:new URL(href),getComputedStyle:()=>({visibility:"visible"}),
+    document:{querySelectorAll:q=>q==="nav"?[nav]:q.includes("Profile_Link")?anchors:
+      q.includes("AccountSwitcher")?[switcher]:q.includes("alertdialog")?Array.from({length:dialogs},()=>new Element()):[]}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
+  return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
+}
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,releaseLost=false}={}){
+  let cropAt=Infinity,applied=false;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
-  const packet=material(note,ref=>({name:ref,b64:"AQ==",mime:"image/png"}),verifyOnly);
+  const packet=material(note,ref=>{
+    if(!process.env.ARTICLE_REPLAY_NOTE||note!==fs.readFileSync(process.env.ARTICLE_REPLAY_NOTE,"utf8"))
+      return {name:ref,b64:"AQ==",mime:"image/png"};
+    const file=path.join(path.dirname(process.env.ARTICLE_REPLAY_NOTE),ref);
+    const bytes=fs.readFileSync(file);
+    assert.ok(bytes.length>0);
+    return {name:path.basename(ref),b64:bytes.toString("base64"),mime:/\.png$/i.test(ref)?"image/png":"image/jpeg"};
+  },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
   let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null;
   const calls=[],texts=[],tabs=new Map();
@@ -14,9 +39,11 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   // 只有插图前的重新聚焦能让 pasteImage 看到 focused=true。
   const win={focused:false,calls:[],atImage:null};
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
-  const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},
+  const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},URL,
     YangmaoDesktopIdentity:{workWindow:async()=>({id:9,focused:win.focused})},
-    chrome:{tabs:{
+    chrome:{debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async(_,__,p)=>{
+      calls.push(p.type);if(releaseLost&&p.type==="mouseReleased")throw Error("lost response");
+    }},tabs:{
       async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};tabs.set(seq,t);return t;},
       async update(id,{url}){tabs.get(id).url=url;},
       async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
@@ -32,7 +59,9 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       const tab=tabs.get(target.tabId);
       calls.push(cmd);
       switch(cmd){
-        case "scan":return [{result:calls.includes("submit")?{url:post+"1"}:{empty:true}}];
+        case "scan":return [{result:{empty:true}}];
+        case "target":return [{result:releaseLost?{x:30,y:50}:true}];
+        case "readback":return [{result:calls.includes("submit")?{url:post+"1"}:null}];
         case "ready":return [{result:notReady?{pending:"button"}:true}];
         case "menu":case "quote":case "paste":case "submit":case "closed":break;
         case "undo":
@@ -51,8 +80,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "create":{
           let clicks=0;
           const button={getAttribute:()=>"create",click:()=>clicks++};
-          const run=(handles,links)=>vm.runInNewContext("("+func.toString()+")('create',location.href)",{
-            location:{href:tab.url},document:{
+          const run=(handles,links)=>vm.runInNewContext("("+func.toString()+")('create',location.href,'',proof)",{
+            proof:identity(tab.url,handles,links),location:{href:tab.url},document:{
               querySelector:()=>({innerText:handles}),
               querySelectorAll:s=>s.includes("AccountSwitcher")?[{innerText:handles}]:
                 s.includes("Profile_Link")?links.map(href=>({href})):s.includes("button")?[button]:[]
@@ -68,12 +97,14 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           assert.equal(clicks,1);
           tab.url=draft;break;
         }
-        case "state":return [{result:{title,hasCover:cover,composer:true,draftOk:true,textBlocks:texts.length,imgs,
+        case "state":return [{result:{title,hasCover:cover&&(target.tabId===1||(!missingCover&&(!lateCrop||applied))),
+          dialogs:Number(!applied&&now>=cropAt),composer:true,draftOk:true,textBlocks:texts.length,imgs,
           focus:{docHasFocus:true,activeElement:"composer",activeInComposer:true,domSelCollapsed:true,
             domSelInComposer:true,draftHasFocus:true,draftCollapsed:true,draftAnchorKey:"tail",
             draftAnchorOffset:0,lastBlockKey:"tail",lastBlockType:"unstyled",lastBlockLen:0}}}];
         case "setTitle":title=arg;break;
-        case "setCover":cover=true;break;
+        case "setCover":cover=true;if(lateCrop)cropAt=now+1800;return [{result:{ok:true,via:"image_only"}}];
+        case "applyDialog":applied=true;return [{result:{clicked:true}}];
         case "pasteImage":win.atImage=win.focused;imgs++;
           // loseOnImage=永久改写（必须失败）；healOnImage=前 3 次 texts 读到空、
           // 第 3 次读时恢复原块（模拟 Draft 异步回写后自愈），验证轮询容忍瞬态改写。
@@ -97,7 +128,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "texts":{
           if(heal){heal.reads++;if(heal.reads>=3){texts.splice(0);texts.push(...heal.saved);heal=null;}}
           return [{result:(badProbe&&target.tabId===2?[]:texts).slice()}];}
-        case "confirm":tab.url=post;break;
+        case "confirm":tab.url=post;if(confirmLost)return [{result:null}];break;
         case "cover":return [{result:{confirmed:true}}];
         case "dialog":case "publish":case "cleanup":break;
         default:throw Error(cmd);
@@ -147,6 +178,48 @@ test("existing draft readback never creates, writes or publishes",async()=>{
     assert.ok(calls.every(c=>["state","texts"].includes(c)));
   }
   await assert.rejects(replay({read:true,verifyOnly:false}),/invalid_readback/);
+});
+test("cover preview before the crop dialog is not a completed upload",async()=>{
+  const note="---\ncover: c.png\n---\n# Title\n\none\n\n![[i.png]]\n\ntwo";
+  const {result,calls}=await replay({note,lateCrop:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(calls.filter(c=>c==="applyDialog").length,1);
+  assert.ok(calls.indexOf("applyDialog")<calls.indexOf("pasteHTML"));
+  assert.equal(result.verify.cover_ok,true);
+  const lost=await replay({note,missingCover:true,verifyOnly:false});
+  assert.equal(lost.result.ok,false);
+  assert.equal(lost.result.tries.at(-1).hasCover,false);
+  assert.equal(lost.result.error,"server_cover_missing");
+  assert.equal(lost.calls.filter(c=>c==="setCover").length,1);
+  assert.ok(!lost.calls.includes("publish")&&!lost.calls.includes("reserved"));
+});
+test("a missing confirm response is resolved by URL, without another publish",async()=>{
+  const {result,calls}=await replay({verifyOnly:false,confirmLost:true});
+  assert.equal(result.postUrl,post);
+  assert.equal(result.confirmResultLost,true);
+  assert.equal(calls.filter(c=>c==="confirm").length,1);
+});
+test("quote mouse release without a response cannot fall through to a second submit",async()=>{
+  const {result,calls}=await replay({quote:true,releaseLost:true});
+  assert.equal(calls.filter(c=>c==="mouseReleased").length,1);
+  assert.ok(!calls.includes("submit"));
+  assert.equal(result.ok,false);
+});
+test("only the expected publish dialog can be confirmed with fresh account evidence",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-shell.js"),"utf8");
+  let clicks=0;
+  const btn={getAttribute:()=>"Publish",offsetParent:{},click(){clicks++;}};
+  const dialog={querySelectorAll:()=>[btn]};
+  const page=vm.runInNewContext("("+src.slice(src.indexOf("function page("),src.indexOf("async function execute(")).trim()+")",{
+    location:{href:draft},document:{querySelectorAll:()=>[dialog]}});
+  const proof=identity(draft,"",undefined,1);
+  assert.equal(proof.verdict,"unconfirmed");
+  assert.equal(proof.hits,2);
+  for(const bad of [{...proof,hits:1},{...proof,url:post},{...proof,dialogs:2},identity(draft,"@other",undefined,1)])
+    assert.throws(()=>page("confirm",draft,"",bad));
+  assert.equal(clicks,0);
+  assert.equal(page("confirm",draft,"",proof),true);
+  assert.equal(clicks,1);
 });
 test("verify only: client and server, close both, no publish",async()=>{
   const {result,calls,tabs}=await replay();
@@ -199,13 +272,18 @@ test("simulated publication confirms once after two reads",async()=>{
 test("quote confirms once after reservation and cleans up",async()=>{
   const {result,calls,tabs}=await replay({quote:true});
   assert.equal(result.ok,true,JSON.stringify(result));
-  assert.deepEqual(calls,["scan","menu","quote","paste","ready","reserved","submit","closed","scan"]);
+  assert.deepEqual(calls,["scan","menu","quote","paste","ready","reserved","target","submit","closed","readback"]);
   assert.equal(tabs.size,0);
 });
-if(process.env.ARTICLE_REPLAY_NOTE)test("3539 real note, simulated Chrome",async()=>{
+if(process.env.ARTICLE_REPLAY_NOTE)test("local article with original media, simulated Chrome",async()=>{
   const {result,calls,tabs}=await replay({note:fs.readFileSync(process.env.ARTICLE_REPLAY_NOTE,"utf8")});
-  assert.equal(result.stage,"verified",JSON.stringify(result));assert.equal(result.verify.actual,129);
-  assert.equal(result.verify.expected_inline,9);assert.equal(calls.filter(x=>x==="pasteHTML").length,10);
+  const count=Number(process.env.ARTICLE_REPLAY_INLINE||9);
+  assert.equal(result.stage,"verified",JSON.stringify(result));
+  assert.equal(result.verify.actual,Number(process.env.ARTICLE_REPLAY_BLOCKS||129));
+  assert.equal(result.verify.cover_ok,true);
+  assert.equal(result.verify.expected_inline,count);
+  assert.equal(calls.filter(x=>x==="pasteImage").length,count);
+  assert.equal(calls.filter(x=>x==="pasteHTML").length,count+1);
   assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
 });
 test("local timeout: query only the existing result; never resubmit",async()=>{
@@ -249,7 +327,7 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/background.js"),"utf8");
   let tick,release,busy=false;
   const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
-  const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",
+  const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",CLOSEOUT_ALARM:"ym-tab-closeout-sweep",wakeBudgetTickWaiters(){},growthPollFromAlarm:noop,
     jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
     readScanTransport:transport,desktopTransport:transport,screenshotTransport:transport,postMetrics:transport,articleTransport:transport,
     tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:true,followReadbackBusy:false,
@@ -287,35 +365,67 @@ test("quote page checks compact account, explicit empty state and existing quote
       q.includes("primaryColumn")?[root]:[];
     return {location:{href:post+"/quotes"},document:{querySelectorAll:select,querySelector:q=>select(q)[0]}};
   }
-  assert.equal(scan("scan",post+"/quotes","quote")?.empty,true);
+  assert.equal(scan("scan",post+"/quotes","quote","",identity(post+"/quotes"))?.empty,true);
   const read=(change)=>{
     const ctx=context();
     change(ctx.document);
-    return vm.runInNewContext("("+scan.toString()+")('scan',location.href,'quote')",ctx);
+    ctx.proof=identity(ctx.location.href,ctx.document.querySelector("AccountSwitcher").innerText,[ctx.document.querySelector("Profile_Link").href]);
+    return vm.runInNewContext("("+scan.toString()+")('scan',location.href,'quote','',proof)",ctx);
   };
   assert.throws(()=>read(d=>d.querySelector("Profile_Link").href="https://x.com/other"),/wrong_account/);
   assert.throws(()=>read(d=>d.querySelector("AccountSwitcher").innerText="@other"),/wrong_account/);
   assert.equal(read(d=>d.querySelector("primaryColumn").innerText="请稍后再试"),null);
   assert.equal(read(d=>d.querySelector("primaryColumn").querySelector=()=>({})),null);
-  assert.equal(read(d=>d.querySelector("primaryColumn").querySelectorAll=()=>[{querySelector:()=>null}]),null);
+  assert.equal(read(d=>d.querySelector("primaryColumn").querySelectorAll=()=>[{querySelector:()=>null,querySelectorAll:()=>[]}]),null);
   assert.equal(read(d=>d.querySelector("primaryColumn").querySelectorAll=()=>[{
     querySelector:q=>q==="time"?{closest:()=>({href:post+"1"})}:{innerText:"quote"}
   }]).url,post+"1");
   assert.equal(read(d=>d.querySelector("primaryColumn").innerText="帖子中写着还没有引用"),null);
 });
 
+test("a clipped quote, unrelated profile post or duplicate is not a verified quote",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0],clip=body.slice(0,45)+"…显示更多";
+  const row=(href,text,links=[])=>({querySelector:q=>q==="time"?{closest:()=>({href})}:{innerText:text},
+    querySelectorAll:q=>q==='a[href]'?links.map(href=>({href})):[]});
+  const scan=(href,articles,action="readback")=>{
+    const page=vm.runInNewContext(source,{URL,location:{href},document:{querySelector:()=>({querySelectorAll:()=>articles})}});
+    return page(action,href,body,"",identity(href),post);
+  };
+  const item=row(post+"1",body,[post]);
+  assert.equal(scan(profile,[item]).url,post+"1");
+  assert.equal(scan(profile,[row(post+"1",body)]).url,undefined);
+  assert.equal(scan(profile,[row(post+"1",clip,[post])]).url,undefined);
+  assert.equal(scan(post+"/quotes",[item,row(post+"2",body)]).url,undefined);
+  assert.throws(()=>scan(post+"/quotes",[row(post+"1",clip)],"scan"),/ambiguous/);
+  assert.equal(scan(post+"/quotes",[item,item]).url,post+"1");
+});
+
+test("the server probe stops at the first access denial without reloading",async()=>{
+  const {probeServerReadback}=await import("../tools/x-article-publish/cover-verify.mjs");
+  for(const step of ["state","texts"]){
+    const calls=[];
+    await assert.rejects(()=>probeServerReadback({draftUrl:draft,hydrateTimeoutMs:5,retryGapMs:1,attempts:2,
+      openTabFn:async()=>({id:1}),closeTabFn:async()=>calls.push("closed"),evaluateFn:async()=>calls.push("reload"),
+      execFn:async(id,cmd)=>{calls.push(cmd);if(cmd===step)throw Error("access_stopped");return {composer:true,draftOk:true};}
+    }),/access_stopped/);
+    assert.deepEqual(calls,step==="state"?["state","closed"]:["state","texts","closed"]);
+  }
+});
 test("quote waits before reservation and rechecks Draft blocks on submit",async()=>{
   const {calls}=await replay({quote:true,notReady:true});
   assert.ok(calls.includes("ready")&&!calls.includes("reserved")&&!calls.includes("submit"));
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
   let clicks=0;
-  const btn={click:()=>++clicks,getAttribute:()=>null};
+  const btn={click:()=>++clicks,getAttribute:()=>"Post",getClientRects:()=>[{}]};
   const blocks=["first","","second"].map(textContent=>({textContent}));
-  const ed={innerText:"first\n\n\nsecond",querySelectorAll:()=>blocks};
-  const dialog={querySelector:()=>ed,querySelectorAll:()=>[btn]};
-  const page=vm.runInNewContext("("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")",{
-    location:{href:post},document:{querySelector:q=>q.includes("dialog")?dialog:null,
-      querySelectorAll:q=>q.includes("AccountSwitcher")?[{innerText:"@ymtuanlive",querySelectorAll:()=>[]}]:[]}});
+  const ed={innerText:"first\n\n\nsecond",querySelector:()=>blocks[0],querySelectorAll:()=>blocks};
+  const dialog={querySelectorAll:q=>q.includes("contenteditable")?[ed]:q.includes("button")?[btn]:[]};
+  const invoke=vm.runInNewContext("("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")",{
+    URL,location:{href:post},document:{querySelector:()=>null,
+      querySelectorAll:q=>q.includes("sheetDialog")?[dialog]:[]}});
+  const page=(action,url,text)=>invoke(action,url,text,"",identity(url));
   const body="first\n\nsecond";
   assert.equal(page("ready",post,body),true);
   // UIA may omit empty Draft.js blocks altogether; layout-only blank lines

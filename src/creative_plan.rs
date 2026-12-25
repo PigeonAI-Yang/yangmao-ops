@@ -627,7 +627,14 @@ fn derive(
         "draft_versions",
         json!({"revision":rev,"saved_at":saved_at,"decision":decision}),
     ));
-    let draft_ref = json!({"fact":fact,"channel":channel,"revision":rev});
+    let mut draft_ref = json!({"fact":fact,"channel":channel,"revision":rev});
+    if channel == "x" {
+        let layout = crate::layout::Layout::read(c, day, &fact, &channel, rev)?;
+        let minimum = crate::manual_x::effective_min_images("x", layout.post_relation(), &layout);
+        let count = layout.media_ids().count() as u64;
+        draft_ref["image_count"] = count.into();
+        draft_ref["media_gap"] = minimum.saturating_sub(count).into();
+    }
     let base = |state: &str, role: Value, ev: Vec<Value>| {
         json!({"derived_state":state,"next_role":role,"evidence":ev,
             "draft":draft_ref,"schedule":null,"effect":null,"unknown_reason":null})
@@ -639,17 +646,21 @@ fn derive(
         return Ok(base("drafting", json!("校对"), evidence_list));
     }
     // 交接：交付包精确到 day/fact/channel/rev，最新一条决定进度。
-    let handoff: Option<(String, Option<String>)> = c
+    let handoff: Option<(String, Option<String>, Option<String>, Option<i64>, Option<String>)> = c
         .query_row(
-            "SELECT w.state,p.received_at FROM role_work_packages p
+            "SELECT w.state,p.received_at,p.received_by,pub.id,pub.state FROM role_work_packages p
              JOIN role_work w ON w.id=p.task_id
+             LEFT JOIN role_work pub ON pub.day=w.day AND pub.kind='publish' AND pub.fact=p.fact
+               AND pub.request_key=('writing:' || w.artifact || ':publish')
              WHERE p.day=?1 AND p.fact=?2 AND p.channel=?3 AND p.rev=?4 AND w.kind IN ('short','article','thread','image')
+               AND (?3<>'x' OR (w.kind='short' AND
+                 (w.request_key NOT LIKE 'writing:%' OR w.request_key LIKE 'writing:%:delivery')))
              ORDER BY p.delivered_at DESC LIMIT 1",
             params![day, fact, channel, rev],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((wstate, received_at)) = handoff else {
+    let Some((wstate, received_at, recipient, publish_task, publish_state)) = handoff else {
         return Ok(base("approved", json!("CEO"), evidence_list));
     };
     evidence_list.push(evidence(
@@ -682,7 +693,13 @@ fn derive(
         r
     };
     let Some((job_id, jstate, due_at, intent_at, receipt)) = job else {
-        return Ok(base("delivered", json!("CEO"), evidence_list));
+        let mut row = base("delivered", json!("CEO"), evidence_list);
+        if channel == "x" {
+            row["draft"]["received_by"] = json!(recipient);
+            row["draft"]["publish_task"] = json!(publish_task);
+            row["draft"]["publish_state"] = json!(publish_state);
+        }
+        return Ok(row);
     };
     let receipt_v: Value = receipt
         .as_deref()
@@ -773,6 +790,57 @@ fn derive(
     row["derived_state"] = json!("publish_unknown");
     row["unknown_reason"] = json!(format!("队列单状态 {jstate} 未识别，待对账"));
     Ok(row)
+}
+
+#[derive(Deserialize)]
+pub struct DraftQuery {
+    channel: String,
+    fact: Option<String>,
+}
+
+// Only return the choices a writer can use. Deriving publication and metrics
+// for the entire plan is unnecessary on each editor open.
+pub async fn draft_choices(
+    State(app): State<Arc<App>>,
+    Path(day): Path<String>,
+    h: HeaderMap,
+    Query(q): Query<DraftQuery>,
+) -> ApiResult<Json<Value>> {
+    check(&app, &h, &day)?;
+    if crate::channel_owner(&q.channel).is_none() {
+        return Err(invalid(StatusCode::BAD_REQUEST, "未知渠道"));
+    }
+    let c = crate::connection_read(&app.db)?;
+    let bound: Option<(String, i64)> = c.query_row(
+        "SELECT plan_item_id, plan_item_version FROM plan_item_links
+         WHERE business_day=?1 AND fact=?2 AND channel=?3
+         ORDER BY revision DESC, plan_item_version DESC LIMIT 1",
+        params![day, q.fact, q.channel], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(anyhow::Error::from)?;
+    let mut stmt = c.prepare(
+        "SELECT p.plan_item_id,p.current_version,json_extract(v.snapshot,'$.title'),
+             COALESCE(json_extract(v.snapshot,'$.carrier'),'')
+         FROM plan_items p JOIN plan_item_versions v
+           ON v.plan_item_id=p.plan_item_id AND v.version=p.current_version
+         WHERE p.business_day=?1 AND (?2 IS NULL OR p.plan_item_id=?2)
+           AND v.event<>'withdraw' AND NOT COALESCE(json_extract(v.snapshot,'$.withdrawn'),0)
+         ORDER BY p.created_at,p.rowid",
+    ).map_err(anyhow::Error::from)?;
+    let mut rows = stmt.query(params![day, bound.as_ref().map(|b| &b.0)])
+        .map_err(anyhow::Error::from)?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next().map_err(anyhow::Error::from)? {
+        let carrier: String = row.get(3).map_err(anyhow::Error::from)?;
+        if carrier_matches(&carrier, &q.channel) {
+            items.push(json!({
+                "plan_item_id":row.get::<_,String>(0).map_err(anyhow::Error::from)?,
+                "plan_item_version":row.get::<_,i64>(1).map_err(anyhow::Error::from)?,
+                "title":row.get::<_,String>(2).map_err(anyhow::Error::from)?,
+                "carrier":carrier,
+            }));
+        }
+    }
+    Ok(Json(json!({"items":items,"bound_version":bound.map(|b| b.1)})))
 }
 
 #[derive(Deserialize, Default)]

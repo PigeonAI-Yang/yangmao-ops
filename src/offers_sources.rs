@@ -228,7 +228,14 @@ fn readme(mut doc:&str)->Result<BTreeMap<String,Row>>{
             let end=doc.find('<').unwrap_or(doc.len());let part=&doc[..end];doc=&doc[end..];
             if heading.is_some()||cell.is_some(){
                 let literal=unescape(part)?;let literal=literal.trim();
-                if !literal.is_empty(){if let Some(h)=heading.as_mut(){h.push_str(literal);}if let Some((_,c))=cell.as_mut(){c.text.push(literal.to_owned());}}
+                if !literal.is_empty() {
+                    if let Some(h) = heading.as_mut() {
+                        h.push_str(literal);
+                    }
+                    if let Some((_, c)) = cell.as_mut() {
+                        c.text.push(literal.to_owned());
+                    }
+                }
             }
         }
     }
