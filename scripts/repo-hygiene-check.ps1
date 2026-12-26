@@ -55,8 +55,17 @@ if ($localBranches.Count -gt $MaxExtraBranches) {
   Add-Issue 'stale-branches' "Found $($localBranches.Count) non-main local branches (limit $MaxExtraBranches). Clean up merged/obsolete branches." $false
 }
 
-# 4. Check main checkout branch & drift (when mainRoot exists)
-$mainBranch = (git -C $mainRoot branch --show-current).Trim()
+# 4. Check main checkout branch & drift (clear inherited GIT_DIR/GIT_WORK_TREE inside git hooks)
+$savedGitDir = $env:GIT_DIR
+$savedGitWt = $env:GIT_WORK_TREE
+try {
+  Remove-Item Env:GIT_DIR -ErrorAction SilentlyContinue
+  Remove-Item Env:GIT_WORK_TREE -ErrorAction SilentlyContinue
+  $mainBranch = (git -C $mainRoot branch --show-current).Trim()
+} finally {
+  if ($null -ne $savedGitDir) { $env:GIT_DIR = $savedGitDir }
+  if ($null -ne $savedGitWt) { $env:GIT_WORK_TREE = $savedGitWt }
+}
 if ($mainBranch -ne 'main') {
   Add-Issue 'main-not-on-main' "Main repo ($mainRoot) is checked out on '$mainBranch' instead of 'main'." $false
 }
