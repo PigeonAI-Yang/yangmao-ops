@@ -222,6 +222,106 @@ fn caller_live(c: &Connection, engine: &str, instance: &str, profile: &str) -> R
     }))
 }
 
+fn runtime_identity_text<'a>(rt: &'a Value, key: &str, max: usize) -> Option<&'a str> {
+    rt[key].as_str().filter(|s| !s.is_empty() && s.len() <= max)
+}
+
+/// 配对扩展完成受管实例自报后，同步桌面路由登记身份。
+///
+/// 调用边界：`runtime_seen` 只在同源工作台或配对令牌已核验的入口内调用。
+/// 实例 UUID/profile 标记仍以扩展自报为唯一来源；这里不写虚构身份，也不改
+/// 用户选择的引擎。全局继承与已有 scoped 覆盖只要生效引擎相同，就一起轮换，
+/// 否则会出现 global 已修复而 bilibili-metrics 等覆盖仍拿旧实例暗 409。
+/// 重复心跳遇到同身份只读不写，避免把每次心跳都放大成配置版本漂移。
+pub(crate) fn sync_runtime_identity(c: &Connection, rt: &Value) -> Result<bool> {
+    let Some(engine) = runtime_identity_text(rt, "engine", 16).filter(|e| desktop_engine(e)) else {
+        return Ok(false);
+    };
+    let Some(instance_id) = runtime_identity_text(rt, "instance_uuid", 96) else {
+        return Ok(false);
+    };
+    let Some(profile_id) = runtime_identity_text(rt, "profile_tag", 96) else {
+        return Ok(false);
+    };
+    if !runtime_tables_ready(c) || !["desktop_browser_preferences", "desktop_browser_identities", "desktop_browser_config_versions"]
+        .iter().all(|table| c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table], |r| r.get::<_, bool>(0)).unwrap_or(false)) {
+        return Ok(false);
+    }
+    let paired: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM browser_extension_pairing WHERE id=1)", [], |r| r.get(0))?;
+    if !paired {
+        return Ok(false);
+    }
+    let Some(executable_path) = find_engine(engine) else {
+        return Ok(false);
+    };
+    let executable = executable_path.to_string_lossy().into_owned();
+    let global_engine = preference(c, "global")?.unwrap_or_else(|| "chrome".into());
+    let prefs = {
+        let mut q = c.prepare("SELECT scope,engine FROM desktop_browser_preferences")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        rows
+    };
+    let identities = {
+        let mut q = c.prepare("SELECT scope,instance_id,profile_id,executable,managed_by FROM desktop_browser_identities")?;
+        let rows = q.query_map([], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut identity_map = BTreeMap::new();
+    for (scope, instance, profile, exe, managed) in identities {
+        identity_map.insert(scope, (instance, profile, exe, managed));
+    }
+    let mut scopes: Vec<String> = prefs.keys().chain(identity_map.keys()).cloned().collect();
+    if !scopes.iter().any(|scope| scope == "global") {
+        scopes.push("global".into());
+    }
+    scopes.sort();
+    scopes.dedup();
+
+    let at = Utc::now().to_rfc3339();
+    let mut changed = false;
+    for scope in scopes {
+        let own_preference = prefs.get(&scope);
+        let effective_engine = own_preference.unwrap_or(&global_engine);
+        if effective_engine != engine {
+            continue;
+        }
+        let existing = identity_map.get(&scope);
+        if existing.is_some_and(|(_, _, _, managed)| managed != "yangmao-ops") {
+            continue;
+        }
+        if existing.is_some_and(|(instance, profile, exe, managed)|
+            instance == instance_id && profile == profile_id && exe == &executable && managed == "yangmao-ops") {
+            continue;
+        }
+
+        if own_preference.is_some() {
+            c.execute("UPDATE desktop_browser_preferences SET engine=?2,updated_at=?3 WHERE scope=?1",
+                params![scope, engine, at]).map_err(anyhow::Error::from)?;
+        } else if scope == "global" {
+            c.execute("INSERT INTO desktop_browser_preferences VALUES(?1,?2,?3)",
+                params![scope, engine, at]).map_err(anyhow::Error::from)?;
+        }
+        c.execute("INSERT INTO desktop_browser_identities VALUES(?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(scope) DO UPDATE SET instance_id=excluded.instance_id,profile_id=excluded.profile_id,
+                executable=excluded.executable,managed_by=excluded.managed_by,updated_at=excluded.updated_at",
+            params![scope, instance_id, profile_id, executable, "yangmao-ops", at]).map_err(anyhow::Error::from)?;
+        if own_preference.is_some() || scope == "global" {
+            c.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at)
+                VALUES(?1,?2,?3,?4,?5)", params![scope, engine, instance_id, profile_id, at])
+                .map_err(anyhow::Error::from)?;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
 pub(crate) fn require_selected(c: &Connection, lane: &str, caller: &Value) -> Result<()> {
     let snap = browser_snapshot(c, lane)?;
     ensure!(["engine", "instance_id", "profile_id"].iter().all(|&key|

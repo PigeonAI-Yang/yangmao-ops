@@ -507,6 +507,7 @@ fn runtime_seen_diag(c:&Connection,rt:&Value,diag:Option<&Value>)->ApiResult<()>
             txt("extension_url",160).unwrap_or_default(),
             txt("instance_uuid",96),txt("engine",16),txt("profile_tag",96),
             diag_text,stamp]).map_err(db)?;
+    browser_routing::sync_runtime_identity(c,rt)?;
     Ok(())
 }
 
@@ -514,8 +515,10 @@ fn runtime_seen_diag(c:&Connection,rt:&Value,diag:Option<&Value>)->ApiResult<()>
 fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
     let build_id=v["runtime"]["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)
         .ok_or_else(||invalid(StatusCode::BAD_REQUEST,"telemetry missing runtime.build_id"))?;
-    let rc=connection(&app.db)?;
-    runtime_seen_diagnostics(&rc,&v["runtime"],v.get("diagnostics"))?;
+    let mut rc=connection(&app.db)?;
+    let tx=rc.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+    runtime_seen_diagnostics(&tx,&v["runtime"],v.get("diagnostics"))?;
+    tx.commit().map_err(db)?;
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
 }
 
@@ -1764,6 +1767,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn authenticated_runtime_identity_rotates_stale_desktop_identities() {
+        let db = stop_db();
+        let at = chrono::Utc::now().to_rfc3339();
+        let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        db.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'tok',?1)", [&at]).unwrap();
+        db.execute("INSERT INTO desktop_browser_preferences VALUES('bilibili-metrics','chrome',?1)", [&at]).unwrap();
+        db.execute("INSERT INTO desktop_browser_identities VALUES('bilibili-metrics','managed-global-chrome','managed-global-chrome-profile',?1,'yangmao-ops',?2)",
+            rusqlite::params![exe, at]).unwrap();
+        db.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('bilibili-metrics','chrome','managed-global-chrome','managed-global-chrome-profile',?1)", [&at]).unwrap();
+
+        let caller = json!({"engine":"chrome","instance_id":"instance-test","profile_id":"profile-test"});
+        assert!(crate::browser_routing::require_selected(&db, "x-short", &caller).is_err());
+        runtime_seen(
+            &db,
+            &json!({
+                "build_id": "managed-test",
+                "booted_at": "2026-12-18T16:00:00Z",
+                "manifest_version": "r1",
+                "extension_url": "chrome-extension://test",
+                "instance_uuid": "instance-test",
+                "engine": "chrome",
+                "profile_tag": "profile-test"
+            }),
+        )
+        .unwrap();
+
+        for lane in ["x-short", "x-intake", "bilibili-metrics"] {
+            assert!(crate::browser_routing::require_selected(&db, lane, &caller).is_ok(), "{lane} 应接受新受管实例");
+        }
+        for scope in ["global", "bilibili-metrics"] {
+            let row: (String, String) = db.query_row(
+                "SELECT instance_id,profile_id FROM desktop_browser_identities WHERE scope=?1",
+                [scope], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(row, ("instance-test".to_owned(), "profile-test".to_owned()));
+        }
+        let versions: i64 = db.query_row(
+            "SELECT COUNT(*) FROM desktop_browser_config_versions WHERE instance_id='instance-test' AND profile_id='profile-test'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 2, "全局与 scoped 覆盖都要产生新的冻结配置版本");
+
+        let before: i64 = db.query_row("SELECT COUNT(*) FROM desktop_browser_config_versions", [], |r| r.get(0)).unwrap();
+        runtime_seen(
+            &db,
+            &json!({
+                "build_id": "managed-test",
+                "booted_at": "2026-12-18T16:00:00Z",
+                "manifest_version": "r1",
+                "extension_url": "chrome-extension://test",
+                "instance_uuid": "instance-test",
+                "engine": "chrome",
+                "profile_tag": "profile-test"
+            }),
+        )
+        .unwrap();
+        let after: i64 = db.query_row("SELECT COUNT(*) FROM desktop_browser_config_versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, before, "同实例重复心跳不得制造配置漂移");
     }
 
     #[test]
