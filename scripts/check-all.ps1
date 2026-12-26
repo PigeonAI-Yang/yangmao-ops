@@ -24,12 +24,14 @@ function Invoke-Step {
 }
 
 try {
-  Invoke-Step '1. Repo structural guardrails + FE-BE contract + UI design-system gate' {
+  Invoke-Step '1. Repo structural guardrails + FE-BE contract + UI design-system + anti-tamper gate' {
     node checks/repo-guardrails.cjs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     node checks/fe-be-contract-check.cjs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     node checks/ui-design-system-check.cjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    node checks/guardrail-tamper-check.cjs
   }
 
   Invoke-Step '2. Browser extension syntax (node --check)' {
