@@ -510,7 +510,7 @@ fn site_root_for(app: &App) -> PathBuf {
         .ancestors()
         .find(|p| p.join("video").join("episodes").is_dir())
         .map(FsPath::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("J:/PigeonYang/yangmao-web"))
+        .unwrap_or_else(|| PathBuf::from("J:/PigeonYang/yangmao-workspace"))
 }
 
 pub async fn read_day(

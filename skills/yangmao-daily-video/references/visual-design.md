@@ -1,0 +1,10 @@
+# Visual design
+
+Apply at P3–P5 to editorial scenes. Start with the object or evidence that deserves attention. Sketch the reading order before adding labels: subject, change, qualification. Give the most important relationship the most screen space.
+
+- **Composition.** Choose a view that explains the subject. Show an entire system to establish connections, move into a detail for a bottleneck, or put values on one shared scale to compare them. Let a subject span the frame when useful. Do not alternate left and right columns just to simulate variety.
+- **Art direction.** Choose a coherent material and perspective for the story. For hardware, distinguish sockets, contacts, memory modules and paths at the intended scale. For a bill, use aligned columns, spacing, paper edges and a clear subtotal. Use depth, lighting, texture and secondary detail to reveal structure. Remove decoration that competes with the action.
+- **Typography.** Set hierarchy by size, weight, contrast and proximity. Align comparison values by decimal point or baseline. Keep units, currency, model identifiers and qualifiers together. Break long lines at meaningful phrases. Use negative space to separate groups, and reserve the existing caption area. Preserve approved wording and factual limits; avoid redundant decorative copy over source images.
+- **Colour.** Start from the current programme artwork when choosing a dominant palette. Yellow and warm black are the brand default, not the entire palette. Use supporting hues for categories, material or atmosphere. Maintain consistent meanings within a comparison. Pair colour with position, labels or shape. Leave source colours intact.
+
+At 390 px, check what is seen first, what can be read in the available time and whether a viewer can distinguish evidence from explanation. If a chart feels like a tiny inset, redesign around the chart. If text crowds the subject, change the layout or distribute information across aligned beats. Express layout in the source structure; never measure a rendered frame and rewrite the generated HTML.

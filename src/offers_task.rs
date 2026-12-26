@@ -32,7 +32,12 @@ pub(super) fn owns(c:&Connection,day:NaiveDate)->Result<bool>{Ok(ownership(c,Som
 
 fn site_for_db(db:&Path)->Result<std::path::PathBuf>{
     let app=db.canonicalize()?.parent().and_then(Path::parent).context("缺正式工作台根目录")?.to_path_buf();
-    Ok(app.parent().context("缺项目根目录")?.join("yangmao-web").canonicalize()?)
+    let parent=app.parent().context("缺项目根目录")?;
+    let workspace=parent.join("yangmao-workspace");
+    if workspace.join(CATALOG).is_file(){
+        return Ok(workspace.canonicalize()?);
+    }
+    Ok(parent.join("yangmao-web").canonicalize()?)
 }
 fn no_redirect(path:&Path)->Result<()> {
     let info=std::fs::symlink_metadata(path)?;

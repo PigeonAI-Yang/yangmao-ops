@@ -1178,10 +1178,29 @@ pub(crate) fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .find(|w| w[0] == name)
         .map(|w| w[1].as_str())
 }
+pub(crate) fn is_registered_workspace(root: &Path, site: &Path) -> Result<bool> {
+    let Ok(site_can) = site.canonicalize() else {
+        return Ok(false);
+    };
+    for rel in ["../yangmao-workspace", "../yangmao-web"] {
+        if let Ok(expected) = root.join(rel).canonicalize() {
+            if site_can == expected {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn settings(args: &[String]) -> (PathBuf, PathBuf, PathBuf) {
+    let default_site = if Path::new("../yangmao-workspace").is_dir() {
+        "../yangmao-workspace"
+    } else {
+        "../yangmao-web"
+    };
     (
         opt(args, "--db").unwrap_or("state/ops.sqlite3").into(),
-        opt(args, "--site").unwrap_or("../yangmao-web").into(),
+        opt(args, "--site").unwrap_or(default_site).into(),
         opt(args, "--reader").unwrap_or("../pyaireader").into(),
     )
 }

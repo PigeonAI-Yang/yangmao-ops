@@ -1,0 +1,38 @@
+{
+  "jobs": [
+    {
+      "id": "chibi-received-v1",
+      "source": "brand/miejiang/approved/stickers-png-v1/02-received.png",
+      "preset": "acknowledge",
+      "strength": 0.9,
+      "duration": 1.2,
+      "regions": {
+        "head": [0.45, 0.265, 0.46, 0.365, 0.53, 0.47],
+        "body": [0.45, 0.58, 0.48, 0.45, 0.53, 0.8]
+      }
+    },
+    {
+      "id": "adult-good-deal-v1",
+      "source": "brand/miejiang/approved/stickers-standard-png-v1/01-good-deal.png",
+      "preset": "deal",
+      "strength": 0.9,
+      "duration": 1.2,
+      "regions": {
+        "head": [0.5, 0.105, 0.25, 0.135, 0.505, 0.195],
+        "gesture": [0.25, 0.168, 0.14, 0.145, 0.274, 0.236],
+        "body": [0.5, 0.275, 0.35, 0.26, 0.51, 0.41]
+      }
+    },
+    {
+      "id": "adult-goodbye-v1",
+      "source": "brand/miejiang/approved/stickers-standard-png-v1/08-goodbye.png",
+      "preset": "wave",
+      "strength": 0.94,
+      "duration": 1.4,
+      "regions": {
+        "gesture": [0.273, 0.177, 0.14, 0.145, 0.285, 0.23],
+        "body": [0.5, 0.26, 0.35, 0.252, 0.49, 0.405]
+      }
+    }
+  ]
+}

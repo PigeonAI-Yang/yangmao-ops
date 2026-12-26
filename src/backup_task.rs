@@ -79,9 +79,8 @@ pub(super) fn owns(c:&Connection,day:NaiveDate)->Result<bool>{
 
 fn registered_site(app:&App)->Result<std::path::PathBuf> {
     let site=app.docs.parent().and_then(Path::parent).context("站点工作区未配置")?.canonicalize()?;
-    let expected=Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("缺少登记的项目根")?
-        .join("yangmao-web").canonicalize()?;
-    ensure!(site==expected,"备份只允许登记的站点工作区");
+    let root=Path::new(env!("CARGO_MANIFEST_DIR"));
+    ensure!(crate::is_registered_workspace(root,&site)?,"备份只允许登记的站点工作区");
     Ok(site)
 }
 

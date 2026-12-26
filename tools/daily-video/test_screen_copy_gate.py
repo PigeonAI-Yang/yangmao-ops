@@ -11,7 +11,7 @@ from pathlib import Path
 
 from screen_copy_gate import parse_captions, validate_screen_copy
 
-CAPS_1208 = Path("J:/PigeonYang/yangmao-web/video/episodes/2026-12-08/revisions/daily-v2/screen-captions.txt")
+CAPS_1208 = Path("J:/PigeonYang/yangmao-workspace/video/episodes/2026-12-08/revisions/daily-v2/screen-captions.txt")
 
 CAPS_MINI = """片头钩子｜某产品重复扣费 紧急修复
 开场｜羊毛团日报 2026-12-09

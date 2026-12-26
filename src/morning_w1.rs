@@ -58,8 +58,7 @@ pub(crate) fn configuration(
         Ok(Execution::Fixture)
     } else {
         ensure!(
-            crate::daily_database(db)
-                && site.canonicalize()? == root.join("../yangmao-web").canonicalize()?,
+            crate::daily_database(db) && crate::is_registered_workspace(&root, site)?,
             "W1 正式模式仅接受原状态库和采集目录"
         );
         Ok(Execution::Native)

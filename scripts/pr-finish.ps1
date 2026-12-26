@@ -22,10 +22,13 @@ if (-not $NoMerge) {
   gh pr checks $PrNumber --watch
   if ($LASTEXITCODE -ne 0) { throw "PR #$PrNumber checks failed." }
 
-  Write-Host "==> Squash-merging PR #$PrNumber and deleting remote branch..." -ForegroundColor Cyan
+  Write-Host "==> Squash-merging PR #$PrNumber..." -ForegroundColor Cyan
   Set-Location $MainRepo
-  gh pr merge $PrNumber --squash --delete-branch
+  gh pr merge $PrNumber --squash
   if ($LASTEXITCODE -ne 0) { throw "gh pr merge #$PrNumber failed." }
+  if ($curBranch -and $curBranch -ne 'main') {
+    git push origin --delete $curBranch 2>$null | Out-Null
+  }
 } else {
   Set-Location $MainRepo
 }

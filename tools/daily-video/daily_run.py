@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 
 import assemble_daily as assembly
-from common import chars
+from common import build_captions, caption_texts, chars, validate_captions
 from openmotion_daily_gate import fingerprint, probe_video
 from screen_copy_gate import parse_caption_rows
 from verify_render_input import verify
@@ -618,12 +618,66 @@ def preflight(day, revision):
     return report
 
 
+def prepare_episode(day, revision):
+    """Deterministically generate or refresh voice-zh-CN/episode.json from signed script.txt."""
+    root = assembly.R/"video/episodes"/day
+    frozen = root/"revisions"/revision
+    script_path = frozen/"script.txt"
+    require(script_path.is_file(), f"缺少签发口播稿：{script_path}")
+    narration = script_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").strip()
+    require(chars(narration), f"签发口播稿为空：{script_path}")
+    approved_sha = digest(script_path)
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", narration) if p.strip()]
+    require(len(paragraphs) >= 3, "口播稿段落数不足，无法识别固定开场与正文结构")
+    fixed_opening = [ln.strip() for ln in paragraphs[0].splitlines() if ln.strip()]
+    captions, caption_display = build_captions(narration)
+
+    voice = root/"production"/revision/"voice-zh-CN"
+    ep_path = voice/"episode.json"
+    existing = assembly.read(ep_path) if ep_path.is_file() else {}
+    episode = {
+        "schema_version": 1,
+        "mode": "daily",
+        "edition_date": day,
+        "source_revision": revision,
+        "approved_sha256": approved_sha,
+        "status": "pending_review",
+        "timezone": "Asia/Shanghai",
+        "locale": "zh-CN",
+        "fixed_opening": fixed_opening,
+        "narration": narration,
+        "paragraphs": paragraphs,
+        "captions": captions,
+        "caption_display": caption_display,
+        "closing_sections": ["tools", "community"],
+        "isolate_fixed_signoff": True,
+    }
+    for keep_key in ("entries", "summary_para", "voice_direction", "voice_pronunciations", "edition_context"):
+        if keep_key in existing:
+            episode[keep_key] = existing[keep_key]
+    caption_texts(episode)
+    assembly.write(ep_path, episode)
+    report = {
+        "episode": str(ep_path),
+        "approved_sha256": approved_sha,
+        "paragraphs": len(paragraphs),
+        "captions": len(captions),
+        "max_caption_chars": max(len(chars(c)) for c in captions),
+        "max_display_len": max(len(d) for d in caption_display),
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return ep_path
+
+
 def run(args):
     check_tools()
     day = date.fromisoformat(args.date).isoformat()
     require(re.fullmatch(r"daily-v[1-9]\d*",args.revision), "版本格式：daily-v1 / daily-v2")
     if args.stage == "preflight":
         preflight(day, args.revision)
+        return
+    if args.stage == "prepare-episode":
+        prepare_episode(day, args.revision)
         return
     require(args.approved and args.cut and re.fullmatch(r"cut\d+",args.cut),
             "版本格式：daily-v2 / cut01，并需提供 --approved 签发指纹")
@@ -640,6 +694,7 @@ def run(args):
     design = out/"pictures.json"
     if args.stage in ("plan","build"):
         require(plan.get("closing_sections")==["tools","community"], "配音计划未标记工具和社区两段")
+        caption_texts(plan)
         if args.stage=="plan":
             out.mkdir(parents=True,exist_ok=False)
         else:
@@ -691,8 +746,7 @@ def run(args):
             require(set(presentation)=={"entries","caption_display","approved_sha256"}
                     and presentation["approved_sha256"]==plan["approved_sha256"], "摘要或字幕版本不符")
             entries, display = presentation["entries"], presentation["caption_display"]
-        require(len(display)==len(plan["captions"]) and all(isinstance(c,str) and c.strip()
-                and len(c)<=32 for c in display), "显示字幕不完整")
+        validate_captions(plan["captions"], display, plan.get("narration"))
         configured_summary = plan.get("summary_para")
         cue_paras = [e.get("cue", {}).get("para") for e in entries if isinstance(e, dict)]
         summary_para = configured_summary if isinstance(configured_summary, int) else (
@@ -811,7 +865,7 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage",choices=["preflight","plan","build","preview","export"])
+    parser.add_argument("stage",choices=["preflight","prepare-episode","plan","build","preview","export"])
     parser.add_argument("--date",required=True)
     parser.add_argument("--revision",required=True)
     parser.add_argument("--approved")
