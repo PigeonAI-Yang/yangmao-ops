@@ -1491,6 +1491,15 @@ async fn main() -> Result<()> {
             }
             let connection_for_schema = connection(&db)?;
             plugin_host::schema(&connection_for_schema)?;
+            if w1 != morning_w1::Execution::Native && daily_database(&db) {
+                let day=chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
+                    .date_naive().to_string();
+                let root=site.join("docs").join("operations").canonicalize()?;
+                let authorized=morning_w1::automatic_authority(&connection_for_schema,&root,&day)
+                    .ok().flatten().is_some();
+                ensure!(!authorized,
+                    "W1 本班归属工作台自动执行，但启动参数缺 --w1-native；拒绝无声漏班");
+            }
             drop(connection_for_schema);
             let reader_bundle = installed
                 .as_ref()
