@@ -359,7 +359,7 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
         <EmptyState text={`未在 G:/Yangmao-Media/video/${date}-daily 下找到成片交付目录；剪辑师跑完 daily_run.py export 后点击「重新扫描目录」即可自动装弹。`} />
       )}
 
-      <div className="dp-form">
+      <div className="dp-form dvp-schedule-row">
         <label>
           统一预定时发布（可选，北京时间 YYYY-MM-DD HH:mm，留空则立即发布）
           <input value={schedule} onChange={(e) => setSchedule(e.target.value)} placeholder="例如：2026-12-27 08:00" />
@@ -450,14 +450,16 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
                 <option value="private">私享（Private）</option>
               </select>
             </label>
-            <label className="dvp-check">
-              <input type="checkbox" checked={cfg.youtube.upload_subtitle} onChange={(e) => patchYt({ upload_subtitle: e.target.checked })} />
-              自动上传繁中 .srt 字幕
-            </label>
-            <label className="dvp-check">
-              <input type="checkbox" checked={!cfg.youtube.made_for_kids} onChange={(e) => patchYt({ made_for_kids: !e.target.checked })} />
-              非面向儿童（YouTube 必填）
-            </label>
+            <div className="dvp-checks-row">
+              <label className="dvp-check">
+                <input type="checkbox" checked={cfg.youtube.upload_subtitle} onChange={(e) => patchYt({ upload_subtitle: e.target.checked })} />
+                自动上传繁中 .srt 字幕
+              </label>
+              <label className="dvp-check">
+                <input type="checkbox" checked={!cfg.youtube.made_for_kids} onChange={(e) => patchYt({ made_for_kids: !e.target.checked })} />
+                非面向儿童（YouTube 必填）
+              </label>
+            </div>
           </div>
         </div>
 

@@ -11,6 +11,7 @@
 
 :root {
   color-scheme: light;
+  accent-color: var(--ds-accent);
 
   /* --- Surfaces (3-tier restrained desktop neutral stack) --- */
   --ds-bg-rail: #eeeff3;
