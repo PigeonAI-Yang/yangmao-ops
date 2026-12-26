@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+TOP="$(git rev-parse --show-toplevel)"
+node "$TOP/checks/repo-guardrails.cjs"
+exec pwsh -NoProfile -ExecutionPolicy Bypass -File "$TOP/scripts/repo-hygiene-check.ps1"

@@ -1,16 +1,29 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Start','Status')][string]$Action,
     [int]$StartupTimeoutSeconds,
     [int]$StartupProbeMilliseconds,
-    [int]$HealthTimeoutSeconds
+    [int]$HealthTimeoutSeconds,
+    [string]$RuntimeRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $launchConfig = Join-Path $PSScriptRoot 'workbench-chrome-launch.json'
 $config = Get-Content -LiteralPath $launchConfig -Raw -Encoding UTF8 | ConvertFrom-Json
 $policy = @('--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling', '--disable-renderer-backgrounding')
-$runtime = Join-Path (Split-Path $PSScriptRoot -Parent) 'state/runtime/workbench'
+$runtime = if ($RuntimeRoot) {
+    $RuntimeRoot
+} else {
+    $parentDir = Split-Path $PSScriptRoot -Parent
+    $siblingWb = Join-Path $parentDir 'workbench'
+    if (Test-Path -LiteralPath (Join-Path $siblingWb 'host') -PathType Container) {
+        $siblingWb
+    } elseif (Test-Path -LiteralPath (Join-Path $parentDir 'host') -PathType Container) {
+        $parentDir
+    } else {
+        Join-Path $parentDir 'state/runtime/workbench'
+    }
+}
 $profileRoot = [IO.Path]::GetFullPath((Join-Path $runtime 'chrome-profiles'))
 $ownershipPath = Join-Path $runtime 'host/chrome-watchdog/launcher-owner.json'
 
@@ -25,7 +38,7 @@ $data = Local-Path $config.data_dir
 $defaultUserData = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Google/Chrome/User Data')).TrimEnd('\','/')
 $isDefaultProfile = ($data -ieq $defaultUserData)
 if (!$isDefaultProfile -and !$data.StartsWith($profileRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'The managed Chrome directory must be under state/runtime/workbench/chrome-profiles.'
+    throw 'The managed Chrome directory must be under the runtime chrome-profiles directory.'
 }
 $folder = [IO.DirectoryInfo]::new($data)
 while ($folder -and $folder.FullName -ine (Split-Path $PSScriptRoot -Parent)) {
@@ -108,11 +121,27 @@ function Read-Browser {
         $same = @($dirs | Where-Object {
             try { (Local-Path $_) -ieq $data } catch { $false }
         })
+        # Chrome omits --user-data-dir when it is using the default profile.
+        # Treat that canonical invocation as the configured default data dir;
+        # otherwise the watchdog launches the right browser but can never read
+        # it back and eventually marks itself blocked.
+        $defaultInvocation = $isDefaultProfile -and $dirs.Count -eq 0 -and
+            ($argList -contains '--profile-directory=Default')
+        if ($defaultInvocation) { $same = @($true) }
         if (!$same.Count) { continue }
         $occupants += $proc
-        if ($dirs.Count -eq 1 -and $proc.SessionId -eq $session -and $proc.ExecutablePath -ieq $binary -and
+        $dirShapeOk = if ($isDefaultProfile) { $dirs.Count -le 1 } else { $dirs.Count -eq 1 }
+        $profileShapeOk = if ($isDefaultProfile) { $defaultInvocation } else { $true }
+        $ownershipOk = if ($isDefaultProfile) {
+            # The default Chrome profile can be restarted by the OS or by the
+            # user without retaining the old PID receipt.  Its executable,
+            # profile and launch policy are the stable identity; requiring the
+            # stale receipt made every ordinary restart look unmanaged.
+            $true
+        } else { Matches-Launch $proc $ownership }
+        if ($dirShapeOk -and $profileShapeOk -and $proc.SessionId -eq $session -and $proc.ExecutablePath -ieq $binary -and
             !($argList -match '^--remote-debugging-(port|pipe)(?:=|$)') -and
-            !($policy | Where-Object { $_ -cnotin $argList }) -and (Matches-Launch $proc $ownership)) {
+            !($policy | Where-Object { $_ -cnotin $argList }) -and $ownershipOk) {
             $managedCandidates += $proc
         }
     }
@@ -130,7 +159,15 @@ if (!$PSBoundParameters.ContainsKey('HealthTimeoutSeconds')) { $HealthTimeoutSec
 $health = Invoke-WebRequest -Uri $startUrl -NoProxy -MaximumRedirection 0 -TimeoutSec $HealthTimeoutSeconds
 if ($health.StatusCode -ne 200) { throw 'The workbench extension maintenance page is unavailable.' }
 
-$argsForChrome = @("--user-data-dir=$data", '--no-first-run', '--no-default-browser-check') + $policy
+$argsForChrome = @()
+if ($isDefaultProfile) {
+    # Do not pass --user-data-dir for Chrome's canonical default profile: it
+    # is omitted from the process command line and must be matched that way.
+    $argsForChrome += '--profile-directory=Default'
+} else {
+    $argsForChrome += "--user-data-dir=$data"
+}
+$argsForChrome += @('--no-first-run', '--no-default-browser-check', '--disable-features=Translate') + $policy
 if ($config.fixture_extension) {
     if ($startUrl.Port -eq 8774) { throw 'Fixture extensions cannot run against port 8774.' }
     $extension = Local-Path $config.fixture_extension
@@ -141,9 +178,6 @@ if ($config.fixture_extension) {
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 New-Item -ItemType Directory -Path (Split-Path $ownershipPath -Parent) -Force | Out-Null
 # 2026-12-11 站长严令治理「恢复未正常关闭的窗口」弹窗:拉起前把崩溃标记改写为正常退出。
-# Chrome 依 Default\Preferences 的 profile.exit_type/session.exit_type 与 Local State 的
-# exited_cleanly 决定是否弹恢复气泡;taskkill/崩溃后它们停留在 Crashed/false,弹窗必定出现
-# 且无人可点,自动化车道因此残废。看门狗拉起时机唯一(浏览器全灭后才进这里),改写无竞争。
 try {
     $prefPath = Join-Path (Join-Path $data 'Default') 'Preferences'
     if (Test-Path -LiteralPath $prefPath -PathType Leaf) {
@@ -154,6 +188,31 @@ try {
         }
         if ($prefJson.session -and $prefJson.session.PSObject.Properties['exit_type'] -and $prefJson.session.exit_type -ne 'Normal') {
             $prefJson.session.exit_type = 'Normal'; $dirty = $true
+        }
+        # 2026-12-26 站长指令：采集用受管 Chrome 永久禁用自动把英文网页翻译成中文。
+        if (-not $prefJson.PSObject.Properties['translate'] -or $null -eq $prefJson.translate) {
+            $prefJson | Add-Member -NotePropertyName 'translate' -NotePropertyValue ([pscustomobject]@{ enabled = $false }) -Force
+            $dirty = $true
+        } elseif (-not $prefJson.translate.PSObject.Properties['enabled'] -or $prefJson.translate.enabled -ne $false) {
+            $prefJson.translate | Add-Member -NotePropertyName 'enabled' -NotePropertyValue $false -Force
+            $dirty = $true
+        }
+        if ($prefJson.PSObject.Properties['translate_allowlists']) {
+            $allowKeys = @($prefJson.translate_allowlists.PSObject.Properties | Select-Object -ExpandProperty Name)
+            if ($allowKeys.Count -gt 0) {
+                $prefJson.translate_allowlists = [pscustomobject]@{}
+                $dirty = $true
+            }
+        }
+        if (-not $prefJson.PSObject.Properties['translate_blocked_languages']) {
+            $prefJson | Add-Member -NotePropertyName 'translate_blocked_languages' -NotePropertyValue @('zh-CN', 'en') -Force
+            $dirty = $true
+        } else {
+            $blocked = @($prefJson.translate_blocked_languages)
+            if ($blocked -notcontains 'en') {
+                $prefJson.translate_blocked_languages = @($blocked + 'en')
+                $dirty = $true
+            }
         }
         if ($dirty) {
             $prefOut = $prefJson | ConvertTo-Json -Depth 100 -Compress
@@ -171,8 +230,6 @@ try {
     }
 } catch { Write-Verbose "exit-state patch skipped: $($_.Exception.Message)" }
 $info = [Diagnostics.ProcessStartInfo]::new($binary)
-# 2026-12-11 站长严令:拉起浏览器不得再打开扩展维护页或任何多余页面(该页自述"本页关闭不影响")。
-# 维护页健康检查保留在上面 Invoke-WebRequest,仅作存活探针;启动不传任何 URL,Chrome 按用户自己的启动设置恢复窗口。
 foreach ($arg in $argsForChrome) { $info.ArgumentList.Add($arg) }
 $launched = [Diagnostics.Process]::Start($info)
 try {
@@ -189,4 +246,4 @@ do {
     if ($current.process_count -gt 1) { throw 'More than one candidate occupied the dedicated directory.' }
     Start-Sleep -Milliseconds $StartupProbeMilliseconds
 } while ((Get-Date) -lt $end)
-throw 'Chrome did not read back using the dedicated directory.'
+throw 'Chrome did not read back as the managed profile.'

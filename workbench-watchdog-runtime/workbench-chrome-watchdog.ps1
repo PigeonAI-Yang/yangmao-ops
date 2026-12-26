@@ -1,12 +1,27 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Register','Run')][string]$Action
+    [Parameter(Mandatory)][ValidateSet('Register','Run')][string]$Action,
+    [int]$ParentPid = 0,
+    [string]$RuntimeRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $taskName = 'Yangmao-Workbench-Chrome-Watchdog'
 $launcher = Join-Path $PSScriptRoot 'workbench-chrome.ps1'
-$runtime = Join-Path (Split-Path $PSScriptRoot -Parent) 'state\runtime\workbench\host\chrome-watchdog'
+$workbenchRuntime = if ($RuntimeRoot) {
+    $RuntimeRoot
+} else {
+    $parentDir = Split-Path $PSScriptRoot -Parent
+    $siblingWb = Join-Path $parentDir 'workbench'
+    if (Test-Path -LiteralPath (Join-Path $siblingWb 'host') -PathType Container) {
+        $siblingWb
+    } elseif (Test-Path -LiteralPath (Join-Path $parentDir 'host') -PathType Container) {
+        $parentDir
+    } else {
+        Join-Path $parentDir 'state\runtime\workbench'
+    }
+}
+$runtime = Join-Path $workbenchRuntime 'host\chrome-watchdog'
 $settingsPath = Join-Path $runtime 'settings.json'
 $defaultsPath = Join-Path $PSScriptRoot 'workbench-chrome-watchdog.json'
 if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw "Missing launcher: $launcher" }
@@ -19,7 +34,7 @@ if ($Action -eq 'Register') {
     if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { throw 'Watchdog task already registered.' }
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $shellExe = (Get-Process -Id $PID).Path
-    $argsLine = '-NoProfile -WindowStyle Hidden -File "' + $PSCommandPath + '" -Action Run'
+    $argsLine = '-NoProfile -WindowStyle Hidden -File "' + $PSCommandPath + '" -Action Run -RuntimeRoot "' + $workbenchRuntime + '"'
     $taskAction = New-ScheduledTaskAction -Execute $shellExe -Argument $argsLine -WorkingDirectory $PSScriptRoot
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
@@ -27,7 +42,7 @@ if ($Action -eq 'Register') {
     $options = @{
         MultipleInstances='IgnoreNew'; ExecutionTimeLimit=[TimeSpan]::Zero; RestartCount=$config.scheduler_retry_limit
         RestartInterval=(New-TimeSpan -Minutes $config.scheduler_retry_minutes); StartWhenAvailable=$true
-        AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true
+        AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true; Priority=4
     }
     $settings = New-ScheduledTaskSettingsSet @options
     Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
@@ -53,7 +68,7 @@ function Write-Status([string]$state,$browserPid,$detail,[int]$launchSeconds=0) 
     [IO.File]::Move($pending,$statusPath,$true)
 }
 try {
-    Write-Event 'watchdog_started' @{pid=$PID}
+    Write-Event 'watchdog_started' @{pid=$PID; parent_pid=$ParentPid; runtime_root=$workbenchRuntime}
     $previousPid = $null
     $failure = $null
     $authStop = $null
@@ -61,6 +76,10 @@ try {
     $nextStart = $null
     $activation = $null
     while ($true) {
+        if ($ParentPid -gt 0 -and !(Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+            Write-Event 'parent_exited' @{pid=$PID; parent_pid=$ParentPid}
+            break
+        }
         $config = Read-Config
         $pauseSeconds = [int]$config.poll_seconds
         if ($pauseSeconds -lt 1) { throw 'Invalid Chrome watchdog check interval.' }
@@ -83,7 +102,7 @@ try {
             continue
         }
         try {
-            $browser = & $launcher -Action Status
+            $browser = & $launcher -Action Status -RuntimeRoot $workbenchRuntime
             if (!($browser.managed -eq $true -and [long]$browser.pid -gt 0)) {
                 if ($previousPid) {
                     Write-Event 'browser_missing' @{pid=$previousPid}
@@ -111,7 +130,7 @@ try {
                     [Math]::Ceiling($config.startup_probe_milliseconds / 1000)
                 Write-Status 'starting' $null $null $launchSeconds
                 $attempts++
-                $browser = & $launcher -Action Start -StartupTimeoutSeconds $config.startup_timeout_seconds -StartupProbeMilliseconds $config.startup_probe_milliseconds -HealthTimeoutSeconds $config.health_timeout_seconds
+                $browser = & $launcher -Action Start -RuntimeRoot $workbenchRuntime -StartupTimeoutSeconds $config.startup_timeout_seconds -StartupProbeMilliseconds $config.startup_probe_milliseconds -HealthTimeoutSeconds $config.health_timeout_seconds
                 if (!($browser.managed -eq $true -and [long]$browser.pid -gt 0)) { throw 'Launcher did not confirm managed Chrome.' }
                 Write-Event 'browser_restarted' @{pid=$browser.pid}
             }

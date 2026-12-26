@@ -24,7 +24,7 @@ function fail(rule, detail) {
 
 const files = trackedFiles();
 
-// Rule 1: No duplicate extension folders, historical repo snapshots, or stale background-sw-r*.js copies
+// Rule 1: No duplicate extension folders, historical repo snapshots, backup files, or stale background-sw-r*.js copies
 const LEGACY_PREFIXES = [
   /^browser-extension-[^/]+\//,
   /^workbench-chrome-keepalive-/,
@@ -33,6 +33,9 @@ const LEGACY_PREFIXES = [
   /^browser-extension\/background-sw-r\d+\.js$/,
   /^checks\/_tsc_base\//,
   /\.wip-preserve$/,
+  /\.bak($|\.)/i,
+  /\.before-/i,
+  /(?:\.|-)previous$/i,
 ];
 for (const f of files) {
   for (const re of LEGACY_PREFIXES) {
@@ -196,6 +199,20 @@ for (const f of files) {
   }
 }
 
+// Rule 7: No untracked runtime background-sw-r*.js litter in browser-extension/ working tree
+// (Runtime SW filename-stamping must happen ONLY inside decoupled runtime dir via scripts/deploy-runtime.ps1)
+const extDir = path.join(ROOT, "browser-extension");
+if (fs.existsSync(extDir)) {
+  for (const name of fs.readdirSync(extDir)) {
+    if (/^background-sw-r\d+\.js$/.test(name)) {
+      fail(
+        "no-untracked-runtime-sw",
+        `Working tree contains runtime SW stamp browser-extension/${name}. Deploy extension via scripts/deploy-runtime.ps1 into J:\\PigeonYang\\yangmao-ops-runtime\\browser-extension instead.`
+      );
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`FAIL repo-guardrails (${failures.length} violation(s)):`);
   for (const msg of failures) console.error("  " + msg);
@@ -203,5 +220,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `PASS repo-guardrails: 6 structural rules passed (${files.length} tracked files scanned, 0 violations)`
+  `PASS repo-guardrails: 7 structural rules passed (${files.length} tracked files scanned, 0 violations)`
 );
