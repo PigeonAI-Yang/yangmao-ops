@@ -91,6 +91,10 @@ pub(crate) fn schema(db: &Connection) -> Result<()> {
         PRIMARY KEY(day,sha));
       CREATE TABLE IF NOT EXISTS w1_automatic_runs(
         day TEXT PRIMARY KEY,reservation_sha TEXT NOT NULL,state TEXT NOT NULL,body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS w1_opening_attempts(
+        day TEXT NOT NULL,attempt INTEGER NOT NULL,kind TEXT NOT NULL,started_at TEXT NOT NULL,
+        finished_at TEXT,outcome TEXT NOT NULL,reason TEXT,PRIMARY KEY(day,attempt));
+      CREATE INDEX IF NOT EXISTS w1_opening_attempts_day ON w1_opening_attempts(day,started_at,attempt);
       CREATE TABLE IF NOT EXISTS w1_release_head(day TEXT PRIMARY KEY,sha TEXT NOT NULL);")?;
     Ok(())
 }
@@ -217,23 +221,87 @@ fn auto_row(db:&Connection,day:&str)->Result<Option<Value>> {
         .optional()?.map(|s|parsed(s.as_bytes())).transpose()
 }
 
+const MAX_OPENING_ATTEMPTS: i64 = 5;
+const OPENING_RETRY_SECONDS: i64 = 60;
+
+fn opening_attempts(db:&Connection,day:&str)->Result<Vec<Value>> {
+    let mut stmt=db.prepare("SELECT attempt,kind,started_at,finished_at,outcome,reason
+        FROM w1_opening_attempts WHERE day=?1 ORDER BY attempt")?;
+    let rows=stmt.query_map([day],|r|Ok(json!({
+        "attempt":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"started_at":r.get::<_,String>(2)?,
+        "finished_at":r.get::<_,Option<String>>(3)?,"outcome":r.get::<_,String>(4)?,
+        "reason":r.get::<_,Option<String>>(5)?})))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn begin_opening_attempt(db:&mut Connection,day:&str,kind:&str)->Result<i64> {
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let interrupted=json!({"outcome":"interrupted","reason":"原进程在开班尝试完成前退出","request_sent":false,
+        "observed_at":now(),"recipient":"采集"});
+    tx.execute("UPDATE w1_opening_attempts SET finished_at=?2,outcome='interrupted',reason=?3
+        WHERE day=?1 AND outcome='running'",
+        params![day,now(),interrupted["reason"].as_str().unwrap_or_default()])?;
+    let attempt=tx.query_row("SELECT coalesce(max(attempt),0)+1 FROM w1_opening_attempts WHERE day=?1",
+        [day],|r|r.get::<_,i64>(0))?;
+    tx.execute("INSERT INTO w1_opening_attempts(day,attempt,kind,started_at,outcome) VALUES(?1,?2,?3,?4,'running')",
+        params![day,attempt,kind,now()])?;
+    tx.commit()?;
+    Ok(attempt)
+}
+
+fn finish_opening_attempt(db:&Connection,day:&str,attempt:i64,outcome:&str,reason:Option<&str>)->Result<()> {
+    db.execute("UPDATE w1_opening_attempts SET finished_at=?4,outcome=?5,reason=?6
+        WHERE day=?1 AND attempt=?2 AND outcome='running'",
+        params![day,attempt,now(),now(),outcome,reason])?;
+    Ok(())
+}
+
+fn retry_policy(attempts:&[Value])->Value {
+    let latest=attempts.last();
+    let last_error=latest.and_then(|v|v["reason"].as_str()).filter(|_| {
+        latest.is_some_and(|v|matches!(v["outcome"].as_str(),Some("failed"|"interrupted")))
+    });
+    json!({"max_attempts":MAX_OPENING_ATTEMPTS,"retry_interval_seconds":OPENING_RETRY_SECONDS,
+        "attempt_count":attempts.len(),"last_error":last_error})
+}
+
+fn catchup_available_at(db:&Connection,day:&str,recorded:Option<&Value>,at:DateTime<Utc>)->Result<bool> {
+    let today=at.with_timezone(&FixedOffset::east_opt(28800).unwrap()).date_naive().to_string();
+    if day!=today || at<scheduled(day)?.with_timezone(&Utc)+chrono::Duration::minutes(15) {return Ok(false);}
+    Ok(match recorded {
+        Some(row)=>row["state"]=="missed_opening",
+        None=>false,
+    })
+}
+
+fn catchup_available(db:&Connection,day:&str,recorded:Option<&Value>)->Result<bool> {
+    catchup_available_at(db,day,recorded,Utc::now())
+}
+
 pub(crate) fn automatic_status(db:&Connection,docs:&Path,day:&str)->Result<Value> {
     let root=docs.canonicalize()?;
     let recorded=auto_row(db,day)?;
+    let attempts=opening_attempts(db,day)?;
+    let retry=retry_policy(&attempts);
     let source=match automatic_authority(db,&root,day) {
         Ok(v)=>v,
-        Err(e)=>return Ok(json!({"state":"authority_error","day":day,"recorded":recorded,"reason":format!("{e:#}")})),
+        Err(e)=>return Ok(json!({"state":"authority_error","day":day,"recorded":recorded,"reason":format!("{e:#}"),
+            "opening_attempts":attempts,"retry":retry})),
     };
-    if let Some(row)=recorded {
+    if let Some(mut row)=recorded {
         let still_matches=if row["state"]=="disabled" && !authority_path(&root,day).try_exists()?{
             crate::w1_control::decision(db,day)?.is_some_and(|v|v["sha256"]==row["reservation_sha256"])
         }else{source.as_ref().is_some_and(|(sha,_)|row["reservation_sha256"]==sha.as_str())};
         if !still_matches{
-            return Ok(json!({"state":"authority_changed","day":day,"recorded":row}));
+            return Ok(json!({"state":"authority_changed","day":day,"recorded":row,
+                "opening_attempts":attempts,"retry":retry,"catchup_available":false}));
         }
+        row["opening_attempts"]=json!(attempts);
+        row["retry"]=retry;
+        row["catchup_available"]=json!(catchup_available(db,day,Some(&row))?);
         return Ok(row);
     }
-    Ok(match source {
+    let mut out=match source {
         Some((sha,v))=>json!({"state":if Utc::now() >= scheduled(day)?+chrono::Duration::minutes(15){"missed_opening"}else{"scheduled"},
             "day":day,"planned_at":scheduled(day)?.to_rfc3339(),
             "reservation_sha256":sha,"signed_at":v["released_at"],"owner":v["released_by"],
@@ -246,7 +314,11 @@ pub(crate) fn automatic_status(db:&Connection,docs:&Path,day:&str)->Result<Value
                     "control":plan,"request_sent":false,"legacy_may_dispatch":false})
             }else{json!({"state":"not_authorized","day":day})}
         },
-    })
+    };
+    out["opening_attempts"]=json!(attempts);
+    out["retry"]=retry;
+    out["catchup_available"]=json!(catchup_available(db,day,None)?);
+    Ok(out)
 }
 
 pub(crate) fn record_missed(app:&App,startup:bool)->Result<()> {
@@ -285,18 +357,34 @@ pub(crate) fn record_missed(app:&App,startup:bool)->Result<()> {
     let mut cursor=first;
     while cursor<today {
         let day=cursor.to_string();
-        if let Err(e)=record_missed_day(&db,&root,&day){
+        if let Err(e)=record_missed_day(&db,&root,&day,app.w1==Execution::Native){
             eprintln!("W1 {day} 离线班次未对账：{e:#}");
         }
         cursor=cursor.succ_opt().context("W1 业务日期上限")?;
     }
     if clock>=scheduled(&today.to_string())?+chrono::Duration::minutes(15){
-        record_missed_day(&db,&root,&today.to_string())?;
+        record_missed_day(&db,&root,&today.to_string(),app.w1==Execution::Native)?;
     }
     Ok(())
 }
 
-fn record_missed_day(db:&Connection,root:&Path,day:&str)->Result<()> {
+fn missed_opening_reason(db:&Connection,day:&str,engine_enabled:bool)->Result<String> {
+    if !engine_enabled {
+        return Ok("W1 执行器未随正式宿主启用（缺 --w1-native），开班窗口内没有自动接收".into());
+    }
+    let attempts=opening_attempts(db,day)?;
+    let Some(last)=attempts.last() else {
+        return Ok("工作台未在开班窗口接收队列；窗口内没有留下开班尝试".into());
+    };
+    let detail=last["reason"].as_str().unwrap_or("原因未记录");
+    Ok(if attempts.len() as i64>=MAX_OPENING_ATTEMPTS {
+        format!("开班自动重试已达上限 {} 次；最后一次失败：{detail}",MAX_OPENING_ATTEMPTS)
+    } else {
+        format!("开班窗口结束；最后一次开班失败：{detail}")
+    })
+}
+
+fn record_missed_day(db:&Connection,root:&Path,day:&str,engine_enabled:bool)->Result<()> {
     if let Some(receipt)=auto_row(db,day)?{
         let synced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM task_runs WHERE task=?1 AND slot_day=?2)",
             params![crate::w1_control::TASK,day],|r|r.get(0))?;
@@ -310,10 +398,11 @@ fn record_missed_day(db:&Connection,root:&Path,day:&str)->Result<()> {
         ("disabled",plan["sha256"].as_str().unwrap_or_default().to_owned(),
             json!({"released_at":plan["saved_at"],"authority_kind":"continuous","config_version":plan["version"]}))
     }else{return Ok(());};
+    let missed_reason=if state=="missed_opening"{Some(missed_opening_reason(db,day,engine_enabled)?)}else{None};
     let body=json!({"state":state,"day":day,"reservation_sha256":digest,
         "planned_at":scheduled(day)?.to_rfc3339(),"signed_at":v["released_at"],"recorded_at":now(),
         "authority_kind":v["authority_kind"],"config_version":v["config_version"],"request_sent":false,
-        "reason":if state=="disabled"{"班次已关闭；执行权仍在工作台"}else{"工作台未在开班窗口接收队列；不补跑"},
+        "reason":if state=="disabled"{"班次已关闭；执行权仍在工作台".to_owned()}else{missed_reason.unwrap_or_default()},
         "receipt":format!("/api/days/{day}/morning-w1")});
     db.execute("INSERT OR IGNORE INTO w1_automatic_runs VALUES(?1,?2,?3,?4)",
         params![day,digest,state,body.to_string()])?;
@@ -687,7 +776,7 @@ pub(crate) fn maintenance_freeze(args:&[String],db:&Path,site:&Path,day:&str)->R
         UNION ALL SELECT 1 FROM w1_automatic_runs WHERE day=?1
         UNION ALL SELECT 1 FROM w1_groups WHERE day=?1)",[day],|r|r.get(0))?;
     ensure!(!exists,"本班已有冻结、领取或执行记录，维修入口拒绝覆盖");
-    import(&mut c,&root,day,Execution::Native,true,Some(&guard))?;
+    import(&mut c,&root,day,Execution::Native,true,Some(&guard),false)?;
     let (raw,q,kind)=frozen_queue(&c,&root,day,false)?;
     Ok(json!({"state":"native_frozen","day":day,"kind":kind,"selected_at":q["as_of_beijing"],
         "authority_sha256":guard.authority,"queue_sha256":sha(&raw),
@@ -695,7 +784,7 @@ pub(crate) fn maintenance_freeze(args:&[String],db:&Path,site:&Path,day:&str)->R
         "claimed":false,"external_requests":0}))
 }
 
-fn import(db: &mut Connection, docs: &Path, day: &str, execution: Execution, open:bool, repair:Option<&FreezeRepair>) -> Result<()> {
+fn import(db: &mut Connection, docs: &Path, day: &str, execution: Execution, open:bool, repair:Option<&FreezeRepair>, catchup:bool) -> Result<()> {
     let root = docs.canonicalize()?;
     let fixture = execution == Execution::Fixture;
     let mut create_native=false;
@@ -703,8 +792,8 @@ fn import(db: &mut Connection, docs: &Path, day: &str, execution: Execution, ope
     let (qraw,q,kind)=if open && current.as_ref().is_err_and(|e|e.downcast_ref::<std::io::Error>()
         .is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)) {
         let at=Utc::now().with_timezone(&FixedOffset::east_opt(28800).unwrap());
-        ensure!(execution==Execution::Native&&at.date_naive().to_string()==day&&opening_window(at),
-            "只在获准的当天 07:30 开班窗口生成 Rust 队列，不能事后重构");
+        ensure!(execution==Execution::Native&&at.date_naive().to_string()==day&&(opening_window(at)||catchup),
+            if catchup{"补跑只在获准的当天生成 Rust 队列"}else{"只在获准的当天 07:30 开班窗口生成 Rust 队列，不能事后重构"});
         ensure!(!available(db,day)?,"本班已有登记，不能以新队列覆盖");
         let q=crate::w1_opening::select(&root,at)?;
         create_native=true;
@@ -946,7 +1035,7 @@ fn import(db: &mut Connection, docs: &Path, day: &str, execution: Execution, ope
         }
     }
     let refresh_groups=recent["public_reads"].as_array();
-    let meta = json!({"queue_as_of":q["as_of_beijing"],"queue_kind":kind,"opening_confirmed":kind!="refresh_only",
+    let meta = json!({"queue_as_of":q["as_of_beijing"],"queue_kind":kind,"opening_confirmed":kind!="refresh_only","catchup":catchup,
         "opening_input_sha256":q["input_sha256"],"directory_owner_discovery":q["directory_owner_discovery"],
         "refresh_as_of":recent["as_of_beijing"],"refresh_url_groups":refresh_groups.map(Vec::len),
         "refresh_source_ids":refresh_groups.map(|g|g.iter().map(|x|x["source_ids"].as_array().map_or(0,Vec::len)).sum::<usize>()),
@@ -1244,6 +1333,7 @@ fn release(db: &mut Connection, docs: &Path, day: &str, fixture: bool) -> Result
 pub enum Action {
     ImportArchive,
     OpenRound,
+    CatchUp,
     AcceptRelease,
     Claim { group: String, actor: String },
 }
@@ -1254,7 +1344,9 @@ pub async fn read(
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
     valid_day(&day)?;
-    Ok(Json(view(&*(connection(&app.db)?), &app.docs, &day)?))
+    let mut body=view(&*(connection(&app.db)?), &app.docs, &day)?;
+    body["automatic"]["engine_enabled"]=json!(app.w1==Execution::Native);
+    Ok(Json(body))
 }
 pub async fn apply(
     State(app): State<Arc<App>>,
@@ -1273,7 +1365,7 @@ pub async fn apply(
         if open && (app.w1!=Execution::Native || beijing_day(&now()).as_deref()!=Some(&day)) {
             return Err(conflict("开班只由获准的当天 W1 正式入口办理"));
         }
-        import(&mut db, &app.docs, &day, app.w1,open,None).map_err(|e| conflict(&format!("{e:#}")))?;
+        import(&mut db, &app.docs, &day, app.w1,open,None,false).map_err(|e| conflict(&format!("{e:#}")))?;
     } else {
         if app.w1 == Execution::Disabled
             || app.w1 == Execution::Native && beijing_day(&now()).as_deref() != Some(&day)
@@ -1281,6 +1373,9 @@ pub async fn apply(
             return Err(conflict("W1 来源执行未获本日接班许可"));
         }
         match action {
+            Action::CatchUp => {
+                manual_catchup(&app,&day).map_err(|e| conflict(&format!("{e:#}")))?
+            }
             Action::AcceptRelease => {
                 release(&mut db, &app.docs, &day, app.w1 == Execution::Fixture).map_err(|e| conflict(&format!("{e:#}")))?
             }
@@ -1330,7 +1425,9 @@ pub async fn apply(
     }
     drop(db);
     let reader = crate::connection_read(&app.db)?;
-    Ok(Json(view(&reader, &app.docs, &day)?))
+    let mut body=view(&reader, &app.docs, &day)?;
+    body["automatic"]["engine_enabled"]=json!(app.w1==Execution::Native);
+    Ok(Json(body))
 }
 
 fn finish(db: &Connection, day: &str, id: &str, result: &Value) -> Result<()> {
@@ -1395,11 +1492,20 @@ fn archived_marker(archive:&Archive<'_>,prior:&BTreeMap<String,Vec<(String,Value
     Ok(None)
 }
 
-fn accept_automatic(path:&Path,docs:&Path,day:&str)->Result<()> {
+fn accept_automatic(path:&Path,docs:&Path,day:&str,catchup:bool)->Result<()> {
     let root=docs.canonicalize()?;
     let reader=crate::connection_read(path)?;
-    if auto_row(&reader,day)?.is_some(){return Ok(());}
-    let Some((grant_sha,grant))=automatic_authority(&reader,&root,day)? else{return Ok(());};
+    let prior_auto=auto_row(&reader,day)?;
+    if catchup {
+        ensure!(beijing_day(&now()).as_deref()==Some(day)
+            && Utc::now()>=scheduled(day)?+chrono::Duration::minutes(15),
+            "W1 补跑只允许办理当天已错过的班次");
+        ensure!(prior_auto.as_ref().is_some_and(|row|row["state"]=="missed_opening"),
+            "只有已记录错过的 W1 班次可以补跑");
+    } else if prior_auto.is_some(){return Ok(());}
+    let Some((grant_sha,grant))=automatic_authority(&reader,&root,day)? else{
+        return Err(anyhow::anyhow!("缺本班原独占 W1 班前授权"));
+    };
     let accepted:bool=reader.query_row("SELECT EXISTS(SELECT 1 FROM w1_release_head WHERE day=?1)",[day],|r|r.get(0))?;
     ensure!(!accepted,"本日已有另一份 W1 交接，不能自动替换");
     let (raw,_,kind)=frozen_queue(&reader,&root,day,false)?;
@@ -1438,7 +1544,11 @@ fn accept_automatic(path:&Path,docs:&Path,day:&str)->Result<()> {
     drop(reader);
     let mut db=connection(path)?;
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if auto_row(&tx,day)?.is_some(){return Ok(());}
+    let tx_prior=auto_row(&tx,day)?;
+    if catchup {
+        ensure!(tx_prior.as_ref().is_some_and(|row|row["state"]=="missed_opening"),
+            "W1 补跑资格在接收期间变化，未领取");
+    } else if tx_prior.is_some(){return Ok(());}
     let unchanged:bool=tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM w1_rounds WHERE day=?1 AND queue_sha=?2
             AND json_extract(meta,'$.opening_confirmed') IS 1)
@@ -1469,12 +1579,22 @@ fn accept_automatic(path:&Path,docs:&Path,day:&str)->Result<()> {
         ensure!(changed==1,"W1 领取资格已变，未领取");
     }
     for (id,row) in &parked {finish_without_request(&tx,day,id,&row["disposition"])?;}
+    let initially_missed=tx_prior.as_ref().is_some_and(|row|row["state"]=="missed_opening");
+    let missed_recorded_at=tx_prior.as_ref().and_then(|row|row["recorded_at"].as_str());
     let receipt=json!({"state":"accepted","day":day,"planned_at":scheduled(day)?.to_rfc3339(),
         "signed_at":grant["released_at"],"owner":grant["released_by"],"accepted_at":at,
         "reservation_sha256":grant_sha,"release_sha256":digest,"queue_sha256":queue,"claimed_groups":ready.len(),
         "authority_kind":grant["authority_kind"],"config_version":grant["config_version"],
-        "parked_groups":parked.len(),"coverage_confirmed":false,"receipt":format!("/api/days/{day}/morning-w1")});
-    tx.execute("INSERT INTO w1_automatic_runs VALUES (?1,?2,'accepted',?3)",params![day,grant_sha,receipt.to_string()])?;
+        "parked_groups":parked.len(),"coverage_confirmed":false,"catchup":catchup,
+        "initially_missed_opening":initially_missed,"missed_recorded_at":missed_recorded_at,
+        "receipt":format!("/api/days/{day}/morning-w1")});
+    if initially_missed {
+        let changed=tx.execute("UPDATE w1_automatic_runs SET reservation_sha=?2,state='accepted',body=?3 WHERE day=?1 AND state='missed_opening'",
+            params![day,grant_sha,receipt.to_string()])?;
+        ensure!(changed==1,"W1 补跑落账时原错过记录已变化");
+    } else {
+        tx.execute("INSERT INTO w1_automatic_runs VALUES (?1,?2,'accepted',?3)",params![day,grant_sha,receipt.to_string()])?;
+    }
     crate::task_admin::sync_w1_run(&tx,day,&receipt)?;
     tx.commit()?;
     Ok(())
@@ -1531,6 +1651,228 @@ mod clock_tests {
             [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(state, ("settled".into(), "interrupted".into()));
     }
+
+    fn opening_app(name:&str)->Arc<App> {
+        let mut app=crate::finish_entry_tests::test_app();
+        let config=Arc::get_mut(&mut app).unwrap();
+        config.w1=Execution::Native;
+        config.db.set_file_name(format!("{name}-{}.sqlite3",std::process::id()));
+        crate::morning_schedule::with_clock_role("morning-w1-test",||{
+            connection(&app.db).unwrap();
+        });
+        app
+    }
+
+    fn mark_accepted(app:&Arc<App>,day:&str) {
+        let _role=crate::pool::enter_http_write_role("w1-opening-test");
+        let db=connection(&app.db).unwrap();
+        let body=json!({"state":"accepted","day":day,"accepted_at":now()});
+        db.execute("INSERT OR REPLACE INTO w1_automatic_runs VALUES(?1,'test-authority','accepted',?2)",
+            params![day,body.to_string()]).unwrap();
+    }
+
+    fn opening_at(time:&str)->DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(&format!("2026-12-27T{time}:00+08:00")).unwrap()
+    }
+
+    #[test]
+    fn normal_opening_and_late_service_start_are_recorded_once() {
+        assert!(opening_window(opening_at("07:30")));
+        assert!(opening_window(opening_at("07:38")));
+        assert!(!opening_window(opening_at("07:45")));
+        let app=opening_app("w1-opening-normal");
+        let day="2026-12-27";
+        crate::morning_schedule::with_clock_role("morning-w1-test",||{
+            execute_opening_attempt_with(&app,day,"automatic",false,|app,day,_|{
+                mark_accepted(app,day);
+                Ok(())
+            }).unwrap();
+        });
+        let db=connection(&app.db).unwrap();
+        let rows=opening_attempts(&db,day).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["outcome"],"success");
+        assert_eq!(rows[0]["kind"],"automatic");
+        let stored:(String,String)=db.query_row("SELECT state,json_extract(body,'$.day') FROM w1_automatic_runs WHERE day=?1",
+            [day],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(stored,("accepted".into(),day.into()));
+    }
+
+    #[test]
+    fn automatic_retry_is_persistent_bounded_and_intervalled() {
+        let app=opening_app("w1-opening-retry");
+        let day="2026-12-27";
+        crate::morning_schedule::with_clock_role("morning-w1-test",||{
+            execute_opening_attempt_with(&app,day,"automatic",false,|_,_,_|Err(anyhow::anyhow!("样例 transient failure"))).unwrap_err();
+        });
+        let cn=Utc::now().with_timezone(&FixedOffset::east_opt(28800).unwrap());
+        {
+            let db=connection(&app.db).unwrap();
+            assert!(!opening_retry_due(&db,day,cn+chrono::Duration::seconds(30)).unwrap());
+            assert!(opening_retry_due(&db,day,cn+chrono::Duration::seconds(OPENING_RETRY_SECONDS+1)).unwrap());
+        }
+        // “重启”后从同一个 SQLite 文件重新读：失败次数和最近错误仍然可见。
+        let raw=rusqlite::Connection::open(&app.db).unwrap();
+        let rows=opening_attempts(&raw,day).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["outcome"],"failed");
+        assert!(rows[0]["reason"].as_str().unwrap().contains("transient failure"));
+        drop(raw);
+        for _ in 1..MAX_OPENING_ATTEMPTS {
+            crate::morning_schedule::with_clock_role("morning-w1-test",||{
+                execute_opening_attempt_with(&app,day,"automatic",false,|_,_,_|Err(anyhow::anyhow!("still failing"))).unwrap_err();
+            });
+        }
+        let db=connection(&app.db).unwrap();
+        assert_eq!(opening_attempts(&db,day).unwrap().len(),MAX_OPENING_ATTEMPTS as usize);
+        assert!(!opening_retry_due(&db,day,cn+chrono::Duration::hours(1)).unwrap());
+    }
+
+    #[test]
+    fn restart_marks_unfinished_opening_attempt_without_duplicating_it() {
+        let app=opening_app("w1-opening-restart");
+        let day="2026-12-27";
+        crate::morning_schedule::with_clock_role("morning-w1-test",||{
+            let mut db=connection(&app.db).unwrap();
+            assert_eq!(begin_opening_attempt(&mut db,day,"automatic").unwrap(),1);
+        });
+        // 不 finish 第一条，模拟进程在窗口内退出；下一次开班先把它结账为 interrupted。
+        crate::morning_schedule::with_clock_role("morning-w1-test",||{
+            let mut db=connection(&app.db).unwrap();
+            assert_eq!(begin_opening_attempt(&mut db,day,"automatic").unwrap(),2);
+        });
+        let db=connection(&app.db).unwrap();
+        let rows=opening_attempts(&db,day).unwrap();
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0]["outcome"],"interrupted");
+        assert_eq!(rows[1]["outcome"],"running");
+    }
+
+    #[test]
+    fn manual_catchup_is_idempotent_and_concurrent_duplicates_do_not_queue_twice() {
+        let app=opening_app("w1-opening-catchup");
+        let day="2026-12-27";
+        let at=DateTime::parse_from_rfc3339("2026-12-27T08:00:00+08:00").unwrap().with_timezone(&Utc);
+        {
+            let _role=crate::pool::enter_http_write_role("w1-opening-test");
+            let db=connection(&app.db).unwrap();
+            let missed=json!({"state":"missed_opening","day":day,"recorded_at":now(),"reason":"测试错过"});
+            db.execute("INSERT INTO w1_automatic_runs VALUES(?1,'test-authority','missed_opening',?2)",
+                params![day,missed.to_string()]).unwrap();
+        }
+        manual_catchup_with(&app,day,at,|app,day,_|{
+            mark_accepted(app,day);
+            Ok(())
+        }).unwrap();
+        // 顺序重复请求看到已接收回执后直接返回，不再产生第二次补跑尝试。
+        manual_catchup_with(&app,day,at,|_,_,_|panic!("accepted day must not be executed again")).unwrap();
+        {
+            let db=connection(&app.db).unwrap();
+            assert_eq!(opening_attempts(&db,day).unwrap().len(),1);
+        }
+
+        let app2=opening_app("w1-opening-catchup-race");
+        {
+            let _role=crate::pool::enter_http_write_role("w1-opening-test");
+            let db=connection(&app2.db).unwrap();
+            let missed=json!({"state":"missed_opening","day":day,"recorded_at":now(),"reason":"测试错过"});
+            db.execute("INSERT INTO w1_automatic_runs VALUES(?1,'test-authority','missed_opening',?2)",
+                params![day,missed.to_string()]).unwrap();
+        }
+        let (started,wait)=std::sync::mpsc::channel();
+        let first_app=app2.clone();
+        let first=thread::spawn(move||{
+            manual_catchup_with(&first_app,day,at,move|app,day,_|{
+                started.send(()).unwrap();
+                thread::sleep(std::time::Duration::from_millis(150));
+                mark_accepted(app,day);
+                Ok(())
+            })
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let duplicate=manual_catchup_with(&app2,day,at,|_,_,_|panic!("concurrent duplicate must not execute"));
+        assert!(duplicate.unwrap_err().to_string().contains("重复补跑请求未入队"));
+        first.join().unwrap().unwrap();
+        let db=connection(&app2.db).unwrap();
+        let rows=opening_attempts(&db,day).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["kind"],"manual_catchup");
+        assert_eq!(rows[0]["outcome"],"success");
+    }
+}
+
+fn opening_retry_due(db:&Connection,day:&str,at:DateTime<FixedOffset>)->Result<bool> {
+    let attempts=opening_attempts(db,day)?;
+    if attempts.len() as i64>=MAX_OPENING_ATTEMPTS {return Ok(false);}
+    let Some(last)=attempts.last() else {return Ok(true);};
+    match last["outcome"].as_str() {
+        Some("running") => Ok(true),
+        Some("success") => Ok(false),
+        Some("failed" | "interrupted") => {
+            let finished=last["finished_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok());
+            Ok(finished.is_none_or(|done|at.signed_duration_since(done).num_seconds()>=OPENING_RETRY_SECONDS))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn execute_opening_attempt_with<F>(app:&Arc<App>,day:&str,kind:&str,catchup:bool,perform:F)->Result<()>
+where F: FnOnce(&Arc<App>,&str,bool)->Result<()> {
+    let attempt={
+        let mut db=connection(&app.db)?;
+        begin_opening_attempt(&mut db,day,kind)?
+    };
+    let result=perform(app,day,catchup);
+    let outcome=if result.is_ok(){"success"}else{"failed"};
+    let reason=result.as_ref().err().map(|e|format!("{e:#}"));
+    let finish_result=(||{
+        let db=connection(&app.db)?;
+        finish_opening_attempt(&db,day,attempt,outcome,reason.as_deref())
+    })();
+    if let Err(error)=finish_result {
+        eprintln!("W1 开班尝试结果未落账：{error:#}");
+    }
+    result
+}
+
+fn perform_opening(app:&Arc<App>,day:&str,catchup:bool)->Result<()> {
+    let reader=crate::connection_read(&app.db)?;
+    let needs_import=!available(&reader,day)?;
+    drop(reader);
+    if needs_import {
+        let mut db=connection(&app.db)?;
+        import(&mut db,&app.docs,day,app.w1,true,None,catchup)?;
+    }
+    accept_automatic(&app.db,&app.docs,day,catchup)?;
+    let reader=crate::connection_read(&app.db)?;
+    ensure!(auto_row(&reader,day)?.is_some_and(|row|row["state"]=="accepted"),"W1 开班接收未落账");
+    Ok(())
+}
+
+fn execute_opening_attempt(app:&Arc<App>,day:&str,kind:&str,catchup:bool)->Result<()> {
+    execute_opening_attempt_with(app,day,kind,catchup,perform_opening)
+}
+
+fn manual_catchup_with<F>(app:&Arc<App>,day:&str,at:DateTime<Utc>,perform:F)->Result<()>
+where F: FnOnce(&Arc<App>,&str,bool)->Result<()> {
+    ensure!(app.w1==Execution::Native,"W1 正式执行器未启用，不能补跑");
+    let reader=crate::connection_read(&app.db)?;
+    let recorded=auto_row(&reader,day)?;
+    if recorded.as_ref().is_some_and(|row|row["state"]=="accepted") {return Ok(());}
+    ensure!(recorded.as_ref().is_some_and(|row|row["state"]=="missed_opening")
+        && catchup_available_at(&reader,day,recorded.as_ref(),at)?,
+        "只有当天已错过开班窗口的 W1 班次可以补跑");
+    drop(reader);
+    if !app.w1_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+        return Err(anyhow::anyhow!("W1 正在执行，重复补跑请求未入队"));
+    }
+    let result=execute_opening_attempt_with(app,day,"manual_catchup",true,perform);
+    app.w1_busy.store(false,Ordering::Release);
+    result
+}
+
+fn manual_catchup(app:&Arc<App>,day:&str)->Result<()> {
+    manual_catchup_with(app,day,Utc::now(),perform_opening)
 }
 
 pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
@@ -1544,6 +1886,7 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
     // the transaction below still checks the current state and dispatch interval.
     let reader = crate::connection_read(&app.db)?;
     let plan = app.w1 == Execution::Native && opening_window(cn) && auto_row(&reader, &day)?.is_none()
+        && opening_retry_due(&reader,&day,cn)?
         && (authority_path(&app.docs, &day).try_exists()? || automatic_authority(&reader, &app.docs.canonicalize()?, &day)?.is_some());
     let (recover, pending): (bool, bool) = reader.query_row(
         "SELECT EXISTS(SELECT 1 FROM w1_groups WHERE state='in_flight'),
@@ -1552,17 +1895,11 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
     if !recover && !pending && !plan {
         return Ok(());
     }
-    let needs_import = plan && !available(&reader,&day)?;
     drop(reader);
     if plan {
-        let planned=(||{
-            if needs_import {
-                let mut db=connection(&app.db)?;
-                import(&mut db,&app.docs,&day,app.w1,true,None)?;
-            }
-            accept_automatic(&app.db,&app.docs,&day)
-        })();
-        if let Err(e)=planned {eprintln!("W1 交接待核：{e:#}");}
+        if let Err(e)=execute_opening_attempt(app,&day,"automatic",false) {
+            eprintln!("W1 开班失败，将按持久化次数有界重试：{e:#}");
+        }
     }
     if recover {
         let mut db = connection(&app.db)?;

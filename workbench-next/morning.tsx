@@ -3,7 +3,95 @@ import type {FrameProps} from "../ui/main";
 import {route} from "./controls";
 import {DataTable,type DTCol} from "./data-table";
 import {EvidenceLink,evidenceHref} from "./handoff-records";
-import {Badge,EmptyState,LinkAction,PageHeader,Panel} from "./primitives";
+import {useRead} from "./controls";
+import {Badge,Button,EmptyState,LinkAction,PageHeader,Panel} from "./primitives";
+
+type W1Automatic=Record<string,any>;
+
+function W1OpeningPanel({date}:{date:string}){
+  const [revision,refresh]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [actionError,setActionError]=useState("");
+  const {data,error}=useRead<{automatic?:W1Automatic}>(`/api/days/${date}/morning-w1`,revision);
+  const automatic=data?.automatic;
+  const state=String(automatic?.state||"");
+  const label={
+    accepted:automatic?.catchup?"已补跑接收":"已接收",
+    missed_opening:"错过开班窗口",
+    scheduled:"等待开班",
+    disabled:"班次关闭",
+    not_authorized:"未授权",
+    authority_changed:"授权已变化",
+    authority_error:"授权读取失败",
+  }[state]||state||"读取中";
+  const tone=state==="accepted"?"success":state==="missed_opening"||state==="authority_error"?"danger":
+    state==="authority_changed"?"warning":state==="scheduled"?"info":"neutral";
+  const attempts=(automatic?.opening_attempts||[]) as W1Automatic[];
+  const last=attempts[attempts.length-1];
+  const retry=automatic?.retry||{};
+  const reason=automatic?.reason||retry.last_error||last?.reason||"";
+  const catchup=async()=>{
+    setBusy(true);setActionError("");
+    try{
+      const response=await fetch(`/api/days/${date}/morning-w1`,{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:"catch_up"}),
+      });
+      if(!response.ok)throw Error(`补跑接口返回 ${response.status}`);
+      refresh(n=>n+1);
+    }catch(e){setActionError(e instanceof Error?e.message:String(e));}
+    finally{setBusy(false);}
+  };
+
+  return (
+    <Panel
+      title="W1 官方来源开班"
+      meta={<Badge tone={tone} dot>{label}</Badge>}
+      actions={automatic?.catchup_available?<Button variant="primary" size="sm" disabled={busy} onClick={catchup}>{busy?"补跑中…":"补跑今天"}</Button>:undefined}
+    >
+      {error&&<p className="ds-note ds-note--danger" role="alert">{error}</p>}
+      {actionError&&<p className="ds-note ds-note--danger" role="alert">{actionError}</p>}
+      {!automatic&&!error&&<EmptyState text="正在读取 W1 开班状态…"/>}
+      {automatic&&(
+        <>
+          <div className="ds-kv-row">
+            <div className="ds-kv-row__label">
+              <span className="ds-kv-row__title">07:30 开班窗口</span>
+              <span className="ds-kv-row__hint">
+                自动尝试 {retry.attempt_count??attempts.length} / {retry.max_attempts??"—"} 次
+                {last?` · 最近第 ${last.attempt} 次 ${last.outcome==="success"?"成功":last.outcome==="running"?"进行中":"失败"}`:" · 尚无尝试记录"}
+              </span>
+            </div>
+            <EvidenceLink href={`/api/days/${date}/morning-w1`} label="开班回执"/>
+          </div>
+          {automatic.engine_enabled===false&&(
+            <div className="ds-kv-row">
+              <div className="ds-kv-row__label">
+                <span className="ds-kv-row__title">执行器状态</span>
+                <span className="ds-kv-row__hint">本实例未启用 W1 正式执行器（缺 --w1-native）；归属账面仍有效，但不会自动开班。</span>
+              </div>
+            </div>
+          )}
+          {reason&&(
+            <div className="ds-kv-row">
+              <div className="ds-kv-row__label">
+                <span className="ds-kv-row__title">未开班原因</span>
+                <span className="ds-kv-row__hint">{reason}</span>
+              </div>
+            </div>
+          )}
+          {automatic.initially_missed_opening&&(
+            <div className="ds-kv-row">
+              <div className="ds-kv-row__label">
+                <span className="ds-kv-row__title">补跑记录</span>
+                <span className="ds-kv-row__hint">原窗口曾登记错过，本班由手动补跑接收；同一业务日不会重复入队。</span>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </Panel>
+  );
+}
 
 export function Morning({day,date,error}:Pick<FrameProps,"day"|"date"|"error">){
   const [query,search]=useState("");
@@ -25,6 +113,8 @@ export function Morning({day,date,error}:Pick<FrameProps,"day"|"date"|"error">){
           </>
         }
       />
+
+      <W1OpeningPanel date={date}/>
 
       <Panel title="晨班来源回执" meta={<Badge>{sources.length} 项</Badge>}>
         {sources.length===0&&<EmptyState text="暂无晨班来源回执。"/>}
