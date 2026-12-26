@@ -116,19 +116,19 @@ const structParitySpecs = [
     rustFile: "src/daily_video_publish.rs",
     structName: "BilibiliDefaults",
     skip: [],
-    feFile: "workbench-next/daily-video-publish-panel.tsx",
+    feFile: "workbench-next/publisher.tsx",
   },
   {
     rustFile: "src/daily_video_publish.rs",
     structName: "ChannelsDefaults",
     skip: [],
-    feFile: "workbench-next/daily-video-publish-panel.tsx",
+    feFile: "workbench-next/publisher.tsx",
   },
   {
     rustFile: "src/daily_video_publish.rs",
     structName: "YoutubeDefaults",
     skip: [],
-    feFile: "workbench-next/daily-video-publish-panel.tsx",
+    feFile: "workbench-next/publisher.tsx",
   },
 ];
 

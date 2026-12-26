@@ -109,8 +109,8 @@ for (const entry of fs.readdirSync(WB_DIR, { withFileTypes: true })) {
 
 check(
   "governed-files-nonempty",
-  governedFiles.length >= 24,
-  `Expected at least 24 governed UI files in workbench-next/, found ${governedFiles.length}`,
+  governedFiles.length >= 26,
+  `Expected at least 26 governed UI files in workbench-next/, found ${governedFiles.length}`,
   "Ensure all Phase 1 & Phase 2 workbench pages and primitives are governed by ui-design-system-check.cjs."
 );
 

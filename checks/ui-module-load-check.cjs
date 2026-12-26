@@ -27,6 +27,7 @@ const MODULES=[
   "workbench-next/writing.tsx",
   "workbench-next/handoff-records.tsx",
   "workbench-next/daily-production.tsx",
+  "workbench-next/publisher.tsx",
   "workbench-next/creative-plan.tsx",
   "workbench-next/relationships.tsx",
   "workbench-next/follow-parameters.tsx",
