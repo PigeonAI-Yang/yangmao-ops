@@ -6,11 +6,18 @@ import re
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+_HERE = Path(__file__).resolve().parent
+_ENV_WS = os.environ.get('YANGMAO_WORKSPACE')
+if _ENV_WS:
+    ROOT = Path(_ENV_WS)
+elif Path('J:/PigeonYang/yangmao-workspace/video').is_dir():
+    ROOT = Path('J:/PigeonYang/yangmao-workspace')
+else:
+    ROOT = _HERE
 VIDEO = ROOT / 'video'
 EPISODES = VIDEO / 'episodes'
 MEDIA_EPISODES = Path('G:/Yangmao-Media/workspace/video/episodes')
-LOCAL_PROJECT = Path('J:/PigeonYang/yangmao-web')
+LOCAL_PROJECT = Path(os.environ.get('YANGMAO_WORKSPACE', 'J:/PigeonYang/yangmao-workspace'))
 AUDITION = Path(os.environ.get('YANGMAO_AUDIO_RUNTIME', 'J:/PigeonYang/sites/ygww/video/voice-auditions/2026-11-04-local-tts'))
 COSY_RUNTIME = Path(os.environ.get('YANGMAO_COSYVOICE_RUNTIME', 'G:/checkpoints/yangmao-tts'))
 COSY_PYTHON = Path(os.environ.get('YANGMAO_COSYVOICE_PYTHON', COSY_RUNTIME / 'runtimes/cosyvoice/Scripts/python.exe'))
@@ -86,6 +93,186 @@ def chars(text):
     return ''.join(c.lower() for c in text if c.isalnum())
 
 
+MAX_DISPLAY_CAPTION_LEN = 32
+MAX_SPOKEN_CAPTION_CHARS = 38
+_CAPTION_BREAK_PUNCT = re.compile(r'([，。！？；：、!?;]|(?<!\d),|,(?!\d)|(?<!\d):|:(?!\d)|\.(?=\s|$))')
+_BANNED_DISPLAY_PUNCT = re.compile(r'[，。！？；：、!?;]|(?<!\d),|,(?!\d)|(?<!\d):|:(?!\d)')
+_STRIP_DISPLAY_PUNCT = re.compile(r'[，。！？；：、!?;""\'\'“”‘’「」『』（）()【】《》…—–]|(?<!\d),|,(?!\d)|(?<!\d):|:(?!\d)|(?<!\w)\.(?=\s|$)')
+_ASCII_WORD_CHAR = re.compile(r'[A-Za-z0-9._/%$-]')
+_SOFT_SPLIT_AFTER = set('的了在和跟与但而把让给用是就也还后里上下能会都要对向从到按为将及或并且再更只已仍正刚却又把被')
+
+
+def _transcribe_caption(text):
+    try:
+        import caption_transcribe
+    except ImportError:
+        from . import caption_transcribe
+    return caption_transcribe.transcribe(text)
+
+
+def format_display_caption(text):
+    """Build a clean single-line screen caption from a spoken caption segment.
+
+    Applies Scheme B numeral transcription and removes sentence punctuation
+    while keeping decimals, domains, ratios, percentages, model names,
+    thousand-separator commas (1,600) and clock colons (08:00).
+    """
+    converted = _transcribe_caption(text.strip())
+    # Replace sentence separators with spaces when between non-space tokens so
+    # merged short clauses remain readable without glued words.
+    cleaned = _STRIP_DISPLAY_PUNCT.sub(' ', converted)
+    # Remove spaces directly between two CJK characters only if they weren't
+    # separating distinct clauses; collapse all runs to single spaces first.
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned
+
+
+def _safe_split_positions(segment):
+    """Return candidate character indices inside segment that never split ASCII tokens."""
+    n = len(segment)
+    positions = []
+    for i in range(1, n):
+        left, right = segment[i - 1], segment[i]
+        # Never cut inside an ASCII word, number, version, domain, or currency token.
+        if _ASCII_WORD_CHAR.match(left) and _ASCII_WORD_CHAR.match(right):
+            continue
+        positions.append(i)
+    return positions
+
+
+def _split_long_segment(segment, max_display_len=MAX_DISPLAY_CAPTION_LEN):
+    """Recursively split an overlong spoken segment at natural boundaries without dropping text."""
+    seg = segment.strip()
+    if not seg:
+        return []
+    disp = format_display_caption(seg)
+    if len(disp) <= max_display_len and len(chars(seg)) <= MAX_SPOKEN_CAPTION_CHARS:
+        return [seg]
+    positions = _safe_split_positions(seg)
+    if not positions:
+        mid = len(seg) // 2
+        return _split_long_segment(seg[:mid], max_display_len) + _split_long_segment(seg[mid:], max_display_len)
+    target = len(seg) / 2.0
+
+    def score(pos):
+        dist = abs(pos - target)
+        left, right = seg[pos - 1], seg[pos]
+        bonus = 0.0
+        if left.isspace() or right.isspace():
+            bonus -= 4.0
+        elif left in _SOFT_SPLIT_AFTER:
+            bonus -= 2.5
+        elif (left.isascii() != right.isascii()):
+            bonus -= 1.0
+        return dist + bonus
+
+    cut = min(positions, key=score)
+    left_part = seg[:cut].strip()
+    right_part = seg[cut:].strip()
+    if not left_part or not right_part:
+        mid = positions[len(positions) // 2]
+        left_part, right_part = seg[:mid].strip(), seg[mid:].strip()
+    return _split_long_segment(left_part, max_display_len) + _split_long_segment(right_part, max_display_len)
+
+
+def build_captions(narration, max_display_len=MAX_DISPLAY_CAPTION_LEN):
+    """Deterministically split continuous narration into short spoken & display captions.
+
+    Never drops characters or hard-truncates display lines, and never merges across
+    line/paragraph boundaries so opening, summary, mainline, and closing anchors stay intact.
+    """
+    if not isinstance(narration, str) or not chars(narration):
+        raise ValueError('Narration must contain spoken text')
+    spoken_all = []
+    for raw_line in narration.splitlines():
+        line = raw_line.strip()
+        if not line or not chars(line):
+            continue
+        tokens = _CAPTION_BREAK_PUNCT.split(line)
+        clauses = []
+        buf = ''
+        for tok in tokens:
+            if not tok:
+                continue
+            if _CAPTION_BREAK_PUNCT.fullmatch(tok):
+                buf += tok
+                if chars(buf):
+                    clauses.append(buf.strip())
+                buf = ''
+            else:
+                if buf and chars(buf):
+                    clauses.append(buf.strip())
+                    buf = ''
+                buf = tok
+        if buf and chars(buf):
+            clauses.append(buf.strip())
+
+        # Merge very short lead-in fragments (e.g. "第一，", "第二条，", "另外，")
+        # with the following clause inside the same line when the combined caption
+        # stays concise and does not cross a strong sentence terminator.
+        merged = []
+        i = 0
+        while i < len(clauses):
+            cur = clauses[i]
+            while (
+                i + 1 < len(clauses)
+                and not re.search(r'[。！？；!?]$', cur)
+                and len(format_display_caption(cur)) <= 5
+            ):
+                nxt = clauses[i + 1]
+                candidate = cur + nxt
+                cand_disp = format_display_caption(candidate)
+                if len(cand_disp) <= min(26, max_display_len) and len(chars(candidate)) <= 32:
+                    cur = candidate
+                    i += 1
+                else:
+                    break
+            merged.append(cur)
+            i += 1
+
+        for clause in merged:
+            spoken_all.extend(_split_long_segment(clause, max_display_len=max_display_len))
+
+    display_all = [format_display_caption(c) for c in spoken_all]
+    validate_captions(spoken_all, display_all, narration=narration)
+    return spoken_all, display_all
+
+
+def validate_captions(texts, display, narration=None):
+    """Hard guardrail against overlong captions, 32-char hard truncation, and banned punctuation."""
+    if not texts or any(not isinstance(t, str) or not chars(t) for t in texts):
+        raise ValueError('Captions must contain spoken text')
+    if narration is not None and chars(''.join(texts)) != chars(narration):
+        raise ValueError('Captions must cover the complete narration in order')
+    if len(display) != len(texts) or any(
+        not isinstance(t, str) or not t.strip() or len(t) > MAX_DISPLAY_CAPTION_LEN for t in display
+    ):
+        raise ValueError(f'Display captions need one nonempty string per caption, at most {MAX_DISPLAY_CAPTION_LEN} characters')
+    for idx, (spoken, shown) in enumerate(zip(texts, display), 1):
+        spoken_chars = chars(spoken)
+        if len(spoken_chars) > MAX_SPOKEN_CAPTION_CHARS:
+            raise ValueError(
+                f'Caption {idx} is too long ({len(spoken_chars)} spoken chars > {MAX_SPOKEN_CAPTION_CHARS}); '
+                'split long sentences into short captions instead of packing whole sections into one cue'
+            )
+        transcribed_chars = chars(_transcribe_caption(spoken))
+        shown_chars = chars(shown)
+        dropped = len(transcribed_chars) - len(shown_chars)
+        ratio = len(shown_chars) / max(1, len(transcribed_chars))
+        if (dropped >= 6 and ratio < 0.65) or (len(shown) >= 28 and dropped >= 5):
+            raise ValueError(
+                f'Display caption {idx} appears truncated ({len(transcribed_chars)} spoken chars -> '
+                f'{len(shown_chars)} display chars): {shown!r}; split the caption instead of slicing to 32 chars'
+            )
+        bad_punct = _BANNED_DISPLAY_PUNCT.search(shown)
+        if bad_punct:
+            raise ValueError(
+                f'Display caption {idx} contains disallowed separator punctuation {bad_punct.group(0)!r}: {shown!r}; '
+                'split on punctuation or use daily_run.py prepare-episode'
+            )
+    return texts
+
+
 def narration_paragraphs(data):
     paragraphs = data.get('paragraphs') or data.get('article', {}).get('body')
     if data.get('mode') == 'explainer':
@@ -100,15 +287,13 @@ def narration_paragraphs(data):
 
 def caption_texts(data):
     # Preserve decimal points and domains such as 9.99 and ymtuan.live.
-    texts = data.get('captions') or re.findall(r'.+?(?:[，。！？；：、,!?;:]|\.(?=\s|$)|$)', data['narration'], re.S)
-    if not texts or any(not isinstance(t, str) or not chars(t) for t in texts):
-        raise ValueError('Captions must contain spoken text')
-    if chars(''.join(texts)) != chars(data['narration']):
-        raise ValueError('Captions must cover the complete narration in order')
-    display = data.get('caption_display', texts)
-    if len(display) != len(texts) or any(not isinstance(t, str) or not t.strip() or len(t) > 32 for t in display):
-        raise ValueError('Display captions need one nonempty string per caption, at most 32 characters')
-    return texts
+    if data.get('captions'):
+        texts = data['captions']
+        display = data.get('caption_display', texts)
+    else:
+        texts, auto_display = build_captions(data['narration'])
+        display = data.get('caption_display', auto_display)
+    return validate_captions(texts, display, narration=data['narration'])
 
 
 def episode_path(path):

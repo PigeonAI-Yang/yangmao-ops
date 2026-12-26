@@ -1,6 +1,7 @@
 <template>
 <style>
 #summary-stage .headline-sheet h2{right:280px;white-space:nowrap;overflow-wrap:normal}
+#summary-stage .headline-sheet p{white-space:nowrap;overflow-wrap:normal;line-height:47px}
 </style>
 <section id="summary-stage" data-hf-id="summary-stage" data-composition-id="summary-stage" data-duration="18.4" data-start="0" data-width="1920" data-height="1080" data-layout-allow-overlap="true" data-composition-variables='[{"id":"savings-label","label":"01 栏目","type":"string","default":"省钱情报"},{"id":"savings-title","label":"01 标题","type":"string","default":"优惠先看续费价"},{"id":"savings-detail","label":"01 补充","type":"string","default":"首月和续费，分开算"},{"id":"news-label","label":"02 栏目","type":"string","default":"AI 资讯"},{"id":"news-title","label":"02 标题","type":"string","default":"AI 更新值不值试"},{"id":"news-detail","label":"02 补充","type":"string","default":"重点看这次能多做什么"},{"id":"tips-label","label":"03 栏目","type":"string","default":"实用技巧"},{"id":"tips-title","label":"03 标题","type":"string","default":"免费额度怎么用"},{"id":"tips-detail","label":"03 补充","type":"string","default":"先看用量，再选工具"},{"id":"caution-label","label":"04 栏目","type":"string","default":"避坑提醒"},{"id":"caution-title","label":"04 标题","type":"string","default":"试用前看扣费"},{"id":"caution-detail","label":"04 补充","type":"string","default":"确认到期后会不会自动续费"},{"id":"recommend-label","label":"05 栏目","type":"string","default":"工具对比"},{"id":"recommend-title","label":"05 标题","type":"string","default":"同一任务比效果"},{"id":"recommend-detail","label":"05 补充","type":"string","default":"用同一份输入比较结果"},{"id":"claim-label","label":"06 栏目","type":"string","default":"领取步骤"},{"id":"claim-title","label":"06 标题","type":"string","default":"领取后查到账"},{"id":"claim-detail","label":"06 补充","type":"string","default":"回到账号页核对可用额度"}]'>
   <div id="summary-window" data-hf-id="summary-window" class="terminal-content" data-layout-allow-overflow="true">
@@ -79,23 +80,23 @@
 </section>
 <script>
 (() => {
-  for (const title of document.querySelectorAll("#summary-stage .headline-sheet h2")) {
+  for (const el of document.querySelectorAll("#summary-stage .headline-sheet h2, #summary-stage .headline-sheet p")) {
     const fit = () => {
-      if (!title.clientWidth) return;
-      title.style.removeProperty("font-size");
-      const available = title.clientWidth;
-      if (title.scrollWidth <= available) return;
+      if (!el.clientWidth) return;
+      el.style.removeProperty("font-size");
+      const available = el.clientWidth;
+      if (el.scrollWidth <= available) return;
       let min = 1;
-      let max = Math.floor(parseFloat(getComputedStyle(title).fontSize));
+      let max = Math.floor(parseFloat(getComputedStyle(el).fontSize));
       while (min < max) {
         const size = Math.ceil((min + max) / 2);
-        title.style.fontSize = size + "px";
-        if (title.scrollWidth <= available) min = size;
+        el.style.fontSize = size + "px";
+        if (el.scrollWidth <= available) min = size;
         else max = size - 1;
       }
-      title.style.fontSize = min + "px";
+      el.style.fontSize = min + "px";
     };
-    new MutationObserver(fit).observe(title, {childList:true, characterData:true, subtree:true});
+    new MutationObserver(fit).observe(el, {childList:true, characterData:true, subtree:true});
     fit();
     document.fonts.ready.then(fit);
   }

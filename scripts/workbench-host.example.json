@@ -2,7 +2,7 @@
   "user": "COMPUTER\\yangda01",
   "app_root": "J:/PigeonYang/yangmao-ops",
   "database": "J:/PigeonYang/yangmao-ops/state/ops.sqlite3",
-  "site": "J:/PigeonYang/yangmao-web",
+  "site": "J:/PigeonYang/yangmao-workspace",
   "reader": "J:/PigeonYang/pyaireader",
   "assets": "J:/PigeonYang/yangmao-ops/state/runtime/workbench/assets",
   "firefox": "C:/Program Files/Mozilla Firefox/firefox.exe",

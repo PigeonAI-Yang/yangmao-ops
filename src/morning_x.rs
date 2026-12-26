@@ -147,9 +147,7 @@ pub fn input(args: &[String], site: &Path, db: &Path, day: &str, fixture: bool) 
     );
     if !fixture {
         ensure!(
-            site == Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../yangmao-web")
-                .canonicalize()?,
+            crate::is_registered_workspace(Path::new(env!("CARGO_MANIFEST_DIR")), site)?,
             "原名单验收只使用原项目说定的档案和 Edge"
         );
     }

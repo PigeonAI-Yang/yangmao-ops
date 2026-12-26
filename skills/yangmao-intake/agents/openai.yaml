@@ -1,0 +1,4 @@
+interface:
+  display_name: "羊毛团资讯采集"
+  short_description: "每轮统一读 X List 和官方源，核验后写入当天素材池，供早报、博客和 SEO 共用"
+  default_prompt: "使用 $yangmao 跑一轮资讯采集：按 X 信源方案读 List 和官方源，核验后写入今天的素材池。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "羊毛团每日与每周复盘"
+  short_description: "复盘网站流量、搜索曝光与视频播放；由品牌负责人决定内容和渠道行动。"
+  default_prompt: "请按 $yangmao-operations-review 进行羊毛团运营复盘，汇总已有数据和交付回执，记录品牌负责人确定的下一步行动。"

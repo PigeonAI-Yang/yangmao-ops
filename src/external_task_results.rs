@@ -474,15 +474,20 @@ fn github_readback(
 }
 
 fn github_result(site: &Path, job: GithubJob) -> Option<Value> {
-    let logs = site.join("logs");
-    if !stable_entry(&logs) {
+    let real_workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../yangmao-workspace");
+    let real_web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../yangmao-web");
+    let read_runtime = sites_match(site, &real_workspace) || sites_match(site, &real_web);
+    let effective_site = if stable_entry(&site.join("logs")) {
+        site.to_path_buf()
+    } else if read_runtime && stable_entry(&real_web.join("logs")) {
+        real_web.clone()
+    } else {
         return None;
-    }
-    let real_site = Path::new(env!("CARGO_MANIFEST_DIR")).join("../yangmao-web");
-    let read_runtime = sites_match(site, &real_site);
+    };
+    let logs = effective_site.join("logs");
     let before = read_runtime.then(|| windows_run(job)).flatten();
     let log = log_tail(&logs.join(job.log()));
-    let artifact = github_artifact(site, job);
+    let artifact = github_artifact(&effective_site, job);
     let after = read_runtime.then(|| windows_run(job)).flatten();
     // A status transition during the read is neither an observed success nor
     // proof that a newly replaced artifact belongs to the preceding run.

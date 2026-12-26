@@ -3,12 +3,12 @@
 .SYNOPSIS
   Poteto prose-bloat & anti-rebound auditor for the 12 Yangmaotuan bots and shared skills.
   Exits non-zero if any bot MEMORY.md rebounds past budget or accumulates shift diaries,
-  or if yangmao-web/skills contains backup/cache junk.
+  or if yangmao-ops/skills contains backup/cache junk.
 #>
 $ErrorActionPreference = 'Stop'
 
 $botsRoot = 'C:\Users\yangda01\.orca\bots'
-$skillsRoot = 'J:\PigeonYang\yangmao-web\skills'
+$skillsRoot = 'J:\PigeonYang\yangmao-ops\skills'
 $ymtBots = @('ymt-ceo','bot','bot-2','bot-3','bot-4','bot-5','bot-6','bot-7','bot-8','ui','bot-10','bot-11')
 
 $maxBytes = 16384
@@ -42,7 +42,7 @@ if (Test-Path $skillsRoot) {
   $junk = Get-ChildItem $skillsRoot -Recurse -Force -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '\.bak|__pycache__|\.pyc$|\.tmp$|^\.item\d+-backup' }
   foreach ($j in $junk) {
-    $failures.Add("[shared-skills] Forbidden backup/cache artifact in yangmao-web/skills: $($j.FullName)")
+    $failures.Add("[shared-skills] Forbidden backup/cache artifact in yangmao-ops/skills: $($j.FullName)")
   }
 }
 

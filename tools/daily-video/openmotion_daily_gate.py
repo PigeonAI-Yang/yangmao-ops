@@ -26,6 +26,7 @@ MASTER = Path(__file__).resolve().parents[2] / "video/templates/daily-openmotion
 WIPES = {"summary-to-body", "savings-to-news", "news-to-site"}
 RATE = 48000
 REVIEW = "openmotion-review.json"
+MAX_CAPTION_DURATION = 9.0
 
 
 def require(ok, reason):
@@ -134,6 +135,9 @@ def timeline_check(project):
                 and text == layer.get_text() == cue["text"]
                 and close(layer["data-start"], a) and close(layer["data-duration"], b - a),
                 f"Caption {cue['n']}: timeline, HTML and SRT disagree")
+        require(b - a <= MAX_CAPTION_DURATION + 1e-6,
+                f"Caption {cue['n']} lasts {b - a:.2f}s (> {MAX_CAPTION_DURATION:.1f}s); "
+                "split long captions instead of truncating")
     narration = html.select_one("audio#narration")
     require(narration and close(narration["data-start"], 0) and narration["src"] == "assets/current/narration.wav",
             "Expected the single shared narration track")

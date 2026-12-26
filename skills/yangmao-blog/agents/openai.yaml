@@ -1,0 +1,4 @@
+interface:
+  display_name: "羊毛团博客维护"
+  short_description: "羊毛团博客的选题、信源核验、资料包、写稿更新与后台审核发布"
+  default_prompt: "使用 $yangmao-blog 维护羊毛团博客：先查看当前任务和执行方案，整理来源资料并准备待审稿。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "羊毛团"
+  short_description: "羊毛团项目总入口，按任务转到 GEO/SEO 运营、博客维护、日报视频及其他工作流"
+  default_prompt: "使用 $yangmao，先识别我这次要做的工作，再按对应的项目工作流执行。"

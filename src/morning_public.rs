@@ -72,9 +72,7 @@ pub(crate) fn input(
         None
     } else {
         ensure!(
-            site == Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../yangmao-web")
-                .canonicalize()?,
+            crate::is_registered_workspace(Path::new(env!("CARGO_MANIFEST_DIR")), site)?,
             "仅限原采集目录"
         );
         if observation {
