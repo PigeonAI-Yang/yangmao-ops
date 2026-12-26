@@ -70,6 +70,65 @@ if ($mainBranch -ne 'main') {
   Add-Issue 'main-not-on-main' "Main repo ($mainRoot) is checked out on '$mainBranch' instead of 'main'." $false
 }
 
+# 5. Poteto disk-bloat gate: strict allowlist for gitignored state/ so ad-hoc test DBs never pile up
+$stateDir = Join-Path $mainRoot 'state'
+if (Test-Path -LiteralPath $stateDir) {
+  $stateAllow = @('ops.sqlite3','ops.sqlite3-wal','ops.sqlite3-shm','ops.task-clock.lock','ops.workbench-serving.lock','runtime','verification')
+  $strayState = @(Get-ChildItem -LiteralPath $stateDir -Force -ErrorAction SilentlyContinue | Where-Object { $stateAllow -notcontains $_.Name })
+  if ($strayState.Count -gt 0) {
+    $sample = ($strayState | Select-Object -First 5 -ExpandProperty Name) -join ', '
+    Add-Issue 'state-allowlist' "Found $($strayState.Count) unauthorized entry/entries in state/ ($sample). Put scratch/test DBs in OS temp dir (`$env:TEMP) or run scripts/clean-workspace-junk.ps1." $true
+  }
+
+  $rtDir = Join-Path $stateDir 'runtime'
+  if (Test-Path -LiteralPath $rtDir) {
+    $rtAllow = @('workbench','tx-slow.log')
+    $strayRt = @(Get-ChildItem -LiteralPath $rtDir -Force -ErrorAction SilentlyContinue | Where-Object { $rtAllow -notcontains $_.Name })
+    if ($strayRt.Count -gt 0) {
+      $sample = ($strayRt | Select-Object -First 5 -ExpandProperty Name) -join ', '
+      Add-Issue 'runtime-allowlist' "Found $($strayRt.Count) unauthorized entry/entries in state/runtime/ ($sample). Use scripts/deploy-runtime.ps1 (rolling rollbacks live in J:\PigeonYang\yangmao-ops-runtime\rollbacks)." $true
+    }
+
+    $wbDir = Join-Path $rtDir 'workbench'
+    if (Test-Path -LiteralPath $wbDir) {
+      $wbAllow = @('yangmao-ops.exe','assets','host','host.config.json','desktop','watchdog')
+      $strayWb = @(Get-ChildItem -LiteralPath $wbDir -Force -ErrorAction SilentlyContinue | Where-Object { $wbAllow -notcontains $_.Name })
+      if ($strayWb.Count -gt 0) {
+        $sample = ($strayWb | Select-Object -First 5 -ExpandProperty Name) -join ', '
+        Add-Issue 'workbench-allowlist' "Found $($strayWb.Count) manual backup/previous artifact(s) in state/runtime/workbench/ ($sample). Run scripts/clean-workspace-junk.ps1." $true
+      }
+    }
+  }
+}
+
+# 6. Ban stray untracked SQLite copies in checks/, abandoned desktop/target*, harness dumps & .bak junk in tools/skills
+foreach ($rootToCheck in (@($top, $mainRoot) | Select-Object -Unique)) {
+  $chkDb = @(Get-ChildItem -LiteralPath (Join-Path $rootToCheck 'checks') -Filter '*.sqlite3*' -Force -ErrorAction SilentlyContinue)
+  if ($chkDb.Count -gt 0) {
+    Add-Issue 'no-checks-sqlite' "Found $($chkDb.Count) stray *.sqlite3* file(s) in checks/ ($($chkDb[0].Name)). Put test DBs in OS temp dir or run scripts/clean-workspace-junk.ps1." $true
+  }
+  $deskTargets = @(Get-ChildItem -LiteralPath (Join-Path $rootToCheck 'desktop') -Directory -Filter 'target*' -Force -ErrorAction SilentlyContinue)
+  if ($deskTargets.Count -gt 0) {
+    Add-Issue 'no-desktop-target-bloat' "Found desktop build cache dir(s) ($($deskTargets.Name -join ', ')). Build desktop into shared CARGO_TARGET_DIR or clean via scripts/clean-workspace-junk.ps1." $false
+  }
+  $harnessDump = Join-Path $rootToCheck 'tools\x-article-publish\harness-cover'
+  if (Test-Path -LiteralPath $harnessDump) {
+    $bigHarness = @(Get-ChildItem -LiteralPath $harnessDump -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 20MB -or $_.Name -match '\.sqlite3' })
+    if ($bigHarness.Count -gt 0) {
+      Add-Issue 'no-harness-dump' "Found $($bigHarness.Count) large/sqlite3 dump file(s) under tools/x-article-publish/harness-cover ($($bigHarness[0].Name)). Run scripts/clean-workspace-junk.ps1." $true
+    }
+  }
+  foreach ($sub in @('tools','skills')) {
+    $sp = Join-Path $rootToCheck $sub
+    if (Test-Path -LiteralPath $sp) {
+      $baks = @(Get-ChildItem -LiteralPath $sp -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bak' })
+      if ($baks.Count -gt 0) {
+        Add-Issue 'no-bak-junk' "Found $($baks.Count) .bak file(s) under $sub/ ($($baks[0].Name)). Remove backup litter instead of leaving it in the repo." $true
+      }
+    }
+  }
+}
+
 if ($warnings.Count -gt 0) {
   foreach ($w in $warnings) { Write-Host "WARN $w" -ForegroundColor Yellow }
 }
@@ -79,4 +138,4 @@ if ($failures.Count -gt 0) {
   exit 1
 }
 
-Write-Host "PASS repo-hygiene-check: worktrees=$($wtPaths.Count)/$MaxWorktrees, extra_branches=$($localBranches.Count)/$MaxExtraBranches, sw_litter=0, main_branch=$mainBranch" -ForegroundColor Green
+Write-Host "PASS repo-hygiene-check: worktrees=$($wtPaths.Count)/$MaxWorktrees, extra_branches=$($localBranches.Count)/$MaxExtraBranches, sw_litter=0, state_junk=0, main_branch=$mainBranch" -ForegroundColor Green
