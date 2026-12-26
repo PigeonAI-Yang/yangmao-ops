@@ -41,3 +41,16 @@ description: 羊毛团项目统一总入口（$yangmao）。按用户意图路�
 3. **仅四类合法停止**：登录墙、验证码、401/403 拒绝、发布防重；禁止自造校验熔断，未知次要细节不阻塞发布。
 4. **商城与支付默认关闭**：未经站主明确授权，持续保持 `SALES_ENABLED=false` 与支付停用。
 5. **扩展新工作流**：在 `skills/` 下独立建子 Skill 并在本表登记，保持全局唯一入口 `$yangmao`，不把子流程细则抄写进总入口。
+6. **技术故障与需求提单铁律（2026-12-27 站长亲定，程序员 Bot 已彻底退役）**：
+   - 原程序员 Bot 已关闭退役，**严禁再向原程序员 Bot 派发开发或排障任务**；后续开发与修复统一由**外部编程 AI 接 GitHub Issue** 实施。
+   - 全团队任何岗位遇到技术故障或功能需求，一律按归属仓库提交**面向外部 AI 的自包含 GitHub Issue**（禁止只留在聊天或 Orca Item 里，禁止裸写内部单号或“见群聊”，严禁贴密钥/Cookie/Token）：
+     - **工作台（8774）/ Chrome 扩展 / 视频脚本 / 共享技能 / 采集与发布自动化工作流** → `PigeonAI-Yang/yangmao-ops`
+     - **官网 `ymtuan.live` 页面 / 博客 / D1 迁移 / SEO / 前台静态资源** → `PigeonAI-Yang/yangmao-operations`
+   - 推荐统一使用自带仓库路由、双时区时间戳、脱敏校验与外包验收条款的一键脚本提单（提完把 Issue 链接同步 CEO 知晓）：
+     ```powershell
+     pwsh -NoProfile -File J:\PigeonYang\yangmao-ops\scripts\report-issue.ps1 `
+       -Target ops -Kind bug -Severity P1 -Module '<模块>' -Role '<岗位>' `
+       -Title '<一句话标题>' -Summary '<现象与影响>' -Repro '<复现步骤>' `
+       -Evidence '<脱敏日志/接口/库读数>' -Expected '<期望行为>'
+     ```
+     （官网问题改用 `-Target web`，功能需求改用 `-Kind feature`；也可直接在 GitHub 对应仓库用 `.github/ISSUE_TEMPLATE/` 表单提交。）

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 官网 ymtuan.live 页面 / 博客 / D1 / SEO 问题（去 yangmao-operations）
+    url: https://github.com/PigeonAI-Yang/yangmao-operations/issues/new/choose
+    about: 凡属于官网 ymtuan.live 前台页面、博客文章、D1 迁移、SEO/GEO 或静态资源的问题与需求，请提交到官网仓库。
