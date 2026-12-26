@@ -121,13 +121,14 @@ function Read-Browser {
         $same = @($dirs | Where-Object {
             try { (Local-Path $_) -ieq $data } catch { $false }
         })
-        # Chrome omits --user-data-dir when it is using the default profile.
-        # Treat that canonical invocation as the configured default data dir;
-        # otherwise the watchdog launches the right browser but can never read
-        # it back and eventually marks itself blocked.
-        $defaultInvocation = $isDefaultProfile -and $dirs.Count -eq 0 -and
+        # Chrome omits --user-data-dir whenever it runs on the canonical default
+        # User Data directory (including taskbar shortcuts like --source-shortcut-location=taskbar).
+        # Always count any default-profile Chrome process as an occupant so the
+        # watchdog never fires blind retry launches that spawn duplicate blank windows.
+        $usesDefaultDataDir = $isDefaultProfile -and $dirs.Count -eq 0
+        $defaultInvocation = $usesDefaultDataDir -and
             ($argList -contains '--profile-directory=Default')
-        if ($defaultInvocation) { $same = @($true) }
+        if ($usesDefaultDataDir) { $same = @($true) }
         if (!$same.Count) { continue }
         $occupants += $proc
         $dirShapeOk = if ($isDefaultProfile) { $dirs.Count -le 1 } else { $dirs.Count -eq 1 }
