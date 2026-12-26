@@ -1,8 +1,15 @@
 .dp-form label,.dp-role label{display:block;margin:8px 0;font-size:13px}
-.dp-form input,.dp-role input{width:100%;max-width:520px;padding:6px 8px}
+.dp-form input:not([type="checkbox"]):not([type="radio"]),.dp-role input:not([type="checkbox"]):not([type="radio"]),.dp-form textarea,.dp-role textarea,.dp-form select,.dp-role select{display:block;width:100%;max-width:100%;margin-top:4px;padding:7px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--ink);font:inherit;box-sizing:border-box}
+.dp-form textarea,.dp-role textarea{resize:vertical;line-height:1.5}
+.dp-form input[type="checkbox"],.dp-role input[type="checkbox"]{width:auto;margin:0 6px 0 0;vertical-align:middle}
 .dp-form button,.dp-role button{margin:6px 6px 6px 0;padding:6px 12px}
 .dp-role{border-top:1px dashed var(--line);padding:10px 0}
 .dp-role h4{margin:0 0 6px}
 .dp-form ul{margin:6px 0 12px 20px}
+.dvp-card{border:1px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;background:var(--surface)}
+.dvp-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:10px;margin-bottom:8px;border-bottom:1px solid var(--line)}
+.dvp-check{display:inline-flex !important;align-items:center;gap:6px;margin:4px 0 !important;cursor:pointer;white-space:nowrap}
+.dvp-check input[type="checkbox"]{width:15px;height:15px;margin:0;flex:0 0 auto}
+.dvp-assets{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px}
 .view[data-view="daily-production"] table{width:100%;border-collapse:collapse;margin:8px 0 16px}
 .view[data-view="daily-production"] th,.view[data-view="daily-production"] td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}

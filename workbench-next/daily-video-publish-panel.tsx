@@ -344,7 +344,7 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
       {data.delivery_dir ? (
         <>
           <p className="ds-note">交付目录：{data.delivery_dir}</p>
-          <div className="ds-inline-actions">
+          <div className="dvp-assets">
             <Badge tone={assets?.cn_video?.exists ? "success" : "danger"}>简中 MP4 · {mb(assets?.cn_video?.bytes)}</Badge>
             <Badge tone={assets?.x_video?.exists ? "success" : "warning"}>X版 MP4 · {mb(assets?.x_video?.bytes)}</Badge>
             <Badge tone={assets?.youtube_video?.exists ? "success" : "danger"}>繁中 YouTube MP4 · {mb(assets?.youtube_video?.bytes)}</Badge>
@@ -367,13 +367,13 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
       </div>
 
       <div className="ds-grid-2">
-        <div className="dp-role">
-          <div className="ds-inline-actions">
-            <label>
+        <div className="dvp-card">
+          <div className="dvp-card-head">
+            <label className="dvp-check">
               <input type="checkbox" checked={selected.bilibili} onChange={(e) => setSelected({ ...selected, bilibili: e.target.checked })} />
-              <strong> B站（4:3 + 16:9 双封）</strong>
+              <strong>B站（4:3 + 16:9 双封）</strong>
             </label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={cfg.bilibili.auto_submit} onChange={(e) => patchBili({ auto_submit: e.target.checked })} />
               {cfg.bilibili.auto_submit ? "自动直发" : "填满待我点发"}
             </label>
@@ -403,13 +403,13 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
           </div>
         </div>
 
-        <div className="dp-role">
-          <div className="ds-inline-actions">
-            <label>
+        <div className="dvp-card">
+          <div className="dvp-card-head">
+            <label className="dvp-check">
               <input type="checkbox" checked={selected.channels} onChange={(e) => setSelected({ ...selected, channels: e.target.checked })} />
-              <strong> 微信视频号（3:4 + 4:3 双封）</strong>
+              <strong>微信视频号（3:4 + 4:3 双封）</strong>
             </label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={cfg.channels.auto_submit} onChange={(e) => patchCh({ auto_submit: e.target.checked })} />
               {cfg.channels.auto_submit ? "自动直发" : "填满待我点发"}
             </label>
@@ -419,20 +419,20 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
             <label>正文描述<textarea rows={3} value={chBody} onChange={(e) => setChBody(e.target.value)} /></label>
             <label>#话题（逗号分隔，自动追加高亮）<input value={chTopicsText} onChange={(e) => setChTopicsText(e.target.value)} placeholder="例：AI，羊毛团日报" /></label>
             <label>合集名（选填）<input value={cfg.channels.collection} onChange={(e) => patchCh({ collection: e.target.value })} placeholder="输入视频号合集名称" /></label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={cfg.channels.original} onChange={(e) => patchCh({ original: e.target.checked })} />
               自动勾选「声明原创」
             </label>
           </div>
         </div>
 
-        <div className="dp-role">
-          <div className="ds-inline-actions">
-            <label>
+        <div className="dvp-card">
+          <div className="dvp-card-head">
+            <label className="dvp-check">
               <input type="checkbox" checked={selected.youtube} onChange={(e) => setSelected({ ...selected, youtube: e.target.checked })} />
-              <strong> YouTube 繁中版（16:9 真JPEG + SRT）</strong>
+              <strong>YouTube 繁中版（16:9 真JPEG + SRT）</strong>
             </label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={cfg.youtube.auto_submit} onChange={(e) => patchYt({ auto_submit: e.target.checked })} />
               {cfg.youtube.auto_submit ? "自动直发" : "填满待我点发"}
             </label>
@@ -450,30 +450,30 @@ export function DailyVideoPublishPanel({ date }: { date: string }) {
                 <option value="private">私享（Private）</option>
               </select>
             </label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={cfg.youtube.upload_subtitle} onChange={(e) => patchYt({ upload_subtitle: e.target.checked })} />
               自动上传繁中 .srt 字幕
             </label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={!cfg.youtube.made_for_kids} onChange={(e) => patchYt({ made_for_kids: !e.target.checked })} />
               非面向儿童（YouTube 必填）
             </label>
           </div>
         </div>
 
-        <div className="dp-role">
-          <div className="ds-inline-actions">
-            <label>
+        <div className="dvp-card">
+          <div className="dvp-card-head">
+            <label className="dvp-check">
               <input type="checkbox" checked={selected.x} onChange={(e) => setSelected({ ...selected, x: e.target.checked })} />
-              <strong> X 推特（X版 MP4 + 完整无外链随帖）</strong>
+              <strong>X 推特（X版 MP4 + 完整无外链随帖）</strong>
             </label>
-            <label>
+            <label className="dvp-check">
               <input type="checkbox" checked={cfg.x.auto_submit} onChange={(e) => patchX({ auto_submit: e.target.checked })} />
               {cfg.x.auto_submit ? "自动直发" : "填满待我点发"}
             </label>
           </div>
           <div className="dp-form">
-            <label>完整随帖正文<textarea rows={8} value={xText} onChange={(e) => setXText(e.target.value)} /></label>
+            <label>完整随帖正文<textarea rows={10} value={xText} onChange={(e) => setXText(e.target.value)} /></label>
           </div>
         </div>
       </div>
