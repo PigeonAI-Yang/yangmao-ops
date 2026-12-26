@@ -614,8 +614,11 @@ def build(args):
     s = str(ss)
     s = s.replace('})()',
         'document.fonts.ready.then(()=>{for(const el of document.querySelectorAll("#summary-stage .headline-sheet h2")){'
-        'el.style.whiteSpace="nowrap";let z=parseFloat(getComputedStyle(el).fontSize);'
+        'el.style.whiteSpace="nowrap";el.style.overflowWrap="normal";let z=parseFloat(getComputedStyle(el).fontSize);'
         'while(el.scrollWidth>el.clientWidth+1&&z>32){el.style.fontSize=(--z)+"px";}}'
+        'for(const el of document.querySelectorAll("#summary-stage .headline-sheet p")){'
+        'el.style.whiteSpace="nowrap";el.style.overflowWrap="normal";let z=parseFloat(getComputedStyle(el).fontSize);'
+        'while(el.scrollWidth>el.clientWidth+1&&z>14){el.style.fontSize=(--z)+"px";}}'
         'for(const el of document.querySelectorAll("#summary-stage [id^=tab-word-]")){let z=parseFloat(getComputedStyle(el).fontSize);'
         'while(el.scrollWidth>el.clientWidth+1&&z>20){el.style.fontSize=(--z)+"px";}}});})()')
     put("summary-stage", s)

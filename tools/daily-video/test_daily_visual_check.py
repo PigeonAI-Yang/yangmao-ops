@@ -70,3 +70,59 @@ class VisualGateTest(unittest.TestCase):
             rows = [{"shot": "m01", "template": "editorial-body"}]
             issues = visual_issues(project, timeline, mounts, "zh-Hant", rows)
             self.assertTrue(any("简体字" in i for i in issues), issues)
+
+    def test_summary_detail_autofits_single_line_without_wrapping(self):
+        """Item 626: 摘要卡副标题(.headline-sheet p)超长时单行自适应缩小字号，绝不换行或溢出。"""
+        from playwright.sync_api import sync_playwright
+        long_detail = "OpenAI第二轮+Antigravity+Devin三家额度重置"
+        short_detail = "首月和续费，分开算"
+        html = f"""<!doctype html><html><head><meta charset="utf-8"><style>
+        #summary-stage{{position:relative;width:1920px;height:1080px;font-family:sans-serif}}
+        #headline-deck{{position:absolute;left:84px;top:213px;width:1018px;height:437px}}
+        .headline-sheet{{position:absolute;inset:0;border:5px solid #1d1c1a;box-sizing:border-box}}
+        #summary-stage .headline-sheet p{{position:absolute;left:42px;right:220px;top:321px;margin:0;
+            font-size:39px;font-weight:700;line-height:47px;white-space:nowrap;overflow-wrap:normal}}
+        </style></head><body>
+        <section id="summary-stage"><div id="headline-deck">
+          <article class="headline-sheet"><p id="p-long">{long_detail}</p></article>
+          <article class="headline-sheet"><p id="p-short">{short_detail}</p></article>
+        </div></section>
+        <script>
+        for (const el of document.querySelectorAll("#summary-stage .headline-sheet p")) {{
+          el.style.removeProperty("font-size");
+          const available = el.clientWidth;
+          if (el.scrollWidth > available) {{
+            let min = 1, max = Math.floor(parseFloat(getComputedStyle(el).fontSize));
+            while (min < max) {{
+              const size = Math.ceil((min + max) / 2);
+              el.style.fontSize = size + "px";
+              if (el.scrollWidth <= available) min = size;
+              else max = size - 1;
+            }}
+            el.style.fontSize = min + "px";
+          }}
+        }}
+        </script></body></html>"""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page(viewport={"width": 1920, "height": 1080})
+            page.set_content(html, wait_until="load")
+            res = page.evaluate("""() => {
+              const info = id => {
+                const el = document.getElementById(id);
+                const r = el.getBoundingClientRect();
+                return {
+                  fontSize: parseFloat(getComputedStyle(el).fontSize),
+                  scrollWidth: el.scrollWidth,
+                  clientWidth: el.clientWidth,
+                  height: r.height
+                };
+              };
+              return {long: info('p-long'), short: info('p-short')};
+            }""")
+            browser.close()
+        self.assertLess(res["long"]["fontSize"], 39)
+        self.assertLessEqual(res["long"]["scrollWidth"], res["long"]["clientWidth"] + 1)
+        self.assertLessEqual(res["long"]["height"], 56)
+        self.assertEqual(res["short"]["fontSize"], 39)
+        self.assertLessEqual(res["short"]["height"], 56)
