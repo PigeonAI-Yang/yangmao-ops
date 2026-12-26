@@ -22,8 +22,8 @@ try {
   $staged = git diff --cached --name-only
   if (-not $staged) { exit 0 }
 
-  $extTouched = $staged | Where-Object { $_ -match '^browser-extension/.*\.js$' }
-  if ($extTouched) {
+  $extTouched = @($staged | Where-Object { $_ -match '^browser-extension/.*\.js$' })
+  if ($extTouched.Count -gt 0) {
     foreach ($f in $extTouched) {
       if (Test-Path $f) {
         node --check $f
@@ -36,8 +36,8 @@ try {
     }
   }
 
-  $uiTouched = $staged | Where-Object { $_ -match '^(ui|workbench-next)/.*\.(ts|tsx)$' }
-  if ($uiTouched -and (Test-Path 'node_modules/.bin/tsc.cmd')) {
+  $uiTouched = @($staged | Where-Object { $_ -match '^(ui|workbench-next)/.*\.(ts|tsx)$' })
+  if ($uiTouched.Count -gt 0 -and (Test-Path 'node_modules/.bin/tsc.cmd')) {
     & 'node_modules/.bin/tsc.cmd' --noEmit
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   }

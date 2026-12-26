@@ -659,7 +659,7 @@ fn server_supervisor_loop(inner: Arc<SupervisorInner>) {
 }
 
 fn chrome_watchdog_loop(inner: Arc<SupervisorInner>) {
-    let Some(script) = find_chrome_watchdog_script(&inner.app_root) else {
+    let Some(script) = find_chrome_watchdog_script(&inner.host_dir, &inner.app_root) else {
         return;
     };
     let Some(pwsh) = find_pwsh_exe() else {
@@ -669,6 +669,11 @@ fn chrome_watchdog_loop(inner: Arc<SupervisorInner>) {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| inner.app_root.clone());
+    let runtime_root = inner
+        .host_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| inner.app_root.join("state").join("runtime").join("workbench"));
     let log_dir = inner.host_dir.join("chrome-watchdog");
     let _ = fs::create_dir_all(&log_dir);
     let parent_pid = std::process::id().to_string();
@@ -702,6 +707,8 @@ fn chrome_watchdog_loop(inner: Arc<SupervisorInner>) {
                 "Run".into(),
                 "-ParentPid".into(),
                 parent_pid.clone().into(),
+                "-RuntimeRoot".into(),
+                runtime_root.clone().into_os_string(),
             ])
             .current_dir(&script_dir)
             .stdin(Stdio::null())
@@ -764,7 +771,22 @@ fn chrome_watchdog_loop(inner: Arc<SupervisorInner>) {
     }
 }
 
-fn find_chrome_watchdog_script(app_root: &Path) -> Option<PathBuf> {
+fn find_chrome_watchdog_script(host_dir: &Path, app_root: &Path) -> Option<PathBuf> {
+    // Prefer decoupled runtime watchdog outside the git working tree:
+    // 1. <runtime_workbench>/watchdog/workbench-chrome-watchdog.ps1
+    // 2. <runtime_root>/watchdog/workbench-chrome-watchdog.ps1 (sibling to workbench/)
+    if let Some(wb_dir) = host_dir.parent() {
+        let in_wb = wb_dir.join("watchdog").join("workbench-chrome-watchdog.ps1");
+        if in_wb.is_file() {
+            return Some(in_wb);
+        }
+        if let Some(rt_root) = wb_dir.parent() {
+            let in_rt = rt_root.join("watchdog").join("workbench-chrome-watchdog.ps1");
+            if in_rt.is_file() {
+                return Some(in_rt);
+            }
+        }
+    }
     let runtime_copy = app_root
         .join("workbench-watchdog-runtime")
         .join("workbench-chrome-watchdog.ps1");

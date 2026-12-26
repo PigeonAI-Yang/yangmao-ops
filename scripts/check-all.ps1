@@ -32,6 +32,10 @@ try {
     node checks/ui-design-system-check.cjs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     node checks/guardrail-tamper-check.cjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if (-not $env:CI) {
+      & (Join-Path $root 'scripts\repo-hygiene-check.ps1')
+    }
   }
 
   Invoke-Step '2. Browser extension syntax (node --check)' {
