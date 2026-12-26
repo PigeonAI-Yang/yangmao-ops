@@ -1,0 +1,102 @@
+name: 工作台与工作流缺陷报告（Workflow / Ops Bug）
+description: 报告工作台（8774）、Chrome 扩展、日报视频工具、共享技能或自动化采集/发布工作流缺陷（面向外部 AI 接单的自包含规范）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **归属确认**：本仓库负责 **工作台前后端（Rust + `workbench-next`）、Chrome 扩展、桌面托盘、日报视频工具（`tools/daily-video`）、共享技能（`skills/`）与自动化工作流**。
+        > 官网 `ymtuan.live` 页面/博客/D1/SEO 问题请改提 [`PigeonAI-Yang/yangmao-operations`](https://github.com/PigeonAI-Yang/yangmao-operations/issues/new/choose)。
+        > **面向外部 AI 接单铁律**：本 Issue 将交由无内部聊天上下文的外部编程 AI 独立实施，请保证内容**100% 自包含**（禁止裸写内部 Item 编号或“见群聊”），且**严禁粘贴 Cookie、Token、密钥、真实数据库转储或私人信息**。
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重级别
+      options:
+        - "P0 - 阻塞生产（8774 宕机 / 采集或发布全线卡死 / 数据风险）"
+        - "P1 - 影响当日产出（单渠道断链 / 剪辑或导出失败 / 页面核心功能坏）"
+        - "P2 - 体验、效率或次要展示缺陷"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 影响模块
+      options:
+        - 工作台后端（Rust / src/）
+        - 工作台前端（workbench-next/ & --ds-* 设计系统）
+        - Chrome 扩展与受管浏览器路由（browser-extension/）
+        - 采集链路（X Lists / W1 / Reddit / Linux DO / 社区源）
+        - 发布中心与多平台自动发布（publisher / X / B站 / YouTube / 抖音 / 小红书）
+        - 日报视频与封面工具链（tools/daily-video/）
+        - 桌面托盘壳与部署运维（desktop/ & scripts/）
+        - 共享技能与流程门禁（skills/ & checks/）
+    validations:
+      required: true
+
+  - type: input
+    id: meta
+    attributes:
+      label: 提单岗位与发生时间（双时区）
+      description: 写清提单岗位 + 北京时间（+08:00）与 UTC（Z）双时区时间戳
+      placeholder: "例如：资料员-资讯采集 / 北京时间 2026-12-27 03:49 +08:00 (2026-12-26T19:49Z)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题现象与影响范围
+      description: 用直白人话说清：实际发生了什么、正常应该怎样、影响了哪些岗位或当日产出。
+      placeholder: |
+        - 实际现象：
+        - 影响范围：
+        - 是否已有临时规避：
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 从干净状态出发的最短确定性复现步骤（接口调用、命令或页面操作）。
+      placeholder: |
+        1. ...
+        2. ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏实盘证据（接口返回 / 日志 / 数据库只读统计 / 截图）
+      description: 只贴最小必要事实证据（HTTP 状态码、错误原话、表行计数、脱敏 JSON 片段、相关 commit SHA）；严禁贴 Token/Cookie/密钥或全库数据。
+    validations:
+      required: true
+
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: 根因初判与相关代码路径（若已知）
+      description: 已排查过的文件/函数/行号或方向；未知可写「待外部 AI 定位」。
+      placeholder: "例如：src/browser_routing.rs::require_selected，扩展重配对后未刷新 desktop_browser_identities。"
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为与可机检验收标准（Definition of Done）
+      description: 给外部 AI 的明确验收清单；请按需补充针对本问题的具体测试断言。
+      value: |
+        - [ ] 期望行为：
+        - [ ] 新增或补充自动化回归测试（覆盖本次故障场景，测试 DB 必须用内存库或 OS 临时目录，严禁污染 `state/`）
+        - [ ] 全量本地门禁通过：`pwsh -NoProfile -File scripts/check-all.ps1`（含 `lint:repo`、`lint:contract`、`lint:ds`、`lint:ext`、`repo-hygiene-check`、Rust clippy & tests）
+        - [ ] 如涉及前端，严格使用 `--ds-*` token 并验证 Light/Dark 双主题；如涉及 `tools/daily-video/`，通过 `python -m unittest discover -v`
+        - [ ] 严禁削弱或绕过 `checks/`、`.github/workflows/` 门禁；通过 PR 合入 `main` 并附验证输出
+    validations:
+      required: true

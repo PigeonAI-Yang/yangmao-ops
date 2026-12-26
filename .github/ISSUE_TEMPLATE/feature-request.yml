@@ -1,0 +1,62 @@
+name: 工作台与工作流功能需求（Feature / Upgrade）
+description: 提交工作台新功能、采集/发布渠道扩展、视频工具升级或架构整改需求（面向外部 AI 接单的自包含规范）
+title: "[Feat] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **面向外部 AI 接单铁律**：请把业务痛点、交互/接口预期、架构边界和可机检验收标准一次性写清，确保无内部聊天上下文的外部 AI 可以直接开 PR 交付。
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 涉及模块
+      options:
+        - 工作台后端（Rust / src/）
+        - 工作台前端（workbench-next/ & --ds-* 设计系统）
+        - Chrome 扩展与受管浏览器路由（browser-extension/）
+        - 采集链路（X / W1 / Reddit / Linux DO / 社区源）
+        - 发布中心与多平台自动发布（publisher）
+        - 日报视频与封面工具链（tools/daily-video/）
+        - 桌面托盘壳与部署运维（desktop/ & scripts/）
+        - 共享技能与流程门禁（skills/ & checks/）
+    validations:
+      required: true
+
+  - type: input
+    id: meta
+    attributes:
+      label: 提单岗位与提交时间（双时区）
+      placeholder: "例如：CEO SWE / 北京时间 2026-12-27 09:00 +08:00 (2026-12-27T01:00Z)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 业务背景与痛点
+      description: 为什么要做？目前流程卡在哪里？
+    validations:
+      required: true
+
+  - type: textarea
+    id: spec
+    attributes:
+      label: 期望方案与功能细则
+      description: 写清界面入口、接口字段、扩展性要求与数据流（遵循工作台「公司看板」泛化扩展原则，不写死单次特例）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 架构边界与可机检验收标准（Definition of Done）
+      value: |
+        - [ ] 核心功能验收点：
+        - [ ] 遵循目录职责解耦：代码与工具归 `yangmao-ops`，运行数据归 `yangmao-workspace`，运行时产物归 `yangmao-ops-runtime`，严禁回写 `yangmao-web`
+        - [ ] 全量门禁通过：`pwsh -NoProfile -File scripts/check-all.ps1` 与全部云端 CI 全绿
+        - [ ] 如涉及前端，100% 遵守 `--ds-*` 设计系统并通过 `npm run lint:ds` + Light/Dark 实机渲染检查
+        - [ ] 仅四个合法自动停点（登录墙、验证码、401/403、发布防重），禁止自造人为校验熔断
+    validations:
+      required: true
