@@ -1,6 +1,7 @@
 import React,{useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {DataTable,useMedia,type DTCol} from "./data-table";
 import {CellEditor,cpCount,type EditorSchemaField} from "./cell-editors";
+import {Badge,Button,PageHeader} from "./primitives";
 
 // 每日创作清单：编排台账页。清单字段可编辑（题目/方向/素材/载体/门禁/配额），
 // 执行状态与效果字段只读——全部由底层稿件、审核、交接、排期、回踩对象实时推导。
@@ -478,15 +479,19 @@ export function CreativePlan({date}:{date:string}){
  };
 
  return <section className="view creative-plan" data-view="creative-plan">
-  <header className="view-title"><div><h1>每日创作清单</h1><p className="dim">业务日 {date} · 共 {total} 条</p></div><button className="button" type="button" onClick={()=>refresh()}>刷新</button></header>
+  <PageHeader
+   title="每日创作清单"
+   subtitle={`业务日 ${date} · 共 ${total} 条`}
+   actions={<Button size="sm" onClick={()=>refresh()}>刷新</Button>}
+  />
 
   <QuotaPanel quotas={quotas} setQuotas={setQuotas} onSave={saveQuotas}/>
 
   <div className="creative-plan-toolbar">
    <label>操作人 <input value={actor} onChange={e=>setActor(e.target.value)} maxLength={40} aria-label="操作人（记账用）"/></label>
-   <button className="button" type="button" onClick={addRow}>+ 新增选题行</button>
-   {pendingCount>0&&<span className="dim">{pendingCount} 行未创建，填完点行首「创建」</span>}
-   {notice&&<span role="status" className="cp-notice">{notice}</span>}
+   <Button size="sm" variant="primary" onClick={addRow}>+ 新增选题行</Button>
+   {pendingCount>0&&<span className="ds-note">{pendingCount} 行未创建，填完点行首「创建」</span>}
+   {notice&&<Badge tone="info">{notice}</Badge>}
   </div>
 
   {conflicts.length>0&&<div className="cp-conflicts" role="alert">
@@ -501,9 +506,9 @@ export function CreativePlan({date}:{date:string}){
       return <tr key={f.key}><td>{PRESENTATION[f.key]?.label||f.key}</td><td>{sj}</td><td>{lj}</td></tr>;
      })}
     </tbody></table>
-    <p className="cp-conflict-actions">
-     <button className="button" type="button" onClick={()=>discardConflict(c)}>放弃我的修改</button>
-     <button className="button primary" type="button" onClick={()=>replayConflict(c)}>在服务端第 {c.server.plan_item_version} 版上重放我的修改</button>
+    <p className="cp-conflict-actions ds-inline-actions">
+     <Button size="sm" onClick={()=>discardConflict(c)}>放弃我的修改</Button>
+     <Button size="sm" variant="primary" onClick={()=>replayConflict(c)}>在服务端第 {c.server.plan_item_version} 版上重放我的修改</Button>
     </p>
    </div>)}
   </div>}
@@ -585,8 +590,8 @@ function ScheduleCell({row,date,actor,onDone,onError}:{row:Row;date:string;actor
  };
  return <span className="cp-schedule" onClick={e=>e.stopPropagation()}>
   <input type="datetime-local" value={at} onChange={e=>setAt(e.target.value)} aria-label="排期时间"/>
-  <button className="button small" type="button" disabled={busy} onClick={submit}>{busy?"…":"排期"}</button>
-  {msg&&<small className="cp-state warn" title={msg}>未成功</small>}
+  <Button size="sm" variant="primary" disabled={busy} onClick={submit}>{busy?"…":"排期"}</Button>
+  {msg&&<Badge tone="warning">{msg}</Badge>}
  </span>;
 }
 
@@ -600,8 +605,8 @@ function QuotaPanel({quotas,setQuotas,onSave}:{quotas:Record<string,unknown>;set
  const low=target>0&&onhand<target;
  const note=num("note");
  const cell=(label:string,k:string,ph?:string)=><td data-th={label}><input inputMode="numeric" aria-label={label} value={num(k)} onChange={e=>set(k,e.target.value)} placeholder={ph}/></td>;
- return <section className="cp-quota" aria-label="配额判定区">
-  <div className="cp-quota-strip"><strong>配额判定区</strong>{low&&<strong className="cp-state warn">不足，需补料</strong>}<button className="button small" type="button" onClick={onSave}>保存配额</button></div>
+ return <section className="cp-quota ds-panel" aria-label="配额判定区">
+  <div className="cp-quota-strip"><strong>配额判定区</strong>{low&&<Badge tone="warning" dot>不足，需补料</Badge>}<Button size="sm" onClick={onSave}>保存配额</Button></div>
   <table className="tbl cp-quota-table">
    <colgroup><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-tgt"/><col className="qp-tgt"/><col className="qp-note"/></colgroup>
    <thead><tr><th scope="col">X 短帖</th><th scope="col">合集帖</th><th scope="col">长文</th><th scope="col">日报口播</th><th scope="col">日报线索目标</th><th scope="col">现有线索</th><th scope="col">备注</th></tr></thead>

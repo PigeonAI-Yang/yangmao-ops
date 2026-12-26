@@ -123,6 +123,23 @@
   --chart-bar: #4b5563;
   --prog-bg: var(--ds-neutral-bg);
   --prog-bg2: var(--ds-neutral-bg);
+
+  /* --- Social platform brand tokens (single source of truth) --- */
+  --ds-brand-fallback-tile: #8a8f98;
+  --ds-brand-x-tile: #000000;
+  --ds-brand-x-accent: #1d9bf0;
+  --ds-brand-bilibili-tile: #00aeec;
+  --ds-brand-bilibili-accent: #00aeec;
+  --ds-brand-youtube-tile: #ff0033;
+  --ds-brand-youtube-accent: #ff0033;
+  --ds-brand-wechat-tile: #fa9d3b;
+  --ds-brand-wechat-accent: #f08a00;
+  --ds-brand-douyin-tile: #111111;
+  --ds-brand-douyin-accent: #fe2c55;
+  --ds-brand-xiaohongshu-tile: #ff2442;
+  --ds-brand-xiaohongshu-accent: #ff2442;
+  --ds-brand-wechat-official-tile: #07c160;
+  --ds-brand-wechat-official-accent: #07c160;
 }
 
 html[data-theme="dark"] {

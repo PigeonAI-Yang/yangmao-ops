@@ -13,48 +13,32 @@ const path = require("path");
 const ROOT = path.resolve(__dirname, "..");
 const WB_DIR = path.join(ROOT, "workbench-next");
 
-// Explicit Phase-2 migration backlog (grandfathered ONLY until Phase 2 migrates them).
-// Any file NOT in this list inside workbench-next/ is AUTOMATICALLY governed!
+// Remaining low-level legacy plumbing/CSS files not yet token-rewritten.
+// ALL 14 workbench view pages + primitives are now STRICTLY governed!
 const PHASE2_LEGACY_BACKLOG = new Set([
-  "business.tsx",
   "cell-editors.tsx",
   "controls.tsx",
-  "creative-plan.tsx",
   "daily-production.css",
-  "daily-production.tsx",
   "data-table.css",
   "data-table.tsx",
   "entry.tsx",
-  "follow-parameters.tsx",
   "glyphs.ts",
-  "handoff-records.tsx",
   "icons.tsx",
   "install-contract.ts",
   "install-shared.tsx",
   "install-wizard.tsx",
-  "ledger.tsx",
-  "morning.tsx",
   "plugin-manager.tsx",
   "plugins-install.css",
-  "plugins-page.tsx",
   "process-events.ts",
-  "queue.tsx",
   "reference.css",
   "relationships.css",
-  "relationships.tsx",
-  "schedule.tsx",
   "social.css",
-  "social.tsx",
   "system-diagnostics.css",
-  "system-diagnostics.tsx",
-  "timeline.tsx",
   "trend.tsx",
   "update-center.css",
   "update-center.tsx",
   "update-client.ts",
-  "work.tsx",
   "workbench.css",
-  "writing.tsx",
 ]);
 
 const failures = [];
@@ -120,9 +104,9 @@ for (const entry of fs.readdirSync(WB_DIR, { withFileTypes: true })) {
 
 check(
   "governed-files-nonempty",
-  governedFiles.length >= 6,
-  `Expected at least 6 governed UI files in workbench-next/, found ${governedFiles.length}`,
-  "Ensure Phase 1 migrated pages and primitives are governed by ui-design-system-check.cjs."
+  governedFiles.length >= 22,
+  `Expected at least 22 governed UI files in workbench-next/, found ${governedFiles.length}`,
+  "Ensure all Phase 1 & Phase 2 workbench pages and primitives are governed by ui-design-system-check.cjs."
 );
 
 for (const name of governedFiles) {

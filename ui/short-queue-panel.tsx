@@ -16,6 +16,7 @@
 import React, {useEffect, useRef, useState} from "react";
 import {ShortReconcile, ShortWriteoff} from "./short-reconcile";
 import {DataTable} from "../workbench-next/data-table";
+import {Badge,Segmented,type BadgeTone} from "../workbench-next/primitives";
 import {
   ACTIONABLE,
   DONE,
@@ -44,14 +45,14 @@ const filterSet: Record<Filter, QueueStatus[] | null> = {
   done: DONE,
 };
 
-function statusClass(status: QueueStatus): string {
-  if (status === "delete_failed") return "sq-status--alarm";
-  if (status === "published" || status === "manual_published") return "sq-status--good";
+function statusTone(status: QueueStatus): BadgeTone {
+  if (status === "delete_failed") return "danger";
+  if (status === "published" || status === "manual_published") return "success";
   if (status === "authorized_elapsed" || status === "not_submitted" || status === "access_stopped" || status === "awaiting_reconciliation" || status === "published_deleted")
-    return "sq-status--bad";
-  if (IN_QUEUE.includes(status)) return "sq-status--info";
-  if (status === "manual_scheduled" || status === "migration") return "sq-status--neutral";
-  return "sq-status--wait";
+    return "danger";
+  if (IN_QUEUE.includes(status)) return "info";
+  if (status === "manual_scheduled" || status === "migration") return "neutral";
+  return "warning";
 }
 
 function sortKey(row: QueueRow): number {
@@ -156,12 +157,16 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
         必须先人工处置原帖并销账核实，工作台绝不自动重发这一版。
       </div>;
     })}
-    {rows.length > 0 && <div className="tabs sq-filters" role="group" aria-label="按办理状态筛选">
-      {(Object.keys(filterLabel) as Filter[]).map(f => (
-        <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>
-          {filterLabel[f]}{f === "all" ? ` ${current.length}` : ` ${counts[f as Exclude<Filter, "all">]}`}
-        </button>
-      ))}
+    {rows.length > 0 && <div className="sq-filters">
+      <Segmented
+        label="按办理状态筛选"
+        value={filter}
+        onChange={v => setFilter(v as Filter)}
+        options={(Object.keys(filterLabel) as Filter[]).map(f => ({
+          value: f,
+          label: `${filterLabel[f]} ${f === "all" ? current.length : counts[f as Exclude<Filter, "all">]}`,
+        }))}
+      />
     </div>}
     {loading && rows.length === 0 && <p className="dim">正在读取队列状态…</p>}
     {!loading && rows.length === 0 && !problem &&
@@ -194,7 +199,7 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
           <small className="dim"> {row.fact ? `${row.fact} · ` : ""}{row.revision > 0 ? `第 ${row.revision} 版` : row.migration ? "迁移对账" : "冻结版次待核"}</small>
           <div className="sq-detail dim">{statusDetail(row)}</div>
         </span>;
-        if (c.key === "status") return <span className={`sq-status ${statusClass(row.status)}`}>{statusLabel[row.status]}</span>;
+        if (c.key === "status") return <Badge tone={statusTone(row.status)} dot>{statusLabel[row.status]}</Badge>;
         if (c.key === "gate") return beijingMinute(gateTarget);
         if (c.key === "queue") return beijingMinute(queueAt);
         if (c.key === "published") return <>
@@ -239,7 +244,7 @@ export function ShortQueuePanel({date, drafts}: {date: string; drafts: {fact: st
               <strong>{row.title}</strong>
               <div className="sq-detail dim">{statusDetail(row)}</div>
             </span>;
-            if (c.key === "status") return <span className={`sq-status ${statusClass(row.status)}`}>{statusLabel[row.status]}</span>;
+            if (c.key === "status") return <Badge tone={statusTone(row.status)} dot>{statusLabel[row.status]}</Badge>;
             if (c.key === "due") return beijingMinute(row.job?.due_at);
             if (c.key === "published") return <>
               {beijingMinute(publishedAt)}
