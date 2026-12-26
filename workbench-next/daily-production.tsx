@@ -2,6 +2,7 @@ import React,{useRef,useState} from "react";
 import type {FrameProps} from "../ui/main";
 import {Sheet,bjTime,useRead} from "./controls";
 import {Badge,Button,EmptyState,PageHeader,Panel} from "./primitives";
+import {DailyVideoPublishPanel} from "./daily-video-publish-panel";
 
 type DailyRoleTask={id:number;state:string;session?:string;review?:string;preview?:string};
 type DailyFile={path:string;sha256:string};
@@ -315,8 +316,9 @@ export function DailyProductionView({date,state:s,onDone:done}:{date:string;stat
           <td><Badge tone={row.state==="已确认"?"success":row.state==="待核"?"warning":"neutral"}>{PLATFORM_LABEL[row.state]||row.state}</Badge>{(row.publication_ref||row.evidence)?` · ${row.publication_ref||row.evidence}`:""}</td>
           <td>{row.state==="已交付"?"等站长手动发布后登记平台证据；归档不触发发帖":row.state==="待核"?"平台侧核实，禁止重发":"按岗位手册办理"}</td></tr>;
       })}</tbody></table>
-      <p className="ds-note">归档由剪辑师本人完成并只通知 CEO。平台发布由站长手动进行；平台未知不当作已发，归档也不要求先发帖。</p>
+      <p className="ds-note">归档由剪辑师本人完成并只通知 CEO。平台发布支持在下方通过工作台受管 Chrome 一键执行（可按平台选自动直发或预填待点发）。</p>
     </Panel>
+    <DailyVideoPublishPanel date={date}/>
     <RequestForm key={s.package?.revision||"new"} state={s} onDone={done}/>
     {sheet==="matrix"&&<Sheet title="D03 变更与恢复矩阵" close={()=>setSheet("")}>
       <table className="tbl data-table"><thead><tr><th>触发</th><th>重做</th><th>保留</th></tr></thead><tbody>

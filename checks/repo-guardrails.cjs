@@ -84,6 +84,7 @@ const TAB_CREATE_ALLOWLIST = new Set([
   "browser-extension/background.js",
   "browser-extension/bilibili-chrome.js",
   "browser-extension/bilibili-transport.js",
+  "browser-extension/daily-video-publish.js",
   "browser-extension/desktop-identity.js",
   "browser-extension/desktop-transport.js",
   "browser-extension/growth-chrome.js",
