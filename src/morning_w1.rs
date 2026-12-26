@@ -189,7 +189,7 @@ fn authority_path(root:&Path,day:&str)->PathBuf {
     round_path(root,day,"w1-native-release.json")
 }
 
-fn automatic_authority(db:&Connection,root:&Path,day:&str)->Result<Option<(String,Value)>> {
+pub(crate) fn automatic_authority(db:&Connection,root:&Path,day:&str)->Result<Option<(String,Value)>> {
     let path=authority_path(root,day);
     ensure!(!path.is_symlink(),"W1 交接原件不得为符号链接");
     if !path.try_exists()?{
@@ -250,9 +250,10 @@ fn begin_opening_attempt(db:&mut Connection,day:&str,kind:&str)->Result<i64> {
 }
 
 fn finish_opening_attempt(db:&Connection,day:&str,attempt:i64,outcome:&str,reason:Option<&str>)->Result<()> {
-    db.execute("UPDATE w1_opening_attempts SET finished_at=?4,outcome=?5,reason=?6
+    let finished=now();
+    db.execute("UPDATE w1_opening_attempts SET finished_at=?3,outcome=?4,reason=?5
         WHERE day=?1 AND attempt=?2 AND outcome='running'",
-        params![day,attempt,now(),now(),outcome,reason])?;
+        params![day,attempt,finished,outcome,reason])?;
     Ok(())
 }
 
@@ -265,7 +266,7 @@ fn retry_policy(attempts:&[Value])->Value {
         "attempt_count":attempts.len(),"last_error":last_error})
 }
 
-fn catchup_available_at(db:&Connection,day:&str,recorded:Option<&Value>,at:DateTime<Utc>)->Result<bool> {
+fn catchup_available_at(_db:&Connection,day:&str,recorded:Option<&Value>,at:DateTime<Utc>)->Result<bool> {
     let today=at.with_timezone(&FixedOffset::east_opt(28800).unwrap()).date_naive().to_string();
     if day!=today || at<scheduled(day)?.with_timezone(&Utc)+chrono::Duration::minutes(15) {return Ok(false);}
     Ok(match recorded {
