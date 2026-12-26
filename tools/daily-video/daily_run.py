@@ -16,6 +16,14 @@ from screen_copy_gate import parse_caption_rows
 from verify_render_input import verify
 
 HERE = Path(__file__).resolve().parent
+ASSETS_ROOT = Path("J:/PigeonYang/yangmao-assets/daily-video-assets")
+REQUIRED_COVERS = (
+    ("cover-16x9.png", (16, 9), 1920, 1080, True),
+    ("cover-4x3.png",  (4, 3),  1200, 900,  False),
+    ("cover-3x4.png",  (3, 4),  900,  1200, False),
+    ("cover-9x16.png", (9, 16), 900,  1600, False),
+)
+YOUTUBE_COVER_MAX_BYTES = 2 * 1024 * 1024
 SCANNER = HERE/"flashscan.py"
 TOOLS = [HERE / name for name in (
     "daily_run.py", "daily_picture.py", "assemble_daily.py", "openmotion_packaging.py",
@@ -351,6 +359,118 @@ def inputs(design,voice,frozen):
     return {p.name:digest(p) for p in files}
 
 
+def _resolve_cover_file(directory, canonical_name):
+    stem = Path(canonical_name).stem
+    for name in (canonical_name, f"{stem}-zh-hans.png"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _check_cover_image(path, ratio, min_w, min_h, exact_size):
+    from PIL import Image
+    with Image.open(path) as im:
+        w, h = im.size
+    rw, rh = ratio
+    if exact_size:
+        require((w, h) == (min_w, min_h),
+                f"{path.name} 尺寸必须为 {min_w}×{min_h}，实测 {w}×{h}")
+    else:
+        require(w >= min_w and h >= min_h,
+                f"{path.name} 分辨率过低（至少 {min_w}×{min_h}），实测 {w}×{h}")
+        require(abs(w * rh - h * rw) <= max(rw, rh) * 2,
+                f"{path.name} 长宽比不符合 {rw}:{rh}，实测 {w}×{h}")
+    return w, h
+
+
+def _ensure_youtube_jpeg(src_path, dst_path):
+    from PIL import Image
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_path) as im:
+        w, h = im.size
+        require(abs(w * 9 - h * 16) <= 32, f"YouTube 缩略图长宽比不符合 16:9，实测 {w}×{h}")
+        if im.format == "JPEG" and src_path.stat().st_size <= YOUTUBE_COVER_MAX_BYTES:
+            if src_path.resolve() != dst_path.resolve():
+                assembly.copy(src_path, dst_path)
+            return dst_path
+        rgb = im.convert("RGB")
+        for quality in (92, 88, 84, 80, 75, 70):
+            rgb.save(dst_path, format="JPEG", quality=quality, optimize=True, progressive=True)
+            if dst_path.stat().st_size <= YOUTUBE_COVER_MAX_BYTES:
+                return dst_path
+        raise ValueError(f"YouTube 缩略图压缩后仍超过 2MB：{dst_path}")
+
+
+def sync_and_verify_cover_set(day, frozen, dest, covers_dir=None):
+    """硬门禁：自动整套同步并校验四比例封面(16x9/4x3/3x4/9x16)与 YouTube-繁中 真 JPEG 缩略图。"""
+    dest.mkdir(parents=True, exist_ok=True)
+    source_dir = None
+    if covers_dir:
+        source_dir = Path(covers_dir)
+        require(source_dir.is_dir(), f"指定的封面目录不存在：{source_dir}")
+        for canonical, *_ in REQUIRED_COVERS:
+            src = _resolve_cover_file(source_dir, canonical)
+            if src is not None:
+                target = dest / canonical
+                if src.resolve() != target.resolve():
+                    assembly.copy(src, target)
+    else:
+        all_in_dest = all((dest / canonical).is_file() for canonical, *_ in REQUIRED_COVERS)
+        if not all_in_dest:
+            for cand in (ASSETS_ROOT / day / "covers", frozen / "images", frozen / "covers"):
+                if cand.is_dir() and _resolve_cover_file(cand, "cover-16x9.png") is not None:
+                    source_dir = cand
+                    break
+            if source_dir is not None:
+                src_16x9 = _resolve_cover_file(source_dir, "cover-16x9.png")
+                dest_16x9 = dest / "cover-16x9.png"
+                if dest_16x9.is_file() and digest(dest_16x9) != digest(src_16x9):
+                    raise ValueError(
+                        f"delivery/cover-16x9.png 与正式封面源目录 {source_dir} 的 cover-16x9.png 哈希不一致；"
+                        "请清理旧占位图或传 --covers-dir 整套同步"
+                    )
+                for canonical, *_ in REQUIRED_COVERS:
+                    src = _resolve_cover_file(source_dir, canonical)
+                    if src is not None:
+                        target = dest / canonical
+                        if src.resolve() != target.resolve():
+                            assembly.copy(src, target)
+
+    if source_dir is not None:
+        manifest = source_dir / "covers-manifest.txt"
+        if manifest.is_file():
+            target_manifest = dest / "covers-manifest.txt"
+            if manifest.resolve() != target_manifest.resolve():
+                assembly.copy(manifest, target_manifest)
+
+    missing = [canonical for canonical, *_ in REQUIRED_COVERS if not (dest / canonical).is_file()]
+    require(not missing,
+            f"完整交付目录缺少四比例封面：{', '.join(missing)}"
+            "（必须齐备 cover-16x9/4x3/3x4/9x16，请传 --covers-dir 指定正式封面目录整套同步，严禁只放 16x9 或自制假占位图）")
+
+    verified = {}
+    for canonical, ratio, min_w, min_h, exact_size in REQUIRED_COVERS:
+        w, h = _check_cover_image(dest / canonical, ratio, min_w, min_h, exact_size)
+        verified[canonical] = f"{w}x{h}"
+
+    yt_dst = dest / "YouTube-繁中" / "封面-YouTube.jpg"
+    yt_src = None
+    if source_dir is not None:
+        for name in ("封面-YouTube.jpg", "封面-YouTube.png"):
+            cand = source_dir / name
+            if cand.is_file():
+                yt_src = cand
+                break
+    if yt_src is None and yt_dst.is_file():
+        yt_src = yt_dst
+    if yt_src is None:
+        yt_src = dest / "cover-16x9.png"
+    _ensure_youtube_jpeg(yt_src, yt_dst)
+    verified["YouTube-繁中/封面-YouTube.jpg"] = f"{yt_dst.stat().st_size}B"
+    return verified
+
+
 def preflight(day, revision):
     """上游供稿门禁（写手/签发前一键预检）：提前拦截缺文件、简繁屏显错位、素材零令牌或断链路径。"""
     root = assembly.R/"video/episodes"/day
@@ -505,6 +625,7 @@ def run(args):
     videos = [dest/f"{day}-yangmao-zh-CN.mp4", dest/"YouTube-繁中"/f"{day}-yangmao-zh-Hant.mp4",
               dest/f"{day}-yangmao-X.mp4"]
     editions = getattr(args, "editions", "auto") or "auto"
+    covers_dir = getattr(args, "covers_dir", None)
     cover = dest/"cover-16x9.png"
     pending_x = dest/"x-edition-pending.json"
     if args.stage=="export":
@@ -513,12 +634,9 @@ def run(args):
         for lang,p in zip(("CN","Hant"),projects):
             require(completed(out/f"phone-{lang}.mp4",fingerprint(p),"preview"),
                     f"{lang}: 缺少手机预览")
-        want_x = editions in ("all", "x") or (editions == "auto" and cover.is_file())
+        want_x = editions in ("all", "x") or (editions == "auto" and (bool(covers_dir) or cover.is_file()))
         if want_x:
-            require(cover.is_file(), f"缺少 1920×1080 正式横版封面：{cover}（请先用 --editions cn,hant 导出简繁成片，严禁自制假占位图）")
-            from PIL import Image
-            with Image.open(cover) as im:
-                require(im.size==(1920,1080), "需要 1920×1080 横版封面")
+            sync_and_verify_cover_set(day, frozen, dest, covers_dir=covers_dir)
         if editions == "x":
             require(completed(videos[0], fingerprint(projects[0]), "video"),
                     "补出 X 版前必须先完成简体标准版导出")
@@ -573,11 +691,12 @@ def run(args):
             assembly.write(pending_x, {
                 "status": "deferred_waiting_official_cover",
                 "required_cover": str(cover),
+                "required_covers": [name for name, *_ in REQUIRED_COVERS] + ["YouTube-繁中/封面-YouTube.jpg"],
                 "cn_ready": str(videos[0]),
                 "hant_ready": str(videos[1]),
-                "next_command": f"python -X utf8 {Path(__file__).name} export --date {day} --revision {args.revision} --approved {args.approved} --cut {args.cut} --editions x --review <approval>",
+                "next_command": f"python -X utf8 {Path(__file__).name} export --date {day} --revision {args.revision} --approved {args.approved} --cut {args.cut} --editions x --covers-dir {ASSETS_ROOT / day / 'covers'} --review <approval>",
             })
-            print("NOTICE: 简体与繁体成片已完成；因正式 cover-16x9.png 未就绪，X 版已安全延后（严禁画假占位图），正式封面放行后执行 --editions x 即可秒补。", flush=True)
+            print("NOTICE: 简体与繁体成片已完成；因正式四比例封面未就绪，X 版已安全延后（严禁画假占位图），正式封面放行后执行 --editions x --covers-dir <封面目录> 即可整套同步并秒补 X 版。", flush=True)
         for lang,v in scan_targets:
             log = subprocess.check_output([sys.executable,"-X","utf8",SCANNER,v],text=True)
             (out/f"flash-{lang}.log").write_text(log,encoding="utf8")
@@ -594,5 +713,6 @@ if __name__ == "__main__":
     parser.add_argument("--approved")
     parser.add_argument("--cut")
     parser.add_argument("--editions",choices=["auto","all","cn,hant","x"],default="auto")
+    parser.add_argument("--covers-dir")
     parser.add_argument("--review")
     run(parser.parse_args())
