@@ -1,0 +1,934 @@
+(() => {
+  const ENDPOINT = "http://127.0.0.1:8774/api/daily-video-publish/transport";
+  const OTHER_EXT = /chrome-extension:\/\/ URL of different extension/i;
+  const attached = new Set();
+
+  if (typeof chrome !== "undefined" && chrome.debugger?.onDetach) {
+    chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function parseSchedule(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const m = raw.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), hh = Number(m[4]), mm = Number(m[5]);
+    const p2 = (n) => String(n).padStart(2, "0");
+    return {
+      y, m: mo, d, hh, mm,
+      hm: `${p2(hh)}:${p2(mm)}`,
+      text: `${y}-${p2(mo)}-${p2(d)} ${p2(hh)}:${p2(mm)}`,
+    };
+  }
+
+  function normalizePlatformPayload(platform, raw) {
+    const p = raw && typeof raw === "object" ? { ...raw } : {};
+    const covers = p.covers && typeof p.covers === "object" ? p.covers : {};
+    return {
+      ...p,
+      platform,
+      video: typeof p.video === "string" ? p.video : "",
+      covers,
+      tags: Array.isArray(p.tags) ? p.tags.filter(Boolean).map((s) => String(s).trim()) : [],
+      topics: Array.isArray(p.topics)
+        ? p.topics.filter(Boolean).map((s) => String(s).trim().replace(/^#+/, ""))
+        : [],
+    };
+  }
+
+  async function removeForeignFrames(tabId) {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      func: (selfId) => {
+        const foreign = (f) => f.src && f.src.startsWith("chrome-extension://") && !f.src.includes(selfId);
+        document.querySelectorAll("iframe").forEach((f) => { if (foreign(f)) f.remove(); });
+        document.querySelectorAll("*").forEach((e) => {
+          if (e.shadowRoot && [...e.shadowRoot.querySelectorAll("iframe")].some(foreign)) e.remove();
+        });
+      },
+      args: [chrome.runtime.id],
+    });
+  }
+
+  async function attach(tabId) {
+    if (attached.has(tabId)) return;
+    try { await chrome.debugger.attach({ tabId }, "1.3"); }
+    catch (e) { if (!/already attached/i.test(String(e?.message || e))) throw e; }
+    attached.add(tabId);
+    await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+  }
+
+  async function detach(tabId) {
+    if (!attached.has(tabId)) return;
+    attached.delete(tabId);
+    try { await chrome.debugger.detach({ tabId }); } catch {}
+  }
+
+  async function send(tabId, method, params = {}) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await attach(tabId);
+        return await chrome.debugger.sendCommand({ tabId }, method, params);
+      } catch (e) {
+        if (attempt || !OTHER_EXT.test(String(e?.message || e))) throw e;
+        await detach(tabId);
+        await removeForeignFrames(tabId);
+        await sleep(500);
+      }
+    }
+  }
+
+  async function evaluate(tabId, expression) {
+    const r = await send(tabId, "Runtime.evaluate", {
+      expression, returnByValue: true, awaitPromise: true, userGesture: true,
+    });
+    if (r.exceptionDetails) {
+      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || "cdp_eval_error");
+    }
+    return r.result?.value;
+  }
+
+  async function waitFor(tabId, expression, timeoutMs = 20000, intervalMs = 500) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      try {
+        const v = await evaluate(tabId, expression);
+        if (v) return v;
+      } catch {}
+      await sleep(intervalMs);
+    }
+    return null;
+  }
+
+  async function setFiles(tabId, expr, files) {
+    const r = await send(tabId, "Runtime.evaluate", { expression: expr });
+    if (!r.result || !r.result.objectId) throw new Error("找不到文件上传框");
+    await send(tabId, "DOM.setFileInputFiles", { objectId: r.result.objectId, files });
+  }
+
+  const insertText = (tabId, text) => send(tabId, "Input.insertText", { text });
+
+  const KEYS = { Enter: 13, Escape: 27 };
+  async function pressKey(tabId, key = "Enter") {
+    const base = { key, code: key, windowsVirtualKeyCode: KEYS[key], nativeVirtualKeyCode: KEYS[key] };
+    const text = key === "Enter" ? { text: "\r" } : {};
+    await send(tabId, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...base, ...text });
+    if (key === "Enter") await send(tabId, "Input.dispatchKeyEvent", { type: "char", ...base, text: "\r" });
+    await send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  }
+
+  async function typeLines(tabId, text) {
+    const lines = String(text || "").split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]) await insertText(tabId, lines[i]);
+      if (i < lines.length - 1) await pressKey(tabId, "Enter");
+      await sleep(40);
+    }
+  }
+
+  async function rectOf(tabId, expr) {
+    return evaluate(tabId, `(()=>{const e=${expr}; if(!e) return null; e.scrollIntoView({block:'center'});
+      const r=e.getBoundingClientRect(); return {x:r.x+r.width/2, y:r.y+r.height/2}})()`);
+  }
+
+  async function click(tabId, expr) {
+    const r = await rectOf(tabId, expr);
+    if (!r) return false;
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y, button: "none" });
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", clickCount: 1 });
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", clickCount: 1 });
+    return true;
+  }
+
+  const byText = (text, root = "document.body") => `(()=>{const w=document.createTreeWalker(${root},NodeFilter.SHOW_TEXT);let n;const h=[];
+    while((n=w.nextNode())) if(n.nodeValue.trim()===${JSON.stringify(text)}) h.push(n.parentElement);
+    return h.filter(e=>e.getClientRects().length).at(-1)||null})()`;
+
+  const setValue = (tabId, expr, value) => evaluate(tabId, `(()=>{const el=${expr}; if(!el) return null;
+    Object.getOwnPropertyDescriptor(el.constructor.prototype,'value').set.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return el.value})()`);
+
+  const focusEnd = (tabId, expr) => evaluate(tabId, `(()=>{const e=${expr}; if(!e) return false; e.focus();
+    const s=getSelection(); s.selectAllChildren(e); s.collapseToEnd(); return true})()`);
+
+  const focusSelectAll = (tabId, expr) => evaluate(tabId, `(()=>{const e=${expr}; if(!e) return false; e.focus();
+    const s=getSelection(); s.selectAllChildren(e); return true})()`);
+
+  const fire = (tabId, expr) => evaluate(tabId, `(()=>{const e=${expr}; if(!e) return false;
+    for (const t of ['pointerdown','mousedown','pointerup','mouseup','click']) e.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,view:window}));
+    return true})()`);
+
+  async function waitUpload(tabId, expr, progress, maxMs = 15 * 60 * 1000) {
+    const start = Date.now();
+    let lastPing = 0;
+    while (Date.now() - start < maxMs) {
+      try {
+        if (await evaluate(tabId, expr)) return true;
+      } catch {}
+      if (Date.now() - lastPing > 15000) {
+        lastPing = Date.now();
+        await progress("uploading", `视频上传中（已耗时 ${Math.round((Date.now() - start) / 1000)}s）`);
+      }
+      await sleep(2500);
+    }
+    return false;
+  }
+
+  // ==================== 1. B站 (Bilibili) ====================
+  const BILI_TITLE = `document.querySelector('input[placeholder="请输入稿件标题"]')`;
+  const BILI_VIDEO = `document.querySelector('.bcc-upload-wrapper input[type=file]')`;
+  const BILI_TAG_INPUT = `document.querySelector('input[placeholder="按回车键Enter创建标签"]')`;
+  const BILI_TAGS = `[...document.querySelectorAll('.tag-pre-wrp .label-item-v2-content')].map(e=>e.innerText.trim())`;
+  const BILI_PANEL = ".cover-editor-panel";
+
+  async function biliSetCovers(T, main, wide) {
+    const editorOpen = `!!document.querySelector('${BILI_PANEL}')?.getClientRects().length`;
+    const imageInput = `document.querySelector('${BILI_PANEL} .cover-upload input[type=file]')`;
+    const slots = `${BILI_PANEL} .cover-editor-panel-canvas`;
+    const checkbox = `document.querySelector('${slots} > .active .operation .sync input[type=checkbox]')`;
+    const mainReady = `!!document.querySelector('.cover-module-main') && !document.querySelector('.cover-module-main .cover-empty')?.getClientRects().length`;
+    const preview = (ratio) => `(()=>{const src=document.querySelector('${slots} > .active .editor_${ratio} .lower-canvas');
+      if(!src?.width) return null;const c=document.createElement('canvas');c.width=32;c.height=18;
+      c.getContext('2d').drawImage(src,0,0,32,18);return c.toDataURL()})()`;
+
+    if (!await evaluate(T, editorOpen)) {
+      await click(T, `document.querySelector('.cover-module-main .cover-empty, .cover-module-main .cover-slot')`);
+    }
+    if (!await waitFor(T, `${editorOpen} && !!${imageInput}`, 15000)) throw new Error("B站封面编辑器未打开");
+
+    const fillSlot = async (ratio, file, sync) => {
+      const slot = `document.querySelector('.editor_${ratio}')?.parentElement`;
+      const active = `!!(${slot})?.classList.contains('active')`;
+      const name = ratio.replace("_", ":");
+      if (!await evaluate(T, active)) {
+        const label = `(()=>{const el=(${slot})?.querySelector('.cover-editor-panel-canvas-title > span.text');
+          return el && el.textContent.includes(${JSON.stringify(name)}) ? el : null})()`;
+        if (!await waitFor(T, `!!(${label})`, 4000) || !await click(T, label) || !await waitFor(T, active, 4000)) {
+          throw new Error(`B站未能切到 ${name} 封面槽`);
+        }
+      }
+      if (!await waitFor(T, `!!${checkbox}`, 4000)) throw new Error("B站未找到封面同步开关");
+      if (await evaluate(T, `${checkbox}.checked`) !== sync) {
+        await click(T, `${checkbox}.closest('label.sync-checkbox')`);
+        await waitFor(T, `${checkbox}.checked === ${sync}`, 3000);
+      }
+      const before = await evaluate(T, preview(ratio));
+      await setFiles(T, imageInput, [file]);
+      if (!await waitFor(T, `(()=>{const p=${preview(ratio)};return p && p!==${JSON.stringify(before)}})()`, 20000)) {
+        throw new Error(`B站 ${name} 封面预览未更新`);
+      }
+    };
+
+    if (main) await fillSlot("4_3", main, !wide);
+    if (wide) await fillSlot("16_9", wide, false);
+    const doneBtn = `(()=>{const p=document.querySelector('${BILI_PANEL}');if(!p)return null;
+      const scope=p.closest('dialog,[role=dialog],.bcc-dialog,.cover-editor')||p;
+      return [...scope.querySelectorAll('button,[role=button],div.button.submit')].find(e=>e.getClientRects().length&&e.innerText.trim()==='完成')||null})()`;
+    if (!await click(T, doneBtn)) throw new Error("B站封面弹窗未找到「完成」按钮");
+    const syncPrompt = byText("确认同步");
+    const state = await waitFor(T, `(${syncPrompt})?'sync':!(${editorOpen})&&(${mainReady})?'saved':null`, 15000);
+    if (state === "sync" && !wide) {
+      await click(T, syncPrompt);
+      await waitFor(T, `!(${editorOpen}) && (${mainReady})`, 10000);
+    } else if (state !== "saved") {
+      throw new Error("B站封面保存未确认");
+    }
+  }
+
+  async function runBilibili(ctx) {
+    const { tabId: T, p, schedule, autoSubmit, progress } = ctx;
+    const ready = await waitFor(T, `!!${BILI_VIDEO} || location.hostname.includes('passport.bilibili.com')`, 25000);
+    if (!ready) throw new Error("B站投稿页加载超时");
+    if (await evaluate(T, `location.hostname.includes('passport.bilibili.com') || !${BILI_VIDEO}`)) {
+      return { state: "awaiting_manual", message: "B站未登录，请在受管 Chrome 标签页登录后重试" };
+    }
+    await progress("upload", "开始上传 B站视频");
+    await setFiles(T, BILI_VIDEO, [p.video]);
+    if (!await waitFor(T, `!!${BILI_TITLE}`, 30000)) throw new Error("B站上传后未出现稿件表单");
+    await sleep(1500);
+
+    await setValue(T, BILI_TITLE, p.title || "");
+    await sleep(300);
+    await progress("fields", "已填标题，正在填简介/分区/标签/话题/声明");
+
+    // 简介
+    await evaluate(T, `(()=>{const ed=[...document.querySelectorAll('.ql-editor')].find(e=>(e.dataset.placeholder||'').startsWith('填写更全面'));
+      const q=ed && ed.closest('.ql-container')?.__quill; if(q){q.setText(${JSON.stringify(p.desc || "")}); return true;} return false;})()`);
+
+    // 自制 / 转载
+    const wantCopy = p.copyright === "repost" ? "转载" : "自制";
+    await evaluate(T, `(()=>{const el=[...document.querySelectorAll('.type-check-radio-wrp .check-radio-v2-container, .copyright-wrp label, [class*=radio]')].find(e=>(e.innerText||'').trim()===${JSON.stringify(wantCopy)});
+      if(el) el.click(); return !!el})()`);
+
+    // 分区
+    const cat = p.category || "人工智能";
+    const curCat = `(document.querySelector('.video-human-type .select-item-cont')?.innerText||'').trim()`;
+    if (await evaluate(T, curCat) !== cat) {
+      await evaluate(T, `document.querySelector('.video-human-type .select-controller')?.click()`);
+      await sleep(700);
+      await evaluate(T, `[...document.querySelectorAll('.video-human-type .item-cont-main')].find(e=>e.innerText.trim()===${JSON.stringify(cat)})?.click()`);
+      await sleep(700);
+    }
+
+    // 标签
+    for (let i = 0; i < 12; i++) {
+      const removed = await evaluate(T, `(()=>{const c=document.querySelector('.tag-pre-wrp .label-item-v2-container svg.close'); if(!c) return 0; c.dispatchEvent(new MouseEvent('click',{bubbles:true})); return 1})()`);
+      if (!removed) break;
+      await sleep(250);
+    }
+    for (const tag of p.tags || []) {
+      const before = (await evaluate(T, BILI_TAGS) || []).length;
+      await evaluate(T, `${BILI_TAG_INPUT}?.focus()`);
+      await insertText(T, tag);
+      await sleep(400);
+      await pressKey(T, "Enter");
+      await sleep(700);
+      const after = (await evaluate(T, BILI_TAGS) || []).length;
+      if (after <= before) await setValue(T, BILI_TAG_INPUT, "");
+    }
+
+    // 参与话题 (NEW)
+    const attachedTopics = [];
+    if (p.topics && p.topics.length) {
+      for (const topic of p.topics) {
+        const opened = await evaluate(T, `(()=>{
+          const btn=[...document.querySelectorAll('button,[role=button],.topic-select-btn,.topic-more-btn,.topic-btn,span,div')]
+            .find(e=>e.getClientRects().length && /搜索更多话题|参与话题|选择话题/.test((e.innerText||'').trim()) && e.childElementCount<=2);
+          if(btn){btn.click();return true;}
+          return !!document.querySelector('input[placeholder*="话题"]');
+        })()`);
+        await sleep(500);
+        const topicInput = `document.querySelector('input[placeholder*="搜索话题"], input[placeholder*="参与话题"], input[placeholder*="话题"]')`;
+        if (opened && await waitFor(T, `!!${topicInput}`, 4000)) {
+          await setValue(T, topicInput, "");
+          await evaluate(T, `${topicInput}.focus()`);
+          await insertText(T, topic);
+          await sleep(1200);
+          const picked = await evaluate(T, `(()=>{
+            const items=[...document.querySelectorAll('.topic-item,.topic-list-item,[class*=topic-search] li,[class*=topic-modal] [class*=item],[class*=topic] [class*=name]')]
+              .filter(e=>e.getClientRects().length && (e.innerText||'').includes(${JSON.stringify(topic)}));
+            if(items.length){items[0].click();return items[0].innerText.trim();}
+            return null;
+          })()`);
+          if (picked) attachedTopics.push(picked);
+          else await pressKey(T, "Escape");
+          await sleep(400);
+        }
+      }
+      await progress("topics", attachedTopics.length ? `B站话题已挂接：${attachedTopics.join("、")}` : `B站话题未匹配到候选项（${p.topics.join("、")}），可于页面手动微调`);
+    }
+
+    // 创作声明 (NEW)
+    if (p.creation_statement && p.creation_statement !== "none") {
+      const map = {
+        ai: "AI创作",
+        personal: "个人观点",
+        reprint: "转载",
+      };
+      const kw = map[p.creation_statement] || p.creation_statement;
+      await evaluate(T, `(()=>{
+        const box=[...document.querySelectorAll('.select-controller,[class*=statement],[class*=declare],div')]
+          .find(e=>e.getClientRects().length && /创作声明|作者声明|请选择声明/.test((e.innerText||'').trim()) && e.innerText.length<40);
+        if(box) box.click();
+      })()`);
+      await sleep(600);
+      const picked = await evaluate(T, `(()=>{
+        const opt=[...document.querySelectorAll('li,.select-item,[role=option],[class*=dropdown] div,[class*=popover] div')]
+          .find(e=>e.getClientRects().length && (e.innerText||'').includes(${JSON.stringify(kw)}) && e.innerText.length<60);
+        if(opt){opt.click();return opt.innerText.trim();}
+        return null;
+      })()`);
+      await progress("statement", picked ? `创作声明已选：${picked}` : `未定位创作声明选项「${kw}」`);
+    }
+
+    // 合集 (NEW)
+    if (p.collection) {
+      await evaluate(T, `(()=>{
+        const el=[...document.querySelectorAll('.season-select .select-controller,[class*=season] .select-controller,[class*=collection] .select-controller,span,div')]
+          .find(e=>e.getClientRects().length && /加入合集|选择合集/.test((e.innerText||'').trim()) && e.innerText.length<30);
+        if(el) el.click();
+      })()`);
+      await sleep(600);
+      const picked = await evaluate(T, `(()=>{
+        const opt=[...document.querySelectorAll('li,.season-item,.select-item,[class*=season] div,[class*=collection] div')]
+          .find(e=>e.getClientRects().length && (e.innerText||'').trim().includes(${JSON.stringify(p.collection)}) && e.innerText.length<80);
+        if(opt){opt.click();return opt.innerText.trim();}
+        return null;
+      })()`);
+      await progress("collection", picked ? `合集已选：${picked}` : `未找到合集「${p.collection}」`);
+    }
+
+    // 定时发布
+    if (schedule) {
+      const TC = ".time-container";
+      await evaluate(T, `(()=>{const w=document.querySelector('${TC} .switch-container'); if(w && !w.classList.contains('switch-container-active')) w.click(); return 1})()`);
+      if (await waitFor(T, `!!document.querySelector('${TC} .date-picker-date')`, 5000)) {
+        await fire(T, `document.querySelector('${TC} .date-picker-date')`);
+        await sleep(500);
+        const want = `${schedule.y}年${schedule.m}月`;
+        for (let i = 0; i < 3; i++) {
+          const title = await evaluate(T, `(document.querySelector('${TC} .date-picker-nav-title')||{}).textContent||''`);
+          if (title.trim() === want) break;
+          await fire(T, `document.querySelector('${TC} .next-btn-day')`);
+          await sleep(400);
+        }
+        await fire(T, `[...document.querySelectorAll('${TC} .date-wrp .date-item, ${TC} .date-wrp .date-item-selected')].find(e=>e.textContent.trim()==='${schedule.d}')`);
+        await sleep(400);
+        await fire(T, `document.querySelector('${TC} .date-picker-timer')`);
+        await sleep(400);
+        const col = (i, v) => `[...(document.querySelectorAll('${TC} .time-picker-panel-select-wrp')[${i}]||{children:[]}).children].find(e=>e.textContent.trim()==='${String(v).padStart(2, "0")}')`;
+        await fire(T, col(0, schedule.hh));
+        await sleep(300);
+        await fire(T, col(1, schedule.mm));
+        await sleep(300);
+        await fire(T, `document.querySelector('${TC} .date-picker-timer')`);
+      }
+    }
+
+    // 封面 4:3 + 16:9
+    const c43 = p.covers["4x3"] || "";
+    const c169 = p.covers["bili-16x9"] || p.covers["16x9"] || "";
+    if (c43 || c169) {
+      await progress("covers", "正在上传 B站 4:3 与 16:9 双封面");
+      await biliSetCovers(T, c43 || null, c169 || null);
+    }
+
+    await progress("wait_upload", "等待 B站视频上传完成");
+    const uploaded = await waitUpload(T, `document.body.innerText.includes('上传完成')`, progress);
+    if (!uploaded) throw new Error("B站视频上传超时");
+
+    if (!autoSubmit) {
+      return { state: "awaiting_manual", message: "B站视频与全部字段（含双封面/分区/标签/话题）已填完，请在标签页核对后点「立即投稿」" };
+    }
+
+    await progress("submit", "正在点击「立即投稿」");
+    const submitBtn = `([...document.querySelectorAll('span.submit-add, button, [role=button]')].find(e=>e.getClientRects().length && /^(立即投稿|立即发布)$/.test((e.innerText||'').trim()))||null)`;
+    if (!await click(T, submitBtn)) {
+      return { state: "awaiting_manual", message: "未找到 B站「立即投稿」按钮，请在页面手动点击" };
+    }
+    await sleep(2500);
+    const hasCaptcha = await evaluate(T, `!!document.querySelector('.geetest_panel,.geetest_widget,[class*=captcha],[class*=verify-modal]') || /请完成安全验证|点击验证/.test(document.body.innerText||'')`);
+    if (hasCaptcha) {
+      return { state: "awaiting_manual", message: "B站触发人机验证码，请在此标签页完成滑块验证" };
+    }
+
+    await sleep(3500);
+    const bvid = await evaluate(T, `fetch('/x/web/archives?status=is_pubing%2Cpubed%2Cnot_pubed&pn=1&ps=15&coop=1',{credentials:'include'})
+      .then(r=>r.json()).then(d=>{const list=(d.data&&d.data.arc_audits||[]).map(a=>a.Archive);
+      const hit=list.find(a=>a.title===${JSON.stringify(p.title || "")}); return hit?hit.bvid:null;}).catch(()=>null)`);
+    if (bvid) {
+      return { state: "published", published_url: `https://www.bilibili.com/video/${bvid}`, message: `B站已投稿：${bvid}` };
+    }
+    return { state: "awaiting_manual", message: "已点 B站投稿但暂未从列表回读到 BV 号，请切到标签页确认是否弹出必填提示" };
+  }
+
+  // ==================== 2. 微信视频号 (Channels) ====================
+  const CH_R = `document.querySelector('wujie-app')?.shadowRoot`;
+  const CH_SHORT = `${CH_R}?.querySelector('input[placeholder="填写短标题有机会获得更多流量"]')`;
+  const CH_EDITOR = `${CH_R}?.querySelector('.input-editor')`;
+
+  async function chFillCover(T, wrap, label, file, hasPrompt) {
+    const helper = `((root, wrap, field) => {
+      if (!root) return null;
+      const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+      const enabled = el => visible(el) && !el.disabled && !el.closest('[inert],[aria-disabled="true"]');
+      const named = (scope, text) => [...scope.querySelectorAll('button,[role="button"],a,.weui-desktop-btn')].filter(el => visible(el) && el.textContent.trim() === text);
+      const card = root.querySelector(wrap);
+      if (field === 'edit') return enabled(card?.querySelector('.edit-btn')) ? card.querySelector('.edit-btn') : null;
+      if (field === 'direct') { const b = named(root, '直接编辑'); return b.length === 1 && enabled(b[0]) ? b[0] : null; }
+      const pairs = [];
+      for (const input of root.querySelectorAll('input[type=file]')) {
+        if (input.disabled || /video\\//i.test(input.accept || '')) continue;
+        for (let scope = input.parentElement; scope; scope = scope.parentElement) {
+          if (scope.matches('form,[hidden],[inert],[aria-hidden="true"]') || getComputedStyle(scope).display === 'none' || scope.querySelector('.vertical-cover-wrap,.horizon-cover-wrap,input[type=file][accept^=video]')) break;
+          const confirm = named(scope, '确认');
+          if (confirm.length === 1) pairs.push({ scope, input, confirm: confirm[0] });
+          if (confirm.length) break;
+        }
+      }
+      if (field === 'editorOpen') return pairs.length > 0;
+      if (pairs.length !== 1) return null;
+      return field === 'input' ? pairs[0].input : (enabled(pairs[0].confirm) ? pairs[0].confirm : null);
+    })`;
+    const expr = (field) => `${helper}(${CH_R},${JSON.stringify(wrap)},${JSON.stringify(field)})`;
+    if (!await waitFor(T, `!!(${expr("edit")})`, 15000) || !await click(T, expr("edit"))) {
+      throw new Error(`视频号找不到${label}的「编辑」按钮`);
+    }
+    if (!await waitFor(T, `!!(${expr("input")})${hasPrompt ? `||!!(${expr("direct")})` : ""}`, 15000)) {
+      throw new Error(`视频号${label}封面编辑框未打开`);
+    }
+    if (hasPrompt && !await evaluate(T, `!!(${expr("input")})`)) {
+      await click(T, expr("direct"));
+    }
+    if (!await waitFor(T, `!!(${expr("input")})`, 15000)) throw new Error(`视频号${label}找不到封面上传框`);
+    await setFiles(T, expr("input"), [file]);
+    await sleep(2500);
+    if (!await waitFor(T, `!!(${expr("confirm")})`, 15000) || !await click(T, expr("confirm"))) {
+      throw new Error(`视频号${label}未确认封面裁剪`);
+    }
+    await waitFor(T, `!(${expr("editorOpen")})`, 10000);
+  }
+
+  async function runChannels(ctx) {
+    const { tabId: T, p, schedule, autoSubmit, progress } = ctx;
+    const ready = await waitFor(T, `!!(${CH_R}?.querySelector('input[type=file][accept^=video]')) || /login/.test(location.href)`, 25000);
+    if (!ready) throw new Error("微信视频号发表页加载超时");
+    if (await evaluate(T, `/login/.test(location.href) || !(${CH_R}?.querySelector('input[type=file][accept^=video]'))`)) {
+      return { state: "awaiting_manual", message: "微信视频号未登录或登录已过期，请在受管 Chrome 标签页用微信扫码登录后重试" };
+    }
+    await progress("upload", "开始上传视频号视频");
+    await setFiles(T, `${CH_R}.querySelector('input[type=file][accept^=video]')`, [p.video]);
+    if (!await waitFor(T, `!!(${CH_SHORT}) && !!(${CH_EDITOR})`, 30000)) throw new Error("视频号上传后未出现表单");
+    await sleep(1500);
+
+    await evaluate(T, `${CH_SHORT}.focus()`);
+    await insertText(T, p.shortTitle || "");
+    await sleep(300);
+
+    await focusEnd(T, CH_EDITOR);
+    await typeLines(T, p.body || "");
+    if (p.topics && p.topics.length) {
+      await pressKey(T, "Enter");
+      for (const t of p.topics) {
+        await insertText(T, "#" + t + " ");
+        await sleep(350);
+      }
+    }
+    await progress("fields", "已填短标题、正文描述与 #话题");
+
+    // 原创声明 (NEW)
+    if (p.original) {
+      const toggled = await evaluate(T, `(()=>{
+        const r=${CH_R}; if(!r) return false;
+        const lbl=[...r.querySelectorAll('label,.original-proto-wrapper,span,div')]
+          .find(e=>e.getClientRects().length && /声明原创/.test((e.innerText||'').trim()) && e.innerText.length<30);
+        if(!lbl) return false;
+        const cb=lbl.querySelector('input[type=checkbox]') || lbl.closest('label')?.querySelector('input[type=checkbox]');
+        if(cb && !cb.checked){ cb.click(); return true; }
+        if(!cb){ lbl.click(); return true; }
+        return true;
+      })()`);
+      if (toggled) {
+        await sleep(800);
+        // 若弹出原创协议确认框，勾选协议并点「声明原创」
+        await evaluate(T, `(()=>{
+          const r=${CH_R}; if(!r) return;
+          const modal=[...r.querySelectorAll('[role=dialog],.weui-desktop-dialog')].find(m=>m.getClientRects().length && /原创/.test(m.innerText||''));
+          if(!modal) return;
+          const agree=modal.querySelector('input[type=checkbox]');
+          if(agree && !agree.checked) agree.click();
+          const ok=[...modal.querySelectorAll('button')].find(b=>/声明原创|确认/.test((b.innerText||'').trim()));
+          if(ok) ok.click();
+        })()`);
+        await progress("original", "已处理原创声明");
+      }
+    }
+
+    // 合集 (NEW)
+    if (p.collection) {
+      await evaluate(T, `(()=>{
+        const r=${CH_R}; if(!r) return;
+        const btn=[...r.querySelectorAll('div,span,button')].find(e=>e.getClientRects().length && /添加到合集|选择合集/.test((e.innerText||'').trim()) && e.innerText.length<30);
+        if(btn) btn.click();
+      })()`);
+      await sleep(700);
+      const picked = await evaluate(T, `(()=>{
+        const r=${CH_R}; if(!r) return null;
+        const item=[...r.querySelectorAll('li,div,span')].find(e=>e.getClientRects().length && (e.innerText||'').trim()===${JSON.stringify(p.collection)});
+        if(item){item.click(); return item.innerText.trim();}
+        return null;
+      })()`);
+      await progress("collection", picked ? `视频号合集已选：${picked}` : `未匹配到视频号合集「${p.collection}」`);
+    }
+
+    // 定时发表
+    if (schedule) {
+      const W = `${CH_R}.querySelector('.post-time-wrap')`;
+      await evaluate(T, `(()=>{const l=[...${W}.querySelectorAll('label')].find(l=>l.textContent.trim()==='定时'); if(l) l.click(); return 1})()`);
+      if (await waitFor(T, `!!${W}.querySelector('input[placeholder="请选择发表时间"]')`, 5000)) {
+        await evaluate(T, `${W}.querySelector('input[placeholder="请选择发表时间"]').focus()`);
+        await fire(T, `${W}.querySelector('input[placeholder="请选择发表时间"]')`);
+        await sleep(500);
+        const want = `${schedule.y}年${schedule.m}月`;
+        for (let i = 0; i < 3; i++) {
+          const title = await evaluate(T, `[...${W}.querySelectorAll('.weui-desktop-picker__panel__label')].map(e=>e.textContent.trim()).join('')`);
+          if (title === want) break;
+          await fire(T, `${W}.querySelector('.weui-desktop-picker__panel__hd .weui-desktop-btn__icon__right')`);
+          await sleep(400);
+        }
+        await fire(T, `[...${W}.querySelectorAll('.weui-desktop-picker__table a')].find(a=>a.textContent.trim()==='${schedule.d}' && !/faded|disabled/.test(a.className))`);
+        await sleep(400);
+        await fire(T, `${W}.querySelector('input[placeholder="请选择时间"]')`);
+        await sleep(400);
+        const pick = (cls, v) => fire(T, `[...${W}.querySelectorAll('.weui-desktop-picker__time__${cls} li')].find(l=>l.textContent.trim()==='${String(v).padStart(2, "0")}')`);
+        await pick("hour", schedule.hh);
+        await sleep(250);
+        await pick("minute", schedule.mm);
+        await sleep(400);
+        await fire(T, `${W}.querySelector('.label')`);
+      }
+    }
+
+    await progress("wait_upload", "等待视频号视频上传完成后自动上传 3:4 与 4:3 双封面");
+    const uploaded = await waitUpload(T, `!${CH_R}.textContent.includes('取消上传')`, progress);
+    if (!uploaded) throw new Error("视频号视频上传超时");
+    await sleep(1500);
+
+    if (p.covers["3x4"]) {
+      await progress("covers", "上传视频号 3:4 个人主页封面");
+      await chFillCover(T, ".vertical-cover-wrap", "3:4 竖封", p.covers["3x4"], false);
+    }
+    if (p.covers["4x3"]) {
+      await progress("covers", "上传视频号 4:3 分享卡片封面");
+      await chFillCover(T, ".horizon-cover-wrap", "4:3 横封", p.covers["4x3"], true);
+    }
+
+    if (!autoSubmit) {
+      return { state: "awaiting_manual", message: "视频号短标题、正文、#话题、原创与 3:4/4:3 双封面均已填完，请在标签页核对后点「发表」" };
+    }
+
+    await progress("submit", "正在点击视频号「发表」");
+    const pubBtn = `([...${CH_R}.querySelectorAll('button')].find(b=>b.getClientRects().length && /^发表$/.test((b.innerText||'').trim()) && !b.disabled)||null)`;
+    if (!await click(T, pubBtn)) {
+      return { state: "awaiting_manual", message: "未找到视频号可点击的「发表」按钮，请切到标签页手动点发" };
+    }
+    await sleep(3000);
+    const blocked = await evaluate(T, `/扫码|验证|安全检测/.test((${CH_R}?.textContent||'')+(document.body.innerText||''))`);
+    if (blocked) {
+      return { state: "awaiting_manual", message: "视频号触发扫码或风控验证，请在此标签页完成验证" };
+    }
+    const leftForm = await waitFor(T, `/post\\/list/.test(location.href) || !(${CH_SHORT})`, 15000);
+    return leftForm
+      ? { state: "published", message: "视频号已提交发表" }
+      : { state: "awaiting_manual", message: "已点视频号发表但页面未跳转，请切到标签页核对是否有校验提示" };
+  }
+
+  // ==================== 3. YouTube ====================
+  async function runYoutube(ctx) {
+    const { tabId: T, p, schedule, autoSubmit, progress } = ctx;
+    const ready = await waitFor(T, `!!document.querySelector('input[type=file][name=Filedata]') || location.hostname.includes('accounts.google.com')`, 25000);
+    if (!ready) throw new Error("YouTube 上传页加载超时");
+    if (await evaluate(T, `location.hostname.includes('accounts.google.com') || !document.querySelector('input[type=file][name=Filedata]')`)) {
+      return { state: "awaiting_manual", message: "YouTube 未登录，请在受管 Chrome 标签页登录 Google 账号后重试" };
+    }
+
+    await progress("upload", "开始上传 YouTube 繁中视频");
+    await setFiles(T, `document.querySelector('input[type=file][name=Filedata]')`, [p.video]);
+    const BOX = (i) => `[...document.querySelectorAll('#textbox[contenteditable]')][${i}]`;
+    if (!await waitFor(T, `document.querySelectorAll('#textbox[contenteditable]').length>=2`, 30000)) {
+      throw new Error("YouTube 上传后未出现详细信息表单");
+    }
+    await sleep(2000);
+
+    await focusSelectAll(T, BOX(0));
+    await insertText(T, p.title || "");
+    await sleep(400);
+
+    await focusSelectAll(T, BOX(1));
+    await insertText(T, p.desc || "");
+    await sleep(400);
+
+    const thumb = p.covers.youtube || p.covers["16x9"] || "";
+    if (thumb) {
+      await setFiles(T, `[...document.querySelectorAll('input[type=file]')].find(i=>/image/.test(i.accept))`, [thumb]);
+      await sleep(2000);
+      await progress("thumb", "已上传 YouTube 16:9 缩略图");
+    }
+
+    // 播放列表 (NEW)
+    if (p.playlist) {
+      const opened = await evaluate(T, `(()=>{const t=document.querySelector('ytcp-video-metadata-playlists ytcp-dropdown-trigger'); if(t){t.click();return true;} return false;})()`);
+      if (opened) {
+        await sleep(1000);
+        await evaluate(T, `(()=>{
+          const item=[...document.querySelectorAll('ytcp-checkbox-group label, ytcp-playlist-dialog span.label')]
+            .find(e=>e.getClientRects().length && (e.innerText||'').trim()===${JSON.stringify(p.playlist)});
+          if(item) item.click();
+          const done=document.querySelector('ytcp-playlist-dialog .done-button, ytcp-playlist-dialog button');
+          if(done) done.click();
+        })()`);
+        await sleep(600);
+      }
+    }
+
+    // 必选：是否面向儿童 (NEW: 无论是否定时都强制勾选)
+    const kidsName = p.made_for_kids ? "VIDEO_MADE_FOR_KIDS_MFK" : "VIDEO_MADE_FOR_KIDS_NOT_MFK";
+    await evaluate(T, `(()=>{const r=document.querySelector('tp-yt-paper-radio-button[name=${kidsName}]'); if(r && r.getAttribute('aria-checked')!=='true') r.click(); return !!r})()`);
+
+    // 标签
+    const TAG_INPUT = `document.querySelector('input[aria-label="标签"], input[aria-label="Tags"]')`;
+    if (p.tags && p.tags.length) {
+      await evaluate(T, `(()=>{const b=document.querySelector('#toggle-button'); if(b && !${TAG_INPUT}) b.click(); return 1})()`);
+      if (await waitFor(T, `!!${TAG_INPUT}`, 8000)) {
+        await setValue(T, TAG_INPUT, "");
+        await evaluate(T, `${TAG_INPUT}.focus()`);
+        for (const t of p.tags) {
+          await insertText(T, t);
+          await sleep(180);
+          await pressKey(T, "Enter");
+          await sleep(250);
+        }
+      }
+    }
+
+    // 自动上传繁中 .srt 字幕 (NEW)
+    if (p.subtitle) {
+      await progress("subtitle", "正在进入视频元素步骤上传繁中 SRT 字幕");
+      await evaluate(T, `document.querySelector('button[test-id=VIDEO_ELEMENTS], #next-button')?.click()`);
+      await sleep(1500);
+      const subBtn = `document.querySelector('#subtitles-button') || [...document.querySelectorAll('ytcp-button,button')].find(b=>b.getClientRects().length && /^(添加|ADD)$/i.test((b.innerText||'').trim()))`;
+      if (await waitFor(T, `!!(${subBtn})`, 8000) && await click(T, subBtn)) {
+        await sleep(1200);
+        const upTile = byText("上传文件") + " || " + byText("Upload file");
+        if (await waitFor(T, `!!(${upTile})`, 8000) && await click(T, upTile)) {
+          await sleep(800);
+          await evaluate(T, `(()=>{const c=[...document.querySelectorAll('ytcp-button,button')].find(b=>b.getClientRects().length && /^(继续|Continue)$/i.test((b.innerText||'').trim())); if(c) c.click();})()`);
+          await sleep(800);
+          const srtInput = `[...document.querySelectorAll('input[type=file]')].find(i=>/srt|sbv|vtt|sub/i.test(i.accept||'')) || [...document.querySelectorAll('input[type=file]')].at(-1)`;
+          if (await waitFor(T, `!!(${srtInput})`, 6000)) {
+            await setFiles(T, srtInput, [p.subtitle]);
+            await sleep(2500);
+            await evaluate(T, `(()=>{const d=[...document.querySelectorAll('ytcp-button,button')].find(b=>b.getClientRects().length && /^(完成|Done)$/i.test((b.innerText||'').trim())); if(d) d.click();})()`);
+            await sleep(1200);
+            await progress("subtitle", "YouTube 繁中 SRT 字幕已上传");
+          }
+        }
+      }
+    }
+
+    // 进入「公开范围」步骤
+    await evaluate(T, `document.querySelector('button[test-id=REVIEW]')?.click()`);
+    await sleep(1200);
+    if (schedule) {
+      if (!await evaluate(T, `!!document.querySelector('#datepicker-trigger')`)) {
+        await evaluate(T, `document.querySelector('#second-container-expand-button')?.click()`);
+      }
+      if (await waitFor(T, `!!document.querySelector('#datepicker-trigger')`, 5000)) {
+        const dateText = `${schedule.y}年${schedule.m}月${schedule.d}日`;
+        if ((await evaluate(T, `document.querySelector('#datepicker-trigger').innerText.trim()`)) !== dateText) {
+          await evaluate(T, `document.querySelector('#datepicker-trigger').click()`);
+          await sleep(800);
+          const DI = `[...document.querySelectorAll('ytcp-date-picker input, tp-yt-paper-dialog input')].find(i=>i.getClientRects().length && /年/.test(i.value))`;
+          await evaluate(T, `(()=>{const i=${DI}; if(i){i.focus(); i.select();} return 1})()`);
+          await insertText(T, dateText);
+          await pressKey(T, "Enter");
+          await sleep(500);
+          await pressKey(T, "Escape");
+        }
+        const TI = `document.querySelector('ytcp-visibility-scheduler input, ytcp-datetime-picker input')`;
+        await evaluate(T, `(()=>{const i=${TI}; if(i){i.focus(); i.select();} return 1})()`);
+        await insertText(T, schedule.hm);
+        await pressKey(T, "Enter");
+        await sleep(500);
+      }
+    } else {
+      const visMap = { public: "PUBLIC", unlisted: "UNLISTED", private: "PRIVATE" };
+      const radioName = visMap[p.visibility] || "PUBLIC";
+      await evaluate(T, `document.querySelector('tp-yt-paper-radio-button[name=${radioName}]')?.click()`);
+      await sleep(500);
+    }
+
+    await progress("wait_upload", "等待 YouTube 上传与处理校验完成");
+    const uploadExpr = `(()=>{const p=document.querySelector('ytcp-video-upload-progress'); const t=(p&&p.offsetParent?p.innerText:'')||((document.querySelector('ytcp-multi-progress-monitor')||{}).innerText||''); return /上传完毕|Upload complete|处理|Processing|检查完毕|Checks complete/.test(t) && !/正在上传|Uploading/.test(t)})()`;
+    await waitUpload(T, uploadExpr, progress);
+
+    const shareUrl = await evaluate(T, `document.querySelector('a.style-scope.ytcp-video-info[href*="youtu.be/"], a[href*="youtu.be/"]')?.href || null`);
+
+    if (!autoSubmit) {
+      return { state: "awaiting_manual", published_url: shareUrl, message: "YouTube 标题、简介、封面、非儿童、字幕与公开范围已全部设好，请在标签页点「发布」" };
+    }
+
+    await progress("submit", "正在点击 YouTube「发布/保存」");
+    const clicked = await click(T, `document.querySelector('#done-button')`);
+    if (!clicked) {
+      return { state: "awaiting_manual", published_url: shareUrl, message: "未找到 YouTube 发布按钮，请在标签页手动点击" };
+    }
+    await sleep(4000);
+    const finalUrl = shareUrl || await evaluate(T, `document.querySelector('a[href*="youtu.be/"]')?.href || null`);
+    return { state: "published", published_url: finalUrl, message: finalUrl ? `YouTube 已发布：${finalUrl}` : "YouTube 已提交发布" };
+  }
+
+  // ==================== 4. X (Twitter) ====================
+  async function runX(ctx) {
+    const { tabId: T, p, schedule, autoSubmit, progress } = ctx;
+    const DIALOG = `document.querySelector('[role=dialog]')`;
+    const TEXTAREA = `${DIALOG} && ${DIALOG}.querySelector('textarea')`;
+    const FILE_INPUT = `(()=>{const d=${DIALOG}; if(!d) return null; const inputs=[...d.querySelectorAll('input[type=file]')]; return inputs.find(i=>/mp4/.test(i.accept||'')) || inputs[0] || null})()`;
+
+    const ready = await waitFor(T, `(()=>{const d=${DIALOG}; return !!(d && d.querySelector('textarea') && [...d.querySelectorAll('input[type=file]')].some(i=>/mp4/.test(i.accept||'')))})() || /\\/login/.test(location.href)`, 25000);
+    if (!ready) throw new Error("X 发帖弹窗加载超时");
+    if (await evaluate(T, `/\\/login/.test(location.href) || !(${TEXTAREA})`)) {
+      return { state: "awaiting_manual", message: "X 未登录，请在受管 Chrome 标签页登录 @ymtuanlive 后重试" };
+    }
+
+    await progress("fields", "正在填入 X 完整随帖正文并上传 X 版视频");
+    await focusEnd(T, TEXTAREA);
+    await typeLines(T, p.text || "");
+    await setFiles(T, FILE_INPUT, [p.video]);
+    await sleep(2500);
+
+    if (schedule) {
+      const opened = await evaluate(T, `(()=>{const d=${DIALOG}; if(!d) return false;
+        const b=[...d.querySelectorAll('button')].find(b=>/预排期|排期帖子|Schedule/i.test(b.getAttribute('aria-label')||''));
+        if(!b) return false; b.click(); return true})()`);
+      if (opened && await waitFor(T, `[...document.querySelectorAll('[role=dialog]')].some(d=>d.querySelector('input[type=time]'))`, 8000)) {
+        const pad = (v) => String(v).padStart(2, "0");
+        const wd = "日一二三四五六"[new Date(schedule.y, schedule.m - 1, schedule.d).getDay()];
+        const wantAria = `${schedule.y}年${schedule.m}月${schedule.d}日星期${wd}`;
+        await evaluate(T, `(async()=>{
+          const sched=[...document.querySelectorAll('[role=dialog]')].find(d=>d.querySelector('input[type=time]'));
+          if(!sched) return;
+          const dayBtn=[...sched.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')===${JSON.stringify(wantAria)});
+          if(dayBtn) dayBtn.click();
+        })()`);
+        await sleep(500);
+        await evaluate(T, `(()=>{
+          const sched=[...document.querySelectorAll('[role=dialog]')].find(d=>d.querySelector('input[type=time]'));
+          const ti=sched && sched.querySelector('input[type=time]');
+          if(!ti) return;
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(ti,'${pad(schedule.hh)}:${pad(schedule.mm)}');
+          ti.dispatchEvent(new Event('input',{bubbles:true})); ti.dispatchEvent(new Event('change',{bubbles:true}));
+          const ok=[...sched.querySelectorAll('button')].find(b=>/^(安排表|Schedule|Confirm|确认)$/i.test((b.innerText||'').trim()));
+          if(ok) ok.click();
+        })()`);
+        await sleep(1000);
+      }
+    }
+
+    await progress("wait_upload", "等待 X 视频上传处理完成");
+    await waitUpload(T, `(()=>{const d=${DIALOG}; if(!d) return true; return !(/Uploading|上传中|处理中/.test(d.innerText||'') || !!d.querySelector('[role=progressbar]'))})()`, progress);
+
+    if (!autoSubmit) {
+      return { state: "awaiting_manual", message: "X 随帖正文与视频已上传就绪，请在标签页核对后点「发帖」" };
+    }
+
+    await progress("submit", "正在提交 X 帖文");
+    const submitBtn = `(()=>{const d=${DIALOG}; if(!d) return null;
+      return [...d.querySelectorAll('button')].find(b=>b.getClientRects().length && !b.disabled && /^(发帖|发布|Post|安排表|Schedule)$/i.test((b.innerText||'').trim()))||null})()`;
+    if (!await click(T, submitBtn)) {
+      return { state: "awaiting_manual", message: "未找到 X 可点击的发帖按钮，请切到标签页手动点发" };
+    }
+    const closed = await waitFor(T, `!(${DIALOG})`, 20000);
+    if (!closed) {
+      return { state: "awaiting_manual", message: "已点 X 发帖但弹窗未关闭，请切到标签页核对是否受限" };
+    }
+    if (schedule) {
+      return { state: "published", message: `X 已完成定时排期（${schedule.text}）` };
+    }
+    await sleep(3000);
+    const firstLine = String(p.text || "").split("\n")[0].trim().slice(0, 24);
+    const postedUrl = await evaluate(T, `(()=>{
+      const arts=[...document.querySelectorAll('article')];
+      const hit=arts.find(a=>(a.innerText||'').includes(${JSON.stringify(firstLine)}));
+      const lnk=hit && [...hit.querySelectorAll('a[href]')].map(x=>x.getAttribute('href')).find(h=>/\\/status\\/\\d+$/.test(h||''));
+      return lnk ? new URL(lnk, location.origin).href : null;
+    })()`);
+    return { state: "published", published_url: postedUrl, message: postedUrl ? `X 已发布：${postedUrl}` : "X 已提交发帖" };
+  }
+
+  const adapters = {
+    bilibili: { url: "https://member.bilibili.com/platform/upload/video/frame", run: runBilibili },
+    channels: { url: "https://channels.weixin.qq.com/platform/post/create", run: runChannels },
+    youtube: { url: "https://www.youtube.com/upload", run: runYoutube },
+    x: { url: "https://x.com/compose/post", run: runX },
+  };
+
+  function create({ engine, pairingToken, reloading }) {
+    let busy = false;
+
+    async function call(token, data) {
+      const res = await fetch(ENDPOINT, {
+        method: "POST",
+        signal: AbortSignal.timeout(12000),
+        headers: { "Content-Type": "application/json", "X-YM-Extension-Pairing": token },
+        body: JSON.stringify(data),
+      });
+      if (!res.ok) throw new Error(`dvp_http_${res.status}`);
+      return res.json();
+    }
+
+    async function poll() {
+      if (engine() !== "chrome" || busy || reloading()) return;
+      busy = true;
+      let tabId = null;
+      try {
+        const token = await pairingToken();
+        if (!token || reloading()) return;
+        const claimed = await call(token, { action: "claim" });
+        const job = claimed?.job;
+        if (!job || !Number.isSafeInteger(job.id)) return;
+
+        const adapter = adapters[job.platform];
+        const progress = (step, message) =>
+          call(token, { action: "progress", id: job.id, lease: job.lease, step, message }).catch(() => {});
+
+        if (!adapter) {
+          await call(token, { action: "finish", id: job.id, lease: job.lease, state: "failed", error: `未知平台：${job.platform}` });
+          return;
+        }
+
+        const tab = await chrome.tabs.create({ url: adapter.url, active: false });
+        tabId = tab.id;
+        const ledger = globalThis.YangmaoTabLedger;
+        if (ledger && ledger.open) {
+          await ledger.open(tabId, {
+            lane: "daily-video-publish",
+            key: job.id,
+            url: adapter.url,
+            windowId: tab.windowId,
+            retention: "in_progress",
+          }).catch(() => {});
+          if (ledger.use) await ledger.use(tabId).catch(() => {});
+        }
+        await progress("tab_opened", `已打开 ${job.platform} 发布页，等待加载`);
+        await sleep(2500);
+
+        let outcome;
+        try {
+          outcome = await adapter.run({
+            tabId,
+            p: normalizePlatformPayload(job.platform, job.payload),
+            schedule: parseSchedule(job.schedule),
+            autoSubmit: Boolean(job.auto_submit),
+            progress,
+          });
+        } catch (err) {
+          outcome = { state: "failed", error: String(err?.message || err), message: `执行异常：${String(err?.message || err)}` };
+        } finally {
+          await detach(tabId);
+          if (ledger && ledger.annotate) {
+            await ledger.annotate(tabId, {
+              retention: outcome?.state === "published" ? "terminal" : "awaiting_manual",
+              status: outcome?.state || "failed",
+            }).catch(() => {});
+          }
+        }
+        // 已全自动发布成功并拿到回执时关闭受管发布标签（随用随关）；awaiting_manual / failed 保留标签页给站主接手。
+        if (outcome.state === "published" && outcome.published_url) {
+          await chrome.tabs.remove(tabId).catch(() => {});
+        }
+        await call(token, {
+          action: "finish",
+          id: job.id,
+          lease: job.lease,
+          state: outcome.state || "failed",
+          published_url: outcome.published_url || null,
+          error: outcome.error || null,
+          message: outcome.message || "",
+          result: { tab_id: tabId, platform: job.platform, auto_submit: Boolean(job.auto_submit) },
+        });
+      } catch {
+        if (tabId !== null) await detach(tabId);
+      } finally {
+        busy = false;
+      }
+    }
+
+    return { poll, busy: () => busy };
+  }
+
+  const api = { create, parseSchedule, normalizePlatformPayload, adapters };
+  globalThis.YangmaoDailyVideoPublish = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})();

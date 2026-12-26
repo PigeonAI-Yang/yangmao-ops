@@ -8,6 +8,7 @@ importScripts("x-post-metrics-transport.js");
 importScripts("article-core.js","article-quote.js","article-shell.js");
 importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
+importScripts("daily-video-publish.js");
 importScripts("x-read-scan.js");
 importScripts("x-read-transport.js");
 importScripts("desktop-identity.js", "desktop-transport.js", "screenshot-transport.js");
@@ -4532,6 +4533,9 @@ const postMetrics = YangmaoPostMetricsTransport.create({engine,pairingToken,tabL
     finally{jobsRelease(id);}
   }});
 const biliTransport = YangmaoBiliTransport.create({engine,pairingToken,reloading:()=>reloading});
+const dailyVideoPublish = typeof YangmaoDailyVideoPublish==="object"&&YangmaoDailyVideoPublish
+  ? YangmaoDailyVideoPublish.create({engine,pairingToken,reloading:()=>reloading})
+  : {poll:async()=>{},busy:()=>false};
 const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
 const desktopIdentity = globalThis.YangmaoDesktopIdentity.shared();
 const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,
@@ -4556,6 +4560,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void pollDue();
   void listTransport.poll().catch(()=>{});
   void biliTransport.poll().catch(()=>{});
+  if(typeof dailyVideoPublish!=="undefined"&&dailyVideoPublish?.poll)void dailyVideoPublish.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
   void desktopTransport.poll().catch(()=>{});
   void screenshotTransport.poll().catch(()=>{});

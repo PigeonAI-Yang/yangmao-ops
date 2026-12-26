@@ -471,3 +471,34 @@ class FixedDailyTest(unittest.TestCase):
             Image.new("RGB", (1080, 1920), (1, 1, 1)).save(bad / "cover-9x16.png")
             with self.assertRaisesRegex(ValueError, "长宽比不符合 4:3"):
                 run.sync_and_verify_cover_set(day, frozen, root / "delivery-bad", covers_dir=bad)
+
+    def test_write_publish_manifest_generates_four_platform_payload(self):
+        """Item 629: write_publish_manifest 自动组装四平台 publish.json（含繁中字幕与全套封面）。"""
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            frozen = root / "frozen"
+            dest = root / "delivery"
+            (dest / "YouTube-繁中").mkdir(parents=True)
+            frozen.mkdir(parents=True)
+            (frozen / "标题-B站.txt").write_text("圣诞重置季：OpenAI 第二轮重置", encoding="utf-8")
+            (frozen / "简介-B站.txt").write_text("今天四条核心AI情报。", encoding="utf-8")
+            (frozen / "短标题-视频号.txt").write_text("明早8点AI重置", encoding="utf-8")
+            (frozen / "简介-视频号.txt").write_text("视频号简介正文。", encoding="utf-8")
+            (frozen / "x-video-post.txt").write_text("X 完整无外链随帖。\n\n要点一", encoding="utf-8")
+            for rel in ("cover-16x9.png", "cover-4x3.png", "cover-3x4.png", "cover-9x16.png",
+                        "2026-12-26-yangmao-zh-CN.mp4", "2026-12-26-yangmao-X.mp4",
+                        "YouTube-繁中/2026-12-26-yangmao-zh-Hant.mp4",
+                        "YouTube-繁中/2026-12-26-yangmao-zh-Hant.srt",
+                        "YouTube-繁中/封面-YouTube.jpg"):
+                (dest / rel).write_bytes(b"ok")
+            out = run.write_publish_manifest("2026-12-26", "daily-v1", frozen, dest)
+            self.assertEqual(out, dest / "publish.json")
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["version"], 1)
+            self.assertEqual(set(data["platforms"]), {"bilibili", "channels", "youtube", "x"})
+            self.assertEqual(data["platforms"]["bilibili"]["title"], "圣诞重置季：OpenAI 第二轮重置")
+            self.assertEqual(data["platforms"]["channels"]["shortTitle"], "明早8点AI重置")
+            self.assertEqual(data["platforms"]["youtube"]["subtitle"], "YouTube-繁中/2026-12-26-yangmao-zh-Hant.srt")
+            self.assertFalse(data["platforms"]["youtube"]["made_for_kids"])
+            self.assertIn("要点一", data["platforms"]["x"]["text"])

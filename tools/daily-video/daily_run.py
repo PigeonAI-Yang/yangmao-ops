@@ -471,6 +471,108 @@ def sync_and_verify_cover_set(day, frozen, dest, covers_dir=None):
     return verified
 
 
+def _read_optional_text(folder, *names):
+    for name in names:
+        p = folder / name
+        if p.is_file():
+            text = p.read_text(encoding="utf-8-sig").strip()
+            if text:
+                return text
+    return ""
+
+
+def _to_traditional_copy(text):
+    if not text:
+        return ""
+    try:
+        import opencc
+        return opencc.OpenCC("s2tw").convert(text).replace("臺", "台")
+    except Exception:
+        return text
+
+
+def write_publish_manifest(day, revision, frozen, dest):
+    """Item 629: 导出结束自动生成标准 publish.json，打通工作台四平台一键发布。"""
+    dest.mkdir(parents=True, exist_ok=True)
+    bili_title = _read_optional_text(frozen, "标题-B站.txt", "标题.txt")
+    if not bili_title:
+        cover_txt = _read_optional_text(frozen, "封面文字.txt")
+        bili_title = cover_txt.splitlines()[0].strip() if cover_txt else f"羊毛团日报 {day}"
+    bili_desc = _read_optional_text(frozen, "简介-B站.txt", "简介.txt")
+    ch_short = _read_optional_text(frozen, "短标题-视频号.txt")
+    if not ch_short:
+        ch_short = re.split(r"[：:｜|，,]", bili_title)[0].strip()[:16]
+    ch_body = _read_optional_text(frozen, "简介-视频号.txt") or bili_desc
+    x_text = _read_optional_text(frozen, "x-video-post.txt", "随帖-X.txt", "x-daily-text-only.txt")
+    yt_dir = dest / "YouTube-繁中"
+    yt_title = _read_optional_text(yt_dir, "標題.txt", "標題-zh-hant.txt") or _read_optional_text(frozen, "標題-YouTube.txt", "標題.txt") or _to_traditional_copy(bili_title)
+    yt_desc = _read_optional_text(yt_dir, "簡介.txt", "簡介-zh-hant.txt") or _read_optional_text(frozen, "簡介-YouTube.txt", "簡介.txt") or _to_traditional_copy(bili_desc)
+
+    cn_mp4 = f"{day}-yangmao-zh-CN.mp4"
+    x_mp4 = f"{day}-yangmao-X.mp4"
+    yt_mp4 = f"YouTube-繁中/{day}-yangmao-zh-Hant.mp4"
+    yt_srt = f"YouTube-繁中/{day}-yangmao-zh-Hant.srt"
+    covers = {}
+    for key, rel in (
+        ("16x9", "cover-16x9.png"),
+        ("4x3", "cover-4x3.png"),
+        ("3x4", "cover-3x4.png"),
+        ("9x16", "cover-9x16.png"),
+        ("bili-16x9", "cover-16x9.png"),
+        ("youtube", "YouTube-繁中/封面-YouTube.jpg"),
+    ):
+        if (dest / rel).is_file():
+            covers[key] = rel
+
+    manifest = {
+        "version": 1,
+        "day": day,
+        "revision": revision,
+        "name": f"羊毛团日报 {day} ({revision})",
+        "video": cn_mp4,
+        "covers": covers,
+        "platforms": {
+            "bilibili": {
+                "title": bili_title,
+                "desc": bili_desc,
+                "tags": ["羊毛团日报", "AI", "人工智能"],
+                "category": "人工智能",
+                "topics": [],
+                "copyright": "original",
+                "creation_statement": "none",
+                "collection": "",
+                "covers": [k for k in ("4x3", "bili-16x9") if k in covers],
+            },
+            "channels": {
+                "shortTitle": ch_short,
+                "body": ch_body,
+                "topics": ["AI", "羊毛团日报"],
+                "original": True,
+                "collection": "",
+                "covers": [k for k in ("3x4", "4x3") if k in covers],
+            },
+            "youtube": {
+                "title": yt_title,
+                "desc": yt_desc,
+                "tags": ["AI", "羊毛團日報"],
+                "video": yt_mp4,
+                "subtitle": yt_srt if (dest / yt_srt).is_file() else "",
+                "covers": ["youtube"] if "youtube" in covers else (["16x9"] if "16x9" in covers else []),
+                "made_for_kids": False,
+                "visibility": "public",
+                "playlist": "",
+            },
+            "x": {
+                "video": x_mp4 if (dest / x_mp4).is_file() else cn_mp4,
+                "text": x_text,
+            },
+        },
+    }
+    out_path = dest / "publish.json"
+    assembly.write(out_path, manifest)
+    return out_path
+
+
 def preflight(day, revision):
     """上游供稿门禁（写手/签发前一键预检）：提前拦截缺文件、简繁屏显错位、素材零令牌或断链路径。"""
     root = assembly.R/"video/episodes"/day
@@ -651,6 +753,7 @@ def run(args):
                     "X: 闪帧扫描未覆盖全部帧")
             if pending_x.exists():
                 pending_x.unlink()
+            write_publish_manifest(day, args.revision, frozen, dest)
             print(dest)
             return
     for lang,p,v,expected in zip(("CN","Hant"),projects,videos,state["projects"]):
@@ -702,6 +805,7 @@ def run(args):
             (out/f"flash-{lang}.log").write_text(log,encoding="utf8")
             require(f"frames: {probe_video(v)['nb_frames']}\n" in log and "FLASH-SCAN PASS" in log,
                     f"{lang}: 闪帧扫描未覆盖全部帧")
+        write_publish_manifest(day, args.revision, frozen, dest)
         print(dest)
 
 

@@ -112,6 +112,24 @@ const structParitySpecs = [
     skip: [],
     feFile: "ui/growth-policy.tsx",
   },
+  {
+    rustFile: "src/daily_video_publish.rs",
+    structName: "BilibiliDefaults",
+    skip: [],
+    feFile: "workbench-next/daily-video-publish-panel.tsx",
+  },
+  {
+    rustFile: "src/daily_video_publish.rs",
+    structName: "ChannelsDefaults",
+    skip: [],
+    feFile: "workbench-next/daily-video-publish-panel.tsx",
+  },
+  {
+    rustFile: "src/daily_video_publish.rs",
+    structName: "YoutubeDefaults",
+    skip: [],
+    feFile: "workbench-next/daily-video-publish-panel.tsx",
+  },
 ];
 
 for (const spec of structParitySpecs) {

@@ -8,6 +8,7 @@ mod serve_singleton;
 mod x_post_metrics;
 mod daily_script;
 mod daily_production;
+mod daily_video_publish;
 mod writing_source;
 mod writer_assets;
 mod tx_meter;
@@ -370,6 +371,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     growth_observation::schema(&c)?;
     video_metrics::schema(&c)?;
     video_x::schema(&c)?;
+    daily_video_publish::schema(&c)?;
     task_admin::schema(&c)?;
     schema_guard.insert(key);
     Ok(c)
@@ -1560,6 +1562,11 @@ async fn main() -> Result<()> {
                 .route("/api/relationship-unfollow-dispatch",axum::routing::post(relationship::unfollow_queue::serve))
                 .route("/api/relationship-follow-dispatch",axum::routing::post(relationship::follow_queue::serve))
                 .route("/api/days/:date/daily-production",get(daily_production::read).post(daily_production::apply))
+                .route("/api/days/:date/daily-video-publish",get(daily_video_publish::read_day))
+                .route("/api/days/:date/daily-video-publish/dispatch",post(daily_video_publish::dispatch_day))
+                .route("/api/days/:date/daily-video-publish/jobs/:id/cancel",post(daily_video_publish::cancel_job))
+                .route("/api/daily-video-publish/config",get(daily_video_publish::get_config).post(daily_video_publish::save_config))
+                .route("/api/daily-video-publish/transport",post(daily_video_publish::transport))
                 .route("/api/daily-package/preview",post(daily_production::preview))
                 .route("/api/days/:date/role-work",get(work_handoffs::read).post(work_handoffs::apply))
                 .route("/api/days/:date/role-work/:id/advance-writing",axum::routing::post(work_handoffs::advance_writing))

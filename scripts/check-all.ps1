@@ -75,6 +75,7 @@ try {
     if (Test-Path 'checks/harness-env/node_modules/jsdom') {
       $suites += ,@('checks/publish-anchor-check.cjs')
       $suites += ,@('checks/relationship-anchor-check.cjs')
+      $suites += ,@('checks/daily-video-publish-check.cjs')
     }
     foreach ($s in $suites) {
       node @s | Out-Null
