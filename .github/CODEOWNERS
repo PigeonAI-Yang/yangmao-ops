@@ -1,0 +1,10 @@
+# Referee / guardrail files — any change here modifies the automated ruleset
+# that governs the repository and must be explicitly justified and reviewed.
+/.github/                           @PigeonAI-Yang
+/checks/                            @PigeonAI-Yang
+/.githooks/                         @PigeonAI-Yang
+/scripts/check-all.ps1              @PigeonAI-Yang
+/scripts/workbench-release-style.json @PigeonAI-Yang
+/workbench-next/tokens.css          @PigeonAI-Yang
+/workbench-next/primitives.tsx      @PigeonAI-Yang
+/workbench-next/primitives.css      @PigeonAI-Yang

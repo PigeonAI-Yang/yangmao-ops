@@ -105,6 +105,25 @@ jobs:
           done
           echo "Parsed ${#files[@]} extension scripts"
 
+  guardrail-tamper:
+    name: Guardrail tamper and ratchet check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - name: Run guardrail anti-tamper and ratchet check
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GUARDRAIL_BASE_REF: origin/${{ github.base_ref || 'main' }}
+        run: node checks/guardrail-tamper-check.cjs
+
   extension-behavior:
     name: Extension isolated behavior tests
     runs-on: ubuntu-latest
