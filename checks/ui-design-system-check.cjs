@@ -18,7 +18,6 @@ const WB_DIR = path.join(ROOT, "workbench-next");
 const PHASE2_LEGACY_BACKLOG = new Set([
   "cell-editors.tsx",
   "controls.tsx",
-  "daily-production.css",
   "data-table.css",
   "data-table.tsx",
   "entry.tsx",
@@ -58,8 +57,12 @@ check(
   "workbench-next/tokens.css is missing",
   "Keep workbench-next/tokens.css as the single source of truth for all design tokens."
 );
+const definedTokens = new Set();
 if (fs.existsSync(tokensPath)) {
   const tokensCss = fs.readFileSync(tokensPath, "utf8");
+  for (const m of tokensCss.matchAll(/(--[a-z0-9-]+)\s*:/gi)) {
+    definedTokens.add(m[1]);
+  }
   check(
     "tokens-light-root",
     /:root\s*\{/.test(tokensCss) && tokensCss.includes("--ds-bg-surface:"),
@@ -91,6 +94,8 @@ const SIDE_STRIPE_RE = /border-(?:left|right)\s*:\s*(?:[2-9]|\d{2,})px\b/i;
 const GRADIENT_TEXT_RE = /background-clip\s*:\s*text/i;
 const OVER_ROUND_RE = /border-radius\s*:\s*(?:2[4-9]|[3-9]\d)\s*px\b/i;
 const ARBITRARY_Z_RE = /z-index\s*:\s*(?:[1-9]\d{2,})\b/i;
+const IMPORTANT_RE = /!important\b/i;
+const VAR_REF_RE = /var\(\s*(--[a-z0-9-]+)\s*(?:,|\))/gi;
 
 const governedFiles = [];
 for (const entry of fs.readdirSync(WB_DIR, { withFileTypes: true })) {
@@ -104,14 +109,20 @@ for (const entry of fs.readdirSync(WB_DIR, { withFileTypes: true })) {
 
 check(
   "governed-files-nonempty",
-  governedFiles.length >= 22,
-  `Expected at least 22 governed UI files in workbench-next/, found ${governedFiles.length}`,
+  governedFiles.length >= 24,
+  `Expected at least 24 governed UI files in workbench-next/, found ${governedFiles.length}`,
   "Ensure all Phase 1 & Phase 2 workbench pages and primitives are governed by ui-design-system-check.cjs."
 );
 
 for (const name of governedFiles) {
   const full = path.join(WB_DIR, name);
   const src = fs.readFileSync(full, "utf8");
+  const localTokens = new Set(definedTokens);
+  if (name.endsWith(".css")) {
+    for (const m of src.matchAll(/(--[a-z0-9-]+)\s*:/gi)) {
+      localTokens.add(m[1]);
+    }
+  }
   const lines = src.split(/\r?\n/);
 
   lines.forEach((rawLine, idx) => {
@@ -151,6 +162,21 @@ for (const name of governedFiles) {
         `${loc} uses arbitrary z-index (>=100): ${trimmed}`,
         "Use semantic var(--ds-z-*) from tokens.css."
       );
+      check(
+        `no-important:${loc}`,
+        !IMPORTANT_RE.test(line),
+        `${loc} uses !important override: ${trimmed}`,
+        "Fix selector specificity cleanly instead of using !important."
+      );
+      for (const m of line.matchAll(VAR_REF_RE)) {
+        const token = m[1];
+        check(
+          `defined-css-token:${loc}:${token}`,
+          localTokens.has(token),
+          `${loc} references undefined CSS token ${token}: ${trimmed}`,
+          "Use an existing --ds-* token defined in workbench-next/tokens.css."
+        );
+      }
     } else {
       check(
         `no-inline-style:${loc}`,

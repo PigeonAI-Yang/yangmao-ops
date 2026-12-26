@@ -1,15 +1,149 @@
-.dp-form label,.dp-role label{display:block;margin:8px 0;font-size:13px}
-.dp-form input:not([type="checkbox"]):not([type="radio"]),.dp-role input:not([type="checkbox"]):not([type="radio"]),.dp-form textarea,.dp-role textarea,.dp-form select,.dp-role select{display:block;width:100%;max-width:100%;margin-top:4px;padding:7px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--ink);font:inherit;box-sizing:border-box}
-.dp-form textarea,.dp-role textarea{resize:vertical;line-height:1.5}
-.dp-form input[type="checkbox"],.dp-role input[type="checkbox"]{width:auto;margin:0 6px 0 0;vertical-align:middle}
-.dp-form button,.dp-role button{margin:6px 6px 6px 0;padding:6px 12px}
-.dp-role{border-top:1px dashed var(--line);padding:10px 0}
-.dp-role h4{margin:0 0 6px}
-.dp-form ul{margin:6px 0 12px 20px}
-.dvp-card{border:1px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;background:var(--surface)}
-.dvp-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:10px;margin-bottom:8px;border-bottom:1px solid var(--line)}
-.dvp-check{display:inline-flex !important;align-items:center;gap:6px;margin:4px 0 !important;cursor:pointer;white-space:nowrap}
-.dvp-check input[type="checkbox"]{width:15px;height:15px;margin:0;flex:0 0 auto}
-.dvp-assets{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px}
-.view[data-view="daily-production"] table{width:100%;border-collapse:collapse;margin:8px 0 16px}
-.view[data-view="daily-production"] th,.view[data-view="daily-production"] td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+.dp-form label,
+.dp-role label {
+  display: block;
+  margin: var(--ds-space-2) 0;
+  font-size: var(--ds-text-meta);
+  font-weight: 520;
+  color: var(--ds-ink-secondary);
+}
+
+.dp-form input:not([type="checkbox"]):not([type="radio"]),
+.dp-role input:not([type="checkbox"]):not([type="radio"]),
+.dp-form textarea,
+.dp-role textarea,
+.dp-form select,
+.dp-role select {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: var(--ds-space-1);
+  padding: 6px 10px;
+  border: 1px solid var(--ds-border-strong);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-bg-input);
+  color: var(--ds-ink);
+  font-family: var(--ds-font-sans);
+  font-size: var(--ds-text-body);
+  line-height: 1.45;
+  box-sizing: border-box;
+  transition: border-color var(--ds-duration-fast) var(--ds-ease-out),
+    background-color var(--ds-duration-fast) var(--ds-ease-out);
+}
+
+.dp-form input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+.dp-role input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+.dp-form textarea:focus-visible,
+.dp-role textarea:focus-visible,
+.dp-form select:focus-visible,
+.dp-role select:focus-visible {
+  outline: 2px solid var(--ds-accent);
+  outline-offset: 1px;
+  border-color: var(--ds-accent);
+}
+
+.dp-form textarea,
+.dp-role textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.dp-form input[type="checkbox"],
+.dp-role input[type="checkbox"] {
+  width: auto;
+  margin: 0 6px 0 0;
+  vertical-align: middle;
+  accent-color: var(--ds-accent);
+}
+
+.dp-form button,
+.dp-role button {
+  margin: 6px 6px 6px 0;
+  padding: 6px 12px;
+}
+
+.dp-role {
+  border-top: 1px dashed var(--ds-border-subtle);
+  padding: 10px 0;
+}
+
+.dp-role h4 {
+  margin: 0 0 6px;
+  font-size: var(--ds-text-heading);
+  color: var(--ds-ink);
+}
+
+.dp-form ul {
+  margin: 6px 0 12px 20px;
+}
+
+.dvp-card {
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-md);
+  padding: var(--ds-space-3) var(--ds-space-4);
+  background: var(--ds-bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-1);
+}
+
+.dvp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-3);
+  padding-bottom: var(--ds-space-2);
+  margin-bottom: var(--ds-space-1);
+  border-bottom: 1px solid var(--ds-border-subtle);
+}
+
+.dvp-card .dvp-check,
+.dp-form .dvp-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: var(--ds-space-1) 0;
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: var(--ds-text-body);
+  color: var(--ds-ink);
+}
+
+.dvp-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--ds-accent);
+}
+
+.dvp-checks-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-4);
+  margin-top: var(--ds-space-2);
+}
+
+.dvp-assets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.dvp-schedule-row {
+  max-width: 440px;
+}
+
+.view[data-view="daily-production"] table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: var(--ds-space-2) 0 var(--ds-space-4);
+}
+
+.view[data-view="daily-production"] th,
+.view[data-view="daily-production"] td {
+  border-bottom: 1px solid var(--ds-border-subtle);
+  padding: 7px 8px;
+  text-align: left;
+  vertical-align: top;
+}
