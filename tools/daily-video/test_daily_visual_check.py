@@ -14,7 +14,7 @@ PNG = bytes.fromhex(
 
 def build_project(root):
     """Synthetic editorial project: one body shot with a visible image."""
-    project = root / "project"
+    project = (root / "project").resolve()
     comps = project / "compositions"
     comps.mkdir(parents=True)
     (project / "pic.png").write_bytes(PNG)

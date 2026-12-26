@@ -288,3 +288,134 @@ class FixedDailyTest(unittest.TestCase):
     def test_repository_inputs_match_production_lock(self):
         with patch.object(run, "PACKAGING", [p for p in run.PACKAGING if p.is_relative_to(run.HERE)]):
             run.check_tools()
+
+    def test_signed_rows_supports_multiline_cn_and_hant_blocks(self):
+        """Item 623: daily_run.signed_rows 原生支持多行 [主线01]/[主線01] 块格式并校验简繁对齐。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "screen-captions.txt").write_text(
+                "[主线01·头条] 圣诞重置季\n· OpenAI 重置\n[工具1] Alma\n",
+                encoding="utf-8",
+            )
+            (folder / "screen-captions-zh-hant.txt").write_text(
+                "[主線01·頭條] 聖誕重置季\n· OpenAI 重置\n[工具1] Alma\n",
+                encoding="utf-8",
+            )
+            rows = run.signed_rows(folder)
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0][0], ("主线01", "圣诞重置季"))
+            self.assertEqual(rows[0][1], ("主線01", "聖誕重置季"))
+            self.assertEqual(run.normalize_signed_key(rows[0][1][0]), rows[0][0][0])
+
+    def test_inventory_merges_supplemental_token_manifest(self):
+        """Item 623: 同目录存在 画面素材清单-机器令牌增补.md 时自动叠加，不改签发正本。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            img = folder / "proof.png"
+            img.write_bytes(b"png")
+            (folder / "画面素材清单.md").write_text(
+                "# 签发正本\n1. **主线01 标题**：纯文字描述，无机器令牌\n",
+                encoding="utf-8",
+            )
+            (folder / "画面素材清单-机器令牌增补.md").write_text(
+                f"# 令牌增补\n1. **主线01 标题**\n   - 实证图：`{img}`\n",
+                encoding="utf-8",
+            )
+            sources = run.inventory(folder)
+            self.assertEqual(sources["主线01"], [str(img.resolve())])
+
+    def test_preflight_catches_zero_tokens_and_passes_with_supplement(self):
+        """Item 623: preflight 上游门禁拦住零令牌清单，并认领增补清单后放行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            rev = root / "video/episodes/2026-12-26/revisions/daily-v1"
+            rev.mkdir(parents=True)
+            img = rev / "proof.png"
+            img.write_bytes(b"png")
+            (rev / "script.txt").write_text("开场口播", encoding="utf-8")
+            (rev / "screen-captions.txt").write_text("[主线01·头条] 标题\n· 要点一\n", encoding="utf-8")
+            (rev / "screen-captions-zh-hant.txt").write_text("[主線01·頭條] 標題\n· 要點一\n", encoding="utf-8")
+            (rev / "画面素材清单.md").write_text("# 纯文字清单\n1. **主线01**：无路径\n", encoding="utf-8")
+            with patch.object(run.assembly, "R", root):
+                with self.assertRaisesRegex(ValueError, "上游供稿 preflight 未通过"):
+                    run.preflight("2026-12-26", "daily-v1")
+                (rev / "画面素材清单-机器令牌增补.md").write_text(
+                    f"1. **主线01**\n   - 图：`{img}`\n", encoding="utf-8"
+                )
+                report = run.preflight("2026-12-26", "daily-v1")
+                self.assertTrue(report["ok"])
+                self.assertTrue(report["supplement_used"])
+                self.assertEqual(report["caption_rows"], 2)
+                self.assertEqual(report["manifest_keys"], ["主线01"])
+
+    def test_export_auto_defers_x_without_cover_and_all_blocks(self):
+        """Item 623: export --editions auto 无封面时放行简繁并落盘 x-edition-pending.json；--editions all 严禁无封面硬出。"""
+        import argparse, json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            day, rev_name, cut = "2026-12-26", "daily-v1", "cut01"
+            frozen = root / "video/episodes" / day / "revisions" / rev_name
+            voice = root / "video/episodes" / day / "production" / rev_name / "voice-zh-CN"
+            frozen.mkdir(parents=True)
+            voice.mkdir(parents=True)
+            (frozen / "script.txt").write_text("口播正文", encoding="utf-8")
+            (frozen / "screen-captions.txt").write_text("主线01｜标题\n", encoding="utf-8")
+            (frozen / "screen-captions-zh-hant.txt").write_text("主線01｜標題\n", encoding="utf-8")
+            (frozen / "画面素材清单.md").write_text("# 清单\n", encoding="utf-8")
+            approved = run.digest(frozen / "script.txt")
+            (voice / "episode.json").write_text(json.dumps({"approved_sha256": approved}), encoding="utf-8")
+            (voice / "timings.json").write_text("{}", encoding="utf-8")
+
+            media_root = root / "media"
+            out = media_root / (day + "-daily") / rev_name / "fixed" / cut / rev_name
+            out.mkdir(parents=True)
+            design = out / "pictures.json"
+            design.write_text("{}", encoding="utf-8")
+            projs = [out / f"openmotion-zh-{lang}-review-{cut}" for lang in ("CN", "Hant")]
+            for p in projs:
+                p.mkdir(parents=True)
+                (p / "captions.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n", encoding="utf-8")
+            fps = ["fp-cn", "fp-hant"]
+            for lang, fp in zip(("CN", "Hant"), fps):
+                ph = out / f"phone-{lang}.mp4"
+                ph.write_bytes(b"preview")
+                run.assembly.write(ph.with_suffix(".openmotion.json"),
+                                   {"project_sha256": fp, "preview_sha256": run.digest(ph)})
+            run.assembly.write(out / "preview-inputs.json", fps)
+            run.assembly.write(out / "inputs.json",
+                               {"files": run.inputs(design, voice, frozen), "projects": fps})
+
+            dest = out / "delivery"
+            videos = [dest / f"{day}-yangmao-zh-CN.mp4", dest / "YouTube-繁中" / f"{day}-yangmao-zh-Hant.mp4"]
+            for v, fp in zip(videos, fps):
+                v.parent.mkdir(parents=True, exist_ok=True)
+                v.write_bytes(b"mp4")
+                run.assembly.write(v.with_suffix(".openmotion.json"),
+                                   {"project_sha256": fp, "video_sha256": run.digest(v)})
+
+            real_path = run.Path
+            def fake_path(*a, **kw):
+                if a == ("G:/Yangmao-Media/video",):
+                    return media_root
+                return real_path(*a, **kw)
+
+            args_all = argparse.Namespace(stage="export", date=day, revision=rev_name,
+                                          approved=approved[:12], cut=cut, editions="all", review="ok")
+            args_auto = argparse.Namespace(stage="export", date=day, revision=rev_name,
+                                           approved=approved[:12], cut=cut, editions="auto", review="ok")
+            with patch.object(run.assembly, "R", root), \
+                 patch.object(run, "Path", side_effect=fake_path), \
+                 patch.object(run, "check_tools"), \
+                 patch.object(run, "verify", return_value=0), \
+                 patch.object(run, "fingerprint", side_effect=lambda p: fps[0] if "zh-CN" in str(p) else fps[1]), \
+                 patch.object(run, "gate"), \
+                 patch.object(run, "probe_video", return_value={"nb_frames": 100}), \
+                 patch.object(run.subprocess, "check_output", return_value="frames: 100\nFLASH-SCAN PASS\n"):
+                with self.assertRaisesRegex(ValueError, "严禁自制假占位图"):
+                    run.run(args_all)
+                run.run(args_auto)
+                pending = dest / "x-edition-pending.json"
+                self.assertTrue(pending.is_file())
+                payload = json.loads(pending.read_text(encoding="utf-8"))
+                self.assertEqual(payload["status"], "deferred_waiting_official_cover")
+                self.assertIn("--editions x", payload["next_command"])

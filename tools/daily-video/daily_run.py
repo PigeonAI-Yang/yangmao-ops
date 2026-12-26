@@ -12,6 +12,7 @@ from pathlib import Path
 import assemble_daily as assembly
 from common import chars
 from openmotion_daily_gate import fingerprint, probe_video
+from screen_copy_gate import parse_caption_rows
 from verify_render_input import verify
 
 HERE = Path(__file__).resolve().parent
@@ -125,10 +126,22 @@ def layout(plan, timing, budget):
     return shots
 
 
+_HANT_KEY_TRANS = str.maketrans("線訊覽資區開頭鉤場", "线讯览资区开头钩场")
+
+
+def normalize_signed_key(key):
+    return str(key).translate(_HANT_KEY_TRANS)
+
+
 def signed_rows(folder):
     def rows(name):
-        return [line.split("｜",1) for line in assembly.file(folder/name).splitlines() if "｜" in line]
-    return list(zip(rows("screen-captions.txt"), rows("screen-captions-zh-hant.txt"), strict=True))
+        parsed = parse_caption_rows(assembly.file(folder/name))
+        require(parsed, f"{name}: 屏显解析为空（支持「主线01｜内容」或「[主线01] 内容 + · 要点」）")
+        return parsed
+    cn_rows, tw_rows = rows("screen-captions.txt"), rows("screen-captions-zh-hant.txt")
+    require(len(cn_rows) == len(tw_rows),
+            f"简繁屏显行数不一致：简体 {len(cn_rows)} 行 vs 繁体 {len(tw_rows)} 行")
+    return list(zip(cn_rows, tw_rows, strict=True))
 
 
 def compose(shots, choices, rows, sources):
@@ -141,7 +154,7 @@ def compose(shots, choices, rows, sources):
     def signed_line(sid, s, item, number):
         require(type(number) is int and 1 <= number <= len(rows), f"{sid}: 无效屏显行")
         (key, cn), (twkey, tw) = rows[number-1]
-        require(key == s["captions_key"] and twkey.replace("線", "线") == key,
+        require(key == s["captions_key"] and normalize_signed_key(twkey) == key,
                 f"{sid}: 屏显行不属于本条目（{key} ≠ {s['captions_key']}）或简繁错位")
         focus, hant = item.get("focus"), item.get("hant")
         if focus is None or hant is None:
@@ -329,17 +342,69 @@ def completed(video, project_hash, kind):
 def inputs(design,voice,frozen):
     files = [design,voice/"episode.json",voice/"timings.json",LOCK]
     files += [frozen/n for n in ("script.txt","screen-captions.txt","screen-captions-zh-hant.txt","画面素材清单.md")]
+    supplement = frozen/"画面素材清单-机器令牌增补.md"
+    if supplement.exists():
+        files.append(supplement)
     presentation = design.with_name("presentation.json")
     if presentation.exists():
         files.append(presentation)
     return {p.name:digest(p) for p in files}
 
 
+def preflight(day, revision):
+    """上游供稿门禁（写手/签发前一键预检）：提前拦截缺文件、简繁屏显错位、素材零令牌或断链路径。"""
+    root = assembly.R/"video/episodes"/day
+    frozen = root/"revisions"/revision
+    problems = []
+    for name in ("script.txt", "screen-captions.txt", "screen-captions-zh-hant.txt", "画面素材清单.md"):
+        p = frozen/name
+        if not p.is_file() or not p.read_text(encoding="utf-8-sig").strip():
+            problems.append(f"缺少或为空：{p}")
+    rows = []
+    if not problems:
+        try:
+            rows = signed_rows(frozen)
+            for idx, ((ck, _), (tk, _)) in enumerate(rows, 1):
+                if normalize_signed_key(tk) != ck:
+                    problems.append(f"屏显第 {idx} 行简繁键错位：简体 {ck} vs 繁体 {tk}")
+        except Exception as exc:
+            problems.append(f"屏显解析失败：{exc}")
+    sources = {}
+    if (frozen/"画面素材清单.md").is_file():
+        try:
+            sources = inventory(frozen)
+            if not sources:
+                problems.append("画面素材清单未解析出任何机器令牌路径（请在清单内附反引号路径或同目录放 画面素材清单-机器令牌增补.md）")
+        except Exception as exc:
+            problems.append(f"素材清单校验失败：{exc}")
+    mainline_keys = sorted({ck for (ck, _), _ in rows if ck.startswith("主线")})
+    missing_main = [k for k in mainline_keys if not sources.get(k)]
+    if missing_main:
+        problems.append(f"以下主线条目缺少可解析素材路径：{missing_main}")
+    report = {
+        "day": day,
+        "revision": revision,
+        "ok": not problems,
+        "caption_rows": len(rows),
+        "manifest_keys": sorted(sources.keys()),
+        "media_files": sum(len(v) for v in sources.values()),
+        "supplement_used": (frozen/"画面素材清单-机器令牌增补.md").is_file(),
+        "problems": problems,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    require(not problems, "上游供稿 preflight 未通过：\n  - " + "\n  - ".join(problems))
+    return report
+
+
 def run(args):
     check_tools()
     day = date.fromisoformat(args.date).isoformat()
-    require(re.fullmatch(r"daily-v[1-9]\d*",args.revision) and re.fullmatch(r"cut\d+",args.cut),
-            "版本格式：daily-v2 / cut01")
+    require(re.fullmatch(r"daily-v[1-9]\d*",args.revision), "版本格式：daily-v1 / daily-v2")
+    if args.stage == "preflight":
+        preflight(day, args.revision)
+        return
+    require(args.approved and args.cut and re.fullmatch(r"cut\d+",args.cut),
+            "版本格式：daily-v2 / cut01，并需提供 --approved 签发指纹")
     root = assembly.R/"video/episodes"/day
     frozen = root/"revisions"/args.revision
     voice = root/"production"/args.revision/"voice-zh-CN"
@@ -436,19 +501,40 @@ def run(args):
     for p in projects:
         require(verify(p)==0, "工程输入已变化")
     dest = out/"delivery"
-    renderer = ["--renderer",HERE/"render-edition.mjs","--workers","4"]
+    renderer = ["--renderer",HERE/"render-edition.mjs","--workers","2"]
     videos = [dest/f"{day}-yangmao-zh-CN.mp4", dest/"YouTube-繁中"/f"{day}-yangmao-zh-Hant.mp4",
               dest/f"{day}-yangmao-X.mp4"]
+    editions = getattr(args, "editions", "auto") or "auto"
+    cover = dest/"cover-16x9.png"
+    pending_x = dest/"x-edition-pending.json"
     if args.stage=="export":
         require(assembly.read(out/"preview-inputs.json")==[fingerprint(p) for p in projects],
                 "预览后工程已变化")
-        cover=dest/"cover-16x9.png"
-        from PIL import Image
-        with Image.open(cover) as im:
-            require(im.size==(1920,1080), "需要 1920×1080 横版封面")
         for lang,p in zip(("CN","Hant"),projects):
             require(completed(out/f"phone-{lang}.mp4",fingerprint(p),"preview"),
                     f"{lang}: 缺少手机预览")
+        want_x = editions in ("all", "x") or (editions == "auto" and cover.is_file())
+        if want_x:
+            require(cover.is_file(), f"缺少 1920×1080 正式横版封面：{cover}（请先用 --editions cn,hant 导出简繁成片，严禁自制假占位图）")
+            from PIL import Image
+            with Image.open(cover) as im:
+                require(im.size==(1920,1080), "需要 1920×1080 横版封面")
+        if editions == "x":
+            require(completed(videos[0], fingerprint(projects[0]), "video"),
+                    "补出 X 版前必须先完成简体标准版导出")
+            x_key = hashlib.sha256((digest(videos[0])+digest(cover)).encode()).hexdigest()
+            if not completed(videos[2], x_key, "video"):
+                gate("x", projects[0], "--standard", videos[0], "--cover", cover, "--video", videos[2])
+                assembly.write(videos[2].with_suffix(".openmotion.json"),
+                               dict(project_sha256=x_key, video_sha256=digest(videos[2])))
+            log = subprocess.check_output([sys.executable,"-X","utf8",SCANNER,videos[2]], text=True)
+            (out/"flash-X.log").write_text(log, encoding="utf8")
+            require(f"frames: {probe_video(videos[2])['nb_frames']}\n" in log and "FLASH-SCAN PASS" in log,
+                    "X: 闪帧扫描未覆盖全部帧")
+            if pending_x.exists():
+                pending_x.unlink()
+            print(dest)
+            return
     for lang,p,v,expected in zip(("CN","Hant"),projects,videos,state["projects"]):
         phone = out/f"phone-{lang}.mp4"
         if args.stage=="preview":
@@ -473,12 +559,26 @@ def run(args):
     if args.stage=="preview":
         assembly.write(out/"preview-inputs.json",[fingerprint(p) for p in projects])
     else:
-        x_key = hashlib.sha256((digest(videos[0])+digest(cover)).encode()).hexdigest()
-        if not completed(videos[2],x_key,"video"):
-            gate("x",projects[0],"--standard",videos[0],"--cover",cover,"--video",videos[2])
-            assembly.write(videos[2].with_suffix(".openmotion.json"),
-                           dict(project_sha256=x_key,video_sha256=digest(videos[2])))
-        for lang,v in zip(("CN","Hant","X"),videos):
+        scan_targets = [("CN", videos[0]), ("Hant", videos[1])]
+        if want_x:
+            x_key = hashlib.sha256((digest(videos[0])+digest(cover)).encode()).hexdigest()
+            if not completed(videos[2],x_key,"video"):
+                gate("x",projects[0],"--standard",videos[0],"--cover",cover,"--video",videos[2])
+                assembly.write(videos[2].with_suffix(".openmotion.json"),
+                               dict(project_sha256=x_key,video_sha256=digest(videos[2])))
+            if pending_x.exists():
+                pending_x.unlink()
+            scan_targets.append(("X", videos[2]))
+        else:
+            assembly.write(pending_x, {
+                "status": "deferred_waiting_official_cover",
+                "required_cover": str(cover),
+                "cn_ready": str(videos[0]),
+                "hant_ready": str(videos[1]),
+                "next_command": f"python -X utf8 {Path(__file__).name} export --date {day} --revision {args.revision} --approved {args.approved} --cut {args.cut} --editions x --review <approval>",
+            })
+            print("NOTICE: 简体与繁体成片已完成；因正式 cover-16x9.png 未就绪，X 版已安全延后（严禁画假占位图），正式封面放行后执行 --editions x 即可秒补。", flush=True)
+        for lang,v in scan_targets:
             log = subprocess.check_output([sys.executable,"-X","utf8",SCANNER,v],text=True)
             (out/f"flash-{lang}.log").write_text(log,encoding="utf8")
             require(f"frames: {probe_video(v)['nb_frames']}\n" in log and "FLASH-SCAN PASS" in log,
@@ -488,8 +588,11 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage",choices=["plan","build","preview","export"])
-    for key in ("date","revision","approved","cut"):
-        parser.add_argument("--"+key,required=True)
+    parser.add_argument("stage",choices=["preflight","plan","build","preview","export"])
+    parser.add_argument("--date",required=True)
+    parser.add_argument("--revision",required=True)
+    parser.add_argument("--approved")
+    parser.add_argument("--cut")
+    parser.add_argument("--editions",choices=["auto","all","cn,hant","x"],default="auto")
     parser.add_argument("--review")
     run(parser.parse_args())

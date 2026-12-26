@@ -139,3 +139,41 @@ class SceneTextGateTest(unittest.TestCase):
         corpus = ["Inferway 每天 200 万 token 免费。"]
         html = "<template><div><span>Inferway</span><span>每天</span><b>200 万 token</b></div></template>"
         self.assertEqual(scene_text_problems(html, corpus, "s1"), [])
+
+    def test_multiline_bracket_block_captions_supported(self):
+        """Item 623: 原生兼容 [主线01·头条] + · 要点 多行块格式，不再需要手工转换脚本。"""
+        from screen_copy_gate import parse_caption_rows
+        sample = (
+            "[主线01·头条] 圣诞重置季连环炸\n"
+            "· OpenAI 第二轮重置：北京明早 08:00 前落地\n"
+            "· Devin 全员重置：Pro/Max 账户\n\n"
+            "[工具1] Alma：MIT 全开源\n"
+            "[资讯1] Kimi K3.2 Flash 双落地\n"
+        )
+        rows = parse_caption_rows(sample)
+        self.assertEqual(
+            rows,
+            [
+                ("主线01", "圣诞重置季连环炸"),
+                ("主线01", "OpenAI 第二轮重置：北京明早 08:00 前落地"),
+                ("主线01", "Devin 全员重置：Pro/Max 账户"),
+                ("工具01", "Alma：MIT 全开源"),
+                ("资讯01", "Kimi K3.2 Flash 双落地"),
+            ],
+        )
+        blocks = parse_captions(sample)
+        m01 = next(b for b in blocks if b["key"] == "主线01")
+        self.assertEqual(m01["title"], "圣诞重置季连环炸")
+        self.assertEqual(len(m01["detail_units"]), 2)
+        p = Path(__file__).parent / "_test_caps_block.txt"
+        try:
+            p.write_text(sample, encoding="utf-8")
+            shots = [
+                mid_shot("m01-a", "圣诞重置季连环炸", {
+                    "b1": "OpenAI 第二轮重置：北京明早 08:00 前落地",
+                    "b2": "Devin 全员重置：Pro/Max 账户",
+                }),
+            ]
+            self.assertEqual(validate_screen_copy(board_with(shots), p), [])
+        finally:
+            p.unlink(missing_ok=True)

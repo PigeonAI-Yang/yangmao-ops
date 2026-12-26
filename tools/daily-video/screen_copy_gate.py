@@ -30,27 +30,110 @@ def norm(s):
     return re.sub(r"\s+", "", s)
 
 
-def parse_captions(text):
-    """screen-captions.txt -> 有序块列表 [{key, title, detail_units, lines}]。
-    格式：条目键｜标题行 / 条目键·子键｜细节行（细节行内用 ｜ 分单元）。"""
-    blocks = {}
-    order = []
+_BLOCK_HEADING_RE = re.compile(r"^\[([^\[\]]+)\]\s*(.*)$")
+_BULLET_RE = re.compile(r"^[·•\-\*]\s*(.+)$")
+_KEY_NUM_RE = re.compile(r"^(主[线線]|快[讯訊]|工具|速[览覽]|[资資][讯訊]|社[区區])(\d+)$")
+_PIPE_KEY_RE = re.compile(
+    r"^(?:主[线線]\d+|快[讯訊]\d+|工具\d+|速[览覽]\d+|[资資][讯訊]\d+|社[区區]\d+|摘要|片[头頭][钩鉤]子|[开開][场場]|片尾)(?:·[^\｜]+)?$"
+)
+
+
+def _normalize_block_key(raw_key):
+    """规范化块键：去尾部子标（如 主线01·头条 -> 主线01），单数字补零（工具1 -> 工具01）。"""
+    base = str(raw_key).split("·")[0].strip()
+    m = _KEY_NUM_RE.match(base)
+    if m:
+        return f"{m.group(1)}{int(m.group(2)):02d}"
+    return base
+
+
+def parse_caption_rows(text):
+    """兼容两种签发屏显格式，统一返回有序 [(block_key, content)] 列表：
+    1) 单行管道格式：主线01｜标题 / 主线01·01｜要点1｜要点2
+    2) 多行区块格式：[主线01·头条] 标题 + 后续「· 要点」行 / [工具1] 内容
+    """
+    rows = []
+    active_key = None
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or "｜" not in line:
+        if not line:
             continue
-        key, content = line.split("｜", 1)
-        key, content = key.strip(), content.strip()
-        base = key.split("·")[0].strip()
-        if base not in blocks:
-            blocks[base] = {"key": base, "title": None, "lines": [], "detail_units": []}
-            order.append(base)
-        blk = blocks[base]
-        blk["lines"].append(content)
-        if "·" in key:
-            blk["detail_units"].extend(u.strip() for u in content.split("｜") if u.strip())
-        elif blk["title"] is None and base not in EXEMPT_BLOCKS:
-            blk["title"] = content
+        heading = _BLOCK_HEADING_RE.match(line)
+        if heading:
+            active_key = _normalize_block_key(heading.group(1))
+            content = heading.group(2).strip()
+            if content:
+                rows.append((active_key, content))
+            continue
+        bullet = _BULLET_RE.match(line)
+        if bullet and active_key is not None:
+            content = bullet.group(1).strip()
+            if content:
+                rows.append((active_key, content))
+            continue
+        if "｜" in line:
+            key, content = line.split("｜", 1)
+            key, content = key.strip(), content.strip()
+            if _PIPE_KEY_RE.match(key):
+                active_key = _normalize_block_key(key)
+                if content:
+                    rows.append((active_key, content))
+                continue
+        if active_key is not None and not line.startswith("#"):
+            rows.append((active_key, line))
+    return rows
+
+
+def parse_captions(text):
+    """screen-captions.txt -> 有序块列表 [{key, title, detail_units, lines}]。
+    原生兼容：
+    - 管道格式：条目键｜标题行 / 条目键·子键｜细节行（细节行内用 ｜ 分单元）；
+    - 区块格式：[主线01·头条] 标题行 + 后续「· 细节行」。"""
+    blocks = {}
+    order = []
+    active_block = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        heading = _BLOCK_HEADING_RE.match(line)
+        if heading:
+            base = _normalize_block_key(heading.group(1))
+            content = heading.group(2).strip()
+            active_block = base
+            if base not in blocks:
+                blocks[base] = {"key": base, "title": None, "lines": [], "detail_units": []}
+                order.append(base)
+            blk = blocks[base]
+            if content:
+                blk["lines"].append(content)
+                if blk["title"] is None and base not in EXEMPT_BLOCKS:
+                    blk["title"] = content
+            continue
+        bullet = _BULLET_RE.match(line)
+        if bullet and active_block is not None:
+            content = bullet.group(1).strip()
+            if content:
+                blk = blocks[active_block]
+                blk["lines"].append(content)
+                blk["detail_units"].extend(u.strip() for u in content.split("｜") if u.strip())
+            continue
+        if "｜" in line:
+            key, content = line.split("｜", 1)
+            key, content = key.strip(), content.strip()
+            if _PIPE_KEY_RE.match(key):
+                base = _normalize_block_key(key)
+                active_block = base
+                if base not in blocks:
+                    blocks[base] = {"key": base, "title": None, "lines": [], "detail_units": []}
+                    order.append(base)
+                blk = blocks[base]
+                blk["lines"].append(content)
+                if "·" in key:
+                    blk["detail_units"].extend(u.strip() for u in content.split("｜") if u.strip())
+                elif blk["title"] is None and base not in EXEMPT_BLOCKS:
+                    blk["title"] = content
+                continue
     return [blocks[k] for k in order]
 
 

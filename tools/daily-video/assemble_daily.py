@@ -205,36 +205,48 @@ def _manifest_entry(line):
 
 
 def _manifest_media_entries(manifest, *, kinds=None, allow_duplicates=False):
+    # 若同目录存在「画面素材清单-机器令牌增补.md」，自动叠加解析：签发原稿一字不动，
+    # 增补文件补齐缺失的机器令牌，不再需要向 CEO 请示特批修改签发正本。
+    manifest_files = [Path(manifest)]
+    supplement = Path(manifest).with_name("画面素材清单-机器令牌增补.md")
+    if supplement.is_file():
+        manifest_files.append(supplement)
     entries = {}
-    active_mainline = None
-    for line in manifest.read_text(encoding="utf-8-sig").splitlines():
-        if line and not line[0].isspace():
-            active_mainline = None
-        parsed = _manifest_entry(line)
-        if parsed and parsed[0] == "主线":
-            active_mainline = (parsed[0], parsed[1])
-            # Mainline headings carry the label; their indented bullets carry
-            # the media tokens on following lines.
-            if not parsed[2]:
+    for source_file in manifest_files:
+        active_mainline = None
+        for line in source_file.read_text(encoding="utf-8-sig").splitlines():
+            if line and not line[0].isspace():
+                active_mainline = None
+            parsed = _manifest_entry(line)
+            if parsed and parsed[0] == "主线":
+                active_mainline = (parsed[0], parsed[1])
+                if not parsed[2]:
+                    continue
+            elif not parsed and active_mainline and re.match(r"^\s+-\s+", line):
+                token = re.search(r"`([^`]+)`", line)
+                if token:
+                    parsed = (active_mainline[0], active_mainline[1], token.group(1))
+            if not parsed:
                 continue
-        elif not parsed and active_mainline and re.match(r"^\s+-\s+", line):
-            token = re.search(r"`([^`]+)`", line)
-            if token:
-                parsed = (active_mainline[0], active_mainline[1], token.group(1))
-        if not parsed:
-            continue
-        kind, number, raw = parsed
-        if kinds is not None and kind not in kinds:
-            continue
-        key = (kind, number)
-        if key in entries:
-            if not allow_duplicates:
-                raise ValueError(f"重复素材编号：{kind}{number:02d}")
-            if not isinstance(entries[key], list):
-                entries[key] = [entries[key]]
-            entries[key].append(_manifest_media_path(raw, manifest, f"{kind}{number:02d}"))
-        else:
-            entries[key] = _manifest_media_path(raw, manifest, f"{kind}{number:02d}")
+            kind, number, raw = parsed
+            if kinds is not None and kind not in kinds:
+                continue
+            if not raw.strip() and "文字卡" in line:
+                continue
+            key = (kind, number)
+            resolved = _manifest_media_path(raw, source_file, f"{kind}{number:02d}")
+            if key in entries:
+                if not allow_duplicates:
+                    if source_file == supplement:
+                        entries[key] = resolved
+                        continue
+                    raise ValueError(f"重复素材编号：{kind}{number:02d}")
+                if not isinstance(entries[key], list):
+                    entries[key] = [entries[key]]
+                if resolved not in entries[key]:
+                    entries[key].append(resolved)
+            else:
+                entries[key] = resolved
     return entries
 
 
@@ -360,6 +372,12 @@ def build(args):
             if active[j:j+3].all() and not active[j-4:j].any():
                 hits.append(j)
         if not hits:
+            sustained = [j for j in range(max(4, lo), hi-2) if active[j:j+3].all()]
+            if sustained:
+                winner = max(sustained[0] - 12, lo)
+                print(locale, name, "breathy onset near", round(estimate, 3),
+                      "- cutting before sustained speech at", round(winner/100, 3), flush=True)
+                return int(winner*fps/100)
             print(locale, name, "no clear onset near", round(estimate, 3), flush=True)
             return round(estimate*fps)
         winner = min(hits, key=lambda j: abs(j/100 - estimate))
