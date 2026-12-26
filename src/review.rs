@@ -191,10 +191,17 @@ pub(crate) fn scheduled_simulation(tx: &Transaction<'_>, key: &Key, rev: i64) ->
             actor: String::new(),
         },
         true,
+        false,
     )
 }
 
-fn perform(tx: &Connection, key: &Key, request: Request, scheduled: bool) -> ApiResult<()> {
+fn perform(
+    tx: &Connection,
+    key: &Key,
+    request: Request,
+    scheduled: bool,
+    bridge_handoff: bool,
+) -> ApiResult<()> {
     let rev = request.revision;
     let (title, body, current) = draft_version(tx, key, rev)?;
     let decision: Option<String> = tx
@@ -257,6 +264,17 @@ fn perform(tx: &Connection, key: &Key, request: Request, scheduled: bool) -> Api
                 "changes_requested"
             };
             if decision.as_deref() == Some(next) {
+                if approved && bridge_handoff {
+                    let _ = crate::writing_handoff::auto_bridge_on_approve(
+                        tx,
+                        &key.0,
+                        &key.1,
+                        &key.2,
+                        rev,
+                        &request.actor,
+                        note,
+                    );
+                }
                 return Ok(());
             }
             if decision.is_some() {
@@ -276,6 +294,17 @@ fn perform(tx: &Connection, key: &Key, request: Request, scheduled: bool) -> Api
                 params![key.0, key.1, key.2, rev, next, note, now()],
             )
             .map_err(sql)?;
+            if approved && bridge_handoff {
+                let _ = crate::writing_handoff::auto_bridge_on_approve(
+                    tx,
+                    &key.0,
+                    &key.1,
+                    &key.2,
+                    rev,
+                    &request.actor,
+                    note,
+                );
+            }
         }
         Action::ApproveLayout => {
             if key.2 != "x_article" || !current || decision.as_deref() != Some("approved") {
@@ -377,6 +406,29 @@ pub(crate) fn perform_approve_tx(
             actor: actor.to_owned(),
         },
         false,
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn perform_approve_http_for_test(
+    tx: &Connection,
+    key: &Key,
+    rev: i64,
+    note: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    perform(
+        tx,
+        key,
+        Request {
+            action: Action::Approve,
+            revision: rev,
+            note: note.to_owned(),
+            actor: actor.to_owned(),
+        },
+        false,
+        true,
     )
 }
 
@@ -404,6 +456,7 @@ pub(crate) fn perform_for_test(
             actor: actor.to_owned(),
         },
         false,
+        false,
     )
 }
 
@@ -424,7 +477,7 @@ pub async fn apply(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
-    perform(&tx, &key, request, false)?;
+    perform(&tx, &key, request, false, true)?;
     let result = view(&tx, &key)?;
     tx.commit().map_err(sql)?;
     Ok(Json(result))
