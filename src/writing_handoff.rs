@@ -1308,6 +1308,148 @@ fn auto_formal_handoff(
     Ok(())
 }
 
+/// 签发双入口合一（item 620）：当调用方直接通过 `draft_reviews` 入口（界面按钮或
+/// `POST /api/days/{day}/drafts/{fact}/{channel}/review` `action=approve`）批准终稿，
+/// 而未走 `writing_handoff` `sign_off` 通道时，在同一事务内自动补齐交接单并触发
+/// `auto_formal_handoff`，把草稿直接推进到「registered + delivery(received) +
+/// publish(claimed by CEO)」就绪态，彻底消灭「已 approve 却未进发射队列」断链。
+pub(crate) fn auto_bridge_on_approve(
+    c: &Connection,
+    day: &str,
+    fact: &str,
+    channel: &str,
+    rev: i64,
+    actor: &str,
+    note: &str,
+) -> Result<bool> {
+    let required_tables: i64 = c.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN          ('writing_handoffs','writing_handoff_chains','writing_handoff_events','role_work','role_work_packages','role_work_events')",
+        [],
+        |r| r.get(0),
+    )?;
+    if required_tables < 6 {
+        return Ok(false);
+    }
+    let already_registered: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM writing_handoffs          WHERE day=?1 AND fact=?2 AND channel=?3 AND final_revision=?4 AND state='registered')",
+        params![day, fact, channel, rev],
+        |r| r.get(0),
+    )?;
+    if already_registered {
+        return Ok(true);
+    }
+
+    let key = Key {
+        day: day.to_owned(),
+        fact: fact.to_owned(),
+        channel: channel.to_owned(),
+    };
+    let signer = if actor.trim().is_empty() { "哈基米" } else { actor.trim() };
+
+    c.execute_batch("SAVEPOINT approve_bridge_handoff")?;
+    let outcome: Result<()> = (|| {
+        let existing: Option<(String, String)> = c
+            .query_row(
+                "SELECT handoff_id, request_key FROM writing_handoffs                  WHERE day=?1 AND fact=?2 AND channel=?3 AND state != 'registered'                  ORDER BY rowid DESC LIMIT 1",
+                params![day, fact, channel],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let handoff_id = if let Some((id, req_key)) = existing {
+            c.execute(
+                "UPDATE writing_handoffs SET state='signed',final_revision=?2,updated_at=?3 WHERE handoff_id=?1",
+                params![&id, rev, now()],
+            )?;
+            let has_signoff: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM writing_handoff_events WHERE handoff_id=?1 AND action='sign_off')",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if !has_signoff {
+                record_event(
+                    c,
+                    &id,
+                    "sign_off",
+                    signer,
+                    Some(rev),
+                    &req_key,
+                    json!({
+                        "auto_bridged_from_approve": true,
+                        "note": note,
+                    }),
+                )?;
+            }
+            id
+        } else {
+            let req_key = format!("approve-bridge-{fact}-{channel}-r{rev}");
+            let id = format!("WH-{}-{}", day.replace('-', ""), req_key);
+            let chain_id = chain_id_for(&id);
+            let source_task = insert_role_work_task(
+                c,
+                day,
+                &format!("writing:{id}:source"),
+                "short",
+                &format!("{fact} · 终审签发自动桥接原单"),
+                &format!("通过 draft_reviews 批准 rev{rev} 时自动补齐交接原单"),
+                fact,
+                "CEO",
+                "写手",
+                "CEO",
+                "received",
+                Some("approve_auto_bridge"),
+                Some(&id),
+                Some((fact, channel, rev)),
+            )?;
+            let at = now();
+            c.execute(
+                "INSERT INTO writing_handoffs(handoff_id,day,kind,source_task,request_key,fact,channel,                 review_revision,final_revision,state,created_at,updated_at)                  VALUES (?1,?2,'writing',?3,?4,?5,?6,?7,?7,'signed',?8,?8)",
+                params![&id, day, source_task, &req_key, fact, channel, rev, &at],
+            )?;
+            create_chain(c, &chain_id, source_task, day, fact, channel, rev)?;
+            record_event(
+                c,
+                &id,
+                "submit_for_review",
+                "写手",
+                Some(rev),
+                &req_key,
+                json!({
+                    "auto_bridged_from_approve": true,
+                    "source_task": source_task,
+                }),
+            )?;
+            record_event(
+                c,
+                &id,
+                "sign_off",
+                signer,
+                Some(rev),
+                &req_key,
+                json!({
+                    "auto_bridged_from_approve": true,
+                    "note": note,
+                }),
+            )?;
+            id
+        };
+
+        auto_formal_handoff(c, &key, &handoff_id, rev)
+    })();
+
+    match outcome {
+        Ok(()) => {
+            c.execute_batch("RELEASE approve_bridge_handoff")?;
+            Ok(true)
+        }
+        Err(_) => {
+            let _ = c.execute_batch("ROLLBACK TO approve_bridge_handoff");
+            let _ = c.execute_batch("RELEASE approve_bridge_handoff");
+            Ok(false)
+        }
+    }
+}
+
 fn ceo_register(
     c: &Connection,
     handoff_id: &str,
@@ -2242,5 +2384,80 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reg_body).unwrap();
         assert_eq!(parsed["target_platform"], "X");
         assert_eq!(parsed["auto_handoff"], true);
+    }
+
+    #[test]
+    fn direct_draft_review_approve_auto_bridges_formal_handoff() {
+        let mut c = db();
+        save(&mut c, 1, "直接批准测试标题", "直接批准测试正文内容。");
+        let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "哈基米直接批准", "哈基米").unwrap();
+
+        let (handoff_id, state, final_rev): (String, String, i64) = c
+            .query_row(
+                "SELECT handoff_id, state, final_revision FROM writing_handoffs                  WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "registered");
+        assert_eq!(final_rev, 1);
+
+        let chain_state: String = c
+            .query_row(
+                "SELECT state FROM writing_handoff_chains WHERE chain_id=?1",
+                [chain_id_for(&handoff_id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chain_state, "formal_handoff");
+
+        let pub_task = task_id(&c, &handoff_id, "publisher_claim");
+        let (pub_assignee, pub_state): (String, String) = c
+            .query_row(
+                "SELECT assignee, state FROM role_work WHERE id=?1",
+                [pub_task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pub_assignee, "CEO");
+        assert_eq!(pub_state, "claimed");
+
+        // Re-approving same revision is strictly idempotent (no duplicate handoffs)
+        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "哈基米重复点通过", "哈基米").unwrap();
+        let count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM writing_handoffs WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn direct_draft_review_approve_advances_existing_submitted_handoff() {
+        let mut c = db();
+        save(&mut c, 1, "测试标题", "测试正文内容。");
+        let submitted = submit(&mut c, "wh-bridge-existing-01", 1, "测试标题", "测试正文内容。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+
+        let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "直接批准已送校稿", "哈基米").unwrap();
+
+        let (state, final_rev): (String, i64) = c
+            .query_row(
+                "SELECT state, final_revision FROM writing_handoffs WHERE handoff_id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "registered");
+        assert_eq!(final_rev, 1);
+        let pub_task = task_id(&c, &id, "publisher_claim");
+        let pub_state: String = c
+            .query_row("SELECT state FROM role_work WHERE id=?1", [pub_task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pub_state, "claimed");
     }
 }
