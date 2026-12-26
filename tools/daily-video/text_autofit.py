@@ -7,7 +7,7 @@ bakes the resulting scale into the copy column, so rendered output is byte
 deterministic: no runtime layout guesswork, no truncation surprises.
 
 Usage:
-    python scripts/video/text_autofit.py <project_or_template_dir> [--scale-out fit-scale.json]
+    python tools/daily-video/text_autofit.py <project_or_template_dir> [--scale-out fit-scale.json]
 
 Input is a fitted project directory (compositions/*.html already filled) or
 a raw template directory. Output JSON: {"scale": 0.84, "slots": {...},

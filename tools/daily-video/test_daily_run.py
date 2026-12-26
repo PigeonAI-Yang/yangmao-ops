@@ -289,6 +289,16 @@ class FixedDailyTest(unittest.TestCase):
         with patch.object(run, "PACKAGING", [p for p in run.PACKAGING if p.is_relative_to(run.HERE)]):
             run.check_tools()
 
+    def test_tools_do_not_reference_retired_script_tree(self):
+        retired_repo = "yangmao" + "-web"
+        retired_script_dir = "scripts" + "/video"
+        for path in run.HERE.iterdir():
+            if path.suffix not in {".py", ".mjs", ".md"}:
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(retired_repo, text, path.name)
+            self.assertNotIn(retired_script_dir, text, path.name)
+
     def test_signed_rows_supports_multiline_cn_and_hant_blocks(self):
         """Item 623: daily_run.signed_rows 原生支持多行 [主线01]/[主線01] 块格式并校验简繁对齐。"""
         with tempfile.TemporaryDirectory() as tmp:
