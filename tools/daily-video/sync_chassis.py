@@ -6,8 +6,8 @@ frozen by owner ruling 2026-12-06. video/templates/miejiang-chassis/ is the
 single source of truth; files inside each template are distribution copies.
 
 Usage:
-  python scripts/video/sync_chassis.py            # apply sync to all templates
-  python scripts/video/sync_chassis.py --check    # verify only, nonzero exit on drift
+  python tools/daily-video/sync_chassis.py            # apply sync to all templates
+  python tools/daily-video/sync_chassis.py --check    # verify only, nonzero exit on drift
 
 What it does per template:
   1. copies chassis.css -> daily-masthead.css (masthead-family templates)

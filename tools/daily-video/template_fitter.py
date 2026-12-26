@@ -10,7 +10,7 @@ operator learns about a fit problem in milliseconds instead of after a
 30-minute render.
 
 Usage:
-    python scripts/video/template_fitter.py <template> <content.json> --out <project-or-dir> [--id-prefix myshot]
+    python tools/daily-video/template_fitter.py <template> <content.json> --out <project-or-dir> [--id-prefix myshot]
 
 content.json shape:
     {"slots": {"title": "新人积分怎么领？", ...},
@@ -535,13 +535,13 @@ def main():
     # Chassis gate: the frozen chassis (dotted desktop, terminal window, brand
     # bar, fonts) must match video/templates/miejiang-chassis exactly before
     # any template is filled. Owner ruling 2026-12-06. Run
-    # scripts/video/sync_chassis.py to repair drift.
+    # tools/daily-video/sync_chassis.py to repair drift.
     drift = subprocess.run(
         [sys.executable, "-X", "utf8", str(Path(__file__).with_name("sync_chassis.py")), "--check"],
         capture_output=True, text=True, encoding="utf-8",
     )
     if drift.returncode != 0:
-        sys.exit("template_fitter: chassis drift, run scripts/video/sync_chassis.py first\n" + (drift.stdout or ""))
+        sys.exit("template_fitter: chassis drift, run tools/daily-video/sync_chassis.py first\n" + (drift.stdout or ""))
 
     # Hygiene gate: content layers may not paint their own full-bleed backdrop
     # (owner ruling 2026-12-06). Legacy exemptions live in lint_templates.py.

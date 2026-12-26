@@ -3,14 +3,14 @@
 
 用法：
     # 日报整包体检（口播方案 B 中文数字 + 画面/标题/简介 100% 阿拉伯数字 + 固定开场片尾 + 去法务腔/复读）
-    python -X utf8 scripts/video/check_bulletin_copy.py video/episodes/YYYY-MM-DD/revisions/<rev>
-    python -X utf8 scripts/video/check_bulletin_copy.py path/to/分发文案.txt
-    python -X utf8 scripts/video/check_bulletin_copy.py --script path/to/script.txt
+    python -X utf8 tools/daily-video/check_bulletin_copy.py video/episodes/YYYY-MM-DD/revisions/<rev>
+    python -X utf8 tools/daily-video/check_bulletin_copy.py path/to/分发文案.txt
+    python -X utf8 tools/daily-video/check_bulletin_copy.py --script path/to/script.txt
 
     # X 单工具/单资讯/引流帖体检（默认 2500 字符硬上限，收藏型中长干货帖放行；极速短帖加 --x-short 才校验 280 加权上限 + 主帖零外链 + 100% 阿拉伯数字 + 禁日报尾标 + 去内部词）
-    python -X utf8 scripts/video/check_bulletin_copy.py --x-post docs/operations/x-handoff/YYYY-MM-DD/batch-1030
-    python -X utf8 scripts/video/check_bulletin_copy.py --x-post path/to/post.txt
-    python -X utf8 scripts/video/check_bulletin_copy.py --x-post path/to/roundup.txt --x-long
+    python -X utf8 tools/daily-video/check_bulletin_copy.py --x-post docs/operations/x-handoff/YYYY-MM-DD/batch-1030
+    python -X utf8 tools/daily-video/check_bulletin_copy.py --x-post path/to/post.txt
+    python -X utf8 tools/daily-video/check_bulletin_copy.py --x-post path/to/roundup.txt --x-long
 
 退出码：
     0 = 无硬错误（允许存在提示型 WARN）

@@ -14,8 +14,8 @@ and the summary opening/paper-wipe transitions were reviewed as one-off art
 and stay as-is. New templates get no exemptions.
 
 Usage:
-  python scripts/video/lint_templates.py           # lint all catalog templates
-  python scripts/video/lint_templates.py --names miejiang-evidence ...
+  python tools/daily-video/lint_templates.py           # lint all catalog templates
+  python tools/daily-video/lint_templates.py --names miejiang-evidence ...
 Exit 1 on any violation, 0 when clean. Runs inside build_slot_catalogs.py and
 as part of template acceptance.
 """

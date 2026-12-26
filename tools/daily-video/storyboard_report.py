@@ -7,7 +7,7 @@ approved before any rendering happens. Reading it takes a minute; catching a
 bad timestamp here costs seconds instead of a 30-minute full render.
 
 Usage:
-    python scripts/video/storyboard_report.py <project> [--out storyboard.md]
+    python tools/daily-video/storyboard_report.py <project> [--out storyboard.md]
 """
 import argparse
 import json
