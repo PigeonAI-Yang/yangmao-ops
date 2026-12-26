@@ -400,10 +400,11 @@ class FixedDailyTest(unittest.TestCase):
                 return real_path(*a, **kw)
 
             args_all = argparse.Namespace(stage="export", date=day, revision=rev_name,
-                                          approved=approved[:12], cut=cut, editions="all", review="ok")
+                                          approved=approved[:12], cut=cut, editions="all", covers_dir=None, review="ok")
             args_auto = argparse.Namespace(stage="export", date=day, revision=rev_name,
-                                           approved=approved[:12], cut=cut, editions="auto", review="ok")
+                                           approved=approved[:12], cut=cut, editions="auto", covers_dir=None, review="ok")
             with patch.object(run.assembly, "R", root), \
+                 patch.object(run, "ASSETS_ROOT", root / "empty-assets"), \
                  patch.object(run, "Path", side_effect=fake_path), \
                  patch.object(run, "check_tools"), \
                  patch.object(run, "verify", return_value=0), \
@@ -411,7 +412,7 @@ class FixedDailyTest(unittest.TestCase):
                  patch.object(run, "gate"), \
                  patch.object(run, "probe_video", return_value={"nb_frames": 100}), \
                  patch.object(run.subprocess, "check_output", return_value="frames: 100\nFLASH-SCAN PASS\n"):
-                with self.assertRaisesRegex(ValueError, "严禁自制假占位图"):
+                with self.assertRaisesRegex(ValueError, "缺少四比例封面"):
                     run.run(args_all)
                 run.run(args_auto)
                 pending = dest / "x-edition-pending.json"
@@ -419,3 +420,54 @@ class FixedDailyTest(unittest.TestCase):
                 payload = json.loads(pending.read_text(encoding="utf-8"))
                 self.assertEqual(payload["status"], "deferred_waiting_official_cover")
                 self.assertIn("--editions x", payload["next_command"])
+                self.assertIn("cover-4x3.png", payload["required_covers"])
+
+    def test_sync_and_verify_cover_set_enforces_four_ratios_and_youtube_jpeg(self):
+        """Item 624: 仅放 cover-16x9.png 时自动整套同步四比例与真 JPEG YouTube 缩略图；缺任一比例硬拦截。"""
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            day = "2026-12-26"
+            assets = root / "assets"
+            src = assets / day / "covers"
+            frozen = root / "frozen"
+            dest = root / "delivery"
+            src.mkdir(parents=True)
+            frozen.mkdir(parents=True)
+
+            # 只造 16x9 缺少 4x3/3x4/9x16 -> 必须硬拦截
+            Image.new("RGB", (1920, 1080), (255, 220, 0)).save(src / "cover-16x9.png", format="PNG")
+            with patch.object(run, "ASSETS_ROOT", assets):
+                with self.assertRaisesRegex(ValueError, "cover-4x3.png, cover-3x4.png, cover-9x16.png"):
+                    run.sync_and_verify_cover_set(day, frozen, dest)
+
+            # 补齐其余三比例，同时模拟历史问题：封面-YouTube.jpg 实为 PNG 伪装
+            Image.new("RGB", (1440, 1080), (20, 20, 20)).save(src / "cover-4x3.png", format="PNG")
+            Image.new("RGB", (1080, 1440), (20, 20, 20)).save(src / "cover-3x4.png", format="PNG")
+            Image.new("RGB", (1080, 1920), (20, 20, 20)).save(src / "cover-9x16.png", format="PNG")
+            Image.new("RGB", (1920, 1080), (255, 220, 0)).save(src / "封面-YouTube.jpg", format="PNG")
+            (src / "covers-manifest.txt").write_text("# manifest\n", encoding="utf-8")
+
+            # 即使 delivery 里先手放了同一张 cover-16x9.png，也会自动补齐其余三张+清单+真 JPEG
+            with patch.object(run, "ASSETS_ROOT", assets):
+                verified = run.sync_and_verify_cover_set(day, frozen, dest)
+            for name in ("cover-16x9.png", "cover-4x3.png", "cover-3x4.png", "cover-9x16.png", "covers-manifest.txt"):
+                self.assertTrue((dest / name).is_file(), f"missing {name}")
+            yt = dest / "YouTube-繁中" / "封面-YouTube.jpg"
+            self.assertTrue(yt.is_file())
+            self.assertLessEqual(yt.stat().st_size, run.YOUTUBE_COVER_MAX_BYTES)
+            with Image.open(yt) as im:
+                self.assertEqual(im.format, "JPEG")
+                self.assertEqual(im.size, (1920, 1080))
+            self.assertEqual(verified["cover-4x3.png"], "1440x1080")
+            self.assertEqual(verified["cover-3x4.png"], "1080x1440")
+
+            # 比例错配必须硬拦截
+            bad = root / "bad-covers"
+            bad.mkdir()
+            Image.new("RGB", (1920, 1080), (1, 1, 1)).save(bad / "cover-16x9.png")
+            Image.new("RGB", (1920, 1080), (1, 1, 1)).save(bad / "cover-4x3.png")  # 错把16:9当4:3
+            Image.new("RGB", (1080, 1440), (1, 1, 1)).save(bad / "cover-3x4.png")
+            Image.new("RGB", (1080, 1920), (1, 1, 1)).save(bad / "cover-9x16.png")
+            with self.assertRaisesRegex(ValueError, "长宽比不符合 4:3"):
+                run.sync_and_verify_cover_set(day, frozen, root / "delivery-bad", covers_dir=bad)
