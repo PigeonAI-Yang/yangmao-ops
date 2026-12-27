@@ -1,0 +1,446 @@
+#!/usr/bin/env pwsh
+[CmdletBinding()]
+param(
+  [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
+  [string]$RuntimeRoot = 'J:\PigeonYang\yangmao-ops-runtime',
+  [string]$HostWorkbenchDir = 'J:\PigeonYang\yangmao-ops\state\runtime\workbench',
+  [string]$HealthUrl = 'http://127.0.0.1:8774/api/workbench-host',
+  [string]$GitExe = 'git',
+  [string]$GhExe = 'gh',
+  [string]$GitHubRepo = '',
+  [switch]$DryRun,
+  [switch]$Force,
+  [switch]$InstallTask,
+  [switch]$UninstallTask,
+  [int]$HealthTimeoutSec = 45,
+  [int]$KeepSnapshots = 3
+)
+
+$ErrorActionPreference = 'Stop'
+$script:AutoUpdateTaskName = 'YangmaoOpsAutoUpdate'
+$script:WorkbenchTaskName = 'Yangmao-Workbench-Host'
+$script:LogPath = Join-Path $RuntimeRoot 'auto-update.log'
+$script:LockPath = Join-Path $RuntimeRoot 'auto-update.lock'
+$script:HealthUri = [uri]$HealthUrl
+
+function Assert-SafeConfiguration {
+  $trimChars = [char[]]@('\', '/')
+  $repoFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd($trimChars)
+  $runtimeFull = [IO.Path]::GetFullPath($RuntimeRoot).TrimEnd($trimChars)
+  if ($runtimeFull -ieq $repoFull -or $runtimeFull.StartsWith($repoFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "RuntimeRoot must be outside RepoRoot."
+  }
+  if ($repoFull.StartsWith($runtimeFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "RepoRoot must be outside RuntimeRoot."
+  }
+  if ($script:HealthUri.Host -notin @('127.0.0.1', 'localhost', '::1')) {
+    throw "HealthUrl must be a loopback URL."
+  }
+  if ($KeepSnapshots -lt 1) { throw 'KeepSnapshots must be at least 1.' }
+}
+
+function Write-AutoLog([string]$Level, [string]$Message) {
+  New-Item -ItemType Directory -Force -Path (Split-Path $script:LogPath -Parent) | Out-Null
+  $line = '{0} {1} {2}' -f [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'), $Level, $Message
+  Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8
+  Write-Host $line
+}
+
+function Invoke-Git {
+  param([string[]]$GitArgs, [switch]$AllowFail)
+  $raw = @(& $GitExe -C $RepoRoot @GitArgs 2>&1)
+  $code = $LASTEXITCODE
+  $out = @($raw | ForEach-Object { [string]$_ })
+  if (-not $AllowFail -and $code -ne 0) {
+    throw "git $($GitArgs -join ' ') failed with exit ${code}: $(($out | Select-Object -First 3) -join ' | ')"
+  }
+  return [pscustomobject]@{ ExitCode = $code; Output = $out }
+}
+
+function Get-DirtyEntries {
+  $status = (Invoke-Git -GitArgs @('status', '--porcelain=v1', '--untracked-files=normal')).Output
+  return @($status | Where-Object { $_ -and $_ -notmatch '^\?\?\s+' })
+}
+
+function Get-OriginSlug {
+  if (-not [string]::IsNullOrWhiteSpace($GitHubRepo)) { return $GitHubRepo }
+  $remote = ((Invoke-Git -GitArgs @('remote', 'get-url', 'origin')).Output | Select-Object -First 1).Trim()
+  $normalized = $remote.TrimEnd('/') -replace '\.git$', ''
+  if ($normalized -match 'github\.com[:/]([^/]+)/([^/]+)$') {
+    return "$($Matches[1])/$($Matches[2])"
+  }
+  throw "origin is not a GitHub remote: $remote"
+}
+
+function Format-CheckRuns($Runs) {
+  $parts = @()
+  foreach ($run in (@($Runs) | Select-Object -First 3)) {
+    $parts += ('{0}:{1}/{2}' -f $run.name, $run.status, [string]$run.conclusion)
+  }
+  return ($parts -join ',')
+}
+
+function Get-CiGate([string]$Sha) {
+  if ($Force) {
+    return [pscustomobject]@{ State = 'force-override'; Detail = 'Force specified' }
+  }
+  $slug = Get-OriginSlug
+  $endpoint = "repos/$slug/commits/$Sha/check-runs?per_page=100"
+  $raw = @(& $GhExe api $endpoint 2>&1)
+  $code = $LASTEXITCODE
+  if ($code -ne 0) {
+    return [pscustomobject]@{ State = 'unknown'; Detail = "gh api failed with exit $code" }
+  }
+  try {
+    $payload = (($raw | ForEach-Object { [string]$_ }) -join "`n") | ConvertFrom-Json
+  } catch {
+    return [pscustomobject]@{ State = 'unknown'; Detail = 'gh api returned invalid JSON' }
+  }
+  $runs = @()
+  if ($payload.PSObject.Properties['check_runs'] -and $payload.check_runs) {
+    $runs = @($payload.check_runs)
+  }
+  if ($runs.Count -eq 0) {
+    return [pscustomobject]@{ State = 'pending'; Detail = 'no check runs reported' }
+  }
+  $failed = @($runs | Where-Object { @('failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure') -contains $_.conclusion })
+  if ($failed.Count -gt 0) {
+    return [pscustomobject]@{ State = 'failed'; Detail = (Format-CheckRuns $failed) }
+  }
+  $pending = @($runs | Where-Object { $_.status -ne 'completed' -or [string]::IsNullOrEmpty([string]$_.conclusion) -or $_.conclusion -eq 'stale' })
+  if ($pending.Count -gt 0) {
+    return [pscustomobject]@{ State = 'pending'; Detail = (Format-CheckRuns $pending) }
+  }
+  return [pscustomobject]@{ State = 'green'; Detail = "$($runs.Count) check run(s) green" }
+}
+
+function Test-WorkbenchHealth {
+  try {
+    $result = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 3
+    return ($result.state -eq 'serving')
+  } catch {
+    return $false
+  }
+}
+
+function Wait-WorkbenchHealth([int]$TimeoutSec) {
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    if (Test-WorkbenchHealth) { return $true }
+    Start-Sleep -Seconds 1
+  }
+  return (Test-WorkbenchHealth)
+}
+
+function Get-OwnedWorkbenchListener {
+  if (-not (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) { return $null }
+  $port = $script:HealthUri.Port
+  if ($port -le 0) { return $null }
+  $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+  if ($listeners.Count -eq 0) { return $null }
+  $liveExe = [IO.Path]::GetFullPath((Join-Path $HostWorkbenchDir 'yangmao-ops.exe'))
+  foreach ($listener in $listeners) {
+    $proc = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+    if (-not $proc) { continue }
+    $procPath = ''
+    try { if ($proc.Path) { $procPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $procPath = '' }
+    if ($procPath -and $procPath -ieq $liveExe) {
+      return [pscustomobject]@{ ProcessId = $proc.Id; Process = $proc }
+    }
+  }
+  return $null
+}
+
+function Clear-OwnedPauseFile {
+  $pause = Join-Path (Join-Path $HostWorkbenchDir 'host') 'paused'
+  if (-not (Test-Path -LiteralPath $pause -PathType Leaf)) { return }
+  $content = ''
+  try { $content = (Get-Content -LiteralPath $pause -Raw -Encoding ASCII).Trim() } catch { $content = '' }
+  if ($content -match '^(deploy-runtime|auto-update)-') {
+    Remove-Item -LiteralPath $pause -Force
+  }
+}
+
+function Start-WorkbenchSupervisor {
+  $config = Join-Path $HostWorkbenchDir 'host.config.json'
+  $hostScript = Join-Path $RepoRoot 'scripts\workbench-host.ps1'
+  if (-not (Test-Path -LiteralPath $config -PathType Leaf) -or -not (Test-Path -LiteralPath $hostScript -PathType Leaf)) {
+    Write-AutoLog 'WARN' 'workbench host config or supervisor script missing; cannot auto-start host'
+    return
+  }
+  $desktopShell = Join-Path (Join-Path $HostWorkbenchDir 'desktop') 'yangmao-ops-shell.exe'
+  if (Test-Path -LiteralPath $desktopShell -PathType Leaf) {
+    $shellArgs = '--next --tray --host-config "' + $config + '"'
+    Start-Process -FilePath $desktopShell -ArgumentList $shellArgs -WorkingDirectory $HostWorkbenchDir -WindowStyle Hidden | Out-Null
+    return
+  }
+  if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+    $task = Get-ScheduledTask -TaskName $script:WorkbenchTaskName -ErrorAction SilentlyContinue
+    if ($task) {
+      Start-ScheduledTask -TaskName $script:WorkbenchTaskName
+      return
+    }
+  }
+  $pwsh = ''
+  try { $pwsh = (Get-Process -Id $PID).Path } catch { $pwsh = '' }
+  if (-not $pwsh -or $pwsh -notmatch '(?i)pwsh\.exe$') {
+    $cmd = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($cmd) { $pwsh = $cmd.Source }
+  }
+  if (-not $pwsh) { throw 'pwsh.exe not found; cannot start workbench supervisor' }
+  $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -File "' + $hostScript + '" -Action Run -Config "' + $config + '"'
+  Start-Process -FilePath $pwsh -ArgumentList $argLine -WorkingDirectory $RepoRoot -WindowStyle Hidden | Out-Null
+}
+
+function Ensure-WorkbenchServing {
+  if (Wait-WorkbenchHealth -TimeoutSec 5) { return }
+  Clear-OwnedPauseFile
+  $owned = Get-OwnedWorkbenchListener
+  if ($owned) {
+    Stop-Process -Id $owned.ProcessId -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+  }
+  Start-WorkbenchSupervisor
+  if (-not (Wait-WorkbenchHealth -TimeoutSec $HealthTimeoutSec)) {
+    throw "workbench health check did not return serving at $HealthUrl"
+  }
+}
+
+function Get-RuntimeSnapshotExclusions {
+  return @('snapshots', 'rollbacks', 'auto-update.log', 'auto-update.lock')
+}
+
+function New-RuntimeSnapshot {
+  $snapshotRoot = Join-Path $RuntimeRoot 'snapshots'
+  New-Item -ItemType Directory -Force -Path $snapshotRoot | Out-Null
+  $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
+  $dest = Join-Path $snapshotRoot $stamp
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  $excluded = Get-RuntimeSnapshotExclusions
+  Get-ChildItem -LiteralPath $RuntimeRoot -Force |
+    Where-Object { $excluded -notcontains $_.Name } |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force }
+  return $dest
+}
+
+function Prune-RuntimeSnapshots {
+  $snapshotRoot = Join-Path $RuntimeRoot 'snapshots'
+  if (-not (Test-Path -LiteralPath $snapshotRoot -PathType Container)) { return }
+  Get-ChildItem -LiteralPath $snapshotRoot -Directory |
+    Sort-Object Name -Descending |
+    Select-Object -Skip $KeepSnapshots |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Restore-RuntimeSnapshot([string]$SnapshotPath) {
+  if (-not (Test-Path -LiteralPath $SnapshotPath -PathType Container)) {
+    throw "rollback snapshot missing: $SnapshotPath"
+  }
+  $excluded = Get-RuntimeSnapshotExclusions
+  Get-ChildItem -LiteralPath $RuntimeRoot -Force |
+    Where-Object { $excluded -notcontains $_.Name } |
+    Remove-Item -Recurse -Force
+  Get-ChildItem -LiteralPath $SnapshotPath -Force |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $RuntimeRoot -Recurse -Force }
+}
+
+function Copy-DirectoryExact([string]$Source, [string]$Destination) {
+  if (-not (Test-Path -LiteralPath $Source -PathType Container)) { throw "missing directory: $Source" }
+  $parent = Split-Path $Destination -Parent
+  New-Item -ItemType Directory -Force -Path $parent | Out-Null
+  if (Test-Path -LiteralPath $Destination) {
+    Remove-Item -LiteralPath $Destination -Recurse -Force
+  }
+  Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+}
+
+function Restore-LiveHostFromRuntime {
+  $rtExe = Join-Path (Join-Path $RuntimeRoot 'workbench') 'yangmao-ops.exe'
+  $liveExe = Join-Path $HostWorkbenchDir 'yangmao-ops.exe'
+  if (-not (Test-Path -LiteralPath $rtExe -PathType Leaf)) { throw "runtime exe missing after rollback restore: $rtExe" }
+  New-Item -ItemType Directory -Force -Path $HostWorkbenchDir | Out-Null
+  $hostDir = Join-Path $HostWorkbenchDir 'host'
+  New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
+  $pause = Join-Path $hostDir 'paused'
+  $ownerStamp = 'auto-update-rollback-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+  $owned = Get-OwnedWorkbenchListener
+  if ($owned) {
+    [IO.File]::WriteAllText($pause, $ownerStamp, [Text.UTF8Encoding]::new($false))
+    for ($i = 0; $i -lt 20 -and (Get-OwnedWorkbenchListener); $i++) {
+      Start-Sleep -Milliseconds 500
+    }
+    $owned = Get-OwnedWorkbenchListener
+    if ($owned) {
+      Stop-Process -Id $owned.ProcessId -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 800
+    }
+  }
+  Copy-Item -LiteralPath $rtExe -Destination $liveExe -Force
+  $rtAssets = Join-Path (Join-Path $RuntimeRoot 'workbench') 'assets'
+  if (Test-Path -LiteralPath $rtAssets -PathType Container) {
+    Copy-DirectoryExact -Source $rtAssets -Destination (Join-Path $HostWorkbenchDir 'assets')
+  }
+  $rtWatchdog = Join-Path $RuntimeRoot 'watchdog'
+  if (Test-Path -LiteralPath $rtWatchdog -PathType Container) {
+    $hostWd = Join-Path $HostWorkbenchDir 'watchdog'
+    New-Item -ItemType Directory -Force -Path $hostWd | Out-Null
+    Copy-Item -Path (Join-Path $rtWatchdog '*') -Destination $hostWd -Recurse -Force
+  }
+  if ((Test-Path -LiteralPath $pause -PathType Leaf) -and ((Get-Content -LiteralPath $pause -Raw -Encoding ASCII).Trim() -eq $ownerStamp)) {
+    Remove-Item -LiteralPath $pause -Force
+  }
+}
+
+function Install-AutoUpdateTask {
+  if (-not [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.InteropServices.OSPlatform]::Windows)) {
+    throw 'InstallTask is supported only on Windows.'
+  }
+  $scriptPath = (Resolve-Path -LiteralPath $PSCommandPath).Path
+  foreach ($pair in @(@('script', $scriptPath), @('repo', $RepoRoot), @('runtime', $RuntimeRoot), @('host', $HostWorkbenchDir))) {
+    if ($pair[1] -match '[\"\r\n]') { throw "Task path contains unsupported quoting characters: $($pair[0])" }
+  }
+  $shell = (Get-Process -Id $PID).Path
+  if (-not $shell -or $shell -notmatch '(?i)pwsh\.exe$') {
+    $cmd = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($cmd) { $shell = $cmd.Source }
+  }
+  if (-not $shell) { throw 'pwsh.exe not found; install must run under PowerShell 7.' }
+  $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -File "' + $scriptPath + '"' +
+    ' -RepoRoot "' + $RepoRoot + '" -RuntimeRoot "' + $RuntimeRoot + '" -HostWorkbenchDir "' + $HostWorkbenchDir + '"'
+  $action = New-ScheduledTaskAction -Execute $shell -Argument $argLine -WorkingDirectory $RepoRoot
+  $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+  $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+  $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -Hidden -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+  Register-ScheduledTask -TaskName $script:AutoUpdateTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Write-Host "PASS scheduled task installed: $script:AutoUpdateTaskName (every 5 minutes, user=$currentUser)" -ForegroundColor Green
+}
+
+function Uninstall-AutoUpdateTask {
+  $task = Get-ScheduledTask -TaskName $script:AutoUpdateTaskName -ErrorAction SilentlyContinue
+  if ($task) {
+    Unregister-ScheduledTask -TaskName $script:AutoUpdateTaskName -Confirm:$false
+    Write-Host "PASS scheduled task removed: $script:AutoUpdateTaskName" -ForegroundColor Green
+  } else {
+    Write-Host "scheduled task not present: $script:AutoUpdateTaskName"
+  }
+}
+
+function Invoke-AutoUpdate {
+  Write-AutoLog 'INFO' "start sha-check dryRun=$($DryRun.IsPresent) force=$($Force.IsPresent)"
+  Invoke-Git -GitArgs @('fetch', 'origin', '--prune') | Out-Null
+  $targetSha = ((Invoke-Git -GitArgs @('rev-parse', 'origin/main')).Output | Select-Object -First 1).Trim()
+  if ($targetSha -notmatch '^[0-9a-f]{40}$') { throw "invalid origin/main SHA: $targetSha" }
+
+  $dirty = @(Get-DirtyEntries)
+  if ($dirty.Count -gt 0) {
+    Write-AutoLog 'ABORT' "dirty-tree entries=$($dirty.Count) first=$(($dirty | Select-Object -First 1))"
+    return 2
+  }
+
+  $shaFile = Join-Path $RuntimeRoot 'deployed-sha.txt'
+  $deployedSha = ''
+  if (Test-Path -LiteralPath $shaFile -PathType Leaf) {
+    $deployedSha = (Get-Content -LiteralPath $shaFile -Raw -Encoding UTF8).Trim()
+  }
+  if ($deployedSha -ieq $targetSha) {
+    Write-AutoLog 'SKIP' "no-op deployed-sha already matches origin/main $($targetSha.Substring(0, 12))"
+    return 0
+  }
+
+  $ci = Get-CiGate -Sha $targetSha
+  if ($ci.State -notin @('green', 'force-override')) {
+    Write-AutoLog 'SKIP' "ci-$($ci.State) sha=$($targetSha.Substring(0, 12)) detail=$($ci.Detail)"
+    return 0
+  }
+  if ($DryRun) {
+    Write-AutoLog 'DRYRUN' "would-deploy sha=$targetSha ci=$($ci.State) detail=$($ci.Detail)"
+    return 0
+  }
+
+  $merge = Invoke-Git -GitArgs @('merge', '--ff-only', 'origin/main') -AllowFail
+  if ($merge.ExitCode -ne 0) {
+    Write-AutoLog 'ABORT' "merge-failed sha=$($targetSha.Substring(0, 12)) detail=$(($merge.Output | Select-Object -First 2) -join ' | ')"
+    return 1
+  }
+
+  $snapshot = $null
+  try {
+    $snapshot = New-RuntimeSnapshot
+    Prune-RuntimeSnapshots
+  } catch {
+    Write-AutoLog 'ABORT' "snapshot-failed error=$($_.Exception.Message)"
+    return 1
+  }
+
+  try {
+    Write-AutoLog 'INFO' "deploying sha=$targetSha snapshot=$(Split-Path $snapshot -Leaf)"
+    $deployScript = Join-Path $RepoRoot 'scripts\deploy-runtime.ps1'
+    if (-not (Test-Path -LiteralPath $deployScript -PathType Leaf)) { throw "deploy script missing: $deployScript" }
+    $pwsh = ''
+    try { $pwsh = (Get-Process -Id $PID).Path } catch { $pwsh = '' }
+    if (-not $pwsh) {
+      $cmd = Get-Command pwsh -ErrorAction SilentlyContinue
+      if ($cmd) { $pwsh = $cmd.Source }
+    }
+    if (-not $pwsh) { throw 'pwsh.exe not found; cannot run deploy script' }
+    $deployArgs = @(
+      '-NoProfile', '-NonInteractive', '-File', $deployScript,
+      '-RuntimeRoot', $RuntimeRoot,
+      '-HostWorkbenchDir', $HostWorkbenchDir,
+      '-SyncLiveHost'
+    )
+    $deployOutput = @(& $pwsh @deployArgs 2>&1 | ForEach-Object { [string]$_ })
+    $deployExit = $LASTEXITCODE
+    if ($deployExit -ne 0) {
+      $tail = ($deployOutput | Select-Object -Last 4) -join ' | '
+      throw "deploy-runtime.ps1 exited with code $deployExit tail=$tail"
+    }
+    Ensure-WorkbenchServing
+  } catch {
+    $deployError = $_.Exception.Message
+    Write-AutoLog 'ERROR' "deploy-failed sha=$($targetSha.Substring(0, 12)) error=$deployError"
+    try {
+      Restore-RuntimeSnapshot -SnapshotPath $snapshot
+      Restore-LiveHostFromRuntime
+      Ensure-WorkbenchServing
+      Write-AutoLog 'ROLLBACK' "rollback-complete restored-snapshot=$(Split-Path $snapshot -Leaf)"
+    } catch {
+      Write-AutoLog 'ERROR' "rollback-failed error=$($_.Exception.Message)"
+    }
+    return 1
+  }
+
+  [IO.File]::WriteAllText($shaFile, $targetSha + "`n", [Text.UTF8Encoding]::new($false))
+  Write-AutoLog 'OK' "deployed sha=$targetSha health=serving"
+  return 0
+}
+
+Assert-SafeConfiguration
+if ($InstallTask -and $UninstallTask) { throw 'InstallTask and UninstallTask cannot be combined.' }
+if ($InstallTask) { Install-AutoUpdateTask; exit 0 }
+if ($UninstallTask) { Uninstall-AutoUpdateTask; exit 0 }
+
+New-Item -ItemType Directory -Force -Path $RuntimeRoot | Out-Null
+$exitCode = 1
+$lockStream = $null
+$lockHeld = $false
+try {
+  try {
+    $lockStream = [IO.File]::Open($script:LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  } catch [IO.IOException] {
+    $lockHeld = $true
+  }
+  if ($lockHeld) {
+    Write-AutoLog 'SKIP' 'lock-held another auto-update run is active'
+    $exitCode = 0
+  } else {
+    $exitCode = Invoke-AutoUpdate
+  }
+} catch {
+  Write-AutoLog 'ERROR' "unhandled error=$($_.Exception.Message)"
+  $exitCode = 1
+} finally {
+  if ($lockStream) { $lockStream.Dispose() }
+}
+exit $exitCode
