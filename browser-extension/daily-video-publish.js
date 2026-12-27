@@ -6,8 +6,37 @@
   if (typeof chrome !== "undefined" && chrome.debugger?.onDetach) {
     chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
   }
+  if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => attached.delete(tabId));
+  }
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let activeJobCancelError = null;
+  const cancellationWaiters = new Set();
+  const sleep = (ms) => new Promise((resolve, reject) => {
+    if (activeJobCancelError) {
+      reject(activeJobCancelError);
+      return;
+    }
+    let settled = false;
+    let timer;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cancellationWaiters.delete(cancel);
+      fn(value);
+    };
+    const cancel = () => finish(reject, activeJobCancelError);
+    timer = setTimeout(() => finish(resolve), ms);
+    cancellationWaiters.add(cancel);
+    if (settled) cancellationWaiters.delete(cancel);
+  });
+
+  function signalJobCancellation(err) {
+    activeJobCancelError = err;
+    for (const cancel of [...cancellationWaiters]) cancel();
+    cancellationWaiters.clear();
+  }
 
   function parseSchedule(raw) {
     if (!raw || typeof raw !== "string") return null;
@@ -89,13 +118,48 @@
     return r.result?.value;
   }
 
+  const errorText = (err) => String(err?.message || err || "");
+  const isTabGoneError = (err) => /no tab with (?:the )?(?:given )?id|tab was closed|target closed|detached while handling command|cannot access.*tab/i.test(errorText(err));
+  const isJobCanceledError = (err) => err?.code === "job_canceled" || err?.status === 409 || /dvp_http_409|租约无效|任务已取消/.test(errorText(err));
+
+  function tabClosedError(cause) {
+    const err = new Error("受管 Chrome 标签页/窗口已关闭，任务中止");
+    err.code = "tab_closed";
+    err.cause = cause;
+    return err;
+  }
+
+  function jobCanceledError(cause) {
+    const err = new Error("发布任务已在工作台取消或租约失效，扩展立即停止");
+    err.code = "job_canceled";
+    err.cause = cause;
+    return err;
+  }
+
+  function readableFailure(err) {
+    if (err?.code === "tab_closed" || isTabGoneError(err)) return "受管 Chrome 标签页/窗口已关闭，任务中止";
+    return errorText(err);
+  }
+
+  async function assertTabOpen(tabId) {
+    if (typeof chrome === "undefined" || !chrome.tabs?.get) return;
+    try {
+      await chrome.tabs.get(tabId);
+    } catch (err) {
+      throw tabClosedError(err);
+    }
+  }
+
   async function waitFor(tabId, expression, timeoutMs = 20000, intervalMs = 500) {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
+      await assertTabOpen(tabId);
       try {
         const v = await evaluate(tabId, expression);
         if (v) return v;
-      } catch {}
+      } catch (err) {
+        if (isTabGoneError(err)) throw tabClosedError(err);
+      }
       await sleep(intervalMs);
     }
     return null;
@@ -163,12 +227,20 @@
     const start = Date.now();
     let lastPing = 0;
     while (Date.now() - start < maxMs) {
+      await assertTabOpen(tabId);
       try {
         if (await evaluate(tabId, expr)) return true;
-      } catch {}
-      if (Date.now() - lastPing > 15000) {
+      } catch (err) {
+        if (isTabGoneError(err)) throw tabClosedError(err);
+      }
+      if (Date.now() - lastPing > 5000) {
         lastPing = Date.now();
-        await progress("uploading", `视频上传中（已耗时 ${Math.round((Date.now() - start) / 1000)}s）`);
+        try {
+          await progress("uploading", `视频上传中（已耗时 ${Math.round((Date.now() - start) / 1000)}s）`);
+        } catch (err) {
+          if (isJobCanceledError(err)) throw jobCanceledError(err);
+          throw err;
+        }
       }
       await sleep(2500);
     }
@@ -834,8 +906,42 @@
     x: { url: "https://x.com/compose/post", run: runX },
   };
 
-  function create({ engine, pairingToken, reloading }) {
+  async function createWindowTab(url) {
+    if (!chrome.windows?.create) throw new Error("当前扩展环境不支持创建受管 Chrome 窗口");
+    const win = await chrome.windows.create({ url, focused: false });
+    const tab = win?.tabs?.find((t) => Number.isSafeInteger(t.id)) || win?.tabs?.[0];
+    if (tab && Number.isSafeInteger(tab.id)) return tab;
+    throw new Error("受管 Chrome 新窗口已创建，但未返回可用标签页");
+  }
+
+  async function createPublishTab(url) {
+    let normalWindows = [];
+    if (chrome.windows?.getAll) {
+      normalWindows = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+    }
+    if (normalWindows.length === 0) return createWindowTab(url);
+    try {
+      return await chrome.tabs.create({ url, active: false });
+    } catch (err) {
+      if (!/no current window/i.test(errorText(err))) throw err;
+      return createWindowTab(url);
+    }
+  }
+
+  function create({ engine, pairingToken, reloading, cancelProbeMs = 5000 }) {
     let busy = false;
+    let activeJobId = null;
+    let lastError = null;
+    let lastErrorAt = null;
+    let normalWindowCount = null;
+
+    async function refreshWindowCount() {
+      if (typeof chrome === "undefined" || !chrome.windows?.getAll) return normalWindowCount;
+      try {
+        normalWindowCount = (await chrome.windows.getAll({ windowTypes: ["normal"] })).length;
+      } catch {}
+      return normalWindowCount;
+    }
 
     async function call(token, data) {
       const res = await fetch(ENDPOINT, {
@@ -844,32 +950,91 @@
         headers: { "Content-Type": "application/json", "X-YM-Extension-Pairing": token },
         body: JSON.stringify(data),
       });
-      if (!res.ok) throw new Error(`dvp_http_${res.status}`);
+      if (!res.ok) {
+        const err = new Error(`dvp_http_${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
       return res.json();
+    }
+
+    function noteError(err) {
+      lastError = readableFailure(err).slice(0, 240);
+      lastErrorAt = new Date().toISOString();
+    }
+
+    async function finishFailed(token, job, err, tabId) {
+      const message = readableFailure(err);
+      await call(token, {
+        action: "finish",
+        id: job.id,
+        lease: job.lease,
+        state: "failed",
+        error: message,
+        message,
+        result: { tab_id: tabId, platform: job.platform, outer_error: true },
+      });
+    }
+
+    function watchJobCancellation(token, job) {
+      let stopped = false;
+      const promise = (async () => {
+        while (!stopped) {
+          await new Promise((r) => setTimeout(r, cancelProbeMs));
+          if (stopped || activeJobCancelError) return;
+          try {
+            await call(token, { action: "probe", id: job.id, lease: job.lease });
+          } catch (err) {
+            if (isJobCanceledError(err)) {
+              signalJobCancellation(jobCanceledError(err));
+              return;
+            }
+          }
+        }
+      })();
+      return {
+        promise,
+        stop() {
+          stopped = true;
+        },
+      };
     }
 
     async function poll() {
       if (engine() !== "chrome" || busy || reloading()) return;
       busy = true;
+      activeJobCancelError = null;
       let tabId = null;
+      let token = null;
+      let job = null;
+      let cancellationWatcher = null;
+      let drainQueue = false;
       try {
-        const token = await pairingToken();
+        await refreshWindowCount();
+        token = await pairingToken();
         if (!token || reloading()) return;
         const claimed = await call(token, { action: "claim" });
-        const job = claimed?.job;
+        job = claimed?.job || null;
         if (!job || !Number.isSafeInteger(job.id)) return;
+        activeJobId = job.id;
+        drainQueue = true;
 
         const adapter = adapters[job.platform];
         const progress = (step, message) =>
-          call(token, { action: "progress", id: job.id, lease: job.lease, step, message }).catch(() => {});
+          call(token, { action: "progress", id: job.id, lease: job.lease, step, message }).catch((err) => {
+            if (isJobCanceledError(err)) throw jobCanceledError(err);
+          });
 
         if (!adapter) {
           await call(token, { action: "finish", id: job.id, lease: job.lease, state: "failed", error: `未知平台：${job.platform}` });
           return;
         }
 
-        const tab = await chrome.tabs.create({ url: adapter.url, active: false });
+        cancellationWatcher = watchJobCancellation(token, job);
+        const tab = await createPublishTab(adapter.url);
         tabId = tab.id;
+        if (activeJobCancelError) throw activeJobCancelError;
+        await refreshWindowCount();
         const ledger = globalThis.YangmaoTabLedger;
         if (ledger && ledger.open) {
           await ledger.open(tabId, {
@@ -885,6 +1050,7 @@
         await sleep(2500);
 
         let outcome;
+        let canceled = false;
         try {
           outcome = await adapter.run({
             tabId,
@@ -894,15 +1060,26 @@
             progress,
           });
         } catch (err) {
-          outcome = { state: "failed", error: String(err?.message || err), message: `执行异常：${String(err?.message || err)}` };
+          if (isJobCanceledError(err)) {
+            canceled = true;
+            outcome = { state: "canceled", error: readableFailure(err), message: readableFailure(err) };
+          } else {
+            const message = readableFailure(err);
+            outcome = { state: "failed", error: message, message: `执行异常：${message}` };
+          }
         } finally {
+          if (cancellationWatcher) cancellationWatcher.stop();
           await detach(tabId);
           if (ledger && ledger.annotate) {
             await ledger.annotate(tabId, {
-              retention: outcome?.state === "published" ? "terminal" : "awaiting_manual",
+              retention: outcome?.state === "published" || outcome?.state === "canceled" ? "terminal" : "awaiting_manual",
               status: outcome?.state || "failed",
             }).catch(() => {});
           }
+        }
+        if (canceled) return;
+        if (!outcome) {
+          outcome = { state: "failed", error: "平台适配器未返回执行结果", message: "平台适配器未返回执行结果" };
         }
         // 已全自动发布成功并拿到回执时关闭受管发布标签（随用随关）；awaiting_manual / failed 保留标签页给站主接手。
         if (outcome.state === "published" && outcome.published_url) {
@@ -918,17 +1095,42 @@
           message: outcome.message || "",
           result: { tab_id: tabId, platform: job.platform, auto_submit: Boolean(job.auto_submit) },
         });
-      } catch {
+      } catch (err) {
+        noteError(err);
         if (tabId !== null) await detach(tabId);
+        if (token && job && Number.isSafeInteger(job.id) && job.lease && !isJobCanceledError(err)) {
+          await finishFailed(token, job, err, tabId).catch((finishErr) => noteError(finishErr));
+        }
       } finally {
+        if (cancellationWatcher) cancellationWatcher.stop();
+        activeJobId = null;
         busy = false;
+        if (drainQueue) {
+          setTimeout(() => { void poll().catch(() => {}); }, 500);
+        }
       }
     }
 
-    return { poll, busy: () => busy };
+    return {
+      poll,
+      busy: () => busy,
+      diagnostics: () => ({
+        busy,
+        active_job_id: activeJobId,
+        last_error: lastError,
+        last_error_at: lastErrorAt,
+        normal_window_count: normalWindowCount,
+      }),
+    };
   }
 
-  const api = { create, parseSchedule, normalizePlatformPayload, adapters };
+  const api = {
+    create,
+    parseSchedule,
+    normalizePlatformPayload,
+    adapters,
+    _test: { waitUpload, createPublishTab, isTabGoneError, isJobCanceledError, sleep },
+  };
   globalThis.YangmaoDailyVideoPublish = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

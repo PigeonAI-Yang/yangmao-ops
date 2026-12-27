@@ -128,6 +128,39 @@ type PublishJob = {
   published_url?: string | null;
   error?: string | null;
 };
+type ExtensionHealth = {
+  available?: boolean;
+  online?: boolean;
+  state?: string;
+  build_id?: string;
+  last_seen_at?: string;
+  heartbeat_age_seconds?: number | null;
+  diagnostics?: {
+    daily_video_publish?: {
+      busy?: boolean;
+      active_job_id?: number | null;
+      last_error?: string | null;
+      normal_window_count?: number | null;
+    };
+  } | null;
+};
+type BrowserHealth = {
+  state?: string;
+  message?: string;
+  extension?: ExtensionHealth;
+  watchdog?: { available?: boolean; enabled?: boolean; state?: string; browser_pid?: number | null; detail?: string | null };
+  normal_window_count?: number | null;
+  lane_busy?: boolean | null;
+  can_launch?: boolean;
+};
+type QueueHealth = {
+  queued_count?: number;
+  active_count?: number;
+  oldest_id?: number;
+  oldest_age_seconds?: number | null;
+  state?: string;
+  message?: string;
+};
 type OverviewData = {
   platforms: PlatformSpec[];
   config: PublishConfig;
@@ -135,6 +168,8 @@ type OverviewData = {
   recent_dirs: RecentDir[];
   daily_shortcuts: DailyShortcut[];
   jobs: PublishJob[];
+  browser?: BrowserHealth;
+  queue?: QueueHealth;
 };
 
 const JOB_STATE_LABEL: Record<string, { text: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }> = {
@@ -145,6 +180,31 @@ const JOB_STATE_LABEL: Record<string, { text: string; tone: "neutral" | "info" |
   published: { text: "已发布", tone: "success" },
   failed: { text: "执行失败", tone: "danger" },
   canceled: { text: "已取消", tone: "neutral" },
+};
+
+const BROWSER_STATE_LABEL: Record<string, { text: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }> = {
+  ready: { text: "可领取", tone: "success" },
+  offline: { text: "离线", tone: "danger" },
+  no_windows: { text: "无窗口", tone: "warning" },
+  starting: { text: "正在拉起", tone: "warning" },
+  blocked: { text: "已阻塞", tone: "danger" },
+};
+
+const QUEUE_STATE_LABEL: Record<string, { text: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }> = {
+  empty: { text: "无排队", tone: "neutral" },
+  waiting: { text: "等待领取", tone: "info" },
+  stalled: { text: "领取异常", tone: "danger" },
+};
+
+const WATCHDOG_STATE_LABEL: Record<string, string> = {
+  running: "运行中",
+  starting: "启动中",
+  waiting: "等待守护上报",
+  blocked: "已阻塞",
+  disabled: "未启用",
+  stale: "状态过期",
+  error: "读取失败",
+  unavailable: "不可用",
 };
 
 const splitList = (raw: string) =>
@@ -498,7 +558,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
       });
       const out = await res.json();
       if (!res.ok) throw new Error(out.error || `派发失败 (${res.status})`);
-      setOverview((prev) => (prev ? { ...prev, jobs: out.jobs || prev.jobs } : prev));
+      setOverview((prev) => (prev ? {
+        ...prev,
+        jobs: out.jobs || prev.jobs,
+        browser: out.browser || prev.browser,
+        queue: out.queue || prev.queue,
+      } : prev));
       setNotice(`已向受管 Chrome 派发 ${selectedActiveIds.length} 个平台发布任务，下方每 3 秒自动刷新实时进度。`);
     } catch (e) {
       setErrMsg((e as Error).message);
@@ -538,6 +603,27 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
     }
   }
 
+  async function launchManagedChrome() {
+    setBusy(true);
+    setErrMsg("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/workbench-host/chrome-watchdog", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: true, restart: true }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || `拉起受管 Chrome 失败 (${res.status})`);
+      setNotice(out.state === "running" ? "受管 Chrome 已在运行，扩展会在下一次轮询领取任务。" : "已开启受管 Chrome 守护保活，正在拉起浏览器，请稍候。");
+      await fetchOverview(true);
+    } catch (e) {
+      setErrMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (loadError) {
     return (
       <div className="view" data-view="publisher">
@@ -561,6 +647,13 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
   }
 
   const platformName = (id: string) => overview.platforms.find((p) => p.id === id)?.name || id;
+  const browser = overview.browser;
+  const queue = overview.queue;
+  const browserMeta = BROWSER_STATE_LABEL[browser?.state || ""] || { text: "状态未知", tone: "neutral" as const };
+  const queueMeta = QUEUE_STATE_LABEL[queue?.state || ""] || { text: "队列未知", tone: "neutral" as const };
+  const heartbeatSeconds = browser?.extension?.heartbeat_age_seconds;
+  const laneError = browser?.extension?.diagnostics?.daily_video_publish?.last_error;
+  const browserNeedsAttention = browser?.state === "offline" || browser?.state === "blocked" || queue?.state === "stalled";
 
   return (
     <div className="view" data-view="publisher">
@@ -578,6 +671,55 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
           </div>
         }
       />
+
+      <Panel
+        title="受管 Chrome 与领取链路"
+        meta={<Badge tone={browserMeta.tone} dot>{browserMeta.text}</Badge>}
+        actions={
+          <div className="ds-inline-actions">
+            {browser?.can_launch && browser.state !== "ready" && browser.state !== "no_windows" && (
+              <Button size="sm" variant="primary" disabled={busy} onClick={() => void launchManagedChrome()}>
+                一键拉起受管 Chrome
+              </Button>
+            )}
+            <Button size="sm" disabled={busy} onClick={() => void fetchOverview()}>
+              刷新链路状态
+            </Button>
+          </div>
+        }
+      >
+        <div className="pub-summary-row">
+          <Badge tone={browser?.extension?.online ? "success" : "danger"}>
+            扩展心跳 · {browser?.extension?.available ? (typeof heartbeatSeconds === "number" ? `${heartbeatSeconds}s 前` : "未知") : "从未上报"}
+          </Badge>
+          <Badge tone={browser?.normal_window_count === 0 ? "warning" : "info"}>
+            正常窗口 · {typeof browser?.normal_window_count === "number" ? `${browser.normal_window_count} 个` : "未上报"}
+          </Badge>
+          <Badge tone={browser?.watchdog?.state === "running" ? "success" : browser?.watchdog?.state === "blocked" ? "danger" : "neutral"}>
+            守护保活 · {WATCHDOG_STATE_LABEL[browser?.watchdog?.state || ""] || "不可用"}
+          </Badge>
+          <Badge tone={browser?.lane_busy ? "info" : "neutral"}>
+            发布车道 · {browser?.lane_busy ? "执行中" : browser?.lane_busy === false ? "空闲" : "未上报"}
+          </Badge>
+          <Badge tone={queueMeta.tone} dot={queue?.state === "stalled"}>
+            队列 · {queueMeta.text}{typeof queue?.queued_count === "number" ? `（${queue.queued_count}）` : ""}
+          </Badge>
+        </div>
+        <p className={browserNeedsAttention ? "ds-note ds-note--danger" : "ds-note"} role={browserNeedsAttention ? "alert" : "status"}>
+          {browser?.message || "正在读取受管 Chrome 扩展心跳与守护状态。"}
+        </p>
+        {queue?.state !== "empty" && queue?.message && (
+          <p className={queue?.state === "stalled" ? "ds-note ds-note--danger" : "ds-note"} role={queue?.state === "stalled" ? "alert" : "status"}>
+            {queue.message}
+          </p>
+        )}
+        {laneError && <p className="ds-note ds-note--danger">视频发布车道最近错误：{laneError}</p>}
+        {browser && !browser.can_launch && (
+          <p className="ds-note ds-note--danger">
+            当前工作台实例未接入受管 Chrome 守护，无法代为一键拉起；请手动打开受管 Chrome 或改用受管宿主实例后点击“刷新链路状态”。
+          </p>
+        )}
+      </Panel>
 
       <Panel
         title="1. 素材目录与智能识别"

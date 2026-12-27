@@ -80,7 +80,7 @@ fn watchdog_settings(dir: &Path) -> Result<Value> {
     }
 }
 
-fn watchdog_status(path: Option<&Path>) -> Result<Value> {
+pub(crate) fn watchdog_status(path: Option<&Path>) -> Result<Value> {
     let Some(path) = path else { return Ok(json!({"available":false,"enabled":false,"state":"unavailable"})); };
     let dir = path.join("chrome-watchdog");
     let settings = watchdog_settings(&dir)?;
@@ -129,9 +129,10 @@ pub(crate) async fn set_browser_watchdog(
     let _guard = SETTINGS_LOCK.lock().map_err(|_| anyhow::anyhow!("Chrome watchdog settings lock poisoned"))?;
     let mut settings = watchdog_settings(&dir)?;
     let was_enabled = settings["enabled"].as_bool() == Some(true);
+    let restart_requested = patch.get("restart").and_then(Value::as_bool).unwrap_or(false);
     for (key,value) in patch {
         let valid = match key.as_str() {
-            "enabled" => value.is_boolean(),
+            "enabled" | "restart" => value.is_boolean(),
             "poll_seconds" | "ui_refresh_seconds" => value.as_u64().is_some_and(|v| (1..=60).contains(&v)),
             "restart_delay_seconds" => value.as_u64().is_some_and(|v| v <= 120),
             "retry_limit" => value.as_u64().is_some_and(|v| (1..=20).contains(&v)),
@@ -144,9 +145,10 @@ pub(crate) async fn set_browser_watchdog(
             _ => false,
         };
         if !valid { return Err(crate::invalid(axum::http::StatusCode::BAD_REQUEST,"保活参数无效或超出范围")); }
-        settings[key] = value;
+        if key != "restart" { settings[key] = value; }
     }
-    if !was_enabled && settings["enabled"].as_bool() == Some(true) {
+    let enabled_now = settings["enabled"].as_bool() == Some(true);
+    if enabled_now && (!was_enabled || restart_requested) {
         settings["activation"] = json!(settings["activation"].as_i64().unwrap_or(0).wrapping_add(1));
     }
     fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
