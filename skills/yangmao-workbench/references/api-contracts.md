@@ -290,6 +290,15 @@ POST /api/x-post-metrics
 
 `grant` 只接受已确认自有帖或带提交意图冻结稿的原发布单，目标时刻必须在未来；同一帖同一目标时刻幂等返回原回采单。`next/claim/finish` 是已配对扩展执行口，不是 AI 手工办理入口。
 
+修复版扩展换装后，如果当天自动对账已经因已确认的技术读取缺陷全部落空，可在同一主机执行一次幂等续行：
+
+```json
+POST /api/x-post-metrics
+{"action":"resume_daily_after_worker_failure","repair":"inactive_window_split_body"}
+```
+
+该动作只续行当前北京时间日内仍满足以下条件的原单：原发布单仍 `unknown`、无访问停点/核销、无同 intent 在途或更新回采单，且失败回执属于 `profile_post_not_verified`、`script_dispatch_exception`、`original_body_mismatch` 或 `original_media_unconfirmed`。服务端要求最近 90 秒见过 0.3.256 以上读取端；返回 `resumed` 是本次新排数量，重复调用应返回 0。它不确认帖子、不改原发布单，也不清历史 failed 回执。
+
 现行自动链分两段：先把仍 `unknown` 的原发布单做每日只读对账，确认 permalink 后服务端再武装普通指标回采。两段都是平台只读。自动新发回读不再借用工作台/用户当前窗口；扩展创建独立、正常大小、不聚焦的窗口，窗口内唯一标签保持活动状态，由 tab ledger 登记并在 durable receipt 后回收。看到这类窗口不要手动聚焦、改导航或关闭；人工接管会让车道释放/保留证据而不是抢占页面。
 
 判断顺序：
