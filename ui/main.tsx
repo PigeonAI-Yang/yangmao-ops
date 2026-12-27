@@ -145,7 +145,7 @@ function time(value?:string) {
 const compact = (text:string) => text.replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").replace(/`/g,"");
 const urlOkay = (s:string) => /^https?:\/\//.test(s);
 const layoutKey = (v:Layout=emptyLayout) => JSON.stringify([v.cover,v.min_images,v.images.map(img=>[img.media,img.after,img.alt]),
-  (v as {post_relation?:PostRelation|null}).post_relation||null]);
+  (v as {post_relation?:PostRelation|null}).post_relation||null,v.quote_copy||null]);
 async function load<T>(url:string, init?:RequestInit):Promise<T> {
   const r=await fetch(url,init); const result=await r.json();
   if (!r.ok) throw new Error(result.error || "无法读取本地工作台");
@@ -895,6 +895,11 @@ function StandardDraftEditor({day,id,title:fallbackTitle,channel,onSaved,remembe
         {layout.images.length>0&&<p role="alert">文章回复不能带配图，请先移除正文配图。</p>}
       </>}
     </fieldset></EditorTool>}
+    {channel==="x_article"&&<EditorTool title="Quote 钩帖"><div className="draft-field">
+      <label htmlFor="article-quote-copy">长文发布后的引用钩帖文案（必填入审定版）</label>
+      <textarea id="article-quote-copy" rows={4} value={layout.quote_copy||""} onChange={e=>setLayout({...layout,quote_copy:e.target.value||null})}/>
+      <p className="dim">这段文案会在长文实发后自动作为 quote 钩帖跟发；为空或改写都会改变审定指纹，未填不能排期。</p>
+    </div></EditorTool>}
     <EditorTool title="封面与配图"><LayoutEditor date={day.date} fact={id} title={title} body={body} value={layout} change={setLayout}/></EditorTool>
     {needsReload&&<DraftConflict day={day.date} id={id} channel={channel} baseRevision={baseRevision} serverRevision={draft?.revision||0}
       relation={channel==="x"?{base:buffer.base.layout.post_relation??null,local:savedRelation}:undefined} accept={(latest,resolvedRelation)=>{

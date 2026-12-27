@@ -60,12 +60,12 @@ export async function driveShell(call,packet,pause,submitted,submitError){
   return waitForReceipt(call,pause,submitCause);
 }
 
-export async function runShell(packet){
+export async function runShell(packet,options={}){
   const key=randomBytes(32).toString("hex");
   async function call(action,data){
     const started=Date.now();
     try {
-      const response=await fetch("http://127.0.0.1:8774/api/article-shell",{
+      const response=await fetch(`${apiBase}/api/article-shell`,{
         method:"POST",redirect:"error",signal:AbortSignal.timeout(65000),
         headers:{"Content-Type":"application/json","X-YM-Local-Shell":"1"},
         body:JSON.stringify({key,action,packet:data})});
@@ -83,7 +83,8 @@ export async function runShell(packet){
       throw error;
     }
   }
-  const dir="J:/PigeonYang/yangmao-ops/state/article-shell";
+  const apiBase=(options.apiBase||"http://127.0.0.1:8774").replace(/\/+$/,"");
+  const dir=options.dir||"J:/PigeonYang/yangmao-ops/state/article-shell";
   mkdirSync(dir,{recursive:true});
   const proof=dir+"/submit-"+key;
   writeFileSync(proof,"submit",{flag:"wx"});

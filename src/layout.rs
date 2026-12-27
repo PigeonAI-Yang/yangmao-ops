@@ -40,6 +40,10 @@ pub(crate) struct Layout {
     // 否则「该配图却声明 0」可以绕过重审直接放行。
     #[serde(default,skip_serializing_if="Option::is_none")]
     min_images: Option<u64>,
+    // X 长文交付的 quote 引流钩帖文案。它与正文/图位同属冻结稿版：
+    // 文案变化必须改变审定指纹，缺它时终局薄壳排期不得放行。
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    quote_copy: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -50,8 +54,8 @@ struct Placement {
 }
 
 impl Layout {
-    pub(crate) fn article_markdown(cover: String, images: Vec<(String,usize,String)>) -> Self {
-        Self {cover:Some(cover),images:images.into_iter().map(|(media,after,alt)|Placement{media,after,alt}).collect(),post_relation:None,min_images:None}
+    pub(crate) fn article_markdown(cover: String, images: Vec<(String,usize,String)>, quote_copy: Option<String>) -> Self {
+        Self {cover:Some(cover),images:images.into_iter().map(|(media,after,alt)|Placement{media,after,alt}).collect(),post_relation:None,min_images:None,quote_copy}
     }
     pub(crate) fn media_ids(&self) -> impl Iterator<Item = &str> {
         self.cover
@@ -69,16 +73,17 @@ impl Layout {
     pub(crate) fn from_short_attachments(input:&Value)->ApiResult<Value> {
         let ids:Vec<String>=serde_json::from_value(input.clone()).map_err(|_|invalid(StatusCode::BAD_REQUEST,"附件须按顺序填写本选题的图片 ID"))?;
         let mut ids=ids.into_iter();
-        let layout=Self {cover:ids.next(),images:ids.map(|media|Placement{media,after:0,alt:String::new()}).collect(),post_relation:None,min_images:None};
+        let layout=Self {cover:ids.next(),images:ids.map(|media|Placement{media,after:0,alt:String::new()}).collect(),post_relation:None,min_images:None,quote_copy:None};
         layout.short_ids()?;
         serde_json::to_value(layout).map_err(|e|anyhow::Error::from(e).into())
     }
     pub(crate) fn empty(&self) -> bool {
         self.cover.is_none() && self.images.is_empty()
     }
-    pub(crate) fn has_revision_content(&self)->bool{!self.empty()||self.post_relation.is_some()||self.min_images.is_some()}
+    pub(crate) fn has_revision_content(&self)->bool{!self.empty()||self.post_relation.is_some()||self.min_images.is_some()||self.quote_copy.is_some()}
     pub(crate) fn min_images(&self)->Option<u64>{self.min_images}
     pub(crate) fn post_relation(&self)->Option<&post_relation::Relation>{self.post_relation.as_ref()}
+    pub(crate) fn quote_copy(&self)->Option<&str>{self.quote_copy.as_deref().map(str::trim).filter(|s|!s.is_empty())}
     pub(crate) fn read(
         db: &Connection,
         day: &str,
@@ -114,10 +119,20 @@ impl Layout {
                     .map_err(|_| invalid(StatusCode::BAD_REQUEST, "封面、配图或帖文关系格式无效"))?;
                 if v.get("post_relation").is_none(){next.post_relation=old.post_relation;}
                 if channel=="x" && v.get("min_images").is_none(){next.min_images=old.min_images;}
+                if channel=="x_article" && v.get("quote_copy").is_none(){next.quote_copy=old.quote_copy.clone();}
                 next
             },
             None => old,
         };
+        if channel!="x_article"&&layout.quote_copy.is_some(){
+            return Err(invalid(StatusCode::BAD_REQUEST,"quote 钩帖文案只能绑定 X 长文"));
+        }
+        if let Some(copy)=layout.quote_copy.as_deref(){
+            if copy.trim().is_empty()||copy.chars().count()>2500||copy.contains('\r')||
+                copy.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t')){
+                return Err(invalid(StatusCode::BAD_REQUEST,"quote 钩帖文案须为 2500 字符以内的非空纯文本"));
+            }
+        }
         if let Some(relation)=layout.post_relation.as_mut(){relation.normalize()?;}
         if let Some(relation)=layout.post_relation(){relation.validate_draft(body,layout.media_ids().count())?;}
         let count = body
@@ -168,6 +183,7 @@ impl Layout {
         rev: i64,
     ) -> Result<()> {
         anyhow::ensure!(channel=="x"||self.post_relation.is_none(),"引用与文章回复关系只能绑定 X 短帖");
+        anyhow::ensure!(channel=="x_article"||self.quote_copy.is_none(),"quote 钩帖文案只能绑定 X 长文");
         if self.has_revision_content() {
             db.execute(
                 "INSERT INTO draft_layouts VALUES (?1,?2,?3,?4,?5)",
@@ -269,5 +285,44 @@ mod tests {
             serde_json::to_string(&plain).unwrap(),
             serde_json::to_string(&declared).unwrap()
         );
+    }
+
+    #[test]
+    fn quote_copy_changes_revision_content_and_survives_omission() {
+        let plain: Layout = serde_json::from_str(r#"{"cover":null,"images":[]}"#).unwrap();
+        let hooked: Layout = serde_json::from_str(
+            r#"{"cover":null,"images":[],"quote_copy":" hook https://x.com/ymtuanlive/status/1"}"#,
+        ).unwrap();
+        assert!(!plain.has_revision_content());
+        assert!(hooked.has_revision_content());
+        assert_ne!(
+            serde_json::to_string(&plain).unwrap(),
+            serde_json::to_string(&hooked).unwrap()
+        );
+
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE local_media(day TEXT,fact TEXT,id TEXT,mime TEXT,bytes BLOB)").unwrap();
+        let omitted = serde_json::json!({"cover":null,"images":[]});
+        let resolved = Layout::resolve(
+            &c,
+            "2026-12-28",
+            "F-1",
+            "x_article",
+            Some(&omitted),
+            hooked.clone(),
+            "正文",
+        ).unwrap();
+        assert_eq!(resolved.quote_copy(), hooked.quote_copy());
+        let explicit_null = serde_json::json!({"cover":null,"images":[],"quote_copy":null});
+        let cleared = Layout::resolve(
+            &c,
+            "2026-12-28",
+            "F-1",
+            "x_article",
+            Some(&explicit_null),
+            hooked,
+            "正文",
+        ).unwrap();
+        assert_eq!(cleared.quote_copy(), None);
     }
 }

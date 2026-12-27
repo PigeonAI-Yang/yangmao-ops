@@ -195,18 +195,22 @@ pub(super) fn view(
         Some(r) => {
             let phase = if r["public_url"].is_string() {
                 "published"
-            } else if r["intent_at"].is_string() {
-                "awaiting_public_readback"
-            } else if !up_to_date {
-                "superseded"
             } else if let Some(state) = schedule["state"].as_str() {
                 match state {
                     "queued" => "scheduled",
                     "ready_for_browser" => "ready_for_browser",
+                    "shell_dispatching" => "shell_dispatching",
+                    "awaiting_quote_closure" => "awaiting_quote_closure",
+                    "awaiting_reconciliation" => "awaiting_reconciliation",
+                    "published" => "published",
                     "blocked" => "schedule_blocked",
                     "missed" => "missed",
                     _ => "scheduled",
                 }
+            } else if r["intent_at"].is_string() {
+                "awaiting_public_readback"
+            } else if !up_to_date {
+                "superseded"
             } else if r["release_at"].is_string() {
                 "released"
             } else if r["reopened"].is_object() {
@@ -252,7 +256,7 @@ pub(super) fn view(
             .or_else(||draft_creation["operation"].as_str()))?)
     }else{None};
     Ok(
-        json!({"contract":CONTRACT,"carrier":if normal {"browser_adapter_required"} else {"managed_firefox"},
+        json!({"contract":CONTRACT,"carrier":if normal {"article_shell"} else {"managed_firefox"},
         "actor":actor,"account":ACCOUNT,"editor":editor,"current_revision":current.map(|a|a.3),
         "current_fingerprint":approval,"approval_current":up_to_date,"phase":phase,"account_stop":stop,
         "run":receipts,"schedule":schedule,"clock_running":task_clock,"creation":draft_creation,

@@ -61,14 +61,20 @@ function oembed(postUrl) {
 }
 
 // An existing dispatch cannot be retried through the fresh article route.
+// --workbench-scheduled 是唯一例外：它证明该 row 是工作台已签发排期，
+// 薄壳链只消费这张排期，不另起第二套发布账。
 const LEDGER_DB = "J:/PigeonYang/yangmao-ops/state/ops.sqlite3";
+const DB = resolve(opt("--db", LEDGER_DB));
+const WORKBENCH = args.includes("--workbench-scheduled");
+const SHELL_DIR = opt("--shell-dir", "J:/PigeonYang/yangmao-ops/state/article-shell");
+const API_BASE = opt("--api-base", "http://127.0.0.1:8774");
 function ledgerRead(fact, day) {
   try {
     const py = "import sqlite3,json,sys;" +
       "c=sqlite3.connect(r'file:'+sys.argv[1].replace('\\\\','/')+'?mode=ro',uri=True);" +
-      "r=c.execute('select task,post,digest,rev,state,carrier,updated from x_local_dispatch where day=? and fact=? and channel=\\'x_article\\'',(sys.argv[2],sys.argv[3])).fetchone();" +
-      "print(json.dumps({'task':r[0],'post':r[1],'digest':r[2],'rev':r[3],'state':r[4],'carrier':r[5],'updated':r[6]} if r else None))";
-    const out = execFileSync("python", ["-X", "utf8", "-c", py, LEDGER_DB, day, fact], { encoding: "utf8" });
+      "r=c.execute('select task,post,digest,rev,state,carrier,updated,intent from x_local_dispatch where day=? and fact=? and channel=\\'x_article\\'',(sys.argv[2],sys.argv[3])).fetchone();" +
+      "print(json.dumps({'task':r[0],'post':r[1],'digest':r[2],'rev':r[3],'state':r[4],'carrier':r[5],'updated':r[6],'intent':r[7]} if r else None))";
+    const out = execFileSync("python", ["-X", "utf8", "-c", py, DB, day, fact], { encoding: "utf8" });
     return JSON.parse(out.trim());
   } catch (e) {
     return { error: String(e).slice(0, 160) };
@@ -93,17 +99,28 @@ if(MODE!=="production"||args.includes("--tab")||args.includes("--reuse")||
     finish({ ok: false, stage: "preflight", reason: "ledger_read_error", detail: row.error });
     process.exit(6);
   }
-  if(row)fail("preflight","existing_dispatch",{post:row.post,state:row.state});
-  if(args.includes("--force-preflight")||args.includes("--db")&&resolve(opt("--db"))!==resolve(LEDGER_DB))
+  if(row){
+    if(!WORKBENCH)fail("preflight","existing_dispatch",{post:row.post,state:row.state});
+    const pending=row.state==="shell_dispatching"
+      &&row.carrier==="article_workbench"&&!row.post&&!row.intent
+      &&row.task===Number(opt("--task"))&&row.rev===Number(opt("--rev","1"))&&row.digest===opt("--digest");
+    if(!pending)fail("preflight","scheduled_dispatch_not_pending",{post:row.post,state:row.state,carrier:row.carrier});
+  }else if(WORKBENCH)fail("preflight","scheduled_dispatch_missing");
+  if(args.includes("--force-preflight")||(!WORKBENCH&&args.includes("--db")&&resolve(opt("--db"))!==resolve(LEDGER_DB)))
     fail("preflight","daily_ledger_only");
 }
-const identity={day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),digest:opt("--digest")};
+if(WORKBENCH&&args.includes("--no-quote"))fail("input","workbench_delivery_requires_quote_hook");
+const identity={day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),digest:opt("--digest"),...(WORKBENCH?{scheduledDispatch:true}:{})};
 let result;
 try {
   const packet=material(readFileSync(mdPath,"utf8"),loadImage,verifyOnly);
   // Older extensions reject a title-less sentinel before they can create a draft.
   if(readId)Object.assign(packet,{readDraft:"https://x.com/compose/articles/edit/"+readId,sourceNote:packet.note,note:"read-only"});
-  result=await runShell({...packet,...identity});
+  if(WORKBENCH&&!verifyOnly){
+    const copy=resolveQuoteCopy(mdPath,opt("--quote-copy",null));
+    if(!copy.path||!existsSync(copy.path)||!readFileSync(copy.path,"utf8").trim())throw Error("missing_quote_copy");
+  }
+  result=await runShell({...packet,...identity},{dir:SHELL_DIR,apiBase:API_BASE});
 } catch(e) { fail("transport",e.message,{automatic_retry:false}); }
 step("managed",result);
 if(!result.ok)fail(result.stage||"managed",result.error||"no_result",{draftUrl:result.draftUrl});
@@ -158,7 +175,7 @@ const runQuote = async (articleUrl) => {
   if (!copy.path || !existsSync(copy.path)) { log(`串帖：未找到钩帖文案 quote-copy.txt 或 hook-x.txt（目录 ${copy.noteDir}），跳过`); return { ran: false, missing_copy: join(copy.noteDir, "quote-copy.txt") }; }
   const qPath = copy.path;
   log(`串帖：配发钩帖，文案 ${qPath}（来源 ${copy.source}）`);
-  const r = spawnSync(process.execPath, [join(HERE, "quote-post.mjs"), "--url", articleUrl, "--text", qPath, "--day",identity.day,"--fact",identity.fact,"--digest",identity.digest,"--task",String(identity.task)], { encoding: "utf8", timeout: 420000 });
+  const r = spawnSync(process.execPath, [join(HERE, "quote-post.mjs"), "--url", articleUrl, "--text", qPath, "--day",identity.day,"--fact",identity.fact,"--digest",identity.digest,"--task",String(identity.task),"--shell-dir",SHELL_DIR,"--api-base",API_BASE], { encoding: "utf8", timeout: 420000 });
   const out = `${r.stdout || ""}\n${r.stderr || ""}`;
   const m = out.match(/(?:QUOTE POSTED|ALREADY QUOTED) (\S+)/);
   const quoteUrl = m ? m[1] : null;
@@ -177,7 +194,7 @@ if (MODE === "production") {
     const nowIso = new Date().toISOString();
     const payload = {
       account: "@ymtuanlive", channel: "x_article", day: opt("--day", ""),
-      draft_id: draftId, due_at: nowIso, editor: draftUrl,
+      draft_id: draftId, due_at: nowIso, editor: draftUrl, evidence_dir: dirname(mdPath),
       editor_readback: { draft_id: draftId, cover_ok: verify.cover_ok, title_ok: verify.title_ok,
         matched_blocks: `${verify.expected - verify.missing}/${verify.expected}`,
         observed_imgs: verify.observed_imgs, expected_inline: verify.expected_inline,
@@ -193,13 +210,15 @@ if (MODE === "production") {
         cover_evidence: cover ? "live_page_dom_read" : "no_cover", oembed_type: oe.type },
       quote: {status:"separate_receipt"},
     };
-    wf("ledger-payload.json", JSON.stringify(payload, null, 1));
-    wf("ledger-outcome.json", JSON.stringify(outcome, null, 1));
+    const ledgerPayloadPath=join(dirname(mdPath),"ledger-payload.json");
+    const ledgerOutcomePath=join(dirname(mdPath),"ledger-outcome.json");
+    wf(ledgerPayloadPath, JSON.stringify(payload, null, 1));
+    wf(ledgerOutcomePath, JSON.stringify(outcome, null, 1));
     try {
-      execFileSync("python", [join(HERE,"record-ledger.py"), opt("--db", "J:/PigeonYang/yangmao-ops/state/ops.sqlite3"),
+      execFileSync("python", [join(HERE,"record-ledger.py"), DB,
         "--task", opt("--task", "0"), "--day", opt("--day", ""), "--fact", ledgerFact,
         "--rev", opt("--rev", "1"), "--digest", opt("--digest", ""), "--draft-id", draftId,
-        "--post-url", postUrl, "--post-id", postId, "--payload", "ledger-payload.json", "--outcome", "ledger-outcome.json"],
+        "--post-url", postUrl, "--post-id", postId, "--payload", ledgerPayloadPath, "--outcome", ledgerOutcomePath],
         { encoding: "utf8", stdio: "inherit" });
       step("ledger", { fact: ledgerFact, carrier: "x-article-publish-shell" });
     } catch (e) {
@@ -209,6 +228,18 @@ if (MODE === "production") {
     }
   }
   const quoteResult = await runQuote(postUrl);
+  const quoteResultPath=join(dirname(mdPath),"quote-result.json");
+  writeFileSync(quoteResultPath,JSON.stringify(quoteResult,null,1));
+  try {
+    execFileSync("python",[join(HERE,"update-quote-ledger.py"),DB,
+      "--task",opt("--task","0"),"--day",opt("--day",""),"--fact",opt("--fact",""),
+      "--quote",quoteResultPath],{encoding:"utf8",stdio:"inherit"});
+    step("quote_ledger",{quote:quoteResult.quoteUrl||null,ran:quoteResult.ran===true});
+  } catch(e) {
+    log(`QUOTE LEDGER CLOSEOUT FAILED: ${String(e).slice(0,200)} — 长文已在网，钩帖闭环台账未结，需人工核账！`);
+    finish({ok:false,postId,postUrl,verify,quote:quoteResult,ledger:"quote_closeout_failed"});
+    process.exit(4);
+  }
   // B-014：封面在网核验不成立时绝不能按成功收官。台账已落（幂等闸保住，重跑不会双发），
   // 退出码 7 把「文章在网但封面缺失/未证实」这个事实显式交给人工：
   // 处置路径 = X 编辑器「编辑文章」补封面重新发布（URL 不变，12-14 实证），不是重跑本链。
@@ -217,6 +248,13 @@ if (MODE === "production") {
     finish({ ok: false, postId, postUrl, verify, live_cover: liveCover, cover_defect: coverDefect, quote: quoteResult, ledger: ledgerFact ? "written" : "no_fact" });
     console.log(`PUBLISHED COVER-DEFECT ${postUrl}`);
     process.exit(7);
+  }
+  const quoteIncomplete=!quoteResult?.disabled&&!quoteResult?.quoteUrl;
+  if(quoteIncomplete){
+    log(`PUBLISHED WITH QUOTE-HOOK INCIDENT ${postUrl} — 长文在网但钩帖未闭环，台账已按漏发事故待裁，禁止自动重试`);
+    finish({ok:false,postId,postUrl,verify,quote:quoteResult,delivery_incident:"quote_hook_missing"});
+    console.log(`PUBLISHED QUOTE-MISSING ${postUrl}`);
+    process.exit(8);
   }
   finish({ ok: true, postId, postUrl, verify, quote: quoteResult });
   console.log(`PUBLISHED ${postUrl}${quoteResult && quoteResult.quoteUrl ? " QUOTED " + quoteResult.quoteUrl : ""}`);

@@ -3,7 +3,7 @@
 # 严格复刻服务端 article_delivery.rs 的 blocks()/inline() 语义（UTF-16 偏移、行级切分、内联标记）。
 # 自检：与 cmcp 权威 receipts material 逐字节比对通过后，本脚本输出才可信（--selfcheck）。
 # 用法: python materialize-from-db.py <db路径> <day> <fact> <rev> <输出material.json> [--selfcheck <权威json>]
-import sys, json, sqlite3, hashlib
+import sys, json, sqlite3, hashlib, base64
 
 def utf16_len(s):
     return len(s.encode("utf-16-le")) // 2
@@ -182,7 +182,8 @@ def main():
         if len(blob) > 4*1024*1024 or mime not in ("image/webp","image/png","image/jpeg") or hashlib.sha256(blob).hexdigest() != mid:
             raise ValueError("正文图大小或指纹不能核实")
         images.append({"after": after, "id": mid, "mime": mime,
-                       "href": f"/api/days/{day}/media/{fact}/{mid}"})
+                       "href": f"/api/days/{day}/media/{fact}/{mid}",
+                       "data": base64.b64encode(blob).decode()})
     cover = None
     if layout.get("cover"):
         cid = layout["cover"]
@@ -190,10 +191,15 @@ def main():
         if not r: raise ValueError("签收封面缺媒体")
         mime, blob = r
         if hashlib.sha256(blob).hexdigest() != cid: raise ValueError("封面指纹不符")
-        cover = {"id": cid, "mime": mime, "href": f"/api/days/{day}/media/{fact}/{cid}"}
+        cover = {"id": cid, "mime": mime, "href": f"/api/days/{day}/media/{fact}/{cid}",
+                 "data": base64.b64encode(blob).decode()}
+    quote_copy = (layout.get("quote_copy") or "").strip()
+    if not quote_copy and "--allow-missing-quote" not in sys.argv[6:]:
+        raise ValueError("长文交付缺 quote 钩帖文案；先补入审定稿版，不能 materialize")
     material = {
         "title": title, "blocks": blocks, "images": images, "cover": cover,
         "markdown_stream": True, "fact": fact, "rev": rev, "day": day,
+        "quote_copy": quote_copy,
     }
     # blocks 里空 marks 的键规整：与权威形状一致（无 marks 不输出键）
     for b in blocks:

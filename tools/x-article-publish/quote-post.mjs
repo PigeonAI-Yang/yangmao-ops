@@ -53,7 +53,8 @@ function oembed(postUrl) {
 if(args.includes("--tab"))fail("input","managed_tab_only");
 let result;
 try {
-  result=await runShell({day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),digest:opt("--digest"),verifyOnly:false,note:"",quote:{postUrl:POST_URL,text:QUOTE_TEXT}});
+  result=await runShell({day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),digest:opt("--digest"),verifyOnly:false,note:"",quote:{postUrl:POST_URL,text:QUOTE_TEXT}},
+    {dir:opt("--shell-dir",null)||undefined,apiBase:opt("--api-base",null)||undefined});
 } catch(e){ uncertain("transport",e.message); }
 step("managed",result);
 if(!result.ok||!result.quoteUrl)uncertain("managed",result.error||"quote_unknown");

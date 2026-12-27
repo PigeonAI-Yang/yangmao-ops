@@ -1,5 +1,5 @@
 use crate::{
-    article_delivery, browser_work, connection,
+    article_delivery, browser_routing, browser_work, connection,
     firefox_observer::{DraftCommand, Observer},
     invalid, same_host, ApiError, ApiResult, App,
 };
@@ -13,12 +13,24 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::Path, sync::Arc};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command as ProcessCommand, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration as StdDuration, Instant},
+};
 
 const ACCOUNT: &str = "@ymtuanlive";
 const CHANNEL: &str = "x_article";
 const SHORT: &str = "x";
 const ARTICLE_BROWSER: &str = "article_workbench";
+const ARTICLE_SHELLING: &str = "shell_dispatching";
+const SHELL_RUNNER: &str = "x-article-publish-shell";
+const SHELL_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(35 * 60);
+const QUOTE_CLOSEOUT_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(12 * 60);
 
 fn lane(channel: &str) -> &str {
     if channel == SHORT {
@@ -312,7 +324,13 @@ pub(crate) fn dispatch_view(
             Some("account_stop".to_owned())
         } else {
             article_gate(db, &row)?.or_else(|| {
-                (row.state == "ready_for_browser").then(|| "browser_adapter_required".to_owned())
+                (row.state == "ready_for_browser").then(|| {
+                    if article_shell_consumer_ready(db) {
+                        "article_shell_launch_pending".to_owned()
+                    } else {
+                        "article_shell_waiting_for_chrome".to_owned()
+                    }
+                })
             })
         });
     }
@@ -450,6 +468,9 @@ pub(crate) fn grant_article_browser(
         return Err(no("原发布单已有排期，不能换稿或重复放行"));
     }
     window.check_due(day, Utc::now(), true)?;
+    if pack.quote_copy().is_none() {
+        return Err(no("本版缺 quote 钩帖文案；先把钩帖文案并入审定稿版再排期"));
+    }
     let other:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM manual_x_handoffs
         WHERE day=?1 AND fact=?2 AND channel='x_article' AND (planned_at IS NOT NULL OR post_id IS NOT NULL))",
         params![day,pack.fact],|r|r.get(0)).map_err(sql)?;
@@ -946,7 +967,522 @@ fn reconcile(db_path: &Path, e: &Entry, observer: &Observer, mut pack: Value) ->
     )
 }
 
-fn tick_article_browser(db: &mut Connection) -> Result<()> {
+#[derive(Clone)]
+struct ShellJob {
+    task: i64,
+    day: String,
+    fact: String,
+    rev: i64,
+    digest: String,
+    db: PathBuf,
+    tools: PathBuf,
+    outdir: PathBuf,
+    shell_dir: PathBuf,
+    api_base: String,
+}
+
+struct ProcessOutcome {
+    code: Option<i32>,
+    timed_out: bool,
+}
+
+struct ShellStep {
+    stage: &'static str,
+    code: Option<i32>,
+    timed_out: bool,
+    log_tail: String,
+    error: Option<String>,
+}
+
+fn workbench_root(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .filter(|p| p.file_name().and_then(|v| v.to_str()) == Some("state"))
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn auto_article_shell_enabled(app: &App) -> bool {
+    !cfg!(test)
+        && app.daily
+        && app.task_clock
+        && crate::daily_database(&app.db)
+        && browser_routing::normal_mode(app)
+}
+
+fn article_shell_consumer_ready(db: &Connection) -> bool {
+    (|| -> Result<bool> {
+        let snap = browser_routing::browser_snapshot(db, "x-article")?;
+        if snap["engine"] != "chrome" {
+            return Ok(false);
+        }
+        let Some(engine) = snap["engine"].as_str() else {
+            return Ok(false);
+        };
+        let Some(live) = browser_routing::live_instance(db, engine)? else {
+            return Ok(false);
+        };
+        Ok(live["instance_uuid"] == snap["instance_id"] && live["profile_tag"] == snap["profile_id"])
+    })()
+    .unwrap_or(false)
+}
+
+fn tail_log(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.chars()
+        .rev()
+        .take(1600)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn run_process(
+    program: &str,
+    args: &[&OsStr],
+    cwd: &Path,
+    log_path: &Path,
+    timeout: StdDuration,
+) -> Result<ProcessOutcome> {
+    let stdout = fs::File::create(log_path)?;
+    let stderr = stdout.try_clone()?;
+    let mut child = ProcessCommand::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .with_context(|| format!("无法启动 {program}"))?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(ProcessOutcome { code: status.code(), timed_out: false });
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ProcessOutcome { code: None, timed_out: true });
+        }
+        thread::sleep(StdDuration::from_millis(500));
+    }
+}
+
+fn shell_step(
+    stage: &'static str,
+    program: &str,
+    args: &[&OsStr],
+    cwd: &Path,
+    log_path: &Path,
+    timeout: StdDuration,
+) -> ShellStep {
+    match run_process(program, args, cwd, log_path, timeout) {
+        Ok(done) => ShellStep {
+            stage,
+            code: done.code,
+            timed_out: done.timed_out,
+            log_tail: tail_log(log_path),
+            error: None,
+        },
+        Err(err) => ShellStep {
+            stage,
+            code: None,
+            timed_out: false,
+            log_tail: tail_log(log_path),
+            error: Some(format!("{err:#}")),
+        },
+    }
+}
+
+fn shell_step_failed(step: &ShellStep) -> bool {
+    step.error.is_some() || step.timed_out || step.code != Some(0)
+}
+
+fn run_article_shell_job(job: ShellJob) -> ShellStep {
+    if let Err(err) = fs::create_dir_all(&job.outdir) {
+        return ShellStep {
+            stage: "workspace",
+            code: None,
+            timed_out: false,
+            log_tail: String::new(),
+            error: Some(format!("{err:#}")),
+        };
+    }
+    let material_json = job.outdir.join("material.json");
+    let material_log = job.outdir.join("materialize-db.log");
+    let material_script = job.tools.join("materialize-from-db.py");
+    let rev = job.rev.to_string();
+    let step = shell_step(
+        "materialize",
+        "python",
+        &[
+            material_script.as_os_str(),
+            job.db.as_os_str(),
+            OsStr::new(&job.day),
+            OsStr::new(&job.fact),
+            OsStr::new(&rev),
+            material_json.as_os_str(),
+        ],
+        &job.tools,
+        &material_log,
+        StdDuration::from_secs(90),
+    );
+    if shell_step_failed(&step) {
+        return step;
+    }
+
+    let package_log = job.outdir.join("materialize-package.log");
+    let package_script = job.tools.join("materialize.mjs");
+    let step = shell_step(
+        "package",
+        "node",
+        &[
+            package_script.as_os_str(),
+            material_json.as_os_str(),
+            job.outdir.as_os_str(),
+            OsStr::new("--api-base"),
+            OsStr::new(&job.api_base),
+        ],
+        &job.tools,
+        &package_log,
+        StdDuration::from_secs(120),
+    );
+    if shell_step_failed(&step) {
+        return step;
+    }
+
+    let publish_log = job.outdir.join("publish.log");
+    let publish_script = job.tools.join("publish-article.mjs");
+    let note = job.outdir.join("note.md");
+    let task = job.task.to_string();
+    shell_step(
+        "publish",
+        "node",
+        &[
+            publish_script.as_os_str(),
+            note.as_os_str(),
+            OsStr::new("--mode"),
+            OsStr::new("production"),
+            OsStr::new("--fact"),
+            OsStr::new(&job.fact),
+            OsStr::new("--day"),
+            OsStr::new(&job.day),
+            OsStr::new("--task"),
+            OsStr::new(&task),
+            OsStr::new("--digest"),
+            OsStr::new(&job.digest),
+            OsStr::new("--rev"),
+            OsStr::new(&rev),
+            OsStr::new("--db"),
+            job.db.as_os_str(),
+            OsStr::new("--shell-dir"),
+            job.shell_dir.as_os_str(),
+            OsStr::new("--api-base"),
+            OsStr::new(&job.api_base),
+            OsStr::new("--workbench-scheduled"),
+        ],
+        &job.tools,
+        &publish_log,
+        StdDuration::from_secs(30 * 60),
+    )
+}
+
+fn settle_article_shell_job(db_path: &Path, task: i64, step: &ShellStep, outdir: &Path) {
+    let Ok(db) = connection(db_path) else {
+        return;
+    };
+    let Ok(Some(row)) = load(&db, task) else {
+        return;
+    };
+    if row.state != ARTICLE_SHELLING {
+        return;
+    }
+    let known_no_submit = matches!(step.stage, "workspace" | "materialize" | "package");
+    let (state, reason) = if known_no_submit {
+        ("blocked", "thin_shell_preparation_failed")
+    } else if step.timed_out {
+        ("awaiting_reconciliation", "thin_shell_outcome_unknown")
+    } else if step.code == Some(0) {
+        ("awaiting_reconciliation", "thin_shell_success_unclosed")
+    } else {
+        ("awaiting_reconciliation", "thin_shell_exit_unknown")
+    };
+    let data = json!({"reason":reason,"runner":SHELL_RUNNER,"stage":step.stage,
+        "exit":step.code,"timed_out":step.timed_out,"error":step.error,
+        "log_tail":step.log_tail,"evidence_dir":outdir,"automatic_retry":false,
+        "delivery_incident":(!known_no_submit).then_some("article_shell_outcome_unknown")});
+    let _ = outcome(&db, &row, state, None, &data);
+}
+
+fn execute_article_shell_job(job: ShellJob) {
+    let step = run_article_shell_job(job.clone());
+    settle_article_shell_job(&job.db, job.task, &step, &job.outdir);
+}
+
+fn fail_article_shell_launch(db_path: &Path, task: i64, error: &str) {
+    let Ok(db) = connection(db_path) else {
+        return;
+    };
+    let Ok(Some(row)) = load(&db, task) else {
+        return;
+    };
+    if row.state == ARTICLE_SHELLING {
+        let _ = outcome(
+            &db,
+            &row,
+            "blocked",
+            None,
+            &json!({"reason":"thin_shell_launch_failed","runner":SHELL_RUNNER,
+                "error":error,"automatic_retry":false}),
+        );
+    }
+}
+
+fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
+    let root = workbench_root(&app.db);
+    let stamp = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    ShellJob {
+        task: row.task,
+        day: row.day.clone(),
+        fact: row.fact.clone(),
+        rev: row.rev,
+        digest: row.digest.clone(),
+        db: app.db.clone(),
+        tools: root.join("tools").join("x-article-publish"),
+        outdir: app
+            .db
+            .with_file_name("article-auto-dispatch")
+            .join(format!("task{}-r{}-{}", row.task, row.rev, stamp)),
+        shell_dir: app.db.with_file_name("article-shell"),
+        api_base: format!("http://127.0.0.1:{}", app.port),
+    }
+}
+
+fn launch_ready_article_shells(app: &App, db: &mut Connection) -> Result<()> {
+    if !auto_article_shell_enabled(app) {
+        return Ok(());
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE carrier=?1 AND state=?2)",
+        params![ARTICLE_BROWSER, ARTICLE_SHELLING],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    // 浏览器/扩展活性涉及本机文件与注册表观察，绝不能放进 Immediate 写事务；
+    // 在事务外读一次，本秒最多也只处理一个 due row。
+    let consumer_ready = article_shell_consumer_ready(db);
+    let ids = {
+        let mut q = db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1
+            AND state='ready_for_browser' AND julianday(due)<=julianday('now') ORDER BY due,task LIMIT 1")?;
+        let rows = q.query_map([ARTICLE_BROWSER], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for task in ids {
+        let mut job = None;
+        {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(row) = load(&tx, task)?.filter(|r| {
+                r.intent.is_none()
+                    && r.post.is_none()
+                    && r.carrier == ARTICLE_BROWSER
+                    && r.state == "ready_for_browser"
+            }) else {
+                tx.commit()?;
+                continue;
+            };
+            let blocked = |tx: &Connection, row: &Entry, data: Value| -> Result<()> {
+                outcome(tx, row, "blocked", None, &data)
+            };
+            if Utc::now() >= row.deadline()? {
+                outcome(
+                    &tx,
+                    &row,
+                    "missed",
+                    None,
+                    &json!({"reason":"window_elapsed_before_submit","runner":SHELL_RUNNER}),
+                )?;
+            } else if !crate::task_admin::dispatch_enabled(&tx, CHANNEL)?
+                || browser_work::held_for(&tx, &row.account, lane(CHANNEL))
+                    .map_err(|err| anyhow::anyhow!("{}", err.1))?
+                    .is_some()
+                || article_gate(&tx, &row)?.is_some()
+            {
+                // 开关、停点和一小时/未决闸都是可恢复的到点条件：保持 ready_for_browser，
+                // 不把一个可解除的等待改判成永久阻断；最终时限仍由 missed 结算。
+            } else if !consumer_ready {
+                // Chrome/扩展尚未接管时保持 ready_for_browser；最终时限由既有错过结算负责。
+            } else {
+                let pack = approved(&tx, &row.day, task, &row.actor, CHANNEL).ok().and_then(|p| {
+                    matches!(p, Approved::Article(_))
+                        .then_some(p)
+                        .filter(|p| p.version() == row.rev && p.digest() == row.digest)
+                });
+                let Some(Approved::Article(pack)) = pack else {
+                    blocked(&tx, &row, json!({"reason":"release_guard_changed","runner":SHELL_RUNNER}))?;
+                    tx.commit()?;
+                    continue;
+                };
+                if pack.quote_copy().is_none() {
+                    blocked(&tx, &row, json!({"reason":"missing_quote_copy","runner":SHELL_RUNNER,
+                        "delivery_incident":"quote_hook_missing","automatic_retry":false}))?;
+                } else if !work_claimed(&tx, task, &row.day, &row.actor)?
+                    || browser_article_outside(&tx, &row)?
+                {
+                    blocked(&tx, &row, json!({"reason":"release_guard_changed","runner":SHELL_RUNNER}))?;
+                } else {
+                    let at = now();
+                    let data = json!({"reason":"due_for_thin_shell","runner":SHELL_RUNNER,
+                        "started_at":at,"due_at":row.due,
+                        "window":if row.catchup(Utc::now()){"catchup"}else{"regular"}});
+                    let claimed = tx.execute(
+                        "UPDATE x_local_dispatch SET state=?2,outcome=?3,updated=?4
+                         WHERE task=?1 AND carrier=?5 AND state='ready_for_browser' AND intent IS NULL AND post IS NULL",
+                        params![row.task, ARTICLE_SHELLING, data.to_string(), at, ARTICLE_BROWSER],
+                    )?;
+                    if claimed == 1 {
+                        browser_work::event(
+                            &tx,
+                            row.task,
+                            "x-dispatch-result",
+                            &json!({"state":ARTICLE_SHELLING,"detail":data}).to_string(),
+                        )
+                        .map_err(|err| anyhow::anyhow!("{}", err.1))?;
+                        job = Some(shell_job_for(app, &row));
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        if let Some(job) = job {
+            let db_path = app.db.clone();
+            let task = job.task;
+            if let Err(err) = thread::Builder::new()
+                .name(format!("x-article-shell-{task}"))
+                .spawn(move || execute_article_shell_job(job))
+            {
+                fail_article_shell_launch(&db_path, task, &err.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reap_orphaned_article_shells(db: &mut Connection) -> Result<()> {
+    let cutoff = (Utc::now() - Duration::seconds(SHELL_ORPHAN_AFTER.as_secs() as i64)).to_rfc3339();
+    let ids = {
+        let mut q = db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1 AND state=?2 AND updated<?3")?;
+        let rows = q.query_map(params![ARTICLE_BROWSER, ARTICLE_SHELLING, cutoff], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for task in ids {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(row) = load(&tx, task)?.filter(|r| r.state == ARTICLE_SHELLING) {
+            outcome(
+                &tx,
+                &row,
+                "awaiting_reconciliation",
+                None,
+                &json!({"reason":"thin_shell_outcome_unknown","runner":SHELL_RUNNER,
+                    "automatic_retry":false,"delivery_incident":"article_shell_outcome_unknown",
+                    "detail":"runner_timeout_or_workbench_restart"}),
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn reap_interrupted_quote_closures(db: &mut Connection) -> Result<()> {
+    let cutoff = (Utc::now() - Duration::seconds(QUOTE_CLOSEOUT_ORPHAN_AFTER.as_secs() as i64)).to_rfc3339();
+    let ids = {
+        let mut q = db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1 AND state='awaiting_quote_closure' AND updated<?2")?;
+        let rows = q.query_map(params![ARTICLE_BROWSER, cutoff], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for task in ids {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(row) = load(&tx, task)?.filter(|r| r.state == "awaiting_quote_closure") {
+            let mut data = row
+                .outcome
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            data["reason"] = json!("quote_closeout_interrupted");
+            data["runner"] = json!(SHELL_RUNNER);
+            data["automatic_retry"] = json!(false);
+            data["delivery_incident"] = json!("quote_hook_missing");
+            data["detail"] = json!("article_ledger_written_but_quote_closeout_missing");
+            outcome(&tx, &row, "awaiting_reconciliation", None, &data)?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod shell_closeout_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        c.execute_batch("CREATE TABLE firefox_slot_events(task INTEGER,action TEXT,at TEXT,evidence TEXT)").unwrap();
+        c
+    }
+
+    fn insert_row(c: &Connection, state: &str, updated: &str, outcome: &str) {
+        c.execute(
+            "INSERT INTO x_local_dispatch(task,day,fact,channel,rev,digest,actor,account,object,profile,origin,due,granted,state,intent,payload,post,outcome,updated,carrier)
+             VALUES(9,'2026-12-28','F','x_article',1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','CEO','@ymtuanlive','editor','','https://x.com','2026-12-28T20:00:00+08:00','2026-12-28T11:00:00Z',?1,'2026-12-28T12:00:00Z','{}','1234567890123456789',?2,?3,'article_workbench')",
+            params![state, outcome, updated],
+        ).unwrap();
+    }
+
+    #[test]
+    fn interrupted_quote_closeout_preserves_article_evidence_as_incident() {
+        let mut c = db();
+        insert_row(
+            &c,
+            "awaiting_quote_closure",
+            "2000-01-01T00:00:00Z",
+            &json!({"public_media":{"cover":"live_verified"},"post_id":"1234567890123456789"}).to_string(),
+        );
+        reap_interrupted_quote_closures(&mut c).unwrap();
+        let row = load(&c, 9).unwrap().unwrap();
+        assert_eq!(row.state, "awaiting_reconciliation");
+        let out: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(out["reason"], "quote_closeout_interrupted");
+        assert_eq!(out["delivery_incident"], "quote_hook_missing");
+        assert_eq!(out["public_media"]["cover"], "live_verified");
+        assert_eq!(out["post_id"], "1234567890123456789");
+    }
+
+    #[test]
+    fn orphaned_shell_dispatch_is_never_success_or_retryable() {
+        let mut c = db();
+        insert_row(
+            &c,
+            ARTICLE_SHELLING,
+            "2000-01-01T00:00:00Z",
+            &json!({"reason":"due_for_thin_shell"}).to_string(),
+        );
+        reap_orphaned_article_shells(&mut c).unwrap();
+        let row = load(&c, 9).unwrap().unwrap();
+        assert_eq!(row.state, "awaiting_reconciliation");
+        let out: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(out["reason"], "thin_shell_outcome_unknown");
+        assert_eq!(out["automatic_retry"], false);
+    }
+}
+
+fn tick_article_browser(app: &App, db: &mut Connection) -> Result<()> {
     let ids = {
         let mut q=db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1
             AND state IN ('queued','ready_for_browser') AND julianday(due)<=julianday('now') ORDER BY due,task")?;
@@ -1005,12 +1541,15 @@ fn tick_article_browser(db: &mut Connection) -> Result<()> {
         }
         tx.commit()?;
     }
+    reap_orphaned_article_shells(db)?;
+    reap_interrupted_quote_closures(db)?;
+    launch_ready_article_shells(app, db)?;
     Ok(())
 }
 
 pub(crate) fn tick(app: &App) -> Result<()> {
     let mut db = connection(&app.db)?;
-    if let Err(err) = tick_article_browser(&mut db) {
+    if let Err(err) = tick_article_browser(app, &mut db) {
         eprintln!("X 长文本机排期：{err:#}");
     }
     let Ok(origin) = enabled(app) else {

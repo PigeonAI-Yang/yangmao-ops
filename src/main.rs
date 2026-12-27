@@ -2263,7 +2263,12 @@ mod finish_entry_tests {
             Json(json!({"action":"grant","post_job":9600,"target_at":target,"actor":"站长"})),
         ).await.unwrap().0;
         assert_eq!(grant["idempotent"], json!(true), "同一业务日同一发布意图应幂等返回已有单");
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // 授单接口只接受未来时刻；授单成功后把夹具直接拨到已到期，
+        // 不用 1 秒 wall-clock 余量赌并行测试机器的调度延迟。
+        let mature = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        connection(&app.db).unwrap()
+            .execute("UPDATE x_post_metrics_jobs SET target_at=?1", rusqlite::params![mature])
+            .unwrap();
         let unknown_id = grant_ids[0];
         let next = x_post_metrics::apply(
             State(app.clone()), host_headers(),
@@ -2311,7 +2316,10 @@ mod finish_entry_tests {
         ).await;
         assert!(grant.is_ok(), "grant 380: {}", err_text(&grant));
         let paired_id = grant.unwrap().0["job_id"].as_i64().unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        let mature = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        connection(&paired.db).unwrap()
+            .execute("UPDATE x_post_metrics_jobs SET target_at=?1 WHERE id=?2", rusqlite::params![mature, paired_id])
+            .unwrap();
         let captured = json!({
             "action":"finish","id":paired_id,"lease":"missing","outcome":"capture",
             "capture":{

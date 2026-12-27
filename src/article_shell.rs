@@ -78,6 +78,9 @@ fn intent_fields(p: &Value) -> ApiResult<Option<(IntentKind, String)>> {
         .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(conflict)?;
     let verify = p["verifyOnly"].as_bool().ok_or_else(conflict)?;
+    if p.get("scheduledDispatch").is_some_and(|v| !v.is_boolean()) {
+        return Err(conflict());
+    }
     if let Some(q) = p.get("quote") {
         let post = q["postUrl"]
             .as_str()
@@ -111,10 +114,36 @@ fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<String>> {
         IntentKind::Quote => {
             let post = preimage.strip_prefix("quote:").unwrap_or(&preimage);
             let digest = p["digest"].as_str().unwrap_or_default();
-            if !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state='published')",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {return Err(conflict());}
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state IN ('published','awaiting_quote_closure'))",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {return Err(conflict());}
         }
         IntentKind::Article => {
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 OR (day=?2 AND fact=?3 AND channel='x_article'))",rusqlite::params![task,day,fact],|r|r.get::<_,bool>(0))? {return Err(conflict());}
+            let mut q = db.prepare("SELECT task,day,fact,channel,digest,state,carrier,post,intent,account,origin
+                FROM x_local_dispatch WHERE task=?1 OR (day=?2 AND fact=?3 AND channel='x_article')")?;
+            let rows = q.query_map(rusqlite::params![task,day,fact], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?,
+                    r.get::<_, String>(9)?, r.get::<_, String>(10)?,
+                ))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let digest = p["digest"].as_str().unwrap_or_default();
+            let scheduled_row = rows.len() == 1 && rows.iter().all(|row| {
+                row.0 == task && row.1 == day && row.2 == fact && row.3 == "x_article"
+                    && row.4.as_deref() == Some(digest)
+                    && row.5 == "shell_dispatching"
+                    && row.6 == "article_workbench" && row.7.is_none() && row.8.is_none()
+                    && row.9 == "@ymtuanlive" && row.10 == "https://x.com"
+            });
+            // 空 row 是既有手工薄壳链兼容入口：发布后由 record-ledger 补账。
+            // 一旦同 task/day/fact 已有工作台排期 row，则必须沿该 row 的
+            // scheduledDispatch 运输证明进入，不能借手工入口绕过排期幂等闸。
+            if !rows.is_empty() && !(scheduled_row && p["scheduledDispatch"].as_bool() == Some(true)) {
+                return Err(conflict());
+            }
+            if rows.is_empty() && p.get("scheduledDispatch").is_some() {
+                return Err(conflict());
+            }
         }
     }
     Ok(Some(intent_hash(&preimage)))
@@ -775,10 +804,17 @@ mod tests {
     fn duplicate_or_unknown_is_never_a_fresh_article() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE x_local_dispatch(task,day,fact,channel,digest,post,state,account)",
+            "CREATE TABLE x_local_dispatch(task,day,fact,channel,digest,post,state,account,carrier,intent,origin)",
         )
         .unwrap();
         let mut p = json!({"task":3539,"day":"2026-12-17","fact":"a","digest":"a".repeat(64),"note":"abc","media":{},"verifyOnly":false});
+        assert!(intent(&c, &p).unwrap().is_some());
+        p["scheduledDispatch"] = json!(true);
+        assert!(intent(&c, &p).is_err());
+        c.execute(
+            "INSERT INTO x_local_dispatch VALUES(3539,'2026-12-17','a','x_article',?1,NULL,'shell_dispatching','@ymtuanlive','article_workbench',NULL,'https://x.com')",
+            ["a".repeat(64)],
+        ).unwrap();
         let id = intent(&c, &p).unwrap().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "ym-shell-{}-{}",
@@ -789,7 +825,7 @@ mod tests {
         assert!(reserve(&dir, &id).is_err());
         std::fs::remove_file(dir.join(id)).unwrap();
         std::fs::remove_dir(dir).unwrap();
-        c.execute_batch("INSERT INTO x_local_dispatch VALUES(3539,'2026-12-17','a','x_article',NULL,NULL,'unknown','@ymtuanlive')").unwrap();
+        c.execute_batch("INSERT INTO x_local_dispatch VALUES(3539,'2026-12-17','a','x_article',NULL,NULL,'unknown','@ymtuanlive','x-article-publish-shell',NULL,'https://x.com')").unwrap();
         assert!(intent(&c, &p).is_err());
         p["verifyOnly"] = json!(true);
         assert_eq!(intent(&c, &p).unwrap(), None);
@@ -804,6 +840,10 @@ mod tests {
         )
         .unwrap();
         assert!(intent(&c, &p).unwrap().is_some());
+        c.execute("UPDATE x_local_dispatch SET state='awaiting_quote_closure'", []).unwrap();
+        assert!(intent(&c, &p).unwrap().is_some());
+        c.execute("UPDATE x_local_dispatch SET state='awaiting_reconciliation'", []).unwrap();
+        assert!(intent(&c, &p).is_err());
     }
     #[test]
     fn claim_once_and_never_replay_an_uncertain_submit() {

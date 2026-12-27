@@ -194,7 +194,7 @@ fn runtime_tables_ready(c: &Connection) -> bool {
 /// 当前活着的受管实例:已配对 + 引擎匹配 + 上报了实例身份 + 心跳新鲜。
 /// 返回扩展自报的 instance_uuid/profile_tag,与 identities 表的
 /// instance_id/profile_id 同值——set_desktop 登记时即从这里取。
-fn live_instance(c: &Connection, engine: &str) -> Result<Option<Value>> {
+pub(crate) fn live_instance(c: &Connection, engine: &str) -> Result<Option<Value>> {
     if !runtime_tables_ready(c) {
         return Ok(None);
     }
