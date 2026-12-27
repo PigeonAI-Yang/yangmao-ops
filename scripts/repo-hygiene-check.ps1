@@ -73,7 +73,7 @@ if ($mainBranch -ne 'main') {
 # 5. Poteto disk-bloat gate: strict allowlist for gitignored state/ so ad-hoc test DBs never pile up
 $stateDir = Join-Path $mainRoot 'state'
 if (Test-Path -LiteralPath $stateDir) {
-  $stateAllow = @('ops.sqlite3','ops.sqlite3-wal','ops.sqlite3-shm','ops.task-clock.lock','ops.workbench-serving.lock','runtime','verification')
+  $stateAllow = @('ops.sqlite3','ops.sqlite3-wal','ops.sqlite3-shm','ops.task-clock.lock','ops.workbench-serving.lock','article-shell','runtime','verification')
   $strayState = @(Get-ChildItem -LiteralPath $stateDir -Force -ErrorAction SilentlyContinue | Where-Object { $stateAllow -notcontains $_.Name })
   if ($strayState.Count -gt 0) {
     $sample = ($strayState | Select-Object -First 5 -ExpandProperty Name) -join ', '

@@ -277,8 +277,9 @@ pub(crate) async fn apply(
 // confirm 时建立的 intent 文件是永久幂等闸：submit 撞文件即拒。同一
 // quote/article 的一次确认失败（扩展在点击发布前后崩溃、result 丢失、
 // 进程重启）会把文件留成孤儿，同目标永久无法再发。本模块提供受管维护
-// 入口：只释放「确认失败且过期、无活跃 SLOT、无成功回执」的 intent，
-// 未知提交/超时/result 未决一律保留原文件，判定全程写 audit.jsonl。
+// 入口：只释放「确认失败且过期、无活跃 SLOT、无成功回执」的 intent。
+// 未知提交默认保留；维护员显式 allowUncertain 且提供人工核实依据时，
+// 可作为审计化重发通道释放，判定全程写 audit.jsonl。
 
 const CLEANUP_MIN_AGE_SECS: i64 = 86_400;
 const CLEANUP_MIN_AGE_FLOOR_SECS: i64 = 3_600;
@@ -293,6 +294,7 @@ struct CleanupParams {
     dry_run: bool,
     attest: Option<String>,
     min_age_secs: i64,
+    allow_uncertain: bool,
     caller: String,
 }
 
@@ -368,6 +370,12 @@ fn cleanup_target(v: &Value) -> ApiResult<CleanupParams> {
             .filter(|s| (CLEANUP_MIN_AGE_FLOOR_SECS..=CLEANUP_MAX_AGE_SECS).contains(s))
             .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "minAgeSec out of range"))?,
     };
+    let allow_uncertain = match v.get("allowUncertain") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "allowUncertain must be boolean"))?,
+    };
     let (kind, intent_key, day, fact) = if v.get("packet").is_some_and(|p| p.is_object()) {
         let p = &v["packet"];
         let Some((kind, preimage)) = intent_fields(p)? else {
@@ -402,6 +410,7 @@ fn cleanup_target(v: &Value) -> ApiResult<CleanupParams> {
         dry_run,
         attest,
         min_age_secs,
+        allow_uncertain,
         caller,
     })
 }
@@ -437,6 +446,33 @@ fn receipt_has_success(rec: &Value) -> bool {
         || has_rest_id(o)
 }
 
+fn confirm_preclick_error(outcome: &Value) -> bool {
+    let detail = outcome["confirmPageError"].as_str().or_else(|| {
+        outcome["error"]
+            .as_str()
+            .and_then(|e| e.strip_prefix("confirm_page_error:"))
+    });
+    let Some(detail) = detail else {
+        return false;
+    };
+    let token = detail
+        .strip_prefix("Error:")
+        .unwrap_or(detail)
+        .trim_start()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    matches!(
+        token,
+        "account_unconfirmed"
+            | "account_uncertain"
+            | "wrong_account"
+            | "page_changed"
+            | "unexpected_dialog"
+            | "publish_control_not_unique"
+    )
+}
+
 // receipt 只能证明「失败发生在发布点击之前」时才允许自动判定可释放；
 // 点击之后的任何失败都可能已发出，归 uncertain 硬拒。
 fn receipt_certainty(kind: IntentKind, rec: &Value) -> ReceiptCertainty {
@@ -450,7 +486,10 @@ fn receipt_certainty(kind: IntentKind, rec: &Value) -> ReceiptCertainty {
             // intent 文件可能已建，但最终发布点击（stage=unknown 之后的
             // act("confirm")）绝不可能已发生。
             Some("publish") => ReceiptCertainty::PreClick,
-            // stage=unknown 覆盖最终点击及其后全部不确定区。
+            // confirm 页内闸的全部白名单异常都发生在 click() 之前；扩展把
+            // 异常名写入 confirmPageError / confirm_page_error，与导航丢结果的
+            // confirmResultLost 分开。其余 stage=unknown 仍是点击后不确定区。
+            Some("unknown") if confirm_preclick_error(outcome) => ReceiptCertainty::PreClick,
             Some("unknown") | Some("published") => ReceiptCertainty::Uncertain,
             // 更早的 stage 与「intent 文件存在」自相矛盾，交人工判读。
             _ => ReceiptCertainty::Inconsistent,
@@ -578,8 +617,12 @@ fn cleanup_decide(
             match receipt_certainty(p.kind, &rec) {
                 ReceiptCertainty::PreClick => basis.push("receipt_pre_click_failure".to_owned()),
                 ReceiptCertainty::Uncertain => {
-                    basis.push("receipt_uncertain".to_owned());
-                    return CleanupDecision::Blocked("uncertain_submit");
+                    if p.allow_uncertain {
+                        basis.push("uncertain_operator_override".to_owned());
+                    } else {
+                        basis.push("receipt_uncertain".to_owned());
+                        return CleanupDecision::Blocked("uncertain_submit");
+                    }
                 }
                 ReceiptCertainty::Inconsistent => {
                     basis.push("receipt_inconsistent".to_owned());
@@ -621,6 +664,7 @@ fn cleanup_attempt(
         "caller": p.caller,
         "dry_run": p.dry_run,
         "attest": p.attest,
+        "allow_uncertain": p.allow_uncertain,
         "decision": decision_name,
         "basis": basis,
     });
@@ -804,6 +848,7 @@ mod tests {
             dry_run: false,
             attest: attest.map(str::to_owned),
             min_age_secs,
+            allow_uncertain: false,
             caller: "test".into(),
         }
     }
@@ -899,6 +944,17 @@ mod tests {
             other => panic!("expected uncertain_submit, got {other:?}"),
         }
         assert!(dir.join(&p.intent_id).exists());
+        // 本地维护员显式确认无在网帖后，可经审计通道释放历史不确定键；
+        // 默认路径仍 fail-closed，成功回执/派发记录/in-flight 不受影响。
+        let mut p2_override = params_for("quote:1234567890123456789", Some("verified_no_live_post"), 0);
+        p2_override.allow_uncertain = true;
+        match cleanup_attempt(&dir, Some(&db), false, &p2_override) {
+            CleanupVerdict::Released => {}
+            other => panic!("expected operator override release, got {other:?}"),
+        }
+        assert!(!dir.join(&p2.intent_id).exists());
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit.contains("uncertain_operator_override"));
         // article stage=unknown 同样是点击后不确定区
         let akey = "article:2026-12-17:fact-x";
         let pa = params_for(akey, Some("verified"), 0);
@@ -926,7 +982,8 @@ mod tests {
             ("article:2026-12-17:fact-y", json!({"ok":true,"stage":"published","postUrl":"https://x.com/ymtuanlive/status/3"})),
             ("article:2026-12-17:fact-z", json!({"ok":false,"stage":"unknown","mutation_evidence":{"mutations":[{"derived":{"tweet_rest_id":"2130000000000000001"}}]}})),
         ] {
-            let p = params_for(key, Some("verified"), 0);
+            let mut p = params_for(key, Some("verified"), 0);
+            p.allow_uncertain = true;
             reserve(&dir, &p.intent_id).unwrap();
             write_receipt(&dir, &p.intent_id, "k", &outcome);
             match cleanup_attempt(&dir, Some(&db), false, &p) {
@@ -979,6 +1036,20 @@ mod tests {
             &json!({"ok":false,"stage":"publish","error":"editor_mismatch"}),
         );
         match cleanup_attempt(&dir, Some(&db), false, &pa) {
+            CleanupVerdict::Released => {}
+            other => panic!("expected released, got {other:?}"),
+        }
+        // confirm 页内身份/控件闸在点击前抛出：stage 已进入 unknown，但
+        // confirm_page_error 白名单证明最终点击不可能已发生。
+        let pk = params_for("article:2026-12-17:fact-k", Some("verified"), 0);
+        reserve(&dir, &pk.intent_id).unwrap();
+        write_receipt(
+            &dir,
+            &pk.intent_id,
+            "k",
+            &json!({"ok":false,"stage":"unknown","error":"confirm_page_error:account_unconfirmed"}),
+        );
+        match cleanup_attempt(&dir, Some(&db), false, &pk) {
             CleanupVerdict::Released => {}
             other => panic!("expected released, got {other:?}"),
         }
@@ -1064,6 +1135,17 @@ mod tests {
         ] {
             assert!(cleanup_key_target(bad).is_err(), "{bad}");
         }
+        let allow = cleanup_target(&json!({
+            "intentKey":"article:2026-12-17:fact-x",
+            "allowUncertain":true
+        }))
+        .unwrap();
+        assert!(allow.allow_uncertain);
+        assert!(cleanup_target(&json!({
+            "intentKey":"article:2026-12-17:fact-x",
+            "allowUncertain":1
+        }))
+        .is_err());
         // holds_intent 覆盖 confirm 前（intent）与 confirm 后（confirmed）
         let id = intent_hash("quote:1234567890123456789");
         let mut r = Run {

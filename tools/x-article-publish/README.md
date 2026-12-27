@@ -74,11 +74,16 @@ confirm 时建立的 intent 文件是永久幂等闸；确认失败的预留不�
 node cleanup-intent.mjs --intent-key "quote:2133618836264059244" --dry-run
 # 人工核实无在网帖/无活跃提交后才可真释放，attest 依据写入 audit.jsonl
 node cleanup-intent.mjs --intent-key "article:2026-12-17:<fact>" --attest "已核实"
+# 历史「点击结果未知」receipt 必须再加显式操作员开关
+node cleanup-intent.mjs --intent-key "article:<day>:<fact>" \
+  --attest "已在 X 主页/History 核实无此帖，允许重发" --allow-uncertain
 ```
 
 服务端只释放「确认失败且过期、无活跃 SLOT、无成功回执」的 intent；
-未知提交、提交超时、result 未决、已有发布回执或 tweet_rest_id 一律拒绝。
-每次判定与释放结果追加到 state/article-shell/audit.jsonl。
+未知提交、提交超时、result 未决默认仍拒绝。确属历史误吞异常或人工已核实
+无在网帖时，`--allow-uncertain` 是唯一重发通道，判定、caller、attest 与该
+开关全部追加到 state/article-shell/audit.jsonl；已有发布回执、dispatch 记录、
+tweet_rest_id 或活跃 SLOT 不因该开关放行。
 
 Regenerate the extension core after editing the source modules:
 node tools/x-article-publish/build-extension.mjs

@@ -19,7 +19,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,releaseLost=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false}={}){
   let cropAt=Infinity,applied=false;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -128,7 +128,10 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "texts":{
           if(heal){heal.reads++;if(heal.reads>=3){texts.splice(0);texts.push(...heal.saved);heal=null;}}
           return [{result:(badProbe&&target.tabId===2?[]:texts).slice()}];}
-        case "confirm":tab.url=post;if(confirmLost)return [{result:null}];break;
+        case "confirm":
+          if(confirmError)return [{result:{ok:false,error:confirmError}}];
+          if(confirmInjectionError)return [{error:{message:confirmInjectionError}}];
+          tab.url=post;if(confirmLost)return [{result:null}];break;
         case "cover":return [{result:{confirmed:true}}];
         case "dialog":case "publish":case "cleanup":break;
         default:throw Error(cmd);
@@ -199,13 +202,23 @@ test("a missing confirm response is resolved by URL, without another publish",as
   assert.equal(result.confirmResultLost,true);
   assert.equal(calls.filter(c=>c==="confirm").length,1);
 });
+test("confirm page failure is explicit and never treated as a lost click",async()=>{
+  for(const mode of [{confirmError:"account_unconfirmed"},{confirmInjectionError:"account_unconfirmed"}]){
+    const {result,calls}=await replay({verifyOnly:false,...mode});
+    assert.equal(result.error,"confirm_page_error:account_unconfirmed");
+    assert.equal(result.confirmPageError,"account_unconfirmed");
+    assert.equal(result.confirmResultLost,undefined);
+    assert.equal(result.postUrl,undefined);
+    assert.equal(calls.filter(c=>c==="confirm").length,1);
+  }
+});
 test("quote mouse release without a response cannot fall through to a second submit",async()=>{
   const {result,calls}=await replay({quote:true,releaseLost:true});
   assert.equal(calls.filter(c=>c==="mouseReleased").length,1);
   assert.ok(!calls.includes("submit"));
   assert.equal(result.ok,false);
 });
-test("only the expected publish dialog can be confirmed with fresh account evidence",()=>{
+test("the expected publish dialog does not require modal-hidden account hits",()=>{
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-shell.js"),"utf8");
   let clicks=0;
   const btn={getAttribute:()=>"Publish",offsetParent:{},click(){clicks++;}};
@@ -214,12 +227,14 @@ test("only the expected publish dialog can be confirmed with fresh account evide
     location:{href:draft},document:{querySelectorAll:()=>[dialog]}});
   const proof=identity(draft,"",undefined,1);
   assert.equal(proof.verdict,"unconfirmed");
-  assert.equal(proof.hits,2);
-  for(const bad of [{...proof,hits:1},{...proof,url:post},{...proof,dialogs:2},identity(draft,"@other",undefined,1)])
-    assert.throws(()=>page("confirm",draft,"",bad));
+  for(const bad of [{...proof,url:post},{...proof,dialogs:2},{...proof,verdict:"wrong",contradictions:1},{...proof,contradictions:1},identity(draft,"@other",undefined,1)]){
+    const denied=page("confirm",draft,"",bad);
+    assert.equal(denied.ok,false,JSON.stringify(denied));
+  }
   assert.equal(clicks,0);
-  assert.equal(page("confirm",draft,"",proof),true);
-  assert.equal(clicks,1);
+  for(const live of [{...proof,hits:1},{...proof,hits:0}])
+    assert.equal(page("confirm",draft,"",live),true);
+  assert.equal(clicks,2);
 });
 test("verify only: client and server, close both, no publish",async()=>{
   const {result,calls,tabs}=await replay();
