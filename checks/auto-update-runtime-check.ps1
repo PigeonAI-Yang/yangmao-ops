@@ -209,6 +209,14 @@ Write-Output 'deploy child output noise'
   $headAfterDry = ((Invoke-TestGit $dryFixture.Repo @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
   Assert-True ($headAfterDry -eq $dryFixture.FirstSha) 'dry-run merged the fixture repo'
 
+  Invoke-TestGit $dryFixture.Repo @('checkout', '-b', 'release-like') | Out-Null
+  $branchRun = Invoke-AutoUpdateTest -Repo $dryFixture.Repo -Runtime $dryRuntime -HostDir $dryHost -FakeGh $dryGh -GhJson $dryGhJson -DryRun
+  Assert-True ($branchRun.ExitCode -eq 2) "non-main branch run exit $($branchRun.ExitCode): $($branchRun.Output)"
+  Assert-True ((Get-Content -LiteralPath (Join-Path $dryRuntime 'auto-update.log') -Raw) -match 'ABORT branch-not-main') 'non-main branch did not abort'
+  $headAfterBranchGuard = ((Invoke-TestGit $dryFixture.Repo @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
+  Assert-True ($headAfterBranchGuard -eq $dryFixture.FirstSha) 'non-main branch guard did not merge the fixture repo'
+  Invoke-TestGit $dryFixture.Repo @('checkout', 'main') | Out-Null
+
   Add-Content -LiteralPath (Join-Path $dryFixture.Repo 'version.txt') -Value 'dirty' -Encoding ASCII
   $dirtyRun = Invoke-AutoUpdateTest -Repo $dryFixture.Repo -Runtime $dryRuntime -HostDir $dryHost -FakeGh $dryGh -GhJson $dryGhJson -DryRun
   Assert-True ($dirtyRun.ExitCode -eq 2) "dirty-tree run exit $($dirtyRun.ExitCode): $($dirtyRun.Output)"
