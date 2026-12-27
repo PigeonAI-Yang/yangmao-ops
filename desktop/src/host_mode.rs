@@ -532,6 +532,16 @@ fn server_supervisor_loop(inner: Arc<SupervisorInner>) {
             }
         };
 
+        if pause_marker.is_file() {
+            set_server_state(&inner, ServerState::Paused);
+            if !logged_paused {
+                append_host_event(&inner.host_dir, "maintenance", json!({}));
+                logged_paused = true;
+            }
+            sleep_interruptible(&inner.stop, None, Duration::from_secs(1));
+            continue;
+        }
+
         let started_instant = Instant::now();
         let started_sys = SystemTime::now();
         let mut child = match Command::new(config.server_exe())
@@ -618,6 +628,17 @@ fn server_supervisor_loop(inner: Arc<SupervisorInner>) {
         if inner.stop.load(Ordering::Relaxed) {
             return;
         }
+        if pause_marker.is_file() {
+            inner.restart_requested.store(false, Ordering::SeqCst);
+            append_host_event(
+                &inner.host_dir,
+                "maintenance_stopped",
+                json!({ "pid": child_pid, "exit_code": exit_code }),
+            );
+            set_server_state(&inner, ServerState::Paused);
+            logged_paused = true;
+            continue;
+        }
         if inner.restart_requested.swap(false, Ordering::SeqCst) {
             append_host_event(
                 &inner.host_dir,
@@ -626,16 +647,6 @@ fn server_supervisor_loop(inner: Arc<SupervisorInner>) {
             );
             delay_secs = 5;
             set_server_state(&inner, ServerState::Starting);
-            continue;
-        }
-        if pause_marker.is_file() {
-            append_host_event(
-                &inner.host_dir,
-                "maintenance_stopped",
-                json!({ "pid": child_pid, "exit_code": exit_code }),
-            );
-            set_server_state(&inner, ServerState::Paused);
-            logged_paused = true;
             continue;
         }
 
