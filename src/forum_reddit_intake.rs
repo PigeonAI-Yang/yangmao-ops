@@ -87,11 +87,23 @@ pub(crate) fn grant_released(c:&Connection,day:&str,source_id:&str,actor:&str,at
     let deadline=(chrono::DateTime::parse_from_rfc3339(at)?.with_timezone(&chrono::Utc)+chrono::Duration::hours(24)).to_rfc3339();
     let body=packet(day,s,settings,auth);
     let handover=json!({"specified_by":actor,"at":at,"authorization_sha256":auth,"execution":"managed_chrome_extension"});
-    c.execute("INSERT OR IGNORE INTO forum_reddit_intake_jobs(day,source,kind,actor,package,state,granted_at,due_at,deadline,handover,browser_engine,browser_instance_id,browser_profile_id,browser_config_version)
+    let inserted=c.execute("INSERT OR IGNORE INTO forum_reddit_intake_jobs(day,source,kind,actor,package,state,granted_at,due_at,deadline,handover,browser_engine,browser_instance_id,browser_profile_id,browser_config_version)
         VALUES(?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13)",
         params![day,s.0,s.1,actor,body.to_string(),at,due,deadline,handover.to_string(),
             snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()])?;
-    let id:i64=c.query_row("SELECT id FROM forum_reddit_intake_jobs WHERE day=?1 AND source=?2",params![day,s.0],|r|r.get(0))?;
+    let (id,state):(i64,String)=c.query_row("SELECT id,state FROM forum_reddit_intake_jobs WHERE day=?1 AND source=?2",params![day,s.0],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if inserted==0{
+        anyhow::ensure!(state=="failed"&&actor!="workbench-native",
+            "当日该来源已有采集单，状态 {state}；未重复授单");
+        let changed=c.execute("UPDATE forum_reddit_intake_jobs SET actor=?2,package=?3,state='queued',granted_at=?4,due_at=?5,deadline=?6,
+            claimed_at=NULL,lease=NULL,receipt=NULL,file_name=NULL,finished_at=NULL,handover=?7,
+            browser_engine=?8,browser_instance_id=?9,browser_profile_id=?10,browser_config_version=?11
+            WHERE id=?1 AND state='failed'",
+            params![id,actor,body.to_string(),at,due,deadline,handover.to_string(),
+                snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()])?;
+        anyhow::ensure!(changed==1,"当日该来源采集单状态已变化；未重复授单");
+        event(c,Some(id),"requeued",&json!({"actor":actor,"at":at}))?;
+    }
     Ok(json!({"job_id":id,"source":s.0,"state":"queued","due_at":due,"deadline":deadline,
         "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}}))
 }
@@ -597,6 +609,31 @@ mod tests{
         let dir=app.docs.join("runs").join(DAY).join("first-pass/morning/linux-do-welfare");
         assert!(dir.join("linux-do-welfare-managed-summary.json").is_file(),"摘要文件必须落盘");
         assert!(fs::read_dir(&dir).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with("forum-page-")),"页面原件必须落盘");
+    }
+
+    #[tokio::test]
+    async fn manual_grant_requeues_failed_job_and_never_false_reports_existing_job(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let app=fixture();
+        let grant=post(&app,headers(None),json!({"action":"grant","day":DAY,"source":"linux-do-welfare","actor":"tester"})).await.unwrap().0;
+        let id=grant["job_id"].as_i64().unwrap();
+        let duplicate=post(&app,headers(None),json!({"action":"grant","day":DAY,"source":"linux-do-welfare","actor":"tester"})).await;
+        assert!(duplicate.is_err(),"排队中的同日同源重复授单不得被报成新 queued");
+        let claim=post(&app,headers(Some(TOKEN)),json!({"action":"claim","id":id,"browser":browser()})).await.unwrap().0;
+        let finish=post(&app,headers(Some(TOKEN)),json!({"action":"finish","id":id,"lease":claim["job"]["lease"],"browser":browser(),
+            "outcome":"failed","reason":"test_failure"})).await;
+        assert!(finish.is_ok(),"失败交回失败: {:?}",finish.err().map(|e|e.1));
+        let regrant=post(&app,headers(None),json!({"action":"grant","day":DAY,"source":"linux-do-welfare","actor":"tester"})).await;
+        assert!(regrant.is_ok(),"失败单人工重授失败: {:?}",regrant.err().map(|e|e.1));
+        assert_eq!(regrant.unwrap().0["job_id"],json!(id));
+        let c=crate::connection(&app.db).unwrap();
+        let (state,claimed,finished,receipt):(String,Option<String>,Option<String>,Option<String>)=c.query_row(
+            "SELECT state,claimed_at,finished_at,receipt FROM forum_reddit_intake_jobs WHERE id=?1",[id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(state,"queued");
+        assert!(claimed.is_none()&&finished.is_none()&&receipt.is_none());
+        let requeued:i64=c.query_row("SELECT COUNT(*) FROM forum_reddit_intake_events WHERE job_id=?1 AND kind='requeued'",[id],|r|r.get(0)).unwrap();
+        assert_eq!(requeued,1);
     }
 
     #[tokio::test]
