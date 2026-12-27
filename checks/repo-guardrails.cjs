@@ -214,6 +214,25 @@ if (fs.existsSync(extDir)) {
   }
 }
 
+// Rule 8: report-issue.ps1 contains non-ASCII operator-facing text and must retain a UTF-8 BOM.
+// Windows PowerShell 5.1 decodes BOM-less .ps1 files as ANSI, which can corrupt Chinese string
+// literals into parse errors before the script can even start.
+const reportIssuePath = path.join(ROOT, "scripts", "report-issue.ps1");
+if (fs.existsSync(reportIssuePath)) {
+  const reportIssueBytes = fs.readFileSync(reportIssuePath);
+  const hasUtf8Bom =
+    reportIssueBytes.length >= 3 &&
+    reportIssueBytes[0] === 0xef &&
+    reportIssueBytes[1] === 0xbb &&
+    reportIssueBytes[2] === 0xbf;
+  if (!hasUtf8Bom) {
+    fail(
+      "powershell-utf8-bom",
+      "scripts/report-issue.ps1 must be UTF-8 with BOM so Windows PowerShell 5.1 parses its non-ASCII string literals correctly."
+    );
+  }
+}
+
 if (failures.length > 0) {
   console.error(`FAIL repo-guardrails (${failures.length} violation(s)):`);
   for (const msg of failures) console.error("  " + msg);
@@ -221,5 +240,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `PASS repo-guardrails: 7 structural rules passed (${files.length} tracked files scanned, 0 violations)`
+  `PASS repo-guardrails: 8 structural rules passed (${files.length} tracked files scanned, 0 violations)`
 );

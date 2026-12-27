@@ -52,6 +52,8 @@ import numpy as np
 from bs4 import BeautifulSoup, NavigableString
 
 _HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 _ENV_WS = os.environ.get("YANGMAO_WORKSPACE")
 R = (
     Path(_ENV_WS)
@@ -325,7 +327,6 @@ def check_editorial_schedule(shots, spans, fps):
 
 def build(args):
     locale = "zh-CN"
-    sys.path.insert(0, str(R/"scripts/video"))
     ep_rev = R/"video/episodes"/args.date/"revisions"/args.revision
     workroot = Path(args.workdir) if args.workdir else Path("G:/Yangmao-Media/video")/f"{args.date}-daily"
     out = workroot/args.revision
@@ -537,7 +538,6 @@ def build(args):
     # ---------- 屏显完整文案层机器校验（站长 2026-12-09 定案） ----------
     # 屏显逐行必须是签发稿 screen-captions.txt 原文行的组成部分，一字不压；
     # 压缩/改写/自创即拒装；被引用块的细节单元必须完整覆盖。
-    sys.path.insert(0, str(R/"scripts/video"))
     from screen_copy_gate import validate_screen_copy
     copy_problems = validate_screen_copy(board, ep_rev/"screen-captions.txt")
     if copy_problems:
@@ -880,7 +880,6 @@ def build(args):
     # T5 render input lock (2026-12-10 remediation): seal every render input byte
     # at assembly time. verify_render_input.py re-hashes before any frame capture;
     # a drifted file means someone patched after assembly — forbidden route.
-    sys.path.insert(0, str(R/"scripts/video"))
     from verify_render_input import write_manifest
     sealed = write_manifest(project)
     print(locale, "T5 manifest sealed:", sealed, "render inputs", flush=True)
@@ -981,7 +980,6 @@ def clone_hant(project, storyboard=None):
             converted += 1
     print("zh-Hant clone:", converted, "files converted ->", hant, flush=True)
     # T5: the clone is a new render target — seal its own manifest after conversion.
-    sys.path.insert(0, str(R/"scripts/video"))
     from verify_render_input import write_manifest
     write_manifest(hant)
     return hant

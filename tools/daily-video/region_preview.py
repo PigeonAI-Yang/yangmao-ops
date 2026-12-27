@@ -7,7 +7,7 @@ pipeline: coordinates are facts read off the image, and this tool is how
 they get confirmed before any rendering happens.
 
 Usage:
-    python scripts/video/region_preview.py <image> --region x,y,w,h[,label] [--region ...] [--grid N] --out preview.png
+    python tools/daily-video/region_preview.py <image> --region x,y,w,h[,label] [--region ...] [--grid N] --out preview.png
 
 Regions are normalized (0-1) against the image dimensions. Multiple regions
 may be drawn in different colors. --grid overlays a 10x10 (or NxN) reference

@@ -7,7 +7,7 @@ density (2-4 frames per second for clips under 60 s). This is the standard
 only the affected seconds instead of re-rendering the whole episode.
 
 Usage:
-    python scripts/video/span_preview.py <project> <start_sec> <end_sec> <out_dir>
+    python tools/daily-video/span_preview.py <project> <start_sec> <end_sec> <out_dir>
         [--full] [--no-audio] [--frames-per-second N]
 
 Frame math: phone renders run at 15 fps, full renders at 30 fps; video frame

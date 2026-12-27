@@ -1,4 +1,4 @@
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdir, writeFile, readdir, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -50,7 +50,7 @@ const { openSettledCompositionPage, seekCompositionTimelineOnly, settleCompositi
 // whose inputs drifted after assembly. Patching after assembly is the retired
 // route — a drifted file must go back through assemble_daily, never here.
 {
-  const gate = spawn('python', ['-X', 'utf8', 'J:/PigeonYang/yangmao-web/scripts/video/verify_render_input.py', project], { stdio: 'inherit' });
+  const gate = spawn('python', ['-X', 'utf8', fileURLToPath(new URL('verify_render_input.py', import.meta.url)), project], { stdio: 'inherit' });
   const [code] = await once(gate, 'exit');
   if (code !== 0) {
     console.error('render-edition: T5 input lock refused render — reassemble, do not patch');

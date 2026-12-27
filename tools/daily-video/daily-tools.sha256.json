@@ -1,7 +1,7 @@
 {
   "daily_run.py": "5256331b6bef1765404993ec0aace2e7617d32cef2befc154e631b85ba917535",
   "daily_picture.py": "1a1f17401495756cf2aec8db61572103b94214810585b4e61d2e3b39f3b65ed6",
-  "assemble_daily.py": "e2f4d5a31ac687e5e110f7d9bb6ed5c1cd823101834fe1dfbb939c22f7192a7c",
+  "assemble_daily.py": "5d066af95a201e4be56479b495f6f4a0ac8e86cccda986fe98389ac06b9c3a7d",
   "openmotion_packaging.py": "0582d890bd4278b91dda13b06597c402e9cf4c5dbeb40734ebe34e0032eab60b",
   "openmotion_summary.py": "7aa44765d4ee4da71fa67fc0fa3b74ef949f8259013f2ac27e2105098df04850",
   "openmotion_daily_gate.py": "114e501e4e0d99e793961406b7445be4a839c2118d4d86fc2975ba3074eb3366",
@@ -12,7 +12,7 @@
   "common.py": "50dde3aef287acb7c9562c6586b1c8ec3112b9b17d45ca62730e6204cfa49e68",
   "verify_render_input.py": "6285fc5134659401c18460710e8bfd71b26be1ba82191150edbd26b9c410d0bb",
   "caption_transcribe.py": "1cf322caf8da5e327a6ca6ef5765f946920ef3bf76e61e8530108e2724651f0e",
-  "render-edition.mjs": "7a816e31531965e59876364314b0f0bb60374ab4d532fb19b5b926d366a8f71c",
+  "render-edition.mjs": "2e8d4173796ad2088ced9b0269b9c7b5f8eef6c4bd8bc37c44af699f93febb85",
   "flashscan.py": "e4bbe41015f2bcf6623da69e82a280b93f0767199955ee9673394b4282febd56",
   "video/templates/daily-openmotion-v1/index.html": "8c9191793edcbdce61de420ddcc366f94f5d0d0f98b60d2874895dd6e4147168",
   "video/templates/daily-openmotion-v1/daily.css": "6b2097e9050fa926357449c8070cb42cfbcc7c839f65408ce6ecd36a1e9456a0",
