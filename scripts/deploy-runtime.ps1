@@ -55,10 +55,16 @@ function Deploy-ExtensionRuntime {
   $manifestOut = $manifest | ConvertTo-Json -Depth 20
   [IO.File]::WriteAllText($manifestPath, $manifestOut + "`n", [Text.UTF8Encoding]::new($false))
 
-  # Prune old runtime SW stamps (keep newest 2 only)
+  # Prune old runtime SW stamps (never prune the active manifest entry; keep newest 2 inactive only)
+  $activeSwName = [IO.Path]::GetFileName([string]$manifest.background.service_worker)
+  if ([string]::IsNullOrWhiteSpace($activeSwName)) {
+    throw "manifest.json does not reference an active service worker file."
+  }
+  $inactiveSw = @(Get-ChildItem -Path $rtExt -Filter 'background-sw-r*.js' |
+    Where-Object { $_.Name -ine $activeSwName })
+  $keepInactive = @($inactiveSw | Sort-Object Name -Descending | Select-Object -First 2 | ForEach-Object { $_.Name })
   Get-ChildItem -Path $rtExt -Filter 'background-sw-r*.js' |
-    Sort-Object LastWriteTime -Descending |
-    Select-Object -Skip 2 |
+    Where-Object { $_.Name -ine $activeSwName -and $keepInactive -notcontains $_.Name } |
     Remove-Item -Force -ErrorAction SilentlyContinue
 
   Write-Host "PASS extension runtime: $rtExt (version=$($manifest.version), sw=$swName)" -ForegroundColor Green

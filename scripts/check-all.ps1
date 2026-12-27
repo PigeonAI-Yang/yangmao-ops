@@ -96,6 +96,10 @@ try {
     }
   }
 
+  Invoke-Step '5b. Runtime auto-update and deploy pruning tests' {
+    pwsh -NoProfile -NonInteractive -File checks/auto-update-runtime-check.ps1
+  }
+
   if (-not $SkipRust) {
     if (-not $env:CARGO_TARGET_DIR) {
       $sharedTarget = 'J:\PigeonYang\yangmao-ops\target'
