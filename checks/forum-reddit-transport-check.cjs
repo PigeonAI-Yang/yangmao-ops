@@ -188,6 +188,67 @@ function transportWorld() {
   ck("linux.do 无“前”的相对时间可解析", Number.isFinite(linuxAt) && Date.now() - linuxAt >= 45000 && Date.now() - linuxAt < 120000,
     String(linuxListing.items && linuxListing.items[0] && linuxListing.items[0].active_at));
 
+  function mockEl(textValue, options = {}) {
+    return {
+      innerText: textValue || "", textContent: textValue || "",
+      getAttribute: name => (options.attrs || {})[name] ?? null,
+      querySelector: sel => (options.one || {})[sel] || null,
+      querySelectorAll: sel => (options.all || {})[sel] || [],
+      closest: sel => (options.closestTo || {})[sel] || null,
+    };
+  }
+  const authorSelector = ".names .username,a[href^='/u/']";
+  const topicPost = mockEl("", {all: {[authorSelector]: [mockEl(""), mockEl("linuxuser")]}});
+  const bodyEl = mockEl("真实正文", {closestTo: {".topic-post": topicPost}, all: {"a[href]": [], "img[src]": []}});
+  const replyPost = mockEl("", {all: {[authorSelector]: [mockEl(""), mockEl("replyuser")]}});
+  const replyBody = mockEl("真实回复");
+  replyPost.querySelector = sel => sel === ".cooked,.post,.reply_content,.markdown_body" ? replyBody : null;
+  const titleEl = mockEl("真实标题");
+  const detailDocument = {
+    title: "真实标题 - LINUX DO", visibilityState: "visible",
+    body: {innerText: `普通讨论 ${"内容 ".repeat(80)}`, querySelector: () => null},
+    querySelector: sel => {
+      if (sel === "#topic,.topic-post,.topic-body,article") return topicPost;
+      if (sel === "#post_1 .cooked,article[data-post-number='1'] .cooked,.topic-post:first-child .cooked,.cooked,.topic-post .post,.post") return bodyEl;
+      if (sel === "h1,.topic-title,.header .item_title") return titleEl;
+      return null;
+    },
+    querySelectorAll: sel => sel === ".topic-post:not(:first-child)" ? [replyPost] : [],
+  };
+  const detailPage = {
+    document: detailDocument,
+    location: {href: "https://linux.do/t/topic/123", hostname: "linux.do"},
+    performance: {getEntriesByType: () => [{responseStatus: 200}]},
+    URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise,
+  };
+  vm.createContext(detailPage);
+  vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), detailPage);
+  const linuxDetail = detailPage.YangmaoForumReddit.extractInPage("forum", "topic");
+  ck("linux.do 作者取真实用户名而不是空头像链接", linuxDetail.topic && linuxDetail.topic.author === "linuxuser" &&
+    linuxDetail.replies && linuxDetail.replies[0] && linuxDetail.replies[0].author === "replyuser",
+    JSON.stringify({topic: linuxDetail.topic && linuxDetail.topic.author, reply: linuxDetail.replies && linuxDetail.replies[0] && linuxDetail.replies[0].author}));
+
+  const nowMs = Date.now();
+  const isoHours = h => new Date(nowMs - h * 3600000).toISOString();
+  const scrollStates = [
+    [1, 2, 3], [4, 5, 6], [7, 8, 9], [20, 25, 26],
+  ].map(group => group.map(h => ({getAttribute: name => name === "created-timestamp" ? isoHours(h) : null})));
+  let scrollState = 0, scrolls = 0;
+  const expansionDocument = {
+    body: {scrollHeight: 1000},
+    documentElement: {scrollHeight: 1000},
+    querySelectorAll: sel => sel === "shreddit-post" ? scrollStates[scrollState] : [],
+  };
+  const expansionPage = {
+    document: expansionDocument, setTimeout, URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise,
+  };
+  expansionPage.window = Object.assign(expansionPage, {scrollTo: () => {scrolls += 1; scrollState = Math.min(scrollState + 1, scrollStates.length - 1);}});
+  vm.createContext(expansionPage);
+  vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), expansionPage);
+  const expanded = await expansionPage.YangmaoForumReddit.expandInPage("reddit", nowMs - 24 * 3600000, 10, 1);
+  ck("Reddit 虚拟列表数量不变时仍按最旧时间继续翻页", expanded.oldest <= nowMs - 24 * 3600000 && scrolls >= 3,
+    JSON.stringify({oldest: expanded.oldest, scrolls}));
+
   console.log(`PASS ${pass} checks`);
   if (fail) process.exit(1);
 })().catch(error => {console.error(error); process.exit(1);});

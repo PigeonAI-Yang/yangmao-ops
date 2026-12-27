@@ -7,6 +7,14 @@
     };
     const clean = value => String(value || "").replace(/\s+/g, " ").trim();
     const text = el => clean(el && (el.innerText || el.textContent));
+    const firstText = (root, selector) => {
+      if (!root || !root.querySelectorAll) return null;
+      for (const el of root.querySelectorAll(selector)) {
+        const value = text(el);
+        if (value) return value;
+      }
+      return null;
+    };
     const attr = (el, name) => el && el.getAttribute ? el.getAttribute(name) : null;
     const iso = value => {
       if (!value) return null;
@@ -196,13 +204,17 @@
     const contentRoot = document.querySelector(
       linux ? "#topic,.topic-post,.topic-body,article" : "#Main .topic,.box .topic_content,#Main,article") || document.body;
     const bodyEl = document.querySelector(
-      linux ? ".cooked,.topic-post .post,.post" : ".topic_content,.cell .markdown_body,.reply_content,article") || contentRoot;
+      linux ? "#post_1 .cooked,article[data-post-number='1'] .cooked,.topic-post:first-child .cooked,.cooked,.topic-post .post,.post" :
+        ".topic_content,.cell .markdown_body,.reply_content,article") || contentRoot;
+    const postScope = linux && bodyEl.closest ? (bodyEl.closest(".topic-post") || document.querySelector("#post_1,.topic-post") || document) : document;
+    const authorSelector = linux ? ".names .username,a[href^='/u/']" : ".creator a,a[href^='/u/'],a[href^='/member/'],.header small.gray a";
+    const replyAuthorSelector = linux ? ".names .username,a[href^='/u/']" : ".creator a,a[href^='/u/'],a[href^='/member/'],.dark";
     const replyEls = [...document.querySelectorAll(
-      linux ? ".topic-post:not(:first-of-type),article:not(:first-of-type)" : ".cell[id^='r_'],div[id^='r_'][data-reply-id],.doc_comments .cell")];
+      linux ? ".topic-post:not(:first-child)" : ".cell[id^='r_'],div[id^='r_'][data-reply-id],.doc_comments .cell")];
     const seenReplies = new Set();
     const replies = replyEls.slice(0, 40).map(el => ({
       id: attr(el, "data-reply-id") || attr(el, "id") || null,
-      author: text(el.querySelector(".creator a,a[href^='/u/'],a[href^='/member/'],.dark")) || null,
+      author: firstText(el, replyAuthorSelector),
       active_at: firstTime(el) || relative(text(el.querySelector(".fade.small,.ago"))),
       body: text(el.querySelector(".cooked,.post,.reply_content,.markdown_body")) || text(el).slice(0, 1600),
     })).filter(r => {
@@ -214,7 +226,7 @@
     base.topic = {
       url: location.href,
       title: text(document.querySelector("h1,.topic-title,.header .item_title")) || clean(document.title),
-      author: text(document.querySelector(".creator a,a[href^='/u/'],a[href^='/member/'],.header small.gray a")) || null,
+      author: firstText(postScope, authorSelector),
       active_at: firstTime(document.body),
     };
     base.body = text(bodyEl).slice(0, 12000);
@@ -226,7 +238,7 @@
     return base;
   }
 
-  async function expandInPage(kind, startMs, maxRounds) {
+  async function expandInPage(kind, startMs, maxRounds, stepMs = 900) {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     const count = () => kind === "reddit" ?
       document.querySelectorAll("shreddit-post").length :
@@ -237,14 +249,18 @@
       const times = posts.map(el => Date.parse(el.getAttribute("created-timestamp") || "")).filter(Number.isFinite);
       return times.length ? Math.min(...times) : null;
     };
-    let before = count(), stable = 0;
+    let before = count(), stable = 0, oldestSeen = oldest();
     for (let round = 0; round < maxRounds; round++) {
       const old = oldest();
       if (kind === "reddit" && old !== null && old <= startMs) break;
       window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
-      await wait(900);
+      await wait(stepMs);
       const now = count();
-      if (now === before) stable += 1; else {stable = 0; before = now;}
+      const currentOldest = oldest();
+      const reachedOlder = currentOldest !== null && (oldestSeen === null || currentOldest < oldestSeen);
+      if (now === before && !reachedOlder) stable += 1;
+      else {stable = 0; before = now;}
+      if (reachedOlder) oldestSeen = currentOldest;
       if (stable >= 2) break;
     }
     return {count: before, oldest: oldest()};
