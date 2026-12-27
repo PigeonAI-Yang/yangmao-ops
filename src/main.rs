@@ -39,6 +39,7 @@ mod pool;
 mod manual_x;
 mod morning_public;
 mod morning_round;
+mod morning_overview;
 mod morning_schedule;
 mod morning_x;
 mod morning_w1;
@@ -1628,6 +1629,8 @@ async fn main() -> Result<()> {
                 .route("/api/x-post-metrics",axum::routing::post(x_post_metrics::apply))
                 .route("/api/days/:date/x-post-metrics",get(x_post_metrics::read))
                 .route("/api/days/:date/morning-round",get(morning_round::native::route))
+                .route("/api/days/:date/morning-overview",get(morning_overview::read))
+                .route("/api/days/:date/morning-overview-artifact/:kind",get(morning_overview::artifact))
                 .route("/api/days/:date/role-work/:id",get(work_handoffs::read_one))
                 .route("/api/days/:date/writing-handoff",get(writing_handoff::read_day))
                 .route("/api/days/:date/writing-handoff/:id",get(writing_handoff::read_one))

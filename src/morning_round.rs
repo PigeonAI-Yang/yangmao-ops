@@ -31,6 +31,10 @@ pub(crate) fn manual_browser_sources(lane:&str)->Vec<(&'static str,&'static str)
     if lane!="x-intake"{return vec![];}
     QUEUE.iter().filter(|s|s.1=="x").map(|s|(s.0,s.2)).collect()
 }
+
+pub(crate) fn queue_sources()->Vec<(&'static str,&'static str,&'static str)>{
+    QUEUE.iter().map(|s|(s.0,s.1,s.2)).collect()
+}
 const QUEUE: &[Source] = &[
     Source(
         "2082851520417255750",
