@@ -577,7 +577,7 @@ function relationFollowRead(expected,dispatch,night,captureAccountControls=false
       identityFn=(0,eval)("("+identitySrc+")");
     else identityEvalError=identitySrc==null?"identity_src_absent":"identity_src_invalid";
   }catch(e){identityFn=null;identityEvalError=String(e&&e.message||e).slice(0,120);}
-  const proof=identityProof||(()=>{try{return identityFn?identityFn(expected.account,location.href):null;}catch{return null;}})();
+  const proof=identityProof||(()=>{try{return identityFn?identityFn(expected.account,location.href,behind?{behindDialog:true}:undefined):null;}catch{return null;}})();
   const probe={}; // 控件解析轨迹累积器——随 account_controls 走 execution_trace
   const handleToken="@"+expected.target;
   const handleRe=new RegExp("(?<![A-Za-z0-9_])"+handleToken+"(?![A-Za-z0-9_])","i");
@@ -912,12 +912,13 @@ function relationProofCached(documentId){
   if(Date.now()-e.at>RELATION_PROOF_CACHE_TTL){relationProofCache.delete(documentId);return null;}
   return e.proof?.verdict==="confirmed"?e.proof:null;
 }
-async function relationIdentityProof(tabId,documentId,account,url){
+async function relationIdentityProof(tabId,documentId,account,url,behindDialog=false){
   const fn=globalThis.YangmaoIdentityProof?.inPage;
   if(typeof fn!=="function"||typeof account!=="string"||!account)return null;
   try{
     const target=documentId?{tabId,documentIds:[documentId]}:{tabId,frameIds:[0]};
-    const [entry]=await chrome.scripting.executeScript({target,func:fn,args:[account,url||null]}).catch(()=>[]);
+    const args=behindDialog?[account,url||null,{behindDialog:true}]:[account,url||null];
+    const [entry]=await chrome.scripting.executeScript({target,func:fn,args}).catch(()=>[]);
     const proof=entry?.result;
     if(proof&&typeof proof==="object"&&typeof proof.verdict==="string"){
       if(documentId&&proof.verdict==="confirmed"){
@@ -940,7 +941,9 @@ async function relationFollowReadAuto(tabId,target,readArgs,url){
   const account=readArgs?.[0]?.account;
   const docId=target?.documentIds?.[0]||null;
   // 同一文档可能已切换账号。点击前重新取证，不能复用上一次只读结果。
-  const acting=Boolean(readArgs[1])||["open","menu","submit"].includes(readArgs[2]?.stage);
+  const stage=readArgs?.[2]?.stage||null;
+  const behind=["confirmation","menu","submit"].includes(stage);
+  const acting=Boolean(readArgs[1])||["open","menu","submit"].includes(stage);
   const cached=docId&&!acting?relationProofCached(docId):null;
   const run=(proof,tgt)=>chrome.scripting.executeScript({target:tgt,injectImmediately:true,
     func:relationFollowRead,
@@ -958,7 +961,7 @@ async function relationFollowReadAuto(tabId,target,readArgs,url){
   // 钉住时仍可能命中），再惰性补取 func 直引（钉同一 documentId 防陈旧）。
   if(identityPending&&account&&!cached){
     const proof=(!acting&&relationProofCached(entry.documentId))||
-      await relationIdentityProof(tabId,entry.documentId,account,url);
+      await relationIdentityProof(tabId,entry.documentId,account,url,behind);
     if(proof){
       const docTarget={tabId,documentIds:[entry.documentId]};
       const [again]=await run(proof,docTarget);
