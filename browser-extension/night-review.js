@@ -452,7 +452,10 @@ async function nightReviewCommand(message,sender,run){
         if(submitStop)return report(submitStop);
         dispatch=confirmation.result?.status==="confirmed_once"?"acknowledged":
           confirmation.result?.status==="document_unconfirmed"?"unknown":"not_dispatched";
-        if(trace)trace.confirm_dispatch=dispatch;
+        if(trace){
+          trace.confirm_dispatch=dispatch;
+          trace.submit_status=confirmation.result?.status||"no_result";
+        }
         break;
       }
       if(!["menu_available","confirmation_unconfirmed"].includes(checked.result?.status))break;

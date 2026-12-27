@@ -703,7 +703,7 @@ function makeSwWorld({blockEval, html}) {
     calls.push(func && func.name);
     const documentId = target.documentIds ? target.documentIds[0] : "doc-1";
     if (func === w.YangmaoIdentityProof.inPage || (func && func.name === "identityProofInPage")) {
-      return [{frameId: 0, documentId, result: w.YangmaoIdentityProof.inPage(args[0], args[1])}];
+      return [{frameId: 0, documentId, result: w.YangmaoIdentityProof.inPage(args[0], args[1], args[2])}];
     }
     if (func && func.name === "relationFollowRead") {
       return [{frameId: 0, documentId, result: w.relationFollowRead(...args)}];
@@ -786,6 +786,51 @@ function makeSwWorld({blockEval, html}) {
     ck("AF7 弹层在场 profile_unconfirmed", r.result && r.result.status === "profile_unconfirmed",
       r.result && r.result.status);
     ck("AF7 1 跳不取证", calls.length === 1, calls.length);
+  }
+  // AF8 Issue #220 回归：eval 死 + 取关确认弹层把背景壳设为 aria-hidden="true"，
+  // stage="submit" 绕过缓存做活体复核时必须仍能识别背景身份并点击确认按钮
+  {
+    const html = `<div aria-hidden="true">${NAV}${VIEWER}${profileMain(`<div>${IDLINE}${COUNTS}<div class="actions"><button aria-label="Following @${TARGET}">Following</button></div></div>`)}</div>${SHEET_EN}`;
+    const {sandbox, w, calls} = makeSwWorld({blockEval: true, html});
+    let clicked = 0;
+    const confirmBtn = [...w.document.querySelectorAll('[role="dialog"] button')].find(b => /unfollow/i.test(b.innerText));
+    confirmBtn.click = () => { clicked++; };
+    const night = {stage: "submit", expires: new Date(Date.now() + 60000).toISOString()};
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, documentIds: ["doc-1"]},
+      [EXPECTED, null, night, true], `https://x.com/${TARGET}`);
+    ck("AF8 modal-behind submit confirmed_once", r.result && r.result.status === "confirmed_once",
+      r.result && r.result.status);
+    ck("AF8 confirm button clicked once", clicked === 1, clicked);
+    ck("AF8 活体取证 3 跳", calls.length === 3, calls.length);
+  }
+  // AF9 Issue #220 安全不变量：背景 inert 且账号被切换为错号时，stage="submit" 仍判 wrong_account 且绝不点击
+  {
+    const html = `<div inert>${NAV_WRONG}${VIEWER_WRONG}${profileMain(`<div>${IDLINE}${COUNTS}<div class="actions"><button aria-label="Following @${TARGET}">Following</button></div></div>`)}</div>${SHEET_EN}`;
+    const {sandbox, w} = makeSwWorld({blockEval: true, html});
+    let clicked = 0;
+    const confirmBtn = [...w.document.querySelectorAll('[role="dialog"] button')].find(b => /unfollow/i.test(b.innerText));
+    confirmBtn.click = () => { clicked++; };
+    const night = {stage: "submit", expires: new Date(Date.now() + 60000).toISOString()};
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, documentIds: ["doc-1"]},
+      [EXPECTED, null, night, true], `https://x.com/${TARGET}`);
+    ck("AF9 modal-behind wrong_account", r.result && r.result.status === "wrong_account",
+      r.result && r.result.status);
+    ck("AF9 错号绝不点击", clicked === 0, clicked);
+  }
+  // AF10 Issue #220 弹层内含目标 @handle 链接时，不污染账号行矛盾判定
+  {
+    const sheetWithLink = `<div role="dialog"><h2>Unfollow <a href="/${TARGET}">@${TARGET}</a>?</h2><button>Unfollow</button><button>Cancel</button></div>`;
+    const html = `<div aria-hidden="true">${NAV}${VIEWER}${profileMain(`<div>${IDLINE}${COUNTS}<div class="actions"><button aria-label="Following @${TARGET}">Following</button></div></div>`)}</div>${sheetWithLink}`;
+    const {sandbox, w} = makeSwWorld({blockEval: true, html});
+    let clicked = 0;
+    const confirmBtn = [...w.document.querySelectorAll('[role="dialog"] button')].find(b => /unfollow/i.test(b.innerText));
+    confirmBtn.click = () => { clicked++; };
+    const night = {stage: "submit", expires: new Date(Date.now() + 60000).toISOString()};
+    const r = await sandbox.relationFollowReadAuto(501, {tabId: 501, documentIds: ["doc-1"]},
+      [EXPECTED, null, night, true], `https://x.com/${TARGET}`);
+    ck("AF10 弹层含目标链接不误判错号", r.result && r.result.status === "confirmed_once",
+      r.result && r.result.status);
+    ck("AF10 confirm button clicked once", clicked === 1, clicked);
   }
 
   console.log(`relationship-anchor-check: ${pass} passed, ${failn} failed`);

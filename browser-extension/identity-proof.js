@@ -42,14 +42,18 @@
   //   中间态：只有一条独立证据命中、其余缺失（非矛盾）→ uncertain，
   //   探测循环不判 confirmed；零命中零矛盾 → unconfirmed。
   //   每条命中/矛盾/缺失逐项记账（信号名、命中值、来源选择器形态）。
-  function identityProofInPage(account, expectedUrl) {
+  function identityProofInPage(account, expectedUrl, opts) {
+    const behindDialog = Boolean(opts && opts.behindDialog);
     const handle = String(account || "").trim().toLowerCase();
     const name = handle.replace(/^@/, "");
     const ownPath = "/" + name;
     const cut = (s, n) => typeof s === "string" ? s.slice(0, n) : null;
-    const visible = el => el instanceof Element && el.getClientRects().length > 0 &&
+    const actualVisible = el => el instanceof Element && el.getClientRects().length > 0 &&
       !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
       getComputedStyle(el).visibility === "visible";
+    const visible = el => actualVisible(el) || (behindDialog && el instanceof Element &&
+      el.getClientRects().length > 0 && !el.closest('[hidden]') &&
+      getComputedStyle(el).visibility === "visible");
     const all = (root, q) => [...(root?.querySelectorAll(q) || [])].filter(visible);
     const textOf = el => el?.innerText || el?.textContent || "";
     const handleRe = /@[A-Za-z0-9_]{1,15}\b/g;
@@ -77,14 +81,17 @@
     const evidence = [];
     const rec = (signal, state, detail) => { evidence.push({ signal, state, ...(detail || {}) }); };
 
-    const dialogs = all(document, '[role="dialog"],[role="alertdialog"]');
+    const dialogs = [...(document.querySelectorAll('[role="dialog"],[role="alertdialog"]') || [])].filter(actualVisible);
     const navs = all(document, "nav");
     // 账号行候选：全文档枚举 + 区域排除。census 形态 X 新 DOM 里 nav 无
     // header/banner 祖先（job46 解剖 scoped=false 死因），改用排除区保安全：
     // main/article/[role=main] 内部防撞自己帖子与名单头部的 handle 碰撞；
     // nav 内部命中已归 nav_profile_href 信号，不重复计。own-list 头部恰好
-    // 显示本号 handle 落在排除区内，既不命中也不矛盾。
-    const EXCLUDED = 'main,article,[role="main"],nav';
+    // 显示本号 handle 落在排除区内，既不命中也不矛盾。behindDialog 模式下
+    // 额外排除 dialog 内部，防止取关确认弹层中的 @target 文本/链接污染账号行。
+    const EXCLUDED = behindDialog
+      ? 'main,article,[role="main"],nav,[role="dialog"],[role="alertdialog"],dialog'
+      : 'main,article,[role="main"],nav';
     const inExcluded = el => !!el?.closest?.(EXCLUDED);
     // 祖先标签链三层（近→远），再失败时 trace 直接指认 chip 住所。
     const ancestorsOf = el => {
