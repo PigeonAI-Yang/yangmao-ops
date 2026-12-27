@@ -342,6 +342,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     extension_jobs::schema(&c)?;
     morning_round::x_lists::intake_schema(&c)?;
     morning_round::x_shadow::shadow_schema(&c)?;
+    morning_round::forum_reddit::schema(&c)?;
     x_read_scan::schema(&c)?;
     x_thread::schema(&c)?;
     article_repair::schema(&c)?;
@@ -1500,6 +1501,14 @@ async fn main() -> Result<()> {
                 ensure!(!authorized,
                     "W1 本班归属工作台自动执行，但启动参数缺 --w1-native；拒绝无声漏班");
             }
+            if !forum_w2_native && daily_database(&db) {
+                let day=chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
+                    .date_naive().to_string();
+                let release=site.join("docs").join("operations").join("runs").join(&day)
+                    .join("first-pass/morning/native-forum-w2-release.json");
+                ensure!(!release.is_file(),
+                    "论坛/W2 本班已让出工作台执行，但启动参数缺 --forum-w2-native；拒绝无声漏班");
+            }
             drop(connection_for_schema);
             let reader_bundle = installed
                 .as_ref()
@@ -1611,6 +1620,8 @@ async fn main() -> Result<()> {
         .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
                 .route("/api/x-list-intake-shadow",axum::routing::post(morning_round::x_shadow::shadow_apply)
         .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
+                .route("/api/forum-reddit-intake",axum::routing::post(morning_round::forum_reddit::apply)
+        .layer(axum::extract::DefaultBodyLimit::max(24*1024*1024)))
                 .route("/api/x-read-scan",axum::routing::post(x_read_scan::apply)
         .layer(axum::extract::DefaultBodyLimit::max(8*1024*1024)))
                 .route("/api/days/:date/x-list-intake",get(morning_round::x_lists::intake_read))

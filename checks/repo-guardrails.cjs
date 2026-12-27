@@ -90,6 +90,7 @@ const TAB_CREATE_ALLOWLIST = new Set([
   "browser-extension/daily-video-publish.js",
   "browser-extension/desktop-identity.js",
   "browser-extension/desktop-transport.js",
+  "browser-extension/forum-reddit-transport.js",
   "browser-extension/growth-chrome.js",
   "browser-extension/relationship-follow.js",
   "browser-extension/screenshot-transport.js",

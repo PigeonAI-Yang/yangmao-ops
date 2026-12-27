@@ -23,6 +23,9 @@ pub(crate) mod x_lists;
 #[path = "x_list_shadow.rs"]
 pub(crate) mod x_shadow;
 
+#[path = "forum_reddit_intake.rs"]
+pub(crate) mod forum_reddit;
+
 struct Source(&'static str, &'static str, &'static str);
 pub(crate) fn manual_browser_sources(lane:&str)->Vec<(&'static str,&'static str)>{
     if lane!="x-intake"{return vec![];}

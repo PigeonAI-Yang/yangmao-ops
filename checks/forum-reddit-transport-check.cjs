@@ -1,0 +1,173 @@
+// forum/reddit managed-Chrome lane behavior regression: visible normal lane window,
+// serial next→claim→finish transport, read-only capture shape, owned tab closeout,
+// and background wiring. Uses a stateful Chrome mock; no browser or network needed.
+const fs = require("fs");
+const vm = require("vm");
+const path = require("path");
+
+const EXT = path.join(__dirname, "..", "browser-extension");
+let pass = 0, fail = 0;
+function ck(name, cond, extra) {
+  if (cond) pass++;
+  else {fail++; console.log("FAIL", name, extra || "");}
+}
+
+function transportWorld() {
+  const world = {
+    windows: new Map(), tabs: new Map(), nextWindowId: 100, nextTabId: 500,
+    createdWindows: [], removedTabs: [], updates: [], scriptCalls: 0,
+    finishBodies: [], focusRestored: false,
+  };
+  const chrome = {
+    system: {display: {getInfo: async () => [
+      {isPrimary: true, bounds: {left: 0, top: 0, width: 1920, height: 1080}},
+      {isPrimary: false, bounds: {left: 0, top: 1080, width: 1600, height: 900}},
+    ]}},
+    windows: {
+      getAll: async () => [...world.windows.values()].map(w => ({...w, tabs: [...world.tabs.values()].filter(t => t.windowId === w.id)})),
+      create: async opts => {
+        const id = world.nextWindowId++;
+        const tab = {id: world.nextTabId++, windowId: id, url: opts.url, active: true, incognito: false, pinned: false};
+        world.tabs.set(tab.id, tab);
+        const win = {id, type: opts.type, incognito: false, state: opts.state, width: opts.width, height: opts.height,
+          left: opts.left, top: opts.top, focused: !!opts.focused, tabs: [tab]};
+        world.windows.set(id, win);
+        world.createdWindows.push({...opts, id});
+        return {...win, tabs: [tab]};
+      },
+      update: async (id, opts) => {
+        const win = world.windows.get(id);
+        if (win) Object.assign(win, opts);
+        world.updates.push({id, ...opts});
+        if (id === 7 && opts.focused) world.focusRestored = true;
+        return win;
+      },
+      getLastFocused: async () => ({id: 7}),
+    },
+    tabs: {
+      create: async opts => {
+        const tab = {id: world.nextTabId++, windowId: opts.windowId, url: opts.url, active: !!opts.active,
+          incognito: false, pinned: false, pendingUrl: ""};
+        world.tabs.set(tab.id, tab);
+        return {...tab};
+      },
+      update: async (id, opts) => {
+        const tab = world.tabs.get(id);
+        if (!tab) throw new Error("missing tab");
+        Object.assign(tab, opts);
+        if (opts.url) tab.pendingUrl = "";
+        return {...tab};
+      },
+      get: async id => {
+        const tab = world.tabs.get(id);
+        if (!tab) throw new Error("missing tab");
+        return {...tab};
+      },
+      remove: async id => {
+        world.removedTabs.push(id);
+        world.tabs.delete(id);
+      },
+    },
+    scripting: {executeScript: async ({target, func, args}) => {
+      world.scriptCalls += 1;
+      const source = String(func);
+      if (args && args.length === 2) {
+        const [kind, mode] = args;
+        const result = mode === "listing" ? {
+          page_kind: "listing", url: "https://www.v2ex.com/go/deals", final_url: "https://www.v2ex.com/go/deals",
+          observed_at: new Date().toISOString(), items: [
+            {url: "https://www.v2ex.com/t/123", title: "测试优惠", active_at: "2026-12-28T06:00:00+08:00", reported_replies: 2},
+            {url: "https://www.v2ex.com/t/100", title: "窗前旧帖", active_at: "2026-12-27T06:00:00+08:00", reported_replies: 1},
+          ], next_url: null,
+        } : {
+          page_kind: "topic", url: "https://www.v2ex.com/t/123", final_url: "https://www.v2ex.com/t/123",
+          observed_at: new Date().toISOString(), body: "真实正文", body_truncated: false,
+          replies: [{author: "a", body: "回复"}], visible_replies: 1,
+        };
+        return [{result, documentId: target.documentIds ? target.documentIds[0] : "doc-1"}];
+      }
+      if (/=> 1|=>1/.test(source)) return [{result: 1, documentId: "doc-1"}];
+      return [{result: {href: "https://www.v2ex.com/go/deals", ready: "complete", text: 1000, forum: true, reddit: false}, documentId: "doc-1"}];
+    }},
+  };
+  const packet = {source_id: "v2ex-deals", kind: "forum", url: "https://www.v2ex.com/go/deals", readonly: true,
+    window: {date: "2026-12-28", start: "2026-12-27T07:30:00+08:00", end: "2026-12-28T07:30:00+08:00"},
+    collect: {request_interval_seconds: 0, reddit_topic_limit: 1, forum_page_limit: 2, forum_topic_limit: 1}};
+  const job = {id: 42, lease: "0123456789abcdef0123456789abcdef", packet, deadline: new Date(Date.now() + 600000).toISOString()};
+  const fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.action === "next") return {ok: true, json: async () => ({job: {id: job.id}})};
+    if (body.action === "claim") return {ok: true, json: async () => ({job})};
+    if (body.action === "finish") {
+      world.finishBodies.push(body);
+      return {ok: true, json: async () => ({ok: true})};
+    }
+    throw new Error("unexpected action " + body.action);
+  };
+  const sandbox = {
+    console, chrome, fetch, AbortSignal, URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise, Intl,
+    YangmaoDesktopIdentity: {caller: async () => ({engine: "chrome", instance_id: "managed-chrome", profile_id: "managed-chrome-profile"})},
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  for (const file of ["forum-reddit.js", "forum-reddit-transport.js"])
+    vm.runInContext(fs.readFileSync(path.join(EXT, file), "utf8"), sandbox, {filename: file});
+  return {world, sandbox, job};
+}
+
+(async () => {
+  const {world, sandbox} = transportWorld();
+  const transport = sandbox.YangmaoForumRedditTransport.create({
+    engine: () => "chrome",
+    pairingToken: async () => "token",
+    waiting: async () => {},
+    reloading: () => false,
+    stops: new Map(),
+  });
+  await transport.poll();
+
+  ck("finish 已交回且 outcome=capture", world.finishBodies.length === 1 && world.finishBodies[0].outcome === "capture",
+    JSON.stringify(world.finishBodies[0] && {outcome: world.finishBodies[0].outcome, reason: world.finishBodies[0].reason}));
+  const finish = world.finishBodies[0] || {};
+  ck("capture schema/readonly/source 正确", finish.capture && finish.capture.schema === "yangmao-forum-reddit-intake-v1" &&
+    finish.capture.readonly === true && finish.capture.source_id === "v2ex-deals" && finish.capture.source_kind === "forum",
+    JSON.stringify(finish.capture && {schema: finish.capture.schema, readonly: finish.capture.readonly, source: finish.capture.source_id}));
+  ck("listing+topic 两页都入 pages", finish.capture && finish.capture.pages && finish.capture.pages.length === 2,
+    String(finish.capture && finish.capture.pages && finish.capture.pages.length));
+  ck("coverage 有 listed/bodies/window_proven", finish.capture && finish.capture.coverage &&
+    finish.capture.coverage.listed === 2 && finish.capture.coverage.bodies === 1 && finish.capture.coverage.window_proven === true,
+    JSON.stringify(finish.capture && finish.capture.coverage));
+  ck("finish 携带浏览器身份", finish.browser && finish.browser.engine === "chrome" && finish.browser.instance_id === "managed-chrome");
+  ck("采集标签最终关闭", world.removedTabs.length === 1, JSON.stringify(world.removedTabs));
+
+  const win = world.createdWindows[0];
+  ck("lane 窗 type=normal state=normal 非 offscreen/minimized", !!win && win.type === "normal" && win.state === "normal" &&
+    win.width === 800 && win.height === 600 && win.left >= 0 && win.top >= 1080 && win.left + 800 <= 1600 && win.top + 600 <= 1980,
+    JSON.stringify(win));
+  ck("lane 锚点是 reader-blank marker", !!win && typeof win.url === "string" && win.url.includes("reader-blank#ym-lane-forum-reddit"), win && win.url);
+  ck("前台窗口已恢复", world.focusRestored === true);
+  ck("transport 忙态复位", transport.busy() === false);
+
+  const background = fs.readFileSync(path.join(EXT, "background.js"), "utf8");
+  ck("background 装载 forum-reddit 模块", background.includes('importScripts("forum-reddit.js")') && background.includes('importScripts("forum-reddit-transport.js")'));
+  ck("background alarm 轮询 forumRedditTransport", background.includes("forumRedditTransport.poll()"));
+  ck("网络停点监听覆盖 linux/v2ex/reddit", /urls:\["https:\/\/x\.com\/\*","https:\/\/linux\.do\/\*","https:\/\/www\.v2ex\.com\/\*","https:\/\/www\.reddit\.com\/\*"\]/.test(background));
+  ck("孤儿收割白名单含 forum-reddit", /lanes:\[[^\]]*"forum-reddit"/.test(background));
+
+  function extractorStop(title, body, status) {
+    const page = {
+      document: {title, body: {innerText: body}, visibilityState: "visible"},
+      location: {href: "https://linux.do/c/welfare/36"},
+      performance: {getEntriesByType: () => [{responseStatus: status}]},
+      URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise,
+    };
+    vm.createContext(page);
+    vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), page);
+    return page.YangmaoForumReddit.extractInPage("forum", "listing").stop;
+  }
+  ck("空壳 Cloudflare 403 也落成访问停点", extractorStop("请稍候…", "", 403)?.reason === "challenge");
+  ck("Reddit network-security 拦截落成访问停点", extractorStop("", "You've been blocked by network security. File a ticket", 403)?.reason === "challenge");
+
+  console.log(`PASS ${pass} checks`);
+  if (fail) process.exit(1);
+})().catch(error => {console.error(error); process.exit(1);});

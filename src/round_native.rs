@@ -340,15 +340,18 @@ pub(crate) fn tick(app:&Arc<App>)->Result<()> {
     let day=now.date_naive().to_string();
     let cutoff=chrono::NaiveTime::from_hms_opt(7,30,0).unwrap();
     let mut c=crate::connection(&app.db)?;
+    crate::morning_round::forum_reddit::settle_expired(&c,&Utc::now().to_rfc3339())?;
     c.execute("UPDATE native_round_stages AS s SET state='interrupted',body=json_set(body,'$.state','interrupted',
         '$.reason','上一步可能已发送；原件保留，只对账不重发','$.request_outcome_unknown',json('true'))
-        WHERE s.state IN ('receiving','in_flight') AND EXISTS(SELECT 1 FROM native_round_requests r
+        WHERE s.state IN ('receiving','in_flight') AND COALESCE(json_extract(s.body,'$.mode'),'')<>'managed_chrome'
+        AND EXISTS(SELECT 1 FROM native_round_requests r
         WHERE r.day=s.day AND r.source=s.source AND r.state='in_flight')",[])?;
     c.execute("UPDATE native_round_stages AS s SET
         state=CASE WHEN s.state='receiving' THEN 'partial' ELSE 'not_read' END,
         body=json_set(body,'$.state',CASE WHEN s.state='receiving' THEN 'partial' ELSE 'not_read' END,
         '$.reason','服务中断；无未决请求，保留已读原件', '$.request_outcome_unknown',json('false'))
-        WHERE s.state IN ('receiving','in_flight') AND EXISTS(SELECT 1 FROM native_round_source_grants g
+        WHERE s.state IN ('receiving','in_flight') AND COALESCE(json_extract(s.body,'$.mode'),'')<>'managed_chrome'
+        AND EXISTS(SELECT 1 FROM native_round_source_grants g
         WHERE g.day=s.day AND g.source=s.source)",[])?;
     if now.time()<cutoff{return Ok(());}
     let Some((sha,doc))=authority(app,&day)? else{return Ok(());};
@@ -369,8 +372,34 @@ pub(crate) fn tick(app:&Arc<App>)->Result<()> {
             LEFT JOIN native_round_stages s ON s.day=g.day AND s.source=g.source
             WHERE g.day=?1 AND g.source=?2 AND g.grant_sha=?3 AND s.state IS NULL)",params![day,s.0,sha],|r|r.get(0))?;
         if !eligible{continue;}
-        if s.1!="forum"&&!w1_disposition(&c,app,&day)?{return Ok(());}
+        // Reddit 是独立浏览器只读面，不能排在 132 组 W1 官网源后面；
+        // HN/routine-search 仍保持既有 W1 处置后的顺序约束。
+        if !matches!(s.1,"forum"|"reddit")&&!w1_disposition(&c,app,&day)?{return Ok(());}
         let (parameter_version,settings)=crate::task_parameters::for_day(&c,&day)?;
+        // 论坛与 Reddit 不再用本机 Firefox 直读。授权成立后登记一张受管 Chrome
+        // 扩展采集单；扩展 finish 时在同一 native_round_stages/materials 口径结算。
+        if matches!(s.1,"forum"|"reddit"){
+            let at=Utc::now().to_rfc3339();
+            let held:Option<String>=c.query_row("SELECT body FROM native_round_site_holds WHERE origin=?1",[host(s)],|r|r.get(0)).optional()?;
+            let legacy=if held.is_none(){legacy_hold(app,s,&day)?}else{None};
+            if held.is_some()||legacy.is_some(){
+                write_stage(&c,&day,idx,s,"access_stop",&json!({"state":"access_stop","mode":"managed_chrome",
+                    "authorization_sha256":sha,"parameter_version":parameter_version,"source_id":s.0,
+                    "hold":held.and_then(|h|value(h.as_bytes()).ok()).or(legacy),"new_request":false,"started_at":at,
+                    "detail":"平台访问停点仍有效；未发新请求"}))?;
+                continue;
+            }
+            match crate::morning_round::forum_reddit::offer(&c,&day,s.0,&at,&sha,&settings){
+                Ok(order)=>write_stage(&c,&day,idx,s,"in_flight",&json!({"state":"in_flight","mode":"managed_chrome",
+                    "authorization_sha256":sha,"parameter_version":parameter_version,"source_id":s.0,
+                    "managed_chrome_job":order["job_id"],"browser":order["browser"],"started_at":at,
+                    "detail":"已交给受管 Chrome 扩展串行采集；等待扩展回执"}))?,
+                Err(error)=>write_stage(&c,&day,idx,s,"access_stop",&json!({"state":"access_stop","mode":"managed_chrome",
+                    "authorization_sha256":sha,"parameter_version":parameter_version,"source_id":s.0,
+                    "reason":"managed_chrome_grant_refused","detail":format!("{error:#}"),"started_at":at}))?,
+            }
+            continue;
+        }
         write_stage(&c,&day,idx,s,"in_flight",&json!({"state":"in_flight","mode":"native","authorization_sha256":sha,
             "parameter_version":parameter_version,"source_id":s.0,"started_at":Utc::now().to_rfc3339()}))?;
         app.round_source_busy.store(true,Ordering::Release);
@@ -431,6 +460,13 @@ pub(crate) async fn route(axum::extract::State(app):axum::extract::State<Arc<App
         .map_err(anyhow::Error::from)?;
     v["request_ledger"]=json!(events.collect::<rusqlite::Result<Vec<_>>>().map_err(anyhow::Error::from)?);
     v["engine_enabled"]=json!(app.forum_w2_native);
+    let mut lane_q=c.prepare("SELECT id,source,kind,state,due_at,claimed_at,finished_at FROM forum_reddit_intake_jobs
+        WHERE day=?1 ORDER BY id").map_err(anyhow::Error::from)?;
+    let lane_rows=lane_q.query_map([&day],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"source":r.get::<_,String>(1)?,
+        "kind":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"due_at":r.get::<_,String>(4)?,
+        "claimed_at":r.get::<_,Option<String>>(5)?,"finished_at":r.get::<_,Option<String>>(6)?})))
+        .map_err(anyhow::Error::from)?;
+    v["managed_chrome_forum_reddit"]=json!(lane_rows.collect::<rusqlite::Result<Vec<_>>>().map_err(anyhow::Error::from)?);
     v["release_state"]=release_status(&c,&app,&day)?;
     v["w1_disposition_checked"]=json!(w1_disposition(&c,&app,&day)?);
     if available(&c,&day)?{
