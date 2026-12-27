@@ -125,7 +125,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "videoqueuefix-20261227T111640Z-r157";
+const BUILD_ID = "xmetricsfix-20261227T191200Z-r158";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -1109,7 +1109,8 @@ async function inspect(phase, expected) {
             .filter(c=>c.text&&!(c.text.length<=80&&TRANSLATE_RE.test(c.text)));
           const leaf=raw.filter(c=>!raw.some(o=>o.el!==c.el&&c.el.contains(o.el)));
           const pool=(leaf.length?leaf:raw).slice().sort((a,b)=>b.text.length-a.text.length);
-          const lang=pool.find(c=>c.el.tagName==='DIV'&&c.el.hasAttribute('lang'));
+          const lang=raw.filter(c=>c.el.tagName==='DIV'&&c.el.hasAttribute('lang'))
+            .sort((a,b)=>b.text.length-a.text.length)[0]||pool.find(c=>c.el.tagName==='DIV'&&c.el.hasAttribute('lang'));
           const topLen=pool.length?pool[0].text.length:0;
           const picked=(lang&&lang.text.length>=topLen*0.5)?lang:(pool[0]||null);
           copies=picked?[picked.el]:[];
@@ -3507,7 +3508,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       nonce:crypto.randomUUID(),body:p.body,media:imageMeta,expectsImage:Boolean(p.media?.id),
       ...(daily?{daily:true,latestAt:job.latest_publication_at}:{}),
       ...(isOrdered?{orderedSha:orderedApproved.map(o=>o.id),orderedCount:p.images.length}:{})};
-    let windowId=await pickWindow(workbench);
+    let windowId=daily?null:await pickWindow(workbench);
     const reuse=job.reuse_tab;
     // 有序多图不支持预填重绑:v2 从未产生过 prepare_only 预填单,重绑
     // 语义(移除再装)会破坏节点连续性证据。如实停在未提交,不猜。
@@ -3533,8 +3534,32 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         windowId=tab.windowId;
       }else{
         // Reserve an empty tab first so the initial response can be observed.
-        if(windowId===null)throw Error("managed_window_unavailable");
-        tab=await chrome.tabs.create({windowId,url:"about:blank",active:!daily});
+        if(daily){
+          const displays=await chrome.system.display.getInfo().catch(()=>[]);
+          const display=displays.find(d=>d.isPrimary)||displays[0];
+          const area=display?.workArea||display?.bounds;
+          const geometry={width:800,height:600};
+          if(area&&area.width>=800&&area.height>=600){
+            geometry.left=area.left+Math.max(0,area.width-824);
+            geometry.top=area.top+Math.max(0,area.height-664);
+          }
+          let createdWindowId=null;
+          try{
+            const createdWindow=await chrome.windows.create({type:"normal",state:"normal",focused:false,url:"about:blank",...geometry});
+            createdWindowId=createdWindow?.id||null;
+            const first=createdWindow?.tabs?.[0];
+            if(!createdWindow||createdWindow.incognito||!Number.isSafeInteger(createdWindow.id)||
+               !first||first.incognito||first.windowId!==createdWindow.id)throw Error("daily_readback_window_unconfirmed");
+            tab=await chrome.tabs.get(first.id);
+            windowId=createdWindow.id;
+          }catch(error){
+            if(createdWindowId)await chrome.windows.remove(createdWindowId).catch(()=>{});
+            throw error;
+          }
+        }else{
+          if(windowId===null)throw Error("managed_window_unavailable");
+          tab=await chrome.tabs.create({windowId,url:"about:blank",active:true});
+        }
         taskUrls=["about:blank",expected.startURL,expected.origin+expected.composePath,message.permalink];
       }
       if(tabLedger){
@@ -4260,6 +4285,15 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         if(checked())return finish("access_stop",checked());
         await chrome.tabs.update(tab.id,{url:profileURL});
         if(tabLedger)await tabLedger.annotate(tab.id,{url:profileURL}).catch(()=>{});
+        let navigationSeen=false,lastTab=null;
+        for(let k=0;k<60;k++){
+          await waiting(500);
+          lastTab=await chrome.tabs.get(tab.id).catch(()=>null);
+          if((lastTab?.url&&lastTab.url!=="about:blank")||lastTab?.pendingUrl){navigationSeen=true;break;}
+          if(Date.now()>=Date.parse(job.readback_deadline))break;
+        }
+        if(!navigationSeen)return finish("unknown",{reason:"tab_navigation_not_started",stage:"published_profile",
+          tab_observation:{url:lastTab?.url||null,pendingUrl:lastTab?.pendingUrl||null,status:lastTab?.status||null,active:lastTab?.active===true}});
         const profileExpected={...expected,intentAt:filedIntentAt};
         let observed={},complete=true;
         const pages=[];

@@ -249,9 +249,12 @@ fn reader_ready(tx:&Connection,now:chrono::DateTime<chrono::Utc>,minimum_patch:u
     }))
 }
 
-fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono::Utc>,now_supports_mention:bool)->ApiResult<usize>{
+fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono::Utc>,repair:Option<&str>)->ApiResult<usize>{
     if daily_blocked(tx)?{return Err(no("访问停点仍有效，未续行"))}
-    if !reader_ready(tx,now,if now_supports_mention{113}else{112})?{return Err(no("尚未见到符合本次修复要求的读取端，未续行"))}
+    let now_supports_mention=repair==Some("inline_mention_markup");
+    let now_supports_readback=repair==Some("inactive_window_split_body");
+    let minimum_patch=if now_supports_mention{113}else if now_supports_readback{256}else{112};
+    if !reader_ready(tx,now,minimum_patch)?{return Err(no("尚未见到符合本次修复要求的读取端，未续行"))}
     let zone=chrono::FixedOffset::east_opt(8*3600).unwrap();
     let day=now.with_timezone(&zone).date_naive().format("%Y-%m-%d").to_string();
     let target=now.with_timezone(&zone).to_rfc3339();
@@ -261,10 +264,11 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
         (post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
         SELECT j.id,'','','每日回采续行',CASE WHEN ?5 THEN
             json_set(m.packet,'$.resume_of',m.id,'$.repair','inline_mention_markup')
+            WHEN ?6 THEN json_set(m.packet,'$.resume_of',m.id,'$.repair','inactive_window_split_body')
             ELSE json_set(m.packet,'$.resume_of',m.id) END,'queued',?4,?2,?1
         FROM x_post_metrics_jobs m JOIN browser_extension_jobs j ON j.id=m.post_job
         WHERE date(m.target_at,'+8 hours')=?3 AND m.state='failed'
-          AND ((NOT ?5 AND json_type(m.packet,'$.resume_of') IS NULL
+          AND ((NOT ?5 AND NOT ?6 AND json_type(m.packet,'$.resume_of') IS NULL
             AND json_extract(m.receipt,'$.outcome')='failed' AND json_extract(m.receipt,'$.reason')='publicDocument is not defined')
           OR (?5 AND json_type(m.packet,'$.repair') IS NULL AND json_extract(m.receipt,'$.outcome')='unknown'
             AND json_extract(m.receipt,'$.readback.reason')='original_body_layout_unconfirmed'
@@ -272,7 +276,10 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
             AND json_type(m.receipt,'$.readback.reader_tab.document_id')='text'
             AND json_array_length(m.receipt,'$.readback.emoji_observation')>0
             AND NOT EXISTS(SELECT 1 FROM json_each(m.receipt,'$.readback.emoji_observation') e
-              WHERE json_extract(e.value,'$.visible') IS NOT 1 OR json_extract(e.value,'$.loaded') IS NOT 1)))
+              WHERE json_extract(e.value,'$.visible') IS NOT 1 OR json_extract(e.value,'$.loaded') IS NOT 1))
+          OR (?6 AND json_type(m.packet,'$.repair') IS NULL AND json_extract(m.receipt,'$.outcome')='unknown'
+            AND json_extract(m.receipt,'$.readback.reason') IN
+              ('profile_post_not_verified','script_dispatch_exception','original_body_mismatch','original_media_unconfirmed')))
           AND j.purpose='publish' AND j.engine='chrome' AND j.state='unknown'
           AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent')
           AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=j.id)
@@ -283,9 +290,9 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
             AND e.kind='writeoff' AND json_extract(e.body,'$.prior_intent_at')=j.intent_at)
           AND NOT EXISTS(SELECT 1 FROM x_post_metrics_jobs other WHERE other.post_job=j.id
               AND date(other.target_at,'+8 hours')=?3 AND json_extract(other.packet,'$.daily_reconcile.intent')=j.intent_at
-              AND (other.id>m.id OR (NOT ?5 AND (other.state<>'failed' OR json_extract(other.receipt,'$.outcome') IS NOT 'failed'
+              AND (other.id>m.id OR (NOT ?5 AND NOT ?6 AND (other.state<>'failed' OR json_extract(other.receipt,'$.outcome') IS NOT 'failed'
                    OR json_extract(other.receipt,'$.reason') IS NOT 'publicDocument is not defined'))))",
-        params![at,deadline,day,target,now_supports_mention]).map_err(|e|anyhow::Error::from(e).into())
+        params![at,deadline,day,target,now_supports_mention,now_supports_readback]).map_err(|e|anyhow::Error::from(e).into())
 }
 
 pub(crate) fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
@@ -553,6 +560,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
         let held=daily_blocked(&reader)?;
         let cleanup_ready=capable&&reader_ready(&reader,now,112)?;
         let mention_ready=capable&&v["inline_mention_readback"]==true&&reader_ready(&reader,now,113)?;
+        let readback_repair_ready=capable&&reader_ready(&reader,now,256)?;
         let lane_held=crate::browser_work::held_for(&reader,ACCOUNT,"x-metrics")?.is_some();
         let busy: bool = reader.query_row(
             "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1))",
@@ -569,8 +577,9 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                     AND e.kind='manual_public_readback' AND julianday(e.at)>julianday(?1,'-2 minutes'))))
                  AND ((json_type(packet,'$.retry_of') IS NULL AND json_type(packet,'$.resume_of') IS NULL) OR ?4)
                  AND (json_extract(packet,'$.repair') IS NOT 'inline_mention_markup' OR ?5)
+                 AND (json_extract(packet,'$.repair') IS NOT 'inactive_window_split_body' OR ?6)
                  ORDER BY target_at,id LIMIT 1",
-                params![at.as_str(),v["profile_lookup"]==true,capable&&!held,cleanup_ready,mention_ready], |r| r.get(0),
+                params![at.as_str(),v["profile_lookup"]==true,capable&&!held,cleanup_ready,mention_ready,readback_repair_ready], |r| r.get(0),
             ).optional().map_err(|e| anyhow::Error::from(e))?
         };
         Some((held, cleanup_ready, mention_ready, lane_held, busy, candidate))
@@ -582,10 +591,13 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
     let response = match action {
         "resume_daily_after_worker_failure" => {
             if !crate::task_admin::dispatch_enabled(&tx,"x-post-metrics")? {return Err(no("X 指标回采车道未开启"))}
-            let mention=match v["repair"].as_str(){
-                None=>false,Some("inline_mention_markup")=>true,_=>return Err(no("不支持的技术续行类型")),
+            let repair=match v["repair"].as_str(){
+                None=>None,
+                Some("inline_mention_markup")=>Some("inline_mention_markup"),
+                Some("inactive_window_split_body")=>Some("inactive_window_split_body"),
+                _=>return Err(no("不支持的技术续行类型")),
             };
-            json!({"readonly":true,"resumed":resume_daily_after_worker_failure(&tx,now,mention)?})
+            json!({"readonly":true,"resumed":resume_daily_after_worker_failure(&tx,now,repair)?})
         },
         "scan" => unreachable!("scan uses read pool"),
         "grant" => {
@@ -695,6 +707,9 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                 }
                 if frozen["repair"]=="inline_mention_markup"&&(v["inline_mention_readback"]!=true||!reader_ready(&tx,now,113)?){
                     return Err(no("读取端尚不能核验实页提及标签"))
+                }
+                if frozen["repair"]=="inactive_window_split_body"&&!reader_ready(&tx,now,256)?{
+                    return Err(no("读取端尚未具备本次每日回读修复"))
                 }
                 let available:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_jobs j JOIN x_post_metrics_jobs m
                     ON m.post_job=j.id WHERE m.id=?1 AND j.state='unknown' AND j.purpose='publish'
@@ -922,11 +937,59 @@ fn daily_once_per_publish_intent_and_beijing_day() {
     c.execute("UPDATE x_post_metrics_jobs SET state='failed',
         receipt=json_object('outcome','failed','reason','publicDocument is not defined') WHERE id=7",[]).unwrap();
     offer(125,7);
-    let resume=||resume_daily_after_worker_failure(&c,repair_time,false).unwrap_or_else(|e|panic!("{}",e.1));
+    let resume=||resume_daily_after_worker_failure(&c,repair_time,None).unwrap_or_else(|e|panic!("{}",e.1));
     assert_eq!(resume(),1);
     assert_eq!(resume(),0);
     offer(125,8);
     assert_eq!(c.query_row("SELECT state||receipt FROM browser_extension_jobs",[],|r|r.get::<_,String>(0)).unwrap(),"unknown{}");
+}
+
+#[cfg(test)]
+#[test]
+fn inactive_window_split_body_resume_requeues_only_current_technical_failures() {
+    let c=Connection::open_in_memory().unwrap();
+    crate::browser_work::schema(&c).unwrap();
+    c.execute_batch("CREATE TABLE IF NOT EXISTS role_work(id INTEGER,day TEXT);
+        CREATE TABLE browser_extension_preparation_events(job INTEGER,kind TEXT,body TEXT);
+        CREATE TABLE article_transport_driver(id INTEGER,version TEXT,last_seen_at TEXT);
+        CREATE TABLE browser_extension_jobs(id INTEGER,purpose TEXT,engine TEXT,state TEXT,
+            intent_at TEXT,deadline TEXT,receipt TEXT,package TEXT,task INTEGER);
+        INSERT INTO browser_extension_jobs VALUES
+          (300,'publish','chrome','unknown','2026-12-27T16:01:00Z','2026-12-27T16:05:00Z','{}',json_object('body','甲'),41),
+          (301,'publish','chrome','unknown','2026-12-27T16:02:00Z','2026-12-27T16:06:00Z','{}',json_object('body','乙'),42),
+          (302,'publish','chrome','unknown','2026-12-27T16:03:00Z','2026-12-27T16:07:00Z','{}',json_object('body','丙'),43);").unwrap();
+    schema(&c).unwrap();
+    c.execute_batch("INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,finished_at,receipt) VALUES
+        (900,300,'','','每日回采',json_object('post_job',300,'daily_reconcile',json_object('intent','2026-12-27T16:01:00Z')),
+          'failed','2026-12-28T00:00:00+08:00','2026-12-27T18:00:00Z','2026-12-27T16:00:00Z','2026-12-27T16:20:00Z',
+          json_object('outcome','unknown','readback',json_object('reason','profile_post_not_verified','read_status','incomplete'))),
+        (901,301,'','','每日回采',json_object('post_job',301,'daily_reconcile',json_object('intent','2026-12-27T16:02:00Z')),
+          'failed','2026-12-28T00:00:00+08:00','2026-12-27T18:00:00Z','2026-12-27T16:00:00Z','2026-12-27T16:20:00Z',
+          json_object('outcome','unknown','readback',json_object('reason','rate_limit','http_status',429))),
+        (902,302,'','','每日回采',json_object('post_job',302,'daily_reconcile',json_object('intent','2026-12-27T16:03:00Z')),
+          'failed','2026-12-28T00:00:00+08:00','2026-12-27T18:00:00Z','2026-12-27T16:00:00Z','2026-12-27T16:20:00Z',
+          json_object('outcome','unknown','readback',json_object('reason','original_body_mismatch')));").unwrap();
+    let now="2026-12-27T16:30:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    c.execute("INSERT INTO article_transport_driver VALUES(1,'0.3.255',?1)",[now.to_rfc3339()]).unwrap();
+    assert!(resume_daily_after_worker_failure(&c,now,Some("inactive_window_split_body")).is_err(),
+        "旧读取端不能触发本修复续行");
+    c.execute("UPDATE article_transport_driver SET version='0.3.256',last_seen_at=?1",[now.to_rfc3339()]).unwrap();
+    let resumed=resume_daily_after_worker_failure(&c,now,Some("inactive_window_split_body"))
+        .unwrap_or_else(|e|panic!("{}",e.1));
+    assert_eq!(resumed,2);
+    assert_eq!(resume_daily_after_worker_failure(&c,now,Some("inactive_window_split_body"))
+        .unwrap_or_else(|e|panic!("{}",e.1)),0);
+    let rows:Vec<(i64,i64,String,String)>=c.prepare("SELECT post_job,resume_of,repair,state FROM (
+        SELECT post_job,json_extract(packet,'$.resume_of') resume_of,json_extract(packet,'$.repair') repair,state
+        FROM x_post_metrics_jobs WHERE json_type(packet,'$.resume_of') IS NOT NULL) ORDER BY post_job")
+        .unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+        .collect::<Result<_,_>>().unwrap();
+    assert_eq!(rows,vec![
+        (300,900,"inactive_window_split_body".to_owned(),"queued".to_owned()),
+        (302,902,"inactive_window_split_body".to_owned(),"queued".to_owned()),
+    ]);
+    let original:String=c.query_row("SELECT state FROM browser_extension_jobs WHERE id=300",[],|r|r.get(0)).unwrap();
+    assert_eq!(original,"unknown");
 }
 
 #[cfg(test)]

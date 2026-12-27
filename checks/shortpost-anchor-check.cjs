@@ -641,6 +641,16 @@ async function main() {
       r.metrics && r.metrics.views);
   }
 
+  // —— D8 新 DOM lang 容器分段正文：叶子截断不得遮蔽整段正文 ——
+  {
+    const splitHtml = `<div lang="en"><span>Hello world </span><span>post body</span></div>`;
+    const dom = makeDom(metricsFixture({body: splitHtml}), PERM);
+    const M = loadMetrics(dom);
+    const r = M.readPermalink(metricsPacket());
+    ck("D8 permalink", r.permalink === PERM, r.reason || r.permalink);
+    ck("D8 split body accepted", !r.reason, r.reason);
+  }
+
   // ============ E. x-read-scan 批量/单帖提取 ============
   const SID_A = sidFor(Date.now() - 7200000);
   const SID_B = sidFor(Date.now() - 5400000);
@@ -683,6 +693,20 @@ async function main() {
     ck("E1 p1 author bob", p1 && p1.author === "bob", p1 && p1.author);
     ck("E1 quote excluded", !(r.posts || []).some(p => p.status_id === SID_C));
     ck("E1 no carol text", !(r.posts || []).some(p => (p.text || "").includes("quoted content")));
+  }
+
+  // —— E1b readScanBatchInPage：lang 容器分段正文取整段 ——
+  {
+    const splitTimeline = `<main><article>
+      <div class="h"><a href="/alice"><span>Alice</span></a>
+        <a href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
+      <div lang="en"><span>First scan </span><span>split body</span></div>
+    </article></main>`;
+    const dom = makeDom(splitTimeline, "https://x.com/home");
+    const S = loadScan(dom);
+    const r = S.readScanBatchInPage();
+    ck("E1b split text", r.posts && r.posts[0] && r.posts[0].text === "First scan split body",
+      r.posts && r.posts[0] && r.posts[0].text);
   }
 
   // —— E2 readScanStatusInPage：目标帖命中 ——

@@ -113,7 +113,7 @@
         if(Date.now()>=deadline) throw Error("metrics_window_closed");
       }
       async function read(method,exact,rounds,shots){
-        let lastReason="navigation_pending",lastDetail=null,atTarget=0,partial=null;
+        let lastReason="navigation_pending",lastDetail=null,atTarget=0,partial=null,replacementAdopted=false;
         for(let i=0;i<rounds;i++){
           guard(method);
           const tab=await chrome.tabs.get(tabId);
@@ -133,21 +133,47 @@
             if(tab.status!=="complete"){await delay();continue}
           }
           atTarget++;
-          if(!doc){
-            const [installed]=await chrome.scripting.executeScript({target:{tabId},files:["x-post-metrics-reader.js"]});
-            if(!installed?.documentId)throw Error("metrics_reader_unavailable");
-            doc=installed.documentId;
-            if(!await tabLedger.settleTemporary(tabId,{url:exact,documentId:doc},owner))
-              throw Error("metrics_owner_changed");
-            if(method==="readAnalyticsDetail"){
-              ownedUrl=exact;
-              await ensureReader();
-              guard(method);
+          let obs;
+          try{
+            if(!doc){
+              if(lastReason==="metrics_document_replaced"&&!replacementAdopted)
+                replacementAdopted=await tabLedger.adoptExclusiveNavigation(tabId,{url:exact},owner).catch(()=>false);
+              const [installed]=await chrome.scripting.executeScript({target:{tabId},files:["x-post-metrics-reader.js"]});
+              if(!installed?.documentId)throw Error("metrics_reader_unavailable");
+              doc=installed.documentId;
+              if(!await tabLedger.settleTemporary(tabId,{url:exact,documentId:doc},owner))
+                throw Error("metrics_owner_changed");
+              if(method==="readAnalyticsDetail"){
+                ownedUrl=exact;
+                await ensureReader();
+                guard(method);
+              }
             }
+            [obs]=await chrome.scripting.executeScript({target:{tabId,documentIds:[doc]},
+              func:(op,p,url)=>location.href===url?globalThis.YangmaoPostMetrics[op](p):{reason:"metrics_target_changed"},
+              args:[method,packet,exact]});
+          }catch(error){
+            const documentLost=/No document with id|No frame with id|document (?:was )?unloaded|frame was removed/i.test(String(error?.message||error));
+            let ownershipReplaced=false,ownershipNavigation=false;
+            if(method!=="openAnalytics"&&!documentLost&&String(error?.message||error)==="metrics_reader_in_use"){
+              const ownership=await tabLedger.verifyMine(tabId).catch(()=>null);
+              ownershipReplaced=["document_changed","document_unreachable"].includes(ownership?.reason);
+            }
+            if(method!=="openAnalytics"&&!documentLost&&String(error?.message||error)==="metrics_owner_changed"){
+              const live=await chrome.tabs.get(tabId).catch(()=>null);
+              const win=live?await chrome.windows.get(live.windowId).catch(()=>null):null;
+              const siblings=live?await chrome.tabs.query({windowId:live.windowId}).catch(()=>[]):[];
+              ownershipNavigation=Boolean(live&&win&&!live.incognito&&!win.focused&&!win.incognito&&
+                live.active&&!live.pinned&&siblings.length===1&&siblings[0]?.id===tabId&&
+                (live.url===exact||live.pendingUrl===exact));
+            }
+            if(method!=="openAnalytics"&&(documentLost||ownershipReplaced||ownershipNavigation)){
+              doc=null;lastReason="metrics_document_replaced";lastDetail=null;
+              replacementAdopted=await tabLedger.adoptExclusiveNavigation(tabId,{url:exact},owner).catch(()=>false);
+              await delay();continue;
+            }
+            throw error;
           }
-          const [obs]=await chrome.scripting.executeScript({target:{tabId,documentIds:[doc]},
-            func:(op,p,url)=>location.href===url?globalThis.YangmaoPostMetrics[op](p):{reason:"metrics_target_changed"},
-            args:[method,packet,exact]});
           const result=obs?.result;
           if(shots){
             // 逐轮取证(CTO msg_b41ead993ba5):每轮一行紧凑快照——读者结论、
