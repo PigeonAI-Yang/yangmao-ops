@@ -1,5 +1,5 @@
 import React from "react";
-import {DailyScriptPanel,type FrameProps} from "../ui/main";
+import {DailyScriptPanel,externalSourceKindLabel,type FrameProps} from "../ui/main";
 import {route} from "./controls";
 import {Badge,EmptyState,LinkAction,PageHeader,Panel} from "./primitives";
 
@@ -80,16 +80,21 @@ export function WriterRecords({day,date,error,tab}:{day:Day|null|undefined;date:
 
       {!daily&&Boolean(day?.drafts.length)&&(
         <Panel title="本地草稿" meta={<Badge>{day?.drafts.length} 篇</Badge>}>
-          {day?.drafts.map(r=>(
+          {day?.drafts.map(r=>{
+            const sourceKind=r.slot_source?.source_kind||r.source.source_kind;
+            const sourceRef=r.slot_source?.source_ref||r.source.source_ref;
+            return (
             <div className="ds-kv-row" key={r.fact+":"+r.channel}>
               <div className="ds-kv-row__label">
                 <LinkAction variant="link" size="sm" href={route("write",date,{[/^C-/.test(r.fact)?"candidate":"fact"]:r.fact,channel:r.channel})}>
                   {r.title||"未写首版"} · {r.fact}
                 </LinkAction>
                 <span className="ds-kv-row__hint">{r.channel} · {r.revision?`第 ${r.revision} 版`:"空槽"}{r.owner?` · ${r.owner}`:""}</span>
+                {sourceKind&&<span className="ds-kv-row__hint">来源类型：{externalSourceKindLabel[sourceKind]||sourceKind}{sourceRef?` · 原始引用：${sourceRef}`:""}</span>}
               </div>
             </div>
-          ))}
+            );
+          })}
         </Panel>
       )}
     </div>

@@ -34,6 +34,7 @@ export type Task={
 export type WritingHandoff={
   chain_id:string;source_task:number;day:string;fact:string;channel:string;revision:number;final_revision?:number|null;
   state:string;created_at:string;updated_at:string;
+  source?:{source_day:string;source_key:string;source_kind?:string|null;source_ref?:string|null;title?:string|null}|null;
   steps:{step:number;action:string;request_key:string;task_id:number|null;state:string;recipient:string;
     created_at:string;completed_at:string|null;task_state?:string}[];
 };
@@ -188,6 +189,10 @@ const HANDOFF_STEP_TEXT:Record<string,string>={
   dispatch_publish:"派发布单",
   publisher_claim:"发布领取",
 };
+const SOURCE_KIND_TEXT:Record<string,string>={
+  fact:"事实卡",candidate:"候选",x_raw:"X 原始帖",v2ex:"V2EX 原帖",hn:"Hacker News 原帖",
+  evergreen:"常青复推",longread_spinoff:"长文二拆",
+};
 
 function WritingHandoffView({h}:{h:WritingHandoff}){
   const done=h.steps.filter(s=>s.state==="completed").length;
@@ -200,6 +205,11 @@ function WritingHandoffView({h}:{h:WritingHandoff}){
   return <div className="previous-review writing-handoff">
     <h3>写作交接 · 原单 #{h.source_task} · {h.fact} 第 {h.revision} 版</h3>
     <p className="dim">当前 {summary} · 完成 {done}/{h.steps.length}</p>
+    {h.source?.source_kind&&<p className="dim">来源：{SOURCE_KIND_TEXT[h.source.source_kind]||h.source.source_kind} · {h.source.source_key}
+      {h.source.source_ref&&<> · 原始引用：{/^https?:\/\//i.test(h.source.source_ref)
+        ?<a href={h.source.source_ref} target="_blank" rel="noreferrer">{h.source.source_ref} ↗</a>
+        :h.source.source_ref}</>}
+    </p>}
     <ol>{h.steps.map(s=><li key={s.step}>
       {HANDOFF_STEP_TEXT[s.action]||s.action} · {s.recipient}
       {s.task_id?` · 原单 #${s.task_id}`:""}

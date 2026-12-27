@@ -302,6 +302,42 @@ fn new_id(tx: &Transaction<'_>) -> anyhow::Result<String> {
 // 渠道必须匹配。首次绑定后，这张稿（day,fact,channel 三元组）终身只认
 // 第一次的清单行——改绑不是普通保存能做的事，语义变成另一篇须用
 // supersede 开新行。
+pub(crate) fn checked_plan_snapshot(
+    tx: &Transaction<'_>,
+    day: &str,
+    plan_id: &str,
+    plan_ver: i64,
+    channel: &str,
+) -> ApiResult<Value> {
+    let row: Option<(i64, bool, String)> = tx
+        .query_row(
+            "SELECT p.current_version,(SELECT v.event='withdraw' FROM plan_item_versions v
+               WHERE v.plan_item_id=p.plan_item_id AND v.version=p.current_version),
+               (SELECT v.snapshot FROM plan_item_versions v
+               WHERE v.plan_item_id=p.plan_item_id AND v.version=p.current_version)
+             FROM plan_items p WHERE p.plan_item_id=?1 AND p.business_day=?2",
+            params![plan_id, day],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let Some((current, withdrawn, snapshot)) = row else {
+        return Err(invalid(StatusCode::NOT_FOUND, "清单行不存在"));
+    };
+    if withdrawn {
+        return Err(conflict("清单行已撤题，不能绑定"));
+    }
+    if plan_ver != current {
+        return Err(conflict("清单行版本已更新，请重新读取清单后再保存"));
+    }
+    let snapshot: Value = serde_json::from_str(&snapshot).map_err(anyhow::Error::from)?;
+    let carrier = snapshot["carrier"].as_str().unwrap_or_default();
+    if !carrier_matches(carrier, channel) {
+        return Err(conflict("清单行的载体与稿件渠道不匹配，不能绑定"));
+    }
+    Ok(snapshot)
+}
+
 pub(crate) fn bind_draft(
     tx: &Transaction<'_>,
     day: &str,
@@ -311,30 +347,7 @@ pub(crate) fn bind_draft(
     plan_id: &str,
     plan_ver: i64,
 ) -> ApiResult<()> {
-    let row: Option<(i64, bool, String)> = tx
-        .query_row(
-            "SELECT p.current_version,(SELECT v.event='withdraw' FROM plan_item_versions v
-               WHERE v.plan_item_id=p.plan_item_id AND v.version=p.current_version),
-               (SELECT json_extract(v.snapshot,'$.carrier') FROM plan_item_versions v
-               WHERE v.plan_item_id=p.plan_item_id AND v.version=p.current_version)
-             FROM plan_items p WHERE p.plan_item_id=?1 AND p.business_day=?2",
-            params![plan_id, day],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(anyhow::Error::from)?;
-    let Some((current, withdrawn, carrier)) = row else {
-        return Err(invalid(StatusCode::NOT_FOUND, "清单行不存在"));
-    };
-    if withdrawn {
-        return Err(conflict("清单行已撤题，不能绑定"));
-    }
-    if plan_ver != current {
-        return Err(conflict("清单行版本已更新，请重新读取清单后再保存"));
-    }
-    if !carrier_matches(&carrier, channel) {
-        return Err(conflict("清单行的载体与稿件渠道不匹配，不能绑定"));
-    }
+    checked_plan_snapshot(tx, day, plan_id, plan_ver, channel)?;
     let existing: Option<String> = tx
         .query_row(
             "SELECT plan_item_id FROM plan_item_links
@@ -819,7 +832,7 @@ pub async fn draft_choices(
     ).optional().map_err(anyhow::Error::from)?;
     let mut stmt = c.prepare(
         "SELECT p.plan_item_id,p.current_version,json_extract(v.snapshot,'$.title'),
-             COALESCE(json_extract(v.snapshot,'$.carrier'),'')
+             COALESCE(json_extract(v.snapshot,'$.carrier'),''),v.snapshot
          FROM plan_items p JOIN plan_item_versions v
            ON v.plan_item_id=p.plan_item_id AND v.version=p.current_version
          WHERE p.business_day=?1 AND (?2 IS NULL OR p.plan_item_id=?2)
@@ -832,11 +845,15 @@ pub async fn draft_choices(
     while let Some(row) = rows.next().map_err(anyhow::Error::from)? {
         let carrier: String = row.get(3).map_err(anyhow::Error::from)?;
         if carrier_matches(&carrier, &q.channel) {
+            let snapshot_text: String = row.get(4).map_err(anyhow::Error::from)?;
+            let snapshot: Value = serde_json::from_str(&snapshot_text).map_err(anyhow::Error::from)?;
             items.push(json!({
                 "plan_item_id":row.get::<_,String>(0).map_err(anyhow::Error::from)?,
                 "plan_item_version":row.get::<_,i64>(1).map_err(anyhow::Error::from)?,
                 "title":row.get::<_,String>(2).map_err(anyhow::Error::from)?,
                 "carrier":carrier,
+                "direction":snapshot["direction"].as_str().unwrap_or_default(),
+                "materials":snapshot["materials"].clone(),
             }));
         }
     }

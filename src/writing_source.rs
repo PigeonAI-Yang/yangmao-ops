@@ -98,6 +98,34 @@ pub(crate) fn resolve(db: &Connection, docs: &Path, day: &str, key: &str) -> Res
             source
         }));
     }
+    // 外部/直出来源（E-<yyyymmdd>-<hash>）没有 snapshots 里的 P-/C- 卡。
+    // 它的权威记录就是铸槽时冻结在 drafts.fact_snapshot 里的来源快照；
+    // 按 source_key 反查任意同组槽位返回该快照，编辑器、媒体上传与 topics
+    // 接口因此不会把合法直出稿误判成来源不存在。
+    if let Some((digits, hash)) = key.strip_prefix("E-").and_then(|v| v.split_once('-')) {
+        if digits.len() == 8
+            && digits == day.replace('-', "")
+            && hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let frozen = db
+                .query_row(
+                    "SELECT fact_snapshot FROM drafts
+                    WHERE day=?1 AND source_key=?2 ORDER BY rowid LIMIT 1",
+                    params![day, key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            return Ok(frozen
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .map(|mut source| {
+                    source["writable"] = true.into();
+                    source
+                }));
+        }
+    }
     if !key.starts_with("C-") {
         return Ok(crate::fact_source(db, day, key)?.map(|mut source| {
             source["asset_links"] = crate::writer_assets::links(docs, day, key, &source["body"]);

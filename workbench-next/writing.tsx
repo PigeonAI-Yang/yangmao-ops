@@ -1,6 +1,6 @@
 import {dailyScriptLink,writerRecords} from "./handoff-records";
 import React,{useEffect,useRef,useState} from "react";
-import {AssetLinkView,DraftSlotList,DraftEditor,NewDraftFromSource,RelatedDrafts,WriterTools,type FrameProps} from "../ui/main";
+import {AssetLinkView,DraftSlotList,DraftEditor,NewDirectExternalDraft,NewDraftFromSource,RelatedDrafts,WriterTools,externalSourceKindLabel,type FrameProps} from "../ui/main";
 import {Topic,channelName,type Channel} from "../ui/operations";
 import {Icon} from "./icons";
 import {route} from "./controls";
@@ -64,6 +64,10 @@ export function Writing({day,date,writing:w,error}:Props){
   const canWrite=Boolean(src&&detail&&(w.candidate?detail.writable===true:detail.writable!==false));
   const hf=detail?.historical_fact;
   const assets=detail?.asset_links||[];
+  const embedded=src&&"external" in src?src:undefined;
+  const sourceKind=detail?.source_kind||embedded?.source_kind;
+  const sourceRef=detail?.source_ref||embedded?.source_ref;
+  const kindText=sourceKind?externalSourceKindLabel[sourceKind]||sourceKind:"";
 
   return (
     <div className="view" data-view="write">
@@ -152,6 +156,13 @@ export function Writing({day,date,writing:w,error}:Props){
                   <Badge>{src.id}</Badge>
                   <Badge>{w.sourceDay}</Badge>
                 </div>
+                {sourceKind&&(
+                  <p className="ds-note">来源类型：{kindText}
+                    {sourceRef&&<><br/>原始引用：{/^https?:\/\//i.test(sourceRef)
+                      ?<LinkAction variant="link" size="sm" href={sourceRef} target="_blank" rel="noreferrer">{sourceRef} ↗</LinkAction>
+                      :sourceRef}</>}
+                  </p>
+                )}
                 {(detail?.evidence_url||src.evidence)&&(
                   <LinkAction variant="link" size="sm" href={detail?.evidence_url||`/api/days/${w.sourceDay}/evidence/${encodeURIComponent(src.evidence!)}`} target="_blank" rel="noreferrer">
                     素材出处 ↗
@@ -167,6 +178,7 @@ export function Writing({day,date,writing:w,error}:Props){
             )}
             <div className="writer-tools" ref={setHost}/>
             <Button variant="secondary" size="sm" onClick={()=>setPanel("归档素材起稿")}>从归档素材起稿 ›</Button>
+            <Button variant="secondary" size="sm" onClick={()=>setPanel("无卡选题直出起稿")}>无卡选题直出起稿 ›</Button>
           </div>
         </Panel>
       </div>
@@ -183,12 +195,23 @@ export function Writing({day,date,writing:w,error}:Props){
                 setPanel("");
               }}
             />
+          ):panel==="无卡选题直出起稿"?(
+            <NewDirectExternalDraft
+              compact
+              date={date}
+              onOpen={(key,ch,slot_source,slot_index,source)=>{
+                w.addSlot({fact:key,channel:ch,owner:"",title:"",body:"",revision:0,saved_at:"",source,slot_index,slot_source});
+                w.open(slot_source.source_key,ch,key);
+                setPanel("");
+              }}
+            />
           ):panel==="选题与反馈"&&srcId?(
             <Topic date={w.sourceDay} fact={srcId}/>
           ):src&&(
             <div className="ds-stack">
               <h3>{src.title}</h3>
               <p className="ds-note">{detail?.body||("summary" in src?src.summary:"")}</p>
+              {sourceKind&&<p className="ds-note">来源类型：{kindText}{sourceRef?` · 原始引用：${sourceRef}`:""}</p>}
               {detail?.links?.map((l,i)=>l.url&&/^https?:\/\//i.test(l.url)?<p key={i}><LinkAction variant="link" size="sm" href={l.url} target="_blank" rel="noreferrer">{l.label} ↗</LinkAction></p>:null)}
               {assets.map((a,i)=><p key={i}><AssetLinkView asset={a}/></p>)}
               {hf&&(

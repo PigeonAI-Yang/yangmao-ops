@@ -38,12 +38,14 @@ const PLATFORM_ICON_KEY: Record<string, {icon: string; color: string}> = {
 type Evidence = string | null;
 type Link = {label:string; url?:string; evidence?:string};
 type Candidate = {id:string; title:string; status:string; pool:string; summary:string; fact?:string; evidence:Evidence; links:Link[]};
-type Fact = {id:string; title:string; evidence:Evidence};
+type Fact = {id:string; title:string; evidence:Evidence; body?:string; links?:Link[];
+  source_kind?:string; source_ref?:string; external?:boolean};
+type SlotSource = {source_day:string; source_key:string; source_kind?:string; source_ref?:string};
 type Draft = {fact:string; channel:Channel; owner:string; title:string; body:string; layout?:Layout; revision:number; saved_at:string; source:Fact; segments?:{body:string;media_ids:string[]}[];
   /* 一卡多稿（后端 81CB 契约）：slot_index 是同素材同渠道下按铸造顺序的第几篇（1 起，
    * 存量旧稿恒为 1）；slot_source 指向原始素材卡（跨日时 source_day 与稿所在日不同）。
    * 铸造的独立稿 fact 是 D-<yyyymmdd>-<seq> 不透明键，写稿/审核/交接/派单全按这个键走。 */
-  slot_index?:number; slot_source?:{source_day:string; source_key:string}};
+  slot_index?:number; slot_source?:SlotSource};
 type ReviewStep = {revision:number; layout_reviewed_at:string|null; review:{decision:"approved"|"changes_requested";note:string;at:string}|null;
     fact_check?:{actor:string;note:string;at:string};
   simulation:{job_id:string;state:"awaiting_reconciliation"|"simulated_confirmed";receipt_id:string|null}|null};
@@ -79,7 +81,7 @@ type AssetLink = {label:string; href:string; kind:string; content_type:string; b
 // GET /api/days/:date/topics/:candidateID 的 source：候选当日核据 + 共用历史事实卡。
 type CandidateSource = {
   id:string; title:string; body:string; links:Link[]; evidence:string|null; evidence_url:string|null;
-  writable:boolean; source_kind:string;
+  writable:boolean; source_kind:string; source_ref?:string; external?:boolean;
   historical_fact_ref?:{id:string; day:string; status:string}|null;
   historical_fact?:{id:string; day:string; title:string; body:string; evidence:string|null; evidence_url:string|null; links:Link[]; asset_links?:AssetLink[]}|null;
   asset_links?:AssetLink[];
@@ -687,7 +689,7 @@ function useEditorBuffer<T>(shared:ReturnType<typeof editStore<T>>|undefined,key
   }
   return {value:pending?.fields??fields,base:pending?.base??fields,baseRevision:pending?.revision??revision,dirty:!!pending,edit,rebase,saved};
 }
-type DraftPlan={plan_item_id:string;plan_item_version:number;title:string;carrier:string};
+type DraftPlan={plan_item_id:string;plan_item_version:number;title:string;carrier:string;direction?:string;materials?:string[]};
 type DraftChoices={items:DraftPlan[];bound_version:number|null};
 function useDraftPlan(date:string,channel:Channel,fact?:string,revision=0,open=true){
   const [attempt,reload]=useState(0);
@@ -1108,6 +1110,8 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
   const activeRow=draftSlot?day.drafts.find(d=>d.fact===draftSlot&&d.channel===channel):undefined;
   const groupDay=activeRow?.slot_source?.source_day || date;
   const groupKey=activeRow?.slot_source?.source_key || sourceKey;
+  const externalGroup=/^E-\d{8}-[0-9a-f]{16}$/.test(groupKey);
+  const externalSource=activeRow?.source||day.drafts.find(d=>d.slot_source?.source_key===groupKey)?.source;
   const rows=day.drafts
     .filter(d=>d.channel===channel && sourceTuple(d)[0]===groupDay && sourceTuple(d)[1]===groupKey)
     .sort((a,b)=>(a.slot_index||1)-(b.slot_index||1) || a.fact.localeCompare(b.fact));
@@ -1120,16 +1124,23 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
   // 仍是空的，也不能从列表里消失——否则用户无法回到默认稿位。
   // 归档来源组（跨日组）不显示素材原稿入口：该组不存在素材键稿的合法位置
   // （素材键稿按自身所在日归组，不会落进归档组），硬造入口只会指向空稿。
-  if(groupDay===date && !rows.some(r=>r.fact===groupKey))slotRows.push({key:"",slot:1,draft:null});
+  if(groupDay===date && !externalGroup && !rows.some(r=>r.fact===groupKey))slotRows.push({key:"",slot:1,draft:null});
   for(const r of rows)slotRows.push({key:(groupDay===date&&r.fact===groupKey)?"":r.fact,slot:r.slot_index||1,draft:r});
   async function mint(){
     if(minting||!plan.binding)return;
+    if(externalGroup&&!(externalSource?.source_kind&&externalSource?.source_ref)){
+      setMintMessage({kind:"error",text:"这条外部直出来源缺少冻结的来源类型或原始引用，不能再铸新槽"});
+      return;
+    }
     setMinting(true);setMintMessage(null);
     try{
+      const mintBody=externalGroup
+        ?{...plan.binding,channel,mode:"external",source_kind:externalSource!.source_kind,source_ref:externalSource!.source_ref}
+        :{...plan.binding,channel,source_day:compact?groupDay:sourceDay,source_key:sourceKey};
       const result=await load<{key:string;revision:number;slot_index:number;reused:boolean;
-        slot_source:{source_day:string;source_key:string};source:Fact}>(`/api/days/${date}/draft-slots`,{
+        slot_source:SlotSource;source:Fact}>(`/api/days/${date}/draft-slots`,{
         method:"PUT",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({...plan.binding,channel,source_day:compact?groupDay:sourceDay,source_key:sourceKey}),
+        body:JSON.stringify(mintBody),
       });
       choose(false);
       if(compact){
@@ -1176,10 +1187,15 @@ export function DraftSlotList({date,day,sourceKey,channel,draftSlot,onPick,onMin
       })}
     </ul>
     {newSlot}
-    <p className="slot-mint-source">
+    {externalGroup?<p className="slot-mint-source">
+      外部/直出来源 · {externalKindText(externalSource?.source_kind)}
+      {externalSource?.source_ref&&<> · 原始引用：{urlOkay(externalSource.source_ref)
+        ?<a href={externalSource.source_ref} target="_blank" rel="noreferrer">{externalSource.source_ref} ↗</a>
+        :externalSource.source_ref}</>}
+    </p>:<p className="slot-mint-source">
       来源业务日 <input type="date" value={sourceDay} onChange={e=>setSourceDay(e.target.value||date)} aria-label="来源业务日"/>
       {sourceDay!==date?<>（跨日来源按归档只读解析）</>:<>（当日快照）</>}
-    </p>
+    </p>}
     {mintMessage&&<p className={mintMessage.kind==="error"?"slot-mint-msg error":"slot-mint-msg"} role={mintMessage.kind==="error"?"alert":"status"}>
       {mintMessage.text}
       {mintMessage.key&&<button type="button" className="slot-open" onClick={()=>onPick(mintMessage.key!)}>打开此稿 →</button>}
@@ -1237,6 +1253,86 @@ export function NewDraftFromSource({date,onOpen,compact=false}:{
   </>;
   return compact?<div className="new-draft-source">{fields}</div>:<details className="new-draft-source">
     <summary>用历史素材新建稿</summary>{fields}</details>;
+}
+
+/* ---------- 无卡选题直出起稿 ----------
+ * materials=[] 是合法的每日清单形态（x/raw、HN、V2EX、常青复推、长文二拆），
+ * 但它没有 P-/C- 卡可填 source_key。这里显式走 mode:"external"：来源类型与
+ * 原始引用/URL 必填并冻结进稿槽，绝不借一张无关 ready 卡占位。 */
+export const externalSourceKindLabel:Record<string,string>={
+  x_raw:"X 原始帖", v2ex:"V2EX 原帖", hn:"Hacker News 原帖", evergreen:"常青复推", longread_spinoff:"长文二拆",
+};
+const externalKindText=(kind?:string)=>kind?externalSourceKindLabel[kind]||kind:"外部来源";
+export function NewDirectExternalDraft({date,onOpen,compact=false}:{
+  date:string;compact?:boolean;
+  onOpen:(key:string,channel:Channel,slotSource:SlotSource,slotIndex:number,source:Fact)=>void;
+}){
+  const [ch,setCh]=useState<Channel>("x");
+  const [kind,setKind]=useState("x_raw");
+  const [sourceRef,setSourceRef]=useState("");
+  const [selection,setSelection]=useState("");
+  const [choices,setChoices]=useState<DraftChoices>();
+  const [problem,setProblem]=useState("");
+  const [attempt,reload]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState<{kind:"error"|"ok";text:string}|null>(null);
+  useEffect(()=>{
+    const abort=new AbortController();
+    setChoices(undefined);setProblem("");
+    load<DraftChoices>(`/api/days/${date}/draft-slots?${new URLSearchParams({channel:ch})}`,{signal:abort.signal})
+      .then(data=>{if(!abort.signal.aborted)setChoices(data)})
+      .catch(error=>{if(!abort.signal.aborted)setProblem(error.message)});
+    return ()=>abort.abort();
+  },[date,ch,attempt]);
+  const rows=(choices?.items||[]).filter(r=>Array.isArray(r.materials)&&r.materials.length===0);
+  const item=rows.find(r=>r.plan_item_id===selection);
+  async function mint(e:React.FormEvent){
+    e.preventDefault();
+    if(busy||!item)return;
+    const reference=sourceRef.trim();
+    if(!reference){setMessage({kind:"error",text:"请填写原始来源引用或 URL"});return}
+    setBusy(true);setMessage(null);
+    try{
+      const result=await load<{key:string;revision:number;slot_index:number;reused:boolean;
+        slot_source:SlotSource;source:Fact}>(`/api/days/${date}/draft-slots`,{
+        method:"PUT",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+          plan_item_id:item.plan_item_id,plan_item_version:item.plan_item_version,
+          channel:ch,mode:"external",source_kind:kind,source_ref:reference,
+        }),
+      });
+      setMessage({kind:"ok",text:result.reused?`已有未写内容的空槽 ${result.key}，直接打开`:`已创建独立稿 ${result.key}（无卡直出第 ${result.slot_index} 篇）`});
+      onOpen(result.key,ch,result.slot_source,result.slot_index,result.source);
+    }catch(err){
+      setMessage({kind:"error",text:String((err as Error).message)});
+    }finally{setBusy(false)}
+  }
+  const fields=<>
+    <p className="dim">只适用于创作清单中 materials=[] 的无卡选题。来源类型与原始引用会随稿槽冻结，校对和交接可见。</p>
+    <form onSubmit={mint}>
+      <label>渠道 <select value={ch} onChange={e=>{setCh(e.target.value as Channel);setSelection("")}}>
+        {editChannels.map(c=><option key={c} value={c}>{c==="x"?"X 短帖":channelName[c]}</option>)}
+      </select></label>
+      <label>无卡选题 <select required value={item?.plan_item_id||""} onChange={e=>setSelection(e.target.value)}>
+        <option value="">请选择 materials=[] 的选题</option>
+        {rows.map((r,i)=><option key={r.plan_item_id} value={r.plan_item_id}>{i+1}. {r.title} · {r.carrier} · 第 {r.plan_item_version} 版</option>)}
+      </select></label>
+      {problem?<p role="alert">{problem}</p>:!choices?<p className="dim">正在读取创作清单…</p>:!rows.length&&<p className="dim">当天本渠道没有 materials=[] 的未撤题选题。</p>}
+      {item?.direction&&<p className="dim">写作方向：{item.direction}</p>}
+      <label>来源类型 <select value={kind} onChange={e=>setKind(e.target.value)}>
+        {Object.entries(externalSourceKindLabel).map(([value,text])=><option key={value} value={value}>{text}</option>)}
+      </select></label>
+      <label>原始来源引用或 URL <input value={sourceRef} onChange={e=>setSourceRef(e.target.value)} required maxLength={1500}
+        placeholder="https://x.com/…、HN/V2EX 原帖链接或原件路径"/></label>
+      <div className="ds-inline-actions">
+        <button type="submit" disabled={busy||!item}>{busy?"正在打开…":"打开编辑器"}</button>
+        <button type="button" className="button" onClick={()=>reload(n=>n+1)}>刷新清单</button>
+      </div>
+    </form>
+    {message&&<p className={message.kind==="error"?"slot-mint-msg error":"slot-mint-msg"} role={message.kind==="error"?"alert":"status"}>{message.text}</p>}
+  </>;
+  return compact?<div className="new-draft-source">{fields}</div>:<details className="new-draft-source">
+    <summary>无卡选题直出起稿</summary>{fields}</details>;
 }
 
 export type FrameProps = {
@@ -1469,6 +1565,19 @@ setChannel(editChannels.includes(channel as Channel)?channel as Channel:"web");
             setDraftSlot(key);
             // 顺序：setChannel 在 choose* 之前，choose* 重置稿位后再 setDraftSlot——
             // 任何一步都不能把刚选的稿位清掉。
+          }}/>
+          {/* materials=[] 的无卡选题走显式直出模式；后端冻结来源类型与原始引用。 */}
+          <NewDirectExternalDraft date={date} onOpen={(key,ch,slotSource,slotIndex,source)=>{
+            setDay(current=>{
+              if(!current)return current;
+              const row:Draft={fact:key,channel:ch,owner:"",title:"",body:"",revision:0,saved_at:"",
+                source,slot_index:slotIndex,slot_source:slotSource};
+              const exists=current.drafts.some(d=>d.fact===key&&d.channel===ch);
+              return {...current,drafts:exists?current.drafts:[...current.drafts,row]};
+            });
+            setChannel(ch);
+            chooseFact(slotSource.source_key);
+            setDraftSlot(key);
           }}/>
         </section>
         <section>

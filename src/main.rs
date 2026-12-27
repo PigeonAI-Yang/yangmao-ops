@@ -88,6 +88,7 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{Read, Write},
@@ -557,9 +558,11 @@ fn drafts(c: &Connection, date: &str) -> Result<Vec<Value>> {
             next
         };
         let layout=layout::Layout::read(c,date,&fact,&channel,rev)?;
-        let mut row=json!({"fact":fact,"channel":channel,"owner":owner,"source":serde_json::from_str::<Value>(&source)?,
+        let source_value: Value = serde_json::from_str(&source)?;
+        let slot_source = slot_source_json(&effective_day,&effective_key,&source_value);
+        let mut row=json!({"fact":fact,"channel":channel,"owner":owner,"source":source_value,
             "revision":rev,"title":title,"body":body,"layout":layout,"saved_at":at,"status":"本地草稿",
-            "slot_index":index,"slot_source":{"source_day":effective_day,"source_key":effective_key}});
+            "slot_index":index,"slot_source":slot_source});
         if channel==x_thread::CHANNEL {
             row["segments"]=if rev==0 {json!([])} else {x_thread::draft_segments(&body)?};
         }
@@ -945,6 +948,86 @@ fn channel_owner(channel: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+fn external_source_kind(raw: &str) -> Option<String> {
+    let kind = raw.trim().to_ascii_lowercase();
+    (kind.len() >= 2
+        && kind.len() <= 40
+        && kind.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then_some(kind)
+}
+
+fn external_source_ref(raw: &str) -> Option<String> {
+    let reference = raw.trim();
+    (!reference.is_empty()
+        && reference.chars().count() <= 1500
+        && !reference.chars().any(char::is_control))
+    .then(|| reference.to_owned())
+}
+
+// 外部/直出来源的合成键：只标识「同一业务日 + 来源类型 + 原始引用」，
+// 不含 plan_item_id。清单绑定关系由 plan_item_links 单独裁决；同一外部
+// 来源下同渠道仍可写多篇独立稿，幂等空槽复用与 P/C 卡路径一致。
+fn external_slot_key(date: &str, source_kind: &str, source_ref: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"yangmao-external-slot-v1\0");
+    digest.update(date.as_bytes());
+    digest.update(b"\0");
+    digest.update(source_kind.as_bytes());
+    digest.update(b"\0");
+    digest.update(source_ref.as_bytes());
+    let hex = format!("{:x}", digest.finalize());
+    format!("E-{}-{}", date.replace('-', ""), &hex[..16])
+}
+
+fn slot_source_json(source_day: &str, source_key: &str, source: &Value) -> Value {
+    let mut slot = json!({"source_day":source_day,"source_key":source_key});
+    if let Some(kind) = source["source_kind"].as_str() {
+        slot["source_kind"] = kind.into();
+    }
+    if let Some(reference) = source["source_ref"].as_str() {
+        slot["source_ref"] = reference.into();
+    }
+    slot
+}
+
+fn external_slot_source(
+    date: &str,
+    key: &str,
+    plan: &Value,
+    source_kind: &str,
+    source_ref: &str,
+) -> Value {
+    let direction = plan["direction"].as_str().unwrap_or_default().trim();
+    let mut body = direction.to_owned();
+    if !body.is_empty() {
+        body.push_str("\n\n");
+    }
+    body.push_str("原始来源：");
+    body.push_str(source_ref);
+    let links = if source_ref.starts_with("https://") || source_ref.starts_with("http://") {
+        json!([{ "label":"原始来源", "url":source_ref }])
+    } else {
+        json!([])
+    };
+    json!({
+        "id":key,
+        "day":date,
+        "title":plan["title"].as_str().unwrap_or("无卡选题"),
+        "body":body,
+        "source_kind":source_kind,
+        "source_ref":source_ref,
+        "external":true,
+        "writable":true,
+        "evidence":Value::Null,
+        "evidence_url":Value::Null,
+        "links":links,
+        "asset_links":[],
+    })
+}
+
 // 独立稿号的铸造入口：同一来源（同一素材/候选、同一渠道）可以有多张
 // 各自独立修订、审核、放行的稿。铸造只建空槽——drafts 行、冻结的来源
 // 快照和 source_day/source_key 关联——不写任何正文；写手随后在编辑器里
@@ -972,19 +1055,75 @@ async fn mint_draft_slot(
     let channel = req["channel"].as_str().unwrap_or("");
     let owner = channel_owner(channel)
         .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "未知渠道"))?;
-    let source_day = req["source_day"].as_str().unwrap_or("");
-    let source_key = req["source_key"].as_str().unwrap_or("");
-    if source_key.is_empty() || source_key.len() > 64 || !source_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err(invalid(StatusCode::BAD_REQUEST, "来源编号无效"));
+    let mode = req["mode"].as_str().unwrap_or("card");
+    if !matches!(mode, "card" | "external") {
+        return Err(invalid(
+            StatusCode::BAD_REQUEST,
+            "铸槽模式无效：缺省为素材卡模式；无卡选题须显式使用 mode:\"external\"",
+        ));
     }
-    if source_key.starts_with("D-") {
-        return Err(invalid(StatusCode::BAD_REQUEST, "独立稿号不能作为素材，请选择它关联的原素材"));
-    }
-    valid_day(source_day).map_err(|_| invalid(StatusCode::BAD_REQUEST, "来源业务日无效"))?;
+    let external = mode == "external";
+    let (source_day, source_key, external_source) = if external {
+        if req.get("source_day").is_some() || req.get("source_key").is_some() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "external_slot_borrowed_key_forbidden：无卡直出铸槽不得携带 source_day/source_key，不能借卡占位",
+            ));
+        }
+        let source_kind = external_source_kind(req["source_kind"].as_str().unwrap_or_default());
+        let source_ref = external_source_ref(req["source_ref"].as_str().unwrap_or_default());
+        let (Some(source_kind), Some(source_ref)) = (source_kind, source_ref) else {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "external_slot_source_required：无卡直出铸槽必须填写 source_kind 与原始来源引用/URL",
+            ));
+        };
+        let key = external_slot_key(&date, &source_kind, &source_ref);
+        (date.clone(), key, Some((source_kind, source_ref)))
+    } else {
+        let source_day = req["source_day"].as_str().unwrap_or("");
+        let source_key = req["source_key"].as_str().unwrap_or("");
+        if source_key.is_empty() || source_key.len() > 64 || !source_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(invalid(StatusCode::BAD_REQUEST, "来源编号无效"));
+        }
+        if source_key.starts_with("D-") {
+            return Err(invalid(StatusCode::BAD_REQUEST, "独立稿号不能作为素材，请选择它关联的原素材"));
+        }
+        if source_key.starts_with("E-") {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "外部/直出来源不是素材卡，必须显式使用 mode:\"external\" 铸槽",
+            ));
+        }
+        valid_day(source_day).map_err(|_| invalid(StatusCode::BAD_REQUEST, "来源业务日无效"))?;
+        (source_day.to_owned(), source_key.to_owned(), None)
+    };
     let mut c = connection(&app.db)?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(anyhow::Error::from)?;
+    // 无卡直出只允许 materials=[] 的有效清单行。版本、撤题与载体匹配仍由
+    // checked_plan_snapshot/bind_draft 使用同一套规则裁决；有卡选题必须回到
+    // 原 P-/C- 卡铸槽，不能用外部模式绕开素材来源。
+    let external_plan = if external {
+        let snapshot = creative_plan::checked_plan_snapshot(
+            &tx,
+            &date,
+            &plan_item_id,
+            plan_item_version,
+            channel,
+        )?;
+        let cardless = snapshot["materials"].as_array().is_some_and(|rows| rows.is_empty());
+        if !cardless {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                "external_slot_materials_present：该选题已列素材卡，必须从原素材卡铸槽",
+            ));
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
     // 幂等：同来源同渠道已有零版本空槽时复用它。用 COALESCE 让存量旧稿
     // （两列 NULL）也按 day/fact 参与同一分组，语义一致；不过旧稿必有版本，
     // 所以实际上只命中铸造的槽。
@@ -1040,30 +1179,44 @@ async fn mint_draft_slot(
         let snap: String = tx.query_row(
             "SELECT fact_snapshot FROM drafts WHERE day=?1 AND fact=?2 AND channel=?3",
             params![date, key, channel], |r| r.get(0)).map_err(anyhow::Error::from)?;
+        let frozen: Value = serde_json::from_str(&snap).map_err(anyhow::Error::from)?;
+        if let Some((source_kind, source_ref)) = &external_source {
+            if frozen["source_kind"].as_str() != Some(source_kind.as_str())
+                || frozen["source_ref"].as_str() != Some(source_ref.as_str())
+            {
+                return Err(invalid(
+                    StatusCode::CONFLICT,
+                    "external_slot_source_conflict：外部来源键与已冻结的原始引用不一致，请改用准确引用重新铸槽",
+                ));
+            }
+        }
         let index = slot_index_of(&tx, &key)?;
         tx.commit().map_err(anyhow::Error::from)?;
         return Ok(Json(json!({"key":key,"revision":0,"slot_index":index,"reused":true,
             "skipped_conflicting_slots":skipped_conflicting,
-            "slot_source":{"source_day":source_day,"source_key":source_key},
-            "source":serde_json::from_str::<Value>(&snap).map_err(anyhow::Error::from)?})));
+            "slot_source":slot_source_json(&source_day,&source_key,&frozen),
+            "source":frozen})));
     }
     // 解析来源：正式快照优先、归档兜底。来源日已整体导入时（含当日）走
     // 实时解析——已登记的原素材不能因为只查归档被判不存在；只有来源日
     // 没有快照时才走归档只读查询。两者都必须可领；归档状态不是 found
     // 时原样映射成 409，重复绝不择一。
-    let mut source = if source_day == date {
-        writing_source::resolve(&tx, &app.docs, &date, source_key)?
+    let mut source = if let Some((source_kind, source_ref)) = &external_source {
+        let plan = external_plan.as_ref().expect("external mint validates its plan first");
+        external_slot_source(&date, &source_key, plan, source_kind, source_ref)
+    } else if source_day == date {
+        writing_source::resolve(&tx, &app.docs, &date, &source_key)?
             .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "该业务日没有这张事实卡或候选"))?
     } else if tx
-        .query_row("SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)", [source_day], |r| {
+        .query_row("SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)", [&source_day], |r| {
             r.get::<_, bool>(0)
         })
         .map_err(anyhow::Error::from)?
     {
-        writing_source::resolve(&tx, &app.docs, source_day, source_key)?
+        writing_source::resolve(&tx, &app.docs, &source_day, &source_key)?
             .ok_or_else(|| invalid(StatusCode::NOT_FOUND, "来源日的快照里没有这张卡或候选"))?
     } else {
-        let record = crate::import::archived_writing_source(&app.docs, source_day, source_key)
+        let record = crate::import::archived_writing_source(&app.docs, &source_day, &source_key)
             .map_err(anyhow::Error::from)?;
         if record["status"] != "found" {
             return Err(invalid(
@@ -1109,7 +1262,7 @@ async fn mint_draft_slot(
     tx.commit().map_err(anyhow::Error::from)?;
     Ok(Json(json!({"key":key,"revision":0,"slot_index":index,"reused":false,
         "skipped_conflicting_slots":skipped_conflicting,
-        "slot_source":{"source_day":source_day,"source_key":source_key},"source":source})))
+        "slot_source":slot_source_json(&source_day,&source_key,&source),"source":source})))
 }
 async fn index(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult<Response> {
     same_host(&app, &h)?;
@@ -2195,6 +2348,253 @@ mod finish_entry_tests {
         assert!(repeated.is_err(), "同一租约已被交回，不得再次领用");
         let after: i64 = c.query_row("SELECT COUNT(*) FROM x_post_metrics_jobs",[],|r|r.get(0)).unwrap();
         assert_eq!(after, 1, "重复回执不得新增任何单据或样本");
+    }
+}
+
+#[cfg(test)]
+mod external_slot_tests {
+    use super::*;
+    use axum::http::header::HeaderValue;
+
+    fn isolated_app(name: &str) -> Arc<App> {
+        let mut fixture = (*finish_entry_tests::test_app()).clone();
+        let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        fixture.db = std::env::temp_dir().join(format!(
+            "ym-ops-external-slot-{}-{name}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        Arc::new(fixture)
+    }
+
+    fn json_headers() -> HeaderMap {
+        let mut headers = finish_entry_tests::host_headers();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers
+    }
+
+    async fn mint(app: &Arc<App>, day: &str, payload: Value) -> ApiResult<Json<Value>> {
+        mint_draft_slot(
+            State(app.clone()),
+            Route(day.to_owned()),
+            json_headers(),
+            Bytes::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await
+    }
+
+    async fn save_first_revision(
+        app: &Arc<App>,
+        day: &str,
+        fact: &str,
+        plan_id: &str,
+    ) -> ApiResult<Json<Value>> {
+        save_draft(
+            State(app.clone()),
+            Route((day.to_owned(), fact.to_owned(), "x".to_owned())),
+            json_headers(),
+            Bytes::from(serde_json::to_vec(&json!({
+                "plan_item_id":plan_id,
+                "plan_item_version":1,
+                "title":"无卡直出隔离稿",
+                "body":"本机隔离验证：直出槽位可以正常写首版。",
+                "expected_revision":0,
+            }))
+            .unwrap()),
+        )
+        .await
+    }
+
+    fn seed_plan(app: &Arc<App>, day: &str, plan_id: &str, materials: Value) {
+        let c = connection(&app.db).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        let snapshot = json!({
+            "request_key":plan_id,
+            "priority":"P1",
+            "format":"短帖",
+            "section":"X",
+            "title":"无卡直出隔离选题",
+            "direction":"按原始来源写一条短帖",
+            "materials":materials,
+            "carrier":"X",
+            "gate":null,
+            "withdrawn":false,
+            "superseded_by":null,
+        });
+        c.execute(
+            "INSERT INTO plan_items VALUES (?1,?2,?3,?4,?5,1)",
+            params![plan_id, day, plan_id, &at, "隔离测试"],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO plan_item_versions VALUES (?1,1,'create',?2,'隔离测试','隔离试验',?3)",
+            params![plan_id, snapshot.to_string(), &at],
+        )
+        .unwrap();
+    }
+
+    fn seed_watch_candidate(app: &Arc<App>, day: &str, key: &str) {
+        let c = connection(&app.db).unwrap();
+        let snapshot = json!({
+            "date":day,
+            "facts":[],
+            "candidates":[{
+                "id":key,
+                "title":"待核候选",
+                "summary":"watch 状态不允许起稿",
+                "status":"watch",
+                "evidence":null,
+                "links":[],
+                "pool":"隔离池"
+            }],
+            "inbox":[]
+        });
+        c.execute(
+            "INSERT INTO snapshots VALUES (?1,?2,1)",
+            params![day, snapshot.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_mint_freezes_source_resolves_and_writes_first_revision() {
+        let app = isolated_app("success");
+        let day = "2026-12-27";
+        let plan_id = "PLAN-EXT-SUCCESS";
+        let source_ref = "https://x.com/example/status/1234567890123456789";
+        seed_plan(&app, day, plan_id, json!([]));
+        let payload = json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x",
+            "mode":"external",
+            "source_kind":"x_raw",
+            "source_ref":source_ref,
+        });
+
+        let first_out = mint(&app, day, payload.clone()).await;
+        assert!(first_out.is_ok(), "无卡直出铸槽必须成功：{}", finish_entry_tests::err_text(&first_out));
+        let first = first_out.unwrap().0;
+        let key = first["key"].as_str().unwrap().to_owned();
+        let source_key = first["slot_source"]["source_key"].as_str().unwrap().to_owned();
+        assert!(key.starts_with("D-20261227-"));
+        assert!(source_key.starts_with("E-20261227-"));
+        assert_eq!(first["source"]["source_kind"], json!("x_raw"));
+        assert_eq!(first["source"]["source_ref"], json!(source_ref));
+        assert_eq!(first["slot_source"]["source_kind"], json!("x_raw"));
+        assert_eq!(first["slot_source"]["source_ref"], json!(source_ref));
+
+        let repeated = mint(&app, day, payload.clone()).await.unwrap().0;
+        assert_eq!(repeated["key"], json!(key));
+        assert_eq!(repeated["reused"], json!(true), "零版本空槽必须幂等复用");
+
+        let db = connection(&app.db).unwrap();
+        let resolved = writing_source::resolve(&db, &app.docs, day, &key).unwrap().unwrap();
+        assert_eq!(resolved["source_kind"], json!("x_raw"));
+        assert_eq!(resolved["source_ref"], json!(source_ref));
+        assert_eq!(resolved["writable"], json!(true));
+        assert!(resolved.get("source_unavailable").is_none(), "直出来源以冻结快照为权威，不是缺失卡");
+        let direct = writing_source::resolve(&db, &app.docs, day, &source_key).unwrap().unwrap();
+        assert_eq!(direct["source_ref"], json!(source_ref));
+        let listed = drafts(&db, day).unwrap();
+        assert_eq!(listed[0]["slot_source"]["source_kind"], json!("x_raw"));
+        assert_eq!(listed[0]["slot_source"]["source_ref"], json!(source_ref));
+        drop(db);
+
+        let saved_out = save_first_revision(&app, day, &key, plan_id).await;
+        assert!(saved_out.is_ok(), "直出空槽必须能写首版：{}", finish_entry_tests::err_text(&saved_out));
+        let saved = saved_out.unwrap().0;
+        assert_eq!(saved["revision"], json!(1));
+        assert_eq!(saved["slot_source"]["source_kind"], json!("x_raw"));
+
+        let next = mint(&app, day, payload).await.unwrap().0;
+        assert_eq!(next["reused"], json!(false));
+        assert_ne!(next["key"], json!(key));
+        assert_eq!(next["slot_index"], json!(2), "写完首版后同一外部来源仍可铸下一篇独立稿");
+    }
+
+    #[tokio::test]
+    async fn external_mint_rejects_plan_that_already_lists_materials() {
+        let app = isolated_app("materials");
+        let day = "2026-12-27";
+        let plan_id = "PLAN-EXT-MATERIALS";
+        seed_plan(&app, day, plan_id, json!(["P-20261227-01"]));
+        let out = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x",
+            "mode":"external",
+            "source_kind":"hn",
+            "source_ref":"https://news.ycombinator.com/item?id=123",
+        }))
+        .await;
+        let error = match out {
+            Err(error) => error,
+            Ok(_) => panic!("有卡选题不得走外部直出铸槽"),
+        };
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("external_slot_materials_present"));
+    }
+
+    #[tokio::test]
+    async fn external_mint_requires_source_kind_and_original_reference() {
+        let app = isolated_app("missing-ref");
+        let out = mint(&app, "2026-12-27", json!({
+            "plan_item_id":"PLAN-EXT-MISSING",
+            "plan_item_version":1,
+            "channel":"x",
+            "mode":"external",
+            "source_kind":"x_raw"
+        }))
+        .await;
+        let error = match out {
+            Err(error) => error,
+            Ok(_) => panic!("缺原始引用不得铸槽"),
+        };
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("external_slot_source_required"));
+    }
+
+    #[tokio::test]
+    async fn external_key_cannot_be_minted_through_card_mode() {
+        let app = isolated_app("external-key-card-mode");
+        let out = mint(&app, "2026-12-27", json!({
+            "plan_item_id":"PLAN-EXT-MISSING",
+            "plan_item_version":1,
+            "channel":"x",
+            "source_day":"2026-12-27",
+            "source_key":"E-20261227-134fe269b233ae2b"
+        }))
+        .await;
+        let error = match out {
+            Err(error) => error,
+            Ok(_) => panic!("E- 直出来源不得走素材卡模式"),
+        };
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("mode:\"external\""));
+    }
+
+    #[tokio::test]
+    async fn card_watch_gate_remains_a_hard_conflict() {
+        let app = isolated_app("watch-gate");
+        let day = "2026-12-27";
+        let candidate = "C-20261227-01";
+        let plan_id = "PLAN-CARD-WATCH";
+        seed_watch_candidate(&app, day, candidate);
+        seed_plan(&app, day, plan_id, json!([candidate]));
+        let out = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x",
+            "source_day":day,
+            "source_key":candidate,
+        }))
+        .await;
+        let error = match out {
+            Err(error) => error,
+            Ok(_) => panic!("watch 候选必须继续被硬闸拦截"),
+        };
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("当前未就绪"), "原 P-/C- watch 拦截语义不得改变：{}", error.1);
     }
 }
 
