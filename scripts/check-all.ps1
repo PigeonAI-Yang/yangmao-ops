@@ -58,6 +58,8 @@ try {
     npm run build:next
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     node checks/ui-module-load-check.cjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    node checks/morning-overview-check.cjs
   }
 
   Invoke-Step '5. Browser extension behavior tests (15 suites)' {

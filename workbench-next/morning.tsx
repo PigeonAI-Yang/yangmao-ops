@@ -5,6 +5,7 @@ import {DataTable,type DTCol} from "./data-table";
 import {EvidenceLink,evidenceHref} from "./handoff-records";
 import {useRead} from "./controls";
 import {Badge,Button,EmptyState,LinkAction,PageHeader,Panel} from "./primitives";
+import {MorningOverviewPanel} from "./morning-overview";
 
 type W1Automatic=Record<string,any>;
 
@@ -114,7 +115,9 @@ export function Morning({day,date,error}:Pick<FrameProps,"day"|"date"|"error">){
         }
       />
 
-      <W1OpeningPanel date={date}/>
+      <MorningOverviewPanel date={date}/>
+
+      <div id="w1-opening"><W1OpeningPanel date={date}/></div>
 
       <Panel title="晨班来源回执" meta={<Badge>{sources.length} 项</Badge>}>
         {sources.length===0&&<EmptyState text="暂无晨班来源回执。"/>}

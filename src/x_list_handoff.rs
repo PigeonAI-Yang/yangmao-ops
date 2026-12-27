@@ -1141,6 +1141,15 @@ pub(crate) async fn intake_read(State(app):State<Arc<App>>,Path(day):Path<String
     Ok(Json(intake_lists(&app,&day)?))
 }
 
+// 晨采总盘只读投影：复用本车道既有授单/回执账本，不另建状态。
+pub(crate) fn intake_snapshot(app:&App,day:&str)->anyhow::Result<Value>{
+    intake_lists(app,day).map_err(anyhow::Error::from)
+}
+
+pub(crate) fn handoff_snapshot(app:&App,day:&str)->anyhow::Result<Value>{
+    project(app,day,false)
+}
+
 // The original operator owns these files. Never navigate to a list from this handoff.
 fn project(app:&App,day:&str,receive:bool)->anyhow::Result<Value>{
     let root=app.docs.join("sources/x/raw");
