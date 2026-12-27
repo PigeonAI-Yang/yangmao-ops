@@ -1,4 +1,3 @@
-import os
 """Parameterised template fitter for OpenMotion daily episodes.
 
 Fills a slot-catalogued template with episode content deterministically:
@@ -29,7 +28,8 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup, NavigableString
 
-ROOT = Path(os.environ.get("YANGMAO_WORKSPACE", r"J:/PigeonYang/yangmao-workspace"))
+from common import ROOT
+
 TEMPLATES = ROOT / "video/templates/openmotion-projects"
 SLOTS = ROOT / "video/templates/slots"
 
@@ -305,7 +305,7 @@ def fill_composition(html_src, comp_name, spec_slots, media_map, report, templat
     if template:
         cand = Path(template)
         if not cand.is_absolute():
-            cand = Path(__file__).resolve().parents[2] / "video" / "templates" / "openmotion-projects" / str(template)
+            cand = TEMPLATES / str(template)
         if cand.is_dir():
             tpl_root = cand
     fonts_dir = tpl_root / "assets" / "fonts" if tpl_root else None

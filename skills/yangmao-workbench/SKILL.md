@@ -31,7 +31,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 | 写作交接唤醒 | `GET/PUT /api/writing-handoff/notification-config`；Orca 每岗位一个 recipient 过滤 webhook，固定 Home Chat 串行，不新开会话风暴 | [onboarding-and-webhooks.md](references/onboarding-and-webhooks.md#写作交接-webhook-唤醒) |
 | X 长文发布 | canonical 是签发后的 `x_article` 原发布单 `/browser` article_workbench 排期；到点由工作台业务时钟自动材料化并跑薄壳链，文章+quote 钩帖都确认才结 `published`。`final-text-to-note.mjs` 只是兼容输入适配器，不是第二发布引擎 | [publishing-and-video.md](references/publishing-and-video.md#x-长文发布链) |
 | 多平台发布中心 | `/api/publisher/*`；扫描素材目录、按平台 payload 派发，发布队列落 `daily_video_publish_jobs` | [publishing-and-video.md](references/publishing-and-video.md#多平台发布中心) |
-| 日报视频制作 | 唯一入口 `python -X utf8 tools/daily-video/daily_run.py <stage> ...`；按签名稿、cut、review 证据逐阶段推进 | [publishing-and-video.md](references/publishing-and-video.md#日报视频制作) |
+| 日报视频制作 | 唯一入口 `python -X utf8 tools/daily-video/daily_run.py <stage> ...`；按签名稿、cut、review 证据逐阶段推进；工作区/模板路径与 ASR CUDA 运行库由工具自动解析 | [publishing-and-video.md](references/publishing-and-video.md#日报视频制作) |
 
 ## 硬边界
 

@@ -3,7 +3,7 @@ import argparse
 import os
 import sys
 from difflib import SequenceMatcher
-from common import caption_texts, chars, digest, episode, read, require_voice, timing_key, write
+from common import activate_nvidia_runtime, caption_texts, chars, digest, episode, read, require_voice, timing_key, write
 
 os.environ['HF_HUB_OFFLINE'] = '1'
 p = argparse.ArgumentParser(); p.add_argument('episode'); args = p.parse_args()
@@ -19,6 +19,7 @@ cache = root/'assets/voice/master-alignment.json'
 if cache.exists() and read(cache).get('audio_sha256') == voice['audio_sha256']:
     aligned = read(cache); words = aligned['words']; transcript = aligned['transcript']
 else:
+    activate_nvidia_runtime()
     from faster_whisper import WhisperModel
     default = r'J:\Users\yangda01\.cache\huggingface\hub\models--mobiuslabsgmbh--faster-whisper-large-v3-turbo\snapshots\0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf'
     model = WhisperModel(os.environ.get('YANGMAO_ASR_MODEL', default), device=os.environ.get('YANGMAO_ASR_DEVICE', 'cuda'), compute_type=os.environ.get('YANGMAO_ASR_COMPUTE', 'float16'), cpu_threads=6, local_files_only=True)

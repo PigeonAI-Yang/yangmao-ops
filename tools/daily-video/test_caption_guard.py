@@ -68,6 +68,26 @@ class CaptionGuardTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disallowed separator punctuation"):
             common.validate_captions(s3, d3)
 
+    def test_prepare_episode_creates_missing_production_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            day = "2026-12-27"
+            rev = "daily-v1"
+            frozen = root / "video/episodes" / day / "revisions" / rev
+            frozen.mkdir(parents=True)
+            (frozen / "script.txt").write_text(SAMPLE_NARRATION, encoding="utf-8")
+            voice = root / "video/episodes" / day / "production" / rev / "voice-zh-CN"
+            self.assertFalse(voice.exists())
+
+            with patch.object(daily_run.assembly, "R", root):
+                ep_path = daily_run.prepare_episode(day, rev)
+
+            self.assertEqual(ep_path, voice / "episode.json")
+            self.assertTrue(ep_path.is_file())
+            ep = json.loads(ep_path.read_text(encoding="utf-8"))
+            self.assertEqual(ep["source_revision"], rev)
+            common.caption_texts(ep)
+
     def test_prepare_episode_writes_valid_episode_and_preserves_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

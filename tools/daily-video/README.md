@@ -30,3 +30,10 @@ All shots may use any source bound to their captions_key in the signed manifest;
 - **Maintenance only:** If a protected input changes, stop and report the filename. Do not refresh the digest list during production. Obtain separate owner authorization, inspect the actual differences, run targeted tests including the failed case, and update the protected baseline only for the reviewed changes.
 
 This tool runs on the editing workstation. Keep the signed scripts, voice receipts, fonts and media at their original paths. Run from the workbench repository root. The GPU renderer uses the installed HyperFrames browser runtime. Use Python 3.11 or newer with requirements.txt, Chromium, Node.js and FFmpeg.
+
+#### Split-workspace environment contract
+
+- `YANGMAO_WORKSPACE` selects the business workspace. Without it, the tools use `J:/PigeonYang/yangmao-workspace` when present and fall back to the in-repository test fixtures only on machines without that workspace.
+- `video/templates`, `video/episodes` and `docs/operations/sources` resolve inside that workspace. Do not create a `yangmao-ops/video` junction as a workaround.
+- `prepare-episode` creates `video/episodes/<date>/production/<revision>/voice-zh-CN` itself before writing `episode.json`.
+- On Windows, the ASR alignment worker activates pip-installed NVIDIA runtime directories (`nvidia/*/bin`, with `lib` also recognized) inside its own venv before loading faster-whisper. Do not edit the machine PATH as a production workaround.

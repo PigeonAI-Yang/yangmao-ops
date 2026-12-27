@@ -47,23 +47,14 @@ storyboard.json 格式：
 }
 """
 from pathlib import Path
-import argparse, asyncio, hashlib, html, json, math, os, re, shutil, subprocess, sys, wave
+import argparse, asyncio, hashlib, html, json, math, re, shutil, subprocess, sys, wave
 import numpy as np
 from bs4 import BeautifulSoup, NavigableString
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
-_ENV_WS = os.environ.get("YANGMAO_WORKSPACE")
-R = (
-    Path(_ENV_WS)
-    if _ENV_WS
-    else (
-        Path("J:/PigeonYang/yangmao-workspace")
-        if Path("J:/PigeonYang/yangmao-workspace/video/templates").is_dir()
-        else _HERE
-    )
-)
+from common import ROOT as R
 T = R/"video/templates/openmotion-projects"
 MASTER = R/"video/templates/daily-openmotion-v1"
 
