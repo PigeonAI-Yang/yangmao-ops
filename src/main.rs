@@ -31,6 +31,7 @@ mod growth_policy;
 mod task_parameters;
 mod growth_observation;
 mod handoff;
+mod handoff_notifications;
 mod import;
 mod insights;
 mod jobs;
@@ -1691,6 +1692,10 @@ async fn main() -> Result<()> {
                 firefox_observer, observed_firefox:Arc::default(),shared_metrics:Arc::default(),observation_clock,
                 plugin_root, plugin_runtime: Default::default(), isolated_api: isolated,
                 installed, reader_bundle, updater });
+            let handoff_webhook_stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if !fixed_observation {
+                handoff_notifications::spawn(app.db.clone(), handoff_webhook_stop.clone());
+            }
             plugin_host::register_bundled(&app)?;
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
                 .route("/api/workbench-host",get(workbench_host::read))
@@ -1822,6 +1827,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/topics/:fact/feedback",axum::routing::post(topics::feedback))
                 .route("/api/days/:date/drafts/:fact/:channel",axum::routing::put(save_draft))
                 .route("/api/days/:date/drafts/:fact/:channel/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
+                .route("/api/writing-handoff/notification-config",get(handoff_notifications::read_config).put(handoff_notifications::save_config))
                 .route("/api/days/:date/drafts/:fact/x_article/markdown",axum::routing::post(article_markdown::import)
                     .layer(axum::extract::DefaultBodyLimit::max(article_markdown::MAX_REQUEST)))
                 .route("/api/days/:date/draft-slots",get(creative_plan::draft_choices).put(mint_draft_slot))
@@ -1842,6 +1848,7 @@ async fn main() -> Result<()> {
                         async move { updater.exit_requested().await }
                     })
                     .await?;
+                handoff_webhook_stop.store(true,std::sync::atomic::Ordering::Release);
                 if let Some(version) = updater.confirmed_rollback() {
                     plugin_host::stop_for_update(&app);
                     if let Err(e) = rollback::apply(app.installed.as_ref().unwrap(), &version) {
@@ -1884,6 +1891,7 @@ async fn main() -> Result<()> {
                 shutdown.store(true,std::sync::atomic::Ordering::Release);
             }).await;
             stop.store(true,std::sync::atomic::Ordering::Release);
+            handoff_webhook_stop.store(true,std::sync::atomic::Ordering::Release);
             tokio::task::spawn_blocking(move||clock.join().map_err(|_|anyhow::anyhow!("工作台任务时钟异常退出"))).await??;
             result?;
             return Ok(());

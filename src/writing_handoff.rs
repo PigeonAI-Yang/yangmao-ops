@@ -27,7 +27,13 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS writing_handoff_notifications (
           notification_id TEXT PRIMARY KEY, handoff_id TEXT NOT NULL, action TEXT NOT NULL,
           recipient TEXT NOT NULL, request_key TEXT NOT NULL, target_task INTEGER,
-          created_at TEXT NOT NULL, UNIQUE(handoff_id,action),
+          created_at TEXT NOT NULL,
+          push_status TEXT NOT NULL DEFAULT 'pending',
+          push_attempts INTEGER NOT NULL DEFAULT 0,
+          push_next_attempt_at TEXT,
+          push_attempted_at TEXT,
+          push_error TEXT,
+          UNIQUE(handoff_id,action),
           FOREIGN KEY(handoff_id) REFERENCES writing_handoffs(handoff_id));
         CREATE TABLE IF NOT EXISTS writing_handoff_chains (
           chain_id TEXT PRIMARY KEY, source_task INTEGER NOT NULL, day TEXT NOT NULL,
@@ -52,6 +58,57 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
             AND kind='short' AND assignee='CEO' AND recipient='发布'
             AND request_key LIKE 'writing:%:ceo-register'
             AND state IN ('assigned','claimed','delivered');",
+    )?;
+    migrate_notification_push(c)?;
+    Ok(())
+}
+
+fn migrate_notification_push(c: &Connection) -> Result<()> {
+    let mut existing = std::collections::BTreeSet::new();
+    let mut pragma = c.prepare("PRAGMA table_info(writing_handoff_notifications)")?;
+    let columns = pragma.query_map([], |r| r.get::<_, String>(1))?;
+    for name in columns {
+        existing.insert(name?);
+    }
+    drop(pragma);
+    let mut migrated = false;
+    for (column, ddl) in [
+        (
+            "push_status",
+            "ALTER TABLE writing_handoff_notifications ADD COLUMN push_status TEXT NOT NULL DEFAULT 'pending'",
+        ),
+        (
+            "push_attempts",
+            "ALTER TABLE writing_handoff_notifications ADD COLUMN push_attempts INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "push_next_attempt_at",
+            "ALTER TABLE writing_handoff_notifications ADD COLUMN push_next_attempt_at TEXT",
+        ),
+        (
+            "push_attempted_at",
+            "ALTER TABLE writing_handoff_notifications ADD COLUMN push_attempted_at TEXT",
+        ),
+        (
+            "push_error",
+            "ALTER TABLE writing_handoff_notifications ADD COLUMN push_error TEXT",
+        ),
+    ] {
+        if !existing.contains(column) {
+            c.execute_batch(ddl)?;
+            migrated = true;
+        }
+    }
+    if migrated {
+        // 部署前已经静默落库的历史通知不是新的业务唤醒意图；不因本次升级批量外推。
+        c.execute(
+            "UPDATE writing_handoff_notifications SET push_status='historical' WHERE push_status='pending'",
+            [],
+        )?;
+    }
+    c.execute_batch(
+        "CREATE INDEX IF NOT EXISTS writing_handoff_notifications_push
+         ON writing_handoff_notifications(push_status,push_next_attempt_at,created_at);",
     )?;
     Ok(())
 }
@@ -518,7 +575,8 @@ fn draft_source(c: &Connection, day: &str, fact: &str, channel: &str) -> Result<
 
 fn notifications(c: &Connection, handoff_id: &str) -> Result<Vec<Value>> {
     let mut q = c.prepare(
-        "SELECT notification_id,action,recipient,request_key,target_task,created_at
+        "SELECT notification_id,action,recipient,request_key,target_task,created_at,
+                push_status,push_attempts,push_attempted_at,push_error
          FROM writing_handoff_notifications WHERE handoff_id=?1 ORDER BY created_at,notification_id",
     )?;
     let rows = q.query_map([handoff_id], |r| {
@@ -529,6 +587,10 @@ fn notifications(c: &Connection, handoff_id: &str) -> Result<Vec<Value>> {
             "request_key": r.get::<_, String>(3)?,
             "target_task": r.get::<_, Option<i64>>(4)?,
             "created_at": r.get::<_, String>(5)?,
+            "push_status": r.get::<_, String>(6)?,
+            "push_attempts": r.get::<_, i64>(7)?,
+            "push_attempted_at": r.get::<_, Option<String>>(8)?,
+            "push_error": r.get::<_, Option<String>>(9)?,
         }))
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -1876,6 +1938,29 @@ mod tests {
         let (title,body)=c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=?1",[final_rev],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
         apply_local(c,&key(),Action::SignOff{actor:"哈基米".into(),handoff_id:id.into(),expected_revision:rev,final_revision:final_rev,title,body,change_category:category.into(),basis:"依据校对两栏改写，保持价格不变".into(),signed_scope:"X 短帖标题、正文与配图顺序".into(),audience:None,cover_text:None})
     }
+
+    #[test]
+    fn legacy_notifications_are_marked_historical_by_push_migration() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE role_work(id INTEGER PRIMARY KEY,kind TEXT,assignee TEXT,recipient TEXT,request_key TEXT,state TEXT);
+             CREATE TABLE writing_handoffs(handoff_id TEXT PRIMARY KEY,day TEXT NOT NULL,kind TEXT NOT NULL,source_task INTEGER NOT NULL,request_key TEXT NOT NULL UNIQUE,fact TEXT NOT NULL,channel TEXT NOT NULL,review_revision INTEGER NOT NULL,final_revision INTEGER,state TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+             CREATE TABLE writing_handoff_notifications(notification_id TEXT PRIMARY KEY,handoff_id TEXT NOT NULL,action TEXT NOT NULL,recipient TEXT NOT NULL,request_key TEXT NOT NULL,target_task INTEGER,created_at TEXT NOT NULL,UNIQUE(handoff_id,action));
+             INSERT INTO writing_handoffs VALUES('WH-OLD','2026-12-20','writing',1,'rk','P-OLD','x',1,NULL,'review','2026-12-20T01:00:00Z','2026-12-20T01:00:00Z');
+             INSERT INTO writing_handoff_notifications VALUES('WH-OLD:submit_for_review','WH-OLD','submit_for_review','校对','rk',1,'2026-12-20T01:00:01Z');",
+        )
+        .unwrap();
+        schema(&c).unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT push_status FROM writing_handoff_notifications WHERE notification_id='WH-OLD:submit_for_review'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "historical");
+    }
+
     #[test]
     fn day_read_filters_other_dates_and_preserves_detail() {
         let mut c = db();
@@ -1973,6 +2058,8 @@ mod tests {
         assert_eq!(submitted["handoff"]["state"],"review");
         assert!(submitted["chain"]["steps"][0]["task_id"].as_i64().is_some());
         assert_eq!(submitted["notifications"][0]["recipient"],"校对");
+        assert_eq!(submitted["notifications"][0]["push_status"],"pending");
+        assert_eq!(submitted["notifications"][0]["push_attempts"],0);
         proof(&mut c,&id,1,vec![]).unwrap();
         save(&mut c,2,"试点标题 r2","试点正文 r2");
         // 方案 B 验收线:签发落地同事务自动完成交接——不再需要任何
@@ -2206,6 +2293,8 @@ mod tests {
         let id=first["handoff"]["handoff_id"].as_str().unwrap();
         let events: i64=c.query_row("SELECT COUNT(*) FROM writing_handoff_events WHERE handoff_id=?1",[id],|r|r.get(0)).unwrap();
         assert_eq!(events,1);
+        let notices: i64=c.query_row("SELECT COUNT(*) FROM writing_handoff_notifications WHERE handoff_id=?1 AND action='submit_for_review'",[id],|r|r.get(0)).unwrap();
+        assert_eq!(notices,1);
         let p1=proof(&mut c,id,1,vec![]).unwrap();
         let p2=proof(&mut c,id,1,vec![]).unwrap();
         assert_eq!(p1,p2);

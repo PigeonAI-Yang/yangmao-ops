@@ -131,6 +131,26 @@ ck("静态扫描：类型标注与字面量赋值未混写",offenders.length===0
             loaded.footState(plainTask)==="待签收",
             "实际得到："+loaded.footState(plainTask));
         }
+        if(loaded.assignedOverdue){
+          const now=Date.parse("2026-12-27T12:00:00Z");
+          const waiting={
+            state:"assigned",
+            created_at:"2026-12-27T11:00:00Z",
+            events:[{action:"assign",actor:"写手",at:"2026-12-27T11:20:00Z"}],
+          };
+          ck("待领取时长按派发事件起算",
+            loaded.assignedAgeMinutes(waiting,now)===40,
+            "实际得到："+loaded.assignedAgeMinutes(waiting,now));
+          ck("达到配置阈值即高亮",
+            loaded.assignedOverdue(waiting,30,now)===true,
+            "40 分钟未领取未按 30 分钟阈值高亮");
+          ck("未达配置阈值不高亮",
+            loaded.assignedOverdue(waiting,45,now)===false,
+            "40 分钟未领取误按 45 分钟阈值高亮");
+          ck("已领取任务不按未领取高亮",
+            loaded.assignedOverdue({...waiting,state:"claimed"},30,now)===false,
+            "claimed 状态误高亮");
+        }
       }catch(error){
         const message=String(error && error.message).slice(0,200);
         ck(`导入 ${mod} 无模块顶层异常`,false,`${error && error.constructor && error.constructor.name}: ${message}`);

@@ -23,12 +23,31 @@ export function footState(t:Task):string{
   return t.publication?`原单状态：${state}`:state;
 }
 
+type HandoffNoticeConfig={assigned_timeout_minutes?:number};
+
+export function assignedAgeMinutes(t:Task,now=Date.now()):number|null{
+  if(t.state!=="assigned")return null;
+  const assignedAt=t.events.find(e=>e.action==="assign")?.at||t.created_at;
+  const at=Date.parse(assignedAt||"");
+  if(!Number.isFinite(at))return null;
+  return Math.max(0,Math.floor((now-at)/60000));
+}
+
+export function assignedOverdue(t:Task,timeoutMinutes:number,now=Date.now()):boolean{
+  const age=assignedAgeMinutes(t,now);
+  return age!==null&&age>=timeoutMinutes;
+}
+
 export function Work({date,day}:Pick<FrameProps,"date"|"day">){
   const params=new URLSearchParams(location.search);
   const requested=Number(params.get("task"));
   const intent=params.get("relationship");
   const [tick,refresh]=useState(0);
-  const {data,error}=useRead<{tasks:Task[]}>("/api/days/"+date+"/role-work",tick);
+  const {data,error}=useRead<{tasks:Task[];observed_at?:string;observation_replay?:boolean}>("/api/days/"+date+"/role-work",tick);
+  const notice=useRead<HandoffNoticeConfig>("/api/writing-handoff/notification-config");
+  const assignedTimeout=notice.data?.assigned_timeout_minutes||30;
+  const observedAt=Date.parse(data?.observed_at||"");
+  const referenceAt=data?.observation_replay&&Number.isFinite(observedAt)?observedAt:Date.now();
   const [state,filter]=useState("all");
   const [n,go]=useState<number|null>(null);
   const [id,pick]=useState(requested);
@@ -44,6 +63,7 @@ export function Work({date,day}:Pick<FrameProps,"date"|"day">){
   const idx=Math.min(n??Math.max(0,Math.floor(filtered.findIndex(t=>t.id===id)/size)),Math.max(0,count-1));
   const rows=filtered.slice(idx*size,idx*size+size);
   const cur=rows.find(t=>t.id===id)||rows[0];
+  const curAssignedAge=cur?assignedAgeMinutes(cur,referenceAt):null;
   const close=()=>{open(null);refresh(x=>x+1)};
 
   return (
@@ -83,26 +103,29 @@ export function Work({date,day}:Pick<FrameProps,"date"|"day">){
             />
           </div>
           <div className="list">
-            {rows.map(t=>(
-              <button
-                key={t.id}
-                type="button"
-                className="item item-button work-row"
-                aria-pressed={drawer&&cur?.id===t.id}
-                onClick={()=>{pick(t.id);inspect(true)}}
-              >
-                <Icon name="file"/>
-                <span className="work-title">
-                  <strong className="ellipsis" title={t.title}>{t.title}</strong>
-                  <small>#{t.id}</small>
-                </span>
-                <span className="work-role">{t.publication?(t.publication.owner||"—"):t.assignee}</span>
-                <Badge tone={t.publication?.status==="confirmed"||t.state==="received"?"success":"neutral"}>
-                  {t.publication?.actual_result||names[t.state]||t.state}
-                </Badge>
-                <Icon name="right"/>
-              </button>
-            ))}
+            {rows.map(t=>{
+              const overdue=assignedOverdue(t,assignedTimeout,referenceAt);
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={overdue?"item item-button work-row work-row--overdue":"item item-button work-row"}
+                  aria-pressed={drawer&&cur?.id===t.id}
+                  onClick={()=>{pick(t.id);inspect(true)}}
+                >
+                  <Icon name="file"/>
+                  <span className="work-title">
+                    <strong className="ellipsis" title={t.title}>{t.title}</strong>
+                    <small>#{t.id}</small>
+                  </span>
+                  <span className="work-role">{t.publication?(t.publication.owner||"—"):t.assignee}</span>
+                  <Badge tone={overdue?"warning":t.publication?.status==="confirmed"||t.state==="received"?"success":"neutral"}>
+                    {overdue?"超时":t.publication?.actual_result||names[t.state]||t.state}
+                  </Badge>
+                  <Icon name="right"/>
+                </button>
+              );
+            })}
             {!rows.length&&<EmptyState text={error||(!data?"正在读取任务…":"没有符合条件的任务。")}/>}
           </div>
           <Pager n={idx} count={count} go={go} label="任务"/>
@@ -125,6 +148,7 @@ export function Work({date,day}:Pick<FrameProps,"date"|"day">){
                 ["接收",cur.recipient],
                 ["稿版",draftRevision(cur)],
                 ["原单口径",footState(cur)],
+                ["未领取时长",curAssignedAge===null?"—":`${curAssignedAge} 分钟`],
               ].map(([k,v])=>(
                 <div className="ds-dl__row" key={k}>
                   <dt>{k}</dt>

@@ -20,7 +20,7 @@ type Relationship={account:string;target:string;url:string;intent:string;source:
   observations:{task:number;actor:string;outcome:string;at:string;evidence:string}[]};
 export type Task={
   id:number;kind:string;title:string;brief:string;fact:string|null;dispatcher:string;assignee:string;recipient:string;
-  state:string;result:string|null;artifact:string|null;events:{action:string;actor:string;at:string}[];
+  state:string;created_at:string;result:string|null;artifact:string|null;events:{action:string;actor:string;at:string}[];
   relationship?:Relationship;
   related_draft?:{fact:string;channel:string;revision:number;source_task?:number;sequence?:number};
   /* 发布单的服务端统一推导（item 309 B 阶段）：同一观测时刻、真实业务规则算出的

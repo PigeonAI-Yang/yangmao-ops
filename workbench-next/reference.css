@@ -243,6 +243,8 @@ main{padding:12px 11px 12px 17px}
 .work-tools .tab{padding-inline:7px}
 .work-row{display:grid;grid-template-columns:16px minmax(0,1.08fr) minmax(60px,.64fr) 67px 13px;column-gap:10px;min-height:41px;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);background:none;padding:3px 11px}
 .work-row[aria-pressed=true]{background:var(--sel-item)}
+.work-row--overdue{box-shadow:inset 3px 0 0 var(--amber)}
+.work-row--overdue:not([aria-pressed=true]){background:var(--amber-bg)}
 .work-row:hover{background:var(--hover)}
 .work-title{display:flex;align-items:center;gap:8px;min-width:0;font-weight:520}
 .work-title small,.work-role{color:var(--muted)}
@@ -363,6 +365,7 @@ main{padding:12px 11px 12px 17px}
 [data-view=settings] .settings-global>.controls{padding:4px 1px}
 [data-view=settings] td .cell-title{min-height:28px}
 [data-view=settings] select,[data-view=settings] td input{display:flex;align-items:center;width:100%;height:27px;min-height:0;padding-block:0}
+[data-view=settings] td input[type=checkbox]{display:inline-block;width:auto;height:auto;min-height:0;padding:0}
 [data-view=settings] .settings-global select{width:clamp(95px,20vw,235px)}
 .timeline-event .dot{color:light-dark(#789a85,var(--green))}
 @media(max-height:660px){
