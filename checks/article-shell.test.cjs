@@ -19,7 +19,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null}={}){
   let cropAt=Infinity,applied=false;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -40,6 +40,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   const win={focused:false,calls:[],atImage:null};
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
   const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},URL,
+    ...(netEvents?{YangmaoNetLedger:{snapshot:()=>netEvents.slice()}}:{}),
     YangmaoDesktopIdentity:{workWindow:async()=>({id:9,focused:win.focused})},
     chrome:{debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async(_,__,p)=>{
       calls.push(p.type);if(releaseLost&&p.type==="mouseReleased")throw Error("lost response");
@@ -55,7 +56,9 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         if(typeof props.focused==="boolean")win.focused=props.focused;
         return {id,focused:win.focused};},
       async getAll(){return [{id:9,focused:win.focused,tabs:[...tabs.values()]}];}
-    },scripting:{async executeScript({target,args:[cmd,arg],func}){
+    },scripting:{async executeScript({target,args=[],func}){
+      const [cmd,arg]=args;
+      if(cmd===undefined)return [{result:timelineScan||{posts:[]}}];
       const tab=tabs.get(target.tabId);
       calls.push(cmd);
       switch(cmd){
@@ -131,7 +134,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "confirm":
           if(confirmError)return [{result:{ok:false,error:confirmError}}];
           if(confirmInjectionError)return [{error:{message:confirmInjectionError}}];
-          tab.url=post;if(confirmLost)return [{result:null}];break;
+          if(publishNav)tab.url=post;if(confirmLost)return [{result:null}];break;
         case "cover":return [{result:{confirmed:true}}];
         case "dialog":case "publish":case "cleanup":break;
         default:throw Error(cmd);
@@ -139,7 +142,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       return [{result:true}];
     }}}
   });
-  for(const file of ["article-core","article-quote","article-shell"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/"+file+".js"),"utf8"),ctx);
+  for(const file of ["x-read-scan","article-core","article-quote","article-shell"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/"+file+".js"),"utf8"),ctx);
   if(read){
     const core=ctx.YangmaoArticleCore,parsed=core.parseNote(note);
     title=parsed.title;cover=!!parsed.coverRef;imgs=parsed.segments.filter(s=>s.type==="image").length;
@@ -201,6 +204,38 @@ test("a missing confirm response is resolved by URL, without another publish",as
   assert.equal(result.postUrl,post);
   assert.equal(result.confirmResultLost,true);
   assert.equal(calls.filter(c=>c==="confirm").length,1);
+});
+test("a published article is recovered from the profile timeline when the tab does not navigate",async()=>{
+  const note="# 年底这波免费云赠金别浪费\n\n年底各大厂商扎堆撒钱拉新，光是十二月下旬这波免费云额度就超过一千一百美元。\n\n第二段正文";
+  const scanPost="https://x.com/ymtuanlive/status/1234567890123456790";
+  const scan={posts:[{author:"ymtuanlive",status_id:"1234567890123456790",url:scanPost,
+    posted_at:"2026-12-27T12:48:52.735Z",
+    text:"文章 年底这波免费云赠金别浪费 年底各大厂商扎堆撒钱拉新，光是十二月下旬这波免费云额度就超过一千一百美元。"}]};
+  const {result,calls,tabs}=await replay({note,verifyOnly:false,publishNav:false,timelineScan:scan,
+    netEvents:[{op:"ArticleEntityPublish",type:"xmlhttprequest",status:200,ended_at:"2026-12-27T12:48:52.735Z"}]});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"published");
+  assert.equal(result.postUrl,scanPost);
+  assert.equal(result.confirmClick.navigation,"missing");
+  assert.equal(result.confirmClick.readback,"profile_timeline_fingerprint");
+  assert.equal(result.articleReadback.matched,scanPost);
+  assert.equal(result.confirmNetwork.status,"publish_accepted");
+  assert.equal(result.readbackNavigated,true);
+  assert.equal(calls.filter(c=>c==="confirm").length,1);
+  assert.equal(tabs.size,0);
+});
+test("timeline readback refuses stale or ambiguous article candidates",async()=>{
+  const note="# 年底这波免费云赠金别浪费\n\n年底各大厂商扎堆撒钱拉新，光是十二月下旬这波免费云额度就超过一千一百美元。\n\n第二段正文";
+  const text="文章 年底这波免费云赠金别浪费 年底各大厂商扎堆撒钱拉新，光是十二月下旬这波免费云额度就超过一千一百美元。";
+  const row=id=>({author:"ymtuanlive",status_id:id,url:"https://x.com/ymtuanlive/status/"+id,posted_at:"2026-12-27T12:48:52.735Z",text});
+  for(const posts of [[row("1234567890123456789")],[row("1234567890123456790"),row("1234567890123456791")]]){
+    const {result,tabs}=await replay({note,verifyOnly:false,publishNav:false,timelineScan:{posts}});
+    assert.equal(result.ok,false);
+    assert.equal(result.error,"post_unknown");
+    assert.equal(result.postUrl,undefined);
+    assert.equal(result.confirmClick.navigation,"missing");
+    assert.equal(tabs.size,0);
+  }
 });
 test("confirm page failure is explicit and never treated as a lost click",async()=>{
   for(const mode of [{confirmError:"account_unconfirmed"},{confirmInjectionError:"account_unconfirmed"}]){
@@ -412,6 +447,8 @@ test("a clipped quote, unrelated profile post or duplicate is not a verified quo
   assert.equal(scan(profile,[item]).url,post+"1");
   assert.equal(scan(profile,[row(post+"1",body)]).url,undefined);
   assert.equal(scan(profile,[row(post+"1",clip,[post])]).url,undefined);
+  const wrapped=body.slice(0,18)+"\n"+body.slice(18,45)+"…more";
+  assert.equal(scan(profile,[row(post+"1",wrapped,[post])]).candidate,post+"1");
   assert.equal(scan(post+"/quotes",[item,row(post+"2",body)]).url,undefined);
   assert.throws(()=>scan(post+"/quotes",[row(post+"1",clip)],"scan"),/ambiguous/);
   assert.equal(scan(post+"/quotes",[item,item]).url,post+"1");

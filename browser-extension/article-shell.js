@@ -438,12 +438,110 @@
       await verifyEditor();
       await check("confirm");
       outcome.stage="unknown";
+      const netLedger=globalThis.YangmaoNetLedger;
+      const netMark=(()=>{try{return new Date().toISOString();}catch{return null;}})();
       await act("confirm");
-      const postUrl=await until(async()=>{
-        const t=await inspect(main);
-        return !t.pendingUrl&&published.test(t.url)&&canonUrl(t.url);
-      },60000,"post_unknown");
-      owned.set(main,postUrl);
+      outcome.confirmClick={dispatched:true,response:outcome.confirmResultLost===true?"lost":"returned",navigation:"pending"};
+      const scanFn=globalThis.YangmaoReadScan?.readScanBatchInPage;
+      const compact=s=>String(s??"").replace(/[\u00a0\u202f]/g," ").replace(/\u200b/g,"").replace(/\s+/g,"");
+      const units=(s,n)=>[...s].slice(0,n).join("");
+      const fingerprint={title:units(compact(parsed.title),24),body:units(expected.map(compact).join(""),32)};
+      const draftId=(draftUrl.match(editor)||[])[1]||null;
+      const profile="https://x.com/ymtuanlive";
+      const articleScan=outcome.articleReadback={method:"profile_timeline_fingerprint"};
+      const confirmAt=Date.now();
+      let scanTab=null,scanSamples=[],scanErrors=[],scanRounds=0,lastScanReload=0,postHitSource=null;
+      if(typeof scanFn!=="function")articleScan.unavailable="scanner_missing";
+      else if(!draftId)articleScan.unavailable="draft_id_missing";
+      else if(fingerprint.title.length<12||fingerprint.body.length<20)articleScan.unavailable="fingerprint_short";
+      async function ensureScanTab(){
+        if(scanTab||articleScan.unavailable||articleScan.open_error||Date.now()-confirmAt<5000)return;
+        try{
+          scanTab=(await open(profile)).id;
+          lastScanReload=Date.now();
+        }catch(e){articleScan.open_error=String(e&&e.message||e).slice(0,120);}
+      }
+      async function scanHit(){
+        if(!scanTab){
+          await ensureScanTab();
+          if(!scanTab)return null;
+        }
+        try{
+          if(!await ready(scanTab))return null;
+          const batch=await invoke(scanTab,scanFn);
+          scanRounds++;
+          const posts=Array.isArray(batch?.posts)?batch.posts:[];
+          const candidates=posts.filter(p=>{
+            if(String(p?.author||"").toLowerCase()!=="ymtuanlive"||!published.test(p?.url||""))return false;
+            const text=compact(p.text);
+            if(!text.includes(fingerprint.title)||!text.includes(fingerprint.body))return false;
+            try{return BigInt(p.status_id)>BigInt(draftId);}catch{return false;}
+          });
+          scanSamples.push({round:scanRounds,posts:posts.length,candidates:candidates.map(p=>p.status_id).slice(0,4)});
+          scanSamples=scanSamples.slice(-6);
+          if(articleScan.ambiguous)return null;
+          if(candidates.length===1)return candidates[0].url;
+          if(candidates.length>1)articleScan.ambiguous=candidates.map(p=>p.status_id).slice(0,4);
+          if(Date.now()-lastScanReload>=12000){
+            lastScanReload=Date.now();
+            try{await chrome.tabs.reload(scanTab);}catch(e){}
+          }
+        }catch(e){
+          const message=String(e&&e.message||e).slice(0,120);
+          if(scanErrors.length<3&&!scanErrors.includes(message))scanErrors.push(message);
+        }
+        return null;
+      }
+      function confirmNetwork(){
+        if(typeof netLedger?.snapshot!=="function")return {status:"ledger_missing"};
+        const events=(netLedger.snapshot(main)||[])
+          .filter(e=>!netMark||!e.ended_at||e.ended_at>=netMark)
+          .map(e=>({op:e.op||null,type:e.type||null,status:e.status??null,error:e.error||null})).slice(-12);
+        const writes=events.filter(e=>/^(?:ArticleEntity(?:DraftCreate|Update\w*|Publish)|Create|Publish|Update)/i.test(e.op||""));
+        const publish=events.filter(e=>/^(?:ArticleEntityPublish|Create(?:Note)?Tweet|PublishArticle|CreateArticle)$/i.test(e.op||""));
+        return {status:publish.some(e=>e.status>=200&&e.status<300)?"publish_accepted":
+          publish.length?"publish_seen":writes.some(e=>e.status>=200&&e.status<300)?"write_accepted":
+          writes.length?"write_seen":"no_write_seen",
+          publish:publish.slice(0,4),writes:writes.slice(0,4),tail:events.slice(-8)};
+      }
+      function settleReadback(){
+        outcome.confirmNetwork=confirmNetwork();
+        articleScan.rounds=scanRounds;
+        if(scanSamples.length)articleScan.samples=scanSamples;
+        if(scanErrors.length)articleScan.errors=scanErrors;
+      }
+      let postUrl;
+      try{
+        postUrl=await until(async()=>{
+          const t=await inspect(main);
+          if(!t.pendingUrl&&published.test(t.url)){
+            postHitSource="tab_status_url";
+            return canonUrl(t.url);
+          }
+          const hit=await scanHit();
+          if(hit){
+            postHitSource="profile_timeline_fingerprint";
+            return hit;
+          }
+          return false;
+        },60000,"post_unknown");
+      }catch(error){
+        outcome.confirmClick.navigation="missing";
+        settleReadback();
+        throw error;
+      }
+      settleReadback();
+      outcome.confirmClick.navigation=postHitSource==="tab_status_url"?"status_url":"missing";
+      outcome.confirmClick.readback=postHitSource;
+      if(postHitSource==="profile_timeline_fingerprint"){
+        articleScan.matched=postUrl;
+        try{
+          await chrome.tabs.update(scanTab,{url:postUrl});
+          owned.set(scanTab,postUrl);
+          main=scanTab;
+          outcome.readbackNavigated=true;
+        }catch(e){articleScan.navigation_error=String(e&&e.message||e).slice(0,120);}
+      }else owned.set(main,postUrl);
       outcome.postUrl=postUrl;
       if(cover){
         outcome.liveCover={confirmed:false};

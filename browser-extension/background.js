@@ -5,11 +5,11 @@ importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "ni
 importScripts("upload-bind.js");
 importScripts("postverify-core.js");
 importScripts("x-post-metrics-transport.js");
+importScripts("x-read-scan.js");
 importScripts("article-core.js","article-quote.js","article-shell.js");
 importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
 importScripts("daily-video-publish.js");
-importScripts("x-read-scan.js");
 importScripts("x-read-transport.js");
 importScripts("forum-reddit.js");
 importScripts("forum-reddit-transport.js");
