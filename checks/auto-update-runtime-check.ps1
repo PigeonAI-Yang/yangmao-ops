@@ -300,6 +300,175 @@ throw 'simulated deploy failure'
   Assert-True ((Get-Content -LiteralPath (Join-Path $rbRuntime 'auto-update.log') -Raw) -match 'ROLLBACK rollback-complete') 'rollback completion was not logged'
   Pass 'auto-update rolls back runtime snapshot and live host after deploy failure'
 
+  # Live swap race & recovery regression tests (Issue #218)
+  function Start-MockHostSupervisor {
+    param([string]$CaseDir, [string]$HostWbDir, [int]$Port, [string]$Mode)
+    $supScript = Join-Path $CaseDir 'mock-supervisor.ps1'
+    $httpScript = Join-Path $CaseDir 'mock-http.js'
+    $httpSource = @'
+const http = require('http');
+const port = Number(process.argv[2]);
+const version = process.argv[3] || 'unknown';
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ managed: true, state: 'serving', service_pid: process.pid, version }));
+});
+server.listen(port, '127.0.0.1');
+'@
+    [IO.File]::WriteAllText($httpScript, $httpSource, [Text.UTF8Encoding]::new($false))
+
+    $supSource = @'
+param([string]$HostWbDir, [int]$Port, [string]$Mode, [string]$HttpScript)
+$ErrorActionPreference = 'Stop'
+$liveExe = Join-Path $HostWbDir 'yangmao-ops.exe'
+$hostDir = Join-Path $HostWbDir 'host'
+$paused = Join-Path $hostDir 'paused'
+$stopFlag = Join-Path $hostDir 'mock-stop'
+$lockStream = $null
+$httpProc = $null
+
+function Stop-Http {
+  if ($script:httpProc -and -not $script:httpProc.HasExited) {
+    Stop-Process -Id $script:httpProc.Id -Force -ErrorAction SilentlyContinue
+    try { $script:httpProc.WaitForExit(2000) | Out-Null } catch {}
+  }
+  $script:httpProc = $null
+}
+
+function Release-Lock {
+  if ($script:lockStream) {
+    $script:lockStream.Dispose()
+    $script:lockStream = $null
+  }
+}
+
+try {
+  while (-not (Test-Path -LiteralPath $stopFlag)) {
+    if (Test-Path -LiteralPath $paused) {
+      if ($httpProc) {
+        Stop-Http
+        if ($Mode -eq 'delayed-release') {
+          Start-Sleep -Milliseconds 900
+          Release-Lock
+        } elseif ($Mode -ne 'stubborn-lock') {
+          Release-Lock
+        }
+      } elseif ($Mode -ne 'stubborn-lock') {
+        Release-Lock
+      }
+      Start-Sleep -Milliseconds 100
+      continue
+    }
+
+    if (-not $httpProc -and (Test-Path -LiteralPath $liveExe -PathType Leaf)) {
+      $content = ''
+      try { $content = [IO.File]::ReadAllText($liveExe).Trim() } catch { $content = '' }
+      if ($Mode -eq 'bad-new-exe' -and $content -eq 'bad-new-exe') {
+        Start-Sleep -Milliseconds 100
+        continue
+      }
+      if (-not $lockStream) {
+        try {
+          $lockStream = [IO.File]::Open($liveExe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        } catch {
+          Start-Sleep -Milliseconds 100
+          continue
+        }
+      }
+      $httpProc = Start-Process -FilePath 'node' -ArgumentList "`"$HttpScript`" $Port `"$content`"" -PassThru -WindowStyle Hidden
+    }
+    Start-Sleep -Milliseconds 100
+  }
+} finally {
+  Stop-Http
+  Release-Lock
+}
+'@
+    [IO.File]::WriteAllText($supScript, $supSource, [Text.UTF8Encoding]::new($false))
+    $proc = Start-Process -FilePath 'pwsh' -ArgumentList "-NoProfile -NonInteractive -File `"$supScript`" -HostWbDir `"$HostWbDir`" -Port $Port -Mode $Mode -HttpScript `"$httpScript`"" -PassThru -WindowStyle Hidden
+    $script:HealthProcesses.Add($proc)
+    $url = "http://127.0.0.1:$Port/api/workbench-host"
+    $ready = $false
+    for ($i = 0; $i -lt 50; $i++) {
+      try {
+        $r = Invoke-RestMethod -Uri $url -TimeoutSec 1
+        if ($r.state -eq 'serving') { $ready = $true; break }
+      } catch {}
+      Start-Sleep -Milliseconds 150
+    }
+    Assert-True $ready "mock host supervisor ($Mode) did not reach serving on $url"
+    return [pscustomobject]@{ Process = $proc; Url = $url; StopFlag = (Join-Path $HostWbDir 'host\mock-stop') }
+  }
+
+  # Suite A: live exe still locked briefly after port closes -> deploy waits/retries and succeeds
+  $swapOkCase = Join-Path $testRoot 'swap-delayed-lock'
+  $swapOkRt = Join-Path $swapOkCase 'runtime'
+  $swapOkHost = Join-Path $swapOkCase 'host-wb'
+  $swapOkHostCtrl = Join-Path $swapOkHost 'host'
+  New-Item -ItemType Directory -Force -Path $swapOkRt, $swapOkHostCtrl | Out-Null
+  Set-Content -LiteralPath (Join-Path $swapOkHost 'yangmao-ops.exe') -Value 'v1-old' -Encoding ASCII
+  $newExeOk = Join-Path $swapOkCase 'new-v2.exe'
+  Set-Content -LiteralPath $newExeOk -Value 'v2-new' -Encoding ASCII
+  $swapOkPort = Get-FreePort
+  $supOk = Start-MockHostSupervisor -CaseDir $swapOkCase -HostWbDir $swapOkHost -Port $swapOkPort -Mode 'delayed-release'
+  $outOk = @(& pwsh -NoProfile -NonInteractive -File $deployScript `
+    -RuntimeRoot $swapOkRt -HostWorkbenchDir $swapOkHost -HealthUrl $supOk.Url `
+    -ExeSourceOverride $newExeOk -LiveSwapOnly -SyncLiveHost -DrainTimeoutSec 6 -HealthTimeoutSec 8 -CopyRetryAttempts 12 2>&1)
+  $codeOk = $LASTEXITCODE
+  Assert-True ($codeOk -eq 0) "delayed-lock swap failed ($codeOk): $(($outOk | Select-Object -Last 6) -join ' | ')"
+  Assert-True ((Read-Text (Join-Path $swapOkHost 'yangmao-ops.exe')) -eq 'v2-new') 'delayed-lock swap did not replace live exe'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $swapOkHostCtrl 'paused'))) 'delayed-lock swap left host/paused behind'
+  $resOk = Invoke-RestMethod -Uri $supOk.Url -TimeoutSec 3
+  Assert-True ($resOk.state -eq 'serving' -and $resOk.version -eq 'v2-new') "delayed-lock swap did not serve new version: $($resOk | ConvertTo-Json -Compress)"
+  Set-Content -LiteralPath $supOk.StopFlag -Value 'stop' -Encoding ASCII
+  Pass 'deploy-runtime -SyncLiveHost waits through post-port exe lock and swaps cleanly'
+
+  # Suite B: live exe stubbornly locked -> swap fails cleanly, removes paused, original resumes serving
+  $swapLockCase = Join-Path $testRoot 'swap-stubborn-lock'
+  $swapLockRt = Join-Path $swapLockCase 'runtime'
+  $swapLockHost = Join-Path $swapLockCase 'host-wb'
+  $swapLockHostCtrl = Join-Path $swapLockHost 'host'
+  New-Item -ItemType Directory -Force -Path $swapLockRt, $swapLockHostCtrl | Out-Null
+  Set-Content -LiteralPath (Join-Path $swapLockHost 'yangmao-ops.exe') -Value 'v1-original' -Encoding ASCII
+  $newExeLock = Join-Path $swapLockCase 'new-blocked.exe'
+  Set-Content -LiteralPath $newExeLock -Value 'v2-blocked' -Encoding ASCII
+  $swapLockPort = Get-FreePort
+  $supLock = Start-MockHostSupervisor -CaseDir $swapLockCase -HostWbDir $swapLockHost -Port $swapLockPort -Mode 'stubborn-lock'
+  $outLock = @(& pwsh -NoProfile -NonInteractive -File $deployScript `
+    -RuntimeRoot $swapLockRt -HostWorkbenchDir $swapLockHost -HealthUrl $supLock.Url `
+    -ExeSourceOverride $newExeLock -LiveSwapOnly -SyncLiveHost -DrainTimeoutSec 3 -HealthTimeoutSec 8 -CopyRetryAttempts 3 2>&1)
+  $codeLock = $LASTEXITCODE
+  Assert-True ($codeLock -ne 0) 'stubborn-lock swap unexpectedly succeeded'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $swapLockHostCtrl 'paused'))) 'stubborn-lock failure left host/paused behind'
+  Assert-True ((Read-Text (Join-Path $swapLockHost 'yangmao-ops.exe')) -eq 'v1-original') 'stubborn-lock failure corrupted original exe'
+  $resLock = Invoke-RestMethod -Uri $supLock.Url -TimeoutSec 3
+  Assert-True ($resLock.state -eq 'serving' -and $resLock.version -eq 'v1-original') "stubborn-lock recovery did not restore serving: $($resLock | ConvertTo-Json -Compress)"
+  Set-Content -LiteralPath $supLock.StopFlag -Value 'stop' -Encoding ASCII
+  Pass 'deploy-runtime -SyncLiveHost clears paused and restores original serving on locked-exe copy failure'
+
+  # Suite C: new exe fails to reach serving -> automatic rollback restores previous exe and serving
+  $swapBadCase = Join-Path $testRoot 'swap-bad-new-exe'
+  $swapBadRt = Join-Path $swapBadCase 'runtime'
+  $swapBadHost = Join-Path $swapBadCase 'host-wb'
+  $swapBadHostCtrl = Join-Path $swapBadHost 'host'
+  New-Item -ItemType Directory -Force -Path $swapBadRt, $swapBadHostCtrl | Out-Null
+  Set-Content -LiteralPath (Join-Path $swapBadHost 'yangmao-ops.exe') -Value 'good-old-exe' -Encoding ASCII
+  $newExeBad = Join-Path $swapBadCase 'bad-new.exe'
+  Set-Content -LiteralPath $newExeBad -Value 'bad-new-exe' -Encoding ASCII
+  $swapBadPort = Get-FreePort
+  $supBad = Start-MockHostSupervisor -CaseDir $swapBadCase -HostWbDir $swapBadHost -Port $swapBadPort -Mode 'bad-new-exe'
+  $outBad = @(& pwsh -NoProfile -NonInteractive -File $deployScript `
+    -RuntimeRoot $swapBadRt -HostWorkbenchDir $swapBadHost -HealthUrl $supBad.Url `
+    -ExeSourceOverride $newExeBad -LiveSwapOnly -SyncLiveHost -DrainTimeoutSec 4 -HealthTimeoutSec 4 -CopyRetryAttempts 6 2>&1)
+  $codeBad = $LASTEXITCODE
+  Assert-True ($codeBad -ne 0) 'bad-new-exe swap unexpectedly succeeded'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $swapBadHostCtrl 'paused'))) 'bad-new-exe rollback left host/paused behind'
+  Assert-True ((Read-Text (Join-Path $swapBadHost 'yangmao-ops.exe')) -eq 'good-old-exe') 'bad-new-exe failure did not roll back live exe'
+  $resBad = Invoke-RestMethod -Uri $supBad.Url -TimeoutSec 3
+  Assert-True ($resBad.state -eq 'serving' -and $resBad.version -eq 'good-old-exe') "bad-new-exe rollback did not restore serving: $($resBad | ConvertTo-Json -Compress)"
+  Set-Content -LiteralPath $supBad.StopFlag -Value 'stop' -Encoding ASCII
+  Pass 'deploy-runtime -SyncLiveHost rolls back to previous exe and restores serving when new binary fails health'
+
   Write-Host "PASS auto-update-runtime-check: $script:PassCount deterministic suites" -ForegroundColor Green
 } finally {
   foreach ($proc in $script:HealthProcesses) {

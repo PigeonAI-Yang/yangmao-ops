@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Run','Install','Start','Pause','Resume','Status','Retire')][string]$Action,
     [Parameter(Mandatory)][string]$Config
@@ -108,6 +108,10 @@ function Host-Run {
                     if ($cfg.($flag.Key) -eq $true) { $flags += $flag.Value }
                 }
                 $argsLine = ($flags | ForEach-Object { '"' + ($_ -replace '(\\+)$','$1$1') + '"' }) -join ' '
+                if (Test-Path -LiteralPath $pause) {
+                    Host-Event 'maintenance'
+                    return
+                }
                 $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
                 $child = Start-Process -FilePath $exe -ArgumentList $argsLine -WorkingDirectory $cfg.app_root `
                     -WindowStyle Hidden -RedirectStandardOutput (Join-Path $hostDir "$stamp.out.log") `
