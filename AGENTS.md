@@ -15,6 +15,10 @@ All rules below are enforced mechanically — do not duplicate them in prose:
 - `cargo clippy --locked --bin yangmao-ops`: denies `correctness`, `suspicious`, `await_holding_lock`, `await_holding_refcell_ref`, and `if_same_then_else` (see `[lints.clippy]` in `Cargo.toml`).
 - `cargo test --locked --bin yangmao-ops` + 16 extension behavior suites.
 
+## AI-facing workbench contract changes
+
+Any pull request that changes AI-visible workbench behavior — API routes, payload shapes, role/action ordering, CLI flags or defaults, host/extension configuration, publishing or automation workflows — must update `skills/yangmao-workbench/SKILL.md` and the affected files under `skills/yangmao-workbench/references/` in the same PR. Do not merge a behavior change while the canonical AI manual still describes the old path.
+
 ## Human-judgment boundaries (cannot be linted)
 
 - Reuse existing worktrees; archive before removing dirty ones (`docs/operations/WORKTREE-POLICY.md`).

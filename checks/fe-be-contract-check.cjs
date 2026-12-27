@@ -270,6 +270,102 @@ for (const spec of structParitySpecs) {
   );
 }
 
+
+// 6. Workbench AI skill anti-regression contract
+{
+  const skillRoot = path.join(ROOT, "skills", "yangmao-workbench");
+  const skillMain = path.join(skillRoot, "SKILL.md");
+  assertOk(
+    "workbench-skill-main-exists",
+    fs.existsSync(skillMain),
+    "skills/yangmao-workbench/SKILL.md is missing",
+    "Keep the canonical workbench AI skill at skills/yangmao-workbench/SKILL.md."
+  );
+  const requiredReferences = [
+    "references/onboarding-and-webhooks.md",
+    "references/api-contracts.md",
+    "references/publishing-and-video.md",
+  ];
+  for (const rel of requiredReferences) {
+    assertOk(
+      `workbench-skill-reference:${rel}`,
+      fs.existsSync(path.join(skillRoot, rel)),
+      `Missing workbench skill reference ${rel}`,
+      "Keep detailed contracts in the canonical references/ files linked from SKILL.md."
+    );
+  }
+
+  const skillFiles = [];
+  if (fs.existsSync(skillRoot)) {
+    (function walkSkill(dir) {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walkSkill(full);
+        else if (/\.md$/i.test(entry.name)) skillFiles.push(full);
+      }
+    })(skillRoot);
+  }
+  const combined = skillFiles.map((f) => fs.readFileSync(f, "utf8")).join("\n");
+  const forbiddenSkillCopy = [
+    "2026-12-01",
+    "2026-12-03",
+    "2026-12-04",
+    "2026-12-07",
+    "报 CEO 派程序员补后端",
+    "派程序员补后端",
+    "正式六步交接",
+  ];
+  for (const text of forbiddenSkillCopy) {
+    assertOk(
+      `workbench-skill-no-stale-copy:${text}`,
+      !combined.includes(text),
+      `skills/yangmao-workbench still contains retired/historical copy '${text}'`,
+      "Keep the skill as a current canonical operations manual; remove incident diary and retired routing copy."
+    );
+  }
+
+  const requiredSkillCopy = [
+    ["/api/role-work/open", /\/api\/role-work\/open/],
+    ["/api/writing-handoff/notification-config", /\/api\/writing-handoff\/notification-config/],
+    ["subject-from=body.recipient", /subject-from=body\.recipient/],
+    ['mode:"external"', /mode\s*:\s*"external"/],
+    ["submit_for_review", /submit_for_review/],
+    ["record_proof", /record_proof/],
+    ["sign_off", /sign_off/],
+    ["authorize_schedule", /authorize_schedule/],
+    ["browser_extension_jobs", /browser_extension_jobs/],
+    ["final-text-to-note.mjs", /final-text-to-note\.mjs/],
+    ["publish-article.mjs", /publish-article\.mjs/],
+    ["/api/publisher/", /\/api\/publisher\//],
+    ["daily_run.py", /daily_run\.py/],
+    ["scripts/report-issue.ps1", /scripts\/report-issue\.ps1/],
+  ];
+  for (const [label, re] of requiredSkillCopy) {
+    assertOk(
+      `workbench-skill-current-entry:${label}`,
+      re.test(combined),
+      `skills/yangmao-workbench is missing current canonical entry '${label}'`,
+      "Document the current workbench API/CLI path in SKILL.md or the appropriate references file."
+    );
+  }
+
+  const agents = fs.existsSync(path.join(ROOT, "AGENTS.md"))
+    ? fs.readFileSync(path.join(ROOT, "AGENTS.md"), "utf8")
+    : "";
+  assertOk(
+    "agents-requires-workbench-skill-sync",
+    agents.includes("skills/yangmao-workbench") && /same PR|同一 PR/i.test(agents),
+    "AGENTS.md does not require same-PR updates to skills/yangmao-workbench for AI-facing contract changes",
+    "Add the AI-facing workbench contract sync rule to AGENTS.md."
+  );
+  assertOk(
+    "no-agents-backup-litter",
+    !fs.existsSync(path.join(ROOT, "AGENTS.md.bak-before-diskrule")),
+    "AGENTS.md.bak-before-diskrule is present as repository litter",
+    "Remove the stale backup file; keep only AGENTS.md."
+  );
+}
+
 if (failures.length > 0) {
   console.error(`FAIL fe-be-contract-check: ${failures.length} contract violation(s) (${checks} checks run):\n`);
   for (const f of failures) {

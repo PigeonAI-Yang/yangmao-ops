@@ -1,0 +1,278 @@
+# 工作台现行 API 合约
+
+本文只记录 AI 常办的现行 API。路径中的 `:date` 都是北京时间业务日 `YYYY-MM-DD`；所有调用都打 `http://127.0.0.1:8774`，JSON 请求必须带 `Content-Type: application/json`。写完必须重新 GET 原对象核对。
+
+## 晨采与总览
+
+| 目的 | 调用 |
+| --- | --- |
+| 晨采一屏总览 | UI `http://127.0.0.1:8774/?view=morning`；API `GET /api/days/:date/morning-overview` |
+| 读取晨采原件 | `GET /api/days/:date/morning-overview-artifact/:kind`；有效 `kind` 固定为 `hn-scan`、`nodeseek-info-scan`、`nodeseek-carpool-scan`、`v2ex-scan`、`linux-do-scan`、`reddit-w2`、`telegram` |
+| X 六名单交接投影 | `GET /api/days/:date/morning-x-lists`；`POST` 同路径只供 `actor:"采集"` 签收本地原件并重投影，不是 AI 常规派单入口 |
+| X 名单 intake | `POST /api/x-list-intake`；AI 常用 same-host 动作 `summary/grant/grant_reserved/continue`，`claim/batch/finish` 属已配对扩展执行端，不用 AI 手动重放 |
+| W1 来源状态 | `GET /api/days/:date/morning-w1` |
+| W1 漏班补缺 | `POST /api/days/:date/morning-w1`，body `{action:"catch_up"}`；仅当响应 `automatic.catchup_available:true` 且本日获 Native 接班许可时有效 |
+| Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB） |
+
+`morning-overview` 响应按 `groups[].lanes[]` 给出 X 六名单、论坛/Linux DO/V2EX、W1、Reddit、GitHub 和其他来源；每条 lane 有 `status`、`items`、`updated_at`、`reason`、`receipt`、`control_href` 与 `action_available`。`receipt` 可能是上面的 artifact href，也可能是 `/api/days/:date/native-material/<sha>` 或 `null`；NodeSeek 的完整原件列表在 `extra_receipts[]`。不要用 SQLite 猜晨采状态。
+
+## 清单、铸槽与存稿
+
+### 1. 每日清单绑定是硬前置
+
+- `GET /api/days/:date/creative-plan` 读清单行，`plan_item_id` 与 `plan_item_version` 以响应为准。
+- `GET /api/days/:date/draft-slots?channel=<channel>&fact=<fact>` 返回某稿可绑定/已绑定的有效清单行。
+- 保存草稿、送校、审核、排期都会验证清单绑定。不要用旧稿体只发 `title/body/expected_revision`。
+
+### 2. 铸造独立稿槽
+
+`PUT /api/days/:date/draft-slots` 有两种互斥模式。这个端点对 Content-Type 做精确检查，必须发送 `application/json`（不要加 charset 或其他参数）。
+
+**素材卡模式（默认，建议显式写）**：
+
+```json
+{
+  "channel": "x",
+  "mode": "card",
+  "source_day": "<YYYY-MM-DD>",
+  "source_key": "P-<yyyymmdd>-01",
+  "plan_item_id": "<清单行 id>",
+  "plan_item_version": 1
+}
+```
+
+- `source_key` 是真实 `P-` 事实卡或可写 `C-` 候选；不能传 `D-` 独立稿号，也不能传 `E-` 外部来源键。
+- `writable:false` 的来源是硬闸（例如仍处 watch、未 ready 或已不可领的候选）；跨日不是绕过闸门的办法。
+- 返回 `key` 形如 `D-<yyyymmdd>-0001`。同来源同渠道已有零版本空槽时幂等复用；空槽写入首版后，再铸才会得到下一篇的独立稿号。
+
+**外部/无卡直出模式**：
+
+```json
+{
+  "channel": "x",
+  "mode": "external",
+  "source_kind": "x_raw",
+  "source_ref": "https://x.com/example/status/1234567890123456789",
+  "plan_item_id": "<materials 为空的清单行 id>",
+  "plan_item_version": 1
+}
+```
+
+- 必须显式 `mode:"external"`，且不能携带 `source_day/source_key`。
+- `source_kind` 为 2–40 位小写字母/数字/下划线，须以字母开头；`source_ref` 是真实原始引用或 URL，最长 1500 字。
+- 目标清单行 `materials` 必须为空；已列素材卡的选题必须回到原卡铸槽。
+- 返回冻结 `source`/`slot_source`；同一来源下同渠道仍可写多篇，空槽幂等规则与素材卡一致。
+
+### 3. 保存草稿
+
+`PUT /api/days/:date/drafts/:fact/:channel`，`channel` 仅 `web`、`x`、`x_article`、`x_thread`。这个端点同样要求 Content-Type 精确为 `application/json`。
+
+普通短帖/长文/网站稿：
+
+```json
+{
+  "title": "稿标题",
+  "body": "正文全文",
+  "expected_revision": 0,
+  "plan_item_id": "<清单行 id>",
+  "plan_item_version": 1
+}
+```
+
+- 新建 `expected_revision:0`；改稿填当前 rev。标题最长 300 字，正文最大 128KiB。
+- X 短帖可加 `attachment_ids`（有序媒体 id 数组）或 `layout`；二者不能同时传。串帖不使用 `body`，改传：
+
+```json
+{
+  "title": "串帖标题",
+  "segments": [{"body": "第 1 段", "media_ids": []}],
+  "expected_revision": 0,
+  "plan_item_id": "<清单行 id>",
+  "plan_item_version": 1
+}
+```
+
+  串帖 2–25 段，每段最多 4000 字、最多 4 个不重复媒体 id；正文首尾不得空白，媒体 id 是上传内容的 64 位小写 SHA-256 hex；不能同时传 `body/layout`。
+- 保存成功返回新 `revision`；版本冲突时重读，不覆盖。
+- 媒体上传走 `POST /api/days/:date/media/:fact`，读取 `GET /api/days/:date/media/:fact/:id`。
+
+## 写作交接、审稿与签发
+
+统一端点：
+
+```text
+GET/POST /api/days/:date/drafts/:fact/:channel/writing-handoff
+GET     /api/days/:date/writing-handoff
+GET     /api/days/:date/writing-handoff/:id
+```
+
+POST 的动作枚举为 `submit_saved`、`submit_for_review`、`resubmit_for_review`、`record_proof`、`sign_off`、`ceo_register`。action schema `deny_unknown_fields`；不要夹带额外字段。`actor` 必须与步骤角色完全一致，否则 409：写手/校对/哈基米/CEO。
+
+### 1. 写手送校
+
+通用动作：
+
+```json
+{
+  "action": "submit_for_review",
+  "actor": "写手",
+  "request_key": "<唯一原单编号>",
+  "revision": 1,
+  "title": "<与已保存版本逐字一致>",
+  "body": "<与已保存版本逐字一致>",
+  "source_task": 123,
+  "layout": null,
+  "media_ids": ["<已保存图序>"],
+  "material_refs": ["<材料引用>"]
+}
+```
+
+`source_task` 是服务端链绑定使用的数值来源编号；从原写稿任务、送校入口或自动桥接给出的值照抄，不自行编造。硬校验：送校版本必须是最新版；标题/正文/图序必须与已保存版本一致；X 长文标题过内容闸；X 普通短帖按当前规则必须满足最少配图（引用/回复关系稿例外）；文本不得含内部核验标签。`request_key` 幂等：同键同版本同内容重发返回原单；同键换内容/版本会 409，改正稿用 `resubmit_for_review` 和新编号。
+
+X 短帖另有 `submit_saved` 快捷动作，服务端直接读取已保存版本、清单绑定和图序：
+
+```json
+{"action":"submit_saved","actor":"写手","revision":1,"material_refs":["P-..."]}
+```
+
+它只适用于当前 X 短帖试点规则：渠道必须 `x`、业务日不早于 `2026-12-16`、`material_refs` 非空，且存在同版本有效清单绑定；不满足会 409。其他渠道仍用通用 `submit_for_review`。
+
+### 2. 校对一步登记
+
+```json
+{
+  "action": "record_proof",
+  "actor": "校对",
+  "handoff_id": "WH-...",
+  "expected_revision": 1,
+  "hard_errors": [],
+  "fact_bottom_lines": ["事实底线…"],
+  "scope": "全文、标题、配图与原始材料",
+  "checked_media": ["<实际核过的媒体 id>"],
+  "evidence_refs": ["<证据位置/链接/材料引用>"],
+  "actual_result": "proofread",
+  "reason": null,
+  "repair_notification_only": false
+}
+```
+
+服务端在同一事务内补齐送校任务领取/交付包并推进到哈基米终审；不需要先手工跑两遍 role-work 领单交包。`actual_result` 不能是 `not_proofread/unverified/unknown` 却登记成无硬错。已登记的同形状 proof 幂等返回；不同内容不能覆盖。`repair_notification_only:true` 只补发哈基米通知，不改校对事实。
+
+### 3. 哈基米终审签发
+
+```json
+{
+  "action": "sign_off",
+  "actor": "哈基米",
+  "handoff_id": "WH-...",
+  "expected_revision": 1,
+  "final_revision": 2,
+  "title": "<最终版标题>",
+  "body": "<最终版正文>",
+  "change_category": "wording",
+  "basis": "依据校对两栏复核定稿",
+  "signed_scope": "X 短帖正文与配图",
+  "audience": null,
+  "cover_text": null
+}
+```
+
+硬校验：终版必须是当前最新版且不早于送校版；标题/正文与已保存终版一致；X 短帖图序不得相对送校版变化；有硬错未修或新增实质事实未回核会被拒。成功后服务端在同一事务内完成终审任务交付、自动 approve（若该版尚无审定）、CEO 登记、正式交付闭环和发布单领取，链状态推进到 `registered/formal_handoff`，发布单通常为 CEO `claimed`。
+
+`POST /api/days/:date/drafts/:fact/:channel/workflow` 的 `approve` 是双入口之一（workflow 本身不按 writing-handoff 那样做角色硬校验，因此不要用匿名/错角色调用绕开签发纪律）：
+
+```json
+{"action":"approve","revision":2,"note":"终审签发覆盖审定实质","actor":"哈基米"}
+```
+
+如果终稿未经 `sign_off` 而直接 approve，后端会尝试自动补齐同一交接闭环。操作者优先走 `sign_off`；approve 后必须回读 writing-handoff/role-work，发现自动桥接未成立时停在原单对账，不另造链。
+
+### 4. CEO 登记（只作手动兜底）
+
+自动交接失败时，系统会建 assigned 态 CEO 登记任务并通知 CEO。只有读到这个兜底状态才使用：
+
+```json
+{
+  "action": "ceo_register",
+  "actor": "CEO",
+  "handoff_id": "WH-...",
+  "expected_revision": 2,
+  "target_platform": "X",
+  "existing_authorization": "<既有授权依据>",
+  "receipt_ref": "<签收/包证据>",
+  "receive_package_owner": "CEO"
+}
+```
+
+前置是签发版未变、正式包已由指定接收人签收。已 `registered` 或 publish 已 claimed 时不要再调它。
+
+## role-work 原单办理
+
+```text
+GET /api/role-work/open
+GET /api/days/:date/role-work/:id
+POST /api/days/:date/role-work/:id/advance-writing
+```
+
+`advance-writing` 只用于写作交接生成的正式任务，动作仅 `claim/deliver/receive`：
+
+```json
+{"action":"claim","actor":"校对","session":"<本 AI 会话唯一 id>"}
+```
+
+- claim 必须带 `session`；同一任务被另一会话领取后，落败会话不能继续办理。
+- deliver 只能由有效 claim session 继续：`{"action":"deliver","actor":"校对","session":"...","result":"...","artifact":null,"binding":{"fact":"...","channel":"x","revision":1}}`。
+- receive 必须指定包号：`{"action":"receive","actor":"CEO","package":1}`。
+- 写作交接任务不要走旧通用 `POST /api/days/:date/role-work` 的 claim/deliver/receive；服务端会用 409 指向 `advance-writing`，避免重复办理。
+
+## X 短帖排期放行
+
+端点：
+
+```text
+GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
+```
+
+`x-handoff` 端点接受 `x` 与 `x_article` 的交接证据链；`authorize_schedule` 排期放行只支持 `x`。X 长文可用同一端点 `prepare` 冻结 `receipt.approved_fingerprint` 供正式发布链抄取；它要求当前版已 approved 且已完成 `approve_layout`，但不等于已经发布。canonical X 短帖顺序：
+
+1. writing-handoff 签发链已闭环，存在该 CEO/负责人已签收的唯一短帖交付单，且原 publish 单已被同一负责人领取。
+2. `POST` 登记本版交接：
+
+   ```json
+   {"action":"prepare"}
+   ```
+
+   `prepare` 会冻结当前审定指纹。对 X 短帖，`authorize_schedule` 在缺少该行时会自动补同样的 prepare；显式两步仍是可读、可排错的首选。
+3. `POST` 放行排期：
+
+   ```json
+   {
+     "action": "authorize_schedule",
+     "at": "<YYYY-MM-DDTHH:mm:ss+08:00，未来时刻>",
+     "actor": "CEO",
+     "evidence": "<授权依据与为什么此时发>"
+   }
+   ```
+
+`at` 必须带时区且在未来。服务端复核审定指纹、交付签收、publish claim、访问停点和平台冲突后，在同一决定内写 `short_schedule_authorizations` 并 enqueue 到 `browser_extension_jobs`；同一决定的重复提交幂等返回原状态。已排期且结果未确认时只对账，不新建、不重复放行。未提交且未产生 intent 的原排期可由原负责人撤销；动作形状：
+
+   ```json
+   {
+     "action": "withdraw_schedule",
+     "job_id": 123,
+     "previous_at": "<原 target_at RFC3339>",
+     "authorized_at": "<原 authorized_at RFC3339>",
+     "actor": "CEO"
+   }
+   ```
+
+   只有 GET 响应中的 `receipt.can_withdraw_schedule:true`、job/intent/receipt 全部匹配时才可调用；已提交或结果不明只对账。
+
+## 排期队列排查
+
+`GET /api/browser-extension/jobs` 是队列总览：在途单全量返回，终态单固定 50 条/页，翻页参数 `terminal_after=<上一页最末 id>`。判断顺序：
+
+1. `confirmed`：已闭环，核对公开 URL。
+2. `not_submitted`、`access_stop`、`published_deleted`、`published_unverified_delete_failed` 等终态：读 `receipt.reason` 与 preparation events；writeoff 不是独立 state，体现为 `state:"not_submitted"` 且 `receipt.reason:"writeoff_not_on_platform"`。不把平台合法停点当程序缺陷。
+3. `unknown`：已有提交意图但结果未核实，只能核原帖/原回执；禁止重发。
+4. `queued/preparing`：看 `due_at/deadline`（UTC）与扩展心跳；过窗无 intent 会由服务端结算/投影为未提交，不人工补发。
