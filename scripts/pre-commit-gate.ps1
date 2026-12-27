@@ -3,7 +3,7 @@
 .SYNOPSIS
   Fast (<5s) automatic Git pre-commit gate for yangmao-ops.
   Runs automatically on every local commit when core.hooksPath=.githooks is set.
-  Full Rust clippy + Rust tests + 15 extension suites run in scripts/check-all.ps1 and GitHub CI.
+  Full Rust clippy + Rust tests + 16 extension suites run in scripts/check-all.ps1 and GitHub CI.
 #>
 $ErrorActionPreference = 'Stop'
 $root = (git rev-parse --show-toplevel).Trim()

@@ -30,10 +30,10 @@ if(tabLedger&&tabLedger.recoverTemporary){
 // 存量 evidence 孤儿一次清扫（12-13 三修单）：台账审计确认无人引用的历史
 // evidence 滞留标签关闭并记录回执。证据进数据库,浏览器不留尸体。
 if(tabLedger&&tabLedger.sweepEvidenceOrphans)tabLedger.sweepEvidenceOrphans().catch(()=>{});
-// 冻结三件套之三:SW 崩溃/重启后重放 chrome.storage.session 里的在途单
-// 标记,按 unknown/execute_interrupted 落账(实现见下),防止孤儿单永远
-// 悬在服务端无人收尾。幂等:session 键落账成功即删,重启重复启动不会
-// 重复落账。注意此处函数声明提升,调用先于定义安全。
+// 冻结三件套之三:SW 崩溃/重启/换装后重放 chrome.storage.local 里的在途单
+// 标记,无意图按 not_submitted 快速退回、有意图按 unknown/execute_interrupted
+// 落账(实现见下),防止孤儿单永远悬在服务端无人收尾。幂等:local 键落账成功
+// 即删,重启重复启动不会重复落账。注意此处函数声明提升,调用先于定义安全。
 recoverInterruptedJobs().catch(()=>{});
 
 // item 235 硬化：jobs 由纯内存 Set 升格为带元数据的 Map。原罪是 execute()
@@ -288,51 +288,77 @@ function isInjectionTimeout(error){
   return error?.code==="script_injection_timeout"||error?.message==="script_injection_timeout";
 }
 
-// 冻结三件套之三:SW 崩溃/重启的在途单孤儿回收。执行中的 job 入内存 jobs
-// 集,SW 一旦崩溃,内存集连同 execute() 调用帧一起死,服务端收据永远不
-// 到达,pollDue 恢复后也不敢认领(语义上它可能已发)。in-flight 标记入
-// chrome.storage.session(进程级,浏览器重启即自动消亡,正好匹配「SW 崩溃
-// 但浏览器活着」的孤儿窗口):SW 每次启动重放,把标记单按 unknown/
-// execute_interrupted 落账——写入型单崩溃后点击副作用不可能存在(JS 已死),
-// 最多上传已派发,落 unknown 人工核验是正确归宿。
+// 冻结三件套之三:SW 崩溃/重启/换装后的在途单孤儿回收。执行中的 job 入内存
+// jobs 集,SW 一旦死亡,内存集连同 execute() 调用帧一起死,服务端收据永远
+// 到达不了;session 存储又会随扩展换装清空,正是 #207 的死等缺口。in-flight
+// 标记因此入 chrome.storage.local:它跨过 SW 重启、扩展重载与浏览器重启,
+// 由下一个启动的 worker 重放。重放先按无意图 not_submitted 结算——提交意图
+// 尚未落库时点击副作用不可能存在;服务端若拒绝(说明 intent 已落库),再按
+// unknown/execute_interrupted 归档进入既有对账链。
 async function markInflight(jobId,lease){
   try{
     if(!Number.isSafeInteger(jobId)||typeof lease!=="string"||!lease)return;
-    await chrome.storage.session.set({["ym_inflight_"+jobId]:
+    await chrome.storage.local.set({["ym_inflight_"+jobId]:
       {id:jobId,lease,at:new Date().toISOString()}});
   }catch{}
 }
 async function clearInflight(jobId){
   try{
     if(!Number.isSafeInteger(jobId))return;
-    await chrome.storage.session.remove("ym_inflight_"+jobId);
+    await chrome.storage.local.remove("ym_inflight_"+jobId);
   }catch{}
 }
 async function recoverInterruptedJobs(){
   try{
-    const all=await chrome.storage.session.get(null);
+    const all=await chrome.storage.local.get(null);
     for(const [key,value] of Object.entries(all||{})){
       if(!key.startsWith("ym_inflight_")||!value||typeof value!=="object")continue;
       const jobId=value.id;
+      const remove=()=>chrome.storage.local.remove(key).catch(()=>{});
       if(!Number.isSafeInteger(jobId)||typeof value.lease!=="string"||!value.lease){
-        await chrome.storage.session.remove(key).catch(()=>{});
+        await remove();
         continue;
       }
       // 死标记卫生:超过 24 小时的孤儿不再回放(服务端早已续批/核销,
       // 再落账只会污染),直接清键。
       const ageMs=Date.now()-Date.parse(value.at||0);
       if(!Number.isFinite(ageMs)||ageMs>24*3600*1000){
-        await chrome.storage.session.remove(key).catch(()=>{});
+        await remove();
         continue;
       }
+      const replay=state=>directCall({action:"finish",id:jobId,lease:value.lease,state,
+        receipt:{action:"finish",state,
+          reason:state==="not_submitted"?"not_submitted_after_preparing_stall":"execute_interrupted",
+          detail:state==="not_submitted"?
+            "service worker restarted before submit intent; pre-intent execution cannot have submitted, settling as not submitted":
+            "service worker restarted after submit intent; job outcome unverifiable, needs manual reconciliation",
+          inflight_since:value.at||null}});
       try{
-        await directCall({action:"finish",id:jobId,lease:value.lease,state:"unknown",
-          receipt:{action:"finish",state:"unknown",reason:"execute_interrupted",
-            detail:"service worker restarted mid-execution; job outcome unverifiable, needs manual reconciliation",
-            inflight_since:value.at||null}});
-        await chrome.storage.session.remove(key).catch(()=>{});
+        await replay("not_submitted");
+        await remove();
       }catch(error){
-        console.warn("[ym] in-flight replay failed",jobId,String(error?.message||error).slice(0,120));
+        const message=String(error?.message||error);
+        // 终态与租约不存在都是永久性结局:旧执行帧已没有任何能改变账本的
+        // 凭证,残键只会每次启动重放噪声。网络/5xx 不是这支,残键留下次再试。
+        if(/已有终态|该扩展未领取此任务/.test(message)){
+          await remove();
+          continue;
+        }
+        // 无意图是中断前最常见形态,所以先试 not_submitted;服务端已有 intent
+        // 时按业务校验拒绝。直发层把所有业务拒绝压成 refused: 前缀,这里只对
+        // 该类拒绝补试 unknown,网络错误不留未知误报。
+        if(!message.startsWith("refused:")){
+          console.warn("[ym] in-flight replay failed",jobId,message.slice(0,120));
+          continue;
+        }
+        try{
+          await replay("unknown");
+          await remove();
+        }catch(fallbackError){
+          const fallbackMessage=String(fallbackError?.message||fallbackError);
+          if(/已有终态|该扩展未领取此任务/.test(fallbackMessage))await remove();
+          else console.warn("[ym] in-flight replay failed",jobId,fallbackMessage.slice(0,120));
+        }
       }
     }
   }catch{}
@@ -3305,10 +3331,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     return {error:"每日只读回采命令不符"};
   let intent=job.purpose==="reconcile", tab=null, known=null, filedIntentAt=job.intent_at;
   const core={id:job.id,lease:job.lease,...dailyArgs};
-  // 冻结三件套之三:在途标记入 session——SW 一旦崩溃,内存 jobs 集与
-  // execute() 调用帧同灭,服务端收据永远缺席。重启时按 unknown/
-  // execute_interrupted 落账,防止孤儿单无人收尾(见文件头说明)。
-  if(!daily)void markInflight(job.id,job.lease);
+  // 冻结三件套之三:在途标记入 local——SW 一旦崩溃/换装,内存 jobs 集与
+  // execute() 调用帧同灭,服务端收据永远缺席。必须等键落盘后再开始业务
+  // 副作用;重启时无意图按 not_submitted 快退、有意图按 unknown 对账。
+  if(!daily)await markInflight(job.id,job.lease);
   // 窄停点(单次子请求 429)随回执上交:只取最近四条,保留类别与平台恢复
   // 提示,供人工核验。每日只读单在发现受限时立即停止并单独标记。
   const narrowEvidence=()=>{
