@@ -2639,15 +2639,27 @@ mod tests {
 
         let job_id: i64 = {
             let c = crate::connection(&app.db).unwrap();
-            c.query_row("SELECT id FROM daily_video_publish_jobs LIMIT 1", [], |r| r.get(0)).unwrap()
+            c.query_row("SELECT id FROM daily_video_publish_jobs ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap()
         };
         {
             let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "INSERT INTO daily_video_publish_jobs(
+                    day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
+                    created_at, updated_at, progress_json
+                 ) VALUES('2026-12-27', 'x', 'queued', 1, ?1, '{}', NULL, ?2, ?2, '[]')",
+                params![std::env::temp_dir().to_string_lossy().replace('\\', "/"), (now - Duration::seconds(QUEUED_STALE_AFTER_SECONDS + 30)).to_rfc3339()],
+            )
+            .unwrap();
             c.execute(
                 "UPDATE daily_video_publish_jobs SET state='claimed', lease='lease-test', claimed_at=?1, updated_at=?1 WHERE id=?2",
                 params![now.to_rfc3339(), job_id],
             )
             .unwrap();
+            let queue = publisher_queue_state(&c, now).unwrap();
+            assert_eq!(queue["state"], "waiting");
+            assert_eq!(queue["active_count"], 1);
+            assert!(queue["message"].as_str().unwrap().contains("正在执行前一发布任务"));
         }
         let Json(probe) = transport(
             State(app.clone()),
