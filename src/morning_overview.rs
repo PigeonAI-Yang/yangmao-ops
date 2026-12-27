@@ -19,7 +19,11 @@ use std::{
 fn bj_now() -> DateTime<Utc> { Utc::now() }
 
 fn parse_time(value: Option<&str>) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value?).ok().map(|t| t.with_timezone(&Utc))
+    let value = value?;
+    DateTime::parse_from_rfc3339(value)
+        .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%z"))
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 fn time_of(v: &Value, key: &str) -> Option<DateTime<Utc>> {
@@ -214,7 +218,7 @@ fn x_lanes(app: &App, day: &str) -> Result<Vec<Value>> {
         let original_time = hand["originals"].as_array().into_iter().flatten()
             .filter_map(|original| time_of(original, "observed_at"))
             .max();
-        lane_times(&mut lane, [finished, started, original_time, time_of(&job, "due_at")]);
+        lane_times(&mut lane, [finished, started, original_time]);
         lanes.push(finish_lane(lane));
     }
     Ok(lanes)
@@ -239,7 +243,16 @@ fn legacy_forum_scan(docs: &Path, day: &str, source: &str) -> Option<Value> {
     }
     if source.starts_with("v2ex-") {
         let scan = read_json_file(&root.join("v2ex-scan.json"), 4 * 1024 * 1024)?;
-        return scan["sources"].as_array()?.iter().find(|row| row["source"] == source).cloned();
+        if let Some(rows) = scan["sources"].as_array() {
+            return rows.iter().find(|row| row["source"] == source).cloned();
+        }
+        return scan["nodes"].get(source).cloned().map(|mut row| {
+            row["source"] = json!(source);
+            if row["observed_at"].is_null() && !scan["observed_at"].is_null() {
+                row["observed_at"] = scan["observed_at"].clone();
+            }
+            row
+        });
     }
     None
 }
@@ -249,12 +262,18 @@ fn legacy_reddit_scan(docs: &Path, day: &str, source: &str) -> Option<Value> {
         &docs.join("runs").join(day).join("first-pass/morning/w2-checks.json"),
         4 * 1024 * 1024,
     )?;
-    scan["reddit"]["communities"].as_array()?.iter().find(|row| row["community"] == source).cloned()
+    if let Some(rows) = scan["reddit"]["communities"].as_array() {
+        return rows.iter().find(|row| row["community"] == source).cloned();
+    }
+    scan.get(&format!("reddit-{source}")).cloned()
 }
 
 fn legacy_status(scan: &Value) -> (&'static str, Option<String>) {
     let outcome = scan["outcome"].as_str().or_else(|| scan["status"].as_str()).unwrap_or("");
-    let reason = scan["reason"].as_str().or_else(|| scan["error"].as_str()).map(str::to_owned);
+    let reason = scan["reason"].as_str()
+        .or_else(|| scan["error"].as_str())
+        .or_else(|| scan["scope"].as_str())
+        .map(str::to_owned);
     let status = match outcome {
         "read" | "healthy" | "sampled" | "success" => "healthy",
         "partial" | "partial_read" => "partial",
@@ -344,7 +363,9 @@ fn managed_lane(
             .or_else(|| s["window_stories"].as_u64())
             .or_else(|| s["coverage"]["listed"].as_u64())
     });
-    let legacy_items = legacy.as_ref().and_then(|scan| scan["listed"].as_u64().or_else(|| scan["topics"].as_u64()));
+    let legacy_items = legacy.as_ref().and_then(|scan| {
+        scan["listed"].as_u64().or_else(|| scan["topics"].as_u64()).or_else(|| scan["count"].as_u64())
+    });
     let stage_bodies = stage.and_then(|s| {
         s["bodies"].as_u64()
             .or_else(|| s["topic_bodies"].as_u64())
@@ -387,7 +408,6 @@ fn managed_lane(
     lane_times(&mut lane, [
         finished,
         started,
-        job.and_then(|j| time_of(j, "due_at")),
         legacy.as_ref().and_then(|scan| time_of(scan, "observed_at").or_else(|| time_of(scan, "at"))),
     ]);
     finish_lane(lane)
@@ -470,10 +490,21 @@ fn w1_lane(c: &Connection, app: &App, day: &str) -> Result<Value> {
         "materials": materials,
         "read_groups": read,
     }));
-    let started = time_of(&automatic, "accepted_at").or_else(|| time_of(&automatic, "planned_at"));
+    let started = time_of(&automatic, "accepted_at");
     if let Some(at) = started { lane.insert("started_at".into(), json!(at.to_rfc3339())); }
     lane_times(&mut lane, [started, time_of(&automatic, "signed_at")]);
     Ok(finish_lane(lane))
+}
+
+fn scan_count(value: &Value) -> u64 {
+    value.as_u64()
+        .or_else(|| value.as_array().map(|rows| rows.len() as u64))
+        .unwrap_or(0)
+}
+
+fn scan_failures(scan: &Value) -> u64 {
+    scan["errors"].as_array().map_or(0, Vec::len) as u64
+        + scan["failures"].as_array().map_or(0, Vec::len) as u64
 }
 
 fn hn_lane(docs: &Path, day: &str) -> Value {
@@ -483,9 +514,9 @@ fn hn_lane(docs: &Path, day: &str) -> Value {
     lane.insert("control_label".into(), json!("打开晨采总回执"));
     if let Some(scan) = scan {
         lane.insert("receipt".into(), json!(artifact_href(day, "hn-scan")));
-        let front = scan["pages"]["front"]["rows"].as_array().map_or(0, Vec::len) as u64;
-        let show = scan["pages"]["show"]["rows"].as_array().map_or(0, Vec::len) as u64;
-        let errors = scan["errors"].as_array().map_or(0, Vec::len) as u64;
+        let front = scan_count(&scan["pages"]["front"]["rows"]);
+        let show = scan_count(&scan["pages"]["show"]["rows"]);
+        let errors = scan_failures(&scan);
         let status = if errors > 0 { "partial" } else if front + show > 0 { "healthy" } else { "partial" };
         lane.insert("status".into(), json!(status));
         lane.insert("items".into(), json!(front + show));
@@ -505,10 +536,14 @@ fn nodeseek_lane(docs: &Path, day: &str) -> Value {
     let info = read_json_file(&root.join("nodeseek-info-scan.json"), 2 * 1024 * 1024);
     let carpool = read_json_file(&root.join("nodeseek-carpool-scan.json"), 2 * 1024 * 1024);
     let mut lane = base_lane("nodeseek", "NodeSeek 情报/拼车", "other", "nodeseek", "legacy", Some("https://www.nodeseek.com/"));
-    let info_rows = info.as_ref().and_then(|v| v["rows"].as_array()).map_or(0, Vec::len) as u64;
-    let carpool_rows = carpool.as_ref().and_then(|v| v["rows"].as_array()).map_or(0, Vec::len) as u64;
-    let errors = info.as_ref().and_then(|v| v["errors"].as_array()).map_or(0, Vec::len)
-        + carpool.as_ref().and_then(|v| v["errors"].as_array()).map_or(0, Vec::len);
+    let board_rows = |scan: Option<&Value>| scan.map_or(0, |v| {
+        v["in_window_count"].as_u64()
+            .or_else(|| v["in_window"].as_array().map(|rows| rows.len() as u64))
+            .unwrap_or_else(|| scan_count(&v["rows"]))
+    });
+    let info_rows = board_rows(info.as_ref());
+    let carpool_rows = board_rows(carpool.as_ref());
+    let errors = info.as_ref().map_or(0, scan_failures) + carpool.as_ref().map_or(0, scan_failures);
     let present = info.is_some() as usize + carpool.is_some() as usize;
     let status = if present == 0 {
         if before_opening(day, 7, 30) { "scheduled" } else { "missing" }
@@ -872,5 +907,56 @@ mod tests {
         assert_eq!(row["status"], "scheduled");
         assert_eq!(row["status_label"], "待开班");
         assert_eq!(view["day_imported"], false);
+    }
+
+    #[test]
+    fn legacy_v2ex_and_reddit_fallback_shapes_are_visible() {
+        let app = fixture_app("legacy-forum-reddit-shapes");
+        let day = "2026-12-27";
+        let morning = app.docs.join("runs").join(day).join("first-pass/morning");
+        fs::create_dir_all(&morning).unwrap();
+        fs::write(morning.join("v2ex-scan.json"), json!({
+            "observed_at":"2026-12-27T03:32:52+0800",
+            "nodes":{"v2ex-deals":{"outcome":"read","count":10,"latest":"12-22 11:56","node":"deals"}}
+        }).to_string()).unwrap();
+        fs::write(morning.join("w2-checks.json"), json!({
+            "reddit-ClaudeAI":{"outcome":"blocked","scope":"no lane: managed lane unresolved","observed_at":"2026-12-27T04:14:07+08:00"}
+        }).to_string()).unwrap();
+        drop(crate::connection(&app.db).unwrap());
+        let view = overview(&app, day).unwrap();
+        let deals = lane(&view, "v2ex-deals");
+        assert_eq!(deals["status"], "healthy");
+        assert_eq!(deals["items"], 10);
+        assert!(deals["updated_at"].as_str().is_some());
+        let reddit = lane(&view, "ClaudeAI");
+        assert_eq!(reddit["status"], "blocked");
+        assert!(reddit["reason"].as_str().unwrap().contains("no lane"));
+    }
+
+    #[test]
+    fn legacy_hn_and_nodeseek_counts_match_scan_shapes() {
+        let app = fixture_app("legacy-scan-shapes");
+        let day = "2026-12-27";
+        let morning = app.docs.join("runs").join(day).join("first-pass/morning");
+        fs::create_dir_all(&morning).unwrap();
+        fs::write(morning.join("hn-scan.json"), json!({
+            "observed_at":"2026-12-27T03:32:49+08:00",
+            "pages":{"front":{"rows":30},"show":{"rows":12}},
+            "failures":[]
+        }).to_string()).unwrap();
+        fs::write(morning.join("nodeseek-info-scan.json"), json!({
+            "observed_at":"2026-12-27T03:32:41+08:00","in_window_count":7,"errors":[]
+        }).to_string()).unwrap();
+        fs::write(morning.join("nodeseek-carpool-scan.json"), json!({
+            "observed_at":"2026-12-27T03:32:49+08:00","in_window_count":8,"errors":[]
+        }).to_string()).unwrap();
+        drop(crate::connection(&app.db).unwrap());
+        let view = overview(&app, day).unwrap();
+        let hn = lane(&view, "HN");
+        assert_eq!(hn["status"], "healthy");
+        assert_eq!(hn["items"], 42);
+        let nodeseek = lane(&view, "nodeseek");
+        assert_eq!(nodeseek["status"], "healthy");
+        assert_eq!(nodeseek["items"], 15);
     }
 }
