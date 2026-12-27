@@ -4,16 +4,23 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-_ENV_WS = os.environ.get('YANGMAO_WORKSPACE')
-if _ENV_WS:
-    ROOT = Path(_ENV_WS)
-elif Path('J:/PigeonYang/yangmao-workspace/video').is_dir():
-    ROOT = Path('J:/PigeonYang/yangmao-workspace')
-else:
-    ROOT = _HERE
+_DEFAULT_WORKSPACE = Path('J:/PigeonYang/yangmao-workspace')
+
+
+def workspace_root():
+    env = os.environ.get('YANGMAO_WORKSPACE')
+    if env:
+        return Path(env)
+    if (_DEFAULT_WORKSPACE / 'video').is_dir():
+        return _DEFAULT_WORKSPACE
+    return _HERE
+
+
+ROOT = workspace_root()
 VIDEO = ROOT / 'video'
 EPISODES = VIDEO / 'episodes'
 MEDIA_EPISODES = Path('G:/Yangmao-Media/workspace/video/episodes')
@@ -82,6 +89,49 @@ def digest(value):
 
 def run(args, **kwargs):
     return subprocess.run([str(x) for x in args], check=True, **kwargs)
+
+
+_DLL_DIRECTORY_HANDLES = []
+
+
+def nvidia_runtime_dirs():
+    """Return CUDA runtime directories shipped inside the active Python environment."""
+    dirs = []
+    seen = set()
+    for entry in sys.path:
+        if not entry:
+            continue
+        nvidia = Path(entry) / 'nvidia'
+        if not nvidia.is_dir():
+            continue
+        for package in sorted(nvidia.iterdir()):
+            if not package.is_dir():
+                continue
+            for leaf in ('bin', 'lib'):
+                directory = package / leaf
+                key = os.path.normcase(os.path.normpath(str(directory)))
+                if directory.is_dir() and key not in seen:
+                    seen.add(key)
+                    dirs.append(directory)
+    return dirs
+
+
+def activate_nvidia_runtime():
+    """Make pip-installed NVIDIA DLLs visible before loading faster-whisper/ctranslate2."""
+    dirs = nvidia_runtime_dirs()
+    if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
+        for directory in dirs:
+            try:
+                _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(str(directory)))
+            except OSError:
+                pass
+    current = os.environ.get('PATH', '')
+    existing = {os.path.normcase(os.path.normpath(part)) for part in current.split(os.pathsep) if part}
+    prepend = [str(directory) for directory in dirs
+               if os.path.normcase(os.path.normpath(str(directory))) not in existing]
+    if prepend:
+        os.environ['PATH'] = os.pathsep.join(prepend + ([current] if current else []))
+    return dirs
 
 
 def audio_duration(path):

@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 import shutil
 
+from common import ROOT
 
-TEMPLATE = Path(__file__).resolve().parents[2] / "video/templates/openmotion-projects/miejiang-summary"
+
+TEMPLATE = ROOT / "video/templates/openmotion-projects/miejiang-summary"
 TEMPLATE_ID = "yangmao-daily-miejiang-summary-v1"
 THREE_ENTRY_DURATION = 10.60
 ADDITIONAL_ENTRY_DURATION = 2.60

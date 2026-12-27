@@ -633,6 +633,7 @@ def prepare_episode(day, revision):
     captions, caption_display = build_captions(narration)
 
     voice = root/"production"/revision/"voice-zh-CN"
+    voice.mkdir(parents=True, exist_ok=True)
     ep_path = voice/"episode.json"
     existing = assembly.read(ep_path) if ep_path.is_file() else {}
     episode = {

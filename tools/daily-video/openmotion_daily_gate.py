@@ -17,12 +17,13 @@ import numpy as np
 from bs4 import BeautifulSoup
 
 from check_packaging_cues import conflicts
+from common import ROOT
 from daily_visual_check import visual_issues
 from daily_storyboard import APPROVAL, approved as approved_board, board, board_hash, verify_mounts
 from openmotion_packaging import fixed_opening_lines, read_packaging
 
 
-MASTER = Path(__file__).resolve().parents[2] / "video/templates/daily-openmotion-v1/index.html"
+MASTER = ROOT / "video/templates/daily-openmotion-v1/index.html"
 WIPES = {"summary-to-body", "savings-to-news", "news-to-site"}
 RATE = 48000
 REVIEW = "openmotion-review.json"

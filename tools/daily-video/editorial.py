@@ -6,13 +6,13 @@ from pathlib import Path
 import re
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
-from common import caption_texts, chars, narration_paragraphs
+from common import ROOT, caption_texts, chars, narration_paragraphs
 from terminal import screen_body, media_only
 from info_cards import validate_card
 from adaptive import validate_adaptive
 
 ZONE = ZoneInfo('Asia/Shanghai')
-REPO = Path(__file__).resolve().parents[2]
+WORKSPACE = ROOT
 
 
 def timestamp(value):
@@ -124,8 +124,8 @@ def archived_observation(data, story, now, visible, warnings):
         raise ValueError('Archive rereading must not be labeled verified_at; preserve retrieval evidence separately')
     archive = source['archive']
     relative = Path(archive['file'])
-    path = (REPO / relative).resolve()
-    if relative.is_absolute() or not path.is_relative_to((REPO / 'docs/operations/sources').resolve()):
+    path = (WORKSPACE / relative).resolve()
+    if relative.is_absolute() or not path.is_relative_to((WORKSPACE / 'docs/operations/sources').resolve()):
         raise ValueError('Archive evidence must be a retained file inside docs/operations/sources')
     if not path.is_file() or path.suffix.lower() not in ('.json', '.txt', '.md', '.html'):
         raise ValueError('Retained textual announcement evidence is missing')

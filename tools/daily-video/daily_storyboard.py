@@ -7,8 +7,9 @@ from pathlib import Path
 from bs4 import BeautifulSoup, Tag
 
 from daily_visual_check import PACKAGING
+from common import ROOT
 
-TEMPLATES = Path(__file__).resolve().parents[2] / "video/templates"
+TEMPLATES = ROOT / "video/templates"
 APPROVAL = "storyboard-approval.json"
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
 

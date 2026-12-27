@@ -200,10 +200,14 @@ POST /api/publisher/dispatch
 python -X utf8 tools/daily-video/daily_run.py <stage> --date YYYY-MM-DD --revision daily-vN
 ```
 
-常用选项：`--approved <签名稿 SHA 前缀>`、`--cut cutNN`、`--editions ...`、`--covers-dir ...`、`--review "真实复核证据"`。阶段顺序：
+常用选项：`--approved <签名稿 SHA 前缀>`、`--cut cutNN`、`--editions ...`、`--covers-dir ...`、`--review "真实复核证据"`。
+
+拆分后的运行环境口径：`YANGMAO_WORKSPACE` 指向业务工作区；未设置时使用 `J:/PigeonYang/yangmao-workspace`，本机没有该工作区时才回退到仓库内 `tools/daily-video` 测试夹具。`video/templates`、`video/episodes` 和 `docs/operations/sources` 都按这个工作区解析，不再要求在 `yangmao-ops` 仓库根手工建 `video` 联接。Windows 下 ASR 对齐进程会自动把当前 venv 内 pip 安装的 `nvidia/*/bin` 加入 DLL 搜索路径与 `PATH`（同时识别 `lib` 目录）；不需要手工改环境变量，仍失败时先核对 venv 的 NVIDIA 包和 GPU 驱动。
+
+阶段顺序：
 
 1. `preflight`：检查签发稿、目录、工具、字体/媒体/运行环境。
-2. `prepare-episode`：准备当日节目数据。
+2. `prepare-episode`：准备当日节目数据，并自建 `production/daily-vN/voice-zh-CN` 目录。
 3. `plan`：创建 `fixed/cutNN/daily-vN/`。读取 `guide.json` 的真实口播行、签名文本、允许素材与媒体元数据；只编辑 `pictures.json`。
 4. `build`：按帧钟组装项目。排错只修输入，不降级校验、不改包装、不补丁生成物；失败后换新 cut。
 5. `preview --review "实际故事板复核证据"`：GPU 渲染预览，检查两条手机预览和 review sheet。导出前把核验过的 1920×1080 封面放到 cut 内 `delivery/cover-16x9.png`。
