@@ -154,19 +154,39 @@ function transportWorld() {
   ck("网络停点监听覆盖 linux/v2ex/reddit", /urls:\["https:\/\/x\.com\/\*","https:\/\/linux\.do\/\*","https:\/\/www\.v2ex\.com\/\*","https:\/\/www\.reddit\.com\/\*"\]/.test(background));
   ck("孤儿收割白名单含 forum-reddit", /lanes:\[[^\]]*"forum-reddit"/.test(background));
 
-  function extractorStop(title, body, status) {
+  function extractorResult(title, body, status, rows) {
     const page = {
-      document: {title, body: {innerText: body}, visibilityState: "visible"},
-      location: {href: "https://linux.do/c/welfare/36"},
+      document: {title, body: {innerText: body}, visibilityState: "visible", querySelector: () => null,
+        querySelectorAll: sel => sel.includes("topic-list-item") ? (rows || []) : []},
+      location: {href: "https://linux.do/c/welfare/36", hostname: "linux.do"},
       performance: {getEntriesByType: () => [{responseStatus: status}]},
       URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise,
     };
     vm.createContext(page);
     vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), page);
-    return page.YangmaoForumReddit.extractInPage("forum", "listing").stop;
+    return page.YangmaoForumReddit.extractInPage("forum", "listing");
+  }
+  function extractorStop(title, body, status) {
+    return extractorResult(title, body, status, []).stop;
   }
   ck("空壳 Cloudflare 403 也落成访问停点", extractorStop("请稍候…", "", 403)?.reason === "challenge");
   ck("Reddit network-security 拦截落成访问停点", extractorStop("", "You've been blocked by network security. File a ticket", 403)?.reason === "challenge");
+  const normalLinuxBody = `福利羊毛 登录 验证码 ${"正常讨论内容 ".repeat(240)}`;
+  ck("linux.do 长列表页含验证码字样不误判停点", extractorStop("最新福利羊毛话题 - LINUX DO", normalLinuxBody, 200) === null);
+
+  const link = {innerText: "测试话题", textContent: "测试话题", getAttribute: name => name === "href" ? "/t/topic/123" : null};
+  const timeEl = {innerText: "1 分钟", textContent: "1 分钟", getAttribute: () => null};
+  const countEl = {innerText: "7", textContent: "7", getAttribute: () => null};
+  const row = {querySelector: sel => {
+    if (sel === "a.title") return link;
+    if (sel === ".replies,.count_livid,a.count_livid,.posts-map,.number") return countEl;
+    if (sel === "span.small.fade,td.last-updated,td.activity,.activity") return timeEl;
+    return null;
+  }};
+  const linuxListing = extractorResult("最新福利羊毛话题 - LINUX DO", normalLinuxBody, 200, [row]);
+  const linuxAt = Date.parse(linuxListing.items && linuxListing.items[0] && linuxListing.items[0].active_at || "");
+  ck("linux.do 无“前”的相对时间可解析", Number.isFinite(linuxAt) && Date.now() - linuxAt >= 45000 && Date.now() - linuxAt < 120000,
+    String(linuxListing.items && linuxListing.items[0] && linuxListing.items[0].active_at));
 
   console.log(`PASS ${pass} checks`);
   if (fail) process.exit(1);

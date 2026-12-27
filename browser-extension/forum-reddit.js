@@ -16,7 +16,22 @@
     const relative = value => {
       const raw = clean(value).toLowerCase();
       if (!raw) return null;
-      let m = /(\d+)\s*(秒|分钟|小时|天|周|月)前/.exec(raw) ||
+      let m = /(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日/.exec(raw);
+      if (m) {
+        const now = new Date();
+        const year = m[1] ? Number(m[1]) : now.getFullYear();
+        const at = new Date(year, Number(m[2]) - 1, Number(m[3]));
+        if (!m[1] && at.getTime() > now.getTime() + 86400000) at.setFullYear(year - 1);
+        return at.toISOString();
+      }
+      m = /^(昨天|今天)(?:\s*(\d{1,2}):(\d{2}))?/.exec(raw);
+      if (m) {
+        const at = new Date();
+        if (m[1] === "昨天") at.setDate(at.getDate() - 1);
+        if (m[2]) at.setHours(Number(m[2]), Number(m[3]), 0, 0);
+        return at.toISOString();
+      }
+      m = /(\d+)\s*(秒|分钟|小时|天|周|个月|月)前?/.exec(raw) ||
         /(\d+)\s*(second|minute|hour|day|week|month)s?\s+ago/.exec(raw);
       if (!m) return null;
       const n = Number(m[1]);
@@ -43,7 +58,9 @@
       try {status = performance.getEntriesByType("navigation")[0]?.responseStatus || null;} catch {}
       if (/log in|sign in|登录|登陆/.test(lower) && /sign up|注册|continue/.test(lower) && evidence.length < 900)
         return {reason: "login", text_head: evidence.slice(0, 240), href};
-      if (/captcha|verify you are human|prove your humanity|blocked by network security|are you a robot|unusual traffic|just a moment|请稍候|安全验证|验证码/.test(lower))
+      const strongChallenge = /verify you are human|prove your humanity|blocked by network security|are you a robot|unusual traffic|just a moment/.test(lower);
+      const softChallenge = /captcha|请稍候|安全验证|验证码/.test(lower);
+      if (strongChallenge || (softChallenge && evidence.length < 1200))
         return {reason: "challenge", text_head: evidence.slice(0, 240), href};
       if (status === 429 || /rate limit|too many requests|请求过于频繁|稍后再试/.test(lower))
         return {reason: "rate_limit", text_head: evidence.slice(0, 240), href};
