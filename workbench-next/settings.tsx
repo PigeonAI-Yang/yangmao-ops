@@ -4,6 +4,7 @@ import {Pager,Sheet,useRead} from "./controls";
 import {DataTable} from "./data-table";
 import type {FrameProps} from "../ui/main";
 import {SystemDiagnostics} from "./system-diagnostics";
+import {HandoffNotificationsCard} from "./handoff-notifications";
 import {Icon} from "./icons";
 import {UpdateCard} from "./update-center";
 import {Badge,Button,EmptyState,KeyValueRow,LinkAction,PageHeader,Panel,Segmented} from "./primitives";
@@ -196,7 +197,7 @@ const help=[
   ["浏览器路由","默认浏览器用于未单独指定的业务。配置组和独占窗口按业务分别管理；保存结果以重新读取的配置为准。"],
 ];
 
-const tabs:Record<string,string>={routing:"浏览器路由",appearance:"外观",recent:"最近打开",diagnostics:"系统诊断",update:"版本更新",help:"使用帮助"};
+const tabs:Record<string,string>={routing:"浏览器路由",handoffs:"交接通知",appearance:"外观",recent:"最近打开",diagnostics:"系统诊断",update:"版本更新",help:"使用帮助"};
 
 export function Settings({theme,setTheme,font,setFont,date,day,dayError}:{theme:string;setTheme:(s:string)=>void;font:string;setFont:(s:string)=>void;dayError:string} & Pick<FrameProps,"date"|"day">){
   const [tab,setTab]=useState(()=>(tabs[new URLSearchParams(location.search).get("tab")||"routing"]||tabs.routing));
@@ -264,6 +265,8 @@ export function Settings({theme,setTheme,font,setFont,date,day,dayError}:{theme:
           </Panel>
         </div>
       )}
+
+      {tab==="交接通知"&&<HandoffNotificationsCard/>}
 
       {tab==="外观"&&(
         <Panel title="外观与阅读偏好">

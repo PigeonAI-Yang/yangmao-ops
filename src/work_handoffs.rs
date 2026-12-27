@@ -238,12 +238,19 @@ fn view_with_obs(
 ) -> Result<Value> {
     let mut tasks = tasks_with_obs_for_test(c, day, None, obs)?;
     crate::publish_work::attach_publication(c, &mut tasks, obs, Some(day))?;
-    Ok(json!({
+    let mut body = json!({
         "date": day,
+        "observation_replay": obs.replay,
         "tasks": tasks,
         "scope": "local_handoff_only",
         "relationship_rounds": crate::relationship_schedule::view(c, day)?,
-    }))
+    });
+    if obs.replay {
+        // 实时页由客户端按当前墙钟计时；回放页必须冻结在服务端观测时刻。
+        // 只在回放响应带 observed_at，避免实时读因毫秒级时间戳失去幂等读回一致性。
+        body["observed_at"] = json!(obs.at.to_rfc3339());
+    }
+    Ok(body)
 }
 
 fn view(c: &Connection, day: &str) -> Result<Value> {
@@ -971,6 +978,11 @@ mod tests {
             "观测之后才记的事件不该出现"
         );
         assert_eq!(later["events"][0]["action"], json!("assign"));
+
+        // 派单页按服务端观测时刻计算未领取时长；历史回放不得改用客户端当前墙钟。
+        let page = view_with_obs(&db, day, obs).unwrap();
+        assert_eq!(page["observed_at"], json!(obs.at.to_rfc3339()));
+        assert_eq!(page["observation_replay"], json!(true));
 
         // 实时模式不受影响：观测之后建的单照旧出现。
         let live = tasks_with_obs_for_test(
