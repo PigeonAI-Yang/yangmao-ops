@@ -108,6 +108,10 @@ const REASON_LABELS: Record<string,string> = {
   known_reader_099_failure:"名单读取器已知故障",
   technical_partial:"技术中断，原件未到界",
   platform_hold:"平台停点",
+  page_or_time_limit_before_window_start:"页面或时限先于窗口起点，未证实覆盖完整窗口",
+  window_oldest_item_before_start:"列表最旧项已早于窗口起点",
+  listing_unconfirmed:"列表连续性未证实",
+  continuity_not_proven:"翻页连续性未证实",
 };
 
 export function reasonText(reason?: string | null): string {

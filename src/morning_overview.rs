@@ -92,7 +92,7 @@ fn base_lane(id: &str, label: &str, group: &str, kind: &str, owner: &str, expect
 fn accessish(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
-        "401", "403", "login", "auth", "forbidden", "captcha", "rate_limit",
+        "401", "403", "409", "login", "auth", "forbidden", "captcha", "rate_limit",
         "rate-limited", "cloudflare", "access_stop", "protected_stop", "account_or_page_unconfirmed",
     ]
     .iter()
@@ -116,6 +116,21 @@ fn x_control(day: &str) -> String {
 fn merge_reason(parts: impl IntoIterator<Item = Option<String>>) -> Value {
     let parts: Vec<String> = parts.into_iter().flatten().filter(|s| !s.trim().is_empty()).collect();
     if parts.is_empty() { Value::Null } else { json!(parts.join("；")) }
+}
+
+fn x_label(id: &str) -> String {
+    match id {
+        "2082851520417255750" => "X · AI 前沿".into(),
+        "2082167563086151821" => "X · AI 薅羊毛博主".into(),
+        "2083262800521224237" => "X · AI 测评榜".into(),
+        "2082177169078251627" => "X · AI 博主".into(),
+        "2082167416352579643" => "X · 赚钱信息差博主".into(),
+        "2102660574173606223" => "X · AI 应用".into(),
+        _ => {
+            let tail: String = id.chars().rev().take(6).collect::<String>().chars().rev().collect();
+            format!("X 名单 …{tail}")
+        }
+    }
 }
 
 fn x_lanes(app: &App, day: &str) -> Result<Vec<Value>> {
@@ -147,10 +162,9 @@ fn x_lanes(app: &App, day: &str) -> Result<Vec<Value>> {
             || (!job_state.is_empty() && !matches!(job_state, "received") && !hold_reason.is_empty() && accessish(hold_reason));
         let hand_state = hand["state"].as_str().unwrap_or("");
         let items = receipt["window_count"].as_u64().or_else(|| hand["window_count"].as_u64());
-        let tail: String = id.chars().rev().take(6).collect::<String>().chars().rev().collect();
         let mut lane = base_lane(
             id,
-            &format!("X 名单 …{tail}"),
+            &x_label(id),
             "x",
             "x",
             row["execution_owner"].as_str().unwrap_or("legacy"),
@@ -358,9 +372,11 @@ fn managed_lane(
         status = "blocked";
     }
     let stage_items = stage.and_then(|s| {
-        s["listed"].as_u64()
+        s["coverage"]["selected"].as_u64()
+            .or_else(|| s["selected"].as_u64())
             .or_else(|| s["window_topics"].as_u64())
             .or_else(|| s["window_stories"].as_u64())
+            .or_else(|| s["listed"].as_u64())
             .or_else(|| s["coverage"]["listed"].as_u64())
     });
     let legacy_items = legacy.as_ref().and_then(|scan| {
@@ -380,6 +396,13 @@ fn managed_lane(
         }
     });
     lane.insert("receipt".into(), receipt.map_or(Value::Null, |v| json!(v)));
+    if reason.is_none() && status != "healthy" {
+        reason = stage.and_then(|s| {
+            s["coverage"]["reason"].as_str()
+                .or_else(|| s["detail"].as_str())
+                .or_else(|| s["stop"].as_str())
+        }).map(str::to_owned);
+    }
     if reason.is_none() {
         reason = match status {
             "missing" => Some(if managed { "受管采集未开班或未交回".into() } else { "本班没有可核回执".into() }),
@@ -473,8 +496,8 @@ fn w1_lane(c: &Connection, app: &App, day: &str) -> Result<Value> {
     lane.insert("reason".into(), merge_reason([
         automatic["reason"].as_str().map(str::to_owned),
         automatic["retry"]["last_error"].as_str().map(str::to_owned),
-        (status == "partial" && (partial > 0 || not_read > 0)).then(|| format!("部分 {partial} 组，未读 {not_read} 组")),
-        (status == "access_stop").then(|| format!("保护性停点 {protected_stop} 组")),
+        ((partial > 0 || not_read > 0)).then(|| format!("部分 {partial} 组，未读 {not_read} 组")),
+        (protected_stop > 0).then(|| format!("保护性停点 {protected_stop} 组")),
         (auto_state == "not_authorized").then(|| "本班未授权工作台自动执行".into()),
         (auto_state == "disabled").then(|| "本班已由控制项关闭".into()),
     ]));
@@ -597,9 +620,10 @@ fn telegram_lane(docs: &Path, day: &str) -> Value {
 }
 
 fn github_lane(docs: &Path, day: &str, task: &str, label: &str) -> Value {
-    let mut lane = base_lane(task, label, "other", "github", "legacy", Some("https://github.com/"));
+    let mut lane = base_lane(task, label, "github", "github", "legacy", Some("https://github.com/"));
     lane.insert("control_href".into(), json!(format!("/?view=task-admin#ta-task-{task}")));
     lane.insert("control_label".into(), json!("打开任务管理"));
+    lane.insert("receipt".into(), json!(format!("/api/task-admin/{task}/external-result")));
     let result = external_task_results::read(task, docs);
     let Some(result) = result else {
         lane.insert("status".into(), json!(if before_opening(day, 9, 0) { "scheduled" } else { "missing" }));
@@ -709,7 +733,7 @@ fn overview(app: &App, day: &str) -> Result<Value> {
     lanes.push(github_lane(&app.docs, day, "github_stars", "GitHub 星标观察"));
     lanes.push(github_lane(&app.docs, day, "github_candidates", "GitHub 新工具候选"));
     let imported: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM snapshots WHERE day=?1)", [day], |r| r.get(0))?;
-    let groups = ["x", "forum", "official", "reddit", "other"]
+    let groups = ["x", "forum", "official", "reddit", "github", "other"]
         .into_iter()
         .map(|group| {
             let rows: Vec<Value> = lanes.iter().filter(|lane| lane["group"].as_str() == Some(group)).cloned().collect();
@@ -718,6 +742,7 @@ fn overview(app: &App, day: &str) -> Result<Value> {
                 "forum" => "论坛 / Linux DO / V2EX",
                 "official" => "W1 官方来源",
                 "reddit" => "Reddit",
+                "github" => "GitHub",
                 _ => "其他晨采来源",
             };
             json!({"id":group,"label":label,"summary":group_summary(&rows),"lanes":rows})
@@ -862,14 +887,15 @@ mod tests {
         let source = morning_round::queue_sources().into_iter().find(|row| row.0 == "linux-do-welfare").unwrap();
         insert_stage(&c, day, 6, source, "sampled",
             &json!({"state":"sampled","mode":"managed_chrome","listed":12,"bodies":8,
-                "receipt":format!("/api/days/{day}/native-material/raw-linux"),
+                "selected":9,"receipt":format!("/api/days/{day}/native-material/raw-linux"),
                 "finished_at":"2026-12-27T08:00:00+08:00"}));
         let view = overview(&app, day).unwrap();
         let row = lane(&view, "linux-do-welfare");
         assert_eq!(row["status"], "healthy");
-        assert_eq!(row["items"], 12);
+        assert_eq!(row["items"], 9);
         assert_eq!(row["bodies"], 8);
         assert_eq!(row["receipt"], format!("/api/days/{day}/native-material/raw-linux"));
+        assert_eq!(x_label("2082851520417255750"), "X · AI 前沿");
     }
 
     #[test]
