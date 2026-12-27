@@ -564,7 +564,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
         browser: out.browser || prev.browser,
         queue: out.queue || prev.queue,
       } : prev));
-      setNotice(`已向受管 Chrome 派发 ${selectedActiveIds.length} 个平台发布任务，下方每 3 秒自动刷新实时进度。`);
+      const browserState = typeof out.browser?.state === "string" ? out.browser.state : "";
+      const laneReady = browserState === "ready" || browserState === "no_windows";
+      const browserHint = laneReady
+        ? "下方每 3 秒自动刷新实时进度。"
+        : `注意：${out.browser?.message || "受管 Chrome 当前不可领取"}；请在上方“受管 Chrome 与领取链路”中点击一键拉起或按提示处理。`;
+      setNotice(`已向受管 Chrome 派发 ${selectedActiveIds.length} 个平台发布任务。${browserHint}`);
     } catch (e) {
       setErrMsg((e as Error).message);
     } finally {
