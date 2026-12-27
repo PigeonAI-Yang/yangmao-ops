@@ -828,6 +828,26 @@ pub async fn transport(
                 json!({"job": null})
             }
         }
+        "probe" => {
+            let id = v["id"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
+            let lease = v["lease"].as_str().unwrap_or("");
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    params![id, lease],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(state) = state else {
+                return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
+            };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
+            json!({"ok": true, "state": state})
+        }
         "progress" => {
             let id = v["id"]
                 .as_i64()
@@ -889,16 +909,19 @@ pub async fn transport(
                     "awaiting_manual" => "已填满全部字段，等待人工确认或人机验证",
                     _ => "执行失败",
                 });
-            let row: Option<String> = tx
+            let row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    "SELECT state, progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
                     params![id, lease],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(prog_raw) = row else {
+            let Some((state, prog_raw)) = row else {
                 return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
             };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
             let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
             progress.push(json!({"at": at, "step": next_state, "message": summary_msg}));
             let result_json = v.get("result").map(|r| r.to_string());
@@ -1942,6 +1965,180 @@ fn list_daily_shortcuts(media_root: &FsPath) -> Vec<Value> {
     out
 }
 
+const EXTENSION_ONLINE_AFTER_SECONDS: i64 = 90;
+const QUEUED_STALE_AFTER_SECONDS: i64 = 90;
+
+fn seconds_since_rfc3339(now: chrono::DateTime<Utc>, raw: &str) -> Option<i64> {
+    let at = chrono::DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    Some((now - at).num_seconds().max(0))
+}
+
+fn publisher_extension_state(c: &Connection, now: chrono::DateTime<Utc>) -> Result<Value> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = c
+        .query_row(
+            "SELECT build_id, booted_at, last_seen_at, seen_count, engine, profile_tag, instance_uuid, diagnostics
+             FROM browser_extension_runtime WHERE engine='chrome' ORDER BY last_seen_at DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((build_id, booted_at, last_seen_at, seen_count, engine, profile_tag, instance_uuid, diagnostics_raw)) = row else {
+        return Ok(json!({
+            "available": false,
+            "online": false,
+            "state": "offline",
+            "heartbeat_age_seconds": null,
+            "online_after_seconds": EXTENSION_ONLINE_AFTER_SECONDS,
+        }));
+    };
+    let age = seconds_since_rfc3339(now, &last_seen_at);
+    let online = age.is_some_and(|seconds| seconds <= EXTENSION_ONLINE_AFTER_SECONDS);
+    let diagnostics = diagnostics_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    Ok(json!({
+        "available": true,
+        "online": online,
+        "state": if online { "online" } else { "stale" },
+        "build_id": build_id,
+        "booted_at": booted_at,
+        "last_seen_at": last_seen_at,
+        "seen_count": seen_count,
+        "engine": engine,
+        "profile_tag": profile_tag,
+        "instance_uuid": instance_uuid,
+        "heartbeat_age_seconds": age,
+        "online_after_seconds": EXTENSION_ONLINE_AFTER_SECONDS,
+        "diagnostics": diagnostics,
+    }))
+}
+
+fn publisher_queue_state(c: &Connection, now: chrono::DateTime<Utc>) -> Result<Value> {
+    let queued_count: i64 = c.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_jobs WHERE state='queued'",
+        [],
+        |r| r.get(0),
+    )?;
+    let oldest: Option<(i64, String, String)> = c
+        .query_row(
+            "SELECT id, platform, created_at FROM daily_video_publish_jobs
+             WHERE state='queued' ORDER BY id ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((oldest_id, platform, created_at)) = oldest else {
+        return Ok(json!({
+            "queued_count": 0,
+            "state": "empty",
+            "stale_after_seconds": QUEUED_STALE_AFTER_SECONDS,
+            "message": "当前没有排队待领取的视频发布任务",
+        }));
+    };
+    let active_count: i64 = c.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_jobs WHERE state IN ('claimed','running')",
+        [],
+        |r| r.get(0),
+    )?;
+    let age = seconds_since_rfc3339(now, &created_at);
+    let stalled = active_count == 0 && age.is_some_and(|seconds| seconds >= QUEUED_STALE_AFTER_SECONDS);
+    let age_text = age.map(|seconds| format!("{seconds} 秒")).unwrap_or_else(|| "未知时长".into());
+    Ok(json!({
+        "queued_count": queued_count,
+        "active_count": active_count,
+        "oldest_id": oldest_id,
+        "oldest_platform": platform,
+        "oldest_created_at": created_at,
+        "oldest_age_seconds": age,
+        "state": if stalled { "stalled" } else { "waiting" },
+        "stale_after_seconds": QUEUED_STALE_AFTER_SECONDS,
+        "message": if stalled {
+            format!("最早任务 #{oldest_id} 已排队 {age_text} 仍未被受管 Chrome 领取；请检查扩展/受管 Chrome，可取消后重发")
+        } else if active_count > 0 {
+            format!("最早任务 #{oldest_id} 已排队 {age_text}；受管 Chrome 正在执行前一发布任务，完成后会自动续领")
+        } else {
+            format!("最早任务 #{oldest_id} 已排队 {age_text}，等待受管 Chrome 扩展下一次领取")
+        },
+    }))
+}
+
+fn publisher_browser_state(
+    c: &Connection,
+    host_control: Option<&FsPath>,
+    now: chrono::DateTime<Utc>,
+) -> Result<Value> {
+    let extension = publisher_extension_state(c, now)?;
+    let watchdog = crate::workbench_host::watchdog_status(host_control).unwrap_or_else(|err| {
+        json!({
+            "available": false,
+            "enabled": false,
+            "state": "error",
+            "detail": err.to_string(),
+        })
+    });
+    let extension_online = extension["online"].as_bool().unwrap_or(false);
+    let watchdog_state = watchdog["state"].as_str().unwrap_or("unavailable");
+    let normal_window_count = extension["diagnostics"]["daily_video_publish"]["normal_window_count"].as_i64();
+    let lane_busy = extension["diagnostics"]["daily_video_publish"]["busy"].as_bool();
+    let lane_last_error = extension["diagnostics"]["daily_video_publish"]["last_error"].as_str();
+
+    let state = if !extension_online {
+        "offline"
+    } else if matches!(watchdog_state, "starting" | "waiting") {
+        "starting"
+    } else if watchdog_state == "blocked" {
+        "blocked"
+    } else if normal_window_count == Some(0) {
+        "no_windows"
+    } else {
+        "ready"
+    };
+    let message = match state {
+        "offline" => format!(
+            "受管 Chrome 扩展心跳不可用或已超过 {} 秒；新任务会排队等待，请先拉起受管 Chrome",
+            EXTENSION_ONLINE_AFTER_SECONDS
+        ),
+        "no_windows" => "扩展在线，但受管 Chrome 当前没有正常窗口；扩展领单后会自动拉新窗口，若持续未领取请检查浏览器".to_string(),
+        "starting" => "受管 Chrome 守护正在拉起浏览器，请稍候".to_string(),
+        "blocked" => format!(
+            "受管 Chrome 守护已阻塞{}{}",
+            watchdog["detail"].as_str().map(|d| format!("：{d}")).unwrap_or_default(),
+            lane_last_error.map(|e| format!("；扩展最近错误：{e}")).unwrap_or_default()
+        ),
+        _ => format!(
+            "扩展在线，受管 Chrome 可领取发布任务{}",
+            if lane_busy == Some(true) { "（视频发布车道执行中）" } else { "" }
+        ),
+    };
+    Ok(json!({
+        "state": state,
+        "message": message,
+        "extension": extension,
+        "watchdog": watchdog,
+        "normal_window_count": normal_window_count,
+        "lane_busy": lane_busy,
+        "can_launch": watchdog["available"].as_bool().unwrap_or(false),
+    }))
+}
+
 pub async fn publisher_overview(
     State(app): State<Arc<App>>,
     h: HeaderMap,
@@ -1952,6 +2149,9 @@ pub async fn publisher_overview(
     let recent_dirs = list_recent_dirs(&c)?;
     let jobs = list_recent_jobs(&c, 50)?;
     let daily_shortcuts = list_daily_shortcuts(FsPath::new(MEDIA_ROOT));
+    let now = Utc::now();
+    let browser = publisher_browser_state(&c, app.host_control.as_deref(), now)?;
+    let queue = publisher_queue_state(&c, now)?;
     Ok(Json(json!({
         "platforms": platform_registry(),
         "config": config,
@@ -1959,6 +2159,8 @@ pub async fn publisher_overview(
         "recent_dirs": recent_dirs,
         "daily_shortcuts": daily_shortcuts,
         "jobs": jobs,
+        "browser": browser,
+        "queue": queue,
     })))
 }
 
@@ -2191,7 +2393,10 @@ pub async fn publisher_dispatch(
         .unwrap_or(&clean_dir);
     let _ = record_recent_dir(&mut c, &clean_dir, label);
     let jobs = list_recent_jobs(&c, 50)?;
-    Ok(Json(json!({"created_ids": created_ids, "jobs": jobs})))
+    let now = Utc::now();
+    let browser = publisher_browser_state(&c, app.host_control.as_deref(), now)?;
+    let queue = publisher_queue_state(&c, now)?;
+    Ok(Json(json!({"created_ids": created_ids, "jobs": jobs, "browser": browser, "queue": queue})))
 }
 
 pub async fn publisher_cancel_job(
@@ -2281,6 +2486,252 @@ pub async fn publisher_retry_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_app(name: &str) -> Arc<App> {
+        let root = std::env::temp_dir().join(format!(
+            "ym-dvp-publisher-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::create_dir_all(root.join("docs/operations")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join("reader")).unwrap();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        Arc::new(App {
+            db: root.join("state/ops.sqlite3"),
+            assets: root.join("assets"),
+            docs: root.join("docs/operations"),
+            reader: root.join("reader"),
+            port: 8774,
+            daily: true,
+            host_control: Some(root.join("state/runtime/workbench/host")),
+            task_clock: false,
+            video_clock: false,
+            video_bili_chrome: false,
+            video_x_live: false,
+            video_creator_live: false,
+            growth_observer: false,
+            relationship_legacy_baseline: false,
+            x_dispatch_fixture: false,
+            x_short_live: false,
+            w1: crate::morning_w1::Execution::Disabled,
+            w1_busy: Arc::default(),
+            forum_w2_native: false,
+            round_source_busy: Arc::default(),
+            firefox_observer: None,
+            observed_firefox: Arc::default(),
+            shared_metrics: Arc::default(),
+            observation_clock: None,
+            plugin_root: root.join("plugins"),
+            plugin_runtime: Default::default(),
+            isolated_api: false,
+            installed: None,
+            reader_bundle: None,
+            updater: None,
+        })
+    }
+
+    fn host_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, axum::http::HeaderValue::from_static("127.0.0.1:8774"));
+        h
+    }
+
+    #[tokio::test]
+    async fn publisher_dispatch_cancel_retry_still_work_with_health_fields() {
+        let app = fixture_app("dispatch-cancel-retry");
+        let media_dir = app.docs.join("publisher-media-test");
+        fs::create_dir_all(&media_dir).unwrap();
+        fs::write(media_dir.join("video.mp4"), b"test-video").unwrap();
+        let dir = media_dir.to_string_lossy().replace('\\', "/");
+        let request = || {
+            json!({
+                "dir": dir,
+                "platforms": ["x"],
+                "payloads": {
+                    "x": {"video": "video.mp4", "text": "发布中心回归测试", "auto_submit": false}
+                }
+            })
+        };
+        let Json(out) = publisher_dispatch(State(app.clone()), host_headers(), Json(request()))
+            .await
+            .unwrap();
+        let id = out["created_ids"][0].as_i64().unwrap();
+        assert!(out["browser"].is_object());
+        assert!(out["queue"].is_object());
+        assert_eq!(out["queue"]["queued_count"], 1);
+
+        let duplicate = publisher_dispatch(State(app.clone()), host_headers(), Json(request()))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.0, StatusCode::CONFLICT);
+
+        let Json(canceled) = publisher_cancel_job(State(app.clone()), Path(id), host_headers())
+            .await
+            .unwrap();
+        assert_eq!(canceled["canceled"], id);
+        assert!(canceled["jobs"].as_array().unwrap().iter().any(|j| j["id"] == id && j["state"] == "canceled"));
+
+        let Json(retried) = publisher_retry_job(State(app), Path(id), host_headers())
+            .await
+            .unwrap();
+        let new_id = retried["new_id"].as_i64().unwrap();
+        assert_ne!(new_id, id);
+        assert!(retried["jobs"].as_array().unwrap().iter().any(|j| j["id"] == new_id && j["state"] == "queued"));
+    }
+
+    #[tokio::test]
+    async fn publisher_overview_exposes_browser_queue_and_stale_diagnostics() {
+        let app = fixture_app("overview");
+        let now = Utc::now();
+        {
+            let c = crate::connection(&app.db).unwrap();
+            assert_eq!(publisher_extension_state(&c, now).unwrap()["state"], "offline");
+            assert_eq!(publisher_queue_state(&c, now).unwrap()["state"], "empty");
+            let fresh = now.to_rfc3339();
+            let old = (now - Duration::seconds(QUEUED_STALE_AFTER_SECONDS + 30)).to_rfc3339();
+            let diagnostics = serde_json::to_string(&json!({
+                "daily_video_publish": {"busy": false, "normal_window_count": 0}
+            }))
+            .unwrap();
+            c.execute(
+                "INSERT INTO browser_extension_runtime(
+                    build_id, booted_at, manifest_version, extension_url, instance_uuid, engine, profile_tag,
+                    diagnostics, first_seen_at, last_seen_at, seen_count
+                 ) VALUES('test-build', ?1, 'test', 'chrome-extension://test', 'instance', 'chrome', 'profile', ?2, ?1, ?1, 1)",
+                params![fresh, diagnostics],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO daily_video_publish_jobs(
+                    day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
+                    created_at, updated_at, progress_json
+                 ) VALUES('2026-12-27', 'youtube', 'queued', 1, ?1, '{}', NULL, ?2, ?2, '[]')",
+                params![std::env::temp_dir().to_string_lossy().replace('\\', "/"), old],
+            )
+            .unwrap();
+        }
+
+        let Json(out) = publisher_overview(State(app.clone()), host_headers()).await.unwrap();
+        assert_eq!(out["browser"]["extension"]["online"], true);
+        assert_eq!(out["browser"]["normal_window_count"], 0);
+        assert_eq!(out["browser"]["state"], "no_windows");
+        assert_eq!(out["browser"]["watchdog"]["available"], true);
+        assert_eq!(out["queue"]["state"], "stalled");
+        assert_eq!(out["queue"]["queued_count"], 1);
+        assert!(out["queue"]["message"].as_str().unwrap().contains("仍未被受管 Chrome 领取"));
+
+        let stale = (now - Duration::seconds(EXTENSION_ONLINE_AFTER_SECONDS + 10)).to_rfc3339();
+        {
+            let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE browser_extension_runtime SET last_seen_at=?1 WHERE build_id='test-build'",
+                [stale],
+            )
+            .unwrap();
+        }
+        let Json(stale_out) = publisher_overview(State(app.clone()), host_headers()).await.unwrap();
+        assert_eq!(stale_out["browser"]["extension"]["state"], "stale");
+        assert_eq!(stale_out["browser"]["extension"]["online"], false);
+        assert_eq!(stale_out["browser"]["state"], "offline");
+
+        let job_id: i64 = {
+            let c = crate::connection(&app.db).unwrap();
+            c.query_row("SELECT id FROM daily_video_publish_jobs ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap()
+        };
+        {
+            let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "INSERT INTO daily_video_publish_jobs(
+                    day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
+                    created_at, updated_at, progress_json
+                 ) VALUES('2026-12-27', 'x', 'queued', 1, ?1, '{}', NULL, ?2, ?2, '[]')",
+                params![std::env::temp_dir().to_string_lossy().replace('\\', "/"), (now - Duration::seconds(QUEUED_STALE_AFTER_SECONDS + 30)).to_rfc3339()],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE daily_video_publish_jobs SET state='claimed', lease='lease-test', claimed_at=?1, updated_at=?1 WHERE id=?2",
+                params![now.to_rfc3339(), job_id],
+            )
+            .unwrap();
+            let queue = publisher_queue_state(&c, now).unwrap();
+            assert_eq!(queue["state"], "waiting");
+            assert_eq!(queue["active_count"], 1);
+            assert!(queue["message"].as_str().unwrap().contains("正在执行前一发布任务"));
+        }
+        let Json(probe) = transport(
+            State(app.clone()),
+            host_headers(),
+            Json(json!({"action":"probe","id":job_id,"lease":"lease-test"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe["state"], "claimed");
+        {
+            let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE daily_video_publish_jobs SET state='canceled', updated_at=?1 WHERE id=?2",
+                params![now.to_rfc3339(), job_id],
+            )
+            .unwrap();
+        }
+        let err = transport(
+            State(app.clone()),
+            host_headers(),
+            Json(json!({"action":"probe","id":job_id,"lease":"lease-test"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let progress_err = transport(
+            State(app.clone()),
+            host_headers(),
+            Json(json!({"action":"progress","id":job_id,"lease":"lease-test","step":"uploading","message":"late progress"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(progress_err.0, StatusCode::CONFLICT);
+        let finish_err = transport(
+            State(app.clone()),
+            host_headers(),
+            Json(json!({"action":"finish","id":job_id,"lease":"lease-test","state":"failed","error":"late failure"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(finish_err.0, StatusCode::CONFLICT);
+        {
+            let c = crate::connection(&app.db).unwrap();
+            let state: String = c
+                .query_row("SELECT state FROM daily_video_publish_jobs WHERE id=?1", [job_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "canceled");
+        }
+
+        let mut enable = serde_json::Map::new();
+        enable.insert("enabled".into(), json!(true));
+        let Json(first) = crate::workbench_host::set_browser_watchdog(
+            State(app.clone()),
+            host_headers(),
+            Json(enable),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["settings"]["activation"], 1);
+        let mut restart = serde_json::Map::new();
+        restart.insert("enabled".into(), json!(true));
+        restart.insert("restart".into(), json!(true));
+        let Json(second) = crate::workbench_host::set_browser_watchdog(
+            State(app),
+            host_headers(),
+            Json(restart),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["settings"]["activation"], 2);
+        assert!(second["settings"].get("restart").is_none());
+    }
 
     #[test]
     fn config_roundtrip_and_defaults() {
