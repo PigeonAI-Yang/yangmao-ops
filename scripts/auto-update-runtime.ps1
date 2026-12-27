@@ -332,6 +332,12 @@ function Invoke-AutoUpdate {
   $targetSha = ((Invoke-Git -GitArgs @('rev-parse', 'origin/main')).Output | Select-Object -First 1).Trim()
   if ($targetSha -notmatch '^[0-9a-f]{40}$') { throw "invalid origin/main SHA: $targetSha" }
 
+  $currentBranch = ((Invoke-Git -GitArgs @('branch', '--show-current')).Output | Select-Object -First 1).Trim()
+  if ($currentBranch -ne 'main') {
+    Write-AutoLog 'ABORT' "branch-not-main branch=$currentBranch"
+    return 2
+  }
+
   $dirty = @(Get-DirtyEntries)
   if ($dirty.Count -gt 0) {
     Write-AutoLog 'ABORT' "dirty-tree entries=$($dirty.Count) first=$(($dirty | Select-Object -First 1))"
@@ -362,6 +368,17 @@ function Invoke-AutoUpdate {
   if ($merge.ExitCode -ne 0) {
     Write-AutoLog 'ABORT' "merge-failed sha=$($targetSha.Substring(0, 12)) detail=$(($merge.Output | Select-Object -First 2) -join ' | ')"
     return 1
+  }
+
+  $headSha = ((Invoke-Git -GitArgs @('rev-parse', 'HEAD')).Output | Select-Object -First 1).Trim()
+  if ($headSha -ine $targetSha) {
+    Write-AutoLog 'ABORT' "head-mismatch expected=$($targetSha.Substring(0, 12)) actual=$($headSha.Substring(0, 12))"
+    return 2
+  }
+  $postMergeDirty = @(Get-DirtyEntries)
+  if ($postMergeDirty.Count -gt 0) {
+    Write-AutoLog 'ABORT' "post-merge-dirty-tree entries=$($postMergeDirty.Count) first=$(($postMergeDirty | Select-Object -First 1))"
+    return 2
   }
 
   $snapshot = $null
