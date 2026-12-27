@@ -149,6 +149,7 @@ jobs:
           node checks/x-lists-stoplogic-check.cjs
           node checks/x-post-metrics-navigation.cjs
           node checks/article-shell.test.cjs
+          node checks/file-delivery-convert-check.cjs
           node checks/night-dispatch-check.cjs
       - name: Upload isolated report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

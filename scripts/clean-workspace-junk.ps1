@@ -38,7 +38,7 @@ function Remove-SafePath([string]$p) {
 $count = 0
 $stateDir = Join-Path $MainRepo 'state'
 if (Test-Path -LiteralPath $stateDir) {
-  $stateAllow = @('ops.sqlite3','ops.sqlite3-wal','ops.sqlite3-shm','ops.task-clock.lock','ops.workbench-serving.lock','runtime','verification')
+  $stateAllow = @('ops.sqlite3','ops.sqlite3-wal','ops.sqlite3-shm','ops.task-clock.lock','ops.workbench-serving.lock','article-shell','runtime','verification')
   Get-ChildItem -LiteralPath $stateDir -Force | Where-Object { $stateAllow -notcontains $_.Name } | ForEach-Object {
     Remove-SafePath $_.FullName; $count++
   }

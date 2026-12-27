@@ -5,6 +5,6 @@
   "type": "module",
   "description": "X 长文薄壳发布链：yangmaofabu 旧引擎移植（engine.js/md.js 逐行照抄+两处授权修补）",
   "scripts": {
-    "selfcheck": "python materialize-from-db.py --help >nul 2>&1 & node --check publish-article.mjs && node --check harness10.mjs"
+    "selfcheck": "python materialize-from-db.py --help >nul 2>&1 & node --check publish-article.mjs && node --check final-text-to-note.mjs && node --check quote-copy-path.mjs && node --check harness10.mjs"
   }
 }
