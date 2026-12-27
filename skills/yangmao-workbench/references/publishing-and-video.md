@@ -1,0 +1,161 @@
+# 发布与视频现行链路
+
+本文覆盖三条不同链路，不要混用：X 长文薄壳发布、多平台视频/图文发布中心、日报视频制作。共同原则是先读签发/授权证据，再走正式 CLI 或 API，最后回读回执；任何一步结果未知都只核原回执，不二次提交。
+
+## X 长文发布链
+
+代码与权威操作说明在 `tools/x-article-publish/README.md`。AI 只需要记住 canonical 形状和硬闸，不从旧需求文档猜行为。
+
+### 1. 文件交付包转 canonical 发布包
+
+交付目录输入：
+
+```text
+FINAL-TEXT.md
+cover/cover-21x9.png  （也接受同规格 jpg/webp/gif）
+images/
+hook-x.txt
+```
+
+转换：
+
+```powershell
+node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录]
+```
+
+产物固定为 `note.md`、`images/`、`quote-copy.txt`、`file-delivery-report.json`。转换器会做发布前 round-trip；缺标题、缺封面、缺钩帖、远程图片、交付目录外图片或文件缺失都会非零拒绝。不要手工拼 `note.md` 绕开校验。
+
+### 2. 签发指纹准备与发布正文
+
+发布前先在工作台完成签发证据链：
+
+1. writing-handoff `sign_off`（或已核实的 approve 自动桥接）使终版成为当前 approved 最新版。
+2. 本地装版视觉复核后调用 `POST /api/days/:date/drafts/:fact/x_article/workflow`：`{"action":"approve_layout","revision":<rev>}`。X 长文没有这一步时无法得到可交接指纹。
+3. `POST /api/days/:date/drafts/:fact/x_article/x-handoff/:rev` `{"action":"prepare"}`，随后 GET 同路径，从 `receipt.approved_fingerprint` 抄取完整 64 位 SHA-256 作为 `--digest`。`prepare` 本身也要求每日清单绑定。
+4. `--task` 从 writing-handoff 链/role-work 原单中取真实 publish 单 id，不凭标题猜。
+
+发布命令：
+
+```powershell
+node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode production `
+  --fact <fact> --day <YYYY-MM-DD> --rev <rev> `
+  --digest <receipt.approved_fingerprint> --task <publish单task>
+```
+
+关键约束：
+
+- 使用工作台已绑定、已配对的受管 Chrome/扩展。CLI 只向 `/api/article-shell` 提交 Markdown 和媒体；禁止调试端口、临时浏览器、GUI 点击或 DevTools 旁路。
+- `/api/article-shell` 当前硬校验 `day/fact/task/digest` 的形状、长文/钩帖幂等 intent 与同 fact/task 既有 dispatch 冲突；它**不会**替操作者重算签发指纹、证明 `--task` 就是正确 publish 单或复核访问停点。digest/task 传错不会被该端点兜底，调用前必须按上一步原单核对。
+- `--verify-only` 只创建并核验新草稿，不发布、不钩帖、不落发布台账；这是线上草稿动作，不是离线测试。
+- 发布后自动按 `quote-copy.txt` 发 X quote 引流钩帖；`--quote-copy` 可改来源，`--no-quote` 只在明确授权时整段关闭。
+
+### 3. 核验、台账与不确定结果
+
+正文核验以编辑器服务端持久化证据和发布后 oEmbed/在网首图证据为准：
+
+- 装稿核验必须在整页 reload 后仍读到服务端封面；否则整篇放弃，不带病发布。
+- 发布后必须实读在网文章首图。读不到封面或页面无法核验时，台账仍用于幂等闸，钩帖停发，退出码交人工补封面；不要立刻重发。
+- confirm 的 intent 文件是永久幂等闸。结果 unknown、提交超时、传输中断或 receipt 未决时，只能检查原帖、History、服务端 intent/audit 与正式 dispatch；不能换文件、换草稿或重跑。
+- `cleanup-intent.mjs` 只是维护闸门。先 `--dry-run` 诊断；真实释放必须提供 `--attest`，历史“点击结果未知”还须 `--allow-uncertain`。它不是跳过幂等闸的发布工具。
+
+## 多平台发布中心
+
+发布中心把已经产出的媒体包派发给受管扩展，平台枚举固定为 `bilibili`、`channels`、`youtube`、`x`。日报快捷入口的媒体根是 `G:/Yangmao-Media/video`；任意目录扫描/派发 API 本身只验证目录和文件真实存在，不把该根目录当代码级安全边界。操作时仍只使用业务认可素材目录内的真实文件路径。
+
+### 1. 只读/配置端点
+
+| 目的 | 调用 |
+| --- | --- |
+| 发布总览 | `GET /api/publisher/overview`（无 date 参数；响应含 platforms/config/recent_dirs/jobs/browser/queue） |
+| 扫素材目录 | `POST /api/publisher/scan`，body `{ "dir": "<绝对素材目录>" }` |
+| 读取封面预览 | `GET /api/publisher/asset?path=<png/jpg/webp 绝对路径>` |
+| 平台文案/自动提交配置 | `GET /api/daily-video-publish/config`；保存用同路径 `POST` |
+| 打开本机目录选择器 | `POST /api/publisher/pick-dir`（无 body；Windows 返回 `{dir,canceled}`） |
+
+`scan` 响应含 `mode`、`videos/images/subtitles/texts`、`shared` 和每平台 `drafts`。优先把 `drafts` 当作派发 payload 起点并修正缺项；不要自己发明 payload。
+
+### 2. 派发端点
+
+按业务日派发：
+
+```text
+POST /api/days/:date/daily-video-publish/dispatch
+```
+
+发布中心按素材目录派发（业务日从目录名推断，缺省用北京时间当天）：
+
+```text
+POST /api/publisher/dispatch
+```
+
+两者 body 都是多平台形状；`/api/publisher/dispatch` 也可用 `dir` 代替 `delivery_dir`：
+
+```json
+{
+  "delivery_dir": "G:/Yangmao-Media/video/<素材目录>",
+  "platforms": ["bilibili", "channels"],
+  "schedule": null,
+  "payloads": {
+    "bilibili": {
+      "video": "G:/Yangmao-Media/video/<素材目录>/master.mp4",
+      "covers": {"4x3": "G:/Yangmao-Media/video/<素材目录>/cover-4x3.png"},
+      "title": "B站标题",
+      "desc": "B站简介",
+      "auto_submit": false
+    },
+    "channels": {
+      "video": "G:/Yangmao-Media/video/<素材目录>/master.mp4",
+      "covers": {"3x4": "G:/Yangmao-Media/video/<素材目录>/cover-3x4.png"},
+      "shortTitle": "短标题",
+      "body": "正文描述",
+      "auto_submit": false
+    }
+  }
+}
+```
+
+- 每个平台的 `payloads.<platform>.video` 必填；可以写绝对路径或相对 `delivery_dir` 的路径，服务端必须解析到真实文件。`covers` 和 YouTube `subtitle` 中引用的文件同理。
+- `schedule` 省略、缺省或空字符串表示立即；填写时使用本地 wall-clock 字符串 `YYYY-MM-DD HH:mm`（扩展按平台控件本机时间排期）。该字符串不带时区，不要填 RFC3339。
+- `auto_submit:false` 表示填表后停在待人工确认/复核阶段；`true` 是由服务端记录并交给受管扩展提交的正式授权，不是 AI 自行点按钮。
+- 服务端在同一事务内把选中平台逐条写入 `daily_video_publish_jobs`，初始状态 `queued`。冲突规则不同：业务日端点只在同一 `day+platform` 已有 `queued/claimed/running` 时 409；发布中心端点按平台全局检查，同一 platform 任意业务日有在途单即 409。先读 `jobs` 原行，不重复派发。
+- 取消/重试走与入口匹配的路径：业务日入口 `POST /api/days/:date/daily-video-publish/jobs/:id/cancel`；发布中心 `POST /api/publisher/jobs/:id/cancel` 与 `POST /api/publisher/jobs/:id/retry`。两个取消端点都可取消 `queued/claimed/running/awaiting_manual`，已终结任务 409。发布中心 retry 只接受 `failed/canceled/awaiting_manual` 原单，并复制其原 payload、schedule 与 auto_submit 新建一条 queued job；它不是改状态复活原行，也不替代发布结果核验。
+
+### 3. 服务端硬验证字段
+
+`dispatch` 的最小服务端验证如下；缺视频/文件不存在/平台未知会 400，平台冲突会 409。
+
+| platform | 服务端硬要求 |
+| --- | --- |
+| `bilibili` | `video` 文件存在；`title` 非空 |
+| `channels` | `video` 文件存在；`shortTitle`、`body` 非空 |
+| `youtube` | `video` 文件存在；`title` 非空；`upload_subtitle:true` 且给了 `subtitle` 时字幕文件必须存在 |
+| `x` | `video` 文件存在；`text` 非空 |
+
+`desc/tags/topics/playlist/visibility/made_for_kids/covers/subtitle` 等按 scan/config/publish-copy 提供，服务端原样保留并只验证被引用文件存在。平台适配器还可能有更具体的表单停点；那是执行回执事实，不是绕过验证的理由。一个平台成功不代表其他平台成功。
+
+## 日报视频制作
+
+日报视频制作的唯一入口是仓库根目录运行：
+
+```powershell
+python -X utf8 tools/daily-video/daily_run.py <stage> --date YYYY-MM-DD --revision daily-vN
+```
+
+常用选项：`--approved <签名稿 SHA 前缀>`、`--cut cutNN`、`--editions ...`、`--covers-dir ...`、`--review "真实复核证据"`。阶段顺序：
+
+1. `preflight`：检查签发稿、目录、工具、字体/媒体/运行环境。
+2. `prepare-episode`：准备当日节目数据。
+3. `plan`：创建 `fixed/cutNN/daily-vN/`。读取 `guide.json` 的真实口播行、签名文本、允许素材与媒体元数据；只编辑 `pictures.json`。
+4. `build`：按帧钟组装项目。排错只修输入，不降级校验、不改包装、不补丁生成物；失败后换新 cut。
+5. `preview --review "实际故事板复核证据"`：GPU 渲染预览，检查两条手机预览和 review sheet。导出前把核验过的 1920×1080 封面放到 cut 内 `delivery/cover-16x9.png`。
+6. `export --review "实际手机复核证据"`：检查预览后渲染两条 master 和 X 版本。继续分发验证和自归档；只通知 CEO，Owner 手动发布。
+
+运行纪律：时间轴按 `editorial_spans`/`caption_frames` 的帧边界，不用原始口播秒数或昨日偏移；闭幕 tools/community 段使用各自精确 `closing_sentence` 和编号截图；收条绝不手改，不完整渲染用新 cut。详细视觉 shot 类型和验收以 `tools/daily-video/README.md` 为权威。
+
+## 发布链常见反模式
+
+- 把“已填表”当“已发布”；发布事实只认服务端/平台回执与公开核验证据。
+- 用人工浏览器续办半失败任务，造成未落账孤儿帖。
+- 平台停点、会话失效或表单缺字段时改 DOM/点屏幕。
+- 一个平台失败后复制同一 job 改平台重投；必须回原 job 或按 scan/payload 新建合规派发。
+- 在 Issue、日志、聊天中贴 Cookie、Token、webhook URL、账号密钥或私密草稿全文。
