@@ -297,9 +297,11 @@ console.log('article-shell.js page()');
     const {w}=boot(`<div role="dialog"><button>发布</button></div>`,postUrl,{offsetParent:true});
     assert.equal(call(w,SRC.shell,'confirm',postUrl,IDENTITY),true);
   });
-  t('shell/confirm/two 发布 buttons → throw（不盲点）',()=>{
+  t('shell/confirm/two 发布 buttons → explicit error（不盲点）',()=>{
     const {w}=boot(`<div role="dialog"><button>发布</button><button>发布</button></div>`,postUrl,{offsetParent:true});
-    assert.throws(()=>call(w,SRC.shell,'confirm',postUrl,IDENTITY));
+    const denied=call(w,SRC.shell,'confirm',postUrl,IDENTITY);
+    assert.equal(denied.ok,false);
+    assert.equal(denied.error,'publish_control_not_unique');
   });
 }
 

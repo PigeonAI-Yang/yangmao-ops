@@ -19,6 +19,7 @@
   // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
   // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
   function page(action,url,identitySrc,identityProof){
+    try{
     if(location.href!==url&&!location.href.startsWith(url+"?")&&!location.href.startsWith(url+"#"))throw Error("page_changed");
     const buttons=root=>[...root.querySelectorAll("button,[role=button]")];
     const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
@@ -31,11 +32,11 @@
         proof=fn("@ymtuanlive",location.href)||{verdict:"unconfirmed"};}
       }catch(e){proof={verdict:"unconfirmed",error:String(e&&e.message||e).slice(0,80)};}
       if(proof.verdict==="wrong")throw Error("wrong_account");
-      // The shared reader marks any modal unconfirmed. At this step exactly
-      // one dialog is expected; still require both live account signals.
+      // The shared reader marks any modal unconfirmed. Modal layout can hide
+      // every positive account anchor; exact URL plus no contradiction is fixed evidence.
       const expectedConfirm=action==="confirm"&&dialogs.length===1&&proof.dialogs===1&&
         proof.verdict==="unconfirmed"&&proof.account==="@ymtuanlive"&&proof.exact_url===true&&
-        proof.url===location.href&&proof.hits>=2&&proof.contradictions===0;
+        proof.url===location.href&&proof.contradictions===0;
       if(proof.verdict!=="confirmed"&&!expectedConfirm){
         if(action==="create")return false;
         throw Error(proof.verdict==="uncertain"?"account_uncertain":"account_unconfirmed");
@@ -91,6 +92,10 @@
       return true;
     }
     throw Error("invalid_page_action");
+    }catch(error){
+      if(action==="confirm")return {ok:false,error:String(error&&error.message||error).slice(0,120)};
+      throw error;
+    }
   }
 
   async function execute(packet,check,stops){
@@ -173,6 +178,15 @@
         if(args[0]!=="confirm"||!/frame.*removed|context.*destroyed|document.*unloaded/i.test(error.message))throw error;
       }
       if(res?.result===null&&quote)return null;
+      if(args[0]==="confirm"){
+        let detail=null;
+        if(res?.result?.ok===false&&typeof res.result.error==="string")detail=res.result.error.slice(0,120);
+        else if(res?.error)detail=String(res.error.description||res.error.message||res.error||"injection_error").slice(0,120);
+        if(detail){
+          outcome.confirmPageError=detail;
+          throw Error("confirm_page_error:"+detail);
+        }
+      }
       if(res?.result==null&&args[0]==="confirm"){
         // Navigation can discard the result of a click. Resolve it by URL, never a second click.
         outcome.confirmResultLost=true;
