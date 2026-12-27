@@ -8,6 +8,7 @@
   const STORE_KEY = "ym_tab_ledger";
   const CLOSED_KEY = "ym_tab_cleanup_receipts";
   const closing = new Set();
+  const exclusiveRebinds = new Set();
   let cleanupBusy = false, recovering = false, recoverCursor=0, receiptWrite = Promise.resolve();
   const GROWTH_LANE = "x-growth-read";
   const MANAGED_VERSION = "tabfix-r49";
@@ -189,9 +190,14 @@
         expectedKey != null && entry.key !== String(expectedKey) ||
         entry.browser_run !== await browserRunId()) return false;
     if (entry.phase === "navigating" && normalizePageUrl(entry.pending_url,entry) !== normalizePageUrl(url,entry)) return false;
-    if (entry.phase === "ready" && entry.document_id !== documentId) return false;
+    const exclusiveRebind=exclusiveRebinds.delete(tabId);
+    if (entry.phase === "ready" && entry.document_id !== documentId && !(exclusiveRebind&&!entry.document_id)) return false;
     const live = await chrome.tabs.get(tabId).catch(() => null);
     if (!live || live.incognito || live.windowId !== entry.window_id || live.pendingUrl || live.url !== url) return false;
+    if(exclusiveRebind){
+      const siblings=await chrome.tabs.query({windowId:entry.window_id}).catch(()=>[]);
+      if(siblings.length!==1||siblings[0]?.id!==tabId)return false;
+    }
     entry.url = url;
     entry.document_id = documentId;
     entry.phase = "ready";
@@ -218,10 +224,11 @@
     const tabs = await chrome.tabs.query({windowId: entry.window_id}).catch(() => []);
     const tab = tabs.length === 1 ? tabs[0] : null;
     if (!win || win.focused || win.incognito || !tab || tab.id !== tabId || tab.windowId !== entry.window_id ||
-        !tab.active || tab.pinned || tab.incognito) return false;
+        !tab.active || tab.pinned || tab.incognito || tab.pendingUrl || tab.url !== url) return false;
     entry.url = url;
     entry.phase = "ready";
     entry.document_id = null;
+    exclusiveRebinds.add(tabId);
     delete entry.pending_url;
     delete entry.previous_url;
     entry.last_seen_at = new Date().toISOString();

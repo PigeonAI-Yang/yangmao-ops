@@ -16,6 +16,19 @@ async function check(mode){
     },
   });
   let clicks=0;
+  if(mode==="replace"){
+    const originalExecute=world.chrome.scripting.executeScript;
+    let replaced=false;
+    world.chrome.scripting.executeScript=async req=>{
+      const out=await originalExecute(req);
+      const targetTab=world.tabs.get(req.target.tabId);
+      if(!replaced&&req.files?.includes("x-post-metrics-reader.js")&&targetTab?.url===job.packet.permalink+"/analytics"){
+        replaced=true;
+        world.completeTab(targetTab,job.packet.permalink+"/analytics");
+      }
+      return out;
+    };
+  }
   world.metricsRead=(tab,method,packet,exact)=>{
     const href=packet.permalink+"/analytics";
     if(method==="readPermalink")return {
@@ -48,7 +61,7 @@ async function check(mode){
   assert.equal(clicks,1);
   assert.equal(world.userClosed.length,0);
   const metrics=result.capture.metrics;
-  if(["spa","new","detached"].includes(mode)){
+  if(["spa","new","detached","replace"].includes(mode)){
     assert.equal(metrics.impressions,79,mode+": "+metrics.impressions_unavailable);
     assert.equal(reads.length,1);
     assert.equal(metrics.impressions_source,"analytics_detail_page");
@@ -64,5 +77,5 @@ async function check(mode){
   console.log("PASS",mode,metrics.impressions??metrics.impressions_unavailable);
 }
 (async()=>{
-  for(const mode of ["new","spa","detached","wrong","login","rate","taken","absent"])await check(mode);
+  for(const mode of ["new","spa","detached","replace","wrong","login","rate","taken","absent"])await check(mode);
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -94,6 +94,8 @@ function makeJob(opts) {
     package: pkg,
   };
   if (opts.permalink) job.permalink = opts.permalink;
+  if (opts.intentAt) job.intent_at = opts.intentAt;
+  if (opts.latestPublicationAt) job.latest_publication_at = opts.latestPublicationAt;
   if (opts.reuse_tab) job.reuse_tab = opts.reuse_tab;
   return job;
 }
@@ -297,7 +299,10 @@ async function fakeExecuteScript(state, opts, req) {
       case "public":
         return entry(publicResult(state, opts, tabId, args[1]));
       case "published_profile":
-        return entry({candidate_url: opts.profileCandidate || null, scan: [], articles_seen: 0, reason: "profile_post_not_verified", oldest: null});
+        return entry({candidate_url: opts.profileCandidate || null,
+          scan: opts.profileCandidate ? [{via: "body"}] : [],
+          articles_seen: opts.profileCandidate ? 1 : 0,
+          reason: "profile_post_not_verified", oldest: null});
       case "published_profile_scroll":
         return entry({moved: false});
       case "delete_open":
@@ -384,6 +389,7 @@ function makeChrome(state, opts) {
       create: async o => {
         const id = ++state.nextTabId;
         const t = {id, windowId: o?.windowId ?? 1, url: o?.url || "about:blank", pendingUrl: null, active: o?.active !== false, status: "complete", incognito: false, pinned: false, groupId: -1};
+        state.tabCreates.push({...o, id});
         state.tabs.set(id, t);
         return {...t};
       },
@@ -391,9 +397,11 @@ function makeChrome(state, opts) {
         const t = state.tabs.get(id);
         if (!t) throw Error(`No tab with id: ${id}`);
         if (typeof u?.url === "string") {
-          t.url = u.url;
-          t.pendingUrl = null;
-          state.navigations.push({tabId: id, url: u.url});
+          if (!(opts.stallProfileNavigation && u.url === "https://x.com/ymtuanlive")) {
+            t.url = u.url;
+            t.pendingUrl = null;
+            state.navigations.push({tabId: id, url: u.url});
+          }
         }
         if (typeof u?.active === "boolean") t.active = u.active;
         return {...t};
@@ -415,10 +423,24 @@ function makeChrome(state, opts) {
     },
     windows: {
       getLastFocused: async () => ({...state.window1}),
-      getAll: async () => [{...state.window1}],
+      getAll: async () => [{...state.window1}, ...[...state.extraWindows.values()].map(w => ({...w}))],
       get: async id => {
         if (id === state.window1.id) return {...state.window1};
+        const win = state.extraWindows.get(id);
+        if (win) return {...win};
         throw Error(`No window with id: ${id}`);
+      },
+      create: async o => {
+        const windowId = ++state.nextWindowId;
+        const tabId = ++state.nextTabId;
+        const tab = {id: tabId, windowId, url: o?.url || "about:blank", pendingUrl: null,
+          active: true, status: "complete", incognito: false, pinned: false, groupId: -1};
+        const win = {id: windowId, focused: o?.focused !== false, incognito: false,
+          type: o?.type || "normal", state: o?.state || "normal"};
+        state.windowCreates.push({...o, id: windowId, tabId, tabActive: tab.active});
+        state.extraWindows.set(windowId, win);
+        state.tabs.set(tabId, tab);
+        return {...win, tabs: [{...tab}]};
       },
       ...windowsEvents,
     },
@@ -494,6 +516,10 @@ function harness(opts = {}) {
     sessionStore: {},
     alarms: [],
     nextTabId: 54,
+    nextWindowId: 100,
+    tabCreates: [],
+    windowCreates: [],
+    extraWindows: new Map(),
     window1: {id: 1, focused: true, incognito: false, type: "normal"},
     captureTabId: null,
     timeoutAdvanced: false,
@@ -662,6 +688,29 @@ async function run() {
       h.state.finishCalls[0].receipt?.reason === "execution_window_elapsed" &&
       h.state.closes.length === 1 && (!result || result.state === "unknown"),
       JSON.stringify({result, finish: finishSummary(h.state), closes: h.state.closes}));
+  }
+  {
+    const h = harness({purpose: "reconcile", profileCandidate: STATUS,
+      intentAt: "2026-12-16T08:01:00Z", latestPublicationAt: "2026-12-16T08:03:00Z"});
+    const result = await h.execute({id: h.job.id}, null, false,
+      {id: 913, lease: h.job.lease, claimed_at: "2026-12-16T08:04:00Z"});
+    check("daily reconcile uses dedicated unfocused window", result && result.state === "confirmed" &&
+      h.state.windowCreates.length === 1 && h.state.windowCreates[0].focused === false &&
+      h.state.windowCreates[0].type === "normal" && h.state.tabCreates.length === 0 &&
+      h.state.windowCreates[0].tabActive === true,
+      JSON.stringify({result, windows: h.state.windowCreates, tabs: h.state.tabCreates,
+        finish: finishSummary(h.state), closes: h.state.closes}));
+  }
+  {
+    const h = harness({purpose: "reconcile", profileCandidate: STATUS, stallProfileNavigation: true,
+      intentAt: "2026-12-16T08:01:00Z", latestPublicationAt: "2026-12-16T08:03:00Z"});
+    const result = await h.execute({id: h.job.id}, null, false,
+      {id: 914, lease: h.job.lease, claimed_at: "2026-12-16T08:04:00Z"});
+    check("daily reconcile reports navigation not started", result && result.state === "unknown" &&
+      h.state.finishCalls.length === 1 &&
+      h.state.finishCalls[0].receipt?.reason === "tab_navigation_not_started" &&
+      h.state.finishCalls[0].receipt?.stage === "published_profile",
+      JSON.stringify({result, finish: finishSummary(h.state), windows: h.state.windowCreates}));
   }
   for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"} ${r.name}${r.ok ? "" : " — " + JSON.stringify(r.detail)}`);
   console.log("execute closeout assertions: " + results.filter(r => r.ok).length + "/" + results.length);

@@ -118,7 +118,9 @@
       return true;
     });
     const pool = (leaf.length ? leaf : raw).slice().sort((a, b) => b.text.length - a.text.length);
-    const langPick = pool.find(c => c.el.tagName === "DIV" && c.el.hasAttribute("lang"));
+    const langPick = raw.filter(c => c.el.tagName === "DIV" && c.el.hasAttribute("lang"))
+      .sort((a, b) => b.text.length - a.text.length)[0] ||
+      pool.find(c => c.el.tagName === "DIV" && c.el.hasAttribute("lang"));
     const topLen = pool.length ? pool[0].text.length : 0;
     const picked = (langPick && langPick.text.length >= topLen * 0.5) ? langPick : (pool[0] || null);
     if (picked) return picked.text;

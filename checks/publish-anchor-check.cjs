@@ -134,6 +134,13 @@ const tlRow=(permalink,body,handle='@ymtuanlive',profile=PROFILE)=>`
  <div><a href="${profile}"><div>羊毛团</div></a><div>${handle}</div><div>3小时</div></div>
  <div><div>${body.replace(/\n/g,'<br>')}</div></div>
  <a href="${permalink}"><div>3小时</div></a>`;
+const tlSplitRow=(permalink,body,handle='@ymtuanlive',profile=PROFILE)=>{
+  const parts=body.split('\n\n');
+  return `
+ <div><a href="${profile}"><div>羊毛团</div></a><div>${handle}</div><div>3小时</div></div>
+ <div lang="zh">${parts.map((part,i)=>`${i?'<br><br>':''}<span>${part}</span>`).join('')}</div>
+ <a href="${permalink}"><div>3小时</div></a>`;
+};
 const TL_NEW=`<main><article>${tlRow(PERMALINK,BODY)}</article></main>`;
 const TL_NEW_TWO=`<main><article>${tlRow(PERMALINK,BODY)}</article><article>${tlRow(PERMALINK,BODY)}</article></main>`;
 // legacy 并联：testid 组全套 + time[datetime] 在 status 锚内
@@ -485,6 +492,13 @@ console.log('background-sw-r78.js inspect()');
     assert.equal(r.media_verified,true);
     assert.equal(r.body_readback,'rendered_exact');
   });
+  await ta('sw/public/新DOM lang 容器分段正文 → 帖回执',async()=>{
+    const {w}=boot(`<main><article>${tlSplitRow(PERMALINK,BODY)}</article></main>`,PERMALINK);
+    const r=await call(w,SRC.inspect,'public',pubExp({}));
+    assert.equal(r.permalink,PERMALINK);
+    assert.equal(r.body,BODY);
+    assert.equal(r.media_verified,true);
+  });
   await ta('sw/public/legacy testid+time → 帖回执（并联兼容）',async()=>{
     const {w}=boot(TL_LEGACY,PERMALINK);
     const r=await call(w,SRC.inspect,'public',pubExp({}));
@@ -514,6 +528,22 @@ console.log('background-sw-r78.js inspect()');
     const other=`<article><div><a href="https://x.com/other">别人</a><span>@other</span></div><div><div>别人的帖</div></div><a href="https://x.com/other/status/${SID2}">t</a></article>`;
     const {w}=boot(`<main>${`<article>${tlRow(PERMALINK,BODY)}</article>`}${other}</main>`,PROFILE);
     const r=await call(w,SRC.inspect,'published_profile',profExp({}));
+    assert.equal(r.candidate_url,PERMALINK);
+  });
+  await ta('sw/published_profile/主页 lang 容器分段正文 → candidate_url',async()=>{
+    const {w}=boot(`<main><article>${tlSplitRow(PERMALINK,BODY)}</article></main>`,PROFILE);
+    const r=await call(w,SRC.inspect,'published_profile',profExp({}));
+    assert.equal(r.candidate_url,PERMALINK);
+  });
+  await ta('sw/published_profile/截断前缀+显示更多 → candidate_url',async()=>{
+    const longBody='第一段用于回读核验的长正文内容，需要超过时间线截断阈值。第二段继续补足长度，直到完整正文结尾，并带公布后补充说明。';
+    const prefix=longBody.slice(0,54);
+    const row=`
+      <div><a href="${PROFILE}"><div>羊毛团</div></a><div>@ymtuanlive</div><div>3小时</div></div>
+      <div lang="zh"><span>${prefix.slice(0,27)}</span><span>${prefix.slice(27)}</span><a href="${PERMALINK}"><span>显示更多</span></a></div>
+      <a href="${PERMALINK}"><div>3小时</div></a>`;
+    const {w}=boot(`<main><article>${row}</article></main>`,PROFILE);
+    const r=await call(w,SRC.inspect,'published_profile',profExp({body:longBody}));
     assert.equal(r.candidate_url,PERMALINK);
   });
   await ta('sw/published_profile/无匹配 → profile_post_not_verified',async()=>{

@@ -28,6 +28,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 | 写稿保存 | `PUT /api/days/:date/drafts/:fact/:channel`，渠道 `web`、`x`、`x_article`、`x_thread`；带 `expected_revision` 与清单绑定 | [api-contracts.md](references/api-contracts.md#清单铸槽与存稿) |
 | 写作交接 | 写手 `submit_for_review` → 校对一步 `record_proof` → 哈基米一步 `sign_off`；签发/approve 双入口会自动补齐登记、正式交付和发布单领取 | [api-contracts.md](references/api-contracts.md#写作交接审稿与签发) |
 | X 短帖排期 | 签发链完成后，CEO 在 x-handoff `prepare` → `authorize_schedule`；`authorize_schedule` 原子写入 `browser_extension_jobs` | [api-contracts.md](references/api-contracts.md#x-短帖排期放行) |
+| X 已发帖指标回采 | 自动 `x_post_metrics` 车道；排查读 `GET /api/days/:date/x-post-metrics`，人工补排用 `POST /api/x-post-metrics` `scan/grant`；只读回读使用受管扩展专用不聚焦窗口 | [api-contracts.md](references/api-contracts.md#x-已发帖指标回采) |
 | 写作交接唤醒 | `GET/PUT /api/writing-handoff/notification-config`；Orca 每岗位一个 recipient 过滤 webhook，固定 Home Chat 串行，不新开会话风暴 | [onboarding-and-webhooks.md](references/onboarding-and-webhooks.md#写作交接-webhook-唤醒) |
 | X 长文发布 | canonical 是签发后的 `x_article` 原发布单 `/browser` article_workbench 排期；到点由工作台业务时钟自动材料化并跑薄壳链，文章+quote 钩帖都确认才结 `published`。`final-text-to-note.mjs` 只是兼容输入适配器，不是第二发布引擎 | [publishing-and-video.md](references/publishing-and-video.md#x-长文发布链) |
 | 多平台发布中心 | `/api/publisher/*`；扫描素材目录、按平台 payload 派发，发布队列落 `daily_video_publish_jobs` | [publishing-and-video.md](references/publishing-and-video.md#多平台发布中心) |
