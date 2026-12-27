@@ -76,9 +76,9 @@ export function beijingMinute(value?: string | null): string {
   if (!value) return "—";
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) return value;
-  return new Date(ms).toLocaleString("zh-CN", {
+  return `${new Date(ms).toLocaleString("zh-CN", {
     timeZone:"Asia/Shanghai",hour12:false,month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",
-  });
+  })} 北京`;
 }
 
 export function countText(lane: Pick<OverviewLane,"items"|"bodies"|"kind">): string {
