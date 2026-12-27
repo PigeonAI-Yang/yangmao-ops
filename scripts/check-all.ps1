@@ -62,7 +62,7 @@ try {
     node checks/morning-overview-check.cjs
   }
 
-  Invoke-Step '5. Browser extension behavior tests (15 suites)' {
+  Invoke-Step '5. Browser extension behavior tests (16 suites)' {
     $suites = @(
       @('checks/tab-pileup-recovery-20261215.cjs'),
       @('checks/verify-closeout-paths.cjs', 'browser-extension/background.js'),
@@ -78,7 +78,8 @@ try {
       @('checks/x-post-metrics-navigation.cjs'),
       @('checks/article-shell.test.cjs'),
       @('checks/file-delivery-convert-check.cjs'),
-      @('checks/night-dispatch-check.cjs')
+      @('checks/night-dispatch-check.cjs'),
+      @('checks/verify-inflight-recovery.cjs', 'browser-extension/background.js')
     )
     if (Test-Path 'checks/harness-env/node_modules/jsdom') {
       $suites += ,@('checks/publish-anchor-check.cjs')
@@ -94,6 +95,10 @@ try {
       }
       Write-Host "PASS: $($s[0])"
     }
+  }
+
+  Invoke-Step '5b. Runtime auto-update and deploy pruning tests' {
+    pwsh -NoProfile -NonInteractive -File checks/auto-update-runtime-check.ps1
   }
 
   if (-not $SkipRust) {

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.2] - 2026-12-27
+
+### 修复
+
+- Issue #207 / PR #210：扩展 service worker 因换装或浏览器重启中断时，in-flight 发布标记改存 `chrome.storage.local` 并在业务副作用前落盘；重启重放先按 `not_submitted_after_preparing_stall` 快速结算无提交意图的 `preparing` 单，已产生提交意图时回退 `unknown/execute_interrupted` 对账链，避免任务死等 1 小时服务端期限。
+- 浏览器扩展版本同步升至 0.3.255；本次服务端代码无行为变更，换装重点是扩展中断恢复链。
+
+### 验证
+
+- `pwsh -File scripts/check-all.ps1` 全门禁通过：扩展 16/16 行为套件（含新增 `verify-inflight-recovery` 14 格）、ESLint/语法、前端 typecheck+build、Rust clippy、Rust 373 测试。
+- GitHub Actions PR #210 六项检查全绿后合并。
+
 ## [Unreleased] Issue #194 — X 长文文件交付规范转换（未发布）
 
 ### 新功能
