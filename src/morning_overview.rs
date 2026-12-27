@@ -191,7 +191,6 @@ fn x_lanes(app: &App, day: &str) -> Result<Vec<Value>> {
                 .or_else(|| rows.iter().rev().find(|original| original["file"].as_str().is_some()))
         }) {
             lane.insert("receipt".into(), original["receipt"].clone());
-            lane.insert("detail".into(), json!(original["file"].as_str().unwrap_or("名单原件")));
         }
         let status = if access {
             "access_stop"
@@ -372,12 +371,12 @@ fn managed_lane(
         status = "blocked";
     }
     let stage_items = stage.and_then(|s| {
-        s["coverage"]["selected"].as_u64()
-            .or_else(|| s["selected"].as_u64())
+        s["listed"].as_u64()
+            .or_else(|| s["coverage"]["listed"].as_u64())
             .or_else(|| s["window_topics"].as_u64())
             .or_else(|| s["window_stories"].as_u64())
-            .or_else(|| s["listed"].as_u64())
-            .or_else(|| s["coverage"]["listed"].as_u64())
+            .or_else(|| s["coverage"]["selected"].as_u64())
+            .or_else(|| s["selected"].as_u64())
     });
     let legacy_items = legacy.as_ref().and_then(|scan| {
         scan["listed"].as_u64().or_else(|| scan["topics"].as_u64()).or_else(|| scan["count"].as_u64())
@@ -422,6 +421,7 @@ fn managed_lane(
         "managed_chrome": managed,
         "release_state": release_state,
         "legacy_outcome": legacy.as_ref().and_then(|scan| scan["outcome"].as_str().or_else(|| scan["status"].as_str())),
+        "coverage_selected": stage.and_then(|s| s["coverage"]["selected"].as_u64()),
     }));
     lane.insert("action_available".into(), json!(matches!(status, "failed" | "missing" | "access_stop")));
     let started = stage.and_then(|s| time_of(s, "started_at")).or_else(|| job.and_then(|j| time_of(j, "claimed_at")));
@@ -659,7 +659,7 @@ fn github_lane(docs: &Path, day: &str, task: &str, label: &str) -> Value {
     lane.insert("status".into(), json!(status));
     lane.insert("items".into(), items.map_or(Value::Null, |n| json!(n)));
     lane.insert("bodies".into(), items.map_or(Value::Null, |n| json!(n)));
-    lane.insert("reason".into(), result["current_run"]["summary"].as_str().map_or(Value::Null, |v| json!(v)));
+    lane.insert("reason".into(), if status == "healthy" { Value::Null } else { result["current_run"]["summary"].as_str().map_or(Value::Null, |v| json!(v)) });
     lane.insert("source".into(), json!({"external_status":result["status"],"current_run":result["current_run"],"controlled_by_workbench":result["controlled_by_workbench"]}));
     lane_times(&mut lane, [
         time_of(&result, "artifact_at"),
@@ -892,7 +892,7 @@ mod tests {
         let view = overview(&app, day).unwrap();
         let row = lane(&view, "linux-do-welfare");
         assert_eq!(row["status"], "healthy");
-        assert_eq!(row["items"], 9);
+        assert_eq!(row["items"], 12);
         assert_eq!(row["bodies"], 8);
         assert_eq!(row["receipt"], format!("/api/days/{day}/native-material/raw-linux"));
         assert_eq!(x_label("2082851520417255750"), "X · AI 前沿");
