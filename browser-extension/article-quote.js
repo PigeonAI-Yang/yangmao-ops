@@ -26,8 +26,17 @@
       const shown=flatVisible(body),want=flatText(text);
       if(shown&&want){
         if(flatText(body)===want)return {kind:"exact_flat"};
-        if(shown.length>=40&&shown.length<want.length&&want.startsWith(shown))
-          return {kind:"clipped_prefix",shown_units:shown.length,want_units:want.length};
+        const compact=s=>s.replace(/\s+/g,"");
+        const shownCompact=compact(shown),wantCompact=compact(want);
+        if(shownCompact===wantCompact)return {kind:"exact_flat"};
+        if(shownCompact.length>=30&&shownCompact.length<wantCompact.length){
+          if(wantCompact.startsWith(shownCompact))
+            return {kind:"clipped_prefix",shown_units:shownCompact.length,want_units:wantCompact.length};
+          let common=0;
+          while(common<shownCompact.length&&common<wantCompact.length&&shownCompact[common]===wantCompact[common])common++;
+          if(common>=30&&common/shownCompact.length>=0.65&&common/wantCompact.length>=0.25)
+            return {kind:"clipped_prefix",shown_units:common,want_units:wantCompact.length};
+        }
       }
       return null;
     };
