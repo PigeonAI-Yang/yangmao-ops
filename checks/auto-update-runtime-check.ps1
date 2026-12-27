@@ -199,6 +199,9 @@ Write-Output 'deploy child output noise'
   Write-CheckRunsJson -Path $dryGhJson -Status 'completed' -Conclusion 'success'
   New-Item -ItemType Directory -Force -Path (Join-Path $dryFixture.Repo 'video') | Out-Null
   Set-Content -LiteralPath (Join-Path $dryFixture.Repo 'video\clip.txt') -Value 'untracked video ignored' -Encoding ASCII
+  $dryEvidenceDir = Join-Path $dryFixture.Repo 'tools\x-article-publish\production-evidence'
+  New-Item -ItemType Directory -Force -Path $dryEvidenceDir | Out-Null
+  Set-Content -LiteralPath (Join-Path $dryEvidenceDir 'local-evidence.json') -Value '{}' -Encoding ASCII
   $dryRun = Invoke-AutoUpdateTest -Repo $dryFixture.Repo -Runtime $dryRuntime -HostDir $dryHost -FakeGh $dryGh -GhJson $dryGhJson -DryRun
   Assert-True ($dryRun.ExitCode -eq 0) "dry-run exit $($dryRun.ExitCode): $($dryRun.Output)"
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $dryRuntime 'deployed-sha.txt'))) 'dry-run wrote deployed-sha.txt'
@@ -210,7 +213,7 @@ Write-Output 'deploy child output noise'
   $dirtyRun = Invoke-AutoUpdateTest -Repo $dryFixture.Repo -Runtime $dryRuntime -HostDir $dryHost -FakeGh $dryGh -GhJson $dryGhJson -DryRun
   Assert-True ($dirtyRun.ExitCode -eq 2) "dirty-tree run exit $($dirtyRun.ExitCode): $($dirtyRun.Output)"
   Assert-True ((Get-Content -LiteralPath (Join-Path $dryRuntime 'auto-update.log') -Raw) -match 'ABORT dirty-tree') 'dirty tracked tree did not abort'
-  Pass 'auto-update dry-run ignores untracked video/ but aborts on tracked dirty entries'
+  Pass 'auto-update dry-run ignores untracked local artifacts but aborts on tracked dirty entries'
 
   $ciCase = Join-Path $testRoot 'ci-gate'
   $ciFixture = New-FixtureRepo -Base $ciCase -SecondDeployBody $successBody

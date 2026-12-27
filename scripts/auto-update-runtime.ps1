@@ -57,13 +57,9 @@ function Invoke-Git {
   return [pscustomobject]@{ ExitCode = $code; Output = $out }
 }
 
-function Test-VideoUntrackedEntry([string]$Line) {
-  return ($Line -match '^\?\?\s+video(?:/|$)')
-}
-
 function Get-DirtyEntries {
   $status = (Invoke-Git -GitArgs @('status', '--porcelain=v1', '--untracked-files=normal')).Output
-  return @($status | Where-Object { $_ -and -not (Test-VideoUntrackedEntry $_) })
+  return @($status | Where-Object { $_ -and $_ -notmatch '^\?\?\s+' })
 }
 
 function Get-OriginSlug {

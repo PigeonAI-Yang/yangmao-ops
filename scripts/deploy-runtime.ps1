@@ -31,16 +31,20 @@ New-Item -ItemType Directory -Force -Path $rtWorkbench, $rtAssets, $rtWatchdog, 
 function Deploy-ExtensionRuntime {
   Write-Host "`n==> Deploying decoupled Chrome extension runtime -> $rtExt" -ForegroundColor Cyan
   $srcExt = Join-Path $repoRoot 'browser-extension'
-  # Copy all clean source files (never copying stray background-sw-r*.js or backup files)
-  Get-ChildItem -Path $srcExt -Force | Where-Object {
-    $_.Name -notmatch '^background-sw-r\d+\.js$' -and $_.Name -notmatch '(\.|-)previous$' -and $_.Name -notmatch '\.bak'
-  } | ForEach-Object {
-    $dst = Join-Path $rtExt $_.Name
-    if ($_.PSIsContainer) {
-      Copy-Item $_.FullName $dst -Recurse -Force
-    } else {
-      Copy-Item $_.FullName $dst -Force
-    }
+  # Copy only Git-tracked source files (never copying untracked scratch files,
+  # stray background-sw-r*.js files, or backup files)
+  $tracked = @(& git -C $repoRoot ls-files -- browser-extension 2>&1)
+  if ($LASTEXITCODE -ne 0) { throw "git ls-files browser-extension failed: $(($tracked | Select-Object -First 2) -join ' | ')" }
+  foreach ($rel in $tracked) {
+    $rel = [string]$rel
+    if (-not $rel.StartsWith('browser-extension/')) { continue }
+    $name = [IO.Path]::GetFileName($rel)
+    if ($name -match '^background-sw-r\d+\.js$' -or $name -match '(\.|-)previous$' -or $name -match '\.bak') { continue }
+    $relPath = $rel.Substring('browser-extension/'.Length) -replace '/', [IO.Path]::DirectorySeparatorChar
+    $src = Join-Path $srcExt $relPath
+    $dst = Join-Path $rtExt $relPath
+    New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+    Copy-Item -LiteralPath $src -Destination $dst -Force
   }
 
   # Generate a unique filename-stamped Service Worker ONLY inside the decoupled runtime dir
