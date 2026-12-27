@@ -77,6 +77,7 @@ try {
       @('checks/forum-reddit-transport-check.cjs'),
       @('checks/x-post-metrics-navigation.cjs'),
       @('checks/article-shell.test.cjs'),
+      @('checks/file-delivery-convert-check.cjs'),
       @('checks/night-dispatch-check.cjs')
     )
     if (Test-Path 'checks/harness-env/node_modules/jsdom') {

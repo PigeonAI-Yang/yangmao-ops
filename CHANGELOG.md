@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] Issue #194 — X 长文文件交付规范转换（未发布）
+
+### 新功能
+
+- 新增 `tools/x-article-publish/final-text-to-note.mjs`：把 `FINAL-TEXT.md` + `cover/cover-21x9.*` + 本地正文图 + `hook-x.txt` 的文件交付包一键转成薄壳链 canonical 发布包（`note.md`、`images/`、`quote-copy.txt`、`file-delivery-report.json`），输出前执行 parseNote/material 校验，缺件、远程图、目录外图片和原地覆盖冲突均失败关闭。
+- `publish-article.mjs` 的钩帖入口优先使用 `quote-copy.txt`；`note.md` 同目录只有 `hook-x.txt` 时兜底直读，继续由既有 `quote-post.mjs` 幂等发布。
+
+### 修复
+
+- 仓库卫生门禁把受管长文薄壳的耐久幂等/回执目录 `state/article-shell` 列入合法状态，不再把真实发布链运行痕迹误判为临时代码垃圾。
+
+### 验证
+
+- `node checks/file-delivery-convert-check.cjs` 5/5（合成包 CLI 转换、默认原地转换不改源稿/钩帖、缺图/远程图拒输出、原地覆盖冲突失败关闭、quote-copy/hook-x 解析顺序）。
+- 真实文件包离线转换抽查通过：`2026-12-20/free-ai-api-quota-map`（封面+5 张正文图）与 `2026-12-26/xmas-reset-season-all-in-one-roundup`（封面+无正文图）均生成 canonical 输出。
+
 ## [0.3.1]
 
 工作台 0.3.1

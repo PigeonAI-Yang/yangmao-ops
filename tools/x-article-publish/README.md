@@ -20,6 +20,40 @@
 
 ## 用法
 
+### 文件交付包一键转换（canonical file delivery，Issue #194）
+
+文件交付目录的规范输入：
+
+```
+FINAL-TEXT.md          # 首个 H1 = 长文标题；正文图片用交付目录内相对路径
+cover/cover-21x9.png   # 也接受同规格 jpg/webp/gif
+images/                # 正文图；只在 FINAL-TEXT.md 被引用的图会进入发布包
+hook-x.txt             # X quote 引流钩帖文案
+```
+
+一键转成薄壳链 canonical 发布包：
+
+```
+node tools/x-article-publish/final-text-to-note.mjs J:/PigeonYang/yangmao-assets/longreads/<day>/<slug> [输出目录]
+```
+
+缺省输出目录就是输入目录；产物固定为 `note.md`、`images/`、`quote-copy.txt` 和
+`file-delivery-report.json`。转换器会抽掉正文首个 H1 并写入 frontmatter title/cover、
+把封面复制进 `images/`、规范本地图片引用、复制 `hook-x.txt` 为 `quote-copy.txt`，
+并用 `md.js parseNote` + `managed-shell material()` 做发布前 round-trip 校验；缺标题、
+缺封面、缺钩帖、远程图片、交付目录外图片或图片文件不存在都会非零拒绝。
+
+`publish-article.mjs` 发布后仍按既有链自动调用 `quote-post.mjs`：优先读
+`note.md` 同目录 `quote-copy.txt`；若同目录只有 `hook-x.txt` 则兜底直读它；
+`--quote-copy` 仍可覆盖，`--no-quote` 仍可整段关闭。
+
+```
+node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode production --fact <fact> \
+  --day <day> --rev 1 --digest <current_fingerprint> --task <publish单task>
+```
+
+### 工作台签发库提取路径
+
 ```
 # 1) 签发库提取 material（blocks/cover/images，复刻服务端 article_delivery.rs 语义，带权威自检）
 python materialize-from-db.py J:/PigeonYang/yangmao-ops/state/ops.sqlite3 2026-12-08 D-20261208-0002 1 material.json
@@ -35,6 +69,12 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 落账形状照 x_local_dispatch 的 1764/AutoClip 行：state=published、payload.editor_readback、
 outcome(oEmbed rich+img 计数)。发布后不做公开逐字回读——编辑器只读核对是正文完整性最高证据
 （CTO 裁决 msg_076c8cacdd29），oEmbed type=rich+author 正确即公开判据终态。
+
+## 反模式硬约束
+
+严禁 GUI/DevTools 手贴脚本、点屏幕或抢焦点绕过 `publish-article.mjs` + `/api/article-shell`；
+缺规范转换工具立即停下上报。长文发布唯一通道是受管扩展 + 本目录 CLI；人工浏览器操作只会制造
+未落账、未核验、不可幂等恢复的孤儿帖。
 
 ## 封面核验规矩（B-014，2026-12-14 起强制执行）
 

@@ -5,6 +5,7 @@ import { dirname, join, basename, extname, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { material,runShell } from "./managed-shell.mjs";
+import { resolveQuoteCopy } from "./quote-copy-path.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const mdPath = args[0] ? resolve(args[0]) : null;
@@ -146,16 +147,17 @@ if (cover) {
 }
 
 // ═══ 串帖：长文发布后自动配发 quote 引流钩帖（站主 12-14 令启用）═══
-// 钩帖文案默认取 note.md 同目录 quote-copy.txt，--quote-copy <path> 可覆盖，
-// --no-quote 整段关闭。钩帖成败不反向影响长文已成立的落账；但 B-014 起
+// 钩帖文案默认取 note.md 同目录 quote-copy.txt；同目录只有 hook-x.txt 时兜底直读，
+// --quote-copy <path> 可覆盖，--no-quote 整段关闭。钩帖成败不反向影响长文已成立的落账；但 B-014 起
 // 封面在网核验未通过时钩帖整段暂停（不给缺陷文章引流）。quote-post.mjs 自带发前
 // 幂等闸（主页已有同文案钩帖直接返回既有链接），重复出库不会双发。
 const runQuote = async (articleUrl) => {
   if (args.includes("--no-quote")) { log("串帖：--no-quote 明示关闭，跳过"); return { ran: false, disabled: true }; }
   if (coverDefect) { log(`串帖：封面核验未通过（${coverDefect}），暂停配发钩帖——先修封面再引流`); return { ran: false, held_for_cover_defect: coverDefect }; }
-  const qPath = opt("--quote-copy", null) ? resolve(opt("--quote-copy")) : join(dirname(mdPath), "quote-copy.txt");
-  if (!existsSync(qPath)) { log(`串帖：未找到钩帖文案 ${qPath}，跳过`); return { ran: false, missing_copy: qPath }; }
-  log(`串帖：配发钩帖，文案 ${qPath}`);
+  const copy = resolveQuoteCopy(mdPath, opt("--quote-copy", null));
+  if (!copy.path || !existsSync(copy.path)) { log(`串帖：未找到钩帖文案 quote-copy.txt 或 hook-x.txt（目录 ${copy.noteDir}），跳过`); return { ran: false, missing_copy: join(copy.noteDir, "quote-copy.txt") }; }
+  const qPath = copy.path;
+  log(`串帖：配发钩帖，文案 ${qPath}（来源 ${copy.source}）`);
   const r = spawnSync(process.execPath, [join(HERE, "quote-post.mjs"), "--url", articleUrl, "--text", qPath, "--day",identity.day,"--fact",identity.fact,"--digest",identity.digest,"--task",String(identity.task)], { encoding: "utf8", timeout: 420000 });
   const out = `${r.stdout || ""}\n${r.stderr || ""}`;
   const m = out.match(/(?:QUOTE POSTED|ALREADY QUOTED) (\S+)/);
