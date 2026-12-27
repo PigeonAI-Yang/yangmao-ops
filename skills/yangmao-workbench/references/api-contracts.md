@@ -233,7 +233,7 @@ POST /api/days/:date/role-work/:id/advance-writing
 GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
 ```
 
-`x-handoff` 端点接受 `x` 与 `x_article` 的交接证据链；`authorize_schedule` 排期放行只支持 `x`。X 长文可用同一端点 `prepare` 冻结 `receipt.approved_fingerprint` 供正式发布链抄取；它要求当前版已 approved 且已完成 `approve_layout`，但不等于已经发布。canonical X 短帖顺序：
+`x-handoff` 端点接受 `x` 与 `x_article` 的交接证据链；`authorize_schedule` 排期放行只支持 `x`。X 长文可用同一端点 `prepare` 冻结 `receipt.approved_fingerprint` 供正式发布链抄取；它要求当前版已 approved 且已完成 `approve_layout`，但不等于已经发布或排期。X 长文不要调用 `authorize_schedule`；排期入口是原 publish 单的 `/api/days/:date/role-work/:id/browser` article_workbench `schedule`，到点后由工作台自动执行薄壳链，详见 [publishing-and-video.md](publishing-and-video.md#x-长文发布链)。canonical X 短帖顺序：
 
 1. writing-handoff 签发链已闭环，存在该 CEO/负责人已签收的唯一短帖交付单，且原 publish 单已被同一负责人领取。
 2. `POST` 登记本版交接：

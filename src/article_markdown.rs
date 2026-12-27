@@ -25,6 +25,7 @@ pub(crate) struct Request {
     files:BTreeMap<String,String>,
     expected_revision:i64,
     #[serde(default)] preview:bool,
+    #[serde(default)] quote_copy:Option<String>,
 }
 
 fn bad(msg:&str)->ApiError {invalid(StatusCode::BAD_REQUEST,msg)}
@@ -99,8 +100,14 @@ fn compile(request:&Request)->ApiResult<Input> {
         let k=shape[m.after-1].kind;
         !shape[m.after-1].text.is_empty()&&m.after<shape.len()&&!(matches!(k,"ul"|"ol")&&shape[m.after].kind==k)
     });
+    if let Some(copy)=request.quote_copy.as_deref(){
+        if copy.trim().is_empty()||copy.chars().count()>2500||copy.contains('\r')||
+            copy.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t')){
+            return Err(bad("quote 钩帖文案须为 2500 字符以内的非空纯文本"));
+        }
+    }
     let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&json!([title,body,cover_id,
-        placements.iter().map(|p|(&p.id,p.after,&p.alt)).collect::<Vec<_>>()])).map_err(anyhow::Error::from)?));
+        placements.iter().map(|p|(&p.id,p.after,&p.alt)).collect::<Vec<_>>(),request.quote_copy])).map_err(anyhow::Error::from)?));
     Ok(Input{title,body,blocks:shape,cover_id,placements,media,digest,stream})
 }
 
@@ -113,7 +120,8 @@ pub(crate) async fn import(State(app):State<Arc<App>>,Path((day,fact)):Path<(Str
     let input=compile(&request)?;
     let result=|rev:Option<i64>,reused:bool,registered:bool|Json(json!({"day":day,"fact":fact,"preview":request.preview,"revision":rev,"registered":registered,
         "unchanged":reused,"digest":input.digest,"title":input.title,"blocks":input.blocks,
-        "cover":{"id":input.cover_id,"path":request.cover},"images":input.placements,"stream_eligible":input.stream}));
+        "cover":{"id":input.cover_id,"path":request.cover},"images":input.placements,"stream_eligible":input.stream,
+        "quote_copy_chars":request.quote_copy.as_deref().map(|s|s.chars().count()).unwrap_or(0)}));
     if request.preview{return Ok(result(None,false,false));}
     let mut c=connection(&app.db)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
@@ -124,7 +132,7 @@ pub(crate) async fn import(State(app):State<Arc<App>>,Path((day,fact)):Path<(Str
     let prior:Option<String>=tx.query_row("SELECT digest FROM article_markdown_imports WHERE day=?1 AND fact=?2 AND rev=?3",
         params![day,fact,rev],|r|r.get(0)).optional().map_err(db)?;
     if prior.as_deref()==Some(input.digest.as_str()){return Ok(result(Some(rev),true,true));}
-    let target_layout=layout::Layout::article_markdown(input.cover_id.clone(),input.placements.iter().map(|p|(p.id.clone(),p.after,p.alt.clone())).collect());
+    let target_layout=layout::Layout::article_markdown(input.cover_id.clone(),input.placements.iter().map(|p|(p.id.clone(),p.after,p.alt.clone())).collect(),request.quote_copy.clone());
     let identical=rev>0&&tx.query_row("SELECT EXISTS(SELECT 1 FROM draft_versions WHERE day=?1 AND fact=?2 AND channel='x_article'
         AND rev=?3 AND title=?4 AND body=?5)",params![day,fact,rev,input.title,input.body],|r|r.get::<_,bool>(0)).map_err(db)?&&
         target_layout==layout::Layout::read(&tx,&day,&fact,"x_article",rev)?;

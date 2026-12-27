@@ -45,7 +45,9 @@ node tools/x-article-publish/final-text-to-note.mjs J:/PigeonYang/yangmao-assets
 
 `publish-article.mjs` 发布后仍按既有链自动调用 `quote-post.mjs`：优先读
 `note.md` 同目录 `quote-copy.txt`；若同目录只有 `hook-x.txt` 则兜底直读它；
-`--quote-copy` 仍可覆盖，`--no-quote` 仍可整段关闭。
+`--quote-copy` 仍可覆盖，`--no-quote` 仍可整段关闭；但跳过钩帖不是交付完成，
+台账会按 `quote_hook_missing` 落 `awaiting_reconciliation` 待人工裁处，CLI 也以
+退出码 8 拒绝把这次交付报成成功。
 
 ```
 node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode production --fact <fact> \
@@ -61,14 +63,23 @@ python materialize-from-db.py J:/PigeonYang/yangmao-ops/state/ops.sqlite3 2026-1
 # 2) material → Obsidian 笔记 md + 图片写盘（round-trip 自检不过即拒输出）
 node materialize.mjs material.json outdir/
 
-# 3) 发布（production=真稿留网并自动落账 x_local_dispatch，carrier=x-article-publish-shell）
+# 3) 发布（production=真稿留网并自动落账 x_local_dispatch；手工直跑 carrier=x-article-publish-shell）
 node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002 \
   --day 2026-12-08 --rev 1 --digest <current_fingerprint> --task <publish单task>
 ```
 
-落账形状照 x_local_dispatch 的 1764/AutoClip 行：state=published、payload.editor_readback、
-outcome(oEmbed rich+img 计数)。发布后不做公开逐字回读——编辑器只读核对是正文完整性最高证据
-（CTO 裁决 msg_076c8cacdd29），oEmbed type=rich+author 正确即公开判据终态。
+落账分两段关门：长文在网后先把同一 dispatch row 写成 `awaiting_quote_closure`
+（手工补账新 row 才是 `carrier=x-article-publish-shell`；工作台排期 row 保留
+`carrier=article_workbench` 与原 due/granted），quote 钩帖闭环后 `update-quote-ledger.py`
+才结算终态。文章+钩帖齐且封面实读通过 = `published`；封面缺陷、钩帖缺失/未知或
+闭环中断 = `awaiting_reconciliation`，属于事故待裁，禁止自动重试。发布后不做公开逐字回读——
+编辑器只读核对是正文完整性最高证据（CTO 裁决 msg_076c8cacdd29），oEmbed type=rich+author
+正确即公开判据终态。
+
+工作台排期自动派发不复制本引擎：`x_dispatch` 时钟只在 row 到点且受管 Chrome 活实例在线时
+原子把 `ready_for_browser` 改成 `shell_dispatching`，随后异步按本目录同一三段命令
+（materialize-from-db.py → materialize.mjs → publish-article.mjs）执行。缺 quote 钩帖文案
+不能排期；执行准备失败写 `blocked`，提交后任何未知都写 `awaiting_reconciliation`。
 
 ## 反模式硬约束
 

@@ -222,9 +222,8 @@ function WritingHandoffView({h}:{h:WritingHandoff}){
 
 /* ---------- X 长文 · article_workbench（契约 ARTICLE-WORKBENCH.md，后端候选 3BFEFFFA） ----------
  * 长文办理挂在原发布单的 /browser 读口下，不另建入口。
- * 关键约束：carrier=browser_adapter_required 表示日常浏览器尚未接入长文执行/回读能力——
- * 此时只显示原草稿绑定与历史进度，绝不给出可点的装版、放行或提交按钮（空动作）。
- * 能力确认前本组件保持只读；adapter 接入后再按 run/phase 给出对应步骤。 */
+ * carrier=article_shell 表示排期到点后由既有薄壳链消费；browser_adapter_required
+ * 只保留给旧能力未接通读法。排期状态只展示服务端台账，绝不把“到点/派发中”写成已实发。 */
 type ArticleWorkbenchRun={
   operation:string;editor?:string;started_at:string;intent_at?:string|null;
   layout?:{observed_at?:string;matched_blocks?:number;cover_id?:string|null;inline?:{id:string;after:number}[]}|null;
@@ -240,11 +239,13 @@ type ArticleSchedule={
   state:string;due_at?:string;target_at?:string;granted_at?:string;
   deadline_at?:string|null;catchup_until?:string|null;catchup_approved_at?:string|null;
   effective_deadline_at?:string;intent_at?:string|null;public_url?:string|null;
-  outcome?:{reason?:string;[k:string]:unknown}|null;wait_reason?:string|null;
+  outcome?:{reason?:string;quote?:{status?:string;url?:string|null};public_media?:{cover?:string};
+    delivery?:{complete?:boolean;incident?:string|null;quote_hook?:string};[k:string]:unknown}|null;
+  wait_reason?:string|null;
 };
 type ArticleWorkbench={
   contract?:string;
-  carrier:"browser_adapter_required"|"managed_firefox"|string;
+  carrier:"article_shell"|"browser_adapter_required"|"managed_firefox"|string;
   actor:string;account:string;
   editor:string|null;
   current_revision:number|null;
@@ -301,7 +302,10 @@ const wbPhase:Record<string,string>={
   superseded:"审定稿已改版，本次办理作废需重新核",
   published:"已发有原帖",
   scheduled:"已本机排期，等待时钟到点",
-  ready_for_browser:"时钟已到点，等待浏览器消费（尚无提交意图，未实发）",
+  ready_for_browser:"时钟已到点，等待薄壳链领取（尚无提交意图，未实发）",
+  shell_dispatching:"薄壳链执行中（未实发确认）",
+  awaiting_quote_closure:"长文已在网，quote 钩帖闭环中",
+  awaiting_reconciliation:"交付结果待对账",
   schedule_blocked:"排期被阻断",
   missed:"已过最终时限未执行，记为错过（重启不补发）",
   legacy_readback_in_progress:"旧草稿只读续核办理中",
@@ -309,8 +313,11 @@ const wbPhase:Record<string,string>={
 };
 const wbSchedState:Record<string,string>={
   queued:"已排期在队",
-  ready_for_browser:"到点，待浏览器消费",
+  ready_for_browser:"到点，待薄壳链领取",
+  shell_dispatching:"薄壳链执行中",
   intent:"已登记提交意图",
+  awaiting_quote_closure:"长文已落账，钩帖闭环中",
+  awaiting_reconciliation:"结果待对账",
   missed:"已错过最终时限",
   published:"已发布",
   blocked:"阻断",
@@ -319,6 +326,8 @@ const wbWait:Record<string,string>={
   channel_disabled:"长文发布开关 x_article_local_dispatch 未开启",
   account_stop:"账号有访问停点",
   browser_adapter_required:"浏览器执行端尚未接入，到点后无人消费",
+  article_shell_waiting_for_chrome:"受管 Chrome 未在线，薄壳发布链等待接管",
+  article_shell_launch_pending:"受管 Chrome 已在线，薄壳发布链即将领取",
   window_elapsed_before_submit:"最终时限已过且未取得执行包，将记为错过",
   article_unresolved:"同账号有未决长文，先对账",
   article_last_hour:"同账号上一小时内已提交过长文，先对账",
@@ -560,10 +569,21 @@ function ArticleWorkbench({endpoint,actor}:{endpoint:string;actor:string}){
         {schedule.intent_at&&<li>提交意图：{bj(schedule.intent_at)}</li>}
         {schedule.public_url&&<li>实际原帖：<a href={schedule.public_url} target="_blank" rel="noreferrer">原帖 ↗</a></li>}
         {schedule.outcome?.reason&&<li>结案：{schedule.outcome.reason}</li>}
+        {schedule.outcome?.public_media?.cover&&<li>封面实读：{schedule.outcome.public_media.cover}</li>}
+        {schedule.outcome?.quote?.url
+          ?<li>quote 钩帖：<a href={schedule.outcome.quote.url} target="_blank" rel="noreferrer">钩帖 ↗</a>{schedule.outcome.quote.status?` · ${schedule.outcome.quote.status}`:""}</li>
+          :schedule.outcome?.quote?.status&&<li>quote 钩帖：{schedule.outcome.quote.status}</li>}
+        {schedule.outcome?.delivery?.incident&&<li>交付事故：{schedule.outcome.delivery.incident}</li>}
         {schedule.wait_reason&&<li>等待原因：{wbWait[schedule.wait_reason]||schedule.wait_reason}</li>}
       </ul>
       {schedule.state==="ready_for_browser"&&
-        <p className="dim">到点只表示等待浏览器消费本机执行包，还没有提交意图，更不等于已发布；过期未取得执行包将记为错过，重启不补发。</p>}
+        <p className="dim">到点只表示等待薄壳链领取，还没有提交意图，更不等于已发布；过期未领取将记为错过，重启不补发。</p>}
+      {schedule.state==="shell_dispatching"&&
+        <p className="dim">薄壳链正在物化、发布并核验封面；此状态仍不等于已发布。钩帖必须在长文封面核验通过后闭环。</p>}
+      {schedule.state==="awaiting_quote_closure"&&
+        <p className="dim">长文已发布并落账，quote 钩帖正在闭环；钩帖未确认前不能按交付成功收官。</p>}
+      {schedule.state==="awaiting_reconciliation"&&
+        <p role="alert">交付未闭环或结果不明，已按事故待裁保留台账；禁止自动重试，先人工核原帖、封面与钩帖。</p>}
     </div>}
     {run&&<div className="previous-review">
       <h3>本次办理记录</h3>
@@ -574,8 +594,8 @@ function ArticleWorkbench({endpoint,actor}:{endpoint:string;actor:string}){
         <li>重开核对：{run.reopened?`已核 ${bj(run.reopened.observed_at)}`:"未登记"}</li>
         <li>放行：{run.release_at?`已放行 ${bj(run.release_at)}`:"未放行"}</li>
         <li>提交意图：{run.intent_at?`${bj(run.intent_at)} 已登记，实发以原帖为准`:"未登记"}</li>
-        <li>公开原帖：{run.public?.url||run.public_url
-          ?<><a href={(run.public?.url||run.public_url) as string} target="_blank" rel="noreferrer">原帖 ↗</a>
+        <li>公开原帖：{run.public?.url||run.public_url||schedule?.public_url
+          ?<><a href={(run.public?.url||run.public_url||schedule?.public_url) as string} target="_blank" rel="noreferrer">原帖 ↗</a>
             {run.public?.published_at?` · 实发 ${bj(run.public.published_at)}`:""}
             {run.public?.public_media?.status==="mismatch"?" · 媒体核验不符，可对账核图":""}</>
           :run.intent_at?"待原帖回读（正文与媒体核验分列；媒体未知不填估算值）":"—"}</li>
@@ -595,7 +615,7 @@ function ArticleWorkbench({endpoint,actor}:{endpoint:string;actor:string}){
     </div>}
     {canScheduleForm&&<form className="ops-form" onSubmit={e=>{e.preventDefault();void submitSchedule()}}>
       <label>计划到期时刻（北京）<input required type="datetime-local" value={due} onChange={e=>setDue(e.target.value)}/></label>
-      <p className="dim">常规截止为到期后 30 分钟，由本机发布账登记；这类排期不代表平台已接受预约。</p>
+      <p className="dim">常规截止为到期后 30 分钟，由本机发布账登记；到点后由既有薄壳链新建长文、实读封面并补发 quote 钩帖。排期不代表平台已接受预约。</p>
       <label><input type="checkbox" checked={catchupOn} onChange={e=>setCatchupOn(e.target.checked)}/> 明确获准补发（须另给晚于常规截止的同日时刻）</label>
       {catchupOn&&<label>补发最晚时刻（北京）<input required type="datetime-local" value={catchupAt} onChange={e=>setCatchupAt(e.target.value)}/></label>}
       <button type="submit" disabled={busy||!actor.trim()}>排期放行本版（一次登记，不需先行即时放行）</button>

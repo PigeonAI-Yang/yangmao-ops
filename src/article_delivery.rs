@@ -192,6 +192,7 @@ pub(crate) struct Pack {
     cover: Option<(String, String, Vec<u8>)>,
     pub(crate) images: Vec<InlineMedia>,
     pub(crate) markdown_stream: bool,
+    quote_copy: Option<String>,
 }
 
 pub(crate) struct InlineMedia {
@@ -219,6 +220,10 @@ impl Pack {
     pub(crate) fn image_input(&self, index: usize) -> Value {
         let p = &self.images[index];
         json!({"id":p.id,"after":p.after,"mime":p.mime,"data":STANDARD.encode(&p.bytes)})
+    }
+
+    pub(crate) fn quote_copy(&self) -> Option<&str> {
+        self.quote_copy.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
     pub(crate) fn browser_packet(&self, day: &str) -> Value {
@@ -402,7 +407,9 @@ pub(crate) fn package(db: &Connection, day: &str, task: i64, actor: &str) -> Api
     let key = (day.to_owned(), fact.clone(), "x_article".to_owned());
     let fingerprint = review::approved_fingerprint(db, &key, revision)?;
     let (title, body, _) = review::draft_version(db, &key, revision)?;
-    let layout = serde_json::to_value(layout::Layout::read(db, day, &fact, "x_article", revision)?)
+    let layout_model = layout::Layout::read(db, day, &fact, "x_article", revision)?;
+    let quote_copy = layout_model.quote_copy().map(str::to_owned);
+    let layout = serde_json::to_value(layout_model)
         .map_err(anyhow::Error::from)?;
     let blocks = blocks(&body)?;
     let mut images: Vec<InlineMedia> = vec![];
@@ -469,6 +476,7 @@ pub(crate) fn package(db: &Connection, day: &str, task: i64, actor: &str) -> Api
         cover,
         images,
         markdown_stream,
+        quote_copy,
     })
 }
 

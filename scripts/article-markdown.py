@@ -119,11 +119,29 @@ def plan_draft(args):
     return key
 
 
-def call(args, body, files):
-    return api(args, f'drafts/{args.draft}/x_article/markdown', 'POST',
-               {'markdown': body, 'cover': args.cover,
-                'files': {name: base64.b64encode(data).decode() for name, (_, data) in files.items()},
-                'expected_revision': args.revision, 'preview': args.preview})
+def read_hook(args):
+    path = args.hook
+    if path is None:
+        for name in ('quote-copy.txt', 'hook-x.txt'):
+            candidate = args.markdown.resolve(strict=True).parent / name
+            if candidate.is_file():
+                path = candidate
+                break
+    if path is None:
+        return None
+    text = path.read_bytes().decode('utf-8-sig').replace('\r\n', '\n').strip()
+    if not text or len(text) > 2500 or '\r' in text or any(ord(c) < 32 and c not in '\n\t' for c in text):
+        raise ValueError('quote 钩帖文案须为 2500 字符以内的非空纯文本。')
+    return text
+
+
+def call(args, body, files, quote_copy):
+    payload = {'markdown': body, 'cover': args.cover,
+               'files': {name: base64.b64encode(data).decode() for name, (_, data) in files.items()},
+               'expected_revision': args.revision, 'preview': args.preview}
+    if quote_copy is not None:
+        payload['quote_copy'] = quote_copy
+    return api(args, f'drafts/{args.draft}/x_article/markdown', 'POST', payload)
 
 
 def rendered_block(block):
@@ -209,6 +227,7 @@ def main():
     parser.add_argument('--revision', required=True, type=int, help='原工作台当前版，空稿位填 0')
     parser.add_argument('--markdown', required=True, type=Path)
     parser.add_argument('--cover', required=True, help='相对于 Markdown 目录的封面路径')
+    parser.add_argument('--hook', type=Path, help='quote 钩帖文案；缺省自动读取 Markdown 同目录 quote-copy.txt 或 hook-x.txt')
     parser.add_argument('--html', required=True, type=Path, help='新的本地预览文件路径')
     parser.add_argument('--preview', action='store_true', help='只生成预览，不入库')
     parser.add_argument('--port', type=int, default=8774)
@@ -233,9 +252,10 @@ def main():
     if args.html.exists() or not args.html.parent.is_dir():
         raise ValueError('请提供不存在的新预览文件，且父目录应已存在。')
     body, files = read_bundle(args.markdown, args.cover)
+    quote_copy = read_hook(args)
     if args.plan:
         args.draft = plan_draft(args)
-    packet = call(args, body, files)
+    packet = call(args, body, files, quote_copy)
     preview(packet, files, args.html)
     if args.inventory:
         item = dict(request_key=f'inventory-{args.source_key}-{args.inventory}',
@@ -248,7 +268,7 @@ def main():
     label = '只预览，未入库' if args.preview else ('复用原版' if packet['unchanged'] else '已存新草稿版')
     revision = 'rev'+str(packet['revision']) if packet['revision'] else '预览'
     print(f"{label}：{packet['fact']} / {revision}")
-    print(f"正文 {len(packet['blocks'])} 块，封面 1 张，正文图 {len(packet['images'])} 张，图位 {[m['after'] for m in packet['images']]}。")
+    print(f"正文 {len(packet['blocks'])} 块，封面 1 张，正文图 {len(packet['images'])} 张，图位 {[m['after'] for m in packet['images']]}，quote 钩帖 {packet.get('quote_copy_chars', 0)} 字符。")
     print(f"内容指纹 {packet['digest']}\n本地预览：{args.html.resolve()}")
 
 
