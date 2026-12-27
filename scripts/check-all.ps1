@@ -72,6 +72,7 @@ try {
       @('checks/follow-close-check.cjs'),
       @('checks/use-and-close-check.cjs'),
       @('checks/x-lists-stoplogic-check.cjs'),
+      @('checks/forum-reddit-transport-check.cjs'),
       @('checks/x-post-metrics-navigation.cjs'),
       @('checks/article-shell.test.cjs'),
       @('checks/night-dispatch-check.cjs')

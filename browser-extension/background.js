@@ -11,6 +11,8 @@ importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transpo
 importScripts("daily-video-publish.js");
 importScripts("x-read-scan.js");
 importScripts("x-read-transport.js");
+importScripts("forum-reddit.js");
+importScripts("forum-reddit-transport.js");
 importScripts("desktop-identity.js", "desktop-transport.js", "screenshot-transport.js");
 const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
@@ -123,7 +125,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
 // 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
 // 供区分「同一 id 但换了实例」。
-const BUILD_ID = "publisher-center-20261227-r153";
+const BUILD_ID = "forum-reddit-20261227T013553Z-r156";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -198,7 +200,7 @@ const TAB_CLOSEOUT_DEFAULTS={
   marker_min_age_ms:30*60*1000,
   zombie_min_age_ms:2*60*60*1000,
   desktop_open_hold_ms:2*60*60*1000,
-  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","x-screenshot","desktop-open"],
+  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","forum-reddit","x-screenshot","desktop-open"],
 };
 const TAB_CLOSEOUT_BOUNDS={
   interval_minutes:[5,120],
@@ -600,7 +602,7 @@ chrome.webRequest.onHeadersReceived.addListener(info=>{
     const narrow=[...(prior?.narrow||[]),stop].slice(-12);
     stops.set(info.tabId,prior?{...prior,narrow}:{narrow});
   }
-},{urls:["https://x.com/*"],types:["main_frame","xmlhttprequest"]},["responseHeaders"]);
+},{urls:["https://x.com/*","https://linux.do/*","https://www.v2ex.com/*","https://www.reddit.com/*"],types:["main_frame","xmlhttprequest"]},["responseHeaders"]);
 
 async function inspect(phase, expected) {
   try{
@@ -4435,7 +4437,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
      maintenance.pathname!=="/browser-extension"||maintenance.username||maintenance.password)return;
   if(message?.type==="hello"){
     pairingToken().then(token=>{
-      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
+      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||forumRedditTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
         poll:lastPollNote});
     });
     return true;
@@ -4447,7 +4449,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     return;
   }
   if(message?.type==="reload"){
-    if(reloading||jobs.size||listTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
+    if(reloading||jobs.size||listTransport.busy()||forumRedditTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
     reloading=true;
     workbenchCall(sender.tab.id,{action:"maintenance_status"}).then(status=>{
       if(!status.may_reload){reloading=false;respond({error:"工作台仍有在办投递，未重载"});return;}
@@ -4486,7 +4488,7 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{list_transport:listTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
+      diagnostics:{list_transport:listTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
@@ -4537,6 +4539,7 @@ const dailyVideoPublish = typeof YangmaoDailyVideoPublish==="object"&&YangmaoDai
   ? YangmaoDailyVideoPublish.create({engine,pairingToken,reloading:()=>reloading})
   : {poll:async()=>{},busy:()=>false};
 const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
+const forumRedditTransport = globalThis.YangmaoForumRedditTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
 const desktopIdentity = globalThis.YangmaoDesktopIdentity.shared();
 const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,
   extension_url:chrome.runtime.getURL(""),instance_uuid:ids.instance_uuid,engine:engine()||null,profile_tag:ids.profile_tag};};
@@ -4562,6 +4565,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void biliTransport.poll().catch(()=>{});
   if(typeof dailyVideoPublish!=="undefined"&&dailyVideoPublish?.poll)void dailyVideoPublish.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
+  void forumRedditTransport.poll().catch(()=>{});
   void desktopTransport.poll().catch(()=>{});
   void screenshotTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});
