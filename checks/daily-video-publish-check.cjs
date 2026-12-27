@@ -274,6 +274,61 @@ async function runBehaviorChecks() {
     assert(!calls.some((c) => c.action === "finish"), "probe-detected cancellation must not overwrite the canceled terminal state");
     assert.strictEqual(lane.busy(), false);
   }
+
+  {
+    const calls = [];
+    let claims = 0;
+    let adapterRuns = 0;
+    let secondAdapterStarted = false;
+    let secondAdapterCompleted = false;
+    let firstProbeStarted = false;
+    let releaseFirstProbe = null;
+    const scaledSetTimeout = (fn, ms) => setTimeout(fn, Math.max(1, Math.min(ms / 20, 150)));
+    const chrome = fakeChrome();
+    const m = loadModule({
+      chrome,
+      setTimeout: scaledSetTimeout,
+      fetch: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        calls.push(body);
+        if (body.action === "claim") {
+          claims += 1;
+          if (claims === 1) return jsonResponse({ job: { id: 47, platform: "youtube", lease: "lease-47", payload: {}, auto_submit: true } });
+          if (claims === 2) return jsonResponse({ job: { id: 48, platform: "youtube", lease: "lease-48", payload: {}, auto_submit: true } });
+          return jsonResponse({ job: null });
+        }
+        if (body.action === "probe" && body.id === 47) {
+          firstProbeStarted = true;
+          return new Promise((resolve) => {
+            releaseFirstProbe = () => resolve(jsonResponse({ error: "任务已取消" }, 409));
+          });
+        }
+        return jsonResponse({ ok: true });
+      },
+    });
+    m.adapters.youtube = {
+      url: "https://www.youtube.com/upload",
+      run: async () => {
+        adapterRuns += 1;
+        if (adapterRuns === 1) return { state: "failed", error: "first complete" };
+        secondAdapterStarted = true;
+        await m._test.sleep(100);
+        secondAdapterCompleted = true;
+        return { state: "failed", error: "second complete" };
+      },
+    };
+    const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false, cancelProbeMs: 50 });
+    await lane.poll();
+    assert(firstProbeStarted, "the first job should leave one cancellation probe in flight when its adapter finishes");
+    for (let i = 0; i < 80 && claims < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.strictEqual(claims, 2, "the finished first job should drain into the next queued job");
+    releaseFirstProbe();
+    for (let i = 0; i < 100 && !secondAdapterCompleted; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert(secondAdapterStarted, "a stale probe from the prior job must not cancel the next job before it starts");
+    assert(secondAdapterCompleted, "a stale probe from the prior job must not interrupt the next job");
+    assert(calls.some((c) => c.action === "finish" && c.id === 48), "the next job should finish normally after the stale probe resolves");
+    assert.strictEqual(lane.busy(), false);
+  }
 }
 
 runBehaviorChecks()

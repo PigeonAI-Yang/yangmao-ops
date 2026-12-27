@@ -985,7 +985,7 @@
           try {
             await call(token, { action: "probe", id: job.id, lease: job.lease });
           } catch (err) {
-            if (isJobCanceledError(err)) {
+            if (!stopped && isJobCanceledError(err)) {
               signalJobCancellation(jobCanceledError(err));
               return;
             }
