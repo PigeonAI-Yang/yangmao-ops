@@ -16,7 +16,7 @@ async function check(mode){
     },
   });
   let clicks=0;
-  if(mode==="replace"){
+  if(mode==="replace"||mode==="replace_pending"){
     const originalExecute=world.chrome.scripting.executeScript;
     let replaced=false;
     world.chrome.scripting.executeScript=async req=>{
@@ -24,10 +24,31 @@ async function check(mode){
       const targetTab=world.tabs.get(req.target.tabId);
       if(!replaced&&req.files?.includes("x-post-metrics-reader.js")&&targetTab?.url===job.packet.permalink+"/analytics"){
         replaced=true;
-        world.completeTab(targetTab,job.packet.permalink+"/analytics");
+        if(mode==="replace_pending"){
+          targetTab.pendingUrl=job.packet.permalink+"/analytics";
+          targetTab.status="loading";
+          targetTab.documentId="doc-replacement-pending";
+        }else{
+          world.completeTab(targetTab,job.packet.permalink+"/analytics");
+        }
       }
       return out;
     };
+    if(mode==="replace_pending"){
+      const originalGet=world.chrome.tabs.get;
+      let pendingGets=0;
+      world.chrome.tabs.get=async id=>{
+        const tab=world.tabs.get(id);
+        if(replaced&&tab?.pendingUrl){
+          pendingGets++;
+          if(pendingGets>=3){
+            tab.pendingUrl=undefined;
+            tab.status="complete";
+          }
+        }
+        return originalGet(id);
+      };
+    }
   }
   world.metricsRead=(tab,method,packet,exact)=>{
     const href=packet.permalink+"/analytics";
@@ -61,7 +82,7 @@ async function check(mode){
   assert.equal(clicks,1);
   assert.equal(world.userClosed.length,0);
   const metrics=result.capture.metrics;
-  if(["spa","new","detached","replace"].includes(mode)){
+  if(["spa","new","detached","replace","replace_pending"].includes(mode)){
     assert.equal(metrics.impressions,79,mode+": "+metrics.impressions_unavailable);
     assert.equal(reads.length,1);
     assert.equal(metrics.impressions_source,"analytics_detail_page");
@@ -77,5 +98,5 @@ async function check(mode){
   console.log("PASS",mode,metrics.impressions??metrics.impressions_unavailable);
 }
 (async()=>{
-  for(const mode of ["new","spa","detached","replace","wrong","login","rate","taken","absent"])await check(mode);
+  for(const mode of ["new","spa","detached","replace","replace_pending","wrong","login","rate","taken","absent"])await check(mode);
 })().catch(error=>{console.error(error);process.exitCode=1;});

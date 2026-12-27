@@ -113,7 +113,7 @@
         if(Date.now()>=deadline) throw Error("metrics_window_closed");
       }
       async function read(method,exact,rounds,shots){
-        let lastReason="navigation_pending",lastDetail=null,atTarget=0,partial=null;
+        let lastReason="navigation_pending",lastDetail=null,atTarget=0,partial=null,replacementAdopted=false;
         for(let i=0;i<rounds;i++){
           guard(method);
           const tab=await chrome.tabs.get(tabId);
@@ -136,6 +136,8 @@
           let obs;
           try{
             if(!doc){
+              if(lastReason==="metrics_document_replaced"&&!replacementAdopted)
+                replacementAdopted=await tabLedger.adoptExclusiveNavigation(tabId,{url:exact},owner).catch(()=>false);
               const [installed]=await chrome.scripting.executeScript({target:{tabId},files:["x-post-metrics-reader.js"]});
               if(!installed?.documentId)throw Error("metrics_reader_unavailable");
               doc=installed.documentId;
@@ -152,14 +154,22 @@
               args:[method,packet,exact]});
           }catch(error){
             const documentLost=/No document with id|No frame with id|document (?:was )?unloaded|frame was removed/i.test(String(error?.message||error));
-            let ownershipReplaced=false;
+            let ownershipReplaced=false,ownershipNavigation=false;
             if(method!=="openAnalytics"&&!documentLost&&String(error?.message||error)==="metrics_reader_in_use"){
               const ownership=await tabLedger.verifyMine(tabId).catch(()=>null);
               ownershipReplaced=["document_changed","document_unreachable"].includes(ownership?.reason);
             }
-            if(method!=="openAnalytics"&&(documentLost||ownershipReplaced)){
+            if(method!=="openAnalytics"&&!documentLost&&String(error?.message||error)==="metrics_owner_changed"){
+              const live=await chrome.tabs.get(tabId).catch(()=>null);
+              const win=live?await chrome.windows.get(live.windowId).catch(()=>null):null;
+              const siblings=live?await chrome.tabs.query({windowId:live.windowId}).catch(()=>[]):[];
+              ownershipNavigation=Boolean(live&&win&&!live.incognito&&!win.focused&&!win.incognito&&
+                live.active&&!live.pinned&&siblings.length===1&&siblings[0]?.id===tabId&&
+                (live.url===exact||live.pendingUrl===exact));
+            }
+            if(method!=="openAnalytics"&&(documentLost||ownershipReplaced||ownershipNavigation)){
               doc=null;lastReason="metrics_document_replaced";lastDetail=null;
-              await tabLedger.adoptExclusiveNavigation(tabId,{url:exact},owner).catch(()=>false);
+              replacementAdopted=await tabLedger.adoptExclusiveNavigation(tabId,{url:exact},owner).catch(()=>false);
               await delay();continue;
             }
             throw error;
