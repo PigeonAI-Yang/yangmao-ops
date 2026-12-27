@@ -478,6 +478,44 @@ fn events(c: &Connection, handoff_id: &str) -> Result<Vec<Value>> {
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
+fn draft_source(c: &Connection, day: &str, fact: &str, channel: &str) -> Result<Value> {
+    let row = c
+        .query_row(
+            "SELECT source_day,source_key,fact_snapshot FROM drafts
+             WHERE day=?1 AND fact=?2 AND channel=?3",
+            params![day, fact, channel],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((source_day, source_key, frozen)) = row else {
+        return Ok(Value::Null);
+    };
+    let snapshot: Value = serde_json::from_str(&frozen).unwrap_or(Value::Null);
+    let key = source_key.unwrap_or_else(|| fact.to_owned());
+    let kind = snapshot["source_kind"].as_str().map(str::to_owned).or_else(|| {
+        if key.starts_with("C-") {
+            Some("candidate".to_owned())
+        } else if key.starts_with("P-") {
+            Some("fact".to_owned())
+        } else {
+            None
+        }
+    });
+    Ok(json!({
+        "source_day": source_day.unwrap_or_else(|| day.to_owned()),
+        "source_key": key,
+        "source_kind": kind,
+        "source_ref": snapshot["source_ref"].as_str(),
+        "title": snapshot["title"].as_str(),
+    }))
+}
+
 fn notifications(c: &Connection, handoff_id: &str) -> Result<Vec<Value>> {
     let mut q = c.prepare(
         "SELECT notification_id,action,recipient,request_key,target_task,created_at
@@ -583,6 +621,12 @@ fn chain_view(c: &Connection, chain_id: &str) -> Result<Value> {
         }
     }
     let mut view = row;
+    view["source"] = draft_source(
+        c,
+        view["day"].as_str().unwrap_or_default(),
+        view["fact"].as_str().unwrap_or_default(),
+        view["channel"].as_str().unwrap_or_default(),
+    )?;
     view["steps"] = json!(steps);
     Ok(view)
 }
@@ -617,8 +661,15 @@ fn view(c: &Connection, id: &str) -> Result<Value> {
         .map(|v| format!("writing:{v}"))
         .unwrap_or_default();
     let chain = chain_view(c, &chain_id).ok();
+    let source = draft_source(
+        c,
+        row["day"].as_str().unwrap_or_default(),
+        row["fact"].as_str().unwrap_or_default(),
+        row["channel"].as_str().unwrap_or_default(),
+    )?;
     Ok(json!({
         "handoff": row,
+        "source": source,
         "events": events(c, id)?,
         "notifications": notifications(c, id)?,
         "chain": chain,
@@ -1855,6 +1906,63 @@ mod tests {
         assert_eq!(newer["handoff"]["state"], "review");
         assert_eq!(old_id, "WH-20261215-wh-x-01");
         assert_eq!(c.query_row("SELECT COUNT(*) FROM writing_handoffs", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn handoff_view_carries_external_source_metadata() {
+        let mut c = db();
+        let fact = "D-20261215-0007";
+        let source_key = "E-20261215-134fe269b233ae2b";
+        let source_ref = "https://news.ycombinator.com/item?id=123";
+        let frozen = json!({
+            "id":source_key,
+            "day":"2026-12-15",
+            "title":"无卡直出选题",
+            "body":"按 HN 原帖写短帖\n\n原始来源：https://news.ycombinator.com/item?id=123",
+            "source_kind":"hn",
+            "source_ref":source_ref,
+            "external":true,
+            "writable":true,
+            "evidence":Value::Null,
+            "links":[{"label":"原始来源","url":source_ref}],
+            "asset_links":[],
+        });
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO drafts(day,fact,channel,owner,fact_snapshot,source_day,source_key)
+                 VALUES ('2026-12-15',?1,'x','写手',?2,'2026-12-15',?3)",
+                params![fact, frozen.to_string(), source_key],
+            ).unwrap();
+            tx.execute(
+                "INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at)
+                 VALUES ('2026-12-15',?1,'x',1,'直出标题','直出正文','2026-12-15T01:00:00Z')",
+                [fact],
+            ).unwrap();
+            tx.execute(
+                "INSERT INTO draft_layouts(day,fact,channel,rev,body)
+                 VALUES ('2026-12-15',?1,'x',1,?2)",
+                params![fact, r#"{"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]}"#],
+            ).unwrap();
+            creative_plan::bind_draft(&tx, "2026-12-15", fact, "x", 1, "PLAN-WH-01", 1).unwrap();
+            tx.commit().unwrap();
+        }
+        let key = Key { day: "2026-12-15".into(), fact: fact.into(), channel: "x".into() };
+        let submitted = apply_local(&mut c, &key, Action::SubmitForReview {
+            actor: "写手".into(),
+            request_key: "wh-x-external".into(),
+            revision: 1,
+            title: "直出标题".into(),
+            body: "直出正文".into(),
+            source_task: 7001,
+            layout: Some(json!({"cover":null,"images":[{"media":"img-1","after":1,"alt":"试点截图"}]})),
+            media_ids: vec!["img-1".into()],
+            material_refs: vec![source_ref.into()],
+        }).unwrap();
+        assert_eq!(submitted["source"]["source_kind"], json!("hn"));
+        assert_eq!(submitted["source"]["source_ref"], json!(source_ref));
+        assert_eq!(submitted["chain"]["source"]["source_key"], json!(source_key));
+        assert_eq!(submitted["chain"]["source"]["source_ref"], json!(source_ref));
     }
 
     #[test]
