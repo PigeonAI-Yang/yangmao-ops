@@ -45,7 +45,9 @@ node tools/x-article-publish/final-text-to-note.mjs J:/PigeonYang/yangmao-assets
 
 `publish-article.mjs` 发布后仍按既有链自动调用 `quote-post.mjs`：优先读
 `note.md` 同目录 `quote-copy.txt`；若同目录只有 `hook-x.txt` 则兜底直读它；
-`--quote-copy` 仍可覆盖，`--no-quote` 仍可整段关闭。
+`--quote-copy` 仍可覆盖，`--no-quote` 仍可整段关闭；但跳过钩帖不是交付完成，
+台账会按 `quote_hook_missing` 落 `awaiting_reconciliation` 待人工裁处，CLI 也以
+退出码 8 拒绝把这次交付报成成功。
 
 ```
 node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode production --fact <fact> \

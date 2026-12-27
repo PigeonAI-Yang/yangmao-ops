@@ -165,7 +165,7 @@ if (cover) {
 
 // ═══ 串帖：长文发布后自动配发 quote 引流钩帖（站主 12-14 令启用）═══
 // 钩帖文案默认取 note.md 同目录 quote-copy.txt；同目录只有 hook-x.txt 时兜底直读，
-// --quote-copy <path> 可覆盖，--no-quote 整段关闭。钩帖成败不反向影响长文已成立的落账；但 B-014 起
+// --quote-copy <path> 可覆盖，--no-quote 整段关闭，但跳过不等于钩帖交付完成。钩帖成败不反向影响长文已成立的落账；但 B-014 起
 // 封面在网核验未通过时钩帖整段暂停（不给缺陷文章引流）。quote-post.mjs 自带发前
 // 幂等闸（主页已有同文案钩帖直接返回既有链接），重复出库不会双发。
 const runQuote = async (articleUrl) => {
@@ -249,7 +249,7 @@ if (MODE === "production") {
     console.log(`PUBLISHED COVER-DEFECT ${postUrl}`);
     process.exit(7);
   }
-  const quoteIncomplete=!quoteResult?.disabled&&!quoteResult?.quoteUrl;
+  const quoteIncomplete=!quoteResult?.quoteUrl;
   if(quoteIncomplete){
     log(`PUBLISHED WITH QUOTE-HOOK INCIDENT ${postUrl} — 长文在网但钩帖未闭环，台账已按漏发事故待裁，禁止自动重试`);
     finish({ok:false,postId,postUrl,verify,quote:quoteResult,delivery_incident:"quote_hook_missing"});

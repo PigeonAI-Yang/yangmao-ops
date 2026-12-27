@@ -101,6 +101,10 @@ try {
     pwsh -NoProfile -NonInteractive -File checks/auto-update-runtime-check.ps1
   }
 
+  Invoke-Step '5c. X article quote closeout regression tests' {
+    python -X utf8 checks/x-article-quote-closeout-check.py
+  }
+
   if (-not $SkipRust) {
     if (-not $env:CARGO_TARGET_DIR) {
       $sharedTarget = 'J:\PigeonYang\yangmao-ops\target'

@@ -2240,7 +2240,9 @@ mod finish_entry_tests {
             task_admin::schema(&c).unwrap();
             c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_post_metrics',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')", []).unwrap();
         }
-        let target = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        // 授单接口只接受未来时刻；给足未来余量，授单后再显式拨到已到期，
+        // 不让多次授单的执行耗时反过来决定测试成败。
+        let target = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let mut grant_ids = Vec::new();
         for index in 0..3 {
             let job = 9600 + index as i64;
@@ -2263,8 +2265,7 @@ mod finish_entry_tests {
             Json(json!({"action":"grant","post_job":9600,"target_at":target,"actor":"站长"})),
         ).await.unwrap().0;
         assert_eq!(grant["idempotent"], json!(true), "同一业务日同一发布意图应幂等返回已有单");
-        // 授单接口只接受未来时刻；授单成功后把夹具直接拨到已到期，
-        // 不用 1 秒 wall-clock 余量赌并行测试机器的调度延迟。
+        // 授单成功后把夹具直接拨到已到期，不用 wall-clock 余量赌调度延迟。
         let mature = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
         connection(&app.db).unwrap()
             .execute("UPDATE x_post_metrics_jobs SET target_at=?1", rusqlite::params![mature])
@@ -2309,7 +2310,7 @@ mod finish_entry_tests {
                 ],
             ).unwrap();
         }
-        let paired_target = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let paired_target = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let grant = x_post_metrics::apply(
             State(paired.clone()), host_headers(),
             Json(json!({"action":"grant","post_job":380,"target_at":paired_target,"actor":"站长"})),

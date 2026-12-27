@@ -4,9 +4,89 @@
 
 ## X 长文发布链
 
-代码与权威操作说明在 `tools/x-article-publish/README.md`。AI 只需要记住 canonical 形状和硬闸，不从旧需求文档猜行为。
+代码与权威操作说明在 `tools/x-article-publish/README.md`。canonical 终局是签发后的 `x_article` 原发布单排期，到点由工作台业务时钟自动执行薄壳链；AI 不人手另跑一套发布引擎，也不从旧需求文档猜行为。
 
-### 1. 文件交付包转 canonical 发布包
+### 1. canonical：台内排期自动发射
+
+发布前先在工作台完成签发证据链：
+
+1. writing-handoff `sign_off`（或已核实的 approve 自动桥接）使终版成为当前 approved 最新版。
+2. X 长文的版式内容包含封面、正文图位和 `quote_copy` 钩帖文案；`quote_copy` 是审定稿版内容，改动会改变 approved fingerprint。缺非空钩帖文案的版本不能排期。钩帖可在长文版面 UI「Quote 钩帖」下的「长文发布后的引用钩帖文案」字段填写，或随 Markdown 导入提交：
+
+   ```json
+   POST /api/days/:date/drafts/:fact/x_article/markdown
+   {
+     "markdown": "# 标题\n\n正文……",
+     "cover": "cover.png",
+     "files": {"cover.png": "<base64>"},
+     "expected_revision": 0,
+     "preview": false,
+     "quote_copy": "钩帖正文"
+   }
+   ```
+
+   导入端点接受缺省 `quote_copy` 以便早期写稿；但填写时必须是 2500 字符以内的非空纯文本，且要排期的审定版本最终必须有非空钩帖。文件导入只在原长文工作单草稿位和 `expected_revision` 匹配时写版，不能用导入绕过审稿或覆盖已交接稿。
+
+3. 本地装版视觉复核后调用 `POST /api/days/:date/drafts/:fact/x_article/workflow`：`{"action":"approve_layout","revision":<rev>}`。X 长文没有这一步时无法得到可交接指纹。
+4. `POST /api/days/:date/drafts/:fact/x_article/x-handoff/:rev` `{"action":"prepare"}`，随后 GET 同路径，从 `receipt.approved_fingerprint` 抄取完整 64 位 SHA-256。`prepare` 只冻结签发证据，不等于发布或排期。
+5. 从 writing-handoff 链/role-work 原单取真实 publish 单 id；长文办理挂在该原发布单，不凭标题另找或另建任务。
+
+原发布单读口：
+
+```text
+GET /api/days/:date/role-work/:id/browser
+```
+
+响应里的 `article_workbench` 给出当前 `operation`、`phase`、冻结稿版和 `schedule`。只在 `operation`、revision/fingerprint 与原签发证据匹配时续办；状态不明先回读原单。`schedule` 只接受已完成同稿私有预览/重开核对的原 operation（通常 `phase` 为 `ready_for_release` 或 `released`）；还停在装版、预览或 superseded 时，按当前 phase 的原命令续办，不直接跳排期。
+
+排期动作走同一原发布单：
+
+```json
+POST /api/days/:date/role-work/:id/browser/draft
+{
+  "action": "article_workbench",
+  "actor": "<原发布单办理人>",
+  "command": {
+    "step": "schedule",
+    "operation": "<article_workbench.operation>",
+    "confirmed": true,
+    "window": {
+      "due_at": "YYYY-MM-DDTHH:mm:ss+08:00",
+      "deadline_at": null,
+      "catchup_until": null,
+      "catchup_confirmed": false
+    }
+  }
+}
+```
+
+`due_at` 必须是北京时间、晚于现在且不早于稿件业务日；X 长文只可预约北京时间今天或明天的档期。`deadline_at` 缺省或为 null 时服务端给 30 分钟常规窗口；补发窗口必须另行显式确认。重复同一排期按原单幂等返回；不得换稿、换任务或重复放行。
+
+### 2. 到点后的自动执行链
+
+工作台业务时钟到点后自动处理，不需要人肉跑脚本：
+
+1. `x_dispatch` 把到期 `queued` 排期核验后推进到 `ready_for_browser`。
+2. 扩展/受管 Chrome 可用且签发保护仍匹配时，服务端把同一 dispatch row 原子切入 `shell_dispatching`。
+3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。
+4. 正文发布后自动按审定稿 `quote_copy` 发 X quote 引流钩帖。`--workbench-scheduled` 与 `--no-quote` 不兼容；工作台交付永远要求钩帖闭环。
+
+`final-text-to-note.mjs` 仍保留为外部文件交付包的兼容输入适配器，`publish-article.mjs` 手工入口也只是同一薄壳执行链的显式调用；它们不是第二套发布引擎，不得绕开台内签发、原单或台账。手工命令形状：
+
+```powershell
+node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode production `
+  --fact <fact> --day <YYYY-MM-DD> --rev <rev> `
+  --digest <receipt.approved_fingerprint> --task <publish单task>
+```
+
+关键约束：
+
+- 使用工作台已绑定、已配对的受管 Chrome/扩展。CLI 只向 `/api/article-shell` 提交 Markdown 和媒体；禁止调试端口、临时浏览器、GUI 点击或 DevTools 旁路。
+- `/api/article-shell` 当前硬校验 `day/fact/task/digest` 的形状、长文/钩帖幂等 intent 与同 fact/task 既有 dispatch 冲突；它**不会**替操作者重算签发指纹、证明 `--task` 就是正确 publish 单或复核访问停点。digest/task 传错不会被该端点兜底，调用前必须按上一步原单核对。
+- `--verify-only` 只创建并核验新草稿，不发布、不钩帖、不落发布台账；这是线上草稿动作，不是离线测试。
+- `--quote-copy` 可改钩帖文案来源；`--no-quote` 只在明确授权时整段跳过，但跳过不是交付完成，不能结 `published`。
+
+### 3. 文件交付包兼容输入
 
 交付目录输入：
 
@@ -25,36 +105,15 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 
 产物固定为 `note.md`、`images/`、`quote-copy.txt`、`file-delivery-report.json`。转换器会做发布前 round-trip；缺标题、缺封面、缺钩帖、远程图片、交付目录外图片或文件缺失都会非零拒绝。不要手工拼 `note.md` 绕开校验。
 
-### 2. 签发指纹准备与发布正文
-
-发布前先在工作台完成签发证据链：
-
-1. writing-handoff `sign_off`（或已核实的 approve 自动桥接）使终版成为当前 approved 最新版。
-2. 本地装版视觉复核后调用 `POST /api/days/:date/drafts/:fact/x_article/workflow`：`{"action":"approve_layout","revision":<rev>}`。X 长文没有这一步时无法得到可交接指纹。
-3. `POST /api/days/:date/drafts/:fact/x_article/x-handoff/:rev` `{"action":"prepare"}`，随后 GET 同路径，从 `receipt.approved_fingerprint` 抄取完整 64 位 SHA-256 作为 `--digest`。`prepare` 本身也要求每日清单绑定。
-4. `--task` 从 writing-handoff 链/role-work 原单中取真实 publish 单 id，不凭标题猜。
-
-发布命令：
-
-```powershell
-node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode production `
-  --fact <fact> --day <YYYY-MM-DD> --rev <rev> `
-  --digest <receipt.approved_fingerprint> --task <publish单task>
-```
-
-关键约束：
-
-- 使用工作台已绑定、已配对的受管 Chrome/扩展。CLI 只向 `/api/article-shell` 提交 Markdown 和媒体；禁止调试端口、临时浏览器、GUI 点击或 DevTools 旁路。
-- `/api/article-shell` 当前硬校验 `day/fact/task/digest` 的形状、长文/钩帖幂等 intent 与同 fact/task 既有 dispatch 冲突；它**不会**替操作者重算签发指纹、证明 `--task` 就是正确 publish 单或复核访问停点。digest/task 传错不会被该端点兜底，调用前必须按上一步原单核对。
-- `--verify-only` 只创建并核验新草稿，不发布、不钩帖、不落发布台账；这是线上草稿动作，不是离线测试。
-- 发布后自动按 `quote-copy.txt` 发 X quote 引流钩帖；`--quote-copy` 可改来源，`--no-quote` 只在明确授权时整段关闭。
-
-### 3. 核验、台账与不确定结果
+### 4. 核验、两阶段台账与不确定结果
 
 正文核验以编辑器服务端持久化证据和发布后 oEmbed/在网首图证据为准：
 
-- 装稿核验必须在整页 reload 后仍读到服务端封面；否则整篇放弃，不带病发布。
+- 装稿核验必须取得服务端持久化封面证据；否则整篇放弃，不带病发布。
 - 发布后必须实读在网文章首图。读不到封面或页面无法核验时，台账仍用于幂等闸，钩帖停发，退出码交人工补封面；不要立刻重发。
+- 长文正文发布成功后，dispatch 先落 `awaiting_quote_closure`；quote 钩帖结果回写后才结算终态。
+- 只有文章在网、封面核验可接受且 quote 钩帖 URL 确认时，终态才是 `published` 且 `delivery.complete=true`。
+- 钩帖缺失、未运行、未确认或被 `--no-quote` 跳过，终态都是 `awaiting_reconciliation`，`delivery.complete=false`，事故为 `quote_hook_missing`。封面实读缺陷或闭环中断同样待裁，不自动重试。
 - confirm 的 intent 文件是永久幂等闸。结果 unknown、提交超时、传输中断或 receipt 未决时，只能检查原帖、History、服务端 intent/audit 与正式 dispatch；不能换文件、换草稿或重跑。
 - `cleanup-intent.mjs` 只是维护闸门。先 `--dry-run` 诊断；真实释放必须提供 `--attest`，历史“点击结果未知”还须 `--allow-uncertain`。它不是跳过幂等闸的发布工具。
 

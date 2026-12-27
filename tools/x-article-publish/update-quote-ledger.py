@@ -26,7 +26,8 @@ if quote_url and not re.fullmatch(r"https://x\.com/ymtuanlive/status/\d{15,20}",
 if quote_url:
     qstatus, quote_complete = "published", True
 elif quote.get("disabled"):
-    qstatus, quote_complete = "disabled", True
+    # --no-quote 是明示跳过，不是钩帖交付完成；长文交付永远是文章+钩帖。
+    qstatus, quote_complete = "disabled", False
 elif quote.get("held_for_cover_defect"):
     qstatus, quote_complete = "held_for_cover_defect", False
 elif quote.get("missing_copy"):
