@@ -13,7 +13,7 @@ All rules below are enforced mechanically — do not duplicate them in prose:
 - `npm run lint:ext`: ESLint runtime bug checks on `browser-extension/*.js`.
 - `npm run typecheck` + `npm run build:next`: TypeScript check (`tsconfig.json`) and Vite build.
 - `cargo clippy --locked --bin yangmao-ops`: denies `correctness`, `suspicious`, `await_holding_lock`, `await_holding_refcell_ref`, and `if_same_then_else` (see `[lints.clippy]` in `Cargo.toml`).
-- `cargo test --locked --bin yangmao-ops` + 16 extension behavior suites.
+- `cargo test --locked --bin yangmao-ops` + 17 extension behavior suites.
 
 ## AI-facing workbench contract changes
 

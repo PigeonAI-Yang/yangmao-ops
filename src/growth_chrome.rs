@@ -674,7 +674,7 @@ fn source_used(c: &Connection, post: &str) -> rusqlite::Result<bool> {
 // 会把测量延迟绑在批次寿命上）；批次 technical 死亡的 shadow 行是真实观察数据，
 // 不因批次失败作伪。
 fn process_home_shadow(c: &Connection, day: &str, run: i64, version: i64, batch: u64,
-    viewport: u64, shadow: &Value, policy: &crate::growth_policy::GrowthPolicy,
+    parameter_version: i64, viewport: u64, shadow: &Value, policy: &crate::growth_policy::GrowthPolicy,
     now: DateTime<FixedOffset>) -> Result<bool> {
     let batches = shadow["batches"].as_array().cloned().unwrap_or_default();
     if batches.is_empty() || batches.len() > 30 { return Ok(false) }
@@ -694,6 +694,7 @@ fn process_home_shadow(c: &Connection, day: &str, run: i64, version: i64, batch:
     let mut detail: Vec<Value> = Vec::new();
     let mut drain_seen = BTreeSet::new();
     let mut candidate_total = 0u64;
+    let sample_receipt=json!({"parameter_version":parameter_version}).to_string();
     for batch in batches.iter() {
         if !batch.is_object() { return Ok(false) }
         hydration_batches += 1;
@@ -734,8 +735,8 @@ fn process_home_shadow(c: &Connection, day: &str, run: i64, version: i64, batch:
             if source_used(c, &post)? { filtered_used += 1; continue; }
             if !policy.matches_topic(body) { filtered_topic += 1; continue; }
             inserted += c.execute("INSERT INTO growth_chrome_samples(day,task_run,policy_version,source_id,source_url,
-                authorizer,approval_reference,authorized_at,phase) VALUES(?1,?2,?3,?4,?5,'shadow-hydration','passive_hydration_only',?6,'authorized')",
-                params![day,run,version,post,url,now.to_rfc3339()])? as u64;
+                authorizer,approval_reference,authorized_at,phase,receipt) VALUES(?1,?2,?3,?4,?5,'shadow-hydration','passive_hydration_only',?6,'authorized',?7)",
+                params![day,run,version,post,url,now.to_rfc3339(),sample_receipt.as_str()])? as u64;
             source_ids.push(c.last_insert_rowid());
         }
     }
@@ -855,12 +856,13 @@ fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt:
     let mut queued=0;
     let mut source_ids=Vec::new();
     if captured {
+        let sample_receipt=json!({"parameter_version":receipt["parameter_version"].clone()}).to_string();
         for url in receipt["roots"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let (url,post)=source_url(url).context("首页原帖标识无效")?;
             if source_used(c,&post)?{continue;}
             queued+=c.execute("INSERT INTO growth_chrome_samples(day,task_run,policy_version,source_id,source_url,
-                authorizer,approval_reference,authorized_at,phase) VALUES(?1,?2,?3,?4,?5,'工作台关注班','原班首页自动发现',?6,'authorized')",
-                params![day,run,version,post,url,now.to_rfc3339()])?;
+                authorizer,approval_reference,authorized_at,phase,receipt) VALUES(?1,?2,?3,?4,?5,'工作台关注班','原班首页自动发现',?6,'authorized',?7)",
+                params![day,run,version,post,url,now.to_rfc3339(),sample_receipt.as_str()])?;
             source_ids.push(c.last_insert_rowid());
         }
     }
@@ -949,10 +951,13 @@ struct Job {
     phase: String,
     lease: Option<String>,
     thread: Option<String>,
+    parameter_version: i64,
 }
 fn get(c: &Connection, day: &str, id: i64) -> Result<Job> {
-    c.query_row("SELECT task_run,policy_version,source_url,phase,lease,thread FROM growth_chrome_samples WHERE day=?1 AND id=?2",
-        params![day,id],|r|Ok(Job{run:r.get(0)?,version:r.get(1)?,url:r.get(2)?,phase:r.get(3)?,lease:r.get(4)?,thread:r.get(5)?}))
+    c.query_row("SELECT task_run,policy_version,source_url,phase,lease,thread,
+        COALESCE(json_extract(receipt,'$.parameter_version'),0) FROM growth_chrome_samples WHERE day=?1 AND id=?2",
+        params![day,id],|r|Ok(Job{run:r.get(0)?,version:r.get(1)?,url:r.get(2)?,phase:r.get(3)?,lease:r.get(4)?,
+            thread:r.get(5)?,parameter_version:r.get(6)?}))
         .optional()?.context("没有由原岗放行的本单采样")
 }
 
@@ -1460,7 +1465,7 @@ fn apply_inner(app: &App, day: &str, actor: &str, input: Input) -> Result<Value>
                 let shadow_result=(||{
                     tx.execute_batch("SAVEPOINT home_shadow")?;
                     let outcome=crate::growth_policy::at_version(&tx,version)
-                        .and_then(|policy|process_home_shadow(&tx,day,run,version,batch,viewport,&shadow,&policy,now));
+                        .and_then(|policy|process_home_shadow(&tx,day,run,version,batch,receipt["parameter_version"].as_i64().unwrap_or(0),viewport,&shadow,&policy,now));
                     match outcome {
                         Ok(processed) => { tx.execute_batch("RELEASE home_shadow")?; Ok(processed) }
                         Err(error) => {
@@ -1656,7 +1661,9 @@ fn check_read(c: &Connection, day: &str, id: i64, lease: &str,
     }
     let thread = job.thread.as_deref().map(serde_json::from_str::<Value>).transpose()?.unwrap_or(Value::Null);
     let sample_limit = crate::growth_policy::at_version(c, job.version)?.sample_limit;
+    let parameters = crate::task_parameters::follow_at_version(c, job.parameter_version)?;
     Ok(json!({"status":job.phase,"authors":thread["authors"],"sample_limit":sample_limit,
+        "parameters":parameters,
         "recorded_profiles":recorded_profiles(&thread)}))
 }
 
@@ -2286,10 +2293,13 @@ mod tests {
             candidate("1111111111111111", "alice", "这个 AI 模型真的越来越强"),
             candidate("2222222222222222", "bob", "今天天气不错适合出门散步"),
         ])]);
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 9, 1, &drain,
             &GrowthPolicy::default(), now()).unwrap();
         assert!(done);
         assert_eq!(count_samples(&db), 1);
+        let frozen_version: i64 = db.query_row(
+            "SELECT json_extract(receipt,'$.parameter_version') FROM growth_chrome_samples", [], |r| r.get(0)).unwrap();
+        assert_eq!(frozen_version, 9, "shadow 入池样本必须冻结本批参数版本");
         let row = shadow_row(&db);
         assert_eq!(row.0, 1);
         assert_eq!(row.1, 37);
@@ -2317,7 +2327,7 @@ mod tests {
             candidate("3333333333333333", "carol", "AI 新帖候选"),
             candidate("3333333333333333", "carol", "AI 新帖候选"),
         ])]);
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 0, 1, &drain,
             &GrowthPolicy::default(), now()).unwrap();
         assert!(done);
         assert_eq!(count_samples(&db), 2, "预置 1 + 新入池 1");
@@ -2334,7 +2344,7 @@ mod tests {
     #[test]
     fn empty_batches_rejected_as_malformed() {
         let db = shadow_db();
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &json!({"batches": []}),
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 0, 1, &json!({"batches": []}),
             &GrowthPolicy::default(), now()).unwrap();
         assert!(!done, "空 drain 整体跳过");
         let rows: i64 = db.query_row("SELECT COUNT(*) FROM growth_chrome_home_shadow", [], |r| r.get(0)).unwrap();
@@ -2349,7 +2359,7 @@ mod tests {
             json!({"text": "缺 url"}),
             candidate("4444444444444444", "dave", "AI 正常候选"),
         ])]);
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 0, 1, &drain,
             &GrowthPolicy::default(), now()).unwrap();
         assert!(done);
         assert_eq!(count_samples(&db), 1);
@@ -2366,7 +2376,7 @@ mod tests {
             big.push(candidate(&format!("{:016}", 5000000000000000u64 + i), "eve", "AI"));
         }
         let drain = shadow(vec![batch(big)]);
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 0, 1, &drain,
             &GrowthPolicy::default(), now()).unwrap();
         assert!(!done, "单批 >80 候选整体跳过");
     }
@@ -2376,7 +2386,7 @@ mod tests {
         let db = shadow_db();
         let mut drain = shadow(vec![batch(vec![candidate("6666666666666666", "fred", "AI")])]);
         drain["template"] = json!({"op": "HomeTimeline", "url": "https://x.com/i/api/graphql/abc/HomeTimeline?variables=%7B%22cursor%22%3A%22x%22%7D", "observed_at": 1});
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 0, 1, &drain,
             &GrowthPolicy::default(), now()).unwrap();
         assert!(done);
         let detail: String = db.query_row("SELECT batches_detail FROM growth_chrome_home_shadow LIMIT 1", [], |r| r.get(0)).unwrap();
@@ -2394,7 +2404,7 @@ mod tests {
             "parse_failed": true, "candidates": [],
         });
         let drain = shadow(vec![marker]);
-        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 1, &drain,
+        let done = process_home_shadow(&db, "2026-12-09", 1, 0, 7, 0, 1, &drain,
             &GrowthPolicy::default(), now()).unwrap();
         assert!(done, "parse_failed 标记批次是合法批次形状必须落账");
         let (hyd, malformed, entries): (i64, i64, i64) = db.query_row(

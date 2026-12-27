@@ -62,7 +62,7 @@ try {
     node checks/morning-overview-check.cjs
   }
 
-  Invoke-Step '5. Browser extension behavior tests (16 suites)' {
+  Invoke-Step '5. Browser extension behavior tests (17 suites)' {
     $suites = @(
       @('checks/tab-pileup-recovery-20261215.cjs'),
       @('checks/verify-closeout-paths.cjs', 'browser-extension/background.js'),
@@ -71,6 +71,7 @@ try {
       @('checks/lane-window-check.cjs'),
       @('checks/night-ssr-signal-check.cjs'),
       @('checks/growth-ssr-thread-check.cjs'),
+      @('checks/growth-injection-timeout-check.cjs'),
       @('checks/follow-close-check.cjs'),
       @('checks/use-and-close-check.cjs'),
       @('checks/x-lists-stoplogic-check.cjs'),
