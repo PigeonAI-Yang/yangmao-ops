@@ -277,6 +277,19 @@ GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
 
    只有 GET 响应中的 `receipt.can_withdraw_schedule:true`、job/intent/receipt 全部匹配时才可调用；已提交或结果不明只对账。
 
+#### budget_wait 期间 composer rebound 的现行语义
+
+`compose_navigation.rebound=true` 本身不是失败，也不是「budget_wait 期间已换人/已换稿」的同义词：它是**挂载期**事实，表示 home 打开 composer 后原 handoff proof 没有直接落在可用撰写文档上，扩展已通过 `bind_composer_document` 绑定到实际 composer 文档。它不能单独证明等待期间发生了什么；等待期间的恢复要看 trace 里的 `budget_wait_composer_rebound_recovered`（带 `rebound_kind`）。是否安全取决于重绑前后的证据，而不是这个布尔值本身。
+
+短帖执行在 `budget_wait` 每次等待结束后、下一次提交 intent 前复核撰写器。普通 proof 仍精确有效时直接继续；proof 丢失或 editor 节点被框架换掉时，只允许一次证据链完整的重绑恢复：
+
+- 恢复前后都必须有标签页级 mutation 取证 `seen:false` 且 CreateTweet/CreateNoteTweet 列表为空；`seen:true` 或取证不明一律按 `unknown` 对账，绝不再次点击。
+- 页面仍必须精确位于本单 compose path；作者身份、逐字正文、唯一可用发表控件、无上传错误必须重新成立。
+- 纯文稿必须零附件；单图/有序多图必须仍是已审定媒体。跨文档恢复只接受更强媒体证据：blob 原字节 SHA 或本单上传会话 `media_id`；同一文档内的框架重渲染可以沿用该文档已有的上传证明。
+- 真实文档替换、作者不符、正文任何字变化、媒体缺证/错证、附件污染或提交控件不明都不是可恢复 rebound，仍 fail-closed 为 `not_submitted` / `composer_changed_during_budget_wait`。
+
+排查回执时不要把 `compose_navigation.rebound=true` 单独当事故；看 trace 是否出现 `budget_wait_composer_rebound_recovered`、终态 `receipt.reason/stage`、失败时的 `receipt.rebind_failure` 与 `mutation_evidence`。只要 mutation 证据不是明确空白，就只能核原帖/原回执，不得重发。
+
 ## X 已发帖指标回采
 
 排查读口：

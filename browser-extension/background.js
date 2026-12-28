@@ -121,7 +121,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // background-sw-rNN.js 文件名——版本错位迫使下一次浏览器装载重注册,
 // 文件名戳避开脚本缓存。BOOTED_AT 是本次 worker 启动时刻,供区分
 // 「同一 id 但换了实例」。
-const BUILD_ID = "swbootfix-20261228T115824Z-r159";
+const BUILD_ID = "budgetrebind-20261228T130500Z-r160";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -1331,8 +1331,15 @@ async function inspect(phase, expected) {
   const authorPortrait=(proof&&proof.portrait)||(idProof&&idProof.portrait)||null;
   const readPrepared=(phase==="observe_prepared"||phase==="rebind_prepared")&&expected.reuse===true;
   const adopting=phase==="bind_composer_document";
+  const rebindFilled=phase==="rebind_filled_composer";
   if(adopting&&(location.href!==expected.origin+expected.composePath||proof))return {reason:"composer_handoff_unconfirmed"};
-  if(phase!=="diagnose"&&!readPrepared&&!adopting&&(proof?.nonce!==expected.nonce||proof.account!==expected.account))return {reason:"composer_document_changed",
+  if(rebindFilled&&location.href!==expected.origin+expected.composePath)return {reason:"composer_handoff_unconfirmed"};
+  if(rebindFilled&&proof&&(proof.nonce!==expected.nonce||proof.account!==expected.account))return {reason:"composer_document_changed",
+    diagnostics:{phase,location_href:location.href,expected_compose_path:expected.composePath,
+      proof_present:Boolean(proof),nonce_matches:proof?.nonce===expected.nonce,
+      account_matches:proof?.account===expected.account,editor_bound:Boolean(proof?.editor),
+      dialog_count:dialogs().length,body_ready:document.readyState}};
+  if(phase!=="diagnose"&&!readPrepared&&!adopting&&!rebindFilled&&(proof?.nonce!==expected.nonce||proof.account!==expected.account))return {reason:"composer_document_changed",
     diagnostics:{phase,location_href:location.href,expected_compose_path:expected.composePath,
       proof_present:Boolean(proof),nonce_matches:proof?.nonce===expected.nonce,
       account_matches:proof?.account===expected.account,editor_bound:Boolean(proof?.editor),
@@ -1400,7 +1407,7 @@ async function inspect(phase, expected) {
   };
   let pageRoot=null,pageEvidence=null;
   if(!dialogList.length&&location.href===expected.origin+expected.composePath&&
-     (adopting||proof?.account===expected.account&&(proof.nonce===expected.nonce||readPrepared))){
+     (adopting||rebindFilled||proof?.account===expected.account&&(proof.nonce===expected.nonce||readPrepared))){
     const fields=candidates.filter(node=>writable(node)&&!node.closest(dialogSelector));
     const field=fields.length===1?fields[0]:null;
     const main=field?.closest(pageRegion);
@@ -1474,8 +1481,8 @@ async function inspect(phase, expected) {
   if(!owned)return {reason:"composer_unconfirmed",diagnostics};
   const {node:editor,root}=owned;
   const fullPage=root===pageRoot;
-  if(proof?.pageRoot&&proof.pageRoot!==root||
-     proof?.handoffEditor&&(proof.handoffEditor!==editor||proof.handoffRoot!==root))
+  if(!rebindFilled&&(proof?.pageRoot&&proof.pageRoot!==root||
+     proof?.handoffEditor&&(proof.handoffEditor!==editor||proof.handoffRoot!==root)))
     return {reason:"editor_changed_after_text_input",diagnostics};
   // Use controls in the editor's own surface, ignoring nested dialog controls.
   const owns=node=>fullPage?
@@ -1572,7 +1579,7 @@ async function inspect(phase, expected) {
     globalThis.__ymOwnComposer={nonce:expected.nonce,account:expected.account,handoffEditor:editor,handoffRoot:root};
     return {editor:true,rebound:true,diagnostics};
   }
-  if(!authorProven)return {reason:"composer_author_unconfirmed",diagnostics:{...diagnostics,adopting:false,author_check:authorCheckDiag()}};
+  if(!authorProven&&!rebindFilled)return {reason:"composer_author_unconfirmed",diagnostics:{...diagnostics,adopting:false,author_check:authorCheckDiag()}};
   if(value===null)return {reason:"draft_blocks_unconfirmed",diagnostics};
   if(phase==="read_text"||phase==="restore_empty_focus"||phase==="restore_focus"||phase==="paste_mention_break"){
     if(proof.editor!==editor)return {reason:"editor_changed_after_text_input"};
@@ -1826,7 +1833,7 @@ async function inspect(phase, expected) {
     // keyboard.type 同一管线),每字之间由页外校验净增长。
     return {focused:true,composerSurface:fullPage?"full_page":"dialog"};
   }
-  if(proof.editor&&proof.editor!==editor)return {reason:"editor_changed_after_text_input"};
+  if(!rebindFilled&&proof.editor&&proof.editor!==editor)return {reason:"editor_changed_after_text_input"};
   if(phase==="upload"){
     if(proof.editor!==editor||!textMatches)return {reason:"text_changed_before_upload"};
     // 有序多图:一次有序绑定动作。全部审定原图按位置顺序装进同一个
@@ -1896,10 +1903,68 @@ async function inspect(phase, expected) {
   const orderedOk=expected.orderedSha?Boolean(proof?.orderedSent&&
      orderedTiles&&orderedTiles.length===expected.orderedSha.length&&
      orderedTiles.every(tile=>tile.loaded&&(tile.src_kind==="blob"||tile.src_kind==="pbs"))):null;
+  const submitUsable=button&&!button.disabled&&button.getAttribute("aria-disabled")!=="true"&&(!fullPage||reachable(button));
   const ready=proof?.editor===editor&&textMatches&&!uploadError&&
      Boolean(expected.orderedSha?orderedOk:
-       expected.media?proof.imageSent&&proof.uploadedSha===expected.media.sha&&imageShape:attachments.length===0&&(!fullPage||!draftContaminated()))&&button&&
-     !button.disabled&&button.getAttribute("aria-disabled")!=="true"&&(!fullPage||reachable(button));
+       expected.media?proof.imageSent&&proof.uploadedSha===expected.media.sha&&imageShape:attachments.length===0&&(!fullPage||!draftContaminated()))&&submitUsable;
+  if(rebindFilled){
+    const sameProof=Boolean(proof&&proof.nonce===expected.nonce&&proof.account===expected.account);
+    const mediaProof=expected.rebind_media_proof&&typeof expected.rebind_media_proof==="object"?expected.rebind_media_proof:{};
+    let mediaOk=false,mediaProofKind=null;
+    const mediaFacts={};
+    if(expected.orderedSha){
+      const idsByPosition=Array.isArray(mediaProof.ordered_media_ids)?mediaProof.ordered_media_ids:[];
+      const tileProofs=(orderedTiles||[]).map((tile,i)=>{
+        const exactBlob=tile.src_kind==="blob"&&tile.sha===expected.orderedSha[i];
+        const sessionPbs=tile.src_kind==="pbs"&&Array.isArray(idsByPosition[i])&&idsByPosition[i].includes(tile.media_id);
+        const sameDocumentUpload=sameProof&&proof.orderedSent===true;
+        return exactBlob?"blob_sha":sessionPbs?"upload_session_media_id":sameDocumentUpload?"same_document_upload":null;
+      });
+      mediaOk=Boolean(orderedTiles&&orderedTiles.length===expected.orderedSha.length&&
+        orderedTiles.every(tile=>tile.loaded&&(tile.src_kind==="blob"||tile.src_kind==="pbs"))&&
+        tileProofs.every(kind=>kind!==null));
+      mediaProofKind=mediaOk?[...new Set(tileProofs)].join("+"):null;
+      mediaFacts.ordered_tile_proofs=tileProofs;
+    }else if(expected.media){
+      const preview=image?.currentSrc||image?.src||"";
+      let blobSha=null,blobShaError=null;
+      if(preview.startsWith("blob:")){
+        try{
+          const bytes=new Uint8Array(await(await fetch(preview)).arrayBuffer());
+          blobSha=[...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))]
+            .map(b=>b.toString(16).padStart(2,"0")).join("");
+        }catch(error){blobShaError=String(error?.name||"error");}
+      }
+      const mediaId=image?mediaIdOf(image):null;
+      const singleIds=Array.isArray(mediaProof.single_media_ids)?mediaProof.single_media_ids:[];
+      const exactBlob=Boolean(blobSha&&blobSha===expected.media.sha);
+      const sessionPbs=Boolean(mediaId&&singleIds.includes(mediaId));
+      const sameDocumentUpload=sameProof&&proof.imageSent===true&&proof.uploadedSha===expected.media.sha;
+      mediaOk=Boolean(imageShape&&(exactBlob||sessionPbs||sameDocumentUpload));
+      mediaProofKind=exactBlob?"blob_sha":sessionPbs?"upload_session_media_id":sameDocumentUpload?"same_document_upload":null;
+      mediaFacts.single_media={src_kind:preview.startsWith("blob:")?"blob":mediaId?"pbs":null,
+        sha_match:exactBlob,media_id:mediaId,upload_session_match:sessionPbs,
+        same_document_upload:Boolean(sameDocumentUpload),blob_sha_error:blobShaError};
+    }else{
+      mediaOk=attachments.length===0&&(!fullPage||!draftContaminated());
+      mediaProofKind=mediaOk?"text_only":null;
+    }
+    const surfaceContinuity=!sameProof||Boolean(proof.pageRoot)===fullPage;
+    const rebindChecks={author:Boolean(authorProven),body_exact:textMatches,submit_control:Boolean(submitUsable),
+      media:mediaOk,upload_error:!uploadError,same_document_proof:sameProof,surface_continuity:surfaceContinuity};
+    if(!(rebindChecks.author&&rebindChecks.body_exact&&rebindChecks.submit_control&&rebindChecks.media&&
+         rebindChecks.upload_error&&rebindChecks.surface_continuity))
+      return {reason:"filled_composer_rebind_unconfirmed",diagnostics:{...diagnostics,rebind_checks:rebindChecks,media_facts:mediaFacts}};
+    const nextProof={...(sameProof?proof:{}),nonce:expected.nonce,account:expected.account,
+      editor,handoffEditor:editor,handoffRoot:root,reboundValidated:true,reboundMediaProof:mediaProofKind,
+      ...(authorDisplayName?{displayName:authorDisplayName}:{}),...(authorPortrait?{portrait:authorPortrait}:{}),
+      ...(expected.orderedSha?{orderedSent:true}:expected.media?{imageSent:true,uploadedSha:expected.media.sha}:{})};
+    if(fullPage)nextProof.pageRoot=root;
+    else delete nextProof.pageRoot;
+    globalThis.__ymOwnComposer=nextProof;
+    return {editor:true,rebound:true,rebound_kind:sameProof?"same_document_rerender":"document_rebind",
+      diagnostics:{...diagnostics,rebind_checks:rebindChecks,media_facts:mediaFacts}};
+  }
   if(phase==="act"){
     if(!Number.isFinite(expected.windowEnd)||Date.now()>=expected.windowEnd)
       return {reason:"window_elapsed_before_click"};
@@ -1977,7 +2042,8 @@ async function sourceMedia(send,pack){
   const sha=await sha256(bytes);
   if(sha!==pack.media.id||original.mime!==pack.media.mime)throw Error("审定原图指纹或类型不符");
   const image=await createImageBitmap(new Blob([bytes],{type:original.mime}),{imageOrientation:"from-image"});
-  try{return {sha,base64:original.base64,mime:original.mime,width:image.width,height:image.height};}
+  try{return {sha,base64:original.base64,mime:original.mime,width:image.width,height:image.height,
+    md5:YangmaoUploadBind.md5hex(bytes)};}
   finally{image.close();}
 }
 
@@ -3008,11 +3074,61 @@ function waitForBudgetTick(id){return new Promise(resolve=>budgetTickWaiters.add
 function wakeBudgetTickWaiters(){
   for(const waiter of [...budgetTickWaiters]){budgetTickWaiters.delete(waiter);waiter.resolve();}
 }
+// budget_wait 后的可恢复 rebound 只在证据链完整时成立：先用 tab 级
+// mutation 取证证明观察窗内没有 CreateTweet/CreateNoteTweet，再让页内
+// 相位重校账号、逐字正文、媒体事实和发表控件。跨文档恢复只接受更强的
+// 媒体证据（blob 原字节 SHA 或上传会话 media_id）；同文档框架重渲染可
+// 沿用本文档既有上传证明。任何 mutation 缺失/不明都交 unknown 对账，
+// 绝不把「可能已发」当成未提交再点一次。
+async function recoverComposerForBudgetWait({capture,view,expected,media,isOrdered,orderedApproved,reuse,setComposeDocument}){
+  const mutationGate=async()=>{
+    if(!capture||typeof capture.mutationEvidence!=="function")return {clear:false,uncertain:true,detail:"capture_unavailable"};
+    let evidence=null;
+    try{evidence=await capture.mutationEvidence();}
+    catch(error){return {clear:false,uncertain:true,detail:String(error?.message||error).slice(0,120)};}
+    const mutations=Array.isArray(evidence?.mutations)?evidence.mutations:null;
+    if(evidence?.seen===false&&mutations&&mutations.length===0)return {clear:true};
+    return {clear:false,uncertain:evidence?.seen!==true,seen:evidence?.seen===true,
+      detail:typeof evidence?.error==="string"?evidence.error.slice(0,120):null};
+  };
+  const pre=await mutationGate();
+  if(!pre.clear)return {unknown:true,reason:pre.seen?"mutation_evidence_before_intent":"mutation_evidence_uncertain_before_intent",
+    detail:pre.detail};
+  const collected=YangmaoUploadBind.collectUploadSessions(capture&&typeof capture.uploadRequests==="function"?capture.uploadRequests():[]);
+  const provenIdsForMd5=md5=>{
+    if(!md5)return [];
+    const ids=[...new Set(collected.sessions.filter(session=>session.original_md5===md5).map(session=>session.media_id))];
+    if(ids.length!==1)return [];
+    const dirty=collected.contradictions.some(item=>
+      item.original_md5===md5||item.media_id===ids[0]||
+      (Array.isArray(item.ids)&&item.ids.includes(ids[0])));
+    return dirty?[]:ids;
+  };
+  const reboundInput={...expected,rebind_media_proof:{
+    single_media_ids:media?provenIdsForMd5(media.md5):[],
+    ordered_media_ids:isOrdered?(orderedApproved||[]).map(item=>provenIdsForMd5(item?.md5)):null}};
+  const rebound=await view("rebind_filled_composer",reboundInput);
+  if(rebound.stop)return {access_stop:rebound.stop};
+  if(!rebound.editor||rebound.rebound!==true||typeof rebound.documentId!=="string")
+    return {recovered:false,reason:rebound.reason||"filled_composer_rebind_unconfirmed",diagnostics:rebound.diagnostics};
+  if(reuse&&rebound.documentId!==reuse.document_id)
+    return {recovered:false,reason:"composer_document_changed",diagnostics:{rebound_document_id:rebound.document_id,
+      prepared_document_id:reuse.document_id}};
+  setComposeDocument(rebound.documentId);
+  const confirmed=await view("composer");
+  if(confirmed.stop)return {access_stop:confirmed.stop};
+  if(!confirmed.ready)return {recovered:false,reason:confirmed.reason||"rebound_composer_recheck_failed",
+    diagnostics:confirmed.diagnostics};
+  const post=await mutationGate();
+  if(!post.clear)return {unknown:true,reason:post.seen?"mutation_evidence_before_intent":"mutation_evidence_uncertain_before_intent",
+    detail:post.detail};
+  return {recovered:true,observation:confirmed,document_id:rebound.documentId,rebound_kind:rebound.rebound_kind||null};
+}
 // 提交意图等待与点击授权闸门。抽取为共享生产函数，隔离测试必须调用它并
 // 用真实返回值驱动，不允许测试自行推断是否允许点击。
 async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evidence,
   orderedApproved,orderedTileFacts,buildOrderedEvidence,windowEnd,checked,view,waiting,
-  finish,job,trackedEntry,finishSealed,getJobsEntry=()=>trackedEntry,progress=()=>{}}){
+  finish,job,trackedEntry,finishSealed,getJobsEntry=()=>trackedEntry,progress=()=>{},recoverComposer=null}){
   const active=()=>{
     const current=getJobsEntry();
     return current && current===trackedEntry && current.lease===job.lease &&
@@ -3050,13 +3166,48 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
       if(!active())
         return {outcome:"finish",value:await finish("unknown",
           {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
-      const still=await view("composer");
+      // r146：不再用长 setTimeout 在事件尾帧里盲等；挂起到全局 alarm 唤醒集合，
+      // 由每30秒 POLL alarm 回调统一 resolve，让 async 续体在新事件里继续重发 intent。
+      progress("budget_wait");
+      await waitForBudgetTick(job.id);
+      // 只有 alarm 真正唤醒了这个续体才记进步；alarm 自己打点会让同步死循环
+      // 仍被误判存活。连续等待的 tick 在 trace 内折叠为一条并累加 count。
+      progress("budget_wait_tick");
+      if(!active())
+        return {outcome:"finish",value:await finish("unknown",
+          {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
+      // 复核必须发生在等待结束之后、下一次 submit_intent 之前：等待前完好
+      // 不能证明几十分钟后仍完好。普通 ready 直接通过；不 ready 时只允许
+      // recoverComposer 用完整证据链重绑可恢复 rebound，真实替换仍在这里
+      // fail-closed。
+      let still=await view("composer");
       if(still.stop)return {outcome:"finish",value:await finish("access_stop",still.stop)};
+      let reboundFailure=null;
+      if(!still.ready&&recoverComposer){
+        const recovery=await recoverComposer(still);
+        if(recovery?.access_stop)return {outcome:"finish",value:await finish("access_stop",recovery.access_stop)};
+        if(recovery?.unknown)return {outcome:"finish",value:await finish("unknown",
+          {reason:recovery.reason||"mutation_evidence_uncertain_before_intent",stage:"submit_intent",
+            ...(recovery.detail?{detail:recovery.detail}:{})})};
+        if(recovery?.recovered&&recovery.observation?.ready){
+          still=recovery.observation;
+          if(typeof recovery.document_id==="string")ready.document_id=recovery.document_id;
+          // 跨文档重绑后 blob: 预览 URL 随旧文档一起灭失；点击前稳定性
+          // 必须对准重绑复核时的新预览源。媒体等价性已在 rebind 相位用
+          // 字节 SHA 或上传会话 media_id 证明，这里不是放宽媒体校验。
+          if(!isOrdered&&"previewSrc" in recovery.observation)ready.previewSrc=recovery.observation.previewSrc;
+          progress("budget_wait_composer_rebound_recovered",{rebound_kind:recovery.rebound_kind||null});
+        }else if(recovery?.recovered===false){
+          reboundFailure={reason:recovery.reason||"filled_composer_rebind_unconfirmed",
+            ...(recovery.diagnostics?.rebind_checks?{rebind_checks:recovery.diagnostics.rebind_checks}:{})};
+        }
+      }
       if(!active())
         return {outcome:"finish",value:await finish("unknown",
           {reason:"execution_closed_during_budget_wait",stage:"submit_intent"})};
       if(!still.ready)return {outcome:"finish",value:await finish("not_submitted",
-        {reason:"composer_changed_during_budget_wait",stage:"submit_intent"})};
+        {reason:"composer_changed_during_budget_wait",stage:"submit_intent",
+          ...(reboundFailure?{rebind_failure:reboundFailure}:{})})};
       // 多图在每次等待后重采瓷砖证据；单图/纯文沿用原 composer 复核。
       if(isOrdered){
         if(!Array.isArray(still.orderedTiles)||
@@ -3067,13 +3218,6 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
         orderedTileFacts.splice(0,orderedTileFacts.length,...still.orderedTiles);
         evidence=buildOrderedEvidence();
       }
-      // r146：不再用长 setTimeout 在事件尾帧里盲等；挂起到全局 alarm 唤醒集合，
-      // 由每30秒 POLL alarm 回调统一 resolve，让 async 续体在新事件里继续重发 intent。
-      progress("budget_wait");
-      await waitForBudgetTick(job.id);
-      // 只有 alarm 真正唤醒了这个续体才记进步；alarm 自己打点会让同步死循环
-      // 仍被误判存活。连续等待的 tick 在 trace 内折叠为一条并累加 count。
-      progress("budget_wait_tick");
       continue;
     }
     if(!response||typeof response!=="object"||response.recorded!==true||response.id!==job.id||
@@ -3616,7 +3760,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         const deletePhase=/^delete_/.test(phase);
         const fixed=document||(daily?(profileRead?dailyProfileDocument:phase==="public"?publicDocument:null):null)
           ||(deletePhase?publicDocument:null)
-          ||(!["hint","public","published_profile"].includes(phase)&&!deletePhase?reuse?.document_id||composeDocument:null);
+          ||(!["hint","public","published_profile","rebind_filled_composer"].includes(phase)&&!deletePhase?reuse?.document_id||composeDocument:null);
         const target=fixed?{tabId:tab.id,documentIds:[fixed]}:{tabId:tab.id,frameIds:[0]};
         let entry;
         try{
@@ -3643,7 +3787,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           throw error;
         }
         if(fixed&&(entry?.frameId!==0||entry.documentId!==fixed))return {reason:"composer_document_changed"};
-        if(["open_native","composer","bind_composer_document"].includes(phase)&&entry?.frameId===0&&entry.result)
+        if(["open_native","composer","bind_composer_document","rebind_filled_composer"].includes(phase)&&entry?.frameId===0&&entry.result)
           return {...entry.result,documentId:entry.documentId};
         // 原帖文档绑定:进入 public 相位的注入只要结果不是
         // public_target_changed,就证明它已越过 inspect 里的
@@ -4031,10 +4175,12 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       const windowEnd=Date.parse(job.deadline);
       if(!Number.isFinite(windowEnd))return finish("not_submitted",{reason:"invalid_deadline",stage:"submit_intent"});
       const gate=await resolveIntentForAct({send,core,expected,
-        ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id},
+        ready:{...ready,tab_id:tab.id,document_id:reuse?.document_id||composeDocument},
         media,isOrdered,evidence,orderedApproved,orderedTileFacts,buildOrderedEvidence,
         windowEnd,checked,view,waiting,finish,job,trackedEntry,finishSealed,progress:mark,
-        getJobsEntry:()=>jobs.get(job.id)});
+        getJobsEntry:()=>jobs.get(job.id),
+        recoverComposer:async()=>recoverComposerForBudgetWait({capture,view,expected,media,isOrdered,orderedApproved,reuse,
+          setComposeDocument:doc=>{composeDocument=doc;}})});
       if(gate.outcome==="finish")return gate.value;
       const sent=gate.intent;
       filedIntentAt=sent.intent_at;
