@@ -5,11 +5,27 @@
 // server ledger; no browser or network needed. The in-page inspector itself
 // is covered by other suites — here it is stubbed through the lane's deps
 // seam so the tests exercise the lane's own sequencing and one-shot ledger.
+// Identity gate: the lane's home-confirmation runs the REAL identity-proof.js
+// inside jsdom pages shaped like production /home and /compose/post (dialog
+// from job501), proving the old null-URL /compose/post gate could only yield
+// unconfirmed/wrong and the fixed lane confirms on exact /home first.
+// Failure evidence: every non-confirmed result carries expected/observed
+// anchors, and diagnostics keeps a bounded recent_results ring.
 const fs = require("fs");
 const vm = require("vm");
 const path = require("path");
+// jsdom 只在 harness-env 依赖已安装时可用（check-all.ps1 对 jsdom 套件同口径
+// 条件运行）。缺席时 9-12 的真实 identity-proof 夹具段跳过，1-5/13-14 的
+// 契约忠实桩与证据/环形记录断言仍全量执行。
+const {JSDOM} = (() => {
+  try { return require(path.join(__dirname, "harness-env", "node_modules", "jsdom")); }
+  catch { return {JSDOM: null}; }
+})();
 
 const EXT = path.join(__dirname, "..", "browser-extension");
+const IDENTITY_SRC = fs.readFileSync(path.join(EXT, "identity-proof.js"), "utf8");
+const HOME_URL = "https://x.com/home";
+const COMPOSE_URL = "https://x.com/compose/post";
 let pass = 0, fail = 0;
 function ck(name, cond, extra) {
   if (cond) pass++;
@@ -79,10 +95,15 @@ function transportMock() {
 
 // Chrome mock. executeScript dispatch keys off the argument shapes, which are
 // distinct per injected function: inspect(phase,expected), scanPostsInPage(spec),
-// seedFn(account,nonce,src), replyTrigger(parentUrl), rootShape(url,scene),
-// and the no-arg hydration/document probes.
-function chromeMock(scan) {
-  const world = {tabs: new Map(), nextTabId: 500, clicks: 0, createdTabs: []};
+// identityProofInPage(account,expectedUrl), seedFn(nonce,account,displayName,portrait),
+// replyTrigger(parentUrl), rootShape(url,scene), and the no-arg hydration/document probes.
+// When `pages` (url -> {window, documentId}) is given, the identity call runs the
+// real jsdom-realm identity-proof function against the page the tab currently
+// shows, and stale documentIds are rejected like real chrome.scripting.
+function chromeMock(scan, pages) {
+  const world = {tabs: new Map(), nextTabId: 500, clicks: 0, createdTabs: [],
+    navigations: [], identityCalls: [], seeds: [], inspectCalls: []};
+  const pageFor = url => pages && Object.prototype.hasOwnProperty.call(pages, url) ? pages[url] : null;
   const chrome = {
     windows: {
       getAll: async () => [{id: 7, incognito: false, focused: true, tabs: [{id: 1, url: "http://127.0.0.1:8774/"}]}],
@@ -97,6 +118,7 @@ function chromeMock(scan) {
       update: async (id, opts) => {
         const tab = world.tabs.get(id);
         if (!tab) throw new Error("missing tab");
+        if (typeof opts?.url === "string") world.navigations.push(opts.url);
         Object.assign(tab, opts);
         tab.pendingUrl = "";
         return {...tab};
@@ -109,11 +131,19 @@ function chromeMock(scan) {
     },
     scripting: {executeScript: async ({target, func, args}) => {
       const a = args || [];
-      const docId = (target.documentIds && target.documentIds[0]) || "dddddddddddddddddddddddddddddddd";
+      const tab = target && target.tabId != null ? world.tabs.get(target.tabId) : null;
+      const page = tab ? pageFor(tab.url) : null;
+      if (target?.documentIds && target.documentIds[0] && page && target.documentIds[0] !== page.documentId)
+        throw new Error("No document with id " + target.documentIds[0]);
+      const docId = (target?.documentIds && target.documentIds[0]) ||
+        (page ? page.documentId : "dddddddddddddddddddddddddddddddd");
       const ret = result => [{frameId: 0, documentId: docId, result}];
       // inspect 相位桩（经 deps 注入，源码含 FAKE_INSPECT 注释）
       if (typeof a[0] === "string" && ["composer", "prepare_text", "upload", "act"].includes(a[0])) {
         const [phase, expected] = a;
+        world.inspectCalls.push({phase, identity_verdict: expected?.identity_proof?.verdict ?? null,
+          compose_path: expected?.composePath ?? null});
+        if (scan.inspectStop && scan.inspectStop.phase === phase) return ret({stop: scan.inspectStop.stop});
         if (phase === "composer") return ret({
           editor: true, ready: true, body: expected.body, textMatches: true,
           attachmentCount: 0, uploadError: false, previewSrc: null, orderedTiles: null,
@@ -144,26 +174,47 @@ function chromeMock(scan) {
       if (typeof a[0] === "string" && a[0].startsWith("https://x.com/") && typeof a[1] === "string" &&
           ["compose", "public"].includes(a[1]))
         return ret(true);
-      // identityProofInPage(account, null) — 身份证明函数引用注入
-      if (typeof a[0] === "string" && a[0].startsWith("@") && a.length === 2 && a[1] === null)
-        return ret({verdict: "confirmed", display_name: "羊毛团", portrait: null});
+      // identityProofInPage(account, expectedUrl) — 身份证明函数引用注入。
+      // pages 在场时直接调用该 jsdom 页面 realm 的真实 identity-proof 函数；
+      // 否则用契约忠实桩：expectedUrl 必须是精确 /home URL 才可能 confirmed，
+      // 非字符串（null）恒不可能 confirmed（exact_url 规则）。旧车道在
+      // /compose/post 上以 null 调用永远无法确认。
+      if (typeof a[0] === "string" && a[0].startsWith("@") && a.length === 2) {
+        world.identityCalls.push({account: a[0], expected_url: a[1] ?? null, document_id: docId});
+        if (page && typeof page.window?.YangmaoIdentityProof?.inPage === "function")
+          return ret(page.window.YangmaoIdentityProof.inPage(a[0], a[1]));
+        if (typeof a[1] !== "string")
+          return ret({verdict: "unconfirmed", exact_url: false, dialogs: 0, hits: 0, contradictions: 0});
+        if (a[1] !== HOME_URL)
+          return ret({verdict: "unconfirmed", exact_url: false, dialogs: 0, hits: 0, contradictions: 0, url: a[1]});
+        if (scan.homeVerdict === "wrong")
+          return ret({verdict: "wrong", exact_url: true, dialogs: 0, hits: 1, contradictions: 1,
+            wrong_handle: "@other", url: a[1],
+            evidence: [{signal: "nav_profile_href", state: "contradiction", href: "/other", handle: "@other"}]});
+        if (scan.homeVerdict === "unconfirmed")
+          return ret({verdict: "unconfirmed", exact_url: true, dialogs: 0, hits: 1, contradictions: 0, url: a[1], evidence: []});
+        return ret({verdict: "confirmed", exact_url: true, dialogs: 0, hits: 3, contradictions: 0,
+          display_name: "羊毛团", portrait: null, url: a[1]});
+      }
       // seedFn(nonce, account, displayName, portrait)
-      if (a.length === 4 && typeof a[0] === "string" && typeof a[1] === "string" && a[1].startsWith("@"))
+      if (a.length === 4 && typeof a[0] === "string" && typeof a[1] === "string" && a[1].startsWith("@")) {
+        world.seeds.push({nonce: a[0], account: a[1], displayName: a[2], portrait: a[3], document_id: docId});
         return ret({seeded: true});
+      }
       // replyTrigger(parentUrl)
       if (typeof a[0] === "string" && a[0].includes("/status/") && a.length === 1)
         return ret({clicked: true});
       // 无参探针：文档探针 () => 1 与水合探针
       const src = String(func).replace(/\s+/g, "");
-      if (src === "()=>1") return [{frameId: 0, documentId: "dddddddddddddddddddddddddddddddd", result: 1}];
+      if (src === "()=>1") return [{frameId: 0, documentId: docId, result: 1}];
       return ret({hydrated: true, article: true, href: "https://x.com/x"});
     }},
   };
   return {world, chrome};
 }
 
-async function bootLane(scan, transport) {
-  const {world, chrome} = chromeMock(scan);
+async function bootLane(scan, transport, pages) {
+  const {world, chrome} = chromeMock(scan, pages);
   const sandbox = {
     console, chrome, AbortSignal, URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error,
     Object, Array, Promise, Intl, BigInt, btoa, atob,
@@ -205,6 +256,54 @@ function jobSeg2(state) {
     opens_at: OPENS, expires_at: EXPIRES,
     ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
 }
+
+// ── 生产形状页面夹具：真实 identity-proof.js 在 jsdom 里运行 ─────────────
+function makeProofPage(html, url, documentId) {
+  const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`,
+    {url, pretendToBeVisual: true, runScripts: "outside-only"});
+  const w = dom.window;
+  Object.defineProperty(w.HTMLElement.prototype, "innerText",
+    {get() { return this.textContent || ""; }, configurable: true});
+  w.Element.prototype.getClientRects = function () {
+    return this.closest && this.closest('[hidden],[inert],[aria-hidden="true"]') ? [] :
+      [{x: 0, y: 0, width: 10, height: 10, top: 0, left: 0, right: 10, bottom: 10}];
+  };
+  w.eval(IDENTITY_SRC);
+  return {window: w, documentId, url};
+}
+
+// growth-visible-check 同源生产首页形状：nav 主导航 + header 账号行 + main 时间线。
+const HOME_NAV = `<nav role="navigation" aria-label="Primary">
+  <a href="/home">Home</a><a href="/explore">Explore</a><a href="/notifications">Notifications</a>
+  <a href="/messages">Messages</a><a href="/i/bookmarks">Bookmarks</a><a href="/jobs">Jobs</a>
+  <a href="/i/communities">Communities</a><a href="/settings">Settings</a><a href="/more">More</a>
+  <a href="/ymtuanlive">Profile</a><a href="/compose/post">Post</a></nav>`;
+const HOME_CHIP = `<header><a href="/ymtuanlive">羊毛团 | Dibo @ymtuanlive</a><a href="/compose/post">发帖</a></header>`;
+const HOME_TIMELINE = `<main role="main"><div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+  <article role="none"><div><div><a href="/author1"><span>author1 name</span></a><a href="/author1"><span>@author1</span></a>
+  <a href="/author1/status/1901234567890123456"><span>2h</span></a></div>
+  <div lang="en">First post body text.</div></div></article></main>`;
+const HOME_PAGE_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELINE}`;
+const HOME_WRONG_HTML = `<nav role="navigation"><a href="/home">Home</a><a href="/explore">Explore</a>
+  <a href="/otheruser">Profile</a><a href="/compose/post">Post</a></nav>
+  <header><a href="/otheruser">路人甲 @otheruser</a></header>${HOME_TIMELINE}`;
+// 单证据首页（仅 nav 命中）→ exact_url 成立但 hits=1 → uncertain，永不 confirmed。
+const HOME_THIN_HTML = `<nav role="navigation"><a href="/home">Home</a><a href="/ymtuanlive">Profile</a></nav>${HOME_TIMELINE}`;
+// job501 实机 /compose/post dialog 形状（与 shortpost-anchor-check DIALOG_TA 同源）
+const COMPOSE_DIALOG = `<div role="dialog" aria-label="发帖">
+  <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+  <textarea placeholder="有什么新鲜事？" aria-label="有什么新鲜事？" rows="4"></textarea>
+  <input type="file" accept="image/*" multiple hidden>
+  <button aria-label="关闭">×</button>
+  <button aria-label="草稿">草稿</button>
+  <button aria-label="发帖" disabled>发帖</button>
+</div>`;
+// 撰写路由页壳：主导航 + 弹层 dialog；DIRTY 版带页脚单段链接（/tos /privacy）。
+// 页脚在 main/nav 之外，identity-proof 的 account_row_href 把单段路径当账号
+// 锚 → 矛盾优先 → wrong。这复现了「直接导航 /compose/post 调
+// inPage(account, null) 判 wrong」的失败形态。
+const COMPOSE_CLEAN_HTML = `${HOME_NAV}${COMPOSE_DIALOG}`;
+const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">服务条款</a><a href="/privacy">隐私政策</a></footer>`;
 
 (async () => {
   // ── 0. production injection: desktopIdentity=shared() (fields only) must not break workWindow ──
@@ -371,6 +470,207 @@ function jobSeg2(state) {
     ck("lane: no direct production writes", !/sqlite|state\/ops/.test(lane));
     ck("lane: no devtools/gui bypass", !/chrome\.devtools|puppeteer|playwright/i.test(lane));
     ck("lane: never calls workWindow on shared() identity", !/desktopIdentity\.workWindow/.test(lane));
+  }
+
+  if (JSDOM) {
+  // ── 9. real identity-proof contract on production-shaped pages ──
+  // 旧车道在 /compose/post 上以 inPage(account, null) 探身份：exact_url 恒
+  // false（该页永不 confirmed），页壳任何矛盾锚点都按「矛盾优先」判 wrong。
+  {
+    const home = makeProofPage(HOME_PAGE_HTML, HOME_URL, "1".repeat(32));
+    const hp = home.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
+    ck("proof: production-shaped home confirms with exact URL",
+       hp.verdict === "confirmed" && hp.exact_url === true && hp.dialogs === 0 && hp.hits >= 2, hp);
+    const homeNull = home.window.YangmaoIdentityProof.inPage("@ymtuanlive", null);
+    ck("proof: home with null URL can never confirm (exact_url contract)",
+       homeNull.verdict !== "confirmed" && homeNull.exact_url === false, homeNull);
+
+    const clean = makeProofPage(COMPOSE_CLEAN_HTML, COMPOSE_URL, "2".repeat(32));
+    const cpNull = clean.window.YangmaoIdentityProof.inPage("@ymtuanlive", null);
+    ck("proof: clean /compose/post with null URL is not confirmed",
+       cpNull.verdict === "unconfirmed" && cpNull.exact_url === false, cpNull);
+    const cpExact = clean.window.YangmaoIdentityProof.inPage("@ymtuanlive", COMPOSE_URL);
+    ck("proof: even exact /compose/post URL cannot confirm (visible dialog blocks)",
+       cpExact.verdict !== "confirmed" && cpExact.dialogs >= 1, cpExact);
+
+    const dirty = makeProofPage(COMPOSE_DIRTY_HTML, COMPOSE_URL, "3".repeat(32));
+    const dpNull = dirty.window.YangmaoIdentityProof.inPage("@ymtuanlive", null);
+    ck("proof: /compose/post shell contradiction yields wrong under null URL",
+       dpNull.verdict === "wrong" && dpNull.contradictions >= 1 &&
+       dpNull.evidence.some(e => e.signal === "account_row_href" && e.state === "contradiction" && e.href === "/tos"),
+       dpNull);
+    const wrongHome = makeProofPage(HOME_WRONG_HTML, HOME_URL, "4".repeat(32));
+    const wp = wrongHome.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
+    ck("proof: wrong-account home yields wrong with wrong_handle",
+       wp.verdict === "wrong" && wp.wrong_handle === "@otheruser", wp);
+  }
+
+  // ── 10. root lane with real identity-proof pages: confirm on exact /home first, then compose ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobRoot("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_PAGE_HTML, HOME_URL, "1".repeat(32)),
+      [COMPOSE_URL]: makeProofPage(COMPOSE_DIRTY_HTML, COMPOSE_URL, "2".repeat(32)),
+    };
+    const homeProof = pages[HOME_URL].window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const diag = lane.diagnostics();
+    const result = diag.last_result;
+    ck("realid: root reaches confirmed", result && result.status === "confirmed" && result.permalink === ROOT_PERMALINK, result);
+    ck("realid: identity proof only runs against exact home URL", world.identityCalls.length >= 1 &&
+       world.identityCalls.every(c => c.expected_url === HOME_URL), world.identityCalls);
+    ck("realid: home visited before compose",
+       world.navigations[0] === HOME_URL && world.navigations.includes(COMPOSE_URL) &&
+       world.navigations.indexOf(HOME_URL) < world.navigations.indexOf(COMPOSE_URL), world.navigations);
+    ck("realid: composer phase receives carried confirmed identity_proof",
+       world.inspectCalls.filter(c => c.phase === "composer").length >= 1 &&
+       world.inspectCalls.filter(c => c.phase === "composer").every(c => c.identity_verdict === "confirmed"),
+       world.inspectCalls);
+    ck("realid: seed carries home display_name",
+       world.seeds.length >= 1 && world.seeds.every(s => s.account === "@ymtuanlive" &&
+         s.displayName === homeProof.display_name && s.displayName === "羊毛团 | Dibo @ymtuanlive"),
+       {seeds: world.seeds, homeDisplay: homeProof.display_name});
+    ck("realid: exactly one click and one begin_root", world.clicks === 1 &&
+       transport.calls.filter(c => c.action === "begin_root").length === 1,
+       {clicks: world.clicks, actions: transport.calls.map(c => c.action)});
+  }
+
+  // ── 11. wrong account on home: rejected at the identity gate with anchors, no side effects ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobRoot("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_WRONG_HTML, HOME_URL, "4".repeat(32)),
+      [COMPOSE_URL]: makeProofPage(COMPOSE_DIRTY_HTML, COMPOSE_URL, "5".repeat(32)),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const diag = lane.diagnostics();
+    const result = diag.last_result;
+    ck("wronghome: not_submitted wrong_account", result && result.status === "not_submitted" &&
+       result.reason === "wrong_account" && result.intent_recorded === false, result);
+    ck("wronghome: never navigates to compose", !world.navigations.includes(COMPOSE_URL) &&
+       world.navigations[0] === HOME_URL, world.navigations);
+    ck("wronghome: zero begin/click", world.clicks === 0 &&
+       transport.calls.filter(c => c.action === "begin_root" || c.action === "begin_segment").length === 0,
+       transport.calls.map(c => c.action));
+    ck("wronghome: identity proof carries contradiction anchor", result?.identity_proof?.verdict === "wrong" &&
+       result.identity_proof.wrong_handle === "@otheruser", result?.identity_proof);
+    const ev = result?.evidence;
+    ck("wronghome: evidence expected vs observed anchors",
+       ev && ev.expected && ev.expected.account === "@ymtuanlive" && ev.expected.target_url === HOME_URL &&
+       ev.expected.phase === "identity_home" && ev.observed && ev.observed.reason === "wrong_account" &&
+       ev.observed.tab_url === HOME_URL && ev.observed.identity && ev.observed.identity.verdict === "wrong" &&
+       ev.observed.identity.wrong_handle === "@otheruser" && ev.observed.identity.contradictions >= 1 &&
+       Array.isArray(ev.observed.identity.signals) && ev.observed.identity.signals.some(s => s.state === "contradiction"),
+       ev);
+    ck("wronghome: recent_results records the failure", Array.isArray(diag.recent_results) &&
+       diag.recent_results.length === 1 &&
+       diag.recent_results[0].status === "not_submitted" && diag.recent_results[0].reason === "wrong_account" &&
+       diag.recent_results[0].index === 1 && typeof diag.recent_results[0].at === "string", diag.recent_results);
+  }
+
+  // ── 12. reply segment (seg2) with real identity-proof pages: home confirm first, parent path gate ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg2("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_PAGE_HTML, HOME_URL, "1".repeat(32)),
+      [COMPOSE_URL]: makeProofPage(COMPOSE_DIRTY_HTML, COMPOSE_URL, "2".repeat(32)),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    const parentPath = new URL(ROOT_PERMALINK).pathname;
+    ck("replyid: seg2 confirmed via home-confirmed identity",
+       result && result.status === "confirmed" && result.index === 2, result);
+    ck("replyid: identity proof only runs against exact home URL", world.identityCalls.length >= 1 &&
+       world.identityCalls.every(c => c.expected_url === HOME_URL), world.identityCalls);
+    ck("replyid: home visited before parent", world.navigations.indexOf(HOME_URL) >= 0 &&
+       world.navigations.indexOf(HOME_URL) < world.navigations.indexOf(ROOT_PERMALINK), world.navigations);
+    ck("replyid: reply composer path is the parent permalink path (inspect wrong_composer gate)",
+       world.inspectCalls.filter(c => c.phase === "composer").length >= 1 &&
+       world.inspectCalls.filter(c => c.phase === "composer").every(c => c.compose_path === parentPath),
+       {parentPath, inspectCalls: world.inspectCalls});
+    ck("replyid: composer phase carries confirmed identity_proof",
+       world.inspectCalls.filter(c => c.phase === "composer").every(c => c.identity_verdict === "confirmed"),
+       world.inspectCalls);
+  }
+
+  } else {
+    console.log("x-thread-transport-check: jsdom unavailable (checks/harness-env/node_modules/jsdom); real identity-proof fixture sections skipped");
+  }
+
+  // ── 13. non-wrong failures also carry evidence: home_account_unconfirmed + access_stop ──
+  if (JSDOM) {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobRoot("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_THIN_HTML, HOME_URL, "6".repeat(32)),
+      [COMPOSE_URL]: makeProofPage(COMPOSE_DIRTY_HTML, COMPOSE_URL, "7".repeat(32)),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("unconfirmed: home_account_unconfirmed without compose/click",
+       result && result.status === "not_submitted" && result.reason === "home_account_unconfirmed" &&
+       result.intent_recorded === false && !world.navigations.includes(COMPOSE_URL) && world.clicks === 0, result);
+    ck("unconfirmed: evidence carries last identity proof summary",
+       result?.evidence?.observed?.identity?.verdict === "uncertain" &&
+       result.evidence.observed.identity.exact_url === true &&
+       result.evidence.expected.phase === "identity_home" &&
+       result.evidence.observed.tab_url === HOME_URL, result?.evidence);
+  }
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobRoot("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
+      inspectStop: {phase: "prepare_text", stop: {reason: "rate_limit", http_status: 429, endpoint: "https://x.com/i/api/graphql/x"}}};
+    const {lane, world} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("stop: access_stop propagates with intent_recorded false", result && result.status === "access_stop" &&
+       result.intent_recorded === false && world.clicks === 0 &&
+       transport.calls.filter(c => c.action === "begin_root").length === 0, result);
+    ck("stop: evidence carries stop reason/http/endpoint and phase",
+       result?.evidence?.observed?.stop?.reason === "rate_limit" &&
+       result.evidence.observed.stop.http_status === 429 &&
+       result.evidence.observed.stop.endpoint === "https://x.com/i/api/graphql/x" &&
+       result.evidence.expected.phase === "prepare_text" &&
+       result.evidence.observed.identity?.verdict === "confirmed", result?.evidence);
+  }
+
+  // ── 14. diagnostics recent_results ring buffer (max 10), last_result kept compatible ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg2("reconcile")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const {lane} = await bootLane(scan, transport);
+    for (let i = 0; i < 11; i++) {
+      if (i === 10) scan.readConfirmed = false;
+      await lane.poll();
+    }
+    const diag = lane.diagnostics();
+    const recent = Array.isArray(diag.recent_results) ? diag.recent_results : [];
+    ck("recent: ring capped at 10", recent.length === 10, recent.length);
+    ck("recent: each entry has at/index/reason/status",
+       recent.length === 10 && recent.every(e => typeof e.at === "string" && e.index === 2 &&
+         Object.prototype.hasOwnProperty.call(e, "reason") && Object.prototype.hasOwnProperty.call(e, "status")), recent);
+    ck("recent: chronological order, newest last",
+       recent.length === 10 && recent.every((e, i) => i === 0 || Date.parse(recent[i - 1].at) <= Date.parse(e.at)), recent.map(e => e.at));
+    ck("recent: newest entry mirrors last_result",
+       recent.length === 10 && recent[9].at === diag.last_result.at && recent[9].status === "awaiting_public_readback" &&
+       recent[9].reason === "public_post_unconfirmed" && recent[0].status === "confirmed" &&
+       diag.last_result.status === "awaiting_public_readback",
+       {head: recent[0], tail: recent[9], last: diag.last_result});
+    ck("recent: last_result still present for compatibility",
+       diag.last_result && diag.last_result.index === 2 && typeof diag.last_result.at === "string", diag.last_result);
   }
 
   console.log(`x-thread-transport-check: ${pass} passed, ${fail} failed`);
