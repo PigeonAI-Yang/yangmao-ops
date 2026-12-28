@@ -398,8 +398,76 @@ pub(crate) fn official_one(url:&str,markers:&[String],fixture:bool)->Result<(Val
     official_one_with_body(url,markers,fixture,false)
 }
 
-pub(crate) fn official_w1_one(url:&str,markers:&[String],fixture:bool)->Result<(Value,Option<Vec<u8>>,bool)>{
-    official_one_with_body(url,markers,fixture,true)
+// W1 官方源读取：传输层失败（TLS/DNS/连接不可达）按有界次数与间隔重试。
+// 仍失败时保持 outcome 仍是 transport_failed，但附上可审计的
+// failure_class=external_site_unreachable 与 transport_retry 证据，
+// 明确归为外部站点不可达，不误记为执行体故障；成功的读取不改变既有口径。
+pub(crate) fn official_w1_one_with_retry(
+    url: &str,
+    markers: &[String],
+    fixture: bool,
+    max_attempts: u32,
+    retry_interval: Duration,
+    policy_version: i64,
+) -> Result<(Value, Option<Vec<u8>>, bool)> {
+    retry_transport_attempts(max_attempts, retry_interval, policy_version, || {
+        official_one_with_body(url, markers, fixture, true)
+    })
+}
+
+fn retry_transport_attempts<F>(
+    max_attempts: u32,
+    retry_interval: Duration,
+    policy_version: i64,
+    mut attempt_once: F,
+) -> Result<(Value, Option<Vec<u8>>, bool)>
+where
+    F: FnMut() -> Result<(Value, Option<Vec<u8>>, bool)>,
+{
+    let max_attempts = max_attempts.clamp(1, 4);
+    let interval_ms = retry_interval.as_millis().min(5000) as u64;
+    let mut errors: Vec<Value> = Vec::new();
+    for attempt in 1..=max_attempts {
+        let (mut outcome, raw, stop) = attempt_once()?;
+        if outcome["outcome"] == "transport_failed" {
+            errors.push(json!({
+                "attempt": attempt,
+                "observed_at": outcome["observed_at"],
+                "reason": outcome["reason"],
+            }));
+            if attempt < max_attempts {
+                if !retry_interval.is_zero() {
+                    thread::sleep(retry_interval);
+                }
+                continue;
+            }
+            outcome["failure_class"] = json!("external_site_unreachable");
+            outcome["failure_scope"] = json!("external_site");
+            outcome["transport_retry"] = json!({
+                "policy_version": policy_version,
+                "attempts": attempt,
+                "max_attempts": max_attempts,
+                "interval_ms": interval_ms,
+                "exhausted": true,
+                "recovered": false,
+                "errors": errors,
+            });
+            return Ok((outcome, raw, stop));
+        }
+        if attempt > 1 {
+            outcome["transport_retry"] = json!({
+                "policy_version": policy_version,
+                "attempts": attempt,
+                "max_attempts": max_attempts,
+                "interval_ms": interval_ms,
+                "exhausted": false,
+                "recovered": true,
+                "prior_errors": errors,
+            });
+        }
+        return Ok((outcome, raw, stop));
+    }
+    unreachable!("at least one transport attempt is always executed")
 }
 
 fn official_one_with_body(url:&str,markers:&[String],fixture:bool,w1:bool)->Result<(Value,Option<Vec<u8>>,bool)>{
@@ -985,5 +1053,105 @@ mod tests {
         assert_eq!(got.redirects.len(),1);
         let (state,_,_,_,_)=classify_body(got,&["Redirect Target".into()],true);
         assert_eq!(state,"captured");
+    }
+
+    #[test]
+    fn w1_transport_retry_is_bounded_by_attempts_and_interval_and_classifies_external_unreachable() {
+        let calls = std::cell::Cell::new(0u32);
+        let started = Instant::now();
+        let (outcome, raw, stop) = retry_transport_attempts(3, Duration::from_millis(20), 7, || {
+            calls.set(calls.get() + 1);
+            Ok((json!({"outcome":"transport_failed","reader_state":"transport_failed",
+                "http_status":Value::Null,"reason":"OS Error 12029 (os error 12029)",
+                "started_at":"2026-12-29T07:31:00+08:00","observed_at":"2026-12-29T07:31:01+08:00",
+                "request_sent":Value::Null}), None, false))
+        }).unwrap();
+        assert_eq!(calls.get(), 3);
+        assert!(started.elapsed() >= Duration::from_millis(40), "两次重试之间必须间隔等待");
+        assert_eq!(outcome["outcome"], "transport_failed", "仍失败时保持 transport_failed 原判");
+        assert_eq!(outcome["failure_class"], "external_site_unreachable");
+        assert_eq!(outcome["failure_scope"], "external_site");
+        assert_eq!(outcome["transport_retry"]["attempts"], 3);
+        assert_eq!(outcome["transport_retry"]["max_attempts"], 3);
+        assert_eq!(outcome["transport_retry"]["interval_ms"], 20);
+        assert_eq!(outcome["transport_retry"]["exhausted"], true);
+        assert_eq!(outcome["transport_retry"]["recovered"], false);
+        assert_eq!(outcome["transport_retry"]["errors"].as_array().unwrap().len(), 3);
+        assert_eq!(outcome["transport_retry"]["policy_version"], 7);
+        assert!(raw.is_none() && !stop);
+        // 尝试次数是硬上限：配置再大也封顶 4 次。
+        let capped = std::cell::Cell::new(0u32);
+        let _ = retry_transport_attempts(99, Duration::ZERO, 0, || {
+            capped.set(capped.get() + 1);
+            Ok((json!({"outcome":"transport_failed","reason":"x","observed_at":"t"}), None, false))
+        }).unwrap();
+        assert_eq!(capped.get(), 4, "传输重试总尝试次数硬上限为 4");
+    }
+
+    #[test]
+    fn w1_transport_retry_recovers_without_changing_read_semantics() {
+        let calls = std::cell::Cell::new(0u32);
+        let (outcome, _raw, _stop) = retry_transport_attempts(3, Duration::from_millis(1), 3, || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Ok((json!({"outcome":"transport_failed","reader_state":"transport_failed","reason":"OS Error 12029 (os error 12029)","observed_at":"t1"}), None, false))
+            } else {
+                Ok((json!({"outcome":"read","reader_state":"captured_bootstrap","http_status":200,"reason":Value::Null,"observed_at":"t3","request_sent":true}), Some(b"<html></html>".to_vec()), false))
+            }
+        }).unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(outcome["outcome"], "read");
+        assert_eq!(outcome["transport_retry"]["attempts"], 3);
+        assert_eq!(outcome["transport_retry"]["recovered"], true);
+        assert_eq!(outcome["transport_retry"]["exhausted"], false);
+        assert_eq!(outcome["transport_retry"]["prior_errors"].as_array().unwrap().len(), 2);
+        assert!(outcome.get("failure_class").is_none(), "恢复成功的读取不得带外部不可达分类");
+    }
+
+    #[test]
+    fn w1_non_transport_outcomes_are_not_retried() {
+        let calls = std::cell::Cell::new(0u32);
+        let (outcome, _raw, _stop) = retry_transport_attempts(3, Duration::from_millis(1), 0, || {
+            calls.set(calls.get() + 1);
+            Ok((json!({"outcome":"denied","reader_state":"denied","http_status":403,"reason":"HTTP 403，已停止同域后续读取","observed_at":"t1","request_sent":true}), None, true))
+        }).unwrap();
+        assert_eq!(calls.get(), 1, "403 等保护性停点不得重试绕过");
+        assert_eq!(outcome["outcome"], "denied");
+        assert!(outcome.get("transport_retry").is_none());
+    }
+
+    #[test]
+    fn w1_real_loopback_transport_failure_is_bounded_and_classified() {
+        // 绑定后立即释放回环端口，连接被拒：真实的 WinHTTP 传输失败（与 OS Error 12029 同类）。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}/docs");
+        let (outcome, raw, stop) = official_w1_one_with_retry(url.as_str(), &["标记".into()], true, 2, Duration::ZERO, 5).unwrap();
+        assert_eq!(outcome["outcome"], "transport_failed");
+        assert_eq!(outcome["failure_class"], "external_site_unreachable");
+        assert_eq!(outcome["failure_scope"], "external_site");
+        assert_eq!(outcome["transport_retry"]["attempts"], 2);
+        assert_eq!(outcome["transport_retry"]["exhausted"], true);
+        assert_eq!(outcome["transport_retry"]["errors"].as_array().unwrap().len(), 2);
+        let reason = outcome["reason"].as_str().unwrap_or_default().to_ascii_lowercase();
+        assert!(reason.contains("os error") || reason.contains("12029"), "reason: {:?}", outcome["reason"]);
+        assert!(raw.is_none() && !stop);
+    }
+
+    #[test]
+    fn w1_successful_read_has_no_retry_annotation() {
+        let body = format!("<html><head><title>Example Pricing</title></head><body>{}</body></html>",
+            "公开价格、套餐、免费额度与官方说明。".repeat(12));
+        let responses = vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(), body)];
+        let port = serve_once(responses);
+        let url = format!("http://127.0.0.1:{port}/pricing");
+        let (outcome, raw, stop) = official_w1_one_with_retry(&url, &["Example Pricing".into()], true, 3, Duration::from_millis(5), 0).unwrap();
+        assert_eq!(outcome["outcome"], "read");
+        assert_eq!(outcome["reader_state"], "captured");
+        assert!(outcome.get("transport_retry").is_none(), "一次成功的读取不附重试记录");
+        assert!(raw.is_some() && !stop);
     }
 }
