@@ -236,6 +236,23 @@ POST /api/days/:date/role-work/:id/advance-writing
 - receive 必须指定包号：`{"action":"receive","actor":"CEO","package":1}`。
 - 写作交接任务不要走旧通用 `POST /api/days/:date/role-work` 的 claim/deliver/receive；服务端会用 409 指向 `advance-writing`，避免重复办理。
 
+## 取关死单未派发平账
+
+端点：
+
+```text
+POST /api/days/:date/role-work/:id/browser/relationship
+Content-Type: application/json
+
+{"action":"reconcile_unfollow_not_dispatched","actor":"CEO"}
+```
+
+这个入口只处理零点取关班的存量 `state="unknown"` + `reason="result_pending"` 死单，办理人必须是 CEO 或原办理岗 `采集`：服务端要求队列内最后一条执行迹明确带有 `confirm_dispatch="not_dispatched"`，且人工/自动取关意图仍未结清。满足时同一事务把队列结案为 `state="not_submitted"`、`reason="confirm_not_dispatched"`，结清挂起意图、让 role-work 出 open，并写 `unfollow_confirm_not_dispatched` 审计行；重复调用幂等返回 `repeated:true`，不会产生第二张审计行。
+
+缺 `confirm_dispatch` 字段、值为 `acknowledged`/`unknown`、意图已结清或状态不是 `unknown/result_pending` 时一律 409，原单继续保持 `unknown`，不得重放或另造通道。已按未执行结案的历史 `not_submitted` 行不会被原 task 重放；下一班按同一 UID 重新扫描时允许生成新的取关 episode。任何情况下都不得手改 `ops.sqlite3` 代替这个入口。
+
+新执行的单不需要人工调用本入口：扩展 `finish` 上报的执行迹若已含 `confirm_dispatch="not_dispatched"`，服务端会在结案时自动按同一口径落 `not_submitted/confirm_not_dispatched`。
+
 ## X 短帖排期放行
 
 端点：
@@ -244,7 +261,7 @@ POST /api/days/:date/role-work/:id/advance-writing
 GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
 ```
 
-`x-handoff` 端点接受 `x` 与 `x_article` 的交接证据链；`authorize_schedule` 排期放行只支持 `x`。X 长文可用同一端点 `prepare` 冻结 `receipt.approved_fingerprint` 供正式发布链抄取；它要求当前版已 approved 且已完成 `approve_layout`，但不等于已经发布或排期。X 长文不要调用 `authorize_schedule`；排期入口是原 publish 单的 `/api/days/:date/role-work/:id/browser` article_workbench，两条并列路径：`schedule_direct`（`{"step":"schedule_direct","confirmed":true,"window":{…}}`，不要 `operation`、不产生 receipts）用于从未开始旧 `firefox_article_work` 装版的审定稿——要求当前版 approved、`approve_layout` 已完成、`quote_copy` 非空、发布岗已签收并 claimed，排期行 `object` 记哨兵 `direct:article-workbench`；`schedule` 仍只接受已完成同稿私有预览/重开核对的原 `operation`。两条路径都写 `x_local_dispatch`（`carrier='article_workbench'`），到点后由工作台自动执行薄壳链与钩帖闭环，详见 [publishing-and-video.md](publishing-and-video.md#x-长文发布链)。长文文件交付包一键导入用 `scripts/article-delivery-import.py`，无卡长文走同一处的 `PUT draft-slots` `mode:"external"`。canonical X 短帖顺序：
+`x-handoff` 端点接受 `x` 与 `x_article` 的交接证据链；`authorize_schedule` 排期放行只支持 `x`。X 长文可用同一端点 `prepare` 冻结 `receipt.approved_fingerprint` 供正式发布链抄取；它要求当前版已 approved 且已完成 `approve_layout`，但不等于已经发布或排期。X 长文不要调用 `authorize_schedule`；排期入口是原 publish 单的 `/api/days/:date/role-work/:id/browser` article_workbench，两条并列路径：`schedule_direct`（`{"step":"schedule_direct","confirmed":true,"window":{…}}`，不要 `operation`、不产生 receipts）用于从未开始旧 `firefox_article_work` 装版的审定稿——要求当前版 approved、`approve_layout` 已完成、`quote_copy` 非空、发布岗已签收并 claimed，且唯一当前 X 长文交付包来自签发链 canonical `kind='article'` 正式交付单（修复前存量精确互链的 legacy `kind='short'` 交付单同样可核），排期行 `object` 记哨兵 `direct:article-workbench`；`schedule` 仍只接受已完成同稿私有预览/重开核对的原 `operation`。两条路径都写 `x_local_dispatch`（`carrier='article_workbench'`），到点后由工作台自动执行薄壳链与钩帖闭环，详见 [publishing-and-video.md](publishing-and-video.md#x-长文发布链)。长文文件交付包一键导入用 `scripts/article-delivery-import.py`，无卡长文走同一处的 `PUT draft-slots` `mode:"external"`。canonical X 短帖顺序：
 
 1. writing-handoff 签发链已闭环，存在该 CEO/负责人已签收的唯一短帖交付单，且原 publish 单已被同一负责人领取。
 2. `POST` 登记本版交接：
@@ -278,6 +295,19 @@ GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
    ```
 
    只有 GET 响应中的 `receipt.can_withdraw_schedule:true`、job/intent/receipt 全部匹配时才可调用；已提交或结果不明只对账。
+
+#### budget_wait 期间 composer rebound 的现行语义
+
+`compose_navigation.rebound=true` 本身不是失败，也不是「budget_wait 期间已换人/已换稿」的同义词：它是**挂载期**事实，表示 home 打开 composer 后原 handoff proof 没有直接落在可用撰写文档上，扩展已通过 `bind_composer_document` 绑定到实际 composer 文档。它不能单独证明等待期间发生了什么；等待期间的恢复要看 trace 里的 `budget_wait_composer_rebound_recovered`（带 `rebound_kind`）。是否安全取决于重绑前后的证据，而不是这个布尔值本身。
+
+短帖执行在 `budget_wait` 每次等待结束后、下一次提交 intent 前复核撰写器。普通 proof 仍精确有效时直接继续；proof 丢失或 editor 节点被框架换掉时，只允许一次证据链完整的重绑恢复：
+
+- 恢复前后都必须有标签页级 mutation 取证 `seen:false` 且 CreateTweet/CreateNoteTweet 列表为空；`seen:true` 或取证不明一律按 `unknown` 对账，绝不再次点击。
+- 页面仍必须精确位于本单 compose path；作者身份、逐字正文、唯一可用发表控件、无上传错误必须重新成立。
+- 纯文稿必须零附件；单图/有序多图必须仍是已审定媒体。跨文档恢复只接受更强媒体证据：blob 原字节 SHA 或本单上传会话 `media_id`；同一文档内的框架重渲染可以沿用该文档已有的上传证明。
+- 真实文档替换、作者不符、正文任何字变化、媒体缺证/错证、附件污染或提交控件不明都不是可恢复 rebound，仍 fail-closed 为 `not_submitted` / `composer_changed_during_budget_wait`。
+
+排查回执时不要把 `compose_navigation.rebound=true` 单独当事故；看 trace 是否出现 `budget_wait_composer_rebound_recovered`、终态 `receipt.reason/stage`、失败时的 `receipt.rebind_failure` 与 `mutation_evidence`。只要 mutation 证据不是明确空白，就只能核原帖/原回执，不得重发。
 
 ## X 已发帖指标回采
 

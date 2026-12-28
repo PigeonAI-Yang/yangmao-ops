@@ -27,6 +27,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 | 选题清单与铸稿槽 | 每日清单绑定是硬前置；`PUT /api/days/:date/draft-slots` 分 `card` 与显式 `external` 两模式 | [api-contracts.md](references/api-contracts.md#清单铸槽与存稿) |
 | 写稿保存 | `PUT /api/days/:date/drafts/:fact/:channel`，渠道 `web`、`x`、`x_article`、`x_thread`；带 `expected_revision` 与清单绑定 | [api-contracts.md](references/api-contracts.md#清单铸槽与存稿) |
 | 写作交接 | 写手 `submit_for_review` → 校对一步 `record_proof` → 哈基米一步 `sign_off`；X 短帖签发/approve 前必须实质改稿并 PUT 落盘超过送校版的新 rev，否则双入口 409；签发/approve 双入口会自动补齐登记、正式交付和发布单领取 | [api-contracts.md](references/api-contracts.md#写作交接审稿与签发) |
+| 取关未派发死单 | 正式平账入口是原关系单 `POST /api/days/:date/role-work/:id/browser/relationship` 的 `reconcile_unfollow_not_dispatched`；只有执行迹明确 `confirm_dispatch="not_dispatched"` 的 `unknown/result_pending` 单可结案，证据不足保持 `unknown` | [api-contracts.md](references/api-contracts.md#取关死单未派发平账) |
 | X 短帖排期 | 签发链完成后，CEO 在 x-handoff `prepare` → `authorize_schedule`；`authorize_schedule` 原子写入 `browser_extension_jobs` | [api-contracts.md](references/api-contracts.md#x-短帖排期放行) |
 | X 已发帖指标回采 | 自动 `x_post_metrics` 车道；排查读 `GET /api/days/:date/x-post-metrics`，人工补排用 `POST /api/x-post-metrics` `scan/grant`；只读回读使用受管扩展专用不聚焦窗口 | [api-contracts.md](references/api-contracts.md#x-已发帖指标回采) |
 | 写作交接唤醒 | `GET/PUT /api/writing-handoff/notification-config`；Orca 每岗位一个 recipient 过滤 webhook，固定 Home Chat 串行，不新开会话风暴 | [onboarding-and-webhooks.md](references/onboarding-and-webhooks.md#写作交接-webhook-唤醒) |

@@ -505,6 +505,26 @@ pub(crate) fn perform_approve_tx(
 }
 
 #[cfg(test)]
+pub(crate) fn perform_approve_layout_for_test(
+    tx: &Connection,
+    key: &Key,
+    rev: i64,
+) -> ApiResult<()> {
+    perform(
+        tx,
+        key,
+        Request {
+            action: Action::ApproveLayout,
+            revision: rev,
+            note: String::new(),
+            actor: String::new(),
+        },
+        false,
+        false,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn perform_approve_http_for_test(
     tx: &Connection,
     key: &Key,

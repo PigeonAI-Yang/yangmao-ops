@@ -262,7 +262,10 @@ pub(crate) fn signed_assignment(
         JOIN role_work_packages p ON p.day=t.day AND p.fact=t.fact
         JOIN role_work author ON author.id=p.task_id
         WHERE t.id=?1 AND t.day=?2 AND t.kind='publish' AND t.assignee=?3
-        AND author.kind=?4 AND p.channel=?5 AND p.received_by=?3
+        AND (author.kind=?4 OR (?4='article' AND author.kind='short'
+          AND t.request_key LIKE 'writing:WH-%:publish'
+          AND author.request_key='writing:'||t.artifact||':delivery'))
+        AND p.channel=?5 AND p.received_by=?3
         AND author.request_key NOT LIKE 'writing:%:ceo-register'
         AND author.request_key NOT LIKE 'writing:%:signoff'
         AND (t.request_key NOT LIKE 'writing:WH-%:publish'

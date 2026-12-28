@@ -10,7 +10,7 @@
 
 发布前先在工作台完成签发证据链：
 
-1. writing-handoff `sign_off`（或已核实的 approve 自动桥接）使终版成为当前 approved 最新版。
+1. writing-handoff `sign_off`（或已核实的 approve 自动桥接）使终版成为当前 approved 最新版。签发链自动闭环生成的 canonical X 长文正式交付单 `role_work.kind` 是 `article`；修复前已存在的 legacy 长文交付单可能是 `short`，后端只对与 `writing:WH-…:publish` artifact 精确互链的存量行兼容识别，不能把任意 `short` 单当成长文交付。
 2. X 长文的版式内容包含封面、正文图位和 `quote_copy` 钩帖文案；`quote_copy` 是审定稿版内容，改动会改变 approved fingerprint。缺非空钩帖文案的版本不能排期。钩帖可在长文版面 UI「Quote 钩帖」下的「长文发布后的引用钩帖文案」字段填写，或随 Markdown 导入提交：
 
    ```json
@@ -85,7 +85,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 ```
 
 - 不看 `operation`，也不产生 `article_workbench_receipts` 回执。排期行仍写 `x_local_dispatch`（`carrier='article_workbench'`、`state='queued'`），窗口同样落 `x_dispatch_windows`；`object` 记哨兵 `direct:article-workbench`，表示该行没有旧装版草稿，草稿由薄壳链在受管 Chrome 里新建。
-- 闸门（全部 fail-closed）：`confirmed: true`；`article_delivery::package` 必须成立，即当前版 approved、`approve_layout` 已完成、封面与正文图可核、发布岗已签收且 claimed；缺非空 `quote_copy` 直接 409；已有 `article_workbench_receipts` 回执，或 `firefox_article_work` 已装版/已放行/已有原帖的稿件只能沿原操作核对，不能改走直接排期；已有平台排期（`manual_x_handoffs`）或原帖同样拒绝；同参数重复提交幂等返回原行，换稿或换时间 409。
+- 闸门（全部 fail-closed）：`confirmed: true`；`article_delivery::package` 必须成立，即当前版 approved、`approve_layout` 已完成、封面与正文图可核、发布岗已签收且 claimed，且本选题唯一当前交付包来自 canonical `kind='article'` 长文交付单（或上述精确互链的 legacy `short` 交付单）；缺非空 `quote_copy` 直接 409；已有 `article_workbench_receipts` 回执，或 `firefox_article_work` 已装版/已放行/已有原帖的稿件只能沿原操作核对，不能改走直接排期；已有平台排期（`manual_x_handoffs`）或原帖同样拒绝；同参数重复提交幂等返回原行，换稿或换时间 409。
 - 到点后走**同一条** `tick_article_browser`：`queued → ready_for_browser → shell_dispatching`，再由薄壳链 `materialize-from-db.py → materialize.mjs → publish-article.mjs --workbench-scheduled` 与 `/api/article-shell` 闭环钩帖。直接排期行不写 `firefox_article_work`、不需要旧装版回执；`work_claimed`、审定稿版/指纹与 `quote_copy` 在到点与领取两处现场复核，任一变化即 `blocked`，过最终时限即 `missed`。
 - `GET .../browser` 的 `article_workbench.phase` 如实报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），`run` 为空，`schedule.object` 是上面的哨兵值。
 - 受管 Firefox 路线（`carrier: managed_firefox`）仍只能用旧装版路径，`schedule_direct` 会被直接拒绝；已经用旧步骤办过一半的稿件按当前 phase 续办，不要与直接排期混用。
