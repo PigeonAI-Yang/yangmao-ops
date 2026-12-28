@@ -181,13 +181,15 @@ X 短帖另有 `submit_saved` 快捷动作，服务端直接读取已保存版�
 
 硬校验：终版必须是当前最新版且不早于送校版；标题/正文与已保存终版一致；X 短帖图序不得相对送校版变化；有硬错未修或新增实质事实未回核会被拒。成功后服务端在同一事务内完成终审任务交付、自动 approve（若该版尚无审定）、CEO 登记、正式交付闭环和发布单领取，链状态推进到 `registered/formal_handoff`，发布单通常为 CEO `claimed`。
 
+X 短帖签发有额外硬闸：`sign_off` 与 workflow `approve` 之前，终审必须先实质改稿并用 `PUT /api/days/:date/drafts/:fact/x` 落盘新版。`rev<=1` 一律 409 `x_short_rev1_approve_forbidden`；若已送校且签发/approve 版本不超过该稿最新 `writing_handoffs.review_revision`，也一律 409 `x_short_coo_rewrite_required`。没有 `override` 参数或例外身份；重复 PUT 相同标题、正文与附件不会空涨 `revision`，不能借此绕过。合法路径是保存 `rev > review_revision` 的真实终审新版后再签发/approve。
+
 `POST /api/days/:date/drafts/:fact/:channel/workflow` 的 `approve` 是双入口之一（workflow 本身不按 writing-handoff 那样做角色硬校验，因此不要用匿名/错角色调用绕开签发纪律）：
 
 ```json
 {"action":"approve","revision":2,"note":"终审签发覆盖审定实质","actor":"哈基米"}
 ```
 
-如果终稿未经 `sign_off` 而直接 approve，后端会尝试自动补齐同一交接闭环。操作者优先走 `sign_off`；approve 后必须回读 writing-handoff/role-work，发现自动桥接未成立时停在原单对账，不另造链。
+如果终稿未经 `sign_off` 而直接 approve，后端会尝试自动补齐同一交接闭环；但 X 短帖同样先受上述两层硬闸约束，`rev<=1` 或未超过最新送校版会直接 409，不会写入 `draft_reviews`，也不会补建交付/发布单。操作者优先走 `sign_off`；approve 后必须回读 writing-handoff/role-work，发现自动桥接未成立时停在原单对账，不另造链。
 
 ### 4. CEO 登记（只作手动兜底）
 

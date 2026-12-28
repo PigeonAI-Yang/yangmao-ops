@@ -41,13 +41,16 @@ type Candidate = {id:string; title:string; status:string; pool:string; summary:s
 type Fact = {id:string; title:string; evidence:Evidence; body?:string; links?:Link[];
   source_kind?:string; source_ref?:string; external?:boolean};
 type SlotSource = {source_day:string; source_key:string; source_kind?:string; source_ref?:string};
+type XShortApproveGate={blocked:boolean;code?:string|null;message?:string|null;review_revision?:number|null};
 type Draft = {fact:string; channel:Channel; owner:string; title:string; body:string; layout?:Layout; revision:number; saved_at:string; source:Fact; segments?:{body:string;media_ids:string[]}[];
+  x_approve_gate?:XShortApproveGate|null;
   /* 一卡多稿（后端 81CB 契约）：slot_index 是同素材同渠道下按铸造顺序的第几篇（1 起，
    * 存量旧稿恒为 1）；slot_source 指向原始素材卡（跨日时 source_day 与稿所在日不同）。
    * 铸造的独立稿 fact 是 D-<yyyymmdd>-<seq> 不透明键，写稿/审核/交接/派单全按这个键走。 */
   slot_index?:number; slot_source?:SlotSource};
 type ReviewStep = {revision:number; layout_reviewed_at:string|null; review:{decision:"approved"|"changes_requested";note:string;at:string}|null;
     fact_check?:{actor:string;note:string;at:string};
+    x_approve_gate?:XShortApproveGate|null;
   simulation:{job_id:string;state:"awaiting_reconciliation"|"simulated_confirmed";receipt_id:string|null}|null};
 type ReviewFlow = {versions:ReviewStep[]};
 type ReviewAction = "approve"|"approve_layout"|"request_changes"|"simulate"|"reconcile";
@@ -614,10 +617,11 @@ function ReviewPanel({day,draft,canReview,daily,prefill}:{day:string;draft:Draft
       {current.fact_check && <p>事实校对意见（{current.fact_check.actor}）：{current.fact_check.note}</p>}
       {!canReview && <p className="dim">请先保存或载入本版草稿。</p>}
       {!current.review && <div>
+        {current.x_approve_gate?.blocked && <p className="dim" role="note">{current.x_approve_gate.message}</p>}
         <label htmlFor="review-note">审核意见</label>
         <input id="review-note" value={note} maxLength={1000} onChange={e=>setNote(e.target.value)} placeholder="退回时必填"/>
         <div className="tabs">
-          <button type="button" disabled={busy || !canReview || !draft.body.trim()} onClick={()=>action("approve",current.revision)}>审核通过</button>
+          <button type="button" disabled={busy || !canReview || !draft.body.trim() || current.x_approve_gate?.blocked} onClick={()=>action("approve",current.revision)}>审核通过</button>
           <button type="button" disabled={busy || !canReview || !note.trim()} onClick={()=>action("request_changes",current.revision)}>退回修改</button>
         </div>
       </div>}
