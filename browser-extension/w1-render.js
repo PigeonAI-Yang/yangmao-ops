@@ -26,8 +26,22 @@
     const lower = evidence.toLowerCase();
     const href = location.href;
     const host = location.hostname.toLowerCase();
-    const loginLike = /accounts\.google\.|\/signin|\/login|sign in to continue|log in to continue/.test(href.toLowerCase()) ||
-      ((/^sign in\b|^log in\b|登录|登陆/.test(lower) || /sign in|log in/.test(lower.slice(0, 180))) && evidence.length < 900);
+    const hrefLower = href.toLowerCase();
+    // 登录墙须看登录页自身证据（登录 URL / 登录标题 / 可见密码框配登录词），
+    // 不能把正文里顺带出现的「登录」字样（如券说明“领券后登录开放平台核销”）当成登录墙。
+    const urlLogin = /accounts\.google\.|\/login(?:[/?#]|$)|\/signin|\/sign-in|\/sign_in|\/oauth\/|\/sso\//.test(hrefLower);
+    const titleLogin = /^(sign in|log in|登录|登陆|用户登录|账号登录|统一登录|单点登录)/.test(title.toLowerCase());
+    const passwordField = (() => {
+      try {
+        return [...document.querySelectorAll('input[type="password"]')].some(el => {
+          const box = el.getBoundingClientRect();
+          return box && box.width > 0 && box.height > 0;
+        });
+      } catch { return false; }
+    })();
+    const loginHits = (lower.match(/登录|登陆|sign in|log in|password|密码|验证码|forgot password|忘记密码/g) || []).length;
+    const loginPrompt = /sign in to continue|log in to continue|请先登录|登录后查看|登录后继续|登录以继续/.test(lower);
+    const loginLike = urlLogin || titleLogin || loginPrompt || (passwordField && loginHits >= 2 && evidence.length < 1200);
     const strongChallenge = /verify you are human|prove your humanity|blocked by network security|are you a robot|unusual traffic|just a moment|cf-chl-|captcha\/challenge/.test(lower) ||
       /verify you are human|just a moment/.test(clean((document.documentElement && document.documentElement.innerHTML || "").slice(0, 3000)).toLowerCase());
     const stop = (() => {

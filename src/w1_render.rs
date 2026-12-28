@@ -204,18 +204,6 @@ fn next_id(c:&Connection,at:&str)->Result<Option<i64>>{
         ORDER BY due_at,id LIMIT 1",[at],|r|r.get(0)).optional()?)
 }
 
-fn host_of(url:&str)->Option<String>{
-    let rest=url.strip_prefix("https://")?;
-    let host=rest.split('/').next()?.split(':').next()?.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
-}
-fn related_host(initial:&str,final_url:&str)->bool{
-    match (host_of(initial),host_of(final_url)){
-        (Some(a),Some(b))=>a==b||a.ends_with(&format!(".{b}"))||b.ends_with(&format!(".{a}")),
-        _=>false,
-    }
-}
-
 fn capture_shape(packet:&Value,capture:&Value)->bool{
     capture["schema"]==CAPTURE_SCHEMA&&capture["readonly"]==true&&
         capture["group_id"]==packet["group_id"]&&capture["initial_url"]==packet["url"]&&
@@ -238,7 +226,6 @@ fn assess_capture(packet:&Value,capture:&Value)->Assessment{
     let text=capture["rendered_text"].as_str().unwrap_or_default();
     let html=capture["rendered_html"].as_str().unwrap_or_default();
     let final_url=capture["final_url"].as_str().unwrap_or_default();
-    let initial=packet["url"].as_str().unwrap_or_default();
     let status=capture["http_status"].as_u64().unwrap_or(200);
     let combined=format!("{title}\n{text}");
     let lower=format!("{final_url}\n{combined}\n{}",html.chars().take(8192).collect::<String>()).to_ascii_lowercase();
@@ -251,9 +238,9 @@ fn assess_capture(packet:&Value,capture:&Value)->Assessment{
         ||["cf-chl-","verify you are human","just a moment...</title>","/captcha/challenge",
             "<title>sign in","<title>log in","accounts.google.","sign in to continue"]
             .iter().any(|needle|lower.contains(needle)){
+        // 渲染与静态 W1 读取器同样允许跟随 HTTPS 跳转（final_url 如实入账）；
+        // 只有登录/验证等保护性证据才归为停点，正文里顺带出现「登录」不算。
         Some(("challenge","浏览器渲染遇到登录或验证页面证据"))
-    }else if !related_host(initial,final_url){
-        Some(("cross_origin","浏览器渲染最终 URL 离开原官方主机"))
     }else{None};
     if let Some((kind,detail))=blocked{
         return Assessment{read:false,reader_state:kind,outcome:"blocked",reason:Some(detail.into()),
@@ -617,5 +604,33 @@ mod tests{
         let c=crate::connection(&app.db).unwrap();
         let jobs:i64=c.query_row("SELECT COUNT(*) FROM w1_render_jobs WHERE day=?1 AND group_id=?2 AND state='queued'",params![day,GROUP],|r|r.get(0)).unwrap();
         assert_eq!(jobs,1);
+    }
+
+    fn render_packet(group:&str,url:&str)->Value{
+        json!({"schema":REQUEST_SCHEMA,"group_id":group,"url":url,"markers":[]})
+    }
+    fn render_capture(group:&str,initial:&str,final_url:&str,title:&str,text:&str,stop:Value)->Value{
+        json!({"schema":CAPTURE_SCHEMA,"group_id":group,"initial_url":initial,"final_url":final_url,
+            "observed_at":DAY,"readonly":true,"title":title,"http_status":200,
+            "rendered_text":text,"rendered_html":"<html><body>rendered</body></html>","stop":stop})
+    }
+
+    #[test]
+    fn content_with_login_mentions_and_cross_host_redirect_are_read(){
+        let p=render_packet("g-coupon","https://console.teleai.com.cn/model-service-web/coupon");
+        let body="Tokens 资源包券 免费资源包券将发放至您的平台账号 限时领取 您的专属模型 Tokens 资源包券 活动已结束 领取说明 核销方式：领券后在PC端登录天翼开放平台开通管理，用券核销后即可0元购买。".repeat(3);
+        let c=render_capture("g-coupon","https://console.teleai.com.cn/model-service-web/coupon","https://console.teleai.com.cn/model-service-web/coupon","天翼AI开放平台",&body,Value::Null);
+        let read=assess_capture(&p,&c);
+        assert!(read.read,"正文顺带出现登录字样不应误判登录墙: {:?}",read.reason);
+        assert_eq!(read.reader_state,"captured_bootstrap");
+        let p2=render_packet("g-mimo","https://platform.xiaomimimo.com/");
+        let body2="Token Plan 透明、超值、耐用的订阅计划 Pro、Max 限时开放支持 UltraSpeed 极速模型 个人版 团队版 连续包月 首购优惠 连续包年 88 折".repeat(4);
+        let c2=render_capture("g-mimo","https://platform.xiaomimimo.com/","https://mimo.mi.com/platform/token-plan","Xiaomi MiMo 开放平台",&body2,Value::Null);
+        let redirected=assess_capture(&p2,&c2);
+        assert!(redirected.read,"官方 HTTPS 跳转后的实质正文应入账: {:?}",redirected.reason);
+        let login=render_capture("g-login","https://console.example.com/x","https://console.example.com/login","登录",&"登录 请输入手机号 密码 验证码 登录 ".repeat(8),json!({"reason":"login"}));
+        let blocked=assess_capture(&render_packet("g-login","https://console.example.com/x"),&login);
+        assert!(!blocked.read);
+        assert_eq!(blocked.reader_state,"challenge");
     }
 }

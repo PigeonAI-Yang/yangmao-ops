@@ -138,12 +138,14 @@ function createTransport(sandbox) {
   });
 }
 
-function extractorResult(title, body, status, href = "https://console.example.com/pricing", html = "<html><body>public</body></html>") {
+function extractorResult(title, body, status, href = "https://console.example.com/pricing", html = "<html><body>public</body></html>", options = {}) {
+  const passwordField = options.passwordField ? [{getBoundingClientRect: () => ({width: 240, height: 32})}] : [];
   const page = {
     document: {
       title,
       body: {innerText: body, textContent: body},
       documentElement: {outerHTML: html, innerHTML: html},
+      querySelectorAll: q => /input\[type=["']?password/i.test(String(q)) ? passwordField : [],
       readyState: "complete",
       visibilityState: "visible",
     },
@@ -190,6 +192,18 @@ function extractorResult(title, body, status, href = "https://console.example.co
   ck("正常渲染页无停点且保留正文", normal.stop === null && normal.rendered_text.includes("公开价格") && normal.final_url === packet().url);
   const login = extractorResult("Sign in", "Sign in to continue", 200, "https://accounts.example.com/signin");
   ck("登录墙证据标 stop.login", login.stop && login.stop.reason === "login", JSON.stringify(login.stop));
+  const loginByTitle = extractorResult("登录 - 天翼开放平台", "欢迎登录", 200);
+  ck("登录标题页标 stop.login", loginByTitle.stop && loginByTitle.stop.reason === "login", JSON.stringify(loginByTitle.stop));
+  const loginByForm = extractorResult("账号登录", "账号登录 请输入手机号 密码 验证码 登录 忘记密码", 200, packet().url, undefined, {passwordField: true});
+  ck("可见密码框+登录文案标 stop.login", loginByForm.stop && loginByForm.stop.reason === "login", JSON.stringify(loginByForm.stop));
+  const couponCopy = extractorResult("天翼AI开放平台",
+    "Tokens 资源包券 免费资源包券将发放至您的平台账号 限时领取：11.27-12.15 您的专属模型 Xing4.1-Preview Tokens 资源包券 活动已结束 领取说明 核销方式：领券后，在PC端登录天翼开放平台—星辰MaaS模型服务平台—开通管理，用券核销后即可0元购买。",
+    200, "https://console.teleai.com.cn/model-service-web/coupon", undefined, {passwordField: true});
+  ck("正文含登录字样且非登录表单不误判", couponCopy.stop === null && couponCopy.rendered_text.includes("资源包券"), JSON.stringify(couponCopy.stop));
+  const docsCopy = extractorResult("书生·端砚 Intern InkStone",
+    "欢迎来到 Intern InkStone 注册 / 登录，开启你的科研之旅 立即前往 科研模型 API Key 模型列表 用量查询 使用文档 API 地址 OpenAI 协议 RPM 限额 所有 API Key 共享此额度 调用量合并计算 TPM 限额 墨点余额 申请提额 查看详情 使用限额 API Key 为工具或不同使用场景创建独立凭证 搜索 API Key 创建 API Key 名称 状态 墨点额度上限 创建时间 最近使用",
+    200, "https://discovery.intern-ai.org.cn/token-plan/home");
+  ck("文档页含注册/登录入口不误判登录墙", docsCopy.stop === null && docsCopy.rendered_text.length > 120, JSON.stringify(docsCopy.stop));
   const challenge = extractorResult("Just a moment", "Verify you are human", 200, packet().url, "<html><head><title>Just a moment</title></head><body>verify you are human</body></html>");
   ck("验证墙证据标 stop.challenge", challenge.stop && challenge.stop.reason === "challenge", JSON.stringify(challenge.stop));
   const denied = extractorResult("Forbidden", "Access denied", 403);
