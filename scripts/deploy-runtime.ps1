@@ -68,19 +68,19 @@ function Deploy-ExtensionRuntime {
   $manifestOut = $manifest | ConvertTo-Json -Depth 20
   [IO.File]::WriteAllText($manifestPath, $manifestOut + "`n", [Text.UTF8Encoding]::new($false))
 
-  # Prune old runtime SW stamps (never prune the active manifest entry; keep newest 2 inactive only)
+  # Service worker retention invariant: never prune filename-stamped service workers here.
+  # The active manifest entry is not the only live reference: Chrome's Service Worker
+  # Database for an unpacked MV3 extension can still point at an older stamped file after
+  # later deploys, and this deployer cannot safely read that registration state while the
+  # browser is running. Without a trustworthy registration read, recency is not evidence
+  # that a file is unreferenced; deleting it breaks self-bootstrap on the next browser start.
   $activeSwName = [IO.Path]::GetFileName([string]$manifest.background.service_worker)
   if ([string]::IsNullOrWhiteSpace($activeSwName)) {
     throw "manifest.json does not reference an active service worker file."
   }
-  $inactiveSw = @(Get-ChildItem -Path $rtExt -Filter 'background-sw-r*.js' |
-    Where-Object { $_.Name -ine $activeSwName })
-  $keepInactive = @($inactiveSw | Sort-Object Name -Descending | Select-Object -First 2 | ForEach-Object { $_.Name })
-  Get-ChildItem -Path $rtExt -Filter 'background-sw-r*.js' |
-    Where-Object { $_.Name -ine $activeSwName -and $keepInactive -notcontains $_.Name } |
-    Remove-Item -Force -ErrorAction SilentlyContinue
+  $retainedSwCount = @(Get-ChildItem -Path $rtExt -Filter 'background-sw-r*.js').Count
 
-  Write-Host "PASS extension runtime: $rtExt (version=$($manifest.version), sw=$swName)" -ForegroundColor Green
+  Write-Host "PASS extension runtime: $rtExt (version=$($manifest.version), sw=$swName, retained_sw=$retainedSwCount)" -ForegroundColor Green
 }
 
 function Deploy-WatchdogRuntime {
