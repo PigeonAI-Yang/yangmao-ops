@@ -88,7 +88,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 - 闸门（全部 fail-closed）：`confirmed: true`；`article_delivery::package` 必须成立，即当前版 approved、`approve_layout` 已完成、封面与正文图可核、发布岗已签收且 claimed，且本选题唯一当前交付包来自 canonical `kind='article'` 长文交付单（或上述精确互链的 legacy `short` 交付单）；缺非空 `quote_copy` 直接 409；已有 `article_workbench_receipts` 回执，或 `firefox_article_work` 已装版/已放行/已有原帖的稿件只能沿原操作核对，不能改走直接排期；已有平台排期（`manual_x_handoffs`）或原帖同样拒绝；同参数重复提交幂等返回原行，换稿或换时间 409。
 - 到点后走**同一条** `tick_article_browser`：`queued → ready_for_browser → shell_dispatching`，再由薄壳链 `materialize-from-db.py → materialize.mjs → publish-article.mjs --workbench-scheduled` 与 `/api/article-shell` 闭环钩帖。直接排期行不写 `firefox_article_work`、不需要旧装版回执；`work_claimed`、审定稿版/指纹与 `quote_copy` 在到点与领取两处现场复核，任一变化即 `blocked`，过最终时限即 `missed`。
 - `GET .../browser` 的 `article_workbench.phase` 如实报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），`run` 为空，`schedule.object` 是上面的哨兵值。
-- 只有尚未离开本机的准备失败可沿原 dispatch row 补发：原行必须仍是 `object='direct:article-workbench'`、`state='blocked'`、`intent/payload/post` 全空，且 outcome 精确为 `reason='thin_shell_preparation_failed'`、`stage='materialize'`、`runner='x-article-local-shell'`。用同一原发布单提交 `retry_direct`：
+- 只有尚未离开本机的准备失败可沿原 dispatch row 补发：原行必须仍是 `object='direct:article-workbench'`、`state='blocked'`、`intent/payload/post` 全空，且 outcome 精确为 `reason='thin_shell_preparation_failed'`、`stage` 为 `workspace`/`materialize`/`package` 之一、`runner='x-article-publish-shell'`。用同一原发布单提交 `retry_direct`：
 
   ```json
   {

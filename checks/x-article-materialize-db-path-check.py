@@ -104,6 +104,33 @@ def check_materialize():
         if material["title"] != "路径回归" or len(material["blocks"]) != 2 or material["quote_copy"] != "钩帖文案":
             raise AssertionError(f"material content mismatch: {material}")
         print(f"PASS materialize db path extended={used_extended} tmp={tmp_path}")
+        check_package(out_path, tmp_path)
+
+
+def check_package(material_json, tmp_path):
+    """The package step receives the same plain Win32 paths the server now hands to node."""
+    out_dir = tmp_path / "package"
+    out_dir.mkdir()
+    proc = subprocess.run(
+        [
+            "node",
+            str(TOOLS / "materialize.mjs"),
+            str(material_json),
+            str(out_dir),
+            "--api-base",
+            "http://127.0.0.1:1",
+        ],
+        cwd=TOOLS,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"materialize.mjs package failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    if not (out_dir / "note.md").is_file() or not (out_dir / "quote-copy.txt").is_file():
+        raise AssertionError("materialize.mjs package did not write note.md / quote-copy.txt")
+    print(f"PASS materialize.mjs package plain_path={out_dir}")
 
 
 def main():
