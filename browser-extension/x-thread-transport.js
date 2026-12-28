@@ -11,6 +11,8 @@
   const LANE = "x-thread";
   const POST_RE = /^https:\/\/x\.com\/ymtuanlive\/status\/[1-9][0-9]{14,19}$/;
   const SHA = /^[a-f0-9]{64}$/;
+  const RECENT_LIMIT = 10;
+  const HOME = "https://x.com/home";
 
   function create(deps) {
     const {engine, pairingToken, waiting, reloading, stops, inspect, typeComposerBody} = deps;
@@ -19,7 +21,125 @@
     // （与 screenshotTransport 一致）；绝不能对 shared() 返回值调 workWindow。
     const workWindow = deps.workWindow || (() => globalThis.YangmaoDesktopIdentity.workWindow());
     let busy = false;
-    const diag = {polls: 0, last_note: null, last_job: null, last_result: null, last_error: null, active: null};
+    const diag = {polls: 0, last_note: null, last_job: null, last_result: null, last_error: null, active: null, recent_results: []};
+    // 在办 job 的证据上下文：阶段、期望落点、最近身份证明/停点/页内探测。
+    // busy 保证同一时刻只有一次 execute，run 只活在 execute 生命周期内。
+    let run = null;
+
+    function cleanStop(stop) {
+      if (!stop) return null;
+      if (typeof stop !== "object") return {reason: String(stop).slice(0, 120)};
+      return {
+        reason: stop.reason == null ? null : String(stop.reason).slice(0, 120),
+        ...(stop.http_status !== undefined ? {http_status: stop.http_status} : {}),
+        ...(stop.endpoint !== undefined ? {endpoint: String(stop.endpoint).slice(0, 200)} : {}),
+      };
+    }
+
+    // identity_proof 摘要：判定 + 关键锚点计数 + 逐项信号（命中/矛盾/缺失）。
+    // 完整证明对象仍原样留在 result.identity_proof（#270 兼容），这里给
+    // evidence 一个有界可读版本，不让诊断心跳被整页文本撑爆。
+    function summarizeIdentity(proof) {
+      if (!proof || typeof proof !== "object") return null;
+      const signals = Array.isArray(proof.evidence) ? proof.evidence.slice(0, 12).map(e => ({
+        signal: e?.signal ?? null,
+        state: e?.state ?? null,
+        ...(e?.href != null ? {href: String(e.href).slice(0, 120)} : {}),
+        ...(e?.handle != null ? {handle: String(e.handle).slice(0, 32)} : {}),
+        ...(Array.isArray(e?.handles) ? {handles: e.handles.slice(0, 4).map(h => String(h).slice(0, 32))} : {}),
+        ...(Array.isArray(e?.details) ? {details: e.details.slice(0, 6).map(d => String(d).slice(0, 80))} : {}),
+        ...(e?.ancestors != null ? {ancestors: String(e.ancestors).slice(0, 64)} : {}),
+        ...(typeof e?.count === "number" ? {count: e.count} : {}),
+      })) : null;
+      return {
+        verdict: proof.verdict ?? null,
+        exact_url: typeof proof.exact_url === "boolean" ? proof.exact_url : null,
+        dialogs: typeof proof.dialogs === "number" ? proof.dialogs : null,
+        hits: typeof proof.hits === "number" ? proof.hits : null,
+        contradictions: typeof proof.contradictions === "number" ? proof.contradictions : null,
+        wrong_handle: proof.wrong_handle ?? null,
+        account: proof.account ?? null,
+        url: typeof proof.url === "string" ? proof.url.slice(0, 200) : null,
+        display_name: proof.display_name ?? null,
+        signals,
+      };
+    }
+
+    // 页内探测（inspect/view 结果）的紧凑摘要：保留判定用的关键键与
+    // diagnostics 里的候选/作者计数，丢弃正文等大字段。
+    function compactDetection(phase, value) {
+      if (!value || typeof value !== "object") return null;
+      const out = {phase};
+      for (const key of ["reason", "editor", "ready", "focused", "clicked", "textSent", "imageSent",
+        "removedRequested", "proofReady", "textMatches", "attachmentCount", "uploadError",
+        "previewSrc", "uploadedSha", "rebound", "rebound_kind", "stage", "identity_uncertain"]) {
+        const v = value[key];
+        if (v === undefined) continue;
+        out[key] = typeof v === "string" ? v.slice(0, 160) :
+          v === null || typeof v === "boolean" || typeof v === "number" ? v : Boolean(v);
+      }
+      if (value.stop) out.stop = cleanStop(value.stop);
+      const d = value.diagnostics;
+      if (d && typeof d === "object") {
+        const det = {};
+        for (const key of ["phase", "location_href", "expected_compose_path", "composer_surface",
+          "candidate_count", "writable_count", "dialog_count", "author_matched"]) {
+          const v = d[key];
+          if (v === undefined) continue;
+          det[key] = typeof v === "string" ? v.slice(0, 160) :
+            v === null || typeof v === "number" || typeof v === "boolean" ? v : Boolean(v);
+        }
+        if (d.author_check && typeof d.author_check === "object") {
+          const a = d.author_check;
+          det.author_check = {id_proof: Boolean(a.id_proof), has_display_name: Boolean(a.has_display_name),
+            has_portrait: Boolean(a.has_portrait), avatar_nodes: a.avatar_nodes ?? null,
+            anchor_hits: a.anchor_hits ?? null, label_hits: a.label_hits ?? null, portrait_hits: a.portrait_hits ?? null};
+        }
+        if (Object.keys(det).length) out.diagnostics = det;
+      }
+      return out;
+    }
+
+    // 「失败必须带证据」：所有非 confirmed 终局结果（not_submitted /
+    // access_stop / error / awaiting_public_readback）统一附结构化 evidence：
+    // expected = 本步期望的身份/落点/阶段；observed = 实际停点、页内探测
+    // 摘要与身份证明逐项锚点（verdict/hits/contradictions/wrong_handle/
+    // signals）。只加诊断字段，不改任何判定或副作用路径。
+    function attachEvidence(result, job, tabUrl) {
+      if (!result || typeof result !== "object") return result;
+      if (result.status === "confirmed") return result;
+      if (result.evidence) return result;
+      const expected = {
+        lane: LANE, day: job.day, task: job.task, release_id: job.release_id,
+        index: job.index, state: job.state, account: ACCOUNT,
+        home_url: HOME,
+        target_url: run?.target_url ?? (job.index === 1 ? COMPOSE : job.parent_url ?? null),
+        phase: run?.phase ?? null,
+      };
+      const observed = {
+        status: result.status ?? null,
+        reason: result.reason ?? result.stop?.reason ?? null,
+        tab_url: typeof tabUrl === "string" ? tabUrl.slice(0, 300) : null,
+        stop: cleanStop(result.stop || run?.stop || null),
+        identity: summarizeIdentity(run?.proof || result.identity_proof),
+        detection: run?.observed || null,
+      };
+      return {...result, evidence: {expected, observed, at: new Date().toISOString()}};
+    }
+
+    // 最近 N 条结果环形记录（diagnostics.recent_results）：只留关键账目
+    // 字段，last_result 原样保留兼容。
+    function rememberRecent(job, entry) {
+      diag.recent_results.push({
+        at: entry.at, day: job.day, task: job.task, release_id: job.release_id,
+        index: job.index, state: job.state, status: entry.status ?? null,
+        reason: entry.reason ?? entry.stop?.reason ?? null,
+        intent_recorded: entry.intent_recorded ?? null,
+        ...(entry.permalink ? {permalink: entry.permalink} : {}),
+        ...(entry.attempt_id ? {attempt_id: entry.attempt_id} : {}),
+      });
+      while (diag.recent_results.length > RECENT_LIMIT) diag.recent_results.shift();
+    }
 
     async function call(token, body) {
       const response = await fetch(ENDPOINT, {method: "POST", signal: AbortSignal.timeout(12000), headers: {
@@ -87,45 +207,99 @@
     // inspect 相位读取：与短帖共享同一 in-page 核验器，expected 形状照搬短帖。
     async function view(tabId, documentId, phase, expected) {
       const stop = networkStop(tabId);
-      if (stop) return {stop};
-      try {
-        const result = await evalIn(tabId, documentId, inspect, [phase, expected]);
-        return result || {reason: "script_result_missing"};
-      } catch (error) {
-        return {reason: String(error?.message || error).slice(0, 160)};
+      if (stop) {
+        if (run) run.stop = stop;
+        return {stop};
       }
+      let result;
+      try {
+        result = await evalIn(tabId, documentId, inspect, [phase, expected]);
+        result = result || {reason: "script_result_missing"};
+      } catch (error) {
+        result = {reason: String(error?.message || error).slice(0, 160)};
+      }
+      if (run) {
+        run.phase = phase;
+        if (result.stop) run.stop = result.stop;
+        run.observed = compactDetection(phase, result);
+      }
+      return result;
     }
 
-    // 账号核验+撰写器归属播种：与短帖同一管线——身份证明函数按引用注入
-    // （world 默认沙盒即可，绝不 eval 字符串源码，规避 X 页面 CSP 拦 eval
-    // 的实证坑），confirmed 后用小注入把 nonce 归属标记写进本页全局；
-    // 证明对象同时挂进 expected.identity_proof 供 inspect 撰写期错号检测
-    // 短路复用，与短帖 open_native 播种语义一致，只是入口换成直接导航。
-    async function verifyAccountAndSeed(tabId, documentId, expected) {
+    // 身份确认（与短帖 identity 相位同语义，background.js:3909-3955）：
+    // 在精确 URL 的 /home 上用同一 YangmaoIdentityProof.inPage(account,
+    // startURL) 判定——exact_url 成立、无弹层、≥2 独立证据命中才
+    // confirmed；任何矛盾锚点（wrong）立即拒绝：不播种、不导航撰写面、
+    // 不落任何意图。
+    // 旧实现在 /compose/post 上以 null expectedUrl 调 inPage：按证明契约
+    // exact_url 恒 false（该页永远不可能 confirmed），且撰写页壳上任何
+    // 矛盾锚点（非本号单段链接/文本）都被矛盾优先规则直接判 wrong →
+    // 每次 poll 都 wrong_account。
+    async function confirmHomeIdentity(tabId, expected, windowEnd) {
+      const inPage = globalThis.YangmaoIdentityProof?.inPage;
+      if (typeof inPage !== "function") return {reason: "identity_proof_unavailable"};
+      if (run) { run.phase = "identity_home"; run.target_url = expected.startURL; }
+      await chrome.tabs.update(tabId, {url: expected.startURL});
+      try {
+        await waitHydrated(tabId, windowEnd);
+      } catch (error) {
+        if (error?.stop) return {stop: error.stop};
+        return {reason: String(error?.message || error).slice(0, 160)};
+      }
+      let documentId = null, last = null;
+      // 与短帖 identityWait 同界：本地最多 120 轮（约 60s），且不越过本单
+      // 执行窗；wrong 立即中止，其余持续探测到 confirmed 或边界耗尽。
+      for (let round = 0; round < 120; round++) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        if (!documentId) {
+          const [doc] = await chrome.scripting.executeScript({target: {tabId, frameIds: [0]}, func: () => 1}).catch(() => [null]);
+          if (doc?.documentId) documentId = doc.documentId;
+        }
+        if (documentId) {
+          let proof = null;
+          try {
+            proof = await evalIn(tabId, documentId, inPage, [expected.account, expected.startURL]);
+          } catch { documentId = null; }
+          if (proof && typeof proof === "object") {
+            last = proof;
+            if (run) run.proof = proof;
+            if (proof.verdict === "wrong") return {reason: "wrong_account", identity_proof: proof};
+            if (proof.verdict === "confirmed") return {identity_proof: proof};
+          }
+        }
+        if (Date.now() >= windowEnd) break;
+        await waiting(500);
+      }
+      return {reason: "home_account_unconfirmed", ...(last ? {identity_proof: last} : {})};
+    }
+
+    // 撰写器归属播种：首页已确认的 identity_proof（display_name/portrait）
+    // 连同 nonce 写进本页全局，并挂进 expected.identity_proof——与短帖
+    // open_native 播种（background.js:744）和撰写期错号证明短路
+    // （background.js:1354）同语义：撰写页不再自行要求 confirmed（该页
+    // 契约上不可能），也不再因页面杂锚点被判 wrong；作者归属仍由 inspect
+    // 的 authorProven + nonce 闸把关。
+    async function seedOwnComposer(tabId, documentId, expected, proof) {
       const seedFn = (nonce, account, displayName, portrait) => {
         globalThis.__ymOwnComposer = {nonce, account, displayName, portrait};
         return {seeded: Boolean(globalThis.__ymOwnComposer)};
       };
-      const inPage = globalThis.YangmaoIdentityProof?.inPage;
-      if (typeof inPage !== "function") return {reason: "identity_proof_unavailable"};
+      if (!proof || proof.verdict !== "confirmed")
+        return {reason: "home_account_unconfirmed", ...(proof ? {identity_proof: proof} : {})};
       for (let round = 0; round < 40; round++) {
         const stop = networkStop(tabId);
         if (stop) return {stop};
-        const proof = await evalIn(tabId, documentId, inPage, [expected.account, null]).catch(() => null);
-        // 判错时把身份证明的逐项证据随结果带出（只进诊断心跳，不改判定）：
-        // 没有证据就无法定位是哪个锚点矛盾，wrong_account 只能是黑盒。
-        if (proof?.verdict === "wrong") return {reason: "wrong_account", identity_proof: proof};
-        if (proof?.verdict === "confirmed") {
-          const seeded = await evalIn(tabId, documentId, seedFn,
-            [expected.nonce, expected.account, proof.display_name || null, proof.portrait || null]).catch(() => null);
-          if (seeded?.seeded) {
-            expected.identity_proof = proof;
-            return seeded;
-          }
+        const seeded = await evalIn(tabId, documentId, seedFn,
+          [expected.nonce, expected.account, proof.display_name || null, proof.portrait || null]).catch(() => null);
+        if (seeded?.seeded) {
+          expected.identity_proof = proof;
+          if (run) run.proof = proof;
+          return seeded;
         }
         await waiting(500);
       }
-      return {reason: "home_account_unconfirmed"};
+      return {reason: "composer_seed_unconfirmed"};
     }
 
     // 页内扫描（首帖候选/回复候选/公开回读共用原语）。纯函数注入，无服务端状态。
@@ -192,6 +366,7 @@
 
     // 公开原帖精确回读：导航到永久链接所在页，逐字核正文/作者/形态/媒体实载。
     async function readPublicPost(tabId, permalink, expectedBody, expectsReply, expectImages) {
+      if (run) { run.phase = "public_readback"; run.target_url = permalink; }
       await chrome.tabs.update(tabId, {url: permalink});
       const deadline = Date.now() + 30000;
       let documentId = null;
@@ -237,18 +412,21 @@
       return {reason: "public_post_unconfirmed"};
     }
 
-    // 撰写器准备共用管线：直接导航原生撰写面→身份核验播种→等挂载→
-    // 逐字输入→按序装图→就绪复读。返回简报或 {stop}/{reason}。
-    async function prepareComposerSurface(tabId, expected, mediaList, windowEnd) {
+    // 撰写器准备共用管线：首页身份已确认→导航原生撰写面→播种归属→
+    // 等挂载→逐字输入→按序装图→就绪复读。返回简报或 {stop}/{reason}。
+    async function prepareComposerSurface(tabId, expected, mediaList, windowEnd, homeProof) {
+      if (!homeProof || homeProof.verdict !== "confirmed")
+        return {reason: "home_account_unconfirmed", ...(homeProof ? {identity_proof: homeProof} : {})};
       const mounted = {documentId: null};
       const [doc] = await chrome.scripting.executeScript({target: {tabId, frameIds: [0]}, func: () => 1}).catch(() => [null]);
       if (!doc?.documentId) return {reason: "composer_document_unbound"};
       mounted.documentId = doc.documentId;
-      // inspect 的 nonce 归属闸先于一切撰写器读取：先在本页完成身份核验
-      // 与播种，再进入挂载等待——顺序颠倒时每次读取都是 composer_document_changed。
-      const seeded = await verifyAccountAndSeed(tabId, mounted.documentId, expected);
+      // inspect 的 nonce 归属闸先于一切撰写器读取：先在本页播种（沿用首页
+      // 已确认的身份证明），再进入挂载等待——顺序颠倒时每次读取都是
+      // composer_document_changed。
+      const seeded = await seedOwnComposer(tabId, mounted.documentId, expected, homeProof);
       if (seeded.stop) return seeded;
-      if (!seeded.seeded) return {reason: seeded.reason || "home_account_unconfirmed",
+      if (!seeded.seeded) return {reason: seeded.reason || "composer_seed_unconfirmed",
         ...(seeded.identity_proof ? {identity_proof: seeded.identity_proof} : {})};
       // 播种后核验撰写器挂载（nonce 闸此刻起生效）。
       let bound = null;
@@ -256,7 +434,9 @@
         const stop = networkStop(tabId);
         if (stop) return {stop};
         const value = await view(tabId, mounted.documentId, "composer", expected);
-        if (["wrong_account", "composer_ambiguous", "composer_document_changed"].includes(value.reason)) return value;
+        if (value.stop) return value;
+        if (["wrong_account", "wrong_composer", "composer_ambiguous", "composer_document_changed"].includes(value.reason))
+          return value;
         if (value.editor) { bound = value; break; }
         if (Date.now() >= windowEnd) return {reason: "execution_window_elapsed", stage: "composer_bind"};
         await waiting(500);
@@ -295,7 +475,7 @@
         if (stop) return {stop};
         const value = await view(tabId, mounted.documentId, "composer", expected);
         if (value.stop) return value;
-        if (["wrong_account", "composer_ambiguous", "composer_document_changed", "editor_changed_after_text_input"].includes(value.reason))
+        if (["wrong_account", "wrong_composer", "composer_ambiguous", "composer_document_changed", "editor_changed_after_text_input"].includes(value.reason))
           return value;
         if (value.editor && value.ready && value.body === expected.body) {
           const signature = JSON.stringify([value.previewSrc, value.attachmentCount, value.uploadedSha,
@@ -339,16 +519,24 @@
         },
         post: command => call(token, {...command, day: job.day, task: job.task}),
         prepareRoot: async input => {
+          // 与短帖同语义：先在 /home 精确确认身份，confirmed 才进撰写面。
+          const home = await confirmHomeIdentity(tab.id, expectedBase, windowEnd);
+          if (home.stop) return {stop: home.stop};
+          if (!home.identity_proof || home.reason)
+            return {reason: home.reason || "home_account_unconfirmed",
+              ...(home.identity_proof ? {identity_proof: home.identity_proof} : {})};
+          if (run) { run.phase = "compose_navigate"; run.target_url = COMPOSE; }
           await chrome.tabs.update(tab.id, {url: COMPOSE});
           await waitHydrated(tab.id, windowEnd);
           if (!mediaList.length && packet.media.length) mediaList = await sourceThreadMedia(packet.media);
           // 传引用不传副本：装图相位会把 media/orderedMedia 校验期望写回
           // expected——submit/act 的出手前复核共用同一份，副本会让带图稿
           // 永远停在 ready=false。
-          const prepared = await prepareComposerSurface(tab.id, expectedBase, mediaList, windowEnd);
+          const prepared = await prepareComposerSurface(tab.id, expectedBase, mediaList, windowEnd, home.identity_proof);
           if (prepared.stop) return {stop: prepared.stop};
           if (!prepared.editor || prepared.ready !== true) return {reason: prepared.reason || "thread_preparation_unconfirmed",
             ...(prepared.identity_proof ? {identity_proof: prepared.identity_proof} : {})};
+          if (run) run.phase = "begin_root";
           return {
             tab_id: tab.id, document_id: prepared.documentId, url: COMPOSE, account: ACCOUNT,
             body: packet.body, ready: true,
@@ -357,6 +545,7 @@
           };
         },
         submitPreparedRoot: async input => {
+          if (run) run.phase = "submit_root_check";
           const check = await view(tab.id, input.document_id || null, "composer", expectedBase);
           if (check.stop) return {stop: check.stop};
           if (!check.editor || check.ready !== true) return {stop: {reason: check.reason || "composer_changed_after_intent"}};
@@ -403,6 +592,7 @@
     // 提交后候选发现：本号主页按时间线序找逐字一致的首帖/回复。
     async function discoverCandidate(tabId, body, parentUrl, windowEnd) {
       const target = parentUrl || ("https://x.com/" + HANDLE);
+      if (run) { run.phase = "discover_candidate"; run.target_url = target; }
       await chrome.tabs.update(tabId, {url: target}).catch(() => {});
       const deadline = Math.min(Date.now() + 40000, windowEnd);
       for (;;) {
@@ -424,22 +614,30 @@
       if (!Array.isArray(job.media) || job.media.length > 4) throw new Error("thread_segment_capability_exceeded");
       const windowEnd = Date.parse(job.expires_at);
       const mediaList = await sourceThreadMedia(job.media);
-      // 1. 父帖页就位
+      const expected = {
+        account: ACCOUNT, origin: "https://x.com", startURL: HOME, composePath: "/compose/post",
+        identity_src: globalThis.YangmaoIdentityProof?.source || "",
+        nonce: crypto.randomUUID(), body: job.body, media: null, expectsImage: job.media.length > 0,
+        reply_to: HANDLE,
+      };
+      // 1. 与首段/短帖同语义：先在 /home 精确确认身份（wrong 立即拒绝）。
+      const home = await confirmHomeIdentity(tab.id, expected, windowEnd);
+      if (home.stop) throw Object.assign(new Error("thread_access_stop"), {stop: home.stop});
+      if (!home.identity_proof || home.reason)
+        throw Object.assign(new Error(home.reason || "home_account_unconfirmed"),
+          home.identity_proof ? {identity_proof: home.identity_proof} : {});
+      // 2. 父帖页就位并播种归属（expected.identity_proof 挂首页已确认证明）。
+      if (run) { run.phase = "reply_parent"; run.target_url = job.parent_url; }
       await chrome.tabs.update(tab.id, {url: job.parent_url});
       await waitHydrated(tab.id, windowEnd);
       const [doc] = await chrome.scripting.executeScript({target: {tabId: tab.id, frameIds: [0]}, func: () => 1}).catch(() => [null]);
       if (!doc?.documentId) throw new Error("thread_document_unbound");
       const documentId = doc.documentId;
-      const expected = {
-        account: ACCOUNT, origin: "https://x.com", startURL: "https://x.com/home", composePath: "/compose/post",
-        identity_src: globalThis.YangmaoIdentityProof?.source || "",
-        nonce: crypto.randomUUID(), body: job.body, media: null, expectsImage: job.media.length > 0,
-        reply_to: HANDLE,
-      };
-      const seeded = await verifyAccountAndSeed(tab.id, documentId, expected);
+      const seeded = await seedOwnComposer(tab.id, documentId, expected, home.identity_proof);
       if (seeded.stop) throw Object.assign(new Error("thread_access_stop"), {stop: seeded.stop});
-      if (!seeded.seeded) throw new Error(seeded.reason || "home_account_unconfirmed");
-      // 2. 点父帖的回复控件，开原生回复撰写器。
+      if (!seeded.seeded) throw new Error(seeded.reason || "composer_seed_unconfirmed");
+      // 3. 点父帖的回复控件，开原生回复撰写器。
+      if (run) run.phase = "reply_open";
       const opened = await evalIn(tab.id, documentId, parentUrl => {
         const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
           !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
@@ -460,12 +658,33 @@
         trigger.click();
         return {clicked: true};
       }, [job.parent_url]);
-      if (opened?.clicked !== true) throw new Error(opened?.reason || "reply_open_unconfirmed");
-      // 3. 回复撰写器就绪管线（对话/内联回复由 inspect reply_to 模式甄别）。
-      const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd);
+      if (opened?.clicked !== true) {
+        if (run) run.observed = {phase: "reply_open", reason: opened?.reason || "reply_open_unconfirmed"};
+        throw new Error(opened?.reason || "reply_open_unconfirmed");
+      }
+      // 4. 回复撰写器落点：原生回复撰写器开在父帖页（保留父帖路径）；
+      //    若平台把回复改址到 /compose/post，以实际落点为准。只接受这两处
+      //    语义落点——inspect 的 wrong_composer 精确路径闸继续生效，不放松。
+      const parentPath = new URL(job.parent_url).pathname.replace(/\/$/, "");
+      let openedPath = null;
+      for (let round = 0; round < 10 && !openedPath; round++) {
+        const current = await chrome.tabs.get(tab.id).catch(() => null);
+        let path = null;
+        try {
+          const u = new URL(current?.url || "");
+          if (u.origin === "https://x.com" && !current?.pendingUrl) path = u.pathname.replace(/\/$/, "");
+        } catch {}
+        if (path === parentPath || path === "/compose/post") openedPath = path;
+        else await waiting(500);
+      }
+      if (!openedPath) throw new Error("reply_open_unconfirmed");
+      expected.composePath = openedPath;
+      // 5. 回复撰写器就绪管线（对话/内联回复由 inspect reply_to 模式甄别）。
+      const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd, home.identity_proof);
       if (prepared.stop) throw Object.assign(new Error("thread_access_stop"), {stop: prepared.stop});
       if (!prepared.editor || prepared.ready !== true) throw new Error(prepared.reason || "reply_preparation_unconfirmed");
-      // 4. 编辑器已备齐——此刻才落唯一提交意图。包体逐字段复核，不符不点击。
+      // 6. 编辑器已备齐——此刻才落唯一提交意图。包体逐字段复核，不符不点击。
+      if (run) run.phase = "begin_segment";
       const began = await call(token, {action: "begin_segment", day: job.day, task: job.task,
         release_id: job.release_id, index: job.index});
       const issued = began?.dispatch;
@@ -476,15 +695,18 @@
           issued.expires_at !== job.expires_at)
         return {status: "awaiting_public_readback", intent_recorded: true, reason: "thread_begin_packet_changed",
           attempt_id: issued?.attempt_id};
-      // 5. 一次点击：出手前复核文档/正文/控件未变。
-      const check = await view(tab.id, documentId, "composer", expected);
+      // 7. 一次点击：出手前复核文档/正文/控件未变。文档以撰写期实际绑定的
+      //    那一个为准（点回复可能换文档）。
+      const composerDocumentId = prepared.documentId || documentId;
+      if (run) run.phase = "submit_reply_check";
+      const check = await view(tab.id, composerDocumentId, "composer", expected);
       if (check.stop) return {status: "access_stop", stop: check.stop, intent_recorded: true, attempt_id: issued.attempt_id};
       if (!check.editor || check.ready !== true)
         return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: check.reason || "composer_changed_after_intent"};
       const actExpected = {...expected, windowEnd: Date.parse(issued.expires_at)};
       if (check.previewSrc) actExpected.previewSrc = check.previewSrc;
       if (Array.isArray(check.orderedTiles)) actExpected.orderedSnapshot = check.orderedTiles.map(t => ({key: t.key, src: t.src}));
-      const act = await view(tab.id, documentId, "act", actExpected);
+      const act = await view(tab.id, composerDocumentId, "act", actExpected);
       if (act.stop) return {status: "access_stop", stop: act.stop, intent_recorded: true, attempt_id: issued.attempt_id};
       if (act.clicked !== true)
         return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: act.reason || "thread_submit_not_confirmed"};
@@ -517,6 +739,7 @@
 
     // ─── 对账-only 流：已有意图的段绝不重投，只凭原 attempt 读本段原帖 ───
     async function reconcileOnly(token, job, tab) {
+      if (run) run.phase = "reconcile";
       if (job.index === 1) {
         const prep = await call(token, {action: "inspect_root", day: job.day, task: job.task,
           release_id: job.release_id, attempt_id: job.attempt_id});
@@ -562,6 +785,7 @@
     async function execute(token, job) {
       const key = job.task + "/" + job.release_id;
       diag.active = {day: job.day, task: job.task, release_id: job.release_id, index: job.index, state: job.state, at: new Date().toISOString()};
+      run = {phase: "start", target_url: job.index === 1 ? COMPOSE : job.parent_url || null, proof: null, stop: null, observed: null};
       let win = null, tab = null, result = null;
       try {
         win = await workWindow();
@@ -574,12 +798,18 @@
         if (job.state === "execute" && job.index === 1) result = await executeRoot(token, job, tab);
         else if (job.state === "execute") result = await executeReplySegment(token, job, tab);
         else result = await reconcileOnly(token, job, tab);
-        diag.last_result = {...result, index: job.index, at: new Date().toISOString()};
       } catch (error) {
         diag.last_error = {reason: String(error?.refusal || error?.message || error).slice(0, 200), index: job.index, at: new Date().toISOString()};
-        result = {status: "error", reason: String(error?.message || error).slice(0, 200)};
+        result = {status: "error", reason: String(error?.message || error).slice(0, 200),
+          ...(error?.stop ? {stop: error.stop} : {}),
+          ...(error?.identity_proof ? {identity_proof: error.identity_proof} : {})};
       } finally {
         diag.active = null;
+        const finalTab = tab && Number.isSafeInteger(tab.id) ? await chrome.tabs.get(tab.id).catch(() => null) : null;
+        result = attachEvidence(result, job, finalTab?.url || null);
+        diag.last_result = {...result, index: job.index, at: new Date().toISOString()};
+        rememberRecent(job, diag.last_result);
+        run = null;
         if (tab && Number.isSafeInteger(tab.id)) {
           stops.delete(tab.id);
           if (tabLedger?.release) await tabLedger.release(tab.id).catch(() => {});
@@ -587,8 +817,7 @@
             // finishAuto 只按登记的 URL 名单收 tab——车道自行导航过的落点
             // （ permalink 页/线程页/主页）先实读回来并入名单；被用户接管、
             // 改址或挪窗的 tab 台账自己拒收，绝不强关。
-            const finalTab = await chrome.tabs.get(tab.id).catch(() => null);
-            const urls = ["about:blank", COMPOSE, "https://x.com/" + HANDLE, job.parent_url,
+            const urls = ["about:blank", HOME, COMPOSE, "https://x.com/" + HANDLE, job.parent_url,
               finalTab?.url, finalTab?.pendingUrl].filter(Boolean);
             await tabLedger.finishAuto(tab.id, {created: true, windowId: win?.id, expectedLane: LANE, expectedKey: key,
               urls, reason: result?.status || result?.reason}).catch(() => {});
@@ -636,7 +865,8 @@
       busy: () => busy,
       diagnostics: () => ({
         lane: LANE, polls: diag.polls, note: diag.last_note, last_job: diag.last_job,
-        last_result: diag.last_result, last_error: diag.last_error, active: diag.active,
+        last_result: diag.last_result, recent_results: diag.recent_results.map(entry => ({...entry})),
+        last_error: diag.last_error, active: diag.active,
       }),
     };
   }
