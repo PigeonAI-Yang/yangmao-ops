@@ -13,14 +13,18 @@ param(
   [switch]$InstallTask,
   [switch]$UninstallTask,
   [int]$HealthTimeoutSec = 45,
-  [int]$KeepSnapshots = 3
+  [int]$KeepSnapshots = 3,
+  [int]$ActivationTimeoutSec = 120,
+  [int]$ActivationHealthTimeoutSec = 10
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'runtime-deploy-lock.ps1')
+. (Join-Path $PSScriptRoot 'runtime-post-deploy.ps1')
 $script:AutoUpdateTaskName = 'YangmaoOpsAutoUpdate'
 $script:WorkbenchTaskName = 'Yangmao-Workbench-Host'
 $script:LogPath = Join-Path $RuntimeRoot 'auto-update.log'
-$script:LockPath = Join-Path $RuntimeRoot 'auto-update.lock'
+$script:LockPath = Get-RuntimeDeployLockPath -RuntimeRoot $RuntimeRoot
 $script:HealthUri = [uri]$HealthUrl
 
 function Assert-SafeConfiguration {
@@ -414,7 +418,10 @@ function Invoke-AutoUpdate {
       '-NoProfile', '-NonInteractive', '-File', $deployScript,
       '-RuntimeRoot', $RuntimeRoot,
       '-HostWorkbenchDir', $HostWorkbenchDir,
-      '-SyncLiveHost'
+      '-SyncLiveHost',
+      '-SkipActivate',
+      '-SkipDeployedSha',
+      '-RuntimeLockHeldByCaller'
     )
     $deployOutput = @(& $pwsh @deployArgs 2>&1 | ForEach-Object { [string]$_ })
     $deployExit = $LASTEXITCODE
@@ -437,8 +444,19 @@ function Invoke-AutoUpdate {
     return 1
   }
 
-  [IO.File]::WriteAllText($shaFile, $targetSha + "`n", [Text.UTF8Encoding]::new($false))
-  Write-AutoLog 'OK' "deployed sha=$targetSha health=serving"
+  # Deployment is live; managed extension activation is the second half of the
+  # same contract. Activation failure never rolls back a healthy live host and
+  # never records deployed-sha (so the next tick retries activation).
+  $activation = Invoke-RuntimeActivationAndVerify -RuntimeRoot $RuntimeRoot -BaseUrl $script:HealthUri.GetLeftPart([UriPartial]::Authority) -ActivationScript (Join-Path $PSScriptRoot 'activate-extension-runtime.ps1') -TimeoutSeconds $ActivationTimeoutSec -HealthTimeoutSeconds $ActivationHealthTimeoutSec -PwshExe $pwsh
+  if (-not $activation.Ok) {
+    Write-AutoLog 'ERROR' "activation-failed sha=$($targetSha.Substring(0, 12)) stage=$($activation.Stage) detail=$($activation.Detail) deployed-sha=not-recorded"
+    Write-Host "FAIL runtime activation ($($activation.Stage)): $($activation.Detail)" -ForegroundColor Red
+    if ($activation.Hint) { Write-Host $activation.Hint -ForegroundColor Yellow }
+    return 1
+  }
+
+  [void](Write-DeployedSha -RuntimeRoot $RuntimeRoot -Sha $targetSha)
+  Write-AutoLog 'OK' "deployed sha=$targetSha health=serving activation=verified worker-manifest=$($activation.WorkerManifest) build=$($activation.WorkerBuildId)"
   return 0
 }
 
@@ -449,16 +467,11 @@ if ($UninstallTask) { Uninstall-AutoUpdateTask; exit 0 }
 
 New-Item -ItemType Directory -Force -Path $RuntimeRoot | Out-Null
 $exitCode = 1
-$lockStream = $null
-$lockHeld = $false
+$runtimeLock = $null
 try {
-  try {
-    $lockStream = [IO.File]::Open($script:LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-  } catch [IO.IOException] {
-    $lockHeld = $true
-  }
-  if ($lockHeld) {
-    Write-AutoLog 'SKIP' 'lock-held another auto-update run is active'
+  $runtimeLock = Enter-RuntimeDeployLock -RuntimeRoot $RuntimeRoot -TimeoutSeconds 0 -Owner 'auto-update-runtime'
+  if (-not $runtimeLock.Acquired) {
+    Write-AutoLog 'SKIP' 'lock-held another auto-update or deploy run is active'
     $exitCode = 0
   } else {
     $exitCode = Invoke-AutoUpdate
@@ -467,6 +480,6 @@ try {
   Write-AutoLog 'ERROR' "unhandled error=$($_.Exception.Message)"
   $exitCode = 1
 } finally {
-  if ($lockStream) { $lockStream.Dispose() }
+  Exit-RuntimeDeployLock -Lock $runtimeLock
 }
 exit $exitCode
