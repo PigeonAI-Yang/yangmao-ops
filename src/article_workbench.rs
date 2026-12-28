@@ -161,7 +161,21 @@ fn read_receipts(c: &Connection, id: i64) -> ApiResult<Option<Value>> {
     ))
 }
 
-pub(super) fn view(
+fn schedule_phase(state: &str) -> &'static str {
+    match state {
+        "queued" => "scheduled",
+        "ready_for_browser" => "ready_for_browser",
+        "shell_dispatching" => "shell_dispatching",
+        "awaiting_quote_closure" => "awaiting_quote_closure",
+        "awaiting_reconciliation" => "awaiting_reconciliation",
+        "published" => "published",
+        "blocked" => "schedule_blocked",
+        "missed" => "missed",
+        _ => "scheduled",
+    }
+}
+
+pub(crate) fn view(
     c: &Connection,
     day: &str,
     id: i64,
@@ -196,17 +210,7 @@ pub(super) fn view(
             let phase = if r["public_url"].is_string() {
                 "published"
             } else if let Some(state) = schedule["state"].as_str() {
-                match state {
-                    "queued" => "scheduled",
-                    "ready_for_browser" => "ready_for_browser",
-                    "shell_dispatching" => "shell_dispatching",
-                    "awaiting_quote_closure" => "awaiting_quote_closure",
-                    "awaiting_reconciliation" => "awaiting_reconciliation",
-                    "published" => "published",
-                    "blocked" => "schedule_blocked",
-                    "missed" => "missed",
-                    _ => "scheduled",
-                }
+                schedule_phase(state)
             } else if r["intent_at"].is_string() {
                 "awaiting_public_readback"
             } else if !up_to_date {
@@ -226,6 +230,9 @@ pub(super) fn view(
             r["package"].as_object_mut().map(|p| p.remove("material"));
             phase
         }
+        // 没有旧装版回执、也没有草稿绑定的排期只可能来自 schedule_direct：
+        // 相位如实报排期状态，不退回「待装版」。
+        None if schedule["state"].is_string() => schedule_phase(schedule["state"].as_str().unwrap_or_default()),
         None if editor.is_none() && draft_creation["state"] == "awaiting_reconciliation" => {
             "draft_creation_pending"
         }
@@ -348,6 +355,10 @@ pub(crate) enum Command {
     },
     Schedule {
         operation: String,
+        confirmed: bool,
+        window: crate::x_dispatch::PublishWindow,
+    },
+    ScheduleDirect {
         confirmed: bool,
         window: crate::x_dispatch::PublishWindow,
     },
@@ -490,6 +501,48 @@ fn authorize_release(
         )?;
     }
     Ok(())
+}
+
+// 已审定稿的直接排期：不要求旧 firefox_article_work 装版/私有预览/重开
+// 核对，也不需要 article_workbench_receipts 的 operation。到点后由同一
+// x_local_dispatch 行与既有 tick_article_browser 拉起薄壳链并闭环钩帖。
+// 旧链已经用过的稿只能沿原操作核对，不能改走这里；稿版、approve_layout、
+// quote 钩帖与发布岗签收仍由 article_delivery::package 一次核齐。
+pub(crate) fn schedule_direct(
+    c: &Connection,
+    day: &str,
+    id: i64,
+    actor: &str,
+    confirmed: bool,
+    window: crate::x_dispatch::PublishWindow,
+) -> ApiResult<()> {
+    if !confirmed {
+        return Err(no("请确认本单当前审定稿直接排期"));
+    }
+    let pack = article_delivery::package(c, day, id, actor)?;
+    let legacy: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM article_workbench_receipts WHERE task=?1)
+        OR EXISTS(SELECT 1 FROM firefox_article_work WHERE task=?1
+          AND (attempted_at IS NOT NULL OR release_at IS NOT NULL OR public_url IS NOT NULL))",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if legacy {
+        return Err(no(
+            "本单已有原装版、放行或原帖办理，请沿原操作核对，不能改走直接排期",
+        ));
+    }
+    crate::x_dispatch::grant_article_browser(
+        c,
+        day,
+        id,
+        actor,
+        &pack,
+        crate::x_dispatch::DIRECT_ARTICLE_OBJECT,
+        window,
+    )
 }
 
 pub(crate) fn apply(
@@ -825,6 +878,9 @@ pub(crate) fn apply_transport(
             authorize_release(&tx, day, id, actor, &operation, &current, &pack, confirmed)?;
             let editor = current["editor"].as_str().unwrap_or_default();
             crate::x_dispatch::grant_article_browser(&tx, day, id, actor, &pack, editor, window)?;
+        }
+        Command::ScheduleDirect { confirmed, window } => {
+            schedule_direct(&tx, day, id, actor, confirmed, window)?;
         }
         Command::ClaimScheduled {
             operation,

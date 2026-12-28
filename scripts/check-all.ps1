@@ -106,6 +106,10 @@ try {
     python -X utf8 checks/x-article-quote-closeout-check.py
   }
 
+  Invoke-Step '5d. X article delivery-package import regression tests' {
+    python -X utf8 checks/x-article-delivery-import-check.py
+  }
+
   if (-not $SkipRust) {
     if (-not $env:CARGO_TARGET_DIR) {
       $sharedTarget = 'J:\PigeonYang\yangmao-ops\target'

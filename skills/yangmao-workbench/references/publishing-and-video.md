@@ -37,7 +37,7 @@
 GET /api/days/:date/role-work/:id/browser
 ```
 
-响应里的 `article_workbench` 给出当前 `operation`、`phase`、冻结稿版和 `schedule`。只在 `operation`、revision/fingerprint 与原签发证据匹配时续办；状态不明先回读原单。`schedule` 只接受已完成同稿私有预览/重开核对的原 operation（通常 `phase` 为 `ready_for_release` 或 `released`）；还停在装版、预览或 superseded 时，按当前 phase 的原命令续办，不直接跳排期。
+响应里的 `article_workbench` 给出当前 `operation`、`phase`、冻结稿版和 `schedule`。只在 `operation`、revision/fingerprint 与原签发证据匹配时续办；状态不明先回读原单。`schedule` 只接受已完成同稿私有预览/重开核对的原 operation（通常 `phase` 为 `ready_for_release` 或 `released`）；还停在装版、预览或 superseded 时，按当前 phase 的原命令续办，不直接跳排期。从未开始旧装版办理的审定稿走 1b 的 `schedule_direct`，不必先补旧装版。
 
 排期动作走同一原发布单：
 
@@ -61,6 +61,34 @@ POST /api/days/:date/role-work/:id/browser/draft
 ```
 
 `due_at` 必须是北京时间、晚于现在且不早于稿件业务日；X 长文只可预约北京时间今天或明天的档期。`deadline_at` 缺省或为 null 时服务端给 30 分钟常规窗口；补发窗口必须另行显式确认。重复同一排期按原单幂等返回；不得换稿、换任务或重复放行。
+
+### 1b. 直接排期 `schedule_direct`：没有旧装版操作时的同一终局
+
+稿件只有 approved + `approve_layout` + 非空 `quote_copy`、发布岗已签收并 claimed，且**从未**开始旧 `firefox_article_work` 装版/放行/原帖办理时，不必先补一套旧装版、私有预览和重开核对：同一个原发布单直接排期。这是「把审定件灌进稿位后即可发射」的主干，2026-12-26 起为 canonical。
+
+```json
+POST /api/days/:date/role-work/:id/browser/draft
+{
+  "action": "article_workbench",
+  "actor": "<原发布单办理人>",
+  "command": {
+    "step": "schedule_direct",
+    "confirmed": true,
+    "window": {
+      "due_at": "YYYY-MM-DDTHH:mm:ss+08:00",
+      "deadline_at": null,
+      "catchup_until": null,
+      "catchup_confirmed": false
+    }
+  }
+}
+```
+
+- 不看 `operation`，也不产生 `article_workbench_receipts` 回执。排期行仍写 `x_local_dispatch`（`carrier='article_workbench'`、`state='queued'`），窗口同样落 `x_dispatch_windows`；`object` 记哨兵 `direct:article-workbench`，表示该行没有旧装版草稿，草稿由薄壳链在受管 Chrome 里新建。
+- 闸门（全部 fail-closed）：`confirmed: true`；`article_delivery::package` 必须成立，即当前版 approved、`approve_layout` 已完成、封面与正文图可核、发布岗已签收且 claimed；缺非空 `quote_copy` 直接 409；已有 `article_workbench_receipts` 回执，或 `firefox_article_work` 已装版/已放行/已有原帖的稿件只能沿原操作核对，不能改走直接排期；已有平台排期（`manual_x_handoffs`）或原帖同样拒绝；同参数重复提交幂等返回原行，换稿或换时间 409。
+- 到点后走**同一条** `tick_article_browser`：`queued → ready_for_browser → shell_dispatching`，再由薄壳链 `materialize-from-db.py → materialize.mjs → publish-article.mjs --workbench-scheduled` 与 `/api/article-shell` 闭环钩帖。直接排期行不写 `firefox_article_work`、不需要旧装版回执；`work_claimed`、审定稿版/指纹与 `quote_copy` 在到点与领取两处现场复核，任一变化即 `blocked`，过最终时限即 `missed`。
+- `GET .../browser` 的 `article_workbench.phase` 如实报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），`run` 为空，`schedule.object` 是上面的哨兵值。
+- 受管 Firefox 路线（`carrier: managed_firefox`）仍只能用旧装版路径，`schedule_direct` 会被直接拒绝；已经用旧步骤办过一半的稿件按当前 phase 续办，不要与直接排期混用。
 
 ### 2. 到点后的自动执行链
 
@@ -86,18 +114,36 @@ node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode p
 - `--verify-only` 只创建并核验新草稿，不发布、不钩帖、不落发布台账；这是线上草稿动作，不是离线测试。
 - `--quote-copy` 可改钩帖文案来源；`--no-quote` 只在明确授权时整段跳过，但跳过不是交付完成，不能结 `published`。
 
-### 3. 文件交付包兼容输入
+### 3. 文件交付包与一键导入
 
-交付目录输入：
+交付目录输入（`longreads/<业务日>/<slug>/`）：
 
 ```text
 FINAL-TEXT.md
-cover/cover-21x9.png  （也接受同规格 jpg/webp/gif）
+cover/cover-21x9.png  （也接受同规格 jpg/jpeg/webp）
 images/
 hook-x.txt
 ```
 
-转换：
+一键导入工作台 `x_article` 稿位（只调用工作台 HTTP API，不直连数据库）：
+
+```powershell
+# 有卡长文：按当日清单行定位/铸造稿位
+python -X utf8 scripts/article-delivery-import.py --day <业务日> --dir 'J:/PigeonYang/yangmao-assets/longreads/<业务日>/<slug>' `
+  --plan <清单行ID> --plan-version <清单版本> --source-key <素材卡号> --html '<新预览文件.html>'
+
+# 无卡长文：mode="external" 铸槽（source_kind / source_ref 必填）
+python -X utf8 scripts/article-delivery-import.py --day <业务日> --slug <slug> `
+  --external-source-kind longreads_push --external-source-ref '<原始来源或URL>' --html '<新预览文件.html>'
+
+# 已有稿件：直接给原稿号与当前版本，不再重新铸槽
+python -X utf8 scripts/article-delivery-import.py --day <业务日> --dir '<交付目录>' `
+  --draft <D-稿号> --revision <当前版本> --html '<新预览文件.html>'
+```
+
+脚本从 `FINAL-TEXT.md`（首个 H1 即标题）、`cover/cover-21x9.*`、独占一行的 `![图注](images/…)`、`hook-x.txt`（回退 `quote-copy.txt`）读出正文、封面、正文图与 `quote_copy`，先 `PUT /api/days/:date/draft-slots` 定或复用 `x_article` 稿位，再 `POST /api/days/:date/drafts/:fact/x_article/markdown` 写版并生成本地预览。无卡模式省略 `--plan` 时自动认当日唯一的「X / 长文 / materials 为空」清单行；不唯一、或该行已绑稿件就拒绝，必须显式指认或改用 `--draft`。缺封面、缺钩帖、封面多张或目录不对都在调用 API 前非零退出，不占稿位。`--slug` 缺省在 `--root`（缺省 `J:/PigeonYang/yangmao-assets/longreads`）下按 `<业务日>/<slug>` 定位。导入不签审、不装版、不排期，之后仍走原发布单签发与 `schedule_direct`（或旧 `schedule`）。
+
+薄壳链的离线输入适配器仍在：
 
 ```powershell
 node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录]
