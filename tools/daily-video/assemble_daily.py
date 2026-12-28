@@ -316,6 +316,68 @@ def check_editorial_schedule(shots, spans, fps):
         raise ValueError("片尾前存在额外分镜")
 
 
+SECTION_ENERGY_FLOOR = 32768 * 10**(-40 / 20)
+
+
+def detect_section_boundary(rms, estimate, fps, *, floor=SECTION_ENERGY_FLOOR):
+    """Find the frame index where the next narration section begins.
+
+    Uses the same -40 dBFS floor as the active-audio guard so quiet breath or
+    fricative lead-ins below the energy floor cannot trigger a split-brain cut
+    before speech actually starts. When multiple quiet-to-active transitions
+    appear inside the search window, prefers transitions whose following 150 ms
+    reach real speech energy (at least max(floor, local_peak / 10)).
+    """
+    lo = max(0, int((estimate - 0.45) * 100))
+    hi = min(len(rms), int((estimate + 0.36) * 100))
+    active = rms >= floor
+    hits = [
+        j for j in range(max(4, lo), hi - 2)
+        if active[j:j + 3].all() and not active[j - 4:j].any()
+    ]
+    if hits:
+        speech_end = min(len(rms), hi + 20)
+        local_peak = float(np.max(rms[lo:speech_end])) if lo < speech_end else 0.0
+        speech_thresh = max(floor, local_peak / 10)
+        strong_hits = [
+            j for j in hits
+            if float(np.max(rms[j:min(len(rms), j + 15)])) >= speech_thresh
+        ]
+        pool = strong_hits or hits
+        winner = min(pool, key=lambda j: abs(j / 100 - estimate))
+        return int(winner * fps / 100), "onset"
+    sustained = [j for j in range(max(4, lo), hi - 2) if active[j:j + 3].all()]
+    if sustained:
+        winner = max(sustained[0] - 12, lo)
+        return int(winner * fps / 100), "breathy"
+    return round(estimate * fps), "fallback"
+
+
+def check_summary_transition_gate(clock, summary_last_src, body_start_src):
+    """Verify summary-to-body does not cut off summary narration or land far ahead of body speech.
+
+    Because summary-to-body is a covered-cut transition, its visual hidden-cut
+    is intentionally earlier than clear_frame (when body narration resumes) by
+    (frames - hidden_cut_frame) / fps (~0.43s). Comparing hidden-cut directly
+    against mapped(body_start_src) created a 1.83s discontinuity whenever the
+    acoustic cut landed at or before the aligner's character timestamp.
+    """
+    fps = clock.fps
+    w = clock.windows["summary-to-body"]
+    summary_covered = (w.start_frame + w.clip.hidden_cut_frame) / fps
+    summary_clear = w.clear_frame / fps
+    summary_last_out = clock.frame(clock.mapped(summary_last_src)) / fps
+    body_out_start = clock.frame(clock.mapped(body_start_src)) / fps
+    if summary_covered < summary_last_out:
+        raise ValueError(
+            f"摘要模块被提前跳过：隐藏切换点 {summary_covered:.2f}s 早于摘要尾字 "
+            f"{summary_last_out:.2f}s——摘要转场锚点错误，拒绝装配")
+    if summary_clear < body_out_start - 0.50:
+        raise ValueError(
+            f"摘要模块被提前跳过：纸带退出点 {summary_clear:.2f}s 远早于正文口播起点 "
+            f"{body_out_start:.2f}s——摘要转场锚点错误，拒绝装配")
+
+
 def build(args):
     locale = "zh-CN"
     ep_rev = R/"video/episodes"/args.date/"revisions"/args.revision
@@ -366,24 +428,13 @@ def build(args):
 
     def boundary(pos, name):
         estimate = times[pos]
-        lo = max(0, int((estimate-.45)*100))
-        hi = min(len(rms), int((estimate+.36)*100))
-        active = rms >= 280
-        hits = []
-        for j in range(max(4, lo), hi-2):
-            if active[j:j+3].all() and not active[j-4:j].any():
-                hits.append(j)
-        if not hits:
-            sustained = [j for j in range(max(4, lo), hi-2) if active[j:j+3].all()]
-            if sustained:
-                winner = max(sustained[0] - 12, lo)
-                print(locale, name, "breathy onset near", round(estimate, 3),
-                      "- cutting before sustained speech at", round(winner/100, 3), flush=True)
-                return int(winner*fps/100)
+        frame_idx, mode = detect_section_boundary(rms, estimate, fps)
+        if mode == "breathy":
+            print(locale, name, "breathy onset near", round(estimate, 3),
+                  "- cutting before sustained speech at", round(frame_idx / fps, 3), flush=True)
+        elif mode == "fallback":
             print(locale, name, "no clear onset near", round(estimate, 3), flush=True)
-            return round(estimate*fps)
-        winner = min(hits, key=lambda j: abs(j/100 - estimate))
-        return int(winner*fps/100)
+        return frame_idx
 
     # The current daily schema keeps the fixed welcome and the fixed intro in
     # one narration paragraph, while timings still expose them as two caption
@@ -437,7 +488,7 @@ def build(args):
         f = boundary(pos, name)
         a = f * step
         first = raw[a:a+10*width].astype(float).reshape(-1, width, 2)
-        floor = 32768*10**(-40/20)
+        floor = SECTION_ENERGY_FLOOR
         energetic = lambda bins: np.any(np.sqrt(np.mean(bins**2, axis=(1, 2))) > floor)
         resume = f if energetic(first) else quiet_resume_frame(raw, f, fps=fps)
         removed = raw[a:resume*step].astype(float)
@@ -465,18 +516,10 @@ def build(args):
     close = frame(shift(times[p0[len(ps)-1]]))  # 片尾固定邀请句起点=正文结束，段落数随期数变
     dur = math.ceil(max(close + 8.6, len(narration)/RATE)*fps)/fps
 
-    # 摘要模块存活期硬闸（站长 12-20 定案的事故防线）：
-    # summary-to-body 纸带的隐藏切换点是正文画面首次可见的时刻。
-    # 它必须落在正文口播起点之后；落在摘要口播当中就意味着摘要卡
-    # 被提前切走、正文画面压住摘要——每期摘要长度不同，这条闸必须
-    # 按本期实际口播时钟动态验证，不许假定固定时长。
-    summary_covered = (windows["summary-to-body"]["start_frame"]
-                       + windows["summary-to-body"]["hidden_cut_frame"]) / fps
-    body_out_start = clock.frame(shift(times[p0[body_para]])) / fps
-    if summary_covered < body_out_start - 0.05:
-        raise ValueError(
-            f"摘要模块被提前跳过：隐藏切换点 {summary_covered:.2f}s 早于正文口播起点 "
-            f"{body_out_start:.2f}s——摘要转场锚点错误，拒绝装配")
+    # 摘要模块存活期硬闸（站长 12-20 定案的事故防线，Issue #225 消除微时序竞争）：
+    # summary-to-body 是 covered-cut 纸带：隐藏切换点必须晚于摘要尾字，
+    # 且纸带退出点（正文口播真正恢复处）不得远早于对齐正文起点。
+    check_summary_transition_gate(clock, times[p0[body_para] - 1], times[p0[body_para]])
 
     spans = None
     if plan.get("closing_sections") == ["tools", "community"]:

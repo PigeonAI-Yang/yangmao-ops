@@ -1,9 +1,17 @@
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import numpy as np
 
-from assemble_daily import check_editorial_schedule, editorial_schedule
+from assemble_daily import (
+    check_editorial_schedule,
+    check_summary_transition_gate,
+    detect_section_boundary,
+    editorial_schedule,
+)
+from openmotion_packaging import NarrationClock, PackagingClip
 
 
 class EditorialScheduleTest(unittest.TestCase):
@@ -54,3 +62,64 @@ class EditorialScheduleTest(unittest.TestCase):
                 shots[i].update(changes)
                 with self.assertRaises(ValueError):
                     check_editorial_schedule(shots, self.spans, 30)
+
+
+class SummaryBoundaryGateTest(unittest.TestCase):
+    def _make_clock(self, summary_cut_frame, summary_resume_frame):
+        clips = {
+            "opening-animation": PackagingClip("opening-animation", Decimal("2.375"), 72, None),
+            "summary-to-body": PackagingClip("summary-to-body", Decimal("3.3"), 55, 42),
+            "savings-to-news": PackagingClip("savings-to-news", Decimal("3.3"), 55, 42),
+        }
+        cuts = [
+            ("opening-animation", 0, 10),
+            ("summary-to-body", summary_cut_frame, summary_resume_frame),
+            ("savings-to-news", 5100, 5100),
+        ]
+        return NarrationClock(30, clips, cuts)
+
+    def test_detect_section_boundary_ignores_subfloor_fricative_puff(self):
+        # Reproduces 2026-12-28/daily-v1: quiet fricative puff at 34.73s (RMS 318 < 327.68)
+        # followed by true speech onset at 35.08s (RMS 609..8020), aligner estimate 34.86s.
+        rms = np.zeros(3600, dtype=float)
+        rms[3350:3385] = 5000.0
+        rms[3473:3479] = 318.0
+        rms[3508:3540] = 6000.0
+        frame_idx, mode = detect_section_boundary(rms, 34.86, 30)
+        self.assertEqual(mode, "onset")
+        self.assertEqual(frame_idx, int(3508 * 30 / 100))
+
+    def test_detect_section_boundary_prefers_real_speech_over_transient_breath(self):
+        # Even if a transient breath puff barely exceeds -40 dBFS (e.g. 380 for 30ms),
+        # prefer the real speech onset (6000) in the same search window.
+        rms = np.zeros(3600, dtype=float)
+        rms[3350:3385] = 5000.0
+        rms[3473:3477] = 380.0
+        rms[3508:3540] = 6000.0
+        frame_idx, mode = detect_section_boundary(rms, 34.86, 30)
+        self.assertEqual(mode, "onset")
+        self.assertEqual(frame_idx, int(3508 * 30 / 100))
+
+    def test_summary_gate_allows_cut_before_or_at_aligned_body_start(self):
+        # 1) Normal case: cut after aligner estimate (12-27 style)
+        clock_after = self._make_clock(1052, 1052)  # 35.067s
+        check_summary_transition_gate(clock_after, 33.64, 34.86)
+
+        # 2) Cut-out span bracketing aligner estimate (12-28 symptom)
+        clock_bracket = self._make_clock(1041, 1052)  # [34.700s, 35.067s)
+        check_summary_transition_gate(clock_bracket, 33.64, 34.86)
+
+        # 3) Acoustic onset slightly before aligner estimate with no cut-out gap (12-14/v4, 12-20/v3)
+        clock_early = self._make_clock(926, 926)  # 30.867s vs est 30.940s
+        check_summary_transition_gate(clock_early, 30.28, 30.94)
+
+    def test_summary_gate_still_blocks_premature_summary_skip(self):
+        # 12-19/12-20 regression: summary-to-body anchored at summary start (~3.5s)
+        clock_premature = self._make_clock(105, 105)
+        with self.assertRaisesRegex(ValueError, "摘要模块被提前跳过"):
+            check_summary_transition_gate(clock_premature, 33.64, 34.86)
+
+        # Cutting right into the last character of summary narration
+        clock_clips_summary = self._make_clock(1005, 1005)  # 33.500s < summary_last 33.64s
+        with self.assertRaisesRegex(ValueError, "摘要模块被提前跳过"):
+            check_summary_transition_gate(clock_clips_summary, 33.64, 34.86)
