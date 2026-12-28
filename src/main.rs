@@ -391,7 +391,38 @@ pub(crate) fn connection_read(db: &Path) -> Result<pool::Conn> {
     Ok(c)
 }
 
+/// 快照落库前把 P-/C- 卡号归一成去掉首尾空白的规范编号：池文件用
+/// `### P-<日>-01 ｜ 标题` 写事实卡时，｜ 前的空格会被当成卡号尾随空白入台，
+/// 之后按清单的无空格编号就找不到卡。归一幂等（不再是“每次都变”的 body，
+/// `excluded.body<>snapshots.body` 的幂等判重语义不变）；去空白后同一编号
+/// 出现多次说明两张卡撞号，整份快照拒写，绝不静默择一。
+fn normalize_snapshot_ids(source: &mut Value) -> Result<()> {
+    for key in ["facts", "candidates"] {
+        let Some(rows) = source.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows.iter_mut() {
+            let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let trimmed = id.trim();
+            ensure!(!trimmed.is_empty(), "快照 {key} 含空卡号");
+            ensure!(
+                seen.insert(trimmed.to_owned()),
+                "快照 {key} 去空白后卡号重复：{trimmed}；同一编号两张卡不能择一"
+            );
+            if trimmed != id {
+                row["id"] = json!(trimmed);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn put_snapshot(c: &Connection, date: &str, source: Value) -> Result<Value> {
+    let mut source = source;
+    normalize_snapshot_ids(&mut source)?;
     let tx = c.unchecked_transaction()?;
     let counts = source["counts"].clone();
     let n = tx.execute(
@@ -508,8 +539,7 @@ fn fact_source(c: &Connection, date: &str, fact: &str) -> Result<Option<Value>> 
     let doc: Value = serde_json::from_str(&raw)?;
     Ok(doc["facts"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|v| v["id"] == fact))
-        .cloned())
+        .and_then(|rows| crate::writing_source::match_snapshot_card(rows, fact)))
 }
 
 fn drafts(c: &Connection, date: &str) -> Result<Vec<Value>> {
@@ -1082,8 +1112,11 @@ async fn mint_draft_slot(
         let key = external_slot_key(&date, &source_kind, &source_ref);
         (date.clone(), key, Some((source_kind, source_ref)))
     } else {
-        let source_day = req["source_day"].as_str().unwrap_or("");
-        let source_key = req["source_key"].as_str().unwrap_or("");
+        // 卡号只认去掉首尾空白后的规范形态：清单与脚本引用的一直是无空格编号，
+        // 存量快照里 `P-<日>-01 ` 这类带尾随空白的脏卡号也按同一口径收下，
+        // 铸槽后写进 drafts.source_key/slot_source 的一律是规范编号。
+        let source_day = req["source_day"].as_str().map(str::trim).unwrap_or("");
+        let source_key = req["source_key"].as_str().map(str::trim).unwrap_or("");
         if source_key.is_empty() || source_key.len() > 64 || !source_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(invalid(StatusCode::BAD_REQUEST, "来源编号无效"));
         }
@@ -1444,7 +1477,7 @@ async fn main() -> Result<()> {
                 "inbox"=>v["inbox"].clone(),"drafts"=>v["drafts"].clone(),
                 _=>{
                     let key=opt(&args,"--id").context("需要 --id")?;
-                    v["candidates"].as_array().unwrap().iter().find(|c|c["id"]==key).cloned().context("候选不存在")?
+                    writing_source::match_snapshot_card(v["candidates"].as_array().unwrap(),key).context("候选不存在")?
                 }
             }
         }
@@ -2615,6 +2648,238 @@ mod external_slot_tests {
         };
         assert_eq!(error.0, StatusCode::CONFLICT);
         assert!(error.1.contains("当前未就绪"), "原 P-/C- watch 拦截语义不得改变：{}", error.1);
+    }
+
+    fn seed_longread_plan(app: &Arc<App>, day: &str, plan_id: &str, materials: Value) {
+        let c = connection(&app.db).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        let snapshot = json!({
+            "request_key":plan_id,
+            "priority":"P1",
+            "format":"长文",
+            "section":"X",
+            "title":"长文入台隔离选题",
+            "direction":"按清单素材写 X 长文",
+            "materials":materials,
+            "carrier":"X",
+            "gate":null,
+            "withdrawn":false,
+            "superseded_by":null,
+        });
+        c.execute(
+            "INSERT INTO plan_items VALUES (?1,?2,?3,?4,?5,1)",
+            params![plan_id, day, plan_id, &at, "隔离测试"],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO plan_item_versions VALUES (?1,1,'create',?2,'隔离测试','隔离试验',?3)",
+            params![plan_id, snapshot.to_string(), &at],
+        )
+        .unwrap();
+    }
+
+    fn seed_snapshot(app: &Arc<App>, day: &str, facts: Value, candidates: Value) {
+        let c = connection(&app.db).unwrap();
+        let snapshot = json!({"date":day,"facts":facts,"candidates":candidates,"inbox":[]});
+        c.execute(
+            "INSERT INTO snapshots VALUES (?1,?2,1)",
+            params![day, snapshot.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn fact_card(id: &str, title: &str) -> Value {
+        json!({"id":id,"title":title,"body":format!("{title}的事实正文。"),
+            "evidence":null,"links":[]})
+    }
+
+    // 池文件写 `### P-20261228-02 ｜ 标题` 时，入台快照的历史卡号会带尾随空格。
+    // 清单与脚本引用的一直是无空格编号，按该编号铸槽必须照样认出这张卡，
+    // 且落库的 source_key、冻结来源与稿号绑定都是规范形态。
+    #[tokio::test]
+    async fn card_mint_accepts_clean_key_against_trailing_space_fact_id() {
+        let app = isolated_app("padded-fact");
+        let day = "2026-12-28";
+        let plan_id = "PLAN-LONGREAD-PADDED";
+        seed_snapshot(&app, day, json!([fact_card("P-20261228-02 ", "尾随空格事实卡")]), json!([]));
+        seed_longread_plan(&app, day, plan_id, json!(["P-20261228-02"]));
+
+        let out = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x_article",
+            "mode":"card",
+            "source_day":day,
+            "source_key":"P-20261228-02",
+        }))
+        .await;
+        assert!(out.is_ok(), "无空格清单编号必须能铸槽：{}", finish_entry_tests::err_text(&out));
+        let v = out.unwrap().0;
+        let key = v["key"].as_str().unwrap().to_owned();
+        assert!(key.starts_with("D-20261228-"), "铸槽返回独立稿号，得到 {key}");
+        assert_eq!(v["slot_source"]["source_key"], json!("P-20261228-02"));
+        assert_eq!(v["source"]["id"], json!("P-20261228-02"), "冻结来源的卡号必须归一成规范编号");
+
+        let db = connection(&app.db).unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT source_key FROM drafts WHERE day=?1 AND fact=?2",
+                params![day, &key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "P-20261228-02");
+        let frozen: String = db
+            .query_row(
+                "SELECT fact_snapshot FROM drafts WHERE day=?1 AND fact=?2",
+                params![day, &key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let frozen: Value = serde_json::from_str(&frozen).unwrap();
+        assert_eq!(frozen["id"], json!("P-20261228-02"));
+        let linked: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM plan_item_links
+                 WHERE business_day=?1 AND fact=?2 AND plan_item_id=?3",
+                params![day, &key, plan_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 1, "铸槽必须绑定清单行");
+    }
+
+    // 两张不同的卡去掉空白后撞成同一编号时，不能挑一张顶上：整单拒绝，不留稿位。
+    #[tokio::test]
+    async fn card_mint_refuses_trim_colliding_fact_ids() {
+        let app = isolated_app("trim-collision");
+        let day = "2026-12-28";
+        let plan_id = "PLAN-LONGREAD-COLLIDE";
+        seed_snapshot(
+            &app,
+            day,
+            json!([fact_card("P-20261228-02", "甲卡"), fact_card("P-20261228-02 ", "乙卡")]),
+            json!([]),
+        );
+        seed_longread_plan(&app, day, plan_id, json!(["P-20261228-02"]));
+
+        let out = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x_article",
+            "source_day":day,
+            "source_key":"P-20261228-02",
+        }))
+        .await;
+        let error = match out {
+            Err(error) => error,
+            Ok(_) => panic!("去空白后撞号的卡不得择一铸槽"),
+        };
+        assert_eq!(error.0, StatusCode::NOT_FOUND);
+        let db = connection(&app.db).unwrap();
+        let rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM drafts WHERE day=?1", [day], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "撞号时不得留下任何稿位");
+    }
+
+    // 调用方贴进来的卡号两端带空白，与无空白请求同一口径：归一后铸槽，落库是规范编号。
+    #[tokio::test]
+    async fn card_mint_trims_padded_source_key_request() {
+        let app = isolated_app("padded-request");
+        let day = "2026-12-28";
+        let plan_id = "PLAN-LONGREAD-PADDED-REQUEST";
+        seed_snapshot(&app, day, json!([fact_card("P-20261228-02 ", "尾随空格事实卡")]), json!([]));
+        seed_longread_plan(&app, day, plan_id, json!(["P-20261228-02"]));
+
+        let out = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x_article",
+            "source_day":format!(" {day} "),
+            "source_key":"  P-20261228-02  ",
+        }))
+        .await;
+        assert!(out.is_ok(), "两头带空白的卡号必须归一后铸槽：{}", finish_entry_tests::err_text(&out));
+        let v = out.unwrap().0;
+        assert_eq!(v["slot_source"]["source_key"], json!("P-20261228-02"));
+        let db = connection(&app.db).unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT source_key FROM drafts WHERE day=?1 AND fact=?2",
+                params![day, v["key"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "P-20261228-02");
+    }
+
+    // 候选卡号同型：快照里带尾随空白的 C- 卡也要能按规范编号铸槽。
+    #[tokio::test]
+    async fn candidate_mint_accepts_clean_key_against_trailing_space_candidate_id() {
+        let app = isolated_app("padded-candidate");
+        let day = "2026-12-28";
+        let plan_id = "PLAN-CARD-PADDED-CANDIDATE";
+        seed_snapshot(
+            &app,
+            day,
+            json!([]),
+            json!([{
+                "id":"C-20261228-01 ",
+                "title":"尾随空格候选",
+                "summary":"候选摘要",
+                "status":"ready",
+                "evidence":null,
+                "links":[],
+                "pool":"隔离池"
+            }]),
+        );
+        seed_plan(&app, day, plan_id, json!(["C-20261228-01"]));
+
+        let out = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x",
+            "mode":"card",
+            "source_day":day,
+            "source_key":"C-20261228-01",
+        }))
+        .await;
+        assert!(out.is_ok(), "无空格候选编号必须能铸槽：{}", finish_entry_tests::err_text(&out));
+        let v = out.unwrap().0;
+        assert_eq!(v["slot_source"]["source_key"], json!("C-20261228-01"));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_id_tests {
+    use super::*;
+
+    // 落库前的卡号归一是幂等的：同一份快照第二次规范化不再改动任何字节，
+    // put_snapshot 的 excluded.body<>snapshots.body 判重语义因此不受影响。
+    #[test]
+    fn normalize_snapshot_ids_trims_once_and_is_idempotent() {
+        let mut source = json!({
+            "facts":[{"id":"P-20261228-02 ","title":"事实卡"}],
+            "candidates":[{"id":" C-20261228-01 ","title":"候选"}],
+        });
+        normalize_snapshot_ids(&mut source).unwrap();
+        assert_eq!(source["facts"][0]["id"], json!("P-20261228-02"));
+        assert_eq!(source["candidates"][0]["id"], json!("C-20261228-01"));
+        let once = source.to_string();
+        normalize_snapshot_ids(&mut source).unwrap();
+        assert_eq!(source.to_string(), once, "规范化必须幂等");
+    }
+
+    // 去空白后同一编号出现两次就是两张卡撞号，整份快照拒写，绝不静默择一。
+    #[test]
+    fn normalize_snapshot_ids_refuses_trim_collision() {
+        let mut source = json!({
+            "facts":[{"id":"P-20261228-02"},{"id":"P-20261228-02 "}],
+            "candidates":[],
+        });
+        let error = normalize_snapshot_ids(&mut source).unwrap_err();
+        assert!(error.to_string().contains("P-20261228-02"), "撞号必须点名卡号：{error}");
     }
 }
 

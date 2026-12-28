@@ -15,7 +15,8 @@ pub(crate) fn schema(db: &Connection) -> Result<()> {
 pub(crate) fn observe(db: &Connection, day: &str, rev: i64, source: &Value) -> Result<()> {
     let at = chrono::Utc::now().to_rfc3339();
     for item in source["facts"].as_array().into_iter().flatten() {
-        let Some(id) = item["id"].as_str() else {
+        // 卡号按规范编号（去首尾空白）登记，与清单和铸槽口径一致。
+        let Some(id) = item["id"].as_str().map(str::trim).filter(|id| !id.is_empty()) else {
             continue;
         };
         let text = serde_json::to_string(item)?;

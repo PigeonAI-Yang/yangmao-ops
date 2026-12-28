@@ -22,8 +22,35 @@ pub(crate) fn candidate_key(day: &str, key: &str) -> bool {
     day_key(key, "C-").is_some_and(|d| d.to_string() == day)
 }
 
+/// 快照里的卡号匹配：两边都按去掉首尾空白后的规范编号对决。
+/// 历史池文件用 `### P-<日>-01 ｜ 标题` 写事实卡，早先入台的快照把 ｜ 前的空格
+/// 一起存进了卡号；清单与脚本引用的一直是无空格的规范编号。这里按规范编号
+/// 比对，让存量脏快照的卡也能按清单引用铸槽。
+/// 只认唯一命中：0 条是没有这张卡，2 条以上说明去空白后撞号（同一规范编号下
+/// 有两张不同的卡），一律不择一，绝不能把甲卡的事实冻结到乙卡的稿上。
+/// 命中时把返回记录的 `id` 归一成规范编号，冻结进 drafts.fact_snapshot 与
+/// slot_source 的因此都是规范编号。
+pub(crate) fn match_snapshot_card(rows: &[Value], key: &str) -> Option<Value> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut hits = rows
+        .iter()
+        .filter(|row| row["id"].as_str().is_some_and(|id| id.trim() == key));
+    let one = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    let mut row = one.clone();
+    if row.is_object() {
+        row["id"] = json!(key);
+    }
+    Some(row)
+}
+
 pub(crate) fn current_candidate(db: &Connection, day: &str, key: &str) -> Result<Option<Value>> {
-    if !candidate_key(day, key) {
+    if !candidate_key(day, key.trim()) {
         return Ok(None);
     }
     let snapshot = db
@@ -38,12 +65,7 @@ pub(crate) fn current_candidate(db: &Connection, day: &str, key: &str) -> Result
         .unwrap_or_default();
     Ok(doc["candidates"]
         .as_array()
-        .and_then(|rs| {
-            let mut matches = rs.iter().filter(|row| row["id"] == key);
-            let one = matches.next()?;
-            matches.next().is_none().then_some(one)
-        })
-        .cloned())
+        .and_then(|rs| match_snapshot_card(rs, key)))
 }
 
 pub(crate) fn resolve(db: &Connection, docs: &Path, day: &str, key: &str) -> Result<Option<Value>> {
@@ -190,7 +212,7 @@ pub(crate) fn inbox(doc: &mut Value, day: &str) {
         .into_iter()
         .flatten()
         .filter_map(|r| {
-            let id = r["id"].as_str()?;
+            let id = r["id"].as_str()?.trim();
             (r["status"] == "ready" && candidate_key(day, id)).then_some(id.to_owned())
         })
         .collect::<std::collections::BTreeSet<_>>();

@@ -193,6 +193,36 @@ class DeliveryImportTests(unittest.TestCase):
         self.assertEqual(posted[0][1], f"/api/days/{DAY}/drafts/D-20261228-0007/x_article/markdown")
         self.assertEqual(posted[0][2]["expected_revision"], 3)
 
+    def test_card_path_normalizes_padded_source_key(self):
+        """有卡长文：清单 materials 是无空格编号，带空白的 --source-key 归一后再核对与铸槽。"""
+        self.plan_item = dict(self.plan_item, materials=["P-20261228-02"])
+        stub = self.stub()
+        result, _ = self.run_script(
+            stub, "--plan", "P-20261228-01", "--plan-version", "2",
+            "--source-key", "  P-20261228-02  ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(stub.put()), 1)
+        _, path, slot = stub.put()[0]
+        self.assertEqual(path, f"/api/days/{DAY}/draft-slots")
+        self.assertEqual(slot, {
+            "channel": "x_article", "source_day": DAY,
+            "source_key": "P-20261228-02",
+            "plan_item_id": "P-20261228-01", "plan_item_version": 2,
+        })
+        posted = stub.posted()
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][1], f"/api/days/{DAY}/drafts/D-20261228-0001/x_article/markdown")
+
+    def test_card_path_rejects_key_outside_plan_materials(self):
+        self.plan_item = dict(self.plan_item, materials=["P-20261228-02"])
+        stub = self.stub()
+        result, _ = self.run_script(
+            stub, "--plan", "P-20261228-01", "--plan-version", "2",
+            "--source-key", " P-20261228-03 ")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("素材", result.stderr)
+        self.assertEqual(stub.put() + stub.posted(), [], "清单素材不符时不得占用稿位")
+
     def test_missing_hook_fails_before_any_workbench_call(self):
         (self.dir / "hook-x.txt").unlink()
         stub = self.stub()

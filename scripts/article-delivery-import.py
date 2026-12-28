@@ -182,6 +182,10 @@ def main():
     parser.add_argument('--preview', action='store_true', help='只生成预览，不入库')
     parser.add_argument('--port', type=int, default=8774)
     args = parser.parse_args()
+    # 卡号口径与工作台一致：去掉首尾空白后再校对与发送，清单 materials 里的是
+    # 无空格编号，粘贴来的带空白卡号不该改变判定。
+    if args.source_key is not None:
+        args.source_key = args.source_key.strip()
     external = args.external_source_kind is not None or args.external_source_ref is not None
     validate(args, external)
     root = delivery_root(args)
