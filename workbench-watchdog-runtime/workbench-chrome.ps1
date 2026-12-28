@@ -184,9 +184,17 @@ if ($Action -eq 'Stop') {
     if (Get-Process -Id $priorPid -ErrorAction SilentlyContinue) {
         throw "Managed Chrome process $priorPid did not exit; refusing to report activation."
     }
+    # 主进程退出后，Chrome 的子进程/正在退出的进程还会短暂留在进程表里（命令行读不到时按占用计），
+    # 单次读回会把刚杀完的换装误判为“仍被占用”。在 watchdog 重新拉起（restart_delay 之后）前
+    # 最多再等 1.5 秒让残留退出；仍被占用才拒绝。
     $after = Read-Browser
+    $settle = (Get-Date).AddMilliseconds(1500)
+    while ($after.process_count -ne 0 -and (Get-Date) -lt $settle) {
+        Start-Sleep -Milliseconds 200
+        $after = Read-Browser
+    }
     if ($after.process_count -ne 0) {
-        throw 'A Chrome browser process still occupies the managed profile; refusing to report activation.'
+        throw "A Chrome browser process still occupies the managed profile; refusing to report activation. $($after | ConvertTo-Json -Compress)"
     }
     [pscustomobject]@{ stopped=$true; already_absent=$false; prior_pid=$priorPid; forced=$forced;
         close_main_window_requested=$closeRequested; process_count=$after.process_count; managed=$after.managed; pid=$after.pid }
