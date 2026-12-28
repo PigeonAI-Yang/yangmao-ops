@@ -579,18 +579,22 @@ pub(crate) fn retry_direct_article_browser(
         .as_deref()
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .filter(|outcome| {
-            old.state == "blocked"
-                && old.intent.is_none()
+            old.intent.is_none()
                 && old.payload.is_none()
                 && old.post.is_none()
-                && outcome["reason"] == "thin_shell_preparation_failed"
-                && matches!(
-                    outcome["stage"].as_str(),
-                    Some("workspace" | "materialize" | "package")
-                )
                 && outcome["runner"] == SHELL_RUNNER
+                && ((old.state == "blocked"
+                    && outcome["reason"] == "thin_shell_preparation_failed"
+                    && matches!(
+                        outcome["stage"].as_str(),
+                        Some("workspace" | "materialize" | "package")
+                    ))
+                    || (old.state == "awaiting_reconciliation"
+                        && outcome["reason"] == "thin_shell_exit_unknown"
+                        && outcome["stage"] == "publish"
+                        && publish_evidence_without_submit(outcome)))
         })
-        .ok_or_else(|| no("只有未离开本机的准备阶段失败可沿原排期补发；结果不明先对账"))?;
+        .ok_or_else(|| no("只有未离开本机且尚未点发布的失败可沿原排期补发；结果不明先对账"))?;
     window.check_due(day, Utc::now(), true)?;
     if pack.quote_copy().is_none() {
         return Err(no("本版缺 quote 钩帖文案；先把钩帖文案并入审定稿版再补发"));
@@ -606,8 +610,8 @@ pub(crate) fn retry_direct_article_browser(
     let changed = db
         .execute(
             "UPDATE x_local_dispatch SET due=?2,granted=?3,state='queued',outcome=?4,updated=?3
-             WHERE task=?1 AND state='blocked' AND intent IS NULL AND payload IS NULL AND post IS NULL",
-            params![task, window.due.to_rfc3339(), at, data.to_string()],
+             WHERE task=?1 AND state=?5 AND intent IS NULL AND payload IS NULL AND post IS NULL",
+            params![task, window.due.to_rfc3339(), at, data.to_string(), old.state],
         )
         .map_err(sql)?;
     if changed != 1 {
@@ -1406,6 +1410,55 @@ fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
         shell_dir,
         api_base: format!("http://127.0.0.1:{}", app.port),
     }
+}
+
+// 「薄壳 exit 非零 → awaiting_reconciliation」里，有一部分在点发布之前就已失败：
+// publish-article.mjs 的 publish-evidence 记录 ok=false 且 stage 仍是
+// create/load/client_verify/server_verify（article-shell.js 只在 stage=publish 才点发布）。
+// 只有证据文件明确落在这几个阶段、且没有 postUrl/postId 时，才允许按未提交补发。
+fn publish_evidence_without_submit(outcome: &Value) -> bool {
+    let Some(dir) = outcome["evidence_dir"].as_str().map(Path::new) else {
+        return false;
+    };
+    if !dir
+        .components()
+        .any(|c| c.as_os_str() == "article-auto-dispatch")
+    {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir.join("publish-evidence")) else {
+        return false;
+    };
+    let mut latest: Option<(std::time::SystemTime, Value)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let at = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if latest.as_ref().is_none_or(|(prev, _)| at >= *prev) {
+            latest = Some((at, doc));
+        }
+    }
+    latest.is_some_and(|(_, doc)| {
+        doc["ok"] == false
+            && matches!(
+                doc["stage"].as_str(),
+                Some("create" | "load" | "client_verify" | "server_verify")
+            )
+            && doc["postUrl"].is_null()
+            && doc["postId"].is_null()
+            && doc["reason"].as_str().is_some_and(|r| !r.is_empty())
+    })
 }
 
 // 到点的 ready_for_browser 行原子切入薄壳执行态；同一行只能领取一次。
@@ -2560,7 +2613,7 @@ mod direct_article_schedule_tests {
             publish_window(&due_at, &closes_at),
         )
         .unwrap_err();
-        assert!(error.1.contains("准备阶段失败"), "{}", error.1);
+        assert!(error.1.contains("尚未点发布的失败"), "{}", error.1);
     }
 
     #[test]
@@ -2656,6 +2709,127 @@ mod direct_article_schedule_tests {
         assert!(error.1.contains("结果不明先对账"), "{}", error.1);
         let row = load(&db, TASK).unwrap().unwrap();
         assert_eq!(row.state, "awaiting_reconciliation");
+    }
+
+    fn evidence_dir(tag: &str, doc: Value) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "ym-retry-evidence-{}-{}-{tag}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let dir = base.join("article-auto-dispatch").join("task4242-r1-test");
+        let ev = dir.join("publish-evidence");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(ev.join("note.md-1.json"), doc.to_string()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pre_submit_publish_evidence_allows_retry_along_the_same_row() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        let dir = evidence_dir("pre-submit", json!({"ok":false,"stage":"create","reason":"No tab with id: 1."}));
+        outcome(
+            &db,
+            &row,
+            "awaiting_reconciliation",
+            None,
+            &json!({"reason":"thin_shell_exit_unknown","runner":SHELL_RUNNER,"stage":"publish",
+                "exit":1,"timed_out":false,"automatic_retry":false,
+                "delivery_incident":"article_shell_outcome_unknown","evidence_dir":dir.to_string_lossy()}),
+        )
+        .unwrap();
+
+        let (due_at, closes_at, _) = stamps(120);
+        article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert!(row.intent.is_none() && row.payload.is_none() && row.post.is_none());
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "thin_shell_materialize_retry_granted");
+        assert_eq!(data["retry_of"]["reason"], "thin_shell_exit_unknown");
+        assert_eq!(data["retry_of"]["stage"], "publish");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "补发必须沿原 dispatch row，不新增第二发布链"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn publish_evidence_at_or_after_publish_click_refuses_retry() {
+        for doc in [
+            json!({"ok":false,"stage":"publish","reason":"confirm_failed"}),
+            json!({"ok":false,"stage":"create","postUrl":"https://x.com/ymtuanlive/status/1","postId":"1","reason":"x"}),
+            json!({"ok":false,"stage":"ledger","postUrl":"https://x.com/ymtuanlive/status/1","reason":"x"}),
+        ] {
+            let (app, path) = store();
+            drop(app);
+            let db = connection(&path).unwrap();
+            let day = today();
+            seed(&db, &day);
+            let (first_due, first_close, _) = stamps(90);
+            article_workbench::schedule_direct(
+                &db,
+                &day,
+                TASK,
+                ACTOR,
+                true,
+                publish_window(&first_due, &first_close),
+            )
+            .unwrap();
+            let row = load(&db, TASK).unwrap().unwrap();
+            let dir = evidence_dir("post-submit", doc.clone());
+            outcome(
+                &db,
+                &row,
+                "awaiting_reconciliation",
+                None,
+                &json!({"reason":"thin_shell_exit_unknown","runner":SHELL_RUNNER,"stage":"publish",
+                    "exit":1,"timed_out":false,"automatic_retry":false,
+                    "delivery_incident":"article_shell_outcome_unknown","evidence_dir":dir.to_string_lossy()}),
+            )
+            .unwrap();
+            let (due_at, closes_at, _) = stamps(120);
+            let error = article_workbench::retry_direct(
+                &db,
+                &day,
+                TASK,
+                ACTOR,
+                true,
+                publish_window(&due_at, &closes_at),
+            )
+            .unwrap_err();
+            assert!(error.1.contains("尚未点发布"), "{}", error.1);
+            let row = load(&db, TASK).unwrap().unwrap();
+            assert_eq!(row.state, "awaiting_reconciliation");
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+        }
     }
 }
 
