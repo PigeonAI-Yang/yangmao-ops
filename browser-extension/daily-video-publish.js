@@ -54,6 +54,18 @@
   function normalizePlatformPayload(platform, raw) {
     const p = raw && typeof raw === "object" ? { ...raw } : {};
     const covers = p.covers && typeof p.covers === "object" ? p.covers : {};
+    const replyChain = Array.isArray(p.reply_chain)
+      ? p.reply_chain
+          .filter((seg) => seg && typeof seg === "object")
+          .map((seg, idx) => ({
+            segment_index: Number.isSafeInteger(seg.segment_index) ? seg.segment_index : idx + 1,
+            thread_segment: Number.isSafeInteger(seg.thread_segment) ? seg.thread_segment : idx + 2,
+            text: typeof seg.text === "string" ? seg.text : "",
+            images: Array.isArray(seg.images)
+              ? seg.images.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+              : [],
+          }))
+      : [];
     return {
       ...p,
       platform,
@@ -63,7 +75,24 @@
       topics: Array.isArray(p.topics)
         ? p.topics.filter(Boolean).map((s) => String(s).trim().replace(/^#+/, ""))
         : [],
+      mode: typeof p.mode === "string" ? p.mode : "",
+      parent_url: typeof p.parent_url === "string" ? p.parent_url.trim() : "",
+      parent_post_id: typeof p.parent_post_id === "string" ? p.parent_post_id.trim() : "",
+      reply_mode: p.reply_mode === "parent" ? "parent" : "chain",
+      reply_chain: replyChain,
     };
+  }
+
+  function parseXStatusUrl(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (/^[1-9]\d{9,21}$/.test(trimmed)) {
+      return { postId: trimmed, url: `https://x.com/i/status/${trimmed}` };
+    }
+    const clean = trimmed.split(/[?#]/)[0].replace(/\/+$/, "");
+    const m = clean.match(/^https?:\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,32})\/status\/([1-9]\d{9,21})(?:\/.*)?$/i);
+    if (!m) return null;
+    return { postId: m[2], url: `https://x.com/${m[1]}/status/${m[2]}` };
   }
 
   async function removeForeignFrames(tabId) {
@@ -120,7 +149,11 @@
 
   const errorText = (err) => String(err?.message || err || "");
   const isTabGoneError = (err) => /no tab with (?:the )?(?:given )?id|tab was closed|target closed|detached while handling command|cannot access.*tab/i.test(errorText(err));
-  const isJobCanceledError = (err) => err?.code === "job_canceled" || err?.status === 409 || /dvp_http_409|租约无效|任务已取消/.test(errorText(err));
+  const isIntentConflictError = (err) => /已记录提交意图|结果未知|禁止重复提交|intent_id 不匹配/.test(errorText(err));
+  const isJobCanceledError = (err) => {
+    if (isIntentConflictError(err)) return false;
+    return err?.code === "job_canceled" || err?.status === 409 || /dvp_http_409|租约无效|任务已取消|任务已不在执行中/.test(errorText(err));
+  };
 
   function tabClosedError(cause) {
     const err = new Error("受管 Chrome 标签页/窗口已关闭，任务中止");
@@ -822,8 +855,562 @@
   }
 
   // ==================== 4. X (Twitter) ====================
+  async function navigateTab(tabId, url) {
+    await assertTabOpen(tabId);
+    if (typeof chrome !== "undefined" && chrome.tabs?.update) {
+      await chrome.tabs.update(tabId, { url });
+    } else {
+      await evaluate(tabId, `(()=>{ location.href = ${JSON.stringify(url)}; return true; })()`);
+    }
+    await sleep(1500);
+    await waitFor(tabId, `document.readyState === 'complete' || document.readyState === 'interactive'`, 20000, 400);
+  }
+
+  async function detectXPlatformAccessStop(tabId) {
+    return evaluate(tabId, `(()=>{
+      const href = String(location.href || '');
+      if (/\\/i\\/flow\\/login|\\/login\\b/i.test(href)) {
+        return { reason: 'x_login_required', detail: 'X 未登录，请在受管 Chrome 标签页登录 @ymtuanlive 后重试' };
+      }
+      if (/\\/account\\/access|\\/i\\/flow\\/consent|challenge/i.test(href)) {
+        return { reason: 'x_account_challenge', detail: 'X 触发账号安全验证或访问受限停点，请人工核查受管 Chrome 标签页' };
+      }
+      const text = String(document.body?.innerText || '');
+      if (/Your account is locked|你的账号已被锁定|Verify you are human|确认你是真人|Are you a robot|Suspicious activity/i.test(text)) {
+        return { reason: 'x_human_verification', detail: 'X 触发人机验证或账号保护停点，请人工核查受管 Chrome 标签页' };
+      }
+      if (/Who can reply|谁可以回复|回覆限制|cannot reply|无法回复|You can.t reply/i.test(text)) {
+        return { reason: 'x_reply_restricted', detail: 'X 父帖限制了回复权限（平台访问停点）' };
+      }
+      if (/This post was deleted|此帖已被删除|Hmm\\.\\.\\.this page doesn.t exist|此页面不存在/i.test(text)) {
+        return { reason: 'x_parent_unavailable', detail: 'X 父帖不存在或已被删除（平台访问停点）' };
+      }
+      if (/Rate limit exceeded|超出速率限制|You are over the daily limit/i.test(text)) {
+        return { reason: 'x_rate_limited', detail: 'X 触发发帖/回复速率限制（平台访问停点）' };
+      }
+      return null;
+    })()`);
+  }
+
+  function resolveXInitialUrl(job) {
+    const p = normalizePlatformPayload("x", job?.payload);
+    const segs = Array.isArray(job?.reply_segments) ? job.reply_segments : [];
+    const rootUrl = (typeof job?.published_url === "string" && job.published_url.trim())
+      ? job.published_url.trim()
+      : p.parent_url;
+    if (rootUrl) {
+      if (p.reply_mode !== "parent") {
+        const lastPublished = [...segs].reverse().find((s) => s.state === "published" && s.published_url);
+        if (lastPublished) return lastPublished.published_url;
+      }
+      return rootUrl;
+    }
+    return "https://x.com/compose/post";
+  }
+
+  function buildXReplySegments(job, p) {
+    if (Array.isArray(job?.reply_segments) && job.reply_segments.length > 0) {
+      return job.reply_segments.map((s, idx) => ({
+        segment_index: Number.isSafeInteger(s.segment_index) ? s.segment_index : idx + 1,
+        thread_segment: Number.isSafeInteger(s.thread_segment) ? s.thread_segment : idx + 2,
+        intent_id: typeof s.intent_id === "string" ? s.intent_id : `dvp-${job?.id || 0}-seg-${idx + 1}`,
+        text: typeof s.text === "string" ? s.text : "",
+        images: Array.isArray(s.images) ? s.images : [],
+        state: typeof s.state === "string" ? s.state : "pending",
+        stop_kind: s.stop_kind || null,
+        published_url: s.published_url || null,
+        post_id: s.post_id || null,
+      }));
+    }
+    return (p.reply_chain || []).map((s, idx) => ({
+      segment_index: Number.isSafeInteger(s.segment_index) ? s.segment_index : idx + 1,
+      thread_segment: Number.isSafeInteger(s.thread_segment) ? s.thread_segment : idx + 2,
+      intent_id: `dvp-${job?.id || 0}-seg-${idx + 1}`,
+      text: typeof s.text === "string" ? s.text : "",
+      images: Array.isArray(s.images) ? s.images : [],
+      state: "pending",
+      stop_kind: null,
+      published_url: null,
+      post_id: null,
+    }));
+  }
+
+  async function runXReplySegment({
+    tabId: T,
+    segment,
+    parentUrl,
+    parentPostId,
+    autoSubmit,
+    progress,
+    recordReplyIntent,
+    reportReplyResult,
+  }) {
+    const segLabel = `第 ${segment.thread_segment} 段`;
+    if (segment.state === "published" && segment.published_url) {
+      return { status: "published", published_url: segment.published_url, post_id: segment.post_id, skipped: true };
+    }
+    if (segment.state === "intent_recorded" || segment.state === "unknown" || segment.state === "awaiting_reconciliation") {
+      return {
+        status: "awaiting_reconciliation",
+        stop_kind: segment.stop_kind || "program_defect",
+        error: `${segLabel}（${segment.intent_id}）已有未决提交意图或结果未知，禁止重复提交`,
+      };
+    }
+
+    await progress("reply_navigate", `正在打开 ${segLabel} 的父帖页面：${parentUrl}`);
+    const curHref = String(await evaluate(T, `location.href`) || "");
+    if (!curHref.includes(`/status/${parentPostId}`)) {
+      await navigateTab(T, parentUrl);
+    }
+
+    const parentLoaded = await waitFor(
+      T,
+      `(()=>{
+        if (/\\/i\\/flow\\/login|\\/login\\b|\\/account\\/access|challenge/i.test(location.href)) return 'stop';
+        const hasArticle = [...document.querySelectorAll('article a[href*="/status/"]')].some(a => (a.getAttribute('href')||'').includes(${JSON.stringify(`/status/${parentPostId}`)}));
+        if (hasArticle) return 'ready';
+        const txt = String(document.body?.innerText || '');
+        if (/This post was deleted|此帖已被删除|doesn.t exist|此页面不存在|Rate limit exceeded|超出速率限制/i.test(txt)) return 'stop';
+        return null;
+      })()`,
+      25000,
+      500
+    );
+
+    const preStop = await detectXPlatformAccessStop(T);
+    if (preStop) {
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "platform_stop",
+        stopKind: "platform_access",
+        error: preStop.detail,
+        receipt: { phase: "load_parent", parent_url: parentUrl, parent_post_id: parentPostId, stop: preStop },
+      });
+      return { status: "platform_stop", stop_kind: "platform_access", error: preStop.detail };
+    }
+    if (parentLoaded !== "ready") {
+      const errMsg = `${segLabel} 父帖页面加载超时（${parentUrl}）`;
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        receipt: { phase: "load_parent", parent_url: parentUrl, parent_post_id: parentPostId },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg };
+    }
+
+    const beforeStatusIds = await evaluate(T, `(()=>{
+      const ids = new Set([${JSON.stringify(parentPostId)}]);
+      for (const a of document.querySelectorAll('a[href*="/status/"]')) {
+        const m = (a.getAttribute('href') || '').match(/\\/status\\/([1-9]\\d{9,21})/);
+        if (m) ids.add(m[1]);
+      }
+      return [...ids];
+    })()`);
+    const beforeSet = new Set(Array.isArray(beforeStatusIds) ? beforeStatusIds : [parentPostId]);
+
+    // Locate inline reply composer or click Reply button on parent article to open reply dialog.
+    const REPLY_SCOPE = `(()=>{
+      const dialog = [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')].find(d =>
+        d.getClientRects().length && (d.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea'))
+      );
+      if (dialog) return dialog;
+      const inlineBox = document.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"]');
+      if (inlineBox && inlineBox.getClientRects().length) {
+        return inlineBox.closest('[data-testid="inline_reply_offscreen"], form, section, [role="region"]') || inlineBox.parentElement?.parentElement?.parentElement || document.body;
+      }
+      return null;
+    })()`;
+
+    const hasScope = await evaluate(T, `!!(${REPLY_SCOPE})`);
+    if (!hasScope) {
+      const replyTrigger = `(()=>{
+        const arts = [...document.querySelectorAll('article')];
+        const parentArt = arts.find(a => [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute('href')||'').includes(${JSON.stringify(`/status/${parentPostId}`)}))) || arts[0];
+        if (!parentArt) return null;
+        return parentArt.querySelector('[data-testid="reply"], button[aria-label*="Reply"], button[aria-label*="回复"], button[aria-label*="回覆"]') || null;
+      })()`;
+      await click(T, replyTrigger);
+      await sleep(800);
+    }
+
+    const scopeReady = await waitFor(
+      T,
+      `(()=>{
+        const s = (${REPLY_SCOPE});
+        if (!s) return false;
+        const ed = s.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea');
+        return !!(ed && ed.getClientRects().length);
+      })()`,
+      15000,
+      400
+    );
+
+    const composerStop = await detectXPlatformAccessStop(T);
+    if (composerStop) {
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "platform_stop",
+        stopKind: "platform_access",
+        error: composerStop.detail,
+        receipt: { phase: "open_composer", parent_url: parentUrl, stop: composerStop },
+      });
+      return { status: "platform_stop", stop_kind: "platform_access", error: composerStop.detail };
+    }
+    if (!scopeReady) {
+      const errMsg = `${segLabel} 未找到可用的 X 回复编辑器`;
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        receipt: { phase: "open_composer", parent_url: parentUrl },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg };
+    }
+
+    const EDITOR = `(()=>{
+      const s = (${REPLY_SCOPE});
+      return s ? (s.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea') || null) : null;
+    })()`;
+
+    if (segment.text) {
+      await progress("reply_fields", `正在填写 ${segLabel} 正文`);
+      await click(T, EDITOR);
+      await focusEnd(T, EDITOR);
+      await typeLines(T, segment.text);
+      await sleep(300);
+    }
+
+    if (segment.images.length > 0) {
+      await progress("reply_upload", `正在为 ${segLabel} 上传 ${segment.images.length} 张图片`);
+      const IMG_INPUT = `(()=>{
+        const s = (${REPLY_SCOPE});
+        if (!s) return null;
+        const inputs = [...s.querySelectorAll('input[type=file]')];
+        return inputs.find(i => /image/i.test(i.accept || '')) || inputs[0] || null;
+      })()`;
+      const hasInput = await waitFor(T, `!!(${IMG_INPUT})`, 8000, 300);
+      if (!hasInput) {
+        const errMsg = `${segLabel} 未找到回复框图片上传控件`;
+        await reportReplyResult({
+          segmentIndex: segment.segment_index,
+          state: "failed",
+          stopKind: "program_defect",
+          error: errMsg,
+          receipt: { phase: "upload_media", parent_url: parentUrl, expected_images: segment.images.length },
+        });
+        return { status: "failed", stop_kind: "program_defect", error: errMsg };
+      }
+      await setFiles(T, IMG_INPUT, segment.images);
+      const expectedImgs = segment.images.length;
+      const uploadReady = await waitUpload(
+        T,
+        `(()=>{
+          const s = (${REPLY_SCOPE});
+          if (!s) return false;
+          const busy = /Uploading|上传中|处理中/.test(s.innerText || '') || !!s.querySelector('[role=progressbar]');
+          if (busy) return false;
+          const imgs = [...s.querySelectorAll('[data-testid="attachments"] img, img[src^="blob:"], img[src*="pbs.twimg.com"]')].filter(i => i.getClientRects().length > 0);
+          return imgs.length >= ${expectedImgs};
+        })()`,
+        progress,
+        3 * 60 * 1000
+      );
+      if (!uploadReady) {
+        const errMsg = `${segLabel} 图片上传等待超时（期望 ${expectedImgs} 张）`;
+        await reportReplyResult({
+          segmentIndex: segment.segment_index,
+          state: "failed",
+          stopKind: "program_defect",
+          error: errMsg,
+          receipt: { phase: "upload_media", parent_url: parentUrl, expected_images: expectedImgs },
+        });
+        return { status: "failed", stop_kind: "program_defect", error: errMsg };
+      }
+    }
+
+    const SUBMIT_BTN = `(()=>{
+      const s = (${REPLY_SCOPE});
+      if (!s) return null;
+      const cands = [...s.querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"],button,[role="button"]')]
+        .filter(b => b.getClientRects().length && !b.disabled && b.getAttribute('aria-disabled') !== 'true' &&
+          /^(Reply|回复|回覆|Post|发帖|發帖)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+      return cands[0] || null;
+    })()`;
+
+    const submitReady = await waitFor(T, `!!(${SUBMIT_BTN})`, 15000, 400);
+    if (!submitReady) {
+      const stopNow = await detectXPlatformAccessStop(T);
+      const stopKind = stopNow ? "platform_access" : "program_defect";
+      const errMsg = stopNow ? stopNow.detail : `${segLabel} 回复提交按钮未就绪`;
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: stopNow ? "platform_stop" : "failed",
+        stopKind,
+        error: errMsg,
+        receipt: { phase: "wait_submit_ready", parent_url: parentUrl, stop: stopNow },
+      });
+      return { status: stopNow ? "platform_stop" : "failed", stop_kind: stopKind, error: errMsg };
+    }
+
+    if (!autoSubmit) {
+      return {
+        status: "awaiting_manual",
+        stop_kind: "manual_review",
+        message: `${segLabel} 正文与图片已上传就绪，请在受管 Chrome 标签页核对后手动点击回复`,
+      };
+    }
+
+    // Record pre-submit intent BEFORE clicking submit (point of no return).
+    let intentResp;
+    try {
+      intentResp = await recordReplyIntent({
+        segmentIndex: segment.segment_index,
+        intentId: segment.intent_id,
+        parentUrl,
+      });
+    } catch (err) {
+      if (isJobCanceledError(err)) throw err;
+      return {
+        status: "awaiting_reconciliation",
+        stop_kind: "program_defect",
+        error: readableFailure(err),
+      };
+    }
+    if (intentResp?.action === "skip" && intentResp?.published_url) {
+      return { status: "published", published_url: intentResp.published_url, post_id: intentResp.post_id, skipped: true };
+    }
+
+    await progress("reply_submit", `正在提交 ${segLabel}（intent=${segment.intent_id}）`);
+    const clicked = await click(T, SUBMIT_BTN);
+    if (!clicked) {
+      const errMsg = `${segLabel} 已落库 intent 但点击回复按钮失败，结果未知，需先对账原 intent`;
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "unknown",
+        stopKind: "program_defect",
+        error: errMsg,
+        receipt: { submitted: false, intent_recorded: true, intent_id: segment.intent_id, parent_url: parentUrl },
+      });
+      return { status: "awaiting_reconciliation", stop_kind: "program_defect", error: errMsg };
+    }
+
+    // From this point on, submit was clicked. Never retry; either confirm permalink or hold unknown/reconciliation.
+    let observed = null;
+    const deadline = Date.now() + 25000;
+    const textHint = String(segment.text || "").split("\n")[0].trim().slice(0, 24);
+    while (Date.now() < deadline) {
+      await assertTabOpen(T);
+      try {
+        const probe = await evaluate(T, `(()=>{
+          const before = new Set(${JSON.stringify([...beforeSet])});
+          // 1. Check toast / alert link first ("Your post was sent" -> View)
+          for (const a of document.querySelectorAll('[data-testid="toast"] a[href*="/status/"], [role="alert"] a[href*="/status/"], [role="status"] a[href*="/status/"]')) {
+            const href = a.getAttribute('href') || '';
+            const m = href.match(/\\/status\\/([1-9]\\d{9,21})/);
+            if (m && !before.has(m[1])) {
+              return { url: new URL(href, location.origin).href, postId: m[1], via: 'toast' };
+            }
+          }
+          // 2. Check newly appeared reply articles in the thread
+          const hint = ${JSON.stringify(textHint)};
+          const arts = [...document.querySelectorAll('article')];
+          let fallback = null;
+          for (const art of arts) {
+            const lnks = [...art.querySelectorAll('a[href*="/status/"]')];
+            for (const a of lnks) {
+              const href = a.getAttribute('href') || '';
+              const m = href.match(/\\/status\\/([1-9]\\d{9,21})$/);
+              if (m && !before.has(m[1])) {
+                const candidate = { url: new URL(href, location.origin).href, postId: m[1], via: 'article' };
+                if (hint && (art.innerText || '').includes(hint)) return candidate;
+                if (!fallback) fallback = candidate;
+              }
+            }
+          }
+          return fallback;
+        })()`);
+        if (probe && probe.url && probe.postId) {
+          observed = probe;
+          break;
+        }
+      } catch (err) {
+        if (isTabGoneError(err)) throw tabClosedError(err);
+      }
+      await sleep(1000);
+    }
+
+    if (observed) {
+      const parsed = parseXStatusUrl(observed.url);
+      if (parsed) {
+        await reportReplyResult({
+          segmentIndex: segment.segment_index,
+          state: "published",
+          publishedUrl: parsed.url,
+          receipt: {
+            intent_id: segment.intent_id,
+            parent_url: parentUrl,
+            parent_post_id: parentPostId,
+            published_url: parsed.url,
+            post_id: parsed.postId,
+            observed_via: observed.via,
+            image_count: segment.images.length,
+            text_length: segment.text.length,
+          },
+        });
+        return { status: "published", published_url: parsed.url, post_id: parsed.postId };
+      }
+    }
+
+    const postStop = await detectXPlatformAccessStop(T).catch(() => null);
+    const stopKind = postStop ? "platform_access" : "program_defect";
+    const errMsg = postStop
+      ? `${segLabel} 提交后命中平台停点且未回读链接（${postStop.detail}），保持 unknown/reconciliation`
+      : `${segLabel} 已点击提交但未能回读新帖永久链接，结果未知，保持 unknown/reconciliation（禁止重复提交）`;
+    await reportReplyResult({
+      segmentIndex: segment.segment_index,
+      state: "unknown",
+      stopKind,
+      error: errMsg,
+      receipt: {
+        submitted: true,
+        intent_id: segment.intent_id,
+        parent_url: parentUrl,
+        parent_post_id: parentPostId,
+        stop: postStop,
+      },
+    });
+    return { status: "awaiting_reconciliation", stop_kind: stopKind, error: errMsg };
+  }
+
+  async function runXReplyChain(ctx, rootParentUrl) {
+    const { tabId: T, p, job, autoSubmit, progress, recordReplyIntent, reportReplyResult } = ctx;
+    const rootParsed = parseXStatusUrl(rootParentUrl);
+    if (!rootParsed) {
+      return {
+        state: "awaiting_reconciliation",
+        stop_kind: "program_defect",
+        error: `无效的 X 父帖 URL：${rootParentUrl || "(空)"}`,
+        message: "无法解析父帖 URL，保持待对账状态",
+      };
+    }
+
+    const segments = buildXReplySegments(job, p);
+    const replyMode = p.reply_mode === "parent" ? "parent" : "chain";
+    let currentParent = rootParsed;
+    const completed = [];
+
+    for (const seg of segments) {
+      if (seg.state === "published" && seg.published_url) {
+        const segParsed = parseXStatusUrl(seg.published_url);
+        completed.push({ segment_index: seg.segment_index, thread_segment: seg.thread_segment, published_url: seg.published_url, skipped: true });
+        if (replyMode === "chain" && segParsed) currentParent = segParsed;
+        continue;
+      }
+
+      const targetParent = replyMode === "parent" ? rootParsed : currentParent;
+      const res = await runXReplySegment({
+        tabId: T,
+        segment: seg,
+        parentUrl: targetParent.url,
+        parentPostId: targetParent.postId,
+        autoSubmit,
+        progress,
+        recordReplyIntent,
+        reportReplyResult,
+      });
+
+      if (res.status === "published") {
+        const segParsed = parseXStatusUrl(res.published_url);
+        completed.push({
+          segment_index: seg.segment_index,
+          thread_segment: seg.thread_segment,
+          published_url: res.published_url,
+          skipped: Boolean(res.skipped),
+        });
+        if (replyMode === "chain" && segParsed) currentParent = segParsed;
+        continue;
+      }
+
+      const summary = {
+        root_parent_url: rootParsed.url,
+        reply_mode: replyMode,
+        total_segments: segments.length,
+        completed_segments: completed,
+        stopped_at_segment: seg.segment_index,
+        stop_kind: res.stop_kind || "program_defect",
+      };
+      if (res.status === "awaiting_reconciliation") {
+        return {
+          state: "awaiting_reconciliation",
+          published_url: rootParsed.url,
+          stop_kind: res.stop_kind || "program_defect",
+          error: res.error,
+          message: res.error,
+          reply_summary: summary,
+        };
+      }
+      if (res.status === "platform_stop") {
+        return {
+          state: "awaiting_manual",
+          published_url: rootParsed.url,
+          stop_kind: "platform_access",
+          error: res.error,
+          message: res.error,
+          reply_summary: summary,
+        };
+      }
+      if (res.status === "awaiting_manual") {
+        return {
+          state: "awaiting_manual",
+          published_url: rootParsed.url,
+          stop_kind: "manual_review",
+          message: res.message,
+          reply_summary: summary,
+        };
+      }
+      return {
+        state: "failed",
+        published_url: rootParsed.url,
+        stop_kind: res.stop_kind || "program_defect",
+        error: res.error,
+        message: res.error,
+        reply_summary: summary,
+      };
+    }
+
+    const lastUrl = completed.at(-1)?.published_url || rootParsed.url;
+    return {
+      state: "published",
+      published_url: rootParsed.url,
+      message: `X reply_chain ${completed.length}/${segments.length} 段已全部发布（末段：${lastUrl}）`,
+      reply_summary: {
+        root_parent_url: rootParsed.url,
+        reply_mode: replyMode,
+        total_segments: segments.length,
+        completed_segments: completed,
+      },
+    };
+  }
+
   async function runX(ctx) {
-    const { tabId: T, p, schedule, autoSubmit, progress } = ctx;
+    const { tabId: T, p, job, schedule, autoSubmit, progress, reportRootPublished } = ctx;
+    const segments = buildXReplySegments(job, p);
+    const hasReplyChain = segments.length > 0;
+    const isReplyChainOnly = p.mode === "reply_chain" || (!p.video && Boolean(p.parent_url));
+
+    if (isReplyChainOnly) {
+      return runXReplyChain(ctx, p.parent_url);
+    }
+
+    // If this is a resumed video_with_reply_chain job whose root post was already confirmed, skip root!
+    if (hasReplyChain && job?.published_url && parseXStatusUrl(job.published_url)) {
+      await progress("x_root_skip", `X 视频主帖已发布（${job.published_url}），直接续接 reply_chain`);
+      return runXReplyChain(ctx, job.published_url);
+    }
+
     const DIALOG = `document.querySelector('[role=dialog]')`;
     const TEXTAREA = `${DIALOG} && ${DIALOG}.querySelector('textarea')`;
     const FILE_INPUT = `(()=>{const d=${DIALOG}; if(!d) return null; const inputs=[...d.querySelectorAll('input[type=file]')]; return inputs.find(i=>/mp4/.test(i.accept||'')) || inputs[0] || null})()`;
@@ -831,7 +1418,7 @@
     const ready = await waitFor(T, `(()=>{const d=${DIALOG}; return !!(d && d.querySelector('textarea') && [...d.querySelectorAll('input[type=file]')].some(i=>/mp4/.test(i.accept||'')))})() || /\\/login/.test(location.href)`, 25000);
     if (!ready) throw new Error("X 发帖弹窗加载超时");
     if (await evaluate(T, `/\\/login/.test(location.href) || !(${TEXTAREA})`)) {
-      return { state: "awaiting_manual", message: "X 未登录，请在受管 Chrome 标签页登录 @ymtuanlive 后重试" };
+      return { state: "awaiting_manual", stop_kind: "platform_access", message: "X 未登录，请在受管 Chrome 标签页登录 @ymtuanlive 后重试" };
     }
 
     await progress("fields", "正在填入 X 完整随帖正文并上传 X 版视频");
@@ -872,18 +1459,18 @@
     await waitUpload(T, `(()=>{const d=${DIALOG}; if(!d) return true; return !(/Uploading|上传中|处理中/.test(d.innerText||'') || !!d.querySelector('[role=progressbar]'))})()`, progress);
 
     if (!autoSubmit) {
-      return { state: "awaiting_manual", message: "X 随帖正文与视频已上传就绪，请在标签页核对后点「发帖」" };
+      return { state: "awaiting_manual", stop_kind: "manual_review", message: "X 随帖正文与视频已上传就绪，请在标签页核对后点「发帖」" };
     }
 
     await progress("submit", "正在提交 X 帖文");
     const submitBtn = `(()=>{const d=${DIALOG}; if(!d) return null;
       return [...d.querySelectorAll('button')].find(b=>b.getClientRects().length && !b.disabled && /^(发帖|发布|Post|安排表|Schedule)$/i.test((b.innerText||'').trim()))||null})()`;
     if (!await click(T, submitBtn)) {
-      return { state: "awaiting_manual", message: "未找到 X 可点击的发帖按钮，请切到标签页手动点发" };
+      return { state: "awaiting_manual", stop_kind: "program_defect", message: "未找到 X 可点击的发帖按钮，请切到标签页手动点发" };
     }
     const closed = await waitFor(T, `!(${DIALOG})`, 20000);
     if (!closed) {
-      return { state: "awaiting_manual", message: "已点 X 发帖但弹窗未关闭，请切到标签页核对是否受限" };
+      return { state: "awaiting_manual", stop_kind: "platform_access", message: "已点 X 发帖但弹窗未关闭，请切到标签页核对是否受限" };
     }
     if (schedule) {
       return { state: "published", message: `X 已完成定时排期（${schedule.text}）` };
@@ -896,14 +1483,27 @@
       const lnk=hit && [...hit.querySelectorAll('a[href]')].map(x=>x.getAttribute('href')).find(h=>/\\/status\\/\\d+$/.test(h||''));
       return lnk ? new URL(lnk, location.origin).href : null;
     })()`);
-    return { state: "published", published_url: postedUrl, message: postedUrl ? `X 已发布：${postedUrl}` : "X 已提交发帖" };
+
+    if (!hasReplyChain) {
+      return { state: "published", published_url: postedUrl, message: postedUrl ? `X 已发布：${postedUrl}` : "X 已提交发帖" };
+    }
+    if (!postedUrl || !parseXStatusUrl(postedUrl)) {
+      return {
+        state: "awaiting_reconciliation",
+        stop_kind: "program_defect",
+        error: "X 视频主帖已提交但未能回读永久链接，保持待对账状态，禁止重复发主帖；请对账主帖 URL 后再续接 reply_chain",
+        message: "X 视频主帖已提交但未能回读永久链接，待对账后继续",
+      };
+    }
+    await reportRootPublished(postedUrl);
+    return runXReplyChain(ctx, postedUrl);
   }
 
   const adapters = {
     bilibili: { url: "https://member.bilibili.com/platform/upload/video/frame", run: runBilibili },
     channels: { url: "https://channels.weixin.qq.com/platform/post/create", run: runChannels },
     youtube: { url: "https://www.youtube.com/upload", run: runYoutube },
-    x: { url: "https://x.com/compose/post", run: runX },
+    x: { url: "https://x.com/compose/post", resolveUrl: resolveXInitialUrl, run: runX },
   };
 
   async function createWindowTab(url) {
@@ -951,7 +1551,12 @@
         body: JSON.stringify(data),
       });
       if (!res.ok) {
-        const err = new Error(`dvp_http_${res.status}`);
+        let detail = "";
+        try {
+          const body = await res.json();
+          detail = body?.error || body?.message || "";
+        } catch {}
+        const err = new Error(detail ? `dvp_http_${res.status}: ${detail}` : `dvp_http_${res.status}`);
         err.status = res.status;
         throw err;
       }
@@ -1024,14 +1629,47 @@
           call(token, { action: "progress", id: job.id, lease: job.lease, step, message }).catch((err) => {
             if (isJobCanceledError(err)) throw jobCanceledError(err);
           });
+        const reportRootPublished = (publishedUrl) =>
+          call(token, { action: "x_root_published", id: job.id, lease: job.lease, published_url: publishedUrl }).catch((err) => {
+            if (isJobCanceledError(err)) throw jobCanceledError(err);
+            throw err;
+          });
+        const recordReplyIntent = ({ segmentIndex, intentId, parentUrl }) =>
+          call(token, {
+            action: "x_reply_intent",
+            id: job.id,
+            lease: job.lease,
+            segment_index: segmentIndex,
+            intent_id: intentId,
+            parent_url: parentUrl,
+          }).catch((err) => {
+            if (isJobCanceledError(err)) throw jobCanceledError(err);
+            throw err;
+          });
+        const reportReplyResult = ({ segmentIndex, state, stopKind, publishedUrl, error, receipt }) =>
+          call(token, {
+            action: "x_reply_segment_result",
+            id: job.id,
+            lease: job.lease,
+            segment_index: segmentIndex,
+            state,
+            stop_kind: stopKind || null,
+            published_url: publishedUrl || null,
+            error: error || null,
+            receipt: receipt || null,
+          }).catch((err) => {
+            if (isJobCanceledError(err)) throw jobCanceledError(err);
+            throw err;
+          });
 
         if (!adapter) {
           await call(token, { action: "finish", id: job.id, lease: job.lease, state: "failed", error: `未知平台：${job.platform}` });
           return;
         }
 
+        const initialUrl = typeof adapter.resolveUrl === "function" ? adapter.resolveUrl(job) : adapter.url;
         cancellationWatcher = watchJobCancellation(token, job);
-        const tab = await createPublishTab(adapter.url);
+        const tab = await createPublishTab(initialUrl);
         tabId = tab.id;
         if (activeJobCancelError) throw activeJobCancelError;
         await refreshWindowCount();
@@ -1040,7 +1678,7 @@
           await ledger.open(tabId, {
             lane: "daily-video-publish",
             key: job.id,
-            url: adapter.url,
+            url: initialUrl,
             windowId: tab.windowId,
             retention: "in_progress",
           }).catch(() => {});
@@ -1054,10 +1692,14 @@
         try {
           outcome = await adapter.run({
             tabId,
+            job,
             p: normalizePlatformPayload(job.platform, job.payload),
             schedule: parseSchedule(job.schedule),
             autoSubmit: Boolean(job.auto_submit),
             progress,
+            reportRootPublished,
+            recordReplyIntent,
+            reportReplyResult,
           });
         } catch (err) {
           if (isJobCanceledError(err)) {
@@ -1081,7 +1723,7 @@
         if (!outcome) {
           outcome = { state: "failed", error: "平台适配器未返回执行结果", message: "平台适配器未返回执行结果" };
         }
-        // 已全自动发布成功并拿到回执时关闭受管发布标签（随用随关）；awaiting_manual / failed 保留标签页给站主接手。
+        // 已全自动发布成功并拿到回执时关闭受管发布标签（随用随关）；awaiting_manual / awaiting_reconciliation / failed 保留标签页给站主接手。
         if (outcome.state === "published" && outcome.published_url) {
           await chrome.tabs.remove(tabId).catch(() => {});
         }
@@ -1093,7 +1735,13 @@
           published_url: outcome.published_url || null,
           error: outcome.error || null,
           message: outcome.message || "",
-          result: { tab_id: tabId, platform: job.platform, auto_submit: Boolean(job.auto_submit) },
+          result: {
+            tab_id: tabId,
+            platform: job.platform,
+            auto_submit: Boolean(job.auto_submit),
+            stop_kind: outcome.stop_kind || null,
+            reply_summary: outcome.reply_summary || null,
+          },
         });
       } catch (err) {
         noteError(err);
@@ -1127,9 +1775,20 @@
   const api = {
     create,
     parseSchedule,
+    parseXStatusUrl,
     normalizePlatformPayload,
     adapters,
-    _test: { waitUpload, createPublishTab, isTabGoneError, isJobCanceledError, sleep },
+    _test: {
+      waitUpload,
+      createPublishTab,
+      isTabGoneError,
+      isJobCanceledError,
+      isIntentConflictError,
+      resolveXInitialUrl,
+      buildXReplySegments,
+      runXReplyChain,
+      sleep,
+    },
   };
   globalThis.YangmaoDailyVideoPublish = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
