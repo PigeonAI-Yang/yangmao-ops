@@ -1175,6 +1175,18 @@ mod tests {
         assert_eq!(opened["state"], "open_requested");
         assert_eq!(lease_state(&c, lease), "frozen");
 
+        // 换装激活闸与领取在同一 SQLite 写事务边界内生效:pending 时 next
+        // 不交付、claim 硬拒绝;闸过期/删除后原请求仍可继续，不被激活吞掉。
+        let gate_now = Utc::now();
+        c.execute("INSERT INTO browser_extension_activation(id,request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,updated_at)
+            VALUES(1,'gate-test','pending',?1,?2,'test','{}','{}','{}',?1)",
+            params![gate_now.to_rfc3339(),(gate_now+chrono::Duration::seconds(120)).to_rfc3339()]).unwrap();
+        let gated_next = next_open_request(&c, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).unwrap();
+        assert!(gated_next["request"].is_null());
+        assert_eq!(gated_next["activation_pending"], true);
+        assert!(claim_open_request(&c, id, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).is_err());
+        c.execute("DELETE FROM browser_extension_activation WHERE id=1", []).unwrap();
+
         // next:身份四元组匹配才交付;错误实例拿不到请求。
         let next = next_open_request(&c, "chrome", "inst-live-1", "prof-live-1", &Utc::now().to_rfc3339()).unwrap();
         assert_eq!(next["request"]["id"].as_i64(), Some(id));
@@ -1303,6 +1315,16 @@ mod tests {
         let lease = created["lease"].as_i64().unwrap();
         assert_eq!(created["state"], "shot_requested");
         assert_eq!(lease_state(&c, lease), "frozen");
+
+        let gate_now = Utc::now();
+        c.execute("INSERT INTO browser_extension_activation(id,request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,updated_at)
+            VALUES(1,'shot-gate-test','pending',?1,?2,'test','{}','{}','{}',?1)",
+            params![gate_now.to_rfc3339(),(gate_now+chrono::Duration::seconds(120)).to_rfc3339()]).unwrap();
+        let gated_next = next_shot_request(&c, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
+        assert!(gated_next["request"].is_null());
+        assert_eq!(gated_next["activation_pending"], true);
+        assert!(claim_shot_request(&c, id, "chrome", "inst-shot-1", "prof-shot-1", &at).is_err());
+        c.execute("DELETE FROM browser_extension_activation WHERE id=1", []).unwrap();
 
         let next = next_shot_request(&c, "chrome", "inst-shot-1", "prof-shot-1", &at).unwrap();
         assert_eq!(next["request"]["id"].as_i64(), Some(id));
@@ -1555,6 +1577,9 @@ fn request_still_current(c: &Connection, r: &OpenRow, at: &str) -> Result<bool> 
 }
 
 fn next_open_request(c: &Connection, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    if crate::extension_jobs::activation_pending(c, at)?.is_some() {
+        return Ok(json!({"request":null,"activation_pending":true}));
+    }
     // 最多看 8 条候选:配置漂移的就地收尾后继续找下一条,不无限扫。
     let mut q = c.prepare(
         "SELECT id,state,lane,target,engine,instance_id,profile_id,config_version,lease_id
@@ -1576,6 +1601,9 @@ fn next_open_request(c: &Connection, engine: &str, instance: &str, profile: &str
 }
 
 fn claim_open_request(c: &Connection, id: i64, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    if crate::extension_jobs::activation_pending(c, at)?.is_some() {
+        return Err(invalid(StatusCode::CONFLICT, "扩展运行时装载中，暂停领取新的打开请求").into());
+    }
     let r = open_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "打开请求不存在"))?;
     ensure!(r.state == "open_requested", "该打开请求不在待领取状态");
     ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)
@@ -1866,6 +1894,9 @@ fn request_shot(c: &Connection, day: &str, url: Option<&str>, actor: &str) -> Ap
 }
 
 fn next_shot_request(c: &Connection, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    if crate::extension_jobs::activation_pending(c, at)?.is_some() {
+        return Ok(json!({"request":null,"activation_pending":true}));
+    }
     let mut q = c.prepare(
         "SELECT id,state,day,lane,engine,requested_url,instance_id,profile_id,config_version,lease_id
          FROM desktop_browser_shot_requests
@@ -1886,6 +1917,9 @@ fn next_shot_request(c: &Connection, engine: &str, instance: &str, profile: &str
 }
 
 fn claim_shot_request(c: &Connection, id: i64, engine: &str, instance: &str, profile: &str, at: &str) -> Result<Value> {
+    if crate::extension_jobs::activation_pending(c, at)?.is_some() {
+        return Err(invalid(StatusCode::CONFLICT, "扩展运行时装载中，暂停领取新的截图请求").into());
+    }
     let r = shot_request_row(c, id)?.ok_or_else(|| invalid(StatusCode::NOT_FOUND, "截图请求不存在"))?;
     ensure!(r.state == "shot_requested", "该截图请求不在待领取状态");
     ensure!(r.engine == engine && r.instance_id.as_deref() == Some(instance)

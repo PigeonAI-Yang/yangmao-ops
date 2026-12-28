@@ -1,9 +1,10 @@
 ﻿[CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Start','Status')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Start','Status','Stop')][string]$Action,
     [int]$StartupTimeoutSeconds,
     [int]$StartupProbeMilliseconds,
     [int]$HealthTimeoutSeconds,
+    [int]$StopTimeoutSeconds = 10,
     [string]$RuntimeRoot = ''
 )
 
@@ -151,6 +152,46 @@ function Read-Browser {
 }
 
 $current = Read-Browser
+if ($Action -eq 'Stop') {
+    if (!($current.managed -eq $true -and [long]$current.pid -gt 0)) {
+        if ($current.process_count -gt 0 -or $current.managed) {
+            throw 'Chrome occupancy is ambiguous; refusing to stop anything.'
+        }
+        [pscustomobject]@{ stopped=$false; already_absent=$true; prior_pid=$null; forced=$false; process_count=0; managed=$false; pid=$null }
+        return
+    }
+    $priorPid = [long]$current.pid
+    $proc = Get-Process -Id $priorPid -ErrorAction Stop
+    $closeRequested = $false
+    try { $closeRequested = [bool]$proc.CloseMainWindow() } catch { $closeRequested = $false }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $StopTimeoutSeconds))
+    while ((Get-Date) -lt $deadline) {
+        try { if ($proc.HasExited) { break } } catch { break }
+        Start-Sleep -Milliseconds 200
+    }
+    $forced = $false
+    $stillRunning = $false
+    try { $stillRunning = -not $proc.HasExited } catch { $stillRunning = $false }
+    if ($stillRunning) {
+        Stop-Process -Id $priorPid -Force -ErrorAction Stop
+        $forced = $true
+        $forceDeadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $forceDeadline) {
+            if (!(Get-Process -Id $priorPid -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    if (Get-Process -Id $priorPid -ErrorAction SilentlyContinue) {
+        throw "Managed Chrome process $priorPid did not exit; refusing to report activation."
+    }
+    $after = Read-Browser
+    if ($after.process_count -ne 0) {
+        throw 'A Chrome browser process still occupies the managed profile; refusing to report activation.'
+    }
+    [pscustomobject]@{ stopped=$true; already_absent=$false; prior_pid=$priorPid; forced=$forced;
+        close_main_window_requested=$closeRequested; process_count=$after.process_count; managed=$after.managed; pid=$after.pid }
+    return
+}
 if ($Action -eq 'Status' -or $current.managed) { $current; return }
 if ($current.process_count) { throw 'The dedicated directory may already be in use; no launch attempted.' }
 $defaults = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'workbench-chrome-watchdog.json') -Raw | ConvertFrom-Json

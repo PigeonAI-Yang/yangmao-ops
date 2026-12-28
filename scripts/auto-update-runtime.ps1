@@ -286,6 +286,15 @@ function Restore-LiveHostFromRuntime {
     New-Item -ItemType Directory -Force -Path $hostWd | Out-Null
     Copy-Item -Path (Join-Path $rtWatchdog '*') -Destination $hostWd -Recurse -Force
   }
+  $watchdogControlDir = Join-Path $hostDir 'chrome-watchdog'
+  $hostTarget = Join-Path $watchdogControlDir 'extension-runtime-target.json'
+  $rtTarget = Join-Path $RuntimeRoot 'extension-runtime-target.json'
+  if (Test-Path -LiteralPath $rtTarget -PathType Leaf) {
+    New-Item -ItemType Directory -Force -Path $watchdogControlDir | Out-Null
+    Copy-Item -LiteralPath $rtTarget -Destination $hostTarget -Force
+  } elseif (Test-Path -LiteralPath $hostTarget -PathType Leaf) {
+    Remove-Item -LiteralPath $hostTarget -Force
+  }
   if ((Test-Path -LiteralPath $pause -PathType Leaf) -and ((Get-Content -LiteralPath $pause -Raw -Encoding ASCII).Trim() -eq $ownerStamp)) {
     Remove-Item -LiteralPath $pause -Force
   }

@@ -167,9 +167,23 @@ function Deploy-ExtensionRuntime {
   if ([string]::IsNullOrWhiteSpace($activeSwName)) {
     throw "manifest.json does not reference an active service worker file."
   }
+  $swText = [IO.File]::ReadAllText((Join-Path $rtExt $activeSwName))
+  $buildMatch = [regex]::Match($swText, 'const BUILD_ID = "([^"]+)";')
+  if (-not $buildMatch.Success) {
+    throw "active service worker $activeSwName has no BUILD_ID; refusing to write an unverifiable activation target."
+  }
+  $activationTarget = [pscustomobject]@{
+    build_id = [string]$buildMatch.Groups[1].Value
+    manifest_version = [string]$manifest.version
+    service_worker = [string]$activeSwName
+    generated_at = (Get-Date).ToUniversalTime().ToString('o')
+    runtime_extension_dir = $rtExt
+  }
+  $activationTargetPath = Join-Path $RuntimeRoot 'extension-runtime-target.json'
+  [IO.File]::WriteAllText($activationTargetPath, ($activationTarget | ConvertTo-Json -Depth 6 -Compress) + "`n", [Text.UTF8Encoding]::new($false))
   $retainedSwCount = @(Get-ChildItem -Path $rtExt -Filter 'background-sw-r*.js').Count
 
-  Write-Host "PASS extension runtime: $rtExt (version=$($manifest.version), sw=$swName, retained_sw=$retainedSwCount)" -ForegroundColor Green
+  Write-Host "PASS extension runtime: $rtExt (version=$($manifest.version), sw=$swName, build=$($activationTarget.build_id), retained_sw=$retainedSwCount)" -ForegroundColor Green
 }
 
 function Deploy-WatchdogRuntime {
@@ -528,4 +542,14 @@ if (($SyncLiveHost -or $LiveSwapOnly) -and (Test-Path -LiteralPath $HostWorkbenc
     Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
   }
   Swap-LiveServerExe -ExeSource $exeSrc -WorkbenchDir $HostWorkbenchDir
+  if (-not $LiveSwapOnly) {
+    $activationTargetPath = Join-Path $RuntimeRoot 'extension-runtime-target.json'
+    if (-not (Test-Path -LiteralPath $activationTargetPath -PathType Leaf)) {
+      throw "Missing activation target snapshot after successful live swap: $activationTargetPath"
+    }
+    $watchdogControlDir = Join-Path (Join-Path $HostWorkbenchDir 'host') 'chrome-watchdog'
+    New-Item -ItemType Directory -Force -Path $watchdogControlDir | Out-Null
+    Copy-Item -LiteralPath $activationTargetPath -Destination (Join-Path $watchdogControlDir 'extension-runtime-target.json') -Force
+    Write-Host "PASS activation target snapshot installed: $watchdogControlDir\extension-runtime-target.json" -ForegroundColor Green
+  }
 }

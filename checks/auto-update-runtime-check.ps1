@@ -222,7 +222,25 @@ try {
   Assert-True ([string]$versionState.version -eq $deployedVersions[1]) 'deploy version high-water mark does not match the latest runtime manifest version'
   $sourceVersionAfter = [string]((Get-Content -LiteralPath (Join-Path $repoRoot 'browser-extension\manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version)
   Assert-True ($sourceVersionAfter -eq $sourceVersion) 'deploy-runtime must rotate only the runtime manifest and leave the source manifest version unchanged'
+  $activationTargetPath = Join-Path $swRuntime 'extension-runtime-target.json'
+  Assert-True (Test-Path -LiteralPath $activationTargetPath -PathType Leaf) 'deploy-runtime did not write extension-runtime-target.json'
+  $activationTarget = Get-Content -LiteralPath $activationTargetPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-True ([string]$activationTarget.service_worker -eq $activeSws[1]) 'activation target does not name the active stamped service worker'
+  Assert-True ([string]$activationTarget.manifest_version -eq $deployedVersions[1]) 'activation target manifest version does not match the deployed runtime manifest'
+  $activeSwText = [IO.File]::ReadAllText((Join-Path $swExt $activeSws[1]))
+  $buildMatch = [regex]::Match($activeSwText, 'const BUILD_ID = "([^"]+)";')
+  Assert-True $buildMatch.Success 'active service worker has no BUILD_ID for activation target verification'
+  Assert-True ([string]$activationTarget.build_id -eq [string]$buildMatch.Groups[1].Value) 'activation target build_id does not match the active service worker BUILD_ID'
   Pass 'deploy-runtime rotates runtime extension version monotonically so Chrome re-registers the service worker on browser load'
+  Pass 'deploy-runtime writes a machine-verifiable extension activation target snapshot'
+
+  $activationCli = Join-Path $repoRoot 'scripts/activate-extension-runtime.ps1'
+  Assert-True (Test-Path -LiteralPath $activationCli -PathType Leaf) 'canonical activation CLI is missing'
+  $parseErrors = $null
+  [void][System.Management.Automation.PSParser]::Tokenize((Get-Content -LiteralPath $activationCli -Raw -Encoding UTF8), [ref]$parseErrors)
+  Assert-True ($parseErrors.Count -eq 0) "canonical activation CLI has PowerShell parse errors: $(($parseErrors | Select-Object -First 1).Message)"
+  Assert-True ((Get-Content -LiteralPath $activationCli -Raw -Encoding UTF8).Contains('/api/browser-extension/runtime-activation')) 'canonical activation CLI does not use the canonical runtime activation API'
+  Pass 'canonical activation CLI parses and uses the runtime activation API'
 
   $dryCase = Join-Path $testRoot 'dry-dirty'
   $successBody = @'
