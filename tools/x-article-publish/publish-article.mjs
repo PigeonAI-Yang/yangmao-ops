@@ -80,10 +80,11 @@ const API_BASE = opt("--api-base", "http://127.0.0.1:8774");
 function ledgerRead(fact, day) {
   try {
     const py = "import sqlite3,json,sys;" +
-      "c=sqlite3.connect(r'file:'+sys.argv[1].replace('\\\\','/')+'?mode=ro',uri=True);" +
+      "sys.path.insert(0,sys.argv[4]);from sqlite_path import sqlite_readonly_uri;" +
+      "c=sqlite3.connect(sqlite_readonly_uri(sys.argv[1]),uri=True);" +
       "r=c.execute('select task,post,digest,rev,state,carrier,updated,intent from x_local_dispatch where day=? and fact=? and channel=\\'x_article\\'',(sys.argv[2],sys.argv[3])).fetchone();" +
       "print(json.dumps({'task':r[0],'post':r[1],'digest':r[2],'rev':r[3],'state':r[4],'carrier':r[5],'updated':r[6],'intent':r[7]} if r else None))";
-    const out = execFileSync("python", ["-X", "utf8", "-c", py, DB, day, fact], { encoding: "utf8" });
+    const out = execFileSync("python", ["-X", "utf8", "-c", py, DB, day, fact, HERE], { encoding: "utf8" });
     return JSON.parse(out.trim());
   } catch (e) {
     return { error: String(e).slice(0, 160) };
