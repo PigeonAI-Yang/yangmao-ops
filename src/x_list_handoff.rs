@@ -39,6 +39,14 @@ pub(crate) fn business_day(now:&chrono::DateTime<chrono::Utc>)->String{
         .date_naive().to_string()
 }
 
+fn released_lease_matches(receipt:Option<&str>,lease:&str)->bool{
+    if lease.len()!=32{return false}
+    let want=digest(lease.as_bytes());
+    receipt.and_then(|raw|serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v|v["released_lease_sha256"].as_str().map(str::to_owned))
+        .is_some_and(|found|found==want)
+}
+
 pub(crate) fn intake_schema(c:&Connection)->anyhow::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS x_list_intake_jobs(
       id INTEGER PRIMARY KEY,day TEXT NOT NULL,list_id TEXT NOT NULL,actor TEXT NOT NULL,
@@ -543,7 +551,8 @@ pub(crate) fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
             else{"claim_expired_without_receipt"};
         let mut receipt=serde_json::json!({"outcome":"undelivered","reason":reason,"visibility_wait":wait,
             "settled_at":at,"claimed_at":claimed,
-            "lease_evidence":lease.map(|s|format!("{s:.8}"))});
+            "lease_evidence":lease.as_deref().map(|s|format!("{s:.8}")),
+            "released_lease_sha256":lease.as_deref().map(|s|digest(s.as_bytes()))});
         if state!="queued"{
             receipt["batches_received"]=json!(batch_count);
             receipt["last_batch_received_at"]=json!(last_batch_raw);
@@ -555,15 +564,15 @@ pub(crate) fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
             }
         }
         receipt["note"]=json!(if deadline_expired{
-            "业务窗口已关闭；原派单、领取记录及租约原样保留，不重授"
+            "业务窗口已关闭；原派单与领取记录保留，活动租约已释放，不重授"
         }else{
-            "领取租约无进展或所属 Service Worker 已被新一代取代；原派单与租约原样保留供迟交对账，不重授"
+            "领取租约无进展或所属 Service Worker 已被新一代取代；原派单与领取记录保留，活动租约已释放，不重授"
         });
         if let Some(kind)=detection{
             receipt["detection"]=json!(kind);
             receipt["inactivity_timeout_seconds"]=json!(LEASE_INACTIVITY_TIMEOUT_SECONDS);
         }
-        settled+=tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3
+        settled+=tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3,lease=NULL,lease_heartbeat=NULL
             WHERE id=?1 AND state IN ('queued','claimed','capturing')",
             rusqlite::params![id,receipt.to_string(),at])?;
     }
@@ -810,13 +819,26 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
         let lease=v["lease"].as_str().filter(|s|s.len()==32);
         let c=crate::connection_read(&app.db)?;
-        let found=match lease{
-            Some(l)=>c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
-                params![id,l],|r|Ok((r.get(0)?,r.get(1)?))),
+        let row:Option<(String,String)>=match lease{
+            Some(l)=>{
+                let exact=c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
+                    params![id,l],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+                match exact{
+                    Some(row)=>Some(row),
+                    None=>{
+                        let terminal=c.query_row("SELECT state,deadline,receipt FROM x_list_intake_jobs WHERE id=?1",
+                            params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))
+                            .optional().map_err(anyhow::Error::from)?;
+                        terminal.and_then(|(state,deadline,receipt)|{
+                            (matches!(state.as_str(),"received"|"failed"|"undelivered")
+                                &&released_lease_matches(receipt.as_deref(),l)).then_some((state,deadline))
+                        })
+                    }
+                }
+            },
             None=>c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1",
-                params![id],|r|Ok((r.get(0)?,r.get(1)?))),
+                params![id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?,
         };
-        let row:Option<(String,String)>=found.optional().map_err(anyhow::Error::from)?;
         let Some((state,deadline))=row else{return Ok(Json(json!({"confirmed":false,"reason":"job_or_lease_mismatch"})));};
         let terminal=matches!(state.as_str(),"received"|"failed"|"undelivered");
         let expired=matches!(state.as_str(),"claimed"|"capturing") &&
@@ -1154,6 +1176,20 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let row:Option<(String,String,String,String,Option<String>)>=tx.query_row("SELECT day,list_id,state,package,visibility_wait
                 FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",rusqlite::params![id,lease],
                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|anyhow::Error::from(e))?;
+            let row=match row{
+                Some(row)=>Some(row),
+                None=>{
+                    let terminal:Option<(String,String,String,String,Option<String>,Option<String>)>=tx.query_row(
+                        "SELECT day,list_id,state,package,visibility_wait,receipt FROM x_list_intake_jobs WHERE id=?1",
+                        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))
+                        .optional().map_err(|e|anyhow::Error::from(e))?;
+                    terminal.and_then(|(day,list_id,state,package,visibility_wait,receipt)|{
+                        (matches!(state.as_str(),"received"|"failed"|"undelivered")
+                            &&released_lease_matches(receipt.as_deref(),lease))
+                            .then_some((day,list_id,state,package,visibility_wait))
+                    })
+                }
+            };
             let Some((day,list_id,state,package,visibility_wait))=row else{return Err(no("采集单或租约不符"))};
             match frozen_browser_state(&tx,id,browser_snapshot.as_ref()).map_err(anyhow::Error::from)?{
                 FrozenBrowser::Unchanged=>{}
@@ -1295,22 +1331,24 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             // 撤销只影响 queued/claimed/capturing 的在办单:未开始的作废,
             // 在途的按领取失活同族终结;已终结的单不接受撤销。撤销必须同步写
             // finished_at，否则它不是完整终局，也无法 canonical 转入 prior
-            // attempt。lease 仍原样保留，唯一用途是识别迟交并留 late_delivery
-            // 证据；状态已终结后它不再占用串行位。
+            // attempt。活动 lease 同步清空；原租约只以 SHA-256 证据留在回执里，
+            // 用于识别迟交并留 late_delivery 证据，不能再作为活动租约占用或领取。
             let actor=v["actor"].as_str().unwrap_or("").trim().to_string();
             if actor.is_empty(){return Err(no("撤销需要办理人"))}
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
-            let row:Option<(String,Option<String>)>=tx.query_row("SELECT state,claimed_at FROM x_list_intake_jobs WHERE id=?1",
-                [id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|anyhow::Error::from(e))?;
-            let Some((state,claimed))=row else{return Err(no("采集单不存在"))};
+            let row:Option<(String,Option<String>,Option<String>)>=tx.query_row("SELECT state,claimed_at,lease FROM x_list_intake_jobs WHERE id=?1",
+                [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|anyhow::Error::from(e))?;
+            let Some((state,claimed,lease))=row else{return Err(no("采集单不存在"))};
             if !matches!(state.as_str(),"queued"|"claimed"|"capturing"){
                 return Err(no("这份采集单已终结，不接受撤销"))
             }
             let reason=v["reason"].as_str().unwrap_or("").trim().to_string();
             if reason.is_empty(){return Err(no("撤销需要写明原因"))}
             let receipt=json!({"outcome":"undelivered","reason":"operator_revoked",
-                "detail":reason,"revoked_by":actor,"revoked_at":at,"prior_state":state,"claimed_at":claimed});
-            tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3 WHERE id=?1",
+                "detail":reason,"revoked_by":actor,"revoked_at":at,"prior_state":state,"claimed_at":claimed,
+                "lease_evidence":lease.as_deref().map(|s|format!("{s:.8}")),
+                "released_lease_sha256":lease.as_deref().map(|s|digest(s.as_bytes()))});
+            tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3,lease=NULL,lease_heartbeat=NULL WHERE id=?1",
                 rusqlite::params![id,receipt.to_string(),at]).map_err(|e|anyhow::Error::from(e))?;
             json!({"ok":true,"id":id,"receipt":receipt})
         },
@@ -1711,7 +1749,10 @@ mod batch_tests{
         assert!(finished.is_some(),"孤儿结算必须写 finished_at");
         assert_eq!(receipt["reason"],json!("lease_heartbeat_expired"));
         assert_eq!(receipt["detection"],json!("worker_restart"));
+        assert_eq!(receipt["released_lease_sha256"],json!(digest(LEASE.as_bytes())));
         let c=crate::connection(&f.app.db).unwrap();
+        let lease:Option<String>=c.query_row("SELECT lease FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert!(lease.is_none(),"孤儿结算必须释放活动 lease，只保留回执散列证据");
         let at=chrono::Utc::now().to_rfc3339();
         let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM x_list_intake_jobs
             WHERE state IN ('claimed','capturing') AND julianday(deadline)>julianday(?1))",[&at],|r|r.get(0)).unwrap();
@@ -1759,6 +1800,45 @@ mod batch_tests{
                 VALUES(1,0,'[]',0,NULL,NULL,'x',?1)",[&prior_batch]).unwrap();
         }
         assert_eq!(settle_now(&requeued.app),1,"上一发旧批次不得替当前租约续命");
+    }
+
+    #[tokio::test]
+    async fn released_lease_is_cleared_but_late_finish_is_recorded_by_receipt_proof(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let old=(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339();
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET claimed_at=?1 WHERE id=1",[&old]).unwrap();
+        }
+        assert_eq!(settle_now(&f.app),1);
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            let (lease,heartbeat):(Option<String>,Option<String>)=c.query_row(
+                "SELECT lease,lease_heartbeat FROM x_list_intake_jobs WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert!(lease.is_none()&&heartbeat.is_none(),"失活结算必须清空活动租约痕迹");
+        }
+        let terminal=post_batch(&f.app,headers(Some(TOKEN)),json!({"action":"reader_terminal","id":1,"lease":LEASE})).await.unwrap().0;
+        assert_eq!(terminal["confirmed"],json!(true),"原租约散列必须仍能确认终局");
+        let wrong=post_batch(&f.app,headers(Some(TOKEN)),json!({"action":"finish","id":1,
+            "lease":"f".repeat(32),"outcome":"failed","reason":"wrong lease"})).await;
+        assert!(wrong.is_err(),"错租约不得借终态单写迟交证据");
+        let late=post_batch(&f.app,headers(Some(TOKEN)),json!({"action":"finish","id":1,"lease":LEASE,
+            "outcome":"failed","reason":"worker woke after settlement"})).await.unwrap().0;
+        assert_eq!(late["late"],json!(true),"已释放租约的迟到交回必须按回执散列识别并只留证据: {late}");
+        let (_state,_finished,receipt)=receipt_of(&f.app);
+        assert_eq!(receipt["late_delivery"]["reason"],json!("worker woke after settlement"));
+        assert_eq!(receipt["late_delivery"]["outcome"],json!("failed_arrived_after_settlement"));
+
+        let revoked=fixture("claimed",true);
+        let out=post_batch(&revoked.app,headers(None),json!({"action":"revoke","id":1,"actor":"站长","reason":"测试撤销释放租约"})).await.unwrap().0;
+        assert_eq!(out["ok"],json!(true));
+        let c=crate::connection(&revoked.app.db).unwrap();
+        let (lease,finished,receipt):(Option<String>,Option<String>,String)=c.query_row(
+            "SELECT lease,finished_at,receipt FROM x_list_intake_jobs WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert!(lease.is_none()&&finished.is_some(),"revoke 必须写 finished_at 并清空活动 lease");
+        let receipt:Value=serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["released_lease_sha256"],json!(digest(LEASE.as_bytes())));
     }
 
     #[tokio::test]

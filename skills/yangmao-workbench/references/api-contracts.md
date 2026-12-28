@@ -17,7 +17,7 @@
 | W1 render intake | `POST /api/w1-render-intake`（大请求上限 8MB）；`next/claim/finish` 属已配对受管 Chrome 扩展执行端，AI 只可用 same-host `summary` 查看渲染单 |
 | Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB）；AI 常用 same-host 动作 `summary/grant/repair`，`next/claim/finish` 属已配对扩展执行端 |
 
-X 名单领取租约由服务端权威结算：claimed/capturing 超过 deadline、15 分钟无进展，或同一浏览器实例的新一代扩展 worker 在领取后启动，都会结算为 `undelivered` 并释放串行位；提前失活/孤儿单的回执 reason 是 `lease_heartbeat_expired`。扩展的 `heartbeat` 只在 `progress` 前进时续租，同序号返回 `renewed:false`。操作岗撤销或租约失活后，只有在确认属于采集通道中断时才用 `continue` + `expected_receipt_sha256`（当前 undelivered 回执散列）显式补缺；服务端会把 `finished_at` 或回执 `revoked_at/settled_at` 转入 prior attempt，重排后由 `batch_base` 接着原断点批次编号继续上行。不要用 SQL 改单，也不要重新 `grant` 同日同名单。
+X 名单领取租约由服务端权威结算：claimed/capturing 超过 deadline、15 分钟无进展，或同一浏览器实例的新一代扩展 worker 在领取后启动，都会结算为 `undelivered`、写 `finished_at`、清空活动 lease 并释放串行位；提前失活/孤儿单的回执 reason 是 `lease_heartbeat_expired`。扩展的 `heartbeat` 只在 `progress` 前进时续租，同序号返回 `renewed:false`。操作岗撤销或租约失活后，只有在确认属于采集通道中断时才用 `continue` + `expected_receipt_sha256`（当前 undelivered 回执散列）显式补缺；服务端会把 `finished_at` 或回执 `revoked_at/settled_at` 转入 prior attempt，重排后由 `batch_base` 接着原断点批次编号继续上行。不要用 SQL 改单，也不要重新 `grant` 同日同名单。
 
 `morning-overview` 响应按 `groups[].lanes[]` 给出 X 六名单、论坛/Linux DO/V2EX、W1、Reddit、GitHub 和其他来源；每条 lane 有 `status`、`items`、`updated_at`、`reason`、`receipt`、`control_href` 与 `action_available`。`receipt` 可能是上面的 artifact href，也可能是 `/api/days/:date/native-material/<sha>` 或 `null`；NodeSeek 的完整原件列表在 `extra_receipts[]`。不要用 SQLite 猜晨采状态。
 

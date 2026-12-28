@@ -135,16 +135,20 @@ capturing 超过 `deadline` 未交回；或 claimed/capturing 租约 15 分钟�
 才续租，同序号只证明 worker 活着、不证明采集前进，不得延长租约。若同一
 `browser_engine` + `browser_instance_id` 的新一代 worker `booted_at` 晚于
 `claimed_at`，立即按 `detection:"worker_restart"` 结算；否则到 15 分钟线按
-`detection:"inactivity_timeout"` 结算。提前失活/孤儿结算的 reason 固定为
+`detection:"inactivity_timeout"` 结算。扩展 Service Worker 启动时先把本次
+boot 遥测落库，再发起本轮 `next`，不让孤儿识别退化成请求竞态。提前失活/
+孤儿结算的 reason 固定为
 `lease_heartbeat_expired`；届满未交回仍是 `claim_expired_without_receipt` 或
 可见性等待族。receipt 记录清算时刻、检测方式、批次计数、最后批次/活动时间、
-原 claimed_at 与租约前 8 位证据；**lease 列与 package 原样保留**，原单未
-改动。结算写 `finished_at`，该单不再占用全局串行位，其他名单照常放行；
-同日 UNIQUE 依然阻止重授，绝不自动补采。
+原 claimed_at、租约前 8 位证据与原租约 SHA-256；**活动 lease 列与
+lease_heartbeat 清空**，package 与原单身份事实保留。结算写 `finished_at`，
+该单不再占用全局串行位，其他名单照常放行；同日 UNIQUE 依然阻止重授，
+绝不自动补采。
 
-终态后的迟到交回（休眠唤醒的浏览器回来）：不改单、不落账，但把
-`late_delivery` 事实（到达时刻、outcome、到达时状态）记进回执证据，
-响应 `{ok:false, late:true}`。已 `received` 的单幂等重交直接回回执。
+终态后的迟到交回（休眠唤醒的浏览器回来）：服务端用回执里的原租约
+SHA-256 识别这枚已释放 lease；不改单、不落账，但把 `late_delivery` 事实
+（到达时刻、outcome、到达时状态）记进回执证据，响应 `{ok:false, late:true}`。
+已 `received` 的单幂等重交直接回回执。
 
 ## finish 交回
 
