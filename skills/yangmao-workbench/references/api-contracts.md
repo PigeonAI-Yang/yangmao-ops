@@ -234,6 +234,23 @@ POST /api/days/:date/role-work/:id/advance-writing
 - receive 必须指定包号：`{"action":"receive","actor":"CEO","package":1}`。
 - 写作交接任务不要走旧通用 `POST /api/days/:date/role-work` 的 claim/deliver/receive；服务端会用 409 指向 `advance-writing`，避免重复办理。
 
+## 取关死单未派发平账
+
+端点：
+
+```text
+POST /api/days/:date/role-work/:id/browser/relationship
+Content-Type: application/json
+
+{"action":"reconcile_unfollow_not_dispatched","actor":"CEO"}
+```
+
+这个入口只处理零点取关班的存量 `state="unknown"` + `reason="result_pending"` 死单，办理人必须是 CEO 或原办理岗 `采集`：服务端要求队列内最后一条执行迹明确带有 `confirm_dispatch="not_dispatched"`，且人工/自动取关意图仍未结清。满足时同一事务把队列结案为 `state="not_submitted"`、`reason="confirm_not_dispatched"`，结清挂起意图、让 role-work 出 open，并写 `unfollow_confirm_not_dispatched` 审计行；重复调用幂等返回 `repeated:true`，不会产生第二张审计行。
+
+缺 `confirm_dispatch` 字段、值为 `acknowledged`/`unknown`、意图已结清或状态不是 `unknown/result_pending` 时一律 409，原单继续保持 `unknown`，不得重放或另造通道。已按未执行结案的历史 `not_submitted` 行不会被原 task 重放；下一班按同一 UID 重新扫描时允许生成新的取关 episode。任何情况下都不得手改 `ops.sqlite3` 代替这个入口。
+
+新执行的单不需要人工调用本入口：扩展 `finish` 上报的执行迹若已含 `confirm_dispatch="not_dispatched"`，服务端会在结案时自动按同一口径落 `not_submitted/confirm_not_dispatched`。
+
 ## X 短帖排期放行
 
 端点：
