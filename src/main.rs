@@ -25,6 +25,7 @@ mod checks;
 mod content_gates;
 mod external_task_results;
 mod x_thread;
+mod x_thread_transport;
 mod firefox_identity;
 mod firefox_observer;
 mod growth_policy;
@@ -1847,6 +1848,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/role-work/:id/browser/relationship",axum::routing::post(growth_observation::run_case))
                 .route("/api/days/:date/role-work/:id/x-dispatch",get(x_dispatch::read).post(x_dispatch::apply))
                 .route("/api/days/:date/role-work/:id/x-thread",get(x_thread::read).post(x_thread::apply))
+                .route("/api/x-thread/transport",axum::routing::post(x_thread_transport::apply))
                 .route("/api/browser-extension/jobs",get(extension_jobs::list).post(extension_jobs::apply))
     .route("/api/browser-extension/health",get(extension_jobs::health))
         .route("/api/browser-extension/runtime-activation",get(extension_jobs::runtime_activation_status).post(extension_jobs::request_runtime_activation))

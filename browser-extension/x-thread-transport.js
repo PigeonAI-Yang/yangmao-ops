@@ -1,0 +1,639 @@
+// X 串帖受管执行车道（issue #256）：消费 x_thread 放行后的执行包。
+// 服务端 /api/x-thread/transport 是唯一业务时钟：next 给哪段就办哪段，
+// 已有意图的段只许对账——本车道没有任何重投路径。首段编排复用
+// x-post-forms.js 的 run 协议；2-5 段回复流按同一安全语义在本地驱动：
+// 备齐编辑器→begin_segment 落唯一 intent→一次点击→公开回读 reconcile。
+(() => {
+  const ENDPOINT = "http://127.0.0.1:8774/api/x-thread/transport";
+  const COMPOSE = "https://x.com/compose/post";
+  const ACCOUNT = "@ymtuanlive";
+  const HANDLE = "ymtuanlive";
+  const LANE = "x-thread";
+  const POST_RE = /^https:\/\/x\.com\/ymtuanlive\/status\/[1-9][0-9]{14,19}$/;
+  const SHA = /^[a-f0-9]{64}$/;
+
+  function create(deps) {
+    const {engine, pairingToken, waiting, reloading, stops, inspect, typeComposerBody} = deps;
+    const tabLedger = deps.tabLedger || globalThis.YangmaoTabLedger;
+    const desktopIdentity = deps.desktopIdentity || globalThis.YangmaoDesktopIdentity;
+    let busy = false;
+    const diag = {polls: 0, last_note: null, last_job: null, last_result: null, last_error: null, active: null};
+
+    async function call(token, body) {
+      const response = await fetch(ENDPOINT, {method: "POST", signal: AbortSignal.timeout(12000), headers: {
+        "Content-Type": "application/json", "X-YM-Extension-Pairing": token,
+      }, body: JSON.stringify(body)});
+      let result = null;
+      try { result = await response.json(); } catch {}
+      if (!response.ok) {
+        const reason = typeof result?.error === "string" && result.error ? result.error : ("http_" + response.status);
+        throw Object.assign(new Error("xthread_transport_" + response.status), {refusal: reason, status: response.status});
+      }
+      return result;
+    }
+
+    function networkStop(tabId) {
+      const entry = stops.get(tabId);
+      return entry && entry.reason ? {reason: entry.reason, http_status: entry.http_status, endpoint: entry.endpoint} : null;
+    }
+
+    function snowflakeIso(permalink) {
+      const m = typeof permalink === "string" && permalink.match(/\/status\/([1-9][0-9]{14,19})/);
+      if (!m) return null;
+      try {
+        const ms = Number((BigInt(m[1]) >> 22n) + 1288834974657n);
+        if (!Number.isFinite(ms) || ms > Date.now() + 300000) return null;
+        return new Date(ms).toISOString();
+      } catch { return null; }
+    }
+
+    // 审定原图取件：按 href 读原件、逐字节核 SHA 与类型、量固有尺寸。
+    // 任何一张不符即整段拒绝——配图链没有「先发了再说」。
+    async function sourceThreadMedia(list) {
+      const out = [];
+      for (const img of list || []) {
+        if (!SHA.test(img?.id || "") || typeof img.href !== "string" || typeof img.mime !== "string")
+          throw new Error("thread_media_packet_unconfirmed");
+        const response = await fetch("http://127.0.0.1:8774" + img.href, {cache: "no-store", signal: AbortSignal.timeout(10000)});
+        if (!response.ok) throw new Error("thread_media_fetch_failed");
+        const blob = await response.blob();
+        if (blob.type !== img.mime || !["image/png", "image/jpeg", "image/webp"].includes(blob.type) || blob.size > 4 * 1024 * 1024)
+          throw new Error("thread_media_shape_mismatch");
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let raw = "";
+        for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        const base64 = btoa(raw);
+        const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
+        if (sha !== img.id) throw new Error("thread_media_sha_mismatch");
+        const bmp = await createImageBitmap(new Blob([bytes], {type: blob.type}), {imageOrientation: "from-image"});
+        try {
+          out.push({id: img.id, sha, mime: blob.type, base64, bytes_len: bytes.length, width: bmp.width, height: bmp.height});
+        } finally { bmp.close(); }
+      }
+      return out;
+    }
+
+    // 文档绑定注入：所有页内读取钉死在同一 documentId，文档更换即失败。
+    async function evalIn(tabId, documentId, func, args = []) {
+      const target = documentId ? {tabId, documentIds: [documentId]} : {tabId, frameIds: [0]};
+      const [entry] = await chrome.scripting.executeScript({target, func, args}).catch(err => [null]);
+      if (!entry || entry.frameId !== 0 || (documentId && entry.documentId !== documentId))
+        throw new Error("thread_document_changed");
+      return entry.result;
+    }
+
+    // inspect 相位读取：与短帖共享同一 in-page 核验器，expected 形状照搬短帖。
+    async function view(tabId, documentId, phase, expected) {
+      const stop = networkStop(tabId);
+      if (stop) return {stop};
+      try {
+        const result = await evalIn(tabId, documentId, inspect, [phase, expected]);
+        return result || {reason: "script_result_missing"};
+      } catch (error) {
+        return {reason: String(error?.message || error).slice(0, 160)};
+      }
+    }
+
+    // 账号核验+撰写器归属播种：与短帖同一管线——身份证明函数按引用注入
+    // （world 默认沙盒即可，绝不 eval 字符串源码，规避 X 页面 CSP 拦 eval
+    // 的实证坑），confirmed 后用小注入把 nonce 归属标记写进本页全局；
+    // 证明对象同时挂进 expected.identity_proof 供 inspect 撰写期错号检测
+    // 短路复用，与短帖 open_native 播种语义一致，只是入口换成直接导航。
+    async function verifyAccountAndSeed(tabId, documentId, expected) {
+      const seedFn = (nonce, account, displayName, portrait) => {
+        globalThis.__ymOwnComposer = {nonce, account, displayName, portrait};
+        return {seeded: Boolean(globalThis.__ymOwnComposer)};
+      };
+      const inPage = globalThis.YangmaoIdentityProof?.inPage;
+      if (typeof inPage !== "function") return {reason: "identity_proof_unavailable"};
+      for (let round = 0; round < 40; round++) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        const proof = await evalIn(tabId, documentId, inPage, [expected.account, null]).catch(() => null);
+        if (proof?.verdict === "wrong") return {reason: "wrong_account"};
+        if (proof?.verdict === "confirmed") {
+          const seeded = await evalIn(tabId, documentId, seedFn,
+            [expected.nonce, expected.account, proof.display_name || null, proof.portrait || null]).catch(() => null);
+          if (seeded?.seeded) {
+            expected.identity_proof = proof;
+            return seeded;
+          }
+        }
+        await waiting(500);
+      }
+      return {reason: "home_account_unconfirmed"};
+    }
+
+    // 页内扫描（首帖候选/回复候选/公开回读共用原语）。纯函数注入，无服务端状态。
+    function scanPostsInPage(spec) {
+      const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
+        !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
+      const all = (root, sel) => [...(root?.querySelectorAll(sel) || [])].filter(visible);
+      const norm = s => String(s || "").replace(/\r\n/g, "\n").replace(/[  ]/g, " ").replace(/​/g, "").replace(/\n+$/, "");
+      const articles = all(document, 'article[data-testid="tweet"],article')
+        .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
+      // X 详情页的焦距帖时间戳是纯文本不是链接（12-28 实证风险）：此时
+      // location 本身就是 X 给的 canonical 指派——只有首个顶层 article
+      // 允许用 location 回填 permalink，其余卡片仍只认自己的时间链接。
+      const focalStatus = (() => {
+        const m = location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
+        return m ? "https://x.com" + m[0] : null;
+      })();
+      const firstRow = articles[0] || null;
+      const read = row => {
+        const timeLink = all(row, "a[href]").find(a => a.querySelector("time[datetime]") &&
+          /\/status\/[1-9][0-9]{14,19}/.test(a.href || ""));
+        const permalink = timeLink ? timeLink.href.split(/[?#]/)[0] :
+          (row === firstRow && focalStatus ? focalStatus : null);
+        const textNode = row.querySelector('[data-testid="tweetText"]') || row.querySelector('[dir="auto"][lang]');
+        const body = norm(textNode ? textNode.innerText : "");
+        const author = (() => {
+          const anchor = all(row, 'a[href^="https://x.com/"],a[href^="/"]').find(a =>
+            /^\/[a-z0-9_]{1,15}$/i.test(new URL(a.href).pathname));
+          const m = (row.innerText || "").match(/@([a-z0-9_]{1,15})\b/i);
+          return m ? m[1].toLowerCase() : (anchor ? new URL(anchor.href).pathname.slice(1).toLowerCase() : null);
+        })();
+        const replyCtx = all(row, '[data-testid="replyingTo"],[data-testid="replyContext"],[dir="auto"],[aria-label]')
+          .some(node => /(?:replying to|正在回复|回复给|回覆給)\s+@/i.test(node.innerText || node.getAttribute("aria-label") || ""));
+        const replyTo = (() => {
+          for (const node of all(row, '[data-testid="replyingTo"],[data-testid="replyContext"],[dir="auto"],[aria-label]')) {
+            const m = (node.innerText || node.getAttribute("aria-label") || "").match(/(?:replying to|正在回复|回复给|回覆給)\s+@([a-z0-9_]{1,15})/i);
+            if (m) return m[1].toLowerCase();
+          }
+          return null;
+        })();
+        const photos = all(row, '[data-testid="tweetPhoto"] img,img[src*="pbs.twimg.com/media/"]')
+          .filter(img => { try { return new URL(img.currentSrc || img.src).pathname.startsWith("/media/"); } catch { return false; } });
+        const loaded = photos.filter(img => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+        return {permalink, body, author, replyContext: replyCtx, replyTo, imageCount: photos.length, loadedCount: loaded.length};
+      };
+      const rows = articles.map(read);
+      if (spec.mode === "find_root") {
+        const hit = rows.find(r => r.permalink && r.author === spec.handle && !r.replyContext && r.body === spec.body);
+        return {permalink: hit?.permalink || null, scanned: rows.length};
+      }
+      if (spec.mode === "find_reply") {
+        const parentIndex = rows.findIndex(r => r.permalink === spec.parent_url);
+        const hit = rows.find(r => r.permalink && r.permalink !== spec.parent_url && r.author === spec.handle &&
+          r.replyTo === spec.handle && r.body === spec.body);
+        return {permalink: hit?.permalink || null, parent_index: parentIndex, scanned: rows.length};
+      }
+      if (spec.mode === "read_post") {
+        const hit = rows.find(r => r.permalink === spec.permalink);
+        if (!hit) return {found: false, scanned: rows.length};
+        return {found: true, ...hit, first: rows[0]?.permalink === spec.permalink};
+      }
+      return {reason: "unknown_scan_mode"};
+    }
+
+    // 公开原帖精确回读：导航到永久链接所在页，逐字核正文/作者/形态/媒体实载。
+    async function readPublicPost(tabId, permalink, expectedBody, expectsReply, expectImages) {
+      await chrome.tabs.update(tabId, {url: permalink});
+      const deadline = Date.now() + 30000;
+      let documentId = null;
+      for (;;) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        const current = await chrome.tabs.get(tabId).catch(() => null);
+        if (!current) return {reason: "business_tab_lost"};
+        if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
+          const probe = await evalIn(tabId, null, () => ({
+            href: location.href, article: Boolean(document.querySelector("article")),
+          })).catch(() => null);
+          if (probe?.article) {
+            const [doc] = await chrome.scripting.executeScript({target: {tabId, frameIds: [0]}, func: () => 1}).catch(() => [null]);
+            documentId = doc?.documentId || null;
+            break;
+          }
+        }
+        if (Date.now() >= deadline) return {reason: "public_page_hydration_timeout"};
+        await waiting(600);
+      }
+      if (!documentId) return {reason: "public_document_unbound"};
+      const spec = {mode: "read_post", permalink};
+      for (let round = 0; round < 30; round++) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        const scan = await evalIn(tabId, documentId, scanPostsInPage, [spec]).catch(() => null);
+        if (scan?.found) {
+          if (scan.author !== HANDLE || scan.body !== expectedBody) return {reason: "public_post_unconfirmed"};
+          if (!expectsReply && scan.replyContext) return {reason: "public_post_unconfirmed"};
+          if (expectsReply && scan.replyTo !== HANDLE) return {reason: "public_post_unconfirmed"};
+          const published = snowflakeIso(permalink);
+          if (!published) return {reason: "public_post_unconfirmed"};
+          return {
+            document_id: documentId, url: permalink, permalink, account: ACCOUNT, body: scan.body,
+            published_at: published, media_verified: scan.imageCount === expectImages &&
+              (expectImages === 0 || scan.loadedCount === expectImages),
+            image_count: scan.imageCount, image_loaded: scan.loadedCount === expectImages,
+          };
+        }
+        await waiting(700);
+      }
+      return {reason: "public_post_unconfirmed"};
+    }
+
+    // 撰写器准备共用管线：直接导航原生撰写面→身份核验播种→等挂载→
+    // 逐字输入→按序装图→就绪复读。返回简报或 {stop}/{reason}。
+    async function prepareComposerSurface(tabId, expected, mediaList, windowEnd) {
+      const mounted = {documentId: null};
+      const [doc] = await chrome.scripting.executeScript({target: {tabId, frameIds: [0]}, func: () => 1}).catch(() => [null]);
+      if (!doc?.documentId) return {reason: "composer_document_unbound"};
+      mounted.documentId = doc.documentId;
+      // inspect 的 nonce 归属闸先于一切撰写器读取：先在本页完成身份核验
+      // 与播种，再进入挂载等待——顺序颠倒时每次读取都是 composer_document_changed。
+      const seeded = await verifyAccountAndSeed(tabId, mounted.documentId, expected);
+      if (seeded.stop) return seeded;
+      if (!seeded.seeded) return {reason: seeded.reason || "home_account_unconfirmed"};
+      // 播种后核验撰写器挂载（nonce 闸此刻起生效）。
+      let bound = null;
+      for (let round = 0; round < 60; round++) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        const value = await view(tabId, mounted.documentId, "composer", expected);
+        if (["wrong_account", "composer_ambiguous", "composer_document_changed"].includes(value.reason)) return value;
+        if (value.editor) { bound = value; break; }
+        if (Date.now() >= windowEnd) return {reason: "execution_window_elapsed", stage: "composer_bind"};
+        await waiting(500);
+      }
+      if (!bound) return {reason: "composer_unconfirmed"};
+      const focused = await view(tabId, mounted.documentId, "prepare_text", expected);
+      if (focused.stop) return focused;
+      if (!focused.focused) return {reason: focused.reason || "text_focus_unconfirmed"};
+      const typed = await typeComposerBody(tabId, expected.body, {
+        documentId: mounted.documentId, identity: expected,
+        stopCheck: () => networkStop(tabId),
+      });
+      if (typed.stop) return {stop: typed.stop};
+      if (!typed.textSent) return {reason: typed.reason || "text_not_landing", stage: "typing"};
+      // 配图：单图走 v1 单图相位，多图走有序绑定相位（同一原生 file input 一次多选）。
+      if (mediaList.length) {
+        const uploadExpected = {...expected};
+        if (mediaList.length === 1) {
+          uploadExpected.media = {sha: mediaList[0].sha, base64: mediaList[0].base64, mime: mediaList[0].mime,
+            width: mediaList[0].width, height: mediaList[0].height};
+        } else {
+          uploadExpected.orderedMedia = mediaList.map((m, i) => ({position: i + 1, sha: m.sha, base64: m.base64,
+            mime: m.mime, bytes_len: m.bytes_len}));
+          uploadExpected.orderedSha = mediaList.map(m => m.sha);
+        }
+        const sent = await view(tabId, mounted.documentId, "upload", uploadExpected);
+        if (sent.stop) return sent;
+        if (!sent.imageSent) return {reason: sent.reason || "image_not_bound", stage: "upload"};
+        Object.assign(expected, uploadExpected.media ? {media: uploadExpected.media} :
+          {orderedMedia: uploadExpected.orderedMedia, orderedSha: uploadExpected.orderedSha});
+      }
+      // 就绪复读：正文逐字一致+媒体瓷砖实载+发表控件可用，连续两轮一致才交付。
+      let stable = 0, last = null;
+      for (let round = 0; round < 90; round++) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        const value = await view(tabId, mounted.documentId, "composer", expected);
+        if (value.stop) return value;
+        if (["wrong_account", "composer_ambiguous", "composer_document_changed", "editor_changed_after_text_input"].includes(value.reason))
+          return value;
+        if (value.editor && value.ready && value.body === expected.body) {
+          const signature = JSON.stringify([value.previewSrc, value.attachmentCount, value.uploadedSha,
+            (value.orderedTiles || []).map(t => [t.key, t.src, t.loaded])]);
+          stable = signature === last ? stable + 1 : 1;
+          last = signature;
+          if (stable >= 2) return {...value, documentId: mounted.documentId};
+        } else stable = 0;
+        if (Date.now() >= windowEnd) return {reason: "execution_window_elapsed", stage: "ready_wait"};
+        await waiting(700);
+      }
+      return {reason: "composer_ready_unconfirmed"};
+    }
+
+    // ─── 首段执行：prepare_root 包 → YangmaoPostForms 编排 ───
+    async function executeRoot(token, job, tab) {
+      const prep = await call(token, {action: "prepare_root", day: job.day, task: job.task, release_id: job.release_id});
+      const packet = prep?.preparation;
+      if (!packet || packet.execution !== "prepare_thread_root" || packet.release_id !== job.release_id ||
+          packet.index !== 1 || packet.body !== job.body || packet.parent_url !== null)
+        throw new Error("thread_prepare_packet_unconfirmed");
+      const windowEnd = Date.parse(packet.expires_at);
+      const expectedBase = {
+        account: ACCOUNT, origin: "https://x.com", startURL: "https://x.com/home", composePath: "/compose/post",
+        identity_src: globalThis.YangmaoIdentityProof?.source || "",
+        nonce: crypto.randomUUID(), body: packet.body, media: null, expectsImage: packet.media.length === 1,
+      };
+      let mediaList = [];
+      const adapter = {
+        guard: async scope => {
+          if (!Number.isSafeInteger(scope?.tabId)) return false;
+          const own = await chrome.tabs.get(scope.tabId).catch(() => null);
+          if (!own || own.incognito) return false;
+          if (networkStop(scope.tabId)) return false;
+          if (scope.expires_at && Date.now() >= Date.parse(scope.expires_at)) return false;
+          if (tabLedger?.verifyMine) {
+            const mine = await tabLedger.verifyMine(scope.tabId).catch(() => null);
+            if (mine && mine.mine === false) return false;
+          }
+          return true;
+        },
+        post: command => call(token, {...command, day: job.day, task: job.task}),
+        prepareRoot: async input => {
+          await chrome.tabs.update(tab.id, {url: COMPOSE});
+          await waitHydrated(tab.id, windowEnd);
+          if (!mediaList.length && packet.media.length) mediaList = await sourceThreadMedia(packet.media);
+          // 传引用不传副本：装图相位会把 media/orderedMedia 校验期望写回
+          // expected——submit/act 的出手前复核共用同一份，副本会让带图稿
+          // 永远停在 ready=false。
+          const prepared = await prepareComposerSurface(tab.id, expectedBase, mediaList, windowEnd);
+          if (prepared.stop) return {stop: prepared.stop};
+          if (!prepared.editor || prepared.ready !== true) return {reason: prepared.reason || "thread_preparation_unconfirmed"};
+          return {
+            tab_id: tab.id, document_id: prepared.documentId, url: COMPOSE, account: ACCOUNT,
+            body: packet.body, ready: true,
+            media_ids: packet.media.map(x => x.id),
+            image_count: packet.media.length, loaded_image_count: packet.media.length, upload_error: false,
+          };
+        },
+        submitPreparedRoot: async input => {
+          const check = await view(tab.id, input.document_id || null, "composer", expectedBase);
+          if (check.stop) return {stop: check.stop};
+          if (!check.editor || check.ready !== true) return {stop: {reason: check.reason || "composer_changed_after_intent"}};
+          const actExpected = {...expectedBase, windowEnd};
+          if (check.previewSrc) actExpected.previewSrc = check.previewSrc;
+          if (Array.isArray(check.orderedTiles)) actExpected.orderedSnapshot = check.orderedTiles.map(t => ({key: t.key, src: t.src}));
+          const act = await view(tab.id, input.document_id || null, "act", actExpected);
+          if (act.stop) return {stop: act.stop};
+          if (act.clicked !== true) return {stop: {reason: act.reason || "thread_submit_not_confirmed"}};
+          // 唯一可信原帖候选：提交后扫描本号主页，逐字一致的最新首帖。
+          await waiting(2500);
+          const candidate = await discoverCandidate(tab.id, packet.body, null, windowEnd);
+          return {clicked: true, permalink: candidate || undefined};
+        },
+        readRoot: async input => {
+          const read = await readPublicPost(tab.id, input.permalink, packet.body, false, packet.media.length);
+          if (read.stop) return {stop: read.stop};
+          // 核验不过不是访问停点——是「未知结果」。抛出由编排层判
+          // awaiting_public_readback，账本留在原 attempt 上等待对账。
+          if (read.reason) throw new Error(read.reason);
+          return {tab_id: tab.id, ...read};
+        },
+      };
+      return await globalThis.YangmaoPostForms.run({action: "thread_root", tabId: tab.id, packet}, adapter);
+    }
+
+    async function waitHydrated(tabId, deadline) {
+      for (;;) {
+        const stop = networkStop(tabId);
+        if (stop) throw Object.assign(new Error("thread_access_stop"), {stop});
+        const current = await chrome.tabs.get(tabId).catch(() => null);
+        if (!current) throw new Error("business_tab_lost");
+        if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
+          const probe = await evalIn(tabId, null, () => ({
+            hydrated: Boolean(document.querySelector("article,main,[role='main'],input[type='file'],[contenteditable]")),
+          })).catch(() => null);
+          if (probe?.hydrated) return;
+        }
+        if (Date.now() >= deadline) throw new Error("thread_window_elapsed_before_hydration");
+        await waiting(600);
+      }
+    }
+
+    // 提交后候选发现：本号主页按时间线序找逐字一致的首帖/回复。
+    async function discoverCandidate(tabId, body, parentUrl, windowEnd) {
+      const target = parentUrl || ("https://x.com/" + HANDLE);
+      await chrome.tabs.update(tabId, {url: target}).catch(() => {});
+      const deadline = Math.min(Date.now() + 40000, windowEnd);
+      for (;;) {
+        const current = await chrome.tabs.get(tabId).catch(() => null);
+        if (!current) return null;
+        if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
+          const scan = await evalIn(tabId, null, scanPostsInPage,
+            [{mode: parentUrl ? "find_reply" : "find_root", handle: HANDLE, body, parent_url: parentUrl}]).catch(() => null);
+          if (scan?.permalink && POST_RE.test(scan.permalink)) return scan.permalink;
+        }
+        if (Date.now() >= deadline) return null;
+        await waiting(1200);
+      }
+    }
+
+    // ─── 2-5 段执行：绑定父帖的原生回复 ───
+    async function executeReplySegment(token, job, tab) {
+      if (!POST_RE.test(job.parent_url || "")) throw new Error("thread_parent_unconfirmed");
+      if (!Array.isArray(job.media) || job.media.length > 4) throw new Error("thread_segment_capability_exceeded");
+      const windowEnd = Date.parse(job.expires_at);
+      const mediaList = await sourceThreadMedia(job.media);
+      // 1. 父帖页就位
+      await chrome.tabs.update(tab.id, {url: job.parent_url});
+      await waitHydrated(tab.id, windowEnd);
+      const [doc] = await chrome.scripting.executeScript({target: {tabId: tab.id, frameIds: [0]}, func: () => 1}).catch(() => [null]);
+      if (!doc?.documentId) throw new Error("thread_document_unbound");
+      const documentId = doc.documentId;
+      const expected = {
+        account: ACCOUNT, origin: "https://x.com", startURL: "https://x.com/home", composePath: "/compose/post",
+        identity_src: globalThis.YangmaoIdentityProof?.source || "",
+        nonce: crypto.randomUUID(), body: job.body, media: null, expectsImage: job.media.length > 0,
+        reply_to: HANDLE,
+      };
+      const seeded = await verifyAccountAndSeed(tab.id, documentId, expected);
+      if (seeded.stop) throw Object.assign(new Error("thread_access_stop"), {stop: seeded.stop});
+      if (!seeded.seeded) throw new Error(seeded.reason || "home_account_unconfirmed");
+      // 2. 点父帖的回复控件，开原生回复撰写器。
+      const opened = await evalIn(tab.id, documentId, parentUrl => {
+        const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
+          !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
+        const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')].filter(visible)
+          .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
+        // 焦距帖时间戳不是链接：父帖页 location 即 canonical 指派，首个
+        // 顶层 article 就是父帖本身（与 scanPostsInPage 同一回填口径）。
+        const focal = (() => {
+          const m = location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
+          return m ? "https://x.com" + m[0] : null;
+        })();
+        const parent = articles.find(row => [...row.querySelectorAll("a[href]")].some(a =>
+          a.querySelector("time[datetime]") && (a.href || "").split(/[?#]/)[0] === parentUrl)) ||
+          (focal === parentUrl && articles.length ? articles[0] : null);
+        if (!parent) return {reason: "parent_article_not_found"};
+        const trigger = parent.querySelector('[data-testid="reply"],button[aria-label*="Reply"],button[aria-label*="回复"],button[aria-label*="回覆"],[role="button"][aria-label*="Reply"],[role="button"][aria-label*="回复"]');
+        if (!trigger || trigger.disabled) return {reason: "reply_trigger_unconfirmed"};
+        trigger.click();
+        return {clicked: true};
+      }, [job.parent_url]);
+      if (opened?.clicked !== true) throw new Error(opened?.reason || "reply_open_unconfirmed");
+      // 3. 回复撰写器就绪管线（对话/内联回复由 inspect reply_to 模式甄别）。
+      const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd);
+      if (prepared.stop) throw Object.assign(new Error("thread_access_stop"), {stop: prepared.stop});
+      if (!prepared.editor || prepared.ready !== true) throw new Error(prepared.reason || "reply_preparation_unconfirmed");
+      // 4. 编辑器已备齐——此刻才落唯一提交意图。包体逐字段复核，不符不点击。
+      const began = await call(token, {action: "begin_segment", day: job.day, task: job.task,
+        release_id: job.release_id, index: job.index});
+      const issued = began?.dispatch;
+      if (!issued || issued.release_id !== job.release_id || issued.index !== job.index ||
+          issued.body !== job.body || issued.parent_url !== job.parent_url ||
+          JSON.stringify((issued.media || []).map(m => m.id)) !== JSON.stringify(job.media.map(m => m.id)) ||
+          typeof issued.attempt_id !== "string" || !/^[a-f0-9]{48}$/.test(issued.attempt_id) ||
+          issued.expires_at !== job.expires_at)
+        return {status: "awaiting_public_readback", intent_recorded: true, reason: "thread_begin_packet_changed",
+          attempt_id: issued?.attempt_id};
+      // 5. 一次点击：出手前复核文档/正文/控件未变。
+      const check = await view(tab.id, documentId, "composer", expected);
+      if (check.stop) return {status: "access_stop", stop: check.stop, intent_recorded: true, attempt_id: issued.attempt_id};
+      if (!check.editor || check.ready !== true)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: check.reason || "composer_changed_after_intent"};
+      const actExpected = {...expected, windowEnd: Date.parse(issued.expires_at)};
+      if (check.previewSrc) actExpected.previewSrc = check.previewSrc;
+      if (Array.isArray(check.orderedTiles)) actExpected.orderedSnapshot = check.orderedTiles.map(t => ({key: t.key, src: t.src}));
+      const act = await view(tab.id, documentId, "act", actExpected);
+      if (act.stop) return {status: "access_stop", stop: act.stop, intent_recorded: true, attempt_id: issued.attempt_id};
+      if (act.clicked !== true)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: act.reason || "thread_submit_not_confirmed"};
+      // 6. 提交后只回读不重投：在线程页找绑定父帖的逐字一致回复。
+      await waiting(2500);
+      const candidate = await discoverCandidate(tab.id, job.body, job.parent_url, windowEnd);
+      if (!candidate)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: "permalink_unconfirmed"};
+      return await settleReplySegment(token, job, tab, issued, candidate);
+    }
+
+    async function settleReplySegment(token, job, tab, issued, permalink) {
+      const read = await readPublicPost(tab.id, permalink, job.body, true, job.media.length);
+      if (read.stop) return {status: "access_stop", stop: read.stop, intent_recorded: true, attempt_id: issued.attempt_id};
+      if (read.reason)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, permalink, reason: read.reason};
+      const intentMs = Date.parse(issued.intent_at);
+      if (Math.floor(Date.parse(read.published_at) / 1000) < Math.floor(intentMs / 1000))
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, permalink, reason: "public_post_unconfirmed"};
+      const result = await call(token, {action: "reconcile_segment", day: job.day, task: job.task,
+        release_id: job.release_id, index: job.index, attempt_id: issued.attempt_id,
+        observation: {account: ACCOUNT, body: read.body, permalink, final_url: permalink,
+          parent_url: job.parent_url, published_at: read.published_at, observed_at: new Date().toISOString(),
+          image_count: read.image_count, loaded_image_count: read.image_loaded ? read.image_count : 0}});
+      const segment = result?.releases?.find(r => r.id === job.release_id)?.segments?.[job.index - 1]?.progress;
+      if (segment?.state !== "confirmed" || segment.permalink !== permalink)
+        throw new Error("thread_backend_readback_unconfirmed");
+      return {status: "confirmed", permalink, attempt_id: issued.attempt_id, index: job.index};
+    }
+
+    // ─── 对账-only 流：已有意图的段绝不重投，只凭原 attempt 读本段原帖 ───
+    async function reconcileOnly(token, job, tab) {
+      if (job.index === 1) {
+        const prep = await call(token, {action: "inspect_root", day: job.day, task: job.task,
+          release_id: job.release_id, attempt_id: job.attempt_id});
+        const packet = prep?.preparation;
+        if (!packet || packet.execution !== "reconcile_thread_root_only" || packet.attempt_id !== job.attempt_id)
+          throw new Error("thread_inspect_packet_unconfirmed");
+        const windowEnd = Date.parse(job.expires_at);
+        const expectedBase = {
+          account: ACCOUNT, origin: "https://x.com", startURL: "https://x.com/home", composePath: "/compose/post",
+          identity_src: globalThis.YangmaoIdentityProof?.source || "",
+          nonce: crypto.randomUUID(), body: packet.body, media: null, expectsImage: (packet.media || []).length === 1,
+        };
+        const adapter = {
+          guard: async scope => {
+            if (!Number.isSafeInteger(scope?.tabId)) return false;
+            const own = await chrome.tabs.get(scope.tabId).catch(() => null);
+            if (!own || own.incognito || networkStop(scope.tabId)) return false;
+            return true;
+          },
+          post: command => call(token, {...command, day: job.day, task: job.task}),
+          readRoot: async input => {
+            const read = await readPublicPost(tab.id, input.permalink, packet.body, false, (packet.media || []).length);
+            if (read.stop) return {stop: read.stop};
+            if (read.reason) throw new Error(read.reason);
+            return {tab_id: tab.id, ...read};
+          },
+        };
+        let candidate = packet.public_url || null;
+        if (!candidate) candidate = await discoverCandidate(tab.id, packet.body, null, windowEnd);
+        return await globalThis.YangmaoPostForms.run(
+          {action: "observe_thread_root", tabId: tab.id, packet, publicUrl: candidate || undefined}, adapter);
+      }
+      // 回复段对账：父帖页找逐字一致的回复，回读入账；找不到保持待核。
+      if (!POST_RE.test(job.parent_url || "")) throw new Error("thread_parent_unconfirmed");
+      const windowEnd = Date.parse(job.expires_at);
+      const candidate = await discoverCandidate(tab.id, job.body, job.parent_url, windowEnd);
+      if (!candidate)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: job.attempt_id, reason: "permalink_unconfirmed"};
+      const issued = {attempt_id: job.attempt_id, intent_at: job.intent_at, expires_at: job.expires_at};
+      return await settleReplySegment(token, job, tab, issued, candidate);
+    }
+
+    async function execute(token, job) {
+      const key = job.task + "/" + job.release_id;
+      diag.active = {day: job.day, task: job.task, release_id: job.release_id, index: job.index, state: job.state, at: new Date().toISOString()};
+      let win = null, tab = null, result = null;
+      try {
+        win = await desktopIdentity.workWindow();
+        tab = await chrome.tabs.create({windowId: win.id, url: "about:blank", active: true});
+        if (!tab || !Number.isSafeInteger(tab.id)) throw new Error("thread_tab_unavailable");
+        if (tabLedger?.open)
+          await tabLedger.open(tab.id, {lane: LANE, key, url: "about:blank", windowId: win.id, retention: "in_progress"}).catch(() => {});
+        if (tabLedger?.use) await tabLedger.use(tab.id).catch(() => {});
+        stops.set(tab.id, null);
+        if (job.state === "execute" && job.index === 1) result = await executeRoot(token, job, tab);
+        else if (job.state === "execute") result = await executeReplySegment(token, job, tab);
+        else result = await reconcileOnly(token, job, tab);
+        diag.last_result = {...result, index: job.index, at: new Date().toISOString()};
+      } catch (error) {
+        diag.last_error = {reason: String(error?.refusal || error?.message || error).slice(0, 200), index: job.index, at: new Date().toISOString()};
+        result = {status: "error", reason: String(error?.message || error).slice(0, 200)};
+      } finally {
+        diag.active = null;
+        if (tab && Number.isSafeInteger(tab.id)) {
+          stops.delete(tab.id);
+          if (tabLedger?.release) await tabLedger.release(tab.id).catch(() => {});
+          if (tabLedger?.finishAuto) {
+            // finishAuto 只按登记的 URL 名单收 tab——车道自行导航过的落点
+            // （ permalink 页/线程页/主页）先实读回来并入名单；被用户接管、
+            // 改址或挪窗的 tab 台账自己拒收，绝不强关。
+            const finalTab = await chrome.tabs.get(tab.id).catch(() => null);
+            const urls = ["about:blank", COMPOSE, "https://x.com/" + HANDLE, job.parent_url,
+              finalTab?.url, finalTab?.pendingUrl].filter(Boolean);
+            await tabLedger.finishAuto(tab.id, {created: true, windowId: win?.id, expectedLane: LANE, expectedKey: key,
+              urls, reason: result?.status || result?.reason}).catch(() => {});
+          }
+        }
+      }
+    }
+
+    function validJob(job) {
+      if (!job || typeof job !== "object") return false;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(job.day || "") || !Number.isSafeInteger(job.task) || job.task <= 0 ||
+          !Number.isSafeInteger(job.release_id) || !Number.isSafeInteger(job.index) || job.index < 1 ||
+          !Number.isSafeInteger(job.total) || job.index > job.total || job.account !== ACCOUNT ||
+          typeof job.body !== "string" || !job.body || !Array.isArray(job.media) ||
+          !Number.isFinite(Date.parse(job.opens_at)) || !Number.isFinite(Date.parse(job.expires_at)) ||
+          Date.now() >= Date.parse(job.expires_at)) return false;
+      if (!["execute", "reconcile"].includes(job.state)) return false;
+      if (job.index > 1 && !POST_RE.test(job.parent_url || "")) return false;
+      if (job.state === "reconcile" && (!/^[a-f0-9]{48}$/.test(job.attempt_id || "") || !Number.isFinite(Date.parse(job.intent_at)))) return false;
+      return true;
+    }
+
+    async function poll() {
+      if (busy || reloading() || engine() !== "chrome") return;
+      busy = true;
+      diag.polls++;
+      try {
+        const token = await pairingToken();
+        if (!token) { diag.last_note = "unpaired"; return; }
+        const next = await call(token, {action: "next"});
+        const job = next?.job;
+        if (!job) { diag.last_note = next?.note || "idle"; return; }
+        if (!validJob(job)) { diag.last_note = "job_invalid"; diag.last_job = {bad: true, at: new Date().toISOString()}; return; }
+        diag.last_job = {day: job.day, task: job.task, release_id: job.release_id, index: job.index, state: job.state};
+        await execute(token, job);
+      } catch (error) {
+        diag.last_error = {reason: String(error?.message || error).slice(0, 160), at: new Date().toISOString()};
+      } finally {
+        busy = false;
+      }
+    }
+
+    return {
+      poll,
+      busy: () => busy,
+      diagnostics: () => ({
+        lane: LANE, polls: diag.polls, note: diag.last_note, last_job: diag.last_job,
+        last_result: diag.last_result, last_error: diag.last_error, active: diag.active,
+      }),
+    };
+  }
+
+  globalThis.YangmaoXThreadTransport = {create};
+})();

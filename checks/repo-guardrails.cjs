@@ -97,6 +97,7 @@ const TAB_CREATE_ALLOWLIST = new Set([
   "browser-extension/x-list-transport.js",
   "browser-extension/x-post-metrics-transport.js",
   "browser-extension/x-read-transport.js",
+  "browser-extension/x-thread-transport.js",
 ]);
 for (const f of files) {
   if (!/^browser-extension\/[^/]+\.js$/.test(f)) continue;

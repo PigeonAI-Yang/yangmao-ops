@@ -81,6 +81,7 @@ try {
       @('checks/file-delivery-convert-check.cjs'),
       @('checks/night-dispatch-check.cjs'),
       @('checks/daily-video-publish-check.cjs'),
+      @('checks/x-thread-transport-check.cjs'),
       @('checks/verify-inflight-recovery.cjs', 'browser-extension/background.js'),
       @('checks/extension-boot-contract-check.cjs')
     )
