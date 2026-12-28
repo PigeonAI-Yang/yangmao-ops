@@ -1024,12 +1024,20 @@ async function main(){
   // what the production helper calls; it never computes a synthetic clickCount.
   async function intentGateScenario(name,{replies,expectOutcome,expectIntentCalls,
     composerChanged=false,deadlineMs=30000,closeExecution=false,closeDuringWait=false,
-    jobsEntry=null,expireDuringCheck=false}){
+    jobsEntry=null,expireDuringCheck=false,recoverComposer=null,expectRecoveryCalls=0,
+    healOnRecover=false,recoveredPreview="pic",expectActPreview="pic"}){
     const clock=new FakeClock();
     clock.now=Date.parse("2026-12-15T15:00:00Z");
     clock.__deadline=clock.now+deadlineMs;
     const FakeDate=class extends Date{constructor(...a){if(a.length)super(...a);else super(clock.now);}static now(){return clock.now;}static parse=Date.parse;static UTC=Date.UTC;};
-    const observed={intentCalls:0,views:[],replies:replies.slice(),timeoutMs:null};
+    const observed={intentCalls:0,views:[],replies:replies.slice(),timeoutMs:null,recoveryCalls:0,actInputs:[]};
+    let composerHealed=false;
+    const recoveryWrapper=recoverComposer?async still=>{
+      observed.recoveryCalls++;
+      const result=await recoverComposer(still);
+      if(result?.recovered&&healOnRecover)composerHealed=true;
+      return result;
+    }:null;
     const source=fs.readFileSync(CANDIDATE,"utf8");
     const helperStart=source.indexOf("async function resolveIntentForAct(");
     const helperEnd=source.indexOf("\nasync function execute(",helperStart);
@@ -1064,14 +1072,14 @@ async function main(){
       }});
     const send=vm.runInContext(source.slice(source.indexOf("const INTENT_RESPONSE_TIMEOUT_MS="),
       source.indexOf("const waiting =",source.indexOf("async function directCall(")))+"\ndirectCall",sandbox);
-    const view=async phase=>{
+    const view=async (phase,input)=>{
       observed.views.push(phase);
       if(phase==="composer"){
         if(expireDuringCheck)clock.now=clock.__deadline;
         if(closeDuringWait)liveJobsEntry={...liveJobsEntry,finishUsed:true};
-        return {stop:null,ready:!composerChanged,account:"@ymtuanlive",body:"稿",previewSrc:"pic",attachmentCount:1};
+        return {stop:null,ready:!composerChanged||composerHealed,account:"@ymtuanlive",body:"稿",previewSrc:composerHealed?recoveredPreview:"pic",attachmentCount:1};
       }
-      if(phase==="act")return {stop:null,clicked:true};
+      if(phase==="act"){observed.actInputs.push(input||{});return {stop:null,clicked:true};}
       if(phase==="hint")return {stop:null,permalink:"https://x.com/ymtuanlive/status/1"};
       throw Error("unexpected view "+phase);
     };
@@ -1083,7 +1091,7 @@ async function main(){
       orderedApproved:[],orderedTileFacts:[],buildOrderedEvidence:sandbox.buildOrderedEvidence,
       windowEnd:clock.now+deadlineMs,checked:sandbox.checked,view,waiting:sandbox.waiting,
       finish:sandbox.finish,job:{id:323,lease:"lease-323",deadline:new Date(clock.now+deadlineMs).toISOString()},
-      trackedEntry,
+      trackedEntry,recoverComposer:recoveryWrapper,
       getJobsEntry:()=>liveJobsEntry,mark:sandbox.mark,
       finishSealed:sandbox.finishSealed,
       resolvedFinishSealed:sandbox.finishSealed});
@@ -1092,14 +1100,33 @@ async function main(){
     const actualStatus=actual;
     const actViews=observed.views.filter(v=>v==="act").length;
     check(name,actualStatus===expectedStatus&&observed.intentCalls===expectIntentCalls&&
+      observed.recoveryCalls===expectRecoveryCalls&&
       (!expectIntentCalls||observed.timeoutMs===Math.min(20000,deadlineMs))&&
-      actViews===(expectOutcome==="act"?1:0),
-      JSON.stringify({actual,expectOutcome,intentCalls:observed.intentCalls,views:observed.views,helperHash:sandbox.__helperHash}));
+      actViews===(expectOutcome==="act"?1:0)&&
+      observed.actInputs.every(input=>input.previewSrc===expectActPreview),
+      JSON.stringify({actual,expectOutcome,intentCalls:observed.intentCalls,recoveryCalls:observed.recoveryCalls,
+        views:observed.views,actPreviewSrc:observed.actInputs.map(input=>input.previewSrc),helperHash:sandbox.__helperHash}));
   }
 
   await intentGateScenario("A same-job budget_wait then recorded intent allows one act",{
     replies:[{id:323,budget_wait:true,reasons:["article_dispatch_precedes"]},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
     expectOutcome:"act",expectIntentCalls:2});
+  await intentGateScenario("A recoverable composer rebound during budget wait resubmits once and acts",{
+    replies:[{id:323,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    composerChanged:true,healOnRecover:true,
+    recoverComposer:async()=>({recovered:true,observation:{ready:true,account:"@ymtuanlive",body:"稿",previewSrc:"pic-new",attachmentCount:1}}),
+    recoveredPreview:"pic-new",expectActPreview:"pic-new",
+    expectOutcome:"act",expectIntentCalls:2,expectRecoveryCalls:1});
+  await intentGateScenario("A real composer replacement during budget wait still fails closed",{
+    replies:[{id:323,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    composerChanged:true,
+    recoverComposer:async()=>({recovered:false,reason:"filled_composer_rebind_unconfirmed"}),
+    expectOutcome:"composer_changed_during_budget_wait",expectIntentCalls:1,expectRecoveryCalls:1});
+  await intentGateScenario("A unclear pre-intent mutation evidence during recovery stays unknown",{
+    replies:[{id:323,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
+    composerChanged:true,
+    recoverComposer:async()=>({unknown:true,reason:"mutation_evidence_uncertain_before_intent"}),
+    expectOutcome:"mutation_evidence_uncertain_before_intent",expectIntentCalls:1,expectRecoveryCalls:1});
   await intentGateScenario("A foreign-job budget_wait never applies again",{
     replies:[{id:999,budget_wait:true},{id:323,recorded:true,intent_at:"2026-12-15T15:00:45Z"}],
     expectOutcome:"intent_answer_malformed",expectIntentCalls:1});
@@ -1145,6 +1172,64 @@ async function main(){
     replies:[{delayMs:6000}],deadlineMs:5000,expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
   await intentGateScenario("A direct intent timeout never repeats",{
     replies:[{delayMs:21000}],expectOutcome:"intent_response_uncertain",expectIntentCalls:1});
+
+  // issue238/R: drive the production budget-wait rebound recovery helper itself.
+  // The fake capture is tab-level evidence, not a database fixture: seen=true
+  // or seen=null must always become unknown/reconcile and must never reach act.
+  async function recoveryHelperScenario(name,{mutationSeries,rebindResult,composerResult,expectRecovered,
+    expectReason,expectViewCalls,reuse=null,expectDocument=null,expectMediaIdProof=false}){
+    const source=fs.readFileSync(CANDIDATE,"utf8");
+    const helperStart=source.indexOf("async function recoverComposerForBudgetWait(");
+    const helperEnd=source.indexOf("\n// 提交意图等待与点击授权闸门",helperStart);
+    if(helperStart<0||helperEnd<0)throw Error("rebound recovery helper extract failed");
+    const sandbox={console,Promise,JSON,Object,Array,String,Boolean,Number,Error,Set,Map,URL};
+    sandbox.globalThis=sandbox;vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(__dirname,"..","browser-extension","upload-bind.js"),"utf8"),sandbox);
+    vm.runInContext(source.slice(helperStart,helperEnd)+"\n;globalThis.__recover=recoverComposerForBudgetWait;",sandbox);
+    const md5="0123456789abcdef0123456789abcdef";
+    const mediaId="2130000000000000001";
+    const mutations=mutationSeries.slice();
+    const calls={mutation:0,views:[],documents:[],rebindInput:null};
+    const capture={
+      mutationEvidence:async()=>{calls.mutation++;return mutations.length?mutations.shift():{seen:false,mutations:[]};},
+      uploadRequests:()=>[{url:`https://upload.x.com/i/media/upload.json?command=FINALIZE&media_id=${mediaId}&original_md5=${md5}`}]};
+    const view=async(phase,input)=>{
+      calls.views.push(phase);
+      if(phase==="rebind_filled_composer"){calls.rebindInput=input;return rebindResult||{editor:true,rebound:true,documentId:"doc-new",rebound_kind:"document_rebind"};}
+      if(phase==="composer")return composerResult||{ready:true,account:"@ymtuanlive",body:"稿"};
+      throw Error("unexpected phase "+phase);
+    };
+    const result=await sandbox.__recover({capture,view,expected:{account:"@ymtuanlive",body:"稿"},
+      media:{sha:"sha",md5},isOrdered:false,orderedApproved:[],reuse,
+      setComposeDocument:doc=>calls.documents.push(doc)});
+    const actualReason=result.unknown||!result.recovered?result.reason||null:null;
+    const mediaProofSeen=calls.rebindInput?.rebind_media_proof?.single_media_ids?.includes(mediaId)===true;
+    check(name,Boolean(result.recovered)===expectRecovered&&actualReason===expectReason&&
+      calls.views.length===expectViewCalls&&
+      (expectDocument===null||calls.documents[0]===expectDocument)&&
+      (!expectMediaIdProof||mediaProofSeen),
+      JSON.stringify({result,calls}));
+    return {result,calls,mediaId};
+  }
+
+  await recoveryHelperScenario("R clear mutation evidence allows one safe rebind",{
+    mutationSeries:[{seen:false,mutations:[]},{seen:false,mutations:[]}],
+    expectRecovered:true,expectReason:null,expectViewCalls:2,expectDocument:"doc-new",expectMediaIdProof:true});
+  await recoveryHelperScenario("R seen CreateTweet before intent forces reconcile",{
+    mutationSeries:[{seen:true,mutations:[{seen:true,request_id:"r1"}]}],
+    expectRecovered:false,expectReason:"mutation_evidence_before_intent",expectViewCalls:0});
+  await recoveryHelperScenario("R unclear mutation evidence before intent forces reconcile",{
+    mutationSeries:[{seen:null,mutations:[],error:"budget_exceeded_12s"}],
+    expectRecovered:false,expectReason:"mutation_evidence_uncertain_before_intent",expectViewCalls:0});
+  await recoveryHelperScenario("R mutation appearing during rebind forces reconcile",{
+    mutationSeries:[{seen:false,mutations:[]},{seen:true,mutations:[{seen:true,request_id:"r2"}]}],
+    expectRecovered:false,expectReason:"mutation_evidence_before_intent",expectViewCalls:2,expectDocument:"doc-new"});
+  await recoveryHelperScenario("R rebind validation failure stays not recoverable",{
+    mutationSeries:[{seen:false,mutations:[]}],rebindResult:{reason:"filled_composer_rebind_unconfirmed"},
+    expectRecovered:false,expectReason:"filled_composer_rebind_unconfirmed",expectViewCalls:1});
+  await recoveryHelperScenario("R prepared-tab cross-document rebind stays closed",{
+    mutationSeries:[{seen:false,mutations:[]}],reuse:{document_id:"doc-old"},
+    expectRecovered:false,expectReason:"composer_document_changed",expectViewCalls:1});
 
   {
     const source=fs.readFileSync(CANDIDATE,"utf8");

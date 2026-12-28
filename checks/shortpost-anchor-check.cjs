@@ -10,6 +10,8 @@
 // 写入类动作（发表钮/删除链）断言 exactly-1 闸——多候选/零候选不动作。
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
+const nodeCrypto = require("crypto");
 const {JSDOM} = require(path.join(__dirname, "harness-env", "node_modules", "jsdom"));
 
 const EXT = path.join(__dirname, "..", "browser-extension");
@@ -378,6 +380,194 @@ async function main() {
     ck("TA10 populated refused", prep.reason === "draft_already_populated", prep);
   }
 
+  // —— R1 budget_wait 重绑：同文档框架重渲染换 editor 节点，正文精确不变可恢复 ——
+  {
+    const dom = makeDom(DIALOG_NEW, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    const stale = w.document.createElement("div");
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT, editor: stale};
+    w.document.getElementById("ed").textContent = "Hello world";
+    const expected = {...EXPECTED_BASE, body: "Hello world"};
+    const r = await inspect("rebind_filled_composer", expected);
+    ck("R1 same-document rerender rebound", r.editor === true && r.rebound === true &&
+      r.rebound_kind === "same_document_rerender", r);
+    const again = await inspect("composer", expected);
+    ck("R1 rebound composer ready", again.ready === true && again.textMatches === true, again);
+  }
+
+  // —— R2 正文被替换：不得重绑 ——
+  {
+    const dom = makeDom(DIALOG_NEW, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    const stale = w.document.createElement("div");
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT, editor: stale};
+    w.document.getElementById("ed").textContent = "changed body";
+    const r = await inspect("rebind_filled_composer", {...EXPECTED_BASE, body: "Hello world"});
+    ck("R2 real content replacement refused", r.reason === "filled_composer_rebind_unconfirmed" &&
+      r.diagnostics?.rebind_checks?.body_exact === false, r);
+  }
+
+  // —— R3 跨文档纯文恢复：无旧 proof 但账号/正文/零附件/发表控件全部精确 ——
+  {
+    const dom = makeDom(DIALOG_NEW, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.document.getElementById("ed").textContent = "Hello world";
+    const expected = {...EXPECTED_BASE, body: "Hello world"};
+    const r = await inspect("rebind_filled_composer", expected);
+    ck("R3 document rebind text-only", r.editor === true && r.rebound === true &&
+      r.rebound_kind === "document_rebind", r);
+    const again = await inspect("composer", expected);
+    ck("R3 document rebind ready", again.ready === true && again.textMatches === true, again);
+  }
+
+  // —— R3b 跨文档 full_page 纯文恢复：full_page 专属作者/提交区证据也必须可用 ——
+  {
+    const page = `<main>
+      <nav><a href="/ymtuanlive">Profile</a></nav>
+      <div id="ed" contenteditable="true">Hello world</div>
+      <button aria-label="Post">Post</button>
+    </main>`;
+    const dom = makeDomReachable(page, COMPOSE, w => w.document.getElementById("ed"));
+    const w = dom.window;
+    const ed = w.document.getElementById("ed");
+    const postButton = w.document.querySelector("button");
+    w.HTMLElement.prototype.getBoundingClientRect = function () {
+      return this === postButton ?
+        {x: 10, y: 60, left: 10, top: 60, right: 210, bottom: 100, width: 200, height: 40} :
+        {x: 10, y: 10, left: 10, top: 10, right: 210, bottom: 50, width: 200, height: 40};
+    };
+    w.document.elementFromPoint = (x, y) => y >= 60 ? postButton : ed;
+    const inspect = loadInspect(dom);
+    const expected = {...EXPECTED_BASE, body: "Hello world"};
+    const r = await inspect("rebind_filled_composer", expected);
+    ck("R3b document rebind full_page", r.editor === true && r.rebound === true &&
+      r.rebound_kind === "document_rebind", r);
+    const again = await inspect("composer", expected);
+    ck("R3b full_page rebound ready", again.ready === true && again.textMatches === true, again);
+  }
+
+  // —— R4 跨文档单图恢复：pbs media_id 必须命中本单上传会话证明 ——
+  {
+    const mediaId = "1234567890123456789";
+    const html = `<div role="dialog" aria-label="发帖">
+      <a href="/ymtuanlive"><img alt="羊毛团"></a>
+      <div id="ed" contenteditable="true">Hello world</div>
+      <div id="attach"><img id="preview" src="https://pbs.twimg.com/media/${mediaId}/photo/1"></div>
+      <button aria-label="Post">Post</button>
+    </div>`;
+    const dom = makeDom(html, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    const img = w.document.getElementById("preview");
+    Object.defineProperty(img, "complete", {value: true});
+    Object.defineProperty(img, "naturalWidth", {value: 100});
+    Object.defineProperty(img, "naturalHeight", {value: 100});
+    const expected = {...EXPECTED_BASE, body: "Hello world", media: {sha: "sha-media", width: 100, height: 100},
+      rebind_media_proof: {single_media_ids: [mediaId]}};
+    const r = await inspect("rebind_filled_composer", expected);
+    ck("R4 document rebind media session proof", r.editor === true && r.rebound === true &&
+      r.rebound_kind === "document_rebind" && r.diagnostics?.media_facts?.single_media?.upload_session_match === true, r);
+    const again = await inspect("composer", {...EXPECTED_BASE, body: "Hello world", media: {sha: "sha-media", width: 100, height: 100}});
+    ck("R4 media rebound composer ready", again.ready === true && again.uploadedSha === "sha-media", again);
+  }
+
+  // —— R5 跨文档单图缺上传会话证明：不得重绑 ——
+  {
+    const mediaId = "1234567890123456789";
+    const html = `<div role="dialog" aria-label="发帖">
+      <a href="/ymtuanlive"><img alt="羊毛团"></a>
+      <div id="ed" contenteditable="true">Hello world</div>
+      <div id="attach"><img id="preview" src="https://pbs.twimg.com/media/${mediaId}/photo/1"></div>
+      <button aria-label="Post">Post</button>
+    </div>`;
+    const dom = makeDom(html, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    const img = w.document.getElementById("preview");
+    Object.defineProperty(img, "complete", {value: true});
+    Object.defineProperty(img, "naturalWidth", {value: 100});
+    Object.defineProperty(img, "naturalHeight", {value: 100});
+    const r = await inspect("rebind_filled_composer", {...EXPECTED_BASE, body: "Hello world",
+      media: {sha: "sha-media", width: 100, height: 100}, rebind_media_proof: {single_media_ids: []}});
+    ck("R5 unproven media refused", r.reason === "filled_composer_rebind_unconfirmed" &&
+      r.diagnostics?.rebind_checks?.media === false, r);
+  }
+
+  // —— R4b 跨文档有序多图恢复：逐位 pbs media_id 必须按位置命中本单上传会话 ——
+  {
+    const mediaId1 = "2234567890123456781";
+    const mediaId2 = "2234567890123456782";
+    const html = `<div role="dialog" aria-label="发帖">
+      <a href="/ymtuanlive"><img alt="羊毛团"></a>
+      <div id="ed" contenteditable="true">Hello world</div>
+      <div id="attach">
+        <img id="preview1" src="https://pbs.twimg.com/media/${mediaId1}/photo/1">
+        <img id="preview2" src="https://pbs.twimg.com/media/${mediaId2}/photo/1">
+      </div>
+      <button aria-label="Post">Post</button>
+    </div>`;
+    const dom = makeDom(html, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    for (const id of ["preview1", "preview2"]) {
+      const img = w.document.getElementById(id);
+      Object.defineProperty(img, "complete", {value: true});
+      Object.defineProperty(img, "naturalWidth", {value: 100});
+      Object.defineProperty(img, "naturalHeight", {value: 100});
+    }
+    const expected = {...EXPECTED_BASE, body: "Hello world", orderedSha: ["sha-one", "sha-two"], orderedCount: 2,
+      rebind_media_proof: {ordered_media_ids: [[mediaId1], [mediaId2]]}};
+    const r = await inspect("rebind_filled_composer", expected);
+    ck("R4b ordered document rebind media session proof", r.editor === true && r.rebound === true &&
+      r.rebound_kind === "document_rebind" && r.diagnostics?.media_facts?.ordered_tile_proofs?.join(",") === "upload_session_media_id,upload_session_media_id", r);
+    const again = await inspect("composer", {...EXPECTED_BASE, body: "Hello world", orderedSha: ["sha-one", "sha-two"], orderedCount: 2});
+    ck("R4b ordered rebound composer ready", again.ready === true && again.orderedReady === true, again);
+  }
+
+  // —— R4c 跨文档有序多图顺序错位：逐位证明不符不得重绑 ——
+  {
+    const mediaId1 = "2234567890123456781";
+    const mediaId2 = "2234567890123456782";
+    const html = `<div role="dialog" aria-label="发帖">
+      <a href="/ymtuanlive"><img alt="羊毛团"></a>
+      <div id="ed" contenteditable="true">Hello world</div>
+      <div id="attach">
+        <img id="preview1" src="https://pbs.twimg.com/media/${mediaId1}/photo/1">
+        <img id="preview2" src="https://pbs.twimg.com/media/${mediaId2}/photo/1">
+      </div>
+      <button aria-label="Post">Post</button>
+    </div>`;
+    const dom = makeDom(html, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    for (const id of ["preview1", "preview2"]) {
+      const img = w.document.getElementById(id);
+      Object.defineProperty(img, "complete", {value: true});
+      Object.defineProperty(img, "naturalWidth", {value: 100});
+      Object.defineProperty(img, "naturalHeight", {value: 100});
+    }
+    const r = await inspect("rebind_filled_composer", {...EXPECTED_BASE, body: "Hello world",
+      orderedSha: ["sha-one", "sha-two"], orderedCount: 2,
+      rebind_media_proof: {ordered_media_ids: [[mediaId2], [mediaId1]]}});
+    ck("R4c ordered media order mismatch refused", r.reason === "filled_composer_rebind_unconfirmed" &&
+      r.diagnostics?.rebind_checks?.media === false, r);
+  }
+
+  // —— R6 作者身份不符：即使正文精确也不得重绑 ——
+  {
+    const html = DIALOG_NEW.replace('href="/ymtuanlive"', 'href="/someoneelse"');
+    const dom = makeDom(html, COMPOSE);
+    const w = dom.window;
+    const inspect = loadInspect(dom);
+    w.document.getElementById("ed").textContent = "Hello world";
+    const r = await inspect("rebind_filled_composer", {...EXPECTED_BASE, body: "Hello world"});
+    ck("R6 wrong author refused", r.reason === "filled_composer_rebind_unconfirmed" &&
+      r.diagnostics?.rebind_checks?.author === false, r);
+  }
+
   // —— A7 bind_composer_document 采纳相位 ——
   {
     const page = `<main>
@@ -739,6 +929,32 @@ async function main() {
     const S = loadScan(dom);
     const r = S.readScanStatusInPage(PERM);
     ck("E4 mismatch", typeof r.location_mismatch === "string", r);
+  }
+
+  // —— R7 sourceMedia 生产函数：单图字节包必须携带 md5，供跨文档 rebound 的上传会话证据归位 ——
+  {
+    const start = swSrc.indexOf("async function sourceMedia(send,pack){");
+    const end = swSrc.indexOf("// pickWindow", start);
+    ck("R7 sourceMedia extraction", start >= 0 && end > start, {start, end});
+    if(start >= 0 && end > start){
+      const bytes = nodeCrypto.randomBytes(521);
+      const sha = nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+      const md5 = nodeCrypto.createHash("md5").update(bytes).digest("hex");
+      const sandbox = {console, Uint8Array, DataView, Math, Number, String, Object, Array, Error, Promise, Blob,
+        atob: value => Buffer.from(value, "base64").toString("binary"),
+        crypto,
+        createImageBitmap: async () => ({width: 20, height: 10, close(){}})};
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext(fs.readFileSync(path.join(EXT, "upload-bind.js"), "utf8"), sandbox);
+      vm.runInContext("const bytesOf=value=>Uint8Array.from(atob(value),c=>c.charCodeAt(0));\n" +
+        "const sha256=async bytes=>[...new Uint8Array(await crypto.subtle.digest(\"SHA-256\",bytes))].map(b=>b.toString(16).padStart(2,\"0\")).join(\"\");\n" +
+        swSrc.slice(start, end).replace(/\s+$/, "") + "\n;globalThis.__sourceMedia=sourceMedia;", sandbox);
+      const got = await sandbox.__sourceMedia(async () => ({base64: bytes.toString("base64"), mime: "image/png"}),
+        {media: {id: sha, href: "/media/one", mime: "image/png"}});
+      ck("R7 sourceMedia carries upload md5", got && got.sha === sha && got.md5 === md5 &&
+        got.width === 20 && got.height === 10, got && {sha: got.sha, md5: got.md5, width: got.width, height: got.height});
+    }
   }
 
   console.log(`shortpost-anchor-check: ${pass} passed, ${failn} failed`);
