@@ -222,6 +222,191 @@ fn parse_x_status_id(raw: &str) -> Option<(String, String)> {
     Some((id.to_string(), format!("https://x.com/{handle}/status/{id}")))
 }
 
+fn extract_x_handle(raw: &str) -> Option<String> {
+    let clean = raw.trim().split(['?', '#']).next().unwrap_or(raw).trim_end_matches('/');
+    let rest = clean
+        .strip_prefix("https://x.com/")
+        .or_else(|| clean.strip_prefix("https://twitter.com/"))
+        .or_else(|| clean.strip_prefix("http://x.com/"))
+        .or_else(|| clean.strip_prefix("http://twitter.com/"))?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 3 || parts[1] != "status" {
+        return None;
+    }
+    let handle = parts[0];
+    if handle.is_empty()
+        || handle.eq_ignore_ascii_case("i")
+        || handle.len() > 32
+        || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(handle.to_ascii_lowercase())
+}
+
+fn validate_x_reply_published_url(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: i64,
+    seg_idx: i64,
+    raw_url: &str,
+    in_reply_to_hint: Option<&str>,
+) -> std::result::Result<(String, String), (StatusCode, String)> {
+    let (pid, canonical_url) = parse_x_status_id(raw_url).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "分段 published_url 不是有效的 X status URL".to_string(),
+        )
+    })?;
+
+    let (payload_raw, job_root_url): (String, Option<String>) = tx
+        .query_row(
+            "SELECT payload_json, published_url FROM daily_video_publish_jobs WHERE id=?1",
+            [job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut forbidden_ids = std::collections::HashSet::<String>::new();
+    let mut expected_handle: Option<String> = None;
+    let mut root_pid: Option<String> = None;
+
+    if let Some(ref ru) = job_root_url {
+        if let Some((rpid, _)) = parse_x_status_id(ru) {
+            forbidden_ids.insert(rpid.clone());
+            root_pid = Some(rpid);
+        }
+        if expected_handle.is_none() {
+            expected_handle = extract_x_handle(ru);
+        }
+    }
+    if let Ok(payload_val) = serde_json::from_str::<Value>(&payload_raw) {
+        if let Some(pu) = payload_val["parent_url"].as_str() {
+            if let Some((ppid, _)) = parse_x_status_id(pu) {
+                forbidden_ids.insert(ppid.clone());
+                if root_pid.is_none() {
+                    root_pid = Some(ppid);
+                }
+            }
+            if expected_handle.is_none() {
+                expected_handle = extract_x_handle(pu);
+            }
+        }
+        if let Some(ppid) = payload_val["parent_post_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            forbidden_ids.insert(ppid.to_string());
+            if root_pid.is_none() {
+                root_pid = Some(ppid.to_string());
+            }
+        }
+    }
+
+    let mut seg_parent_pid: Option<String> = None;
+    let mut stmt = tx
+        .prepare(
+            "SELECT segment_index, parent_url, parent_post_id, post_id, published_url
+             FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1",
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rows = stmt
+        .query_map([job_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for row in rows {
+        let (idx, p_url, p_pid, s_pid, s_url) =
+            row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(ref pp) = p_pid {
+            if !pp.trim().is_empty() {
+                forbidden_ids.insert(pp.trim().to_string());
+                if idx == seg_idx {
+                    seg_parent_pid = Some(pp.trim().to_string());
+                }
+            }
+        }
+        if let Some(ref pu) = p_url {
+            if let Some((pp, _)) = parse_x_status_id(pu) {
+                forbidden_ids.insert(pp.clone());
+                if idx == seg_idx && seg_parent_pid.is_none() {
+                    seg_parent_pid = Some(pp);
+                }
+            }
+            if expected_handle.is_none() {
+                expected_handle = extract_x_handle(pu);
+            }
+        }
+        if idx != seg_idx {
+            if let Some(ref sp) = s_pid {
+                if !sp.trim().is_empty() {
+                    forbidden_ids.insert(sp.trim().to_string());
+                }
+            }
+            if let Some(ref su) = s_url {
+                if let Some((sp, _)) = parse_x_status_id(su) {
+                    forbidden_ids.insert(sp);
+                }
+            }
+        }
+    }
+
+    if forbidden_ids.contains(&pid) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("拒绝将根帖/父帖/祖先帖或已用帖 ID（{pid}）记为新回复 permalink"),
+        ));
+    }
+
+    if let Ok(pid_num) = pid.parse::<u64>() {
+        if let Some(ref parent_pid) = seg_parent_pid {
+            if let Ok(parent_num) = parent_pid.parse::<u64>() {
+                if pid_num <= parent_num {
+                    return Err((
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("拒绝将非新帖 ID（{pid} <= 父帖 {parent_pid}）记为新回复 permalink"),
+                    ));
+                }
+            }
+        }
+        if let Some(ref rpid) = root_pid {
+            if let Ok(root_num) = rpid.parse::<u64>() {
+                if pid_num <= root_num {
+                    return Err((
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("拒绝将非新帖 ID（{pid} <= 根帖 {rpid}）记为新回复 permalink"),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let (Some(expected), Some(actual)) = (expected_handle.as_deref(), extract_x_handle(&canonical_url)) {
+        if actual != expected {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("拒绝将非本账号回复（@{actual} != @{expected}）记为新回复 permalink"),
+            ));
+        }
+    }
+
+    if let Some(irt) = in_reply_to_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref parent_pid) = seg_parent_pid {
+            if irt != parent_pid {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("新回复 in_reply_to（{irt}）与当段父帖（{parent_pid}）不一致，拒绝标记 published"),
+                ));
+            }
+        }
+    }
+
+    Ok((pid, canonical_url))
+}
+
 fn is_supported_reply_image_ext(path: &str) -> bool {
     FsPath::new(path)
         .extension()
@@ -1541,8 +1726,11 @@ pub async fn transport(
             let (final_seg_state, final_url, final_post_id, final_stop_kind) = match req_state {
                 "published" => {
                     let raw_url = v["published_url"].as_str().unwrap_or("").trim();
-                    let (pid, url) = parse_x_status_id(raw_url)
-                        .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "分段 published_url 不是有效的 X status URL"))?;
+                    let in_reply_to_hint = v["in_reply_to_status_id"]
+                        .as_str()
+                        .or_else(|| v["receipt"]["in_reply_to_status_id"].as_str());
+                    let (pid, url) = validate_x_reply_published_url(&tx, id, seg_idx, raw_url, in_reply_to_hint)
+                        .map_err(|(code, msg)| invalid(code, &msg))?;
                     ("published", Some(url), Some(pid), None)
                 }
                 "unknown" => (
@@ -1660,6 +1848,23 @@ pub async fn transport(
             )?;
             if unresolved_unknown > 0 {
                 next_state = "awaiting_reconciliation";
+            } else if next_state == "published" {
+                let total_segs: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments WHERE job_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if total_segs > 0 {
+                    let unpublished_segs: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+                         WHERE job_id=?1 AND (state != 'published' OR post_id IS NULL OR trim(post_id) = '')",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    if unpublished_segs > 0 {
+                        next_state = "failed";
+                    }
+                }
             }
             let summary_msg = v["message"]
                 .as_str()
@@ -3394,16 +3599,16 @@ pub async fn publisher_reconcile_job(
         if intent_id_req.is_empty() {
             return Err(invalid(StatusCode::BAD_REQUEST, "对账分段必须提供原 intent_id"));
         }
-        let seg: Option<(String, i64, String)> = tx
+        let seg: Option<(String, i64, String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT intent_id, thread_segment, state
+                "SELECT intent_id, thread_segment, state, published_url, post_id
                  FROM daily_video_publish_x_reply_segments
                  WHERE job_id=?1 AND segment_index=?2",
                 params![id, seg_idx],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((stored_intent_id, thread_seg, seg_state)) = seg else {
+        let Some((stored_intent_id, thread_seg, seg_state, prev_published_url, prev_post_id)) = seg else {
             return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 reply_chain 分段"));
         };
         if stored_intent_id != intent_id_req {
@@ -3412,13 +3617,17 @@ pub async fn publisher_reconcile_job(
                 &format!("intent_id 不匹配：期望 {stored_intent_id}，收到 {intent_id_req}"),
             ));
         }
-        if seg_state == "published" {
+        if seg_state == "published" && resolution == "confirmed_published" {
             return Err(invalid(StatusCode::CONFLICT, "该分段已确认发布，无需重复对账"));
         }
         if resolution == "confirmed_published" {
             let raw_url = v["published_url"].as_str().unwrap_or("").trim();
-            let (pid, canonical_url) = parse_x_status_id(raw_url)
-                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "confirmed_published 必须提供有效的 X status URL"))?;
+            let in_reply_to_hint = v["in_reply_to_status_id"]
+                .as_str()
+                .or_else(|| v["receipt"]["in_reply_to_status_id"].as_str());
+            let (pid, canonical_url) =
+                validate_x_reply_published_url(&tx, id, seg_idx, raw_url, in_reply_to_hint)
+                    .map_err(|(code, msg)| invalid(code, &msg))?;
             let receipt = json!({
                 "reconciled": true,
                 "resolution": "confirmed_published",
@@ -3443,6 +3652,9 @@ pub async fn publisher_reconcile_job(
             let receipt = json!({
                 "reconciled": true,
                 "resolution": "confirmed_not_posted",
+                "previous_state": seg_state,
+                "previous_published_url": prev_published_url,
+                "previous_post_id": prev_post_id,
                 "intent_id": stored_intent_id,
                 "at": at,
                 "note": note,
@@ -3451,11 +3663,17 @@ pub async fn publisher_reconcile_job(
             tx.execute(
                 "UPDATE daily_video_publish_x_reply_segments
                  SET state='pending', stop_kind=NULL, intent_at=NULL,
+                     published_url=NULL, post_id=NULL,
                      receipt_json=?3, error=NULL, updated_at=?4
                  WHERE job_id=?1 AND segment_index=?2",
                 params![id, seg_idx, receipt.to_string(), at],
             )?;
-            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认第 {thread_seg} 段（{stored_intent_id}）未发布：{note}")}));
+            let action_label = if seg_state == "published" {
+                "误判 published 已复位为 pending"
+            } else {
+                "未发布"
+            };
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认第 {thread_seg} 段（{stored_intent_id}）{action_label}：{note}")}));
         }
 
         let unresolved_unknown: i64 = tx.query_row(
@@ -4353,6 +4571,212 @@ mod tests {
         assert_eq!(claimed2["job"]["reply_segments"][0]["state"], "published");
         assert_eq!(claimed2["job"]["reply_segments"][1]["state"], "published");
         assert_eq!(claimed2["job"]["reply_segments"][2]["state"], "pending");
+        assert_eq!(claimed2["job"]["reply_segments"][3]["state"], "pending");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn x_reply_chain_rejects_ancestor_permalink_and_allows_false_positive_reset() {
+        let app = fixture_app("x-reply-chain-ancestor-and-reset");
+        let dir = std::env::temp_dir().join(format!(
+            "ym-dvp-x-reply-ancestor-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["c1.png", "c2.png", "c3.png", "c4.png"] {
+            fs::write(dir.join(name), b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+        let h = host_headers();
+
+        let root_id = "2137437491233984905";
+        let root_url = format!("https://x.com/ymtuanlive/status/{root_id}");
+        let seg2_url = "https://x.com/ymtuanlive/status/2137448425448988685";
+        let seg3_url = "https://x.com/ymtuanlive/status/2137449044675056046";
+        let seg4_url = "https://x.com/ymtuanlive/status/2137452057573671317";
+        let seg5_url = "https://x.com/ymtuanlive/status/2137455000000000001";
+
+        let Json(created) = publisher_x_reply_chain(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "parent_url": root_url,
+                "delivery_dir": dir.to_string_lossy(),
+                "auto_submit": true,
+                "reply_mode": "chain",
+                "reply_chain": [
+                    {"text": "", "images": ["c1.png"]},
+                    {"text": "", "images": ["c2.png"]},
+                    {"text": "", "images": ["c3.png"]},
+                    {"text": "", "images": ["c4.png"]}
+                ]
+            })),
+        )
+        .await
+        .unwrap();
+        let job_id = created["job"]["id"].as_i64().unwrap();
+        let seg4_intent = created["job"]["reply_segments"][3]["intent_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let Json(claimed) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        let lease = claimed["job"]["lease"].as_str().unwrap().to_string();
+
+        // Publish seg 1, 2, 3 cleanly in chain order.
+        for (idx, p_url, pub_url) in [
+            (1, root_url.as_str(), seg2_url),
+            (2, seg2_url, seg3_url),
+            (3, seg3_url, seg4_url),
+        ] {
+            let intent_id = created["job"]["reply_segments"][(idx - 1) as usize]["intent_id"]
+                .as_str()
+                .unwrap();
+            let _ = transport(
+                State(app.clone()),
+                h.clone(),
+                Json(json!({
+                    "action": "x_reply_intent",
+                    "id": job_id,
+                    "lease": lease,
+                    "segment_index": idx,
+                    "intent_id": intent_id,
+                    "parent_url": p_url
+                })),
+            )
+            .await
+            .unwrap();
+            let (_, parent_pid) = (p_url, parse_x_status_id(p_url).unwrap().0);
+            let _ = transport(
+                State(app.clone()),
+                h.clone(),
+                Json(json!({
+                    "action": "x_reply_segment_result",
+                    "id": job_id,
+                    "lease": lease,
+                    "segment_index": idx,
+                    "state": "published",
+                    "published_url": pub_url,
+                    "receipt": {"in_reply_to_status_id": parent_pid}
+                })),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Segment 4 (replying to seg4_url): record intent
+        let _ = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_intent",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 4,
+                "intent_id": seg4_intent,
+                "parent_url": seg4_url
+            })),
+        )
+        .await
+        .unwrap();
+
+        // Reject root URL, ancestor URL, parent URL, older ID, wrong author, and mismatched in_reply_to!
+        for bad in [
+            json!({"published_url": root_url}),
+            json!({"published_url": seg3_url}),
+            json!({"published_url": seg4_url}),
+            json!({"published_url": "https://x.com/ymtuanlive/status/2137437491233984900"}),
+            json!({"published_url": "https://x.com/other_account/status/2137455000000000009"}),
+            json!({"published_url": seg5_url, "receipt": {"in_reply_to_status_id": root_id}}),
+        ] {
+            let mut body = json!({
+                "action": "x_reply_segment_result",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 4,
+                "state": "published",
+            });
+            for (k, val) in bad.as_object().unwrap() {
+                body[k] = val.clone();
+            }
+            let rejected = transport(State(app.clone()), h.clone(), Json(body)).await;
+            assert!(rejected.is_err(), "must reject invalid permalink payload: {bad}");
+        }
+
+        // Valid new reply succeeds
+        let Json(r4) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_segment_result",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 4,
+                "state": "published",
+                "published_url": seg5_url,
+                "receipt": {"in_reply_to_status_id": "2137452057573671317"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4["state"], "published");
+
+        // Finish job as published
+        let Json(fin) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "finish",
+                "id": job_id,
+                "lease": lease,
+                "state": "published",
+                "published_url": root_url
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fin["state"], "published");
+
+        // Now reset false-positive published segment 4 via original intent_id + confirmed_not_posted!
+        let Json(rec) = publisher_reconcile_job(
+            State(app.clone()),
+            Path(job_id),
+            h.clone(),
+            Json(json!({
+                "segment_index": 4,
+                "intent_id": seg4_intent,
+                "resolution": "confirmed_not_posted",
+                "note": "公共只读回读证实串5未发布，复位误判 published"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec["job"]["state"], "failed");
+        assert_eq!(rec["job"]["reply_segments"][3]["state"], "pending");
+        assert!(rec["job"]["reply_segments"][3]["published_url"].is_null());
+        assert!(rec["job"]["reply_segments"][3]["post_id"].is_null());
+        assert_eq!(rec["job"]["reply_segments"][3]["receipt"]["previous_state"], "published");
+        // Segments 1-3 remain published!
+        assert_eq!(rec["job"]["reply_segments"][0]["state"], "published");
+        assert_eq!(rec["job"]["reply_segments"][1]["state"], "published");
+        assert_eq!(rec["job"]["reply_segments"][2]["state"], "published");
+
+        // Retry resumes the same job in-place; seg 1-3 stay published (skipped), only seg 4 is pending!
+        let Json(retried) = publisher_retry_job(State(app.clone()), Path(job_id), h.clone())
+            .await
+            .unwrap();
+        assert_eq!(retried["new_id"].as_i64(), Some(job_id));
+        assert_eq!(retried["resumed"], true);
+
+        let Json(claimed2) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        assert_eq!(claimed2["job"]["reply_segments"][0]["state"], "published");
+        assert_eq!(claimed2["job"]["reply_segments"][1]["state"], "published");
+        assert_eq!(claimed2["job"]["reply_segments"][2]["state"], "published");
         assert_eq!(claimed2["job"]["reply_segments"][3]["state"], "pending");
 
         let _ = fs::remove_dir_all(&dir);

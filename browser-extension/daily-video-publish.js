@@ -95,6 +95,14 @@
     return { postId: m[2], url: `https://x.com/${m[1]}/status/${m[2]}` };
   }
 
+  function extractXHandle(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const clean = raw.trim().split(/[?#]/)[0].replace(/\/+$/, "");
+    const m = clean.match(/^https?:\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,32})\/status\/[1-9]\d{9,21}(?:\/.*)?$/i);
+    if (!m || m[1].toLowerCase() === "i") return null;
+    return m[1].toLowerCase();
+  }
+
   async function removeForeignFrames(tabId) {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: false },
@@ -935,11 +943,43 @@
     }));
   }
 
+  async function clearXReplyDraft(tabId) {
+    try {
+      await evaluate(tabId, `(()=>{
+        const removeBtns = [...document.querySelectorAll(
+          '[data-testid="attachments"] button[aria-label*="Remove"], [data-testid="attachments"] button[aria-label*="移除"], [data-testid="attachments"] button[aria-label*="删除"], [data-testid="attachments"] button[aria-label*="Delete"]'
+        )];
+        for (const btn of removeBtns) {
+          if (btn && btn.getClientRects?.().length && typeof btn.click === 'function') btn.click();
+        }
+        const dialogs = [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')]
+          .filter(d => d.getClientRects?.().length && d.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea'));
+        for (const d of dialogs) {
+          const closeBtn = d.querySelector('[data-testid="app-bar-close"], button[aria-label*="Close"], button[aria-label*="关闭"]');
+          if (closeBtn && typeof closeBtn.click === 'function') closeBtn.click();
+        }
+        return true;
+      })()`);
+      await sleep(300);
+      await evaluate(tabId, `(()=>{
+        const discard = document.querySelector('[data-testid="confirmationSheetConfirm"]');
+        if (discard && discard.getClientRects?.().length && typeof discard.click === 'function') {
+          const txt = (discard.innerText || discard.getAttribute?.('aria-label') || '').trim();
+          if (/Discard|放弃|丢弃|捨棄|不保存/i.test(txt) || !txt) discard.click();
+        }
+        return true;
+      })()`);
+    } catch {}
+  }
+
   async function runXReplySegment({
     tabId: T,
     segment,
     parentUrl,
     parentPostId,
+    rootPostId,
+    ancestorIds,
+    expectedHandle,
     autoSubmit,
     progress,
     recordReplyIntent,
@@ -1000,17 +1040,39 @@
       return { status: "failed", stop_kind: "program_defect", error: errMsg };
     }
 
-    const beforeStatusIds = await evaluate(T, `(()=>{
-      const ids = new Set([${JSON.stringify(parentPostId)}]);
-      for (const a of document.querySelectorAll('a[href*="/status/"]')) {
-        const m = (a.getAttribute('href') || '').match(/\\/status\\/([1-9]\\d{9,21})/);
-        if (m) ids.add(m[1]);
-      }
-      return [...ids];
-    })()`);
-    const beforeSet = new Set(Array.isArray(beforeStatusIds) ? beforeStatusIds : [parentPostId]);
+    // Clear any leftover compose dialog / stale attachment draft before starting this segment.
+    await clearXReplyDraft(T);
 
-    // Locate inline reply composer or click Reply button on parent article to open reply dialog.
+    const forbiddenIds = new Set([parentPostId]);
+    if (rootPostId) forbiddenIds.add(rootPostId);
+    if (Array.isArray(ancestorIds)) {
+      for (const aid of ancestorIds) if (aid) forbiddenIds.add(String(aid));
+    }
+    const snapshotStatusIds = async () => {
+      const found = await evaluate(T, `(()=>{
+        const ids = [];
+        for (const a of document.querySelectorAll('a[href*="/status/"]')) {
+          const m = (a.getAttribute('href') || '').match(/\\/status\\/([1-9]\\d{9,21})/);
+          if (m) ids.push(m[1]);
+        }
+        return ids;
+      })()`).catch(() => []);
+      if (Array.isArray(found)) {
+        for (const id of found) forbiddenIds.add(String(id));
+      }
+    };
+    await snapshotStatusIds();
+
+    // Detect logged-in account handle from X navigation if available; fallback to expectedHandle from parent URL.
+    const detectedHandle = await evaluate(T, `(()=>{
+      const el = document.querySelector('[data-testid="AppTabBar_Profile_Link"]');
+      const href = el?.getAttribute?.('href') || '';
+      const m = href.match(/^\\/([A-Za-z0-9_]{1,32})(?:\\/|$)/);
+      return m ? m[1].toLowerCase() : null;
+    })()`).catch(() => null);
+    const selfHandle = (detectedHandle || expectedHandle || extractXHandle(parentUrl) || "").toLowerCase() || null;
+
+    // Locate inline reply composer or click Reply button on the exact parent article to open reply dialog.
     const REPLY_SCOPE = `(()=>{
       const dialog = [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')].find(d =>
         d.getClientRects().length && (d.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea'))
@@ -1027,7 +1089,7 @@
     if (!hasScope) {
       const replyTrigger = `(()=>{
         const arts = [...document.querySelectorAll('article')];
-        const parentArt = arts.find(a => [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute('href')||'').includes(${JSON.stringify(`/status/${parentPostId}`)}))) || arts[0];
+        const parentArt = arts.find(a => [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute('href')||'').includes(${JSON.stringify(`/status/${parentPostId}`)})));
         if (!parentArt) return null;
         return parentArt.querySelector('[data-testid="reply"], button[aria-label*="Reply"], button[aria-label*="回复"], button[aria-label*="回覆"]') || null;
       })()`;
@@ -1049,6 +1111,7 @@
 
     const composerStop = await detectXPlatformAccessStop(T);
     if (composerStop) {
+      await clearXReplyDraft(T);
       await reportReplyResult({
         segmentIndex: segment.segment_index,
         state: "platform_stop",
@@ -1059,6 +1122,7 @@
       return { status: "platform_stop", stop_kind: "platform_access", error: composerStop.detail };
     }
     if (!scopeReady) {
+      await clearXReplyDraft(T);
       const errMsg = `${segLabel} 未找到可用的 X 回复编辑器`;
       await reportReplyResult({
         segmentIndex: segment.segment_index,
@@ -1081,7 +1145,30 @@
       await focusEnd(T, EDITOR);
       await typeLines(T, segment.text);
       await sleep(300);
+    } else if (segment.images.length > 0) {
+      // Focus inline composer so X expands its media toolbar & file input when text is empty.
+      await click(T, EDITOR).catch(() => {});
+      await sleep(200);
     }
+
+    const ATTACHMENT_READY_EXPR = (expectedImgs) => `(()=>{
+      const s = (${REPLY_SCOPE});
+      if (!s) return false;
+      const busy = /Uploading|上传中|处理中/.test(s.innerText || '')
+        || !!s.querySelector('[role="progressbar"], [aria-busy="true"]');
+      if (busy) return false;
+      if (${expectedImgs} <= 0) return true;
+      const rawImgs = [...s.querySelectorAll('[data-testid="attachments"] img, [data-testid="mediaPreview"] img, img[src^="blob:"]')];
+      const validImgs = rawImgs.filter(i => {
+        if (!i.getClientRects || i.getClientRects().length === 0) return false;
+        const src = String(i.src || i.getAttribute?.('src') || '');
+        if (/profile_images|emoji/i.test(src)) return false;
+        if (i.complete === false) return false;
+        if (typeof i.naturalWidth === 'number' && i.naturalWidth === 0) return false;
+        return true;
+      });
+      return validImgs.length >= ${expectedImgs};
+    })()`;
 
     if (segment.images.length > 0) {
       await progress("reply_upload", `正在为 ${segLabel} 上传 ${segment.images.length} 张图片`);
@@ -1093,6 +1180,7 @@
       })()`;
       const hasInput = await waitFor(T, `!!(${IMG_INPUT})`, 8000, 300);
       if (!hasInput) {
+        await clearXReplyDraft(T);
         const errMsg = `${segLabel} 未找到回复框图片上传控件`;
         await reportReplyResult({
           segmentIndex: segment.segment_index,
@@ -1107,18 +1195,12 @@
       const expectedImgs = segment.images.length;
       const uploadReady = await waitUpload(
         T,
-        `(()=>{
-          const s = (${REPLY_SCOPE});
-          if (!s) return false;
-          const busy = /Uploading|上传中|处理中/.test(s.innerText || '') || !!s.querySelector('[role=progressbar]');
-          if (busy) return false;
-          const imgs = [...s.querySelectorAll('[data-testid="attachments"] img, img[src^="blob:"], img[src*="pbs.twimg.com"]')].filter(i => i.getClientRects().length > 0);
-          return imgs.length >= ${expectedImgs};
-        })()`,
+        ATTACHMENT_READY_EXPR(expectedImgs),
         progress,
         3 * 60 * 1000
       );
       if (!uploadReady) {
+        await clearXReplyDraft(T);
         const errMsg = `${segLabel} 图片上传等待超时（期望 ${expectedImgs} 张）`;
         await reportReplyResult({
           segmentIndex: segment.segment_index,
@@ -1134,17 +1216,36 @@
     const SUBMIT_BTN = `(()=>{
       const s = (${REPLY_SCOPE});
       if (!s) return null;
-      const cands = [...s.querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"],button,[role="button"]')]
-        .filter(b => b.getClientRects().length && !b.disabled && b.getAttribute('aria-disabled') !== 'true' &&
-          /^(Reply|回复|回覆|Post|发帖|發帖)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
-      return cands[0] || null;
+      const isEnabled = (b) => b.getClientRects().length > 0
+        && !b.disabled
+        && b.getAttribute('aria-disabled') !== 'true'
+        && !(typeof b.hasAttribute === 'function' && b.hasAttribute('disabled'));
+      const primary = [...s.querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"]')]
+        .filter(isEnabled);
+      if (primary.length > 0) return primary[0];
+      const fallback = [...s.querySelectorAll('button,[role="button"]')]
+        .filter(b => isEnabled(b)
+          && b.getAttribute('data-testid') !== 'reply'
+          && /^(Reply|回复|回覆|Post|发帖|發帖)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+      return fallback[0] || null;
     })()`;
 
-    const submitReady = await waitFor(T, `!!(${SUBMIT_BTN})`, 15000, 400);
-    if (!submitReady) {
+    const SUBMIT_AND_MEDIA_READY = `(()=>{
+      if (!(${ATTACHMENT_READY_EXPR(segment.images.length)})) return false;
+      return !!(${SUBMIT_BTN});
+    })()`;
+
+    const submitReady = await waitFor(T, SUBMIT_AND_MEDIA_READY, 20000, 400);
+    let submitStable = false;
+    if (submitReady) {
+      await sleep(400);
+      submitStable = Boolean(await evaluate(T, SUBMIT_AND_MEDIA_READY).catch(() => false));
+    }
+    if (!submitReady || !submitStable) {
+      await clearXReplyDraft(T);
       const stopNow = await detectXPlatformAccessStop(T);
       const stopKind = stopNow ? "platform_access" : "program_defect";
-      const errMsg = stopNow ? stopNow.detail : `${segLabel} 回复提交按钮未就绪`;
+      const errMsg = stopNow ? stopNow.detail : `${segLabel} 媒体未就绪或回复提交按钮仍不可用`;
       await reportReplyResult({
         segmentIndex: segment.segment_index,
         state: stopNow ? "platform_stop" : "failed",
@@ -1163,6 +1264,12 @@
       };
     }
 
+    // Re-snapshot all status IDs currently in the DOM right before intent/submit (handles lazily loaded ancestors).
+    await snapshotStatusIds();
+    const minNewPostId = [...forbiddenIds]
+      .filter((id) => /^[1-9]\d{9,21}$/.test(id))
+      .reduce((max, id) => (BigInt(id) > max ? BigInt(id) : max), BigInt(parentPostId));
+
     // Record pre-submit intent BEFORE clicking submit (point of no return).
     let intentResp;
     try {
@@ -1180,13 +1287,16 @@
       };
     }
     if (intentResp?.action === "skip" && intentResp?.published_url) {
+      await clearXReplyDraft(T);
       return { status: "published", published_url: intentResp.published_url, post_id: intentResp.post_id, skipped: true };
     }
 
     await progress("reply_submit", `正在提交 ${segLabel}（intent=${segment.intent_id}）`);
-    const clicked = await click(T, SUBMIT_BTN);
+    const stillReady = await evaluate(T, SUBMIT_AND_MEDIA_READY).catch(() => false);
+    const clicked = stillReady ? await click(T, SUBMIT_BTN) : false;
     if (!clicked) {
-      const errMsg = `${segLabel} 已落库 intent 但点击回复按钮失败，结果未知，需先对账原 intent`;
+      await clearXReplyDraft(T);
+      const errMsg = `${segLabel} 已落库 intent 但提交按钮未就绪或点击失败，结果未知，需先对账原 intent`;
       await reportReplyResult({
         segmentIndex: segment.segment_index,
         state: "unknown",
@@ -1197,42 +1307,68 @@
       return { status: "awaiting_reconciliation", stop_kind: "program_defect", error: errMsg };
     }
 
-    // From this point on, submit was clicked. Never retry; either confirm permalink or hold unknown/reconciliation.
+    // From this point on, submit was clicked. Never retry; either confirm strictly-validated new reply permalink or hold unknown/reconciliation.
     let observed = null;
     const deadline = Date.now() + 25000;
     const textHint = String(segment.text || "").split("\n")[0].trim().slice(0, 24);
+    const minNewPostIdStr = minNewPostId.toString();
     while (Date.now() < deadline) {
       await assertTabOpen(T);
       try {
         const probe = await evaluate(T, `(()=>{
-          const before = new Set(${JSON.stringify([...beforeSet])});
+          const forbidden = new Set(${JSON.stringify([...forbiddenIds])});
+          const minId = BigInt(${JSON.stringify(minNewPostIdStr)});
+          const selfHandle = ${JSON.stringify(selfHandle)};
+          const parentPid = ${JSON.stringify(parentPostId)};
+          const validateCandidate = (href, via, inReplyTo) => {
+            const m = String(href || '').match(/\\/([A-Za-z0-9_]{1,32})\\/status\\/([1-9]\\d{9,21})(?:$|[/?#])/);
+            if (!m) return null;
+            const handle = m[1].toLowerCase();
+            const postId = m[2];
+            if (forbidden.has(postId)) return null;
+            try { if (BigInt(postId) <= minId) return null; } catch { return null; }
+            if (selfHandle && handle !== 'i' && handle !== selfHandle) return null;
+            if (inReplyTo && String(inReplyTo) !== parentPid) return null;
+            return {
+              url: new URL('/' + m[1] + '/status/' + postId, location.origin).href,
+              postId,
+              handle: handle === 'i' ? null : handle,
+              via,
+              inReplyTo: inReplyTo ? String(inReplyTo) : parentPid,
+            };
+          };
+
           // 1. Check toast / alert link first ("Your post was sent" -> View)
           for (const a of document.querySelectorAll('[data-testid="toast"] a[href*="/status/"], [role="alert"] a[href*="/status/"], [role="status"] a[href*="/status/"]')) {
-            const href = a.getAttribute('href') || '';
-            const m = href.match(/\\/status\\/([1-9]\\d{9,21})/);
-            if (m && !before.has(m[1])) {
-              return { url: new URL(href, location.origin).href, postId: m[1], via: 'toast' };
-            }
+            const c = validateCandidate(a.getAttribute('href') || '', 'toast', a.getAttribute?.('data-in-reply-to'));
+            if (c) return c;
           }
-          // 2. Check newly appeared reply articles in the thread
+
+          // 2. Check newly appeared reply articles strictly AFTER the focal parent article in DOM order
           const hint = ${JSON.stringify(textHint)};
           const arts = [...document.querySelectorAll('article')];
+          const parentIdx = arts.findIndex(art =>
+            [...art.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute('href') || '').includes('/status/' + parentPid))
+          );
+          if (parentIdx < 0) return null;
           let fallback = null;
-          for (const art of arts) {
+          for (let idx = parentIdx + 1; idx < arts.length; idx++) {
+            const art = arts[idx];
+            const artInReplyTo = art.getAttribute?.('data-in-reply-to') || null;
             const lnks = [...art.querySelectorAll('a[href*="/status/"]')];
             for (const a of lnks) {
               const href = a.getAttribute('href') || '';
-              const m = href.match(/\\/status\\/([1-9]\\d{9,21})$/);
-              if (m && !before.has(m[1])) {
-                const candidate = { url: new URL(href, location.origin).href, postId: m[1], via: 'article' };
-                if (hint && (art.innerText || '').includes(hint)) return candidate;
-                if (!fallback) fallback = candidate;
+              if (!/\\/status\\/[1-9]\\d{9,21}$/.test(href)) continue;
+              const c = validateCandidate(href, 'article', artInReplyTo);
+              if (c) {
+                if (hint && (art.innerText || '').includes(hint)) return c;
+                if (!fallback) fallback = c;
               }
             }
           }
           return fallback;
         })()`);
-        if (probe && probe.url && probe.postId) {
+        if (probe && probe.url && probe.postId && !forbiddenIds.has(probe.postId) && BigInt(probe.postId) > minNewPostId) {
           observed = probe;
           break;
         }
@@ -1244,7 +1380,8 @@
 
     if (observed) {
       const parsed = parseXStatusUrl(observed.url);
-      if (parsed) {
+      if (parsed && !forbiddenIds.has(parsed.postId) && BigInt(parsed.postId) > minNewPostId) {
+        await clearXReplyDraft(T);
         await reportReplyResult({
           segmentIndex: segment.segment_index,
           state: "published",
@@ -1253,6 +1390,8 @@
             intent_id: segment.intent_id,
             parent_url: parentUrl,
             parent_post_id: parentPostId,
+            in_reply_to_status_id: observed.inReplyTo || parentPostId,
+            author_handle: observed.handle || selfHandle,
             published_url: parsed.url,
             post_id: parsed.postId,
             observed_via: observed.via,
@@ -1264,6 +1403,7 @@
       }
     }
 
+    await clearXReplyDraft(T);
     const postStop = await detectXPlatformAccessStop(T).catch(() => null);
     const stopKind = postStop ? "platform_access" : "program_defect";
     const errMsg = postStop
@@ -1299,23 +1439,35 @@
 
     const segments = buildXReplySegments(job, p);
     const replyMode = p.reply_mode === "parent" ? "parent" : "chain";
+    const expectedHandle = extractXHandle(rootParsed.url);
     let currentParent = rootParsed;
+    const ancestorIds = new Set([rootParsed.postId]);
+    for (const s of segments) {
+      if (s.post_id) ancestorIds.add(String(s.post_id));
+      const sp = s.published_url ? parseXStatusUrl(s.published_url) : null;
+      if (sp) ancestorIds.add(sp.postId);
+    }
     const completed = [];
 
     for (const seg of segments) {
       if (seg.state === "published" && seg.published_url) {
         const segParsed = parseXStatusUrl(seg.published_url);
         completed.push({ segment_index: seg.segment_index, thread_segment: seg.thread_segment, published_url: seg.published_url, skipped: true });
+        if (segParsed) ancestorIds.add(segParsed.postId);
         if (replyMode === "chain" && segParsed) currentParent = segParsed;
         continue;
       }
 
       const targetParent = replyMode === "parent" ? rootParsed : currentParent;
+      ancestorIds.add(targetParent.postId);
       const res = await runXReplySegment({
         tabId: T,
         segment: seg,
         parentUrl: targetParent.url,
         parentPostId: targetParent.postId,
+        rootPostId: rootParsed.postId,
+        ancestorIds: [...ancestorIds],
+        expectedHandle,
         autoSubmit,
         progress,
         recordReplyIntent,
@@ -1330,6 +1482,7 @@
           published_url: res.published_url,
           skipped: Boolean(res.skipped),
         });
+        if (segParsed) ancestorIds.add(segParsed.postId);
         if (replyMode === "chain" && segParsed) currentParent = segParsed;
         continue;
       }
