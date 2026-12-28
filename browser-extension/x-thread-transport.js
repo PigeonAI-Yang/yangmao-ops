@@ -112,7 +112,9 @@
         const stop = networkStop(tabId);
         if (stop) return {stop};
         const proof = await evalIn(tabId, documentId, inPage, [expected.account, null]).catch(() => null);
-        if (proof?.verdict === "wrong") return {reason: "wrong_account"};
+        // 判错时把身份证明的逐项证据随结果带出（只进诊断心跳，不改判定）：
+        // 没有证据就无法定位是哪个锚点矛盾，wrong_account 只能是黑盒。
+        if (proof?.verdict === "wrong") return {reason: "wrong_account", identity_proof: proof};
         if (proof?.verdict === "confirmed") {
           const seeded = await evalIn(tabId, documentId, seedFn,
             [expected.nonce, expected.account, proof.display_name || null, proof.portrait || null]).catch(() => null);
@@ -246,7 +248,8 @@
       // 与播种，再进入挂载等待——顺序颠倒时每次读取都是 composer_document_changed。
       const seeded = await verifyAccountAndSeed(tabId, mounted.documentId, expected);
       if (seeded.stop) return seeded;
-      if (!seeded.seeded) return {reason: seeded.reason || "home_account_unconfirmed"};
+      if (!seeded.seeded) return {reason: seeded.reason || "home_account_unconfirmed",
+        ...(seeded.identity_proof ? {identity_proof: seeded.identity_proof} : {})};
       // 播种后核验撰写器挂载（nonce 闸此刻起生效）。
       let bound = null;
       for (let round = 0; round < 60; round++) {
@@ -344,7 +347,8 @@
           // 永远停在 ready=false。
           const prepared = await prepareComposerSurface(tab.id, expectedBase, mediaList, windowEnd);
           if (prepared.stop) return {stop: prepared.stop};
-          if (!prepared.editor || prepared.ready !== true) return {reason: prepared.reason || "thread_preparation_unconfirmed"};
+          if (!prepared.editor || prepared.ready !== true) return {reason: prepared.reason || "thread_preparation_unconfirmed",
+            ...(prepared.identity_proof ? {identity_proof: prepared.identity_proof} : {})};
           return {
             tab_id: tab.id, document_id: prepared.documentId, url: COMPOSE, account: ACCOUNT,
             body: packet.body, ready: true,
