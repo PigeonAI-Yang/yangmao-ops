@@ -682,6 +682,275 @@ async function runBehaviorChecks() {
       assert.strictEqual(finish.state, "awaiting_manual");
       assert.strictEqual(finish.result.stop_kind, "platform_access");
     }
+
+    // Scenario D: Button stays disabled / media still uploading (with unrelated pbs.twimg.com avatar in scope) -> MUST NOT submit or produce published
+    {
+      let draftRemoveClicks = 0;
+      const calls = [];
+      let tick = Date.now();
+      const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
+      const makeEl = (extra = {}) => ({
+        getClientRects: () => [rect],
+        getBoundingClientRect: () => rect,
+        scrollIntoView: () => {},
+        getAttribute: () => "",
+        hasAttribute: () => false,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        focus: () => {},
+        closest: () => null,
+        ...extra,
+      });
+      const currentUrl = "https://x.com/ymtuanlive/status/2000100000000000001";
+      const parentPid = "2000100000000000001";
+      const buildPage = () => {
+        const textarea = makeEl({ value: "", closest: () => scope });
+        const fileInput = makeEl({ accept: "image/png" });
+        const disabledBtn = makeEl({
+          disabled: true,
+          innerText: "Reply",
+          getAttribute: (k) => (k === "aria-disabled" ? "true" : k === "data-testid" ? "tweetButtonInline" : "Reply"),
+          hasAttribute: (k) => k === "disabled",
+        });
+        const avatarImg = makeEl({ src: "https://pbs.twimg.com/profile_images/123/avatar.jpg", complete: true, naturalWidth: 48 });
+        const removeBtn = makeEl({
+          getAttribute: (k) => (k === "aria-label" ? "Remove media" : ""),
+          click: () => { draftRemoveClicks += 1; },
+        });
+        const progressBar = makeEl();
+        const scope = makeEl({
+          innerText: "Uploading",
+          querySelector: (sel) => {
+            if (sel.includes("tweetTextarea_0") || sel.includes("textarea")) return textarea;
+            if (sel.includes("progressbar")) return progressBar;
+            return null;
+          },
+          querySelectorAll: (sel) => {
+            if (sel.includes("input[type=file]")) return [fileInput];
+            if (sel.includes("attachments") && sel.includes("img")) return [avatarImg];
+            if (sel.includes("tweetButton")) return [disabledBtn];
+            return [];
+          },
+        });
+        const parentLink = makeEl({ getAttribute: (k) => (k === "href" ? `/ymtuanlive/status/${parentPid}` : "") });
+        const parentArticle = makeEl({
+          innerText: "root post",
+          querySelectorAll: (sel) => (sel.includes('a[href*="/status/"]') ? [parentLink] : []),
+        });
+        const document = {
+          readyState: "complete",
+          body: makeEl({ innerText: "root post" }),
+          querySelector: (sel) => {
+            if (sel.includes("tweetTextarea_0") || sel.includes("contenteditable")) return textarea;
+            return null;
+          },
+          querySelectorAll: (sel) => {
+            if (sel.includes("Remove") || sel.includes("移除")) return [removeBtn];
+            if (sel.includes("dialog")) return [];
+            if (sel.includes("toast") || sel.includes('role="alert"') || sel.includes('role="status"')) return [];
+            if (sel === 'article a[href*="/status/"]' || sel === 'a[href*="/status/"]') return [parentLink];
+            if (sel === "article") return [parentArticle];
+            return [];
+          },
+        };
+        return { document, location: { href: currentUrl, origin: "https://x.com" }, URL, Set, BigInt };
+      };
+      const chrome = fakeChrome((c) => {
+        c.tabs.update = async (_tabId, { url }) => ({ id: 41, url });
+        c.debugger.sendCommand = async (_target, method, params) => {
+          if (method === "Runtime.evaluate") {
+            const val = vm.runInNewContext(params.expression, buildPage());
+            return params.returnByValue ? { result: { value: val } } : { result: { objectId: "obj-file" } };
+          }
+          return {};
+        };
+      });
+      const segs = [
+        { segment_index: 1, thread_segment: 2, intent_id: "dvp-93-seg-1", text: "", images: ["G:/cards/c1.png"], state: "pending" },
+      ];
+      let claims = 0;
+      const m = loadModule({
+        chrome,
+        fastTimers: true,
+        Date: Object.assign(function (...a) { return new Date(...a); }, { now: () => (tick += 10000) }),
+        fetch: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: 93,
+                  platform: "x",
+                  lease: "lease-93",
+                  auto_submit: true,
+                  payload: { mode: "reply_chain", parent_url: currentUrl, parent_post_id: parentPid, reply_mode: "chain", reply_chain: segs },
+                  reply_segments: segs,
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          return jsonResponse({ ok: true });
+        },
+      });
+      const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 0, "disabled/uploading composer must NEVER record submit intent");
+      const segRes = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(segRes.state, "failed", "disabled/uploading composer must fail, never published");
+      assert.strictEqual(finish.state, "failed");
+      assert(draftRemoveClicks >= 1, "draft cleanup must remove leftover media attachments on failure");
+    }
+
+    // Scenario E: Lazily loaded root/ancestor post links & third-party replies after submit MUST NEVER be accepted as new permalink
+    {
+      const calls = [];
+      let tick = Date.now();
+      let submitted = false;
+      let uploadedFiles = [];
+      let submitDisabled = true;
+      const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
+      const makeEl = (extra = {}) => ({
+        getClientRects: () => [rect],
+        getBoundingClientRect: () => rect,
+        scrollIntoView: () => {},
+        getAttribute: () => "",
+        hasAttribute: () => false,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        focus: () => {},
+        closest: () => null,
+        ...extra,
+      });
+      const rootPid = "2137437491233984905";
+      const seg2Pid = "2137448425448988685";
+      const seg3Pid = "2137449044675056046";
+      const seg4Pid = "2137452057573671317";
+      const currentUrl = `https://x.com/ymtuanlive/status/${seg4Pid}`;
+      const buildPage = () => {
+        const textarea = makeEl({ value: "", closest: () => scope });
+        const fileInput = makeEl({ accept: "image/png" });
+        const submitBtn = makeEl({
+          disabled: submitDisabled,
+          innerText: "Reply",
+          getAttribute: (k) => (k === "aria-disabled" ? (submitDisabled ? "true" : "false") : k === "data-testid" ? "tweetButtonInline" : "Reply"),
+        });
+        const scope = makeEl({
+          innerText: "",
+          querySelector: (sel) => (sel.includes("tweetTextarea_0") || sel.includes("textarea") ? textarea : null),
+          querySelectorAll: (sel) => {
+            if (sel.includes("input[type=file]")) return [fileInput];
+            if (sel.includes("attachments")) return uploadedFiles.map((f) => makeEl({ src: `blob:${f}`, complete: true, naturalWidth: 724 }));
+            if (sel.includes("tweetButton")) return [submitBtn];
+            return [];
+          },
+        });
+        const mkArticle = (handle, pid, txt) => {
+          const lnk = makeEl({ getAttribute: (k) => (k === "href" ? `/${handle}/status/${pid}` : "") });
+          return {
+            lnk,
+            art: makeEl({ innerText: txt, querySelectorAll: (sel) => (sel.includes('a[href*="/status/"]') ? [lnk] : []) }),
+          };
+        };
+        const parent = mkArticle("ymtuanlive", seg4Pid, "seg 4");
+        // After submit, X lazily renders root & ancestor tweets ABOVE parent, AND a third-party user replies below!
+        const lazyRoot = mkArticle("ymtuanlive", rootPid, "root post");
+        const lazyAncestor = mkArticle("ymtuanlive", seg3Pid, "seg 3");
+        const otherUserReply = mkArticle("random_user", "2137452057573679999", "nice!");
+        const arts = submitted ? [lazyRoot.art, lazyAncestor.art, parent.art, otherUserReply.art] : [parent.art];
+        const links = submitted ? [lazyRoot.lnk, lazyAncestor.lnk, parent.lnk, otherUserReply.lnk] : [parent.lnk];
+        const document = {
+          readyState: "complete",
+          body: makeEl({ innerText: "seg 4" }),
+          querySelector: (sel) => {
+            if (sel.includes("AppTabBar_Profile_Link")) return makeEl({ getAttribute: (k) => (k === "href" ? "/ymtuanlive" : "") });
+            if (sel.includes("tweetTextarea_0") || sel.includes("contenteditable")) return textarea;
+            return null;
+          },
+          querySelectorAll: (sel) => {
+            if (sel.includes("dialog")) return [];
+            if (sel.includes("toast") || sel.includes('role="alert"') || sel.includes('role="status"')) return [];
+            if (sel === 'article a[href*="/status/"]' || sel === 'a[href*="/status/"]') return links;
+            if (sel === "article") return arts;
+            return [];
+          },
+        };
+        return { document, location: { href: currentUrl, origin: "https://x.com" }, URL, Set, BigInt };
+      };
+      const chrome = fakeChrome((c) => {
+        c.tabs.update = async (_tabId, { url }) => ({ id: 41, url });
+        c.debugger.sendCommand = async (_target, method, params) => {
+          if (method === "Runtime.evaluate") {
+            const val = vm.runInNewContext(params.expression, buildPage());
+            return params.returnByValue ? { result: { value: val } } : { result: { objectId: "obj-file" } };
+          }
+          if (method === "DOM.setFileInputFiles") {
+            uploadedFiles = [...params.files];
+            submitDisabled = false;
+            return {};
+          }
+          if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased" && !submitDisabled) {
+            submitted = true;
+            return {};
+          }
+          return {};
+        };
+      });
+      const segs = [
+        { segment_index: 1, thread_segment: 2, intent_id: "dvp-94-seg-1", text: "", images: ["G:/c1.png"], state: "published", published_url: `https://x.com/ymtuanlive/status/${seg2Pid}`, post_id: seg2Pid },
+        { segment_index: 2, thread_segment: 3, intent_id: "dvp-94-seg-2", text: "", images: ["G:/c2.png"], state: "published", published_url: `https://x.com/ymtuanlive/status/${seg3Pid}`, post_id: seg3Pid },
+        { segment_index: 3, thread_segment: 4, intent_id: "dvp-94-seg-3", text: "", images: ["G:/c3.png"], state: "published", published_url: `https://x.com/ymtuanlive/status/${seg4Pid}`, post_id: seg4Pid },
+        { segment_index: 4, thread_segment: 5, intent_id: "dvp-94-seg-4", text: "", images: ["G:/c4.png"], state: "pending" },
+      ];
+      let claims = 0;
+      const m = loadModule({
+        chrome,
+        fastTimers: true,
+        Date: Object.assign(function (...a) { return new Date(...a); }, { now: () => (tick += 6000) }),
+        fetch: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: 94,
+                  platform: "x",
+                  lease: "lease-94",
+                  auto_submit: true,
+                  payload: {
+                    mode: "reply_chain",
+                    parent_url: `https://x.com/ymtuanlive/status/${rootPid}`,
+                    parent_post_id: rootPid,
+                    reply_mode: "chain",
+                    reply_chain: segs,
+                  },
+                  reply_segments: segs,
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          if (body.action === "x_reply_intent") {
+            return jsonResponse({ ok: true, action: "submit", intent_id: body.intent_id });
+          }
+          return jsonResponse({ ok: true });
+        },
+      });
+      const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+
+      const segRes = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(segRes.state, "unknown", "root/ancestor/other-user links must NEVER be accepted as published permalink");
+      assert.strictEqual(segRes.published_url, null);
+      assert.strictEqual(finish.state, "awaiting_reconciliation");
+    }
   }
 }
 
