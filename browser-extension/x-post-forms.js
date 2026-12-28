@@ -141,7 +141,8 @@
          prepared.body!==packet.body||prepared.ready!==true||prepared.upload_error!==false||
          !equalIds(prepared.media_ids,imageIds(packet))||prepared.image_count!==packet.media.length||
          prepared.loaded_image_count!==packet.media.length)
-        return {status:"not_submitted",reason:prepared?.reason||"thread_preparation_unconfirmed",intent_recorded:false};
+        return {status:"not_submitted",reason:prepared?.reason||"thread_preparation_unconfirmed",intent_recorded:false,
+          ...(prepared?.identity_proof?{identity_proof:prepared.identity_proof}:{})};
       await guard(adapter,{...scope,phase:"observe_root",expires_at:packet.expires_at});
       await assertShape(tabId,prepared.document_id,COMPOSE,"compose");
       checkWindow(packet);
