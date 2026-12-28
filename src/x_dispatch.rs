@@ -584,10 +584,13 @@ pub(crate) fn retry_direct_article_browser(
                 && old.payload.is_none()
                 && old.post.is_none()
                 && outcome["reason"] == "thin_shell_preparation_failed"
-                && outcome["stage"] == "materialize"
+                && matches!(
+                    outcome["stage"].as_str(),
+                    Some("workspace" | "materialize" | "package")
+                )
                 && outcome["runner"] == SHELL_RUNNER
         })
-        .ok_or_else(|| no("只有未离开本机的 materialize 准备失败可沿原排期补发；结果不明先对账"))?;
+        .ok_or_else(|| no("只有未离开本机的准备阶段失败可沿原排期补发；结果不明先对账"))?;
     window.check_due(day, Utc::now(), true)?;
     if pack.quote_copy().is_none() {
         return Err(no("本版缺 quote 钩帖文案；先把钩帖文案并入审定稿版再补发"));
@@ -1376,22 +1379,31 @@ fn shell_compatible_db_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+// 薄壳链每个路径（db、脚本目录、输出目录、shell 目录）都要先还原成普通 Win32 路径：
+// Python sqlite3 URI 不接受 `\\?\` 前缀，Node 24.13 解析 `\\?\` 脚本路径会直接崩溃。
+fn shell_job_paths(db_path: &Path, task: i64, rev: i64, stamp: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let db = shell_compatible_db_path(db_path);
+    let tools = workbench_root(&db).join("tools").join("x-article-publish");
+    let outdir = db
+        .with_file_name("article-auto-dispatch")
+        .join(format!("task{task}-r{rev}-{stamp}"));
+    let shell_dir = db.with_file_name("article-shell");
+    (db, tools, outdir, shell_dir)
+}
+
 fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
-    let root = workbench_root(&app.db);
     let stamp = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let (db, tools, outdir, shell_dir) = shell_job_paths(&app.db, row.task, row.rev, &stamp);
     ShellJob {
         task: row.task,
         day: row.day.clone(),
         fact: row.fact.clone(),
         rev: row.rev,
         digest: row.digest.clone(),
-        db: shell_compatible_db_path(&app.db),
-        tools: root.join("tools").join("x-article-publish"),
-        outdir: app
-            .db
-            .with_file_name("article-auto-dispatch")
-            .join(format!("task{}-r{}-{}", row.task, row.rev, stamp)),
-        shell_dir: app.db.with_file_name("article-shell"),
+        db,
+        tools,
+        outdir,
+        shell_dir,
         api_base: format!("http://127.0.0.1:{}", app.port),
     }
 }
@@ -1644,6 +1656,26 @@ mod shell_closeout_tests {
     fn shell_db_path_is_unchanged_off_windows() {
         let path = Path::new("/srv/yangmao/state/ops.sqlite3");
         assert_eq!(shell_compatible_db_path(path), path.to_path_buf());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_job_paths_strip_windows_extended_length_prefixes() {
+        let (db, tools, outdir, shell_dir) = shell_job_paths(
+            Path::new(r"\\?\J:\PigeonYang\yangmao-ops\state\ops.sqlite3"),
+            11603,
+            1,
+            "20261228165950045",
+        );
+        assert_eq!(db, PathBuf::from(r"J:\PigeonYang\yangmao-ops\state\ops.sqlite3"));
+        assert_eq!(tools, PathBuf::from(r"J:\PigeonYang\yangmao-ops\tools\x-article-publish"));
+        assert_eq!(
+            outdir,
+            PathBuf::from(
+                r"J:\PigeonYang\yangmao-ops\state\article-auto-dispatch\task11603-r1-20261228165950045"
+            )
+        );
+        assert_eq!(shell_dir, PathBuf::from(r"J:\PigeonYang\yangmao-ops\state\article-shell"));
     }
 }
 
@@ -2528,7 +2560,60 @@ mod direct_article_schedule_tests {
             publish_window(&due_at, &closes_at),
         )
         .unwrap_err();
-        assert!(error.1.contains("materialize 准备失败"), "{}", error.1);
+        assert!(error.1.contains("准备阶段失败"), "{}", error.1);
+    }
+
+    #[test]
+    fn package_failure_retries_along_the_same_dispatch_row() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        outcome(
+            &db,
+            &row,
+            "blocked",
+            None,
+            &json!({"reason":"thin_shell_preparation_failed","stage":"package",
+                "runner":SHELL_RUNNER,"evidence_dir":"os-temp-evidence","automatic_retry":false}),
+        )
+        .unwrap();
+
+        let (due_at, closes_at, _) = stamps(120);
+        article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert!(row.intent.is_none() && row.payload.is_none() && row.post.is_none());
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "thin_shell_materialize_retry_granted");
+        assert_eq!(data["retry_of"]["stage"], "package");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "补发必须沿原 dispatch row，不新增第二发布链"
+        );
     }
 
     #[test]
