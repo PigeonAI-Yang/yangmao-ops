@@ -469,6 +469,11 @@ pub(crate) async fn route(axum::extract::State(app):axum::extract::State<Arc<App
     v["managed_chrome_forum_reddit"]=json!(lane_rows.collect::<rusqlite::Result<Vec<_>>>().map_err(anyhow::Error::from)?);
     v["release_state"]=release_status(&c,&app,&day)?;
     v["w1_disposition_checked"]=json!(w1_disposition(&c,&app,&day)?);
+    let completeness=crate::morning_overview::production_completeness(&app,&day)
+        .unwrap_or_else(|e|json!({"complete":false,"selection_allowed":false,"error":format!("{e:#}"),"incomplete_lanes":[]}));
+    v["native_production_complete"]=completeness["complete"].clone();
+    v["selection_allowed"]=completeness["selection_allowed"].clone();
+    v["production_completeness"]=completeness;
     if available(&c,&day)?{
         let (version,parameters)=crate::task_parameters::for_day(&c,&day)?;
         v["frozen_parameters"]=json!({"version":version,"parameters":parameters});

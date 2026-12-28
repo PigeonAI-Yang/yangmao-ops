@@ -761,6 +761,22 @@ fn overview(app: &App, day: &str) -> Result<Value> {
     }))
 }
 
+
+fn completeness_from_lanes(lanes:&[Value])->Value {
+    let incomplete:Vec<Value>=lanes.iter().filter(|lane|lane["status"].as_str()!=Some("healthy")).map(|lane|json!({
+        "id":lane["id"],"status":lane["status"],"reason":lane["reason"]
+    })).collect();
+    let complete=lanes.len()>=21 && incomplete.is_empty();
+    json!({"complete":complete,"selection_allowed":complete,"incomplete_lanes":incomplete,
+        "basis":"all 21 morning-overview lanes healthy"})
+}
+
+pub(crate) fn production_completeness(app:&App,day:&str)->Result<Value> {
+    let body=overview(app,day)?;
+    let lanes=body["lanes"].as_array().context("晨采总览缺车道")?;
+    Ok(completeness_from_lanes(lanes))
+}
+
 pub(crate) async fn read(State(app): State<Arc<App>>, Route(day): Route<String>, h: HeaderMap) -> ApiResult<Json<Value>> {
     crate::same_host(&app, &h)?;
     crate::valid_day(&day)?;
@@ -984,5 +1000,19 @@ mod tests {
         let nodeseek = lane(&view, "nodeseek");
         assert_eq!(nodeseek["status"], "healthy");
         assert_eq!(nodeseek["items"], 15);
+    }
+
+    #[test]
+    fn production_completeness_is_true_only_when_all_twenty_one_lanes_are_healthy() {
+        let healthy=(0..21).map(|i|json!({"id":format!("lane-{i}"),"status":"healthy","reason":null})).collect::<Vec<_>>();
+        assert_eq!(completeness_from_lanes(&healthy)["complete"],true);
+        let mut one_gap=healthy.clone();
+        one_gap[3]["status"]="partial".into();
+        one_gap[3]["reason"]="gap".into();
+        let report=completeness_from_lanes(&one_gap);
+        assert_eq!(report["complete"],false);
+        assert_eq!(report["selection_allowed"],false);
+        assert_eq!(report["incomplete_lanes"].as_array().unwrap().len(),1);
+        assert_eq!(completeness_from_lanes(&healthy[..20])["complete"],false);
     }
 }

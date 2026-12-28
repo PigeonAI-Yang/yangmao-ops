@@ -12,9 +12,14 @@
 | X 名单 intake | `POST /api/x-list-intake`；AI 常用 same-host 动作 `summary/grant/grant_reserved/continue`，`claim/batch/finish` 属已配对扩展执行端，不用 AI 手动重放 |
 | W1 来源状态 | `GET /api/days/:date/morning-w1` |
 | W1 漏班补缺 | `POST /api/days/:date/morning-w1`，body `{action:"catch_up"}`；仅当响应 `automatic.catchup_available:true` 且本日获 Native 接班许可时有效 |
+| W1 修复重读 | `POST /api/days/:date/morning-w1`，body `{action:"repair","groups":["<w1_groups.id>"],"actor":"采集","reason":"<为什么原回执是读取器缺陷>","allow_access_stop_retry":false}`；`allow_access_stop_retry` 省略等同 false，只重排已结账的 `partial/not_read` 组。登录、拒绝、验证、401/403/407/429 证据不能用它绕过。仅当人工核对旧停点已失效时，才可对个别 `protected_stop` 组显式传 `allow_access_stop_retry:true`；每组重试仍由正式读取器重新取证 |
 | Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB） |
 
 `morning-overview` 响应按 `groups[].lanes[]` 给出 X 六名单、论坛/Linux DO/V2EX、W1、Reddit、GitHub 和其他来源；每条 lane 有 `status`、`items`、`updated_at`、`reason`、`receipt`、`control_href` 与 `action_available`。`receipt` 可能是上面的 artifact href，也可能是 `/api/days/:date/native-material/<sha>` 或 `null`；NodeSeek 的完整原件列表在 `extra_receipts[]`。不要用 SQLite 猜晨采状态。
+
+W1 Native 读取器会直接跟随至多 4 次 HTTPS 跳转（不携带 Cookie/登录态），优先协商 gzip/deflate；压缩网络上限 1 MiB、解压后正文上限 4 MiB。旧页面标题只作为身份证据：标题完全匹配时 `reader_state:"captured"`；标题已变化但当前页是实质非错误 HTML 时记为 `captured_marker_unconfirmed`；新恢复/新登记来源无历史标题时记为 `captured_bootstrap`。后两者仍是透明实读证据，不是伪造的历史标记。静态正文不足、错误页、登录/验证/拒绝或超出上限仍保持 `partial`/`not_read`/停点，不放宽验收。
+
+`GET /api/days/:date/morning-round` 的 `native_production_complete` 与 `selection_allowed` 由同一业务日 `morning-overview` 的 21 条车道实况派生：只有 21 条全部 `healthy` 才为 `true`；`production_completeness.incomplete_lanes[]` 会列出仍未健康的 lane、状态和原因。不要用旧字段常量或单一来源状态推断整班完成。
 
 ## 清单、铸槽与存稿
 

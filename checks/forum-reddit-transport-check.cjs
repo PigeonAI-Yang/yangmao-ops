@@ -174,6 +174,22 @@ function transportWorld() {
   const normalLinuxBody = `福利羊毛 登录 验证码 ${"正常讨论内容 ".repeat(240)}`;
   ck("linux.do 长列表页含验证码字样不误判停点", extractorStop("最新福利羊毛话题 - LINUX DO", normalLinuxBody, 200) === null);
 
+  function v2exTopicStop(body) {
+    const page = {
+      document: {title: "做了一个偷懒摸鱼的 ADE - V2EX", body: {innerText: body, querySelector: () => null}, visibilityState: "visible",
+        querySelector: sel => sel.includes(".topic_content") ?
+          {querySelectorAll: () => [], closest: () => null} : null,
+        querySelectorAll: () => []},
+      location: {href: "https://www.v2ex.com/t/1268020", hostname: "www.v2ex.com"},
+      performance: {getEntriesByType: () => [{responseStatus: 200}]},
+      URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise,
+    };
+    vm.createContext(page);
+    vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), page);
+    return page.YangmaoForumReddit.extractInPage("forum", "topic").stop;
+  }
+  ck("V2EX 短详情页页眉登录/注册不误判登录墙", v2exTopicStop("首页 注册 登录 V2EX › 分享创造 做了一个偷懒摸鱼的 ADE 以前用 AI 开发") === null);
+
   const link = {innerText: "测试话题", textContent: "测试话题", getAttribute: name => name === "href" ? "/t/topic/123" : null};
   const timeEl = {innerText: "1 分钟", textContent: "1 分钟", getAttribute: () => null};
   const countEl = {innerText: "7", textContent: "7", getAttribute: () => null};
