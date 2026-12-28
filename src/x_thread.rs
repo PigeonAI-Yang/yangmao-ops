@@ -42,7 +42,12 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         release_id INTEGER NOT NULL, segment INTEGER NOT NULL CHECK(segment>=1), attempt TEXT NOT NULL UNIQUE,
         body_sha TEXT NOT NULL, parent_url TEXT, media TEXT NOT NULL, intent_at TEXT NOT NULL,
         permalink TEXT UNIQUE, published_at TEXT, observed_at TEXT, receipt TEXT,
-        PRIMARY KEY(release_id,segment),FOREIGN KEY(release_id) REFERENCES x_thread_releases(id));")?;
+        PRIMARY KEY(release_id,segment),FOREIGN KEY(release_id) REFERENCES x_thread_releases(id));
+      CREATE TABLE IF NOT EXISTS x_thread_release_extensions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, release_id INTEGER NOT NULL, day TEXT NOT NULL, fact TEXT NOT NULL,
+        task INTEGER NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, old_opens TEXT NOT NULL, old_closes TEXT NOT NULL,
+        new_opens TEXT NOT NULL, new_closes TEXT NOT NULL, note TEXT NOT NULL,
+        FOREIGN KEY(release_id) REFERENCES x_thread_releases(id));")?;
     Ok(())
 }
 
@@ -174,6 +179,7 @@ pub(crate) fn role(c: &Connection, day: &str, task: i64) -> ApiResult<Role> {
 
 pub(crate) struct Release {
     pub(crate) id: i64,
+    pub(crate) fact: String,
     pub(crate) rev: i64,
     pub(crate) source_task: i64,
     pub(crate) source_seq: i64,
@@ -184,10 +190,10 @@ pub(crate) struct Release {
     pub(crate) superseded: bool,
 }
 pub(crate) fn release(c: &Connection, day: &str, task: i64, id: i64) -> ApiResult<Release> {
-    c.query_row("SELECT id,rev,source_task,source_seq,publisher,approved_sha,opened,closes,superseded_at IS NOT NULL
+    c.query_row("SELECT id,rev,source_task,source_seq,publisher,approved_sha,opened,closes,superseded_at IS NOT NULL,fact
         FROM x_thread_releases WHERE day=?1 AND task=?2 AND id=?3",params![day,task,id],
         |r|Ok(Release{id:r.get(0)?,rev:r.get(1)?,source_task:r.get(2)?,source_seq:r.get(3)?,publisher:r.get(4)?,
-            approved:r.get(5)?,opens:r.get(6)?,closes:r.get(7)?,superseded:r.get(8)?}))
+            approved:r.get(5)?,opens:r.get(6)?,closes:r.get(7)?,superseded:r.get(8)?,fact:r.get(9)?}))
         .optional().map_err(sql)?.ok_or_else(||no("没有本任务同一版本的串帖放行"))
 }
 
@@ -447,6 +453,13 @@ pub(crate) enum Action {
         expires_at: String,
         note: String,
     },
+    ExtendWindow {
+        actor: String,
+        release_id: i64,
+        opens_at: String,
+        expires_at: String,
+        note: String,
+    },
     PrepareRoot {
         actor: String,
         release_id: i64,
@@ -557,7 +570,7 @@ pub(crate) fn apply_core(c: &mut Connection, day: &str, task: i64, action: Actio
                     || time(&closed)? != closes
                     || old_note != note
                 {
-                    return Err(no("此稿版已有放行记录，不能重开或改写"));
+                    return Err(no("此稿版已有放行记录，不能重开或改写；时窗可用 extend_window 延期"));
                 }
             } else {
                 let submitted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM x_thread_segments s JOIN x_thread_releases r ON r.id=s.release_id
@@ -569,6 +582,61 @@ pub(crate) fn apply_core(c: &mut Connection, day: &str, task: i64, action: Actio
                 tx.execute("INSERT INTO x_thread_releases(day,fact,channel,rev,task,source_task,source_seq,publisher,released_by,approved_sha,note,opened,closes,released_at)
                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![day,role.fact,CHANNEL,revision,task,source,seq,role.publisher,actor,digest,note,opens.to_rfc3339(),closes.to_rfc3339(),at]).map_err(sql)?;
+            }
+        }
+        // 延期放行时窗（工作流加固 #2）：不新建 release、不重造链，只在尚无任何
+        // 分段提交意图时改这一条放行记录的 opens/closes，并逐次留审计行。
+        // 一旦已有 intent/提交，只许按原记录对账，时窗不再可改。
+        Action::ExtendWindow {
+            actor,
+            release_id,
+            opens_at,
+            expires_at,
+            note,
+        } => {
+            if actor != role.dispatcher
+                || actor == role.publisher
+                || role.state != "claimed"
+                || !present(&note, 1000)
+            {
+                return Err(no(
+                    "延期放行时窗须由原发布任务派单人办理（不能是发布岗本人），并写明依据",
+                ));
+            }
+            let (opens, closes) = (time(&opens_at)?, time(&expires_at)?);
+            if closes <= now || opens >= closes || closes - opens > Duration::hours(24) {
+                return Err(bad("填写有效的逐稿放行时窗，最长 24 小时"));
+            }
+            let r = release(&tx, &day, task, release_id)?;
+            if r.fact != role.fact {
+                return Err(no("放行记录不属于本任务选题"));
+            }
+            if r.superseded {
+                return Err(no("该放行记录已被替代，不能延期"));
+            }
+            let submitted: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM x_thread_segments WHERE release_id=?1)",
+                    [r.id],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if submitted {
+                return Err(no("该放行已有提交意图，只能按原记录对账，不能延期时窗"));
+            }
+            if time(&r.opens)? != opens || time(&r.closes)? != closes {
+                let (new_opens, new_closes) = (opens.to_rfc3339(), closes.to_rfc3339());
+                tx.execute(
+                    "UPDATE x_thread_releases SET opened=?2,closes=?3 WHERE id=?1",
+                    params![r.id, new_opens, new_closes],
+                )
+                .map_err(sql)?;
+                tx.execute(
+                    "INSERT INTO x_thread_release_extensions(release_id,day,fact,task,actor,at,old_opens,old_closes,new_opens,new_closes,note)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    params![r.id, day, role.fact, task, actor, at, r.opens, r.closes, new_opens, new_closes, note],
+                )
+                .map_err(sql)?;
             }
         }
         Action::PrepareRoot { actor, release_id } => {
@@ -767,4 +835,260 @@ pub(crate) fn apply_core(c: &mut Connection, day: &str, task: i64, action: Actio
         response["submission"] = state;
     }
     Ok(Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    const DAY: &str = "2026-12-28";
+    const FACT: &str = "D-TEST-01";
+    const TASK: i64 = 900;
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT,kind TEXT,fact TEXT,state TEXT,assignee TEXT,dispatcher TEXT);
+             CREATE TABLE role_work_packages(task_id INTEGER,seq INTEGER,PRIMARY KEY(task_id,seq));
+             CREATE TABLE draft_versions(day TEXT,fact TEXT,channel TEXT,rev INTEGER,title TEXT,body TEXT,PRIMARY KEY(day,fact,channel,rev));
+             CREATE TABLE firefox_effective_stops(number INTEGER,account TEXT,reason TEXT,at TEXT,not_before TEXT,evidence TEXT,task INTEGER,scope TEXT,cleared_at TEXT);",
+        )
+        .unwrap();
+        schema(&c).unwrap();
+        c.execute("INSERT INTO role_work_packages(task_id,seq) VALUES(899,1)", []).unwrap();
+        let body = json!({"segments":[
+            {"body":"首段正文","media_ids":[]},
+            {"body":"第二段正文","media_ids":[]},
+            {"body":"第三段正文","media_ids":[]}
+        ]})
+        .to_string();
+        c.execute(
+            "INSERT INTO draft_versions(day,fact,channel,rev,title,body) VALUES(?1,?2,'x_thread',2,'串帖标题',?3)",
+            params![DAY, FACT, body],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO role_work(id,day,kind,fact,state,assignee,dispatcher) VALUES(900,?1,'publish',?2,'claimed','CEO','哈基米')",
+            params![DAY, FACT],
+        )
+        .unwrap();
+        c
+    }
+
+    fn seed_release(c: &Connection, opens: &str, closes: &str) {
+        c.execute(
+            "INSERT INTO x_thread_releases(id,day,fact,channel,rev,task,source_task,source_seq,publisher,released_by,approved_sha,note,opened,closes,released_at)
+             VALUES(1,?1,?2,'x_thread',2,900,899,1,'CEO','哈基米','sha','放行',?3,?4,'2026-12-28T00:00:00Z')",
+            params![DAY, FACT, opens, closes],
+        )
+        .unwrap();
+    }
+
+    fn extend<T: chrono::TimeZone>(release_id: i64, actor: &str, opens: DateTime<T>, closes: DateTime<T>, note: &str) -> Action {
+        Action::ExtendWindow {
+            actor: actor.into(),
+            release_id,
+            opens_at: opens.to_rfc3339(),
+            expires_at: closes.to_rfc3339(),
+            note: note.into(),
+        }
+    }
+
+    fn release_view(c: &Connection) -> Value {
+        read_view(c, DAY, TASK).unwrap()["releases"][0].clone()
+    }
+
+    fn audit_rows(c: &Connection) -> Vec<(String, String, String, String, String, String, String, String, i64)> {
+        let mut q = c
+            .prepare("SELECT actor,at,old_opens,old_closes,new_opens,new_closes,note,day,task FROM x_thread_release_extensions ORDER BY id")
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    fn instant(s: &str) -> DateTime<FixedOffset> {
+        time(s).unwrap()
+    }
+
+    #[test]
+    fn extend_window_reopens_expired_release_for_next_segment() {
+        let mut c = db();
+        let now = Utc::now();
+        let old_opens = (now - Duration::hours(4)).to_rfc3339();
+        let old_closes = (now - Duration::hours(1)).to_rfc3339();
+        seed_release(&c, &old_opens, &old_closes);
+        let before = release_view(&c);
+        assert_eq!(before["state"], "window_closed");
+        assert!(before["next_segment"].is_null());
+
+        let opens = now - Duration::minutes(5);
+        let closes = now + Duration::hours(20);
+        let out = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", opens, closes, "修 lane 后延期时窗"), true).unwrap().0;
+        let r = &out["releases"][0];
+        assert_eq!(r["id"], 1);
+        assert_eq!(r["state"], "ready_for_next_segment");
+        assert_eq!(r["next_segment"], 1);
+        assert_eq!(instant(r["opens_at"].as_str().unwrap()), instant(&opens.to_rfc3339()));
+        assert_eq!(instant(r["expires_at"].as_str().unwrap()), instant(&closes.to_rfc3339()));
+        // 原放行记录同一行：revision/fingerprint/released_by/released_at 原样保留，不新建 release
+        assert_eq!(r["revision"], 2);
+        assert_eq!(r["released_by"], "哈基米");
+        assert_eq!(r["released_at"], "2026-12-28T00:00:00Z");
+        let (count, sha): (i64, String) = c
+            .query_row("SELECT COUNT(*),MIN(approved_sha) FROM x_thread_releases", [], |z| Ok((z.get(0)?, z.get(1)?)))
+            .unwrap();
+        assert_eq!((count, sha.as_str()), (1, "sha"));
+
+        let rows = audit_rows(&c);
+        assert_eq!(rows.len(), 1);
+        let (actor, at, old_o, old_c, new_o, new_c, note, day, task) = &rows[0];
+        assert_eq!(actor, "哈基米");
+        assert_eq!(day, DAY);
+        assert_eq!(*task, TASK);
+        assert_eq!(old_o, &old_opens);
+        assert_eq!(old_c, &old_closes);
+        assert_eq!(instant(new_o), instant(&opens.to_rfc3339()));
+        assert_eq!(instant(new_c), instant(&closes.to_rfc3339()));
+        assert_eq!(note, "修 lane 后延期时窗");
+        assert!(instant(at) <= Utc::now());
+    }
+
+    #[test]
+    fn extend_window_same_params_is_idempotent() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(4)).to_rfc3339(), &(now - Duration::hours(1)).to_rfc3339());
+        let (opens, closes) = (now - Duration::minutes(5), now + Duration::hours(3));
+        let first = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", opens, closes, "延期"), true).unwrap().0;
+        let second = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", opens, closes, "延期"), true).unwrap().0;
+        assert_eq!(second, first);
+        assert_eq!(audit_rows(&c).len(), 1);
+        assert_eq!(instant(release_view(&c)["expires_at"].as_str().unwrap()), instant(&closes.to_rfc3339()));
+    }
+
+    #[test]
+    fn extend_window_rejects_release_with_any_segment_intent() {
+        let mut c = db();
+        let now = Utc::now();
+        let old_opens = (now - Duration::hours(4)).to_rfc3339();
+        let old_closes = (now - Duration::hours(1)).to_rfc3339();
+        seed_release(&c, &old_opens, &old_closes);
+        c.execute(
+            "INSERT INTO x_thread_segments(release_id,segment,attempt,body_sha,parent_url,media,intent_at)
+             VALUES(1,1,'tick','deadbeef',NULL,'[]',?1)",
+            [(now - Duration::hours(3)).to_rfc3339()],
+        )
+        .unwrap();
+        let err = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", now - Duration::minutes(5), now + Duration::hours(3), "延期"), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let r = release_view(&c);
+        assert_eq!(r["opens_at"], old_opens);
+        assert_eq!(r["expires_at"], old_closes);
+        assert_eq!(r["state"], "reconcile_only");
+        assert!(audit_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn extend_window_rejects_non_dispatcher_and_publisher_self() {
+        let mut c = db();
+        let now = Utc::now();
+        let old_opens = (now - Duration::hours(4)).to_rfc3339();
+        let old_closes = (now - Duration::hours(1)).to_rfc3339();
+        seed_release(&c, &old_opens, &old_closes);
+        for actor in ["CEO", "路人"] {
+            let err = apply_core(&mut c, DAY, TASK, extend(1, actor, now - Duration::minutes(5), now + Duration::hours(3), "延期"), true).unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT, "actor={actor}");
+        }
+        let r = release_view(&c);
+        assert_eq!(r["opens_at"], old_opens);
+        assert_eq!(r["expires_at"], old_closes);
+        assert!(audit_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn extend_window_rejects_invalid_window_and_note() {
+        let mut c = db();
+        let now = Utc::now();
+        let old_opens = (now - Duration::hours(4)).to_rfc3339();
+        let old_closes = (now - Duration::hours(1)).to_rfc3339();
+        seed_release(&c, &old_opens, &old_closes);
+        let bad_windows = [
+            (now - Duration::hours(2), now - Duration::minutes(1)), // 已过期
+            (now - Duration::hours(1), now + Duration::hours(24)),  // 超过 24 小时
+            (now + Duration::hours(2), now + Duration::hours(1)),   // 倒挂
+        ];
+        for (opens, closes) in bad_windows {
+            let err = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", opens, closes, "延期"), true).unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{opens} → {closes}");
+        }
+        let no_tz = Action::ExtendWindow {
+            actor: "哈基米".into(),
+            release_id: 1,
+            opens_at: "2026-12-29T10:00:00".into(),
+            expires_at: "2026-12-29T12:00:00".into(),
+            note: "延期".into(),
+        };
+        assert_eq!(apply_core(&mut c, DAY, TASK, no_tz, true).unwrap_err().0, StatusCode::BAD_REQUEST);
+        let long_note = "字".repeat(1001);
+        for note in ["", "   ", long_note.as_str()] {
+            let err = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", now - Duration::minutes(5), now + Duration::hours(3), note), true).unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT);
+        }
+        let r = release_view(&c);
+        assert_eq!(r["opens_at"], old_opens);
+        assert_eq!(r["expires_at"], old_closes);
+        assert!(audit_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn extend_window_rejects_superseded_or_foreign_release() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(4)).to_rfc3339(), &(now - Duration::hours(1)).to_rfc3339());
+        // 别的任务的 release_id：本任务路径找不到
+        let err = apply_core(&mut c, DAY, TASK, extend(99, "哈基米", now - Duration::minutes(5), now + Duration::hours(3), "延期"), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // 同 task 但选题不符的 release
+        c.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body) VALUES(?1,'D-OTHER','x_thread',2,'别题','{}')", [DAY]).unwrap();
+        c.execute(
+            "INSERT INTO x_thread_releases(id,day,fact,channel,rev,task,source_task,source_seq,publisher,released_by,approved_sha,note,opened,closes,released_at)
+             VALUES(2,?1,'D-OTHER','x_thread',2,900,899,1,'CEO','哈基米','sha','放行',?2,?3,'2026-12-28T00:00:00Z')",
+            params![DAY, (now - Duration::hours(4)).to_rfc3339(), (now - Duration::hours(1)).to_rfc3339()],
+        )
+        .unwrap();
+        let err = apply_core(&mut c, DAY, TASK, extend(2, "哈基米", now - Duration::minutes(5), now + Duration::hours(3), "延期"), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // 已 superseded 的 release
+        c.execute("UPDATE x_thread_releases SET superseded_at=?1 WHERE id=1", [now.to_rfc3339()]).unwrap();
+        let err = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", now - Duration::minutes(5), now + Duration::hours(3), "延期"), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(audit_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn extend_window_while_open_keeps_ready_state_and_extends_closes() {
+        let mut c = db();
+        let now = Utc::now();
+        let old_opens = (now - Duration::hours(1)).to_rfc3339();
+        let old_closes = (now + Duration::hours(1)).to_rfc3339();
+        seed_release(&c, &old_opens, &old_closes);
+        let before = release_view(&c);
+        assert_eq!(before["state"], "ready_for_next_segment");
+        assert_eq!(before["next_segment"], 1);
+        let closes = now + Duration::hours(23);
+        let out = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", now - Duration::minutes(10), closes, "提前续窗"), true).unwrap().0;
+        let r = &out["releases"][0];
+        assert_eq!(r["state"], "ready_for_next_segment");
+        assert_eq!(r["next_segment"], 1);
+        assert_eq!(instant(r["expires_at"].as_str().unwrap()), instant(&closes.to_rfc3339()));
+        let rows = audit_rows(&c);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, old_opens);
+        assert_eq!(rows[0].3, old_closes);
+    }
 }

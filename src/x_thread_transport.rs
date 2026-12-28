@@ -194,7 +194,7 @@ mod tests {
         x_thread::schema(&c).unwrap();
         c.execute_batch("CREATE TABLE IF NOT EXISTS local_media(day TEXT,fact TEXT,id TEXT,mime TEXT,bytes BLOB,PRIMARY KEY(day,fact,id));
             CREATE TABLE IF NOT EXISTS role_work(id INTEGER PRIMARY KEY,day TEXT,kind TEXT,fact TEXT,state TEXT,assignee TEXT,dispatcher TEXT);
-            CREATE TABLE IF NOT EXISTS draft_versions(day TEXT,fact TEXT,channel TEXT,rev INTEGER,body TEXT,PRIMARY KEY(day,fact,channel,rev));
+            CREATE TABLE IF NOT EXISTS draft_versions(day TEXT,fact TEXT,channel TEXT,rev INTEGER,title TEXT,body TEXT,PRIMARY KEY(day,fact,channel,rev));
             CREATE TABLE IF NOT EXISTS role_work_packages(task_id INTEGER,seq INTEGER,PRIMARY KEY(task_id,seq));
             INSERT INTO role_work_packages(task_id,seq) VALUES(899,1);
             CREATE TABLE IF NOT EXISTS task_configs(task TEXT PRIMARY KEY,enabled INTEGER,at TEXT,weekday INTEGER,version INTEGER,effective_at TEXT);
@@ -213,7 +213,7 @@ mod tests {
         ]})
         .to_string();
         c.execute(
-            "INSERT INTO draft_versions(day,fact,channel,rev,body) VALUES(?1,?2,'x_thread',2,?3)",
+            "INSERT INTO draft_versions(day,fact,channel,rev,title,body) VALUES(?1,?2,'x_thread',2,'串帖标题',?3)",
             params![day, fact, body],
         )
         .unwrap();
@@ -276,6 +276,45 @@ mod tests {
         assert_eq!(job["index"], 1);
         assert_eq!(job["attempt_id"], "tick");
         assert!(job["parent_url"].is_null());
+    }
+
+    #[test]
+    fn extend_window_reopens_expired_release_to_next_job() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(
+            &c,
+            &(now - chrono::Duration::hours(4)).to_rfc3339(),
+            &(now - chrono::Duration::hours(1)).to_rfc3339(),
+        );
+        assert!(next_job(&c).unwrap()["job"].is_null());
+        let closes = now + chrono::Duration::hours(2);
+        let _ = x_thread::apply_core(
+            &mut c,
+            "2026-12-28",
+            900,
+            x_thread::Action::ExtendWindow {
+                actor: "哈基米".into(),
+                release_id: 1,
+                opens_at: (now - chrono::Duration::minutes(5)).to_rfc3339(),
+                expires_at: closes.to_rfc3339(),
+                note: "修完 lane 后延期".into(),
+            },
+            true,
+        )
+        .unwrap();
+        let out = next_job(&c).unwrap();
+        let job = &out["job"];
+        assert_eq!(job["state"], "execute");
+        assert_eq!(job["index"], 1);
+        assert_eq!(job["total"], 3);
+        assert_eq!(job["release_id"], 1);
+        assert_eq!(job["task"], 900);
+        assert_eq!(job["body"], "首段正文");
+        assert_eq!(
+            x_thread::time(job["expires_at"].as_str().unwrap()).unwrap(),
+            x_thread::time(&closes.to_rfc3339()).unwrap()
+        );
     }
 
     #[test]

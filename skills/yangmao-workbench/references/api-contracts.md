@@ -279,7 +279,24 @@ writing-handoff 签发 `x_thread` 后，canonical 正式交付单是 `kind="thre
 }
 ```
 
-`release` 只写 `x_thread_releases`，不触发浏览器。`opens_at/expires_at` 必须带时区、窗口有效且最长 24 小时；`actor` 必须是 publish 单 dispatcher 且不能是 publisher。重复同参数幂等，换稿、换窗口或已有提交意图不能另开首段。
+`release` 只写 `x_thread_releases`，不触发浏览器。`opens_at/expires_at` 必须带时区、窗口有效且最长 24 小时；`actor` 必须是 publish 单 dispatcher 且不能是 publisher。重复同参数幂等，换稿、换窗口或已有提交意图不能另开首段（换窗口改用下方 `extend_window`，不要重发 `release`）。
+
+放行时窗在 24 小时上限内尽量开足（例如 `opens_at` 取当前时刻、`expires_at` 取 24 小时后），给执行车道留足余量；开窗前先自检 x_thread 车道：扩展在线且心跳新鲜、车道遥测 `diagnostics.x_thread_transport` 无异常、投递开关 `x_short_local_dispatch` 开启、账号 `@ymtuanlive` 无访问停点。
+
+已有放行记录后，时窗只能用 canonical 动作 `extend_window` 延期（同一 `POST /api/days/:date/role-work/:id/x-thread` 路径，不新建 release、不重造链）：
+
+```json
+{
+  "action": "extend_window",
+  "actor": "哈基米",
+  "release_id": 123,
+  "opens_at": "YYYY-MM-DDTHH:mm:ss+08:00",
+  "expires_at": "YYYY-MM-DDTHH:mm:ss+08:00",
+  "note": "延期依据"
+}
+```
+
+`extend_window` 的权限与 `release` 相同：`actor` 必须是 publish 单 dispatcher（哈基米）且不能是 publisher（CEO），publish 单须处于 `claimed`；`release_id` 必须属于该业务日/任务/选题且未被 `superseded_at` 替代。只在该放行尚无任何分段提交意图（`x_thread_segments` 无行，含未入账的 pending intent）时可办；已有 intent 或已提交段一律 409「只能按原记录对账，不能延期时窗」。新时窗与 `release` 同口径校验：带时区、`expires_at` 晚于当前时刻、`opens_at < expires_at`、时长 ≤24 小时；`note` 非空且 ≤1000 字。动作只更新该 `x_thread_releases` 行的 `opened/closes`，保留 revision、approved_sha、released_by、released_at 等原事实；每次实际改窗在 `x_thread_release_extensions` 追加一行审计（release_id、旧 opens/closes、新 opens/closes、actor、at、note）；同参重复调用幂等成功且不重复记审计。延期后 GET 的 `state` 按新时窗重算（原 `window_closed` 回到 `waiting_window` 或 `ready_for_next_segment`，其余前置不变），扩展车道 `{"action":"next"}` 重新给出该段；`extend_window` 不在 `/api/x-thread/transport` 命令代理白名单内，扩展不能自行延期。
 
 窗口内由发布岗 CEO 在同一路径办理：
 
