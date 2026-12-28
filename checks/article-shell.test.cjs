@@ -19,8 +19,8 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null}={}){
-  let cropAt=Infinity,applied=false;
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,liveCoverRace=0}={}){
+  let cropAt=Infinity,applied=false,raceLeft=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
     if(!process.env.ARTICLE_REPLAY_NOTE||note!==fs.readFileSync(process.env.ARTICLE_REPLAY_NOTE,"utf8"))
@@ -46,8 +46,19 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       calls.push(p.type);if(releaseLost&&p.type==="mouseReleased")throw Error("lost response");
     }},tabs:{
       async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};tabs.set(seq,t);return t;},
-      async update(id,{url}){tabs.get(id).url=url;},
-      async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");return tabs.get(id);},
+      async update(id,{url,active}){
+        const t=tabs.get(id);
+        if(typeof url==="string"){
+          // liveCoverRace: 发布后导航到 status 页时先挂 pendingUrl，模拟 Chrome 导航未提交。
+          if(liveCoverRace>0&&/\/status\/\d+$/.test(url)){t.pendingUrl=url;t.url="https://x.com/ymtuanlive";raceLeft=liveCoverRace;}
+          else t.url=url;
+        }
+        if(active===true)t.active=true;
+      },
+      async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");
+        const t=tabs.get(id);
+        if(t.pendingUrl&&--raceLeft<=0){t.url=t.pendingUrl;delete t.pendingUrl;}
+        return t;},
       async remove(id){assert.ok(tabs.delete(id));},
       async reload(id){assert.equal(id,2);}
     },windows:{
@@ -222,6 +233,21 @@ test("a published article is recovered from the profile timeline when the tab do
   assert.equal(result.confirmNetwork.status,"publish_accepted");
   assert.equal(result.readbackNavigated,true);
   assert.equal(calls.filter(c=>c==="confirm").length,1);
+  assert.equal(tabs.size,0);
+});
+test("live cover read retries transient pendingUrl after readback navigation",async()=>{
+  const note="---\ncover: cover.png\n---\n# 年底这波免费云赠金别浪费\n\n年底各大厂商扎堆撒钱拉新，光是十二月下旬这波免费云额度就超过一千一百美元。\n\n第二段正文";
+  const scanPost="https://x.com/ymtuanlive/status/1234567890123456790";
+  const scan={posts:[{author:"ymtuanlive",status_id:"1234567890123456790",url:scanPost,
+    posted_at:"2026-12-28T18:11:58.000Z",
+    text:"文章 年底这波免费云赠金别浪费 年底各大厂商扎堆撒钱拉新，光是十二月下旬这波免费云额度就超过一千一百美元。"}]};
+  const {result,calls,tabs}=await replay({note,verifyOnly:false,publishNav:false,timelineScan:scan,liveCoverRace:2,
+    netEvents:[{op:"ArticleEntityPublish",type:"xmlhttprequest",status:200,ended_at:"2026-12-28T18:11:58.000Z"}]});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"published");
+  assert.equal(result.readbackNavigated,true);
+  assert.equal(result.liveCover.confirmed,true,JSON.stringify(result.liveCover));
+  assert.ok(calls.includes("cover"));
   assert.equal(tabs.size,0);
 });
 test("timeline readback refuses stale or ambiguous article candidates",async()=>{

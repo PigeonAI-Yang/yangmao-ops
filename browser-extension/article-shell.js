@@ -545,8 +545,24 @@
       outcome.postUrl=postUrl;
       if(cover){
         outcome.liveCover={confirmed:false};
-        await until(async()=>{outcome.liveCover=await act("cover");return outcome.liveCover.confirmed;},25000,"cover_unconfirmed")
-          .catch(e=>{outcome.liveCover.error=e.message;});
+        // 发布落地页可能还在导航（pendingUrl）或尚未激活，首次 act("cover") 会抛
+        // tab_changed；按 25s 窗口重试到页面就绪，绝不把瞬态导航当成封面缺失。
+        const coverEnd=Date.now()+25000;
+        do{
+          try{
+            const t=await ensureActive(main);
+            if(!t.pendingUrl&&sameUrl(t.url,owned.get(main))&&t.status==="complete"){
+              const seen=await act("cover");
+              outcome.liveCover=seen.confirmed?seen:{...seen,confirmed:false};
+              if(outcome.liveCover.confirmed)break;
+            }else outcome.liveCover={...outcome.liveCover,confirmed:false,error:"tab_changed"};
+          }catch(e){
+            outcome.liveCover={...outcome.liveCover,confirmed:false,error:String(e&&e.message||e).slice(0,120)};
+            if(e.message==="access_stopped")break;
+          }
+          await sleep(700);
+        }while(Date.now()<coverEnd);
+        if(!outcome.liveCover.confirmed&&!outcome.liveCover.error)outcome.liveCover.error="cover_unconfirmed";
       }
       return Object.assign(outcome,{ok:true,stage:"published"});
     }catch(e){
