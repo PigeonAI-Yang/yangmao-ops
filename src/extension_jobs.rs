@@ -809,10 +809,7 @@ fn run_managed_chrome_stop(app:&App)->anyhow::Result<Value>{
             .iter().find(|path|std::path::Path::new(path).is_file()).map(|s|s.to_string())
             .unwrap_or_else(||"pwsh.exe".to_string())
     }else{"pwsh".to_string()};
-    // 换装激活是同步 HTTP 写请求，整段受 20 秒写预算约束：先等窗口关掉再强杀，
-    // 实测受管 Chrome 不会优雅退出，等待上限压到 4 秒，把进程启动与强杀读回留在预算内。
-    let command=format!("& {} -Action Stop -StopTimeoutSeconds 4 -RuntimeRoot {} | ConvertTo-Json -Compress",
-        ps_single_quote(&script.to_string_lossy()),ps_single_quote(&workbench.to_string_lossy()));
+    let command=managed_chrome_stop_command(&script,workbench);
     let output=std::process::Command::new(shell)
         .args(["-NoProfile","-NonInteractive","-Command",&command])
         .output()?;
@@ -824,6 +821,42 @@ fn run_managed_chrome_stop(app:&App)->anyhow::Result<Value>{
     anyhow::ensure!(receipt["stopped"].as_bool()==Some(true)||receipt["already_absent"].as_bool()==Some(true),
         "受管 Chrome 停止未读回确认");
     Ok(receipt)
+}
+
+#[cfg(windows)]
+fn powershell_local_path(path:&std::path::Path)->std::path::PathBuf{
+    use std::path::{Component,Prefix};
+    let mut components=path.components();
+    let Some(Component::Prefix(prefix))=components.next() else{return path.to_path_buf()};
+    match prefix.kind(){
+        Prefix::VerbatimDisk(drive)=>{
+            let mut out=std::path::PathBuf::from(format!("{}:",drive as char));
+            out.push(components.as_path());
+            out
+        }
+        Prefix::VerbatimUNC(server,share)=>{
+            let mut out=std::path::PathBuf::from(r"\\");
+            out.push(server);
+            out.push(share);
+            out.push(components.as_path());
+            out
+        }
+        _=>path.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+fn powershell_local_path(path:&std::path::Path)->std::path::PathBuf{path.to_path_buf()}
+
+fn managed_chrome_stop_command(script:&std::path::Path,workbench:&std::path::Path)->String{
+    // 受管宿主目录来自 canonicalize，带 \\?\ 前缀；PowerShell 用 & 调用 \\?\ 路径下的脚本
+    // 会报 AuthorizationManager 加载失败。换装激活是同步 HTTP 写请求，整段受 20 秒写预算
+    // 约束：传给 PowerShell 的脚本与运行时目录都换成普通本地路径，并把等待窗口关掉的
+    // 上限压到 4 秒（实测受管 Chrome 不会优雅退出），把强杀与读回留在预算内。
+    let script=powershell_local_path(script);
+    let workbench=powershell_local_path(workbench);
+    format!("& {} -Action Stop -StopTimeoutSeconds 4 -RuntimeRoot {} | ConvertTo-Json -Compress",
+        ps_single_quote(&script.to_string_lossy()),ps_single_quote(&workbench.to_string_lossy()))
 }
 
 fn activation_refusal(message:&str,blockers:Value,prior_worker:Value,prior_jobs:Value,target:&Value)->(StatusCode,Value){
@@ -2439,6 +2472,23 @@ mod tests {
             .query_row("SELECT failure FROM browser_extension_activation WHERE id=1", [], |r| r.get(0))
             .unwrap();
         assert!(failed.is_none(), "a successful stop must not record a failure: {failed:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_chrome_stop_command_passes_plain_paths_to_powershell() {
+        // Host control is canonicalized (`\\?\J:\...`); PowerShell refuses to invoke a `\\?\`
+        // script path with "AuthorizationManager 加载失败", which made every activation fail
+        // in 1s before the managed Chrome was touched.
+        let command = super::managed_chrome_stop_command(
+            std::path::Path::new(r"\\?\J:\PigeonYang\yangmao-ops\state\runtime\workbench\watchdog\workbench-chrome.ps1"),
+            std::path::Path::new(r"\\?\J:\PigeonYang\yangmao-ops\state\runtime\workbench"),
+        );
+        assert!(!command.contains(r"\\?\"), "command must not carry verbatim prefixes: {command}");
+        assert_eq!(
+            command,
+            r"& 'J:\PigeonYang\yangmao-ops\state\runtime\workbench\watchdog\workbench-chrome.ps1' -Action Stop -StopTimeoutSeconds 4 -RuntimeRoot 'J:\PigeonYang\yangmao-ops\state\runtime\workbench' | ConvertTo-Json -Compress"
+        );
     }
 
     #[test]
