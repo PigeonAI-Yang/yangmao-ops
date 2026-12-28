@@ -809,7 +809,9 @@ fn run_managed_chrome_stop(app:&App)->anyhow::Result<Value>{
             .iter().find(|path|std::path::Path::new(path).is_file()).map(|s|s.to_string())
             .unwrap_or_else(||"pwsh.exe".to_string())
     }else{"pwsh".to_string()};
-    let command=format!("& {} -Action Stop -RuntimeRoot {} | ConvertTo-Json -Compress",
+    // 换装激活是同步 HTTP 写请求，整段受 20 秒写预算约束：先等窗口关掉再强杀，
+    // 实测受管 Chrome 不会优雅退出，等待上限压到 4 秒，把进程启动与强杀读回留在预算内。
+    let command=format!("& {} -Action Stop -StopTimeoutSeconds 4 -RuntimeRoot {} | ConvertTo-Json -Compress",
         ps_single_quote(&script.to_string_lossy()),ps_single_quote(&workbench.to_string_lossy()));
     let output=std::process::Command::new(shell)
         .args(["-NoProfile","-NonInteractive","-Command",&command])
@@ -845,40 +847,47 @@ fn request_activation_with_runner(app:&App,actor:&str,run_stop:impl FnOnce(&App)
     let now_dt=Utc::now();
     let at=now_dt.to_rfc3339();
     let expires=(now_dt+chrono::Duration::seconds(ACTIVATION_GATE_SECONDS)).to_rfc3339();
-    let mut rc=connection(&app.db)?;
-    let tx=rc.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-    let prior_worker=latest_chrome_worker(&tx)?.unwrap_or(Value::Null);
-    let prior_jobs=activation_job_snapshot(&tx)?;
-    if let Some(row)=activation_pending(&tx,&at)?{
-        let public=activation_public(&tx,Some(&target))?;
+    // 写池每库只有 1 条连接，HTTP 写请求整段持有写角色。下面的即时事务必须先结束并
+    // 把写连接还回池里，才能同步等待 run_stop（受管 Chrome 退出最多十几秒）：否则停止
+    // 完成后回写 stop_receipt / failed 的 connection() 会排队等自己持有的那条连接，
+    // 直到耗尽 HTTP 写预算（默认 20 秒），外层返回 500「本地写入超时」，激活永远停在 pending。
+    let (request_id,prior_worker,prior_jobs)={
+        let mut rc=connection(&app.db)?;
+        let tx=rc.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+        let prior_worker=latest_chrome_worker(&tx)?.unwrap_or(Value::Null);
+        let prior_jobs=activation_job_snapshot(&tx)?;
+        if let Some(row)=activation_pending(&tx,&at)?{
+            let public=activation_public(&tx,Some(&target))?;
+            tx.commit().map_err(db)?;
+            return Ok((StatusCode::ACCEPTED,json!({
+                "accepted":true,"deduplicated":true,"request_id":row["request_id"],"activation":public,
+                "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+            })));
+        }
+        if prior_worker.is_object()
+            && activation_target_match(&prior_worker,&target)
+            && prior_worker["last_seen_at"].as_str().and_then(parse_rfc3339)
+                .is_some_and(|seen|(now_dt-seen).num_seconds()<=ACTIVATION_WORKER_TELEMETRY_SECONDS){
+            let public=activation_public(&tx,Some(&target))?;
+            tx.commit().map_err(db)?;
+            return Ok((StatusCode::OK,json!({
+                "accepted":false,"already_on_target":true,"activation":public,
+                "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+            })));
+        }
+        let blockers=activation_blockers(&tx,now_dt)?;
+        if activation_has_blockers(&blockers){
+            tx.commit().map_err(db)?;
+            return Ok(activation_refusal("存在在途或提交风险单，按 fail-closed 拒绝激活",blockers,prior_worker,prior_jobs,&target));
+        }
+        let request_id:String=tx.query_row("SELECT lower(hex(randomblob(16)))",[],|r|r.get(0)).map_err(db)?;
+        tx.execute("INSERT OR REPLACE INTO browser_extension_activation(
+            id,request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,updated_at)
+            VALUES(1,?1,'pending',?2,?3,?4,?5,?6,?7,?2)",
+            params![request_id,at,expires,actor,prior_worker.to_string(),prior_jobs.to_string(),target.to_string()]).map_err(db)?;
         tx.commit().map_err(db)?;
-        return Ok((StatusCode::ACCEPTED,json!({
-            "accepted":true,"deduplicated":true,"request_id":row["request_id"],"activation":public,
-            "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
-        })));
-    }
-    if prior_worker.is_object()
-        && activation_target_match(&prior_worker,&target)
-        && prior_worker["last_seen_at"].as_str().and_then(parse_rfc3339)
-            .is_some_and(|seen|(now_dt-seen).num_seconds()<=ACTIVATION_WORKER_TELEMETRY_SECONDS){
-        let public=activation_public(&tx,Some(&target))?;
-        tx.commit().map_err(db)?;
-        return Ok((StatusCode::OK,json!({
-            "accepted":false,"already_on_target":true,"activation":public,
-            "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
-        })));
-    }
-    let blockers=activation_blockers(&tx,now_dt)?;
-    if activation_has_blockers(&blockers){
-        tx.commit().map_err(db)?;
-        return Ok(activation_refusal("存在在途或提交风险单，按 fail-closed 拒绝激活",blockers,prior_worker,prior_jobs,&target));
-    }
-    let request_id:String=tx.query_row("SELECT lower(hex(randomblob(16)))",[],|r|r.get(0)).map_err(db)?;
-    tx.execute("INSERT OR REPLACE INTO browser_extension_activation(
-        id,request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,updated_at)
-        VALUES(1,?1,'pending',?2,?3,?4,?5,?6,?7,?2)",
-        params![request_id,at,expires,actor,prior_worker.to_string(),prior_jobs.to_string(),target.to_string()]).map_err(db)?;
-    tx.commit().map_err(db)?;
+        (request_id,prior_worker,prior_jobs)
+    };
 
     match run_stop(app){
         Ok(receipt)=>{
@@ -2395,6 +2404,41 @@ mod tests {
         assert_eq!(public["outcome"], json!("completed_on_target"));
         assert_eq!(public["latest_worker"]["build_id"], json!(target_build));
         assert_eq!(public["target_match"], json!(true));
+    }
+
+    #[test]
+    fn activation_releases_write_pool_connection_before_stop_runner() {
+        let target_build = "activation-target-test-r162";
+        let (app, _root) = activation_fixture("release-write-pool", target_build);
+        let old_booted = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        activation_insert_worker(&app, "activation-old-test-r161", &old_booted, "0.3.299", None);
+        // Same single-writer lane as the HTTP write middleware: the handler must hand the
+        // connection back before it blocks on the stop runner.
+        let _http_role = crate::pool::enter_http_write_role("POST /api/browser-extension/runtime-activation");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (status, body) = crate::pool::with_deadline(Some(deadline), || {
+            super::request_activation_with_runner(&app, "test", |app| {
+                let c = crate::connection(&app.db)
+                    .expect("stop runner must run after the handler returns its write connection");
+                let state: String = c
+                    .query_row("SELECT state FROM browser_extension_activation WHERE id=1", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(state, "pending");
+                drop(c);
+                Ok(json!({"stopped": true, "prior_pid": 1234}))
+            })
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(body["stop_receipt"]["stopped"], json!(true));
+        let c = crate::connection(&app.db).unwrap();
+        let receipt: Option<String> = c
+            .query_row("SELECT stop_receipt FROM browser_extension_activation WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert!(receipt.unwrap_or_default().contains("\"stopped\":true"), "stop receipt must be recorded after the runner returns");
+        let failed: Option<String> = c
+            .query_row("SELECT failure FROM browser_extension_activation WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert!(failed.is_none(), "a successful stop must not record a failure: {failed:?}");
     }
 
     #[test]
