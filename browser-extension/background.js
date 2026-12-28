@@ -269,7 +269,8 @@ function injectionBudget(phase){
   if(phase==="prepare_text"||phase==="open_native")return 60*1000;
   return 20*1000;
 }
-async function runInjection(init,phase){
+async function runInjection(init,phase,budgetMs){
+  const budget=Number.isFinite(budgetMs)&&budgetMs>0?budgetMs:injectionBudget(phase);
   let timer=null;
   try{
     return await Promise.race([
@@ -277,7 +278,7 @@ async function runInjection(init,phase){
       new Promise((_,reject)=>{
         timer=setTimeout(()=>reject(Object.assign(new Error("script_injection_timeout"),
           {code:"script_injection_timeout",phase:typeof phase==="string"?phase:null,
-           budget_ms:injectionBudget(phase)})),injectionBudget(phase));
+           budget_ms:budget})),budget);
       }),
     ]);
   }finally{

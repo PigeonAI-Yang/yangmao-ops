@@ -1,5 +1,6 @@
 const fs = require("fs");
 const vm = require("vm");
+const path = require("path");
 
 // item 244 DOM 滚动退役 harness（CTO msg_8816041706e0 捆绑批次）。
 // 两层验证，全部驱动真实源码而非抄写副本：
@@ -8,8 +9,8 @@ const vm = require("vm");
 //   视觉层 V1-V4：vm 驱动真实 chromeGrowthVisible（整文件即该函数），
 //   以最小 DOM 替身验证 home 检测锚新形状。
 
-const chromeSrc = fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/growth-chrome.js", "utf8");
-const visibleSrc = fs.readFileSync("J:/PigeonYang/yangmao-ops/browser-extension/growth-visible.js", "utf8");
+const chromeSrc = fs.readFileSync(path.join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
+const visibleSrc = fs.readFileSync(path.join(__dirname, "..", "browser-extension", "growth-visible.js"), "utf8");
 
 const results = [];
 function check(name, cond, detail) {
@@ -63,6 +64,10 @@ const deathFn = extract(chromeSrc, "growthHomeDeathEvidence");
 const defaultsIdx = chromeSrc.indexOf("const growthHomeHydrationDefaults");
 const defaultsDecl = chromeSrc.slice(defaultsIdx, chromeSrc.indexOf("\n", defaultsIdx) + 1);
 const retryCfgFn = extract(chromeSrc, "growthHomeRetryConfig");
+const timingDefaultsIdx = chromeSrc.indexOf("const growthTimingDefaults");
+const timingDefaultsDecl = chromeSrc.slice(timingDefaultsIdx, chromeSrc.indexOf("\n", timingDefaultsIdx) + 1);
+const timingCfgFn = extract(chromeSrc, "growthTimingConfig");
+const syncTimingFn = extract(chromeSrc, "growthSyncTiming");
 
 function makeHarnessWorld(opts) {
   const probeScript = opts.probeScript || [];
@@ -79,6 +84,8 @@ function makeHarnessWorld(opts) {
     console, Date: VDate, JSON, Object, Array, Map, Set, Promise, Number, Math,
     reloading: false,
     waiting: (ms = 400) => { virtualNow += ms; return new Promise(r => setTimeout(r, 2)); },
+    runInjection: async promise => await promise,
+    growthInjectionMs: () => 20000,
     growthStops: new Set(["login", "challenge", "forbidden", "rate_limit"]),
     growthSettling: new Set(["loading", "account_unconfirmed", "page_unconfirmed",
       "profile_unconfirmed", "uid_unconfirmed", "thread_unconfirmed", "latest_sort_unconfirmed"]),
@@ -134,7 +141,7 @@ function makeHarnessWorld(opts) {
     },
   };
   vm.createContext(sandbox);
-  vm.runInContext(defaultsDecl + "\n" + retryCfgFn + "\n" + deathFn + "\n" + homeFn, sandbox, { filename: "growthHome-extract.js" });
+  vm.runInContext([defaultsDecl,timingDefaultsDecl,timingCfgFn,syncTimingFn,retryCfgFn,deathFn,homeFn].join("\n"), sandbox, { filename: "growthHome-extract.js" });
   return { sandbox, calls, growthHome: vm.runInContext("growthHome", sandbox) };
 }
 
@@ -260,6 +267,7 @@ function mkJob(overrides = {}) {
     const arts = Array.from({ length: articles }, () => el());
     const buckets = {
       '[role="tab"][aria-selected="true"]': feedLabel ? [tab] : [],
+      '[role="tab"][aria-selected="true"],[aria-selected="true"],[aria-current="page"],[aria-current="true"]': feedLabel ? [tab] : [],
       "article": arts,
     };
     const column = el({ buckets });

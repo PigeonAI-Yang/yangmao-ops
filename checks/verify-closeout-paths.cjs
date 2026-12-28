@@ -332,7 +332,8 @@ async function check(name, fn) {
         scripting:{executeScript:async()=>[{frameId:0,documentId:"doc1",result:true}]},
         windows:{get:async()=>null},
         storage:{session:{get:async()=>({}),set:async()=>{},remove:async()=>{}}}},
-      waiting:async()=>{},setTimeout,clearTimeout};
+      waiting:ms=>new Promise(resolve=>setTimeout(resolve,0)),setTimeout,clearTimeout,
+      runInjection:async promise=>await promise,growthInjectionMs:()=>20};
     sandbox.globalThis=sandbox;vm.createContext(sandbox);
   vm.runInContext("const src="+JSON.stringify(src)+";"+
     "const cfStart=src.indexOf('async function closeFinishedWorkTab(');"+

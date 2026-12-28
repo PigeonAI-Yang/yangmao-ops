@@ -66,6 +66,13 @@ pub(crate) struct Follow {
     pub hydration_retries: i64,
     #[serde(default = "default_hydration_load_cap_seconds")]
     pub hydration_load_cap_seconds: i64,
+    // 增长读取注入与原帖扫描的超时（Issue #192）：executeScript 在冻结页上
+    // 可能永不 settle，必须按配置上限收口；thread_scan 同时是回复扫描总预算，
+    // 注入预算取剩余扫描预算，不能另设互相脱节的时钟。
+    #[serde(default = "default_growth_injection_timeout_seconds")]
+    pub growth_injection_timeout_seconds: i64,
+    #[serde(default = "default_growth_thread_scan_timeout_seconds")]
+    pub growth_thread_scan_timeout_seconds: i64,
     // 人工办理车道的基础间隔（秒）：关系单每次成功确认后，下一次人工
     // 办理最少要等这么久，抽取区间含两端整秒。历史硬编码为 120/270，
     // 与现状默认值完全一致；不涉及取关车道（取关突发节奏另由车道内
@@ -82,6 +89,8 @@ fn default_manual_gap_max_seconds() -> i64 { 270 }
 fn default_hydration_grace_seconds() -> i64 { 30 }
 fn default_hydration_retries() -> i64 { 3 }
 fn default_hydration_load_cap_seconds() -> i64 { 45 }
+fn default_growth_injection_timeout_seconds() -> i64 { 20 }
+fn default_growth_thread_scan_timeout_seconds() -> i64 { 75 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +143,8 @@ impl Default for Follow {
             hydration_grace_seconds: default_hydration_grace_seconds(),
             hydration_retries: default_hydration_retries(),
             hydration_load_cap_seconds: default_hydration_load_cap_seconds(),
+            growth_injection_timeout_seconds: default_growth_injection_timeout_seconds(),
+            growth_thread_scan_timeout_seconds: default_growth_thread_scan_timeout_seconds(),
             manual_gap_min_seconds: default_manual_gap_min_seconds(),
             manual_gap_max_seconds: default_manual_gap_max_seconds(),
         }
@@ -158,6 +169,8 @@ impl Follow {
             "technical_retry_max_seconds":[60,Self::MAX_WAIT_SECONDS],
             "hydration_grace_seconds":[5,300],"hydration_retries":[0,10],
             "hydration_load_cap_seconds":[15,600],
+            "growth_injection_timeout_seconds":[5,120],
+            "growth_thread_scan_timeout_seconds":[30,240],
             "manual_gap_min_seconds":[1,Self::MAX_WAIT_SECONDS],
             "manual_gap_max_seconds":[1,Self::MAX_WAIT_SECONDS]})
     }
@@ -179,6 +192,8 @@ impl Follow {
             && (5..=300).contains(&self.hydration_grace_seconds)
             && (0..=10).contains(&self.hydration_retries)
             && (15..=600).contains(&self.hydration_load_cap_seconds)
+            && (5..=120).contains(&self.growth_injection_timeout_seconds)
+            && (30..=240).contains(&self.growth_thread_scan_timeout_seconds)
             && (1..=Self::MAX_WAIT_SECONDS).contains(&self.manual_gap_min_seconds)
             && (self.manual_gap_min_seconds..=Self::MAX_WAIT_SECONDS).contains(&self.manual_gap_max_seconds)
     }
@@ -581,5 +596,36 @@ mod manual_gap_tests {
         let ranges = Follow::ranges();
         assert_eq!(ranges["manual_gap_min_seconds"], json!([1, 86_400]));
         assert_eq!(ranges["manual_gap_max_seconds"], json!([1, 86_400]));
+    }
+
+    // Issue #192：新增增长注入/原帖扫描超时必须是可配置参数；旧版本行
+    // 缺字段时回落与修复基线一致的默认值，非法值不得进入版本行。
+    #[test]
+    fn growth_timeout_defaults_decode_for_legacy_rows_and_validate() {
+        let body = serde_json::to_string(&json!({
+            "daily_limit":300,"rolling_hour_limit":20,
+            "empty_discovery_min_seconds":55,"empty_discovery_max_seconds":90,
+        }))
+        .unwrap();
+        let follow: Follow = serde_json::from_str(&body).unwrap();
+        assert_eq!(follow.growth_injection_timeout_seconds, 20);
+        assert_eq!(follow.growth_thread_scan_timeout_seconds, 75);
+        assert!(follow.valid());
+
+        let mut configured = Follow::default();
+        configured.growth_injection_timeout_seconds = 12;
+        configured.growth_thread_scan_timeout_seconds = 100;
+        assert!(configured.valid());
+
+        let mut bad = Follow::default();
+        bad.growth_injection_timeout_seconds = 4;
+        assert!(!bad.valid());
+        bad = Follow::default();
+        bad.growth_thread_scan_timeout_seconds = 241;
+        assert!(!bad.valid());
+
+        let ranges = Follow::ranges();
+        assert_eq!(ranges["growth_injection_timeout_seconds"], json!([5, 120]));
+        assert_eq!(ranges["growth_thread_scan_timeout_seconds"], json!([30, 240]));
     }
 }

@@ -130,6 +130,34 @@ const growthSurface=(job,read)=>growthUrl(read.url)==="https://x.com/home"?"home
 // 数值是 fallback 常量，服务端 parameters（Follow 体系，随 home_check 收据下发）
 // 同名字段优先；三格都以秒记，语义对齐服务端存储。
 const growthHomeHydrationDefaults={hydration_grace_seconds:30,hydration_retries:3,hydration_load_cap_seconds:45};
+// 增长注入/扫描超时（Issue #192）：服务端关注运行参数是唯一配置源；
+// 这里的默认与钳位只是旧回执/缺字段时的安全兜底，与 task_parameters.rs 同域。
+const growthTimingDefaults={injectionSeconds:20,threadScanSeconds:75};
+function growthTimingConfig(parameters){
+  const pick=(key,fallback,min,max)=>{
+    const v=parameters&&Number.isFinite(Number(parameters[key]))?Number(parameters[key]):fallback;
+    return Math.max(min,Math.min(max,v));
+  };
+  return {
+    injectionMs:pick("growth_injection_timeout_seconds",growthTimingDefaults.injectionSeconds,5,120)*1000,
+    threadScanMs:pick("growth_thread_scan_timeout_seconds",growthTimingDefaults.threadScanSeconds,30,240)*1000,
+  };
+}
+function growthSyncTiming(job,parameters){
+  if(!parameters||typeof parameters!=="object")return false;
+  const timing=growthTimingConfig(parameters);
+  if(job.growthTiming?.injectionMs===timing.injectionMs&&job.growthTiming?.threadScanMs===timing.threadScanMs)return false;
+  job.growthTiming=timing;
+  return true;
+}
+function growthInjectionMs(job){
+  return Number.isFinite(job?.growthTiming?.injectionMs)?job.growthTiming.injectionMs:
+    growthTimingDefaults.injectionSeconds*1000;
+}
+function growthThreadScanMs(job){
+  return Number.isFinite(job?.growthTiming?.threadScanMs)?job.growthTiming.threadScanMs:
+    growthTimingDefaults.threadScanSeconds*1000;
+}
 function growthHomeRetryConfig(receipt){
   const params=receipt&&typeof receipt==="object"?receipt.parameters:null;
   const pick=(key,fallback,min,max)=>{
@@ -154,7 +182,7 @@ async function growthHomeDeathEvidence(job,status){
     return null;
   };
   try{
-    const [entry]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
+    const [entry]=await runInjection(chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
       injectImmediately:true,func:()=>{
         const body=document.body?document.body.innerText.replace(/\s+/g," ").trim():"";
         const articles=document.querySelectorAll("article").length;
@@ -167,13 +195,13 @@ async function growthHomeDeathEvidence(job,status){
           tabs:document.querySelectorAll('[role="tab"]').length,
           testids:document.querySelectorAll('[data-testid]').length,
           visibility:document.visibilityState};
-      }});
+      }}),"growth_read",growthInjectionMs(job));
     let census=null,identityTrace=null;
     const forensicFn=globalThis.YangmaoIdentityProof?.domForensics;
     if(forensicFn){
-      const [f]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
+      const [f]=await runInjection(chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
         injectImmediately:true,func:forensicFn,
-        args:[{basics:true,census:true,links:true,aria:false,skeleton:false,compose:false}]}).catch(()=>[]);
+        args:[{basics:true,census:true,links:true,aria:false,skeleton:false,compose:false}]}),"growth_read",growthInjectionMs(job)).catch(()=>[]);
       if(f?.result)census={testid_total:f.result.testid_census?.total??null,
         articles:f.result.article_skeleton?.total_articles??entry?.result?.articles??null,
         nav_anchors:f.result.profile_links?.nav_anchors?.total??null,
@@ -183,9 +211,9 @@ async function growthHomeDeathEvidence(job,status){
     }
     const proofFn=globalThis.YangmaoIdentityProof?.inPage;
     if(proofFn){
-      const [p]=await chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
+      const [p]=await runInjection(chrome.scripting.executeScript({target:{tabId:job.root.tab,frameIds:[0]},
         injectImmediately:true,func:proofFn,
-        args:["@ymtuanlive",job.root.seenUrl||null]}).catch(()=>[]);
+        args:["@ymtuanlive",job.root.seenUrl||null]}),"growth_read",growthInjectionMs(job)).catch(()=>[]);
       if(p?.result)identityTrace={verdict:p.result.verdict??null,hits:p.result.hits??null,
         contradictions:p.result.contradictions??null,dialogs:p.result.dialogs??null,
         identity_uncertain:Boolean(p.result.identity_uncertain)};
@@ -329,10 +357,10 @@ function trackGrowthOpening(job,reader,tab,expected){
     if(!witness.committed||witness.conflict||witness.probe||witness.bound||
        !matches(live)||!growthSameUrl(live.url,expected)||live.pendingUrl)return;
     witness.captureAt=Date.now();
-    witness.probe=chrome.scripting.executeScript({
+    witness.probe=runInjection(chrome.scripting.executeScript({
       target:{tabId:tab.id,frameIds:[0]},injectImmediately:true,
       func:url=>location.href.toLowerCase()===String(url).toLowerCase()&&window===window.top,args:[expected]
-    }).then(([view])=>{
+    }),"growth_read",growthInjectionMs(job)).then(([view])=>{
       if(!witness.conflict&&growthOpenings.get(tab.id)===witness&&view?.frameId===0&&
          view.result===true&&typeof view.documentId==="string"){
         witness.bound=view.documentId;
@@ -413,10 +441,10 @@ function growthOpeningProof(job,read,live){
   return witness;
 }
 
-async function probeGrowthDocument(tabId,url,bound,ms){
+async function probeGrowthDocument(tabId,url,bound,ms,budgetMs){
   const target=bound?{tabId,documentIds:[bound]}:{tabId,frameIds:[0]};
-  const probe=chrome.scripting.executeScript({target,injectImmediately:true,
-    func:expected=>window===window.top&&location.href.toLowerCase()===String(expected).toLowerCase(),args:[url]}).catch(()=>[]);
+  const probe=runInjection(chrome.scripting.executeScript({target,injectImmediately:true,
+    func:expected=>window===window.top&&location.href.toLowerCase()===String(expected).toLowerCase(),args:[url]}),"growth_read",budgetMs).catch(()=>[]);
   const [entry]=await Promise.race([probe,waiting(ms).then(()=>[])]);
   return entry?.frameId===0&&entry.result===true&&typeof entry.documentId==="string"?entry.documentId:null;
 }
@@ -442,7 +470,7 @@ async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
   if(!bound&&witness.trace)return "ready";
   if(!bound&&(!witness.committed||!witness.settled))return "loading";
   if(tab.url!==witness.expected||tab.pendingUrl)return "loading";
-  const id=bound?await probeGrowthDocument(tab.id,witness.expected,bound,750):null;
+  const id=bound?await probeGrowthDocument(tab.id,witness.expected,bound,750,growthInjectionMs(job)):null;
   if(witness.conflict)return "wrong_page";
   if(epoch!==witness.loadEpoch)return "loading";
   if(bound&&id===bound){
@@ -450,7 +478,7 @@ async function checkGrowthOpeningDocument(job,read,tab,witness,args,sortStep){
     recordHomeOpening(job,"probe",tab,"target");
     return "ready";
   }
-  const current=await probeGrowthDocument(tab.id,witness.expected,null,750);
+  const current=await probeGrowthDocument(tab.id,witness.expected,null,750,growthInjectionMs(job));
   const live=await chrome.tabs.get(tab.id).catch(()=>null);
   if(witness.conflict||!live||live.incognito||live.windowId!==job.windowId||live.url!==witness.expected)
     return "wrong_page";
@@ -501,8 +529,8 @@ async function settleGrowthHomeLocal(job,read,witness){
     if(witness.conflict||!tab||tab.incognito||tab.windowId!==job.windowId)
       return "wrong_page";
     if(tab.status==="complete"&&!tab.pendingUrl&&tab.url===read.waitUrl){
-      const probe=chrome.scripting.executeScript({target:{tabId:read.tab,frameIds:[0]},
-        injectImmediately:true,func:url=>window===window.top&&location.href===url,args:[read.waitUrl]}).catch(()=>[]);
+      const probe=runInjection(chrome.scripting.executeScript({target:{tabId:read.tab,frameIds:[0]},
+        injectImmediately:true,func:url=>window===window.top&&location.href===url,args:[read.waitUrl]}),"growth_read",growthInjectionMs(job)).catch(()=>[]);
       const remaining=job.deadline-Date.now();
       if(remaining<=0)return "loading";
       const [view]=await Promise.race([probe,waiting(Math.min(remaining,1250)).then(()=>[])]);
@@ -697,8 +725,8 @@ async function growthSelectReader(job,read){
   if(read.ledgerManaged&&witness?.loadEpoch&&witness.loadEpoch!==witness.checkedEpoch)return true;
   const document=read.openedDocument||read.document;
   if(document){
-    const [view]=await chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[document]},
-      injectImmediately:true,func:url=>location.href===url,args:[tab.url]}).catch(()=>[]);
+    const [view]=await runInjection(chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[document]},
+      injectImmediately:true,func:url=>location.href===url,args:[tab.url]}),"growth_read",growthInjectionMs(job)).catch(()=>[]);
     if(view?.documentId!==document||view.result!==true)
       return scheduleGrowthDocumentCheck(job,read,tab,witness,{mode:"profile"},null);
   }
@@ -770,13 +798,13 @@ async function growthProbe(job,read,args,sortStep) {
     let identityProof=null;
     const proofFn=globalThis.YangmaoIdentityProof?.inPage;
     if(typeof proofFn==="function"&&typeof accepted.account==="string"&&accepted.account){
-      const [p]=await chrome.scripting.executeScript({target,
-        func:proofFn,args:[accepted.account,tab.url||null]}).catch(()=>[]);
+      const [p]=await runInjection(chrome.scripting.executeScript({target,
+        func:proofFn,args:[accepted.account,tab.url||null]}),"growth_read",growthInjectionMs(job)).catch(()=>[]);
       if(p?.result&&typeof p.result==="object"&&typeof p.result.verdict==="string")
         identityProof=p.result;
     }
-    const [entry]=await chrome.scripting.executeScript({target,injectImmediately:threadRead||homeRead||rechecking,
-      func:chromeGrowthVisible,args:[{...accepted,sortStep},globalThis.YangmaoIdentityProof?.source,identityProof]});
+    const [entry]=await runInjection(chrome.scripting.executeScript({target,injectImmediately:threadRead||homeRead||rechecking,
+      func:chromeGrowthVisible,args:[{...accepted,sortStep},globalThis.YangmaoIdentityProof?.source,identityProof]}),"growth_read",growthInjectionMs(job));
     if(entry?.frameId!==0||typeof entry.result!=="string")return {status:"page_unconfirmed"};
     const result=JSON.parse(entry.result);
     if(threadRead&&result.sortDiagnostic){
@@ -832,11 +860,11 @@ function growthExplicitZero(diagnostic){
 // 返回结构化 drain 对象；钩未装/无 shadow/解析失败一律返回 null（本轮
 // shadow 增量跳过，不影响 home_scan 上报本身）。缓冲侧滚动有界，
 // 下轮 drain 会连同本轮的一起取走，数据不丢只迟到。
-async function drainGrowthHomeShadow(tabId){
+async function drainGrowthHomeShadow(job,tabId){
   let entry;
   try{
-    [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},
-      world:"MAIN",func:chromeGrowthHomeShadowDrain,args:[]});
+    [entry]=await runInjection(chrome.scripting.executeScript({target:{tabId,frameIds:[0]},
+      world:"MAIN",func:chromeGrowthHomeShadowDrain,args:[]}),"growth_read",growthInjectionMs(job));
   }catch{
     return null;
   }
@@ -856,11 +884,11 @@ async function drainGrowthHomeShadow(tabId){
 // worker 侧累计已交付 post ID 传入——MAIN world 每次注入是新闭包，不持状态。
 // 返回与 drain 同形状的 {batches:[...]}，批次内 transport 如实记 ssr_embedded。
 // ssr_absent/parse_failed/异常一律返回 null（本轮 SSR 增量跳过，不阻断上报）。
-async function fetchGrowthHomeSsrBatch(tabId,seenPostIds){
+async function fetchGrowthHomeSsrBatch(job,tabId,seenPostIds){
   let entry;
   try{
-    [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},
-      world:"MAIN",func:chromeGrowthHomeSsrBatch,args:[seenPostIds||[]]});
+    [entry]=await runInjection(chrome.scripting.executeScript({target:{tabId,frameIds:[0]},
+      world:"MAIN",func:chromeGrowthHomeSsrBatch,args:[seenPostIds||[]]}),"growth_read",growthInjectionMs(job));
   }catch{
     return null;
   }
@@ -890,10 +918,12 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
   scan.api={fetches:0,errors:[]};
   while(Date.now()<scan.deadline){
     if(!await before())return null;
+    const scanBudget=scan.deadline-Date.now();
+    if(scanBudget<=0)break;
     let entry;
     try{
-      [entry]=await chrome.scripting.executeScript({target:{tabId:root.tab,frameIds:[0]},
-        world:"MAIN",func:chromeGrowthApiScan,args:[{focalTweetId:focalId}]});
+      [entry]=await runInjection(chrome.scripting.executeScript({target:{tabId:root.tab,frameIds:[0]},
+        world:"MAIN",func:chromeGrowthApiScan,args:[{focalTweetId:focalId}]}),"growth_api_scan",scanBudget);
     }catch{
       return {stop:"browser_tab_error"};
     }
@@ -1306,8 +1336,8 @@ async function growthCleanupReader(job,save,key,read){
     proven=true;
   } else if(proven&&document&&growthUrl(url)===read.url&&
             (read.openingWatched?growthUrl(seenUrl)===read.url:url===seenUrl)) {
-    const verification=chrome.scripting.executeScript({target:{tabId:read.tab,documentIds:[document]},
-      injectImmediately:true,func:expected=>location.href===expected,args:[url]}).catch(()=>[]);
+    const verification=runInjection(chrome.scripting.executeScript({target:{tabId:read.tab,documentIds:[document]},
+      injectImmediately:true,func:expected=>location.href===expected,args:[url]}),"growth_read",growthInjectionMs(job)).catch(()=>[]);
     const entries=await Promise.race([verification,waiting(1250).then(()=>null)]);
     if(!legacy&&(entries===null||!entries?.length&&tab.status==="loading")&&
        !read.closeProofDeferred&&!witness?.conflict){
@@ -1317,7 +1347,7 @@ async function growthCleanupReader(job,save,key,read){
     }
     const [entry]=entries||[];
     const activeDocument=legacy&&entry?.documentId===document?
-      await probeGrowthDocument(read.tab,url,null,750):document;
+      await probeGrowthDocument(read.tab,url,null,750,growthInjectionMs(job)):document;
     const latest=await chrome.tabs.get(read.tab).catch(()=>null);
     proven=entry?.frameId===0&&entry.documentId===document&&entry.result===true&&activeDocument===document&&
       latest?.url===url&&!latest.pendingUrl&&!latest.incognito&&latest.windowId===job.windowId&&!witness?.conflict;
@@ -1443,6 +1473,7 @@ async function chromeGrowthCommand(message,sender) {
   const before=async()=>{
     const stop=growthNetworkStop(job);
     const current=await growthCall(day,"check",core);
+    if(growthSyncTiming(job,current.parameters))await save();
     const currentStop=growthNetworkStop(job);
     if(current.dispatch==="terminal"){
       job.terminal=current.status;await save();
@@ -1511,7 +1542,7 @@ async function chromeGrowthCommand(message,sender) {
       if(!surface)return finish("stop","wrong_page");
       if(!job.replyScan){
         job.replyScan={document:null,href:job.source,text:"",context:0,replies:{},
-          deadline:Date.now()+75000};
+          deadline:Date.now()+growthThreadScanMs(job)};
         await save();
       }
       const scanned=await scanGrowthRepliesApi(job,surfaceArgs,save,before,
@@ -1791,6 +1822,7 @@ async function growthHome(day,run,batch,job){
   };
   const before=async()=>{
     const current=await growthCall(day,"home_check",{...core,batch});
+    if(growthSyncTiming(job,current.receipt?.parameters))await save();
     if(current.dispatch==="terminal"){await terminal(current.status);return null;}
     const stop=growthNetworkStop(job);
     if(stop||current.dispatch){await finish(stop||current.dispatch);return null;}
@@ -1896,10 +1928,10 @@ async function growthHome(day,run,batch,job){
     // 恒空），从 SSR HTML 内嵌载荷取整条首页时间线。drain 有货时 SSR 不跑——
     // XHR 捕获恢复即回到原通路，两条供给线不重复入库（服务端 source_used 幂等
     // 也兜住）。跨批已见 post ID 累计在 job.homeSsrSeen，随 job 持久化。
-    let shadow=await drainGrowthHomeShadow(job.root.tab);
+    let shadow=await drainGrowthHomeShadow(job,job.root.tab);
     if(!shadow){
       const seenIds=Array.isArray(job.homeSsrSeen)?job.homeSsrSeen:[];
-      const ssr=await fetchGrowthHomeSsrBatch(job.root.tab,seenIds);
+      const ssr=await fetchGrowthHomeSsrBatch(job,job.root.tab,seenIds);
       if(ssr){
         shadow=ssr;
         // 累计本批新交付的 post ID 供跨批去重；容量有界（3000），超出淘汰最旧一半。

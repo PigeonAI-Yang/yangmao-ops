@@ -31,6 +31,8 @@ const groups:readonly {label:string;nested?:boolean;rows:readonly ParameterRow[]
     ["首页水合宽限","秒",["hydration_grace_seconds","首页水合宽限（秒）"]],
     ["页面加载上限","秒",["hydration_load_cap_seconds","页面加载上限（秒）"]],
     ["水合刷新重试","次",["hydration_retries","水合刷新重试次数"]],
+    ["增长注入超时","秒",["growth_injection_timeout_seconds","增长读取注入超时（秒）"]],
+    ["原帖扫描上限","秒",["growth_thread_scan_timeout_seconds","原帖回复扫描上限（秒）"]],
     ["技术退避上限","秒",["technical_retry_max_seconds","技术死亡退避上限（秒）"]],
   ]},
 ];
