@@ -188,9 +188,57 @@ POST /api/publisher/dispatch
 | `bilibili` | `video` 文件存在；`title` 非空 |
 | `channels` | `video` 文件存在；`shortTitle`、`body` 非空 |
 | `youtube` | `video` 文件存在；`title` 非空；`upload_subtitle:true` 且给了 `subtitle` 时字幕文件必须存在 |
-| `x` | `video` 文件存在；`text` 非空 |
+| `x` | 视频主帖模式：`video` 文件存在且 `text` 非空（可同时带 `reply_chain`，但带 `reply_chain` 时禁止 `schedule`）；已发父帖续接模式：不传 `video`，提供 `parent_url` 或 `parent_post_id` 与非空 `reply_chain` |
 
 `desc/tags/topics/playlist/visibility/made_for_kids/covers/subtitle` 等按 scan/config/publish-copy 提供，服务端原样保留并只验证被引用文件存在。平台适配器还可能有更具体的表单停点；那是执行回执事实，不是绕过验证的理由。一个平台成功不代表其他平台成功。
+
+### 4. X 视频主帖续接多段图文 reply chain（一发五 / 续串）
+
+X 平台支持两种正式 reply chain 派发方式，均由受管 Chrome 扩展按序逐段执行、上传图片并落库每段 `intent_id`、`published_url` 与 `receipt`：
+
+1. **已发父帖续接（推荐用于主帖已发后的 2–N 段补发）**：
+
+   ```json
+   POST /api/publisher/x-reply-chain
+   {
+     "parent_url": "https://x.com/ymtuanlive/status/<父帖ID>",
+     "reply_mode": "chain",
+     "auto_submit": true,
+     "delivery_dir": "G:/Yangmao-Media/video/<素材目录>",
+     "reply_chain": [
+       { "segment": 2, "text": "2/5 简短说明", "images": ["card-2.png"] },
+       { "segment": 3, "text": "", "images": ["card-3.png"] },
+       { "segment": 4, "text": "", "images": ["card-4.png"] },
+       { "segment": 5, "text": "5/5 完结", "images": ["card-5.png"] }
+     ]
+   }
+   ```
+
+   - `parent_url` 与 `parent_post_id` 二选一必填（同时传时必须指向同一帖文 ID）。
+   - `reply_mode` 默认 `"chain"`（串 2 回复父帖，串 3 回复串 2，依次续接）；传 `"parent"` 时全部回复到同一父帖。
+   - `reply_chain` 支持 1–24 段；每段 `text` 可为空或短文案（≤4000 字），`images` 支持 0–4 张本地图片（`png/jpg/jpeg/webp/gif`，相对路径按 `delivery_dir` 解析），正文与图片不能同时为空。
+   - 也可直接在 `POST /api/publisher/dispatch` 或 `POST /api/days/:date/daily-video-publish/dispatch` 的 `payloads.x` 中携带 `reply_chain`（随新视频主帖一起派发，或不传 `video` 仅传 `parent_url` + `reply_chain`）。带 `reply_chain` 时不允许设置 `schedule`。
+
+2. **回读、未知结果隔离与原 intent 对账**：
+
+   - 单任务回读：`GET /api/publisher/jobs/:id` 返回完整 `job` 与每段 `reply_segments`（含 `segment_index`、`thread_segment`、`intent_id`、`parent_url`、`state`、`stop_kind`、`intent_at`、`published_url`、`post_id`、`receipt`、`error`）。
+   - 扩展在点击每段回复提交前先向服务端落库 `intent_recorded`；提交后若未能回读新帖永久链接或发生中断，分段固定为 `unknown`，任务固定为 `awaiting_reconciliation`。
+   - `stop_kind` 明确区分平台访问停点（`platform_access`，如未登录、限制回复、人机验证、速率限制）与程序缺陷（`program_defect`）。
+   - **禁止二次提交**：存在 `intent_recorded` / `unknown` 分段或任务处于 `awaiting_reconciliation` 时，`POST /api/publisher/jobs/:id/retry` 与同父帖重复派发都会返回 409。必须先查实原父帖/账号现状，再通过原 `intent_id` 对账：
+
+     ```json
+     POST /api/publisher/jobs/:id/reconcile
+     {
+       "segment_index": 2,
+       "intent_id": "dvp-<job_id>-seg-2",
+       "resolution": "confirmed_published",
+       "published_url": "https://x.com/ymtuanlive/status/<已确认ID>",
+       "note": "已在原父帖下核实该段已发布"
+     }
+     ```
+
+     若核实未发出，传 `"resolution": "confirmed_not_posted"` 与非空 `"note"` 复位该段为 `pending`；主帖 URL 未回读时传 `"segment_index": 0`。
+   - 所有未决 `unknown` 对账清零后，调用 `POST /api/publisher/jobs/:id/retry` 会原单续跑剩余未完成分段，已确认 `published` 的主帖与分段自动跳过，不重复发帖。
 
 ## 日报视频制作
 

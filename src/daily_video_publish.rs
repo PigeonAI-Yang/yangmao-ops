@@ -144,9 +144,364 @@ pub fn schema(c: &Connection) -> Result<()> {
             dir TEXT PRIMARY KEY,
             label TEXT NOT NULL,
             last_used_at TEXT NOT NULL
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS daily_video_publish_x_reply_segments(
+            job_id INTEGER NOT NULL,
+            segment_index INTEGER NOT NULL CHECK(segment_index >= 1),
+            thread_segment INTEGER NOT NULL CHECK(thread_segment >= 2),
+            intent_id TEXT NOT NULL UNIQUE,
+            parent_url TEXT,
+            parent_post_id TEXT,
+            reply_mode TEXT NOT NULL DEFAULT 'chain',
+            text TEXT NOT NULL DEFAULT '',
+            images_json TEXT NOT NULL DEFAULT '[]',
+            state TEXT NOT NULL DEFAULT 'pending',
+            stop_kind TEXT,
+            intent_at TEXT,
+            published_url TEXT,
+            post_id TEXT,
+            receipt_json TEXT,
+            error TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(job_id, segment_index),
+            FOREIGN KEY(job_id) REFERENCES daily_video_publish_jobs(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_dvp_x_reply_parent
+            ON daily_video_publish_x_reply_segments(parent_post_id, state);",
     )?;
     Ok(())
+}
+
+const MAX_X_REPLY_SEGMENTS: usize = 24;
+const MAX_X_REPLY_IMAGES: usize = 4;
+const MAX_X_REPLY_TEXT_CHARS: usize = 4_000;
+
+#[derive(Clone, Debug)]
+struct ValidatedReplySegment {
+    segment_index: i64,
+    thread_segment: i64,
+    text: String,
+    images: Vec<String>,
+}
+
+fn parse_x_status_id(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (10..=22).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && !trimmed.starts_with('0')
+    {
+        return Some((trimmed.to_string(), format!("https://x.com/i/status/{trimmed}")));
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim_end_matches('/');
+    let rest = clean
+        .strip_prefix("https://x.com/")
+        .or_else(|| clean.strip_prefix("https://twitter.com/"))
+        .or_else(|| clean.strip_prefix("http://x.com/"))
+        .or_else(|| clean.strip_prefix("http://twitter.com/"))?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 3 || parts[1] != "status" {
+        return None;
+    }
+    let handle = parts[0];
+    let id = parts[2];
+    if handle.is_empty()
+        || handle.len() > 32
+        || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    if !(10..=22).contains(&id.len())
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || id.starts_with('0')
+    {
+        return None;
+    }
+    Some((id.to_string(), format!("https://x.com/{handle}/status/{id}")))
+}
+
+fn is_supported_reply_image_ext(path: &str) -> bool {
+    FsPath::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .unwrap_or(false)
+}
+
+fn validate_x_reply_chain(
+    base_dir: Option<&FsPath>,
+    raw_chain: &Value,
+    reply_mode_raw: Option<&str>,
+) -> Result<(String, Vec<ValidatedReplySegment>)> {
+    let reply_mode = match reply_mode_raw.unwrap_or("chain").trim() {
+        "" | "chain" => "chain".to_string(),
+        "parent" => "parent".to_string(),
+        other => anyhow::bail!("X reply_mode 仅支持 chain 或 parent，收到：{other}"),
+    };
+    let arr = raw_chain
+        .as_array()
+        .ok_or_else(|| anyhow!("X reply_chain 必须为数组"))?;
+    ensure!(
+        !arr.is_empty() && arr.len() <= MAX_X_REPLY_SEGMENTS,
+        "X reply_chain 需包含 1–{MAX_X_REPLY_SEGMENTS} 段"
+    );
+    let mut out = Vec::with_capacity(arr.len());
+    let mut prev_thread_seg: i64 = 1;
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| anyhow!("reply_chain 第 {} 项必须为对象", idx + 1))?;
+        let segment_index = (idx as i64) + 1;
+        let thread_segment = match obj.get("segment") {
+            Some(v) if !v.is_null() => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("reply_chain 第 {} 项 segment 必须为整数", idx + 1))?;
+                ensure!(
+                    n >= 2 && n > prev_thread_seg,
+                    "reply_chain 第 {} 项 segment={n} 必须 >=2 且严格递增",
+                    idx + 1
+                );
+                n
+            }
+            _ => prev_thread_seg + 1,
+        };
+        prev_thread_seg = thread_segment;
+
+        let text_raw = obj
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        ensure!(
+            !text_raw.contains('\0'),
+            "reply_chain 第 {thread_segment} 段正文包含非法空字节"
+        );
+        let text = text_raw.replace("\r\n", "\n").replace('\r', "\n").trim().to_string();
+        ensure!(
+            text.chars().count() <= MAX_X_REPLY_TEXT_CHARS,
+            "reply_chain 第 {thread_segment} 段正文超过 {MAX_X_REPLY_TEXT_CHARS} 字符"
+        );
+
+        let mut images = Vec::new();
+        if let Some(raw_imgs) = obj.get("images") {
+            if !raw_imgs.is_null() {
+                let imgs = raw_imgs
+                    .as_array()
+                    .ok_or_else(|| anyhow!("reply_chain 第 {thread_segment} 段 images 必须为数组"))?;
+                ensure!(
+                    imgs.len() <= MAX_X_REPLY_IMAGES,
+                    "reply_chain 第 {thread_segment} 段最多允许 {MAX_X_REPLY_IMAGES} 张图片"
+                );
+                for (i_idx, img_val) in imgs.iter().enumerate() {
+                    let s = img_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "reply_chain 第 {thread_segment} 段第 {} 张图片路径不能为空",
+                                i_idx + 1
+                            )
+                        })?;
+                    let abs = if FsPath::new(s).is_absolute() {
+                        s.replace('\\', "/")
+                    } else {
+                        let base = base_dir.ok_or_else(|| {
+                            anyhow!(
+                                "reply_chain 第 {thread_segment} 段使用相对图片路径 {s} 时必须提供 delivery_dir"
+                            )
+                        })?;
+                        resolve_abs(base, s)
+                    };
+                    let checked = require_file_exists(
+                        &abs,
+                        &format!("X reply_chain 第 {thread_segment} 段图片 #{}", i_idx + 1),
+                    )?;
+                    ensure!(
+                        is_supported_reply_image_ext(&checked),
+                        "X reply_chain 第 {thread_segment} 段图片格式不支持（仅支持 png/jpg/jpeg/webp/gif）：{checked}"
+                    );
+                    images.push(checked);
+                }
+            }
+        }
+        ensure!(
+            !text.is_empty() || !images.is_empty(),
+            "reply_chain 第 {thread_segment} 段正文与图片不能同时为空"
+        );
+        out.push(ValidatedReplySegment {
+            segment_index,
+            thread_segment,
+            text,
+            images,
+        });
+    }
+    Ok((reply_mode, out))
+}
+
+fn list_reply_segments(c: &Connection, job_id: i64) -> Result<Vec<Value>> {
+    let mut stmt = c.prepare(
+        "SELECT segment_index, thread_segment, intent_id, parent_url, parent_post_id, reply_mode,
+                text, images_json, state, stop_kind, intent_at, published_url, post_id,
+                receipt_json, error, updated_at
+         FROM daily_video_publish_x_reply_segments
+         WHERE job_id=?1
+         ORDER BY segment_index ASC",
+    )?;
+    let rows = stmt
+        .query_map([job_id], |r| {
+            let images: Value =
+                serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!([]));
+            let receipt: Option<Value> = r
+                .get::<_, Option<String>>(13)?
+                .and_then(|s| serde_json::from_str(&s).ok());
+            Ok(json!({
+                "segment_index": r.get::<_, i64>(0)?,
+                "thread_segment": r.get::<_, i64>(1)?,
+                "intent_id": r.get::<_, String>(2)?,
+                "parent_url": r.get::<_, Option<String>>(3)?,
+                "parent_post_id": r.get::<_, Option<String>>(4)?,
+                "reply_mode": r.get::<_, String>(5)?,
+                "text": r.get::<_, String>(6)?,
+                "images": images,
+                "state": r.get::<_, String>(8)?,
+                "stop_kind": r.get::<_, Option<String>>(9)?,
+                "intent_at": r.get::<_, Option<String>>(10)?,
+                "published_url": r.get::<_, Option<String>>(11)?,
+                "post_id": r.get::<_, Option<String>>(12)?,
+                "receipt": receipt,
+                "error": r.get::<_, Option<String>>(14)?,
+                "updated_at": r.get::<_, String>(15)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn insert_reply_segments_from_payload(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: i64,
+    payload: &Value,
+    at: &str,
+) -> Result<()> {
+    let Some(chain) = payload["reply_chain"].as_array() else {
+        return Ok(());
+    };
+    if chain.is_empty() {
+        return Ok(());
+    }
+    let reply_mode = payload["reply_mode"].as_str().unwrap_or("chain");
+    let root_parent_url = payload["parent_url"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let root_parent_id = payload["parent_post_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    for (idx, seg) in chain.iter().enumerate() {
+        let segment_index = seg["segment_index"].as_i64().unwrap_or((idx as i64) + 1);
+        let thread_segment = seg["thread_segment"].as_i64().unwrap_or(segment_index + 1);
+        let intent_id = format!("dvp-{job_id}-seg-{segment_index}");
+        let text = seg["text"].as_str().unwrap_or("");
+        let images_json = serde_json::to_string(&seg["images"])?;
+        let (init_parent_url, init_parent_id) = if segment_index == 1 || reply_mode == "parent" {
+            (root_parent_url, root_parent_id)
+        } else {
+            (None, None)
+        };
+        tx.execute(
+            "INSERT INTO daily_video_publish_x_reply_segments(
+                job_id, segment_index, thread_segment, intent_id, parent_url, parent_post_id,
+                reply_mode, text, images_json, state, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
+            params![
+                job_id,
+                segment_index,
+                thread_segment,
+                intent_id,
+                init_parent_url,
+                init_parent_id,
+                reply_mode,
+                text,
+                images_json,
+                at,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn check_parent_reconciliation_conflict(
+    tx: &rusqlite::Transaction<'_>,
+    payload: &Value,
+) -> ApiResult<()> {
+    let Some(parent_id) = payload["parent_post_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT DISTINCT j.id, j.state
+             FROM daily_video_publish_jobs j
+             JOIN daily_video_publish_x_reply_segments s ON s.job_id = j.id
+             WHERE s.parent_post_id = ?1
+               AND (j.state IN ('queued','claimed','running','awaiting_reconciliation')
+                    OR s.state IN ('intent_recorded','unknown'))
+             ORDER BY j.id DESC LIMIT 1",
+            [parent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((job_id, state)) = existing {
+        return Err(invalid(
+            StatusCode::CONFLICT,
+            &format!("父帖 {parent_id} 已有在途或待对账的回复串任务 #{job_id}（state={state}），请先查看/对账原任务，禁止重复派发"),
+        ));
+    }
+    Ok(())
+}
+
+fn load_job_by_id(c: &Connection, id: i64) -> Result<Option<Value>> {
+    let row = c
+        .query_row(
+            "SELECT id, day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
+                    created_at, updated_at, claimed_at, finished_at, progress_json, result_json,
+                    published_url, error
+             FROM daily_video_publish_jobs WHERE id=?1",
+            [id],
+            |r| {
+                let payload: Value =
+                    serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({}));
+                let progress: Value =
+                    serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_else(|_| json!([]));
+                let result: Option<Value> = r
+                    .get::<_, Option<String>>(13)?
+                    .and_then(|s| serde_json::from_str(&s).ok());
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "day": r.get::<_, String>(1)?,
+                    "platform": r.get::<_, String>(2)?,
+                    "state": r.get::<_, String>(3)?,
+                    "auto_submit": r.get::<_, i64>(4)? != 0,
+                    "delivery_dir": r.get::<_, String>(5)?,
+                    "payload": payload,
+                    "schedule": r.get::<_, Option<String>>(7)?,
+                    "created_at": r.get::<_, String>(8)?,
+                    "updated_at": r.get::<_, String>(9)?,
+                    "claimed_at": r.get::<_, Option<String>>(10)?,
+                    "finished_at": r.get::<_, Option<String>>(11)?,
+                    "progress": progress,
+                    "result": result,
+                    "published_url": r.get::<_, Option<String>>(14)?,
+                    "error": r.get::<_, Option<String>>(15)?,
+                }))
+            },
+        )
+        .optional()?;
+    let Some(mut job) = row else {
+        return Ok(None);
+    };
+    let segs = list_reply_segments(c, id)?;
+    if let Some(obj) = job.as_object_mut() {
+        obj.insert("reply_segments".into(), json!(segs));
+    }
+    Ok(Some(job))
 }
 
 fn load_config(c: &Connection) -> Result<(DailyVideoPublishConfig, Option<String>)> {
@@ -438,7 +793,7 @@ fn list_jobs_for_day(c: &Connection, day: &str) -> Result<Vec<Value>> {
                 published_url, error
          FROM daily_video_publish_jobs WHERE day=?1 ORDER BY id DESC LIMIT 40",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([day], |r| {
             let payload: Value =
                 serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({}));
@@ -467,6 +822,14 @@ fn list_jobs_for_day(c: &Connection, day: &str) -> Result<Vec<Value>> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in &mut rows {
+        if let Some(job_id) = row["id"].as_i64() {
+            let segs = list_reply_segments(c, job_id)?;
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("reply_segments".into(), json!(segs));
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -580,9 +943,18 @@ fn resolve_abs(base: &FsPath, raw: &str) -> String {
 
 fn validate_platform_payload(platform: &str, delivery_dir: &FsPath, p: &Value) -> Result<Value> {
     let mut out = p.as_object().cloned().ok_or_else(|| anyhow!("{platform} 参数必须为对象"))?;
-    let video_abs = resolve_abs(delivery_dir, p["video"].as_str().unwrap_or(""));
-    let video_checked = require_file_exists(&video_abs, &format!("{platform} 视频"))?;
-    out.insert("video".into(), json!(video_checked));
+    let is_x_reply_only = platform == "x"
+        && p["video"].as_str().unwrap_or("").trim().is_empty()
+        && (p["parent_url"].as_str().map(str::trim).is_some_and(|s| !s.is_empty())
+            || p["parent_post_id"].as_str().map(str::trim).is_some_and(|s| !s.is_empty()));
+
+    if is_x_reply_only {
+        out.insert("video".into(), json!(""));
+    } else {
+        let video_abs = resolve_abs(delivery_dir, p["video"].as_str().unwrap_or(""));
+        let video_checked = require_file_exists(&video_abs, &format!("{platform} 视频"))?;
+        out.insert("video".into(), json!(video_checked));
+    }
 
     if let Some(covers_obj) = p["covers"].as_object() {
         let mut resolved = serde_json::Map::new();
@@ -631,10 +1003,83 @@ fn validate_platform_payload(platform: &str, delivery_dir: &FsPath, p: &Value) -
             }
         }
         "x" => {
-            ensure!(
-                !p["text"].as_str().unwrap_or("").trim().is_empty(),
-                "X 随帖正文不能为空"
-            );
+            let parent_url_raw = p["parent_url"].as_str().unwrap_or("").trim();
+            let parent_id_raw = p["parent_post_id"].as_str().unwrap_or("").trim();
+            let has_parent = !parent_url_raw.is_empty() || !parent_id_raw.is_empty();
+            let has_reply_chain = p.get("reply_chain").is_some_and(|v| !v.is_null());
+
+            if is_x_reply_only {
+                let (post_id, canonical_url) = match (parent_url_raw.is_empty(), parent_id_raw.is_empty()) {
+                    (false, true) => parse_x_status_id(parent_url_raw)
+                        .ok_or_else(|| anyhow!("X parent_url 必须是有效的 X status URL"))?,
+                    (true, false) => parse_x_status_id(parent_id_raw)
+                        .ok_or_else(|| anyhow!("X parent_post_id 必须是有效的数字 post id"))?,
+                    (false, false) => {
+                        let (id_from_url, url_norm) = parse_x_status_id(parent_url_raw)
+                            .ok_or_else(|| anyhow!("X parent_url 必须是有效的 X status URL"))?;
+                        let (id_from_id, _) = parse_x_status_id(parent_id_raw)
+                            .ok_or_else(|| anyhow!("X parent_post_id 必须是有效的数字 post id"))?;
+                        ensure!(
+                            id_from_url == id_from_id,
+                            "X parent_url 与 parent_post_id 指向不同帖文：{id_from_url} != {id_from_id}"
+                        );
+                        (id_from_url, url_norm)
+                    }
+                    (true, true) => anyhow::bail!("X reply_chain 续接模式缺少 parent_url 或 parent_post_id"),
+                };
+                ensure!(has_reply_chain, "X reply_chain 续接模式必须提供非空 reply_chain");
+                let (reply_mode, segs) = validate_x_reply_chain(
+                    Some(delivery_dir),
+                    &p["reply_chain"],
+                    p["reply_mode"].as_str(),
+                )?;
+                out.insert("mode".into(), json!("reply_chain"));
+                out.insert("parent_url".into(), json!(canonical_url));
+                out.insert("parent_post_id".into(), json!(post_id));
+                out.insert("reply_mode".into(), json!(reply_mode));
+                out.insert(
+                    "reply_chain".into(),
+                    json!(segs
+                        .into_iter()
+                        .map(|s| json!({
+                            "segment_index": s.segment_index,
+                            "thread_segment": s.thread_segment,
+                            "text": s.text,
+                            "images": s.images,
+                        }))
+                        .collect::<Vec<_>>()),
+                );
+            } else {
+                ensure!(
+                    !has_parent,
+                    "X 视频主帖模式不能同时传 parent_url/parent_post_id；若要续接已发主帖请不传 video"
+                );
+                ensure!(
+                    !p["text"].as_str().unwrap_or("").trim().is_empty(),
+                    "X 随帖正文不能为空"
+                );
+                if has_reply_chain {
+                    let (reply_mode, segs) = validate_x_reply_chain(
+                        Some(delivery_dir),
+                        &p["reply_chain"],
+                        p["reply_mode"].as_str(),
+                    )?;
+                    out.insert("mode".into(), json!("video_with_reply_chain"));
+                    out.insert("reply_mode".into(), json!(reply_mode));
+                    out.insert(
+                        "reply_chain".into(),
+                        json!(segs
+                            .into_iter()
+                            .map(|s| json!({
+                                "segment_index": s.segment_index,
+                                "thread_segment": s.thread_segment,
+                                "text": s.text,
+                                "images": s.images,
+                            }))
+                            .collect::<Vec<_>>()),
+                    );
+                }
+            }
         }
         _ => anyhow::bail!("不支持的平台：{platform}"),
     }
@@ -681,6 +1126,15 @@ pub async fn dispatch_day(
         let auto_submit = raw_p["auto_submit"].as_bool().unwrap_or(false);
         let checked = validate_platform_payload(plat, delivery_path, raw_p)
             .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        if schedule.is_some()
+            && plat == "x"
+            && checked["reply_chain"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "X 带 reply_chain 时不支持定时排期，请立即发布或待主帖发布后再续接 reply_chain",
+            ));
+        }
         validated.insert(plat.to_string(), (auto_submit, checked));
     }
 
@@ -701,6 +1155,9 @@ pub async fn dispatch_day(
                 &format!("{plat} 已有在途发布任务，请等待完成或取消后再派发"),
             ));
         }
+        if plat == "x" {
+            check_parent_reconciliation_conflict(&tx, &payload)?;
+        }
         let init_progress = serde_json::to_string(&json!([{"at": at, "step": "queued", "message": "已入队，等待受管 Chrome 扩展领取"}]))?;
         tx.execute(
             "INSERT INTO daily_video_publish_jobs(
@@ -718,7 +1175,11 @@ pub async fn dispatch_day(
                 init_progress,
             ],
         )?;
-        created_ids.push(tx.last_insert_rowid());
+        let job_id = tx.last_insert_rowid();
+        if plat == "x" {
+            insert_reply_segments_from_payload(&tx, job_id, &payload, &at)?;
+        }
+        created_ids.push(job_id);
     }
     tx.commit()?;
     let jobs = list_jobs_for_day(&c, &day)?;
@@ -735,6 +1196,15 @@ pub async fn cancel_job(
     let at = Utc::now().to_rfc3339();
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE daily_video_publish_x_reply_segments
+         SET state='unknown',
+             stop_kind=coalesce(stop_kind, 'manual_review'),
+             error=coalesce(error, '任务在提交后被取消，分段结果未知，需先对账原 intent'),
+             updated_at=?2
+         WHERE job_id=?1 AND state='intent_recorded'",
+        params![id, at],
+    )?;
     let updated = tx.execute(
         "UPDATE daily_video_publish_jobs
          SET state='canceled', finished_at=?3, updated_at=?3, error='已由用户在工作台取消'
@@ -763,6 +1233,33 @@ pub async fn transport(
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Auto-expire stuck claimed/running jobs older than 25m so SW crashes never wedge the queue.
+    // Safety invariant: if a stale job has any reply segment in intent_recorded/unknown, move those
+    // segments to unknown and expire the job into awaiting_reconciliation (never blindly retryable).
+    tx.execute(
+        "UPDATE daily_video_publish_x_reply_segments
+         SET state='unknown',
+             stop_kind=coalesce(stop_kind, 'program_defect'),
+             error=coalesce(error, '扩展在提交后超时中断，结果未知，需先对账原 intent'),
+             updated_at=?1
+         WHERE state='intent_recorded'
+           AND job_id IN (
+               SELECT id FROM daily_video_publish_jobs
+               WHERE state IN ('claimed','running') AND updated_at < ?2
+           )",
+        params![at, stale_before],
+    )?;
+    tx.execute(
+        "UPDATE daily_video_publish_jobs
+         SET state='awaiting_reconciliation', finished_at=?1, updated_at=?1,
+             error=coalesce(error, '扩展在提交后超时中断，存在结果未知的分段 intent，需先对账后再决定是否继续')
+         WHERE state IN ('claimed','running') AND updated_at < ?2
+           AND EXISTS (
+               SELECT 1 FROM daily_video_publish_x_reply_segments s
+               WHERE s.job_id = daily_video_publish_jobs.id
+                 AND s.state IN ('intent_recorded','unknown')
+           )",
+        params![at, stale_before],
+    )?;
     tx.execute(
         "UPDATE daily_video_publish_jobs
          SET state='failed', finished_at=?1, updated_at=?1,
@@ -773,9 +1270,9 @@ pub async fn transport(
 
     let out = match action {
         "claim" => {
-            let next: Option<(i64, String, String, i64, String, String, Option<String>)> = tx
+            let next: Option<(i64, String, String, i64, String, String, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, day, platform, auto_submit, delivery_dir, payload_json, schedule
+                    "SELECT id, day, platform, auto_submit, delivery_dir, payload_json, schedule, published_url
                      FROM daily_video_publish_jobs
                      WHERE state='queued'
                      ORDER BY id ASC LIMIT 1",
@@ -789,11 +1286,12 @@ pub async fn transport(
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
                 .optional()?;
-            if let Some((id, day, platform, auto_submit, delivery_dir, payload_raw, schedule)) = next {
+            if let Some((id, day, platform, auto_submit, delivery_dir, payload_raw, schedule, published_url)) = next {
                 let lease = format!("dvp-{id}-{}", Utc::now().timestamp_millis());
                 let mut progress: Vec<Value> = tx
                     .query_row(
@@ -812,6 +1310,7 @@ pub async fn transport(
                     params![id, lease, at, serde_json::to_string(&progress)?],
                 )?;
                 let payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+                let reply_segments = list_reply_segments(&tx, id)?;
                 json!({
                     "job": {
                         "id": id,
@@ -821,6 +1320,8 @@ pub async fn transport(
                         "delivery_dir": delivery_dir,
                         "payload": payload,
                         "schedule": schedule,
+                        "published_url": published_url,
+                        "reply_segments": reply_segments,
                         "lease": lease,
                     }
                 })
@@ -882,33 +1383,14 @@ pub async fn transport(
             )?;
             json!({"ok": true})
         }
-        "finish" => {
+        "x_root_published" => {
             let id = v["id"]
                 .as_i64()
                 .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
             let lease = v["lease"].as_str().unwrap_or("");
-            let next_state = match v["state"].as_str().unwrap_or("failed") {
-                "published" => "published",
-                "awaiting_manual" => "awaiting_manual",
-                _ => "failed",
-            };
-            let published_url = v["published_url"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let error = v["error"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let summary_msg = v["message"]
-                .as_str()
-                .unwrap_or(match next_state {
-                    "published" => "已发布并完成回读",
-                    "awaiting_manual" => "已填满全部字段，等待人工确认或人机验证",
-                    _ => "执行失败",
-                });
+            let raw_url = v["published_url"].as_str().unwrap_or("").trim();
+            let (post_id, canonical_url) = parse_x_status_id(raw_url)
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "published_url 不是有效的 X status URL"))?;
             let row: Option<(String, String)> = tx
                 .query_row(
                     "SELECT state, progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
@@ -923,8 +1405,274 @@ pub async fn transport(
                 return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
             }
             let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+            progress.push(json!({"at": at, "step": "x_root_published", "message": format!("X 视频主帖已确认发布：{canonical_url}")}));
+            tx.execute(
+                "UPDATE daily_video_publish_jobs
+                 SET state='running', published_url=?2, updated_at=?3, progress_json=?4
+                 WHERE id=?1",
+                params![id, canonical_url, at, serde_json::to_string(&progress)?],
+            )?;
+            json!({"ok": true, "published_url": canonical_url, "post_id": post_id})
+        }
+        "x_reply_intent" => {
+            let id = v["id"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
+            let lease = v["lease"].as_str().unwrap_or("");
+            let seg_idx = v["segment_index"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 segment_index"))?;
+            let intent_id = v["intent_id"].as_str().unwrap_or("").trim();
+            let parent_url_raw = v["parent_url"].as_str().unwrap_or("").trim();
+            let (parent_post_id, parent_url) = parse_x_status_id(parent_url_raw)
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "parent_url 不是有效的 X status URL"))?;
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT state, progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, prog_raw)) = row else {
+                return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
+            };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
+            let seg: Option<(String, i64, String, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT intent_id, thread_segment, state, published_url, post_id
+                     FROM daily_video_publish_x_reply_segments
+                     WHERE job_id=?1 AND segment_index=?2",
+                    params![id, seg_idx],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((stored_intent_id, thread_seg, seg_state, seg_url, seg_post_id)) = seg else {
+                return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 reply_chain 分段"));
+            };
+            if !intent_id.is_empty() && intent_id != stored_intent_id {
+                return Err(invalid(StatusCode::CONFLICT, "分段 intent_id 不匹配"));
+            }
+            if seg_state == "published" {
+                json!({
+                    "ok": true,
+                    "action": "skip",
+                    "intent_id": stored_intent_id,
+                    "published_url": seg_url,
+                    "post_id": seg_post_id,
+                })
+            } else if matches!(seg_state.as_str(), "intent_recorded" | "unknown" | "awaiting_reconciliation") {
+                return Err(invalid(
+                    StatusCode::CONFLICT,
+                    &format!("第 {thread_seg} 段（{stored_intent_id}）已记录提交意图或结果未知，禁止重复提交，请先对账原 intent"),
+                ));
+            } else {
+                tx.execute(
+                    "UPDATE daily_video_publish_x_reply_segments
+                     SET state='intent_recorded', intent_at=?3, parent_url=?4, parent_post_id=?5,
+                         stop_kind=NULL, error=NULL, updated_at=?3
+                     WHERE job_id=?1 AND segment_index=?2",
+                    params![id, seg_idx, at, parent_url, parent_post_id],
+                )?;
+                let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+                progress.push(json!({"at": at, "step": "x_reply_intent", "message": format!("已落库第 {thread_seg} 段提交意图（{stored_intent_id}）")}));
+                tx.execute(
+                    "UPDATE daily_video_publish_jobs SET state='running', updated_at=?2, progress_json=?3 WHERE id=?1",
+                    params![id, at, serde_json::to_string(&progress)?],
+                )?;
+                json!({
+                    "ok": true,
+                    "action": "submit",
+                    "intent_id": stored_intent_id,
+                    "intent_at": at,
+                    "parent_url": parent_url,
+                    "parent_post_id": parent_post_id,
+                })
+            }
+        }
+        "x_reply_segment_result" => {
+            let id = v["id"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
+            let lease = v["lease"].as_str().unwrap_or("");
+            let seg_idx = v["segment_index"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 segment_index"))?;
+            let req_state = v["state"].as_str().unwrap_or("failed");
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT state, progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, prog_raw)) = row else {
+                return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
+            };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
+            let seg: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT intent_id, thread_segment, state
+                     FROM daily_video_publish_x_reply_segments
+                     WHERE job_id=?1 AND segment_index=?2",
+                    params![id, seg_idx],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((stored_intent_id, thread_seg, prev_seg_state)) = seg else {
+                return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 reply_chain 分段"));
+            };
+            let receipt_json = v.get("receipt").map(|r| r.to_string());
+            let err_msg = v["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let stop_kind_req = match v["stop_kind"].as_str().map(str::trim) {
+                Some("platform_access") => Some("platform_access"),
+                Some("program_defect") => Some("program_defect"),
+                Some("manual_review") => Some("manual_review"),
+                _ => None,
+            };
+
+            let (final_seg_state, final_url, final_post_id, final_stop_kind) = match req_state {
+                "published" => {
+                    let raw_url = v["published_url"].as_str().unwrap_or("").trim();
+                    let (pid, url) = parse_x_status_id(raw_url)
+                        .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "分段 published_url 不是有效的 X status URL"))?;
+                    ("published", Some(url), Some(pid), None)
+                }
+                "unknown" => (
+                    "unknown",
+                    None,
+                    None,
+                    Some(stop_kind_req.unwrap_or("program_defect")),
+                ),
+                "platform_stop" => {
+                    if prev_seg_state == "intent_recorded" {
+                        ("unknown", None, None, Some("platform_access"))
+                    } else {
+                        ("platform_stop", None, None, Some("platform_access"))
+                    }
+                }
+                _ => {
+                    if prev_seg_state == "intent_recorded" {
+                        ("unknown", None, None, Some(stop_kind_req.unwrap_or("program_defect")))
+                    } else {
+                        ("failed", None, None, Some(stop_kind_req.unwrap_or("program_defect")))
+                    }
+                }
+            };
+
+            tx.execute(
+                "UPDATE daily_video_publish_x_reply_segments
+                 SET state=?3, stop_kind=?4, published_url=coalesce(?5, published_url),
+                     post_id=coalesce(?6, post_id), receipt_json=coalesce(?7, receipt_json),
+                     error=?8, updated_at=?9
+                 WHERE job_id=?1 AND segment_index=?2",
+                params![
+                    id,
+                    seg_idx,
+                    final_seg_state,
+                    final_stop_kind,
+                    final_url,
+                    final_post_id,
+                    receipt_json,
+                    err_msg,
+                    at,
+                ],
+            )?;
+            let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+            let note = match final_seg_state {
+                "published" => format!("第 {thread_seg} 段已发布：{}", final_url.as_deref().unwrap_or("")),
+                "unknown" => format!("第 {thread_seg} 段提交后结果未知（{stored_intent_id}），保持 unknown/reconciliation"),
+                "platform_stop" => format!("第 {thread_seg} 段命中平台访问停点：{}", err_msg.as_deref().unwrap_or("")),
+                _ => format!("第 {thread_seg} 段执行失败：{}", err_msg.as_deref().unwrap_or("")),
+            };
+            progress.push(json!({"at": at, "step": format!("x_reply_{final_seg_state}"), "message": note}));
+            tx.execute(
+                "UPDATE daily_video_publish_jobs SET state='running', updated_at=?2, progress_json=?3 WHERE id=?1",
+                params![id, at, serde_json::to_string(&progress)?],
+            )?;
+            json!({
+                "ok": true,
+                "segment_index": seg_idx,
+                "intent_id": stored_intent_id,
+                "state": final_seg_state,
+                "stop_kind": final_stop_kind,
+                "published_url": final_url,
+                "post_id": final_post_id,
+            })
+        }
+        "finish" => {
+            let id = v["id"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
+            let lease = v["lease"].as_str().unwrap_or("");
+            let mut next_state = match v["state"].as_str().unwrap_or("failed") {
+                "published" => "published",
+                "awaiting_manual" => "awaiting_manual",
+                "awaiting_reconciliation" => "awaiting_reconciliation",
+                _ => "failed",
+            };
+            let published_url = v["published_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let error = v["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let row: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, progress_json, published_url FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((state, prog_raw, existing_url)) = row else {
+                return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
+            };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
+            // Safety invariant: any segment left in intent_recorded at finish time becomes unknown,
+            // and any job with unknown/intent_recorded segments MUST land in awaiting_reconciliation.
+            tx.execute(
+                "UPDATE daily_video_publish_x_reply_segments
+                 SET state='unknown',
+                     stop_kind=coalesce(stop_kind, 'program_defect'),
+                     error=coalesce(error, '任务结束时该分段提交结果未知，需先对账原 intent'),
+                     updated_at=?2
+                 WHERE job_id=?1 AND state='intent_recorded'",
+                params![id, at],
+            )?;
+            let unresolved_unknown: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+                 WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
+                [id],
+                |r| r.get(0),
+            )?;
+            if unresolved_unknown > 0 {
+                next_state = "awaiting_reconciliation";
+            }
+            let summary_msg = v["message"]
+                .as_str()
+                .unwrap_or(match next_state {
+                    "published" => "已发布并完成回读",
+                    "awaiting_manual" => "已填满全部字段，等待人工确认或人机验证",
+                    "awaiting_reconciliation" => "存在结果未知的提交 intent，保持待对账状态，禁止二次提交",
+                    _ => "执行失败",
+                });
+            let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
             progress.push(json!({"at": at, "step": next_state, "message": summary_msg}));
             let result_json = v.get("result").map(|r| r.to_string());
+            let final_published_url = published_url.or(existing_url);
             tx.execute(
                 "UPDATE daily_video_publish_jobs
                  SET state=?2, updated_at=?3, finished_at=?3, progress_json=?4,
@@ -936,11 +1684,11 @@ pub async fn transport(
                     at,
                     serde_json::to_string(&progress)?,
                     result_json,
-                    published_url,
+                    final_published_url,
                     error,
                 ],
             )?;
-            json!({"ok": true, "state": next_state, "published_url": published_url})
+            json!({"ok": true, "state": next_state, "published_url": final_published_url})
         }
         _ => return Err(invalid(StatusCode::BAD_REQUEST, "未知 transport action")),
     };
@@ -1862,7 +2610,7 @@ fn list_recent_jobs(c: &Connection, limit: i64) -> Result<Vec<Value>> {
                 published_url, error
          FROM daily_video_publish_jobs ORDER BY id DESC LIMIT ?1",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([limit], |r| {
             let payload: Value =
                 serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({}));
@@ -1891,6 +2639,14 @@ fn list_recent_jobs(c: &Connection, limit: i64) -> Result<Vec<Value>> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in &mut rows {
+        if let Some(job_id) = row["id"].as_i64() {
+            let segs = list_reply_segments(c, job_id)?;
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("reply_segments".into(), json!(segs));
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -2343,6 +3099,15 @@ pub async fn publisher_dispatch(
         let auto_submit = raw_p["auto_submit"].as_bool().unwrap_or(false);
         let checked = validate_platform_payload(plat, dir_path, raw_p)
             .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        if schedule.is_some()
+            && plat == "x"
+            && checked["reply_chain"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "X 带 reply_chain 时不支持定时排期，请立即发布或待主帖发布后再续接 reply_chain",
+            ));
+        }
         validated.insert(plat.to_string(), (auto_submit, checked));
     }
 
@@ -2365,6 +3130,9 @@ pub async fn publisher_dispatch(
                 &format!("{plat} 已有在途发布任务，请等待完成或取消后再派发"),
             ));
         }
+        if plat == "x" {
+            check_parent_reconciliation_conflict(&tx, &payload)?;
+        }
         let init_progress = serde_json::to_string(
             &json!([{"at": at, "step": "queued", "message": "已入队，等待受管 Chrome 扩展领取"}]),
         )?;
@@ -2384,7 +3152,11 @@ pub async fn publisher_dispatch(
                 init_progress,
             ],
         )?;
-        created_ids.push(tx.last_insert_rowid());
+        let job_id = tx.last_insert_rowid();
+        if plat == "x" {
+            insert_reply_segments_from_payload(&tx, job_id, &payload, &at)?;
+        }
+        created_ids.push(job_id);
     }
     tx.commit()?;
     let label = dir_path
@@ -2399,6 +3171,336 @@ pub async fn publisher_dispatch(
     Ok(Json(json!({"created_ids": created_ids, "jobs": jobs, "browser": browser, "queue": queue})))
 }
 
+pub async fn publisher_x_reply_chain(
+    State(app): State<Arc<App>>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let parent_url_raw = v["parent_url"].as_str().unwrap_or("").trim();
+    let parent_id_raw = v["parent_post_id"].as_str().unwrap_or("").trim();
+    let (post_id, canonical_url) = match (parent_url_raw.is_empty(), parent_id_raw.is_empty()) {
+        (false, true) => parse_x_status_id(parent_url_raw)
+            .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "parent_url 必须是有效的 X status URL"))?,
+        (true, false) => parse_x_status_id(parent_id_raw)
+            .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "parent_post_id 必须是有效的数字 post id"))?,
+        (false, false) => {
+            let (id_from_url, url_norm) = parse_x_status_id(parent_url_raw)
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "parent_url 必须是有效的 X status URL"))?;
+            let (id_from_id, _) = parse_x_status_id(parent_id_raw)
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "parent_post_id 必须是有效的数字 post id"))?;
+            if id_from_url != id_from_id {
+                return Err(invalid(
+                    StatusCode::BAD_REQUEST,
+                    &format!("parent_url 与 parent_post_id 指向不同帖文：{id_from_url} != {id_from_id}"),
+                ));
+            }
+            (id_from_url, url_norm)
+        }
+        (true, true) => {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "必须提供 parent_url 或 parent_post_id",
+            ))
+        }
+    };
+    let dir_str = v["dir"]
+        .as_str()
+        .or_else(|| v["delivery_dir"].as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    let base_dir = if dir_str.is_empty() {
+        None
+    } else {
+        let p = FsPath::new(dir_str);
+        if !p.is_dir() {
+            return Err(invalid(StatusCode::BAD_REQUEST, "delivery_dir 目录不存在"));
+        }
+        Some(p)
+    };
+    let (reply_mode, segs) = validate_x_reply_chain(base_dir, &v["reply_chain"], v["reply_mode"].as_str())
+        .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let auto_submit = v["auto_submit"].as_bool().unwrap_or(true);
+    let day_tag = match v["day"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            valid_day(d)?;
+            d.to_string()
+        }
+        None => infer_day_tag_for_dir(dir_str),
+    };
+    let clean_dir = if !dir_str.is_empty() {
+        dir_str.replace('\\', "/")
+    } else {
+        segs.iter()
+            .flat_map(|s| s.images.first())
+            .next()
+            .and_then(|img| FsPath::new(img).parent())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
+    };
+    let payload = json!({
+        "mode": "reply_chain",
+        "video": "",
+        "parent_url": canonical_url,
+        "parent_post_id": post_id,
+        "reply_mode": reply_mode,
+        "auto_submit": auto_submit,
+        "reply_chain": segs.iter().map(|s| json!({
+            "segment_index": s.segment_index,
+            "thread_segment": s.thread_segment,
+            "text": s.text,
+            "images": s.images,
+        })).collect::<Vec<_>>(),
+    });
+
+    let at = Utc::now().to_rfc3339();
+    let mut c = connection(&app.db)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let active: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_jobs
+         WHERE platform='x' AND state IN ('queued','claimed','running')",
+        [],
+        |r| r.get(0),
+    )?;
+    if active > 0 {
+        return Err(invalid(
+            StatusCode::CONFLICT,
+            "x 已有在途发布任务，请等待完成或取消后再派发",
+        ));
+    }
+    check_parent_reconciliation_conflict(&tx, &payload)?;
+    let init_progress = serde_json::to_string(&json!([{
+        "at": at,
+        "step": "queued",
+        "message": format!("X reply_chain（{} 段，父帖 {post_id}）已入队，等待受管 Chrome 扩展领取", segs.len())
+    }]))?;
+    tx.execute(
+        "INSERT INTO daily_video_publish_jobs(
+            day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
+            created_at, updated_at, progress_json
+         ) VALUES(?1, 'x', 'queued', ?2, ?3, ?4, NULL, ?5, ?5, ?6)",
+        params![
+            day_tag,
+            if auto_submit { 1 } else { 0 },
+            clean_dir,
+            payload.to_string(),
+            at,
+            init_progress,
+        ],
+    )?;
+    let job_id = tx.last_insert_rowid();
+    insert_reply_segments_from_payload(&tx, job_id, &payload, &at)?;
+    tx.commit()?;
+    let job = load_job_by_id(&c, job_id)?;
+    let jobs = list_recent_jobs(&c, 50)?;
+    let now = Utc::now();
+    let browser = publisher_browser_state(&c, app.host_control.as_deref(), now)?;
+    let queue = publisher_queue_state(&c, now)?;
+    Ok(Json(json!({
+        "created_id": job_id,
+        "job": job,
+        "jobs": jobs,
+        "browser": browser,
+        "queue": queue,
+    })))
+}
+
+pub async fn publisher_get_job(
+    State(app): State<Arc<App>>,
+    Path(id): Path<i64>,
+    h: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let c = connection_read(&app.db)?;
+    let Some(job) = load_job_by_id(&c, id)? else {
+        return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的发布任务"));
+    };
+    Ok(Json(json!({"job": job})))
+}
+
+pub async fn publisher_reconcile_job(
+    State(app): State<Arc<App>>,
+    Path(id): Path<i64>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let seg_idx = v["segment_index"]
+        .as_i64()
+        .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 segment_index（0=主帖，>=1=reply_chain 分段）"))?;
+    let resolution = v["resolution"].as_str().unwrap_or("").trim();
+    if !matches!(resolution, "confirmed_published" | "confirmed_not_posted") {
+        return Err(invalid(
+            StatusCode::BAD_REQUEST,
+            "resolution 仅支持 confirmed_published 或 confirmed_not_posted",
+        ));
+    }
+    let at = Utc::now().to_rfc3339();
+    let mut c = connection(&app.db)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job_row: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, progress_json, published_url FROM daily_video_publish_jobs WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((job_state, prog_raw, existing_root_url)) = job_row else {
+        return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的发布任务"));
+    };
+    if matches!(job_state.as_str(), "queued" | "claimed" | "running") {
+        return Err(invalid(StatusCode::CONFLICT, "任务仍在执行或排队中，请等待结束或取消后再对账"));
+    }
+
+    let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+    if seg_idx == 0 {
+        if resolution == "confirmed_published" {
+            let raw_url = v["published_url"].as_str().unwrap_or("").trim();
+            let (_pid, canonical_url) = parse_x_status_id(raw_url)
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "confirmed_published 必须提供有效的 X status URL"))?;
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认主帖 URL：{canonical_url}")}));
+            let unresolved: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+                 WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
+                [id],
+                |r| r.get(0),
+            )?;
+            let next_job_state = if unresolved > 0 { "awaiting_reconciliation" } else { "failed" };
+            tx.execute(
+                "UPDATE daily_video_publish_jobs
+                 SET state=?2, published_url=?3, error=NULL, updated_at=?4, progress_json=?5
+                 WHERE id=?1",
+                params![id, next_job_state, canonical_url, at, serde_json::to_string(&progress)?],
+            )?;
+        } else {
+            let note = v["note"].as_str().unwrap_or("").trim();
+            if note.is_empty() {
+                return Err(invalid(StatusCode::BAD_REQUEST, "confirmed_not_posted 必须提供核查说明 note"));
+            }
+            if existing_root_url.is_some() {
+                return Err(invalid(StatusCode::CONFLICT, "主帖已有已确认 published_url，不能改为未发布"));
+            }
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认主帖未发布：{note}")}));
+            tx.execute(
+                "UPDATE daily_video_publish_jobs
+                 SET state='failed', error=NULL, updated_at=?2, progress_json=?3
+                 WHERE id=?1",
+                params![id, at, serde_json::to_string(&progress)?],
+            )?;
+        }
+    } else {
+        let intent_id_req = v["intent_id"].as_str().unwrap_or("").trim();
+        if intent_id_req.is_empty() {
+            return Err(invalid(StatusCode::BAD_REQUEST, "对账分段必须提供原 intent_id"));
+        }
+        let seg: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT intent_id, thread_segment, state
+                 FROM daily_video_publish_x_reply_segments
+                 WHERE job_id=?1 AND segment_index=?2",
+                params![id, seg_idx],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((stored_intent_id, thread_seg, seg_state)) = seg else {
+            return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 reply_chain 分段"));
+        };
+        if stored_intent_id != intent_id_req {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("intent_id 不匹配：期望 {stored_intent_id}，收到 {intent_id_req}"),
+            ));
+        }
+        if seg_state == "published" {
+            return Err(invalid(StatusCode::CONFLICT, "该分段已确认发布，无需重复对账"));
+        }
+        if resolution == "confirmed_published" {
+            let raw_url = v["published_url"].as_str().unwrap_or("").trim();
+            let (pid, canonical_url) = parse_x_status_id(raw_url)
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "confirmed_published 必须提供有效的 X status URL"))?;
+            let receipt = json!({
+                "reconciled": true,
+                "resolution": "confirmed_published",
+                "intent_id": stored_intent_id,
+                "at": at,
+                "note": v["note"].as_str().unwrap_or("").trim(),
+                "detail": v.get("receipt").cloned().unwrap_or(Value::Null),
+            });
+            tx.execute(
+                "UPDATE daily_video_publish_x_reply_segments
+                 SET state='published', stop_kind=NULL, published_url=?3, post_id=?4,
+                     receipt_json=?5, error=NULL, updated_at=?6
+                 WHERE job_id=?1 AND segment_index=?2",
+                params![id, seg_idx, canonical_url, pid, receipt.to_string(), at],
+            )?;
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认第 {thread_seg} 段（{stored_intent_id}）发布成功：{canonical_url}")}));
+        } else {
+            let note = v["note"].as_str().unwrap_or("").trim();
+            if note.is_empty() {
+                return Err(invalid(StatusCode::BAD_REQUEST, "confirmed_not_posted 必须提供核查说明 note"));
+            }
+            let receipt = json!({
+                "reconciled": true,
+                "resolution": "confirmed_not_posted",
+                "intent_id": stored_intent_id,
+                "at": at,
+                "note": note,
+                "detail": v.get("receipt").cloned().unwrap_or(Value::Null),
+            });
+            tx.execute(
+                "UPDATE daily_video_publish_x_reply_segments
+                 SET state='pending', stop_kind=NULL, intent_at=NULL,
+                     receipt_json=?3, error=NULL, updated_at=?4
+                 WHERE job_id=?1 AND segment_index=?2",
+                params![id, seg_idx, receipt.to_string(), at],
+            )?;
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认第 {thread_seg} 段（{stored_intent_id}）未发布：{note}")}));
+        }
+
+        let unresolved_unknown: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
+            [id],
+            |r| r.get(0),
+        )?;
+        let pending_or_failed: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1 AND state != 'published'",
+            [id],
+            |r| r.get(0),
+        )?;
+        let last_seg_url: Option<String> = tx
+            .query_row(
+                "SELECT published_url FROM daily_video_publish_x_reply_segments
+                 WHERE job_id=?1 AND state='published' ORDER BY segment_index DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let next_job_state = if unresolved_unknown > 0 {
+            "awaiting_reconciliation"
+        } else if pending_or_failed == 0 {
+            "published"
+        } else {
+            "failed"
+        };
+        let next_url = existing_root_url.or(last_seg_url);
+        tx.execute(
+            "UPDATE daily_video_publish_jobs
+             SET state=?2, published_url=coalesce(?3, published_url), error=NULL,
+                 updated_at=?4, progress_json=?5
+             WHERE id=?1",
+            params![id, next_job_state, next_url, at, serde_json::to_string(&progress)?],
+        )?;
+    }
+
+    tx.commit()?;
+    let job = load_job_by_id(&c, id)?;
+    Ok(Json(json!({"ok": true, "job": job})))
+}
+
 pub async fn publisher_cancel_job(
     State(app): State<Arc<App>>,
     Path(id): Path<i64>,
@@ -2408,6 +3510,15 @@ pub async fn publisher_cancel_job(
     let at = Utc::now().to_rfc3339();
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE daily_video_publish_x_reply_segments
+         SET state='unknown',
+             stop_kind=coalesce(stop_kind, 'manual_review'),
+             error=coalesce(error, '任务在提交后被取消，分段结果未知，需先对账原 intent'),
+             updated_at=?2
+         WHERE job_id=?1 AND state='intent_recorded'",
+        params![id, at],
+    )?;
     let updated = tx.execute(
         "UPDATE daily_video_publish_jobs
          SET state='canceled', finished_at=?2, updated_at=?2, error='已由用户在发布中心取消'
@@ -2431,21 +3542,69 @@ pub async fn publisher_retry_job(
     let at = Utc::now().to_rfc3339();
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, i64, String, String, Option<String>)> = tx
+    let row: Option<(String, String, String, i64, String, String, Option<String>, String)> = tx
         .query_row(
-            "SELECT day, platform, auto_submit, delivery_dir, payload_json, schedule
+            "SELECT state, day, platform, auto_submit, delivery_dir, payload_json, schedule, progress_json
              FROM daily_video_publish_jobs
-             WHERE id=?1 AND state IN ('failed','canceled','awaiting_manual')",
+             WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((day, platform, auto_submit, delivery_dir, payload_json, schedule)) = row else {
+    let Some((state, day, platform, auto_submit, delivery_dir, payload_json, schedule, prog_raw)) = row else {
+        return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的发布任务"));
+    };
+    if state == "awaiting_reconciliation" {
+        return Err(invalid(
+            StatusCode::CONFLICT,
+            "任务处于待对账状态（awaiting_reconciliation），禁止重复提交；请先调用 /api/publisher/jobs/:id/reconcile 对账原 intent",
+        ));
+    }
+    if !matches!(state.as_str(), "failed" | "canceled" | "awaiting_manual") {
         return Err(invalid(
             StatusCode::CONFLICT,
             "仅失败、已取消或待人工确认的任务支持重新入队",
         ));
-    };
+    }
+    let total_segs: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments WHERE job_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if total_segs > 0 {
+        let unresolved_unknown: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
+            [id],
+            |r| r.get(0),
+        )?;
+        if unresolved_unknown > 0 {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                "存在结果未知的分段 intent，禁止重复提交；请先调用 /api/publisher/jobs/:id/reconcile 对账原 intent",
+            ));
+        }
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1 AND state != 'published'",
+            [id],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            return Err(invalid(StatusCode::CONFLICT, "所有 reply_chain 分段均已发布，无需重试"));
+        }
+    }
     let active: i64 = tx.query_row(
         "SELECT COUNT(*) FROM daily_video_publish_jobs
          WHERE platform=?1 AND state IN ('queued','claimed','running')",
@@ -2457,6 +3616,19 @@ pub async fn publisher_retry_job(
             StatusCode::CONFLICT,
             &format!("{platform} 当前已有在途任务，请稍后再重试"),
         ));
+    }
+    if total_segs > 0 {
+        let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+        progress.push(json!({"at": at, "step": "queued", "message": format!("原任务 #{id} 重新入队续跑未完成分段，已发布分段将自动跳过")}));
+        tx.execute(
+            "UPDATE daily_video_publish_jobs
+             SET state='queued', lease=NULL, finished_at=NULL, error=NULL, updated_at=?2, progress_json=?3
+             WHERE id=?1",
+            params![id, at, serde_json::to_string(&progress)?],
+        )?;
+        tx.commit()?;
+        let jobs = list_recent_jobs(&c, 50)?;
+        return Ok(Json(json!({"retried_from": id, "new_id": id, "resumed": true, "jobs": jobs})));
     }
     let init_progress = serde_json::to_string(
         &json!([{"at": at, "step": "queued", "message": format!("由任务 #{id} 发起重发，等待受管 Chrome 领取")}]),
@@ -2870,5 +4042,319 @@ mod tests {
         let reg = platform_registry();
         assert!(reg.as_array().unwrap().len() >= 6);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn x_reply_chain_validation_rules() {
+        let base = std::env::temp_dir().join(format!(
+            "ym-x-reply-val-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        for i in 1..=5 {
+            fs::write(base.join(format!("card-{i}.png")), fake_png_bytes(1080, 1920)).unwrap();
+        }
+        fs::write(base.join("daily-x.mp4"), b"mp4").unwrap();
+        fs::write(base.join("notes.txt"), b"txt").unwrap();
+
+        // Valid 4-segment reply-chain-only payload (today's 1-to-5 scenario: 4 segments, 1 long image each, empty/short text)
+        let ok = validate_platform_payload(
+            "x",
+            &base,
+            &json!({
+                "parent_url": "https://x.com/ymtuanlive/status/2000123456789012345?s=20",
+                "reply_mode": "chain",
+                "reply_chain": [
+                    {"segment": 2, "text": "2/5 重点汇总", "images": ["card-1.png"]},
+                    {"segment": 3, "text": "", "images": ["card-2.png"]},
+                    {"segment": 4, "images": ["card-3.png"]},
+                    {"segment": 5, "text": "5/5 完结", "images": ["card-4.png"]}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["mode"], "reply_chain");
+        assert_eq!(ok["parent_post_id"], "2000123456789012345");
+        assert_eq!(ok["parent_url"], "https://x.com/ymtuanlive/status/2000123456789012345");
+        assert_eq!(ok["reply_chain"].as_array().unwrap().len(), 4);
+
+        // Reject > 4 images in a single segment
+        let too_many = validate_platform_payload(
+            "x",
+            &base,
+            &json!({
+                "parent_post_id": "2000123456789012345",
+                "reply_chain": [
+                    {"text": "too many", "images": ["card-1.png","card-2.png","card-3.png","card-4.png","card-5.png"]}
+                ]
+            }),
+        );
+        assert!(too_many.is_err());
+
+        // Reject empty text + empty images
+        let empty_seg = validate_platform_payload(
+            "x",
+            &base,
+            &json!({
+                "parent_post_id": "2000123456789012345",
+                "reply_chain": [{"text": "   ", "images": []}]
+            }),
+        );
+        assert!(empty_seg.is_err());
+
+        // Reject unsupported file extension
+        let bad_ext = validate_platform_payload(
+            "x",
+            &base,
+            &json!({
+                "parent_post_id": "2000123456789012345",
+                "reply_chain": [{"text": "bad", "images": ["notes.txt"]}]
+            }),
+        );
+        assert!(bad_ext.is_err());
+
+        // Reject mismatched parent_url and parent_post_id
+        let mismatch = validate_platform_payload(
+            "x",
+            &base,
+            &json!({
+                "parent_url": "https://x.com/ymtuanlive/status/2000123456789012345",
+                "parent_post_id": "2000999999999999999",
+                "reply_chain": [{"text": "hi"}]
+            }),
+        );
+        assert!(mismatch.is_err());
+
+        // Valid video_with_reply_chain
+        let combo = validate_platform_payload(
+            "x",
+            &base,
+            &json!({
+                "video": "daily-x.mp4",
+                "text": "主帖视频正文",
+                "reply_chain": [{"text": "串2", "images": ["card-1.png"]}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(combo["mode"], "video_with_reply_chain");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn x_reply_chain_lifecycle_unknown_reconcile_and_idempotent_resume() {
+        let app = fixture_app("x-reply-lifecycle");
+        let dir = app.assets.join("cards");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 1..=4 {
+            fs::write(dir.join(format!("c{i}.png")), fake_png_bytes(1080, 1920)).unwrap();
+        }
+        let h = host_headers();
+
+        // 1. Dispatch 4-segment reply chain on existing parent video post via /api/publisher/x-reply-chain
+        let Json(created) = publisher_x_reply_chain(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "parent_url": "https://x.com/ymtuanlive/status/2000100000000000001",
+                "reply_mode": "chain",
+                "auto_submit": true,
+                "delivery_dir": dir.to_string_lossy(),
+                "reply_chain": [
+                    {"segment": 2, "text": "2/5", "images": ["c1.png"]},
+                    {"segment": 3, "text": "", "images": ["c2.png"]},
+                    {"segment": 4, "text": "4/5", "images": ["c3.png"]},
+                    {"segment": 5, "text": "5/5", "images": ["c4.png"]}
+                ]
+            })),
+        )
+        .await
+        .unwrap();
+        let job_id = created["created_id"].as_i64().unwrap();
+        assert_eq!(created["job"]["reply_segments"].as_array().unwrap().len(), 4);
+
+        // 2. Claim job
+        let Json(claimed) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        let lease = claimed["job"]["lease"].as_str().unwrap().to_string();
+        assert_eq!(claimed["job"]["id"].as_i64(), Some(job_id));
+        assert_eq!(claimed["job"]["reply_segments"].as_array().unwrap().len(), 4);
+        let seg1_intent = claimed["job"]["reply_segments"][0]["intent_id"].as_str().unwrap().to_string();
+        let seg2_intent = claimed["job"]["reply_segments"][1]["intent_id"].as_str().unwrap().to_string();
+
+        // 3. Segment 1: record intent -> publish -> idempotent second intent returns action=skip
+        let Json(i1) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_intent",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 1,
+                "intent_id": seg1_intent,
+                "parent_url": "https://x.com/ymtuanlive/status/2000100000000000001"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(i1["action"], "submit");
+
+        // Recording intent again BEFORE result MUST fail with 409 (no duplicate submit!)
+        let dup_intent = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_intent",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 1,
+                "intent_id": seg1_intent,
+                "parent_url": "https://x.com/ymtuanlive/status/2000100000000000001"
+            })),
+        )
+        .await;
+        assert!(dup_intent.is_err());
+
+        let Json(r1) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_segment_result",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 1,
+                "state": "published",
+                "published_url": "https://x.com/ymtuanlive/status/2000100000000000002",
+                "receipt": {"observed_via": "toast"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1["state"], "published");
+
+        // Re-requesting intent for already-published segment returns action=skip (idempotent!)
+        let Json(i1_skip) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_intent",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 1,
+                "intent_id": seg1_intent,
+                "parent_url": "https://x.com/ymtuanlive/status/2000100000000000001"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(i1_skip["action"], "skip");
+        assert_eq!(i1_skip["published_url"], "https://x.com/ymtuanlive/status/2000100000000000002");
+
+        // 4. Segment 2: record intent -> outcome unknown -> finish forced to awaiting_reconciliation
+        let Json(i2) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_intent",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 2,
+                "intent_id": seg2_intent,
+                "parent_url": "https://x.com/ymtuanlive/status/2000100000000000002"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(i2["action"], "submit");
+
+        let Json(r2) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_reply_segment_result",
+                "id": job_id,
+                "lease": lease,
+                "segment_index": 2,
+                "state": "unknown",
+                "stop_kind": "program_defect",
+                "error": "提交后未能回读新帖链接",
+                "receipt": {"submitted": true}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2["state"], "unknown");
+        assert_eq!(r2["stop_kind"], "program_defect");
+
+        // Even if finish passes "failed", server invariant forces "awaiting_reconciliation"
+        let Json(fin) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "finish",
+                "id": job_id,
+                "lease": lease,
+                "state": "failed",
+                "error": "unknown"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fin["state"], "awaiting_reconciliation");
+
+        // 5. Retry MUST be rejected with 409 while awaiting_reconciliation!
+        let retry_blocked = publisher_retry_job(State(app.clone()), Path(job_id), h.clone()).await;
+        assert!(retry_blocked.is_err());
+
+        // Dispatching another reply chain for the same parent MUST also be rejected with 409!
+        let dup_dispatch = publisher_x_reply_chain(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "parent_post_id": "2000100000000000001",
+                "delivery_dir": dir.to_string_lossy(),
+                "reply_chain": [{"text": "dup", "images": ["c1.png"]}]
+            })),
+        )
+        .await;
+        assert!(dup_dispatch.is_err());
+
+        // 6. Reconcile segment 2 as confirmed_published with original intent_id -> job becomes resumable!
+        let Json(rec) = publisher_reconcile_job(
+            State(app.clone()),
+            Path(job_id),
+            h.clone(),
+            Json(json!({
+                "segment_index": 2,
+                "intent_id": seg2_intent,
+                "resolution": "confirmed_published",
+                "published_url": "https://x.com/ymtuanlive/status/2000100000000000003",
+                "note": "已在原父帖下核实串3已发出"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec["job"]["reply_segments"][1]["state"], "published");
+        assert_eq!(rec["job"]["state"], "failed"); // remaining seg 3 & 4 pending -> resumable
+
+        // 7. Retry resumes the SAME job_id in-place, preserving seg 1 & 2 published state!
+        let Json(resumed) = publisher_retry_job(State(app.clone()), Path(job_id), h.clone())
+            .await
+            .unwrap();
+        assert_eq!(resumed["new_id"].as_i64(), Some(job_id));
+        assert_eq!(resumed["resumed"], true);
+
+        let Json(claimed2) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        assert_eq!(claimed2["job"]["id"].as_i64(), Some(job_id));
+        assert_eq!(claimed2["job"]["reply_segments"][0]["state"], "published");
+        assert_eq!(claimed2["job"]["reply_segments"][1]["state"], "published");
+        assert_eq!(claimed2["job"]["reply_segments"][2]["state"], "pending");
+        assert_eq!(claimed2["job"]["reply_segments"][3]["state"], "pending");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

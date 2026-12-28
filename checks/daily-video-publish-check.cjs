@@ -329,6 +329,360 @@ async function runBehaviorChecks() {
     assert(calls.some((c) => c.action === "finish" && c.id === 48), "the next job should finish normally after the stale probe resolves");
     assert.strictEqual(lane.busy(), false);
   }
+
+  // X reply-chain tests: multi-segment chaining + media upload + resume idempotency + unknown-result fail-closed + platform_access vs program_defect
+  {
+    assert.deepStrictEqual(
+      plain(mod.parseXStatusUrl("https://x.com/ymtuanlive/status/2000100000000000001?s=20")),
+      { postId: "2000100000000000001", url: "https://x.com/ymtuanlive/status/2000100000000000001" }
+    );
+    assert.deepStrictEqual(
+      plain(mod.parseXStatusUrl("2000100000000000001")),
+      { postId: "2000100000000000001", url: "https://x.com/i/status/2000100000000000001" }
+    );
+    assert.strictEqual(mod.parseXStatusUrl("https://x.com/ymtuanlive"), null);
+
+    function makeXReplyHarness({ failReadbackOnSeg = null, platformStopOnSeg = null } = {}) {
+      let currentUrl = "https://x.com/ymtuanlive/status/2000100000000000001";
+      let currentPid = "2000100000000000001";
+      let isStopPage = false;
+      let composerText = "";
+      let uploadedFiles = [];
+      let submitDisabled = true;
+      let replyArticles = [];
+      let nextPostId = 2000100000000000002n;
+      const uploadedBatches = [];
+      const navigatedUrls = [];
+      const submitClicks = [];
+      let currentSegIndex = 0;
+      const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
+
+      function makeEl(extra = {}) {
+        return {
+          getClientRects: () => [rect],
+          getBoundingClientRect: () => rect,
+          scrollIntoView: () => {},
+          getAttribute: () => "",
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          focus: () => {},
+          closest: () => null,
+          ...extra,
+        };
+      }
+
+      function renderParentPage(url, stop = false) {
+        currentUrl = url;
+        const m = url.match(/\/status\/(\d+)/);
+        currentPid = m ? m[1] : "2000100000000000001";
+        isStopPage = stop;
+        composerText = "";
+        uploadedFiles = [];
+        submitDisabled = true;
+        replyArticles = [];
+      }
+      renderParentPage(currentUrl);
+
+      function buildSandboxPage() {
+        const textarea = makeEl({
+          get value() { return composerText; },
+          set value(v) { composerText = String(v); },
+          closest: () => scope,
+        });
+        const fileInput = makeEl({ accept: "image/jpeg,image/png,image/webp" });
+        const submitBtn = makeEl({
+          get disabled() { return submitDisabled; },
+          get innerText() { return "Reply"; },
+          getAttribute: (k) => (k === "aria-disabled" ? (submitDisabled ? "true" : "false") : "Reply"),
+        });
+        const scope = makeEl({
+          get innerText() { return ""; },
+          querySelector: (sel) => {
+            if (sel.includes("tweetTextarea_0") || sel.includes("textarea")) return isStopPage ? null : textarea;
+            if (sel.includes("progressbar")) return null;
+            return null;
+          },
+          querySelectorAll: (sel) => {
+            if (sel.includes("input[type=file]")) return isStopPage ? [] : [fileInput];
+            if (sel.includes("attachments")) return uploadedFiles.map((f) => makeEl({ src: `blob:${f}` }));
+            if (sel.includes("tweetButton")) return isStopPage ? [] : [submitBtn];
+            return [];
+          },
+        });
+        const parentLink = makeEl({ getAttribute: (k) => (k === "href" ? `/ymtuanlive/status/${currentPid}` : "") });
+        const parentArticle = makeEl({
+          innerText: `parent ${currentPid}`,
+          querySelectorAll: (sel) => (sel.includes('a[href*="/status/"]') ? [parentLink] : []),
+        });
+        const allArticles = isStopPage
+          ? []
+          : [
+              parentArticle,
+              ...replyArticles.map((r) => {
+                const lnk = makeEl({ getAttribute: (k) => (k === "href" ? `/ymtuanlive/status/${r.id}` : "") });
+                return makeEl({
+                  innerText: r.text,
+                  querySelectorAll: (sel) => (sel.includes('a[href*="/status/"]') ? [lnk] : []),
+                });
+              }),
+            ];
+        const allStatusLinks = isStopPage
+          ? []
+          : [
+              parentLink,
+              ...replyArticles.map((r) => makeEl({ getAttribute: (k) => (k === "href" ? `/ymtuanlive/status/${r.id}` : "") })),
+            ];
+
+        const document = {
+          readyState: "complete",
+          body: makeEl({ innerText: isStopPage ? "Who can reply - 无法回复此帖" : `parent ${currentPid}` }),
+          querySelector: (sel) => {
+            if (sel.includes("tweetTextarea_0") || sel.includes("contenteditable")) return isStopPage ? null : textarea;
+            return null;
+          },
+          querySelectorAll: (sel) => {
+            if (sel.includes("dialog")) return [];
+            if (sel.includes("toast") || sel.includes('role="alert"') || sel.includes('role="status"')) return [];
+            if (sel === 'article a[href*="/status/"]' || sel === 'a[href*="/status/"]') return allStatusLinks;
+            if (sel === "article") return allArticles;
+            return [];
+          },
+        };
+        const location = { href: currentUrl, origin: "https://x.com" };
+        const getSelection = () => ({ selectAllChildren: () => {}, collapseToEnd: () => {} });
+        return { document, location, URL, Set, getSelection };
+      }
+
+      const chrome = fakeChrome((c) => {
+        c.tabs.update = async (_tabId, { url }) => {
+          navigatedUrls.push(url);
+          const stopHit = platformStopOnSeg !== null && currentSegIndex === platformStopOnSeg;
+          renderParentPage(url, stopHit);
+          return { id: 41, url };
+        };
+        c.debugger.sendCommand = async (_target, method, params) => {
+          if (method === "Runtime.evaluate") {
+            const val = vm.runInNewContext(params.expression, buildSandboxPage());
+            if (params.returnByValue) return { result: { value: val } };
+            return { result: { objectId: "obj-file-input" } };
+          }
+          if (method === "DOM.setFileInputFiles") {
+            uploadedBatches.push([...params.files]);
+            uploadedFiles = [...params.files];
+            submitDisabled = false;
+            return {};
+          }
+          if (method === "Input.insertText") {
+            composerText += params.text;
+            submitDisabled = false;
+            return {};
+          }
+          if (method === "Input.dispatchKeyEvent") return {};
+          if (method === "Input.dispatchMouseEvent") {
+            if (params.type === "mouseReleased" && !submitDisabled) {
+              submitClicks.push(currentUrl);
+              if (failReadbackOnSeg === null || currentSegIndex !== failReadbackOnSeg) {
+                const newId = String(nextPostId++);
+                replyArticles.push({ id: newId, text: composerText });
+              }
+            }
+            return {};
+          }
+          return {};
+        };
+      });
+
+      return {
+        chrome,
+        uploadedBatches,
+        navigatedUrls,
+        submitClicks,
+        setSeg(n) { currentSegIndex = n; },
+      };
+    }
+
+    // Scenario A: 4-segment reply chain (1 long image each), sequential chaining seg2->seg3->seg4->seg5
+    {
+      const harness = makeXReplyHarness();
+      const calls = [];
+      const segs = [
+        { segment_index: 1, thread_segment: 2, intent_id: "dvp-90-seg-1", text: "2/5", images: ["G:/cards/c1.png"], state: "pending" },
+        { segment_index: 2, thread_segment: 3, intent_id: "dvp-90-seg-2", text: "", images: ["G:/cards/c2.png"], state: "pending" },
+        { segment_index: 3, thread_segment: 4, intent_id: "dvp-90-seg-3", text: "4/5", images: ["G:/cards/c3.png"], state: "pending" },
+        { segment_index: 4, thread_segment: 5, intent_id: "dvp-90-seg-4", text: "5/5", images: ["G:/cards/c4.png"], state: "pending" },
+      ];
+      let claims = 0;
+      const m = loadModule({
+        chrome: harness.chrome,
+        fastTimers: true,
+        fetch: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: 90,
+                  platform: "x",
+                  lease: "lease-90",
+                  auto_submit: true,
+                  payload: {
+                    mode: "reply_chain",
+                    parent_url: "https://x.com/ymtuanlive/status/2000100000000000001",
+                    parent_post_id: "2000100000000000001",
+                    reply_mode: "chain",
+                    reply_chain: segs,
+                  },
+                  reply_segments: segs,
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          if (body.action === "x_reply_intent") {
+            harness.setSeg(body.segment_index);
+            return jsonResponse({ ok: true, action: "submit", intent_id: body.intent_id });
+          }
+          return jsonResponse({ ok: true });
+        },
+      });
+      const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+
+      const intents = calls.filter((c) => c.action === "x_reply_intent");
+      const results = calls.filter((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(intents.length, 4, "must record intent for all 4 segments");
+      assert.deepStrictEqual(
+        intents.map((i) => i.parent_url),
+        [
+          "https://x.com/ymtuanlive/status/2000100000000000001",
+          "https://x.com/ymtuanlive/status/2000100000000000002",
+          "https://x.com/ymtuanlive/status/2000100000000000003",
+          "https://x.com/ymtuanlive/status/2000100000000000004",
+        ],
+        "chain mode must reply sequentially to previous segment's permalink"
+      );
+      assert.strictEqual(harness.uploadedBatches.length, 4, "must upload image for each segment");
+      assert.strictEqual(results.length, 4);
+      assert(results.every((r) => r.state === "published"), "all 4 segments must report published");
+      assert.strictEqual(finish.state, "published");
+    }
+
+    // Scenario B: Unknown result after submit on segment 2 -> MUST hold unknown/awaiting_reconciliation and NEVER submit segment 3 or retry segment 2
+    {
+      const harness = makeXReplyHarness({ failReadbackOnSeg: 2 });
+      const calls = [];
+      const segs = [
+        { segment_index: 1, thread_segment: 2, intent_id: "dvp-91-seg-1", text: "2/5", images: ["G:/cards/c1.png"], state: "published", published_url: "https://x.com/ymtuanlive/status/2000100000000000002", post_id: "2000100000000000002" },
+        { segment_index: 2, thread_segment: 3, intent_id: "dvp-91-seg-2", text: "3/5", images: ["G:/cards/c2.png"], state: "pending" },
+        { segment_index: 3, thread_segment: 4, intent_id: "dvp-91-seg-3", text: "4/5", images: ["G:/cards/c3.png"], state: "pending" },
+      ];
+      let claims = 0;
+      let tick = Date.now();
+      const mFast = loadModule({
+        chrome: harness.chrome,
+        fastTimers: true,
+        Date: Object.assign(function (...a) { return new Date(...a); }, { now: () => (tick += 6000) }),
+        fetch: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: 91,
+                  platform: "x",
+                  lease: "lease-91",
+                  auto_submit: true,
+                  payload: {
+                    mode: "reply_chain",
+                    parent_url: "https://x.com/ymtuanlive/status/2000100000000000001",
+                    parent_post_id: "2000100000000000001",
+                    reply_mode: "chain",
+                    reply_chain: segs,
+                  },
+                  reply_segments: segs,
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          if (body.action === "x_reply_intent") {
+            harness.setSeg(body.segment_index);
+            return jsonResponse({ ok: true, action: "submit", intent_id: body.intent_id });
+          }
+          return jsonResponse({ ok: true });
+        },
+      });
+      const lane = mFast.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+
+      const intents = calls.filter((c) => c.action === "x_reply_intent");
+      const results = calls.filter((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(intents.length, 1, "already-published seg 1 skipped; only seg 2 records intent, seg 3 never attempted");
+      assert.strictEqual(intents[0].segment_index, 2);
+      assert.strictEqual(results.length, 1);
+      assert.strictEqual(results[0].state, "unknown");
+      assert.strictEqual(results[0].stop_kind, "program_defect");
+      assert.strictEqual(finish.state, "awaiting_reconciliation");
+    }
+
+    // Scenario C: Platform access stop ("Who can reply" / reply restricted) classified as stop_kind=platform_access without recording submit intent
+    {
+      const harness = makeXReplyHarness({ platformStopOnSeg: 1 });
+      harness.setSeg(1);
+      const calls = [];
+      const segs = [
+        { segment_index: 1, thread_segment: 2, intent_id: "dvp-92-seg-1", text: "2/5", images: ["G:/cards/c1.png"], state: "pending" },
+      ];
+      let claims = 0;
+      const m = loadModule({
+        chrome: harness.chrome,
+        fastTimers: true,
+        fetch: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: 92,
+                  platform: "x",
+                  lease: "lease-92",
+                  auto_submit: true,
+                  payload: {
+                    mode: "reply_chain",
+                    parent_url: "https://x.com/ymtuanlive/status/2000100000000000099",
+                    parent_post_id: "2000100000000000099",
+                    reply_mode: "chain",
+                    reply_chain: segs,
+                  },
+                  reply_segments: segs,
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          return jsonResponse({ ok: true });
+        },
+      });
+      const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 0, "platform access stop before submit must NOT record submit intent");
+      const segRes = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(segRes.state, "platform_stop");
+      assert.strictEqual(segRes.stop_kind, "platform_access");
+      assert.strictEqual(finish.state, "awaiting_manual");
+      assert.strictEqual(finish.result.stop_kind, "platform_access");
+    }
+  }
 }
 
 runBehaviorChecks()
