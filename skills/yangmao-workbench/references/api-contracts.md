@@ -288,6 +288,23 @@ writing-handoff 签发 `x_thread` 后，canonical 正式交付单是 `kind="thre
 
 `prepare_root`、`begin_root`、`begin_segment`、`inspect_root`、`reconcile_segment` 都只能由 publisher（当前 canonical 为 CEO）办理；dispatcher 不能代发，publisher 不能自放行。任何一段已有 intent 时只核原帖，不调用第二次提交动作。
 
+### 受管扩展 x_thread 执行车道（issue #256）
+
+端点：
+
+```text
+POST /api/x-thread/transport
+```
+
+配对受管扩展的正式串帖执行车道。`release` 仍只由派单人在原 publish 单路径办理；放行时窗打开后，扩展车道每 30 秒问一次 `{"action":"next"}`，服务端按 `x_thread_releases` 账本给出当前唯一该办的一段：
+
+- 全部段未办或下一段可办：`state="execute"`，带本段正文、审定配图（`id/mime/href`）、父帖 permalink（2 段起绑定前一已入账 permalink）、`opens_at/expires_at`。
+- 任何一段已有 intent 未入账：`state="reconcile"` 且带原 `attempt_id/intent_at`——扩展只许凭原 attempt 读本段原帖对账，车道内不存在重投路径。
+
+车道办理序列：首段 `prepare_root`（原生首帖编辑器备齐）→ `begin_root` 登记唯一 intent → 只许一次提交点击 → 公开回读 `reconcile_segment` 入账 permalink；2–5 段在父帖页开原生回复撰写器，备齐后才 `begin_segment` 落 intent，同样一次点击、公开回读入账。命令代理只转发 `prepare_root/begin_root/inspect_root/begin_segment/reconcile_segment` 进同一套账本授权，`actor` 由服务端按原 publish 单 publisher 强制注入——扩展交来的 actor 字段一律丢弃，`release` 不在动作白名单内。派单开关 `x_short_local_dispatch` 关闭或账号访问停点未清时 `next` 只回 `job:null`。
+
+原文直读 `/api/days/:date/media/:fact/:sha` 取审定配图；扩展逐字节核 SHA-256 与类型后才装图。首段当前只接纯文或单图（协议约束），后续段最多 4 图。车道遥测随扩展心跳进 `diagnostics.x_thread_transport`（polls/note/last_job/last_result/last_error/active）。
+
 ## X 短帖排期放行
 
 端点：

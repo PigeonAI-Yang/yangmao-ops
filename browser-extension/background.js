@@ -14,6 +14,8 @@ importScripts("x-read-transport.js");
 importScripts("forum-reddit.js");
 importScripts("forum-reddit-transport.js");
 importScripts("desktop-identity.js", "desktop-transport.js", "screenshot-transport.js");
+importScripts("x-post-forms.js");
+importScripts("x-thread-transport.js");
 const tabLedger = globalThis.YangmaoTabLedger;
 // 启动清扫:只清掉标签本身已消失的登记,仍在的标签保持原保留理由,
 // worker 重启不是关闭它们的理由。
@@ -1379,7 +1381,12 @@ async function inspect(phase, expected) {
   const legacySubmitSel='button[data-testid="tweetButton"],button[data-testid="tweetButtonInline"]';
   // 发表钮 testid-free 重建：legacy testid 并联 + button/[role=button] 按
   // 中英文案 exact-match。写入动作 exactly-1 闸不变,多候选/零候选判存疑。
-  const submitLabelRe=/^(?:post|publish|发帖|發帖|发推文|發推文|发布|發佈|帖子)$/i;
+  // x_thread 2-5 段（issue #256）：回复撰写器的提交钮文案是 reply/回复/回覆
+  // 族而非 post 族。expected.reply_to 存在时才放宽——首帖/短帖路径一行不变。
+  const replyMode=typeof expected.reply_to==="string"&&expected.reply_to.length>0;
+  const submitLabelRe=replyMode?
+    /^(?:post|publish|reply|发帖|發帖|发推文|發推文|发布|發佈|帖子|回复|回覆|回復)$/i:
+    /^(?:post|publish|发帖|發帖|发推文|發推文|发布|發佈|帖子)$/i;
   const submitBlockRe=/schedule|定时|draft|草稿|later|close|关闭|取消|cancel/i;
   const submitLabelOf=node=>[node.getAttribute("aria-label"),(node.innerText||node.textContent||"")]
     .map(s=>String(s||"").replace(/\s+/g," ").trim()).filter(Boolean);
@@ -1444,6 +1451,21 @@ async function inspect(phase, expected) {
       !visible(node)?"not_visible":!root?"no_owning_composer":!visible(root)?"owning_composer_not_visible":null;
     return {node,root,reason,role:isTa?"textarea":node.getAttribute("role")==="textbox"?"textbox":null};
   });
+  // 回复模式候选甄别（issue #256）：串帖页本身带一个无回复上下文的
+  // 内联撰写框；点父帖 Reply 开出的撰写器才带「Replying to @父帖作者」
+  // 上下文。expected.reply_to 给父帖作者 handle——只有所属 composer 容器
+  // 文本命中该上下文的编辑器才算候选，其余标 not_reply_composer 出局，
+  // exactly-1 与 composer_ambiguous 语义不变。非回复模式此段完全不执行。
+  if(replyMode){
+    const parentHandle=expected.reply_to.replace(/^@/,"").toLowerCase().replace(/[^a-z0-9_]/g,"");
+    const ctxRe=new RegExp("(?:replying to|正在回复|回复给|回覆給|回覆给)\s+@"+parentHandle+"\b","i");
+    for(const item of checks){
+      if(item.reason)continue;
+      const scope=item.root||item.node.parentElement;
+      const hit=Boolean(scope)&&ctxRe.test(String(scope.innerText||"").replace(/\s+/g," "));
+      if(!hit)item.reason="not_reply_composer";
+    }
+  }
   const editors=checks.filter(item=>!item.reason);
   const topology=dialogList.slice(0,8).map(d=>{
     const areas=[...d.querySelectorAll(editorSelector)];
@@ -4691,7 +4713,7 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
+      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
@@ -4746,6 +4768,13 @@ const forumRedditTransport = globalThis.YangmaoForumRedditTransport.create({engi
 const desktopIdentity = globalThis.YangmaoDesktopIdentity.shared();
 const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,
   extension_url:chrome.runtime.getURL(""),instance_uuid:ids.instance_uuid,engine:engine()||null,profile_tag:ids.profile_tag};};
+// x_thread 受管执行车道（issue #256）：消费服务端 x_thread 放行后的
+// prepare_thread_root/begin_segment 包。一次只办一段；已有意图的段只对账，
+// 车道内不存在任何重投路径。
+const xThreadTransport = globalThis.YangmaoXThreadTransport.create({
+  engine,pairingToken,waiting,reloading:()=>reloading,stops,inspect,typeComposerBody,
+  tabLedger,desktopIdentity,
+});
 const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,runtime:desktopRuntime});
 const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,
   debuggerSessions,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),runtime:desktopRuntime});
@@ -4779,6 +4808,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void desktopTransport.poll().catch(()=>{});
   void screenshotTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});
+  void xThreadTransport.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});
   // 僵尸 in_progress 收割已启用(12-26 三件套裁):走 CLOSEOUT_ALARM 独立

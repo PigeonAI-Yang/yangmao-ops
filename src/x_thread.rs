@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) const CHANNEL: &str = "x_thread";
-const ACCOUNT: &str = "@ymtuanlive";
+pub(crate) const ACCOUNT: &str = "@ymtuanlive";
 const MAX_SEGMENT_CHARS: usize = 4_000;
 
 fn bad(s: &str) -> ApiError {
@@ -98,7 +98,7 @@ pub(crate) fn draft_body(req: &Value) -> ApiResult<String> {
     serde_json::to_string(&Content { segments }).map_err(|e| anyhow::Error::from(e).into())
 }
 
-fn media(c: &Connection, day: &str, fact: &str, ids: &[String]) -> ApiResult<Vec<Value>> {
+pub(crate) fn media(c: &Connection, day: &str, fact: &str, ids: &[String]) -> ApiResult<Vec<Value>> {
     ids.iter()
         .map(|id| {
             let (mime, bytes): (String, Vec<u8>) = c
