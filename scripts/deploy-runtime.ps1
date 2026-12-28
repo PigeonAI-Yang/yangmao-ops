@@ -22,10 +22,18 @@ param(
   [switch]$ExtensionOnly,
   [switch]$LiveSwapOnly,
   [switch]$SyncLiveHost,
-  [int]$KeepRollbacks = 3
+  [int]$KeepRollbacks = 3,
+  [int]$DeployLockTimeoutSec = 600,
+  [int]$ActivationTimeoutSec = 120,
+  [int]$ActivationHealthTimeoutSec = 10,
+  [switch]$SkipActivate,
+  [switch]$SkipDeployedSha,
+  [switch]$RuntimeLockHeldByCaller
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'runtime-deploy-lock.ps1')
+. (Join-Path $PSScriptRoot 'runtime-post-deploy.ps1')
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $rtWorkbench = Join-Path $RuntimeRoot 'workbench'
 $rtAssets = Join-Path $rtWorkbench 'assets'
@@ -484,72 +492,136 @@ function Swap-LiveServerExe {
   }
 }
 
-if ($ExtensionOnly) {
-  Deploy-ExtensionRuntime
-  exit 0
-}
+function Invoke-DeployRuntimeMain {
+  if ($ExtensionOnly) {
+    Deploy-ExtensionRuntime
+    $script:DeployExitCode = 0
+    return
+  }
 
-if ($FrontendOnly) {
-  Deploy-FrontendAssets -TargetAssetsDir $rtAssets
-  if ($SyncLiveHost -and (Test-Path -LiteralPath $HostWorkbenchDir)) {
-    Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
-  }
-  Write-Host "PASS frontend assets deployed." -ForegroundColor Green
-  exit 0
-}
-
-# Full decoupled deployment (unless -LiveSwapOnly)
-if (-not $LiveSwapOnly) {
-  Deploy-ExtensionRuntime
-  Deploy-WatchdogRuntime
-  Deploy-FrontendAssets -TargetAssetsDir $rtAssets
-}
-
-$exeSrc = $null
-if (-not [string]::IsNullOrWhiteSpace($ExeSourceOverride)) {
-  if (-not (Test-Path -LiteralPath $ExeSourceOverride -PathType Leaf)) {
-    throw "ExeSourceOverride not found: $ExeSourceOverride"
-  }
-  $exeSrc = (Resolve-Path -LiteralPath $ExeSourceOverride).Path
-} else {
-  if (-not $SkipBuild) {
-    Push-Location $repoRoot
-    try {
-      cargo build --release --bin yangmao-ops
-      if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
-    } finally { Pop-Location }
-  }
-  $candidates = @()
-  if ($env:CARGO_TARGET_DIR) {
-    $candidates += (Join-Path $env:CARGO_TARGET_DIR 'release\yangmao-ops.exe')
-  }
-  $candidates += @(
-    'J:\CacheBase\cargo-target-shared\release\yangmao-ops.exe',
-    (Join-Path $repoRoot 'target\release\yangmao-ops.exe')
-  )
-  foreach ($c in $candidates) {
-    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $exeSrc = $c; break }
-  }
-}
-if (-not $exeSrc) { throw 'Could not locate release yangmao-ops.exe; run without -SkipBuild.' }
-
-Copy-Item $exeSrc (Join-Path $rtWorkbench 'yangmao-ops.exe') -Force
-$hash = (Get-FileHash (Join-Path $rtWorkbench 'yangmao-ops.exe') -Algorithm SHA256).Hash
-Write-Host "PASS runtime exe staged: $rtWorkbench\yangmao-ops.exe ($hash)" -ForegroundColor Green
-
-if (($SyncLiveHost -or $LiveSwapOnly) -and (Test-Path -LiteralPath $HostWorkbenchDir)) {
-  if (-not $LiveSwapOnly) {
-    Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
-  }
-  Swap-LiveServerExe -ExeSource $exeSrc -WorkbenchDir $HostWorkbenchDir
-  if (-not $LiveSwapOnly) {
-    $activationTargetPath = Join-Path $RuntimeRoot 'extension-runtime-target.json'
-    if (-not (Test-Path -LiteralPath $activationTargetPath -PathType Leaf)) {
-      throw "Missing activation target snapshot after successful live swap: $activationTargetPath"
+  if ($FrontendOnly) {
+    Deploy-FrontendAssets -TargetAssetsDir $rtAssets
+    if ($SyncLiveHost -and (Test-Path -LiteralPath $HostWorkbenchDir)) {
+      Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
     }
-    $watchdogControlDir = Join-Path (Join-Path $HostWorkbenchDir 'host') 'chrome-watchdog'
-    New-Item -ItemType Directory -Force -Path $watchdogControlDir | Out-Null
-    Copy-Item -LiteralPath $activationTargetPath -Destination (Join-Path $watchdogControlDir 'extension-runtime-target.json') -Force
-    Write-Host "PASS activation target snapshot installed: $watchdogControlDir\extension-runtime-target.json" -ForegroundColor Green
+    Write-Host "PASS frontend assets deployed." -ForegroundColor Green
+    $script:DeployExitCode = 0
+    return
+  }
+
+  # Full decoupled deployment (unless -LiveSwapOnly)
+  if (-not $LiveSwapOnly) {
+    Deploy-ExtensionRuntime
+    Deploy-WatchdogRuntime
+    Deploy-FrontendAssets -TargetAssetsDir $rtAssets
+  }
+
+  $exeSrc = $null
+  if (-not [string]::IsNullOrWhiteSpace($ExeSourceOverride)) {
+    if (-not (Test-Path -LiteralPath $ExeSourceOverride -PathType Leaf)) {
+      throw "ExeSourceOverride not found: $ExeSourceOverride"
+    }
+    $exeSrc = (Resolve-Path -LiteralPath $ExeSourceOverride).Path
+  } else {
+    if (-not $SkipBuild) {
+      Push-Location $repoRoot
+      try {
+        cargo build --release --bin yangmao-ops
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
+      } finally { Pop-Location }
+    }
+    $candidates = @()
+    if ($env:CARGO_TARGET_DIR) {
+      $candidates += (Join-Path $env:CARGO_TARGET_DIR 'release\yangmao-ops.exe')
+    }
+    $candidates += @(
+      'J:\CacheBase\cargo-target-shared\release\yangmao-ops.exe',
+      (Join-Path $repoRoot 'target\release\yangmao-ops.exe')
+    )
+    foreach ($c in $candidates) {
+      if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $exeSrc = $c; break }
+    }
+  }
+  if (-not $exeSrc) { throw 'Could not locate release yangmao-ops.exe; run without -SkipBuild.' }
+
+  Copy-Item $exeSrc (Join-Path $rtWorkbench 'yangmao-ops.exe') -Force
+  $hash = (Get-FileHash (Join-Path $rtWorkbench 'yangmao-ops.exe') -Algorithm SHA256).Hash
+  Write-Host "PASS runtime exe staged: $rtWorkbench\yangmao-ops.exe ($hash)" -ForegroundColor Green
+
+  $liveHostSynced = $false
+  if (($SyncLiveHost -or $LiveSwapOnly) -and (Test-Path -LiteralPath $HostWorkbenchDir)) {
+    if (-not $LiveSwapOnly) {
+      Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
+    }
+    Swap-LiveServerExe -ExeSource $exeSrc -WorkbenchDir $HostWorkbenchDir
+    if (-not $LiveSwapOnly) {
+      $activationTargetPath = Join-Path $RuntimeRoot 'extension-runtime-target.json'
+      if (-not (Test-Path -LiteralPath $activationTargetPath -PathType Leaf)) {
+        throw "Missing activation target snapshot after successful live swap: $activationTargetPath"
+      }
+      $watchdogControlDir = Join-Path (Join-Path $HostWorkbenchDir 'host') 'chrome-watchdog'
+      New-Item -ItemType Directory -Force -Path $watchdogControlDir | Out-Null
+      Copy-Item -LiteralPath $activationTargetPath -Destination (Join-Path $watchdogControlDir 'extension-runtime-target.json') -Force
+      Write-Host "PASS activation target snapshot installed: $watchdogControlDir\extension-runtime-target.json" -ForegroundColor Green
+      $liveHostSynced = $true
+    }
+  }
+
+  if (-not $LiveSwapOnly) {
+    if (-not $liveHostSynced) {
+      Write-Host 'WARN live host not synced (-SyncLiveHost off or host dir missing); skipped deployed-sha recording and runtime activation.' -ForegroundColor Yellow
+      $script:DeployExitCode = 0
+      return
+    }
+    $deploySha = $null
+    if (-not $SkipDeployedSha) {
+      $deploySha = Get-RepoHeadSha -RepoRoot $repoRoot
+    }
+    if ($SkipActivate) {
+      Write-Host 'SKIP runtime activation (-SkipActivate).' -ForegroundColor Yellow
+    } else {
+      $activationScript = Join-Path $PSScriptRoot 'activate-extension-runtime.ps1'
+      $activationBase = $healthUri.GetLeftPart([UriPartial]::Authority)
+      $activation = Invoke-RuntimeActivationAndVerify -RuntimeRoot $RuntimeRoot -BaseUrl $activationBase -ActivationScript $activationScript -TimeoutSeconds $ActivationTimeoutSec -HealthTimeoutSeconds $ActivationHealthTimeoutSec
+      if (-not $activation.Ok) {
+        Write-Host "FAIL runtime activation ($($activation.Stage)): $($activation.Detail)" -ForegroundColor Red
+        if ($activation.Hint) { Write-Host $activation.Hint -ForegroundColor Yellow }
+        $script:DeployExitCode = 1
+        return
+      }
+      Write-Host "PASS runtime activation verified: worker manifest=$($activation.WorkerManifest) build=$($activation.WorkerBuildId) == target manifest=$($activation.TargetManifest) build=$($activation.TargetBuildId)" -ForegroundColor Green
+    }
+    if (-not $SkipDeployedSha) {
+      $shaFile = Write-DeployedSha -RuntimeRoot $RuntimeRoot -Sha $deploySha
+      Write-Host "PASS deployed-sha recorded: $deploySha -> $shaFile" -ForegroundColor Green
+    } else {
+      Write-Host 'SKIP deployed-sha recording (-SkipDeployedSha).' -ForegroundColor Yellow
+    }
+  }
+  $script:DeployExitCode = 0
+  return
+}
+
+function Invoke-DeployRuntimeEntry {
+  $script:DeployExitCode = 0
+  $runtimeLock = $null
+  try {
+    if ($RuntimeLockHeldByCaller) {
+      Write-Host 'INFO runtime deploy lock already held by caller.' -ForegroundColor DarkGray
+    } else {
+      try {
+        $runtimeLock = Enter-RuntimeDeployLock -RuntimeRoot $RuntimeRoot -TimeoutSeconds ([Math]::Max(1, $DeployLockTimeoutSec)) -Owner 'deploy-runtime'
+      } catch {
+        Write-Host "FAIL runtime deploy lock: $($_.Exception.Message)" -ForegroundColor Red
+        return 1
+      }
+      Write-Host "PASS runtime deploy lock acquired: $($runtimeLock.Path)" -ForegroundColor Green
+    }
+    Invoke-DeployRuntimeMain | Out-Host
+    return $script:DeployExitCode
+  } finally {
+    if ($runtimeLock) { Exit-RuntimeDeployLock -Lock $runtimeLock }
   }
 }
+
+exit (Invoke-DeployRuntimeEntry)

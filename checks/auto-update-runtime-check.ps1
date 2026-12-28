@@ -10,6 +10,105 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('ym-auto-update-tests-' + [gui
 New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
 $script:HealthProcesses = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
 $script:PassCount = 0
+. (Join-Path $repoRoot 'scripts\runtime-deploy-lock.ps1')
+. (Join-Path $repoRoot 'scripts\runtime-post-deploy.ps1')
+
+$script:MockApiNodeSource = @'
+const http = require('http');
+const fs = require('fs');
+const port = Number(process.argv[2]);
+const version = process.argv[3] || 'unknown';
+const targetPath = process.argv[4] || '';
+const apiMode = process.argv[5] || 'healthy';
+const logPath = process.argv[6] || '';
+function readTarget() {
+  if (!targetPath) return null;
+  try { return JSON.parse(fs.readFileSync(targetPath, 'utf8')); } catch (e) { return null; }
+}
+function logLine(line) {
+  if (!logPath) return;
+  try { fs.appendFileSync(logPath, line + '\n'); } catch (e) {}
+}
+const server = http.createServer((req, res) => {
+  const url = String(req.url || '').split('?')[0];
+  logLine((req.method || '') + ' ' + url);
+  const send = (code, obj) => {
+    res.writeHead(code, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(obj));
+  };
+  if (url === '/api/workbench-host') {
+    return send(200, { managed: true, state: 'serving', service_pid: process.pid, version: version });
+  }
+  if (url === '/api/browser-extension/runtime-activation') {
+    const target = readTarget();
+    if (req.method === 'POST') {
+      if (apiMode === 'refused') {
+        return send(409, {
+          accepted: false,
+          error: 'fail-closed: active or risky extension jobs present',
+          blockers: {
+            preparing: [{ id: 1, kind: 'publish' }],
+            unknown_submission_risk: [],
+            queued_deadline_within_activation_window: [],
+            desktop_open_requests: [],
+            desktop_shot_requests: [],
+            worker_telemetry_busy: [],
+            windows: { activation_gate_seconds: 120 }
+          },
+          prior_worker: null,
+          prior_jobs: { active_jobs: [] },
+          target: target
+        });
+      }
+      return send(202, {
+        accepted: true,
+        request_id: 'fixture-request',
+        activation: { state: 'pending', target: target },
+        prior_worker: null,
+        prior_jobs: { active_jobs: [] },
+        target: target
+      });
+    }
+    return send(200, {
+      readonly: true,
+      target: target,
+      status: { state: 'completed', outcome: 'completed_on_target', target_match: true }
+    });
+  }
+  if (url === '/api/browser-extension/health') {
+    const target = readTarget() || {};
+    const manifest = String(target.manifest_version || '');
+    const workerManifest = apiMode === 'manifest-mismatch' ? '999.0.0' : manifest;
+    const now = new Date().toISOString();
+    return send(200, {
+      readonly: true,
+      state: 'healthy',
+      worker: {
+        state: 'healthy',
+        heartbeat_fresh: true,
+        latest_build_id: target.build_id,
+        latest_manifest_version: workerManifest,
+        selection_basis: 'latest_chrome_worker'
+      },
+      workers: [{
+        engine: 'chrome',
+        build_id: target.build_id,
+        manifest_version: workerManifest,
+        booted_at: now,
+        last_seen_at: now
+      }]
+    });
+  }
+  if (url === '/api/browser-extension/window-health') {
+    return send(200, { posting: { status: 'ok' }, heartbeat_age_min: 0, queued: 0, inflight: 0 });
+  }
+  if (url === '/api/browser-extension/jobs') {
+    return send(200, { jobs: [], terminal: [] });
+  }
+  return send(404, { error: 'not found' });
+});
+server.listen(port, '127.0.0.1');
+'@
 
 function Assert-True([bool]$Condition, [string]$Message) {
   if (-not $Condition) { throw "ASSERT FAILED: $Message" }
@@ -32,8 +131,13 @@ function Write-FakeDeploy([string]$Repo, [string]$Body) {
   $scriptsDir = Join-Path $Repo 'scripts'
   New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
   $path = Join-Path $scriptsDir 'deploy-runtime.ps1'
-  $header = "[CmdletBinding()]`nparam([string]`$RuntimeRoot,[string]`$HostWorkbenchDir,[switch]`$SyncLiveHost)`n"
-  [IO.File]::WriteAllText($path, $header + $Body + "`n", [Text.UTF8Encoding]::new($false))
+  $header = @'
+[CmdletBinding()]
+param([string]$RuntimeRoot,[string]$HostWorkbenchDir,[switch]$SyncLiveHost,[switch]$SkipActivate,[switch]$SkipDeployedSha,[switch]$RuntimeLockHeldByCaller)
+New-Item -ItemType Directory -Force -Path $RuntimeRoot | Out-Null
+Set-Content -LiteralPath (Join-Path $RuntimeRoot 'fake-deploy-args.txt') -Value (($PSBoundParameters.Keys | Sort-Object) -join ',') -Encoding ASCII
+'@
+  [IO.File]::WriteAllText($path, $header + "`n" + $Body + "`n", [Text.UTF8Encoding]::new($false))
 }
 
 function New-FixtureRepo([string]$Base, [string]$SecondDeployBody) {
@@ -98,7 +202,8 @@ function Invoke-AutoUpdateTest {
     [string]$GhJson,
     [string]$HealthUrl = 'http://127.0.0.1:9/api/workbench-host',
     [switch]$DryRun,
-    [switch]$Force
+    [switch]$Force,
+    [int]$ActivationHealthTimeoutSec = 0
   )
   $oldGhJson = $env:FAKE_GH_JSON
   $env:FAKE_GH_JSON = $GhJson
@@ -115,6 +220,7 @@ function Invoke-AutoUpdateTest {
     )
     if ($DryRun) { $procArgs += '-DryRun' }
     if ($Force) { $procArgs += '-Force' }
+    if ($ActivationHealthTimeoutSec -gt 0) { $procArgs += @('-ActivationHealthTimeoutSec', [string]$ActivationHealthTimeoutSec) }
     $out = @(& pwsh @procArgs 2>&1)
     $code = $LASTEXITCODE
   } finally {
@@ -130,20 +236,13 @@ function Get-FreePort {
   try { return $listener.LocalEndpoint.Port } finally { $listener.Stop() }
 }
 
-function Start-HealthServer([string]$Dir) {
+function Start-HealthServer([string]$Dir, [string]$TargetPath = '', [string]$Mode = 'healthy', [string]$LogPath = '') {
   New-Item -ItemType Directory -Force -Path $Dir | Out-Null
   $port = Get-FreePort
   $serverPath = Join-Path $Dir 'health-server.js'
-  $serverSource = @'
-const http = require('http');
-const port = Number(process.argv[2]);
-http.createServer((req, res) => {
-  res.writeHead(200, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ state: 'serving' }));
-}).listen(port, '127.0.0.1');
-'@
-  [IO.File]::WriteAllText($serverPath, $serverSource, [Text.UTF8Encoding]::new($false))
-  $proc = Start-Process -FilePath 'node' -ArgumentList "`"$serverPath`" $port" -PassThru -WindowStyle Hidden
+  [IO.File]::WriteAllText($serverPath, $script:MockApiNodeSource, [Text.UTF8Encoding]::new($false))
+  $argLine = "`"$serverPath`" $port mock `"$TargetPath`" $Mode `"$LogPath`""
+  $proc = Start-Process -FilePath 'node' -ArgumentList $argLine -PassThru -WindowStyle Hidden
   $script:HealthProcesses.Add($proc)
   $url = "http://127.0.0.1:$port/api/workbench-host"
   $ready = $false
@@ -246,6 +345,8 @@ try {
   $successBody = @'
 New-Item -ItemType Directory -Force -Path (Join-Path $RuntimeRoot 'workbench') | Out-Null
 Set-Content -LiteralPath (Join-Path $RuntimeRoot 'workbench\deploy-marker.txt') -Value 'success' -Encoding ASCII
+$fixtureTarget = [pscustomobject]@{ build_id = 'fixture-build'; manifest_version = '0.9.1'; service_worker = 'background-sw-r20990101000000.js'; generated_at = '2026-12-29T00:00:00Z'; runtime_extension_dir = (Join-Path $RuntimeRoot 'browser-extension') }
+[IO.File]::WriteAllText((Join-Path $RuntimeRoot 'extension-runtime-target.json'), ($fixtureTarget | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
 Write-Output 'deploy child output noise'
 '@
   $dryFixture = New-FixtureRepo -Base $dryCase -SecondDeployBody $successBody
@@ -306,13 +407,24 @@ Write-Output 'deploy child output noise'
   $forceGh = Write-FakeGh (Join-Path $forceCase 'bin')
   $forceGhJson = Join-Path $forceCase 'checks-pending.json'
   Write-CheckRunsJson -Path $forceGhJson -Status 'in_progress' -Conclusion ''
-  $forceHealth = Start-HealthServer (Join-Path $forceCase 'health')
+  $forceLog = Join-Path $forceCase 'requests.log'
+  $forceHealth = Start-HealthServer (Join-Path $forceCase 'health') -TargetPath (Join-Path $forceRuntime 'extension-runtime-target.json') -Mode 'healthy' -LogPath $forceLog
   $forceRun = Invoke-AutoUpdateTest -Repo $forceFixture.Repo -Runtime $forceRuntime -HostDir $forceHost -FakeGh $forceGh -GhJson $forceGhJson -HealthUrl $forceHealth -Force
   Assert-True ($forceRun.ExitCode -eq 0) "force run exit $($forceRun.ExitCode): $($forceRun.Output)"
   Assert-True ((Read-Text (Join-Path $forceRuntime 'deployed-sha.txt')) -eq $forceFixture.SecondSha) 'successful force deploy did not write target deployed SHA'
   Assert-True ((Read-Text (Join-Path $forceRuntime 'workbench\deploy-marker.txt')) -eq 'success') 'fake deploy marker missing after successful force deploy'
   $headAfterForce = ((Invoke-TestGit $forceFixture.Repo @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
   Assert-True ($headAfterForce -eq $forceFixture.SecondSha) 'successful force deploy did not fast-forward fixture repo'
+  $forceDeployArgs = (Read-Text (Join-Path $forceRuntime 'fake-deploy-args.txt')) -split ','
+  foreach ($requiredArg in @('SyncLiveHost', 'SkipActivate', 'SkipDeployedSha', 'RuntimeLockHeldByCaller')) {
+    Assert-True ($forceDeployArgs -contains $requiredArg) "auto-update did not pass -$requiredArg to deploy-runtime.ps1 (got: $($forceDeployArgs -join ','))"
+  }
+  $forceLogText = [IO.File]::ReadAllText((Join-Path $forceRuntime 'auto-update.log'))
+  Assert-True ($forceLogText -match 'OK deployed sha=') 'successful auto-update did not log OK deployed'
+  Assert-True ($forceLogText -match 'activation=verified') 'successful auto-update OK log does not record activation=verified'
+  $forceRequests = Read-Text $forceLog
+  Assert-True ($forceRequests -match 'POST /api/browser-extension/runtime-activation') 'auto-update did not call the canonical runtime activation API'
+  Assert-True ($forceRequests -match 'GET /api/browser-extension/health') 'auto-update did not verify /api/browser-extension/health after activation'
   Pass 'auto-update -Force overrides pending CI and deploys green-path fixture'
 
   $rollbackCase = Join-Path $testRoot 'rollback'
@@ -359,23 +471,14 @@ throw 'simulated deploy failure'
 
   # Live swap race & recovery regression tests (Issue #218)
   function Start-MockHostSupervisor {
-    param([string]$CaseDir, [string]$HostWbDir, [int]$Port, [string]$Mode)
+    param([string]$CaseDir, [string]$HostWbDir, [int]$Port, [string]$Mode, [string]$TargetPath = '', [string]$ApiMode = 'healthy', [string]$LogPath = '')
     $supScript = Join-Path $CaseDir 'mock-supervisor.ps1'
     $httpScript = Join-Path $CaseDir 'mock-http.js'
-    $httpSource = @'
-const http = require('http');
-const port = Number(process.argv[2]);
-const version = process.argv[3] || 'unknown';
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ managed: true, state: 'serving', service_pid: process.pid, version }));
-});
-server.listen(port, '127.0.0.1');
-'@
+    $httpSource = $script:MockApiNodeSource
     [IO.File]::WriteAllText($httpScript, $httpSource, [Text.UTF8Encoding]::new($false))
 
     $supSource = @'
-param([string]$HostWbDir, [int]$Port, [string]$Mode, [string]$HttpScript)
+param([string]$HostWbDir, [int]$Port, [string]$Mode, [string]$HttpScript, [string]$TargetPath = '', [string]$ApiMode = 'healthy', [string]$LogPath = '')
 $ErrorActionPreference = 'Stop'
 $liveExe = Join-Path $HostWbDir 'yangmao-ops.exe'
 $hostDir = Join-Path $HostWbDir 'host'
@@ -432,7 +535,7 @@ try {
           continue
         }
       }
-      $httpProc = Start-Process -FilePath 'node' -ArgumentList "`"$HttpScript`" $Port `"$content`"" -PassThru -WindowStyle Hidden
+      $httpProc = Start-Process -FilePath 'node' -ArgumentList "`"$HttpScript`" $Port `"$content`" `"$TargetPath`" $ApiMode `"$LogPath`"" -PassThru -WindowStyle Hidden
     }
     Start-Sleep -Milliseconds 100
   }
@@ -442,7 +545,8 @@ try {
 }
 '@
     [IO.File]::WriteAllText($supScript, $supSource, [Text.UTF8Encoding]::new($false))
-    $proc = Start-Process -FilePath 'pwsh' -ArgumentList "-NoProfile -NonInteractive -File `"$supScript`" -HostWbDir `"$HostWbDir`" -Port $Port -Mode $Mode -HttpScript `"$httpScript`"" -PassThru -WindowStyle Hidden
+    $supArgLine = "-NoProfile -NonInteractive -File `"$supScript`" -HostWbDir `"$HostWbDir`" -Port $Port -Mode $Mode -HttpScript `"$httpScript`" -TargetPath `"$TargetPath`" -ApiMode $ApiMode -LogPath `"$LogPath`""
+    $proc = Start-Process -FilePath 'pwsh' -ArgumentList $supArgLine -PassThru -WindowStyle Hidden
     $script:HealthProcesses.Add($proc)
     $url = "http://127.0.0.1:$Port/api/workbench-host"
     $ready = $false
@@ -525,6 +629,233 @@ try {
   Assert-True ($resBad.state -eq 'serving' -and $resBad.version -eq 'good-old-exe') "bad-new-exe rollback did not restore serving: $($resBad | ConvertTo-Json -Compress)"
   Set-Content -LiteralPath $supBad.StopFlag -Value 'stop' -Encoding ASCII
   Pass 'deploy-runtime -SyncLiveHost rolls back to previous exe and restores serving when new binary fails health'
+
+  # Shared runtime deploy lock + post-deploy activation/verification wiring
+  $lockHelperPath = Join-Path $repoRoot 'scripts\runtime-deploy-lock.ps1'
+  Assert-True (Test-Path -LiteralPath $lockHelperPath -PathType Leaf) 'shared runtime deploy lock helper is missing'
+  $deploySrc = Get-Content -LiteralPath $deployScript -Raw -Encoding UTF8
+  $autoSrc = Get-Content -LiteralPath $autoScript -Raw -Encoding UTF8
+  Assert-True ($deploySrc.Contains('runtime-deploy-lock.ps1')) 'deploy-runtime.ps1 does not dot-source the shared runtime deploy lock helper'
+  Assert-True ($autoSrc.Contains('runtime-deploy-lock.ps1')) 'auto-update-runtime.ps1 does not dot-source the shared runtime deploy lock helper'
+  Assert-True ($deploySrc.Contains('runtime-post-deploy.ps1')) 'deploy-runtime.ps1 does not dot-source the shared post-deploy helper'
+  Assert-True ($autoSrc.Contains('runtime-post-deploy.ps1')) 'auto-update-runtime.ps1 does not dot-source the shared post-deploy helper'
+  Assert-True ((Get-RuntimeDeployLockPath -RuntimeRoot (Join-Path $testRoot 'lock-path-probe')) -eq (Join-Path (Join-Path $testRoot 'lock-path-probe') 'auto-update.lock')) 'shared runtime deploy lock path drifted from auto-update.lock'
+  $badShaThrew = $false
+  try { [void](Write-DeployedSha -RuntimeRoot (Join-Path $testRoot 'bad-sha') -Sha 'ABCDEF') } catch { $badShaThrew = $true }
+  Assert-True $badShaThrew 'Write-DeployedSha accepted a non-40-hex SHA'
+  Pass 'shared runtime deploy lock path equals auto-update.lock and deployed-sha rejects invalid SHA'
+
+  $lockCase = Join-Path $testRoot 'deploy-lock'
+  $lockRt = Join-Path $lockCase 'runtime'
+  New-Item -ItemType Directory -Force -Path $lockRt | Out-Null
+  $lockPath = Get-RuntimeDeployLockPath -RuntimeRoot $lockRt
+  $held = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  try {
+    $timeoutOut = @(& pwsh -NoProfile -NonInteractive -File $deployScript -RuntimeRoot $lockRt -ExtensionOnly -DeployLockTimeoutSec 1 2>&1 | ForEach-Object { [string]$_ })
+    $timeoutCode = $LASTEXITCODE
+    Assert-True ($timeoutCode -ne 0) 'deploy-runtime -ExtensionOnly succeeded while the shared runtime lock was held'
+    Assert-True (($timeoutOut -join "`n") -match 'Timed out after 1s waiting for runtime deploy lock') "deploy-runtime lock timeout did not report the explicit timeout error: $($timeoutOut -join ' | ')"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $lockRt 'browser-extension\manifest.json'))) 'deploy-runtime mutated the runtime while the lock was held'
+
+    $lockAuRuntime = Join-Path $lockCase 'auto-update-runtime'
+    New-Item -ItemType Directory -Force -Path $lockAuRuntime | Out-Null
+    $lockHeldPath = Get-RuntimeDeployLockPath -RuntimeRoot $lockAuRuntime
+    $lockHeldStream = [IO.File]::Open($lockHeldPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+      $lockSkip = Invoke-AutoUpdateTest -Repo $dryFixture.Repo -Runtime $lockAuRuntime -HostDir (Join-Path $lockCase 'host') -FakeGh $dryGh -GhJson $dryGhJson
+    } finally {
+      $lockHeldStream.Dispose()
+    }
+    Assert-True ($lockSkip.ExitCode -eq 0) "auto-update while lock held exit $($lockSkip.ExitCode): $($lockSkip.Output)"
+    Assert-True ((Get-Content -LiteralPath (Join-Path $lockAuRuntime 'auto-update.log') -Raw) -match 'SKIP lock-held') 'auto-update did not SKIP when the shared runtime lock was held'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $lockAuRuntime 'deployed-sha.txt'))) 'auto-update wrote deployed-sha while lock held'
+  } finally {
+    $held.Dispose()
+  }
+  $afterReleaseOut = @(& pwsh -NoProfile -NonInteractive -File $deployScript -RuntimeRoot $lockRt -ExtensionOnly -DeployLockTimeoutSec 5 2>&1 | ForEach-Object { [string]$_ })
+  Assert-True ($LASTEXITCODE -eq 0) "deploy-runtime -ExtensionOnly failed after lock release: $(($afterReleaseOut | Select-Object -Last 3) -join ' | ')"
+
+  $waitCase = Join-Path $testRoot 'deploy-lock-wait'
+  $waitRt = Join-Path $waitCase 'runtime'
+  New-Item -ItemType Directory -Force -Path $waitRt | Out-Null
+  $readyFile = Join-Path $waitCase 'holder-ready.txt'
+  $holderScript = Join-Path $waitCase 'lock-holder.ps1'
+  $holderSource = @'
+param([string]$RepoRoot, [string]$RuntimeRoot, [string]$ReadyFile)
+. (Join-Path $RepoRoot 'scripts\runtime-deploy-lock.ps1')
+$lock = Enter-RuntimeDeployLock -RuntimeRoot $RuntimeRoot -TimeoutSeconds 5 -Owner 'test-holder'
+if (-not $lock.Acquired) { exit 3 }
+Set-Content -LiteralPath $ReadyFile -Value 'ready' -Encoding ASCII
+Start-Sleep -Milliseconds 2500
+Exit-RuntimeDeployLock -Lock $lock
+'@
+  [IO.File]::WriteAllText($holderScript, $holderSource, [Text.UTF8Encoding]::new($false))
+  $holderProc = Start-Process -FilePath 'pwsh' -ArgumentList "-NoProfile -NonInteractive -File `"$holderScript`" -RepoRoot `"$repoRoot`" -RuntimeRoot `"$waitRt`" -ReadyFile `"$readyFile`"" -PassThru -WindowStyle Hidden
+  $script:HealthProcesses.Add($holderProc)
+  $holderReady = $false
+  for ($i = 0; $i -lt 60; $i++) {
+    if (Test-Path -LiteralPath $readyFile) { $holderReady = $true; break }
+    Start-Sleep -Milliseconds 100
+  }
+  Assert-True $holderReady 'lock holder fixture did not acquire the shared lock'
+  $waitStart = Get-Date
+  $waitOut = @(& pwsh -NoProfile -NonInteractive -File $deployScript -RuntimeRoot $waitRt -ExtensionOnly -DeployLockTimeoutSec 20 2>&1 | ForEach-Object { [string]$_ })
+  $waitCode = $LASTEXITCODE
+  $waitElapsed = ((Get-Date) - $waitStart).TotalMilliseconds
+  Assert-True ($waitCode -eq 0) "deploy-runtime did not wait for lock release (exit $waitCode): $(($waitOut | Select-Object -Last 3) -join ' | ')"
+  Assert-True ($waitElapsed -ge 800) "deploy-runtime did not actually wait for the lock holder (elapsed=$([int]$waitElapsed)ms)"
+  try {
+    $lockProbe = [IO.File]::Open((Get-RuntimeDeployLockPath -RuntimeRoot $waitRt), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $lockProbe.Dispose()
+  } catch {
+    Assert-True $false 'deploy-runtime did not release the runtime deploy lock after waiting'
+  }
+  Pass 'deploy-runtime waits for the shared lock and times out explicitly when it stays held'
+
+  $helperCase = Join-Path $testRoot 'activation-helper'
+  $helperRt = Join-Path $helperCase 'runtime'
+  New-Item -ItemType Directory -Force -Path $helperRt | Out-Null
+  $helperTargetPath = Join-Path $helperRt 'extension-runtime-target.json'
+  $helperTarget = [pscustomobject]@{ build_id = 'helper-build'; manifest_version = '0.3.999'; service_worker = 'background-sw-r20990101000000.js'; generated_at = '2026-12-29T00:00:00Z'; runtime_extension_dir = (Join-Path $helperRt 'browser-extension') }
+  [IO.File]::WriteAllText($helperTargetPath, ($helperTarget | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
+  $helperHealthyBase = ([uri](Start-HealthServer (Join-Path $helperCase 'healthy') -TargetPath $helperTargetPath -Mode 'healthy')).GetLeftPart([UriPartial]::Authority)
+
+  $helperActivationScript = Join-Path $repoRoot 'scripts\activate-extension-runtime.ps1'
+  $helperHealthy = Invoke-RuntimeActivationAndVerify -RuntimeRoot $helperRt -BaseUrl $helperHealthyBase -ActivationScript $helperActivationScript -TimeoutSeconds 20 -HealthTimeoutSeconds 3
+  Assert-True $helperHealthy.Ok "healthy activation helper failed: $($helperHealthy | ConvertTo-Json -Compress)"
+  Assert-True ($helperHealthy.Stage -eq 'verified') "healthy activation helper stage=$($helperHealthy.Stage)"
+  Assert-True ($helperHealthy.WorkerManifest -ceq '0.3.999' -and $helperHealthy.TargetManifest -ceq '0.3.999') 'healthy activation helper manifest fields mismatch'
+
+  $helperRefusedBase = ([uri](Start-HealthServer (Join-Path $helperCase 'refused') -TargetPath $helperTargetPath -Mode 'refused')).GetLeftPart([UriPartial]::Authority)
+  $helperRefused = Invoke-RuntimeActivationAndVerify -RuntimeRoot $helperRt -BaseUrl $helperRefusedBase -ActivationScript $helperActivationScript -TimeoutSeconds 20 -HealthTimeoutSeconds 3
+  Assert-True (-not $helperRefused.Ok) 'refused activation helper unexpectedly succeeded'
+  Assert-True ($helperRefused.Stage -eq 'activation_refused') "refused activation helper stage=$($helperRefused.Stage)"
+  Assert-True ($helperRefused.ActivationExitCode -eq 2) "refused activation helper exit=$($helperRefused.ActivationExitCode)"
+  Assert-True ($helperRefused.Detail -match 'fail-closed' -and $helperRefused.Detail -match 'preparing=1') "refused activation helper detail missing blockers: $($helperRefused.Detail)"
+
+  $helperMismatchBase = ([uri](Start-HealthServer (Join-Path $helperCase 'mismatch') -TargetPath $helperTargetPath -Mode 'manifest-mismatch')).GetLeftPart([UriPartial]::Authority)
+  $helperMismatch = Invoke-RuntimeActivationAndVerify -RuntimeRoot $helperRt -BaseUrl $helperMismatchBase -ActivationScript $helperActivationScript -TimeoutSeconds 20 -HealthTimeoutSeconds 1
+  Assert-True (-not $helperMismatch.Ok) 'manifest-mismatch activation helper unexpectedly succeeded'
+  Assert-True ($helperMismatch.Stage -eq 'health_manifest_mismatch') "manifest-mismatch helper stage=$($helperMismatch.Stage)"
+  Assert-True ($helperMismatch.ActivationExitCode -eq 0) "manifest-mismatch helper expected CLI exit 0, got $($helperMismatch.ActivationExitCode)"
+  Assert-True ($helperMismatch.WorkerManifest -eq '999.0.0') "manifest-mismatch helper worker manifest=$($helperMismatch.WorkerManifest)"
+  Pass 'activation helper passes exact target match and fails closed on refused or manifest mismatch'
+
+  foreach ($failureMode in @(
+      @{ Mode = 'refused'; Stage = 'activation_refused' },
+      @{ Mode = 'manifest-mismatch'; Stage = 'health_manifest_mismatch' }
+    )) {
+    $failCase = Join-Path $testRoot ("activation-fail-" + $failureMode.Mode)
+    $failFixture = New-FixtureRepo -Base $failCase -SecondDeployBody $successBody
+    $failRuntime = Join-Path $failCase 'runtime'
+    $failHost = Join-Path $failCase 'host'
+    $failGh = Write-FakeGh (Join-Path $failCase 'bin')
+    $failGhJson = Join-Path $failCase 'checks-green.json'
+    Write-CheckRunsJson -Path $failGhJson -Status 'completed' -Conclusion 'success'
+    $failLog = Join-Path $failCase 'requests.log'
+    $failHealth = Start-HealthServer (Join-Path $failCase 'health') -TargetPath (Join-Path $failRuntime 'extension-runtime-target.json') -Mode $failureMode.Mode -LogPath $failLog
+    $failRun = Invoke-AutoUpdateTest -Repo $failFixture.Repo -Runtime $failRuntime -HostDir $failHost -FakeGh $failGh -GhJson $failGhJson -HealthUrl $failHealth -Force -ActivationHealthTimeoutSec 1
+    Assert-True ($failRun.ExitCode -ne 0) "auto-update activation failure ($($failureMode.Mode)) unexpectedly exited 0"
+    Assert-True ($failRun.Output -match 'FAIL runtime activation') "auto-update activation failure ($($failureMode.Mode)) did not print prominent FAIL"
+    $failLogText = [IO.File]::ReadAllText((Join-Path $failRuntime 'auto-update.log'))
+    Assert-True ($failLogText -match ("ERROR activation-failed .*stage=" + [regex]::Escape($failureMode.Stage))) "auto-update activation failure ($($failureMode.Mode)) did not log ERROR stage=$($failureMode.Stage): $failLogText"
+    Assert-True ($failLogText -match 'deployed-sha=not-recorded') "auto-update activation failure ($($failureMode.Mode)) did not record deployed-sha=not-recorded"
+    Assert-True ($failLogText -notmatch 'OK deployed') "auto-update activation failure ($($failureMode.Mode)) logged silent OK"
+    Assert-True ($failLogText -notmatch 'ROLLBACK') "auto-update activation failure ($($failureMode.Mode)) rolled back a healthy deployment"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $failRuntime 'deployed-sha.txt'))) "auto-update activation failure ($($failureMode.Mode)) wrote deployed-sha.txt"
+    Assert-True ((Read-Text (Join-Path $failRuntime 'workbench\deploy-marker.txt')) -eq 'success') "auto-update activation failure ($($failureMode.Mode)) lost the deployed runtime marker"
+    Assert-True ((Read-Text $failLog) -match 'POST /api/browser-extension/runtime-activation') "auto-update activation failure ($($failureMode.Mode)) never called runtime activation"
+  }
+  Pass 'auto-update activation failure logs ERROR, skips deployed-sha, and does not roll back a healthy deploy'
+
+  function New-FullDeployFixture {
+    param([string]$CaseDir, [string]$ApiMode)
+    $rt = Join-Path $CaseDir 'runtime'
+    $hostWb = Join-Path $CaseDir 'host-wb'
+    New-Item -ItemType Directory -Force -Path $rt, (Join-Path $hostWb 'host') | Out-Null
+    Set-Content -LiteralPath (Join-Path $hostWb 'yangmao-ops.exe') -Value 'v1-old' -Encoding ASCII
+    $newExe = Join-Path $CaseDir 'new-v2.exe'
+    Set-Content -LiteralPath $newExe -Value 'v2-new' -Encoding ASCII
+    $port = Get-FreePort
+    $targetPath = Join-Path $rt 'extension-runtime-target.json'
+    $logPath = Join-Path $CaseDir 'requests.log'
+    $sup = Start-MockHostSupervisor -CaseDir $CaseDir -HostWbDir $hostWb -Port $port -Mode 'delayed-release' -TargetPath $targetPath -ApiMode $ApiMode -LogPath $logPath
+    return [pscustomobject]@{ Runtime = $rt; Host = $hostWb; NewExe = $newExe; Sup = $sup; TargetPath = $targetPath; LogPath = $logPath }
+  }
+
+  function Invoke-FullDeployRun {
+    param($Fixture, [switch]$SkipActivate)
+    $deployArgs = @(
+      '-NoProfile', '-NonInteractive', '-File', $deployScript,
+      '-RuntimeRoot', $Fixture.Runtime,
+      '-HostWorkbenchDir', $Fixture.Host,
+      '-HealthUrl', $Fixture.Sup.Url,
+      '-ExeSourceOverride', $Fixture.NewExe,
+      '-SkipBuild', '-SyncLiveHost',
+      '-DrainTimeoutSec', '6', '-HealthTimeoutSec', '10', '-CopyRetryAttempts', '12',
+      '-ActivationTimeoutSec', '20', '-ActivationHealthTimeoutSec', '3'
+    )
+    if ($SkipActivate) { $deployArgs += '-SkipActivate' }
+    $out = @(& pwsh @deployArgs 2>&1 | ForEach-Object { [string]$_ })
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($out -join "`n") }
+  }
+
+  $expectedHead = ((Invoke-TestGit $repoRoot @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
+
+  $fullOkCase = Join-Path $testRoot 'deploy-full-activate'
+  $fullOk = New-FullDeployFixture -CaseDir $fullOkCase -ApiMode 'healthy'
+  try {
+    $fullOkRun = Invoke-FullDeployRun -Fixture $fullOk
+    Assert-True ($fullOkRun.ExitCode -eq 0) "full deploy + activation failed ($($fullOkRun.ExitCode)): $($fullOkRun.Output)"
+    Assert-True ($fullOkRun.Output -match 'PASS runtime activation verified') "full deploy did not print PASS runtime activation verified: $($fullOkRun.Output)"
+    Assert-True ($fullOkRun.Output -match 'PASS deployed-sha recorded') "full deploy did not print PASS deployed-sha recorded: $($fullOkRun.Output)"
+    $recordedSha = Read-Text (Join-Path $fullOk.Runtime 'deployed-sha.txt')
+    Assert-True ($recordedSha -cmatch '^[0-9a-f]{40}$') "deployed-sha.txt is not a 40-char lowercase hex SHA: '$recordedSha'"
+    Assert-True ($recordedSha -eq $expectedHead) "deployed-sha.txt '$recordedSha' != repo HEAD '$expectedHead'"
+    $fullOkRequests = Read-Text $fullOk.LogPath
+    Assert-True ($fullOkRequests -match 'POST /api/browser-extension/runtime-activation') 'full deploy did not call runtime activation API'
+    Assert-True ($fullOkRequests -match 'GET /api/browser-extension/health') 'full deploy did not verify browser-extension health after activation'
+    $installedTarget = (Read-Text (Join-Path $fullOk.Host 'host\chrome-watchdog\extension-runtime-target.json')) | ConvertFrom-Json
+    $runtimeTarget = (Read-Text $fullOk.TargetPath) | ConvertFrom-Json
+    Assert-True ([string]$installedTarget.manifest_version -eq [string]$runtimeTarget.manifest_version -and [string]$installedTarget.build_id -eq [string]$runtimeTarget.build_id) 'installed activation target snapshot does not match runtime target'
+    Assert-True ((Read-Text (Join-Path $fullOk.Host 'yangmao-ops.exe')) -eq 'v2-new') 'full deploy did not swap live exe'
+    $lockProbe = [IO.File]::Open((Get-RuntimeDeployLockPath -RuntimeRoot $fullOk.Runtime), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $lockProbe.Dispose()
+    Pass 'deploy-runtime full deploy acquires shared lock, writes deployed-sha, activates extension, and verifies target manifest health'
+  } finally {
+    Set-Content -LiteralPath $fullOk.Sup.StopFlag -Value 'stop' -Encoding ASCII
+  }
+
+  $fullSkipCase = Join-Path $testRoot 'deploy-full-skip-activate'
+  $fullSkip = New-FullDeployFixture -CaseDir $fullSkipCase -ApiMode 'healthy'
+  try {
+    $fullSkipRun = Invoke-FullDeployRun -Fixture $fullSkip -SkipActivate
+    Assert-True ($fullSkipRun.ExitCode -eq 0) "full deploy -SkipActivate failed ($($fullSkipRun.ExitCode)): $($fullSkipRun.Output)"
+    Assert-True ($fullSkipRun.Output -match 'SKIP runtime activation') "full deploy -SkipActivate did not print SKIP runtime activation: $($fullSkipRun.Output)"
+    Assert-True (-not ($fullSkipRun.Output -match 'PASS runtime activation verified')) 'full deploy -SkipActivate still reported activation verification'
+    $skipSha = Read-Text (Join-Path $fullSkip.Runtime 'deployed-sha.txt')
+    Assert-True ($skipSha -eq $expectedHead) "full deploy -SkipActivate deployed-sha '$skipSha' != '$expectedHead'"
+    $skipRequests = Read-Text $fullSkip.LogPath
+    Assert-True (-not ($skipRequests -match 'POST /api/browser-extension/runtime-activation')) 'full deploy -SkipActivate still called runtime activation API'
+    Assert-True (-not ($skipRequests -match 'GET /api/browser-extension/health')) 'full deploy -SkipActivate still verified browser-extension health'
+    Pass 'deploy-runtime -SkipActivate records deployed-sha without calling activation'
+  } finally {
+    Set-Content -LiteralPath $fullSkip.Sup.StopFlag -Value 'stop' -Encoding ASCII
+  }
+
+  $fullRefusedCase = Join-Path $testRoot 'deploy-full-refused'
+  $fullRefused = New-FullDeployFixture -CaseDir $fullRefusedCase -ApiMode 'refused'
+  try {
+    $fullRefusedRun = Invoke-FullDeployRun -Fixture $fullRefused
+    Assert-True ($fullRefusedRun.ExitCode -ne 0) 'full deploy with activation refused unexpectedly exited 0'
+    Assert-True ($fullRefusedRun.Output -match 'FAIL runtime activation \(activation_refused\)') "full deploy refused did not print prominent FAIL activation_refused: $($fullRefusedRun.Output)"
+    Assert-True ($fullRefusedRun.Output -match 'fail-closed') "full deploy refused output missing fail-closed detail: $($fullRefusedRun.Output)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fullRefused.Runtime 'deployed-sha.txt'))) 'full deploy wrote deployed-sha.txt even though activation was refused'
+    Assert-True ((Read-Text (Join-Path $fullRefused.Host 'yangmao-ops.exe')) -eq 'v2-new') 'full deploy refused did not leave deployed live host in place'
+    Pass 'deploy-runtime activation refusal exits non-zero, prints FAIL, and does not record deployed-sha'
+  } finally {
+    Set-Content -LiteralPath $fullRefused.Sup.StopFlag -Value 'stop' -Encoding ASCII
+  }
 
   Write-Host "PASS auto-update-runtime-check: $script:PassCount deterministic suites" -ForegroundColor Green
 } finally {
