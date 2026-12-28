@@ -1537,6 +1537,12 @@ fn finish(db: &Connection, day: &str, id: &str, result: &Value) -> Result<()> {
     Ok(())
 }
 
+fn confirmed_protected_retry_hold(proof:&Value,hold:Option<Value>)->Option<Value> {
+    if proof["protected_retry_confirmed"]==true && hold.as_ref().is_some_and(|v|v["reason"]=="protected_stop") {
+        None
+    } else { hold }
+}
+
 fn finish_without_request(db: &Connection, day: &str, id: &str, hold: &Value) -> Result<()> {
     let outcome=if hold["reason"]=="protected_stop" {"protected_stop"}
         else if hold["directory_snapshot"]["status"]=="partial"||hold["original_outcome"]=="partial" {"partial"}
@@ -1905,6 +1911,17 @@ mod clock_tests {
         assert_eq!(rows[0]["kind"],"manual_catchup");
         assert_eq!(rows[0]["outcome"],"success");
     }
+
+    #[test]
+    fn confirmed_protected_retry_clears_only_that_hold() {
+        let hold=json!({"reason":"protected_stop"});
+        let confirmed=json!({"protected_retry_confirmed":true});
+        assert!(confirmed_protected_retry_hold(&confirmed,Some(hold.clone())).is_none());
+        let unconfirmed=json!({"protected_retry_confirmed":false});
+        assert_eq!(confirmed_protected_retry_hold(&unconfirmed,Some(hold.clone())),Some(hold.clone()));
+        let other=json!({"reason":"authority_changed"});
+        assert_eq!(confirmed_protected_retry_hold(&confirmed,Some(other.clone())),Some(other));
+    }
 }
 
 fn opening_retry_due(db:&Connection,day:&str,at:DateTime<FixedOffset>)->Result<bool> {
@@ -2077,11 +2094,9 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
     };
     let docs = app.docs.canonicalize()?;
     let live=Archive::current(&reader,&docs,&day)?;
-    let mut hold=transfer_gate(&reader,&live,&url,Some(&origin))?;
+    let hold=transfer_gate(&reader,&live,&url,Some(&origin))?;
     let proof = parsed(release.as_bytes())?;
-    if proof["protected_retry_confirmed"]==true && hold.as_ref().is_some_and(|v|v["reason"]=="protected_stop") {
-        hold=None;
-    }
+    let hold=confirmed_protected_retry_hold(&proof,hold);
     drop(reader);
     let mut db=connection(&app.db)?;
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2165,7 +2180,7 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
                     let gate = transfer_gate(&reader, &live, &url, Some(&origin))?;
                     if !authority_matches(&reader, &docs, &day, &dispatch_document).unwrap_or(false) {
                         Some(json!({"reason":"authority_changed"}))
-                    } else { gate }
+                    } else { confirmed_protected_retry_hold(&proof,gate) }
                 };
                 // Network I/O holds neither a connection nor a transaction. All
                 // receipt writes, including a pre-request stop, use the same writer.

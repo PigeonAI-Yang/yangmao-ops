@@ -163,7 +163,10 @@ pub(crate) fn w1_text<'a>(body:&'a [u8],encoding:Option<&str>)->Result<Cow<'a,st
         Cow::Borrowed(raw)=>Cow::Borrowed(std::str::from_utf8(raw).context("W1 正文不是 UTF-8")?),
         Cow::Owned(raw)=>Cow::Owned(String::from_utf8(raw).context("W1 解码正文不是 UTF-8")?),
     };
-    ensure!(!text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t'|'\u{000c}'|'\u{007f}')),
+    // C0 controls are strong evidence that compressed/binary bytes were treated as HTML.
+    // C1 controls also appear in real pages as UTF-8-encoded Latin-1 mojibake (often inside
+    // SVG/icon identifiers), so they are preserved as evidence rather than failing the read.
+    ensure!(!text.chars().any(|c|(c as u32)<0x20&&!matches!(c,'\n'|'\r'|'\t'|'\u{000c}')),
         "W1 原件包含二进制控制字符");
     Ok(text)
 }
@@ -875,8 +878,9 @@ mod tests {
     }
 
     #[test]
-    fn w1_text_accepts_html_del_but_still_rejects_binary_controls() {
+    fn w1_text_accepts_html_del_and_c1_mojibake_but_still_rejects_binary_controls() {
         assert!(w1_text("title\x7f<body>ok</body>".as_bytes(),None).is_ok());
+        assert!(w1_text("<svg id=\"Logo / \u{008a}\u{0096}\u{009f}\"></svg><body>ok</body>".as_bytes(),None).is_ok());
         assert!(w1_text("title\x00<body>ok</body>".as_bytes(),None).is_err());
     }
 

@@ -12,7 +12,7 @@ function ck(name, cond, extra) {
   else {fail++; console.log("FAIL", name, extra || "");}
 }
 
-function transportWorld() {
+function transportWorld(listingForUrl) {
   const world = {
     windows: new Map(), tabs: new Map(), nextWindowId: 100, nextTabId: 500,
     createdWindows: [], removedTabs: [], updates: [], scriptCalls: 0,
@@ -73,12 +73,14 @@ function transportWorld() {
       const source = String(func);
       if (args && args.length === 2) {
         const [kind, mode] = args;
+        const tab = world.tabs.get(target.tabId);
+        const customListing = mode === "listing" && listingForUrl ? listingForUrl(tab && tab.url || "") : null;
         const result = mode === "listing" ? {
           page_kind: "listing", url: "https://www.v2ex.com/go/deals", final_url: "https://www.v2ex.com/go/deals",
-          observed_at: new Date().toISOString(), items: [
+          observed_at: new Date().toISOString(), items: customListing ? customListing.items : [
             {url: "https://www.v2ex.com/t/123", title: "测试优惠", active_at: "2026-12-28T06:00:00+08:00", reported_replies: 2},
             {url: "https://www.v2ex.com/t/100", title: "窗前旧帖", active_at: "2026-12-27T06:00:00+08:00", reported_replies: 1},
-          ], next_url: null,
+          ], next_url: customListing ? customListing.next_url || null : null,
         } : {
           page_kind: "topic", url: "https://www.v2ex.com/t/123", final_url: "https://www.v2ex.com/t/123",
           observed_at: new Date().toISOString(), body: "真实正文", body_truncated: false,
@@ -189,6 +191,27 @@ function transportWorld() {
     return page.YangmaoForumReddit.extractInPage("forum", "topic").stop;
   }
   ck("V2EX 短详情页页眉登录/注册不误判登录墙", v2exTopicStop("首页 注册 登录 V2EX › 分享创造 做了一个偷懒摸鱼的 ADE 以前用 AI 开发") === null);
+
+  const outlierFixture = transportWorld(url => {
+    if (url.includes("p=2")) return {items: [
+      {url: "https://www.v2ex.com/t/1268000", title: "窗内话题", active_at: "2026-12-28T06:00:00+08:00", reported_replies: 1},
+      {url: "https://www.v2ex.com/t/1267000", title: "窗前旧帖", active_at: "2026-12-27T06:00:00+08:00", reported_replies: 1},
+    ]};
+    return {items: [
+      {url: "https://www.v2ex.com/t/1268291", title: "窗后新帖", active_at: "2026-12-28T12:39:12.000Z", reported_replies: 1},
+      {url: "https://www.v2ex.com/t/1260000", title: "被顶起的窗前旧帖", active_at: "2026-12-26T13:48:58.000Z", reported_replies: 1},
+      {url: "https://www.v2ex.com/t/1268087", title: "列表尾部仍晚于窗口起点", active_at: "2026-12-28T09:01:18.000Z", reported_replies: 1},
+    ]};
+  });
+  const outlierTransport = outlierFixture.sandbox.YangmaoForumRedditTransport.create({
+    engine: () => "chrome", pairingToken: async () => "token", waiting: async () => {}, reloading: () => false, stops: new Map(),
+  });
+  await outlierTransport.poll();
+  const outlierFinish = outlierFixture.world.finishBodies[0] || {};
+  const outlierListingPages = ((outlierFinish.capture || {}).pages || []).filter(page => page.page_kind === "listing").length;
+  ck("V2EX 被顶起旧帖不提前证毕窗口且继续翻下一页", outlierListingPages === 2 &&
+    outlierFinish.capture && outlierFinish.capture.coverage && outlierFinish.capture.coverage.window_proven === true,
+    JSON.stringify({listingPages: outlierListingPages, coverage: outlierFinish.capture && outlierFinish.capture.coverage}));
 
   const link = {innerText: "测试话题", textContent: "测试话题", getAttribute: name => name === "href" ? "/t/topic/123" : null};
   const timeEl = {innerText: "1 分钟", textContent: "1 分钟", getAttribute: () => null};
