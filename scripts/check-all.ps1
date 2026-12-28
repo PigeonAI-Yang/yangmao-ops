@@ -62,7 +62,7 @@ try {
     node checks/morning-overview-check.cjs
   }
 
-  Invoke-Step '5. Browser extension behavior tests (17 suites)' {
+  Invoke-Step '5. Browser extension behavior tests' {
     $suites = @(
       @('checks/tab-pileup-recovery-20261215.cjs'),
       @('checks/verify-closeout-paths.cjs', 'browser-extension/background.js'),
@@ -81,7 +81,8 @@ try {
       @('checks/file-delivery-convert-check.cjs'),
       @('checks/night-dispatch-check.cjs'),
       @('checks/daily-video-publish-check.cjs'),
-      @('checks/verify-inflight-recovery.cjs', 'browser-extension/background.js')
+      @('checks/verify-inflight-recovery.cjs', 'browser-extension/background.js'),
+      @('checks/extension-boot-contract-check.cjs')
     )
     if (Test-Path 'checks/harness-env/node_modules/jsdom') {
       $suites += ,@('checks/publish-anchor-check.cjs')

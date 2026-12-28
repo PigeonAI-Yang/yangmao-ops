@@ -37,9 +37,86 @@ $healthPort = if ($healthUri.Port -gt 0) { $healthUri.Port } else { 8774 }
 
 New-Item -ItemType Directory -Force -Path $rtWorkbench, $rtAssets, $rtWatchdog, $rtExt, $rtRollbacks | Out-Null
 
+function Get-ExtensionVersionParts {
+  param([string]$Version, [string]$Label)
+  $rawParts = $Version -split '\.'
+  if ($rawParts.Count -lt 1 -or $rawParts.Count -gt 4) {
+    throw "$Label extension version '$Version' is not a valid 1-to-4-part numeric version."
+  }
+  $parts = @()
+  foreach ($part in $rawParts) {
+    if ($part -notmatch '^\d+$' -or [int64]$part -gt 65535) {
+      throw "$Label extension version '$Version' has a non-numeric or out-of-range segment."
+    }
+    $parts += [int]$part
+  }
+  return ,$parts
+}
+
+function Compare-ExtensionVersionParts {
+  param([int[]]$Left, [int[]]$Right)
+  $count = [Math]::Max($Left.Count, $Right.Count)
+  for ($i = 0; $i -lt $count; $i++) {
+    $l = if ($i -lt $Left.Count) { $Left[$i] } else { 0 }
+    $r = if ($i -lt $Right.Count) { $Right[$i] } else { 0 }
+    if ($l -lt $r) { return -1 }
+    if ($l -gt $r) { return 1 }
+  }
+  return 0
+}
+
+function Get-NextDeployedExtensionVersion {
+  param([string]$SourceVersion, [string]$PreviousRuntimeVersion, [string]$PersistedVersion)
+  $sourceParts = Get-ExtensionVersionParts -Version $SourceVersion -Label 'source'
+  $baseParts = $sourceParts
+  foreach ($candidate in @(
+      @($PreviousRuntimeVersion, 'existing runtime'),
+      @($PersistedVersion, 'persisted deploy state')
+    )) {
+    $candidateVersion = [string]$candidate[0]
+    if ([string]::IsNullOrWhiteSpace($candidateVersion)) { continue }
+    $candidateParts = Get-ExtensionVersionParts -Version $candidateVersion -Label ([string]$candidate[1])
+    if ((Compare-ExtensionVersionParts -Left $candidateParts -Right $baseParts) -gt 0) {
+      $baseParts = $candidateParts
+    }
+  }
+
+  $next = @($baseParts)
+  for ($i = $next.Count - 1; $i -ge 0; $i--) {
+    if ($next[$i] -lt 65535) {
+      $next[$i]++
+      break
+    }
+    $next[$i] = 0
+    if ($i -eq 0) { throw "Cannot increment extension version '$($baseParts -join '.')' without exceeding Chrome's 65535 segment limit." }
+  }
+  return ($next -join '.')
+}
+
 function Deploy-ExtensionRuntime {
   Write-Host "`n==> Deploying decoupled Chrome extension runtime -> $rtExt" -ForegroundColor Cyan
   $srcExt = Join-Path $repoRoot 'browser-extension'
+  $previousRuntimeVersion = ''
+  $existingRuntimeManifest = Join-Path $rtExt 'manifest.json'
+  if (Test-Path -LiteralPath $existingRuntimeManifest -PathType Leaf) {
+    try {
+      $previousRuntimeVersion = [string]((Get-Content -LiteralPath $existingRuntimeManifest -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+    } catch {
+      throw "Existing runtime manifest is unreadable; refusing to deploy without a monotonic service-worker registration version: $($_.Exception.Message)"
+    }
+    if ([string]::IsNullOrWhiteSpace($previousRuntimeVersion)) {
+      throw 'Existing runtime manifest has no version; refusing to deploy without a monotonic service-worker registration version.'
+    }
+  }
+  $persistedVersion = ''
+  $versionStatePath = Join-Path $RuntimeRoot 'extension-version-state.json'
+  if (Test-Path -LiteralPath $versionStatePath -PathType Leaf) {
+    try {
+      $persistedVersion = [string]((Get-Content -LiteralPath $versionStatePath -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+    } catch {
+      throw "Extension version deploy state is unreadable; refusing to risk reusing a Chrome service-worker registration version: $($_.Exception.Message)"
+    }
+  }
   # Copy only Git-tracked source files (never copying untracked scratch files,
   # stray background-sw-r*.js files, or backup files)
   $tracked = @(& git -C $repoRoot ls-files -- browser-extension 2>&1)
@@ -65,8 +142,20 @@ function Deploy-ExtensionRuntime {
   $manifestPath = Join-Path $rtExt 'manifest.json'
   $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
   $manifest.background.service_worker = $swName
+  # Chrome considers an extension service worker already registered only when the
+  # registration prefs version equals the extension version. Filename rotation alone
+  # is invisible to that check, so a same-version unpacked extension can restart with
+  # the old registration even when the manifest now names a new stamped script. Rotate
+  # the runtime-only version monotonically on every deploy; on the next browser load
+  # Chrome treats it as a different extension version and re-registers the worker.
+  $manifest.version = Get-NextDeployedExtensionVersion -SourceVersion ([string]$manifest.version) -PreviousRuntimeVersion $previousRuntimeVersion -PersistedVersion $persistedVersion
   $manifestOut = $manifest | ConvertTo-Json -Depth 20
   [IO.File]::WriteAllText($manifestPath, $manifestOut + "`n", [Text.UTF8Encoding]::new($false))
+  # Keep the high-water mark outside browser-extension/. Runtime extension files can
+  # be restored or recreated while the Chrome profile still remembers the last
+  # registered version; reusing that version would silently skip re-registration.
+  $versionStateOut = [pscustomobject]@{ version = [string]$manifest.version; updated_at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Depth 4
+  [IO.File]::WriteAllText($versionStatePath, $versionStateOut + "`n", [Text.UTF8Encoding]::new($false))
 
   # Service worker retention invariant: never prune filename-stamped service workers here.
   # The active manifest entry is not the only live reference: Chrome's Service Worker
