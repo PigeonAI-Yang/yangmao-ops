@@ -283,6 +283,10 @@ fn notify(
     Ok(())
 }
 
+fn delivery_kind_for_channel(channel: &str) -> &'static str {
+    if channel == "x_article" { "article" } else { "short" }
+}
+
 fn insert_role_work_task(
     c: &Connection,
     day: &str,
@@ -1373,7 +1377,7 @@ fn auto_formal_handoff(
         c,
         &key.day,
         &format!("writing:{handoff_id}:delivery"),
-        "short",
+        delivery_kind_for_channel(&key.channel),
         &format!("{} · 正式交付单", key.fact),
         &format!("按签发 rev{final_revision} 自动交付并签收当前稿版"),
         &key.fact,
@@ -1616,7 +1620,7 @@ fn ceo_register(
     c.execute("UPDATE writing_handoffs SET state='registered' WHERE handoff_id=?1", [handoff_id])?;
     complete_chain_action(c, &chain_id, "ceo_register", ceo_task)?;
     let delivery_task = insert_role_work_task(
-        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:delivery"), "short",
+        c, &row["day"].as_str().unwrap_or_default(), &format!("writing:{handoff_id}:delivery"), delivery_kind_for_channel(row["channel"].as_str().unwrap_or_default()),
         &format!("{} · 正式交付单", row["fact"].as_str().unwrap_or_default()),
         &format!("按签发 rev{} 领取并绑定当前稿版", expected_revision),
         row["fact"].as_str().unwrap_or_default(), "CEO", "写手", "CEO", "assigned", None, Some(handoff_id), None,
@@ -1881,6 +1885,7 @@ fn ensure_publish_task_for_delivery(
 mod tests {
     use super::*;
     use crate::{article_delivery::signed_assignment, creative_plan, work_handoffs};
+    use sha2::Digest;
 
     fn db() -> pool::Conn {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1939,6 +1944,124 @@ mod tests {
         approve(c,final_rev);
         let (title,body)=c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=?1",[final_rev],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
         apply_local(c,&key(),Action::SignOff{actor:"哈基米".into(),handoff_id:id.into(),expected_revision:rev,final_revision:final_rev,title,body,change_category:category.into(),basis:"依据校对两栏改写，保持价格不变".into(),signed_scope:"X 短帖标题、正文与配图顺序".into(),audience:None,cover_text:None})
+    }
+
+    fn article_db() -> (pool::Conn,std::path::PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id=SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let path=std::env::temp_dir().join(format!("ym-writing-article-test-{}-{id}.sqlite",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        let mut c=connection(&path).unwrap();
+        let tx=c.transaction().unwrap();
+        tx.execute("INSERT INTO snapshots VALUES ('2026-12-15',?1,1)",[r#"{"facts":[{"id":"P-TEST-WH-01","title":"试点事实卡"}]}"#]).unwrap();
+        tx.execute("INSERT INTO plan_items(plan_item_id,business_day,request_key,created_at,created_by,current_version) VALUES ('PLAN-WH-01','2026-12-15','wh-x-article-01','2026-12-15T00:00:00Z','哈基米',1)",[]).unwrap();
+        tx.execute("INSERT INTO plan_item_versions(plan_item_id,version,event,snapshot,actor,reason,changed_at) VALUES ('PLAN-WH-01',1,'create',?1,'哈基米','试点','2026-12-15T00:00:00Z')",[r#"{"request_key":"wh-x-article-01","title":"试点 X 长文","materials":["P-TEST-WH-01"],"carrier":"X"}"#]).unwrap();
+        tx.commit().unwrap();
+        (c,path)
+    }
+    fn article_key() -> Key { Key{day:"2026-12-15".into(),fact:"P-TEST-WH-01".into(),channel:"x_article".into()} }
+    fn save_article(c:&mut Connection,rev:i64,title:&str,body:&str) -> String {
+        let cover_id=format!("{:x}",sha2::Sha256::digest(b"writing-handoff-cover"));
+        let layout=json!({"cover":cover_id,"images":[],"quote_copy":"试点长文金句"});
+        let tx=c.transaction().unwrap();
+        tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','x_article','写手','{}')",[]).unwrap();
+        tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','x_article',?1,?2,?3,'2026-12-15T01:00:00Z') ON CONFLICT(day,fact,channel,rev) DO UPDATE SET title=excluded.title,body=excluded.body",params![rev,title,body]).unwrap();
+        tx.execute("INSERT OR IGNORE INTO local_media(day,fact,id,mime,bytes) VALUES ('2026-12-15','P-TEST-WH-01',?1,'image/png',?2)",params![cover_id,b"writing-handoff-cover".as_slice()]).unwrap();
+        tx.execute("INSERT OR REPLACE INTO draft_layouts(day,fact,channel,rev,body) VALUES ('2026-12-15','P-TEST-WH-01','x_article',?1,?2)",params![rev,layout.to_string()]).unwrap();
+        creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","x_article",rev,"PLAN-WH-01",1).unwrap();
+        tx.commit().unwrap();
+        cover_id
+    }
+    fn submit_article(c:&mut Connection,cover:&str) -> Value {
+        apply_local(c,&article_key(),Action::SubmitForReview{actor:"写手".into(),request_key:"wh-x-article-01".into(),revision:1,title:"试点长文 r1".into(),body:"第一段。\n\n第二段。".into(),source_task:7001,layout:Some(json!({"cover":cover,"images":[],"quote_copy":"试点长文金句"})),media_ids:vec![cover.into()],material_refs:vec!["P-TEST-WH-01".into()]}).unwrap()
+    }
+    fn role_act_article(c:&mut Connection,id:i64,action:&str,actor:&str,rev:i64) {
+        let req=json!({"action":action,"actor":actor,"session":format!("article-{id}-{actor}"),"result":format!("{action} by {actor}"),"artifact":"HANDOFF-STEP","binding":{"fact":"P-TEST-WH-01","channel":"x_article","revision":rev}});
+        advance_for_role_work(c,"2026-12-15",id,&req).unwrap();
+    }
+    fn proof_article(c:&mut Connection,id:&str,cover:&str) {
+        let t=task_id(c,id,"submit_for_review");
+        role_act_article(c,t,"claim","校对",1);
+        apply_local(c,&article_key(),Action::RecordProof{actor:"校对".into(),handoff_id:id.into(),expected_revision:1,hard_errors:vec![],fact_bottom_lines:vec!["价格以官方页为准".into()],scope:"逐字核正文、逐张看原图".into(),checked_media:vec![cover.into()],evidence_refs:vec!["官方页快照 2026-12-15".into()],actual_result:None,reason:None,repair_notification_only:false}).unwrap();
+    }
+    fn sign_article(c:&mut Connection,id:&str) -> Value {
+        let t=task_id(c,id,"sign_off");
+        role_act_article(c,t,"claim","哈基米",2);
+        let (title,body)=c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x_article' AND rev=2",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+        apply_local(c,&article_key(),Action::SignOff{actor:"哈基米".into(),handoff_id:id.into(),expected_revision:1,final_revision:2,title,body,change_category:"事实修订".into(),basis:"依据校对两栏终审签发".into(),signed_scope:"X 长文标题、正文、封面与配图顺序".into(),audience:None,cover_text:None}).unwrap()
+    }
+    fn article_signoff_chain(c:&mut Connection) -> (String,i64,i64) {
+        let cover=save_article(c,1,"试点长文 r1","第一段。\n\n第二段。");
+        let submitted=submit_article(c,&cover);
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof_article(c,&id,&cover);
+        save_article(c,2,"试点长文 r2","第一段。\n\n第二段。");
+        let signed=sign_article(c,&id);
+        assert_eq!(signed["handoff"]["state"],"registered");
+        let delivery=c.query_row("SELECT id FROM role_work WHERE request_key=?1", [format!("writing:{id}:delivery")], |r| r.get(0)).unwrap();
+        let publish=task_id(c,&id,"publisher_claim");
+        (id,delivery,publish)
+    }
+    async fn prepare_x_article(app:Arc<App>) -> Value {
+        let result=crate::manual_x::apply(
+            State(app),
+            Path(("2026-12-15".to_owned(),"P-TEST-WH-01".to_owned(),"x_article".to_owned(),2)),
+            crate::finish_entry_tests::host_headers(),
+            Json(crate::manual_x::Action::Prepare),
+        ).await;
+        match result { Ok(Json(v))=>v, Err(e)=>panic!("x-handoff prepare failed: {}",e.1) }
+    }
+    fn schedule_x_article_direct(app:&App,publish:i64) {
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let mut due=(chrono::Utc::now()+chrono::Duration::minutes(65)).with_timezone(&beijing);
+        let mut deadline=due+chrono::Duration::minutes(10);
+        if deadline.date_naive()!=due.date_naive() {
+            due=due+chrono::Duration::minutes(20);
+            deadline=due+chrono::Duration::minutes(10);
+        }
+        let command:crate::browser_work::article_workbench::Command=serde_json::from_value(json!({
+            "step":"schedule_direct",
+            "confirmed":true,
+            "window":{"due_at":due.to_rfc3339(),"deadline_at":deadline.to_rfc3339()}
+        })).unwrap();
+        crate::browser_work::article_workbench::apply(app,"2026-12-15",publish,"CEO",command).unwrap();
+    }
+    async fn run_x_article_schedule_regression(legacy_delivery_kind:bool) {
+        let (mut c,path)=article_db();
+        let (_handoff,delivery,publish)=article_signoff_chain(&mut c);
+        let generated_kind:String=c.query_row("SELECT kind FROM role_work WHERE id=?1",[delivery],|r|r.get(0)).unwrap();
+        assert_eq!(generated_kind,"article");
+        if legacy_delivery_kind {
+            c.execute("UPDATE role_work SET kind='short' WHERE id=?1",[delivery]).unwrap();
+        }
+        assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM role_work_events WHERE task_id=?1 AND action='receive')",[delivery],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM role_work_events WHERE task_id=?1 AND action='claim')",[publish],|r|r.get::<_,bool>(0)).unwrap());
+        let key=("2026-12-15".to_owned(),"P-TEST-WH-01".to_owned(),"x_article".to_owned());
+        crate::review::perform_approve_layout_for_test(&c,&key,2).unwrap();
+        let assigned=signed_assignment(&c,"2026-12-15",publish,"CEO","x_article","article").unwrap().unwrap();
+        assert_eq!(assigned.0,delivery);
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=path.clone();
+        let app=Arc::new(fixture);
+        let prepared=prepare_x_article(app.clone()).await;
+        assert_eq!(prepared["receipt"]["state"],"prepared");
+        schedule_x_article_direct(&app,publish);
+        let (state,object,channel,rev):(String,String,String,i64)=c.query_row(
+            "SELECT state,object,channel,rev FROM x_local_dispatch WHERE task=?1 AND carrier='article_workbench'",
+            [publish],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)) ).unwrap();
+        assert_eq!(state,"queued");
+        assert_eq!(object,crate::x_dispatch::DIRECT_ARTICLE_OBJECT);
+        assert_eq!((channel.as_str(),rev),("x_article",2));
+    }
+
+    #[tokio::test]
+    async fn x_article_signoff_generated_delivery_schedules_direct_end_to_end() {
+        run_x_article_schedule_regression(false).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_short_x_article_delivery_remains_schedulable_end_to_end() {
+        run_x_article_schedule_regression(true).await;
     }
 
     #[test]
