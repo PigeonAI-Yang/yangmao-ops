@@ -45,6 +45,7 @@ mod morning_overview;
 mod morning_schedule;
 mod morning_x;
 mod morning_w1;
+mod w1_render;
 mod w1_opening;
 mod w1_control;
 mod workbench_host;
@@ -366,6 +367,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     morning_round::schema(&c)?;
     task_parameters::schema(&c)?;
     morning_w1::schema(&c)?;
+    w1_render::schema(&c)?;
     morning_schedule::schema(&c)?;
     morning_x::schema(&c)?;
     work_handoffs::schema(&c)?;
@@ -1826,6 +1828,8 @@ async fn main() -> Result<()> {
         .layer(axum::extract::DefaultBodyLimit::max(18*1024*1024)))
                 .route("/api/forum-reddit-intake",axum::routing::post(morning_round::forum_reddit::apply)
         .layer(axum::extract::DefaultBodyLimit::max(24*1024*1024)))
+                .route("/api/w1-render-intake",axum::routing::post(w1_render::apply)
+        .layer(axum::extract::DefaultBodyLimit::max(8*1024*1024)))
                 .route("/api/x-read-scan",axum::routing::post(x_read_scan::apply)
         .layer(axum::extract::DefaultBodyLimit::max(8*1024*1024)))
                 .route("/api/days/:date/x-list-intake",get(morning_round::x_lists::intake_read))

@@ -675,7 +675,7 @@ fn decode_entities(input:&str)->Cow<'_,str> {
     Cow::Owned(out)
 }
 
-fn normalized_page_text(input:&str)->String {
+pub(crate) fn normalized_page_text(input:&str)->String {
     decode_entities(input).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -735,10 +735,47 @@ fn page_title(input:&str)->Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-fn error_page_like(title:Option<&str>,visible:&str)->bool {
+pub(crate) fn error_page_like(title:Option<&str>,visible:&str)->bool {
     let head=format!("{} {}",title.unwrap_or_default(),visible.chars().take(800).collect::<String>()).to_ascii_lowercase();
     ["page not found","404 not found","access denied","app unavailable in region","unavailable in region"]
         .iter().any(|needle|head.contains(needle))
+}
+
+fn body_slice(input:&str)->&str {
+    let bytes=input.as_bytes();
+    let lower=bytes.iter().map(|b|b.to_ascii_lowercase()).collect::<Vec<_>>();
+    let Some(start)=find_ascii(&lower,b"<body",0) else{return input};
+    let open=find_ascii(&lower,b">",start).unwrap_or(start);
+    &input[(open+1).min(input.len())..]
+}
+
+fn script_tag_bytes(input:&str)->usize {
+    let bytes=input.as_bytes();
+    let lower=bytes.iter().map(|b|b.to_ascii_lowercase()).collect::<Vec<_>>();
+    let mut total:usize=0;
+    let mut at=0;
+    while let Some(start)=find_ascii(&lower,b"<script",at) {
+        let end=find_ascii(&lower,b"</script",start+7).map(|p|p+9).unwrap_or(input.len());
+        total=total.saturating_add(end.saturating_sub(start));
+        at=end;
+    }
+    total
+}
+
+pub(crate) fn w1_static_shell(body:&[u8],encoding:Option<&str>)->bool {
+    let Ok(text)=w1_text(body,encoding) else{return false};
+    let visible=visible_text(body_slice(&text));
+    let visible_chars=visible.chars().count();
+    if visible_chars>=120 || error_page_like(page_title(&text).as_deref(),&visible) {
+        return false;
+    }
+    let lower=text.to_ascii_lowercase();
+    let mount=lower.contains("id=\"root\"") || lower.contains("id='root'")
+        || lower.contains("id=\"app\"") || lower.contains("id='app'")
+        || lower.contains("__next") || lower.contains("webpack");
+    let script_bytes=script_tag_bytes(&text);
+    let script_dominated=script_bytes>=4096 && script_bytes>=visible_chars.saturating_mul(20);
+    lower.contains("<script") && (mount || visible_chars<40 || script_dominated)
 }
 
 type Outcome = (
@@ -871,6 +908,12 @@ mod tests {
         let (state,_,reason,_,_)=classify_body(capture_body(shell,false),&[],true);
         assert_eq!(state,"partial");
         assert!(reason.unwrap().contains("静态正文不足"));
+        assert!(w1_static_shell(shell.as_bytes(),None));
+        let script_dominated=format!("<html><head><title>Store</title></head><body><div id=buy-cards></div><script>{}</script></body></html>","x".repeat(5000));
+        assert!(w1_static_shell(script_dominated.as_bytes(),None));
+        assert!(!w1_static_shell(page.as_bytes(),None));
+        let missing="<html><head><title>404 not found</title><script>window.app=true</script></head><body><div id=root></div></body></html>";
+        assert!(!w1_static_shell(missing.as_bytes(),None));
 
         let error="<html><head><title>404 not found</title></head><body>missing page missing page missing page missing page missing page missing page missing page</body></html>";
         let (state,_,_,_,_)=classify_body(capture_body(error,false),&[],true);
