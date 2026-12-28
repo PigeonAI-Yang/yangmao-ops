@@ -589,6 +589,11 @@ fn drafts(c: &Connection, date: &str) -> Result<Vec<Value>> {
             next
         };
         let layout=layout::Layout::read(c,date,&fact,&channel,rev)?;
+        let x_approve_gate=if channel=="x" {
+            Some(review::x_short_approve_gate(c,&(date.to_string(),fact.clone(),channel.clone()),rev)?.json())
+        } else {
+            None
+        };
         let source_value: Value = serde_json::from_str(&source)?;
         let slot_source = slot_source_json(&effective_day,&effective_key,&source_value);
         let mut row=json!({"fact":fact,"channel":channel,"owner":owner,"source":source_value,
@@ -597,7 +602,10 @@ fn drafts(c: &Connection, date: &str) -> Result<Vec<Value>> {
         if channel==x_thread::CHANNEL {
             row["segments"]=if rev==0 {json!([])} else {x_thread::draft_segments(&body)?};
         }
-        if channel=="x"{row["attachment_ids"]=json!(layout.media_ids().collect::<Vec<_>>());}
+        if channel=="x"{
+            row["attachment_ids"]=json!(layout.media_ids().collect::<Vec<_>>());
+            row["x_approve_gate"]=x_approve_gate.unwrap_or(Value::Null);
+        }
         Ok(row)
     }).collect()
 }
@@ -2563,6 +2571,59 @@ mod external_slot_tests {
         assert_eq!(next["reused"], json!(false));
         assert_ne!(next["key"], json!(key));
         assert_eq!(next["slot_index"], json!(2), "写完首版后同一外部来源仍可铸下一篇独立稿");
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_x_put_does_not_bump_revision_or_bypass_gate() {
+        let app = isolated_app("repeat-save-gate");
+        let day = "2026-12-27";
+        let plan_id = "PLAN-EXT-REPEAT-SAVE";
+        seed_plan(&app, day, plan_id, json!([]));
+        let minted = mint(&app, day, json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "channel":"x",
+            "mode":"external",
+            "source_kind":"x_raw",
+            "source_ref":"https://x.com/example/status/1234567890123456789",
+        })).await.unwrap().0;
+        let key = minted["key"].as_str().unwrap().to_owned();
+        connection(&app.db).unwrap().execute(
+            "INSERT INTO local_media(day,fact,id,mime,bytes) VALUES(?1,?2,'img-a','image/png',?3)",
+            params![day, key, vec![1u8]],
+        ).unwrap();
+        let payload = |expected: i64| json!({
+            "plan_item_id":plan_id,
+            "plan_item_version":1,
+            "title":"重复保存硬闸标题",
+            "body":"同一标题正文与附件重复保存不得空涨版本。",
+            "attachment_ids":["img-a"],
+            "expected_revision":expected,
+        });
+        let save = |expected: i64| {
+            save_draft(
+                State(app.clone()),
+                Route((day.to_owned(), key.clone(), "x".to_owned())),
+                json_headers(),
+                Bytes::from(serde_json::to_vec(&payload(expected)).unwrap()),
+            )
+        };
+
+        let first = save(0).await.unwrap().0;
+        assert_eq!(first["revision"], json!(1));
+        let repeated = save(1).await.unwrap().0;
+        assert_eq!(repeated["revision"], json!(1), "完全相同的标题/正文/附件不得空涨 rev");
+        let db = connection(&app.db).unwrap();
+        let versions: i64 = db.query_row(
+            "SELECT COUNT(*) FROM draft_versions WHERE day=?1 AND fact=?2 AND channel='x'",
+            params![day, key],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(versions, 1);
+        let review_key = (day.to_owned(), key, "x".to_owned());
+        let err = crate::review::perform_approve_http_for_test(&db, &review_key, 1, "重复保存后原样通过", "哈基米").unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("x_short_rev1_approve_forbidden"), "unexpected err: {}", err.1);
     }
 
     #[tokio::test]

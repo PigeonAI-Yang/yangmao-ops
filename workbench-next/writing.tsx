@@ -61,6 +61,8 @@ export function Writing({day,date,writing:w,error}:Props){
   const pages=Math.max(1,Math.ceil(entries.length/rows));
   const at=Math.min(n,pages-1);
   const key=w.slot||srcId;
+  const activeDraft=key?day?.drafts.find(d=>d.fact===key&&d.channel===w.channel):undefined;
+  const xApproveGate=w.channel==="x"&&(activeDraft?.revision||0)>0?activeDraft?.x_approve_gate:null;
   const canWrite=Boolean(src&&detail&&(w.candidate?detail.writable===true:detail.writable!==false));
   const hf=detail?.historical_fact;
   const assets=detail?.asset_links||[];
@@ -139,6 +141,7 @@ export function Writing({day,date,writing:w,error}:Props){
           {day&&src&&key&&canWrite?(
             <>
               <DraftSlotList key={[date,src.id,w.channel].join("|")} compact date={date} day={day} channel={w.channel} draftSlot={w.slot} sourceKey={src.id} onPick={slot=>w.open(src.id,w.channel,slot)} onMinted={w.addSlot}/>
+              {xApproveGate?.blocked&&<p className="ds-note" role="note">{xApproveGate.message}</p>}
               <WriterTools.Provider value={host}>
                 <DraftEditor rememberEdits key={[date,key,w.channel].join("|")} day={day} id={key} title={src.title} channel={w.channel} onSaved={w.saved}/>
               </WriterTools.Provider>

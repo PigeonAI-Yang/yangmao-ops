@@ -1119,6 +1119,9 @@ fn sign_off(
         return Err(anyhow::anyhow!("签发依据或范围无效"));
     }
     let row = handoff(c, handoff_id)?.ok_or_else(|| anyhow::anyhow!("没有这条写作交接单"))?;
+    let review_key = (key.day.clone(), key.fact.clone(), key.channel.clone());
+    crate::review::enforce_x_short_approve_gate(c, &review_key, final_revision)
+        .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     if row["state"] != "proofed" || row["review_revision"] != expected_revision {
         return Err(anyhow::anyhow!("校对状态或送校版本已变化，请回读原单"));
     }
@@ -1128,7 +1131,6 @@ fn sign_off(
     if current_revision(c, key)? != final_revision {
         return Err(anyhow::anyhow!("终审稿不是当前最新版"));
     }
-    let review_key = (key.day.clone(), key.fact.clone(), key.channel.clone());
     let (saved_title, saved_body, _) = crate::review::draft_version(c, &review_key, final_revision)?;
     if saved_title != title || saved_body != body {
         return Err(anyhow::anyhow!("终审正文与已保存版本不一致"));
@@ -2467,12 +2469,13 @@ mod tests {
         let submitted = submit(&mut c, "wh-clean-ok", 2, "实测报告", "官方公布了每日免费额度与使用方式。");
         let id = submitted["handoff"]["handoff_id"].as_str().unwrap();
         proof(&mut c, id, 2, vec![]).unwrap();
+        save(&mut c, 3, "实测报告", "官方公布了每日免费额度与使用方式，终审已按证据重写。");
         let t = task_id(&c, id, "sign_off");
-        role_act(&mut c, t, "claim", "哈基米", 2);
-        role_act(&mut c, t, "deliver", "哈基米", 2);
+        role_act(&mut c, t, "claim", "哈基米", 3);
+        role_act(&mut c, t, "deliver", "哈基米", 3);
         let sign_err = apply_local(&mut c, &key(), Action::SignOff {
-            actor: "哈基米".into(), handoff_id: id.into(), expected_revision: 2, final_revision: 2,
-            title: "实测报告".into(), body: "官方公布了每日免费额度与使用方式。".into(),
+            actor: "哈基米".into(), handoff_id: id.into(), expected_revision: 2, final_revision: 3,
+            title: "实测报告".into(), body: "官方公布了每日免费额度与使用方式，终审已按证据重写。".into(),
             change_category: "wording".into(), basis: "润色".into(), signed_scope: "X 短帖".into(),
             audience: None, cover_text: Some("仅社区口径参考".into()),
         }).unwrap_err();
@@ -2520,6 +2523,209 @@ mod tests {
         let pub_task = task_id(&c, &id, "publisher_claim");
         let pub_state: String = c.query_row("SELECT state FROM role_work WHERE id=?1", [pub_task], |r| r.get(0)).unwrap();
         assert_eq!(pub_state, "claimed");
+    }
+
+    #[test]
+    fn x_short_rev1_workflow_approve_is_blocked_without_side_effects() {
+        let mut c = db();
+        save(&mut c, 1, "硬闸标题 r1", "写手初稿正文。");
+        let submitted = submit(&mut c, "wh-gate-r1-approve", 1, "硬闸标题 r1", "写手初稿正文。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+
+        let err = crate::review::perform_approve_http_for_test(&c, &review_key, 1, "直接通过", "哈基米").unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("x_short_rev1_approve_forbidden"), "unexpected err: {}", err.1);
+        assert!(err.1.contains("请先终审改稿保存新版 rev2"), "unexpected err: {}", err.1);
+        let reviews: i64 = c.query_row(
+            "SELECT COUNT(*) FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(reviews, 0, "409 不得新增审定记录");
+        let (state, final_rev): (String, Option<i64>) = c.query_row(
+            "SELECT state,final_revision FROM writing_handoffs WHERE handoff_id=?1",
+            [&id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "review");
+        assert_eq!(final_rev, None);
+        let events: i64 = c.query_row(
+            "SELECT COUNT(*) FROM writing_handoff_events WHERE handoff_id=?1",
+            [&id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(events, 1, "409 不得补写签发或交接事件");
+    }
+
+    #[test]
+    fn x_short_rev1_sign_off_is_blocked_before_delivery_or_publish_tasks() {
+        let mut c = db();
+        save(&mut c, 1, "硬闸签发标题", "写手初稿正文。");
+        let submitted = submit(&mut c, "wh-gate-r1-signoff", 1, "硬闸签发标题", "写手初稿正文。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &id, 1, vec![]).unwrap();
+
+        let err = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.clone(), expected_revision: 1, final_revision: 1,
+            title: "硬闸签发标题".into(), body: "写手初稿正文。".into(),
+            change_category: "wording".into(), basis: "试图原样签发".into(), signed_scope: "X 短帖".into(),
+            audience: None, cover_text: None,
+        }).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("x_short_rev1_approve_forbidden"), "unexpected err: {}", err.1);
+        let state: String = c.query_row(
+            "SELECT state FROM writing_handoffs WHERE handoff_id=?1",
+            [&id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(state, "proofed", "前置拦截不得推进交接状态");
+        let signed_event: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM writing_handoff_events WHERE handoff_id=?1 AND action='sign_off')",
+            [&id], |r| r.get(0),
+        ).unwrap();
+        assert!(!signed_event, "前置拦截不得落 sign_off 事件");
+        let downstream: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work WHERE request_key IN (?1,?2)",
+            [format!("writing:{id}:delivery"), format!("writing:{id}:publish")], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(downstream, 0, "前置拦截不得建交付或发布单");
+    }
+
+    #[test]
+    fn x_short_sent_revision_without_coo_rewrite_is_blocked_in_both_entries() {
+        let mut c = db();
+        save(&mut c, 1, "送校标题 r1", "写手初稿正文。");
+        save(&mut c, 2, "送校标题 r2", "写手自行修改后的送校正文。");
+        let submitted = submit(&mut c, "wh-gate-sent-r2", 2, "送校标题 r2", "写手自行修改后的送校正文。");
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        proof(&mut c, &id, 2, vec![]).unwrap();
+        let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+
+        let approve_err = crate::review::perform_approve_http_for_test(&c, &review_key, 2, "直接通过送校版", "哈基米").unwrap_err();
+        assert_eq!(approve_err.0, StatusCode::CONFLICT);
+        assert!(approve_err.1.contains("x_short_coo_rewrite_required"), "unexpected err: {}", approve_err.1);
+        assert!(approve_err.1.contains("当前 rev2"), "unexpected err: {}", approve_err.1);
+
+        let sign_err = apply_local(&mut c, &key(), Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.clone(), expected_revision: 2, final_revision: 2,
+            title: "送校标题 r2".into(), body: "写手自行修改后的送校正文。".into(),
+            change_category: "wording".into(), basis: "试图原样签发".into(), signed_scope: "X 短帖".into(),
+            audience: None, cover_text: None,
+        }).unwrap_err();
+        assert_eq!(sign_err.0, StatusCode::CONFLICT);
+        assert!(sign_err.1.contains("x_short_coo_rewrite_required"), "unexpected err: {}", sign_err.1);
+        let reviews: i64 = c.query_row(
+            "SELECT COUNT(*) FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(reviews, 0, "两个入口都不得写入审定");
+        let state: String = c.query_row(
+            "SELECT state FROM writing_handoffs WHERE handoff_id=?1",
+            [&id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(state, "proofed");
+    }
+
+    #[test]
+    fn x_short_historical_approved_rev1_replay_remains_idempotent() {
+        let mut c = db();
+        save(&mut c, 1, "历史已审标题", "历史已审正文。");
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO draft_reviews VALUES ('2026-12-15','P-TEST-WH-01','x',1,'approved','历史批准','2026-12-15T01:30:00Z')",
+                [],
+            ).unwrap();
+            tx.commit().unwrap();
+        }
+        let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "历史重放", "哈基米")
+            .expect("已 approved 的历史 rev1 重放必须幂等成功");
+        let reviews: i64 = c.query_row(
+            "SELECT COUNT(*) FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(reviews, 1, "幂等重放不得新增第二行");
+    }
+
+    #[test]
+    fn x_short_rev1_request_changes_and_fact_check_are_not_blocked() {
+        let mut c = db();
+        save(&mut c, 1, "非签发动作标题", "需要退回并补事实校对。");
+        let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
+        {
+            let tx = c.transaction().unwrap();
+            crate::review::perform_for_test(&tx, &review_key, 1, "changes_requested", "请补证据", "哈基米")
+                .expect("rev1 退回修改不得受签发硬闸影响");
+            crate::review::perform_fact_check_for_test(&tx, &review_key, 1, "价格已与官方页一致", "校对")
+                .expect("rev1 事实校对登记不得受签发硬闸影响");
+            tx.commit().unwrap();
+        }
+        let decision: String = c.query_row(
+            "SELECT decision FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(decision, "changes_requested");
+        let fact_checks: i64 = c.query_row(
+            "SELECT COUNT(*) FROM draft_fact_checks WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(fact_checks, 1);
+    }
+
+    fn seed_channel_rev1(c: &mut Connection, channel: &str, title: &str, body: &str) {
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01',?1,'写手','{}')",
+            [channel],
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01',?1,1,?2,?3,'2026-12-15T01:00:00Z')",
+            params![channel, title, body],
+        ).unwrap();
+        tx.execute(
+            "INSERT OR IGNORE INTO plan_item_links(plan_item_id,plan_item_version,business_day,fact,channel,revision,linked_at)
+             VALUES ('PLAN-WH-01',1,'2026-12-15','P-TEST-WH-01',?1,1,'2026-12-15T01:00:00Z')",
+            [channel],
+        ).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn non_x_channel_rev1_approve_and_sign_off_remain_allowed() {
+        let thread_body = json!({"segments":[
+            {"body":"第一段正文","media_ids":[]},
+            {"body":"第二段正文","media_ids":[]}
+        ]}).to_string();
+        for (channel, title, body) in [
+            ("x_article", "长文实测标题", "长文正文内容详细完整。".to_owned()),
+            ("web", "网站稿标题", "网站稿正文内容。".to_owned()),
+            (crate::x_thread::CHANNEL, "串帖标题", thread_body),
+        ] {
+            let mut c = db();
+            seed_channel_rev1(&mut c, channel, title, &body);
+            let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), channel.to_owned());
+            crate::review::perform_approve_http_for_test(&c, &review_key, 1, "渠道原规则通过", "哈基米")
+                .unwrap_or_else(|err| panic!("{channel} rev1 approve 不得被 X 短帖硬闸拦截: {}", err.1));
+
+            let channel_key = Key { day: "2026-12-15".into(), fact: "P-TEST-WH-01".into(), channel: channel.into() };
+            let submitted = apply_local(&mut c, &channel_key, Action::SubmitForReview {
+                actor: "写手".into(), request_key: format!("wh-{channel}-rev1"), revision: 1,
+                title: title.into(), body: body.clone(), source_task: 7001,
+                layout: None, media_ids: vec![], material_refs: vec!["P-TEST-WH-01".into()],
+            }).unwrap_or_else(|err| panic!("{channel} submit 不得被拦截: {}", err.1));
+            let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+            apply_local(&mut c, &channel_key, Action::RecordProof {
+                actor: "校对".into(), handoff_id: id.clone(), expected_revision: 1,
+                hard_errors: vec![], fact_bottom_lines: vec!["事实已核".into()], scope: "全文".into(),
+                checked_media: vec![], evidence_refs: vec!["官方页".into()], actual_result: None,
+                reason: None, repair_notification_only: false,
+            }).unwrap_or_else(|err| panic!("{channel} proof 不得被拦截: {}", err.1));
+            let signed = apply_local(&mut c, &channel_key, Action::SignOff {
+                actor: "哈基米".into(), handoff_id: id, expected_revision: 1, final_revision: 1,
+                title: title.into(), body, change_category: "wording".into(),
+                basis: "依据校对记录终审签发".into(), signed_scope: channel.into(),
+                audience: None, cover_text: None,
+            }).unwrap_or_else(|err| panic!("{channel} rev1 sign_off 不得被 X 短帖硬闸拦截: {}", err.1));
+            assert_eq!(signed["handoff"]["state"], "registered");
+        }
     }
 
     #[test]
@@ -2587,8 +2793,9 @@ mod tests {
     fn direct_draft_review_approve_auto_bridges_formal_handoff() {
         let mut c = db();
         save(&mut c, 1, "直接批准测试标题", "直接批准测试正文内容。");
+        save(&mut c, 2, "直接批准测试标题", "终审重写后的直接批准正文。");
         let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
-        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "哈基米直接批准", "哈基米").unwrap();
+        crate::review::perform_approve_http_for_test(&c, &review_key, 2, "哈基米直接批准", "哈基米").unwrap();
 
         let (handoff_id, state, final_rev): (String, String, i64) = c
             .query_row(
@@ -2598,7 +2805,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "registered");
-        assert_eq!(final_rev, 1);
+        assert_eq!(final_rev, 2);
 
         let chain_state: String = c
             .query_row(
@@ -2621,7 +2828,7 @@ mod tests {
         assert_eq!(pub_state, "claimed");
 
         // Re-approving same revision is strictly idempotent (no duplicate handoffs)
-        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "哈基米重复点通过", "哈基米").unwrap();
+        crate::review::perform_approve_http_for_test(&c, &review_key, 2, "哈基米重复点通过", "哈基米").unwrap();
         let count: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM writing_handoffs WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x'",
@@ -2638,9 +2845,10 @@ mod tests {
         save(&mut c, 1, "测试标题", "测试正文内容。");
         let submitted = submit(&mut c, "wh-bridge-existing-01", 1, "测试标题", "测试正文内容。");
         let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        save(&mut c, 2, "测试标题", "终审重写后的已送校正正文。");
 
         let review_key = ("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), "x".to_owned());
-        crate::review::perform_approve_http_for_test(&c, &review_key, 1, "直接批准已送校稿", "哈基米").unwrap();
+        crate::review::perform_approve_http_for_test(&c, &review_key, 2, "直接批准已送校稿", "哈基米").unwrap();
 
         let (state, final_rev): (String, i64) = c
             .query_row(
@@ -2650,7 +2858,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "registered");
-        assert_eq!(final_rev, 1);
+        assert_eq!(final_rev, 2);
         let pub_task = task_id(&c, &id, "publisher_claim");
         let pub_state: String = c
             .query_row("SELECT state FROM role_work WHERE id=?1", [pub_task], |r| r.get(0))

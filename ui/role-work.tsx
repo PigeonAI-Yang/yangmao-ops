@@ -68,7 +68,8 @@ type RelationshipRound={kind:string;state:string;due:string;checked_at:string;re
 type Data={tasks:Task[];relationship_rounds?:RelationshipRound[]};
 /* 一卡多稿：铸造稿 fact 是 D- 不透明键，slot_source 指向原始素材卡（跨日 source_day 与稿所在日不同）。
  * 派单/交付绑定只按稿号+渠道，绝不拿原素材键冒充稿号。 */
-type Draft={fact:string;channel:string;revision:number;title:string;slot_index?:number;slot_source?:{source_day:string;source_key:string}};
+type Draft={fact:string;channel:string;revision:number;title:string;slot_index?:number;slot_source?:{source_day:string;source_key:string};
+  x_approve_gate?:{blocked:boolean;code?:string|null;message?:string|null;review_revision?:number|null}|null};
 
 type ArticleRepairEvent={step:string;kind:string;at:string;evidence?:unknown};
 type ArticleRepairView=null|{
@@ -1401,6 +1402,9 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
         && (!taskKey||d.fact===taskKey)
         && (!active || active.channel===d.channel)
         && (t.kind==="short"?d.channel==="x":t.kind==="article"?d.channel==="x_article":t.kind==="thread"?d.channel==="x_thread":true));
+      const isWritingSignoff=Boolean(t.writing_handoff?.steps.some(s=>s.action==="sign_off"&&s.task_id===t.id));
+      const selectedDraft=options.find(d=>draftKey(d)===version);
+      const signoffGate=isWritingSignoff?selectedDraft?.x_approve_gate:null;
       const canDeliver=t.state==="claimed" || (hasVersions && (t.state==="delivered" || t.state==="received") && !active?.current);
       // 发布岗「已发稿按位置修图」的初始入口：
       // publish 任务自身没有稿包；后端 related_draft 指同一 fact 下作者任务已签收给统筹的稿包。
@@ -1472,9 +1476,10 @@ export function RoleWork({date,facts,drafts,focus,onAssigned}:{onAssigned?:()=>v
             {options.map(d=><option key={draftKey(d)} value={draftKey(d)}>{d.title} · {d.channel} 第 {d.revision} 版{d.slot_index&&d.slot_index>1?` · 同素材第 ${d.slot_index} 篇`:""}{d.fact.startsWith("D-")?` · ${d.fact}`:""}</option>)}
           </select></label>}
         {hasVersions&&options.length===0&&<p className="dim">请先在对应渠道保存草稿；交图前先保存装版。</p>}
+        {signoffGate?.blocked&&<p className="dim" role="note">{signoffGate.message}</p>}
         <label>{t.kind==="material"?"核验结果与出处":"产物内容或交接说明"}<textarea required value={result} onChange={e=>setResult(e.target.value)} maxLength={16000} rows={4}/></label>
         <label>{t.kind==="material"?"原件编号或路径":"产物编号或路径"}<input value={artifact} onChange={e=>setArtifact(e.target.value)} maxLength={1500}/></label>
-        <button disabled={busy||(hasVersions&&!options.some(d=>draftKey(d)===version))} type="submit">交给 {t.recipient}</button>
+        <button disabled={busy||(hasVersions&&!options.some(d=>draftKey(d)===version))||signoffGate?.blocked} type="submit">交给 {t.recipient}</button>
       </form>}
     </article>})}
   </section>;

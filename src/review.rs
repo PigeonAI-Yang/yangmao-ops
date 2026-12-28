@@ -52,6 +52,96 @@ fn sql(error: rusqlite::Error) -> ApiError {
 fn conflict(message: &str) -> ApiError {
     invalid(StatusCode::CONFLICT, message)
 }
+
+pub(crate) struct XShortApproveGate {
+    pub(crate) code: Option<&'static str>,
+    pub(crate) message: Option<String>,
+    pub(crate) review_revision: Option<i64>,
+}
+
+impl XShortApproveGate {
+    fn clear() -> Self {
+        Self { code: None, message: None, review_revision: None }
+    }
+    pub(crate) fn blocked(&self) -> bool {
+        self.code.is_some()
+    }
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "blocked": self.blocked(),
+            "code": self.code,
+            "message": self.message,
+            "review_revision": self.review_revision,
+        })
+    }
+}
+
+fn x_short_rev1_message(rev: i64) -> String {
+    format!(
+        "x_short_rev1_approve_forbidden：X 短帖禁止原样放行写手初稿（当前 rev{rev}），请先终审改稿保存新版 rev{} 后再签发",
+        rev + 1
+    )
+}
+
+fn x_short_rewrite_message(rev: i64) -> String {
+    format!(
+        "x_short_coo_rewrite_required：X 短帖禁止原样放行写手送校稿（当前 rev{rev}），请先终审改稿保存新版 rev{} 后再签发",
+        rev + 1
+    )
+}
+
+pub(crate) fn x_short_approve_gate(db: &Connection, key: &Key, rev: i64) -> ApiResult<XShortApproveGate> {
+    if key.2 != "x" {
+        return Ok(XShortApproveGate::clear());
+    }
+    if rev <= 1 {
+        return Ok(XShortApproveGate {
+            code: Some("x_short_rev1_approve_forbidden"),
+            message: Some(x_short_rev1_message(rev)),
+            review_revision: None,
+        });
+    }
+    let table_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='writing_handoffs')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if !table_exists {
+        return Ok(XShortApproveGate::clear());
+    }
+    let review_revision: Option<i64> = db
+        .query_row(
+            "SELECT MAX(review_revision) FROM writing_handoffs WHERE day=?1 AND fact=?2 AND channel=?3",
+            params![key.0, key.1, key.2],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if review_revision.is_some_and(|sent| rev <= sent) {
+        return Ok(XShortApproveGate {
+            code: Some("x_short_coo_rewrite_required"),
+            message: Some(x_short_rewrite_message(rev)),
+            review_revision,
+        });
+    }
+    Ok(XShortApproveGate {
+        code: None,
+        message: None,
+        review_revision,
+    })
+}
+
+pub(crate) fn enforce_x_short_approve_gate(db: &Connection, key: &Key, rev: i64) -> ApiResult<()> {
+    let gate = x_short_approve_gate(db, key, rev)?;
+    if gate.blocked() {
+        if let Some(message) = gate.message {
+            return Err(conflict(&message));
+        }
+    }
+    Ok(())
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -96,6 +186,7 @@ fn view(db: &Connection, key: &Key) -> Result<Value> {
             let rev=row["revision"].as_i64().unwrap_or_default();
             let layout=crate::layout::Layout::read(db,&key.0,&key.1,&key.2,rev)?;
             if let Some(relation)=layout.post_relation(){row["post_relation"]=json!(relation);}
+            row["x_approve_gate"]=x_short_approve_gate(db,key,rev)?.json();
         }
     }
     Ok(json!({"day":key.0,"fact":key.1,"channel":key.2,"versions":rows}))
@@ -280,6 +371,9 @@ fn perform(
             if decision.is_some() {
                 return Err(conflict("本版已有审核决定；需要改稿时请保存新版"));
             }
+            if approved {
+                enforce_x_short_approve_gate(tx, key, rev)?;
+            }
             if (approved && body.trim().is_empty())
                 || (!approved && note.is_empty())
                 || note.chars().count() > 1000
@@ -429,6 +523,28 @@ pub(crate) fn perform_approve_http_for_test(
         },
         false,
         true,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn perform_fact_check_for_test(
+    tx: &Transaction<'_>,
+    key: &Key,
+    rev: i64,
+    note: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    perform(
+        tx,
+        key,
+        Request {
+            action: Action::RecordFactCheck,
+            revision: rev,
+            note: note.to_owned(),
+            actor: actor.to_owned(),
+        },
+        false,
+        false,
     )
 }
 
