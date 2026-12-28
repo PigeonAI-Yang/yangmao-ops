@@ -108,6 +108,68 @@ pub(crate) fn grant_released(c:&Connection,day:&str,source_id:&str,actor:&str,at
         "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}}))
 }
 
+fn capture_listing_window_proven(capture:&Value)->Option<bool> {
+    let start=chrono::DateTime::parse_from_rfc3339(capture["window"]["start"].as_str()?).ok()?.timestamp_millis();
+    let mut last=None;
+    for page in capture["pages"].as_array()? {
+        if page["page_kind"]!="listing"{continue}
+        for item in page["items"].as_array().into_iter().flatten() {
+            if let Some(at)=item["active_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
+                last=Some(at.timestamp_millis());
+            }
+        }
+    }
+    Some(last.is_some_and(|at|at<=start))
+}
+
+fn repair_received(c:&Connection,day:&str,source_id:&str,actor:&str,at:&str,reason:&str,
+    settings:&crate::task_parameters::ForumW2)->anyhow::Result<Value>{
+    anyhow::ensure!(reason.chars().count()>=8,"修复重采需要说明原回执缺陷");
+    let s=source(source_id).ok_or_else(||anyhow::anyhow!("来源不在论坛/Reddit 受管车道"))?;
+    anyhow::ensure!(s.1=="forum","窗口误证毕修复只适用于分页论坛来源");
+    let snap=crate::browser_routing::browser_snapshot(c,BROWSER_LANE)?;
+    anyhow::ensure!(snap["engine"]=="chrome"&&snap["managed_by"]=="yangmao-ops",
+        "论坛/Reddit 车道只接受管 Chrome；未借用其他浏览器");
+    let (id,state,package_raw,receipt_raw):(i64,String,String,String)=c.query_row(
+        "SELECT id,state,package,receipt FROM forum_reddit_intake_jobs WHERE day=?1 AND source=?2",
+        params![day,s.0],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,Option<String>>(3)?.unwrap_or_default())))
+        .optional()?.ok_or_else(||anyhow::anyhow!("当日该来源没有采集单"))?;
+    anyhow::ensure!(state=="received","只有已形成捕获回执但覆盖证据矛盾的单可以修复重采；当前状态 {state}");
+    let receipt:Value=serde_json::from_str(&receipt_raw)?;
+    anyhow::ensure!(receipt["outcome"]=="capture","只有 capture 回执可以修复重采");
+    let raw_id=receipt["raw"].as_str().ok_or_else(||anyhow::anyhow!("原回执缺原件摘要"))?;
+    let raw:Vec<u8>=c.query_row("SELECT body FROM native_round_materials WHERE day=?1 AND source=?2 AND id=?3",
+        params![day,s.0,raw_id],|r|r.get(0))?;
+    let capture:Value=serde_json::from_slice(&raw)?;
+    anyhow::ensure!(capture["coverage"]["window_proven"]==true,"原回执未声称窗口已证毕；不按此缺陷重采");
+    anyhow::ensure!(capture_listing_window_proven(&capture)==Some(false),
+        "按列表顺序复核最后一条带时间帖子仍已越过窗口起点；未发现可修复的误证毕");
+    let old_packet:Value=serde_json::from_str(&package_raw)?;
+    let auth=old_packet["authorization_sha256"].as_str().unwrap_or("manual-managed-chrome-grant");
+    let body=packet(day,s,settings,auth);
+    let due=at.to_owned();
+    let deadline=(chrono::DateTime::parse_from_rfc3339(at)?.with_timezone(&chrono::Utc)+chrono::Duration::hours(24)).to_rfc3339();
+    let handover=json!({"specified_by":actor,"at":at,"authorization_sha256":auth,"execution":"managed_chrome_extension",
+        "repair_of_raw":raw_id,"repair_reason":reason});
+    let changed=c.execute("UPDATE forum_reddit_intake_jobs SET actor=?2,package=?3,state='queued',granted_at=?4,due_at=?5,deadline=?6,
+        claimed_at=NULL,lease=NULL,receipt=NULL,file_name=NULL,finished_at=NULL,handover=?7,
+        browser_engine=?8,browser_instance_id=?9,browser_profile_id=?10,browser_config_version=?11
+        WHERE id=?1 AND state='received'",
+        params![id,actor,body.to_string(),at,due,deadline,handover.to_string(),
+            snap["engine"].as_str(),snap["instance_id"].as_str(),snap["profile_id"].as_str(),snap["config_version"].as_i64()])?;
+    anyhow::ensure!(changed==1,"当日该来源采集单状态已变化；未重复修复");
+    event(c,Some(id),"repair_requeued",&json!({"actor":actor,"at":at,"reason":reason,"prior_raw":raw_id}))?;
+    let ord=ordinal(s.0).ok_or_else(||anyhow::anyhow!("采集单不在晨班队列"))?;
+    write_stage(c,day,ord,s,"in_flight",&json!({"state":"in_flight","mode":"managed_chrome",
+        "authorization_sha256":auth,"source_id":s.0,"managed_chrome_job":id,
+        "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]},
+        "started_at":at,"repair_of_raw":raw_id,"repair_reason":reason,
+        "detail":"原捕获的窗口证毕与列表顺序矛盾；已按审计修复重新排队"}))?;
+    Ok(json!({"job_id":id,"source":s.0,"state":"queued","repaired":true,"prior_raw":raw_id,
+        "due_at":due,"deadline":deadline,
+        "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}}))
+}
+
 fn browser_unchanged(c:&Connection,id:i64,snap:&Value)->anyhow::Result<bool>{
     let row:Option<(Option<String>,Option<String>,Option<i64>)>=c.query_row(
         "SELECT browser_engine,browser_instance_id,browser_config_version FROM forum_reddit_intake_jobs WHERE id=?1",
@@ -489,6 +551,17 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             let auth=v["authorization_sha256"].as_str().unwrap_or("manual-managed-chrome-grant");
             grant_released(&tx,day,source_id,actor,&at,auth,&settings).map_err(|e|no(&e.to_string()))?
         },
+        "repair"=>{
+            let day=v["day"].as_str().filter(|s|s.len()==10).ok_or_else(||no("缺业务日"))?;
+            crate::valid_day(day)?;
+            let actor=v["actor"].as_str().unwrap_or("").trim();
+            if actor.is_empty(){return Err(no("修复重采需要办理人"));}
+            let source_id=v["source"].as_str().ok_or_else(||no("缺来源"))?;
+            let reason=v["reason"].as_str().unwrap_or("").trim();
+            crate::task_parameters::freeze_forum_w2(&tx,day).map_err(anyhow::Error::from)?;
+            let (_,settings)=crate::task_parameters::for_day(&tx,day)?;
+            repair_received(&tx,day,source_id,actor,&at,reason,&settings).map_err(|e|no(&e.to_string()))?
+        },
         "summary"=>{
             let day=v["day"].as_str().filter(|s|s.len()==10).unwrap_or("");
             crate::valid_day(day)?;
@@ -634,6 +707,46 @@ mod tests{
         assert!(claimed.is_none()&&finished.is_none()&&receipt.is_none());
         let requeued:i64=c.query_row("SELECT COUNT(*) FROM forum_reddit_intake_events WHERE job_id=?1 AND kind='requeued'",[id],|r|r.get(0)).unwrap();
         assert_eq!(requeued,1);
+    }
+
+    #[tokio::test]
+    async fn repair_requeues_received_capture_only_when_order_disproves_window_proof(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let app=fixture();
+        let grant=post(&app,headers(None),json!({"action":"grant","day":DAY,"source":"linux-do-welfare","actor":"tester"})).await.unwrap().0;
+        let id=grant["job_id"].as_i64().unwrap();
+        let claim=post(&app,headers(Some(TOKEN)),json!({"action":"claim","id":id,"browser":browser()})).await.unwrap().0;
+        let mut false_proven=capture("linux-do-welfare","forum");
+        false_proven["pages"][0]["items"]=json!([
+            {"url":"https://linux.do/t/new-after-window","title":"窗后新帖","active_at":"2026-12-28T12:39:12.000Z"},
+            {"url":"https://linux.do/t/bumped-before-window","title":"被顶起旧帖","active_at":"2026-12-26T13:48:58.000Z"},
+            {"url":"https://linux.do/t/still-after-start","title":"列表尾部仍晚于窗口起点","active_at":"2026-12-28T09:01:18.000Z"}
+        ]);
+        assert_eq!(capture_listing_window_proven(&false_proven),Some(false));
+        let finish=post(&app,headers(Some(TOKEN)),json!({"action":"finish","id":id,"lease":claim["job"]["lease"],"browser":browser(),
+            "outcome":"capture","capture":false_proven})).await;
+        assert!(finish.is_ok(),"误证毕捕获交回失败: {:?}",finish.err().map(|e|e.1));
+        let repair=post(&app,headers(None),json!({"action":"repair","day":DAY,"source":"linux-do-welfare","actor":"tester",
+            "reason":"旧帖穿插导致全局最旧时间误证毕，列表尾部仍在窗口之后"})).await;
+        assert!(repair.is_ok(),"修复重采失败: {:?}",repair.err().map(|e|e.1));
+        assert_eq!(repair.unwrap().0["job_id"],json!(id));
+        let c=crate::connection(&app.db).unwrap();
+        let state:String=c.query_row("SELECT state FROM forum_reddit_intake_jobs WHERE id=?1",[id],|r|r.get(0)).unwrap();
+        assert_eq!(state,"queued");
+        let stage:String=c.query_row("SELECT state FROM native_round_stages WHERE day=?1 AND source='linux-do-welfare'",[DAY],|r|r.get(0)).unwrap();
+        assert_eq!(stage,"in_flight");
+        let events:i64=c.query_row("SELECT COUNT(*) FROM forum_reddit_intake_events WHERE job_id=?1 AND kind='repair_requeued'",[id],|r|r.get(0)).unwrap();
+        assert_eq!(events,1);
+        let duplicate=post(&app,headers(None),json!({"action":"repair","day":DAY,"source":"linux-do-welfare","actor":"tester",
+            "reason":"重复修复不应再次入队"})).await;
+        assert!(duplicate.is_err());
+
+        let mut proven=capture("linux-do-welfare","forum");
+        proven["pages"][0]["items"]=json!([
+            {"url":"https://linux.do/t/in-window","title":"窗内话题","active_at":"2026-12-28T06:00:00+08:00"},
+            {"url":"https://linux.do/t/before-window","title":"窗前旧帖","active_at":"2026-12-27T06:00:00+08:00"}
+        ]);
+        assert_eq!(capture_listing_window_proven(&proven),Some(true));
     }
 
     #[tokio::test]

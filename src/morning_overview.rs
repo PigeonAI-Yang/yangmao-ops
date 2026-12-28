@@ -463,6 +463,14 @@ fn w1_lane(c: &Connection, app: &App, day: &str) -> Result<Value> {
     let partial = outcome_counts.get("partial").copied().unwrap_or(0);
     let not_read = outcome_counts.get("not_read").copied().unwrap_or(0);
     let protected_stop = outcome_counts.get("protected_stop").copied().unwrap_or(0);
+    let access_stop_count = protected_stop
+        + outcome_counts.get("denied").copied().unwrap_or(0)
+        + outcome_counts.get("access_denied").copied().unwrap_or(0)
+        + outcome_counts.get("challenge").copied().unwrap_or(0)
+        + outcome_counts.get("rate_limit").copied().unwrap_or(0);
+    let unread = not_read
+        + outcome_counts.get("transport_failed").copied().unwrap_or(0)
+        + outcome_counts.get("interrupted").copied().unwrap_or(0);
     let mut status = match auto_state {
         "scheduled" => "scheduled",
         "disabled" | "not_authorized" => "not_open",
@@ -471,9 +479,9 @@ fn w1_lane(c: &Connection, app: &App, day: &str) -> Result<Value> {
         "accepted" => {
             if active > 0 || settled < total {
                 "running"
-            } else if protected_stop > 0 {
+            } else if access_stop_count > 0 {
                 "access_stop"
-            } else if partial > 0 || not_read > 0 {
+            } else if partial > 0 || unread > 0 {
                 "partial"
             } else {
                 "healthy"
@@ -496,8 +504,9 @@ fn w1_lane(c: &Connection, app: &App, day: &str) -> Result<Value> {
     lane.insert("reason".into(), merge_reason([
         automatic["reason"].as_str().map(str::to_owned),
         automatic["retry"]["last_error"].as_str().map(str::to_owned),
-        ((partial > 0 || not_read > 0)).then(|| format!("部分 {partial} 组，未读 {not_read} 组")),
+        ((partial > 0 || unread > 0)).then(|| format!("部分 {partial} 组，未读 {unread} 组")),
         (protected_stop > 0).then(|| format!("保护性停点 {protected_stop} 组")),
+        ((access_stop_count - protected_stop) > 0).then(|| format!("访问或验证停点 {} 组", access_stop_count - protected_stop)),
         (auto_state == "not_authorized").then(|| "本班未授权工作台自动执行".into()),
         (auto_state == "disabled").then(|| "本班已由控制项关闭".into()),
     ]));

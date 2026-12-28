@@ -121,7 +121,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // background-sw-rNN.js 文件名——版本错位迫使下一次浏览器装载重注册,
 // 文件名戳避开脚本缓存。BOOTED_AT 是本次 worker 启动时刻,供区分
 // 「同一 id 但换了实例」。
-const BUILD_ID = "swbootfix-20261228T115824Z-r159";
+const BUILD_ID = "morningrepair-20261228T133620Z-r160";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;

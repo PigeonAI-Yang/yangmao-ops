@@ -149,8 +149,11 @@
     }
 
     function windowProven(items, startMs) {
-      const dated = items.map(timeOf).filter(v => v !== null).sort((a, b) => b - a);
-      return dated.length > 0 && dated[dated.length - 1] <= startMs;
+      for (let i = items.length - 1; i >= 0; i--) {
+        const at = timeOf(items[i]);
+        if (at !== null) return at <= startMs;
+      }
+      return false;
     }
 
     function pageUrl(base, page, kind) {
