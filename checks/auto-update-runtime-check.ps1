@@ -172,18 +172,25 @@ try {
     Set-Content -LiteralPath $p -Value 'stale' -Encoding ASCII
     (Get-Item -LiteralPath $p).LastWriteTime = [DateTime]::new(2099, 1, 1)
   }
-  $swOut = @(& pwsh -NoProfile -NonInteractive -File $deployScript -RuntimeRoot $swRuntime -ExtensionOnly 2>&1)
-  Assert-True ($LASTEXITCODE -eq 0) "deploy-runtime ExtensionOnly failed: $(($swOut | Select-Object -Last 4) -join ' | ')"
-  $manifest = Get-Content -LiteralPath (Join-Path $swExt 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $activeSw = [string]$manifest.background.service_worker
-  Assert-True ($activeSw -match '^background-sw-r\d+\.js$') 'manifest does not reference a filename-stamped service worker'
-  Assert-True (Test-Path -LiteralPath (Join-Path $swExt $activeSw) -PathType Leaf) 'active manifest service worker was pruned'
+  $seededSw = @('background-sw-r20990101000000.js', 'background-sw-r20990102000000.js', 'background-sw-r20990103000000.js')
+  $activeSws = New-Object System.Collections.Generic.List[string]
+  foreach ($iteration in @(1, 2)) {
+    $swOut = @(& pwsh -NoProfile -NonInteractive -File $deployScript -RuntimeRoot $swRuntime -ExtensionOnly 2>&1)
+    Assert-True ($LASTEXITCODE -eq 0) "deploy-runtime ExtensionOnly failed: $(($swOut | Select-Object -Last 4) -join ' | ')"
+    $manifest = Get-Content -LiteralPath (Join-Path $swExt 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $activeSw = [string]$manifest.background.service_worker
+    Assert-True ($activeSw -match '^background-sw-r\d+\.js$') 'manifest does not reference a filename-stamped service worker'
+    Assert-True (Test-Path -LiteralPath (Join-Path $swExt $activeSw) -PathType Leaf) 'active manifest service worker is missing'
+    $activeSws.Add($activeSw)
+    if ($iteration -eq 1) { Start-Sleep -Milliseconds 1100 }
+  }
+  Assert-True ($activeSws[0] -ne $activeSws[1]) 'test requires two distinct deployment stamps'
   $remainingSw = @(Get-ChildItem -LiteralPath $swExt -Filter 'background-sw-r*.js' | ForEach-Object { $_.Name })
-  Assert-True ($remainingSw.Count -eq 3) "expected active plus two inactive SW files, got $($remainingSw.Count)"
-  Assert-True ($remainingSw -contains 'background-sw-r20990102000000.js') 'newest inactive SW file missing'
-  Assert-True ($remainingSw -contains 'background-sw-r20990103000000.js') 'second-newest inactive SW file missing'
-  Assert-True (-not ($remainingSw -contains 'background-sw-r20990101000000.js')) 'oldest inactive SW file was not pruned'
-  Pass 'deploy-runtime keeps manifest-active SW while pruning only older inactive stamps'
+  Assert-True ($remainingSw.Count -eq 5) "expected three preexisting plus two deployed SW files, got $($remainingSw.Count): $($remainingSw -join ',')"
+  foreach ($name in $seededSw + @($activeSws)) {
+    Assert-True ($remainingSw -contains $name) "SW file $name was pruned even though Chrome registration state is unreadable"
+  }
+  Pass 'deploy-runtime preserves every filename-stamped SW when Chrome registration state is unreadable'
 
   $dryCase = Join-Path $testRoot 'dry-dirty'
   $successBody = @'

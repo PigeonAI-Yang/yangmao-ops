@@ -522,11 +522,41 @@ fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
 }
 
+const WORKER_HEARTBEAT_FRESHNESS_SECONDS:i64=120;
+
+fn worker_health_summary(rows:&[Value],now:&DateTime<Utc>)->Value{
+    let chrome_latest=rows.iter().find(|v|v["engine"].as_str()==Some("chrome"));
+    let latest=chrome_latest.or(rows.first());
+    let selection_basis=if chrome_latest.is_some(){"latest_chrome_worker"}else{"latest_worker_any_engine"};
+    let age=latest
+        .and_then(|v|v["last_seen_at"].as_str())
+        .and_then(|s|parse_rfc3339(s).map(|seen|(*now-seen).num_seconds()));
+    let (state,reason)=match (latest,age){
+        (None,_)=>("absent","no_worker_telemetry"),
+        (Some(_),None)=>("stale","unparseable_last_seen_at"),
+        (Some(_),Some(seconds)) if seconds>WORKER_HEARTBEAT_FRESHNESS_SECONDS=>
+            ("stale","heartbeat_older_than_120_seconds"),
+        (Some(_),Some(_))=>("healthy","heartbeat_within_120_seconds"),
+    };
+    json!({
+        "state":state,
+        "reason":reason,
+        "heartbeat_fresh":state=="healthy",
+        "freshness_threshold_seconds":WORKER_HEARTBEAT_FRESHNESS_SECONDS,
+        "heartbeat_age_seconds":age,
+        "latest_build_id":latest.and_then(|v|v["build_id"].as_str()),
+        "latest_booted_at":latest.and_then(|v|v["booted_at"].as_str()),
+        "last_seen_at":latest.and_then(|v|v["last_seen_at"].as_str()),
+        "selection_basis":selection_basis,
+    })
+}
+
 pub(crate) async fn health(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
     same_host(&app,&h)?;
     let c=connection(&app.db)?;
-    let now=chrono::Utc::now().to_rfc3339();
-    let mut q=c.prepare("SELECT build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count,diagnostics
+    let now_dt=chrono::Utc::now();
+    let now=now_dt.to_rfc3339();
+    let mut q=c.prepare("SELECT build_id,booted_at,manifest_version,extension_url,first_seen_at,last_seen_at,seen_count,diagnostics,instance_uuid,engine,profile_tag
         FROM browser_extension_runtime ORDER BY last_seen_at DESC LIMIT 12").map_err(db)?;
     let rows=q.query_map([],|r|Ok(json!({
         "build_id":r.get::<_,String>(0)?,
@@ -537,8 +567,21 @@ pub(crate) async fn health(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Js
         "last_seen_at":r.get::<_,String>(5)?,
         "seen_count":r.get::<_,i64>(6)?,
         "diagnostics":r.get::<_,Option<String>>(7)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
+        "instance_uuid":r.get::<_,Option<String>>(8)?,
+        "engine":r.get::<_,Option<String>>(9)?,
+        "profile_tag":r.get::<_,Option<String>>(10)?,
     }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
-    Ok(Json(json!({"readonly":true,"now":now,"workers":rows})))
+    let latest_chrome:Option<Value>=c.query_row("SELECT build_id,booted_at,last_seen_at
+        FROM browser_extension_runtime WHERE engine='chrome' ORDER BY last_seen_at DESC,rowid DESC LIMIT 1",[],|r|Ok(json!({
+        "build_id":r.get::<_,String>(0)?,
+        "booted_at":r.get::<_,String>(1)?,
+        "last_seen_at":r.get::<_,String>(2)?,
+        "engine":"chrome",
+    }))).optional().map_err(db)?;
+    let summary_rows=latest_chrome.map(|row|vec![row]).unwrap_or_else(||rows.clone());
+    let worker=worker_health_summary(&summary_rows,&now_dt);
+    let state=worker["state"].clone();
+    Ok(Json(json!({"readonly":true,"now":now,"state":state,"worker":worker,"workers":rows})))
 }
 
 pub(crate) async fn list(State(app):State<Arc<App>>,h:HeaderMap,Query(q):Query<std::collections::HashMap<String,String>>)->ApiResult<Json<Value>>{
@@ -1707,7 +1750,7 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
 
 #[cfg(test)]
 mod tests {
-    use super::{ordered_session_ids, ordered_upload_evidence, runtime_seen};
+    use super::{health, ordered_session_ids, ordered_upload_evidence, runtime_seen};
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use super::scan_preconfirmed_evidence;
     use super::non_submission_proven;
@@ -1736,6 +1779,66 @@ mod tests {
                 rusqlite::params![id,&at]).unwrap();
         }
         db
+    }
+
+    async fn health_payload_with_rows(name: &str, heartbeats: &[(&str, Option<&str>, i64)]) -> Value {
+        let mut fixture = (*crate::finish_entry_tests::test_app()).clone();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        fixture.db = fixture.db.with_file_name(format!("extension-health-{name}-{}-{unique}.sqlite3", std::process::id()));
+        let app = std::sync::Arc::new(fixture);
+        let c = crate::connection(&app.db).unwrap();
+        for (build_id, engine, age) in heartbeats {
+            let now = chrono::Utc::now();
+            let seen = (now - chrono::Duration::seconds(*age)).to_rfc3339();
+            let booted = (now - chrono::Duration::seconds(*age + 60)).to_rfc3339();
+            c.execute(
+                "INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,engine,first_seen_at,last_seen_at,seen_count)
+                 VALUES(?1,?2,'0.3.150',?3,?4,?2,?5,1)",
+                rusqlite::params![build_id, booted, format!("chrome-extension://{build_id}"), engine, seen],
+            ).unwrap();
+        }
+        drop(c);
+        health(
+            axum::extract::State(app),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn health_marks_absent_worker_explicitly() {
+        let body = health_payload_with_rows("absent", &[]).await;
+        assert_eq!(body["worker"]["state"], json!("absent"));
+        assert_eq!(body["worker"]["heartbeat_fresh"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn health_marks_stale_worker_heartbeat_explicitly() {
+        let body = health_payload_with_rows("stale", &[("managed-health-test", Some("chrome"), 300)]).await;
+        assert_eq!(body["worker"]["state"], json!("stale"));
+        assert_eq!(body["worker"]["heartbeat_fresh"], json!(false));
+        assert_eq!(body["worker"]["latest_build_id"], json!("managed-health-test"));
+        assert!(body["worker"]["heartbeat_age_seconds"].as_i64().unwrap() >= 120);
+    }
+
+    #[tokio::test]
+    async fn health_marks_fresh_worker_heartbeat_healthy() {
+        let body = health_payload_with_rows("fresh", &[("managed-health-test", Some("chrome"), 5)]).await;
+        assert_eq!(body["worker"]["state"], json!("healthy"));
+        assert_eq!(body["worker"]["heartbeat_fresh"], json!(true));
+        assert_eq!(body["worker"]["latest_build_id"], json!("managed-health-test"));
+    }
+
+    #[tokio::test]
+    async fn health_chrome_worker_is_not_masked_by_fresh_other_engine() {
+        let body = health_payload_with_rows(
+            "engine-mask",
+            &[("stale-chrome", Some("chrome"), 300), ("fresh-firefox", Some("firefox"), 5)],
+        ).await;
+        assert_eq!(body["worker"]["state"], json!("stale"));
+        assert_eq!(body["worker"]["latest_build_id"], json!("stale-chrome"));
     }
 
     #[test]
