@@ -1,5 +1,5 @@
 use crate::{article_delivery,browser_work,browser_routing,connection,invalid,same_host,ApiError,ApiResult,App};
-use axum::{extract::State,http::{header,HeaderMap,StatusCode},response::Html,Json};
+use axum::{extract::State,http::{header,HeaderMap,StatusCode},response::{Html,IntoResponse,Response},Json};
 use axum::extract::Query;
 use chrono::{DateTime,Utc};
 use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
@@ -199,7 +199,12 @@ pub(crate) fn schema(c:&Connection)->anyhow::Result<()> {
         manifest_version TEXT NOT NULL,extension_url TEXT NOT NULL,
         first_seen_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,
         seen_count INTEGER NOT NULL DEFAULT 1,
-        PRIMARY KEY(build_id,booted_at));")?;
+        PRIMARY KEY(build_id,booted_at));
+      CREATE TABLE IF NOT EXISTS browser_extension_activation(
+        id INTEGER PRIMARY KEY CHECK(id=1),request_id TEXT NOT NULL,state TEXT NOT NULL,
+        requested_at TEXT NOT NULL,expires_at TEXT NOT NULL,actor TEXT NOT NULL,
+        prior_worker TEXT NOT NULL,prior_jobs TEXT NOT NULL,target TEXT NOT NULL,
+        stop_receipt TEXT,completed_at TEXT,completed_build_id TEXT,failure TEXT,updated_at TEXT NOT NULL);")?;
     // item 377 受管实例身份:配对扩展在受管浏览器内自报稳定实例 UUID、
     // 引擎与 profile 标记,桌面路由据此把打开请求派发给活着的实例,
     // 不再接受 format! 拼出的虚构身份。旧版本扩展不上报,三列保持 NULL。
@@ -508,7 +513,417 @@ fn runtime_seen_diag(c:&Connection,rt:&Value,diag:Option<&Value>)->ApiResult<()>
             txt("instance_uuid",96),txt("engine",16),txt("profile_tag",96),
             diag_text,stamp]).map_err(db)?;
     browser_routing::sync_runtime_identity(c,rt)?;
+    activation_note_worker(c,rt)?;
     Ok(())
+}
+
+// ===== 受管扩展运行时换装激活（item #255）=====
+// canonical API 只做三件事：先在同一个 SQLite 写事务里证明没有提交风险并
+// 落下短暂领取闸，再调用受管 Chrome launcher 精确停止唯一受管实例，最后由
+// 既有 watchdog 按原路径拉起。领取闸只拦新工作，不拦 intent/finish——一旦
+// 已有工作在办，激活本身早已 fail-closed。
+const ACTIVATION_GATE_SECONDS:i64=120;
+const ACTIVATION_DEADLINE_MARGIN_SECONDS:i64=300;
+const ACTIVATION_UNKNOWN_RISK_MINUTES:i64=10;
+const ACTIVATION_WORKER_TELEMETRY_SECONDS:i64=120;
+
+fn activation_row(c:&Connection)->ApiResult<Option<Value>>{
+    let row:Option<(String,String,String,String,String,String,String,String,Option<String>,Option<String>,Option<String>,Option<String>,String)>=c.query_row(
+        "SELECT request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,stop_receipt,
+            completed_at,completed_build_id,failure,updated_at FROM browser_extension_activation WHERE id=1",
+        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,
+            r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?))).optional().map_err(db)?;
+    let Some((request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,stop_receipt,
+        completed_at,completed_build_id,failure,updated_at))=row else{return Ok(None)};
+    let parse=|raw:String|serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+    let parse_opt=|raw:Option<String>|raw.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+    Ok(Some(json!({
+        "request_id":request_id,"state":state,"requested_at":requested_at,"expires_at":expires_at,"actor":actor,
+        "prior_worker":parse(prior_worker),"prior_jobs":parse(prior_jobs),"target":parse(target),
+        "stop_receipt":parse_opt(stop_receipt),"completed_at":completed_at,"completed_build_id":completed_build_id,
+        "failure":failure,"updated_at":updated_at,
+    })))
+}
+
+pub(crate) fn activation_pending(c:&Connection,at:&str)->ApiResult<Option<Value>>{
+    let Some(row)=activation_row(c)? else{return Ok(None)};
+    if row["state"]!="pending"{return Ok(None)}
+    let fresh:bool=c.query_row("SELECT julianday(?1)<julianday(?2)",
+        params![at,row["expires_at"].as_str().unwrap_or("")],|r|r.get(0)).map_err(db)?;
+    if fresh{return Ok(Some(row))}
+    c.execute("UPDATE browser_extension_activation SET state='expired',updated_at=?1
+        WHERE id=1 AND state='pending'",params![at]).map_err(db)?;
+    Ok(None)
+}
+
+fn latest_chrome_worker(c:&Connection)->ApiResult<Option<Value>>{
+    c.query_row("SELECT build_id,booted_at,manifest_version,last_seen_at,diagnostics
+        FROM browser_extension_runtime WHERE engine='chrome' ORDER BY last_seen_at DESC,rowid DESC LIMIT 1",[],|r|Ok(json!({
+        "build_id":r.get::<_,String>(0)?,
+        "booted_at":r.get::<_,String>(1)?,
+        "manifest_version":r.get::<_,String>(2)?,
+        "last_seen_at":r.get::<_,String>(3)?,
+        "diagnostics":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
+        "engine":"chrome",
+    }))).optional().map_err(db)
+}
+
+fn activation_job_snapshot(c:&Connection)->ApiResult<Value>{
+    let mut counts=serde_json::Map::new();
+    let mut q=c.prepare("SELECT state,COUNT(*) FROM browser_extension_jobs
+        WHERE state IN ('queued','preparing','unknown') GROUP BY state").map_err(db)?;
+    let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    for (state,count) in rows{counts.insert(state,json!(count));}
+    let mut q=c.prepare("SELECT id,purpose,state,due_at,deadline,claimed_at,intent_at FROM browser_extension_jobs
+        WHERE state IN ('queued','preparing','unknown') ORDER BY COALESCE(due_at,granted_at),id LIMIT 50").map_err(db)?;
+    let jobs=q.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"purpose":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,
+        "due_at":r.get::<_,Option<String>>(3)?,"deadline":r.get::<_,String>(4)?,
+        "claimed_at":r.get::<_,Option<String>>(5)?,"intent_at":r.get::<_,Option<String>>(6)?,
+    }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    Ok(json!({"counts":Value::Object(counts),"active_jobs":jobs}))
+}
+
+fn activation_row_briefs<P:rusqlite::Params>(c:&Connection,where_clause:&str,sql_params:P)->ApiResult<Vec<Value>>{
+    let sql=format!("SELECT id,purpose,state,due_at,deadline,claimed_at,intent_at FROM browser_extension_jobs {where_clause} ORDER BY id LIMIT 20");
+    let mut q=c.prepare(&sql).map_err(db)?;
+    let rows=q.query_map(sql_params,|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"purpose":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,
+        "due_at":r.get::<_,Option<String>>(3)?,"deadline":r.get::<_,String>(4)?,
+        "claimed_at":r.get::<_,Option<String>>(5)?,"intent_at":r.get::<_,Option<String>>(6)?,
+    }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    Ok(rows)
+}
+
+fn activation_table_exists(c:&Connection,table:&str)->ApiResult<bool>{
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],|r|r.get(0)).map_err(db)?)
+}
+
+fn activation_desktop_open_rows(c:&Connection)->ApiResult<Vec<Value>>{
+    if !activation_table_exists(c,"desktop_browser_open_requests")?{
+        return Ok(vec![json!({"reason":"desktop_browser_open_requests_schema_missing"})]);
+    }
+    let mut q=c.prepare("SELECT id,task,lane,state,requested_at,claimed_at FROM desktop_browser_open_requests
+        WHERE state IN ('dispatching','open_requested','claimed') ORDER BY id LIMIT 20").map_err(db)?;
+    let rows=q.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"task":r.get::<_,Option<i64>>(1)?,"lane":r.get::<_,String>(2)?,
+        "state":r.get::<_,String>(3)?,"requested_at":r.get::<_,String>(4)?,"claimed_at":r.get::<_,Option<String>>(5)?,
+    }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    Ok(rows)
+}
+
+fn activation_desktop_shot_rows(c:&Connection)->ApiResult<Vec<Value>>{
+    if !activation_table_exists(c,"desktop_browser_shot_requests")?{
+        return Ok(vec![json!({"reason":"desktop_browser_shot_requests_schema_missing"})]);
+    }
+    let mut q=c.prepare("SELECT id,day,lane,state,requested_at,claimed_at FROM desktop_browser_shot_requests
+        WHERE state IN ('shot_requested','claimed') ORDER BY id LIMIT 20").map_err(db)?;
+    let rows=q.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"lane":r.get::<_,String>(2)?,
+        "state":r.get::<_,String>(3)?,"requested_at":r.get::<_,String>(4)?,"claimed_at":r.get::<_,Option<String>>(5)?,
+    }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    Ok(rows)
+}
+
+fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
+    let at=now.to_rfc3339();
+    settle_expired(c,&at)?;
+    let preparing=activation_row_briefs(c,"WHERE state='preparing'",[])?;
+    let unknown=activation_row_briefs(c,
+        "WHERE state='unknown' AND receipt IS NULL AND intent_at IS NOT NULL
+         AND julianday(intent_at)>julianday(?1,'-10 minutes')",params![at])?;
+    let deadline_cutoff=(now+chrono::Duration::seconds(ACTIVATION_DEADLINE_MARGIN_SECONDS)).to_rfc3339();
+    let deadline_risk=activation_row_briefs(c,
+        "WHERE state='queued' AND receipt IS NULL AND intent_at IS NULL AND julianday(deadline)<=julianday(?1)",
+        params![deadline_cutoff])?;
+    let mut telemetry_busy=Vec::new();
+    if let Some(worker)=latest_chrome_worker(c)?{
+        let telemetry_fresh=worker["last_seen_at"].as_str().and_then(parse_rfc3339)
+            .is_some_and(|seen|(now-seen).num_seconds()<=ACTIVATION_WORKER_TELEMETRY_SECONDS);
+        if telemetry_fresh{
+            if let Some(diag)=worker["diagnostics"].as_object(){
+                if let Some(jobs)=diag.get("short_post_jobs").and_then(Value::as_array){
+                    for job in jobs.iter().filter(|j|j.is_object()).take(10){
+                        telemetry_busy.push(json!({"lane":"x-short","job":job}));
+                    }
+                }
+                for (lane,value) in diag{
+                    if value.get("busy").and_then(Value::as_bool)==Some(true){
+                        telemetry_busy.push(json!({"lane":lane,"reason":"diagnostics_busy"}));
+                    }
+                }
+            }
+        }
+    }
+    let desktop_open=activation_desktop_open_rows(c)?;
+    let desktop_shot=activation_desktop_shot_rows(c)?;
+    Ok(json!({
+        "preparing":preparing,
+        "unknown_submission_risk":unknown,
+        "queued_deadline_within_activation_window":deadline_risk,
+        "desktop_open_requests":desktop_open,
+        "desktop_shot_requests":desktop_shot,
+        "worker_telemetry_busy":telemetry_busy,
+        "windows":{
+            "activation_gate_seconds":ACTIVATION_GATE_SECONDS,
+            "deadline_margin_seconds":ACTIVATION_DEADLINE_MARGIN_SECONDS,
+            "unknown_risk_minutes":ACTIVATION_UNKNOWN_RISK_MINUTES,
+        },
+    }))
+}
+
+fn activation_has_blockers(blockers:&Value)->bool{
+    ["preparing","unknown_submission_risk","queued_deadline_within_activation_window","desktop_open_requests","desktop_shot_requests","worker_telemetry_busy"]
+        .iter().any(|key|blockers[*key].as_array().is_some_and(|rows|!rows.is_empty()))
+}
+
+fn manifest_at_least(actual:&str,target:&str)->bool{
+    let parse=|value:&str|value.split('.').map(|part|part.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    let a=parse(actual);let t=parse(target);
+    for index in 0..a.len().max(t.len()){
+        let left=a.get(index).copied().unwrap_or(0);
+        let right=t.get(index).copied().unwrap_or(0);
+        if left<right{return false}
+        if left>right{return true}
+    }
+    true
+}
+
+fn activation_target_match(worker:&Value,target:&Value)->bool{
+    worker["build_id"].as_str()==target["build_id"].as_str()
+        && worker["manifest_version"].as_str().is_some_and(|actual|
+            target["manifest_version"].as_str().is_some_and(|wanted|manifest_at_least(actual,wanted)))
+}
+
+fn service_worker_build_id(text:&str)->Option<&str>{
+    let marker="const BUILD_ID = \"";
+    let start=text.find(marker)?+marker.len();
+    let end=text[start..].find("\";")?+start;
+    Some(&text[start..end])
+}
+
+fn validate_activation_target_disk(target:&Value)->ApiResult<()>{
+    let dir=target["runtime_extension_dir"].as_str()
+        .ok_or_else(||invalid(StatusCode::CONFLICT,"运行时换装目标快照缺少运行目录"))?;
+    let dir=std::path::Path::new(dir);
+    if !dir.is_dir(){return Err(invalid(StatusCode::CONFLICT,"运行时换装目标目录不存在或不可读"))}
+    let manifest_path=dir.join("manifest.json");
+    let raw=std::fs::read_to_string(&manifest_path)
+        .map_err(|_|invalid(StatusCode::CONFLICT,"运行时换装目标 manifest 不存在或不可读"))?;
+    let manifest:Value=serde_json::from_str(&raw)
+        .map_err(|_|invalid(StatusCode::CONFLICT,"运行时换装目标 manifest 不是有效 JSON"))?;
+    if manifest["version"]!=target["manifest_version"]{
+        return Err(invalid(StatusCode::CONFLICT,"运行时换装目标 manifest 版本与磁盘运行物不一致"));
+    }
+    if manifest["background"]["service_worker"]!=target["service_worker"]{
+        return Err(invalid(StatusCode::CONFLICT,"运行时换装目标 service worker 与磁盘 manifest 不一致"));
+    }
+    let sw_path=dir.join(target["service_worker"].as_str().unwrap_or(""));
+    let sw=std::fs::read_to_string(&sw_path)
+        .map_err(|_|invalid(StatusCode::CONFLICT,"运行时换装目标 service worker 文件不存在或不可读"))?;
+    if service_worker_build_id(&sw)!=target["build_id"].as_str(){
+        return Err(invalid(StatusCode::CONFLICT,"运行时换装目标 build_id 与磁盘 service worker 不一致"));
+    }
+    Ok(())
+}
+
+fn read_activation_target(app:&App)->ApiResult<Option<Value>>{
+    let Some(host)=app.host_control.as_ref()else{
+        return Err(invalid(StatusCode::CONFLICT,"此工作台实例未接入受管宿主"));
+    };
+    let path=host.join("chrome-watchdog").join("extension-runtime-target.json");
+    if !path.is_file(){return Ok(None)}
+    let raw=std::fs::read_to_string(&path)
+        .map_err(|_|invalid(StatusCode::CONFLICT,"运行时换装目标快照不可读"))?;
+    let target:Value=serde_json::from_str(&raw)
+        .map_err(|_|invalid(StatusCode::CONFLICT,"运行时换装目标快照不是有效 JSON"))?;
+    let valid_build=target["build_id"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=96);
+    let valid_sw=target["service_worker"].as_str().is_some_and(|s|s.starts_with("background-sw-r")&&s.ends_with(".js")&&!s.bytes().any(|b|b==b'/'||b==92));
+    let valid_version=target["manifest_version"].as_str().is_some_and(valid_extension_version);
+    if !valid_build||!valid_sw||!valid_version{
+        return Err(invalid(StatusCode::CONFLICT,"运行时换装目标快照缺失或格式无效"));
+    }
+    validate_activation_target_disk(&target)?;
+    Ok(Some(target))
+}
+
+fn activation_public(c:&Connection,target:Option<&Value>)->ApiResult<Value>{
+    let row=activation_row(c)?;
+    let latest=latest_chrome_worker(c)?;
+    let target_match=latest.as_ref().zip(target).map(|(worker,target)|activation_target_match(worker,target));
+    if let Some(row)=row{
+        let now=Utc::now().to_rfc3339();
+        let expired_pending=row["state"]=="pending"&&!c.query_row("SELECT julianday(?1)<julianday(?2)",
+            params![now,row["expires_at"].as_str().unwrap_or("")],|r|r.get::<_,bool>(0)).map_err(db)?;
+        let effective_state=if expired_pending{"expired"}else{row["state"].as_str().unwrap_or("unknown")};
+        let outcome=match effective_state{
+            "pending"=>"pending",
+            "completed"=>if target_match==Some(true){"completed_on_target"}else{"completed_off_target"},
+            "failed"=>"failed",
+            "expired"=>"expired",
+            _=>"unknown",
+        };
+        let prior=row["prior_worker"].clone();
+        let worker_changed=latest.as_ref().is_some_and(|worker|
+            worker["build_id"]!=prior["build_id"]||worker["booted_at"]!=prior["booted_at"]);
+        return Ok(json!({
+            "state":effective_state,"outcome":outcome,"activation":row,
+            "latest_worker":latest,"target_match":target_match,"worker_changed":worker_changed,
+        }));
+    }
+    Ok(json!({"state":"idle","outcome":"idle","latest_worker":latest,"target_match":target_match,"worker_changed":false}))
+}
+
+fn activation_note_worker(c:&Connection,rt:&Value)->ApiResult<()>{
+    if rt["engine"].as_str()!=Some("chrome"){return Ok(())}
+    let Some(row)=activation_row(c)? else{return Ok(())};
+    if row["state"]!="pending"{return Ok(())}
+    if rt["build_id"].as_str()!=row["target"]["build_id"].as_str(){return Ok(())}
+    let manifest_ok=rt["manifest_version"].as_str().is_some_and(|actual|
+        row["target"]["manifest_version"].as_str().is_some_and(|wanted|manifest_at_least(actual,wanted)));
+    if !manifest_ok{return Ok(())}
+    let booted=rt["booted_at"].as_str().unwrap_or("");
+    if booted.is_empty()||Some(booted)==row["prior_worker"]["booted_at"].as_str(){return Ok(())}
+    let after_request:bool=c.query_row("SELECT julianday(?1)>=julianday(?2)",
+        params![booted,row["requested_at"].as_str().unwrap_or("")],|r|r.get(0)).map_err(db)?;
+    if !after_request{return Ok(())}
+    let now=Utc::now().to_rfc3339();
+    c.execute("UPDATE browser_extension_activation SET state='completed',completed_at=?1,completed_build_id=?2,updated_at=?1
+        WHERE id=1 AND state='pending'",params![now,rt["build_id"].as_str().unwrap_or("")]).map_err(db)?;
+    Ok(())
+}
+
+fn ps_single_quote(value:&str)->String{
+    format!("'{}'",value.replace('\'',"''"))
+}
+
+fn run_managed_chrome_stop(app:&App)->anyhow::Result<Value>{
+    let host=app.host_control.as_ref().ok_or_else(||anyhow::anyhow!("此工作台实例未接入受管宿主"))?;
+    let workbench=host.parent().ok_or_else(||anyhow::anyhow!("受管宿主目录缺少父级"))?;
+    let script=workbench.join("watchdog").join("workbench-chrome.ps1");
+    anyhow::ensure!(script.is_file(),"受管 Chrome launcher 缺失：{}",script.display());
+    let shell=if cfg!(windows){
+        ["C:/Program Files/PowerShell/7/pwsh.exe","C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"]
+            .iter().find(|path|std::path::Path::new(path).is_file()).map(|s|s.to_string())
+            .unwrap_or_else(||"pwsh.exe".to_string())
+    }else{"pwsh".to_string()};
+    let command=format!("& {} -Action Stop -RuntimeRoot {} | ConvertTo-Json -Compress",
+        ps_single_quote(&script.to_string_lossy()),ps_single_quote(&workbench.to_string_lossy()));
+    let output=std::process::Command::new(shell)
+        .args(["-NoProfile","-NonInteractive","-Command",&command])
+        .output()?;
+    let stdout=String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr=String::from_utf8_lossy(&output.stderr).trim().to_string();
+    anyhow::ensure!(output.status.success(),"受管 Chrome 停止命令失败：{}",if stderr.is_empty(){stdout.clone()}else{stderr});
+    let receipt:Value=serde_json::from_str(&stdout)
+        .map_err(|e|anyhow::anyhow!("受管 Chrome 停止回执不是 JSON：{e}; stdout={stdout}"))?;
+    anyhow::ensure!(receipt["stopped"].as_bool()==Some(true)||receipt["already_absent"].as_bool()==Some(true),
+        "受管 Chrome 停止未读回确认");
+    Ok(receipt)
+}
+
+fn activation_refusal(message:&str,blockers:Value,prior_worker:Value,prior_jobs:Value,target:&Value)->(StatusCode,Value){
+    (StatusCode::CONFLICT,json!({
+        "accepted":false,"error":message,"blockers":blockers,
+        "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+    }))
+}
+
+fn request_activation_with_runner(app:&App,actor:&str,run_stop:impl FnOnce(&App)->anyhow::Result<Value>)->ApiResult<(StatusCode,Value)>{
+    let target=read_activation_target(app)?.ok_or_else(||invalid(StatusCode::CONFLICT,"缺少部署侧运行时换装目标快照，不能证明磁盘新运行物"))?;
+    let Some(host)=app.host_control.as_deref()else{
+        return Err(invalid(StatusCode::CONFLICT,"此工作台实例未接入受管宿主"));
+    };
+    let watchdog=crate::workbench_host::watchdog_status(Some(host))?;
+    if watchdog["available"]!=true||watchdog["enabled"]!=true||watchdog["state"]!="running"{
+        return Ok((StatusCode::CONFLICT,json!({
+            "accepted":false,"error":"受管 Chrome watchdog 不在 running，未激活","watchdog":watchdog,"target":target,
+        })));
+    }
+    let now_dt=Utc::now();
+    let at=now_dt.to_rfc3339();
+    let expires=(now_dt+chrono::Duration::seconds(ACTIVATION_GATE_SECONDS)).to_rfc3339();
+    let mut rc=connection(&app.db)?;
+    let tx=rc.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+    let prior_worker=latest_chrome_worker(&tx)?.unwrap_or(Value::Null);
+    let prior_jobs=activation_job_snapshot(&tx)?;
+    if let Some(row)=activation_pending(&tx,&at)?{
+        let public=activation_public(&tx,Some(&target))?;
+        tx.commit().map_err(db)?;
+        return Ok((StatusCode::ACCEPTED,json!({
+            "accepted":true,"deduplicated":true,"request_id":row["request_id"],"activation":public,
+            "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+        })));
+    }
+    if prior_worker.is_object()
+        && activation_target_match(&prior_worker,&target)
+        && prior_worker["last_seen_at"].as_str().and_then(parse_rfc3339)
+            .is_some_and(|seen|(now_dt-seen).num_seconds()<=ACTIVATION_WORKER_TELEMETRY_SECONDS){
+        let public=activation_public(&tx,Some(&target))?;
+        tx.commit().map_err(db)?;
+        return Ok((StatusCode::OK,json!({
+            "accepted":false,"already_on_target":true,"activation":public,
+            "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+        })));
+    }
+    let blockers=activation_blockers(&tx,now_dt)?;
+    if activation_has_blockers(&blockers){
+        tx.commit().map_err(db)?;
+        return Ok(activation_refusal("存在在途或提交风险单，按 fail-closed 拒绝激活",blockers,prior_worker,prior_jobs,&target));
+    }
+    let request_id:String=tx.query_row("SELECT lower(hex(randomblob(16)))",[],|r|r.get(0)).map_err(db)?;
+    tx.execute("INSERT OR REPLACE INTO browser_extension_activation(
+        id,request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,updated_at)
+        VALUES(1,?1,'pending',?2,?3,?4,?5,?6,?7,?2)",
+        params![request_id,at,expires,actor,prior_worker.to_string(),prior_jobs.to_string(),target.to_string()]).map_err(db)?;
+    tx.commit().map_err(db)?;
+
+    match run_stop(app){
+        Ok(receipt)=>{
+            if let Ok(c)=connection(&app.db){
+                let _=c.execute("UPDATE browser_extension_activation SET stop_receipt=?2,updated_at=?3
+                    WHERE id=1 AND request_id=?1",params![request_id,receipt.to_string(),Utc::now().to_rfc3339()]);
+            }
+            let c=connection(&app.db)?;
+            let public=activation_public(&c,Some(&target))?;
+            Ok((StatusCode::ACCEPTED,json!({
+                "accepted":true,"request_id":request_id,"activation":public,"stop_receipt":receipt,
+                "prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+            })))
+        },
+        Err(error)=>{
+            let message=format!("受管 Chrome 停止失败，未激活：{error:#}");
+            if let Ok(c)=connection(&app.db){
+                let _=c.execute("UPDATE browser_extension_activation SET state='failed',failure=?2,updated_at=?3
+                    WHERE id=1 AND request_id=?1",params![request_id,message,Utc::now().to_rfc3339()]);
+            }
+            Ok((StatusCode::CONFLICT,json!({
+                "accepted":false,"error":message,"failure":"managed_chrome_stop_failed",
+                "request_id":request_id,"prior_worker":prior_worker,"prior_jobs":prior_jobs,"target":target,
+            })))
+        },
+    }
+}
+
+pub(crate) async fn runtime_activation_status(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
+    same_host(&app,&h)?;
+    let target=read_activation_target(&app)?;
+    let c=connection(&app.db)?;
+    Ok(Json(json!({"readonly":true,"target":target.clone(),"status":activation_public(&c,target.as_ref())?})))
+}
+
+pub(crate) async fn request_runtime_activation(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Response>{
+    same_host(&app,&h)?;
+    let actor=v["actor"].as_str().unwrap_or("canonical-cli").trim();
+    let owned;
+    let actor=if actor.is_empty(){"canonical-cli"}else{
+        owned=actor.chars().take(64).collect::<String>();
+        owned.as_str()
+    };
+    let (status,body)=request_activation_with_runner(&app,actor,run_managed_chrome_stop)?;
+    Ok((status,Json(body)).into_response())
 }
 
 // telemetry 分流处理:只写运行时自报表,不碰业务对象;失败如实报错。
@@ -517,7 +932,10 @@ fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
         .ok_or_else(||invalid(StatusCode::BAD_REQUEST,"telemetry missing runtime.build_id"))?;
     let mut rc=connection(&app.db)?;
     let tx=rc.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-    runtime_seen_diagnostics(&tx,&v["runtime"],v.get("diagnostics"))?;
+    let mut diagnostics=v.get("diagnostics").cloned().unwrap_or_else(||json!({}));
+    if !diagnostics.is_object(){diagnostics=json!({"value":diagnostics});}
+    if let Some(jobs)=v.get("jobs"){diagnostics["short_post_jobs"]=jobs.clone();}
+    runtime_seen_diagnostics(&tx,&v["runtime"],Some(&diagnostics))?;
     tx.commit().map_err(db)?;
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
 }
@@ -545,6 +963,7 @@ fn worker_health_summary(rows:&[Value],now:&DateTime<Utc>)->Value{
         "freshness_threshold_seconds":WORKER_HEARTBEAT_FRESHNESS_SECONDS,
         "heartbeat_age_seconds":age,
         "latest_build_id":latest.and_then(|v|v["build_id"].as_str()),
+        "latest_manifest_version":latest.and_then(|v|v["manifest_version"].as_str()),
         "latest_booted_at":latest.and_then(|v|v["booted_at"].as_str()),
         "last_seen_at":latest.and_then(|v|v["last_seen_at"].as_str()),
         "selection_basis":selection_basis,
@@ -927,7 +1346,8 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             (state='preparing' AND julianday(deadline)>julianday('now'))
             OR (state='unknown' AND receipt IS NULL AND julianday(intent_at)>julianday('now','-2 minutes')))",
             [],|r|r.get(0)).map_err(db)?;
-        json!({"may_reload":!active})
+        let activation=activation_pending(&tx,&at)?.is_some();
+        json!({"may_reload":!active&&!activation,"activation_pending":activation})
     }else if action=="readonly_package"{
         // 已入队原版的只读稿件内容入口:标题、正文、有序媒体、revision,
         // 全部来自入队时冻结的包——老稿已排、新稿改版后,读到的仍是排队
@@ -950,7 +1370,9 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         // 一次只给一张,其余单等下一次心跳。没有可办的就如实返回 null。
         // 短帖投递开关暂停时不派发任何单:排队单原样保留,既不投递也不销毁;
         // 暂停期间过窗的由业务时钟照常结算,重新开启不会补发过窗稿。
-        if crate::task_admin::dispatch_enabled(&tx,"x")?{
+        if activation_pending(&tx,&at)?.is_some(){
+            json!({"job":null,"activation_pending":true})
+        }else if crate::task_admin::dispatch_enabled(&tx,"x")?{
             // 能力门:有序多图(v2)单只派给声明了 ordered_media 能力的扩展;
             // 它排第一也不能阻塞旧客户端领后面的纯文/单图单,所以按顺序
             // 逐张看形状,跳过当前客户端办不了的——跳过不是终态,单保持
@@ -1041,6 +1463,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
         // 而无法重新入队。授权退回只发生在确认没有任何提交意图的前提上;
         // 一旦有 intent 就只能走对账,绝不释放授权。
         settle_expired(&tx,&at)?;
+        if activation_pending(&tx,&at)?.is_some(){return Err(no("扩展运行时装载中，暂停领取新单"))}
         let id=v["id"].as_i64().ok_or_else(||no("请从工作台明确选择一张单"))?;
         let article_first=crate::article_transport::article_precedes_short(&tx,now)?;
         let ticket=claim_ticket(&v)?;
@@ -1162,6 +1585,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 "prior_intent_at":intent}).to_string()]).map_err(db)?;
         json!({"id":id,"state":"not_submitted","writeoff":true})
     }else if action=="reconcile"{
+        if activation_pending(&tx,&at)?.is_some(){return Err(no("扩展运行时装载中，暂停新的对账回读"))}
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
         let auto=if v["metrics_reconcile"].is_object(){
             if field(&v,"engine")?!="chrome"||browser_work::held_for(&tx,ACCOUNT,"x-metrics")?.is_some(){
@@ -1839,6 +2263,248 @@ mod tests {
         ).await;
         assert_eq!(body["worker"]["state"], json!("stale"));
         assert_eq!(body["worker"]["latest_build_id"], json!("stale-chrome"));
+    }
+
+
+    fn activation_fixture(name: &str, target_build: &str) -> (std::sync::Arc<crate::App>, std::path::PathBuf) {
+        let mut fixture = (*crate::finish_entry_tests::test_app()).clone();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "extension-activation-{name}-{}-{unique}", std::process::id()
+        ));
+        let host = root.join("host");
+        let control = host.join("chrome-watchdog");
+        std::fs::create_dir_all(&control).unwrap();
+        fixture.db = root.join("ops.sqlite3");
+        fixture.host_control = Some(host);
+        std::fs::write(control.join("settings.json"), json!({
+            "enabled": true,
+            "activation": 9,
+            "poll_seconds": 3,
+            "status_max_age_seconds": 45
+        }).to_string()).unwrap();
+        std::fs::write(control.join("status.json"), json!({
+            "state": "running",
+            "at": chrono::Utc::now().timestamp(),
+            "activation": 9,
+            "browser_pid": 1234,
+            "next_check_seconds": 3
+        }).to_string()).unwrap();
+        let runtime_extension = root.join("runtime-extension");
+        std::fs::create_dir_all(&runtime_extension).unwrap();
+        std::fs::write(runtime_extension.join("manifest.json"), json!({
+            "version": "0.3.300",
+            "background": {"service_worker": "background-sw-r20990101000000.js"}
+        }).to_string()).unwrap();
+        std::fs::write(
+            runtime_extension.join("background-sw-r20990101000000.js"),
+            format!("const BUILD_ID = \"{target_build}\";
+"),
+        ).unwrap();
+        std::fs::write(control.join("extension-runtime-target.json"), json!({
+            "build_id": target_build,
+            "manifest_version": "0.3.300",
+            "service_worker": "background-sw-r20990101000000.js",
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "runtime_extension_dir": runtime_extension.to_string_lossy()
+        }).to_string()).unwrap();
+        let app = std::sync::Arc::new(fixture);
+        drop(crate::connection(&app.db).unwrap());
+        (app, root)
+    }
+
+    fn activation_insert_worker(
+        app: &crate::App,
+        build_id: &str,
+        booted_at: &str,
+        manifest_version: &str,
+        diagnostics: Option<Value>,
+    ) {
+        let c = crate::connection(&app.db).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        c.execute(
+            "INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,diagnostics,first_seen_at,last_seen_at,seen_count)
+             VALUES(?1,?2,?3,?4,'instance-test','chrome','managed-test',?5,?6,?6,1)",
+            rusqlite::params![
+                build_id,
+                booted_at,
+                manifest_version,
+                format!("chrome-extension://{build_id}"),
+                diagnostics.map(|v| v.to_string()),
+                now
+            ],
+        ).unwrap();
+    }
+
+    fn activation_insert_job(app: &crate::App, id: i64, state: &str, intent_at: Option<String>, deadline: String) {
+        let c = crate::connection(&app.db).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        c.execute(
+            "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at,claimed_at,intent_at)
+             VALUES(?1,'2026-12-28',?1,'writer',1,'publish','chrome','{}',?2,?3,?4,?3,?5,?6)",
+            rusqlite::params![id, state, &now, deadline, intent_at.as_ref().map(|_| &now), intent_at],
+        ).unwrap();
+    }
+
+    #[test]
+    fn activation_restarts_old_worker_and_completes_only_on_target_build() {
+        let target_build = "activation-target-test-r162";
+        let (app, _root) = activation_fixture("success", target_build);
+        let old_booted = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        activation_insert_worker(&app, "activation-old-test-r161", &old_booted, "0.3.299", None);
+        let ran = std::cell::Cell::new(false);
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            ran.set(true);
+            Ok(json!({"stopped": true, "prior_pid": 1234}))
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert!(ran.get(), "safe activation must invoke the managed-Chrome stop runner");
+        assert_eq!(body["activation"]["state"], json!("pending"));
+        assert_eq!(body["prior_worker"]["build_id"], json!("activation-old-test-r161"));
+        assert_eq!(body["target"]["build_id"], json!(target_build));
+
+        let c = crate::connection(&app.db).unwrap();
+        let wrong_boot = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        super::runtime_seen(&c, &json!({
+            "build_id": "activation-old-test-r161",
+            "booted_at": wrong_boot,
+            "manifest_version": "0.3.299",
+            "extension_url": "chrome-extension://activation-old-test-r161",
+            "instance_uuid": "instance-test",
+            "engine": "chrome",
+            "profile_tag": "managed-test"
+        })).unwrap();
+        let public = super::activation_public(&c, Some(&body["target"])).unwrap();
+        assert_eq!(public["state"], json!("pending"), "an off-target worker restart must not lift the claim gate");
+
+        let target_boot = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        super::runtime_seen(&c, &json!({
+            "build_id": target_build,
+            "booted_at": target_boot,
+            "manifest_version": "0.3.300",
+            "extension_url": "chrome-extension://activation-target-test-r162",
+            "instance_uuid": "instance-test",
+            "engine": "chrome",
+            "profile_tag": "managed-test"
+        })).unwrap();
+        let public = super::activation_public(&c, Some(&body["target"])).unwrap();
+        assert_eq!(public["state"], json!("completed"));
+        assert_eq!(public["outcome"], json!("completed_on_target"));
+        assert_eq!(public["latest_worker"]["build_id"], json!(target_build));
+        assert_eq!(public["target_match"], json!(true));
+    }
+
+    #[test]
+    fn activation_rejects_target_snapshot_that_diverged_from_disk_runtime() {
+        let (app, root) = activation_fixture("target-diverged", "activation-target-test-r162");
+        std::fs::write(
+            root.join("runtime-extension").join("background-sw-r20990101000000.js"),
+            "const BUILD_ID = \"rolled-back-or-stale\";
+",
+        ).unwrap();
+        let err = super::read_activation_target(&app).unwrap_err();
+        assert!(err.1.contains("不一致"), "stale disk target must fail closed: {}", err.1);
+    }
+
+    #[test]
+    fn activation_refuses_desktop_open_or_shot_requests_without_touching_chrome() {
+        let (app, _root) = activation_fixture("refuse-desktop", "activation-target-test-r162");
+        let c = crate::connection(&app.db).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        c.execute(
+            "INSERT INTO desktop_browser_open_requests(id,task,lane,engine,target,requested_at,state,instance_id,profile_id,config_version)
+             VALUES(901,NULL,'x-metrics','chrome','https://x.com/ymtuanlive/media',?1,'open_requested','instance-test','managed-test',1)",
+            [&now],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO desktop_browser_shot_requests(id,day,lane,engine,requested_url,actor,requested_at,state,instance_id,profile_id,config_version)
+             VALUES(902,'2026-12-28','x-validation','chrome','https://example.com','test',?1,'shot_requested','instance-test','managed-test',1)",
+            [&now],
+        ).unwrap();
+        drop(c);
+        let ran = std::cell::Cell::new(false);
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            ran.set(true);
+            Ok(json!({"stopped": true}))
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["blockers"]["desktop_open_requests"].as_array().unwrap().len(), 1);
+        assert_eq!(body["blockers"]["desktop_shot_requests"].as_array().unwrap().len(), 1);
+        assert!(!ran.get(), "desktop browser work must fail closed before Chrome is stopped");
+    }
+
+    #[test]
+    fn activation_refuses_preparing_job_without_touching_chrome() {
+        let (app, _root) = activation_fixture("refuse-preparing", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        activation_insert_job(&app, 701, "preparing", None, deadline);
+        let ran = std::cell::Cell::new(false);
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            ran.set(true);
+            Ok(json!({"stopped": true}))
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["accepted"], json!(false));
+        assert_eq!(body["blockers"]["preparing"].as_array().unwrap().len(), 1);
+        assert!(!ran.get(), "fail-closed refusal must never stop the browser");
+        let count: i64 = crate::connection(&app.db).unwrap()
+            .query_row("SELECT COUNT(*) FROM browser_extension_activation", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "refusal must not leave an activation gate behind");
+    }
+
+    #[test]
+    fn activation_refuses_recent_unknown_submission_risk() {
+        let (app, _root) = activation_fixture("refuse-unknown", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        let intent = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        activation_insert_job(&app, 702, "unknown", Some(intent), deadline);
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            panic!("dangerous-job refusal must not invoke the stop runner")
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["blockers"]["unknown_submission_risk"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn activation_refuses_queued_job_whose_deadline_is_inside_restart_window() {
+        let (app, _root) = activation_fixture("refuse-deadline", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(2)).to_rfc3339();
+        activation_insert_job(&app, 703, "queued", None, deadline);
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            panic!("deadline-risk refusal must not invoke the stop runner")
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["blockers"]["queued_deadline_within_activation_window"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn activation_telemetry_jobs_are_visible_to_busy_gate() {
+        let (app, _root) = activation_fixture("telemetry-jobs", "activation-target-test-r162");
+        let _ = super::handle_telemetry(&app, &json!({
+            "runtime": {
+                "build_id": "activation-old-test-r161",
+                "booted_at": chrono::Utc::now().to_rfc3339(),
+                "manifest_version": "0.3.299",
+                "extension_url": "chrome-extension://activation-old-test-r161",
+                "instance_uuid": "instance-test",
+                "engine": "chrome",
+                "profile_tag": "managed-test"
+            },
+            "jobs": [{"id": 77, "last_mark": "composer"}],
+            "diagnostics": {"daily_video_publish": {"busy": false}}
+        })).unwrap();
+        let c = crate::connection(&app.db).unwrap();
+        let diagnostics: String = c.query_row(
+            "SELECT diagnostics FROM browser_extension_runtime WHERE build_id='activation-old-test-r161'",
+            [], |r| r.get(0),
+        ).unwrap();
+        let diagnostics: Value = serde_json::from_str(&diagnostics).unwrap();
+        assert_eq!(diagnostics["short_post_jobs"][0]["id"], json!(77));
+        let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
+        assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 1);
     }
 
     #[test]

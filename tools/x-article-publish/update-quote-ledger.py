@@ -3,6 +3,7 @@
 # 终态只有两类：文章+钩帖齐 = published；缺一或核验未闭环 = awaiting_reconciliation（漏发/缺陷事故待裁）。
 import sys, json, sqlite3, argparse, re
 from datetime import datetime, timezone
+from sqlite_path import shell_compatible_path
 
 p = argparse.ArgumentParser()
 p.add_argument("db")
@@ -10,7 +11,7 @@ for k in ("task","day","fact","quote"):
     p.add_argument("--"+k, required=True)
 a = p.parse_args()
 quote = json.load(open(a.quote, encoding="utf8"))
-db = sqlite3.connect(a.db)
+db = sqlite3.connect(shell_compatible_path(a.db))
 row = db.execute("""SELECT outcome,post FROM x_local_dispatch
  WHERE task=? AND day=? AND fact=? AND channel='x_article'""",
  (int(a.task), a.day, a.fact)).fetchone()

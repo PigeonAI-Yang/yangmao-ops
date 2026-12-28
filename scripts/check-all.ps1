@@ -113,6 +113,10 @@ try {
     python -X utf8 checks/x-article-delivery-import-check.py
   }
 
+  Invoke-Step '5e. X article materialize Windows db path regression tests' {
+    python -X utf8 checks/x-article-materialize-db-path-check.py
+  }
+
   if (-not $SkipRust) {
     if (-not $env:CARGO_TARGET_DIR) {
       $sharedTarget = 'J:\PigeonYang\yangmao-ops\target'

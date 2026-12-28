@@ -424,6 +424,16 @@ impl Window {
         }
         Ok(())
     }
+    fn replace(&self, db: &Connection, task: i64) -> ApiResult<()> {
+        if let Some(closes) = self.closes {
+            db.execute("INSERT OR REPLACE INTO x_dispatch_windows(task,closes,catchup_closes,catchup_approved_at) VALUES(?1,?2,?3,?4)",
+                params![task,closes.to_rfc3339(),self.catchup.map(|v|v.to_rfc3339()),self.catchup.is_some().then(now)]).map_err(sql)?;
+        } else {
+            db.execute("DELETE FROM x_dispatch_windows WHERE task=?1", [task])
+                .map_err(sql)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +552,73 @@ fn browser_article_outside(db: &Connection, e: &Entry) -> rusqlite::Result<bool>
           WHERE b.task=?3 AND w.day=?1 AND w.fact=?2 AND w.rev=?4 AND w.digest=?5 AND w.object=?6
             AND b.reopened IS NOT NULL AND b.intent_at IS NULL AND w.release_at IS NOT NULL AND w.public_url IS NULL)",
         params![e.day,e.fact,e.task,e.rev,e.digest,e.object],|r|r.get(0))
+}
+
+pub(crate) fn retry_direct_article_browser(
+    db: &Connection,
+    day: &str,
+    task: i64,
+    actor: &str,
+    pack: &article_delivery::Pack,
+    input: PublishWindow,
+) -> ApiResult<()> {
+    let window = Window::parse(input, CHANNEL, Some(Duration::minutes(30)))?;
+    let Some(old) = load(db, task)?.filter(|row| {
+        row.carrier == ARTICLE_BROWSER
+            && row.day == day
+            && row.actor == actor
+            && row.object == DIRECT_ARTICLE_OBJECT
+    }) else {
+        return Err(no("没有本单可沿原排期补发的直接排期行"));
+    };
+    if old.fact != pack.fact || old.rev != pack.revision || old.digest != pack.fingerprint {
+        return Err(no("原排期对应的审定稿版已变化，不能沿原排期补发"));
+    }
+    let failure = old
+        .outcome
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .filter(|outcome| {
+            old.state == "blocked"
+                && old.intent.is_none()
+                && old.payload.is_none()
+                && old.post.is_none()
+                && outcome["reason"] == "thin_shell_preparation_failed"
+                && outcome["stage"] == "materialize"
+                && outcome["runner"] == SHELL_RUNNER
+        })
+        .ok_or_else(|| no("只有未离开本机的 materialize 准备失败可沿原排期补发；结果不明先对账"))?;
+    window.check_due(day, Utc::now(), true)?;
+    if pack.quote_copy().is_none() {
+        return Err(no("本版缺 quote 钩帖文案；先把钩帖文案并入审定稿版再补发"));
+    }
+    if browser_article_outside(db, &old).map_err(sql)? {
+        return Err(no("原稿已有平台排期、提交意图或原帖，只能沿原记录对账"));
+    }
+    let at = now();
+    let retry_of = json!({"reason":failure["reason"],"stage":failure["stage"],
+        "updated_at":old.updated,"evidence_dir":failure["evidence_dir"]});
+    let data = json!({"reason":"thin_shell_materialize_retry_granted","runner":SHELL_RUNNER,
+        "retry_of":retry_of});
+    let changed = db
+        .execute(
+            "UPDATE x_local_dispatch SET due=?2,granted=?3,state='queued',outcome=?4,updated=?3
+             WHERE task=?1 AND state='blocked' AND intent IS NULL AND payload IS NULL AND post IS NULL",
+            params![task, window.due.to_rfc3339(), at, data.to_string()],
+        )
+        .map_err(sql)?;
+    if changed != 1 {
+        return Err(no("原排期状态已变化，先回读原单，不能重复补发"));
+    }
+    window.replace(db, task)?;
+    let saved = load(db, task)?.context("未读回本单补发排期")?;
+    browser_work::event(
+        db,
+        task,
+        "x-dispatch-retry-granted",
+        &json!({"retry_of":retry_of,"schedule":saved.view()}).to_string(),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn claim_article_browser(
@@ -1269,6 +1346,36 @@ fn fail_article_shell_launch(db_path: &Path, task: i64, error: &str) {
     }
 }
 
+#[cfg(windows)]
+fn shell_compatible_db_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    match prefix.kind() {
+        std::path::Prefix::VerbatimDisk(drive) => {
+            let mut out = PathBuf::from(format!("{}:", drive as char));
+            out.push(components.as_path());
+            out
+        }
+        std::path::Prefix::VerbatimUNC(server, share) => {
+            let mut out = PathBuf::from(r"\\");
+            out.push(server);
+            out.push(share);
+            out.push(components.as_path());
+            out
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_compatible_db_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
     let root = workbench_root(&app.db);
     let stamp = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
@@ -1278,7 +1385,7 @@ fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
         fact: row.fact.clone(),
         rev: row.rev,
         digest: row.digest.clone(),
-        db: app.db.clone(),
+        db: shell_compatible_db_path(&app.db),
         tools: root.join("tools").join("x-article-publish"),
         outdir: app
             .db
@@ -1513,6 +1620,30 @@ mod shell_closeout_tests {
         let out: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
         assert_eq!(out["reason"], "thin_shell_outcome_unknown");
         assert_eq!(out["automatic_retry"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_db_path_strips_windows_extended_length_prefixes() {
+        assert_eq!(
+            shell_compatible_db_path(Path::new(r"\\?\J:\PigeonYang\yangmao-ops\state\ops.sqlite3")),
+            PathBuf::from(r"J:\PigeonYang\yangmao-ops\state\ops.sqlite3")
+        );
+        assert_eq!(
+            shell_compatible_db_path(Path::new(r"\\?\UNC\server\share\state\ops.sqlite3")),
+            PathBuf::from(r"\\server\share\state\ops.sqlite3")
+        );
+        assert_eq!(
+            shell_compatible_db_path(Path::new(r"J:\PigeonYang\yangmao-ops\state\ops.sqlite3")),
+            PathBuf::from(r"J:\PigeonYang\yangmao-ops\state\ops.sqlite3")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shell_db_path_is_unchanged_off_windows() {
+        let path = Path::new("/srv/yangmao/state/ops.sqlite3");
+        assert_eq!(shell_compatible_db_path(path), path.to_path_buf());
     }
 }
 
@@ -2312,6 +2443,134 @@ mod direct_article_schedule_tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn materialize_failure_retries_along_the_same_dispatch_row() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        outcome(
+            &db,
+            &row,
+            "blocked",
+            None,
+            &json!({"reason":"thin_shell_preparation_failed","stage":"materialize",
+                "runner":SHELL_RUNNER,"evidence_dir":"os-temp-evidence","automatic_retry":false}),
+        )
+        .unwrap();
+
+        let (due_at, closes_at, _) = stamps(120);
+        let error = article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            false,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("确认"), "{}", error.1);
+        article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert!(row.intent.is_none() && row.payload.is_none() && row.post.is_none());
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "thin_shell_materialize_retry_granted");
+        assert_eq!(data["retry_of"]["reason"], "thin_shell_preparation_failed");
+        assert_eq!(data["retry_of"]["stage"], "materialize");
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&row.due).unwrap().to_utc(),
+            DateTime::parse_from_rfc3339(&due_at).unwrap().to_utc()
+        );
+        let closes: String = db
+            .query_row("SELECT closes FROM x_dispatch_windows WHERE task=?1", [TASK], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&closes).unwrap().to_utc(),
+            DateTime::parse_from_rfc3339(&closes_at).unwrap().to_utc()
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "补发必须沿原 dispatch row，不新增第二发布链"
+        );
+
+        let error = article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("materialize 准备失败"), "{}", error.1);
+    }
+
+    #[test]
+    fn retry_refuses_unknown_or_off_machine_shell_outcomes() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        outcome(
+            &db,
+            &row,
+            "awaiting_reconciliation",
+            None,
+            &json!({"reason":"thin_shell_outcome_unknown","runner":SHELL_RUNNER,
+                "automatic_retry":false,"delivery_incident":"article_shell_outcome_unknown"}),
+        )
+        .unwrap();
+        let (due_at, closes_at, _) = stamps(120);
+        let error = article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("结果不明先对账"), "{}", error.1);
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "awaiting_reconciliation");
     }
 }
 

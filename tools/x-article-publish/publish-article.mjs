@@ -64,17 +64,27 @@ function oembed(postUrl) {
 // --workbench-scheduled 是唯一例外：它证明该 row 是工作台已签发排期，
 // 薄壳链只消费这张排期，不另起第二套发布账。
 const LEDGER_DB = "J:/PigeonYang/yangmao-ops/state/ops.sqlite3";
-const DB = resolve(opt("--db", LEDGER_DB));
+function shellCompatibleDbPath(value) {
+  if (process.platform !== "win32") return value;
+  const extendedUncPrefix = String.fromCharCode(92, 92, 63, 92, 85, 78, 67, 92);
+  const extendedPrefix = String.fromCharCode(92, 92, 63, 92);
+  const uncRoot = String.fromCharCode(92, 92);
+  if (value.startsWith(extendedUncPrefix)) return uncRoot + value.slice(extendedUncPrefix.length);
+  if (value.startsWith(extendedPrefix)) return value.slice(extendedPrefix.length);
+  return value;
+}
+const DB = shellCompatibleDbPath(resolve(opt("--db", LEDGER_DB)));
 const WORKBENCH = args.includes("--workbench-scheduled");
 const SHELL_DIR = opt("--shell-dir", "J:/PigeonYang/yangmao-ops/state/article-shell");
 const API_BASE = opt("--api-base", "http://127.0.0.1:8774");
 function ledgerRead(fact, day) {
   try {
     const py = "import sqlite3,json,sys;" +
-      "c=sqlite3.connect(r'file:'+sys.argv[1].replace('\\\\','/')+'?mode=ro',uri=True);" +
+      "sys.path.insert(0,sys.argv[4]);from sqlite_path import sqlite_readonly_uri;" +
+      "c=sqlite3.connect(sqlite_readonly_uri(sys.argv[1]),uri=True);" +
       "r=c.execute('select task,post,digest,rev,state,carrier,updated,intent from x_local_dispatch where day=? and fact=? and channel=\\'x_article\\'',(sys.argv[2],sys.argv[3])).fetchone();" +
       "print(json.dumps({'task':r[0],'post':r[1],'digest':r[2],'rev':r[3],'state':r[4],'carrier':r[5],'updated':r[6],'intent':r[7]} if r else None))";
-    const out = execFileSync("python", ["-X", "utf8", "-c", py, DB, day, fact], { encoding: "utf8" });
+    const out = execFileSync("python", ["-X", "utf8", "-c", py, DB, day, fact, HERE], { encoding: "utf8" });
     return JSON.parse(out.trim());
   } catch (e) {
     return { error: String(e).slice(0, 160) };

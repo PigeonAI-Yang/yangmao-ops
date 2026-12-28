@@ -79,7 +79,9 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 工作台排期自动派发不复制本引擎：`x_dispatch` 时钟只在 row 到点且受管 Chrome 活实例在线时
 原子把 `ready_for_browser` 改成 `shell_dispatching`，随后异步按本目录同一三段命令
 （materialize-from-db.py → materialize.mjs → publish-article.mjs）执行。缺 quote 钩帖文案
-不能排期；执行准备失败写 `blocked`，提交后任何未知都写 `awaiting_reconciliation`。
+不能排期；执行准备失败写 `blocked`，其中 direct 排期行的 `stage=materialize` 且未写
+intent/payload/post 时，canonical 补发入口是原发布单 article_workbench `retry_direct`
+（只重置同一 dispatch row 的窗口，不新增行）；提交后任何未知都写 `awaiting_reconciliation`。
 
 排期行的来源不由本引擎区分：原发布单对已办旧装版的稿件用 `schedule`，对已审定但从未
 办旧装版的稿件用 `schedule_direct`；两者都写同一条 `x_local_dispatch`
