@@ -132,10 +132,19 @@
       const norm = s => String(s || "").replace(/\r\n/g, "\n").replace(/[  ]/g, " ").replace(/​/g, "").replace(/\n+$/, "");
       const articles = all(document, 'article[data-testid="tweet"],article')
         .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
+      // X 详情页的焦距帖时间戳是纯文本不是链接（12-28 实证风险）：此时
+      // location 本身就是 X 给的 canonical 指派——只有首个顶层 article
+      // 允许用 location 回填 permalink，其余卡片仍只认自己的时间链接。
+      const focalStatus = (() => {
+        const m = location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
+        return m ? "https://x.com" + m[0] : null;
+      })();
+      const firstRow = articles[0] || null;
       const read = row => {
         const timeLink = all(row, "a[href]").find(a => a.querySelector("time[datetime]") &&
           /\/status\/[1-9][0-9]{14,19}/.test(a.href || ""));
-        const permalink = timeLink ? timeLink.href.split(/[?#]/)[0] : null;
+        const permalink = timeLink ? timeLink.href.split(/[?#]/)[0] :
+          (row === firstRow && focalStatus ? focalStatus : null);
         const textNode = row.querySelector('[data-testid="tweetText"]') || row.querySelector('[dir="auto"][lang]');
         const body = norm(textNode ? textNode.innerText : "");
         const author = (() => {
@@ -428,9 +437,17 @@
       const opened = await evalIn(tab.id, documentId, parentUrl => {
         const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
           !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
-        const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')].filter(visible);
+        const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')].filter(visible)
+          .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
+        // 焦距帖时间戳不是链接：父帖页 location 即 canonical 指派，首个
+        // 顶层 article 就是父帖本身（与 scanPostsInPage 同一回填口径）。
+        const focal = (() => {
+          const m = location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
+          return m ? "https://x.com" + m[0] : null;
+        })();
         const parent = articles.find(row => [...row.querySelectorAll("a[href]")].some(a =>
-          a.querySelector("time[datetime]") && (a.href || "").split(/[?#]/)[0] === parentUrl));
+          a.querySelector("time[datetime]") && (a.href || "").split(/[?#]/)[0] === parentUrl)) ||
+          (focal === parentUrl && articles.length ? articles[0] : null);
         if (!parent) return {reason: "parent_article_not_found"};
         const trigger = parent.querySelector('[data-testid="reply"],button[aria-label*="Reply"],button[aria-label*="回复"],button[aria-label*="回覆"],[role="button"][aria-label*="Reply"],[role="button"][aria-label*="回复"]');
         if (!trigger || trigger.disabled) return {reason: "reply_trigger_unconfirmed"};
