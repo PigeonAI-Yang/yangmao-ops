@@ -15,7 +15,9 @@
   function create(deps) {
     const {engine, pairingToken, waiting, reloading, stops, inspect, typeComposerBody} = deps;
     const tabLedger = deps.tabLedger || globalThis.YangmaoTabLedger;
-    const desktopIdentity = deps.desktopIdentity || globalThis.YangmaoDesktopIdentity;
+    // desktopIdentity.shared() 只返回 {fields}，取窗口走模块级 workWindow 访问器
+    // （与 screenshotTransport 一致）；绝不能对 shared() 返回值调 workWindow。
+    const workWindow = deps.workWindow || (() => globalThis.YangmaoDesktopIdentity.workWindow());
     let busy = false;
     const diag = {polls: 0, last_note: null, last_job: null, last_result: null, last_error: null, active: null};
 
@@ -558,7 +560,7 @@
       diag.active = {day: job.day, task: job.task, release_id: job.release_id, index: job.index, state: job.state, at: new Date().toISOString()};
       let win = null, tab = null, result = null;
       try {
-        win = await desktopIdentity.workWindow();
+        win = await workWindow();
         tab = await chrome.tabs.create({windowId: win.id, url: "about:blank", active: true});
         if (!tab || !Number.isSafeInteger(tab.id)) throw new Error("thread_tab_unavailable");
         if (tabLedger?.open)
