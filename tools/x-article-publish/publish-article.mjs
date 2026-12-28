@@ -64,7 +64,16 @@ function oembed(postUrl) {
 // --workbench-scheduled 是唯一例外：它证明该 row 是工作台已签发排期，
 // 薄壳链只消费这张排期，不另起第二套发布账。
 const LEDGER_DB = "J:/PigeonYang/yangmao-ops/state/ops.sqlite3";
-const DB = resolve(opt("--db", LEDGER_DB));
+function shellCompatibleDbPath(value) {
+  if (process.platform !== "win32") return value;
+  const extendedUncPrefix = String.fromCharCode(92, 92, 63, 92, 85, 78, 67, 92);
+  const extendedPrefix = String.fromCharCode(92, 92, 63, 92);
+  const uncRoot = String.fromCharCode(92, 92);
+  if (value.startsWith(extendedUncPrefix)) return uncRoot + value.slice(extendedUncPrefix.length);
+  if (value.startsWith(extendedPrefix)) return value.slice(extendedPrefix.length);
+  return value;
+}
+const DB = shellCompatibleDbPath(resolve(opt("--db", LEDGER_DB)));
 const WORKBENCH = args.includes("--workbench-scheduled");
 const SHELL_DIR = opt("--shell-dir", "J:/PigeonYang/yangmao-ops/state/article-shell");
 const API_BASE = opt("--api-base", "http://127.0.0.1:8774");

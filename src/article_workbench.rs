@@ -362,6 +362,10 @@ pub(crate) enum Command {
         confirmed: bool,
         window: crate::x_dispatch::PublishWindow,
     },
+    RetryDirect {
+        confirmed: bool,
+        window: crate::x_dispatch::PublishWindow,
+    },
     ClaimScheduled {
         operation: String,
         observed: Observation,
@@ -543,6 +547,23 @@ pub(crate) fn schedule_direct(
         crate::x_dispatch::DIRECT_ARTICLE_OBJECT,
         window,
     )
+}
+
+// materialize 尚未离开本机的准备失败不改变稿件、平台状态或语义，
+// 可以沿同一张 x_local_dispatch 行明确确认后补发；结果不明的状态仍只能对账。
+pub(crate) fn retry_direct(
+    c: &Connection,
+    day: &str,
+    id: i64,
+    actor: &str,
+    confirmed: bool,
+    window: crate::x_dispatch::PublishWindow,
+) -> ApiResult<()> {
+    if !confirmed {
+        return Err(no("请确认沿原排期补发本单当前审定稿"));
+    }
+    let pack = article_delivery::package(c, day, id, actor)?;
+    crate::x_dispatch::retry_direct_article_browser(c, day, id, actor, &pack, window)
 }
 
 pub(crate) fn apply(
@@ -881,6 +902,9 @@ pub(crate) fn apply_transport(
         }
         Command::ScheduleDirect { confirmed, window } => {
             schedule_direct(&tx, day, id, actor, confirmed, window)?;
+        }
+        Command::RetryDirect { confirmed, window } => {
+            retry_direct(&tx, day, id, actor, confirmed, window)?;
         }
         Command::ClaimScheduled {
             operation,

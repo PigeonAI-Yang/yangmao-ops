@@ -4,6 +4,7 @@
 # 自检：与 cmcp 权威 receipts material 逐字节比对通过后，本脚本输出才可信（--selfcheck）。
 # 用法: python materialize-from-db.py <db路径> <day> <fact> <rev> <输出material.json> [--selfcheck <权威json>]
 import sys, json, sqlite3, hashlib, base64
+from sqlite_path import sqlite_readonly_uri
 
 def utf16_len(s):
     return len(s.encode("utf-16-le")) // 2
@@ -160,7 +161,7 @@ def split_blocks(body):
 def main():
     dbpath, day, fact, rev, outp = sys.argv[1:6]
     rev = int(rev)
-    db = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
+    db = sqlite3.connect(sqlite_readonly_uri(dbpath), uri=True)
     body, title = db.execute(
         "select body,title from draft_versions where day=? and fact=? and channel=\"x_article\" and rev=?",
         (day, fact, rev)).fetchone()
