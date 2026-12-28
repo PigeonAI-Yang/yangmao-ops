@@ -13,6 +13,8 @@ importScripts("daily-video-publish.js");
 importScripts("x-read-transport.js");
 importScripts("forum-reddit.js");
 importScripts("forum-reddit-transport.js");
+importScripts("w1-render.js");
+importScripts("w1-render-transport.js");
 importScripts("desktop-identity.js", "desktop-transport.js", "screenshot-transport.js");
 importScripts("x-post-forms.js");
 importScripts("x-thread-transport.js");
@@ -198,7 +200,7 @@ const TAB_CLOSEOUT_DEFAULTS={
   marker_min_age_ms:30*60*1000,
   zombie_min_age_ms:2*60*60*1000,
   desktop_open_hold_ms:2*60*60*1000,
-  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","forum-reddit","x-screenshot","desktop-open"],
+  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","forum-reddit","w1-render","x-screenshot","desktop-open"],
 };
 const TAB_CLOSEOUT_BOUNDS={
   interval_minutes:[5,120],
@@ -4662,7 +4664,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
      maintenance.pathname!=="/browser-extension"||maintenance.username||maintenance.password)return;
   if(message?.type==="hello"){
     pairingToken().then(token=>{
-      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||forumRedditTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
+      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||forumRedditTransport.busy()||w1RenderTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
         poll:lastPollNote});
     });
     return true;
@@ -4674,7 +4676,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     return;
   }
   if(message?.type==="reload"){
-    if(reloading||jobs.size||listTransport.busy()||forumRedditTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
+    if(reloading||jobs.size||listTransport.busy()||forumRedditTransport.busy()||w1RenderTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
     reloading=true;
     workbenchCall(sender.tab.id,{action:"maintenance_status"}).then(status=>{
       if(!status.may_reload){reloading=false;respond({error:"工作台仍有在办投递，未重载"});return;}
@@ -4713,7 +4715,7 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
+      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),w1_render_transport:w1RenderTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
@@ -4765,6 +4767,7 @@ const dailyVideoPublish = typeof YangmaoDailyVideoPublish==="object"&&YangmaoDai
   : {poll:async()=>{},busy:()=>false};
 const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
 const forumRedditTransport = globalThis.YangmaoForumRedditTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
+const w1RenderTransport = globalThis.YangmaoW1RenderTransport.create({engine,pairingToken,waiting,reloading:()=>reloading});
 const desktopIdentity = globalThis.YangmaoDesktopIdentity.shared();
 const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{build_id:BUILD_ID,manifest_version:VERSION,booted_at:BOOTED_AT,
   extension_url:chrome.runtime.getURL(""),instance_uuid:ids.instance_uuid,engine:engine()||null,profile_tag:ids.profile_tag};};
@@ -4805,6 +4808,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   if(typeof dailyVideoPublish!=="undefined"&&dailyVideoPublish?.poll)void dailyVideoPublish.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
   void forumRedditTransport.poll().catch(()=>{});
+  void w1RenderTransport.poll().catch(()=>{});
   void desktopTransport.poll().catch(()=>{});
   void screenshotTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});

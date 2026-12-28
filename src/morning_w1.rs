@@ -701,7 +701,7 @@ struct Group {
     queued: BTreeSet<String>,
     archived: BTreeSet<String>,
 }
-fn save(
+pub(crate) fn save(
     db: &Connection,
     day: &str,
     group: &str,
@@ -1092,7 +1092,7 @@ fn view(db: &Connection, docs: &Path, day: &str) -> Result<Value> {
     let opening_current=meta["opening_confirmed"]==true
         && frozen_queue(db,&root,day,meta["queue_kind"]=="fixture").ok()
             .is_some_and(|(raw,_,kind)|kind!="refresh_only" && sha(&raw)==q);
-    let groups = {
+    let mut groups = {
         let mut st=db.prepare("SELECT id,url,queued_ids,archive_ids,eligible,state,release,claimed_at,started_at,result,origin
               FROM w1_groups WHERE day=?1 ORDER BY url")?;
         let raw = st.query_map([day], |r| {
@@ -1134,6 +1134,7 @@ fn view(db: &Connection, docs: &Path, day: &str) -> Result<Value> {
                 "started_at":start,"result":result}))
         }).collect::<Result<Vec<_>>>()?
     };
+    crate::w1_render::decorate_groups(db,day,&mut groups)?;
     let mut st = db.prepare("SELECT body FROM w1_sources WHERE day=?1 ORDER BY source")?;
     let rows = st.query_map([day], |r| r.get::<_, String>(0))?;
     let sources = rows
@@ -1430,6 +1431,7 @@ pub enum Action {
     AcceptRelease,
     Claim { group: String, actor: String },
     Repair { groups: Vec<String>, actor: String, reason: String, allow_access_stop_retry: Option<bool> },
+    Render { groups: Vec<String>, actor: String, reason: String },
 }
 pub async fn read(
     State(app): State<Arc<App>>,
@@ -1463,6 +1465,7 @@ pub async fn apply(
     } else {
         if app.w1 == Execution::Disabled
             || app.w1 == Execution::Native && beijing_day(&now()).as_deref() != Some(&day)
+                && !matches!(action,Action::Render{..})
         {
             return Err(conflict("W1 来源执行未获本日接班许可"));
         }
@@ -1475,6 +1478,10 @@ pub async fn apply(
             }
             Action::Repair { groups, actor, reason, allow_access_stop_retry } => {
                 repair_round(&mut db,&app.docs,&day,app.w1==Execution::Fixture,&groups,&actor,&reason,allow_access_stop_retry==Some(true))
+                    .map_err(|e| conflict(&format!("{e:#}")))?;
+            }
+            Action::Render { groups, actor, reason } => {
+                crate::w1_render::enqueue_groups(&mut db,&day,&groups,&actor,&reason)
                     .map_err(|e| conflict(&format!("{e:#}")))?;
             }
             Action::Claim { group, actor } => {
@@ -1528,7 +1535,7 @@ pub async fn apply(
     Ok(Json(body))
 }
 
-fn finish(db: &Connection, day: &str, id: &str, result: &Value) -> Result<()> {
+pub(crate) fn finish(db: &Connection, day: &str, id: &str, result: &Value) -> Result<()> {
     db.execute(
         "UPDATE w1_groups SET state='settled',result=?3 WHERE day=?1 AND id=?2",
         params![day, id, result.to_string()],
@@ -2194,6 +2201,11 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
                 }
                 let (mut outcome, raw, stopped) =
                     public_read::official_w1_one(&url, &markers, is_fixture)?;
+                let static_js_shell=raw.as_ref().is_some_and(|bytes|
+                    outcome["outcome"]=="partial"&&outcome["http_status"]==200&&
+                    outcome["request_sent"]==true&&
+                    outcome["reason"].as_str().is_some_and(|reason|reason.contains("静态正文不足"))&&
+                    public_read::w1_static_shell(bytes,outcome["content_encoding"].as_str()));
                 if proof["marker_bootstrap"]==true {outcome["marker_bootstrap"]=true.into();}
                 let mode = if is_fixture { "fixture" } else { "native" };
                 let sources: Vec<String> = serde_json::from_str(&members)?;
@@ -2225,6 +2237,10 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
                     )?;
                 }
                 finish(&tx, &day, &id, &outcome)?;
+                if static_js_shell {
+                    crate::w1_render::enqueue_static_shell(&tx,&day,&id,&url,&markers,&sources,
+                        proof["release_sha256"].as_str().unwrap_or("w1-render-static-shell"),&outcome)?;
+                }
                 tx.commit()?;
                 Ok(())
             })();
