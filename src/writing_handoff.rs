@@ -60,6 +60,32 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
             AND state IN ('assigned','claimed','delivered');",
     )?;
     migrate_notification_push(c)?;
+    migrate_x_thread_publish_dispatcher(c)?;
+    Ok(())
+}
+
+fn table_exists(c: &Connection, name: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+fn migrate_x_thread_publish_dispatcher(c: &Connection) -> Result<()> {
+    if !table_exists(c, "role_work")? || !table_exists(c, "x_thread_releases")? {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE role_work SET dispatcher='哈基米'
+         WHERE kind='publish' AND dispatcher='CEO' AND assignee='CEO'
+           AND artifact IS NOT NULL
+           AND request_key='writing:'||artifact||':publish'
+           AND EXISTS(SELECT 1 FROM writing_handoffs h
+                      WHERE h.handoff_id=role_work.artifact AND h.channel=?1)
+           AND NOT EXISTS(SELECT 1 FROM x_thread_releases r WHERE r.task=role_work.id)",
+        [crate::x_thread::CHANNEL],
+    )?;
     Ok(())
 }
 
@@ -284,7 +310,17 @@ fn notify(
 }
 
 fn delivery_kind_for_channel(channel: &str) -> &'static str {
-    if channel == "x_article" { "article" } else { "short" }
+    if channel == "x_article" {
+        "article"
+    } else if channel == crate::x_thread::CHANNEL {
+        "thread"
+    } else {
+        "short"
+    }
+}
+
+fn publish_dispatcher_for_channel(channel: &str) -> &'static str {
+    if channel == crate::x_thread::CHANNEL { "哈基米" } else { "CEO" }
 }
 
 fn insert_role_work_task(
@@ -439,6 +475,11 @@ fn create_chain(
     .into_iter()
     .enumerate()
     {
+        let recipient = if action == "dispatch_publish" {
+            publish_dispatcher_for_channel(channel)
+        } else {
+            recipient
+        };
         c.execute(
             "INSERT OR IGNORE INTO writing_handoff_chain_steps
              (chain_id,step,action,request_key,task_id,state,recipient,created_at,completed_at)
@@ -1865,7 +1906,7 @@ fn ensure_publish_task_for_delivery(
         &format!("{fact} · 正式发布单"),
         &format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖"),
         &fact,
-        "CEO",
+        publish_dispatcher_for_channel(&channel),
         "CEO",
         "采集",
         "assigned",
@@ -2062,6 +2103,140 @@ mod tests {
     #[tokio::test]
     async fn legacy_short_x_article_delivery_remains_schedulable_end_to_end() {
         run_x_article_schedule_regression(true).await;
+    }
+
+    fn thread_signoff_chain(c: &mut Connection, request_key: &str) -> (String, i64, i64, String) {
+        let thread_body = json!({"segments":[
+            {"body":"第一段正文","media_ids":[]},
+            {"body":"第二段正文","media_ids":[]}
+        ]}).to_string();
+        seed_channel_rev1(c, crate::x_thread::CHANNEL, "串帖标题", &thread_body);
+        let thread_key = Key { day: "2026-12-15".into(), fact: "P-TEST-WH-01".into(), channel: crate::x_thread::CHANNEL.into() };
+        let submitted = apply_local(&mut *c, &thread_key, Action::SubmitForReview {
+            actor: "写手".into(), request_key: request_key.into(), revision: 1,
+            title: "串帖标题".into(), body: thread_body.clone(), source_task: 7003,
+            layout: None, media_ids: vec![], material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap();
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        apply_local(&mut *c, &thread_key, Action::RecordProof {
+            actor: "校对".into(), handoff_id: id.clone(), expected_revision: 1,
+            hard_errors: vec![], fact_bottom_lines: vec!["事实已核".into()], scope: "全文".into(),
+            checked_media: vec![], evidence_refs: vec!["官方页".into()], actual_result: None,
+            reason: None, repair_notification_only: false,
+        }).unwrap();
+        let signed = apply_local(&mut *c, &thread_key, Action::SignOff {
+            actor: "哈基米".into(), handoff_id: id.clone(), expected_revision: 1, final_revision: 1,
+            title: "串帖标题".into(), body: thread_body.clone(), change_category: "wording".into(),
+            basis: "依据校对记录终审签发".into(), signed_scope: "X 串帖".into(),
+            audience: None, cover_text: None,
+        }).unwrap();
+        assert_eq!(signed["handoff"]["state"], "registered");
+        assert_eq!(signed["chain"]["state"], "formal_handoff");
+        let delivery = task_id(c, &id, "delivery_package");
+        let publish = task_id(c, &id, "publisher_claim");
+        (id, delivery, publish, thread_body)
+    }
+
+    fn thread_release_action(actor: &str, revision: i64) -> crate::x_thread::Action {
+        let now = chrono::Utc::now();
+        crate::x_thread::Action::Release {
+            actor: actor.into(),
+            revision,
+            confirmed: true,
+            opens_at: (now - chrono::Duration::minutes(1)).to_rfc3339(),
+            expires_at: (now + chrono::Duration::hours(2)).to_rfc3339(),
+            note: "测试放行：签发链与稿图包已核".into(),
+        }
+    }
+
+    #[test]
+    fn x_thread_signoff_generated_thread_delivery_releases_and_starts_end_to_end() {
+        let mut c = db();
+        let (id, delivery, publish, _body) = thread_signoff_chain(&mut c, "wh-thread-canonical-01");
+        let generated_kind: String = c.query_row("SELECT kind FROM role_work WHERE id=?1", [delivery], |r| r.get(0)).unwrap();
+        assert_eq!(generated_kind, "thread");
+        let (dispatcher, publisher, state): (String, String, String) = c.query_row(
+            "SELECT dispatcher,assignee,state FROM role_work WHERE id=?1", [publish],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((dispatcher.as_str(), publisher.as_str(), state.as_str()), ("哈基米", "CEO", "claimed"));
+        let chain_dispatcher: String = c.query_row(
+            "SELECT recipient FROM writing_handoff_chain_steps WHERE chain_id=?1 AND action='dispatch_publish'",
+            [chain_id_for(&id)], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(chain_dispatcher, "哈基米");
+        let assigned = signed_assignment(&c, "2026-12-15", publish, "CEO", crate::x_thread::CHANNEL, "thread").unwrap().unwrap();
+        assert_eq!(assigned.0, delivery);
+
+        let denied = crate::x_thread::apply_core(&mut c, "2026-12-15", publish, thread_release_action("CEO", 1), true).unwrap_err();
+        assert_eq!(denied.0, StatusCode::CONFLICT);
+        let released = crate::x_thread::apply_core(&mut c, "2026-12-15", publish, thread_release_action("哈基米", 1), true).unwrap().0;
+        let release = &released["releases"][0];
+        let release_id = release["id"].as_i64().unwrap();
+        assert_eq!(release["publisher"], "CEO");
+        assert_eq!(release["released_by"], "哈基米");
+        assert_eq!(release["revision"], 1);
+
+        let prepared = crate::x_thread::apply_core(
+            &mut c, "2026-12-15", publish,
+            crate::x_thread::Action::PrepareRoot { actor: "CEO".into(), release_id }, true,
+        ).unwrap().0;
+        assert_eq!(prepared["preparation"]["execution"], "prepare_thread_root");
+        assert_eq!(prepared["preparation"]["index"], 1);
+
+        let fingerprint = crate::review::approved_fingerprint(
+            &c, &("2026-12-15".to_owned(), "P-TEST-WH-01".to_owned(), crate::x_thread::CHANNEL.to_owned()), 1,
+        ).unwrap();
+        let begin_action: crate::x_thread::Action = serde_json::from_value(json!({
+            "action":"begin_root","actor":"CEO","release_id":release_id,"revision":1,"fingerprint":fingerprint,
+            "observed":{
+                "account":"@ymtuanlive","url":"https://x.com/compose/post","body":"第一段正文","form":"thread_root",
+                "observed_at":chrono::Utc::now().to_rfc3339(),"tab_id":7,
+                "document_id":"0123456789abcdef0123456789abcdef","media_ids":[],
+                "image_count":0,"loaded_image_count":0,"upload_error":false
+            }
+        })).unwrap();
+        let begun = crate::x_thread::apply_core(&mut c, "2026-12-15", publish, begin_action, true).unwrap().0;
+        assert_eq!(begun["submission"]["state"], "intent_recorded");
+        assert_eq!(begun["dispatch"]["execution"], "submit_thread_root_once");
+        assert_eq!(begun["dispatch"]["index"], 1);
+        let attempt_id = begun["dispatch"]["attempt_id"].as_str().unwrap().to_owned();
+        let intent_at = begun["dispatch"]["intent_at"].as_str().unwrap().to_owned();
+
+        let permalink = "https://x.com/ymtuanlive/status/123456789012345678";
+        let reconcile_action: crate::x_thread::Action = serde_json::from_value(json!({
+            "action":"reconcile_segment","actor":"CEO","release_id":release_id,"index":1,"attempt_id":attempt_id,
+            "observation":{
+                "account":"@ymtuanlive","body":"第一段正文","permalink":permalink,"final_url":permalink,
+                "parent_url":null,"published_at":intent_at,"observed_at":intent_at,
+                "image_count":0,"loaded_image_count":0
+            }
+        })).unwrap();
+        let _ = crate::x_thread::apply_core(&mut c, "2026-12-15", publish, reconcile_action, true).unwrap();
+        let next_action: crate::x_thread::Action = serde_json::from_value(json!({
+            "action":"begin_segment","actor":"CEO","release_id":release_id,"index":2
+        })).unwrap();
+        let second = crate::x_thread::apply_core(&mut c, "2026-12-15", publish, next_action, true).unwrap().0;
+        assert_eq!(second["dispatch"]["index"], 2);
+        assert_eq!(second["dispatch"]["parent_url"], permalink);
+        let intents: i64 = c.query_row("SELECT COUNT(*) FROM x_thread_segments WHERE release_id=?1", [release_id], |r| r.get(0)).unwrap();
+        assert_eq!(intents, 2);
+    }
+
+    #[test]
+    fn legacy_short_x_thread_delivery_and_collapsed_dispatcher_are_repaired_end_to_end() {
+        let mut c = db();
+        let (_id, delivery, publish, _body) = thread_signoff_chain(&mut c, "wh-thread-legacy-01");
+        c.execute("UPDATE role_work SET kind='short' WHERE id=?1", [delivery]).unwrap();
+        c.execute("UPDATE role_work SET dispatcher='CEO' WHERE id=?1", [publish]).unwrap();
+        schema(&c).unwrap();
+        let dispatcher: String = c.query_row("SELECT dispatcher FROM role_work WHERE id=?1", [publish], |r| r.get(0)).unwrap();
+        assert_eq!(dispatcher, "哈基米");
+        let assigned = signed_assignment(&c, "2026-12-15", publish, "CEO", crate::x_thread::CHANNEL, "thread").unwrap().unwrap();
+        assert_eq!(assigned.0, delivery);
+        let released = crate::x_thread::apply_core(&mut c, "2026-12-15", publish, thread_release_action("哈基米", 1), true).unwrap().0;
+        assert_eq!(released["releases"][0]["publisher"], "CEO");
+        assert_eq!(released["releases"][0]["released_by"], "哈基米");
     }
 
     #[test]

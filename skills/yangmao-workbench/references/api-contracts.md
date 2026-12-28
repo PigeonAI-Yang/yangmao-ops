@@ -184,7 +184,7 @@ X 短帖另有 `submit_saved` 快捷动作，服务端直接读取已保存版�
 }
 ```
 
-硬校验：终版必须是当前最新版且不早于送校版；标题/正文与已保存终版一致；X 短帖图序不得相对送校版变化；有硬错未修或新增实质事实未回核会被拒。成功后服务端在同一事务内完成终审任务交付、自动 approve（若该版尚无审定）、CEO 登记、正式交付闭环和发布单领取，链状态推进到 `registered/formal_handoff`，发布单通常为 CEO `claimed`。
+硬校验：终版必须是当前最新版且不早于送校版；标题/正文与已保存终版一致；X 短帖图序不得相对送校版变化；有硬错未修或新增实质事实未回核会被拒。成功后服务端在同一事务内完成终审任务交付、自动 approve（若该版尚无审定）、CEO 登记、正式交付闭环和发布单领取，链状态推进到 `registered/formal_handoff`，发布单通常为 CEO `claimed`。x_thread 的 canonical 正式交付单为 `kind="thread"`，publish 单保持 dispatcher=哈基米、assignee/publisher=CEO 的分离形状；x 与 x_article 仍走各自既有排期/发布闸。
 
 X 短帖签发有额外硬闸：`sign_off` 与 workflow `approve` 之前，终审必须先实质改稿并用 `PUT /api/days/:date/drafts/:fact/x` 落盘新版。`rev<=1` 一律 409 `x_short_rev1_approve_forbidden`；若已送校且签发/approve 版本不超过该稿最新 `writing_handoffs.review_revision`，也一律 409 `x_short_coo_rewrite_required`。没有 `override` 参数或例外身份；重复 PUT 相同标题、正文与附件不会空涨 `revision`，不能借此绕过。合法路径是保存 `rev > review_revision` 的真实终审新版后再签发/approve。
 
@@ -250,6 +250,41 @@ Content-Type: application/json
 缺 `confirm_dispatch` 字段、值为 `acknowledged`/`unknown`、意图已结清或状态不是 `unknown/result_pending` 时一律 409，原单继续保持 `unknown`，不得重放或另造通道。已按未执行结案的历史 `not_submitted` 行不会被原 task 重放；下一班按同一 UID 重新扫描时允许生成新的取关 episode。任何情况下都不得手改 `ops.sqlite3` 代替这个入口。
 
 新执行的单不需要人工调用本入口：扩展 `finish` 上报的执行迹若已含 `confirm_dispatch="not_dispatched"`，服务端会在结案时自动按同一口径落 `not_submitted/confirm_not_dispatched`。
+
+## X 串帖放行与分段办理
+
+端点：
+
+```text
+GET/POST /api/days/:date/role-work/:id/x-thread
+```
+
+writing-handoff 签发 `x_thread` 后，canonical 正式交付单是 `kind="thread"`，发布岗 CEO 已签收并领取原 publish 单；修复前存量只有在签发链/publish/交付单精确互链时的 legacy `kind="short"` 交付单仍可核。publish 单必须保持派单人与发布岗分离：dispatcher 是哈基米，assignee/publisher 是 CEO。早期自动链把两者都落成 CEO 且尚未放行过的串帖单，服务端启动时只做这条窄口径修复；不要手改数据库、不要重造链。
+
+先由派单人放行本版稿图包：
+
+```json
+{
+  "action": "release",
+  "actor": "哈基米",
+  "revision": 2,
+  "confirmed": true,
+  "opens_at": "YYYY-MM-DDTHH:mm:ss+08:00",
+  "expires_at": "YYYY-MM-DDTHH:mm:ss+08:00",
+  "note": "放行依据"
+}
+```
+
+`release` 只写 `x_thread_releases`，不触发浏览器。`opens_at/expires_at` 必须带时区、窗口有效且最长 24 小时；`actor` 必须是 publish 单 dispatcher 且不能是 publisher。重复同参数幂等，换稿、换窗口或已有提交意图不能另开首段。
+
+窗口内由发布岗 CEO 在同一路径办理：
+
+1. `{"action":"prepare_root","actor":"CEO","release_id":123}` 生成首段执行包；当前原生首段只接纯文或单图。
+2. 实际按下一次原生首帖前用 `begin_root` 核 editor 证据并登记唯一 intent；响应 `dispatch` 只可使用一次。
+3. 结果不明或完成后用 `inspect_root` / `reconcile_segment` 对账原帖，不重投。
+4. 首段永久链接核清后，才按下一段 `{"action":"begin_segment","actor":"CEO","release_id":123,"index":2}`；只允许顺序下一段，后续段自动绑定前一 permalink。
+
+`prepare_root`、`begin_root`、`begin_segment`、`inspect_root`、`reconcile_segment` 都只能由 publisher（当前 canonical 为 CEO）办理；dispatcher 不能代发，publisher 不能自放行。任何一段已有 intent 时只核原帖，不调用第二次提交动作。
 
 ## X 短帖排期放行
 
