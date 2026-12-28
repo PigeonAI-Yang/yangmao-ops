@@ -114,18 +114,14 @@ const ORIGIN = "http://127.0.0.1:8774";
 const WORKBENCH = "http://127.0.0.1:8774/browser-extension";
 const PROTOCOL = "account-home-v6";
 const VERSION = chrome.runtime.getManifest().version;
-// 运行时指纹:BUILD_ID 由部署脚本在换装时改写(UTC 时间戳+内容短摘要),
-// worker 每次直发调用自带它,服务端记录最新所见。换装验证只认这个
-// worker 自报值与候选期望值的逐字符相等。
-// 换装纪律(2026-12-09 实证立规):Chrome 对未打包扩展的 service worker 按
-// 文件名键控缓存——原地修改 background.js 后重启浏览器,worker 仍旧跑旧
-// 代码(实证:磁盘已是新版、manifest 版本号上报正确,BUILD_ID 恒报旧值,
-// 改名后才生效)。因此每次换装必须连 manifest.json 的 service_worker
-// 文件名戳一起换(如 background-sw-rNN.js),仅改 BUILD_ID 与重启无效。
-// 本文件与 background.js 必须保持逐字节一致(background.js 是改名前的
-// 历史路径副本,供对照与回滚)。BOOTED_AT 是本次 worker 启动时刻,
-// 供区分「同一 id 但换了实例」。
-const BUILD_ID = "xmetricsfix-20261227T191200Z-r158";
+// 运行时指纹:worker 每次直发调用自带 BUILD_ID,服务端记录最新所见。
+// 换装纪律(2026-12-28 实证立规):Chrome 只在注册偏好里的扩展版本与当前
+// manifest 版本不一致时重注册扩展 service worker;同版本仅换 service_worker
+// 文件名不会改变既有注册。部署脚本因此同时轮换 runtime manifest 版本与
+// background-sw-rNN.js 文件名——版本错位迫使下一次浏览器装载重注册,
+// 文件名戳避开脚本缓存。BOOTED_AT 是本次 worker 启动时刻,供区分
+// 「同一 id 但换了实例」。
+const BUILD_ID = "swbootfix-20261228T115824Z-r159";
 const BOOTED_AT = new Date().toISOString();
 const RECEIPT_GEN="postverify-r2";
 let reloading = false;
@@ -252,7 +248,7 @@ async function runOrphanSweep(trigger){
 }
 async function armOrphanSweep(){
   const cfg=await tabCloseoutTuning();
-  if(cfg.enabled)chrome.alarms.create(CLOSEOUT_ALARM,{periodInMinutes:cfg.interval_minutes});
+  if(cfg.enabled)chrome.alarms.create(CLOSEOUT_ALARM,{periodInMinutes:cfg.interval_minutes,persistAcrossSessions:true});
 }
 void armOrphanSweep().catch(()=>{});
 void runOrphanSweep("boot").catch(()=>{});
@@ -4607,7 +4603,14 @@ const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{b
 const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,runtime:desktopRuntime});
 const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,
   debuggerSessions,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),runtime:desktopRuntime});
-chrome.alarms.create(POLL,{periodInMinutes:0.5});
+chrome.runtime.onStartup.addListener(()=>{
+  // Registering this event is the boot wake-up itself: Chrome starts the MV3
+  // worker to dispatch onStartup even when no alarm or content-script event is due.
+  // Top-level evaluation already reports telemetry; polling here also resumes work
+  // immediately instead of waiting for the first 30-second alarm tick.
+  void pollDue();
+});
+chrome.alarms.create(POLL,{periodInMinutes:0.5,persistAcrossSessions:true});
 void reportTelemetry();
 chrome.alarms.onAlarm.addListener(async alarm=>{
   if(alarm.name===CLOSEOUT_ALARM){

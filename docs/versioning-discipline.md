@@ -8,7 +8,7 @@
 2. **变更归并**：自上一标签起的提交按 conventional commit 类型归类（feat/fix/docs/refactor/perf，chore/test 不入日志），写入 CHANGELOG.md 顶部新段，节标题用中文（新功能/修复/文档/重构/性能优化），只写有内容的节。条目写清什么修复、为什么、对应在产证据（exe sha256 前缀、扩展 BUILD_ID 戳、验证结论）。
 3. **文档同步**：行为变化涉及 README.md 已有描述的，同一发布 commit 内修正；新增章节归「版本与发布」体例。
 4. **发布提交与标签**：`chore: release v{X.Y.Z}` 独立 commit（不含 Co-Authored-By），annotated tag 打在该 commit 上（`v` 前缀），随 main 一起推私服 origin。标签对象必须是在产字节逐字节对应的 commit。
-5. **浏览器扩展**：manifest.json 版本走独立 0.3.x 序列，BUILD_ID 戳与 SW 文件名戳同步纪律不变；扩展换装批次记入同一 CHANGELOG 段落。
+5. **浏览器扩展**：源码 manifest.json 版本走独立 0.3.x 序列；`deploy-runtime.ps1` 每次部署在 runtime-only manifest 上单调递增版本，迫使 Chrome 于浏览器装载时重注册 MV3 service worker。BUILD_ID 戳随扩展换装批次更新，扩展换装批次记入同一 CHANGELOG 段落。
 
 ## 与发行流水线的关系
 

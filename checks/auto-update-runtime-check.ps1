@@ -162,6 +162,19 @@ function Read-Text([string]$Path) {
   return [IO.File]::ReadAllText($Path).Trim()
 }
 
+function Compare-VersionText([string]$Left, [string]$Right) {
+  $l = @($Left -split '\.' | ForEach-Object { [int]$_ })
+  $r = @($Right -split '\.' | ForEach-Object { [int]$_ })
+  $count = [Math]::Max($l.Count, $r.Count)
+  for ($i = 0; $i -lt $count; $i++) {
+    $lv = if ($i -lt $l.Count) { $l[$i] } else { 0 }
+    $rv = if ($i -lt $r.Count) { $r[$i] } else { 0 }
+    if ($lv -lt $rv) { return -1 }
+    if ($lv -gt $rv) { return 1 }
+  }
+  return 0
+}
+
 try {
   $swCase = Join-Path $testRoot 'sw-prune'
   $swRuntime = Join-Path $swCase 'runtime'
@@ -174,6 +187,8 @@ try {
   }
   $seededSw = @('background-sw-r20990101000000.js', 'background-sw-r20990102000000.js', 'background-sw-r20990103000000.js')
   $activeSws = New-Object System.Collections.Generic.List[string]
+  $deployedVersions = New-Object System.Collections.Generic.List[string]
+  $sourceVersion = [string]((Get-Content -LiteralPath (Join-Path $repoRoot 'browser-extension\manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version)
   foreach ($iteration in @(1, 2)) {
     $swOut = @(& pwsh -NoProfile -NonInteractive -File $deployScript -RuntimeRoot $swRuntime -ExtensionOnly 2>&1)
     Assert-True ($LASTEXITCODE -eq 0) "deploy-runtime ExtensionOnly failed: $(($swOut | Select-Object -Last 4) -join ' | ')"
@@ -182,7 +197,15 @@ try {
     Assert-True ($activeSw -match '^background-sw-r\d+\.js$') 'manifest does not reference a filename-stamped service worker'
     Assert-True (Test-Path -LiteralPath (Join-Path $swExt $activeSw) -PathType Leaf) 'active manifest service worker is missing'
     $activeSws.Add($activeSw)
-    if ($iteration -eq 1) { Start-Sleep -Milliseconds 1100 }
+    $deployedVersions.Add([string]$manifest.version)
+    if ($iteration -eq 1) {
+      # Simulate a runtime rollback/reinstall losing the deployed manifest while the
+      # Chrome profile still remembers its registration version. The deploy high-water
+      # mark must prevent reuse even though the visible manifest fell back to source.
+      $manifest.version = $sourceVersion
+      [IO.File]::WriteAllText((Join-Path $swExt 'manifest.json'), ($manifest | ConvertTo-Json -Depth 20) + "`n", [Text.UTF8Encoding]::new($false))
+      Start-Sleep -Milliseconds 1100
+    }
   }
   Assert-True ($activeSws[0] -ne $activeSws[1]) 'test requires two distinct deployment stamps'
   $remainingSw = @(Get-ChildItem -LiteralPath $swExt -Filter 'background-sw-r*.js' | ForEach-Object { $_.Name })
@@ -191,6 +214,13 @@ try {
     Assert-True ($remainingSw -contains $name) "SW file $name was pruned even though Chrome registration state is unreadable"
   }
   Pass 'deploy-runtime preserves every filename-stamped SW when Chrome registration state is unreadable'
+  Assert-True ($deployedVersions.Count -eq 2) 'test did not capture both deployed runtime versions'
+  Assert-True ($deployedVersions[0] -ne $sourceVersion) "first deployed version must rotate away from source version $sourceVersion"
+  Assert-True ($deployedVersions[1] -ne $deployedVersions[0]) "deployed versions must rotate every deployment: $($deployedVersions -join ',')"
+  Assert-True ((Compare-VersionText $deployedVersions[1] $deployedVersions[0]) -gt 0) "second deployed version must be monotonically newer even after simulated runtime rollback: $($deployedVersions -join ' -> ')"
+  $versionState = Get-Content -LiteralPath (Join-Path $swRuntime 'extension-version-state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-True ([string]$versionState.version -eq $deployedVersions[1]) 'deploy version high-water mark does not match the latest runtime manifest version'
+  Pass 'deploy-runtime rotates runtime extension version monotonically so Chrome re-registers the service worker on browser load'
 
   $dryCase = Join-Path $testRoot 'dry-dirty'
   $successBody = @'
