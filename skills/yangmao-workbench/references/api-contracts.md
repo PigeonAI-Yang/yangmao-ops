@@ -12,7 +12,7 @@
 | X 名单 intake | `POST /api/x-list-intake`；AI 常用 same-host 动作 `summary/grant/grant_reserved/continue`，`claim/batch/finish` 属已配对扩展执行端，不用 AI 手动重放 |
 | W1 来源状态 | `GET /api/days/:date/morning-w1` |
 | W1 漏班补缺 | `POST /api/days/:date/morning-w1`，body `{action:"catch_up"}`；仅当响应 `automatic.catchup_available:true` 且本日获 Native 接班许可时有效 |
-| W1 修复重读 | `POST /api/days/:date/morning-w1`，body `{action:"repair","groups":["<group-sha>"],"actor":"采集","reason":"<为什么原回执是读取器缺陷>","allow_access_stop_retry":false}`；只重排已结账的 `partial/not_read` 组。登录、拒绝、验证、401/403/407/429 证据不能用它绕过。仅当人工核对旧停点已失效时，才可对个别 `protected_stop` 组显式传 `allow_access_stop_retry:true`；每组重试仍由正式读取器重新取证 |
+| W1 修复重读 | `POST /api/days/:date/morning-w1`，body `{action:"repair","groups":["<w1_groups.id>"],"actor":"采集","reason":"<为什么原回执是读取器缺陷>","allow_access_stop_retry":false}`；`allow_access_stop_retry` 省略等同 false，只重排已结账的 `partial/not_read` 组。登录、拒绝、验证、401/403/407/429 证据不能用它绕过。仅当人工核对旧停点已失效时，才可对个别 `protected_stop` 组显式传 `allow_access_stop_retry:true`；每组重试仍由正式读取器重新取证 |
 | Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB） |
 
 `morning-overview` 响应按 `groups[].lanes[]` 给出 X 六名单、论坛/Linux DO/V2EX、W1、Reddit、GitHub 和其他来源；每条 lane 有 `status`、`items`、`updated_at`、`reason`、`receipt`、`control_href` 与 `action_available`。`receipt` 可能是上面的 artifact href，也可能是 `/api/days/:date/native-material/<sha>` 或 `null`；NodeSeek 的完整原件列表在 `extra_receipts[]`。不要用 SQLite 猜晨采状态。
