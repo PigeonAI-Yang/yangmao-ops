@@ -160,16 +160,18 @@ fn status_url(url: &str) -> Option<(String, String)> {
 }
 
 fn follow(snapshot: &Value) -> Vec<Item> {
+    // 卡号一律按去掉首尾空白后的规范编号比对：历史池文件让事实卡 id 带着 ｜ 前
+    // 的空格入台，精确比对会把这些候选的 ready 事实卡整批漏掉。
     let ready: BTreeSet<_> = snapshot["candidates"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|r| r["status"] == "ready")
-        .filter_map(|r| r["fact"].as_str())
+        .filter_map(|r| r["fact"].as_str().map(str::trim))
         .collect();
     let mut out = BTreeMap::new();
     for fact in snapshot["facts"].as_array().into_iter().flatten() {
-        let Some(fact_id) = fact["id"].as_str().filter(|id| ready.contains(id)) else {
+        let Some(fact_id) = fact["id"].as_str().map(str::trim).filter(|id| ready.contains(id)) else {
             continue;
         };
         let Some(title) = fact["title"].as_str().filter(|s| !s.trim().is_empty()) else {
