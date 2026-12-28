@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `J:/PigeonYang/yangmao-ops` | 工作台代码、技能、CLI、检查脚本真源 | 改代码和文档只在这里或对应 worktree 进行；不要在生产运行目录改源码 |
 | `J:/PigeonYang/yangmao-workspace` | 业务数据、晨采原件、视频/品牌工作区 | 可读写业务产物；不要把它当代码仓 |
-| `J:/PigeonYang/yangmao-ops-runtime` | 解耦生产运行物（exe、前端资产、扩展、watchdog） | 通过 `scripts/deploy-runtime.ps1` 部署；不要手改后当源码提交 |
+| `J:/PigeonYang/yangmao-ops-runtime` | 解耦生产运行物（exe、前端资产、扩展、watchdog） | 通过 `scripts/deploy-runtime.ps1` 部署；不要手改后当源码提交。部署脚本保留全部 `background-sw-r*.js` 戳名文件，因为 Chrome 已注册 service worker 可能仍引用旧戳，不能用“最新几个 inactive”推断可删 |
 | `J:/PigeonYang/yangmao-web` | `ymtuan.live` 官网代码仓 | 只做官网/博客代码工作；工作台故障和业务台账不写回这里 |
 
 当前宿主配置样例是 `scripts/workbench-host.example.json`：数据库为 `J:/PigeonYang/yangmao-ops/state/ops.sqlite3`，业务站点根为 `J:/PigeonYang/yangmao-workspace`，运行资产在 `state/runtime/workbench/assets`。以现场实际配置为准，不把样例当权限证明。
@@ -35,7 +35,7 @@
    curl -sS http://127.0.0.1:8774/api/browser-extension/health
    ```
 
-   `workers[]` 中有近期 `last_seen_at`，说明受管扩展正在按配对通道上报。配对令牌本身等同密码：页面和 API 都不应回显，AI 不索要、不记录、不转发。若完全没有 worker，打开本机 `/browser-extension` 维护页，由本机页面执行 `pair` 配对动作；配对动作只接受同源页面，不接受持有旧令牌自举。
+   顶层 `state` 与 `worker.state` 是机检结论：`healthy` 表示最新 worker 心跳在 `worker.freshness_threshold_seconds`（当前 120 秒）内，`stale` 表示有 worker 记录但心跳停摆或时间不可读，`absent` 表示没有任何 worker 上报。该结论优先取最新 `engine="chrome"` 上报（`worker.selection_basis` 会标明），不让其他引擎的新鲜心跳遮住受管 Chrome 停摆。`workers[]` 中可用 `booted_at`/`last_seen_at` 核对具体 boot。配对令牌本身等同密码：页面和 API 都不应回显，AI 不索要、不记录、不转发。若完全没有 worker 或状态持续 `stale/absent`，打开本机 `/browser-extension` 维护页，由本机页面执行 `pair` 配对动作；配对动作只接受同源页面，不接受持有旧令牌自举。
 
 3. **窗口与车道健康（有异常时）**
 

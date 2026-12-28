@@ -97,6 +97,7 @@ fn pool_rows(
                 .collect::<Vec<_>>();
             if let [title, status, body, fact] = cols.as_slice() {
                 if let Some((id, title)) = title.split_once(' ') {
+                    let id = id.trim();
                     if id.starts_with(&prefix) {
                         let mut row=json!({"id": id, "title": title, "status": status, "summary": body,
                             "fact": fact.split_whitespace().find(|word| word.starts_with("P-")),
@@ -109,6 +110,9 @@ fn pool_rows(
             }
         }
         if let Some((id, title)) = line.strip_prefix("### ").and_then(|s| s.split_once('｜')) {
+            // `### P-<日>-01 ｜ 标题` 里 ｜ 前的空格不是卡号的一部分：入台卡号一律
+            // 是去掉首尾空白的规范编号，否则清单与脚本按无空格编号引用的卡查不到。
+            let id = id.trim();
             if id.starts_with(&facts_prefix) {
                 let body = lines[line_index + 1..]
                     .iter()
@@ -130,6 +134,23 @@ fn pool_rows(
     ))
 }
 
+/// 把池里读到的卡按规范编号收进对照表。同一业务日的两个池都算一份快照：
+/// 去空白后同一编号出现两次就是两张卡撞号，直接整份报错——绝不静默覆盖
+/// 成一张，否则清单引用会落到另一张卡的事实上（串卡）。
+fn card_map(rows: Vec<Value>, kind: &str, day: &str) -> Result<BTreeMap<String, Value>> {
+    let mut map = BTreeMap::new();
+    for row in rows {
+        let id = row["id"].as_str().unwrap_or_default().trim().to_owned();
+        anyhow::ensure!(!id.is_empty(), "素材池{kind}缺编号（业务日 {day}）");
+        if map.insert(id.clone(), row).is_some() {
+            anyhow::bail!(
+                "素材池{kind}编号重复 {id}（业务日 {day}）：同一规范编号出现多次，不能择一，请修池文件后再导入"
+            );
+        }
+    }
+    Ok(map)
+}
+
 fn archived_pools(docs: &Path, day: &str) -> Vec<(&'static str, PathBuf)> {
     if NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
         return vec![];
@@ -144,6 +165,8 @@ fn archived_pools(docs: &Path, day: &str) -> Vec<(&'static str, PathBuf)> {
 }
 
 pub(crate) fn archived_writing_source(docs:&Path,source_day:&str,key:&str)->Result<Value> {
+    // 卡号口径与快照一致：去掉首尾空白后再裁决格式与匹配。
+    let key=key.trim();
     let invalid=||json!({"status":"invalid_key","source_day":source_day,"key":key,
         "reason":"原日期和 P/C 编号不一致，或格式无效"});
     if !NaiveDate::parse_from_str(source_day,"%Y-%m-%d").is_ok_and(|d|d.to_string()==source_day) {
@@ -203,6 +226,7 @@ pub(crate) fn archived_writing_source(docs:&Path,source_day:&str,key:&str)->Resu
 }
 
 pub(crate) fn archived_fact(docs: &Path, day: &str, fact: &str) -> Result<Option<Value>> {
+    let fact=fact.trim();
     if !fact.starts_with("P-") {return Ok(None);}
     let mut record=archived_writing_source(docs,day,fact)?;
     match record["status"].as_str() {
@@ -278,12 +302,8 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str, c: &Connection) -> Result
             &mut ev,
         )?;
         pools.push(s);
-        for row in c {
-            candidates.insert(row["id"].as_str().unwrap().to_owned(), row);
-        }
-        for row in f {
-            facts.insert(row["id"].as_str().unwrap().to_owned(), row);
-        }
+        candidates.extend(card_map(c, "候选", day)?);
+        facts.extend(card_map(f, "事实卡", day)?);
     }
     let mut stages = Vec::new();
     let mut x = BTreeSet::new();
@@ -534,4 +554,67 @@ pub fn snapshot(site: &Path, reader: &Path, day: &str, c: &Connection) -> Result
         "receipt_evidence":status_evidence,"start_evidence":start_evidence,"intake_evidence":intake,
         "evidence":ev.paths}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ym-ops-pool-{}-{name}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_pool(dir: &Path, day: &str, text: &str) -> (Vec<Value>, Vec<Value>) {
+        let path = dir.join(format!("{day}.md"));
+        fs::write(&path, text).unwrap();
+        let canon = path.canonicalize().unwrap();
+        let root = dir.canonicalize().unwrap();
+        let mut ev = Evidence::default();
+        let (receipt, candidates, facts) =
+            pool_rows(&canon, day, "主池", &root, &mut ev, false).unwrap();
+        assert_eq!(receipt["status"], json!("loaded"));
+        (candidates, facts)
+    }
+
+    // `### P-<日>-02 ｜ 标题` 里 ｜ 前的空格不是卡号的一部分：入台卡号必须是
+    // 无空白的规范编号，否则清单与脚本按规范编号引用这张卡永远查不到。
+    #[test]
+    fn pool_rows_trims_fact_and_candidate_ids() {
+        let day = "2026-12-28";
+        let dir = pool_dir("trim");
+        let (candidates, facts) = read_pool(
+            &dir,
+            day,
+            "| C-20261228-01 候选标题 | ready | 候选摘要 | P-20261228-02 |\n\n\
+             ### P-20261228-02 ｜ 事实卡标题\n\n事实正文。\n",
+        );
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["id"], json!("P-20261228-02"));
+        assert_eq!(candidates[0]["id"], json!("C-20261228-01"));
+        assert_eq!(candidates[0]["fact"], json!("P-20261228-02"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // 解析层不吞行：两张卡都读出来，但去空白后撞成同一编号时收表整份报错，
+    // 不静默覆盖成一张（否则清单引用会落到另一张卡的事实上）。
+    #[test]
+    fn duplicate_card_ids_after_trim_fail_closed() {
+        let day = "2026-12-28";
+        let dir = pool_dir("duplicate");
+        let (_, facts) = read_pool(
+            &dir,
+            day,
+            "### P-20261228-02 ｜ 甲卡\n\n甲的正文。\n\n### P-20261228-02｜ 乙卡\n\n乙的正文。\n",
+        );
+        assert_eq!(facts.len(), 2, "两张卡都在解析结果里");
+        let error = card_map(facts, "事实卡", day).unwrap_err();
+        assert!(error.to_string().contains("P-20261228-02"), "撞号必须点名卡号：{error}");
+        fs::remove_dir_all(&dir).ok();
+    }
 }

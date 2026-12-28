@@ -38,6 +38,6 @@ python -X utf8 scripts/article-delivery-import.py --day <业务日> --dir '<交�
 python -X utf8 scripts/article-delivery-import.py --day <业务日> --slug <交付包目录名> --external-source-kind <来源类型> --external-source-ref '<原始引用或URL>' --html '<新预览文件.html>'
 ```
 
-第三条用于无卡（`mode:"external"`）长文：缺 `--plan` 时按当日唯一的无卡「X / 长文」清单行铸槽，不唯一或该行已绑稿件就拒绝，改用 `--draft` 或显式指认。交付包缺封面、缺 `hook-x.txt`（回退 `quote-copy.txt`）或目录不对时，在调用任何 API 之前就非零退出。它与 `article-markdown.py` 共用同一套读取与校验，仍只走工作台 HTTP API：先 `PUT /api/days/:date/draft-slots`，再 `POST /api/days/:date/drafts/:fact/x_article/markdown`（`quote_copy` 取自交付包钩帖文件），最后生成本地预览。导入不签审、不装版、不排期。
+第三条用于无卡（`mode:"external"`）长文：缺 `--plan` 时按当日唯一的无卡「X / 长文」清单行铸槽，不唯一或该行已绑稿件就拒绝，改用 `--draft` 或显式指认。有卡交稿的 `--source-key` 两端空白先去掉再与清单 `materials`（无空格 `P-` 编号）和 `PUT draft-slots` 的卡号口径对齐，粘来的带空白卡号不会变成 404 或「来源编号无效」。交付包缺封面、缺 `hook-x.txt`（回退 `quote-copy.txt`）或目录不对时，在调用任何 API 之前就非零退出。它与 `article-markdown.py` 共用同一套读取与校验，仍只走工作台 HTTP API：先 `PUT /api/days/:date/draft-slots`，再 `POST /api/days/:date/drafts/:fact/x_article/markdown`（`quote_copy` 取自交付包钩帖文件），最后生成本地预览。导入不签审、不装版、不排期。
 
 审定并 `approve_layout` 之后，从未开始旧装版办理的稿件在原发布单用 `schedule_direct` 直接排期即可，不必先补旧装版、私有预览与重开核对；`schedule` 仍只服务已经办过旧装版的原 operation。两条路径都写同一条 `x_local_dispatch` 排期，到点由工作台业务时钟跑薄壳链并闭环 quote 钩帖，详见 [ARTICLE-WORKBENCH.md](../ARTICLE-WORKBENCH.md) 与 [skills/yangmao-workbench/references/publishing-and-video.md](../skills/yangmao-workbench/references/publishing-and-video.md)。

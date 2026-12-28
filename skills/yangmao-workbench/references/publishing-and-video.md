@@ -141,7 +141,7 @@ python -X utf8 scripts/article-delivery-import.py --day <业务日> --dir '<交�
   --draft <D-稿号> --revision <当前版本> --html '<新预览文件.html>'
 ```
 
-脚本从 `FINAL-TEXT.md`（首个 H1 即标题）、`cover/cover-21x9.*`、独占一行的 `![图注](images/…)`、`hook-x.txt`（回退 `quote-copy.txt`）读出正文、封面、正文图与 `quote_copy`，先 `PUT /api/days/:date/draft-slots` 定或复用 `x_article` 稿位，再 `POST /api/days/:date/drafts/:fact/x_article/markdown` 写版并生成本地预览。无卡模式省略 `--plan` 时自动认当日唯一的「X / 长文 / materials 为空」清单行；不唯一、或该行已绑稿件就拒绝，必须显式指认或改用 `--draft`。缺封面、缺钩帖、封面多张或目录不对都在调用 API 前非零退出，不占稿位。`--slug` 缺省在 `--root`（缺省 `J:/PigeonYang/yangmao-assets/longreads`）下按 `<业务日>/<slug>` 定位。导入不签审、不装版、不排期，之后仍走原发布单签发与 `schedule_direct`（或旧 `schedule`）。
+脚本从 `FINAL-TEXT.md`（首个 H1 即标题）、`cover/cover-21x9.*`、独占一行的 `![图注](images/…)`、`hook-x.txt`（回退 `quote-copy.txt`）读出正文、封面、正文图与 `quote_copy`，先 `PUT /api/days/:date/draft-slots` 定或复用 `x_article` 稿位，再 `POST /api/days/:date/drafts/:fact/x_article/markdown` 写版并生成本地预览。无卡模式省略 `--plan` 时自动认当日唯一的「X / 长文 / materials 为空」清单行；不唯一、或该行已绑稿件就拒绝，必须显式指认或改用 `--draft`。`--source-key` 两端的空白先去掉再与清单行 `materials`（无空格 `P-` 编号）核对，与工作台 `PUT draft-slots` 的卡号口径一致。缺封面、缺钩帖、封面多张或目录不对都在调用 API 前非零退出，不占稿位。`--slug` 缺省在 `--root`（缺省 `J:/PigeonYang/yangmao-assets/longreads`）下按 `<业务日>/<slug>` 定位。导入不签审、不装版、不排期，之后仍走原发布单签发与 `schedule_direct`（或旧 `schedule`）。
 
 薄壳链的离线输入适配器仍在：
 
