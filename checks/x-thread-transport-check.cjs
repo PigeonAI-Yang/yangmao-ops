@@ -174,16 +174,20 @@ async function bootLane(scan, transport) {
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  for (const file of ["x-post-forms.js", "x-thread-transport.js"])
+  for (const file of ["desktop-identity.js", "x-post-forms.js", "x-thread-transport.js"])
     vm.runInContext(fs.readFileSync(path.join(EXT, file), "utf8"), sandbox, {filename: file});
   sandbox.__waiting = ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5)));
   sandbox.__fakeInspect = eval("(" + "(phase, expected) => ({})" + ")");
   sandbox.__typer = async () => ({textSent: true});
+  // 生产同款注入：background.js 的 desktopIdentity 是 YangmaoDesktopIdentity.shared()
+  // （只有 fields，没有 workWindow），取窗口走 workWindow 访问器。
+  sandbox.__desktopIdentity = sandbox.YangmaoDesktopIdentity.shared();
   const lane = vm.runInContext(`YangmaoXThreadTransport.create({
     engine: () => "chrome", pairingToken: async () => "tok",
     waiting: globalThis.__waiting, reloading: () => false, stops: new Map(),
     inspect: globalThis.__fakeInspect, typeComposerBody: globalThis.__typer,
-    tabLedger: null, desktopIdentity: {workWindow: async () => ({id: 7})},
+    tabLedger: null, desktopIdentity: globalThis.__desktopIdentity,
+    workWindow: () => globalThis.YangmaoDesktopIdentity.workWindow(),
   })`, sandbox);
   return {world, sandbox, lane};
 }
@@ -203,6 +207,25 @@ function jobSeg2(state) {
 }
 
 (async () => {
+  // ── 0. production injection: desktopIdentity=shared() (fields only) must not break workWindow ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobRoot("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const {lane, world, sandbox} = await bootLane(scan, transport);
+    const shared = sandbox.YangmaoDesktopIdentity.shared();
+    ck("prodwire: shared() exposes fields only (no workWindow)",
+       typeof shared.fields === "function" && shared.workWindow === undefined, Object.keys(shared));
+    await lane.poll();
+    const diag = lane.diagnostics();
+    ck("prodwire: work window resolved without TypeError", diag.last_error == null, diag.last_error);
+    const tabs = [...world.tabs.values()];
+    ck("prodwire: tab opened inside managed work window",
+       tabs.length === 1 && tabs[0].windowId === 7, tabs);
+    ck("prodwire: root posting reaches confirmed",
+       diag.last_result?.status === "confirmed" && diag.last_result?.permalink === ROOT_PERMALINK, diag.last_result);
+  }
+
   // ── 1. executor wiring: root execute consumes prepare→begin→one click→reconcile ──
   {
     const transport = transportMock();
@@ -326,6 +349,11 @@ function jobSeg2(state) {
     ck("wiring: lane polled in alarm", /xThreadTransport\.poll\(\)/.test(bg));
     ck("wiring: lane in telemetry diagnostics", /x_thread_transport:xThreadTransport\.diagnostics/.test(bg));
     ck("wiring: composer machinery passed to lane", /stops,inspect,typeComposerBody,/.test(bg));
+    const xThreadCreate = (bg.match(/const xThreadTransport = globalThis\.YangmaoXThreadTransport\.create\(\{[\s\S]*?\}\);/) || [""])[0];
+    ck("wiring: lane receives workWindow accessor",
+       /workWindow:\(\)=>globalThis\.YangmaoDesktopIdentity\.workWindow\(\)/.test(xThreadCreate), xThreadCreate);
+    ck("wiring: lane not handed shared() identity as window provider",
+       !/desktopIdentity/.test(xThreadCreate), xThreadCreate);
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
     ck("wiring: manifest valid", Boolean(manifest.manifest_version));
   }
@@ -342,6 +370,7 @@ function jobSeg2(state) {
     const lane = fs.readFileSync(path.join(EXT, "x-thread-transport.js"), "utf8");
     ck("lane: no direct production writes", !/sqlite|state\/ops/.test(lane));
     ck("lane: no devtools/gui bypass", !/chrome\.devtools|puppeteer|playwright/i.test(lane));
+    ck("lane: never calls workWindow on shared() identity", !/desktopIdentity\.workWindow/.test(lane));
   }
 
   console.log(`x-thread-transport-check: ${pass} passed, ${fail} failed`);
