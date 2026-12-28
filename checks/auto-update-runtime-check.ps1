@@ -220,6 +220,8 @@ try {
   Assert-True ((Compare-VersionText $deployedVersions[1] $deployedVersions[0]) -gt 0) "second deployed version must be monotonically newer even after simulated runtime rollback: $($deployedVersions -join ' -> ')"
   $versionState = Get-Content -LiteralPath (Join-Path $swRuntime 'extension-version-state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   Assert-True ([string]$versionState.version -eq $deployedVersions[1]) 'deploy version high-water mark does not match the latest runtime manifest version'
+  $sourceVersionAfter = [string]((Get-Content -LiteralPath (Join-Path $repoRoot 'browser-extension\manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+  Assert-True ($sourceVersionAfter -eq $sourceVersion) 'deploy-runtime must rotate only the runtime manifest and leave the source manifest version unchanged'
   Pass 'deploy-runtime rotates runtime extension version monotonically so Chrome re-registers the service worker on browser load'
 
   $dryCase = Join-Path $testRoot 'dry-dirty'
