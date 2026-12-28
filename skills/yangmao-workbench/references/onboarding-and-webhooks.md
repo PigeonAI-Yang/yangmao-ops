@@ -51,9 +51,9 @@ CLI 底层调用 `POST /api/browser-extension/runtime-activation`，请求体只
 
 1. 读取部署脚本同步到 `state/runtime/workbench/host/chrome-watchdog/extension-runtime-target.json` 的目标快照（`build_id`、`manifest_version`、active SW 文件名），并逐项对照磁盘 runtime `manifest.json` 与 stamped SW 内的 `BUILD_ID`；快照缺失、畸形或与磁盘运行物不一致都直接 409。
 2. 确认受管 Chrome watchdog `enabled` 且当前 `state="running"`。
-3. 在同一个 SQLite `Immediate` 写事务里 fail-closed 检查提交风险并落下最长 120 秒的领取闸。任一条件存在都返回 409，且不触碰浏览器：`preparing` 在途单、最近产生提交意图且尚无回执的 `unknown` 风险单、截止时刻落在激活窗口内的 `queued` 单、未收尾的受管打开/截图请求、新鲜 worker telemetry 明示的短帖/车道 busy。409 响应带 `blockers`、`prior_worker`、`prior_jobs`，足以定位原单。
+3. 在同一个 SQLite `Immediate` 写事务里 fail-closed 检查提交风险并落下最长 120 秒的领取闸。任一条件存在都返回 409，且不触碰浏览器：`preparing` 在途单、最近产生提交意图且尚无回执的 `unknown` 风险单、截止时刻落在激活窗口内的 `queued` 单、未收尾的受管打开/截图请求、新鲜 worker telemetry 明示的短帖/车道 busy、X 名单仍未失活结算的 `claimed/capturing` 采集单。409 响应带 `blockers`、`prior_worker`、`prior_jobs`（含 `x_list_active_captures`），足以定位原单。
 4. 闸落下后，服务端调用受管 Chrome launcher 的 `Stop` 动作。该动作只关闭命令行与专用 profile 精确匹配的原受管 PID；占用关系不明、受管 PID 未退出或 profile 仍有浏览器进程时失败，绝不扫描或停止用户日常浏览器。
-5. 既有 watchdog 按原启动路径恢复受管 Chrome。领取闸只拦 `next/claim/reconcile`、受管打开请求与截图请求的新工作，不拦已经在协议上必须收尾的 `intent/finish/open-finish/shot-finish`；但由于激活前置检查已拒绝在途单，正常路径不存在被激活打断的写单。
+5. 既有 watchdog 按原启动路径恢复受管 Chrome。领取闸只拦短帖 `next/claim/reconcile`、X 名单 `next/claim`、受管打开请求与截图请求的新工作，不拦已经在协议上必须收尾的 `intent/finish/open-finish/shot-finish` 或 X 名单在途 `batch/heartbeat/finish`；但由于激活前置检查已拒绝在途单，正常路径不存在被激活打断的写单/采单。
 6. 新 worker 心跳自报的 `build_id` 与目标快照逐字符一致且 `booted_at` 是激活后的新 boot 时，单行激活状态从 `pending` 结转为 `completed`。过期未读到目标 boot 为 `expired`；launcher 失败为 `failed`。错误 build 重启不会解除领取闸。
 
 CLI 成功输出一行机器可读 JSON：`ok:true`、目标快照、激活状态、`health`、`window_health` 与 `job_integrity`。成功判据是最新 Chrome worker `build_id` 等于目标、`manifest_version` 不低于目标、`worker.heartbeat_fresh=true`，默认要求 `window-health.posting.status="ok"`，并对比激活前快照确认没有原有工作单因换装新落入 `unknown/not_submitted`。非 2xx/409 或超时都原样带出服务端响应；不要把 409 当成可绕过错误。

@@ -4787,9 +4787,14 @@ chrome.runtime.onStartup.addListener(()=>{
   // Top-level evaluation already reports telemetry; polling here also resumes work
   // immediately instead of waiting for the first 30-second alarm tick.
   void pollDue();
+  void listTransport.poll().catch(()=>{});
 });
 chrome.alarms.create(POLL,{periodInMinutes:0.5,persistAcrossSessions:true});
 void reportTelemetry();
+// Service-worker 启动本身就是孤儿回收触发点：telemetry 先登记新 boot，
+// 紧接着询问服务端 next；服务端据此识别上一代 worker 留下的 claimed/capturing
+// 并结算释放串行位。失败不吞进业务路径，30 秒 alarm 仍会重试。
+void listTransport.poll().catch(()=>{});
 chrome.alarms.onAlarm.addListener(async alarm=>{
   if(alarm.name===CLOSEOUT_ALARM){
     if(!reloading)void runOrphanSweep("periodic").catch(()=>{});

@@ -9,13 +9,15 @@
 | 晨采一屏总览 | UI `http://127.0.0.1:8774/?view=morning`；API `GET /api/days/:date/morning-overview` |
 | 读取晨采原件 | `GET /api/days/:date/morning-overview-artifact/:kind`；有效 `kind` 固定为 `hn-scan`、`nodeseek-info-scan`、`nodeseek-carpool-scan`、`v2ex-scan`、`linux-do-scan`、`reddit-w2`、`telegram` |
 | X 六名单交接投影 | `GET /api/days/:date/morning-x-lists`；`POST` 同路径只供 `actor:"采集"` 签收本地原件并重投影，不是 AI 常规派单入口 |
-| X 名单 intake | `POST /api/x-list-intake`；AI 常用 same-host 动作 `summary/grant/grant_reserved/continue`，`claim/batch/finish` 属已配对扩展执行端，不用 AI 手动重放 |
+| X 名单 intake | `POST /api/x-list-intake`；AI 常用 same-host 动作 `summary/grant/grant_reserved/continue`，`claim/batch/heartbeat/finish` 属已配对扩展执行端，不用 AI 手动重放 |
 | W1 来源状态 | `GET /api/days/:date/morning-w1` |
 | W1 漏班补缺 | `POST /api/days/:date/morning-w1`，body `{action:"catch_up"}`；仅当响应 `automatic.catchup_available:true` 且本日获 Native 接班许可时有效 |
 | W1 修复重读 | `POST /api/days/:date/morning-w1`，body `{action:"repair","groups":["<w1_groups.id>"],"actor":"采集","reason":"<为什么原回执是读取器缺陷>","allow_access_stop_retry":false}`；`allow_access_stop_retry` 省略等同 false，只重排已结账的 `partial/not_read` 组。登录、拒绝、验证、401/403/407/429 证据不能用它绕过。仅当人工核对旧停点已失效时，才可对个别 `protected_stop` 组显式传 `allow_access_stop_retry:true`；每组重试仍由正式读取器重新取证 |
 | W1 静态 JS shell 渲染补跑 | `POST /api/days/:date/morning-w1`，body `{action:"render","groups":["<w1_groups.id>"],"actor":"采集","reason":"<为什么要补跑渲染>"}`；只接受已结账、HTTP 200、静态正文不足且保存原件被服务端判定为 SPA/JS shell 的 `partial` 组。登录/验证、401/403/404/407/429、DNS/TLS/传输失败、非 shell 正文都不是候选；重复调用对在途渲染单幂等返回 `already_active`，终态单按同一组重排；该动作只复核已结账证据，可用于前一业务日补跑，不受“仅本日开班”限制 |
 | W1 render intake | `POST /api/w1-render-intake`（大请求上限 8MB）；`next/claim/finish` 属已配对受管 Chrome 扩展执行端，AI 只可用 same-host `summary` 查看渲染单 |
 | Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB）；AI 常用 same-host 动作 `summary/grant/repair`，`next/claim/finish` 属已配对扩展执行端 |
+
+X 名单领取租约由服务端权威结算：claimed/capturing 超过 deadline、15 分钟无进展，或同一浏览器实例的新一代扩展 worker 在领取后启动，都会结算为 `undelivered` 并释放串行位；提前失活/孤儿单的回执 reason 是 `lease_heartbeat_expired`。扩展的 `heartbeat` 只在 `progress` 前进时续租，同序号返回 `renewed:false`。操作岗撤销或租约失活后，只有在确认属于采集通道中断时才用 `continue` + `expected_receipt_sha256`（当前 undelivered 回执散列）显式补缺；服务端会把 `finished_at` 或回执 `revoked_at/settled_at` 转入 prior attempt，重排后由 `batch_base` 接着原断点批次编号继续上行。不要用 SQL 改单，也不要重新 `grant` 同日同名单。
 
 `morning-overview` 响应按 `groups[].lanes[]` 给出 X 六名单、论坛/Linux DO/V2EX、W1、Reddit、GitHub 和其他来源；每条 lane 有 `status`、`items`、`updated_at`、`reason`、`receipt`、`control_href` 与 `action_available`。`receipt` 可能是上面的 artifact href，也可能是 `/api/days/:date/native-material/<sha>` 或 `null`；NodeSeek 的完整原件列表在 `extra_receipts[]`。不要用 SQLite 猜晨采状态。
 

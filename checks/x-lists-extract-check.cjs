@@ -847,6 +847,34 @@ async function scenarioFailure(stopReason,label){
     check("B.batch.finish-full-set",fin[0]?.body?.outcome==="capture"&&fin[0]?.body?.capture?.posts?.length===4,JSON.stringify(fin[0]?.body?.capture?.posts?.length));
   }
 
+  // B6: issue #277 租约心跳/断点批次号——run 启动即向服务端报 progress；
+  // 补缺重排后服务端下发 batch_base，上行批次从断点账继续编号，绝不从 0 覆盖。
+  {
+    const job=makeJob("batch-base-heartbeat");
+    job.batch_base=40;
+    globalThis.__ymHarnessJobs[job.id].batch_base=40;
+    const world=makeFailWorld([job]);
+    globalThis.YangmaoLists={run:async(args,helpers,onBatch)=>{
+      await helpers.navigate(args.tabId,args.packet.list_url);
+      await onBatch(0,[{status_id:"8301",text:"continued"}]);
+      return{count:1,posts:[{status_id:"8301",text:"continued"}],
+        boundary:{stop_reason:"boundary_reached",network_stop_evidence:null},
+        window:args.packet.window};
+    }};
+    delete globalThis.YangmaoListTransport;
+    eval(transportSrc);
+    const t=globalThis.YangmaoListTransport;
+    const lane=makeLane(t,makeLedger(),world);
+    await lane.poll();
+    const hb=world.calls.find(c=>c.action==="heartbeat");
+    check("B.heartbeat.sent",!!hb&&hb.body.id===job.id&&hb.body.lease===job.lease&&Number.isSafeInteger(hb.body.progress),
+      JSON.stringify(hb?.body||null));
+    const b=world.calls.find(c=>c.action==="batch");
+    check("B.batch.base-offset",b?.body?.batch_no===40,JSON.stringify(b?.body||null));
+    const fin=world.calls.filter(c=>c.action==="finish");
+    check("B.batch.base-finish",fin.length===1,`finish=${fin.length}`);
+  }
+
   // ============================ Part D: run() anomaly 台账（六期） ============================
   // scripted evalIn：captureBatchInPage 回喂预制 snapshot（probe 带
   // hydration_retry），其余页面函数序列化进 jsdom 实跑；scroll 首批后

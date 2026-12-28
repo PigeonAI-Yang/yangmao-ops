@@ -39,7 +39,7 @@ type IntakeView = {
 };
 type MorningOriginal = {file?: string; source_sha256?: string; receipt?: string};
 type MorningLedger = {lists?: {list_id?: string; originals?: MorningOriginal[]}[]};
-type Continuation = {day: string; listId: string; id: number; attempt: number; sha: string; kind: "file"|"receipt"};
+type Continuation = {day: string; listId: string; id: number; attempt: number; sha: string; kind: "file"|"receipt"; finishedAt?: string | null};
 
 // 与后端 x_list_handoff.business_day 一致：北京时间减 3.5 小时落自然日。
 function businessDay() {
@@ -67,6 +67,7 @@ const STOP_LABEL: Record<string, string> = {
   window_closed_before_claim: "窗口关闭前未领取",
   window_closed_while_waiting_for_visibility: "等待可见时窗口关闭",
   claim_expired_without_receipt: "领取后未交回",
+  lease_heartbeat_expired: "领取租约失活",
   operator_revoked: "操作岗撤销",
 };
 
@@ -208,18 +209,19 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
       if (!sha || !/^[a-f0-9]{64}$/.test(sha)) return null;
       return {day, listId: row.list_id, id: job.id, attempt: job.attempt ?? 1, sha, kind: "file"};
     }
-    // failed 臂:环境失败补缺,用 expected_receipt_sha256(回执指纹)。
-    // 覆盖 local_entry/environment_zero_capture/known_reader_099_failure 三类。
-    if (job.state === "failed") {
+    // failed/undelivered 回执臂:环境失败或已核实采集中断补缺,用
+    // expected_receipt_sha256(回执指纹)。operational_interruption 覆盖
+    // 操作岗撤销与租约失活；撤销/失活本身不是证据,散列绑定的原回执才是。
+    if (job.state === "failed" || (job.state === "undelivered" && job.continuation_kind === "operational_interruption")) {
       const sha = job.expected_receipt_sha256;
       if (!sha || !/^[a-f0-9]{64}$/.test(sha)) return null;
-      return {day, listId: row.list_id, id: job.id, attempt: job.attempt ?? 1, sha, kind: "receipt"};
+      return {day, listId: row.list_id, id: job.id, attempt: job.attempt ?? 1, sha, kind: "receipt", finishedAt: job.finished_at ?? null};
     }
     return null;
   }
 
   function sameContinuation(a: Continuation | null, b: Continuation | null) {
-    return !!a && !!b && a.day === b.day && a.listId === b.listId && a.id === b.id && a.attempt === b.attempt && a.sha === b.sha && a.kind === b.kind;
+    return !!a && !!b && a.day === b.day && a.listId === b.listId && a.id === b.id && a.attempt === b.attempt && a.sha === b.sha && a.kind === b.kind && a.finishedAt === b.finishedAt;
   }
 
   async function continueList(chosen: Continuation) {
@@ -236,7 +238,7 @@ export function XListIntake({selectedDay}: {selectedDay?: string | null}) {
       const result = await jsonRequest<{id: number; list_id: string; state: string; attempt: number}>(
         "/api/x-list-intake", "POST", {
           action: "continue", id: chosen.id, actor: who, reason: why,
-          ...(chosen.kind === "file" ? {expected_source_sha256: chosen.sha} : {expected_receipt_sha256: chosen.sha}),
+          ...(chosen.kind === "file" ? {expected_source_sha256: chosen.sha} : {expected_receipt_sha256: chosen.sha, ...(chosen.finishedAt ? {expected_finished_at: chosen.finishedAt} : {})}),
         },
       );
       if (result.id !== chosen.id || result.list_id !== chosen.listId || result.state !== "queued" || result.attempt !== chosen.attempt + 1) {
