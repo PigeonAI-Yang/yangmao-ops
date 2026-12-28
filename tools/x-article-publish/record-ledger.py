@@ -4,6 +4,7 @@
 # 初次落账先写 awaiting_quote_closure，quote 钩帖闭环后由 update-quote-ledger.py 结算终态。
 import sys, json, sqlite3, argparse
 from datetime import datetime, timezone
+from sqlite_path import shell_compatible_path
 
 p = argparse.ArgumentParser()
 p.add_argument("db")
@@ -13,7 +14,7 @@ a = p.parse_args()
 now = datetime.now(timezone.utc).isoformat()
 payload = json.load(open(a.payload, encoding="utf8"))
 outcome = json.load(open(a.outcome, encoding="utf8"))
-db = sqlite3.connect(a.db)
+db = sqlite3.connect(shell_compatible_path(a.db))
 rows = db.execute("""SELECT task,day,fact,channel,actor,account,profile,origin,due,granted,carrier
  FROM x_local_dispatch WHERE task=? OR (day=? AND fact=? AND channel='x_article')""",
  (int(a.task), a.day, a.fact)).fetchall()
