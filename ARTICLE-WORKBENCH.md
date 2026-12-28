@@ -10,7 +10,7 @@
 
 以原单 `/api/days/:date/role-work/:id/browser` 为基址：
 
-- `GET` 的 `article_workbench` 提供 `editor`、`actor`、`account`、`current_revision`、`current_fingerprint`、`phase`、`account_stop`、`creation` 和 `run`。`creation` 区分 `planned`、`awaiting_reconciliation`、`bound`；旧执行器自己的待核记录显示 `legacy_reconciliation_required`，不纳入新建。 `run` 是已经持久记录的装版办理；为空时不能显示“已装版”。`clock_running` 只表示本机时钟运行，`schedule` 是本单实际本机排期，包含 `due_at`（同 `target_at`）、`deadline_at`、`catchup_until`、`effective_deadline_at`、`wait_reason`、`intent_at`、`public_url` 与 `outcome`，未排期时为空。放行时间、计划时间和实际发布时间分别显示。
+- `GET` 的 `article_workbench` 提供 `editor`、`actor`、`account`、`current_revision`、`current_fingerprint`、`phase`、`account_stop`、`creation` 和 `run`。`creation` 区分 `planned`、`awaiting_reconciliation`、`bound`；旧执行器自己的待核记录显示 `legacy_reconciliation_required`，不纳入新建。 `run` 是已经持久记录的装版办理；为空时不能显示“已装版”。`phase` 对没有旧装版回执、由 `schedule_direct` 排期的稿件直接报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），此时 `run` 为空、`schedule.object` 为 `direct:article-workbench`。`clock_running` 只表示本机时钟运行，`schedule` 是本单实际本机排期，包含 `due_at`（同 `target_at`）、`deadline_at`、`catchup_until`、`effective_deadline_at`、`wait_reason`、`intent_at`、`public_url` 与 `outcome`，未排期时为空。放行时间、计划时间和实际发布时间分别显示。
 - `POST /normal` 沿已选浏览器正常打开。有原单绑定就打开那个编辑地址；没有绑定则打开 Articles 入口，不选择或创建其它草稿。打开请求不是页内验证。等待旧创建回执的单仍先对账。
 - 旧记录待对账时，若同一原单的历史装版账、原槽位和绑定事件都指向同一草稿，`historical_draft` 返回旧草稿编号、当时稿版与历史回执状态。该字段只作历史展示，不给浏览器地址、不产生当前绑定，也不解除任何访问停点。
 - `POST /draft` 的包络为 `{"action":"article_workbench","actor":"原发布单办理人","command":{"step":"…"}}`，返回 `{ article_workbench, packet, submission }`。`submission` 仅在 `claim_scheduled` 有值。建稿与装版各自沿原单保存操作标识 `operation`，没有另外的稿号。
@@ -25,6 +25,7 @@
 | `inspect` | `operation` | 读回同一份冻结材料，只读。窗口关闭、断连或响应丢失时用来核原稿。 |
 | `readback` | `operation`, `phase`, `observed` | 依次记录 `layout`、`private_preview`、`reopened`。每次报告浏览器实际读到的同一稿件。 |
 | `schedule` | `operation`, `confirmed: true`, `window: {due_at, deadline_at?, catchup_until?, catchup_confirmed?}` | 从原发布单一次排期放行，不需先调 `release`。稿版、指纹、草稿 ID 和时窗固定进同一条发布账。同参数重复提交放行请求只读回原记录。 |
+| `schedule_direct` | `confirmed: true`, `window: {due_at, deadline_at?, catchup_until?, catchup_confirmed?}` | 从未开始旧装版办理的审定稿直接排期：不要 `operation`、不产生 `article_workbench_receipts`，也不写 `firefox_article_work`。要求当前版 approved、已完成 `approve_layout`、`quote_copy` 非空、发布岗已签收并 claimed；排期行写 `x_local_dispatch`（`carrier='article_workbench'`、`state='queued'`、`object='direct:article-workbench'`），到点后由同一套薄壳链执行与钩帖闭环。已用旧装版/放行/原帖办理的稿件，或已有平台排期/原帖的稿件一律拒绝。 |
 | `claim_scheduled` | `operation`, `observed` | 供浏览器实施接入。原时钟到点、长文开关开启，且仍在已批准窗口内，浏览器提交同一编辑页的到点观察。后端复核账号、正文、媒体、稿版和同账号防重门槛，原子记录意图，并只返回一次 `scheduled_browser_submit` 包。 |
 | `release` | `operation`, `confirmed: true` | 既有仅人工的即时放行，不记到点计划。排期请用 `schedule`。 |
 | `begin_manual_submit` | `operation`, `confirmed: true`, `observed` | 既有仅人工的即时路径。已经登记本机排期的稿件，包括已过期的稿件，不可从此路径绕过。 |

@@ -81,6 +81,11 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 （materialize-from-db.py → materialize.mjs → publish-article.mjs）执行。缺 quote 钩帖文案
 不能排期；执行准备失败写 `blocked`，提交后任何未知都写 `awaiting_reconciliation`。
 
+排期行的来源不由本引擎区分：原发布单对已办旧装版的稿件用 `schedule`，对已审定但从未
+办旧装版的稿件用 `schedule_direct`；两者都写同一条 `x_local_dispatch`
+（`carrier=article_workbench`），`schedule_direct` 的行没有 `firefox_article_work`
+记录、`object` 记哨兵 `direct:article-workbench`，薄壳链照常新建草稿并闭环钩帖。
+
 ## 反模式硬约束
 
 严禁 GUI/DevTools 手贴脚本、点屏幕或抢焦点绕过 `publish-article.mjs` + `/api/article-shell`；

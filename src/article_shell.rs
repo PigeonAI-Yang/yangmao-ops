@@ -101,7 +101,7 @@ fn intent_fields(p: &Value) -> ApiResult<Option<(IntentKind, String)>> {
     Ok(Some((IntentKind::Article, format!("article:{day}:{fact}"))))
 }
 
-fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<String>> {
+pub(crate) fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<String>> {
     let Some((kind, preimage)) = intent_fields(p)? else {
         return Ok(None);
     };

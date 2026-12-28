@@ -28,6 +28,10 @@ const CHANNEL: &str = "x_article";
 const SHORT: &str = "x";
 const ARTICLE_BROWSER: &str = "article_workbench";
 const ARTICLE_SHELLING: &str = "shell_dispatching";
+// 直接排期的长文行没有旧装版草稿：薄壳链自己在受管 Chrome 里新建草稿，
+// 因此 object 用这个哨兵值占位，而不是 X 编辑地址。旧链门禁与新视图都按
+// 它区分「已审定直接排期」和「旧 firefox_article_work 装版后放行」。
+pub(crate) const DIRECT_ARTICLE_OBJECT: &str = "direct:article-workbench";
 const SHELL_RUNNER: &str = "x-article-publish-shell";
 const SHELL_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(35 * 60);
 const QUOTE_CLOSEOUT_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(12 * 60);
@@ -506,10 +510,35 @@ pub(crate) fn grant_article_browser(
     browser_work::event(db, task, "x-dispatch-granted", &saved.view().to_string())
 }
 
+// 直接排期的行没有旧 firefox_article_work/article_workbench_receipts 办理。
+// 它不是「没有原稿回执就放行」：稿版与 quote 钩帖仍由 tick/launch 的
+// approved/quote_copy/work_claimed 闸现场复核；这里只确认没有别的渠道
+// （平台排期、原帖，或旧链已经开始的放行/提交）在这条稿上逃逸。
+fn direct_article_row(e: &Entry) -> bool {
+    e.carrier == ARTICLE_BROWSER && e.object == DIRECT_ARTICLE_OBJECT
+}
+
 fn browser_article_outside(db: &Connection, e: &Entry) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2
-        AND channel='x_article' AND (planned_at IS NOT NULL OR post_id IS NOT NULL))
-        OR NOT EXISTS(SELECT 1 FROM article_workbench_receipts b JOIN firefox_article_work w USING(task)
+    let planned: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM manual_x_handoffs WHERE day=?1 AND fact=?2
+        AND channel='x_article' AND (planned_at IS NOT NULL OR post_id IS NOT NULL))",
+        params![e.day, e.fact],
+        |r| r.get(0),
+    )?;
+    if planned {
+        return Ok(true);
+    }
+    if direct_article_row(e) {
+        return db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM firefox_article_work w
+              LEFT JOIN article_workbench_receipts b USING(task)
+              WHERE w.task=?1 AND (w.release_at IS NOT NULL OR w.public_url IS NOT NULL
+                OR b.intent_at IS NOT NULL OR b.public IS NOT NULL))",
+            params![e.task],
+            |r| r.get(0),
+        );
+    }
+    db.query_row("SELECT NOT EXISTS(SELECT 1 FROM article_workbench_receipts b JOIN firefox_article_work w USING(task)
           WHERE b.task=?3 AND w.day=?1 AND w.fact=?2 AND w.rev=?4 AND w.digest=?5 AND w.object=?6
             AND b.reopened IS NOT NULL AND b.intent_at IS NULL AND w.release_at IS NOT NULL AND w.public_url IS NULL)",
         params![e.day,e.fact,e.task,e.rev,e.digest,e.object],|r|r.get(0))
@@ -1260,6 +1289,29 @@ fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
     }
 }
 
+// 到点的 ready_for_browser 行原子切入薄壳执行态；同一行只能领取一次。
+fn claim_shell_dispatch(tx: &Connection, row: &Entry) -> Result<bool> {
+    let at = now();
+    let data = json!({"reason":"due_for_thin_shell","runner":SHELL_RUNNER,
+        "started_at":at,"due_at":row.due,
+        "window":if row.catchup(Utc::now()){"catchup"}else{"regular"}});
+    let claimed = tx.execute(
+        "UPDATE x_local_dispatch SET state=?2,outcome=?3,updated=?4
+         WHERE task=?1 AND carrier=?5 AND state='ready_for_browser' AND intent IS NULL AND post IS NULL",
+        params![row.task, ARTICLE_SHELLING, data.to_string(), at, ARTICLE_BROWSER],
+    )?;
+    if claimed == 1 {
+        browser_work::event(
+            tx,
+            row.task,
+            "x-dispatch-result",
+            &json!({"state":ARTICLE_SHELLING,"detail":data}).to_string(),
+        )
+        .map_err(|err| anyhow::anyhow!("{}", err.1))?;
+    }
+    Ok(claimed == 1)
+}
+
 fn launch_ready_article_shells(app: &App, db: &mut Connection) -> Result<()> {
     if !auto_article_shell_enabled(app) {
         return Ok(());
@@ -1333,26 +1385,8 @@ fn launch_ready_article_shells(app: &App, db: &mut Connection) -> Result<()> {
                     || browser_article_outside(&tx, &row)?
                 {
                     blocked(&tx, &row, json!({"reason":"release_guard_changed","runner":SHELL_RUNNER}))?;
-                } else {
-                    let at = now();
-                    let data = json!({"reason":"due_for_thin_shell","runner":SHELL_RUNNER,
-                        "started_at":at,"due_at":row.due,
-                        "window":if row.catchup(Utc::now()){"catchup"}else{"regular"}});
-                    let claimed = tx.execute(
-                        "UPDATE x_local_dispatch SET state=?2,outcome=?3,updated=?4
-                         WHERE task=?1 AND carrier=?5 AND state='ready_for_browser' AND intent IS NULL AND post IS NULL",
-                        params![row.task, ARTICLE_SHELLING, data.to_string(), at, ARTICLE_BROWSER],
-                    )?;
-                    if claimed == 1 {
-                        browser_work::event(
-                            &tx,
-                            row.task,
-                            "x-dispatch-result",
-                            &json!({"state":ARTICLE_SHELLING,"detail":data}).to_string(),
-                        )
-                        .map_err(|err| anyhow::anyhow!("{}", err.1))?;
-                        job = Some(shell_job_for(app, &row));
-                    }
+                } else if claim_shell_dispatch(&tx, &row)? {
+                    job = Some(shell_job_for(app, &row));
                 }
             }
             tx.commit()?;
@@ -1930,3 +1964,354 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         _ => reconcile(&app.db, &fresh, observer, input),
     }
 }
+
+#[cfg(test)]
+mod direct_article_schedule_tests {
+    use super::*;
+    use crate::browser_work::article_workbench;
+    use sha2::{Digest, Sha256};
+
+    const FACT: &str = "F-direct-1";
+    const ACTOR: &str = "CEO";
+    const TASK: i64 = 4242;
+    const AUTHOR: i64 = 4200;
+    const QUOTE: &str = "这期长文的钩帖文案 https://x.com/ymtuanlive/status/1234567890123456789";
+
+    fn beijing() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(28_800).unwrap()
+    }
+
+    fn today() -> String {
+        Utc::now()
+            .with_timezone(&beijing())
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    fn store() -> (Arc<App>, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut app = (*crate::finish_entry_tests::test_app()).clone();
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        // Windows 时钟粒度会撞同一纳秒；测试并发时再加一道进程内序号。
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        app.db = std::env::temp_dir().join(format!(
+            "ym-direct-article-{}-{nonce}-{seq}.sqlite3",
+            std::process::id()
+        ));
+        let path = app.db.clone();
+        (Arc::new(app), path)
+    }
+
+    // 已审定 x_article：draft + approved + approve_layout + 封面 + quote 钩帖，
+    // 发布岗已签收并 claimed。没有任何旧 firefox_article_work/receipts 记录。
+    fn seed(c: &Connection, day: &str) -> String {
+        let cover = b"\x89PNG\r\n\x1a\ndirect-article-cover".to_vec();
+        let cover_id = format!("{:x}", Sha256::digest(&cover));
+        c.execute(
+            "INSERT INTO local_media(day,fact,id,mime,bytes) VALUES(?1,?2,?3,'image/png',?4)",
+            params![day, FACT, cover_id, cover],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO drafts(day,fact,channel,owner,fact_snapshot)
+             VALUES(?1,?2,'x_article','X 长文编辑','{}')",
+            params![day, FACT],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at)
+             VALUES(?1,?2,'x_article',1,'直接排期的长文','第一段正文。\n\n第二段正文。',?3)",
+            params![day, FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_reviews(day,fact,channel,rev,decision,note,reviewed_at)
+             VALUES(?1,?2,'x_article',1,'approved','无硬错',?3)",
+            params![day, FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO layout_reviews(day,fact,channel,rev,reviewed_at)
+             VALUES(?1,?2,'x_article',1,?3)",
+            params![day, FACT, now()],
+        )
+        .unwrap();
+        layout(c, day, &cover_id, Some(QUOTE));
+        c.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+             VALUES(?1,?2,?3,'article','长文','交付',?4,'写手','写手','CEO','received',?5)",
+            params![AUTHOR, day, format!("article:{FACT}"), FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+             VALUES(?1,?2,?3,'publish','长文发布','交付',?4,'CEO','CEO','CEO','claimed',?5)",
+            params![TASK, day, format!("publish:{FACT}"), FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO role_work_packages(task_id,seq,day,fact,channel,rev,result,artifact,delivered_at,received_by,received_at)
+             VALUES(?1,1,?2,?3,'x_article',1,'正文','稿',?4,?5,?4)",
+            params![AUTHOR, day, FACT, now(), ACTOR],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at)
+             VALUES('x_article_local_dispatch',1,'09:00',NULL,1,?1)",
+            [now()],
+        )
+        .unwrap();
+        cover_id
+    }
+
+    fn layout(c: &Connection, day: &str, cover_id: &str, quote: Option<&str>) {
+        let mut body = json!({"cover":cover_id,"images":[]});
+        if let Some(quote) = quote {
+            body["quote_copy"] = json!(quote);
+        }
+        c.execute(
+            "INSERT OR REPLACE INTO draft_layouts(day,fact,channel,rev,body)
+             VALUES(?1,?2,'x_article',1,?3)",
+            params![day, FACT, body.to_string()],
+        )
+        .unwrap();
+    }
+
+    // 到期时刻按北京时间给出；窗口仍走生产同一套 parse/check_due。
+    fn stamps(offset_seconds: i64) -> (String, String, DateTime<Utc>) {
+        let due = Utc::now() + Duration::seconds(offset_seconds);
+        let at = |v: DateTime<Utc>| v.with_timezone(&beijing()).to_rfc3339();
+        (at(due), at(due + Duration::seconds(30)), due)
+    }
+
+    fn publish_window(due_at: &str, closes_at: &str) -> crate::x_dispatch::PublishWindow {
+        crate::x_dispatch::PublishWindow {
+            due_at: due_at.to_owned(),
+            deadline_at: Some(closes_at.to_owned()),
+            catchup_until: None,
+            catchup_confirmed: false,
+        }
+    }
+
+    #[test]
+    fn approved_article_reaches_thin_shell_without_legacy_workbench() {
+        let (app, path) = store();
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let pack = article_delivery::package(&db, &day, TASK, ACTOR).unwrap();
+        assert!(pack.quote_copy().is_some());
+        assert_eq!(
+            article_workbench::view(&db, &day, TASK, ACTOR, true, false).unwrap()["phase"],
+            "awaiting_original_draft"
+        );
+
+        let (due_at, closes_at, due) = stamps(1);
+        // 线上 JSON 形状：step 名与字段必须能按合同反序列化。
+        let command: crate::browser_work::article_workbench::Command =
+            serde_json::from_value(json!({
+                "step": "schedule_direct", "confirmed": true,
+                "window": {"due_at": due_at, "deadline_at": closes_at,
+                    "catchup_until": null, "catchup_confirmed": false}}))
+            .unwrap();
+        assert!(matches!(
+            command,
+            crate::browser_work::article_workbench::Command::ScheduleDirect { .. }
+        ));
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert_eq!(row.carrier, ARTICLE_BROWSER);
+        assert_eq!(row.object, DIRECT_ARTICLE_OBJECT);
+        assert_eq!(row.rev, pack.revision);
+        assert_eq!(row.digest, pack.fingerprint);
+        assert_eq!(row.actor, ACTOR);
+        assert_eq!(row.account, ACCOUNT);
+        assert_eq!(row.origin, "https://x.com");
+        assert!(row.closes.is_some(), "常规截止须写入排期窗口");
+        assert!(direct_article_row(&row));
+        assert!(!browser_article_outside(&db, &row).unwrap());
+        let legacy: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM firefox_article_work)
+                    OR EXISTS(SELECT 1 FROM article_workbench_receipts)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!legacy, "直接排期不写旧装版账或回执");
+        // 同参数重排幂等：不新增行、不改原行。
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let view = article_workbench::view(&db, &day, TASK, ACTOR, true, false).unwrap();
+        assert_eq!(view["phase"], "scheduled");
+        assert_eq!(view["schedule"]["object"], DIRECT_ARTICLE_OBJECT);
+        assert_eq!(view["schedule"]["schedule_type"], "local");
+        assert!(view["run"].is_null());
+
+        let mut tick_db = connection(&path).unwrap();
+        for _ in 0..60 {
+            if Utc::now() > due {
+                tick_article_browser(&app, &mut tick_db).unwrap();
+            }
+            if load(&tick_db, TASK).unwrap().unwrap().state == "ready_for_browser" {
+                break;
+            }
+            thread::sleep(StdDuration::from_millis(100));
+        }
+        let row = load(&tick_db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "ready_for_browser", "到点须推进到薄壳可领取态");
+        assert!(!browser_article_outside(&tick_db, &row).unwrap());
+        assert_eq!(
+            article_workbench::view(&tick_db, &day, TASK, ACTOR, true, false).unwrap()["phase"],
+            "ready_for_browser"
+        );
+
+        let tx = tick_db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(claim_shell_dispatch(&tx, &row).unwrap());
+        assert!(!claim_shell_dispatch(&tx, &row).unwrap(), "同一行只能领取一次");
+        tx.commit().unwrap();
+        let row = load(&tick_db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, ARTICLE_SHELLING);
+        assert!(row.intent.is_none() && row.post.is_none());
+
+        // 既有 /api/article-shell 必须接受这张排期行（publish-article.mjs --workbench-scheduled）。
+        let packet = json!({"task":TASK,"day":day,"fact":FACT,"digest":pack.fingerprint,
+            "note":"正文","media":{},"verifyOnly":false,"scheduledDispatch":true});
+        assert!(crate::article_shell::intent(&tick_db, &packet).unwrap().is_some());
+        let mut unmarked = packet.clone();
+        unmarked.as_object_mut().unwrap().remove("scheduledDispatch");
+        assert!(
+            crate::article_shell::intent(&tick_db, &unmarked).is_err(),
+            "已有排期行的稿件不能借手工薄壳入口绕过"
+        );
+    }
+
+    #[test]
+    fn legacy_rows_still_need_receipts_and_configured_handoffs_still_block() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let digest = "a".repeat(64);
+        // 旧链排期行（object 是 X 编辑地址）没有回执/装版，仍按旧门禁判 outside。
+        db.execute(
+            "INSERT INTO x_local_dispatch(task,day,fact,channel,rev,digest,actor,account,object,profile,origin,due,granted,state,updated,carrier)
+             VALUES(?1,?2,?3,'x_article',1,?4,?5,'@ymtuanlive','https://x.com/compose/articles/edit/123456789012345','','https://x.com',?6,?6,'ready_for_browser',?6,'article_workbench')",
+            params![TASK, day, FACT, digest, ACTOR, now()],
+        )
+        .unwrap();
+        let legacy = load(&db, TASK).unwrap().unwrap();
+        assert!(!direct_article_row(&legacy));
+        assert!(browser_article_outside(&db, &legacy).unwrap());
+        // 换成直接排期行后放行，但平台排期一出现就重新判 outside。
+        db.execute(
+            "UPDATE x_local_dispatch SET object=?2 WHERE task=?1",
+            params![TASK, DIRECT_ARTICLE_OBJECT],
+        )
+        .unwrap();
+        let direct = load(&db, TASK).unwrap().unwrap();
+        assert!(!browser_article_outside(&db, &direct).unwrap());
+        db.execute(
+            "INSERT INTO manual_x_handoffs(day,fact,channel,rev,digest,prepared_at,planned_at)
+             VALUES(?1,?2,'x_article',1,?3,?4,?4)",
+            params![day, FACT, digest, now()],
+        )
+        .unwrap();
+        assert!(browser_article_outside(&db, &direct).unwrap());
+    }
+
+    #[test]
+    fn direct_schedule_refuses_missing_quote_hook_and_legacy_operation() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        let cover_id = seed(&db, &day);
+        // 缺 quote 钩帖文案的版本不能排期。
+        layout(&db, &day, &cover_id, None);
+        let (due_at, closes_at, _) = stamps(60);
+        let error = article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("quote 钩帖文案"), "{}", error.1);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // 未明确确认同样拒绝。
+        layout(&db, &day, &cover_id, Some(QUOTE));
+        let (due_at, closes_at, _) = stamps(60);
+        let error = article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            false,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("确认"), "{}", error.1);
+        // 旧链一旦开始装版/放行，只能沿原操作核对，不能改走直接排期。
+        db.execute(
+            "INSERT INTO firefox_article_work(task,day,fact,rev,digest,object)
+             VALUES(?1,?2,?3,1,?4,'https://x.com/compose/articles/edit/123456789012345')",
+            params![TASK, day, FACT, "b".repeat(64)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO article_workbench_receipts(task,operation,expected,started_at)
+             VALUES(?1,'legacy-op-1','{}',?2)",
+            params![TASK, now()],
+        )
+        .unwrap();
+        let (due_at, closes_at, _) = stamps(60);
+        let error = article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("沿原操作核对"), "{}", error.1);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
