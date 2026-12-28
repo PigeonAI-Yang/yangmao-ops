@@ -15,6 +15,7 @@ use crate::{connection, invalid, same_host, ApiResult, App};
 pub(crate) mod short_post_budget;
 
 pub(crate) const FORUM_W2: &str = "morning_forum_w2";
+pub(crate) const W1_LOSS: &str = "morning_w1_loss";
 pub(crate) const FOLLOW: &str = "relationship_follow";
 
 fn default_request_min_interval_seconds() -> i64 { 8 }
@@ -232,6 +233,42 @@ impl ForumW2 {
     }
 }
 
+// W1 外部站点停点的损耗裁定与传输重试策略（#275）。
+// 外部站点 403/登录墙/404/TLS/DNS 失败保持原判、不改写 outcomes；本策略只决定
+// 「W1 全部组已结账、无 partial、其余非 read 组均为有证据的外部站点停点」时，
+// 整班可用素材判定是否仍算完成。默认保守：读覆盖至少 95%、外部停点至多 5%；
+// 传输失败最多 3 次尝试（1 次首读 + 2 次间隔重试），间隔 1500ms。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct W1Loss {
+    pub enabled: bool,
+    pub min_read_permille: u32,
+    pub max_external_stop_permille: u32,
+    pub transport_max_attempts: u32,
+    pub transport_retry_interval_ms: u64,
+}
+
+impl Default for W1Loss {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_read_permille: 950,
+            max_external_stop_permille: 50,
+            transport_max_attempts: 3,
+            transport_retry_interval_ms: 1500,
+        }
+    }
+}
+
+impl W1Loss {
+    fn valid(&self) -> bool {
+        (900..=1000).contains(&self.min_read_permille)
+            && (0..=100).contains(&self.max_external_stop_permille)
+            && (1..=4).contains(&self.transport_max_attempts)
+            && (0..=5000).contains(&self.transport_retry_interval_ms)
+    }
+}
+
 pub(crate) fn schema(c: &Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS task_parameter_versions(
         task TEXT NOT NULL, version INTEGER NOT NULL, saved_at TEXT NOT NULL, actor TEXT NOT NULL,
@@ -259,6 +296,26 @@ pub(crate) fn follow(c: &Connection) -> rusqlite::Result<(i64, Follow)> {
         return Ok((0, Follow::default()));
     };
     Ok((version, decode_follow(&body)?))
+}
+
+pub(crate) fn w1_loss(c: &Connection) -> rusqlite::Result<(i64, W1Loss)> {
+    let Some((version, _, _, _, body)) = current(c, W1_LOSS)? else {
+        return Ok((0, W1Loss::default()));
+    };
+    let value: W1Loss = serde_json::from_str(&body).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    if !value.valid() {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "已保存的 W1 损耗裁定参数无效",
+            )),
+        ));
+    }
+    Ok((version, value))
 }
 
 pub(crate) fn follow_at_version(c: &Connection, version: i64) -> rusqlite::Result<Follow> {
@@ -339,6 +396,15 @@ fn show(c: &Connection, task: &str) -> Result<Value> {
             "next_follow_batch",
             "采集",
         )
+    } else if task == W1_LOSS {
+        (
+            json!(W1Loss::default()),
+            json!({"enabled":"布尔值；false 时恢复 21 条车道全部 healthy 的严格判定",
+                "min_read_permille":[900,1000],"max_external_stop_permille":[0,100],
+                "transport_max_attempts":[1,4],"transport_retry_interval_ms":[0,5000]}),
+            "immediate",
+            "采集",
+        )
     } else {
         (
             json!(ForumW2::default()),
@@ -396,7 +462,7 @@ pub(crate) enum Action {
 fn known(task: &str) -> ApiResult<()> {
     if !matches!(
         task,
-        FORUM_W2 | short_post_budget::TASK | FOLLOW | crate::writer_intake_gate::TASK | crate::intake_closeout::TASK
+        FORUM_W2 | W1_LOSS | short_post_budget::TASK | FOLLOW | crate::writer_intake_gate::TASK | crate::intake_closeout::TASK
     ) {
         return Err(invalid(StatusCode::NOT_FOUND, "该任务尚未接入运行参数"));
     }
@@ -500,6 +566,19 @@ pub(crate) async fn put(
         if !value.valid() {
             return Err(invalid(StatusCode::BAD_REQUEST,
                 "关注日额度须在 1–300，小时额度须在 1–12 且不超过日额度；分组人数须在 1–12，等待须在 1–86400 秒，所有范围上下限须有序"));
+        }
+        serde_json::to_string(&value)
+    } else if task == W1_LOSS {
+        let value: W1Loss = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "W1 损耗裁定参数无效：min_read_permille 900–1000，max_external_stop_permille 0–100，transport_max_attempts 1–4，transport_retry_interval_ms 0–5000",
+            ));
         }
         serde_json::to_string(&value)
     } else {
@@ -627,5 +706,74 @@ mod manual_gap_tests {
         let ranges = Follow::ranges();
         assert_eq!(ranges["growth_injection_timeout_seconds"], json!([5, 120]));
         assert_eq!(ranges["growth_thread_scan_timeout_seconds"], json!([30, 240]));
+    }
+}
+
+#[cfg(test)]
+mod w1_loss_tests {
+    use super::*;
+
+    #[test]
+    fn w1_loss_defaults_are_conservative_and_loadable_without_saved_versions() {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        let (version, policy) = w1_loss(&c).unwrap();
+        assert_eq!(version, 0);
+        assert!(policy.enabled, "默认开启：12-28 类 6/171 外部停点不该长期钉死整班完成判定");
+        assert_eq!(policy.min_read_permille, 950);
+        assert_eq!(policy.max_external_stop_permille, 50);
+        assert_eq!(policy.transport_max_attempts, 3);
+        assert_eq!(policy.transport_retry_interval_ms, 1500);
+        assert!(policy.valid());
+        assert!(known(W1_LOSS).is_ok());
+        let shown = show(&c, W1_LOSS).unwrap();
+        assert_eq!(shown["task"], json!(W1_LOSS));
+        assert_eq!(shown["latest"]["parameters"]["min_read_permille"], json!(950));
+    }
+
+    #[test]
+    fn w1_loss_rejects_out_of_range_or_unknown_values() {
+        let mut bad = W1Loss::default();
+        bad.min_read_permille = 899;
+        assert!(!bad.valid(), "读覆盖下限不得低于 90%");
+        bad = W1Loss::default();
+        bad.min_read_permille = 1001;
+        assert!(!bad.valid());
+        bad = W1Loss::default();
+        bad.max_external_stop_permille = 101;
+        assert!(!bad.valid());
+        bad = W1Loss::default();
+        bad.transport_max_attempts = 0;
+        assert!(!bad.valid(), "至少尝试一次");
+        bad = W1Loss::default();
+        bad.transport_max_attempts = 5;
+        assert!(!bad.valid(), "传输重试最多 4 次尝试");
+        bad = W1Loss::default();
+        bad.transport_retry_interval_ms = 5001;
+        assert!(!bad.valid(), "重试间隔上限 5 秒");
+        assert!(serde_json::from_value::<W1Loss>(json!({
+            "enabled":true,"min_read_permille":950,"max_external_stop_permille":50,
+            "transport_max_attempts":3,"transport_retry_interval_ms":1500,"extra":1
+        })).is_err(), "未知字段必须拒绝");
+    }
+
+    #[test]
+    fn w1_loss_saved_version_roundtrips_and_rejects_corrupt_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        let custom = W1Loss { enabled: false, min_read_permille: 980, max_external_stop_permille: 20,
+            transport_max_attempts: 2, transport_retry_interval_ms: 250 };
+        c.execute("INSERT INTO task_parameter_versions VALUES(?1,1,?2,?3,?4,?5)",
+            params![W1_LOSS, "2026-12-29T00:00:00+08:00", "测试", "测试参数保存", serde_json::to_string(&custom).unwrap()]).unwrap();
+        let (version, loaded) = w1_loss(&c).unwrap();
+        assert_eq!(version, 1);
+        assert!(!loaded.enabled);
+        assert_eq!(loaded.min_read_permille, 980);
+        assert_eq!(loaded.max_external_stop_permille, 20);
+        assert_eq!(loaded.transport_max_attempts, 2);
+        assert_eq!(loaded.transport_retry_interval_ms, 250);
+        c.execute("INSERT INTO task_parameter_versions VALUES(?1,2,?2,?3,?4,?5)",
+            params![W1_LOSS, "2026-12-29T00:01:00+08:00", "测试", "坏参数", json!({"enabled":true,"min_read_permille":100,"max_external_stop_permille":50,"transport_max_attempts":3,"transport_retry_interval_ms":1500}).to_string()]).unwrap();
+        assert!(w1_loss(&c).is_err(), "已保存的越界参数必须报错，不得静默放宽");
     }
 }

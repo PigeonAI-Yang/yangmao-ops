@@ -771,19 +771,54 @@ fn overview(app: &App, day: &str) -> Result<Value> {
 }
 
 
-fn completeness_from_lanes(lanes:&[Value])->Value {
-    let incomplete:Vec<Value>=lanes.iter().filter(|lane|lane["status"].as_str()!=Some("healthy")).map(|lane|json!({
+fn completeness_from_lanes(lanes:&[Value], w1_report:Option<&Value>)->Value {
+    let mut incomplete:Vec<Value>=lanes.iter().filter(|lane|lane["status"].as_str()!=Some("healthy")).map(|lane|json!({
         "id":lane["id"],"status":lane["status"],"reason":lane["reason"]
     })).collect();
-    let complete=lanes.len()>=21 && incomplete.is_empty();
+    let mut report=w1_report.cloned();
+    let mut adjudicated:Vec<Value>=Vec::new();
+    let mut complete=lanes.len()>=21 && incomplete.is_empty();
+    let mut basis="all 21 morning-overview lanes healthy";
+    // 外部站点静态停点（W1）与执行体/车道故障解耦：仅当除 W1 外其余车道全部健康、
+    // W1 损耗报告判定 eligible 时放行；原始 outcome、车道 status/reason 与停点组清单不变。
+    if !complete
+        && lanes.len()>=21
+        && incomplete.len()==1
+        && incomplete[0]["id"]=="W1"
+        && report.as_ref().is_some_and(|value|value["eligible"]==true)
+    {
+        let value=report.as_mut().expect("checked above");
+        value["applied"]=json!(true);
+        adjudicated.push(json!({
+            "id":"W1",
+            "status":incomplete[0]["status"],
+            "reason":incomplete[0]["reason"],
+            "external_stop_count":value["external_stop_count"],
+            "external_stop_kinds":value["external_stop_kinds"],
+            "external_stop_groups":value["external_stop_groups"],
+            "outcomes":value["outcomes"],
+            "policy":value["policy"],
+        }));
+        incomplete.clear();
+        complete=true;
+        basis="20 morning-overview lanes healthy + W1 external-site stops adjudicated within morning_w1_loss policy";
+    }
     json!({"complete":complete,"selection_allowed":complete,"incomplete_lanes":incomplete,
-        "basis":"all 21 morning-overview lanes healthy"})
+        "adjudicated_lanes":adjudicated,"basis":basis,
+        "w1_attrition_adjudication":report.unwrap_or(Value::Null)})
 }
 
 pub(crate) fn production_completeness(app:&App,day:&str)->Result<Value> {
     let body=overview(app,day)?;
     let lanes=body["lanes"].as_array().context("晨采总览缺车道")?;
-    Ok(completeness_from_lanes(lanes))
+    let report={
+        let reader=crate::connection_read(&app.db)?;
+        let (version,policy)=crate::task_parameters::w1_loss(&reader)?;
+        lanes.iter().find(|lane|lane["id"]=="W1" && lane["status"]!= "healthy")
+            .map(|lane|crate::morning_w1::attrition_report(&reader,day,lane,&policy,version))
+            .transpose()?
+    };
+    Ok(completeness_from_lanes(lanes,report.as_ref()))
 }
 
 pub(crate) async fn read(State(app): State<Arc<App>>, Route(day): Route<String>, h: HeaderMap) -> ApiResult<Json<Value>> {
@@ -1014,14 +1049,203 @@ mod tests {
     #[test]
     fn production_completeness_is_true_only_when_all_twenty_one_lanes_are_healthy() {
         let healthy=(0..21).map(|i|json!({"id":format!("lane-{i}"),"status":"healthy","reason":null})).collect::<Vec<_>>();
-        assert_eq!(completeness_from_lanes(&healthy)["complete"],true);
+        assert_eq!(completeness_from_lanes(&healthy,None)["complete"],true);
         let mut one_gap=healthy.clone();
         one_gap[3]["status"]="partial".into();
         one_gap[3]["reason"]="gap".into();
-        let report=completeness_from_lanes(&one_gap);
+        let report=completeness_from_lanes(&one_gap,None);
         assert_eq!(report["complete"],false);
         assert_eq!(report["selection_allowed"],false);
         assert_eq!(report["incomplete_lanes"].as_array().unwrap().len(),1);
-        assert_eq!(completeness_from_lanes(&healthy[..20])["complete"],false);
+        assert_eq!(report["adjudicated_lanes"].as_array().unwrap().len(),0);
+        assert_eq!(completeness_from_lanes(&healthy[..20],None)["complete"],false);
+    }
+
+    fn seed_w1_171(c: &Connection, day: &str, partial: bool) {
+        let stops = [
+            json!({"outcome":"protected_stop","recipient":"采集","request_sent":false,
+                "prior_hold":{"reason":"protected_stop","observed_hold":{"http_status":403,"mode":"native",
+                    "outcome":"denied","reader_state":"denied","reason":"HTTP 403，已停止同域后续读取"}}}),
+            json!({"outcome":"challenge","reader_state":"challenge","http_status":200,"request_sent":true,
+                "reason":"正文像登录或验证页面，已停止同域后续读取","final_url":"https://accounts.google.com/v3/signin/identifier"}),
+            json!({"outcome":"not_read","reader_state":"http_not_read","http_status":404,"request_sent":true,
+                "reason":"未重试或跟随跳转","final_url":"https://developer.qiniu.com/activity/15017"}),
+            json!({"outcome":"transport_failed","reader_state":"transport_failed","http_status":null,"request_sent":null,
+                "reason":"OS Error 12029","failure_class":"external_site_unreachable","failure_scope":"external_site",
+                "transport_retry":{"policy_version":0,"attempts":3,"max_attempts":3,"interval_ms":1500,"exhausted":true,"recovered":false,
+                    "errors":[{"attempt":1,"reason":"OS Error 12029"},{"attempt":2,"reason":"OS Error 12029"},{"attempt":3,"reason":"OS Error 12029"}]}}),
+            json!({"outcome":"transport_failed","reader_state":"transport_failed","http_status":null,"request_sent":null,
+                "reason":"OS Error 12029","failure_class":"external_site_unreachable","failure_scope":"external_site",
+                "transport_retry":{"policy_version":0,"attempts":3,"max_attempts":3,"interval_ms":1500,"exhausted":true,"recovered":false,"errors":[]}}),
+            json!({"outcome":"transport_failed","reader_state":"transport_failed","http_status":null,"request_sent":null,
+                "reason":"OS Error 12029","failure_class":"external_site_unreachable","failure_scope":"external_site",
+                "transport_retry":{"policy_version":0,"attempts":3,"max_attempts":3,"interval_ms":1500,"exhausted":true,"recovered":false,"errors":[]}}),
+        ];
+        let names = ["adobe","gemini","qiniu","docs.xiaohuanxiong.com","loomy.xfyun.cn","platform.longcat.cn"];
+        for i in 0..165 {
+            let id = format!("read-group-{i:03}");
+            let url = format!("https://read.example.com/{i}");
+            let result = if partial && i == 164 {
+                json!({"outcome":"partial","reader_state":"partial","http_status":200,"reason":"标记缺失"})
+            } else {
+                json!({"outcome":"read","reader_state":"captured","http_status":200,"request_sent":true})
+            };
+            c.execute("INSERT INTO w1_groups(day,id,url,origin,queued_ids,archive_ids,eligible,state,result)
+                VALUES(?1,?2,?3,?3,'[]','[]',1,'settled',?4)",
+                params![day, id, url, result.to_string()]).unwrap();
+        }
+        for (i, result) in stops.into_iter().enumerate() {
+            let id = format!("stop-{i}-{}", names[i]);
+            let url = format!("https://{}.example.com/", names[i]);
+            c.execute("INSERT INTO w1_groups(day,id,url,origin,queued_ids,archive_ids,eligible,state,result)
+                VALUES(?1,?2,?3,?3,'[]','[]',1,'settled',?4)",
+                params![day, id, url, result.to_string()]).unwrap();
+        }
+    }
+
+    fn w1_access_stop_lane() -> Value {
+        json!({"id":"W1","status":"access_stop",
+            "reason":"部分 0 组，未读 4 组；保护性停点 1 组；访问或验证停点 1 组",
+            "source":{"automatic_state":"accepted","groups_total":171,"groups_settled":171,"read_groups":165}})
+    }
+
+    fn healthy_other_lanes(count: usize) -> Vec<Value> {
+        (0..count).map(|i| json!({"id":format!("lane-{i}"),"status":"healthy","reason":null})).collect()
+    }
+
+    #[test]
+    fn w1_external_stop_adjudication_unblocks_six_of_171_with_details_preserved() {
+        let app = fixture_app("w1-adjudication-eligible");
+        let day = "2026-12-29";
+        let c = crate::connection(&app.db).unwrap();
+        seed_w1_171(&c, day, false);
+        let w1 = w1_access_stop_lane();
+        let report = morning_w1::attrition_report(&c, day, &w1, &crate::task_parameters::W1Loss::default(), 2).unwrap();
+        assert_eq!(report["eligible"], true, "blocked: {}", report["blocked_conditions"]);
+        let mut lanes = healthy_other_lanes(20);
+        lanes.push(w1.clone());
+        let out = completeness_from_lanes(&lanes, Some(&report));
+        assert_eq!(out["complete"], true, "out: {out}");
+        assert_eq!(out["selection_allowed"], true);
+        assert_eq!(out["incomplete_lanes"], json!([]));
+        assert_eq!(report["applied"], false, "completeness must not mutate the input report");
+        assert_eq!(out["w1_attrition_adjudication"]["applied"], true);
+        let adjudicated = out["adjudicated_lanes"].as_array().unwrap();
+        assert_eq!(adjudicated.len(), 1);
+        assert_eq!(adjudicated[0]["id"], "W1");
+        assert_eq!(adjudicated[0]["status"], "access_stop");
+        assert!(adjudicated[0]["reason"].as_str().unwrap().contains("停点"));
+        assert_eq!(adjudicated[0]["external_stop_count"], 6);
+        assert_eq!(adjudicated[0]["external_stop_kinds"]["protected_stop"], 1);
+        assert_eq!(adjudicated[0]["external_stop_kinds"]["challenge"], 1);
+        assert_eq!(adjudicated[0]["external_stop_kinds"]["dead_link_http_gone"], 1);
+        assert_eq!(adjudicated[0]["external_stop_kinds"]["transport_unreachable"], 3);
+        assert_eq!(adjudicated[0]["external_stop_groups"].as_array().unwrap().len(), 6);
+        assert_eq!(adjudicated[0]["outcomes"]["read"], 165);
+        assert_eq!(adjudicated[0]["outcomes"]["transport_failed"], 3);
+        assert_eq!(adjudicated[0]["policy"]["version"], 2);
+        assert!(out["basis"].as_str().unwrap().contains("morning_w1_loss"));
+        // 原始 W1 车道实况不变：status 仍是 access_stop
+        assert_eq!(w1["status"], "access_stop");
+    }
+
+    #[test]
+    fn w1_adjudication_fails_closed_when_conditions_unmet() {
+        let app = fixture_app("w1-adjudication-closed");
+        let day = "2026-12-29";
+        let c = crate::connection(&app.db).unwrap();
+        let w1 = w1_access_stop_lane();
+        // 1) 有 partial：即使 6 个外部停点齐全也不放行
+        seed_w1_171(&c, day, true);
+        let report = morning_w1::attrition_report(&c, day, &w1, &crate::task_parameters::W1Loss::default(), 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert!(report["blocked_conditions"].as_array().unwrap().contains(&json!("partial_groups_present")));
+        let mut lanes = healthy_other_lanes(20);
+        lanes.push(w1.clone());
+        let out = completeness_from_lanes(&lanes, Some(&report));
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["selection_allowed"], false);
+        assert_eq!(out["incomplete_lanes"].as_array().unwrap().len(), 1);
+        assert_eq!(out["incomplete_lanes"][0]["id"], "W1");
+        assert_eq!(out["adjudicated_lanes"], json!([]));
+        assert_eq!(out["w1_attrition_adjudication"]["applied"], false);
+        assert_eq!(out["w1_attrition_adjudication"]["eligible"], false);
+        assert_eq!(out["w1_attrition_adjudication"]["external_stop_groups"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn w1_adjudication_fails_closed_on_thresholds_other_lanes_and_lane_count() {
+        let app = fixture_app("w1-adjudication-boundaries");
+        let day = "2026-12-29";
+        let c = crate::connection(&app.db).unwrap();
+        seed_w1_171(&c, day, false);
+        let w1 = w1_access_stop_lane();
+        let eligible = morning_w1::attrition_report(&c, day, &w1, &crate::task_parameters::W1Loss::default(), 0).unwrap();
+        assert_eq!(eligible["eligible"], true);
+
+        // 1) 读覆盖阈值 965‰（165/171=964‰）拦截；停点占比阈值 35‰（6/171=35‰）拦截
+        let strict_read = crate::task_parameters::W1Loss { min_read_permille: 965, ..Default::default() };
+        let report = morning_w1::attrition_report(&c, day, &w1, &strict_read, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["read_coverage_below_threshold"]));
+        let mut lanes = healthy_other_lanes(20);
+        lanes.push(w1.clone());
+        assert_eq!(completeness_from_lanes(&lanes, Some(&report))["complete"], false);
+
+        let strict_stops = crate::task_parameters::W1Loss { max_external_stop_permille: 35, ..Default::default() };
+        let report = morning_w1::attrition_report(&c, day, &w1, &strict_stops, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["external_stop_ratio_above_threshold"]));
+        assert_eq!(completeness_from_lanes(&lanes, Some(&report))["complete"], false);
+
+        let disabled = crate::task_parameters::W1Loss { enabled: false, ..Default::default() };
+        let report = morning_w1::attrition_report(&c, day, &w1, &disabled, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["loss_adjudication_disabled"]));
+        assert_eq!(completeness_from_lanes(&lanes, Some(&report))["complete"], false);
+
+        // 2) 另有其他车道未健康：即使 W1 报告 eligible 也不放行
+        let mut with_other_gap = healthy_other_lanes(19);
+        with_other_gap.push(json!({"id":"HN","status":"partial","reason":"3 个页面读取异常"}));
+        with_other_gap.push(w1.clone());
+        let out = completeness_from_lanes(&with_other_gap, Some(&eligible));
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["selection_allowed"], false);
+        assert_eq!(out["incomplete_lanes"].as_array().unwrap().len(), 2);
+        assert_eq!(out["adjudicated_lanes"], json!([]));
+        assert_eq!(out["w1_attrition_adjudication"]["applied"], false);
+        assert_eq!(out["w1_attrition_adjudication"]["eligible"], true);
+
+        // 3) 仅 20 条车道（缺一条）：不放行
+        let short = healthy_other_lanes(19).into_iter().chain(std::iter::once(w1.clone())).collect::<Vec<_>>();
+        let out = completeness_from_lanes(&short, Some(&eligible));
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["adjudicated_lanes"], json!([]));
+
+        // 4) 唯一未健康车道不是 W1：不拿 W1 报告放行
+        let mut other_only = healthy_other_lanes(20);
+        other_only.push(json!({"id":"HN","status":"partial","reason":"gap"}));
+        let out = completeness_from_lanes(&other_only, Some(&eligible));
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["w1_attrition_adjudication"]["applied"], false);
+    }
+
+    #[test]
+    fn production_completeness_reads_w1_loss_policy_from_database() {
+        let app = fixture_app("w1-production-completeness-wiring");
+        drop(crate::connection(&app.db).unwrap());
+        let out = production_completeness(&app, "2026-12-27").unwrap();
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["selection_allowed"], false);
+        let report = &out["w1_attrition_adjudication"];
+        assert_eq!(report["task"], crate::task_parameters::W1_LOSS);
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["applied"], false);
+        assert_eq!(report["policy"]["version"], 0);
+        assert_eq!(report["policy"]["min_read_permille"], 950);
+        assert_eq!(report["policy"]["max_external_stop_permille"], 50);
+        assert_eq!(report["policy"]["transport_max_attempts"], 3);
+        assert_eq!(report["policy"]["transport_retry_interval_ms"], 1500);
+        assert!(report["blocked_conditions"].as_array().unwrap().contains(&json!("no_w1_groups")));
     }
 }

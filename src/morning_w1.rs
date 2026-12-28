@@ -2199,8 +2199,18 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
                     tx.commit()?;
                     return Ok(());
                 }
-                let (mut outcome, raw, stopped) =
-                    public_read::official_w1_one(&url, &markers, is_fixture)?;
+                let (policy_version, policy) = {
+                    let reader = crate::connection_read(&owned.db)?;
+                    crate::task_parameters::w1_loss(&reader)?
+                };
+                let (mut outcome, raw, stopped) = public_read::official_w1_one_with_retry(
+                    &url,
+                    &markers,
+                    is_fixture,
+                    policy.transport_max_attempts,
+                    std::time::Duration::from_millis(policy.transport_retry_interval_ms),
+                    policy_version,
+                )?;
                 let static_js_shell=raw.as_ref().is_some_and(|bytes|
                     outcome["outcome"]=="partial"&&outcome["http_status"]==200&&
                     outcome["request_sent"]==true&&
@@ -2293,4 +2303,508 @@ pub(crate) fn inbox(db: &Connection, day: &str, doc: &mut Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// —— W1 外部站点静态停点损耗判定（#275） ——
+// 只认带可核证据的外部站点停点；任何执行体/车道异常、归档缺证或未知形态
+// 都返回 None，让损耗判定 fail-closed，不改写任何原始 outcome 或停点组。
+
+fn blocked_hold_evidence(v: &Value) -> bool {
+    matches!(v["http_status"].as_u64(), Some(401 | 403 | 407 | 429))
+        || matches!(
+            v["outcome"].as_str(),
+            Some(
+                "access_denied"
+                    | "denied"
+                    | "challenge"
+                    | "protected_stop"
+                    | "rate_limit"
+                    | "rate_limited"
+                    | "auth_required"
+            )
+        )
+        || matches!(
+            v["acquisition"].as_str(),
+            Some("access_stop_reused" | "owner_blocked")
+        )
+}
+
+pub(crate) fn external_stop_kind(result: &Value) -> Option<&'static str> {
+    let outcome = result["outcome"].as_str().unwrap_or_default();
+    match outcome {
+        "protected_stop" => {
+            let hold = &result["prior_hold"];
+            if hold["reason"] != "protected_stop" {
+                return None;
+            }
+            let proven = blocked_hold_evidence(hold)
+                || blocked_hold_evidence(&hold["observed_hold"])
+                || hold["directory_snapshot"]["status"] == "owner_blocked"
+                || blocked_hold_evidence(&hold["directory_snapshot"]);
+            proven.then_some("protected_stop")
+        }
+        "denied" | "access_denied" | "rate_limit" => {
+            let reader = result["reader_state"].as_str().unwrap_or_default();
+            (reader == outcome
+                && matches!(result["http_status"].as_u64(), Some(401 | 403 | 407 | 429)))
+            .then_some("protected_stop")
+        }
+        "challenge" => {
+            let reader = result["reader_state"].as_str().unwrap_or_default();
+            let reason = result["reason"].as_str().unwrap_or_default();
+            (reader == "challenge"
+                && result["http_status"].as_u64() == Some(200)
+                && (reason.contains("登录") || reason.contains("验证")))
+            .then_some("challenge")
+        }
+        "not_read" => {
+            let reader = result["reader_state"].as_str().unwrap_or_default();
+            (reader == "http_not_read"
+                && matches!(result["http_status"].as_u64(), Some(404 | 410)))
+            .then_some("dead_link_http_gone")
+        }
+        "transport_failed" => {
+            let retry = &result["transport_retry"];
+            let exhausted = retry["exhausted"] == true
+                && retry["attempts"].as_u64().is_some_and(|n| n >= 1)
+                && retry["attempts"].as_u64() == retry["max_attempts"].as_u64();
+            let external = result["failure_class"] == "external_site_unreachable"
+                && result["failure_scope"] == "external_site";
+            (exhausted && external).then_some("transport_unreachable")
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn attrition_report(
+    db: &Connection,
+    day: &str,
+    lane: &Value,
+    policy: &crate::task_parameters::W1Loss,
+    policy_version: i64,
+) -> Result<Value> {
+    let mut stmt = db.prepare("SELECT id,url,state,result FROM w1_groups WHERE day=?1 ORDER BY url,id")?;
+    let rows = stmt.query_map([day], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut total = 0u64;
+    let mut settled = 0u64;
+    let mut read = 0u64;
+    let mut partial = 0u64;
+    let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut stop_groups: Vec<Value> = Vec::new();
+    let mut unclassified: Vec<Value> = Vec::new();
+    for row in rows {
+        let (id, url, state, result) = row?;
+        total += 1;
+        if state != "settled" {
+            unclassified.push(json!({"id": id, "url": url, "state": state, "why": "group_not_settled"}));
+            continue;
+        }
+        settled += 1;
+        let Some(result) = result
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        else {
+            unclassified.push(json!({"id": id, "url": url, "state": state, "why": "missing_result"}));
+            continue;
+        };
+        let outcome = result["outcome"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        *outcomes.entry(outcome.clone()).or_default() += 1;
+        match outcome.as_str() {
+            "read" => read += 1,
+            "partial" => {
+                partial += 1;
+                unclassified.push(json!({"id": id, "url": url, "outcome": outcome, "why": "partial_group"}));
+            }
+            _ => match external_stop_kind(&result) {
+                Some(kind) => {
+                    let mut row = json!({
+                        "id": id,
+                        "url": url,
+                        "outcome": outcome,
+                        "kind": kind,
+                        "http_status": result["http_status"],
+                        "reason": result["reason"],
+                    });
+                    match outcome.as_str() {
+                        "transport_failed" => {
+                            row["failure_class"] = result["failure_class"].clone();
+                            row["failure_scope"] = result["failure_scope"].clone();
+                            row["transport_retry"] = result["transport_retry"].clone();
+                        }
+                        "protected_stop" => {
+                            row["prior_hold"] = result["prior_hold"].clone();
+                        }
+                        _ => {
+                            if let Some(final_url) = result["final_url"].as_str() {
+                                row["final_url"] = json!(final_url);
+                            }
+                        }
+                    }
+                    stop_groups.push(row);
+                }
+                None => unclassified.push(json!({
+                    "id": id,
+                    "url": url,
+                    "outcome": outcome,
+                    "why": "no_verified_external_stop_evidence",
+                    "reader_state": result["reader_state"],
+                    "http_status": result["http_status"],
+                    "reason": result["reason"],
+                })),
+            },
+        }
+    }
+    let stops = stop_groups.len() as u64;
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    for row in &stop_groups {
+        if let Some(kind) = row["kind"].as_str() {
+            *kinds.entry(kind.to_owned()).or_default() += 1;
+        }
+    }
+    let read_permille = if total == 0 { 0 } else { read * 1000 / total };
+    let stop_permille = if total == 0 { 0 } else { stops * 1000 / total };
+    let lane_status = lane["status"].as_str().unwrap_or("unknown").to_owned();
+    let automatic_state = lane["source"]["automatic_state"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_owned();
+    let mut blocked: Vec<&'static str> = Vec::new();
+    if !policy.enabled {
+        blocked.push("loss_adjudication_disabled");
+    }
+    if automatic_state != "accepted" {
+        blocked.push("w1_automatic_state_not_accepted");
+    }
+    if !matches!(lane_status.as_str(), "access_stop" | "partial") {
+        blocked.push("w1_lane_not_external_stop_state");
+    }
+    if total == 0 {
+        blocked.push("no_w1_groups");
+    }
+    if settled != total && total > 0 {
+        blocked.push("w1_groups_not_all_settled");
+    }
+    if partial > 0 {
+        blocked.push("partial_groups_present");
+    }
+    if !unclassified.is_empty() {
+        blocked.push("unclassified_non_read_groups");
+    }
+    if total > 0 && read * 1000 < total * policy.min_read_permille as u64 {
+        blocked.push("read_coverage_below_threshold");
+    }
+    if total > 0 && stops * 1000 > total * policy.max_external_stop_permille as u64 {
+        blocked.push("external_stop_ratio_above_threshold");
+    }
+    if stops == 0 && total > 0 {
+        blocked.push("no_external_stops_to_adjudicate");
+    }
+    let eligible = blocked.is_empty();
+    Ok(json!({
+        "task": crate::task_parameters::W1_LOSS,
+        "policy": {
+            "version": policy_version,
+            "enabled": policy.enabled,
+            "min_read_permille": policy.min_read_permille,
+            "max_external_stop_permille": policy.max_external_stop_permille,
+            "transport_max_attempts": policy.transport_max_attempts,
+            "transport_retry_interval_ms": policy.transport_retry_interval_ms,
+        },
+        "eligible": eligible,
+        "applied": false,
+        "blocked_conditions": blocked,
+        "lane_status": lane_status,
+        "automatic_state": automatic_state,
+        "groups_total": total,
+        "groups_settled": settled,
+        "read_groups": read,
+        "read_permille": read_permille,
+        "outcomes": outcomes,
+        "external_stop_count": stops,
+        "external_stop_permille": stop_permille,
+        "external_stop_kinds": kinds,
+        "external_stop_groups": stop_groups,
+        "unclassified_non_read": unclassified,
+        "rule": "W1 全部组已结账、无 partial、非 read 组均有可核外部站点停点证据且读覆盖与停点占比在策略阈值内；只裁定整班可用素材，不改写原始 outcome 或停点组清单",
+    }))
+}
+
+#[cfg(test)]
+mod attrition_tests {
+    use super::*;
+    use crate::task_parameters::W1Loss;
+
+    fn temp_db(name: &str) -> (Connection, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ym-w1-attrition-{}-{}-{}",
+            std::process::id(),
+            name,
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = Connection::open(root.join("ops.sqlite3")).unwrap();
+        schema(&db).unwrap();
+        (db, root)
+    }
+
+    fn insert_group(db: &Connection, day: &str, id: &str, url: &str, state: &str, result: Option<Value>) {
+        db.execute(
+            "INSERT INTO w1_groups(day,id,url,origin,queued_ids,archive_ids,eligible,state,result)
+             VALUES (?1,?2,?3,?3,'[]','[]',1,?4,?5)",
+            params![day, id, url, state, result.map(|value| value.to_string())],
+        )
+        .unwrap();
+    }
+
+    fn protected_stop_result() -> Value {
+        json!({
+            "observed_at":"2026-12-29T03:12:00+08:00",
+            "outcome":"protected_stop","recipient":"采集","request_sent":false,
+            "prior_hold":{
+                "reason":"protected_stop",
+                "observed_hold":{"http_status":403,"mode":"native","outcome":"denied","reader_state":"denied",
+                    "observed_at":"2026-11-29T03:10:00+08:00","reason":"HTTP 403，已停止同域后续读取"},
+            },
+        })
+    }
+    fn challenge_result() -> Value {
+        json!({
+            "observed_at":"2026-12-29T03:13:00+08:00",
+            "outcome":"challenge","reader_state":"challenge","http_status":200,
+            "reason":"正文像登录或验证页面，已停止同域后续读取","request_sent":true,
+            "final_url":"https://accounts.google.com/v3/signin/identifier",
+        })
+    }
+    fn dead_link_result() -> Value {
+        json!({
+            "observed_at":"2026-12-29T03:14:00+08:00",
+            "outcome":"not_read","reader_state":"http_not_read","http_status":404,
+            "reason":"未重试或跟随跳转","request_sent":true,
+            "final_url":"https://developer.qiniu.com/activity/15017",
+        })
+    }
+    fn transport_failed_result(attempts: u64, max_attempts: u64, exhausted: bool) -> Value {
+        json!({
+            "observed_at":"2026-12-29T03:15:00+08:00",
+            "outcome":"transport_failed","reader_state":"transport_failed","http_status":null,
+            "reason":"OS Error 12029 (FormatMessageW() returned error 317) (os error 12029)",
+            "request_sent":null,
+            "failure_class":"external_site_unreachable","failure_scope":"external_site",
+            "transport_retry":{"policy_version":0,"attempts":attempts,"max_attempts":max_attempts,
+                "interval_ms":1500,"exhausted":exhausted,"recovered":false,
+                "errors":[{"attempt":1,"observed_at":"2026-12-29T03:15:00+08:00","reason":"OS Error 12029"}]},
+        })
+    }
+
+    const DAY: &str = "2026-12-29";
+
+    fn seed_171(db: &Connection) -> Vec<(String, String)> {
+        let mut originals = Vec::new();
+        let stops: Vec<(&str, Value)> = vec![
+            ("adobe", protected_stop_result()),
+            ("gemini", challenge_result()),
+            ("qiniu", dead_link_result()),
+            ("docs.xiaohuanxiong.com", transport_failed_result(3, 3, true)),
+            ("loomy.xfyun.cn", transport_failed_result(3, 3, true)),
+            ("platform.longcat.cn", transport_failed_result(3, 3, true)),
+        ];
+        for i in 0..165 {
+            let id = format!("read-group-{i:03}");
+            let url = format!("https://read.example.com/{i}");
+            insert_group(db, DAY, &id, &url, "settled",
+                Some(json!({"outcome":"read","reader_state":"captured","http_status":200,"request_sent":true})));
+        }
+        for (i, (name, result)) in stops.into_iter().enumerate() {
+            let id = format!("stop-{i}-{name}");
+            let url = format!("https://{name}.example.com/");
+            let raw = result.to_string();
+            insert_group(db, DAY, &id, &url, "settled", Some(result));
+            originals.push((id, raw));
+        }
+        originals
+    }
+
+    fn accept_lane(status: &str) -> Value {
+        json!({"id":"W1","status":status,"reason":"部分 0 组，未读 4 组；保护性停点 1 组；访问或验证停点 1 组",
+            "source":{"automatic_state":"accepted","groups_total":171,"groups_settled":171,"read_groups":165}})
+    }
+
+    #[test]
+    fn six_of_171_external_stops_are_eligible_and_all_details_preserved() {
+        let (db, root) = temp_db("eligible");
+        seed_171(&db);
+        let before: Vec<(String, String)> = db
+            .prepare("SELECT id,result FROM w1_groups WHERE day=?1 ORDER BY id").unwrap()
+            .query_map([DAY], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        let policy = W1Loss::default();
+        let report = attrition_report(&db, DAY, &accept_lane("access_stop"), &policy, 0).unwrap();
+        assert_eq!(report["eligible"], true, "blocked: {}", report["blocked_conditions"]);
+        assert_eq!(report["applied"], false);
+        assert_eq!(report["blocked_conditions"], json!([]));
+        assert_eq!(report["groups_total"], 171);
+        assert_eq!(report["groups_settled"], 171);
+        assert_eq!(report["read_groups"], 165);
+        assert_eq!(report["read_permille"], 964);
+        assert_eq!(report["external_stop_count"], 6);
+        assert_eq!(report["external_stop_permille"], 35);
+        assert_eq!(report["outcomes"]["read"], 165);
+        assert_eq!(report["outcomes"]["protected_stop"], 1);
+        assert_eq!(report["outcomes"]["challenge"], 1);
+        assert_eq!(report["outcomes"]["not_read"], 1);
+        assert_eq!(report["outcomes"]["transport_failed"], 3);
+        assert_eq!(report["external_stop_kinds"]["protected_stop"], 1);
+        assert_eq!(report["external_stop_kinds"]["challenge"], 1);
+        assert_eq!(report["external_stop_kinds"]["dead_link_http_gone"], 1);
+        assert_eq!(report["external_stop_kinds"]["transport_unreachable"], 3);
+        let groups = report["external_stop_groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 6);
+        let adobe = groups.iter().find(|g| g["url"].as_str().unwrap().contains("adobe")).unwrap();
+        assert_eq!(adobe["kind"], "protected_stop");
+        assert_eq!(adobe["prior_hold"]["observed_hold"]["http_status"], 403);
+        let gemini = groups.iter().find(|g| g["url"].as_str().unwrap().contains("gemini")).unwrap();
+        assert_eq!(gemini["final_url"], "https://accounts.google.com/v3/signin/identifier");
+        let qiniu = groups.iter().find(|g| g["url"].as_str().unwrap().contains("qiniu")).unwrap();
+        assert_eq!(qiniu["http_status"], 404);
+        assert_eq!(qiniu["kind"], "dead_link_http_gone");
+        let transport: Vec<_> = groups.iter().filter(|g| g["kind"] == "transport_unreachable").collect();
+        assert_eq!(transport.len(), 3);
+        for row in transport {
+            assert_eq!(row["failure_class"], "external_site_unreachable");
+            assert_eq!(row["transport_retry"]["attempts"], 3);
+            assert_eq!(row["transport_retry"]["max_attempts"], 3);
+            assert_eq!(row["transport_retry"]["exhausted"], true);
+        }
+        // 原始 outcomes 与停点组记录一字未改
+        let after: Vec<(String, String)> = db
+            .prepare("SELECT id,result FROM w1_groups WHERE day=?1 ORDER BY id").unwrap()
+            .query_map([DAY], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thresholds_boundaries_fail_closed_just_outside_defaults() {
+        let (db, root) = temp_db("thresholds");
+        seed_171(&db);
+        let lane = accept_lane("access_stop");
+        // 读覆盖：165/171 = 964‰，964 放行、965 拦截（默认 950 放行）
+        let mut policy = W1Loss::default();
+        policy.min_read_permille = 964;
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], true, "blocked: {}", report["blocked_conditions"]);
+        policy.min_read_permille = 965;
+        let report = attrition_report(&db, DAY, &lane, &policy, 1).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["read_coverage_below_threshold"]));
+        assert_eq!(report["policy"]["version"], 1);
+        assert_eq!(report["policy"]["min_read_permille"], 965);
+        // 停点占比：6/171 = 35‰，36 放行、35 拦截（默认 50 放行）
+        let mut policy = W1Loss::default();
+        policy.max_external_stop_permille = 36;
+        assert_eq!(attrition_report(&db, DAY, &lane, &policy, 0).unwrap()["eligible"], true);
+        policy.max_external_stop_permille = 35;
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["external_stop_ratio_above_threshold"]));
+        // 关闭开关时即使阈值满足也 fail-closed
+        let mut policy = W1Loss::default();
+        policy.enabled = false;
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["loss_adjudication_disabled"]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_unclassified_unsettled_or_non_accepted_never_adjudicate() {
+        let (db, root) = temp_db("fail-closed");
+        seed_171(&db);
+        let lane = accept_lane("access_stop");
+        let policy = W1Loss::default();
+        // 1) partial 组：拦截
+        db.execute("UPDATE w1_groups SET result=?2 WHERE day=?1 AND id='read-group-000'",
+            params![DAY, json!({"outcome":"partial","reader_state":"partial","http_status":200,"reason":"标记缺失"}).to_string()]).unwrap();
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        let blocked = report["blocked_conditions"].as_array().unwrap();
+        assert!(blocked.contains(&json!("partial_groups_present")));
+        assert!(blocked.contains(&json!("unclassified_non_read_groups")));
+        assert_eq!(report["unclassified_non_read"].as_array().unwrap().len(), 1);
+        assert_eq!(report["unclassified_non_read"][0]["why"], "partial_group");
+        assert_eq!(report["outcomes"]["partial"], 1);
+        db.execute("UPDATE w1_groups SET result=?2 WHERE day=?1 AND id='read-group-000'",
+            params![DAY, json!({"outcome":"read","reader_state":"captured","http_status":200}).to_string()]).unwrap();
+        // 2) 旧 transport_failed（无重试证据）不认作外部停点
+        db.execute("UPDATE w1_groups SET result=?2 WHERE day=?1 AND id='stop-3-docs.xiaohuanxiong.com'",
+            params![DAY, json!({"outcome":"transport_failed","reader_state":"transport_failed","http_status":null,"reason":"OS Error 12029"}).to_string()]).unwrap();
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["external_stop_count"], 5);
+        assert!(report["blocked_conditions"].as_array().unwrap().contains(&json!("unclassified_non_read_groups")));
+        assert_eq!(report["unclassified_non_read"][0]["why"], "no_verified_external_stop_evidence");
+        db.execute("UPDATE w1_groups SET result=?2 WHERE day=?1 AND id='stop-3-docs.xiaohuanxiong.com'",
+            params![DAY, transport_failed_result(3, 3, true).to_string()]).unwrap();
+        // 3) 未结账组（执行体/车道异常）不裁定
+        db.execute("UPDATE w1_groups SET state='in_flight' WHERE day=?1 AND id='read-group-001'", [DAY]).unwrap();
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        let blocked = report["blocked_conditions"].as_array().unwrap();
+        assert!(blocked.contains(&json!("w1_groups_not_all_settled")));
+        assert!(blocked.contains(&json!("unclassified_non_read_groups")));
+        db.execute("UPDATE w1_groups SET state='settled' WHERE day=?1 AND id='read-group-001'", [DAY]).unwrap();
+        // 4) 自动执行状态不是 accepted：拦截
+        let mut lane_bad = lane.clone();
+        lane_bad["source"]["automatic_state"] = json!("missed_opening");
+        let report = attrition_report(&db, DAY, &lane_bad, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["w1_automatic_state_not_accepted"]));
+        // 5) 车道状态不是 access_stop/partial：拦截
+        let report = attrition_report(&db, DAY, &accept_lane("failed"), &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["blocked_conditions"], json!(["w1_lane_not_external_stop_state"]));
+        // 6) protected_stop 缺证据或 prior_hold 原因不对：拦截
+        db.execute("UPDATE w1_groups SET result=?2 WHERE day=?1 AND id='stop-0-adobe'",
+            params![DAY, json!({"outcome":"protected_stop","prior_hold":{"reason":"unverified_archive"}}).to_string()]).unwrap();
+        let report = attrition_report(&db, DAY, &lane, &policy, 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        assert_eq!(report["external_stop_count"], 5);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_day_is_not_adjudicated() {
+        let (db, root) = temp_db("empty");
+        let report = attrition_report(&db, DAY, &accept_lane("access_stop"), &W1Loss::default(), 0).unwrap();
+        assert_eq!(report["eligible"], false);
+        let blocked = report["blocked_conditions"].as_array().unwrap();
+        assert!(blocked.contains(&json!("no_w1_groups")));
+        assert_eq!(report["groups_total"], 0);
+        assert_eq!(report["external_stop_count"], 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_annotation_does_not_turn_read_into_stop() {
+        let mut read = json!({"outcome":"read","reader_state":"captured","http_status":200});
+        assert_eq!(external_stop_kind(&read), None);
+        read["transport_retry"] = json!({"recovered":true,"attempts":2,"max_attempts":3,"exhausted":false});
+        assert_eq!(external_stop_kind(&read), None);
+        assert_eq!(external_stop_kind(&json!({"outcome":"not_read","reader_state":"http_not_read","http_status":500})), None);
+        assert_eq!(external_stop_kind(&json!({"outcome":"transport_failed","failure_class":"external_site_unreachable","failure_scope":"external_site",
+            "transport_retry":{"attempts":2,"max_attempts":3,"exhausted":true}})), None);
+    }
 }
