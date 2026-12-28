@@ -16,6 +16,8 @@ use std::{
 use windows_sys::Win32::Networking::WinHttp::*;
 
 const MAX: usize = 1024 * 1024;
+const TEXT_MAX: usize = 4 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 4;
 pub(crate) struct Handle(pub(crate) *mut std::ffi::c_void);
 impl Handle {
     pub(crate) fn checked(p: *mut std::ffi::c_void) -> io::Result<Self> {
@@ -58,13 +60,14 @@ struct Plan {
     sources: Vec<Source>,
 }
 
-struct Address<'a> {
-    host: &'a str,
+#[derive(Clone)]
+struct Address {
+    host: String,
     port: u16,
-    uri: &'a str,
+    uri: String,
     fixture: bool,
 }
-impl Address<'_> {
+impl Address {
     fn origin(&self) -> String {
         if self.fixture {
             format!("{}:{}", self.host, self.port)
@@ -73,7 +76,7 @@ impl Address<'_> {
         }
     }
 }
-fn address(url: &str, fixture: bool) -> Result<Address<'_>> {
+fn address(url: &str, fixture: bool) -> Result<Address> {
     ensure!(
         !url.bytes().any(|b| b <= 32 || b >= 127) && !url.contains(['#', '\\', '@']),
         "网址含不允许的字符"
@@ -103,9 +106,9 @@ fn address(url: &str, fixture: bool) -> Result<Address<'_>> {
         (authority, 443)
     };
     Ok(Address {
-        host,
+        host: host.into(),
         port,
-        uri,
+        uri: uri.into(),
         fixture,
     })
 }
@@ -115,17 +118,24 @@ struct Capture {
     body: Vec<u8>,
     truncated: bool,
     encoding: Option<String>,
+    final_url: Option<String>,
+    redirects: Vec<String>,
 }
 
-fn content_encoding(request:&Handle)->Option<String> {
-    let mut buf=[0u16;128];
+fn header_value(request:&Handle,query:u32,max:usize)->Option<String> {
+    let mut buf=vec![0u16;max];
     let mut size=(buf.len()*2) as u32;
-    let found=unsafe { WinHttpQueryHeaders(request.0,WINHTTP_QUERY_CONTENT_ENCODING, null(),
+    let found=unsafe { WinHttpQueryHeaders(request.0,query, null(),
         buf.as_mut_ptr().cast(),&mut size,null_mut()) };
     if found==0||size as usize>buf.len()*2{return None;}
     let value=String::from_utf16(&buf[..size as usize/2]).ok()?;
-    let value=value.trim_matches('\0').trim().to_ascii_lowercase();
-    (!value.is_empty()&&value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b','|b' '))).then_some(value)
+    let value=value.trim_matches('\0').trim();
+    (!value.is_empty()).then(||value.to_owned())
+}
+
+fn content_encoding(request:&Handle)->Option<String> {
+    let value=header_value(request,WINHTTP_QUERY_CONTENT_ENCODING,128)?.to_ascii_lowercase();
+    (value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b','|b' '))).then_some(value)
 }
 
 pub(crate) fn w1_text<'a>(body:&'a [u8],encoding:Option<&str>)->Result<Cow<'a,str>> {
@@ -142,9 +152,9 @@ pub(crate) fn w1_text<'a>(body:&'a [u8],encoding:Option<&str>)->Result<Cow<'a,st
                 Box::new(flate2::read::MultiGzDecoder::new(body))
             };
             let mut decoded=vec![];
-            source.take((MAX+1) as u64).read_to_end(&mut decoded)
+            source.take((TEXT_MAX+1) as u64).read_to_end(&mut decoded)
                 .context("W1 压缩正文损坏或没有完整保存")?;
-            ensure!(decoded.len()<=MAX,"W1 解码后的正文超过 1 MiB");
+            ensure!(decoded.len()<=TEXT_MAX,"W1 解码后的正文超过 4 MiB");
             Cow::Owned(decoded)
         }
         _=>anyhow::bail!("W1 正文 Content-Encoding 未支持"),
@@ -153,11 +163,62 @@ pub(crate) fn w1_text<'a>(body:&'a [u8],encoding:Option<&str>)->Result<Cow<'a,st
         Cow::Borrowed(raw)=>Cow::Borrowed(std::str::from_utf8(raw).context("W1 正文不是 UTF-8")?),
         Cow::Owned(raw)=>Cow::Owned(String::from_utf8(raw).context("W1 解码正文不是 UTF-8")?),
     };
-    ensure!(!text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t'|'\u{000c}')),
+    ensure!(!text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t'|'\u{000c}'|'\u{007f}')),
         "W1 原件包含二进制控制字符");
     Ok(text)
 }
-fn capture(a: Address<'_>) -> io::Result<Capture> {
+fn url_of(a:&Address)->String {
+    let authority=if a.fixture{format!("{}:{}",a.host,a.port)}else{a.host.clone()};
+    format!("{}://{}{}",if a.fixture{"http"}else{"https"},authority,a.uri)
+}
+
+fn normalize_redirect_path(path:&str)->String {
+    let (path,query)=path.split_once('?').unwrap_or((path,""));
+    let trailing=path.ends_with('/');
+    let mut parts=Vec::new();
+    for part in path.split('/') {
+        match part {
+            ""|"."=>{},
+            ".."=>{parts.pop();},
+            part=>parts.push(part),
+        }
+    }
+    let mut out=format!("/{}",parts.join("/"));
+    if trailing && !out.ends_with('/') {out.push('/');}
+    if !query.is_empty() {out.push('?');out.push_str(query);}
+    out
+}
+
+fn resolve_redirect(current:&str,location:&str,fixture:bool)->Result<String> {
+    let location=location.trim().split('#').next().unwrap_or_default();
+    ensure!(!location.is_empty() && location.len()<=2048 && !location.bytes().any(|b|b<=32||b>=127),
+        "跳转地址无效");
+    let scheme=if fixture{"http://"}else{"https://"};
+    let rest=current.strip_prefix(scheme).context("当前地址协议不符")?;
+    let slash=rest.find('/').context("当前地址缺路径")?;
+    let authority=&rest[..slash];
+    let base_path=&rest[slash..];
+    let candidate=if location.starts_with("https://")||location.starts_with("http://") {
+        location.to_owned()
+    } else if let Some(host)=location.strip_prefix("//") {
+        format!("{scheme}{host}")
+    } else if location.starts_with('/') {
+        format!("{scheme}{authority}{}",normalize_redirect_path(location))
+    } else if location.starts_with('?') {
+        let path=base_path.split('?').next().unwrap_or("/");
+        format!("{scheme}{authority}{path}{location}")
+    } else {
+        let base=base_path.split('?').next().unwrap_or("/");
+        let prefix=base.rsplit_once('/').map(|(head,_)|head).unwrap_or("");
+        format!("{scheme}{authority}{}",normalize_redirect_path(&format!("{prefix}/{location}")))
+    };
+    // Re-run the normal address validator. Production redirects therefore stay HTTPS,
+    // and fixture redirects can only return to explicit loopback addresses.
+    address(&candidate,fixture)?;
+    Ok(candidate)
+}
+
+fn capture_once(a:&Address)->io::Result<(Capture,Option<String>)> {
     let started = Instant::now();
     let mode = if a.fixture {
         WINHTTP_ACCESS_TYPE_NO_PROXY
@@ -165,10 +226,11 @@ fn capture(a: Address<'_>) -> io::Result<Capture> {
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
     };
     let user_agent = utf16("Yangmao-Ops public archive reader");
-    let host = utf16(a.host);
+    let host = utf16(&a.host);
     let method = utf16("GET");
-    let path = utf16(a.uri);
-    // Handles are owned for the duration of one bounded, non-redirecting GET.
+    let path = utf16(&a.uri);
+    // Handles are owned for one bounded GET hop. Redirects are re-validated and
+    // bounded by the caller rather than letting WinHTTP chase them implicitly.
     unsafe {
         let session = Handle::checked(WinHttpOpen(user_agent.as_ptr(), mode, null(), null(), 0))?;
         ok(WinHttpSetTimeouts(session.0, 4000, 6000, 6000, 8000))?;
@@ -182,6 +244,8 @@ fn capture(a: Address<'_>) -> io::Result<Capture> {
             null(),
             if a.fixture { 0 } else { WINHTTP_FLAG_SECURE },
         ))?;
+        let headers=utf16("Accept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: gzip, deflate");
+        ok(WinHttpAddRequestHeaders(request.0,headers.as_ptr(),u32::MAX,WINHTTP_ADDREQ_FLAG_ADD))?;
         let flags =
             WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
         ok(WinHttpSetOption(
@@ -202,25 +266,19 @@ fn capture(a: Address<'_>) -> io::Result<Capture> {
             &mut length,
             null_mut(),
         ))?;
+        let empty=|truncated,encoding,body|Capture{status,body,truncated,encoding,final_url:None,redirects:vec![]};
         if status != 200 {
-            return Ok(Capture {
-                status,
-                body: vec![],
-                truncated: false,
-                encoding: None,
-            });
+            return Ok((empty(false,None,vec![]),header_value(&request,WINHTTP_QUERY_LOCATION,2048)));
         }
         let encoding=content_encoding(&request);
+        // Compressed bodies stay at the original 1 MiB wire cap and are limited
+        // again after decoding; uncompressed HTML may use the 4 MiB text cap.
+        let wire_cap=if encoding.is_some(){MAX}else{TEXT_MAX};
         let mut body = Vec::new();
         let mut data = [0u8; 8192];
         loop {
             if started.elapsed() > Duration::from_secs(30) {
-                return Ok(Capture {
-                    status,
-                    body,
-                    truncated: true,
-                    encoding,
-                });
+                return Ok((empty(true,encoding,body),None));
             }
             let mut count = 0;
             ok(WinHttpReadData(
@@ -232,24 +290,35 @@ fn capture(a: Address<'_>) -> io::Result<Capture> {
             if count == 0 {
                 break;
             }
-            let remain = MAX - body.len();
+            let remain = wire_cap - body.len();
             if count as usize > remain {
                 body.extend_from_slice(&data[..remain]);
-                return Ok(Capture {
-                    status,
-                    body,
-                    truncated: true,
-                    encoding,
-                });
+                return Ok((empty(true,encoding,body),None));
             }
             body.extend_from_slice(&data[..count as usize]);
         }
-        Ok(Capture {
-            status,
-            body,
-            truncated: false,
-            encoding,
-        })
+        Ok((empty(false,encoding,body),None))
+    }
+}
+
+fn capture(start: Address) -> io::Result<Capture> {
+    let mut current=start;
+    let mut current_url=url_of(&current);
+    let mut redirects=Vec::new();
+    loop {
+        let (mut one,location)=capture_once(&current)?;
+        one.final_url=Some(current_url.clone());
+        one.redirects=redirects.clone();
+        if !matches!(one.status,301|302|303|307|308) {
+            return Ok(one);
+        }
+        let Some(location)=location else{return Ok(one);};
+        if redirects.len()>=MAX_REDIRECTS {return Ok(one);}
+        let Ok(next)=resolve_redirect(&current_url,&location,current.fixture) else{return Ok(one);};
+        let Ok(next_address)=address(&next,current.fixture) else{return Ok(one);};
+        redirects.push(next.clone());
+        current_url=next;
+        current=next_address;
     }
 }
 fn isolation(db: &Path, fixture: bool) -> Result<Connection> {
@@ -332,20 +401,26 @@ pub(crate) fn official_w1_one(url:&str,markers:&[String],fixture:bool)->Result<(
 
 fn official_one_with_body(url:&str,markers:&[String],fixture:bool,w1:bool)->Result<(Value,Option<Vec<u8>>,bool)>{
     official_origin(url,fixture)?;
-    ensure!(!markers.is_empty() && markers.len()<=10 && markers.iter().all(|m|!m.trim().is_empty()&&m.len()<=500),"缺官方页内容标记");
+    ensure!(markers.len()<=10 && markers.iter().all(|m|!m.trim().is_empty()&&m.len()<=500),"官方页内容标记无效");
     let start=Utc::now().to_rfc3339();
     let mut encoding=None;
+    let mut final_url=None;
+    let mut redirects=vec![];
     let (state,http,reason,body,stop)=match capture(address(url,fixture)?) {
         Ok(c)=>{
             if w1 {encoding=c.encoding.clone();}
+            final_url=c.final_url.clone();
+            redirects=c.redirects.clone();
             classify_body(c,markers,w1)
         }
         Err(e)=>("transport_failed",None,Some(e.to_string()),None,false),
     };
-    let disposition=match state {"captured"=>"read","http_not_read"=>"not_read",state=>state};
+    let disposition=match state {"captured"|"captured_bootstrap"|"captured_marker_unconfirmed"=>"read","http_not_read"=>"not_read",state=>state};
     let mut result=json!({"outcome":disposition,"reader_state":state,"http_status":http,"reason":reason,
         "started_at":start,"observed_at":Utc::now().to_rfc3339(),"request_sent":if state=="transport_failed"{None}else{Some(true)}});
     if let Some(coding)=encoding {result["content_encoding"]=coding.into();}
+    if let Some(final_url)=final_url {result["final_url"]=final_url.into();}
+    if !redirects.is_empty() {result["redirects"]=json!(redirects);}
     Ok((result,body,stop))
 }
 
@@ -399,12 +474,12 @@ pub(crate) fn raw_material(db: &Path, id: &str) -> Result<Option<Vec<u8>>> {
 }
 
 pub(crate) fn loopback_targets(port: u16) -> Result<Value> {
-    let reply = capture(Address {host:"127.0.0.1",port,uri:"/json/list",fixture:true})?;
+    let reply = capture(Address {host:"127.0.0.1".into(),port,uri:"/json/list".into(),fixture:true})?;
     ensure!(reply.status == 200 && !reply.truncated, "原 Edge 未返回可核对的标签清单");
     Ok(serde_json::from_slice(&reply.body)?)
 }
 pub(crate) fn loopback_browser_version(port: u16) -> Result<Value> {
-    let reply = capture(Address {host:"127.0.0.1",port,uri:"/json/version",fixture:true})?;
+    let reply = capture(Address {host:"127.0.0.1".into(),port,uri:"/json/version".into(),fixture:true})?;
     ensure!(reply.status == 200 && !reply.truncated, "Edge 未返回浏览器标识");
     Ok(serde_json::from_slice(&reply.body)?)
 }
@@ -568,6 +643,101 @@ fn verify_identity(c: &Connection, hash: &str, mode: &str) -> Result<()> {
     );
     Ok(())
 }
+
+fn decode_entities(input:&str)->Cow<'_,str> {
+    if !input.contains('&') {return Cow::Borrowed(input);}
+    let mut out=String::with_capacity(input.len());
+    let mut rest=input;
+    while let Some(at)=rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail=&rest[at+1..];
+        let Some(end)=tail.find(';').filter(|end|*end<=32) else{
+            out.push('&');rest=tail;continue;
+        };
+        let entity=&tail[..end];
+        let decoded=match entity {
+            "amp"=>"&".into(),"lt"=>"<".into(),"gt"=>">".into(),"quot"=>"\"".into(),
+            "apos"|"39"=>"'".into(),"nbsp"=>"\u{00a0}".into(),"copy"=>"©".into(),"reg"=>"®".into(),
+            "trade"=>"™".into(),"hellip"=>"…".into(),"mdash"=>"—".into(),"ndash"=>"–".into(),
+            "lsquo"=>"‘".into(),"rsquo"=>"’".into(),"ldquo"=>"“".into(),"rdquo"=>"”".into(),
+            _=>entity.strip_prefix("#x").or_else(||entity.strip_prefix("#X"))
+                .and_then(|v|u32::from_str_radix(v,16).ok())
+                .or_else(||entity.strip_prefix('#').and_then(|v|v.parse::<u32>().ok()))
+                .and_then(char::from_u32).map(|v|v.to_string()).unwrap_or_else(||format!("&{entity};")),
+        };
+        out.push_str(&decoded);
+        rest=&tail[end+1..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+fn normalized_page_text(input:&str)->String {
+    decode_entities(input).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+
+fn find_ascii(haystack:&[u8],needle:&[u8],from:usize)->Option<usize> {
+    if needle.is_empty()||from>=haystack.len() {return None;}
+    haystack.get(from..)?.windows(needle.len()).position(|w|w==needle).map(|p|p+from)
+}
+
+fn skip_tag(input:&str,lower:&[u8],mut at:usize,close:&[u8])->usize {
+    let bytes=input.as_bytes();
+    if let Some(end)=find_ascii(lower,close,at) {
+        if let Some(gt)=find_ascii(lower,b">",end) {return gt+1;}
+    }
+    while at<bytes.len() {
+        if bytes[at]==b'>' {return at+1;}
+        at+=1;
+    }
+    input.len()
+}
+
+fn visible_text(input:&str)->String {
+    let bytes=input.as_bytes();
+    let lower=bytes.iter().map(|b|b.to_ascii_lowercase()).collect::<Vec<_>>();
+    let mut out=String::new();
+    let mut at=0;
+    while at<bytes.len() {
+        if bytes[at]==b'<' {
+            if lower.get(at..at+4)==Some(b"<!--") {
+                at=find_ascii(&lower,b"-->",at+4).map(|p|p+3).unwrap_or(input.len());
+            } else if lower.get(at..at+7)==Some(b"<script") {
+                at=skip_tag(input,&lower,at+7,b"</script");
+            } else if lower.get(at..at+6)==Some(b"<style") {
+                at=skip_tag(input,&lower,at+6,b"</style");
+            } else {
+                while at<bytes.len() && bytes[at]!=b'>' {at+=1;}
+                at=(at+1).min(bytes.len());
+            }
+        } else {
+            let start=at;
+            while at<bytes.len() && bytes[at]!=b'<' {at+=1;}
+            out.push_str(&input[start..at]);
+            out.push(' ');
+        }
+    }
+    normalized_page_text(&out)
+}
+
+fn page_title(input:&str)->Option<String> {
+    let bytes=input.as_bytes();
+    let lower=bytes.iter().map(|b|b.to_ascii_lowercase()).collect::<Vec<_>>();
+    let start=find_ascii(&lower,b"<title",0)?;
+    let open=find_ascii(&lower,b">",start)?;
+    let end=find_ascii(&lower,b"</title",open+1)?;
+    if end<=open+1 {return None;}
+    let title=normalized_page_text(&input[open+1..end]);
+    (!title.is_empty()).then_some(title)
+}
+
+fn error_page_like(title:Option<&str>,visible:&str)->bool {
+    let head=format!("{} {}",title.unwrap_or_default(),visible.chars().take(800).collect::<String>()).to_ascii_lowercase();
+    ["page not found","404 not found","access denied","app unavailable in region","unavailable in region"]
+        .iter().any(|needle|head.contains(needle))
+}
+
 type Outcome = (
     &'static str,
     Option<u32>,
@@ -625,14 +795,148 @@ fn classify_body(value: Capture, markers: &[String], w1: bool) -> Outcome {
             true,
         );
     }
-    if value.truncated || !markers.iter().all(|m| t.contains(m)) {
+    let normalized=normalized_page_text(&t);
+    let markers_present=!markers.is_empty() && markers.iter().all(|m|normalized.contains(&normalized_page_text(m)));
+    if value.truncated {
         return (
             "partial",
             status,
-            Some("标记缺失或原件超过 1 MiB".into()),
+            Some(if value.encoding.is_some(){"原件超过 1 MiB 压缩网络上限".into()}else{"原件超过 4 MiB 网络上限".into()}),
             Some(value.body),
             false,
         );
     }
-    ("captured", status, None, Some(value.body), false)
+    if markers_present {
+        return ("captured", status, None, Some(value.body), false);
+    }
+    if !w1 {
+        return (
+            "partial",
+            status,
+            Some("标记缺失".into()),
+            Some(value.body),
+            false,
+        );
+    }
+    let title=page_title(&t);
+    let visible=visible_text(&t);
+    if visible.chars().count()<120 || error_page_like(title.as_deref(),&visible) {
+        return (
+            "partial",
+            status,
+            Some("标记缺失且静态正文不足或像错误页".into()),
+            Some(value.body),
+            false,
+        );
+    }
+    // A signed first-party URL plus a substantive non-error HTML page is real
+    // read evidence even when the previous title marker moved. Keep the exact
+    // marker state visible instead of hiding the weaker identity proof.
+    (if markers.is_empty(){"captured_bootstrap"}else{"captured_marker_unconfirmed"},status,None,Some(value.body),false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    fn capture_body(body:&str,truncated:bool)->Capture {
+        Capture{status:200,body:body.as_bytes().to_vec(),truncated,encoding:None,final_url:None,redirects:vec![]}
+    }
+
+    #[test]
+    fn w1_marker_matching_decodes_entities_and_normalizes_whitespace() {
+        let page="<html><head><title>AutoClaw Blog | Product Updates, Tutorials &amp; News</title></head><body>正文</body></html>";
+        let (state,_,_,_,stop)=classify_body(capture_body(page,false),&["AutoClaw Blog | Product Updates, Tutorials & News".into()],true);
+        assert_eq!(state,"captured");
+        assert!(!stop);
+    }
+
+    #[test]
+    fn moved_title_is_transparently_read_but_shell_or_error_page_is_partial() {
+        let body="这是已经改变的定价页正文，包含套餐、价格、免费额度和官方说明。".repeat(5);
+        let page=format!("<html><head><title>New Pricing Title</title><script>broken()</script></head><body>{body}</body></html>");
+        let (state,_,reason,_,_)=classify_body(capture_body(&page,false),&["Old Campaign Title".into()],true);
+        assert_eq!(state,"captured_marker_unconfirmed");
+        assert_eq!(reason,None);
+
+        let (state,_,_,_,_)=classify_body(capture_body(&page,false),&[],true);
+        assert_eq!(state,"captured_bootstrap");
+
+        let shell="<html><head><title>Claude</title><script>window.app=true</script></head><body><div id=root></div></body></html>";
+        let (state,_,reason,_,_)=classify_body(capture_body(shell,false),&[],true);
+        assert_eq!(state,"partial");
+        assert!(reason.unwrap().contains("静态正文不足"));
+
+        let error="<html><head><title>404 not found</title></head><body>missing page missing page missing page missing page missing page missing page missing page</body></html>";
+        let (state,_,_,_,_)=classify_body(capture_body(error,false),&[],true);
+        assert_eq!(state,"partial");
+    }
+
+    #[test]
+    fn w1_text_accepts_html_del_but_still_rejects_binary_controls() {
+        assert!(w1_text("title\x7f<body>ok</body>".as_bytes(),None).is_ok());
+        assert!(w1_text("title\x00<body>ok</body>".as_bytes(),None).is_err());
+    }
+
+    #[test]
+    fn gzip_body_can_decode_beyond_wire_cap_within_text_cap() {
+        use flate2::{Compression,write::GzEncoder};
+        let marker="Plans for GitHub Copilot - GitHub Docs";
+        let plain=format!("<title>{marker}</title>{}", "x".repeat(MAX+100));
+        let mut encoder=GzEncoder::new(Vec::new(),Compression::fast());
+        encoder.write_all(plain.as_bytes()).unwrap();
+        let compressed=encoder.finish().unwrap();
+        assert!(compressed.len()<MAX);
+        assert!(plain.len()>MAX && plain.len()<TEXT_MAX);
+        let text=w1_text(&compressed,Some("gzip")).unwrap();
+        assert!(text.contains(marker));
+    }
+
+    #[test]
+    fn redirect_resolution_accepts_https_and_rejects_downgrade() {
+        let base="https://example.com/docs/pricing";
+        assert_eq!(resolve_redirect(base,"/pricing/",false).unwrap(),"https://example.com/pricing/");
+        assert_eq!(resolve_redirect(base,"../plans?x=1",false).unwrap(),"https://example.com/plans?x=1");
+        assert_eq!(resolve_redirect(base,"https://www.example.com/pricing",false).unwrap(),"https://www.example.com/pricing");
+        assert!(resolve_redirect(base,"http://example.com/pricing",false).is_err());
+    }
+
+    fn serve_once(responses:Vec<String>)->u16 {
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=listener.local_addr().unwrap().port();
+        thread::spawn(move||{
+            for response in responses {
+                let (mut stream,_)=listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut buf=[0u8;4096];
+                let mut seen=Vec::new();
+                while !seen.windows(4).any(|w|w==b"\r\n\r\n") {
+                    let n=stream.read(&mut buf).unwrap();
+                    if n==0 {break;}
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn bounded_redirects_are_followed_without_cookies() {
+        let final_body="<title>Redirect Target</title><body>public page</body>";
+        let responses=vec![
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",final_body.len(),final_body),
+        ];
+        let port=serve_once(responses);
+        let initial=format!("http://127.0.0.1:{port}/old");
+        let got=capture(address(&initial,true).unwrap()).unwrap();
+        assert_eq!(got.status,200);
+        assert_eq!(got.final_url.as_deref(),Some(format!("http://127.0.0.1:{port}/final").as_str()));
+        assert_eq!(got.redirects.len(),1);
+        let (state,_,_,_,_)=classify_body(got,&["Redirect Target".into()],true);
+        assert_eq!(state,"captured");
+    }
 }

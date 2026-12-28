@@ -1329,6 +1329,98 @@ fn release(db: &mut Connection, docs: &Path, day: &str, fixture: bool) -> Result
     Ok(())
 }
 
+
+fn repair_round(db:&mut Connection,docs:&Path,day:&str,fixture:bool,groups:&[String],actor:&str,reason:&str,allow_access_stop_retry:bool)->Result<Value> {
+    ensure!(actor=="采集","只有原采集岗可以办理 W1 修复重读");
+    ensure!((8..=240).contains(&reason.chars().count()),"W1 修复重读必须写明原因");
+    ensure!(!groups.is_empty() && groups.len()<=200,"W1 修复重读组数无效");
+    ensure!(groups.iter().collect::<BTreeSet<_>>().len()==groups.len(),"W1 修复重读组重复");
+    let root=docs.canonicalize()?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (queue,opening):(String,bool)=tx.query_row(
+        "SELECT queue_sha,json_extract(meta,'$.opening_confirmed') IS 1 FROM w1_rounds WHERE day=?1",
+        [day],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(opening && frozen_queue(&tx,&root,day,fixture).ok()
+        .is_some_and(|(raw,_,kind)|kind!="refresh_only"&&sha(&raw)==queue),
+        "W1 修复重读必须绑定仍冻结的开班队列");
+    let (head,raw):(String,Vec<u8>)=tx.query_row(
+        "SELECT h.sha,d.body FROM w1_release_head h JOIN w1_release_documents d
+         ON d.day=h.day AND d.sha=h.sha WHERE h.day=?1",
+        [day],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(sha(&raw)==head && authority_matches(&tx,&root,day,&raw).unwrap_or(false),
+        "W1 当前交接原件不可核，不能修复重读");
+    let mut document=parsed(&raw)?;
+    ensure!(document["phase"]=="automatic_receipt"&&document["date"]==day&&document["queue_sha256"]==queue,
+        "W1 修复重读目前只支持自动整班交接");
+
+    let mut selected_urls=BTreeSet::new();
+    let mut repaired_groups=Vec::new();
+    let mut repaired_rows=Vec::new();
+    for group in groups {
+        let row=tx.query_row(
+            "SELECT url,state,release,result FROM w1_groups WHERE day=?1 AND id=?2",
+            params![day,group],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?
+            .context("W1 修复重读组不存在")?;
+        let (url,state,release,result)=row;
+        selected_urls.insert(url.clone());
+        ensure!(state=="settled","W1 修复重读只接受已结账组");
+        let result=result.as_deref().map(|v|parsed(v.as_bytes())).transpose()?.context("W1 已结账组缺回执")?;
+        let outcome=result["outcome"].as_str().unwrap_or_default();
+        let protected=outcome=="protected_stop"||result["prior_hold"]["reason"]=="protected_stop";
+        if protected {
+            ensure!(allow_access_stop_retry,"受保护停点必须显式确认后才可人工复核重试");
+        } else {
+            ensure!(matches!(outcome,"partial"|"not_read"),"W1 修复重读只接受 partial、not_read 或经确认的 protected_stop");
+        }
+        if !protected {
+            ensure!(!matches!(result["reader_state"].as_str(),Some("denied"|"challenge")),
+                "登录/拒绝/验证证据不能用修复重读绕过");
+            ensure!(!matches!(result["http_status"].as_u64(),Some(401|403|407|429)),
+                "拒绝或限流状态不能用修复重读绕过");
+        }
+        let proof=release.as_deref().map(|v|parsed(v.as_bytes())).transpose()?;
+        let markers=proof.as_ref().map(|v|v["markers"].clone()).unwrap_or_else(||json!([]));
+        let marker_evidence=proof.as_ref().map(|v|v["marker_evidence"].clone()).unwrap_or(Value::Null);
+        let bootstrap=markers.as_array().is_none_or(|v|v.is_empty());
+        let members=tx.query_row("SELECT queued_ids FROM w1_groups WHERE day=?1 AND id=?2",
+            params![day,group],|r|r.get::<_,String>(0))?;
+        let row=json!({"url":url,"source_ids":parsed(members.as_bytes())?,"markers":markers,
+            "marker_evidence":marker_evidence,"marker_bootstrap":bootstrap,"protected_retry_confirmed":protected,
+            "repair_reason":reason,"repair_of_result":result});
+        repaired_groups.push((group.clone(),url.clone(),row["markers"].clone(),row["marker_evidence"].clone(),bootstrap,protected));
+        repaired_rows.push(row);
+    }
+
+    let mut document_groups=document["groups"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|row|!selected_urls.contains(row["url"].as_str().unwrap_or_default())).collect::<Vec<_>>();
+    document_groups.extend(repaired_rows);
+    document["groups"]=json!(document_groups);
+    let parked=document["parked_groups"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|row|!selected_urls.contains(row["url"].as_str().unwrap_or_default())).collect::<Vec<_>>();
+    document["parked_groups"]=json!(parked);
+    document["repair_of"]=json!(head);
+    document["repair_actor"]=json!(actor);
+    document["repair_reason"]=json!(reason);
+    document["repaired_at"]=json!(now());
+    let raw=serde_json::to_vec(&document)?;
+    let digest=sha(&raw);
+    let at=now();
+    tx.execute("INSERT INTO w1_release_documents VALUES (?1,?2,?3,?4)",params![day,digest,raw,at])?;
+    tx.execute("INSERT OR REPLACE INTO w1_release_head VALUES (?1,?2)",params![day,digest])?;
+    for (group,_url,markers,marker_evidence,bootstrap,protected) in repaired_groups {
+        let proof=json!({"release_sha256":digest,"previous_owner":"legacy-w1","owner":"yangmao-ops",
+            "released_by":actor,"released_at":document["accepted_at"],"legacy_excluded":true,
+            "markers":markers,"marker_evidence":marker_evidence,"marker_bootstrap":bootstrap,
+            "repair_actor":actor,"repair_reason":reason,"protected_retry_confirmed":protected});
+        let changed=tx.execute("UPDATE w1_groups SET state='claimed',release=?3,claimed_at=?4,started_at=NULL,result=NULL
+            WHERE day=?1 AND id=?2 AND state='settled'",params![day,group,proof.to_string(),at])?;
+        ensure!(changed==1,"W1 修复重读组在落账期间变化");
+    }
+    tx.commit()?;
+    Ok(json!({"state":"repair_queued","groups":groups.len(),"release_sha256":digest}))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -1337,6 +1429,7 @@ pub enum Action {
     CatchUp,
     AcceptRelease,
     Claim { group: String, actor: String },
+    Repair { groups: Vec<String>, actor: String, reason: String, allow_access_stop_retry: Option<bool> },
 }
 pub async fn read(
     State(app): State<Arc<App>>,
@@ -1379,6 +1472,10 @@ pub async fn apply(
             }
             Action::AcceptRelease => {
                 release(&mut db, &app.docs, &day, app.w1 == Execution::Fixture).map_err(|e| conflict(&format!("{e:#}")))?
+            }
+            Action::Repair { groups, actor, reason, allow_access_stop_retry } => {
+                repair_round(&mut db,&app.docs,&day,app.w1==Execution::Fixture,&groups,&actor,&reason,allow_access_stop_retry==Some(true))
+                    .map_err(|e| conflict(&format!("{e:#}")))?;
             }
             Action::Claim { group, actor } => {
                 if actor != "采集" {
@@ -1535,6 +1632,14 @@ fn accept_automatic(path:&Path,docs:&Path,day:&str,catchup:bool)->Result<()> {
         let proof=if displaced.is_none(){archived_marker(&live,&prior,&url)?}else{None};
         if let Some(evidence)=proof {
             ready.push((id,json!({"url":url,"source_ids":ids,"markers":evidence["markers"],"marker_evidence":evidence})));
+        } else if displaced.is_none() {
+            // First-party URLs in the frozen queue are themselves the collection
+            // authority. When no earlier title marker exists yet (a newly added or
+            // newly restored catalog page), make one transparent bootstrap read.
+            // The reader still requires a substantive non-error HTML page and
+            // records reader_state=captured_bootstrap rather than pretending that
+            // historical identity evidence existed.
+            ready.push((id,json!({"url":url,"source_ids":ids,"markers":[],"marker_bootstrap":true})));
         } else {
             let why=displaced.unwrap_or_else(||json!({"reason":"missing_verified_page_markers"}));
             parked.push((id,json!({"url":url,"source_ids":ids,"disposition":why})));
@@ -1573,7 +1678,7 @@ fn accept_automatic(path:&Path,docs:&Path,day:&str,catchup:bool)->Result<()> {
     for (id,row) in &ready {
         let proof=json!({"release_sha256":digest,"previous_owner":"legacy-w1","owner":"yangmao-ops",
             "released_by":grant["released_by"],"released_at":grant["released_at"],"legacy_excluded":true,
-            "markers":row["markers"],"marker_evidence":row["marker_evidence"]});
+            "markers":row["markers"],"marker_evidence":row["marker_evidence"],"marker_bootstrap":row["marker_bootstrap"]});
         let changed=tx.execute("UPDATE w1_groups SET state='claimed',release=?3,claimed_at=?4
             WHERE day=?1 AND id=?2 AND state='legacy_owned' AND eligible=1",
             params![day,id,proof.to_string(),at])?;
@@ -1972,7 +2077,11 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
     };
     let docs = app.docs.canonicalize()?;
     let live=Archive::current(&reader,&docs,&day)?;
-    let hold=transfer_gate(&reader,&live,&url,Some(&origin))?;
+    let mut hold=transfer_gate(&reader,&live,&url,Some(&origin))?;
+    let proof = parsed(release.as_bytes())?;
+    if proof["protected_retry_confirmed"]==true && hold.as_ref().is_some_and(|v|v["reason"]=="protected_stop") {
+        hold=None;
+    }
     drop(reader);
     let mut db=connection(&app.db)?;
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1986,7 +2095,6 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
         tx.commit()?;
         return Ok(());
     }
-    let proof = parsed(release.as_bytes())?;
     let source_queue = frozen_queue(&tx,&docs,&day,app.w1==Execution::Fixture).ok()
         .filter(|(_,_,kind)|*kind!="refresh_only").map(|(raw,_,_)|sha(&raw));
     let (frozen_queue,opening):(String,bool) = tx.query_row(
@@ -2071,6 +2179,7 @@ pub(crate) fn tick(app: &Arc<App>) -> Result<()> {
                 }
                 let (mut outcome, raw, stopped) =
                     public_read::official_w1_one(&url, &markers, is_fixture)?;
+                if proof["marker_bootstrap"]==true {outcome["marker_bootstrap"]=true.into();}
                 let mode = if is_fixture { "fixture" } else { "native" };
                 let sources: Vec<String> = serde_json::from_str(&members)?;
                 let at = outcome["observed_at"].as_str().unwrap_or("").to_owned();

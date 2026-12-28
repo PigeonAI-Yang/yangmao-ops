@@ -64,7 +64,9 @@
       const href = location.href;
       let status = null;
       try {status = performance.getEntriesByType("navigation")[0]?.responseStatus || null;} catch {}
-      if (/log in|sign in|登录|登陆/.test(lower) && /sign up|注册|continue/.test(lower) && evidence.length < 900)
+      const publicContent = document.querySelector &&
+        document.querySelector("shreddit-post,tr.topic-list-item,.topic-list-item,div.cell.item,#topic,.topic_content,.markdown_body,.reply_content");
+      if (!publicContent && /log in|sign in|登录|登陆/.test(lower) && /sign up|注册|continue/.test(lower) && evidence.length < 900)
         return {reason: "login", text_head: evidence.slice(0, 240), href};
       const strongChallenge = /verify you are human|prove your humanity|blocked by network security|are you a robot|unusual traffic|just a moment/.test(lower);
       const softChallenge = /captcha|请稍候|安全验证|验证码/.test(lower);

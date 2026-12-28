@@ -23,7 +23,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 
 | 场景 | 唯一入口/主干 | 细节 |
 | --- | --- | --- |
-| 晨采总览 | UI `/?view=morning`；API `GET /api/days/:date/morning-overview`；W1 补缺 `POST /api/days/:date/morning-w1` `{action:"catch_up"}` | [api-contracts.md](references/api-contracts.md#晨采与总览) |
+| 晨采总览 | UI `/?view=morning`；API `GET /api/days/:date/morning-overview`；W1 补缺/修复重读 `POST /api/days/:date/morning-w1`（`catch_up` 或有证据边界的 `repair`） | [api-contracts.md](references/api-contracts.md#晨采与总览) |
 | 选题清单与铸稿槽 | 每日清单绑定是硬前置；`PUT /api/days/:date/draft-slots` 分 `card` 与显式 `external` 两模式 | [api-contracts.md](references/api-contracts.md#清单铸槽与存稿) |
 | 写稿保存 | `PUT /api/days/:date/drafts/:fact/:channel`，渠道 `web`、`x`、`x_article`、`x_thread`；带 `expected_revision` 与清单绑定 | [api-contracts.md](references/api-contracts.md#清单铸槽与存稿) |
 | 写作交接 | 写手 `submit_for_review` → 校对一步 `record_proof` → 哈基米一步 `sign_off`；签发/approve 双入口会自动补齐登记、正式交付和发布单领取 | [api-contracts.md](references/api-contracts.md#写作交接审稿与签发) |
