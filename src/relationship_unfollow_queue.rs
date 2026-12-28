@@ -82,7 +82,7 @@ pub(super) fn confirm_reconciled(c:&Connection,id:i64,at:&str)->rusqlite::Result
 pub(super) fn view(c:&Connection,id:i64)->anyhow::Result<Option<Value>>{
     let mut row=c.query_row("SELECT q.original_task,q.original_observation,q.uid,q.due_at,q.deadline,
         q.claimed_at,q.finished_at,
-        CASE WHEN a.confirmed_at IS NOT NULL THEN 'confirmed' ELSE q.state END,
+        CASE WHEN a.confirmed_at IS NOT NULL AND COALESCE(q.reason,'')<>'confirm_not_dispatched' THEN 'confirmed' ELSE q.state END,
         CASE WHEN a.confirmed_at IS NOT NULL AND q.state='unknown' THEN 'relationship_readback_confirmed' ELSE q.reason END,
         q.detail,q.request_evidence,q.navigation_at
         FROM relationship_unfollow_queue q LEFT JOIN relationship_manual_actions a ON a.task=q.task WHERE q.task=?1",
@@ -128,7 +128,8 @@ pub(crate) fn origin(c:&Connection,target:&str,task:Option<i64>,seq:Option<i64>)
 
 pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,now:DateTime<Utc>)->anyhow::Result<&'static str>{
     // Called only by creation of a managed normal round, never by a queue backfill.
-    if c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue WHERE uid=?1)",
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_unfollow_queue q WHERE q.uid=?1
+        AND NOT (q.state='not_submitted' AND q.reason='confirm_not_dispatched'))",
         [&original.uid],|r|r.get::<_,bool>(0))? {
         return Ok("existing_uid");
     }
@@ -147,7 +148,8 @@ pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,no
 pub(crate) fn reuse_by_uid(c:&Connection,original:&Origin,due:DateTime<Utc>,now:DateTime<Utc>)
     ->anyhow::Result<Option<(i64,&'static str,bool)>>{
     let existing:Option<(i64,String)>=c.query_row(
-        "SELECT task,state FROM relationship_unfollow_queue WHERE uid=?1
+        "SELECT task,state FROM relationship_unfollow_queue q WHERE q.uid=?1
+         AND NOT (q.state='not_submitted' AND q.reason='confirm_not_dispatched')
          ORDER BY CASE WHEN state IN ('queued','leased') THEN 0 WHEN state='confirmed' THEN 1
              WHEN state='unknown' THEN 2 ELSE 3 END,task DESC LIMIT 1",
         [&original.uid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -426,19 +428,193 @@ fn same_read(job:&Job,before:&Value,input:&FollowBrowserRead,now:DateTime<Utc>)-
         input.observed_at<=now+Duration::seconds(2)&&now-input.observed_at<=Duration::seconds(12)
 }
 
-fn close(c:&Connection,id:i64,state:&str,reason:&str,detail:Option<&str>,issues:&[Value],now:DateTime<Utc>)->rusqlite::Result<()>{
-    let at=now.to_rfc3339();
+fn issue_confirm_dispatch<'a>(issues: &'a [Value]) -> Option<&'a str> {
+    issues
+        .iter()
+        .rev()
+        .filter_map(|issue| issue.get("execution_trace"))
+        .next()
+        .and_then(|trace| trace.get("confirm_dispatch"))
+        .and_then(Value::as_str)
+}
+
+fn stored_confirm_dispatch(raw: Option<&str>) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw?).ok()?;
+    if let Some(entries) = parsed.as_array() {
+        entries
+            .iter()
+            .rev()
+            .filter_map(|entry| entry.get("execution_trace"))
+            .next()
+            .and_then(|trace| trace.get("confirm_dispatch"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        let trace = parsed.get("execution_trace").unwrap_or(&parsed);
+        trace
+            .get("confirm_dispatch")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+}
+
+fn close(
+    c: &Connection,
+    id: i64,
+    state: &str,
+    reason: &str,
+    detail: Option<&str>,
+    issues: &[Value],
+    now: DateTime<Utc>,
+) -> rusqlite::Result<String> {
+    let at = now.to_rfc3339();
+    // confirm_dispatch=not_dispatched 是扩展侧对「确认按钮从未点出去」的正证据：
+    // 未执行不是未知，不能再按 unknown/result_pending 永久压住下一班。
+    let not_dispatched = state == "unknown"
+        && reason == "result_pending"
+        && issue_confirm_dispatch(issues) == Some("not_dispatched");
+    let state = if not_dispatched {
+        "not_submitted"
+    } else {
+        state
+    };
+    let reason = if not_dispatched {
+        "confirm_not_dispatched"
+    } else {
+        reason
+    };
     // 重试链的证据必须保留：终态落账时把本attempt的issues缀在既有证据之后,
     // 单次attempt无新证据时不清空重试阶段已落库的现场。
-    let evidence=accumulate_evidence(c,id,issues)?;
-    c.execute("UPDATE relationship_unfollow_queue SET state=?2,reason=?3,detail=?4,request_evidence=?5,
+    let evidence = accumulate_evidence(c, id, issues)?;
+    c.execute(
+        "UPDATE relationship_unfollow_queue SET state=?2,reason=?3,detail=?4,request_evidence=?5,
         finished_at=?6,lease=NULL WHERE task=?1 AND state IN ('queued','leased')",
-        params![id,state,reason,detail,evidence,at])?;
-    if state!="unknown" {
-        c.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state IN ('assigned','claimed')",[id])?;
+        params![id, state, reason, detail, evidence, at],
+    )?;
+    if state != "unknown" {
+        c.execute(
+            "UPDATE role_work SET state='received' WHERE id=?1 AND state IN ('assigned','claimed')",
+            [id],
+        )?;
     }
-    c.execute("INSERT OR IGNORE INTO role_work_events VALUES(?1,'auto_unfollow_finish',?2,?3)",params![id,ACTOR,at])?;
-    Ok(())
+    if not_dispatched {
+        let target: String = c.query_row(
+            "SELECT target FROM relationship_unfollow_queue WHERE task=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        c.execute("UPDATE relationship_manual_actions SET confirmed_at=?2 WHERE task=?1 AND confirmed_at IS NULL",
+            params![id,at])?;
+        let audit=json!({"confirm_dispatch":"not_dispatched","prior_state":"unknown","prior_reason":"result_pending",
+            "text":"执行迹证明取关确认按钮未派发，本单按未执行结案；对象可进入下一班重新派单"}).to_string();
+        c.execute("INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence)
+            VALUES(?1,?2,?3,'unfollow_confirm_not_dispatched',?4,'no_action',?5,?6)",
+            params![id,ACCOUNT,target,ACTOR,at,audit])?;
+    }
+    c.execute(
+        "INSERT OR IGNORE INTO role_work_events VALUES(?1,'auto_unfollow_finish',?2,?3)",
+        params![id, ACTOR, at],
+    )?;
+    Ok(state.to_string())
+}
+
+// 存量 unknown/result_pending 死单的正式平账入口。只接受执行迹末条明确写出
+// confirm_dispatch=not_dispatched 的行；缺字段、acknowledged、unknown 或其他证据不足
+// 形状一律 409 保持 unknown，绝不重放。结案本身是纯服务端记账：queue 进终态、
+// 挂起意图结清、role_work 出 open，并写唯一审计行；重复调用幂等返回 repeated。
+pub(crate) fn reconcile_confirm_not_dispatched(
+    c: &mut Connection,
+    id: i64,
+    actor: &str,
+) -> ApiResult<Value> {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Err(conflict("请声明平账办理人"));
+    }
+    if actor != "CEO" && actor != ROLE {
+        return Err(conflict("请由原办理岗或 CEO 办理平账"));
+    }
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let row = tx
+        .query_row(
+            "SELECT q.state,q.reason,q.uid,q.target,q.request_evidence,a.confirmed_at
+        FROM relationship_unfollow_queue q LEFT JOIN relationship_manual_actions a ON a.task=q.task
+        WHERE q.task=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((state, prior_reason, uid, target, stored_evidence, manual_confirmed)) = row else {
+        return Err(conflict("这张单不在取关队列里"));
+    };
+    if state == "not_submitted" && prior_reason.as_deref() == Some("confirm_not_dispatched") {
+        tx.commit().map_err(sql)?;
+        return Ok(
+            json!({"status":"confirm_not_dispatched_reconciled","task":id,"repeated":true,
+            "state":"not_submitted","reason":"confirm_not_dispatched","uid":uid,"target":target}),
+        );
+    }
+    if state != "unknown" || prior_reason.as_deref() != Some("result_pending") {
+        return Err(conflict(
+            "只有 unknown/result_pending 的取关死单可按未派发结案",
+        ));
+    }
+    if manual_confirmed.is_some() {
+        return Err(conflict(
+            "本单人工/自动意图已结清，证据互相矛盾，保持 unknown 不得重放",
+        ));
+    }
+    if stored_confirm_dispatch(stored_evidence.as_deref()) != Some("not_dispatched".to_string()) {
+        return Err(conflict(
+            "执行迹缺少 confirm_dispatch=not_dispatched，证据不足，保持 unknown 不得重放",
+        ));
+    }
+    let stamp = Utc::now().to_rfc3339();
+    let changed = tx
+        .execute(
+            "UPDATE relationship_unfollow_queue SET state='not_submitted',
+        reason='confirm_not_dispatched',finished_at=COALESCE(finished_at,?2),lease=NULL
+        WHERE task=?1 AND state='unknown'",
+            params![id, stamp],
+        )
+        .map_err(sql)?;
+    if changed != 1 {
+        return Err(conflict("取关原单已被并发改变"));
+    }
+    let manual_closed = tx
+        .execute(
+            "UPDATE relationship_manual_actions SET confirmed_at=?2
+        WHERE task=?1 AND confirmed_at IS NULL",
+            params![id, stamp],
+        )
+        .map_err(sql)?
+        > 0;
+    tx.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state IN ('assigned','claimed','delivered')",
+        [id]).map_err(sql)?;
+    let audit=json!({"confirm_dispatch":"not_dispatched","prior_state":"unknown","prior_reason":"result_pending",
+        "manual_action_closed":manual_closed,
+        "text":"存量执行迹证明取关确认按钮未派发，经正式入口按未执行结案；对象可进入下一班重新派单"}).to_string();
+    tx.execute("INSERT INTO relationship_observations(task,account,target,key,actor,outcome,at,evidence)
+        VALUES(?1,?2,?3,'unfollow_confirm_not_dispatched',?4,'no_action',?5,?6)",
+        params![id,ACCOUNT,target,actor,stamp,audit]).map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(
+        json!({"status":"confirm_not_dispatched_reconciled","task":id,"repeated":false,
+        "state":"not_submitted","reason":"confirm_not_dispatched","uid":uid,"target":target,
+        "manual_action_closed":manual_closed,"reconciled_at":stamp}),
+    )
 }
 
 // Concatenate previously stored evidence entries with this attempt's issues.
@@ -731,12 +907,12 @@ fn dispatch(c:&mut Connection,command:Command)->ApiResult<Value>{
                     // fall through to the commit below; returning early here would roll back.
                     json!({"status":"requeued","retry":true})
                 }else{
-                    close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
-                    json!({"status":state})
+                    let closed_state=close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
+                    json!({"status":closed_state})
                 }
             }else{
-                close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
-                json!({"status":state})
+                let closed_state=close(&tx,task,state,&reason,detail.as_deref(),&issues,now).map_err(sql)?;
+                json!({"status":closed_state})
             }
         }
     };
@@ -747,9 +923,10 @@ fn dispatch(c:&mut Connection,command:Command)->ApiResult<Value>{
 #[cfg(test)]
 mod tests {
     use super::{enqueue, origin_chain, requeue_instead, retryable_unconfirmed, reuse_by_uid, schema,
-        Job, Origin};
+        Job, Origin, ACCOUNT};
     use chrono::{Duration, Utc};
-    use rusqlite::Connection;
+    use rusqlite::{params, Connection};
+    use serde_json::json;
 
     fn test_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -888,6 +1065,330 @@ mod tests {
                 Some((23,expected,false)));
             assert_eq!(queue_row(&db,23).0,state);
         }
+    }
+
+    #[test]
+    fn confirm_not_dispatched_rows_are_history_not_reused() {
+        let db = test_db();
+        seed(&db, 24, "not_submitted");
+        db.execute("UPDATE role_work SET state='received' WHERE id=24", [])
+            .unwrap();
+        db.execute("UPDATE relationship_unfollow_queue SET reason='confirm_not_dispatched' WHERE task=24", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO relationship_manual_actions(task,account,target,intent,uid,confirmed_at)
+            VALUES(24,'@ymtuanlive','someone','unfollow_review','11','2026-12-27T19:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let original = Origin {
+            observation: 1,
+            task: 1,
+            uid: "11".into(),
+            target: "someone".into(),
+        };
+        let due = Utc::now() + Duration::minutes(10);
+        assert_eq!(
+            reuse_by_uid(&db, &original, due, Utc::now()).unwrap(),
+            None,
+            "已结过人工/自动意图的 not_submitted 行是历史账，不能原 task 重放"
+        );
+        db.execute_batch("INSERT INTO role_work(id,day,state) VALUES(25,'2026-12-13','assigned');
+            INSERT INTO relationship_cases(task) VALUES(25);").unwrap();
+        assert_eq!(
+            enqueue(&db, 25, &original, due, Utc::now()).unwrap(),
+            "queued_for_paired_chrome",
+            "历史账不得再以 existing_uid 阻塞同 UID 新取关 episode"
+        );
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM relationship_unfollow_queue WHERE uid='11'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(queue_row(&db, 24).0, "not_submitted");
+        assert_eq!(queue_row(&db, 25).0, "queued");
+    }
+
+    fn seed_leased_dispatch_finish(c: &Connection, task: i64, trace_evidence: Option<&str>) {
+        let now = Utc::now();
+        let at = now.to_rfc3339();
+        let due = (now - Duration::seconds(1)).to_rfc3339();
+        let deadline = (now + Duration::hours(1)).to_rfc3339();
+        c.execute(
+            "INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at)
+            VALUES('relationship_review',1,'00:00:00',NULL,1,'2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+            VALUES(?1,'2026-12-27',?2,'relationship','原关注','测试','工作台日历','采集','采集','received',?3)",
+            params![task+100,format!("r{}",task+100),at]).unwrap();
+        c.execute("INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+            VALUES(?1,'2026-12-27',?2,'relationship','取关候选','测试','工作台日历','采集','采集','claimed',?3)",
+            params![task,format!("r{task}"),at]).unwrap();
+        c.execute(
+            "INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+            VALUES(?1,?2,'bob','unfollow_review','test','test')",
+            params![task, ACCOUNT],
+        )
+        .unwrap();
+        c.execute("INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence,confirmed_at)
+            VALUES(?1,?2,'bob','follow_candidate','采集','123456789',?3,'{}','{}',?3)",
+            params![task+100,ACCOUNT,at]).unwrap();
+        c.execute("INSERT INTO relationship_observations(seq,task,account,target,key,actor,outcome,at,evidence)
+            VALUES(1,?1,?2,'bob','followed','采集','followed_manually',?3,'test')",
+            params![task+100,ACCOUNT,at]).unwrap();
+        c.execute("INSERT INTO relationship_unfollow_queue
+            (task,original_task,original_observation,uid,target,due_at,deadline,created_at,state,lease,claimed_at,claimed_until,request_evidence)
+            VALUES(?1,?2,1,'123456789','bob',?3,?4,?5,'leased',?6,?5,?4,?7)",
+            params![task,task+100,due,deadline,at,"f".repeat(48),trace_evidence]).unwrap();
+        c.execute("INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence)
+            VALUES(?1,?2,'bob','unfollow_review','采集','123456789',?3,'{}',?4)",
+            params![task,ACCOUNT,at,json!({"handoff":{"config":{"mode":"chrome_unfollow_round"}}}).to_string()]).unwrap();
+    }
+
+    fn dispatch_finish(
+        c: &mut Connection,
+        task: i64,
+        trace: serde_json::Value,
+    ) -> serde_json::Value {
+        super::dispatch(
+            c,
+            super::Command::Finish {
+                task,
+                lease: "f".repeat(48),
+                reason: "result_pending".into(),
+                detail: None,
+                request_issues: Vec::new(),
+                stop: None,
+                target_request_stop: None,
+                execution_trace: Some(trace),
+            },
+        )
+        .unwrap()
+    }
+
+    fn dispatch_test_db(name: &str) -> (std::path::PathBuf, crate::pool::Conn) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "yma-unfollow-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("ops.sqlite3");
+        let c = crate::connection(&path).unwrap();
+        (root, c)
+    }
+
+    fn make_stock_unknown(c: &Connection, task: i64) {
+        let stamp = Utc::now().to_rfc3339();
+        c.execute(
+            "UPDATE relationship_unfollow_queue SET state='unknown',reason='result_pending',
+            finished_at=?2,lease=NULL WHERE task=?1",
+            params![task, stamp],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reconcile_stock_not_dispatched_closes_once() {
+        let (_root, mut c) = dispatch_test_db("reconcile-not-dispatched");
+        let evidence = json!([{"execution_trace":{
+            "stage":"observe_after","code":"readback_unconfirmed",
+            "confirmation_observed":true,"confirm_dispatch":"not_dispatched"
+        }}])
+        .to_string();
+        seed_leased_dispatch_finish(&c, 9532, Some(&evidence));
+        make_stock_unknown(&c, 9532);
+        let first = super::reconcile_confirm_not_dispatched(&mut c, 9532, "CEO").unwrap();
+        assert_eq!(first["status"], "confirm_not_dispatched_reconciled");
+        assert_eq!(first["repeated"], false);
+        assert_eq!(first["manual_action_closed"], true);
+        let row = c
+            .query_row(
+                "SELECT state,reason FROM relationship_unfollow_queue WHERE task=9532",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "not_submitted".to_string(),
+                "confirm_not_dispatched".to_string()
+            )
+        );
+        let role: String = c
+            .query_row("SELECT state FROM role_work WHERE id=9532", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(role, "received");
+        let closed: bool = c
+            .query_row(
+                "SELECT confirmed_at IS NOT NULL FROM relationship_manual_actions WHERE task=9532",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(closed);
+        let audits: i64 = c
+            .query_row(
+                "SELECT count(*) FROM relationship_observations
+            WHERE task=9532 AND key='unfollow_confirm_not_dispatched'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1);
+        let second = super::reconcile_confirm_not_dispatched(&mut c, 9532, "CEO").unwrap();
+        assert_eq!(second["repeated"], true);
+        let audits_after: i64 = c
+            .query_row(
+                "SELECT count(*) FROM relationship_observations
+            WHERE task=9532 AND key='unfollow_confirm_not_dispatched'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits_after, 1);
+    }
+
+    #[test]
+    fn reconcile_without_not_dispatched_proof_stays_unknown() {
+        for (name, task, dispatch) in [
+            ("missing", 9533, None),
+            ("acknowledged", 9534, Some("acknowledged")),
+            ("unknown", 9535, Some("unknown")),
+        ] {
+            let (_root, mut c) = dispatch_test_db(&format!("reconcile-{name}"));
+            let mut trace = json!({"stage":"observe_after","code":"readback_unconfirmed","confirmation_observed":true});
+            if let Some(dispatch) = dispatch {
+                trace["confirm_dispatch"] = json!(dispatch);
+            }
+            let evidence = json!([{"execution_trace":trace}]).to_string();
+            seed_leased_dispatch_finish(&c, task, Some(&evidence));
+            make_stock_unknown(&c, task);
+            let err = super::reconcile_confirm_not_dispatched(&mut c, task, "CEO").unwrap_err();
+            assert_eq!(err.0, axum::http::StatusCode::CONFLICT, "{name} 必须拒绝");
+            let row = c
+                .query_row(
+                    "SELECT state,reason FROM relationship_unfollow_queue WHERE task=?1",
+                    [task],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                ("unknown".to_string(), "result_pending".to_string()),
+                "{name} 不得结案"
+            );
+            let pending: bool = c
+                .query_row(
+                    "SELECT confirmed_at IS NULL FROM relationship_manual_actions WHERE task=?1",
+                    [task],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(pending, "{name} 的意图必须保持未决");
+        }
+    }
+
+    #[test]
+    fn finish_confirm_not_dispatched_closes_as_not_executed() {
+        let (_root, mut c) = dispatch_test_db("finish-not-dispatched");
+        seed_leased_dispatch_finish(&c, 9530, None);
+        let result = dispatch_finish(
+            &mut c,
+            9530,
+            serde_json::json!({
+                "stage":"observe_after","code":"readback_unconfirmed",
+                "confirmation_observed":true,"confirm_dispatch":"not_dispatched"
+            }),
+        );
+        assert_eq!(result["status"], "not_submitted");
+        let row = c
+            .query_row(
+                "SELECT state,reason FROM relationship_unfollow_queue WHERE task=9530",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "not_submitted".to_string(),
+                "confirm_not_dispatched".to_string()
+            )
+        );
+        let role: String = c
+            .query_row("SELECT state FROM role_work WHERE id=9530", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(role, "received");
+        let closed: bool = c
+            .query_row(
+                "SELECT confirmed_at IS NOT NULL FROM relationship_manual_actions WHERE task=9530",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            closed,
+            "未发出的确认点击必须把挂起意图按未执行结清，否则下一班仍被 result_pending 压死"
+        );
+        let audit: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM relationship_observations
+            WHERE task=9530 AND key='unfollow_confirm_not_dispatched' AND outcome='no_action')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(audit);
+        let view=super::view(&c,9530).unwrap().unwrap();
+        assert_eq!(view["state"],"not_submitted");
+        assert_eq!(view["reason"],"confirm_not_dispatched");
+    }
+
+    #[test]
+    fn finish_without_confirm_dispatch_stays_unknown() {
+        let (_root, mut c) = dispatch_test_db("finish-missing-dispatch");
+        seed_leased_dispatch_finish(&c, 9531, None);
+        let result = dispatch_finish(
+            &mut c,
+            9531,
+            serde_json::json!({
+                "stage":"observe_after","code":"readback_unconfirmed","confirmation_observed":true
+            }),
+        );
+        assert_eq!(result["status"], "unknown");
+        let row = c
+            .query_row(
+                "SELECT state,reason FROM relationship_unfollow_queue WHERE task=9531",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("unknown".to_string(), "result_pending".to_string()));
+        let pending: bool = c
+            .query_row(
+                "SELECT confirmed_at IS NULL FROM relationship_manual_actions WHERE task=9531",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            pending,
+            "缺 confirm_dispatch 的执行记录不足以判断，意图必须保持未决"
+        );
     }
 
     #[test]
