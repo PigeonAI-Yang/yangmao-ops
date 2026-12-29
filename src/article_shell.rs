@@ -527,8 +527,13 @@ fn receipt_certainty(kind: IntentKind, rec: &Value) -> ReceiptCertainty {
             // quote 全程只有 stage="quote"；区分点在 error。check 与
             // check("confirm") 是 execute 内仅有的两次服务端调用，失败以
             // article_shell_ 前缀返回，必然发生在 act("submit") 点击之前。
+            // 扩展 quote 点击链在发送任何鼠标输入之前抛出的错误（窗口未聚焦、
+            // 瞄准点不稳定）证明点击绝未发生；点击之后的失败仍归不确定区。
             match outcome["error"].as_str() {
                 Some(e) if e.starts_with("article_shell_") => ReceiptCertainty::PreClick,
+                Some("quote_window_unfocused") | Some("quote_target_unstable") => {
+                    ReceiptCertainty::PreClick
+                }
                 _ => ReceiptCertainty::Uncertain,
             }
         }
@@ -1108,6 +1113,40 @@ mod tests {
         match cleanup_attempt(&dir, Some(&db), false, &pq) {
             CleanupVerdict::Released => {}
             other => panic!("expected released, got {other:?}"),
+        }
+        // 扩展在任何鼠标输入之前抛出的错误同样是可证点击前失败。
+        for err in ["quote_window_unfocused", "quote_target_unstable"] {
+            let dir2 = tmp_dir(err);
+            let pq2 = params_for("quote:1234567890123456789", Some("verified"), 0);
+            reserve(&dir2, &pq2.intent_id).unwrap();
+            write_receipt(
+                &dir2,
+                &pq2.intent_id,
+                "k",
+                &json!({"ok":false,"stage":"quote","error":err}),
+            );
+            match cleanup_attempt(&dir2, Some(&db), false, &pq2) {
+                CleanupVerdict::Released => {}
+                other => panic!("expected released for {err}, got {other:?}"),
+            }
+            std::fs::remove_dir_all(&dir2).ok();
+        }
+        // 点击已派发或读回不明的错误仍是不确定区，attest 也不能自动放行。
+        for err in ["quote_submit_click_failed", "quote_close_timeout", "quote_submit_unknown"] {
+            let dir3 = tmp_dir(&format!("uncertain-{err}"));
+            let pq3 = params_for("quote:1234567890123456789", Some("verified"), 0);
+            reserve(&dir3, &pq3.intent_id).unwrap();
+            write_receipt(
+                &dir3,
+                &pq3.intent_id,
+                "k",
+                &json!({"ok":false,"stage":"quote","error":err}),
+            );
+            match cleanup_attempt(&dir3, Some(&db), false, &pq3) {
+                CleanupVerdict::Rejected { reason } => assert_eq!(reason, "uncertain_submit", "{err}"),
+                other => panic!("expected uncertain_submit for {err}, got {other:?}"),
+            }
+            std::fs::remove_dir_all(&dir3).ok();
         }
         std::fs::remove_dir_all(&dir).ok();
     }
