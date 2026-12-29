@@ -400,6 +400,27 @@ writing-handoff 签发 `x_thread` 后，canonical 正式交付单是 `kind="thre
 
 `prepare_root`、`begin_root`、`begin_segment`、`inspect_root`、`reconcile_segment` 都只能由 publisher（当前 canonical 为 CEO）办理；dispatcher 不能代发，publisher 不能自放行。任何一段已有 intent 时只核原帖，不调用第二次提交动作。
 
+### 假 intent 作废与重办（void_segment_intent）
+
+当某段已登记 intent 但**确认从未发布**（例如执行器缺陷导致点击未生效），账本按设计只给对账、永不重办；唯一合规恢复通道是同一路径的人控动作 `void_segment_intent`：
+
+```json
+{
+  "action": "void_segment_intent",
+  "actor": "哈基米",
+  "release_id": 123,
+  "index": 2,
+  "note": "作废依据，≤1000 字",
+  "evidence": {
+    "summary": "阴性证据：公开核验过程与结论，≤2000 字"
+  }
+}
+```
+
+硬闸：`actor` 必须是本发布任务的 dispatcher 或 publisher（其他人 409），publish 单须 `claimed`；`note` 非空 ≤1000 字；`evidence` 必须是对象且带非空 `summary`（≤2000 字，整体序列化 ≤4000 字节），写清公开核验过程与结论；release 属于本任务选题且未 superseded；目标段必须已有 intent 且 permalink 未入账（已入账段永远不可作废）；intent 登记须满 10 分钟（等足传播与回读时间）。效果：原 `x_thread_segments` 行完整移入审计表 `x_thread_segment_voids`（attempt/body_sha/parent_url/media/intent_at + actor/voided_at/note/evidence）后删除，GET 视图该段回到未办、release 回到 `ready_for_next_segment`，扩展车道 `next` 重新给出同段 `execute`（父帖仍绑定前一已入账 permalink），作废旧 attempt 的对账一律 409。审计行在 GET 的 `releases[].voids` 可读。
+
+**这是打破「intent 不可重办」防双发 invariant 的唯一开口**：阴性永远无法由系统自证，作废即操作人以审计记录对「该段不存在于 X」举证负责——若证据错误（帖实际存在只是没找到），重办会产生重复帖。办理前必须完成独立公开核验（线程页作者回复、作者回复时间线、第三方镜像计数至少两条独立路径），不要仅凭车道扫描失败就作废。`void_segment_intent` 不在 `/api/x-thread/transport` 命令代理白名单内，扩展永远不能自行作废。注意 `extend_window` 口径不变：放行一旦已有任何分段行（含已入账段）便不可延期，作废只移除被作废行本身。
+
 ### 受管扩展 x_thread 执行车道（issue #256）
 
 端点：

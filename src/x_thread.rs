@@ -47,6 +47,11 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         id INTEGER PRIMARY KEY AUTOINCREMENT, release_id INTEGER NOT NULL, day TEXT NOT NULL, fact TEXT NOT NULL,
         task INTEGER NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, old_opens TEXT NOT NULL, old_closes TEXT NOT NULL,
         new_opens TEXT NOT NULL, new_closes TEXT NOT NULL, note TEXT NOT NULL,
+        FOREIGN KEY(release_id) REFERENCES x_thread_releases(id));
+      CREATE TABLE IF NOT EXISTS x_thread_segment_voids (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, release_id INTEGER NOT NULL, segment INTEGER NOT NULL,
+        attempt TEXT NOT NULL, body_sha TEXT NOT NULL, parent_url TEXT, media TEXT NOT NULL, intent_at TEXT NOT NULL,
+        actor TEXT NOT NULL, voided_at TEXT NOT NULL, note TEXT NOT NULL, evidence TEXT NOT NULL,
         FOREIGN KEY(release_id) REFERENCES x_thread_releases(id));")?;
     Ok(())
 }
@@ -287,12 +292,20 @@ fn read_view(c: &Connection, day: &str, task: i64) -> ApiResult<Value> {
             "progress":saved.get(idx)})
             })
             .collect::<Vec<_>>();
+        let mut vq=c.prepare("SELECT segment,attempt,intent_at,actor,voided_at,note,evidence
+            FROM x_thread_segment_voids WHERE release_id=?1 ORDER BY id").map_err(sql)?;
+        let voids=vq.query_map([id],|r|{
+            Ok(json!({"index":r.get::<_,usize>(0)?,"attempt_id":r.get::<_,String>(1)?,
+               "intent_at":r.get::<_,String>(2)?,"actor":r.get::<_,String>(3)?,
+               "voided_at":r.get::<_,String>(4)?,"note":r.get::<_,String>(5)?,
+               "evidence":serde_json::from_str::<Value>(&r.get::<_,String>(6)?).unwrap_or(Value::Null)}))
+        }).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
         releases.push(json!({"id":id,"revision":rev,"title":title,"current_revision":current,
             "source_task":r.get::<_,i64>(2).map_err(sql)?,"source_sequence":r.get::<_,i64>(3).map_err(sql)?,
             "publisher":r.get::<_,String>(4).map_err(sql)?,"released_by":r.get::<_,String>(5).map_err(sql)?,
             "note":r.get::<_,String>(6).map_err(sql)?,"opens_at":opens,"expires_at":closed,
             "released_at":r.get::<_,String>(9).map_err(sql)?,"superseded_at":superseded,"state":state,
-            "next_segment":next,"reconcile_segment":unknown,"segments":segments}));
+            "next_segment":next,"reconcile_segment":unknown,"segments":segments,"voids":voids}));
     }
     Ok(
         json!({"day":day,"task":task,"fact":role.fact,"account":ACCOUNT,"publisher":role.publisher,
@@ -487,6 +500,13 @@ pub(crate) enum Action {
         index: usize,
         attempt_id: String,
         observation: Observation,
+    },
+    VoidSegmentIntent {
+        actor: String,
+        release_id: i64,
+        index: usize,
+        note: String,
+        evidence: Value,
     },
 }
 
@@ -822,6 +842,81 @@ pub(crate) fn apply_core(c: &mut Connection, day: &str, task: i64, action: Actio
                     WHERE release_id=?1 AND segment=?2 AND permalink IS NULL",params![r.id,index,observation.permalink,published.to_rfc3339(),observed.to_rfc3339(),record.to_string()]).map_err(sql)?;
             }
         }
+        // 作废假 intent（受控恢复通道）：只在发布岗/派单人明确举证「该段从未
+        // 发布」时可用。原行进审计表后删除——账本不再需要专门的 void 过滤
+        // 口径，重办与 extend_window 自然恢复；作废永远需要人来负举证责任，
+        // 因为阴性永远无法被系统自证，这正是它不走扩展命令代理的原因。
+        Action::VoidSegmentIntent {
+            actor,
+            release_id,
+            index,
+            note,
+            evidence,
+        } => {
+            if (actor != role.dispatcher && actor != role.publisher)
+                || role.state != "claimed"
+                || !present(&note, 1000)
+            {
+                return Err(no(
+                    "作废分段意图须由本发布任务的派单人或发布岗办理，并写明依据",
+                ));
+            }
+            let summary = evidence["summary"].as_str().unwrap_or("");
+            if !evidence.is_object()
+                || !present(summary, 2000)
+                || evidence.to_string().len() > 4000
+            {
+                return Err(bad(
+                    "作废须附阴性证据对象，含非空 summary（公开核验过程与结论，≤2000 字）",
+                ));
+            }
+            let r = release(&tx, &day, task, release_id)?;
+            if r.fact != role.fact {
+                return Err(no("放行记录不属于本任务选题"));
+            }
+            if r.superseded {
+                return Err(no("该放行记录已被替代，不能作废分段意图"));
+            }
+            let row: Option<(String, String, Option<String>, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT attempt,body_sha,parent_url,media,intent_at,permalink FROM x_thread_segments
+                     WHERE release_id=?1 AND segment=?2",
+                    params![r.id, index],
+                    |z| {
+                        Ok((
+                            z.get(0)?,
+                            z.get(1)?,
+                            z.get(2)?,
+                            z.get(3)?,
+                            z.get(4)?,
+                            z.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sql)?;
+            let (attempt_id, body_sha, parent_url, media, intent_at, permalink) =
+                row.ok_or_else(|| no("本段没有可作废的提交意图"))?;
+            if permalink.is_some() {
+                return Err(no("本段已入账原帖，不能作废"));
+            }
+            if time(&intent_at)? > now - Duration::minutes(10) {
+                return Err(no(
+                    "提交意图登记未满 10 分钟；等足传播与回读时间后仍确认未发布再作废",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO x_thread_segment_voids(release_id,segment,attempt,body_sha,parent_url,media,intent_at,actor,voided_at,note,evidence)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![r.id, index, attempt_id, body_sha, parent_url, media, intent_at, actor, at, note, evidence.to_string()],
+            )
+            .map_err(sql)?;
+            tx.execute(
+                "DELETE FROM x_thread_segments WHERE release_id=?1 AND segment=?2",
+                params![r.id, index],
+            )
+            .map_err(sql)?;
+        }
     }
     tx.commit().map_err(sql)?;
     let mut response = read_view(&c, &day, task)?;
@@ -1090,5 +1185,189 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, old_opens);
         assert_eq!(rows[0].3, old_closes);
+    }
+
+    fn void(release_id: i64, index: usize, actor: &str, note: &str, evidence: Value) -> Action {
+        Action::VoidSegmentIntent {
+            actor: actor.into(),
+            release_id,
+            index,
+            note: note.into(),
+            evidence,
+        }
+    }
+
+    fn good_evidence() -> Value {
+        json!({"summary":"线程页 20+ 轮扫描仅根帖一篇作者 article，fxtwitter replies 数与外人回复一致，确认段 2 从未发布"})
+    }
+
+    fn seed_confirmed_segment1(c: &Connection) {
+        c.execute(
+            "INSERT INTO x_thread_segments(release_id,segment,attempt,body_sha,parent_url,media,intent_at,permalink)
+             VALUES(1,1,'tick1','deadbeef',NULL,'[]',?1,'https://x.com/ymtuanlive/status/123456789012345678')",
+            [(Utc::now() - Duration::hours(3)).to_rfc3339()],
+        )
+        .unwrap();
+    }
+
+    fn seed_false_intent(c: &Connection, segment: i64, age: Duration) {
+        c.execute(
+            "INSERT INTO x_thread_segments(release_id,segment,attempt,body_sha,parent_url,media,intent_at)
+             VALUES(1,?1,'tick2','deadbeef','https://x.com/ymtuanlive/status/123456789012345678','[]',?2)",
+            params![segment, (Utc::now() - age).to_rfc3339()],
+        )
+        .unwrap();
+    }
+
+    fn void_rows(c: &Connection) -> Vec<Value> {
+        let mut q = c
+            .prepare("SELECT segment,attempt,intent_at,actor,note,evidence FROM x_thread_segment_voids ORDER BY id")
+            .unwrap();
+        q.query_map([], |r| {
+            Ok(json!({"index":r.get::<_,i64>(0)?,"attempt_id":r.get::<_,String>(1)?,
+                "intent_at":r.get::<_,String>(2)?,"actor":r.get::<_,String>(3)?,
+                "note":r.get::<_,String>(4)?,"evidence":r.get::<_,String>(5)?}))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    fn segment_count(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM x_thread_segments WHERE release_id=1", [], |z| z.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn void_moves_false_intent_to_audit_and_reopens_segment() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(2)).to_rfc3339(), &(now + Duration::hours(2)).to_rfc3339());
+        seed_confirmed_segment1(&c);
+        seed_false_intent(&c, 2, Duration::hours(1));
+        let before = release_view(&c);
+        assert_eq!(before["state"], "reconcile_only");
+
+        let out = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "段 2 synthetic 点击未真发，三重阴性证据", good_evidence()), true).unwrap().0;
+        // 原行删除，审计行完整保留原事实 + 操作人 + 证据
+        assert_eq!(segment_count(&c), 1);
+        let rows = void_rows(&c);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["index"], 2);
+        assert_eq!(rows[0]["attempt_id"], "tick2");
+        assert_eq!(rows[0]["actor"], "哈基米");
+        assert_eq!(rows[0]["note"], "段 2 synthetic 点击未真发，三重阴性证据");
+        assert!(rows[0]["evidence"].as_str().unwrap().contains("summary"));
+        // 视图回到 ready，下一段重新可办；voids 审计可见；段 2 无 progress
+        let r = &out["releases"][0];
+        assert_eq!(r["state"], "ready_for_next_segment");
+        assert_eq!(r["next_segment"], 2);
+        assert!(r["reconcile_segment"].is_null());
+        assert_eq!(r["voids"].as_array().unwrap().len(), 1);
+        assert_eq!(r["voids"][0]["index"], 2);
+        assert_eq!(r["voids"][0]["attempt_id"], "tick2");
+        assert!(r["segments"][1]["progress"].is_null());
+        assert_eq!(r["segments"][0]["progress"]["state"], "confirmed");
+    }
+
+    #[test]
+    fn void_accepts_publisher_actor_too() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(2)).to_rfc3339(), &(now + Duration::hours(2)).to_rfc3339());
+        seed_confirmed_segment1(&c);
+        seed_false_intent(&c, 2, Duration::hours(1));
+        let _ = apply_core(&mut c, DAY, TASK, void(1, 2, "CEO", "发布岗本人核验未发布", good_evidence()), true).unwrap();
+        assert_eq!(void_rows(&c)[0]["actor"], "CEO");
+        assert_eq!(segment_count(&c), 1);
+    }
+
+    #[test]
+    fn void_rejects_foreign_actor_empty_note_and_evidence() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(2)).to_rfc3339(), &(now + Duration::hours(2)).to_rfc3339());
+        seed_confirmed_segment1(&c);
+        seed_false_intent(&c, 2, Duration::hours(1));
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "路人", "依据", good_evidence()), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "", good_evidence()), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "依据", json!({"summary":"  "})), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "依据", json!({})), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "依据", json!("not-object")), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        // 全部拒绝后原 intent 纹丝不动
+        assert_eq!(segment_count(&c), 2);
+        assert!(void_rows(&c).is_empty());
+        assert_eq!(release_view(&c)["state"], "reconcile_only");
+    }
+
+    #[test]
+    fn void_rejects_confirmed_young_missing_and_superseded() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(2)).to_rfc3339(), &(now + Duration::hours(2)).to_rfc3339());
+        seed_confirmed_segment1(&c);
+        // 已入账段不能作废
+        let err = apply_core(&mut c, DAY, TASK, void(1, 1, "哈基米", "依据", good_evidence()), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // 没有 intent 的段不能作废
+        let err = apply_core(&mut c, DAY, TASK, void(1, 3, "哈基米", "依据", good_evidence()), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // 登记未满 10 分钟的 intent 不能作废
+        seed_false_intent(&c, 2, Duration::minutes(3));
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "依据", good_evidence()), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        c.execute("DELETE FROM x_thread_segments WHERE segment=2", []).unwrap();
+        // superseded release 不能作废
+        seed_false_intent(&c, 2, Duration::hours(1));
+        c.execute("UPDATE x_thread_releases SET superseded_at=?1 WHERE id=1", [now.to_rfc3339()]).unwrap();
+        let err = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "依据", good_evidence()), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(segment_count(&c), 2);
+        assert!(void_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn void_blocks_stale_reconcile_and_keeps_extend_design_unchanged() {
+        let mut c = db();
+        let now = Utc::now();
+        seed_release(&c, &(now - Duration::hours(4)).to_rfc3339(), &(now - Duration::hours(1)).to_rfc3339());
+        seed_confirmed_segment1(&c);
+        seed_false_intent(&c, 2, Duration::hours(3));
+        let _ = apply_core(&mut c, DAY, TASK, void(1, 2, "哈基米", "段 2 从未发布，阴性证据齐备", good_evidence()), true).unwrap();
+        // extend_window 的既有口径不变：只要放行已有任何分段行（含已入账段 1）便不可延期——
+        // 作废只移除被作废行，不改变其他段的存在事实，恢复窗口靠原时窗本身。
+        let err = apply_core(&mut c, DAY, TASK, extend(1, "哈基米", now - Duration::minutes(5), now + Duration::hours(3), "延期"), true).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // 作废旧 attempt 的对账不再被接受
+        let err = apply_core(
+            &mut c,
+            DAY,
+            TASK,
+            Action::ReconcileSegment {
+                actor: "CEO".into(),
+                release_id: 1,
+                index: 2,
+                attempt_id: "tick2".into(),
+                observation: Observation {
+                    account: ACCOUNT.into(),
+                    body: "第二段正文".into(),
+                    permalink: "https://x.com/ymtuanlive/status/223456789012345678".into(),
+                    final_url: "https://x.com/ymtuanlive/status/223456789012345678".into(),
+                    parent_url: Some("https://x.com/ymtuanlive/status/123456789012345678".into()),
+                    published_at: now.to_rfc3339(),
+                    observed_at: now.to_rfc3339(),
+                    image_count: 0,
+                    loaded_image_count: 0,
+                },
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
     }
 }
