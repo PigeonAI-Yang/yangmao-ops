@@ -337,4 +337,65 @@ mod tests {
         assert_eq!(job["parent_url"], "https://x.com/ymtuanlive/status/123456789012345678");
         assert_eq!(job["body"], "第二段正文");
     }
+
+    #[test]
+    fn voided_segment_returns_to_execute_with_fresh_parent_binding() {
+        let mut c = db();
+        let now = Utc::now();
+        let opens = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        let closes = (now + chrono::Duration::hours(2)).to_rfc3339();
+        seed_release(&c, &opens, &closes);
+        c.execute(
+            "INSERT INTO x_thread_segments(release_id,segment,attempt,body_sha,parent_url,media,intent_at,permalink)
+             VALUES(1,1,'tick1','deadbeef',NULL,'[]',?1,'https://x.com/ymtuanlive/status/123456789012345678')",
+            [(now - chrono::Duration::hours(2)).to_rfc3339()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO x_thread_segments(release_id,segment,attempt,body_sha,parent_url,media,intent_at)
+             VALUES(1,2,'tick2','deadbeef','https://x.com/ymtuanlive/status/123456789012345678','[]',?1)",
+            [(now - chrono::Duration::hours(1)).to_rfc3339()],
+        )
+        .unwrap();
+        // 作废前：段 2 只能对账，绝不重办
+        let before = next_job(&c).unwrap();
+        assert_eq!(before["job"]["state"], "reconcile");
+        assert_eq!(before["job"]["attempt_id"], "tick2");
+        // 作废后：同 release 段 2 重新可办，父帖绑定段 1 原帖，不带旧 attempt
+        let _ = x_thread::apply_core(
+            &mut c,
+            "2026-12-28",
+            900,
+            x_thread::Action::VoidSegmentIntent {
+                actor: "哈基米".into(),
+                release_id: 1,
+                index: 2,
+                note: "阴性证据齐备，从未发布".into(),
+                evidence: json!({"summary":"线程页多轮扫描无作者回复，独立镜像回复数一致"}),
+            },
+            true,
+        )
+        .unwrap();
+        let out = next_job(&c).unwrap();
+        let job = &out["job"];
+        assert_eq!(job["state"], "execute");
+        assert_eq!(job["index"], 2);
+        assert_eq!(job["parent_url"], "https://x.com/ymtuanlive/status/123456789012345678");
+        assert_eq!(job["body"], "第二段正文");
+        assert!(job["attempt_id"].is_null());
+    }
+
+    #[test]
+    fn transport_proxy_never_proxies_void() {
+        // 命令代理白名单是编译期 matches! 字面量集合；这里是防回归的文本级证据：
+        // 作废是派单人/发布岗的人控恢复闸，扩展通道永远拿不到。
+        let src = include_str!("x_thread_transport.rs");
+        let proxy = src
+            .split("// 命令代理：动作白名单不含 release")
+            .nth(1)
+            .and_then(|tail| tail.split("#[cfg(test)]").next())
+            .unwrap_or("");
+        assert!(proxy.contains("\"reconcile_segment\""));
+        assert!(!proxy.contains("\"void_segment_intent\""));
+    }
 }
