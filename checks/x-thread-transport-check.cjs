@@ -104,12 +104,43 @@ function transportMock(bodies = {}) {
 // real jsdom-realm identity-proof function against the page the tab currently
 // shows, and stale documentIds are rejected like real chrome.scripting.
 function chromeMock(scan, pages) {
-  const world = {tabs: new Map(), nextTabId: 500, clicks: 0, createdTabs: [],
+  const world = {tabs: new Map(), nextTabId: 500, clicks: 0, openTrustedClicks: 0, mouseEvents: [],
+    windowFocused: false, windowFocusUpdates: [], debuggerEvents: [], createdTabs: [],
     navigations: [], identityCalls: [], seeds: [], inspectCalls: [], scrolls: 0};
   const pageFor = url => pages && Object.prototype.hasOwnProperty.call(pages, url) ? pages[url] : null;
   const chrome = {
     windows: {
-      getAll: async () => [{id: 7, incognito: false, focused: true, tabs: [{id: 1, url: "http://127.0.0.1:8774/"}]}],
+      getAll: async () => [{id: 7, incognito: false, focused: world.windowFocused, state: "normal", type: "normal",
+        tabs: [{id: 1, url: "http://127.0.0.1:8774/"}]}],
+      get: async id => ({id, incognito: false, focused: world.windowFocused, state: "normal", type: "normal"}),
+      update: async (id, opts) => {
+        if (opts && Object.prototype.hasOwnProperty.call(opts, "focused")) {
+          if (!scan.focusBlocked) world.windowFocused = Boolean(opts.focused);
+          world.windowFocusUpdates.push({id, focused: world.windowFocused, attempted: Boolean(opts.focused)});
+          if (scan.focusBlocked) return null;
+        }
+        return {id, incognito: false, focused: world.windowFocused, state: "normal", type: "normal"};
+      },
+    },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async ({tabId}, method, params = {}) => {
+        world.debuggerEvents.push({tabId, method, type: params.type || null});
+        if (method !== "Input.dispatchMouseEvent") return {};
+        world.mouseEvents.push({tabId, type: params.type, x: params.x, y: params.y});
+        if (params.type !== "mouseReleased") return {};
+        // 555/555 是下方 act 桩给出的提交钮坐标；其余坐标按回复 opener 计。
+        if (params.x === 555 && params.y === 555) world.clicks++;
+        else {
+          world.openTrustedClicks++;
+          const tab = world.tabs.get(tabId);
+          const page = tab ? pageFor(tab.url) : null;
+          const hit = page?.window?.document?.elementFromPoint?.(params.x, params.y);
+          if (hit && typeof hit.click === "function") hit.click();
+        }
+        return {};
+      },
     },
     tabs: {
       create: async opts => {
@@ -158,7 +189,12 @@ function chromeMock(scan, pages) {
         });
         if (phase === "prepare_text") return ret({focused: true});
         if (phase === "upload") return ret({imageSent: true});
-        if (phase === "act") {world.clicks++; return ret({clicked: true});}
+        if (phase === "act") {
+          if (expected?.trusted_click === true) return ret({click_target: true, x: 555, y: 555,
+            width: 72, height: 32, hit: true, visible: true, visibility_state: "visible", label: "回复"});
+          world.clicks++;
+          return ret({clicked: true});
+        }
       }
       if (scan.realScanner && page && a.length === 0 && String(func).includes("scrollBy")) {
         world.scrolls++;
@@ -228,13 +264,14 @@ function chromeMock(scan, pages) {
         world.seeds.push({nonce: a[0], account: a[1], displayName: a[2], portrait: a[3], document_id: docId});
         return ret({seeded: true});
       }
-      // replyTrigger(parentUrl)
+      // replyTriggerTarget(parentUrl)
       if (typeof a[0] === "string" && a[0].includes("/status/") && a.length === 1) {
         if (scan.realReplyTrigger && page) {
           const result = page.window.eval("(" + String(func) + ")(" + JSON.stringify(a[0]) + ")");
           return ret(result);
         }
-        return ret({clicked: true});
+        return ret({x: 111, y: 111, width: 44, height: 24, hit: true, visible: true,
+          visibility_state: "visible", label: "回复"});
       }
       // 无参探针：文档探针 () => 1 与水合探针
       const src = String(func).replace(/\s+/g, "");
@@ -317,6 +354,11 @@ async function bootLane(scan, transport, pages, useLedger) {
   sandbox.__waiting = ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5)));
   sandbox.__fakeInspect = eval("(" + "(phase, expected) => ({})" + ")");
   sandbox.__typer = async () => ({textSent: true});
+  sandbox.__debuggerSessions = {
+    acquires: 0, releases: 0,
+    acquire: async () => { sandbox.__debuggerSessions.acquires++; return true; },
+    release: async () => { sandbox.__debuggerSessions.releases++; return true; },
+  };
   // 生产同款注入：background.js 的 desktopIdentity 是 YangmaoDesktopIdentity.shared()
   // （只有 fields，没有 workWindow），取窗口走 workWindow 访问器。
   sandbox.__desktopIdentity = sandbox.YangmaoDesktopIdentity.shared();
@@ -324,6 +366,7 @@ async function bootLane(scan, transport, pages, useLedger) {
     engine: () => "chrome", pairingToken: async () => "tok",
     waiting: globalThis.__waiting, reloading: () => false, stops: new Map(),
     inspect: globalThis.__fakeInspect, typeComposerBody: globalThis.__typer,
+    debuggerSessions: globalThis.__debuggerSessions,
     tabLedger: globalThis.__laneTabLedger, desktopIdentity: globalThis.__desktopIdentity,
     workWindow: () => globalThis.YangmaoDesktopIdentity.workWindow(),
   })`, sandbox);
@@ -444,8 +487,24 @@ function makeProofPage(html, url, documentId) {
     return this.closest && this.closest('[hidden],[inert],[aria-hidden="true"]') ? [] :
       [{x: 0, y: 0, width: 10, height: 10, top: 0, left: 0, right: 10, bottom: 10}];
   };
+  w.Element.prototype.scrollIntoView = function () {};
   w.eval(IDENTITY_SRC);
   return {window: w, documentId, url};
+}
+
+function layoutReplyButtons(page) {
+  const buttons = [...page.window.document.querySelectorAll('[data-testid="reply"]')];
+  const boxes = new Map();
+  buttons.forEach((button, index) => {
+    const left = 100 + index * 120, top = 120, width = 48, height = 24;
+    const rect = {x: left, y: top, width, height, top, left, right: left + width, bottom: top + height};
+    boxes.set(button, rect);
+    Object.defineProperty(button, "getBoundingClientRect", {value: () => rect, configurable: true});
+  });
+  page.window.document.elementFromPoint = (x, y) => buttons.find(button => {
+    const rect = boxes.get(button);
+    return rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  }) || null;
 }
 
 // growth-visible-check 同源生产首页形状：nav 主导航 + header 账号行 + main 时间线。
@@ -583,6 +642,11 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("seg2: begin_segment exactly once with index 2",
        transport.calls.filter(c => c.action === "begin_segment" && c.index === 2).length === 1, actions);
     ck("seg2: exactly one click", world.clicks === 1, {clicks: world.clicks});
+    ck("seg2: reply opener uses one trusted CDP mouse click", world.openTrustedClicks === 1,
+       {openTrustedClicks: world.openTrustedClicks, mouseEvents: world.mouseEvents});
+    ck("seg2: managed window is foreground-activated before interaction",
+       world.windowFocusUpdates.some(item => item.focused === true) && world.windowFocused === true,
+       {windowFocusUpdates: world.windowFocusUpdates, windowFocused: world.windowFocused});
     const composerCall = world.inspectCalls.find(c => c.phase === "composer");
     ck("seg2: inspector receives exact parent_url binding evidence",
        composerCall && composerCall.reply_to === "ymtuanlive" && composerCall.parent_url === ROOT_PERMALINK,
@@ -594,6 +658,21 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("seg2: no root-form commands", !actions.includes("begin_root") && !actions.includes("prepare_root"), actions);
     const result = lane.diagnostics().last_result;
     ck("seg2: result confirmed", result && result.status === "confirmed" && result.index === 2, result);
+  }
+
+  // ── 3.5 foreground activation failure closes before reply interaction/intent ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg2("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true, focusBlocked: true};
+    const {lane, world} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("activation: failure closes before opener click", result && result.reason === "reply_tab_activation_unconfirmed" &&
+       world.openTrustedClicks === 0 && world.clicks === 0,
+       {result, openTrustedClicks: world.openTrustedClicks, clicks: world.clicks});
+    ck("activation: failure never records segment intent", !transport.calls.some(c => c.action === "begin_segment"),
+       transport.calls.map(c => c.action));
   }
 
   // ── 4. segment 2 reconcile-only: never re-begins, never clicks ──
@@ -647,6 +726,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("wiring: lane polled in alarm", /xThreadTransport\.poll\(\)/.test(bg));
     ck("wiring: lane in telemetry diagnostics", /x_thread_transport:xThreadTransport\.diagnostics/.test(bg));
     ck("wiring: composer machinery passed to lane", /stops,inspect,typeComposerBody,/.test(bg));
+    ck("wiring: debugger session arbitrator passed to lane", /typeComposerBody,[\s\S]{0,40}debuggerSessions,/.test(bg));
     const xThreadCreate = (bg.match(/const xThreadTransport = globalThis\.YangmaoXThreadTransport\.create\(\{[\s\S]*?\}\);/) || [""])[0];
     ck("wiring: lane receives workWindow accessor",
        /workWindow:\(\)=>globalThis\.YangmaoDesktopIdentity\.workWindow\(\)/.test(xThreadCreate), xThreadCreate);
@@ -669,6 +749,9 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("lane: no direct production writes", !/sqlite|state\/ops/.test(lane));
     ck("lane: no devtools/gui bypass", !/chrome\.devtools|puppeteer|playwright/i.test(lane));
     ck("lane: never calls workWindow on shared() identity", !/desktopIdentity\.workWindow/.test(lane));
+    ck("lane: reply opener does not use synthetic DOM click", !/trigger\.click\(\)/.test(lane));
+    ck("lane: trusted click uses debugger mouse input", /Input\.dispatchMouseEvent/.test(lane) &&
+      /mousePressed/.test(lane) && /mouseReleased/.test(lane));
   }
 
   if (JSDOM) {
@@ -973,6 +1056,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
       xReplyContextArticleHtml(seg2Id, SEG2_BODY, "focal-parent") +
       "</main>";
     const parentPage = makeProofPage(detailHtml, SEG2_PERMALINK, "d".repeat(32));
+    layoutReplyButtons(parentPage);
     parentPage.window.document.querySelectorAll('[data-testid="reply"]').forEach(button =>
       button.addEventListener("click", () => {
         parentPage.window.clickedReplyMarker = button.getAttribute("data-marker");
@@ -1004,6 +1088,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
       xReplyContextArticleNoStatusLinkHtml(SEG2_BODY, "focal-parent") +
       "</main>";
     const parentPage = makeProofPage(detailHtml, SEG2_PERMALINK, "d".repeat(32));
+    layoutReplyButtons(parentPage);
     parentPage.window.setTimeout(() => {
       const focal = parentPage.window.document.querySelectorAll('article[data-testid="tweet"]')[1];
       focal?.querySelector("div")?.insertAdjacentHTML("beforeend",
