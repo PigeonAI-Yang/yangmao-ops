@@ -1004,6 +1004,16 @@ fn submit_for_review(
         )?;
         bind_shared_tasks(c, &chain_id, &["submit_for_review", "record_proof"], proof_task)?;
         notify(c, &id, "submit_for_review", "校对", request_key, Some(proof_task))?;
+        crate::workbench_webhooks::emit_tx(
+            c,
+            "writing.submitted_for_review",
+            &key.day,
+            &id,
+            title,
+            &key.channel,
+            "校对",
+            json!({"handoff_id":id,"fact":key.fact,"revision":revision,"request_key":request_key,"task_id":proof_task}),
+        )?;
     }
     let chain_created = c
         .execute(
@@ -1141,6 +1151,16 @@ fn record_proof(
     )?;
     bind_chain_task(c, &chain_id, "sign_off", sign_task)?;
     notify(c, handoff_id, "record_proof", "哈基米", row["request_key"].as_str().unwrap_or_default(), Some(sign_task))?;
+    crate::workbench_webhooks::emit_tx(
+        c,
+        "writing.proofed",
+        &key.day,
+        handoff_id,
+        &format!("{} · 校对完成", key.fact),
+        &key.channel,
+        "哈基米",
+        json!({"handoff_id":handoff_id,"fact":key.fact,"revision":delivered_revision,"request_key":row["request_key"],"task_id":sign_task}),
+    )?;
     view(c, handoff_id)
 }
 
@@ -1243,6 +1263,17 @@ fn sign_off(
         "text_range": {"title": title, "body": body},
     }))?;
     c.execute("UPDATE writing_handoffs SET state='signed',final_revision=?2 WHERE handoff_id=?1", params![handoff_id, final_revision])?;
+    crate::workbench_webhooks::emit_tx_keyed(
+        c,
+        "writing.approved",
+        &key.day,
+        handoff_id,
+        title,
+        &key.channel,
+        "CEO",
+        json!({"handoff_id":handoff_id,"fact":key.fact,"revision":final_revision,"request_key":row["request_key"],"task_id":sign_task}),
+        Some(&format!("writing.approved:{}:{handoff_id}:r{final_revision}", key.day)),
+    )?;
     complete_chain_action(c, &chain_id, "sign_off", sign_task)?;
     // 方案 B(签发即自动交接):x 渠道短帖在签发落账的同一事务内自动完成
     // ceo_register 登记、交付单闭环与发布单领取,把链直接推进到
@@ -1539,6 +1570,17 @@ pub(crate) fn auto_bridge_on_approve(
                         "note": note,
                     }),
                 )?;
+                crate::workbench_webhooks::emit_tx_keyed(
+                    c,
+                    "writing.approved",
+                    day,
+                    &id,
+                    fact,
+                    channel,
+                    "CEO",
+                    json!({"handoff_id":id,"fact":fact,"revision":rev,"auto_bridged_from_approve":true}),
+                    Some(&format!("writing.approved:{day}:{id}:r{rev}")),
+                )?;
             }
             id
         } else {
@@ -1590,6 +1632,17 @@ pub(crate) fn auto_bridge_on_approve(
                     "auto_bridged_from_approve": true,
                     "note": note,
                 }),
+            )?;
+            crate::workbench_webhooks::emit_tx_keyed(
+                c,
+                "writing.approved",
+                day,
+                &id,
+                fact,
+                channel,
+                "CEO",
+                json!({"handoff_id":id,"fact":fact,"revision":rev,"auto_bridged_from_approve":true}),
+                Some(&format!("writing.approved:{day}:{id}:r{rev}")),
             )?;
             id
         };

@@ -1,6 +1,6 @@
-# 入台自检与写作交接 Webhook 唤醒
+# 入台自检与统一事件 Webhook 唤醒
 
-本文回答三件事：我现在是不是连上了正确工作台、浏览器执行端是否可用、写作交接如何唤醒正确角色。除非任务明确涉及，不要把本文当作晨采、写稿或发布流程说明。
+本文回答三件事：我现在是不是连上了正确工作台、浏览器执行端是否可用、工作台事件如何唤醒正确 Agent。除非任务明确涉及，不要把本文当作晨采、写稿或发布流程说明。
 
 ## 1. 四个目录的角色
 
@@ -78,103 +78,115 @@ CLI 成功输出一行机器可读 JSON：`ok:true`、目标快照、激活状�
 
    `/api/days/:date` 的 `:date` 是北京时间业务日 `YYYY-MM-DD`。数据库与 API 时间戳多是 UTC RFC3339；北京时间 = UTC+8。判断“今天/到点/过窗/跨班”先换算，不用本机wall clock猜业务日。
 
-## 4. 写作交接 Webhook 唤醒
+## 4. 统一事件 Webhook 订阅中心
 
-### 4.1 工作台配置接口
+工作台事件中心把「有事情发生」作为轻量门铃推给订阅端；Webhook 不是业务状态真相，接收端必须按 `pull_hint` 回读权威 API 后再办理。
+
+### 4.1 订阅管理接口
 
 ```text
-GET /api/writing-handoff/notification-config
-PUT /api/writing-handoff/notification-config
+GET    /api/webhooks/subscriptions
+POST   /api/webhooks/subscriptions
+PUT    /api/webhooks/subscriptions/:id
+DELETE /api/webhooks/subscriptions/:id
+POST   /api/webhooks/subscriptions/:id/ping
+GET    /api/webhooks/deliveries?limit=30
 ```
 
-PUT 形状：
+创建/更新字段：
 
 ```json
 {
+  "name": "COO 哈基米-采集与终审",
+  "url": "<完整 webhook URL；仅创建或轮换时提交>",
   "enabled": true,
-  "assigned_timeout_minutes": 30,
-  "webhooks": {
-    "校对": "<校对 webhook URL>",
-    "哈基米": "<哈基米 webhook URL>",
-    "CEO": "<CEO webhook URL>",
-    "写手": "<写手 webhook URL>"
-  }
+  "events": ["intake.closed", "writing.approved"],
+  "debounce_seconds": 20,
+  "channel": "x",
+  "recipient": "哈基米"
 }
 ```
 
-规则：
+- `events` 必填，可精确多选，也可用 `["*"]` 订阅全部标准事件。
+- `debounce_seconds` 范围 `0–300`，默认 `20`。同一 `(subscription_id,event_type,day)` 在窗口内合并为一次 POST。
+- `channel`/`recipient` 是可选轻量过滤；留空或省略表示不过滤。更新时把字段传空字符串可清除过滤。
+- `url` 密钥级保管：GET 永不回显完整路径，只返回 `configured:true` 与主机级 `target`。`https://` 可配置远端；`http://` 只允许 `127.0.0.1`/`localhost`。URL 不能带用户名密码或 fragment。**完整 webhook URL 等同密码，不复制到聊天、Issue、日志或本文档。**
+- `POST /api/webhooks/subscriptions/:id/ping` 写入 `webhook.ping` 并立即尝试投递；这是显式连通性测试，不受订阅事件多选、轻量过滤或停用状态影响。响应与 `/api/webhooks/deliveries` 可查看 `status/attempts/http_status/error`。
+- 推送失败按 5s、15s、60s、300s 退避重试；接收端必须用 `delivery_id` 幂等去重。
 
-- `assigned_timeout_minutes` 只允许 1–480；默认 30，用于工作台 `assigned` 待领取高亮，不影响 webhook 推送。
-- `webhooks` 以接收角色为键。PUT 中省略某角色表示保持不变；值为 `null` 表示清除；填入新 URL 表示轮换。
-- 只支持 `http/https`。明文 `http` 仅允许本机回环地址；URL 不得带用户名、片段或控制字符。
-- GET 不回显完整 URL，只返回 `configured` 与主机级 `target`。**完整 webhook URL 等同密码，不复制到聊天、Issue、日志或本文档。**
-- 保存配置且 `enabled:true`、至少一个 webhook 已配置时，之前标记为 `disabled/unconfigured` 的待唤醒通知会重新排队；推送失败只影响通知行，不回滚已落库的写作交接。
+### 4.2 标准事件目录
 
-配置文件由服务端保存在数据库旁的 `runtime/workbench/host/<db-stem>.writing-handoff-webhooks.json`。AI 不手改这个文件，统一走 PUT。
+| event_type | 含义 | pull_hint |
+| --- | --- | --- |
+| `intake.closed` | 业务日采集收口确认落账；幂等重读不重复发 | `/api/days/{day}/morning-overview` |
+| `plan.updated` | 创作清单新增、编辑、撤题或替代定稿；批量填单借合并窗口聚合 | `/api/days/{day}/creative-plan` |
+| `writing.submitted_for_review` | 草稿送校（含更正重送） | `/api/role-work/open` |
+| `writing.proofed` | 校对完成，进入哈基米终审 | `/api/role-work/open` |
+| `writing.approved` | 终审签发或 approve 自动桥接完成签发 | `/api/role-work/open` |
+| `writing.assignment_overdue` | 已分配未领取任务跨过 `assigned_timeout_minutes`；每任务每阈值只发一次 | `/api/role-work/open` |
+| `ops.incident` | 发布/采集可行动异常，例如长文 `awaiting_reconciliation`、发布任务 `failed`、采集车道停点或采集租约失效未交回 | `/api/role-work/open` |
+| `webhook.ping` | 订阅连通性测试 | `/api/webhooks/deliveries` |
 
-### 4.2 服务端实际 POST payload
+### 4.3 统一 POST payload
 
-类型固定为 `yangmao.writing_handoff_notification`，`version:1`：
+类型固定为 `yangmao.workbench.event`，`version:1`：
 
 ```json
 {
-  "type": "yangmao.writing_handoff_notification",
+  "type": "yangmao.workbench.event",
   "version": 1,
-  "id": "WH-...:submit_for_review",
-  "text": "写作交接提醒：...",
-  "action": "submit_for_review",
-  "action_label": "送校校对",
-  "recipient": "校对",
-  "created_at": "<UTC RFC3339>",
-  "request_key": "<写作原单编号>",
-  "handoff": {
-    "id": "WH-...",
-    "day": "YYYY-MM-DD",
-    "fact": "D-... 或素材卡号",
-    "channel": "x",
-    "review_revision": 1
-  },
-  "task": {"id": 123, "title": "... · 送校校对"}
+  "delivery_id": "whd-...",
+  "event": "writing.submitted_for_review",
+  "day": "YYYY-MM-DD",
+  "subject": "writing.submitted_for_review:YYYY-MM-DD",
+  "count": 10,
+  "first_at": "<UTC RFC3339>",
+  "latest_at": "<UTC RFC3339>",
+  "entities": [
+    {"id": "WH-...", "title": "稿件标题", "at": "<UTC RFC3339>", "body": {"handoff_id": "WH-..."}}
+  ],
+  "truncated": false,
+  "pull_hint": "/api/role-work/open",
+  "text": "草稿送校：YYYY-MM-DD 合并 10 条事件。"
 }
 ```
 
-动作标签映射：`submit_for_review=送校校对`、`record_proof=终审签发`、`sign_off=CEO 登记`、`ceo_register=正式交付`。接收端必须按顶层 `recipient` 分流，不按自由文本 `text` 猜。
+`entities` 最多 20 条摘要，超出时 `truncated:true`；完整状态必须按 `pull_hint` 拉取。`subject` 是稳定折叠键，适配 Orca 的 `subject-from=body.subject`。
 
-### 4.3 Orca 自动化卡（推荐宿主）
+### 4.4 Orca 自动化卡（推荐宿主）
 
-每个角色创建一张 bot automation；不要把四个角色塞进一张无过滤卡。事件规则必须：
+按职责创建一张或多张 bot automation；接收端自行决定订阅哪些事件。事件规则建议：
 
 - 事件：`webhook.call`
-- 精确过滤：`where="body.recipient = <角色>"`（角色逐字为 `校对`、`哈基米`、`CEO` 或 `写手`）
-- 折叠主题：`subject-from=body.recipient`
+- 精确过滤：`where="body.event = writing.submitted_for_review"`（或接收端实际订阅的事件）；不要用裸 `webhook.call`
+- 折叠主题：`subject-from=body.subject`
 - 固定在 bot 的 Home Chat（CLI 的 `chat`）串行办理：`--runs-in chat`
-- 可加 `pick=body.text,body.action,body.handoff.day,body.handoff.fact` 让唤醒 prompt 只引用关键字段；完整调用仍在 bot 文件夹/调用记录里
-- 不用裸 `webhook.call`，不用 `where="body.recipient exists"`，更不要用 `--runs-in new` 让每条通知开新会话
+- 可加 `pick=body.text,body.event,body.day,body.count,body.pull_hint`；完整调用仍在 bot 文件夹/调用记录里
 
 CLI 形状（按实际 bot 名替换；注意 shell 引号）：
 
 ```bash
-orca automations create \
-  --bot <角色bot> \
-  --name "写作交接唤醒·校对" \
-  --on 'webhook.call where="body.recipient = 校对" pick=body.text,body.action,body.handoff.day,body.handoff.fact subject-from=body.recipient' \
-  --runs-in chat \
-  --enabled \
-  --prompt '你是羊毛团写作交接链的校对。被 webhook 唤醒时，只处理 recipient=校对 的事件；先读取事件中的 handoff/task，再从 http://127.0.0.1:8774/api/role-work/open 回读原任务，按 yangmao-workbench skill 的校对步骤办理。重复唤醒先对账，不重复交付。' \
-  --json
+orca automations create   --bot <岗位bot>   --name "工作台事件·送校校对"   --on 'webhook.call where="body.event = writing.submitted_for_review" pick=body.text,body.event,body.day,body.count,body.pull_hint subject-from=body.subject'   --runs-in chat   --enabled   --prompt '你是羊毛团写作交接链的校对。被 webhook 唤醒时，先按 pull_hint 或 http://127.0.0.1:8774/api/role-work/open 回读原任务，再按 yangmao-workbench skill 办理。delivery_id 只用于去重；重复唤醒先对账，不重复交付。'   --json
 ```
 
-对其他角色把 `--on` 中的角色、`--name` 和 prompt 同步替换。Orca 不提供打印 webhook URL 的命令；创建后让 Owner 在 Orca 卡上点 **Copy URL**，再由本人粘贴到工作台设置；若 Owner 选择 PUT，也应由本人在本机自行执行。AI 不根据 hook id 拼 URL，不要求、不代收、不转发 webhook URL。
+Orca 不提供打印 webhook URL 的命令；创建后让 Owner 在 Orca 卡上点 **Copy URL**，再由本人粘贴到工作台「设置 → 事件 Webhook」。AI 不根据 hook id 拼 URL，不要求、不代收、不转发 webhook URL。
 
-### 4.4 通用 HTTP webhook 宿主
+### 4.5 通用 HTTP webhook 宿主
 
 非 Orca 接收端也必须满足同一契约：
 
 1. 收到 POST 后立刻持久化或入队，快速返回 2xx；不要在请求内同步跑长任务。
-2. 只处理 `type`/`version` 匹配且 `recipient` 属于本端角色的事件；其他角色丢弃或转交，不办理。
-3. 用 `id` 去重。工作台推送失败会按 5s、15s、60s、300s 退避重试；重复投递必须幂等。
-4. 唤醒后用 `GET /api/role-work/open` 和 `handoff.id`/`task.id` 回读原单，按当前状态决定动作；webhook 只是提醒，不是业务授权或状态真相。
+2. 只处理 `type`/`version` 匹配且 `event` 属于本端职责的事件。
+3. 用 `delivery_id` 去重；失败重试与合并窗口会造成重复或批量投递，办理必须幂等。
+4. 用 `pull_hint` 与 `entities` 回读原单，按当前状态决定动作；webhook 只是提醒，不是业务授权或状态真相。
 5. webhook URL 不外传；跨机器接收优先 HTTPS，本机回环才可 HTTP。
+
+### 4.6 旧写作交接 webhook 兼容
+
+`GET/PUT /api/writing-handoff/notification-config` 仍保留，旧 payload 类型仍是 `yangmao.writing_handoff_notification`；旧链路仍按顶层 `recipient` 分流，既有 Orca 自动化可继续使用 `subject-from=body.recipient` 直到完成切换。`assigned_timeout_minutes` 仍控制看板未领取高亮，也作为 `writing.assignment_overdue` 的阈值。
+
+已配置的旧角色 URL 会镜像成 `legacy-writing-handoff-<角色>` 订阅，**迁移副本默认停用**，避免旧推送与统一事件中心双发。确认统一事件订阅工作后，可在「设置 → 事件 Webhook」启用副本，并同时关闭旧推送或清除旧角色地址。旧配置中清除角色会删除尚未接管的停用迁移副本；已被用户显式启用的订阅不会被暗中删除。
+
 
 ## 5. 何时提 Issue
 

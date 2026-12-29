@@ -225,6 +225,47 @@ X 短帖签发有额外硬闸：`sign_off` 与 workflow `approve` 之前，终�
 
 前置是签发版未变、正式包已由指定接收人签收。已 `registered` 或 publish 已 claimed 时不要再调它。
 
+## 统一事件 Webhook 订阅中心
+
+管理端点：
+
+```text
+GET    /api/webhooks/subscriptions
+POST   /api/webhooks/subscriptions
+PUT    /api/webhooks/subscriptions/:id
+DELETE /api/webhooks/subscriptions/:id
+POST   /api/webhooks/subscriptions/:id/ping
+GET    /api/webhooks/deliveries?limit=30
+```
+
+创建字段为 `name/url/events`，可选 `enabled/debounce_seconds/channel/recipient`；更新字段同名但均可选。`events` 是标准事件多选或 `["*"]`，`debounce_seconds` 为 `0–300`（默认 `20`）。GET 只返回 `configured:true` 和主机级 `target`，永不回显完整 URL；`https://` 可远端，`http://` 仅 `127.0.0.1/localhost`。
+
+标准事件：`intake.closed`、`plan.updated`、`writing.submitted_for_review`、`writing.proofed`、`writing.approved`、`writing.assignment_overdue`、`ops.incident`、`webhook.ping`。
+
+同一 `(subscription_id,event_type,day)` 在合并窗口内只发一次 POST。统一 payload：
+
+```json
+{
+  "type": "yangmao.workbench.event",
+  "version": 1,
+  "delivery_id": "whd-...",
+  "event": "writing.submitted_for_review",
+  "day": "YYYY-MM-DD",
+  "subject": "writing.submitted_for_review:YYYY-MM-DD",
+  "count": 10,
+  "first_at": "<UTC RFC3339>",
+  "latest_at": "<UTC RFC3339>",
+  "entities": [{"id":"WH-...","title":"...","at":"<UTC RFC3339>","body":{}}],
+  "truncated": false,
+  "pull_hint": "/api/role-work/open",
+  "text": "一行中文摘要"
+}
+```
+
+`entities` 最多 20 条。接收端快速返回 2xx、按 `delivery_id` 幂等，并按 `pull_hint` 拉权威 API。失败投递按 5s、15s、60s、300s 退避重试，最近状态由 `/api/webhooks/deliveries` 读取。Orca 折叠主题使用 `subject-from=body.subject`。完整上岗配置和过滤示例见 [onboarding-and-webhooks.md](onboarding-and-webhooks.md#统一事件-webhook-订阅中心)。
+
+旧 `GET/PUT /api/writing-handoff/notification-config` 保持兼容；旧角色 URL 会镜像为默认停用的 `legacy-writing-handoff-<角色>` 订阅，防止双发。`assigned_timeout_minutes` 仍控制看板高亮并作为 `writing.assignment_overdue` 阈值。
+
 ## role-work 原单办理
 
 ```text

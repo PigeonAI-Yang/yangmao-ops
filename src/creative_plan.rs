@@ -537,6 +537,16 @@ pub async fn save(
             ],
         )
         .map_err(anyhow::Error::from)?;
+        crate::workbench_webhooks::emit_tx(
+            &tx,
+            "plan.updated",
+            &day,
+            &pid,
+            &x.title,
+            "",
+            "哈基米",
+            json!({"plan_item_id":pid,"plan_item_version":ver,"request_key":x.request_key,"event":event,"title":x.title}),
+        ).map_err(anyhow::Error::from)?;
         result.push(json!({"plan_item_id":pid,"plan_item_version":ver,"request_key":x.request_key,"event":event}));
     }
     if req.quotas.is_object() && !req.quotas.as_object().map(|o| o.is_empty()).unwrap_or(true) {
