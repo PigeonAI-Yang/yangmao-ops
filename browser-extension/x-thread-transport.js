@@ -93,6 +93,16 @@
           det[key] = typeof v === "string" ? v.slice(0, 160) :
             v === null || typeof v === "number" || typeof v === "boolean" ? v : Boolean(v);
         }
+        if (Array.isArray(d.candidates)) {
+          det.candidates = d.candidates.slice(0, 4).map(item => ({
+            reason: item?.reason == null ? null : String(item.reason).slice(0, 80),
+            role: item?.role == null ? null : String(item.role).slice(0, 24),
+            surface: item?.surface == null ? null : String(item.surface).slice(0, 24),
+            reply_binding: item?.reply_binding == null ? null : String(item.reply_binding).slice(0, 40),
+            reply_foreign: Boolean(item?.reply_foreign),
+            in_dialog: Boolean(item?.in_dialog),
+          }));
+        }
         if (d.author_check && typeof d.author_check === "object") {
           const a = d.author_check;
           det.author_check = {id_proof: Boolean(a.id_proof), has_display_name: Boolean(a.has_display_name),
@@ -396,11 +406,13 @@
           const m = (row.innerText || "").match(/@([a-z0-9_]{1,15})\b/i);
           return m ? m[1].toLowerCase() : (anchor ? new URL(anchor.href).pathname.slice(1).toLowerCase() : null);
         })();
-        const replyCtx = all(row, '[data-testid="replyingTo"],[data-testid="replyContext"],[dir="auto"],[aria-label]')
-          .some(node => /(?:replying to|正在回复|回复给|回覆給)\s+@/i.test(node.innerText || node.getAttribute("aria-label") || ""));
+        const replyNodes = all(row, '[data-testid="replyingTo"],[data-testid="replyContext"],[dir="auto"],[aria-label]')
+          .filter(node => !node.closest('[data-testid="tweetText"]'));
+        const replyCtx = replyNodes
+          .some(node => /(?:replying to|正在回复|正在回覆|回复给|回覆給|回覆给|回复|回覆)\s*@/i.test(node.innerText || node.getAttribute("aria-label") || ""));
         const replyTo = (() => {
-          for (const node of all(row, '[data-testid="replyingTo"],[data-testid="replyContext"],[dir="auto"],[aria-label]')) {
-            const m = (node.innerText || node.getAttribute("aria-label") || "").match(/(?:replying to|正在回复|回复给|回覆給)\s+@([a-z0-9_]{1,15})/i);
+          for (const node of replyNodes) {
+            const m = (node.innerText || node.getAttribute("aria-label") || "").match(/(?:replying to|正在回复|正在回覆|回复给|回覆給|回覆给|回复|回覆)\s*@([a-z0-9_]{1,15})/i);
             if (m) return m[1].toLowerCase();
           }
           return null;
@@ -758,7 +770,7 @@
         account: ACCOUNT, origin: "https://x.com", startURL: HOME, composePath: "/compose/post",
         identity_src: globalThis.YangmaoIdentityProof?.source || "",
         nonce: crypto.randomUUID(), body: job.body, media: null, expectsImage: job.media.length > 0,
-        reply_to: HANDLE,
+        reply_to: HANDLE, parent_url: job.parent_url,
       };
       // 1. 与首段/短帖同语义：先在 /home 精确确认身份（wrong 立即拒绝）。
       const home = await confirmHomeIdentity(tab.id, expected, windowEnd);
@@ -779,7 +791,7 @@
       if (!seeded.seeded) throw new Error(seeded.reason || "composer_seed_unconfirmed");
       // 3. 点父帖的回复控件，开原生回复撰写器。
       if (run) run.phase = "reply_open";
-      const opened = await evalIn(tab.id, documentId, parentUrl => {
+      const openReplyEditor = parentUrl => {
         const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
           !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
         const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')].filter(visible)
@@ -812,9 +824,22 @@
         if (!trigger || trigger.disabled) return {reason: "reply_trigger_unconfirmed"};
         trigger.click();
         return {clicked: true};
-      }, [job.parent_url]);
+      };
+      // canonical 链接/回复控件可能晚于首个 article 水合（12-30 生产交替
+      // parent_article_not_found 实证）。只在尚未定位/控件未就绪时有界重试；
+      // 一旦点击立即停，绝不重复触发。
+      let opened = null, openRounds = 0;
+      for (;;) {
+        opened = await evalIn(tab.id, documentId, openReplyEditor, [job.parent_url]);
+        openRounds++;
+        if (opened?.clicked === true ||
+            !["parent_article_not_found", "reply_trigger_unconfirmed"].includes(opened?.reason) ||
+            openRounds >= 20 || Date.now() + 500 >= windowEnd) break;
+        await waiting(500);
+      }
       if (opened?.clicked !== true) {
-        if (run) run.observed = {phase: "reply_open", reason: opened?.reason || "reply_open_unconfirmed"};
+        if (run) run.observed = {phase: "reply_open", reason: opened?.reason || "reply_open_unconfirmed",
+          open_rounds: openRounds};
         throw new Error(opened?.reason || "reply_open_unconfirmed");
       }
       // 4. 回复撰写器落点：原生回复撰写器开在父帖页（保留父帖路径）；

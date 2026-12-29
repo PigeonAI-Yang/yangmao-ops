@@ -191,12 +191,136 @@ async function main() {
     const w = dom.window;
     w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
     const inspect = loadInspect(dom);
-    const r = await inspect("diagnose", {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive"});
+    const r = await inspect("diagnose", {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM});
     ck("A5R reply composer observed", r.reason === "composer_observed", r.reason);
     ck("A5R exactly one reply editor", r.diagnostics && r.diagnostics.writable_count === 1,
       r.diagnostics && r.diagnostics.writable_count);
     ck("A5R author matched", r.diagnostics && r.diagnostics.author_matched === true,
       r.diagnostics && r.diagnostics.author_matched);
+  }
+
+  // —— A5R1 中文 X 的 bare「回复 @…」上下文也算显式绑定 ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const replyDialog = `<main><div role="dialog" aria-label="Reply">
+      <div>回复 <a href="/ymtuanlive">@ymtuanlive</a></div>
+      <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+      <div id="replyed" contenteditable="true"></div>
+      <button aria-label="回复">回复</button>
+    </div></main>`;
+    const dom = makeDom(replyDialog, ORIGIN + parentPath);
+    const w = dom.window;
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const inspect = loadInspect(dom);
+    const r = await inspect("diagnose", {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM});
+    ck("A5R1 bare Chinese reply context observed", r.reason === "composer_observed" &&
+      r.diagnostics?.candidates?.[0]?.reply_binding === "explicit_context", r);
+  }
+
+  // —— A5R1n 只有作者上下文、没有 exact parent_url 时仍 fail-closed ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const replyDialog = `<main><div role="dialog" aria-label="Reply">
+      <div>Replying to <a href="/ymtuanlive">@ymtuanlive</a></div>
+      <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+      <div id="replyed" contenteditable="true"></div>
+      <button aria-label="Reply">Reply</button>
+    </div></main>`;
+    const dom = makeDom(replyDialog, ORIGIN + parentPath);
+    const w = dom.window;
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const inspect = loadInspect(dom);
+    const r = await inspect("diagnose", {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive"});
+    ck("A5R1n author-only reply context refused without parent_url", r.reason === "composer_unconfirmed" &&
+      r.diagnostics?.candidates?.[0]?.reason === "not_reply_composer", r);
+  }
+
+  // —— A5R2 生产 reply modal：无 Replying 文本时，同 dialog 父帖 canonical 卡片仍绑定 ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const modal = `<main><div role="dialog" aria-modal="true" aria-label="Reply">
+      <article data-testid="tweet"><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+        <a href="/ymtuanlive/status/${SID}"><time datetime="${POSTED_AT}">21:11</time></a>
+        <div data-testid="tweetText">parent post</div></article>
+      <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+      <div id="replyed" contenteditable="true"></div>
+      <button aria-label="Reply">Reply</button>
+    </div></main>`;
+    const dom = makeDom(modal, ORIGIN + parentPath);
+    const w = dom.window;
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const inspect = loadInspect(dom);
+    const expected = {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM};
+    const r = await inspect("diagnose", expected);
+    ck("A5R2 canonical-bound reply modal observed", r.reason === "composer_observed", r);
+    ck("A5R2 binding kind parent_context_link", r.diagnostics?.candidates?.[0]?.reply_binding === "parent_context_link",
+      r.diagnostics?.candidates);
+  }
+
+  // —— A5R2b 父帖上下文里的 Reply 动作不是 composer 提交钮 ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const modal = `<main><div role="dialog" aria-modal="true" aria-label="Reply">
+      <article data-testid="tweet"><a href="/ymtuanlive/status/${SID}"><time datetime="${POSTED_AT}">21:11</time></a>
+        <div data-testid="tweetText">parent post</div>
+        <button aria-label="Reply">Reply</button></article>
+      <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+      <div id="replyed" contenteditable="true">reply body</div>
+      <button id="composer-submit" aria-label="Reply">Reply</button>
+    </div></main>`;
+    const dom = makeDom(modal, ORIGIN + parentPath);
+    const w = dom.window;
+    const editor = w.document.getElementById("replyed");
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT, editor};
+    w.document.getElementById("composer-submit").addEventListener("click", () => { w.__composerClicks = (w.__composerClicks || 0) + 1; });
+    const inspect = loadInspect(dom);
+    const expected = {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM, body: "reply body"};
+    const r = await inspect("act", expected);
+    ck("A5R2b article Reply action excluded from submit exactly-one gate", r.clicked === true, r);
+    ck("A5R2b only composer submit clicked", w.__composerClicks === 1, w.__composerClicks);
+  }
+
+  // —— A5R3 reply modal 出现他人 canonical 卡片：不得当成本父帖回复器 ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const foreignModal = `<main><div role="dialog" aria-modal="true" aria-label="Reply">
+      <div>Replying to <a href="/ymtuanlive">@ymtuanlive</a></div>
+      <article data-testid="tweet"><a href="/other/status/${SID_OTHER}"><time datetime="${POSTED_AT}">21:11</time></a>
+        <div data-testid="tweetText">other post</div></article>
+      <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+      <div id="replyed" contenteditable="true"></div>
+      <button aria-label="Reply">Reply</button>
+    </div></main>`;
+    const dom = makeDom(foreignModal, ORIGIN + parentPath);
+    const w = dom.window;
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const inspect = loadInspect(dom);
+    const expected = {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM};
+    const r = await inspect("diagnose", expected);
+    ck("A5R3 foreign reply context refused", r.reason === "composer_unconfirmed" &&
+      r.diagnostics?.candidates?.[0]?.reason === "foreign_reply_context", r);
+  }
+
+  // —— A5R4 详情页 inline reply：exact parent 路由绑定，不靠 Replying 文案 ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const inline = `<main>
+      <article data-testid="tweet"><a href="/ymtuanlive/status/${SID}"><time datetime="${POSTED_AT}">21:11</time></a>
+        <div data-testid="tweetText">parent post</div></article>
+      <section><a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+        <div id="inlineed" contenteditable="true"></div>
+        <button aria-label="Reply">Reply</button></section>
+      <article data-testid="tweet"><div data-testid="tweetText">existing reply</div></article>
+    </main>`;
+    const dom = makeDomReachable(inline, ORIGIN + parentPath, w => w.document.getElementById("inlineed"));
+    const w = dom.window;
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const inspect = loadInspect(dom);
+    const expected = {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM};
+    const r = await inspect("diagnose", expected);
+    ck("A5R4 inline reply observed", r.reason === "composer_observed", r);
+    ck("A5R4 binding kind inline_parent_route", r.diagnostics?.candidates?.[0]?.reply_binding === "inline_parent_route",
+      r.diagnostics?.candidates);
   }
 
   // —— A6 full_page 面（无 dialog，compose 路由）——

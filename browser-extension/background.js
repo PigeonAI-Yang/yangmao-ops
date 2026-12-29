@@ -1395,6 +1395,8 @@ async function inspect(phase, expected) {
   const isSubmitNode=node=>node.matches(legacySubmitSel)||
     ((node instanceof HTMLButtonElement||node.tagName==="BUTTON"||node.getAttribute("role")==="button")&&
      submitLabelOf(node).some(l=>submitLabelRe.test(l)&&!submitBlockRe.test(l)));
+  const isComposerSubmitNode=node=>isSubmitNode(node)&&
+    !node.closest('article,[data-testid="quoteTweet"],[data-testid="quote_tweet"],[role="menu"]');
   const writable=node=>{
     // textarea 兼容（12-23 compose 灭绝重建）：新编辑器是普通
     // <textarea>，无 contenteditable 与 role=textbox。可见、未 disabled、
@@ -1415,7 +1417,8 @@ async function inspect(phase, expected) {
     return Boolean(hit&&(hit===node||node.contains(hit)));
   };
   let pageRoot=null,pageEvidence=null;
-  if(!dialogList.length&&location.href===expected.origin+expected.composePath&&
+  const dedicatedComposePath=String(expected.composePath||"").replace(/\/$/,"")==="/compose/post";
+  if(!dialogList.length&&dedicatedComposePath&&location.href===expected.origin+expected.composePath&&
      (adopting||rebindFilled||proof?.account===expected.account&&(proof.nonce===expected.nonce||readPrepared))){
     const fields=candidates.filter(node=>writable(node)&&!node.closest(dialogSelector));
     const field=fields.length===1?fields[0]:null;
@@ -1432,7 +1435,7 @@ async function inspect(phase, expected) {
           new URL(a.href).pathname.replace(/\/+$/,"").toLowerCase()===profilePath;
       }catch{return false;}}).length===1||
       activeScope("img").filter(img=>proof?.portrait&&portrait(img)===proof.portrait).length===1);
-    const submitNodes=activeScope('button,[role="button"]').filter(isSubmitNode);
+    const submitNodes=activeScope('button,[role="button"]').filter(isComposerSubmitNode);
     const bound=proof?.pageRoot===main&&field&&proof.editor===field;
     const accessible=Boolean(bound||reachable(field));
     pageEvidence={writable_fields:fields.length,own_region:Boolean(main&&visible(main)),
@@ -1442,30 +1445,84 @@ async function inspect(phase, expected) {
     if(pageEvidence.own_region&&author&&submitNodes.length===1&&accessible&&(!readPrepared||bound))
       pageRoot=main;
   }
+  const inlineComposerRoot=node=>{
+    if(!replyMode||node.closest(dialogSelector)||dialogList.length)return null;
+    const main=node.closest(pageRegion);
+    if(!main)return null;
+    for(let scope=node.parentElement,depth=0;scope&&scope!==main&&depth<16;scope=scope.parentElement,depth++){
+      if(scope.matches(dialogSelector))return null;
+      const submits=all(scope,'button,[role="button"]').filter(isComposerSubmitNode);
+      if(submits.length===1)return scope;
+    }
+    return null;
+  };
   const checks=candidates.map(node=>{
     const dialog=node.closest(dialogSelector);
-    const root=dialog||(node.closest(pageRegion)===pageRoot?pageRoot:null);
+    const root=dialog||(node.closest(pageRegion)===pageRoot?pageRoot:null)||inlineComposerRoot(node);
     const blocked=node.closest(interactive+', [aria-readonly="true"]');
     const isTa=node instanceof HTMLTextAreaElement||node.tagName==="TEXTAREA";
     const ceWritable=node.isContentEditable;
     const taWritable=isTa&&!node.disabled&&!node.readOnly;
     const reason=blocked?"hidden_inert_disabled_or_readonly":!(ceWritable||taWritable)?"not_writable":
       !visible(node)?"not_visible":!root?"no_owning_composer":!visible(root)?"owning_composer_not_visible":null;
-    return {node,root,reason,role:isTa?"textarea":node.getAttribute("role")==="textbox"?"textbox":null};
+    return {node,root,reason,role:isTa?"textarea":node.getAttribute("role")==="textbox"?"textbox":null,
+      surface:dialog?"dialog":root===pageRoot?"full_page":root?"inline_reply":null};
   });
-  // 回复模式候选甄别（issue #256）：串帖页本身带一个无回复上下文的
-  // 内联撰写框；点父帖 Reply 开出的撰写器才带「Replying to @父帖作者」
-  // 上下文。expected.reply_to 给父帖作者 handle——只有所属 composer 容器
-  // 文本命中该上下文的编辑器才算候选，其余标 not_reply_composer 出局，
-  // exactly-1 与 composer_ambiguous 语义不变。非回复模式此段完全不执行。
+  // 回复模式候选甄别（issue #256）：X 生产回复 modal 不保证把
+  // 「Replying to @...」文本放在编辑器所属容器里；12-29 实机即因此
+  // composer_unconfirmed。绑定证据按并联优先级收：显式回复上下文、
+  // compose URL 的 in_reply_to 参数、同一 reply dialog 内父帖 canonical
+  // 卡片链接；详情页内联回复框则由 exact parent status 路由+不在任何
+  // article 内担保。 foreign canonical 链接一律 fail-closed。
   if(replyMode){
     const parentHandle=expected.reply_to.replace(/^@/,"").toLowerCase().replace(/[^a-z0-9_]/g,"");
-    const ctxRe=new RegExp("(?:replying to|正在回复|回复给|回覆給|回覆给)\\s+@"+parentHandle+"\\b","i");
+    const ctxRe=new RegExp("(?:replying to|正在回复|正在回覆|回复给|回覆給|回覆给|回复|回覆)\\s*@"+parentHandle+"\\b","i");
+    const statusIdOf=value=>{
+      const href=typeof value==="string"?value:(value?.getAttribute("href")||value?.href||"");
+      const m=href.match(/(?:^|\/status\/)(\d{15,20})(?=[/?#]|$)/i)||href.match(/\/status\/(\d{15,20})(?=[/?#]|$)/i);
+      return m?m[1]:null;
+    };
+    const parentId=statusIdOf(expected.parent_url||"");
+    const routeStatusId=statusIdOf(location.pathname);
+    const queryParentIds=(()=>{
+      try{return new URL(location.href).searchParams.getAll("in_reply_to");}catch{return [];}
+    })();
+    const targetIdsIn=root=>{
+      const cards=[...root.querySelectorAll('article,[data-testid="quoteTweet"],[data-testid="quote_tweet"],[data-testid="card.wrapper"],div[role="link"]')];
+      return new Set(cards.flatMap(card=>[...card.querySelectorAll('a[href*="/status/"]')])
+        .filter(a=>!a.closest('[data-testid="tweetText"],[contenteditable="true"],textarea'))
+        .map(statusIdOf).filter(Boolean));
+    };
+    const explicitReplyContext=root=>{
+      if(!root)return false;
+      return all(root,'[data-testid="replyingTo"],[data-testid="replyContext"],[dir="auto"],[aria-label],div,span,button,[role="button"]')
+        .filter(node=>!node.closest('[data-testid="tweetText"],[contenteditable="true"],textarea')&&
+          !node.querySelector('[data-testid="tweetText"],[contenteditable="true"],textarea'))
+        .some(node=>{
+          const label=String(node.innerText||node.getAttribute("aria-label")||"").replace(/\s+/g," ").trim();
+          return label.length<=120&&ctxRe.test(label);
+        });
+    };
     for(const item of checks){
       if(item.reason)continue;
       const scope=item.root||item.node.parentElement;
-      const hit=Boolean(scope)&&ctxRe.test(String(scope.innerText||"").replace(/\s+/g," "));
-      if(!hit)item.reason="not_reply_composer";
+      const explicit=explicitReplyContext(scope);
+      let binding=null, foreign=false;
+      if(parentId){
+        binding=explicit?"explicit_context":null;
+        if(item.surface==="dialog"){
+          const ids=targetIdsIn(scope);
+          foreign=[...ids].some(id=>id!==parentId);
+          if(!binding&&ids.has(parentId)&&!foreign)binding="parent_context_link";
+        }
+        if(!binding&&queryParentIds.length===1&&queryParentIds[0]===parentId)binding="route_query_parent";
+        if(!binding&&item.surface==="inline_reply"&&routeStatusId===parentId&&
+           !item.node.closest('article[data-testid="tweet"],article'))
+          binding="inline_parent_route";
+      }
+      item.reply_binding=binding;
+      item.reply_foreign=foreign;
+      if(!binding||foreign)item.reason=foreign?"foreign_reply_context":"not_reply_composer";
     }
   }
   const editors=checks.filter(item=>!item.reason);
@@ -1491,11 +1548,12 @@ async function inspect(phase, expected) {
       .slice(-6).map(e=>({name:e.name.split("/").pop().slice(0,64),ms:Math.round(e.duration)}));
   }catch{}
   const diagnostics={candidate_count:candidates.length,writable_count:editors.length,
-    candidates:checks.slice(0,12).map(({node,reason,role})=>({reason,role,
+    candidates:checks.slice(0,12).map(({node,reason,role,surface,reply_binding,reply_foreign})=>({reason,role,surface,
+      reply_binding:reply_binding||null,reply_foreign:Boolean(reply_foreign),
       aria_hidden_ancestor:Boolean(node.closest('[aria-hidden="true"]')),
       in_dialog:Boolean(node.closest(dialogSelector))})),
     dialog_count:dialogList.length,dialog_topology:topology,mount_signature:mountSignature,
-    location_href:location.href,composer_surface:pageRoot?"full_page":editors.length?"dialog":null,
+    location_href:location.href,composer_surface:pageRoot?"full_page":editors.length?(editors[0].surface||"dialog"):null,
     recent_scripts:recentScripts,
     ...(pageEvidence?{full_page_evidence:pageEvidence}:{}),
     same_document_binding:proof?.account===expected.account};
@@ -1509,9 +1567,14 @@ async function inspect(phase, expected) {
      proof?.handoffEditor&&(proof.handoffEditor!==editor||proof.handoffRoot!==root)))
     return {reason:"editor_changed_after_text_input",diagnostics};
   // Use controls in the editor's own surface, ignoring nested dialog controls.
+  // Inline reply roots are ordinary containers rather than dialog ancestors;
+  // their controls only need to stay inside that container and outside any
+  // unrelated dialog.
+  const rootIsDialog=Boolean(root?.matches?.(dialogSelector));
   const owns=node=>fullPage?
     node.closest(pageRegion)===root&&!node.closest(dialogSelector):
-    node.closest(dialogSelector)===root;
+    rootIsDialog?node.closest(dialogSelector)===root:
+    Boolean(root?.contains?.(node))&&!node.closest(dialogSelector);
   const controls=selector=>all(root,selector).filter(owns);
   const singleControl=selector=>{const matches=controls(selector);return matches.length===1?matches[0]:null;};
   // 发表钮收集器：legacy testid 与中英文案锚并联去重,exactly-1 由
@@ -1519,7 +1582,7 @@ async function inspect(phase, expected) {
   const submitButtons=()=>{const seen=new Set(),out=[];
     for(const node of controls('button,[role="button"]')){
       if(seen.has(node))continue;
-      if(isSubmitNode(node)){seen.add(node);out.push(node);}
+      if(isComposerSubmitNode(node)){seen.add(node);out.push(node);}
     }return out;};
   const submitButton=()=>{const matches=submitButtons();return matches.length===1?matches[0]:null;};
   const draftContaminated=()=>controls('[data-testid="attachments"],[data-testid="tweetPhoto"],img[src^="blob:"],img[src*="pbs.twimg.com/media/"]').length>0||
