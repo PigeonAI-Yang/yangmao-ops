@@ -149,7 +149,8 @@ function chromeMock(scan, pages) {
       if (typeof a[0] === "string" && ["composer", "prepare_text", "upload", "act"].includes(a[0])) {
         const [phase, expected] = a;
         world.inspectCalls.push({phase, identity_verdict: expected?.identity_proof?.verdict ?? null,
-          compose_path: expected?.composePath ?? null});
+          compose_path: expected?.composePath ?? null, reply_to: expected?.reply_to ?? null,
+          parent_url: expected?.parent_url ?? null});
         if (scan.inspectStop && scan.inspectStop.phase === phase) return ret({stop: scan.inspectStop.stop});
         if (phase === "composer") return ret({
           editor: true, ready: true, body: expected.body, textMatches: true,
@@ -383,6 +384,28 @@ function xReplyContextArticleHtml(statusId, body, marker) {
     <button data-testid="reply" data-marker="${esc(marker)}">回复</button></article>`;
 }
 
+// 水合早期父帖行：canonical status 链接尚未挂载，但回复按钮已经在。
+function xReplyContextArticleNoStatusLinkHtml(body, marker) {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <time datetime="2026-12-29T13:11:51.000Z">1m</time></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div>
+    <button data-testid="reply" data-marker="${esc(marker)}">回复</button></article>`;
+}
+
+// 自串帖回复行：canonical permalink + 作者锚 + 指定语言的回复上下文。
+function xSelfReplyArticleHtml(statusId, body, contextHtml) {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a href="/ymtuanlive/status/${statusId}"><time datetime="2026-12-29T13:12:51.000Z">1m</time></a></div>
+    <div dir="auto">${contextHtml}</div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
+}
+
 // X 详情页焦距帖的时间戳是纯文本，不像时间线卡片那样包在 status 链接里。
 function xDetailArticleHtml(statusId, body) {
   const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -560,6 +583,10 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("seg2: begin_segment exactly once with index 2",
        transport.calls.filter(c => c.action === "begin_segment" && c.index === 2).length === 1, actions);
     ck("seg2: exactly one click", world.clicks === 1, {clicks: world.clicks});
+    const composerCall = world.inspectCalls.find(c => c.phase === "composer");
+    ck("seg2: inspector receives exact parent_url binding evidence",
+       composerCall && composerCall.reply_to === "ymtuanlive" && composerCall.parent_url === ROOT_PERMALINK,
+       composerCall);
     const rec = transport.calls.find(c => c.action === "reconcile_segment");
     ck("seg2: reconcile binds parent_url",
        rec && rec.index === 2 && rec.observation.parent_url === ROOT_PERMALINK &&
@@ -773,7 +800,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
   // ── 10.55 scan failure evidence exposes bounded row counts without copying post text ──
   {
     const longBody = "扫描诊断回归：" + "没有命中".repeat(80);
-    const profileHtml = "<main>" + xArticleHtml("2137900342604144877", "另一条更新") + "</main>";
+    const profileHtml = "<main>" + xArticleHtml("2137900342604144877", "回复 @ymtuanlive 这是正文不是回复上下文") + "</main>";
     const transport = transportMock({rootBody: longBody});
     const job = jobRoot("reconcile", longBody);
     job.expires_at = new Date(Date.now() + 2500).toISOString();
@@ -836,6 +863,40 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("virtualroot: folded candidate below the first viewport is discovered after read-only scrolling",
        result && result.status === "confirmed" && result.permalink === ROOT_PERMALINK, result);
     ck("virtualroot: discovery actually scrolled", revealed === true, {revealed});
+  }
+
+  // ── 10.7 bare Chinese「回复 @…」reply context drives discovery and exact readback ──
+  {
+    const rootId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const seg2Id = SEG2_PERMALINK.match(/\/(\d+)$/)[1];
+    const context = `回复 <a href="/ymtuanlive">@ymtuanlive</a>`;
+    const parentHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "parent") +
+      xSelfReplyArticleHtml(seg2Id, SEG2_BODY, context) +
+      "</main>";
+    const replyHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "parent-context") +
+      xSelfReplyArticleHtml(seg2Id, SEG2_BODY, context) +
+      "</main>";
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg2("reconcile")];
+    const scan = {realScanner: true};
+    const pages = {
+      [ROOT_PERMALINK]: makeProofPage(parentHtml, ROOT_PERMALINK, "7".repeat(32)),
+      [SEG2_PERMALINK]: makeProofPage(replyHtml, SEG2_PERMALINK, "8".repeat(32)),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("barectx: segment reconcile reaches confirmed",
+       result && result.status === "confirmed" && result.index === 2 && result.permalink === SEG2_PERMALINK, result);
+    ck("barectx: no click or re-begin during reconcile-only",
+       world.clicks === 0 && !transport.calls.some(c => c.action === "begin_segment"),
+       {clicks: world.clicks, actions: transport.calls.map(c => c.action)});
+    const rec = transport.calls.find(c => c.action === "reconcile_segment");
+    ck("barectx: backend observation binds exact parent and permalink",
+       rec && rec.observation.parent_url === ROOT_PERMALINK && rec.observation.permalink === SEG2_PERMALINK,
+       rec && rec.observation);
   }
 
   // ── 11. wrong account on home: rejected at the identity gate with anchors, no side effects ──
@@ -930,6 +991,42 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
        parentPage.window.clickedReplyMarker === "focal-parent",
        {clicked: parentPage.window.clickedReplyMarker});
     ck("replyparent: seg3 reaches confirmed through the correctly bound parent",
+       result && result.status === "confirmed" && result.index === 3 && result.permalink === SEG3_PERMALINK,
+       result);
+  }
+
+  // ── 12.6 reply opener waits through late canonical-link hydration ──
+  {
+    const rootId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const seg2Id = SEG2_PERMALINK.match(/\/(\d+)$/)[1];
+    const detailHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "root-context") +
+      xReplyContextArticleNoStatusLinkHtml(SEG2_BODY, "focal-parent") +
+      "</main>";
+    const parentPage = makeProofPage(detailHtml, SEG2_PERMALINK, "d".repeat(32));
+    parentPage.window.setTimeout(() => {
+      const focal = parentPage.window.document.querySelectorAll('article[data-testid="tweet"]')[1];
+      focal?.querySelector("div")?.insertAdjacentHTML("beforeend",
+        `<a href="/ymtuanlive/status/${seg2Id}" aria-label="打开帖子" hidden><span>帖子</span></a>`);
+    }, 1);
+    parentPage.window.document.querySelectorAll('[data-testid="reply"]').forEach(button =>
+      button.addEventListener("click", () => {
+        parentPage.window.clickedReplyMarker = button.getAttribute("data-marker");
+      }));
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg3("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true, realReplyTrigger: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_PAGE_HTML, HOME_URL, "1".repeat(32)),
+      [SEG2_PERMALINK]: parentPage,
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("lateparent: canonical opener waits for late link hydration and clicks focal parent",
+       parentPage.window.clickedReplyMarker === "focal-parent",
+       {clicked: parentPage.window.clickedReplyMarker, result});
+    ck("lateparent: seg3 reaches confirmed after hydration wait",
        result && result.status === "confirmed" && result.index === 3 && result.permalink === SEG3_PERMALINK,
        result);
   }

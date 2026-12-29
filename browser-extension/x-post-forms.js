@@ -93,7 +93,7 @@
     if(links.length)return shape(false,"foreign_status_link",{count:links.length,article_count:articles.length,match_kind:focalKind,
       tails:links.slice(0,3).map(x=>x.canonical.slice(-6))});
     const replyContext=all(root,'[dir="auto"],[aria-label]').some(node=>!node.closest('[data-testid="tweetText"],[data-testid="User-Name"],[data-testid="UserName"]')&&
-      /^(?:Replying to|正在回复|回复给|回覆給)\s+@/i.test((node.getAttribute("aria-label")||node.innerText||"").trim()));
+      /^(?:Replying to|正在回复|正在回覆|回复给|回覆給|回覆给|回复|回覆)\s*@/i.test((node.getAttribute("aria-label")||node.innerText||"").trim()));
     return replyContext?shape(false,"reply_context_in_root",{article_count:articles.length,match_kind:focalKind}):
       shape(true,"ok",{article_count:articles.length,match_kind:focalKind});
   }
