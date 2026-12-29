@@ -44,8 +44,13 @@
     const columns=legacyCols.length?legacyCols:all(document,'main,[role="main"]');
     if(columns.length!==1)return false;
     const articles=all(columns[0],cardSel).filter(row=>!row.parentElement?.closest(cardSel));
-    const matched=articles.filter(row=>all(row,"time[datetime]").some(clock=>
-      clock.closest(cardSel)===row&&clock.closest("a[href]")?.href===url));
+    const focalStatus=(()=>{
+      const m=location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
+      return m?"https://x.com"+m[0]:null;
+    })();
+    const matched=articles.filter((row,index)=>all(row,"time[datetime]").some(clock=>
+      clock.closest(cardSel)===row&&clock.closest("a[href]")?.href===url)||
+      (index===0&&focalStatus===url));
     if(matched.length!==1||articles[0]!==matched[0])return false;
     const root=matched[0];
     const relatedInRoot=all(root,related+',article[data-testid="tweet"],article,[role="link"]').filter(isQuoteBox);
@@ -105,7 +110,7 @@
     const result=await adapter.post({action:"reconcile_segment",release_id:packet.release_id,index:1,
       attempt_id:packet.attempt_id,observation:{account:actual.account,body:actual.body,permalink:actual.permalink,
         final_url:actual.url,parent_url:null,published_at:actual.published_at,observed_at,
-        image_count:actual.image_count,loaded_image_count:actual.image_loaded?1:0}});
+        image_count:actual.image_count,loaded_image_count:actual.image_loaded?actual.image_count:0}});
     const segment=result?.releases?.find(r=>r.id===packet.release_id)?.segments?.[0]?.progress;
     if(segment?.state!=="confirmed"||segment.attempt_id!==packet.attempt_id||segment.permalink!==permalink)
       fail("thread_backend_readback_unconfirmed");
