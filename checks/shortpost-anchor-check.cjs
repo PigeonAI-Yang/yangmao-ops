@@ -176,6 +176,29 @@ async function main() {
     ck("A5 legacy observed", r.reason === "composer_observed", r.reason);
   }
 
+  // —— A5R x_thread 回复撰写器：Replying to 上下文必须甄别原生 reply composer ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const replyDialog = `<main><article><div>parent post</div></article>
+      <div contenteditable="true" aria-label="Post your reply"></div>
+      <div role="dialog" aria-label="Reply">
+        <div>Replying to <a href="/ymtuanlive">@ymtuanlive</a></div>
+        <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+        <div id="replyed" contenteditable="true"></div>
+        <button aria-label="Reply">Reply</button>
+      </div></main>`;
+    const dom = makeDom(replyDialog, ORIGIN + parentPath);
+    const w = dom.window;
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT};
+    const inspect = loadInspect(dom);
+    const r = await inspect("diagnose", {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive"});
+    ck("A5R reply composer observed", r.reason === "composer_observed", r.reason);
+    ck("A5R exactly one reply editor", r.diagnostics && r.diagnostics.writable_count === 1,
+      r.diagnostics && r.diagnostics.writable_count);
+    ck("A5R author matched", r.diagnostics && r.diagnostics.author_matched === true,
+      r.diagnostics && r.diagnostics.author_matched);
+  }
+
   // —— A6 full_page 面（无 dialog，compose 路由）——
   {
     const page = `<main>
