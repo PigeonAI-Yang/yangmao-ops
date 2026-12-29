@@ -13,6 +13,27 @@
 
 当前宿主配置样例是 `scripts/workbench-host.example.json`：数据库为 `J:/PigeonYang/yangmao-ops/state/ops.sqlite3`，业务站点根为 `J:/PigeonYang/yangmao-workspace`，运行资产在 `state/runtime/workbench/assets`。以现场实际配置为准，不把样例当权限证明。
 
+
+## 1.1 代码 PR 合并与 worktree 收尾
+
+yangmao-ops 的 PR 合并唯一 canonical 入口是：
+
+```powershell
+pwsh -NoProfile -File scripts/pr-finish.ps1 -PrNumber <n>
+```
+
+该脚本顺序固定为： watch CI → squash merge → 删除远端/本地分支 → 移除当前、自动按 PR head branch 发现或由 `-WorktreePath` 指定的任务 worktree → fast-forward 主仓 `main` → 运行 `scripts/repo-hygiene-check.ps1`。从主仓/中性目录运行时优先显式传 `-WorktreePath`；未传时脚本也会按 PR head branch 在已登记 worktree 中查找。禁止只用裸 `gh pr merge --squash` 了事；它是脚本内部实现细节，不是完成路径。
+
+Windows 上终端、Agent 或浏览器把任务 worktree 当 cwd 时，`git worktree remove --force` 可能无法清空目录。脚本会明确警告。若合并未执行、只是收尾中断，关闭占用进程后从主仓或中性目录补跑：
+
+```powershell
+pwsh -NoProfile -File scripts/pr-finish.ps1 -PrNumber <n> -WorktreePath J:/PigeonYang/yangmao-ops-wt-<task> -NoMerge
+```
+
+若脚本已经注销 worktree 但目录仍残留，`.git` 指针通常也已移除；此时不要再依赖 git 元数据，关闭占用进程后按脚本警告手工删除该残留目录。
+
+`scripts/repo-hygiene-check.ps1` 是硬门禁的一部分：干净 worktree 的分支 PR 已 MERGED 时直接失败；worktree 总数超过 8 个也直接失败。`gh`/网络不可用时只退回执行本地数量硬上限，不伪造已合并判定；有未提交改动、PR 仍 OPEN 或尚未建 PR 的活跃 worktree 允许存在。Herdr 终端仍处 `working` 且 cwd 位于该 worktree 内时视为活跃租约；终端只是 `done`/退出后不豁免；执行检查所在的当前 Herdr 终端也不算租约，避免“挂着的 shell”或自检动作永久 masking 已合并残留。
+
 ## 2. API 访问前提
 
 - 所有工作台业务调用都打到 `http://127.0.0.1:8774`，不要用 `localhost`、局域网 IP、反向代理或浏览器以外的跨源页面地址；服务端校验 `Host` 必须是 `127.0.0.1:8774`。
