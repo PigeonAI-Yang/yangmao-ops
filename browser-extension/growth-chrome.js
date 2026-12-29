@@ -832,9 +832,14 @@ function replyEvidence(job){
 function growthReplyDiagnostic(job){
   const scan=job.replyScan;
   const sort=job.sortDiagnostic;
-  if(!scan?.diagnostics?.length&&!scan?.firstWait&&!sort)return undefined;
+  const api=scan?.api?{
+    rounds:scan.api.rounds||0,last:scan.api.last||null,ssr:scan.api.ssr||null,
+    errors:(scan.api.errors||[]).slice(-4),failure:scan.api.failure||null,
+  }:null;
+  const hasApi=api&&(api.rounds||api.last||api.errors.length||api.failure);
+  if(!scan?.diagnostics?.length&&!scan?.firstWait&&!sort&&!hasApi)return undefined;
   return {viewports:scan?.diagnostics||[],end_reason:scan?.reason||null,last_scroll:scan?.lastScroll||null,
-    first_screen_wait:scan?.firstWait,sort};
+    first_screen_wait:scan?.firstWait,sort,...(hasApi?{api_scan:api}:{})};
 }
 
 function growthFirstReplyState(page){
@@ -910,11 +915,68 @@ async function fetchGrowthHomeSsrBatch(job,tabId,seenPostIds){
 //   凭证被拒（401/403 齐发）       → forbidden（服务端原本就按访问停点冻结）
 //   429 齐发                       → rate_limit
 // 排序证据是请求本身 rankingMode=Recency，api_scan 回执字段交给服务端校验。
+function growthErrorFacts(error){
+  const out={name:error?.name||null,message:String(error?.message||error).slice(0,240)};
+  for(const key of ["code","phase","budget_ms"]){
+    const value=error?.[key];
+    if(typeof value==="string"||typeof value==="number"||typeof value==="boolean")out[key]=value;
+  }
+  return out;
+}
+
+function growthEvidenceUrl(value,full=false){
+  if(typeof value!=="string"||!value)return null;
+  try{
+    const url=new URL(value);
+    if(full)return url.href.slice(0,500);
+    return (url.origin+url.pathname).slice(0,300);
+  }catch{return value.slice(0,300);}
+}
+
+async function growthApiScanFailureEvidence(job,error,stage){
+  const root=job.root||{};
+  const out={at:new Date().toISOString(),stage,
+    scan_elapsed_ms:Math.max(0,Date.now()-(job.replyScan?.startedAt||Date.now())),
+    expected_url:growthEvidenceUrl(job.source,true),tab_id:root.tab||null,window_id:job.windowId||null,
+    document:root.document||null,opened_document:root.openedDocument||null,local_document:root.localDocument||null,
+    error:growthErrorFacts(error)};
+  const tab=root.tab?await chrome.tabs.get(root.tab).catch(tabError=>{
+    out.tab_error=String(tabError?.message||tabError).slice(0,160);return null;
+  }):null;
+  if(tab){
+    out.tab={url:growthEvidenceUrl(tab.url,true),pending_url:growthEvidenceUrl(tab.pendingUrl,true),
+      status:tab.status||null,active:tab.active===true,window_id:tab.windowId,discarded:tab.discarded===true,
+      pinned:tab.pinned===true};
+    const peers=await chrome.tabs.query({windowId:tab.windowId}).catch(()=>[]);
+    const active=peers.find(peer=>peer.active);
+    if(active){
+      out.active_tab={id:active.id,url:growthEvidenceUrl(active.url),pending_url:growthEvidenceUrl(active.pendingUrl),
+        status:active.status||null,is_scan_tab:active.id===root.tab};
+    }
+    const ledger=globalThis.YangmaoTabLedger;
+    const audit=ledger?.audit?await ledger.audit().catch(()=>null):null;
+    if(audit?.rows){
+      const owner=id=>audit.rows.find(row=>row.tab_id===id);
+      const brief=row=>row?{lane:row.lane||null,key:String(row.key??"").slice(0,80),retention:row.retention||null,
+        managed:row.managed||null,operator_seen:row.operator_seen===true}:null;
+      out.scan_tab_ledger=brief(owner(root.tab));
+      if(active)out.active_tab.ledger=brief(owner(active.id));
+    }
+  }
+  if(growthSurfaceDiag){
+    out.surface={at:growthSurfaceDiag.at||null,ok:growthSurfaceDiag.ok===true,
+      wait_ms:growthSurfaceDiag.wait_ms||0,tries:growthSurfaceDiag.tries||0,
+      statuses:growthSurfaceDiag.statuses||{},wrong:growthSurfaceDiag.wrong||null};
+  }
+  return out;
+}
+
 async function scanGrowthRepliesApi(job,args,save,before,preview){
   const scan=job.replyScan;
   const root=job.root;
   const focalId=(job.source.match(/\/status\/(\d+)/)||[])[1];
   if(!focalId)return {stop:"thread_unconfirmed"};
+  scan.startedAt??=Date.now();
   scan.api={fetches:0,errors:[]};
   while(Date.now()<scan.deadline){
     if(!await before())return null;
@@ -923,15 +985,30 @@ async function scanGrowthRepliesApi(job,args,save,before,preview){
     let entry;
     try{
       [entry]=await runInjection(chrome.scripting.executeScript({target:{tabId:root.tab,frameIds:[0]},
-        world:"MAIN",func:chromeGrowthApiScan,args:[{focalTweetId:focalId}]}),"growth_api_scan",scanBudget);
-    }catch{
+        world:"MAIN",func:chromeGrowthApiScan,args:[{focalTweetId:focalId,budget_ms:scanBudget}]}),"growth_api_scan",scanBudget);
+    }catch(error){
+      const failure=await growthApiScanFailureEvidence(job,error,"injection");
+      scan.api.errors.push(failure);
+      scan.api.errors=scan.api.errors.slice(-4);
+      scan.api.failure=failure;
+      scan.api.last="browser_tab_error";
+      await save();
       return {stop:"browser_tab_error"};
     }
-    if(!entry||typeof entry.result!=="string")return {stop:"browser_tab_error"};
+    if(!entry||typeof entry.result!=="string"){
+      const failure=await growthApiScanFailureEvidence(job,{message:"script_result_missing"},"result");
+      scan.api.errors.push(failure);
+      scan.api.errors=scan.api.errors.slice(-4);
+      scan.api.failure=failure;
+      scan.api.last="browser_tab_error";
+      await save();
+      return {stop:"browser_tab_error"};
+    }
     let result;
     try{result=JSON.parse(entry.result);}catch{return {stop:"thread_unconfirmed"};}
     scan.api.rounds=(scan.api.rounds||0)+1;
     scan.api.last=result.status;
+    if(result.ssr)scan.api.ssr=result.ssr;
     await save();
     // document_start 钩抢在水合前安装是常态形状，但 X 可能经 SSR/预载内嵌数据而
     // 不发 TweetDetail XHR——此时模板缺席不是终态证据，等下一轮（页面活动可能

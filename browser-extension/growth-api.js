@@ -304,36 +304,86 @@ function growthSsrNormalizeThread(data, focalId) {
   return found;
 }
 
-async function growthSsrThreadPayload(focalId) {
-  try {
-    const response = await fetch(location.href, { credentials: "include" });
-    if (response.status !== 200) return null;
-    const html = await response.text();
-    if (typeof html !== "string" || html.length < 2048 || html.length > 8388608) return null;
-    const marker = '\\"threaded_conversation_with_injections_v2\\"';
-    let at = html.indexOf(marker);
-    while (at >= 0) {
-      const v = html.lastIndexOf('value:"', at);
-      if (v >= 0 && at - v < 40000 && html[v + 6] === '"') {
-        const start = v + 6;
-        let j = start + 1, closed = false;
-        while (j < html.length) {
-          const c = html.charCodeAt(j);
-          if (c === 92) { j += 2; continue; }
-          if (c === 34) { closed = true; break; }
-          j++;
-        }
-        if (closed) {
-          try {
-            const data = JSON.parse(JSON.parse(html.slice(start, j + 1)));
-            if (growthSsrNormalizeThread(data, focalId)) return data;
-          } catch {}
-        }
+function growthSsrExtractThreadPayload(html, focalId) {
+  if (typeof html !== "string" || html.length < 2048 || html.length > 8388608) return null;
+  const marker = '\\"threaded_conversation_with_injections_v2\\"';
+  let at = html.indexOf(marker);
+  while (at >= 0) {
+    const v = html.lastIndexOf('value:"', at);
+    if (v >= 0 && at - v < 40000 && html[v + 6] === '"') {
+      const start = v + 6;
+      let j = start + 1, closed = false;
+      while (j < html.length) {
+        const c = html.charCodeAt(j);
+        if (c === 92) { j += 2; continue; }
+        if (c === 34) { closed = true; break; }
+        j++;
       }
-      at = html.indexOf(marker, at + 1);
+      if (closed) {
+        try {
+          const data = JSON.parse(JSON.parse(html.slice(start, j + 1)));
+          if (growthSsrNormalizeThread(data, focalId)) return data;
+        } catch {}
+      }
     }
-  } catch {}
+    at = html.indexOf(marker, at + 1);
+  }
   return null;
+}
+
+async function growthSsrThreadPayload(focalId, budgetMs) {
+  const probe = { payload: null, source: null, html_bytes: 0, error: null };
+  try {
+    const scripts = document.getElementsByTagName("script");
+    for (const script of scripts) {
+      const html = script && script.textContent || "";
+      if (!html.includes("threaded_conversation_with_injections_v2")) continue;
+      probe.html_bytes = html.length;
+      const data = growthSsrExtractThreadPayload(html, focalId);
+      if (data) {
+        probe.payload = data;
+        probe.source = "document";
+        return probe;
+      }
+    }
+  } catch (error) {
+    probe.error = "document_read";
+  }
+  const budget = Math.max(1200, Math.min(Number(budgetMs) || 8000, 12000));
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error("ssr_timeout"));
+    }, budget);
+  });
+  try {
+    const response = await Promise.race([
+      fetch(location.href, { credentials: "include", signal: controller.signal }),
+      timeout,
+    ]);
+    if (response.status !== 200) {
+      probe.error = "http_" + response.status;
+      return probe;
+    }
+    const html = await Promise.race([response.text(), timeout]);
+    probe.html_bytes = typeof html === "string" ? html.length : 0;
+    const data = growthSsrExtractThreadPayload(html, focalId);
+    if (data) {
+      probe.payload = data;
+      probe.source = "same_document_fetch";
+    } else {
+      probe.error = "payload_absent";
+    }
+  } catch (error) {
+    probe.error = timedOut || (error && error.name === "AbortError") ? "timeout" : "network";
+  } finally {
+    clearTimeout(timer);
+  }
+  return probe;
 }
 
 // MAIN world 一次性 SSR 批次：fetch 当前 home 页 SSR HTML，解析出与 XHR shadow
@@ -498,19 +548,30 @@ async function chromeGrowthApiScan(options) {
   const hook = window.__ymGqlHook;
   if (!hook || typeof hook.template !== "function") return out("hook_uninstalled");
   const focalId = String(options.focalTweetId);
-  const templateDeadline = Date.now() + 26000;
+  const outerBudget = Number(options.budget_ms);
+  const innerBudget = Number.isFinite(outerBudget) && outerBudget > 1800
+    ? Math.min(26000, Math.floor(outerBudget) - 800)
+    : 26000;
+  const templateDeadline = Date.now() + innerBudget;
   let template = hook.template(focalId);
   // 12-22 X 改版后 Thread 页不再发 TweetDetail XHR（模板恒缺席）。改为先读同一页面
   // SSR 内嵌的 GraphQL 响应（结构与 API 响应一致；?sort_replies=recency 的 Recency
   // 变量落在 SSR 载荷里）。只有真的合成 API 请求才记 api_synthetic，SSR 路径如实
   // 记 transport=ssr_embedded，不冒充。
-  const ssrPayload = template ? null : await growthSsrThreadPayload(focalId);
+  const ssrProbe = template ? null : await growthSsrThreadPayload(focalId,
+    Math.min(8000, Math.max(1200, templateDeadline - Date.now() - 500)));
+  const ssrPayload = ssrProbe && ssrProbe.payload;
   const ssrMode = Boolean(ssrPayload);
+  const ssrDiagnostic = ssrProbe ? {
+    source: ssrProbe.source,
+    html_bytes: ssrProbe.html_bytes,
+    error: ssrProbe.error,
+  } : null;
   while (!template && !ssrPayload && Date.now() < templateDeadline) {
-    await sleeping(600);
+    await sleeping(Math.min(600, Math.max(0, templateDeadline - Date.now())));
     template = hook.template(focalId);
   }
-  if (!template && !ssrPayload) return out("template_timeout");
+  if (!template && !ssrPayload) return out("template_timeout", { ssr: ssrDiagnostic });
   let base = null;
   let headers = null;
   if (template) {
@@ -733,6 +794,7 @@ async function chromeGrowthApiScan(options) {
       pagination_end: paginationEnd,
       fetch_errors: fetchErrors,
       document_visibility: document.visibilityState,
+      ssr: ssrDiagnostic,
     },
   });
 }

@@ -51,7 +51,7 @@ function makeHtml(payload) {
     "};</script></body></html>" + " ".repeat(2048);
 }
 
-async function runScan(html, { status = 200 } = {}) {
+async function runScan(html, { status = 200, documentSsr = true, probe = null, hangFetch = false, hangText = false } = {}) {
   // 假时钟：负例走模板等待循环时立即推进 Date.now，不真睡 26 秒。
   let now = Date.parse("2026-12-22T10:00:00Z");
   class FakeDate extends Date {
@@ -63,20 +63,25 @@ async function runScan(html, { status = 200 } = {}) {
     Date: FakeDate,
     setTimeout: (fn, ms) => { now += (ms || 0); fn(); return 0; },
     window: { __ymGqlHook: { template: () => null, entries: [], shadow: { batches: [] } } },
-    document: { cookie: "", readyState: "complete" },
+    document: { cookie: "", readyState: "complete", visibilityState: "hidden",
+      getElementsByTagName: tag => tag === "script" && documentSsr ? [{ textContent: html }] : [] },
     location: { href: "https://x.com/alice/status/" + FOCAL + "?sort_replies=recency" },
-    fetch: async () => ({ status, text: async () => html, json: async () => JSON.parse(html) }),
+    fetch: async () => { ctx.fetchCalls = (ctx.fetchCalls || 0) + 1;
+      if (hangFetch) return new Promise(() => {});
+      return { status, text: async () => hangText ? new Promise(() => {}) : html, json: async () => JSON.parse(html) }; },
   };
   vm.createContext(ctx);
   vm.runInContext(SRC, ctx);
-  const raw = await ctx.chromeGrowthApiScan({ focalTweetId: FOCAL });
+  const raw = await ctx.chromeGrowthApiScan({ focalTweetId: FOCAL, budget_ms: 9000 });
+  if (probe) probe.fetchCalls = ctx.fetchCalls || 0;
   return JSON.parse(raw);
 }
 
 (async () => {
   // 1. 新形状（SSR 内嵌）→ scanned + ssr_embedded + 正文/回复/蓝标/诊断
   {
-    const j = await runScan(makeHtml(makePayload({ shape: "new" })));
+    const probe = {};
+    const j = await runScan(makeHtml(makePayload({ shape: "new" })), { probe });
     ck("新形状 status=scanned", j.status === "scanned", j.status);
     ck("transport=ssr_embedded", j.transport === "ssr_embedded", j.transport);
     ck("root 文本来自 details.full_text", j.root && j.root.text === ROOT_TEXT, JSON.stringify(j.root));
@@ -87,6 +92,8 @@ async function runScan(html, { status = 200 } = {}) {
       j.diagnostics?.fetches === 1 && j.diagnostics?.entries_seen === 3 && j.diagnostics?.malformed === 0,
       JSON.stringify(j.diagnostics));
     ck("pagination_end=ssr_embedded_first_page", j.diagnostics?.pagination_end === "ssr_embedded_first_page", j.diagnostics?.pagination_end);
+    ck("document SSR 直读不再同页重取", probe.fetchCalls === 0, probe.fetchCalls);
+    ck("SSR 诊断记录 document source", j.diagnostics?.ssr?.source === "document", JSON.stringify(j.diagnostics?.ssr));
   }
   // 2. 旧形状（legacy.full_text / created_at / is_blue_verified）兼容
   {
@@ -102,13 +109,22 @@ async function runScan(html, { status = 200 } = {}) {
   }
   // 4. 非 200 → 不返回 scanned
   {
-    const j = await runScan(makeHtml(makePayload()), { status: 500 });
+    const j = await runScan(makeHtml(makePayload()), { status: 500, documentSsr: false });
     ck("HTTP 500 不返回 scanned", j.status !== "scanned", j.status);
   }
   // 5. 无 SSR 载荷（HTML 里没有 marker）→ 不返回 scanned
   {
-    const j = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>");
+    const j = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false });
     ck("无 SSR 载荷不返回 scanned", j.status !== "scanned", j.status);
+  }
+  // 5b. 同页 refetch 永悬（事故根形）→ 内部 SSR 超时收口，返回 template_timeout 证据，不外层烧满扫描预算
+  {
+    const j = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, hangFetch: true });
+    ck("refetch 永悬不返回 scanned", j.status === "template_timeout", j.status);
+    ck("refetch 永悬保留 ssr timeout 证据", j.ssr?.error === "timeout", JSON.stringify(j.ssr));
+    const body = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, hangText: true });
+    ck("response.text 永悬同样收口", body.status === "template_timeout" && body.ssr?.error === "timeout",
+      JSON.stringify({ status: body.status, ssr: body.ssr }));
   }
   // 6. 零回复（只有根帖+cursor）→ scanned, replies 0
   {
@@ -119,6 +135,8 @@ async function runScan(html, { status = 200 } = {}) {
   const chrome = fs.readFileSync(path.join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
   ck("growth-chrome 读取 result.transport", chrome.includes('scan.transport=result.transport==="ssr_embedded"?"ssr_embedded":"api_synthetic";'));
   ck("growth-chrome api_scan.transport 用 scan.transport", chrome.includes('transport:scan.transport==="ssr_embedded"?"ssr_embedded":"api_synthetic",'));
+  ck("内层扫描预算随 runInjection 剩余预算传入", chrome.includes('budget_ms:scanBudget'));
+  ck("browser_tab_error 保留底层失败证据", chrome.includes('growthApiScanFailureEvidence(job,error,"injection")'));
   const rust = fs.readFileSync(path.join(__dirname, "..", "src", "growth_chrome.rs"), "utf8");
   ck("服务端接受 ssr_embedded", rust.includes('matches!(*t,"api_synthetic"|"ssr_embedded")'));
   ck("服务端回传实际 transport", rust.includes('json!({"transport":transport,"ranking_mode":"Recency",'));

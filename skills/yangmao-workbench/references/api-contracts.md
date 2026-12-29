@@ -310,6 +310,27 @@ Content-Type: application/json
 
 `not_submitted/daily_budget_exhausted` 是终态历史账，不会原 task 重放；后续是否再生成新原单由正常策略与派单链决定。终态行不再是 `queued/leased`，因此不计入 growth 首页派单的 downstream busy。不要用 SQL 手改存量 queued 单，也不要为了清队列伪造扩展 `finish`。
 
+## growth 浏览器采集派发与 browser_tab_error 证据
+
+端点：
+
+```text
+POST /api/days/:date/growth-observation/next
+Content-Type: application/json
+
+{"actor":"采集","batch_key":"","chrome":{"action":"next","home_refill":true}}
+```
+
+已配对扩展执行端使用同一入口的 `home_claim/home_scan/home_finish/claim/thread/profile_progress/complete/stop` 等动作；AI 不手动重放扩展执行迹。`next` 响应新增 `thread_withheld`：`null` 表示没有线程样本专项压制；对象形状为 `{"reason":...,"detail":...}`。
+
+- `publish_lane_active`：X 短帖/媒体发布单处于避让窗。 queued 单按 `due_at - publish_hold_before_seconds` 开始避让；`preparing/unknown` 只在 deadline 未过期时视为活占用；刚 confirmed 的发布在 `publish_hold_after_seconds` 内继续避让。避让只压尚未领取的 `authorized` 新样本，已经在 `thread_pending/profiles_pending` 的样本照常收尾。
+- `x_thread_lane_active`：新鲜（不超过 worker heartbeat freshness threshold）且完整可解析的受管扩展遥测报告 x-thread `active` 分段。遥测过期或不可解析时不能据此反推“空闲”，只是没有 x-thread 占用证据。
+- `thread_browser_tab_error_streak`：同一 growth run 尾部连续至少 3 个 `stopped/browser_tab_error` 且存执带 `reply_diagnostic.api_scan` 对象时，暂停发放新的 `authorized` 线程样本，到最近一次失败后 `technical_retry_max_seconds`（下限 60 秒）再放一只探针；任何 `captured`、访问停点或非 API-scan 形态会打断连击。修复前没有 `api_scan` 证据的历史行不计入连击，避免部署后旧账立即锁死验证。
+
+`browser_tab_error` 不再是空理由：存执 `reply_diagnostic.api_scan` 会有界保留 `rounds/last/ssr/errors/failure`。`failure.error` 至少保留 `name/message`，有则保留 `code/phase/budget_ms`；`failure.tab/active_tab` 与 tab-ledger 归属只用于判断冻结标签、活动标签和车道冲突。长字符串、数组与对象会被明确截断并带 `truncated` 标记；不要把缺字段解读成“没有发生”，先以保留字段为准。
+
+线程页 SSR 兜底优先读取当前 document 内已有 `<script>` 载荷；只有 document 中没有可用 payload 时才同页 refetch，且 fetch/读 body 有内部超时。`diagnostics.ssr.source` 区分 `document` 与 `same_document_fetch`，`error` 可为 `document_read/http_N/payload_absent/timeout/network`。这只是证据口径，不改变候选素材授权与人工审定边界。
+
 ## 取关死单未派发平账
 
 端点：

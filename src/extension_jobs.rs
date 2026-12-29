@@ -1006,7 +1006,7 @@ fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
 }
 
-const WORKER_HEARTBEAT_FRESHNESS_SECONDS:i64=120;
+pub(crate) const WORKER_HEARTBEAT_FRESHNESS_SECONDS:i64=120;
 
 fn worker_health_summary(rows:&[Value],now:&DateTime<Utc>)->Value{
     let chrome_latest=rows.iter().find(|v|v["engine"].as_str()==Some("chrome"));
