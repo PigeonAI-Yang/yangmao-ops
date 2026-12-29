@@ -508,8 +508,49 @@ test("a clipped quote, unrelated profile post or duplicate is not a verified quo
   const wrapped=body.slice(0,18)+"\n"+body.slice(18,45)+"…more";
   assert.equal(scan(profile,[row(post+"1",wrapped,[post])]).candidate,post+"1");
   assert.equal(scan(post+"/quotes",[item,row(post+"2",body)]).url,undefined);
-  assert.throws(()=>scan(post+"/quotes",[row(post+"1",clip)],"scan"),/ambiguous/);
+  // r162：scan 遇截断命中不再直接抛 ambiguous，而是交出 candidate 由编排层导航 detail 页
+  // 逐字坐实（exact 才 dedup 关账，否则 quote_scan_candidate_unconfirmed fail-closed 不点发）。
+  assert.equal(scan(post+"/quotes",[row(post+"1",clip)],"scan").candidate,post+"1");
   assert.equal(scan(post+"/quotes",[item,item]).url,post+"1");
+});
+
+test("a quote row whose longest leaf is the embedded article card still matches the comment leaf",()=>{
+  // r162 实证回归（quote_readback_unknown, 2026-12-29 11589）：引用长文的钩帖在时间线
+  // 被截断渲染，截断评论叶比内嵌文章卡摘要叶更短，最长叶pick拿到卡片文本导致 no_match。
+  // 逐叶候选匹配后：评论叶 clipped_prefix 命中 → candidate（detail 页全文本核验链已有）。
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const clippedComment=body.slice(0,45)+"…显示更多";
+  const cardExcerpt="文章 卡片标题"+"摘录".repeat(60);
+  const leafRow=(href,leafTexts,links=[])=>{
+    const article={parentElement:null};
+    const leaves=leafTexts.map(text=>({
+      innerText:text,tagName:"DIV",hasAttribute:n=>n==="lang",
+      closest:sel=>sel==="article"?article:null,
+      contains:()=>false,parentElement:null}));
+    article.querySelector=q=>q==="time"?{closest:()=>({href})}:null;
+    article.querySelectorAll=q=>{
+      if(q==="div,span,p")return leaves;
+      if(q==="a[href]")return links.map(href=>({href}));
+      return [];
+    };
+    return article;
+  };
+  const scan=(href,articles,action="readback")=>{
+    const page=vm.runInNewContext(source,{URL,location:{href},document:{querySelector:()=>({querySelectorAll:()=>articles})}});
+    return page(action,href,body,"",identity(href),post);
+  };
+  // 卡片摘要叶最长 + 截断评论叶：命中必须来自评论叶而非被卡片淹没。
+  const mixed=leafRow(post+"1",[cardExcerpt,clippedComment],[post]);
+  assert.equal(scan(profile,[mixed]).candidate,post+"1");
+  // 全文本评论叶 + 卡片叶：exact 命中直接坐实。
+  const full=leafRow(post+"1",[cardExcerpt,body],[post]);
+  assert.equal(scan(profile,[full]).url,post+"1");
+  // 只有卡片叶、无评论叶：绝不能误判命中。
+  const cardOnly=leafRow(post+"1",[cardExcerpt],[post]);
+  assert.equal(scan(profile,[cardOnly]).url,undefined);
+  assert.equal(scan(profile,[cardOnly]).candidate,undefined);
 });
 
 test("the server probe stops at the first access denial without reloading",async()=>{
