@@ -299,6 +299,8 @@ X 平台支持两种正式 reply chain 派发方式，均由受管 Chrome 扩展
    - 单任务回读：`GET /api/publisher/jobs/:id` 返回完整 `job` 与每段 `reply_segments`（含 `segment_index`、`thread_segment`、`intent_id`、`parent_url`、`state`、`stop_kind`、`intent_at`、`published_url`、`post_id`、`receipt`、`error`）。
    - 扩展在点击每段回复提交前先向服务端落库 `intent_recorded`；提交后若未能回读新帖永久链接或发生中断，分段固定为 `unknown`，任务固定为 `awaiting_reconciliation`。
    - `stop_kind` 明确区分平台访问停点（`platform_access`，如未登录、限制回复、人机验证、速率限制）与程序缺陷（`program_defect`）。
+   - X 回复链进入页面交互与提交前会先激活并聚焦发布标签页，且要求文档不是 `hidden/prerender`；回复编辑器打开会在 15 秒窗口内重复做命中校验后的触发点击，提交按钮必须坐标稳定且 `elementFromPoint` 命中目标后才允许发出唯一一次提交点击。点击未命中、被遮挡或布局未稳时不会盲点后等待空转。
+   - `open_composer` 与 `unknown` 回执会带结构化诊断：标签/窗口激活结果、`document.visibilityState`、每次点击的坐标与命中探测、触发点击次数、编辑器残余文本长度、附件数量、提交按钮状态和 X 错误 toast。已发出点击但未回读时 receipt 的 `click_outcome` 区分 `rejected_with_error_toast`、`state_changed_no_readback` 与 `no_state_change_after_dispatch`；未发出点击时是 `not_dispatched`。
    - **禁止二次提交**：存在 `intent_recorded` / `unknown` 分段或任务处于 `awaiting_reconciliation` 时，`POST /api/publisher/jobs/:id/retry` 与同父帖重复派发都会返回 409。必须先查实原父帖/账号现状，再通过原 `intent_id` 对账：
 
      ```json
