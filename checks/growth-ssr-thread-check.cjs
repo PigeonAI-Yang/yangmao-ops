@@ -173,14 +173,30 @@ async function runScan(html, { status = 200, documentSsr = true, probe = null, h
     const j = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false });
     ck("无 SSR 载荷不返回 scanned", j.status !== "scanned", j.status);
   }
-  // 5b. 同页 refetch 永悬（事故根形）→ 内部 SSR 超时收口，返回 template_timeout 证据，不外层烧满扫描预算
+  // 5b. 同页 refetch 永悬（事故根形）→ 内部 SSR 超时收口，随后静态 TweetDetail 合同继续扫描，不外层烧满扫描预算
   {
-    const j = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, hangFetch: true });
-    ck("refetch 永悬不返回 scanned", j.status === "template_timeout", j.status);
-    ck("refetch 永悬保留 ssr timeout 证据", j.ssr?.error === "timeout", JSON.stringify(j.ssr));
-    const body = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, hangText: true });
-    ck("response.text 永悬同样收口", body.status === "template_timeout" && body.ssr?.error === "timeout",
-      JSON.stringify({ status: body.status, ssr: body.ssr }));
+    const apiPayload = makePayload({ shape: "old" });
+    const hangingSsrFetcher = async (url) => {
+      const text = String(url);
+      if (text.startsWith("https://x.com/i/web/status/")) return new Promise(() => {});
+      if (text.includes("/i/api/graphql/dQDdKtt882nl-Km98FJGSQ/TweetDetail"))
+        return { status: 200, text: async () => JSON.stringify(apiPayload), json: async () => apiPayload };
+      return { status: 404, text: async () => "not found", json: async () => ({}) };
+    };
+    const j = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, fetcher: hangingSsrFetcher });
+    ck("refetch 永悬后静态合同扫描成功", j.status === "scanned", j.status);
+    ck("refetch 永悬保留 ssr timeout 证据", j.diagnostics?.ssr?.error === "timeout", JSON.stringify(j.diagnostics?.ssr));
+    const hangingTextSsrFetcher = async (url) => {
+      const text = String(url);
+      if (text.startsWith("https://x.com/i/web/status/"))
+        return { status: 200, text: async () => new Promise(() => {}), json: async () => ({}) };
+      if (text.includes("/i/api/graphql/dQDdKtt882nl-Km98FJGSQ/TweetDetail"))
+        return { status: 200, text: async () => JSON.stringify(apiPayload), json: async () => apiPayload };
+      return { status: 404, text: async () => "not found", json: async () => ({}) };
+    };
+    const body = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, fetcher: hangingTextSsrFetcher });
+    ck("response.text 永悬同样收口并扫描", body.status === "scanned" && body.diagnostics?.ssr?.error === "timeout",
+      JSON.stringify({ status: body.status, ssr: body.diagnostics?.ssr }));
   }
   // 5c. x-web Relay SSR operation 记录 → 还原 queryId/变量模板，直接合成 TweetDetail API；新蛇形/深包装形状可解析
   {
@@ -249,6 +265,46 @@ async function runScan(html, { status = 200, documentSsr = true, probe = null, h
     ck("hydration 模板变量覆盖且删除 cursor",
       sent.focalTweetId === FOCAL && sent.rankingMode === "Recency" && !("cursor" in sent) && sent.withQuickPromoteEligibilityTweetFields === true,
       JSON.stringify(sent));
+  }
+  // 5e. SSR operation 缺席 → 静态 TweetDetail 合同兜底；variables/features/fieldToggles 完整，兼容 tweetResult.result.timeline 根
+  {
+    const probe = {};
+    const threaded = makePayload({ shape: "old" }).data.threaded_conversation_with_injections_v2;
+    const apiPayload = { data: { tweetResult: { result: { timeline: { instructions: threaded.instructions } } } } };
+    let apiUrl = null;
+    const j = await runScan("<html><body>empty</body></html>", {
+      documentSsr: false,
+      probe,
+      fetcher: async (url) => {
+        const text = String(url);
+        if (text.startsWith("https://x.com/i/web/status/"))
+          return { status: 200, text: async () => "<html><body>no operation</body></html>", json: async () => ({}) };
+        if (text.includes("/i/api/graphql/dQDdKtt882nl-Km98FJGSQ/TweetDetail")) {
+          apiUrl = apiUrl || text;
+          return { status: 200, text: async () => JSON.stringify(apiPayload), json: async () => apiPayload };
+        }
+        return { status: 404, text: async () => "not found", json: async () => ({}) };
+      },
+    });
+    ck("静态 TweetDetail 合同扫描成功", j.status === "scanned", JSON.stringify(j).slice(0, 300));
+    ck("静态合同 transport=api_synthetic", j.transport === "api_synthetic", j.transport);
+    ck("tweetResult.result.timeline 根可解析", j.root?.text === ROOT_TEXT && j.replies?.[0]?.text === REPLY_TEXT,
+      JSON.stringify({ root: j.root, replies: j.replies }));
+    ck("静态合同先取 /i/web/status 再取 GraphQL", probe.fetchUrls?.[0]?.startsWith("https://x.com/i/web/status/") && Boolean(apiUrl),
+      JSON.stringify(probe.fetchUrls));
+    ck("静态合同诊断记录 source", j.diagnostics?.ssr?.operation?.source === "static_tweetdetail_contract",
+      JSON.stringify(j.diagnostics?.ssr));
+    const sentUrl = apiUrl ? new URL(apiUrl) : null;
+    const sent = sentUrl ? JSON.parse(sentUrl.searchParams.get("variables") || "{}") : {};
+    const features = sentUrl ? JSON.parse(sentUrl.searchParams.get("features") || "{}") : {};
+    const toggles = sentUrl ? JSON.parse(sentUrl.searchParams.get("fieldToggles") || "{}") : {};
+    ck("静态合同变量覆盖 focal/ranking 且首页无 cursor",
+      sent.focalTweetId === FOCAL && sent.rankingMode === "Recency" && sent.count === 40 && !("cursor" in sent),
+      JSON.stringify(sent));
+    ck("静态合同 features/fieldToggles 齐备",
+      features.responsive_web_graphql_timeline_navigation_enabled === true && features.longform_notetweets_consumption_enabled === true &&
+      toggles.withArticleRichContentState === true && toggles.withArticlePlainText === false,
+      JSON.stringify({ features, toggles }));
   }
   // 6. 零回复（只有根帖+cursor）→ scanned, replies 0
   {
