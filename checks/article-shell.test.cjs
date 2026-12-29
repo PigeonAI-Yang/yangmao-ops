@@ -19,7 +19,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,liveCoverRace=0}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false}={}){
   let cropAt=Infinity,applied=false,raceLeft=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -64,7 +64,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     },windows:{
       async get(id){assert.equal(id,9);return {id,focused:win.focused};},
       async update(id,props){assert.equal(id,9);win.calls.push({...props});
-        if(typeof props.focused==="boolean")win.focused=props.focused;
+        if(typeof props.focused==="boolean")win.focused=focusFails?false:props.focused;
         return {id,focused:win.focused};},
       async getAll(){return [{id:9,focused:win.focused,tabs:[...tabs.values()]}];}
     },scripting:{async executeScript({target,args=[],func}){
@@ -74,10 +74,16 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       calls.push(cmd);
       switch(cmd){
         case "scan":return [{result:{empty:true}}];
-        case "target":return [{result:releaseLost?{x:30,y:50}:true}];
-        case "readback":return [{result:calls.includes("submit")?{url:post+"1"}:null}];
+        case "target":{
+          if(legacyTarget)return [{result:true}];
+          // unstableAim：每次瞄准坐标都漂移（布局/平滑滚动未稳定），绝不允许落点。
+          const drift=unstableAim?(calls.filter(c=>c==="target").length%7):0;
+          return [{result:{x:30+drift,y:50,w:80,h:30,hit:!noHit}}];
+        }
+        case "readback":return [{result:calls.includes("submit")||calls.includes("mouseReleased")?{url:post+"1"}:null}];
         case "ready":return [{result:notReady?{pending:"button"}:true}];
-        case "menu":case "quote":case "paste":case "submit":case "closed":break;
+        case "closed":if(neverClose)return [{result:false}];break;
+        case "menu":case "quote":case "paste":case "submit":break;
         case "undo":
           undoCalls++;
           // The simulated editor restores the exact prefix after a partial paste.
@@ -177,7 +183,7 @@ test("quote tolerates only the badge API 429 and never retries submit",async()=>
   const ok=await replay({quote:true,stop:{narrow:[badge]}});
   assert.equal(ok.result.ok,true,JSON.stringify(ok.result));
   assert.equal(ok.result.badgeWarning.status,429);
-  assert.equal(ok.calls.filter(c=>c==="submit").length,1);
+  assert.equal(ok.calls.filter(c=>c==="mouseReleased").length,1);
   assert.equal(ok.tabs.size,0);
   for(const stop of [{reason:"rate_limit",http_status:429},
     {narrow:[badge,{...badge,endpoint:"/i/api/graphql/abc/CreateTweet"}]},
@@ -278,6 +284,32 @@ test("quote mouse release without a response cannot fall through to a second sub
   assert.equal(calls.filter(c=>c==="mouseReleased").length,1);
   assert.ok(!calls.includes("submit"));
   assert.equal(result.ok,false);
+  assert.equal(result.error,"quote_submit_click_failed");
+});
+test("quote click requires a focused window, stable aim and a verified hit",async()=>{
+  // 12-29 实盘事故根因回归：未聚焦窗口里 CDP 点击不进真实焦点链（窗口
+  // focused=false），点击未生效、composer 不关闭，旧链只能报笼统的
+  // quote_submit_unknown。新链在点击前核验焦点/稳定瞄准/命中，不满足即
+  // 以各自明确错误收场，绝不盲点、绝不二次点击。
+  const unfocused=await replay({quote:true,focusFails:true});
+  assert.equal(unfocused.result.error,"quote_window_unfocused");
+  assert.ok(!unfocused.calls.includes("mousePressed"),"no click in an unfocused window");
+  assert.ok(unfocused.win.calls.some(c=>c.focused===true),"focus requested before clicking");
+  const unstable=await replay({quote:true,unstableAim:true});
+  assert.equal(unstable.result.error,"quote_target_unstable");
+  assert.ok(!unstable.calls.includes("mousePressed"),"stale coordinates never clicked");
+  const covered=await replay({quote:true,noHit:true});
+  assert.equal(covered.result.error,"quote_target_unstable");
+  assert.ok(!covered.calls.includes("mousePressed"),"covered button never clicked");
+  const stuck=await replay({quote:true,neverClose:true});
+  assert.equal(stuck.result.error,"quote_close_timeout");
+  assert.equal(stuck.calls.filter(c=>c==="mouseReleased").length,1,"one click, never a second");
+  assert.ok(!stuck.calls.includes("submit"));
+});
+test("quote legacy target falls back to the synthetic submit path",async()=>{
+  const {result,calls}=await replay({quote:true,legacyTarget:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(calls.filter(c=>c==="submit").length,1);
 });
 test("the expected publish dialog does not require modal-hidden account hits",()=>{
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-shell.js"),"utf8");
@@ -348,7 +380,7 @@ test("simulated publication confirms once after two reads",async()=>{
 test("quote confirms once after reservation and cleans up",async()=>{
   const {result,calls,tabs}=await replay({quote:true});
   assert.equal(result.ok,true,JSON.stringify(result));
-  assert.deepEqual(calls,["scan","menu","quote","paste","ready","reserved","target","submit","closed","readback"]);
+  assert.deepEqual(calls,["scan","menu","quote","paste","ready","reserved","target","target","target","mouseMoved","mousePressed","mouseReleased","closed","readback"]);
   assert.equal(tabs.size,0);
 });
 if(process.env.ARTICLE_REPLAY_NOTE)test("local article with original media, simulated Chrome",async()=>{

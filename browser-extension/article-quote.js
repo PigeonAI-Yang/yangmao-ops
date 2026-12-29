@@ -261,7 +261,15 @@
       if(action==="target"){
         btn.scrollIntoView({block:"center"});
         const rect=btn.getBoundingClientRect();
-        return {x:Math.round(rect.x+rect.width/2),y:Math.round(rect.y+rect.height/2),w:Math.round(rect.width),h:Math.round(rect.height),label:label(btn).slice(0,20),kind};
+        const x=Math.round(rect.x+rect.width/2),y=Math.round(rect.y+rect.height/2);
+        // 命中核验：坐标落在按钮本体（或其内部子元素）才算可点；被遮罩/ sticky
+        // 覆盖或滚出视口时 hit=false，调用方绝不盲点。
+        let hit=false;
+        if(typeof document.elementFromPoint==="function"){
+          const probe=document.elementFromPoint(x,y);
+          hit=!!probe&&(probe===btn||btn.contains(probe));
+        }
+        return {x,y,w:Math.round(rect.width),h:Math.round(rect.height),label:label(btn).slice(0,20),kind,hit};
       }
       return true;
     }
@@ -335,13 +343,27 @@
     await check("confirm");
     // 12-23 r138：真实手势点击（chrome.debugger Input.dispatchMouseEvent）——r135-136 证实 script 注入的
     // .click() 不会触发 X 的发布提交（缺 user activation）；失败才退回旧 synthetic（兼容旧 Draft 页）。
-    async function trustedClick(tabId,x,y){
+    async function trustedClick(tabId,aim){
       const owner="article-quote";
       const arb=(typeof debuggerSessions!=="undefined")?debuggerSessions:null;
       let attachedHere=false;
       if(arb&&typeof arb.acquire==="function"){await arb.acquire(tabId,owner);}
       else{await chrome.debugger.attach({tabId},"1.3");attachedHere=true;}
       try{
+        // 点击前在会话内重新瞄准（repairOrderSurgery 同一纪律）：scrollIntoView
+        // 可能是平滑滚动、布局也可能抖动，第一次读到的坐标在点击时已经过时。
+        // 两次瞄准间隔一个真实帧周期，坐标一致且命中核验通过才算布局稳定；
+        // 不一致说明还在抖动，等一拍重试，绝不拿过时坐标盲点。
+        let point=null;
+        for(let attempt=0;attempt<3&&!point;attempt++){
+          const a=await aim();
+          await new Promise(r=>setTimeout(r,130));
+          const b=await aim();
+          const ok=t=>t&&Number.isFinite(t.x)&&Number.isFinite(t.y)&&t.hit===true;
+          if(ok(a)&&ok(b)&&Math.abs(a.x-b.x)<0.5&&Math.abs(a.y-b.y)<0.5)point=b;
+        }
+        if(!point)throw Error("quote_target_unstable");
+        const {x,y}=point;
         await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mouseMoved",x,y});
         await chrome.debugger.sendCommand({tabId},"Input.dispatchMouseEvent",{type:"mousePressed",x,y,button:"left",clickCount:1});
         await new Promise(r=>setTimeout(r,60));
@@ -351,15 +373,25 @@
         else if(attachedHere){try{await chrome.debugger.detach({tabId});}catch(e){}}
       }
     }
+    // 落焦纪律（与 article-transport repairOrderSurgery 同一前提）：后台标签或
+    // 未聚焦窗口里合成点击不进真实焦点链。先激活标签并聚焦所属窗口，核验不过
+    // 即收场，绝不在未聚焦窗口里盲点。12-29 实盘事故窗口 focused=false。
+    const clickTab=await chrome.tabs.get(id);
+    if(!clickTab.active){try{await chrome.tabs.update(id,{active:true});}catch(e){}}
+    try{await chrome.windows.update(clickTab.windowId,{focused:true});}catch(e){}
+    const clickScope=await chrome.tabs.get(id);
+    if(!clickScope.active)throw Error("quote_tab_not_active");
+    const clickWin=await chrome.windows.get(clickScope.windowId).catch(()=>null);
+    if(!clickWin||clickWin.focused!==true)throw Error("quote_window_unfocused");
     const target=await act("target");
     if(target&&Number.isFinite(target.x)&&Number.isFinite(target.y)){
       // A lost response can follow a delivered mouse release. Never click again.
-      try{await trustedClick(id,target.x,target.y);}
-      catch{throw Error("quote_submit_unknown");}
+      try{await trustedClick(id,()=>act("target"));}
+      catch(e){throw Error(e&&e.message==="quote_target_unstable"?"quote_target_unstable":"quote_submit_click_failed");}
     }else if(target===true){
       if(await act("submit")!==true)throw Error("quote_submit_unconfirmed");
     }else throw Error("quote_submit_unconfirmed");
-    await until(()=>act("closed"),25000,"quote_submit_unknown");
+    await until(()=>act("closed"),25000,"quote_close_timeout");
     markDirty(id,false);
     // 12-23 r144：r143 实证新引用帖已公开在 @ymtuanlive 主页（status2135602362970730609），但 /quotes 回扫无果。
     // 同时查自己的主页时间线和目标 /quotes；每个落点最多3次，间隔受控 reload，全部带诊断。
