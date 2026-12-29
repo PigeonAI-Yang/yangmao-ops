@@ -349,6 +349,12 @@
         const matches = candidates.filter(r => foldedPrefixMatch(r.body));
         return matches.length === 1 ? matches[0] : null;
       };
+      const commonPrefixLength = (a, b) => {
+        const end = Math.min(String(a || "").length, String(b || "").length);
+        let index = 0;
+        while (index < end && a[index] === b[index]) index++;
+        return index;
+      };
       const articles = all(document, 'article[data-testid="tweet"],article')
         .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
       // X 详情页的焦距帖时间戳是纯文本不是链接（12-28 实证风险）：此时
@@ -387,17 +393,39 @@
         return {permalink, body, author, replyContext: replyCtx, replyTo, imageCount: photos.length, loadedCount: loaded.length};
       };
       const rows = articles.map(read);
+      const scanSummary = eligibleRows => {
+        const expectedProbe = stripFoldTail(spec.body);
+        const overlapRows = eligibleRows.map(r => {
+          const probe = stripFoldTail(r.body);
+          return {
+            permalink_tail: r.permalink ? r.permalink.slice(-6) : null,
+            probe_len: probe.length,
+            overlap: commonPrefixLength(probe, expectedProbe),
+          };
+        }).sort((a, b) => b.overlap - a.overlap).slice(0, 4);
+        return {
+          article_count: rows.length,
+          permalink_count: rows.filter(r => r.permalink).length,
+          author_match_count: rows.filter(r => r.author === spec.handle).length,
+          reply_context_count: rows.filter(r => r.replyContext).length,
+          eligible_count: eligibleRows.length,
+          exact_count: eligibleRows.filter(r => r.body === spec.body).length,
+          folded_count: eligibleRows.filter(r => foldedPrefixMatch(r.body)).length,
+          max_overlap: overlapRows[0]?.overlap || 0,
+          overlap_rows: overlapRows,
+        };
+      };
       if (spec.mode === "find_root") {
         const rootRows = rows.filter(r => r.permalink && r.author === spec.handle && !r.replyContext);
         const hit = rootRows.find(r => r.body === spec.body) || uniqueFoldedCandidate(rootRows);
-        return {permalink: hit?.permalink || null, scanned: rows.length};
+        return {permalink: hit?.permalink || null, scanned: rows.length, scan: scanSummary(rootRows)};
       }
       if (spec.mode === "find_reply") {
         const parentIndex = rows.findIndex(r => r.permalink === spec.parent_url);
         const replyRows = rows.filter(r => r.permalink && r.permalink !== spec.parent_url && r.author === spec.handle &&
           r.replyTo === spec.handle);
         const hit = replyRows.find(r => r.body === spec.body) || uniqueFoldedCandidate(replyRows);
-        return {permalink: hit?.permalink || null, parent_index: parentIndex, scanned: rows.length};
+        return {permalink: hit?.permalink || null, parent_index: parentIndex, scanned: rows.length, scan: scanSummary(replyRows)};
       }
       if (spec.mode === "read_post") {
         const hit = rows.find(r => r.permalink === spec.permalink);
@@ -636,19 +664,61 @@
     }
 
     // 提交后候选发现：本号主页按时间线序找逐字一致的首帖/回复。
+    function scrollTimelineForScan() {
+      const scroller = document.scrollingElement || document.documentElement;
+      const before = window.scrollY || scroller?.scrollTop || 0;
+      const step = Math.max(700, Math.floor((window.innerHeight || 800) * 0.85));
+      if (typeof window.scrollBy === "function") window.scrollBy(0, step);
+      else if (scroller) scroller.scrollTop = (scroller.scrollTop || 0) + step;
+      const afterScroller = document.scrollingElement || document.documentElement;
+      const after = window.scrollY || afterScroller?.scrollTop || before;
+      return {before, after, step, height: afterScroller?.scrollHeight || 0};
+    }
+
     async function discoverCandidate(tabId, body, parentUrl, windowEnd) {
       const target = parentUrl || ("https://x.com/" + HANDLE);
       if (run) { run.phase = "discover_candidate"; run.target_url = target; }
       await chrome.tabs.update(tabId, {url: target}).catch(() => {});
       const deadline = Math.min(Date.now() + 40000, windowEnd);
+      let scrollSteps = 0;
+      let scrollExhausted = false;
       for (;;) {
         const current = await chrome.tabs.get(tabId).catch(() => null);
         if (!current) return null;
         if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
           await annotateOwnedCurrent(tabId, target);
+          let scanError = null;
           const scan = await evalIn(tabId, null, scanPostsInPage,
-            [{mode: parentUrl ? "find_reply" : "find_root", handle: HANDLE, body, parent_url: parentUrl}]).catch(() => null);
+            [{mode: parentUrl ? "find_reply" : "find_root", handle: HANDLE, body, parent_url: parentUrl}])
+            .catch(error => { scanError = String(error?.message || error).slice(0, 160); return null; });
+          const summary = scan?.scan || null;
+          if (run) run.observed = {
+            phase: "discover_candidate",
+            mode: parentUrl ? "find_reply" : "find_root",
+            scanned: scan?.scanned ?? null,
+            article_count: summary?.article_count ?? null,
+            permalink_count: summary?.permalink_count ?? null,
+            author_match_count: summary?.author_match_count ?? null,
+            reply_context_count: summary?.reply_context_count ?? null,
+            eligible_count: summary?.eligible_count ?? null,
+            exact_count: summary?.exact_count ?? null,
+            folded_count: summary?.folded_count ?? null,
+            max_overlap: summary?.max_overlap ?? null,
+            overlap_rows: summary?.overlap_rows ?? null,
+            scroll_steps: scrollSteps,
+            scan_error: scanError,
+          };
           if (scan?.permalink && POST_RE.test(scan.permalink)) return scan.permalink;
+          const articleCount = summary?.article_count ?? scan?.scanned ?? 0;
+          if (articleCount > 0 && scrollSteps < 6 && !scrollExhausted) {
+            const scroll = await evalIn(tabId, null, scrollTimelineForScan).catch(() => null);
+            if (scroll) {
+              scrollSteps++;
+              if (scroll.after <= scroll.before) scrollExhausted = true;
+              await waiting(700);
+              continue;
+            }
+          }
         }
         if (Date.now() >= deadline) return null;
         await waiting(1200);
