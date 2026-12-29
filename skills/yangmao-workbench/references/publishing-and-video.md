@@ -205,7 +205,7 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 | 平台文案/自动提交配置 | `GET /api/daily-video-publish/config`；保存用同路径 `POST` |
 | 打开本机目录选择器 | `POST /api/publisher/pick-dir`（无 body；Windows 返回 `{dir,canceled}`） |
 
-`scan` 响应含 `mode`、`videos/images/subtitles/texts`、`shared` 和每平台 `drafts`。优先把 `drafts` 当作派发 payload 起点并修正缺项；不要自己发明 payload。
+`scan` 响应含 `mode`、`videos/images/subtitles/texts`、`shared` 和每平台 `drafts`。优先把 `drafts` 当作派发 payload 起点并修正缺项；不要自己发明 payload。`overview.recent_dirs` 在读取时会把路径中可识别的日报业务日（`YYYY-MM-DD` 或 `YYYY-MM-DD-daily` 目录段）统一显示为 `日报 YYYY-MM-DD`，包括历史记录里原本存成 `delivery` 的条目；其他目录保留原 label。
 
 ### 2. 派发端点
 
