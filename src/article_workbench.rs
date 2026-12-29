@@ -167,6 +167,7 @@ fn schedule_phase(state: &str) -> &'static str {
         "ready_for_browser" => "ready_for_browser",
         "shell_dispatching" => "shell_dispatching",
         "awaiting_quote_closure" => "awaiting_quote_closure",
+        "quote_redelivering" => "quote_redelivering",
         "awaiting_reconciliation" => "awaiting_reconciliation",
         "published" => "published",
         "blocked" => "schedule_blocked",
@@ -365,6 +366,9 @@ pub(crate) enum Command {
     RetryDirect {
         confirmed: bool,
         window: crate::x_dispatch::PublishWindow,
+    },
+    QuoteRedeliver {
+        confirmed: bool,
     },
     ClaimScheduled {
         operation: String,
@@ -566,6 +570,22 @@ pub(crate) fn retry_direct(
     crate::x_dispatch::retry_direct_article_browser(c, day, id, actor, &pack, window)
 }
 
+// 钩帖补发是确认件，与 retry_direct 同构：领取只改 x_local_dispatch 行，
+// 实际 quote-post.mjs 执行在事务提交后由调用方拉线程。
+pub(crate) fn quote_redeliver(
+    c: &Connection,
+    day: &str,
+    id: i64,
+    actor: &str,
+    confirmed: bool,
+    pack: &article_delivery::Pack,
+) -> ApiResult<(String, String)> {
+    if !confirmed {
+        return Err(no("请确认只补发钩帖，不重发正文"));
+    }
+    crate::x_dispatch::claim_quote_redelivery(c, day, id, actor, pack)
+}
+
 pub(crate) fn apply(
     app: &App,
     day: &str,
@@ -617,6 +637,7 @@ pub(crate) fn apply_transport(
     }
     let mut packet = Value::Null;
     let mut submission = Value::Null;
+    let mut redeliver: Option<(i64, String, String, String, String)> = None;
     match command {
         Command::PlanCreate {
             revision,
@@ -906,6 +927,15 @@ pub(crate) fn apply_transport(
         Command::RetryDirect { confirmed, window } => {
             retry_direct(&tx, day, id, actor, confirmed, window)?;
         }
+        Command::QuoteRedeliver { confirmed } => {
+            // 对账补发只领行（事务内原子切执行态）；quote-post.mjs 进程
+            // 运行数分钟，绝不能在 Immediate 写事务里跑，提交后由
+            // spawn_quote_redeliver_job 拉线程执行。
+            let pack = article_delivery::package(&tx, day, id, actor)?;
+            let (post_url, quote_copy) =
+                quote_redeliver(&tx, day, id, actor, confirmed, &pack)?;
+            redeliver = Some((pack.revision, pack.fingerprint, pack.fact, post_url, quote_copy));
+        }
         Command::ClaimScheduled {
             operation,
             observed,
@@ -1080,6 +1110,12 @@ pub(crate) fn apply_transport(
         }
     }
     tx.commit().map_err(sql)?;
+    if let Some((rev, fingerprint, fact, post_url, quote_copy)) = redeliver {
+        let job = crate::x_dispatch::quote_redeliver_job_for(
+            app, id, rev, &fingerprint, post_url, quote_copy, day, &fact,
+        );
+        crate::x_dispatch::spawn_quote_redeliver_job(app, job);
+    }
     Ok(
         json!({"article_workbench":view(&c,day,id,actor,crate::browser_routing::normal_x(app,LANE),app.task_clock)?,
             "packet":packet,"submission":submission}),

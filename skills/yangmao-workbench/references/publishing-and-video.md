@@ -87,7 +87,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 - 不看 `operation`，也不产生 `article_workbench_receipts` 回执。排期行仍写 `x_local_dispatch`（`carrier='article_workbench'`、`state='queued'`），窗口同样落 `x_dispatch_windows`；`object` 记哨兵 `direct:article-workbench`，表示该行没有旧装版草稿，草稿由薄壳链在受管 Chrome 里新建。
 - 闸门（全部 fail-closed）：`confirmed: true`；`article_delivery::package` 必须成立，即当前版 approved、`approve_layout` 已完成、封面与正文图可核、发布岗已签收且 claimed，且本选题唯一当前交付包来自 canonical `kind='article'` 长文交付单（或上述精确互链的 legacy `short` 交付单）；缺非空 `quote_copy` 直接 409；已有 `article_workbench_receipts` 回执，或 `firefox_article_work` 已装版/已放行/已有原帖的稿件只能沿原操作核对，不能改走直接排期；已有平台排期（`manual_x_handoffs`）或原帖同样拒绝；同参数重复提交幂等返回原行，换稿或换时间 409。
 - 到点后走**同一条** `tick_article_browser`：`queued → ready_for_browser → shell_dispatching`，再由薄壳链 `materialize-from-db.py → materialize.mjs → publish-article.mjs --workbench-scheduled` 与 `/api/article-shell` 闭环钩帖。直接排期行不写 `firefox_article_work`、不需要旧装版回执；`work_claimed`、审定稿版/指纹与 `quote_copy` 在到点与领取两处现场复核，任一变化即 `blocked`，过最终时限即 `missed`。
-- `GET .../browser` 的 `article_workbench.phase` 如实报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），`run` 为空，`schedule.object` 是上面的哨兵值。
+- `GET .../browser` 的 `article_workbench.phase` 如实报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`quote_redelivering`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），`run` 为空，`schedule.object` 是上面的哨兵值。
 - 只有尚未离开本机、尚未点发布的失败可沿原 dispatch row 补发：原行必须仍是 `object='direct:article-workbench'`、`intent/payload/post` 全空、`runner='x-article-publish-shell'`，且满足其一：① `state='blocked'`、outcome 为 `reason='thin_shell_preparation_failed'`、`stage` 为 `workspace`/`materialize`/`package` 之一；② `state='awaiting_reconciliation'`、outcome 为 `reason='thin_shell_exit_unknown'`、`stage='publish'`，且 `evidence_dir/publish-evidence/*.json` 最新一份 `ok=false`、`stage` 仍是 `create`/`load`/`client_verify`/`server_verify`（薄壳只在 `stage='publish'` 才点发布）且无 `postUrl`/`postId`。用同一原发布单提交 `retry_direct`：
 
   ```json
@@ -103,6 +103,17 @@ POST /api/days/:date/role-work/:id/browser/draft
   ```
 
   服务端复核当前审定稿版/指纹仍与原行一致、无平台排期或原帖后，只把同一行改回 `queued` 并替换窗口，同时在原行 outcome 记录 `thin_shell_materialize_retry_granted` 与 `retry_of`；不新增 dispatch row，不重建 publish 单，不改稿。`thin_shell_outcome_unknown`、publish 阶段已点发布或证据缺失/带 `postUrl`/`postId` 的 `awaiting_reconciliation`、已写 intent/payload/post、旧装版行、缺 quote 钩帖或稿版变化都 409，只能对账或走对应修复单。
+- 文章已在网但 quote 钩帖漏发的 `awaiting_reconciliation`（`delivery.incident='quote_hook_missing'`、`delivery.article='published'`、`delivery.complete=false`）有 canonical 对账补发入口 `quote_redeliver`，**只补发钩帖、绝不重发正文**：
+
+  ```json
+  {
+    "action": "article_workbench",
+    "actor": "<原发布单办理人>",
+    "command": {"step": "quote_redeliver", "confirmed": true}
+  }
+  ```
+
+  闸门（全部 fail-closed）：`confirmed: true`；行必须是该事故形状且 `quote` 未闭环；`post` 记录是 15-20 位数字且与 `outcome.url`（`https://x.com/ymtuanlive/status/<post>`）一致；当前审定稿版/指纹与原行完全一致（稿版变化 409，先把钩帖文案并入新审定版再核）。领取把同一行原子切入 `quote_redelivering` 并在 outcome 追加 `quote_redelivery` 段（原事故证据逐字保留），随后在事务外只跑一次 `quote-post.mjs`：其发前只读扫描 `/quotes` 幂等——命中同文案既有钩帖直接收 `ALREADY QUOTED`，绝不重复提交；结果由 `update-quote-ledger.py` 合入同一 dispatch row outcome（与首发同一本账），钩帖确认即结 `published`/`delivery.complete=true`，否则落回 `awaiting_reconciliation` 可再次核领。工作台重启导致补发中断时收割器（20 分钟执行上限）按 `reason='quote_redelivery_interrupted'` 落回待对账，钩帖是否在网不明，必须按 outcome unknown 重新核领。封面缺陷事故（`article_cover_live_unverified`）、文章是否发出不明、post 与链接不一致、钩帖已闭环的行都 409——钩帖补发不修封面、不替人工对账。
 - 受管 Firefox 路线（`carrier: managed_firefox`）仍只能用旧装版路径，`schedule_direct` 会被直接拒绝；已经用旧步骤办过一半的稿件按当前 phase 续办，不要与直接排期混用。
 
 ### 2. 到点后的自动执行链

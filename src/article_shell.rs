@@ -114,7 +114,7 @@ pub(crate) fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<S
         IntentKind::Quote => {
             let post = preimage.strip_prefix("quote:").unwrap_or(&preimage);
             let digest = p["digest"].as_str().unwrap_or_default();
-            if !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state IN ('published','awaiting_quote_closure'))",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {return Err(conflict());}
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state IN ('published','awaiting_quote_closure','quote_redelivering'))",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {return Err(conflict());}
         }
         IntentKind::Article => {
             let mut q = db.prepare("SELECT task,day,fact,channel,digest,state,carrier,post,intent,account,origin
@@ -841,6 +841,9 @@ mod tests {
         .unwrap();
         assert!(intent(&c, &p).unwrap().is_some());
         c.execute("UPDATE x_local_dispatch SET state='awaiting_quote_closure'", []).unwrap();
+        assert!(intent(&c, &p).unwrap().is_some());
+        // quote_redelivering 只会从「文章已发」核验后进入，钩帖补发必须过 intent 闸。
+        c.execute("UPDATE x_local_dispatch SET state='quote_redelivering'", []).unwrap();
         assert!(intent(&c, &p).unwrap().is_some());
         c.execute("UPDATE x_local_dispatch SET state='awaiting_reconciliation'", []).unwrap();
         assert!(intent(&c, &p).is_err());

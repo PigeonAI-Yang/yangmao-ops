@@ -35,6 +35,11 @@ pub(crate) const DIRECT_ARTICLE_OBJECT: &str = "direct:article-workbench";
 const SHELL_RUNNER: &str = "x-article-publish-shell";
 const SHELL_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(35 * 60);
 const QUOTE_CLOSEOUT_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(12 * 60);
+// 文章已在网、quote 钩帖漏发的对账补发：行先切入 quote_redelivering 执行态，
+// 补发链（quote-post.mjs 自带发前只读幂等核验）闭环后落回 published 或
+// awaiting_reconciliation；执行态中断由收割器按 outcome unknown 收场。
+const QUOTE_REDELIVERING: &str = "quote_redelivering";
+const QUOTE_REDELIVER_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(20 * 60);
 
 fn lane(channel: &str) -> &str {
     if channel == SHORT {
@@ -626,6 +631,88 @@ pub(crate) fn retry_direct_article_browser(
         &json!({"retry_of":retry_of,"schedule":saved.view()}).to_string(),
     )?;
     Ok(())
+}
+
+// 「文章已发、quote 钩帖漏发」的 awaiting_reconciliation 单的对账补发领取。
+// 只动 quote 钩帖，绝不重发正文：行必须已完成文章落账（post/outcome.url 齐），
+// 且 delivery 明确是 quote_hook_missing 事故。幂等由两层承重：这里原子切
+// quote_redelivering 只领一次；补发链 quote-post.mjs 内部先发前只读扫描
+// /quotes，已有同文案钩帖直接回既有链接（dedup），不会再点提交。
+// 返回补发所需的 (post_url, quote_copy)；调用方在事务提交后拉起执行线程。
+pub(crate) fn claim_quote_redelivery(
+    db: &Connection,
+    day: &str,
+    task: i64,
+    actor: &str,
+    pack: &article_delivery::Pack,
+) -> ApiResult<(String, String)> {
+    let row = load(db, task)?
+        .filter(|r| r.carrier == ARTICLE_BROWSER && r.day == day && r.actor == actor && r.channel == CHANNEL)
+        .ok_or_else(|| no("没有本单可补发钩帖的排期行"))?;
+    if row.state != "awaiting_reconciliation" {
+        return Err(no("只有文章已发但钩帖漏发的待对账单可补发钩帖"));
+    }
+    if row.fact != pack.fact || row.rev != pack.revision || row.digest != pack.fingerprint {
+        return Err(no("原排期对应的审定稿版已变化，不能补发钩帖"));
+    }
+    let outcome = row
+        .outcome
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .filter(|v| v.is_object())
+        .ok_or_else(|| no("原单缺发布回执，先按原单对账"))?;
+    if outcome["delivery"]["incident"] != "quote_hook_missing"
+        || outcome["delivery"]["article"] != "published"
+        || outcome["delivery"]["complete"] != false
+    {
+        return Err(no("本单不是文章已发但钩帖漏发的对账事故，不能走钩帖补发"));
+    }
+    if outcome["quote"]["url"].is_string() || outcome["quote"]["status"] == "published" {
+        return Err(no("本单钩帖已闭环，不能重复补发"));
+    }
+    let post_id = row
+        .post
+        .as_deref()
+        .filter(|p| p.len() >= 15 && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| no("原单缺文章 post 记录，先按原单对账"))?;
+    let post_url = outcome["url"]
+        .as_str()
+        .filter(|u| {
+            u.to_ascii_lowercase()
+                == format!("https://x.com/ymtuanlive/status/{post_id}").as_str()
+        })
+        .ok_or_else(|| no("原单文章链接与 post 记录不一致，先按原单对账"))?
+        .to_owned();
+    let quote_copy = pack
+        .quote_copy()
+        .ok_or_else(|| no("本版缺 quote 钩帖文案；先把钩帖文案并入审定稿版再补发"))?
+        .to_owned();
+    let mut data = outcome;
+    data["quote_redelivery"] = json!({
+        "started_at": now(),
+        "runner": SHELL_RUNNER,
+        "post_url": post_url,
+        "verification": "quote-post.mjs 发前只读扫描 /quotes，命中同文案既有钩帖即幂等收口，绝不重复提交",
+    });
+    let at = now();
+    let changed = db
+        .execute(
+            "UPDATE x_local_dispatch SET state=?2,outcome=?3,updated=?4
+             WHERE task=?1 AND state='awaiting_reconciliation'",
+            params![task, QUOTE_REDELIVERING, data.to_string(), at],
+        )
+        .map_err(sql)?;
+    if changed != 1 {
+        return Err(no("原排期状态已变化，先回读原单，不能重复补发"));
+    }
+    browser_work::event(
+        db,
+        task,
+        "x-quote-redelivery-granted",
+        &json!({"post_url":post_url,"runner":SHELL_RUNNER}).to_string(),
+    )
+    .map_err(|err| anyhow::anyhow!("{}", err.1))?;
+    Ok((post_url, quote_copy))
 }
 
 pub(crate) fn claim_article_browser(
@@ -1353,6 +1440,246 @@ fn fail_article_shell_launch(db_path: &Path, task: i64, error: &str) {
     }
 }
 
+// ── quote 钩帖对账补发执行链 ──
+// 只跑 quote-post.mjs 一次（其内部先发前只读扫描 /quotes 幂等），随后用
+// update-quote-ledger.py 把结果合入同一 dispatch row outcome——与薄壳链首发
+// 时的钩帖闭环完全同一本账，不另立第二套。补发绝不触碰正文：
+// quote-post.mjs 只接收 post_url + 钩帖文案，没有文章发布入口。
+#[derive(Clone)]
+pub(crate) struct QuoteRedeliverJob {
+    pub(crate) task: i64,
+    pub(crate) day: String,
+    pub(crate) fact: String,
+    pub(crate) digest: String,
+    pub(crate) db: PathBuf,
+    pub(crate) tools: PathBuf,
+    pub(crate) outdir: PathBuf,
+    pub(crate) shell_dir: PathBuf,
+    pub(crate) api_base: String,
+    pub(crate) post_url: String,
+    pub(crate) quote_copy: String,
+}
+
+pub(crate) fn quote_redeliver_job_for(
+    app: &App,
+    row_task: i64,
+    rev: i64,
+    digest: &str,
+    post_url: String,
+    quote_copy: String,
+    day: &str,
+    fact: &str,
+) -> QuoteRedeliverJob {
+    let stamp = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let (db, tools, _, shell_dir) = shell_job_paths(&app.db, row_task, rev, &stamp);
+    let outdir = db
+        .with_file_name("article-auto-dispatch")
+        .join(format!("task{row_task}-r{rev}-quote-{stamp}"));
+    QuoteRedeliverJob {
+        task: row_task,
+        day: day.to_owned(),
+        fact: fact.to_owned(),
+        digest: digest.to_owned(),
+        db,
+        tools,
+        outdir,
+        shell_dir,
+        api_base: format!("http://127.0.0.1:{}", app.port),
+        post_url,
+        quote_copy,
+    }
+}
+
+// 从 quote-post.mjs 的输出里摘钩帖 permalink：与 publish-article.mjs 同一判据。
+fn quote_url_from_log(log: &str) -> Option<String> {
+    for line in log.lines() {
+        for marker in ["QUOTE POSTED ", "ALREADY QUOTED "] {
+            if let Some(at) = line.find(marker) {
+                let url = line[at + marker.len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                if url.len() >= 15 && url.starts_with("https://x.com/") {
+                    return Some(url.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_quote_redeliver_job(job: &QuoteRedeliverJob) -> (ShellStep, Option<ShellStep>) {
+    let failed = |stage: &'static str, err: &str| ShellStep {
+        stage,
+        code: None,
+        timed_out: false,
+        log_tail: String::new(),
+        error: Some(err.to_owned()),
+    };
+    if let Err(err) = fs::create_dir_all(&job.outdir) {
+        return (failed("workspace", &format!("{err:#}")), None);
+    }
+    let copy_path = job.outdir.join("quote-copy.txt");
+    if let Err(err) = fs::write(&copy_path, format!("{}\n", job.quote_copy.trim())) {
+        return (failed("workspace", &format!("{err:#}")), None);
+    }
+    let log_path = job.outdir.join("quote-redeliver.log");
+    let script = job.tools.join("quote-post.mjs");
+    let task = job.task.to_string();
+    let step = shell_step(
+        "quote",
+        "node",
+        &[
+            script.as_os_str(),
+            OsStr::new("--url"),
+            OsStr::new(&job.post_url),
+            OsStr::new("--text"),
+            copy_path.as_os_str(),
+            OsStr::new("--day"),
+            OsStr::new(&job.day),
+            OsStr::new("--fact"),
+            OsStr::new(&job.fact),
+            OsStr::new("--task"),
+            OsStr::new(&task),
+            OsStr::new("--digest"),
+            OsStr::new(&job.digest),
+            OsStr::new("--shell-dir"),
+            job.shell_dir.as_os_str(),
+            OsStr::new("--api-base"),
+            OsStr::new(&job.api_base),
+        ],
+        &job.tools,
+        &log_path,
+        StdDuration::from_secs(10 * 60),
+    );
+    // 无论钩帖成败都要按既有闭环口径结账：quote-result.json 与
+    // update-quote-ledger.py 是薄壳链首发时同一本账，形状保持逐字一致。
+    let log_text = fs::read_to_string(&log_path).unwrap_or_default();
+    let quote_url = quote_url_from_log(&log_text);
+    let tail: String = log_text
+        .lines()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .take(500)
+        .collect();
+    let result = json!({
+        "ran": true,
+        "exit": step.code,
+        "error": step.error,
+        "quoteUrl": quote_url,
+        "tail": tail,
+        "timed_out": step.timed_out,
+        "redelivery": true,
+    });
+    let result_path = job.outdir.join("quote-result.json");
+    if let Err(err) = fs::write(&result_path, serde_json::to_string_pretty(&result).unwrap_or_default()) {
+        return (step, Some(failed("quote_ledger", &format!("{err:#}"))));
+    }
+    let ledger_script = job.tools.join("update-quote-ledger.py");
+    let ledger_log = job.outdir.join("quote-ledger.log");
+    let closeout = shell_step(
+        "quote_ledger",
+        "python",
+        &[
+            ledger_script.as_os_str(),
+            job.db.as_os_str(),
+            OsStr::new("--task"),
+            OsStr::new(&task),
+            OsStr::new("--day"),
+            OsStr::new(&job.day),
+            OsStr::new("--fact"),
+            OsStr::new(&job.fact),
+            OsStr::new("--quote"),
+            result_path.as_os_str(),
+        ],
+        &job.tools,
+        &ledger_log,
+        StdDuration::from_secs(60),
+    );
+    (step, Some(closeout))
+}
+
+fn settle_quote_redeliver_job(
+    db_path: &Path,
+    task: i64,
+    step: &ShellStep,
+    closeout: Option<&ShellStep>,
+    outdir: &Path,
+) {
+    let Ok(db) = connection(db_path) else {
+        return;
+    };
+    let Ok(Some(row)) = load(&db, task) else {
+        return;
+    };
+    // update-quote-ledger.py 成功结账时行已落 published/awaiting_reconciliation，
+    // 不再覆盖；只有行还停在执行态（closeout 未跑或失败）才按未闭环收场。
+    if row.state != QUOTE_REDELIVERING {
+        return;
+    }
+    let mut data = row
+        .outcome
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    data["quote_redelivery"]["finished_at"] = json!(now());
+    data["quote_redelivery"]["exit"] = json!(step.code);
+    data["quote_redelivery"]["timed_out"] = json!(step.timed_out);
+    data["quote_redelivery"]["closeout"] = json!(closeout.map(|c| json!({
+        "exit": c.code, "timed_out": c.timed_out, "error": c.error,
+        "log_tail": c.log_tail,
+    })));
+    data["reason"] = json!("quote_redelivery_unclosed");
+    data["runner"] = json!(SHELL_RUNNER);
+    data["automatic_retry"] = json!(false);
+    data["delivery_incident"] = json!("quote_hook_missing");
+    data["detail"] = json!("quote_redelivery_closeout_missing");
+    data["evidence_dir"] = json!(outdir);
+    data["log_tail"] = json!(step.log_tail);
+    let _ = outcome(&db, &row, "awaiting_reconciliation", None, &data);
+}
+
+fn execute_quote_redeliver_job(job: QuoteRedeliverJob) {
+    let (step, closeout) = run_quote_redeliver_job(&job);
+    settle_quote_redeliver_job(&job.db, job.task, &step, closeout.as_ref(), &job.outdir);
+}
+
+pub(crate) fn spawn_quote_redeliver_job(app: &App, job: QuoteRedeliverJob) {
+    let db_path = app.db.clone();
+    let task = job.task;
+    if let Err(err) = thread::Builder::new()
+        .name(format!("x-quote-redeliver-{task}"))
+        .spawn(move || execute_quote_redeliver_job(job))
+    {
+        // 线程拉不起来时行不能死在执行态：按发射失败落回待对账。
+        if let Ok(db) = connection(&db_path) {
+            if let Ok(Some(row)) = load(&db, task) {
+                if row.state == QUOTE_REDELIVERING {
+                    let mut data = row
+                        .outcome
+                        .as_deref()
+                        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({}));
+                    data["reason"] = json!("quote_redelivery_launch_failed");
+                    data["automatic_retry"] = json!(false);
+                    data["delivery_incident"] = json!("quote_hook_missing");
+                    data["detail"] = json!(err.to_string());
+                    let _ = outcome(&db, &row, "awaiting_reconciliation", None, &data);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn shell_compatible_db_path(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -1632,6 +1959,38 @@ fn reap_interrupted_quote_closures(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+// quote_redelivering 超过执行上限仍未闭环（工作台重启/进程被杀）：行不能死
+// 在执行态。钩帖是否发出不明，按 outcome unknown 落回待对账，事故定性不变；
+// 已有 quote_redelivery 段的 outcome 证据逐字保留。
+fn reap_interrupted_quote_redeliveries(db: &mut Connection) -> Result<()> {
+    let cutoff = (Utc::now() - Duration::seconds(QUOTE_REDELIVER_ORPHAN_AFTER.as_secs() as i64)).to_rfc3339();
+    let ids = {
+        let mut q = db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1 AND state=?2 AND updated<?3")?;
+        let rows = q.query_map(params![ARTICLE_BROWSER, QUOTE_REDELIVERING, cutoff], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for task in ids {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(row) = load(&tx, task)?.filter(|r| r.state == QUOTE_REDELIVERING) {
+            let mut data = row
+                .outcome
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            data["reason"] = json!("quote_redelivery_interrupted");
+            data["runner"] = json!(SHELL_RUNNER);
+            data["automatic_retry"] = json!(false);
+            data["delivery_incident"] = json!("quote_hook_missing");
+            data["detail"] = json!("quote_redelivery_outcome_unknown");
+            outcome(&tx, &row, "awaiting_reconciliation", None, &data)?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod shell_closeout_tests {
     use super::*;
@@ -1793,6 +2152,7 @@ fn tick_article_browser(app: &App, db: &mut Connection) -> Result<()> {
     }
     reap_orphaned_article_shells(db)?;
     reap_interrupted_quote_closures(db)?;
+    reap_interrupted_quote_redeliveries(db)?;
     launch_ready_article_shells(app, db)?;
     Ok(())
 }
@@ -2830,6 +3190,233 @@ mod direct_article_schedule_tests {
             assert_eq!(row.state, "awaiting_reconciliation");
             let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
         }
+    }
+
+    // ── quote 钩帖对账补发 ──
+    const POST_ID: &str = "2004567890123456789";
+    fn post_url() -> String {
+        format!("https://x.com/ymtuanlive/status/{POST_ID}")
+    }
+
+    // 按生产 11589 的事故形状落一行 awaiting_reconciliation：文章已发、钩帖漏发。
+    fn seed_quote_missing_row(db: &Connection, day: &str) {
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            db,
+            day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+        let row = load(db, TASK).unwrap().unwrap();
+        outcome(
+            db,
+            &row,
+            "awaiting_reconciliation",
+            Some(POST_ID),
+            &json!({
+                "url": post_url(),
+                "reason": "thin_shell_delivered",
+                "runner": SHELL_RUNNER,
+                "automatic_retry": false,
+                "delivery_incident": "quote_hook_missing",
+                "public_media": {"cover": "live_verified"},
+                "quote": {"status": "unconfirmed", "url": null, "ran": true, "exit": 1,
+                    "error": "quote_submit_unknown", "tail": "quote-submit: quote_submit_unknown"},
+                "delivery": {"article": "published", "quote_hook": "unconfirmed",
+                    "complete": false, "incident": "quote_hook_missing"},
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn quote_redelivery_claims_once_and_preserves_outcome_evidence() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        seed_quote_missing_row(&db, &day);
+        let pack = article_delivery::package(&db, &day, TASK, ACTOR).unwrap();
+
+        // 线上 JSON 形状：step 名与字段必须能按合同反序列化。
+        let command: crate::browser_work::article_workbench::Command =
+            serde_json::from_value(json!({"step": "quote_redeliver", "confirmed": true})).unwrap();
+        assert!(matches!(
+            command,
+            crate::browser_work::article_workbench::Command::QuoteRedeliver { confirmed: true }
+        ));
+
+        // 未确认不能直接补发。
+        let error = article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, false, &pack).unwrap_err();
+        assert!(error.1.contains("请确认"), "{}", error.1);
+
+        let (url, copy) =
+            article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, true, &pack).unwrap();
+        assert_eq!(url, post_url());
+        assert_eq!(copy, QUOTE);
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, QUOTE_REDELIVERING);
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        // 原事故证据逐字保留，补发只加 quote_redelivery 段。
+        assert_eq!(data["delivery"]["incident"], "quote_hook_missing");
+        assert_eq!(data["quote"]["error"], "quote_submit_unknown");
+        assert_eq!(data["quote_redelivery"]["post_url"], post_url());
+        assert_eq!(data["quote_redelivery"]["runner"], SHELL_RUNNER);
+        assert!(data["quote_redelivery"]["started_at"].is_string());
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM firefox_slot_events WHERE task=?1 AND action='x-quote-redelivery-granted'",
+                [TASK],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1,
+            "补发领取必须留事件痕迹"
+        );
+
+        // 执行态不能再领第二次——任何重复申请都被原子闸挡下。
+        let error = article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, true, &pack).unwrap_err();
+        assert!(error.1.contains("待对账"), "{}", error.1);
+    }
+
+    #[test]
+    fn quote_redelivery_refuses_rows_outside_the_incident_shape() {
+        let cases: Vec<(Value, Option<String>, &str)> = vec![
+            // 钩帖已在网（哪怕 delivery 段尚未对齐）的行不能重复补发。
+            (
+                json!({"url": post_url(), "quote": {"status": "published", "url": "https://x.com/ymtuanlive/status/1111111111111111111"},
+                    "delivery": {"article": "published", "complete": false, "incident": "quote_hook_missing"}}),
+                Some(POST_ID.to_owned()),
+                "不能重复补发",
+            ),
+            // 交付已完整的行根本不在钩帖事故形状内。
+            (
+                json!({"url": post_url(), "quote": {"status": "published", "url": "https://x.com/ymtuanlive/status/1111111111111111111"},
+                    "delivery": {"article": "published", "complete": true, "incident": null}}),
+                Some(POST_ID.to_owned()),
+                "不是文章已发但钩帖漏发",
+            ),
+            // 封面缺陷事故不是钩帖补发范围——补发不会修封面。
+            (
+                json!({"url": post_url(), "quote": {"status": "held_for_cover_defect", "url": null},
+                    "delivery": {"article": "published", "complete": false, "incident": "article_cover_live_unverified"}}),
+                Some(POST_ID.to_owned()),
+                "不是文章已发但钩帖漏发",
+            ),
+            // 文章是否发出不明 → 严禁补发钩帖（会给不存在的正文引流）。
+            (
+                json!({"url": post_url(), "quote": {"status": "unconfirmed", "url": null},
+                    "delivery": {"article": "unconfirmed", "complete": false, "incident": "quote_hook_missing"}}),
+                Some(POST_ID.to_owned()),
+                "不是文章已发但钩帖漏发",
+            ),
+            // outcome.url 与 post 记录不一致 → 先人工对账。
+            (
+                json!({"url": "https://x.com/ymtuanlive/status/9999999999999999999",
+                    "quote": {"status": "unconfirmed", "url": null},
+                    "delivery": {"article": "published", "complete": false, "incident": "quote_hook_missing"}}),
+                Some(POST_ID.to_owned()),
+                "不一致",
+            ),
+            // 缺 post 记录 → 先人工对账。
+            (
+                json!({"url": post_url(), "quote": {"status": "unconfirmed", "url": null},
+                    "delivery": {"article": "published", "complete": false, "incident": "quote_hook_missing"}}),
+                None,
+                "缺文章 post 记录",
+            ),
+        ];
+        for (data, post, expect) in cases {
+            let (app, path) = store();
+            drop(app);
+            let db = connection(&path).unwrap();
+            let day = today();
+            seed(&db, &day);
+            let (first_due, first_close, _) = stamps(90);
+            article_workbench::schedule_direct(
+                &db,
+                &day,
+                TASK,
+                ACTOR,
+                true,
+                publish_window(&first_due, &first_close),
+            )
+            .unwrap();
+            let row = load(&db, TASK).unwrap().unwrap();
+            outcome(
+                &db,
+                &row,
+                "awaiting_reconciliation",
+                post.as_deref(),
+                &data,
+            )
+            .unwrap();
+            let pack = article_delivery::package(&db, &day, TASK, ACTOR).unwrap();
+            let error =
+                article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, true, &pack).unwrap_err();
+            assert!(error.1.contains(expect), "期望「{expect}」，实得 {}", error.1);
+            let row = load(&db, TASK).unwrap().unwrap();
+            assert_eq!(row.state, "awaiting_reconciliation");
+        }
+    }
+
+    #[test]
+    fn quote_redelivery_refuses_edited_revision() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        seed_quote_missing_row(&db, &day);
+        // 排期行对应的审定稿版与当前版不一致：严禁照旧文案补发。
+        db.execute("UPDATE x_local_dispatch SET rev=99 WHERE task=?1", [TASK])
+            .unwrap();
+        let pack = article_delivery::package(&db, &day, TASK, ACTOR).unwrap();
+        let error =
+            article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, true, &pack).unwrap_err();
+        assert!(error.1.contains("版已变化"), "{}", error.1);
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "awaiting_reconciliation");
+    }
+
+    #[test]
+    fn interrupted_quote_redelivery_reaps_back_to_reconciliation() {
+        let (app, path) = store();
+        drop(app);
+        let mut db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        seed_quote_missing_row(&db, &day);
+        let pack = article_delivery::package(&db, &day, TASK, ACTOR).unwrap();
+        article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, true, &pack).unwrap();
+        // 补发还在执行上限内：收割器绝不动它。
+        reap_interrupted_quote_redeliveries(&mut db).unwrap();
+        assert_eq!(load(&db, TASK).unwrap().unwrap().state, QUOTE_REDELIVERING);
+        // 超过执行上限（工作台重启/进程被杀）：落回待对账，事故定性不变。
+        let stale = (Utc::now() - Duration::seconds(QUOTE_REDELIVER_ORPHAN_AFTER.as_secs() as i64 + 60))
+            .to_rfc3339();
+        db.execute(
+            "UPDATE x_local_dispatch SET updated=?2 WHERE task=?1",
+            params![TASK, stale],
+        )
+        .unwrap();
+        reap_interrupted_quote_redeliveries(&mut db).unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "awaiting_reconciliation");
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "quote_redelivery_interrupted");
+        assert_eq!(data["delivery_incident"], "quote_hook_missing");
+        assert_eq!(data["detail"], "quote_redelivery_outcome_unknown");
+        assert_eq!(data["automatic_retry"], false);
+        // 原补发段证据不被收割器抹掉。
+        assert_eq!(data["quote_redelivery"]["post_url"], post_url());
+        // 落回待对账后仍可再次领取补发（幂等闭环）。
+        article_workbench::quote_redeliver(&db, &day, TASK, ACTOR, true, &pack).unwrap();
+        assert_eq!(load(&db, TASK).unwrap().unwrap().state, QUOTE_REDELIVERING);
     }
 }
 
