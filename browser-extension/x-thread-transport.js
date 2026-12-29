@@ -835,6 +835,101 @@
       }
     }
 
+    // 提交后原地取证探针（只读）：X 对提交成败的平台回执（toast/alert）
+    // 只出现在点击后几秒内的当前页上——线程扫描会重新导航把 toast 冲掉，
+    // 必须先原地取证再扫描。reply_chain 已验证链（daily-video-publish.js）
+    // 正是凭 toast 链接确认落地、凭 error toast 判死；本车道此前完全不看，
+    // 点击瞬间成为黑盒（12-29 段 2 两次「点击链全验证通过但帖未落地」
+    // 无法回放即此缺口）。
+    function postSubmitProbe() {
+      const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
+        !node.closest('[hidden],[inert],[aria-hidden="true"]');
+      const dialogs = [...document.querySelectorAll('[role="dialog"],[data-testid="sheetDialog"]')].filter(visible);
+      const composer = dialogs.find(d => d.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea'));
+      const toastNodes = [...document.querySelectorAll('[data-testid="toast"],[role="alert"],[role="status"]')].filter(visible);
+      const toastTexts = toastNodes
+        .map(n => String(n.innerText || n.textContent || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean).slice(0, 6).map(t => t.slice(0, 160));
+      const links = [];
+      for (const t of toastNodes) {
+        for (const a of t.querySelectorAll('a[href*="/status/"]')) {
+          const href = a.getAttribute("href") || "";
+          if (/\/(?:[A-Za-z0-9_]{1,32}|i)\/status\/[1-9]\d{9,21}/.test(href))
+            links.push(new URL(href, location.origin).href.slice(0, 140));
+        }
+      }
+      return {
+        dialog_count: dialogs.length,
+        composer_open: Boolean(composer),
+        toast_texts: toastTexts,
+        error_toasts: toastTexts
+          .filter(t => /error|failed|unable|could not|try again|limit|denied|错误|失败|无法|稍后再试|超出|受限/i.test(t))
+          .slice(0, 3),
+        toast_status_links: [...new Set(links)].slice(0, 4),
+        visibility_state: document.visibilityState || null,
+      };
+    }
+
+    // 提交后观察：相位一原地（绝不导航）有界轮询 toast/dialog——成功 toast
+    // 里的查看链接是最强候选（仍须过 settleReplySegment 的逐字公开回读闸，
+    // 发现路径放宽≠入账闸放宽）；error toast 是平台判死的直接证据。
+    // 相位二才允许重新水合扫描线程页。轮次与时间双界：测试压缩等待时
+    // 不会在 Date.now() 截止前空转。
+    async function observePostSubmit(tabId, job, windowEnd) {
+      const started = Date.now();
+      const probeDeadline = Math.min(started + 10000, windowEnd);
+      const probes = [];
+      const toastTextUnion = [];
+      const errorTextUnion = [];
+      let toastCandidate = null;
+      let lastProbe = null;
+      const parentId = ((job.parent_url || "").match(/status\/([1-9]\d{9,21})/) || [])[1] || null;
+      for (let round = 0; round < 6 && Date.now() < probeDeadline; round++) {
+        await waiting(1500);
+        const probe = await evalIn(tabId, null, postSubmitProbe).catch(() => null);
+        if (!probe) continue;
+        lastProbe = probe;
+        probes.push({
+          dialog_count: probe.dialog_count, composer_open: probe.composer_open,
+          toast_count: (probe.toast_texts || []).length,
+          error_count: (probe.error_toasts || []).length,
+          link_count: (probe.toast_status_links || []).length,
+        });
+        for (const t of probe.toast_texts || [])
+          if (!toastTextUnion.includes(t) && toastTextUnion.length < 6) toastTextUnion.push(t);
+        for (const t of probe.error_toasts || [])
+          if (!errorTextUnion.includes(t) && errorTextUnion.length < 3) errorTextUnion.push(t);
+        if (!toastCandidate && Array.isArray(probe.toast_status_links)) {
+          const hit = probe.toast_status_links.find(u =>
+            POST_RE.test(u) && (!parentId || !u.includes("/status/" + parentId)));
+          if (hit) toastCandidate = hit;
+        }
+        if (toastCandidate && probes.length >= 2) break;
+      }
+      let candidate = null;
+      let scanRounds = 0;
+      const scanDeadline = Math.min(started + 34000, windowEnd);
+      for (let round = 0; round < 3 && !candidate && Date.now() < scanDeadline; round++) {
+        scanRounds++;
+        candidate = await discoverCandidate(tabId, job.body, job.parent_url, windowEnd);
+        if (!candidate && round < 2) await waiting(1500);
+      }
+      return {
+        candidate, toastCandidate,
+        summary: {
+          probe_rounds: probes.length,
+          scan_rounds: scanRounds,
+          elapsed_ms: Date.now() - started,
+          final_dialog_count: lastProbe ? lastProbe.dialog_count : null,
+          final_composer_open: lastProbe ? lastProbe.composer_open : null,
+          toast_texts: toastTextUnion,
+          error_toasts: errorTextUnion,
+          toast_link_seen: Boolean(toastCandidate),
+          probes: probes.slice(0, 6),
+        },
+      };
+    }
+
     // 提交后候选发现：本号主页按时间线序找逐字一致的首帖/回复。
     function scrollTimelineForScan() {
       const scroller = document.scrollingElement || document.documentElement;
@@ -1069,12 +1164,18 @@
       if (act.dispatched !== true)
         return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id,
           reason: act.reason || "thread_submit_not_confirmed", click: act};
-      // 6. 提交后只回读不重投：在线程页找绑定父帖的逐字一致回复。
-      await waiting(2500);
-      const candidate = await discoverCandidate(tab.id, job.body, job.parent_url, windowEnd);
+      // 6. 提交后只回读不重投：先原地有界观察 toast/dialog 平台回执（不导航，
+      //    toast 会被重新水合冲掉），再多轮扫描线程页找绑定父帖的逐字一致回复。
+      //    点击 readings 与提交后证据随一切结果保留——awaiting 不再是黑盒。
+      const postSubmit = await observePostSubmit(tab.id, job, windowEnd);
+      const forensics = {click: act, post_submit: postSubmit.summary};
+      const withForensics = result =>
+        result && typeof result === "object" ? {...result, ...forensics} : result;
+      const candidate = postSubmit.candidate || postSubmit.toastCandidate;
       if (!candidate)
-        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: "permalink_unconfirmed"};
-      return await settleReplySegment(token, job, tab, issued, candidate);
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id,
+          reason: "permalink_unconfirmed", ...forensics};
+      return withForensics(await settleReplySegment(token, job, tab, issued, candidate));
     }
 
     async function settleReplySegment(token, job, tab, issued, permalink) {

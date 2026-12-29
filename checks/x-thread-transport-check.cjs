@@ -81,7 +81,10 @@ function transportMock(bodies = {}) {
       return reply({dispatch: {
         release_id: 1, index: body.index, body: body.index === 2 ? SEG2_BODY : SEG3_BODY,
         parent_url: body.index === 2 ? ROOT_PERMALINK : SEG2_PERMALINK, media: [], attempt_id: HEX48,
-        intent_at: new Date().toISOString(), expires_at: EXPIRES,
+        intent_at: new Date().toISOString(),
+        // 回放在队 job 的 expires：缩短窗的取证回归依赖一致窗口，
+        // 否则 begin 包核验必然 thread_begin_packet_changed。
+        expires_at: (state.nextJobs[0] && state.nextJobs[0].expires_at) || EXPIRES,
       }});
     if (body.action === "reconcile_segment") {
       const segCount = 5;
@@ -273,6 +276,24 @@ function chromeMock(scan, pages) {
         return ret({x: 111, y: 111, width: 44, height: 24, hit: true, visible: true,
           visibility_state: "visible", label: "回复"});
       }
+      // postSubmitProbe() — 提交后原地取证探针（无参，源码含 toast_status_links）。
+      // scan.postSubmit 控制返回形状：toast 文本/错误 toast/成功 toast 链接/
+      // dialog 计数，默认空页（无 toast、无 dialog）。
+      if (a.length === 0 && String(func).includes("toast_status_links")) {
+        const shape = scan.postSubmit || {};
+        return ret({
+          dialog_count: shape.dialog_count ?? 0,
+          composer_open: shape.composer_open ?? false,
+          toast_texts: shape.toast_texts || [],
+          error_toasts: shape.error_toasts || [],
+          toast_status_links: shape.toast_status_links || [],
+          visibility_state: "visible",
+        });
+      }
+      // scrollTimelineForScan()（非 realScanner 路径）：首轮滚动即到底，
+      // 避免扫描候选缺失时在压缩等待里空转到实时截止。
+      if (a.length === 0 && String(func).includes("scrollBy"))
+        return ret({before: 0, after: 0, step: 0, height: 0});
       // 无参探针：文档探针 () => 1 与水合探针
       const src = String(func).replace(/\s+/g, "");
       if (src === "()=>1") return [{frameId: 0, documentId: docId, result: 1}];
@@ -715,6 +736,79 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("badjob: no commands beyond next",
        transport.calls.filter(c => c.action !== "next").length === 0, transport.calls);
     ck("badjob: lane notes invalid", lane.diagnostics().note === "job_invalid", lane.diagnostics());
+  }
+
+  // ── 6.5 post-submit forensics: unconfirmed carries click readings + probe/scan evidence ──
+  {
+    const transport = transportMock();
+    const job = jobSeg2("execute");
+    job.expires_at = new Date(Date.now() + 4000).toISOString();
+    transport.state.nextJobs = [job];
+    const scan = {rootVisible: true, replyVisible: false, readConfirmed: true,
+      postSubmit: {dialog_count: 0, toast_texts: ["Something went wrong. Try again."],
+        error_toasts: ["Something went wrong. Try again."]}};
+    const {lane} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("forensics: honest awaiting when nothing lands",
+       result && result.status === "awaiting_public_readback" && result.reason === "permalink_unconfirmed", result);
+    ck("forensics: click readings preserved with aim evidence",
+       result && result.click && Array.isArray(result.click.readings) && result.click.readings.length >= 2 &&
+       result.click.readings.at(-1) && result.click.readings.at(-1).x === 555 &&
+       result.click.readings.at(-1).hit === true && result.click.readings.at(-1).label === "回复",
+       result && result.click);
+    ck("forensics: post_submit summary carries probe rounds, scan rounds and toast evidence",
+       result && result.post_submit &&
+       result.post_submit.probe_rounds >= 1 && result.post_submit.scan_rounds >= 1 &&
+       Array.isArray(result.post_submit.toast_texts) &&
+       result.post_submit.toast_texts.some(t => /Something went wrong/.test(t)) &&
+       Array.isArray(result.post_submit.error_toasts) &&
+       result.post_submit.error_toasts.some(t => /Something went wrong/.test(t)) &&
+       result.post_submit.final_dialog_count === 0 && result.post_submit.toast_link_seen === false,
+       result && result.post_submit);
+    ck("forensics: no reconcile without verified candidate",
+       !transport.calls.some(c => c.action === "reconcile_segment"), transport.calls.map(c => c.action));
+  }
+
+  // ── 6.6 toast success link is a discovery candidate but still passes the strict readback gate ──
+  {
+    const transport = transportMock();
+    const job = jobSeg2("execute");
+    job.expires_at = new Date(Date.now() + 4000).toISOString();
+    transport.state.nextJobs = [job];
+    const scan = {rootVisible: true, replyVisible: false, readConfirmed: true,
+      postSubmit: {dialog_count: 0, toast_texts: ["Your post was sent. View"],
+        toast_status_links: [SEG2_PERMALINK]}};
+    const {lane} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("toastlink: toast candidate settles through strict readback",
+       result && result.status === "confirmed" && result.permalink === SEG2_PERMALINK, result);
+    const rec = transport.calls.find(c => c.action === "reconcile_segment");
+    ck("toastlink: reconcile binds toast-discovered permalink with exact observation",
+       rec && rec.index === 2 && rec.observation.permalink === SEG2_PERMALINK &&
+       rec.observation.body === SEG2_BODY && rec.observation.parent_url === ROOT_PERMALINK, rec);
+    ck("toastlink: summary marks toast link seen",
+       result && result.post_submit && result.post_submit.toast_link_seen === true, result && result.post_submit);
+  }
+
+  // ── 6.7 wrong toast link never passes: strict readback rejects foreign body ──
+  {
+    const transport = transportMock();
+    const job = jobSeg2("execute");
+    job.expires_at = new Date(Date.now() + 4000).toISOString();
+    transport.state.nextJobs = [job];
+    // toast 链接指向段 3 的 permalink——readback 逐字核对正文必然不符。
+    const scan = {rootVisible: true, replyVisible: false, readConfirmed: true,
+      postSubmit: {dialog_count: 0, toast_texts: ["Your post was sent. View"],
+        toast_status_links: [SEG3_PERMALINK]}};
+    const {lane} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("toastwrong: foreign toast candidate never confirms",
+       result && result.status !== "confirmed", result);
+    ck("toastwrong: no reconcile on readback mismatch",
+       !transport.calls.some(c => c.action === "reconcile_segment"), transport.calls.map(c => c.action));
   }
 
   // ── 7. static wiring: importScripts, instantiation, alarm poll, telemetry ──
