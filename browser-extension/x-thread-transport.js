@@ -365,10 +365,28 @@
         return m ? "https://x.com" + m[0] : null;
       })();
       const firstRow = articles[0] || null;
+      // 12-29 生产实证：X 时间线卡片可能不再把 time[datetime] 包进 status
+      // 链接。与 x-read-scan 的生产提取同族，canonical status 链接按
+      // timed canonical 优先、canonical 首个兜底；引用卡/嵌套卡里的他人
+      // status 链接不得冒充本帖 permalink。最终入账仍只认详情页全文精确回读。
+      const quoteSel = '[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+      const quoteRoots = card => [...card.querySelectorAll(quoteSel)].filter(el =>
+        el.querySelector('a[href*="/status/"]') || el.querySelector("time[datetime]") ||
+        el.querySelector('[data-testid="tweetText"],[data-testid="tweetPhoto"],[data-testid="quoteTweet"]'));
+      const inQuote = (card, node, quotes) => {
+        const quote = node.closest(quoteSel);
+        return Boolean(quote && card.contains(quote) && quotes.includes(quote));
+      };
       const read = row => {
-        const timeLink = all(row, "a[href]").find(a => a.querySelector("time[datetime]") &&
-          /\/status\/[1-9][0-9]{14,19}/.test(a.href || ""));
-        const permalink = timeLink ? timeLink.href.split(/[?#]/)[0] :
+        const quotes = quoteRoots(row);
+        const links = [...row.querySelectorAll('a[href*="/status/"]')].filter(link => !inQuote(row, link, quotes)).map(link => {
+          const href = link.getAttribute("href") || "";
+          const canonical = href.match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
+          return {time: Boolean(link.querySelector("time")), canonical};
+        });
+        const canonicalLinks = links.filter(link => link.canonical);
+        const ownLink = links.find(link => link.time && link.canonical) || canonicalLinks[0] || null;
+        const permalink = ownLink ? "https://x.com/" + ownLink.canonical[1].toLowerCase() + "/status/" + ownLink.canonical[2] :
           (row === firstRow && focalStatus ? focalStatus : null);
         const textNode = row.querySelector('[data-testid="tweetText"]') || row.querySelector('[dir="auto"][lang]');
         const body = norm(textNode ? textNode.innerText : "");
@@ -390,7 +408,8 @@
         const photos = all(row, '[data-testid="tweetPhoto"] img,img[src*="pbs.twimg.com/media/"]')
           .filter(img => { try { return new URL(img.currentSrc || img.src).pathname.startsWith("/media/"); } catch { return false; } });
         const loaded = photos.filter(img => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
-        return {permalink, body, author, replyContext: replyCtx, replyTo, imageCount: photos.length, loadedCount: loaded.length};
+        return {permalink, body, author, replyContext: replyCtx, replyTo, imageCount: photos.length, loadedCount: loaded.length,
+          statusLinkCount: links.length, timedStatusLinkCount: links.filter(link => link.time).length};
       };
       const rows = articles.map(read);
       const scanSummary = eligibleRows => {
@@ -406,6 +425,8 @@
         return {
           article_count: rows.length,
           permalink_count: rows.filter(r => r.permalink).length,
+          status_link_count: rows.reduce((sum, r) => sum + (r.statusLinkCount || 0), 0),
+          timed_status_link_count: rows.reduce((sum, r) => sum + (r.timedStatusLinkCount || 0), 0),
           author_match_count: rows.filter(r => r.author === spec.handle).length,
           reply_context_count: rows.filter(r => r.replyContext).length,
           eligible_count: eligibleRows.length,
@@ -698,6 +719,8 @@
             scanned: scan?.scanned ?? null,
             article_count: summary?.article_count ?? null,
             permalink_count: summary?.permalink_count ?? null,
+            status_link_count: summary?.status_link_count ?? null,
+            timed_status_link_count: summary?.timed_status_link_count ?? null,
             author_match_count: summary?.author_match_count ?? null,
             reply_context_count: summary?.reply_context_count ?? null,
             eligible_count: summary?.eligible_count ?? null,
