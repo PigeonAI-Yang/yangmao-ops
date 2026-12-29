@@ -1818,6 +1818,7 @@ async fn main() -> Result<()> {
                 .route("/api/publisher/pick-dir",post(daily_video_publish::publisher_pick_dir))
                 .route("/api/publisher/dispatch",post(daily_video_publish::publisher_dispatch))
                 .route("/api/publisher/x-reply-chain",post(daily_video_publish::publisher_x_reply_chain))
+                .route("/api/publisher/x-delete-posts",post(daily_video_publish::publisher_x_delete_posts))
                 .route("/api/publisher/jobs/:id",get(daily_video_publish::publisher_get_job))
                 .route("/api/publisher/jobs/:id/cancel",post(daily_video_publish::publisher_cancel_job))
                 .route("/api/publisher/jobs/:id/retry",post(daily_video_publish::publisher_retry_job))

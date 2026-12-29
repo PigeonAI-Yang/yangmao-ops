@@ -80,6 +80,7 @@
       parent_post_id: typeof p.parent_post_id === "string" ? p.parent_post_id.trim() : "",
       reply_mode: p.reply_mode === "parent" ? "parent" : "chain",
       reply_chain: replyChain,
+      cleanup_posts: p.cleanup_posts && typeof p.cleanup_posts === "object" ? p.cleanup_posts : null,
     };
   }
 
@@ -902,6 +903,11 @@
 
   function resolveXInitialUrl(job) {
     const p = normalizePlatformPayload("x", job?.payload);
+    if (p.mode === "delete_posts") {
+      const first = (Array.isArray(job?.delete_targets) ? job.delete_targets : [])
+        .find((t) => t && typeof t.permalink === "string" && t.permalink.trim());
+      if (first) return first.permalink.trim();
+    }
     const segs = Array.isArray(job?.reply_segments) ? job.reply_segments : [];
     const rootUrl = (typeof job?.published_url === "string" && job.published_url.trim())
       ? job.published_url.trim()
@@ -1425,6 +1431,431 @@
     return { status: "awaiting_reconciliation", stop_kind: stopKind, error: errMsg };
   }
 
+  function buildXDeleteTargets(job, p) {
+    const source = Array.isArray(job?.delete_targets) && job.delete_targets.length > 0
+      ? job.delete_targets
+      : (p.cleanup_posts && Array.isArray(p.cleanup_posts.targets) ? p.cleanup_posts.targets : []);
+    return source.map((t, idx) => {
+      const parsed = parseXStatusUrl(t?.permalink || t?.post_id || "");
+      return {
+        target_index: Number.isSafeInteger(t?.target_index) ? t.target_index : idx + 1,
+        intent_id: typeof t?.intent_id === "string" ? t.intent_id : `dvp-${job?.id || 0}-xdel-${idx + 1}`,
+        permalink: typeof t?.permalink === "string" && t.permalink.trim() ? t.permalink.trim() : (parsed ? parsed.url : ""),
+        post_id: typeof t?.post_id === "string" && t.post_id.trim() ? t.post_id.trim() : (parsed ? parsed.postId : ""),
+        thread_segment: Number.isSafeInteger(t?.thread_segment) ? t.thread_segment : null,
+        operation: typeof t?.operation === "string" ? t.operation : (p.cleanup_posts?.operation || ""),
+        state: typeof t?.state === "string" ? t.state : "pending",
+        stop_kind: t?.stop_kind || null,
+        precheck: t?.precheck || null,
+        public_readback: t?.public_readback || null,
+        receipt: t?.receipt || null,
+        error: t?.error || null,
+      };
+    }).filter((t) => t.post_id && t.permalink);
+  }
+
+  async function xOembedProbe(postUrl) {
+    const api = `https://publish.twitter.com/oembed?url=${encodeURIComponent(postUrl)}`;
+    try {
+      const res = await fetch(api, {
+        method: "GET",
+        cache: "no-store",
+        credentials: "omit",
+        signal: AbortSignal.timeout(15000),
+      });
+      return {
+        checked_at: new Date().toISOString(),
+        endpoint: "publish.twitter.com/oembed",
+        http_status: res.status,
+        publicly_visible: res.status === 200,
+        gone: res.status === 404,
+      };
+    } catch (err) {
+      return {
+        checked_at: new Date().toISOString(),
+        endpoint: "publish.twitter.com/oembed",
+        http_status: 0,
+        publicly_visible: false,
+        gone: false,
+        error: readableFailure(err).slice(0, 240),
+      };
+    }
+  }
+
+  function xDeleteDomProbeExpr(target) {
+    return `(()=>{
+      const permalink = ${JSON.stringify(target.permalink)};
+      const postId = ${JSON.stringify(target.post_id)};
+      const visible = (n) => !!(n && n.getClientRects && n.getClientRects().length);
+      const absStatus = (href) => {
+        try {
+          const u = new URL(href, location.origin);
+          const m = u.pathname.match(/\\/([A-Za-z0-9_]{1,32})\\/status\\/([1-9]\\d{9,21})(?:\\/|$)/);
+          return m ? { handle: m[1].toLowerCase(), postId: m[2], href: u.href } : null;
+        } catch { return null; }
+      };
+      const tweetRoot = 'article[data-testid="tweet"],article';
+      const legacyColumns = [...document.querySelectorAll('[data-testid="primaryColumn"]')].filter(visible);
+      const columns = legacyColumns.length ? legacyColumns : [...document.querySelectorAll('main,[role="main"]')].filter(visible);
+      if (columns.length !== 1) return { reason: 'delete_layout_unconfirmed', column_count: columns.length };
+      const rows = [...columns[0].querySelectorAll(tweetRoot)];
+      const targetRow = rows.find(row => [...row.querySelectorAll('a[href]')].some(a => {
+        const st = absStatus(a.href || a.getAttribute('href') || '');
+        return st && st.postId === postId;
+      }));
+      if (!targetRow) return { found: false, row_count: rows.length, href: location.href };
+      const statusLinks = [...targetRow.querySelectorAll('a[href]')].map(a => absStatus(a.href || a.getAttribute('href') || '')).filter(Boolean);
+      const targetLink = statusLinks.find(st => st.postId === postId) || null;
+      const authorLink = [...targetRow.querySelectorAll('[data-testid="User-Name"] a[href], a[href]')].find(a => {
+        try {
+          const u = new URL(a.href || a.getAttribute('href') || '', location.origin);
+          return /^\\/[A-Za-z0-9_]{1,32}\\/?$/.test(u.pathname) && !/^\\/(i|home|explore|notifications|messages|settings)/i.test(u.pathname);
+        } catch { return false; }
+      });
+      let authorHandle = null;
+      if (authorLink) {
+        try { authorHandle = new URL(authorLink.href || authorLink.getAttribute('href'), location.origin).pathname.replace(/\\//g, '').toLowerCase() || null; } catch {}
+      }
+      const profile = document.querySelector('[data-testid="AppTabBar_Profile_Link"]');
+      let selfHandle = null;
+      if (profile) {
+        const m = String(profile.getAttribute('href') || '').match(/^\\/([A-Za-z0-9_]{1,32})(?:\\/|$)/);
+        if (m) selfHandle = m[1].toLowerCase();
+      }
+      const caretLabel = /more|更多|操作|管理|选项|caret|ellipsis|options?/i;
+      const caretBlock = /show more|显示更多|查看更多|more replies|更多回复|展开|view more/i;
+      const carets = [...targetRow.querySelectorAll('[data-testid="caret"],button,[role="button"]')]
+        .filter(node => visible(node) && (node.getAttribute('data-testid') === 'caret' || (() => {
+          const label = ((node.getAttribute('aria-label') || '').trim() || (node.innerText || node.textContent || '').trim());
+          return caretLabel.test(label) && !caretBlock.test(label);
+        })()));
+      return {
+        found: true,
+        href: location.href,
+        permalink,
+        post_id: postId,
+        row_count: rows.length,
+        row_text_len: String(targetRow.innerText || '').length,
+        target_href: targetLink ? targetLink.href : null,
+        target_handle: targetLink && targetLink.handle !== 'i' ? targetLink.handle : null,
+        author_handle: authorHandle,
+        self_handle: selfHandle,
+        caret_count: carets.length,
+      };
+    })()`;
+  }
+
+  function xDeleteDomStepExpr(phase, target) {
+    return `(()=>{
+      const permalink = ${JSON.stringify(target.permalink)};
+      const postId = ${JSON.stringify(target.post_id)};
+      const visible = (n) => !!(n && n.getClientRects && n.getClientRects().length);
+      const absStatus = (href) => {
+        try {
+          const u = new URL(href, location.origin);
+          const m = u.pathname.match(/\\/([A-Za-z0-9_]{1,32})\\/status\\/([1-9]\\d{9,21})(?:\\/|$)/);
+          return m ? { postId: m[2], href: u.href } : null;
+        } catch { return null; }
+      };
+      const tweetRoot = 'article[data-testid="tweet"],article';
+      const legacyColumns = [...document.querySelectorAll('[data-testid="primaryColumn"]')].filter(visible);
+      const columns = legacyColumns.length ? legacyColumns : [...document.querySelectorAll('main,[role="main"]')].filter(visible);
+      if (columns.length !== 1) return { reason: 'delete_layout_unconfirmed', column_count: columns.length };
+      const rows = [...columns[0].querySelectorAll(tweetRoot)];
+      const targetRow = rows.find(row => [...row.querySelectorAll('a[href]')].some(a => {
+        const st = absStatus(a.href || a.getAttribute('href') || '');
+        return st && st.postId === postId;
+      }));
+      if (${JSON.stringify(phase)} === 'delete_verify') {
+        return targetRow ? { deleted: false, reason: 'tweet_still_present' } : { deleted: true };
+      }
+      if (!targetRow) return { reason: 'delete_target_missing' };
+      if (${JSON.stringify(phase)} === 'delete_open') {
+        const caretLabel = /more|更多|操作|管理|选项|caret|ellipsis|options?/i;
+        const caretBlock = /show more|显示更多|查看更多|more replies|更多回复|展开|view more/i;
+        const carets = [...targetRow.querySelectorAll('[data-testid="caret"],button,[role="button"]')]
+          .filter(node => visible(node) && (node.getAttribute('data-testid') === 'caret' || (() => {
+            const label = ((node.getAttribute('aria-label') || '').trim() || (node.innerText || node.textContent || '').trim());
+            return caretLabel.test(label) && !caretBlock.test(label);
+          })()));
+        if (carets.length !== 1) return { reason: 'delete_caret_unconfirmed', caret_count: carets.length };
+        carets[0].click();
+        return { delete_open_clicked: true };
+      }
+      if (${JSON.stringify(phase)} === 'delete_pick') {
+        const items = [...document.querySelectorAll('[role="menu"] [role^="menuitem"],[role="menu"] [role="button"],[role="menu"] button,[data-testid="Dropdown"] [role^="menuitem"],[data-testid="Dropdown"] [role="button"],[data-testid="Dropdown"] button')]
+          .filter(visible);
+        const delLabel = /^(?:删除|刪除|delete(?:\\s+post)?|remove(?:\\s+post)?|删除推文|刪除貼文)$/i;
+        const hits = items.filter(node => delLabel.test((node.innerText || '').trim()) || delLabel.test(node.getAttribute('aria-label') || ''));
+        if (hits.length !== 1) return { reason: 'delete_menu_item_unconfirmed', menu_count: items.length, hit_count: hits.length };
+        hits[0].click();
+        return { delete_pick_clicked: true };
+      }
+      if (${JSON.stringify(phase)} === 'delete_confirm_probe' || ${JSON.stringify(phase)} === 'delete_confirm') {
+        const delRe = /删除|刪除|delete|remove/i;
+        const confirms = [...document.querySelectorAll('[data-testid="confirmationSheetConfirm"],[role="alertdialog"] button,[role="alertdialog"] [role="button"],[role="dialog"] button,[role="dialog"] [role="button"]')]
+          .filter(node => visible(node) && (node.getAttribute('data-testid') === 'confirmationSheetConfirm' ||
+            delRe.test((node.getAttribute('aria-label') || '').trim()) || delRe.test((node.innerText || node.textContent || '').trim())));
+        if (confirms.length !== 1) return { reason: 'delete_confirm_unconfirmed', confirm_count: confirms.length };
+        if (${JSON.stringify(phase)} === 'delete_confirm_probe') return { delete_confirm_ready: true };
+        confirms[0].click();
+        return { delete_confirm_clicked: true };
+      }
+      return { reason: 'delete_unknown_phase' };
+    })()`;
+  }
+
+  async function runXDeleteTarget(ctx, target) {
+    const { tabId: T, progress, recordDeleteIntent, reportDeleteResult } = ctx;
+    const label = `X 帖 ${target.post_id}`;
+    if (target.state === "deleted") {
+      return { status: "deleted", skipped: true, target };
+    }
+    if (target.state === "rejected") {
+      return { status: "rejected", stop_kind: target.stop_kind || "manual_review", error: target.error || `${label} 已被正式拒绝`, target };
+    }
+    if (target.state === "intent_recorded" || target.state === "unknown") {
+      return {
+        status: "awaiting_reconciliation",
+        stop_kind: target.stop_kind || "program_defect",
+        error: `${label}（${target.intent_id}）已有未决删除 intent 或结果未知，禁止重复删除`,
+        target,
+      };
+    }
+
+    await progress("x_delete_precheck", `正在公开预检 ${label}`);
+    const precheck = await xOembedProbe(target.permalink);
+    if (precheck.http_status === 404) {
+      const receipt = { phase: "precheck", already_deleted_before_action: true, target, precheck };
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "deleted",
+        precheck,
+        publicReadback: precheck,
+        receipt,
+      });
+      return { status: "deleted", already_deleted: true, target };
+    }
+    if (precheck.http_status !== 200) {
+      const errMsg = `${label} 公开预检未确认目标可见（http=${precheck.http_status}），证据链不足，未执行删除`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "platform_access",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "precheck", blocked_before_delete: true, target, precheck },
+      });
+      return { status: "platform_stop", stop_kind: "platform_access", error: errMsg, target };
+    }
+
+    await progress("x_delete_navigate", `正在打开 ${label}：${target.permalink}`);
+    const curHref = String(await evaluate(T, `location.href`).catch(() => "") || "");
+    if (!curHref.includes(`/status/${target.post_id}`)) await navigateTab(T, target.permalink);
+    await sleep(1800);
+    const accessStop = await detectXPlatformAccessStop(T).catch(() => null);
+    if (accessStop) {
+      const errMsg = `${label} 命中平台访问停点：${accessStop.detail}`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "platform_access",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "navigate", stop: accessStop },
+      });
+      return { status: "platform_stop", stop_kind: "platform_access", error: errMsg, target };
+    }
+
+    const probe = await evaluate(T, xDeleteDomProbeExpr(target)).catch((err) => ({ reason: "delete_probe_error", error: readableFailure(err) }));
+    if (!probe || probe.reason || probe.found !== true) {
+      const errMsg = `${label} 删除前无法确认唯一目标帖（${probe?.reason || "delete_target_missing"}）`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "target_probe", probe },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg, target };
+    }
+    if (probe.self_handle && probe.author_handle && probe.self_handle !== probe.author_handle) {
+      const errMsg = `${label} 作者 @${probe.author_handle} 与登录账号 @${probe.self_handle} 不一致，正式拒绝删除`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "rejected",
+        stopKind: "manual_review",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "ownership", probe },
+      });
+      return { status: "rejected", stop_kind: "manual_review", error: errMsg, target };
+    }
+    if (!probe.author_handle || !probe.self_handle || probe.author_handle !== probe.self_handle) {
+      const errMsg = `${label} 删除前无法交叉确认作者与登录账号一致，停止以保护非自有帖`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "ownership", probe },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg, target };
+    }
+
+    const openStep = await evaluate(T, xDeleteDomStepExpr("delete_open", target)).catch((err) => ({ reason: "delete_open_error", error: readableFailure(err) }));
+    if (openStep?.delete_open_clicked !== true) {
+      const errMsg = `${label} 未确认唯一更多操作按钮（${openStep?.reason || "unexpected"}）`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "delete_open", probe, step: openStep },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg, target };
+    }
+    await sleep(700);
+    const pickStep = await evaluate(T, xDeleteDomStepExpr("delete_pick", target)).catch((err) => ({ reason: "delete_pick_error", error: readableFailure(err) }));
+    if (pickStep?.delete_pick_clicked !== true) {
+      const errMsg = `${label} 未确认唯一删除菜单项（${pickStep?.reason || "unexpected"}）`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "delete_pick", probe, step: pickStep },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg, target };
+    }
+    await sleep(700);
+    const confirmProbe = await evaluate(T, xDeleteDomStepExpr("delete_confirm_probe", target)).catch((err) => ({ reason: "delete_confirm_probe_error", error: readableFailure(err) }));
+    if (confirmProbe?.delete_confirm_ready !== true) {
+      const errMsg = `${label} 未确认唯一删除确认按钮（${confirmProbe?.reason || "unexpected"}）`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "delete_confirm_probe", probe, step: confirmProbe },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg, target };
+    }
+
+    let intentResp;
+    try {
+      intentResp = await recordDeleteIntent({ targetIndex: target.target_index, intentId: target.intent_id });
+    } catch (err) {
+      if (isJobCanceledError(err)) throw err;
+      return { status: "awaiting_reconciliation", stop_kind: "program_defect", error: readableFailure(err), target };
+    }
+    if (intentResp?.action === "skip") {
+      return { status: "deleted", skipped: true, target };
+    }
+
+    // Point of no return starts only now: intent is durable, then exactly-one confirmation is clicked.
+    await progress("x_delete_confirm", `已落库 ${label} 删除 intent（${target.intent_id}），正在点击确认删除`);
+    const confirmStep = await evaluate(T, xDeleteDomStepExpr("delete_confirm", target)).catch((err) => ({ reason: "delete_confirm_error", error: readableFailure(err) }));
+    if (confirmStep?.delete_confirm_clicked !== true) {
+      const errMsg = `${label} 已落库删除 intent 但确认点击未成功，结果未知，需先对账原 intent`;
+      const publicReadback = await xOembedProbe(target.permalink);
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "unknown",
+        stopKind: "program_defect",
+        error: errMsg,
+        precheck,
+        publicReadback,
+        receipt: { phase: "delete_confirm", intent_recorded: true, probe, step: confirmStep },
+      });
+      return { status: "awaiting_reconciliation", stop_kind: "program_defect", error: errMsg, target };
+    }
+
+    let domGone = false;
+    let verifyStep = null;
+    for (let i = 0; i < 10 && !domGone; i++) {
+      await sleep(1000);
+      verifyStep = await evaluate(T, xDeleteDomStepExpr("delete_verify", target)).catch(() => null);
+      domGone = verifyStep?.deleted === true;
+    }
+    let publicReadback = await xOembedProbe(target.permalink);
+    for (let i = 0; i < 8 && publicReadback.http_status !== 404; i++) {
+      await sleep(1200);
+      publicReadback = await xOembedProbe(target.permalink);
+    }
+    const receipt = {
+      phase: "post_delete_verify",
+      intent_id: target.intent_id,
+      ownership: probe,
+      dom_gone: domGone,
+      verify_step: verifyStep,
+      confirmation_clicked: true,
+    };
+    if (publicReadback.http_status === 404) {
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "deleted",
+        precheck,
+        publicReadback,
+        receipt,
+      });
+      return { status: "deleted", target };
+    }
+    const errMsg = `${label} 已点击删除确认，但公开 oembed 未回读 404（http=${publicReadback.http_status}），结果未知，需人工核查原 intent`;
+    await reportDeleteResult({
+      targetIndex: target.target_index,
+      state: "unknown",
+      stopKind: "program_defect",
+      error: errMsg,
+      precheck,
+      publicReadback,
+      receipt,
+    });
+    return { status: "awaiting_reconciliation", stop_kind: "program_defect", error: errMsg, target };
+  }
+
+  async function runXDeleteCleanup(ctx) {
+    const { job, p, progress } = ctx;
+    const targets = buildXDeleteTargets(job, p);
+    const completed = [];
+    if (!targets.length) return { state: "completed", message: "无 X 删除目标", delete_summary: { total_targets: 0, completed_targets: [] } };
+    for (const target of targets) {
+      if (target.state === "deleted") {
+        completed.push({ target_index: target.target_index, post_id: target.post_id, skipped: true });
+        continue;
+      }
+      const res = await runXDeleteTarget(ctx, target);
+      if (res.status === "deleted") {
+        completed.push({ target_index: target.target_index, post_id: target.post_id, skipped: Boolean(res.skipped || res.already_deleted) });
+        continue;
+      }
+      const summary = {
+        total_targets: targets.length,
+        completed_targets: completed,
+        stopped_at_target: target.target_index,
+        stop_kind: res.stop_kind || "program_defect",
+      };
+      if (res.status === "awaiting_reconciliation") {
+        return { state: "awaiting_reconciliation", stop_kind: res.stop_kind || "program_defect", error: res.error, message: res.error, delete_summary: summary };
+      }
+      if (res.status === "platform_stop") {
+        return { state: "awaiting_manual", stop_kind: "platform_access", error: res.error, message: res.error, delete_summary: summary };
+      }
+      return { state: "failed", stop_kind: res.stop_kind || "program_defect", error: res.error, message: res.error, delete_summary: summary };
+    }
+    await progress("x_delete_done", `X 删除/清理目标 ${completed.length}/${targets.length} 已完成公开 404 回读`);
+    return {
+      state: "completed",
+      message: `X 删除/清理目标 ${completed.length}/${targets.length} 已完成公开 404 回读`,
+      delete_summary: { total_targets: targets.length, completed_targets: completed },
+    };
+  }
+
   async function runXReplyChain(ctx, rootParentUrl) {
     const { tabId: T, p, job, autoSubmit, progress, recordReplyIntent, reportReplyResult } = ctx;
     const rootParsed = parseXStatusUrl(rootParentUrl);
@@ -1548,7 +1979,7 @@
     };
   }
 
-  async function runX(ctx) {
+  async function runXPublish(ctx) {
     const { tabId: T, p, job, schedule, autoSubmit, progress, reportRootPublished } = ctx;
     const segments = buildXReplySegments(job, p);
     const hasReplyChain = segments.length > 0;
@@ -1650,6 +2081,31 @@
     }
     await reportRootPublished(postedUrl);
     return runXReplyChain(ctx, postedUrl);
+  }
+
+  async function runX(ctx) {
+    const targets = buildXDeleteTargets(ctx.job, ctx.p);
+    let publishOutcome = null;
+    if (ctx.p.mode !== "delete_posts") {
+      publishOutcome = await runXPublish(ctx);
+      if (!targets.length) return publishOutcome;
+      if (publishOutcome.state !== "published") return publishOutcome;
+    }
+    if (!targets.length) {
+      return publishOutcome || { state: "failed", error: "X 删除任务缺少目标", message: "X 删除任务缺少目标" };
+    }
+    const deleteOutcome = await runXDeleteCleanup(ctx);
+    if (deleteOutcome.state === "completed" && publishOutcome) {
+      return {
+        ...publishOutcome,
+        message: `${publishOutcome.message || "发布完成"}；${deleteOutcome.message}`,
+        delete_summary: deleteOutcome.delete_summary,
+      };
+    }
+    if (deleteOutcome.state !== "completed" && publishOutcome?.published_url && !deleteOutcome.published_url) {
+      return { ...deleteOutcome, published_url: publishOutcome.published_url };
+    }
+    return deleteOutcome;
   }
 
   const adapters = {
@@ -1814,6 +2270,33 @@
             if (isJobCanceledError(err)) throw jobCanceledError(err);
             throw err;
           });
+        const recordDeleteIntent = ({ targetIndex, intentId }) =>
+          call(token, {
+            action: "x_delete_intent",
+            id: job.id,
+            lease: job.lease,
+            target_index: targetIndex,
+            intent_id: intentId,
+          }).catch((err) => {
+            if (isJobCanceledError(err)) throw jobCanceledError(err);
+            throw err;
+          });
+        const reportDeleteResult = ({ targetIndex, state, stopKind, error, precheck, publicReadback, receipt }) =>
+          call(token, {
+            action: "x_delete_target_result",
+            id: job.id,
+            lease: job.lease,
+            target_index: targetIndex,
+            state,
+            stop_kind: stopKind || null,
+            error: error || null,
+            precheck: precheck || null,
+            public_readback: publicReadback || null,
+            receipt: receipt || null,
+          }).catch((err) => {
+            if (isJobCanceledError(err)) throw jobCanceledError(err);
+            throw err;
+          });
 
         if (!adapter) {
           await call(token, { action: "finish", id: job.id, lease: job.lease, state: "failed", error: `未知平台：${job.platform}` });
@@ -1853,6 +2336,8 @@
             reportRootPublished,
             recordReplyIntent,
             reportReplyResult,
+            recordDeleteIntent,
+            reportDeleteResult,
           });
         } catch (err) {
           if (isJobCanceledError(err)) {
@@ -1894,6 +2379,7 @@
             auto_submit: Boolean(job.auto_submit),
             stop_kind: outcome.stop_kind || null,
             reply_summary: outcome.reply_summary || null,
+            delete_summary: outcome.delete_summary || null,
           },
         });
       } catch (err) {
@@ -1939,6 +2425,11 @@
       isIntentConflictError,
       resolveXInitialUrl,
       buildXReplySegments,
+      buildXDeleteTargets,
+      xOembedProbe,
+      xDeleteDomProbeExpr,
+      xDeleteDomStepExpr,
+      runXDeleteCleanup,
       runXReplyChain,
       sleep,
     },

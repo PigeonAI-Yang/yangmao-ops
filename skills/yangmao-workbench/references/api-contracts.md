@@ -417,6 +417,34 @@ POST /api/x-thread/transport
 
 原文直读 `/api/days/:date/media/:fact/:sha` 取审定配图；扩展逐字节核 SHA-256 与类型后才装图。首段当前只接纯文或单图（协议约束），后续段最多 4 图。车道遥测随扩展心跳进 `diagnostics.x_thread_transport`（polls/note/last_job/last_result/last_error/active）；服务端只保留有界遥测，极端超限时落可解析的 `{"truncated":true,"omitted_chars":N}` 标记，不写半截 JSON。
 
+## 多平台发布中心：X 自有帖删除
+
+端点：
+
+```text
+POST /api/publisher/x-delete-posts
+```
+
+这是删除本账号已发 X 帖的正式 API + 受管扩展车道，不是 x_thread 签发链的一部分。请求必须显式确认：
+
+```json
+{
+  "confirm": true,
+  "confirmation_phrase": "DELETE_OWN_X_POSTS",
+  "operation": "cleanup_orphan_thread_segments",
+  "context": {"source_issue": 305, "scope": "old_orphan_chain_3_to_5"},
+  "preserve_post_ids": ["<保留帖ID>"],
+  "targets": [
+    {"permalink": "https://x.com/ymtuanlive/status/<待删帖ID>", "thread_segment": 3}
+  ],
+  "idempotency_key": "issue-305-cleanup-old-chain-3-5"
+}
+```
+
+服务端硬闸：目标 1–12 个，接受 x/twitter status permalink 或数字 `post_id` 并规范化；重复目标、无效目标、命中 `preserve_post_ids` 一律拒绝。缺省幂等键按目标 ID 集合生成；同键同目标重发返回原任务 `deduplicated:true`，同键换目标 409。X 平台有在途任务、目标已在在途/未知删除任务中、目标已删除或已被正式拒绝时均 409。重建 reply chain 时也可在 `POST /api/publisher/x-reply-chain` 或 X dispatch payload 携带同形 `cleanup_posts`，服务端额外防止误删本次父帖/根帖/新链帖。
+
+执行账本挂在 `daily_video_publish_x_delete_targets`，`GET /api/publisher/jobs/:id` 以 `delete_targets` 返回 `intent_id/state/stop_kind/intent_at/deleted_at/precheck/public_readback/receipt/error`。受管扩展先公开 oEmbed 预检与作者/登录账号交叉确认，确认按钮唯一定位后才落 `x_delete_intent`；预检非明确 200/404 时禁止进入删除点击，`deleted` 终态必须带 `public_readback.http_status=404`。点击后中断或证据矛盾结 `unknown`，任务进 `awaiting_reconciliation`，禁止重复删除。对账用既有 `POST /api/publisher/jobs/:id/reconcile`，传 `delete_target_index`、原 `intent_id` 和 `resolution:"confirmed_deleted"`（必须同时给新的 `public_readback.http_status=404`）或 `resolution:"confirmed_not_deleted"`（非空 `note`，复位 `pending`）；清零 unknown 后 retry 原单续跑，已删除目标自动跳过。删除-only 任务全部完成的终态是 `completed`。
+
 ## X 短帖排期放行
 
 端点：
