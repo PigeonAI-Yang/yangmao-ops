@@ -427,6 +427,10 @@ GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
 
 排查回执时不要把 `compose_navigation.rebound=true` 单独当事故；看 trace 是否出现 `budget_wait_composer_rebound_recovered`、终态 `receipt.reason/stage`、失败时的 `receipt.rebind_failure` 与 `mutation_evidence`。只要 mutation 证据不是明确空白，就只能核原帖/原回执，不得重发。
 
+## X 只读扫描（x-read）
+
+`POST /api/x-read-scan` 的 `order/list` 是同源只读排查口；`next/claim/finish` 只归已配对受管扩展。扫描标签在受管 workWindow 内导航前激活并聚焦窗口，探测期失焦最多按 `[300,1000,2000]` 毫秒延迟重激活 3 次，结案/失败归还激活前前台窗口与原 active 标签；`visibilityState` 仍是硬要求，但连续不可见最多等 `min(10分钟, deadline-15秒)`，超时以 `read_scan_visibility_timeout` 明确失败交回，receipt `detail.activation` 与 `detail.visibility_timeout` 带激活遥测、窗口几何/状态、扫描标签和前台取证。不得豁免 visibility，也不得把长时间不可见继续等到 lease 到期。
+
 ## X 已发帖指标回采
 
 排查读口：

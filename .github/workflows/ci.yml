@@ -148,6 +148,7 @@ jobs:
           node checks/use-and-close-check.cjs
           node checks/x-lists-stoplogic-check.cjs
           node checks/x-post-metrics-navigation.cjs
+          node checks/x-read-activation-check.cjs
           node checks/article-shell.test.cjs
           node checks/file-delivery-convert-check.cjs
           node checks/night-dispatch-check.cjs
