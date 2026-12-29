@@ -192,6 +192,61 @@
     }
   }
 
+  async function activatePublishTab(tabId, phase) {
+    const out = { phase, ok: false, errors: [] };
+    if (typeof chrome === "undefined" || !chrome.tabs?.get) {
+      out.errors.push("chrome_tabs_unavailable");
+      return out;
+    }
+    const readTab = async () => chrome.tabs.get(tabId).catch((err) => {
+      out.errors.push(`tabs_get:${errorText(err).slice(0, 100)}`);
+      return null;
+    });
+    const readWindow = async (windowId) => {
+      if (!chrome.windows?.get || !Number.isSafeInteger(windowId)) return null;
+      return chrome.windows.get(windowId).catch((err) => {
+        out.errors.push(`windows_get:${errorText(err).slice(0, 100)}`);
+        return null;
+      });
+    };
+    const beforeTab = await readTab();
+    if (!beforeTab) return out;
+    out.tab_active_before = beforeTab.active ?? null;
+    out.window_id = beforeTab.windowId ?? null;
+    const beforeWin = await readWindow(beforeTab.windowId);
+    out.window_focused_before = beforeWin?.focused ?? null;
+    out.window_state_before = beforeWin?.state ?? null;
+
+    if (beforeTab.active !== true && chrome.tabs?.update) {
+      const updated = await chrome.tabs.update(tabId, { active: true }).catch((err) => {
+        out.errors.push(`tabs_update:${errorText(err).slice(0, 100)}`);
+        return null;
+      });
+      out.tab_update_ok = updated != null;
+    }
+    if (beforeWin && beforeWin.focused !== true && chrome.windows?.update) {
+      const updated = await chrome.windows.update(beforeWin.id, { focused: true }).catch((err) => {
+        out.errors.push(`windows_update:${errorText(err).slice(0, 100)}`);
+        return null;
+      });
+      out.window_update_ok = updated != null;
+    }
+
+    const afterTab = await readTab();
+    const afterWin = afterTab ? await readWindow(afterTab.windowId) : null;
+    out.tab_active_after = afterTab?.active ?? null;
+    out.window_focused_after = afterWin?.focused ?? null;
+    out.window_state_after = afterWin?.state ?? null;
+    if (afterTab?.active === true) {
+      out.visibility_state = await evaluate(tabId, `document.visibilityState || null`).catch(() => null);
+    }
+    const windowVerified = !chrome.windows?.get || afterWin?.focused === true;
+    const visibilityVerified = out.visibility_state !== "hidden" && out.visibility_state !== "prerender";
+    out.ok = afterTab?.active === true && windowVerified && visibilityVerified;
+    if (!out.ok && out.errors.length === 0) out.errors.push("activation_unverified");
+    return out;
+  }
+
   async function waitFor(tabId, expression, timeoutMs = 20000, intervalMs = 500) {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
@@ -245,6 +300,82 @@
     await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", clickCount: 1 });
     await send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", clickCount: 1 });
     return true;
+  }
+
+  async function clickTargetSnapshot(tabId, expr) {
+    return evaluate(tabId, `(()=>{const e=${expr}; if(!e) return null; e.scrollIntoView({block:'center'});
+      const r=e.getBoundingClientRect();
+      const x=r.x+r.width/2, y=r.y+r.height/2;
+      let hit=null, probeInfo=null;
+      if (typeof document.elementFromPoint==='function') {
+        const probe=document.elementFromPoint(x,y);
+        hit=!!probe&&(probe===e||(typeof e.contains==='function'&&e.contains(probe)));
+        probeInfo=probe?{
+          tag:String(probe.tagName||'').toLowerCase()||null,
+          testid:probe.getAttribute?.('data-testid')||null,
+          label:String(probe.innerText||probe.getAttribute?.('aria-label')||'').trim().slice(0,80)||null,
+        }:null;
+      }
+      return {
+        x,y,width:r.width,height:r.height,hit,probe:probeInfo,
+        visible:!!(r.width&&r.height&&e.getClientRects().length),
+        visibility_state:document.visibilityState||null,
+        label:String(e.innerText||e.getAttribute?.('aria-label')||'').trim().slice(0,80)||null,
+      }})()`);
+  }
+
+  const clickPointStable = (a, b) => a && b
+    && Number.isFinite(a.x) && Number.isFinite(a.y)
+    && Number.isFinite(b.x) && Number.isFinite(b.y)
+    && Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5;
+
+  async function clickVerified(tabId, expr, { attempts = 3, intervalMs = 130, releaseDelayMs = 60 } = {}) {
+    const readings = [];
+    for (let i = 0; i < attempts; i++) {
+      try {
+        readings.push(await clickTargetSnapshot(tabId, expr));
+      } catch (err) {
+        readings.push({ error: errorText(err).slice(0, 160) });
+      }
+      if (i + 1 < attempts) await sleep(intervalMs);
+    }
+    const target = readings.at(-1) || null;
+    const previous = readings.length > 1 ? readings.at(-2) : null;
+    const base = { readings: readings.slice(-attempts) };
+    if (!target || target.error) return { ...base, dispatched: false, reason: "target_missing", target };
+    if (target.visible !== true) return { ...base, dispatched: false, reason: "target_not_visible", target };
+    if (target.visibility_state && target.visibility_state !== "visible") {
+      return { ...base, dispatched: false, reason: "document_not_visible", target };
+    }
+    if (target.hit !== true) return { ...base, dispatched: false, reason: "hit_miss", target };
+    if (!clickPointStable(previous, target)) return { ...base, dispatched: false, reason: "target_unstable", target };
+    const { x, y } = target;
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await sleep(releaseDelayMs);
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    return { ...base, dispatched: true, reason: "dispatched", target };
+  }
+
+  function compactClickResult(result) {
+    const point = (t) => t ? {
+      x: t.x ?? null,
+      y: t.y ?? null,
+      width: t.width ?? null,
+      height: t.height ?? null,
+      hit: t.hit ?? null,
+      visible: t.visible ?? null,
+      visibility_state: t.visibility_state ?? null,
+      label: t.label ?? null,
+      probe: t.probe ?? null,
+      error: t.error ?? null,
+    } : null;
+    return {
+      dispatched: Boolean(result?.dispatched),
+      reason: result?.reason || null,
+      target: point(result?.target),
+      readings: Array.isArray(result?.readings) ? result.readings.map(point) : [],
+    };
   }
 
   const byText = (text, root = "document.body") => `(()=>{const w=document.createTreeWalker(${root},NodeFilter.SHOW_TEXT);let n;const h=[];
@@ -1004,6 +1135,18 @@
     }
 
     await progress("reply_navigate", `正在打开 ${segLabel} 的父帖页面：${parentUrl}`);
+    const initialActivation = await activatePublishTab(T, "before_reply_interaction");
+    if (!initialActivation.ok) {
+      const errMsg = `${segLabel} 发布标签页未能激活/聚焦，停止在后台节流页交互`;
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        receipt: { phase: "activate_publish_tab", parent_url: parentUrl, activation: initialActivation },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg };
+    }
     const curHref = String(await evaluate(T, `location.href`) || "");
     if (!curHref.includes(`/status/${parentPostId}`)) {
       await navigateTab(T, parentUrl);
@@ -1091,29 +1234,86 @@
       return null;
     })()`;
 
-    const hasScope = await evaluate(T, `!!(${REPLY_SCOPE})`);
-    if (!hasScope) {
-      const replyTrigger = `(()=>{
-        const arts = [...document.querySelectorAll('article')];
-        const parentArt = arts.find(a => [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute('href')||'').includes(${JSON.stringify(`/status/${parentPostId}`)})));
-        if (!parentArt) return null;
-        return parentArt.querySelector('[data-testid="reply"], button[aria-label*="Reply"], button[aria-label*="回复"], button[aria-label*="回覆"]') || null;
-      })()`;
-      await click(T, replyTrigger);
-      await sleep(800);
-    }
+    const REPLY_TRIGGER = `(()=>{
+      const arts = [...document.querySelectorAll('article')];
+      const parentArt = arts.find(a => [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute('href')||'').includes(${JSON.stringify(`/status/${parentPostId}`)})));
+      if (!parentArt) return null;
+      return parentArt.querySelector('[data-testid="reply"], button[aria-label*="Reply"], button[aria-label*="回复"], button[aria-label*="回覆"]') || null;
+    })()`;
 
-    const scopeReady = await waitFor(
-      T,
-      `(()=>{
-        const s = (${REPLY_SCOPE});
-        if (!s) return false;
-        const ed = s.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea');
-        return !!(ed && ed.getClientRects().length);
-      })()`,
-      15000,
-      400
-    );
+    const X_REPLY_DIAGNOSTICS = `(()=>{
+      const scope = (${REPLY_SCOPE});
+      const ed = scope ? (scope.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea') || null) : null;
+      const visible = (el) => !!(el && el.getClientRects && el.getClientRects().length);
+      const enabled = (b) => visible(b)
+        && !b.disabled
+        && b.getAttribute('aria-disabled') !== 'true'
+        && !(typeof b.hasAttribute === 'function' && b.hasAttribute('disabled'));
+      const submit = scope ? (
+        [...scope.querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"]')].find(visible)
+        || [...scope.querySelectorAll('button,[role="button"]')].find(b => visible(b)
+          && b.getAttribute('data-testid') !== 'reply'
+          && /^(Reply|回复|回覆|Post|发帖|發帖)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()))
+        || null
+      ) : null;
+      const attachments = scope ? [...scope.querySelectorAll('[data-testid="attachments"] img, [data-testid="mediaPreview"] img, img[src^="blob:"]')].filter(visible) : [];
+      const toastTexts = [...document.querySelectorAll('[data-testid="toast"],[role="alert"],[role="status"]')]
+        .filter(visible)
+        .map(e => String(e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .slice(0, 6);
+      const editorText = ed ? String(ed.innerText || ed.value || '') : '';
+      return {
+        visibility_state: document.visibilityState || null,
+        ready_state: document.readyState || null,
+        href: location.href,
+        composer_open: !!scope,
+        editor_present: !!(ed && visible(ed)),
+        editor_text_length: editorText.length,
+        attachment_count: attachments.length,
+        submit_present: !!submit,
+        submit_enabled: !!(submit && enabled(submit)),
+        submit_disabled: !!(submit && !enabled(submit)),
+        dialog_count: [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')].filter(visible).length,
+        toast_texts: toastTexts,
+        error_toasts: toastTexts.filter(t => /error|failed|fail|wrong|unable|could not|try again|limit|denied|错误|失败|无法|稍后再试|超出|受限/i.test(t)),
+        body_text_head: String(document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+      };
+    })()`;
+    const collectDiagnostics = async () => evaluate(T, X_REPLY_DIAGNOSTICS).catch((err) => ({
+      diagnostic_error: errorText(err).slice(0, 160),
+    }));
+    const scopeReadyExpr = `(()=>{
+      const s = (${REPLY_SCOPE});
+      if (!s) return false;
+      const ed = s.querySelector('[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea');
+      return !!(ed && ed.getClientRects().length);
+    })()`;
+
+    const openComposerDiag = {
+      activation: initialActivation,
+      trigger_clicks: 0,
+      trigger_attempts: [],
+    };
+    let scopeReady = false;
+    const openDeadline = Date.now() + 15000;
+    while (Date.now() < openDeadline) {
+      scopeReady = Boolean(await evaluate(T, scopeReadyExpr).catch((err) => {
+        if (isTabGoneError(err)) throw tabClosedError(err);
+        return false;
+      }));
+      if (scopeReady) break;
+      let attempt;
+      try {
+        attempt = await clickVerified(T, REPLY_TRIGGER, { attempts: 2, intervalMs: 120, releaseDelayMs: 50 });
+      } catch (err) {
+        if (err?.code === "job_canceled" || err?.code === "tab_closed" || isJobCanceledError(err) || isTabGoneError(err)) throw err;
+        attempt = { dispatched: false, reason: "click_probe_error", target: { error: errorText(err).slice(0, 160) }, readings: [] };
+      }
+      openComposerDiag.trigger_attempts.push(compactClickResult(attempt));
+      if (attempt.dispatched) openComposerDiag.trigger_clicks += 1;
+      await sleep(700);
+    }
 
     const composerStop = await detectXPlatformAccessStop(T);
     if (composerStop) {
@@ -1123,7 +1323,7 @@
         state: "platform_stop",
         stopKind: "platform_access",
         error: composerStop.detail,
-        receipt: { phase: "open_composer", parent_url: parentUrl, stop: composerStop },
+        receipt: { phase: "open_composer", parent_url: parentUrl, stop: composerStop, open_composer: openComposerDiag, diagnostics: await collectDiagnostics() },
       });
       return { status: "platform_stop", stop_kind: "platform_access", error: composerStop.detail };
     }
@@ -1135,7 +1335,7 @@
         state: "failed",
         stopKind: "program_defect",
         error: errMsg,
-        receipt: { phase: "open_composer", parent_url: parentUrl },
+        receipt: { phase: "open_composer", parent_url: parentUrl, open_composer: openComposerDiag, diagnostics: await collectDiagnostics() },
       });
       return { status: "failed", stop_kind: "program_defect", error: errMsg };
     }
@@ -1270,6 +1470,21 @@
       };
     }
 
+    const submitActivation = await activatePublishTab(T, "before_submit");
+    if (!submitActivation.ok) {
+      await clearXReplyDraft(T);
+      const errMsg = `${segLabel} 提交前发布标签页未能激活/聚焦，未落提交意图`;
+      await reportReplyResult({
+        segmentIndex: segment.segment_index,
+        state: "failed",
+        stopKind: "program_defect",
+        error: errMsg,
+        receipt: { phase: "activate_submit_tab", parent_url: parentUrl, activation: submitActivation, diagnostics: await collectDiagnostics() },
+      });
+      return { status: "failed", stop_kind: "program_defect", error: errMsg };
+    }
+    const preSubmitDiagnostics = await collectDiagnostics();
+
     // Re-snapshot all status IDs currently in the DOM right before intent/submit (handles lazily loaded ancestors).
     await snapshotStatusIds();
     const minNewPostId = [...forbiddenIds]
@@ -1299,22 +1514,44 @@
 
     await progress("reply_submit", `正在提交 ${segLabel}（intent=${segment.intent_id}）`);
     const stillReady = await evaluate(T, SUBMIT_AND_MEDIA_READY).catch(() => false);
-    const clicked = stillReady ? await click(T, SUBMIT_BTN) : false;
-    if (!clicked) {
+    let submitClick = { dispatched: false, reason: "submit_not_ready", target: null, readings: [] };
+    if (stillReady) {
+      try {
+        submitClick = await clickVerified(T, SUBMIT_BTN, { attempts: 3, intervalMs: 130, releaseDelayMs: 60 });
+      } catch (err) {
+        if (err?.code === "job_canceled" || err?.code === "tab_closed" || isJobCanceledError(err) || isTabGoneError(err)) throw err;
+        submitClick = { dispatched: false, reason: "click_probe_error", target: { error: errorText(err).slice(0, 160) }, readings: [] };
+      }
+    }
+    if (!submitClick.dispatched) {
       await clearXReplyDraft(T);
-      const errMsg = `${segLabel} 已落库 intent 但提交按钮未就绪或点击失败，结果未知，需先对账原 intent`;
+      const errMsg = `${segLabel} 已落库 intent 但提交点击未发出（${submitClick.reason}），结果未知，需先对账原 intent`;
       await reportReplyResult({
         segmentIndex: segment.segment_index,
         state: "unknown",
         stopKind: "program_defect",
         error: errMsg,
-        receipt: { submitted: false, intent_recorded: true, intent_id: segment.intent_id, parent_url: parentUrl },
+        receipt: {
+          submitted: false,
+          click_outcome: "not_dispatched",
+          intent_recorded: true,
+          intent_id: segment.intent_id,
+          parent_url: parentUrl,
+          activation: submitActivation,
+          submit_click: compactClickResult(submitClick),
+          diagnostics: await collectDiagnostics(),
+        },
       });
       return { status: "awaiting_reconciliation", stop_kind: "program_defect", error: errMsg };
     }
 
     // From this point on, submit was clicked. Never retry; either confirm strictly-validated new reply permalink or hold unknown/reconciliation.
     let observed = null;
+    let lastPostSubmitDiagnostics = null;
+    let firstErrorToast = null;
+    let errorToastObservations = 0;
+    let sawSubmissionStateChange = false;
+    const postSubmitStartedAt = Date.now();
     const deadline = Date.now() + 25000;
     const textHint = String(segment.text || "").split("\n")[0].trim().slice(0, 24);
     const minNewPostIdStr = minNewPostId.toString();
@@ -1378,6 +1615,24 @@
           observed = probe;
           break;
         }
+        const diag = await collectDiagnostics();
+        lastPostSubmitDiagnostics = diag;
+        if (Array.isArray(diag.error_toasts) && diag.error_toasts.length > 0) {
+          if (!firstErrorToast) firstErrorToast = diag.error_toasts[0];
+          errorToastObservations += 1;
+        } else {
+          errorToastObservations = 0;
+        }
+        const textShrink = Number.isFinite(preSubmitDiagnostics?.editor_text_length)
+          && Number.isFinite(diag.editor_text_length)
+          && diag.editor_text_length < preSubmitDiagnostics.editor_text_length;
+        const attachmentShrink = Number.isFinite(preSubmitDiagnostics?.attachment_count)
+          && Number.isFinite(diag.attachment_count)
+          && diag.attachment_count < preSubmitDiagnostics.attachment_count;
+        if (diag.composer_open === false || diag.submit_disabled === true || textShrink || attachmentShrink) {
+          sawSubmissionStateChange = true;
+        }
+        if (errorToastObservations >= 3) break;
       } catch (err) {
         if (isTabGoneError(err)) throw tabClosedError(err);
       }
@@ -1412,9 +1667,14 @@
     await clearXReplyDraft(T);
     const postStop = await detectXPlatformAccessStop(T).catch(() => null);
     const stopKind = postStop ? "platform_access" : "program_defect";
+    const clickOutcome = firstErrorToast
+      ? "rejected_with_error_toast"
+      : sawSubmissionStateChange
+        ? "state_changed_no_readback"
+        : "no_state_change_after_dispatch";
     const errMsg = postStop
       ? `${segLabel} 提交后命中平台停点且未回读链接（${postStop.detail}），保持 unknown/reconciliation`
-      : `${segLabel} 已点击提交但未能回读新帖永久链接，结果未知，保持 unknown/reconciliation（禁止重复提交）`;
+      : `${segLabel} 已点击提交但未能回读新帖永久链接（${clickOutcome}），结果未知，保持 unknown/reconciliation（禁止重复提交）`;
     await reportReplyResult({
       segmentIndex: segment.segment_index,
       state: "unknown",
@@ -1422,10 +1682,21 @@
       error: errMsg,
       receipt: {
         submitted: true,
+        click_outcome: clickOutcome,
         intent_id: segment.intent_id,
         parent_url: parentUrl,
         parent_post_id: parentPostId,
         stop: postStop,
+        activation: submitActivation,
+        submit_click: compactClickResult(submitClick),
+        post_submit: {
+          waited_ms: Date.now() - postSubmitStartedAt,
+          saw_submission_state_change: sawSubmissionStateChange,
+          first_error_toast: firstErrorToast,
+          error_toast_observations: errorToastObservations,
+        },
+        pre_submit_diagnostics: preSubmitDiagnostics,
+        diagnostics: lastPostSubmitDiagnostics || await collectDiagnostics(),
       },
     });
     return { status: "awaiting_reconciliation", stop_kind: stopKind, error: errMsg };

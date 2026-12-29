@@ -92,12 +92,14 @@ function fakeChrome(mutate) {
     },
     tabs: {
       onRemoved: { addListener() {} },
-      get: async (tabId) => ({ id: tabId }),
+      get: async (tabId) => ({ id: tabId, active: true, windowId: 1 }),
       create: async () => ({ id: 41, windowId: 1 }),
       remove: async () => {},
     },
     windows: {
       getAll: async () => [{ id: 1 }],
+      get: async (windowId) => ({ id: windowId, focused: true, state: "normal" }),
+      update: async (windowId, update) => ({ id: windowId, focused: update?.focused ?? true, state: "normal" }),
       create: async () => ({ id: 9, tabs: [{ id: 42, windowId: 9 }] }),
     },
     scripting: { executeScript: async () => [{}] },
@@ -342,7 +344,14 @@ async function runBehaviorChecks() {
     );
     assert.strictEqual(mod.parseXStatusUrl("https://x.com/ymtuanlive"), null);
 
-    function makeXReplyHarness({ failReadbackOnSeg = null, platformStopOnSeg = null } = {}) {
+    function makeXReplyHarness({
+      failReadbackOnSeg = null,
+      platformStopOnSeg = null,
+      composerInitiallyMounted = true,
+      forceHitMiss = false,
+      errorToastAfterSubmit = false,
+      hiddenVisibility = false,
+    } = {}) {
       let currentUrl = "https://x.com/ymtuanlive/status/2000100000000000001";
       let currentPid = "2000100000000000001";
       let isStopPage = false;
@@ -350,25 +359,37 @@ async function runBehaviorChecks() {
       let uploadedFiles = [];
       let submitDisabled = true;
       let replyArticles = [];
+      let composerMounted = composerInitiallyMounted;
+      let errorToastVisible = false;
       let nextPostId = 2000100000000000002n;
       const uploadedBatches = [];
       const navigatedUrls = [];
       const submitClicks = [];
+      const activation = { tabUpdates: 0, windowUpdates: 0 };
+      let triggerClicks = 0;
       let currentSegIndex = 0;
+      let tabActive = false;
+      let windowFocused = false;
+      let visibilityState = hiddenVisibility ? "hidden" : "visible";
+      let hideOnIntent = false;
       const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
+      let hitElement = null;
 
       function makeEl(extra = {}) {
-        return {
+        const el = {
           getClientRects: () => [rect],
           getBoundingClientRect: () => rect,
-          scrollIntoView: () => {},
+          scrollIntoView: function () { hitElement = this; },
           getAttribute: () => "",
+          hasAttribute: () => false,
           querySelector: () => null,
           querySelectorAll: () => [],
           focus: () => {},
           closest: () => null,
           ...extra,
         };
+        el.contains = (other) => other === el;
+        return el;
       }
 
       function renderParentPage(url, stop = false) {
@@ -380,38 +401,49 @@ async function runBehaviorChecks() {
         uploadedFiles = [];
         submitDisabled = true;
         replyArticles = [];
+        composerMounted = composerInitiallyMounted;
+        errorToastVisible = false;
       }
       renderParentPage(currentUrl);
 
       function buildSandboxPage() {
         const textarea = makeEl({
+          kind: "editor",
           get value() { return composerText; },
           set value(v) { composerText = String(v); },
           closest: () => scope,
         });
-        const fileInput = makeEl({ accept: "image/jpeg,image/png,image/webp" });
+        const fileInput = makeEl({ kind: "file_input", accept: "image/jpeg,image/png,image/webp" });
         const submitBtn = makeEl({
+          kind: "submit",
           get disabled() { return submitDisabled; },
           get innerText() { return "Reply"; },
           getAttribute: (k) => (k === "aria-disabled" ? (submitDisabled ? "true" : "false") : "Reply"),
         });
         const scope = makeEl({
+          kind: "scope",
           get innerText() { return ""; },
           querySelector: (sel) => {
-            if (sel.includes("tweetTextarea_0") || sel.includes("textarea")) return isStopPage ? null : textarea;
+            if (sel.includes("tweetTextarea_0") || sel.includes("textarea")) return (isStopPage || !composerMounted) ? null : textarea;
             if (sel.includes("progressbar")) return null;
             return null;
           },
           querySelectorAll: (sel) => {
-            if (sel.includes("input[type=file]")) return isStopPage ? [] : [fileInput];
+            if (sel.includes("input[type=file]")) return (isStopPage || !composerMounted) ? [] : [fileInput];
             if (sel.includes("attachments")) return uploadedFiles.map((f) => makeEl({ src: `blob:${f}` }));
-            if (sel.includes("tweetButton")) return isStopPage ? [] : [submitBtn];
+            if (sel.includes("tweetButton")) return (isStopPage || !composerMounted) ? [] : [submitBtn];
             return [];
           },
+        });
+        const replyTrigger = makeEl({
+          kind: "reply_trigger",
+          innerText: "Reply",
+          getAttribute: (k) => (k === "aria-label" ? "Reply" : k === "data-testid" ? "reply" : ""),
         });
         const parentLink = makeEl({ getAttribute: (k) => (k === "href" ? `/ymtuanlive/status/${currentPid}` : "") });
         const parentArticle = makeEl({
           innerText: `parent ${currentPid}`,
+          querySelector: (sel) => (sel.includes('data-testid="reply"') || sel.includes('aria-label*="Reply"') ? replyTrigger : null),
           querySelectorAll: (sel) => (sel.includes('a[href*="/status/"]') ? [parentLink] : []),
         });
         const allArticles = isStopPage
@@ -432,17 +464,21 @@ async function runBehaviorChecks() {
               parentLink,
               ...replyArticles.map((r) => makeEl({ getAttribute: (k) => (k === "href" ? `/ymtuanlive/status/${r.id}` : "") })),
             ];
+        const errorToast = makeEl({ kind: "toast", innerText: "Something went wrong. Try again." });
+        const hitOverlay = makeEl({ kind: "overlay" });
 
         const document = {
           readyState: "complete",
+          visibilityState,
+          elementFromPoint: () => (forceHitMiss ? hitOverlay : hitElement),
           body: makeEl({ innerText: isStopPage ? "Who can reply - 无法回复此帖" : `parent ${currentPid}` }),
           querySelector: (sel) => {
-            if (sel.includes("tweetTextarea_0") || sel.includes("contenteditable")) return isStopPage ? null : textarea;
+            if (sel.includes("tweetTextarea_0") || sel.includes("contenteditable")) return (isStopPage || !composerMounted) ? null : textarea;
             return null;
           },
           querySelectorAll: (sel) => {
             if (sel.includes("dialog")) return [];
-            if (sel.includes("toast") || sel.includes('role="alert"') || sel.includes('role="status"')) return [];
+            if (sel.includes("toast") || sel.includes('role="alert"') || sel.includes('role="status"')) return errorToastVisible ? [errorToast] : [];
             if (sel === 'article a[href*="/status/"]' || sel === 'a[href*="/status/"]') return allStatusLinks;
             if (sel === "article") return allArticles;
             return [];
@@ -454,7 +490,22 @@ async function runBehaviorChecks() {
       }
 
       const chrome = fakeChrome((c) => {
-        c.tabs.update = async (_tabId, { url }) => {
+        c.tabs.get = async (tabId) => ({ id: tabId, active: tabActive, windowId: 1 });
+        c.windows.get = async (windowId) => ({ id: windowId, focused: windowFocused, state: "normal" });
+        c.windows.update = async (windowId, update) => {
+          if (update?.focused === true) {
+            windowFocused = true;
+            activation.windowUpdates += 1;
+          }
+          return { id: windowId, focused: windowFocused, state: "normal" };
+        };
+        c.tabs.update = async (_tabId, patch = {}) => {
+          if (patch.active === true) {
+            tabActive = true;
+            activation.tabUpdates += 1;
+            return { id: 41, active: true, windowId: 1 };
+          }
+          const url = patch.url;
           navigatedUrls.push(url);
           const stopHit = platformStopOnSeg !== null && currentSegIndex === platformStopOnSeg;
           renderParentPage(url, stopHit);
@@ -479,11 +530,19 @@ async function runBehaviorChecks() {
           }
           if (method === "Input.dispatchKeyEvent") return {};
           if (method === "Input.dispatchMouseEvent") {
-            if (params.type === "mouseReleased" && !submitDisabled) {
-              submitClicks.push(currentUrl);
-              if (failReadbackOnSeg === null || currentSegIndex !== failReadbackOnSeg) {
-                const newId = String(nextPostId++);
-                replyArticles.push({ id: newId, text: composerText });
+            if (params.type === "mouseReleased") {
+              if (hitElement?.kind === "reply_trigger") {
+                triggerClicks += 1;
+                composerMounted = true;
+              }
+              if (hitElement?.kind === "submit" && !submitDisabled) {
+                submitClicks.push(currentUrl);
+                if (errorToastAfterSubmit) {
+                  errorToastVisible = true;
+                } else if (failReadbackOnSeg === null || currentSegIndex !== failReadbackOnSeg) {
+                  const newId = String(nextPostId++);
+                  replyArticles.push({ id: newId, text: composerText });
+                }
               }
             }
             return {};
@@ -497,8 +556,68 @@ async function runBehaviorChecks() {
         uploadedBatches,
         navigatedUrls,
         submitClicks,
+        activation,
+        get triggerClicks() { return triggerClicks; },
         setSeg(n) { currentSegIndex = n; },
+        setVisibilityState(v) { visibilityState = v; },
+        armHideOnIntent() { hideOnIntent = true; },
+        shouldHideOnIntent() { return hideOnIntent; },
       };
+    }
+
+
+    function makeTickingDate(stepMs) {
+      let tick = Date.now();
+      return Object.assign(function (...a) { return new Date(...a); }, { now: () => (tick += stepMs) });
+    }
+
+    async function runSingleReplySegmentJob(harness, { jobId = 101, dateStepMs = null } = {}) {
+      const calls = [];
+      const segs = [
+        { segment_index: 1, thread_segment: 2, intent_id: `dvp-${jobId}-seg-1`, text: "2/5", images: ["G:/cards/c1.png"], state: "pending" },
+      ];
+      let claims = 0;
+      const sandbox = {
+        chrome: harness.chrome,
+        fastTimers: true,
+        fetch: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: jobId,
+                  platform: "x",
+                  lease: `lease-${jobId}`,
+                  auto_submit: true,
+                  payload: {
+                    mode: "reply_chain",
+                    parent_url: "https://x.com/ymtuanlive/status/2000100000000000001",
+                    parent_post_id: "2000100000000000001",
+                    reply_mode: "chain",
+                    reply_chain: segs,
+                  },
+                  reply_segments: segs,
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          if (body.action === "x_reply_intent") {
+            harness.setSeg(body.segment_index);
+            if (harness.shouldHideOnIntent()) harness.setVisibilityState("hidden");
+            return jsonResponse({ ok: true, action: "submit", intent_id: body.intent_id });
+          }
+          return jsonResponse({ ok: true });
+        },
+      };
+      if (dateStepMs) sandbox.Date = makeTickingDate(dateStepMs);
+      const m = loadModule(sandbox);
+      const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+      return { calls, segs };
     }
 
     // Scenario A: 4-segment reply chain (1 long image each), sequential chaining seg2->seg3->seg4->seg5
@@ -568,6 +687,9 @@ async function runBehaviorChecks() {
       assert.strictEqual(results.length, 4);
       assert(results.every((r) => r.state === "published"), "all 4 segments must report published");
       assert.strictEqual(finish.state, "published");
+      assert(harness.activation.tabUpdates >= 1, "background publish tab must be activated before X reply interaction");
+      assert(harness.activation.windowUpdates >= 1, "publish window must be focused before X reply interaction");
+      assert.strictEqual(harness.submitClicks.length, 4, "exactly one verified submit click per segment");
     }
 
     // Scenario B: Unknown result after submit on segment 2 -> MUST hold unknown/awaiting_reconciliation and NEVER submit segment 3 or retry segment 2
@@ -628,6 +750,8 @@ async function runBehaviorChecks() {
       assert.strictEqual(results.length, 1);
       assert.strictEqual(results[0].state, "unknown");
       assert.strictEqual(results[0].stop_kind, "program_defect");
+      assert.strictEqual(results[0].receipt.click_outcome, "no_state_change_after_dispatch");
+      assert(results[0].receipt.submit_click.target.hit === true, "unknown receipt must retain verified submit click hit evidence");
       assert.strictEqual(finish.state, "awaiting_reconciliation");
     }
 
@@ -689,18 +813,23 @@ async function runBehaviorChecks() {
       const calls = [];
       let tick = Date.now();
       const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
-      const makeEl = (extra = {}) => ({
-        getClientRects: () => [rect],
-        getBoundingClientRect: () => rect,
-        scrollIntoView: () => {},
-        getAttribute: () => "",
-        hasAttribute: () => false,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        focus: () => {},
-        closest: () => null,
-        ...extra,
-      });
+      let hitElement = null;
+      const makeEl = (extra = {}) => {
+        const el = {
+          getClientRects: () => [rect],
+          getBoundingClientRect: () => rect,
+          scrollIntoView: function () { hitElement = this; },
+          getAttribute: () => "",
+          hasAttribute: () => false,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          focus: () => {},
+          closest: () => null,
+          ...extra,
+        };
+        el.contains = (other) => other === el;
+        return el;
+      };
       const currentUrl = "https://x.com/ymtuanlive/status/2000100000000000001";
       const parentPid = "2000100000000000001";
       const buildPage = () => {
@@ -739,6 +868,8 @@ async function runBehaviorChecks() {
         });
         const document = {
           readyState: "complete",
+          visibilityState: "visible",
+          elementFromPoint: () => hitElement,
           body: makeEl({ innerText: "root post" }),
           querySelector: (sel) => {
             if (sel.includes("tweetTextarea_0") || sel.includes("contenteditable")) return textarea;
@@ -814,18 +945,23 @@ async function runBehaviorChecks() {
       let uploadedFiles = [];
       let submitDisabled = true;
       const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
-      const makeEl = (extra = {}) => ({
-        getClientRects: () => [rect],
-        getBoundingClientRect: () => rect,
-        scrollIntoView: () => {},
-        getAttribute: () => "",
-        hasAttribute: () => false,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        focus: () => {},
-        closest: () => null,
-        ...extra,
-      });
+      let hitElement = null;
+      const makeEl = (extra = {}) => {
+        const el = {
+          getClientRects: () => [rect],
+          getBoundingClientRect: () => rect,
+          scrollIntoView: function () { hitElement = this; },
+          getAttribute: () => "",
+          hasAttribute: () => false,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          focus: () => {},
+          closest: () => null,
+          ...extra,
+        };
+        el.contains = (other) => other === el;
+        return el;
+      };
       const rootPid = "2137437491233984905";
       const seg2Pid = "2137448425448988685";
       const seg3Pid = "2137449044675056046";
@@ -865,6 +1001,8 @@ async function runBehaviorChecks() {
         const links = submitted ? [lazyRoot.lnk, lazyAncestor.lnk, parent.lnk, otherUserReply.lnk] : [parent.lnk];
         const document = {
           readyState: "complete",
+          visibilityState: "visible",
+          elementFromPoint: () => hitElement,
           body: makeEl({ innerText: "seg 4" }),
           querySelector: (sel) => {
             if (sel.includes("AppTabBar_Profile_Link")) return makeEl({ getAttribute: (k) => (k === "href" ? "/ymtuanlive" : "") });
@@ -951,6 +1089,97 @@ async function runBehaviorChecks() {
       assert.strictEqual(segRes.published_url, null);
       assert.strictEqual(finish.state, "awaiting_reconciliation");
     }
+
+    // Scenario F: delayed composer mount — reply trigger is retried inside the open_composer wait window and only needs one successful trigger click
+    {
+      const harness = makeXReplyHarness({ composerInitiallyMounted: false });
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 96 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert(harness.triggerClicks >= 1, "delayed composer must be opened by verified reply trigger click");
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 1);
+      assert.strictEqual(result.state, "published");
+      assert.strictEqual(finish.state, "published");
+    }
+
+    // Scenario G: reply trigger hit miss — no blind click, no intent, structured open_composer diagnostics
+    {
+      const harness = makeXReplyHarness({ composerInitiallyMounted: false, forceHitMiss: true });
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 97, dateStepMs: 1200 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 0, "composer-open hit miss must never reach submit intent");
+      assert.strictEqual(harness.triggerClicks, 0, "hit-miss reply trigger must not be blind-clicked");
+      assert.strictEqual(result.state, "failed");
+      assert.strictEqual(result.receipt.phase, "open_composer");
+      assert.strictEqual(result.receipt.open_composer.trigger_clicks, 0);
+      assert(result.receipt.open_composer.trigger_attempts.length >= 1);
+      assert.strictEqual(result.receipt.open_composer.trigger_attempts.at(-1).reason, "hit_miss");
+      assert.strictEqual(result.receipt.diagnostics.visibility_state, "visible");
+      assert.strictEqual(finish.state, "failed");
+    }
+
+    // Scenario H: submit target hit miss — intent remains unknown exactly once, click is not dispatched and never retried
+    {
+      const harness = makeXReplyHarness({ forceHitMiss: true });
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 98 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 1, "pre-submit intent is still the point-of-no-return ledger");
+      assert.strictEqual(harness.submitClicks.length, 0, "hit-miss submit target must not dispatch a blind click");
+      assert.strictEqual(result.state, "unknown");
+      assert.strictEqual(result.receipt.click_outcome, "not_dispatched");
+      assert.strictEqual(result.receipt.submit_click.reason, "hit_miss");
+      assert.strictEqual(result.receipt.submit_click.target.hit, false);
+      assert.strictEqual(result.receipt.diagnostics.visibility_state, "visible");
+      assert.strictEqual(finish.state, "awaiting_reconciliation");
+    }
+
+    // Scenario J: hidden document visibility — activation is unverified and no X interaction or intent occurs
+    {
+      const harness = makeXReplyHarness({ hiddenVisibility: true });
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 100 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 0);
+      assert.strictEqual(harness.triggerClicks, 0);
+      assert.strictEqual(harness.submitClicks.length, 0);
+      assert.strictEqual(result.state, "failed");
+      assert.strictEqual(result.receipt.phase, "activate_publish_tab");
+      assert.strictEqual(result.receipt.activation.visibility_state, "hidden");
+      assert.strictEqual(finish.state, "failed");
+    }
+
+    // Scenario K: document becomes hidden after the pre-submit activation but before click dispatch — exactly zero clicks, unknown ledger preserved
+    {
+      const harness = makeXReplyHarness();
+      harness.armHideOnIntent();
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 102 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 1);
+      assert.strictEqual(harness.submitClicks.length, 0, "hidden document must not receive a synthetic submit click");
+      assert.strictEqual(result.state, "unknown");
+      assert.strictEqual(result.receipt.click_outcome, "not_dispatched");
+      assert.strictEqual(result.receipt.submit_click.reason, "document_not_visible");
+      assert.strictEqual(result.receipt.submit_click.target.visibility_state, "hidden");
+      assert.strictEqual(finish.state, "awaiting_reconciliation");
+    }
+
+    // Scenario I: generic X error toast after a verified click — classified as rejected evidence, still no duplicate submit
+    {
+      const harness = makeXReplyHarness({ errorToastAfterSubmit: true });
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 99 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(harness.submitClicks.length, 1, "error toast path must not retry the submit click");
+      assert.strictEqual(result.state, "unknown");
+      assert.strictEqual(result.receipt.click_outcome, "rejected_with_error_toast");
+      assert.match(result.receipt.post_submit.first_error_toast, /wrong|try again/i);
+      assert(result.receipt.diagnostics.error_toasts.length >= 1);
+      assert.strictEqual(finish.state, "awaiting_reconciliation");
+    }
+
   }
 
   // X own-post deletion lane: strict ownership probe, one durable intent before confirm, public oembed 404 receipt.
