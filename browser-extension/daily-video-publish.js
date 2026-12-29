@@ -1789,9 +1789,33 @@
       }
       const profile = document.querySelector('[data-testid="AppTabBar_Profile_Link"]');
       let selfHandle = null;
-      if (profile) {
-        const m = String(profile.getAttribute('href') || '').match(/^\\/([A-Za-z0-9_]{1,32})(?:\\/|$)/);
-        if (m) selfHandle = m[1].toLowerCase();
+      let navCandidateCount = 0;
+      let labeledProfileCount = 0;
+      let unknownNavCount = 0;
+      const firstPathSegment = (rawHref) => {
+        let path = String(rawHref || '').split('?')[0];
+        try { path = new URL(path, location.origin).pathname; } catch {}
+        const segment = path.split('/').filter(Boolean)[0] || '';
+        return /^[A-Za-z0-9_]{1,32}$/.test(segment) ? segment.toLowerCase() : null;
+      };
+      if (profile) selfHandle = firstPathSegment(profile.getAttribute('href') || '');
+      if (!selfHandle) {
+        const profileLabel = /profile|个人资料|個人資料|资料|資料/i;
+        const reservedNavSegments = /^(?:i|home|explore|notifications|messages|settings|bookmarks|lists|jobs|premium|spaces|communities|verified-orgs-signup)$/;
+        const navCandidates = [...document.querySelectorAll('nav a[href],[role="navigation"] a[href]')]
+          .filter(node => visible(node))
+          .map(node => ({
+            label: String(node.getAttribute('aria-label') || '') + ' ' + String(node.innerText || node.textContent || ''),
+            handle: firstPathSegment(node.getAttribute('href') || node.href || ''),
+          }))
+          .filter(item => item.handle);
+        const labeledHandles = [...new Set(navCandidates.filter(item => profileLabel.test(item.label)).map(item => item.handle))];
+        const unknownHandles = [...new Set(navCandidates.filter(item => !reservedNavSegments.test(item.handle)).map(item => item.handle))];
+        navCandidateCount = navCandidates.length;
+        labeledProfileCount = labeledHandles.length;
+        unknownNavCount = unknownHandles.length;
+        if (labeledHandles.length === 1) selfHandle = labeledHandles[0];
+        else if (!labeledHandles.length && unknownHandles.length === 1) selfHandle = unknownHandles[0];
       }
       const caretLabel = /more|更多|操作|管理|选项|caret|ellipsis|options?/i;
       const caretBlock = /show more|显示更多|查看更多|more replies|更多回复|展开|view more/i;
@@ -1811,6 +1835,9 @@
         target_handle: targetLink && targetLink.handle !== 'i' ? targetLink.handle : null,
         author_handle: authorHandle,
         self_handle: selfHandle,
+        nav_candidate_count: navCandidateCount,
+        labeled_profile_count: labeledProfileCount,
+        unknown_nav_count: unknownNavCount,
         caret_count: carets.length,
       };
     })()`;

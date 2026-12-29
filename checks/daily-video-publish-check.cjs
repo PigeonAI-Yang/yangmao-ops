@@ -1184,7 +1184,7 @@ async function runBehaviorChecks() {
 
   // X own-post deletion lane: strict ownership probe, one durable intent before confirm, public oembed 404 receipt.
   {
-    function makeXDeleteHarness({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive" } = {}) {
+    function makeXDeleteHarness({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive", useNavProfile = false } = {}) {
       const postId = "2137449044675056046";
       const permalink = `https://x.com/ymtuanlive/status/${postId}`;
       let deleted = false;
@@ -1223,6 +1223,7 @@ async function runBehaviorChecks() {
         },
       });
       const profileLink = el({ attrs: { href: `/${selfHandle}` } });
+      const profileNavLink = el({ attrs: { href: `/${selfHandle}`, "aria-label": "Profile" }, innerText: "Profile" });
       const deleteItem = el({
         innerText: "Delete",
         attrs: { "aria-label": "Delete" },
@@ -1236,11 +1237,12 @@ async function runBehaviorChecks() {
       const document = {
         body: el({ innerText: "normal x page" }),
         querySelector: (sel) => {
-          if (sel === '[data-testid="AppTabBar_Profile_Link"]') return profileLink;
+          if (sel === '[data-testid="AppTabBar_Profile_Link"]') return useNavProfile ? null : profileLink;
           return null;
         },
         querySelectorAll: (sel) => {
           if (sel === '[data-testid="primaryColumn"]') return [main];
+          if (sel.includes('nav a[href]') || sel.includes('[role="navigation"]')) return useNavProfile ? [profileNavLink] : [];
           if (sel.includes('[role="menu"]') || sel.includes('Dropdown')) return menuOpen ? [deleteItem] : [];
           if (sel.includes('confirmationSheetConfirm') || sel.includes('alertdialog') || sel.includes('[role="dialog"]')) return confirmOpen ? [confirmBtn] : [];
           return [];
@@ -1260,8 +1262,8 @@ async function runBehaviorChecks() {
       return { chrome, postId, permalink, isDeleted: () => deleted };
     }
 
-    async function runDeleteScenario({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive", precheckStatus = 200 } = {}) {
-      const harness = makeXDeleteHarness({ authorHandle, selfHandle });
+    async function runDeleteScenario({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive", precheckStatus = 200, useNavProfile = false } = {}) {
+      const harness = makeXDeleteHarness({ authorHandle, selfHandle, useNavProfile });
       const calls = [];
       let claims = 0;
       const m = loadModule({
@@ -1320,6 +1322,15 @@ async function runBehaviorChecks() {
     assert(!foreign.calls.some((c) => c.action === "x_delete_intent"), "non-self target must never reach destructive intent");
     assert.strictEqual(foreignResult.state, "rejected");
     assert.match(foreignResult.error, /不一致/);
+
+    const navOnly = await runDeleteScenario({ useNavProfile: true });
+    const navOnlyResult = navOnly.calls.find((c) => c.action === "x_delete_target_result");
+    const navOnlyFinish = navOnly.calls.find((c) => c.action === "finish");
+    assert.strictEqual(navOnly.harness.isDeleted(), true);
+    assert.strictEqual(navOnlyResult.receipt.ownership.self_handle, "ymtuanlive");
+    assert.strictEqual(navOnlyResult.receipt.ownership.nav_candidate_count, 1);
+    assert.strictEqual(navOnlyResult.receipt.ownership.labeled_profile_count, 1);
+    assert.strictEqual(navOnlyFinish.state, "completed");
 
     const blocked = await runDeleteScenario({ precheckStatus: 500 });
     const blockedResult = blocked.calls.find((c) => c.action === "x_delete_target_result");
