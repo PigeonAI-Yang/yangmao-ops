@@ -286,7 +286,7 @@ $hostEntry = 'J:/PigeonYang/yangmao-ops/scripts/workbench-host.ps1'
 
 宿主日志在 `state/runtime/workbench/host/events.jsonl`，每次子进程的标准输出和错误在同目录的 `*.out.log`、`*.err.log`。只读 `GET /api/workbench-host` 返回 `managed`、`state`、`service_pid`、`started_at`、`recent_events`；停机时应直接查本机日志。既有已接管班次继续从「任务管理」查看离线错过和中断记录；W1 的独立状态在同页晨班的 `w1_automatic` 字段，资讯的其他通道仍按原执行者记录。
 
-论坛和 W2 可按来源交给同一 07:30 时钟。宿主配置中的 `forum_w2_native` 默认为关闭。维护人启用后，也只会读取由原采集岗在开班前明确让出的来源。签署格式、允许来源与旧端停止条件见原采集交接指引（仓外历史路径：`../yangmao-web/skills/yangmao-intake/references/first-pass.md#论坛与-w2-的单日逐源交接`）。首次认领窗口为北京时间 07:30–07:45；此后不补认领。W2 等同一天 W1 有实际处置；不影响 W1 归属或开关。
+论坛和 W2 可按来源交给同一 07:30 时钟。宿主配置中的 `forum_w2_native` 默认为关闭。维护人启用后，也只会读取由原采集岗在开班前明确让出的来源。签署格式、允许来源与旧端停止条件见原采集交接指引（仓外历史路径：`../yangmao-web/skills/yangmao-intake/references/first-pass.md#论坛与-w2-的单日逐源交接`）。论坛/Reddit 九条受管来源也可登记版本化持续归属；持续归属只对尚未开班的未来 07:30 生效，单日签署原件优先，不能追溯授权当天。首次认领窗口为北京时间 07:30–07:45；此后不补认领。W2 等同一天 W1 有实际处置；不影响 W1 归属或开关。
 
 `GET /api/days/:date/morning-round` 给出归属、冻结参数、逐源回执及原件编号；收件箱的「晨班来源回执」指向同一处。原件走已有 `/api/days/:date/native-material/:id`，并区分首批、后续原件、停读、部分和未读。导航意图先落库，失回执时保留意图和此前原件，只对账。论坛目前只按实见链接有界读取；Linux DO 还没有活动排序及滚动满窗证据，V2EX 仍不因旧帖宣称完整。Reddit 保留列表和可见专题样本，HN 只采样 newest；常规搜索没有独立读取器，仅收已核的当日原件。生产采集需要工作台登记并持有相应 Firefox profile；当前论坛、Reddit 入口只接受独立且空闲的登记配置。
 

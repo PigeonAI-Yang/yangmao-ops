@@ -13,13 +13,15 @@ fn clock()->DateTime<FixedOffset>{Utc::now().with_timezone(&FixedOffset::east_op
 
 fn root(app:&App,day:&str)->PathBuf {app.docs.join("runs").join(day).join("first-pass/morning")}
 
-fn authority(app:&App,day:&str)->Result<Option<(String,Value)>>{
+fn authority(c:&Connection,app:&App,day:&str)->Result<Option<(String,Value)>>{
     let path=root(app,day).join(NAME);
     ensure!(!path.is_symlink(),"晨班让出原件不得是符号链接");
-    if !path.try_exists()?{return Ok(None);}
+    if !path.try_exists()?{
+        return crate::morning_round::forum_reddit::continuous_authority(c,day);
+    }
     ensure!(path.canonicalize()?.starts_with(app.docs.canonicalize()?),"晨班让出原件越界");
     let raw=read(&path,128*1024)?;
-    let v=value(&raw)?;
+    let mut v=value(&raw)?;
     let opening=DateTime::parse_from_rfc3339(&format!("{day}T07:30:00+08:00"))?;
     let ids=v["source_ids"].as_array().context("晨班让出缺来源编号")?;
     let mut seen=BTreeSet::new();
@@ -29,15 +31,17 @@ fn authority(app:&App,day:&str)->Result<Option<(String,Value)>>{
         && v["released_at"].as_str().and_then(stamp).is_some_and(|t|t<opening && t<=Utc::now())
         && !ids.is_empty() && ids.iter().all(|id|id.as_str().is_some_and(|id|seen.insert(id)&&
             QUEUE.iter().any(|s|branch(s)&&s.0==id))),"晨班论坛/W2 让出不完整或超范围");
+    v["authority_kind"]="single_day".into();
     Ok(Some((digest(&raw),v)))
 }
 
 pub(crate) fn release_status(c:&Connection,app:&App,day:&str)->Result<Value>{
     let mut q=c.prepare("SELECT DISTINCT grant_sha FROM native_round_source_grants WHERE day=?1")?;
     let known=q.query_map([day],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(match authority(app,day){
+    Ok(match authority(c,app,day){
         Ok(Some((sha,doc))) if known.iter().all(|v|v==&sha)=>
-            json!({"state":"released","sha256":sha,"source_ids":doc["source_ids"],"accepted":!known.is_empty()}),
+            json!({"state":"released","sha256":sha,"source_ids":doc["source_ids"],"accepted":!known.is_empty(),
+            "authority_kind":doc["authority_kind"],"config_version":doc["config_version"],"effective_day":doc["effective_day"]}),
         Ok(None) if known.is_empty()=>json!({"state":"legacy_owner"}),
         Ok(_)=>json!({"state":"authority_error","reason":"让出原件缺失或与冻结记录不一致；不得换方重跑"}),
         Err(e)=>json!({"state":"authority_error","reason":format!("{e:#}")}),
@@ -179,7 +183,7 @@ fn request(c:&mut Connection,app:&App,day:&str,idx:usize,s:&Source,g:&str,tab:&m
         let wait=(at+chrono::Duration::seconds(interval as i64)).signed_duration_since(Utc::now());
         if let Ok(wait)=wait.to_std(){thread::sleep(wait.min(Duration::from_secs(interval)));}
     }
-    ensure!(clock().date_naive().to_string()==day && authority(app,day)?.is_some_and(|(sha,_)|sha==g),
+    ensure!(clock().date_naive().to_string()==day && authority(c,app,day)?.is_some_and(|(sha,_)|sha==g),
         "跨业务日或原授权已变化；未发送请求");
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n=tx.execute("INSERT OR IGNORE INTO native_round_requests VALUES(?1,?2,?3,'in_flight',?4,NULL)",
@@ -354,7 +358,7 @@ pub(crate) fn tick(app:&Arc<App>)->Result<()> {
         AND EXISTS(SELECT 1 FROM native_round_source_grants g
         WHERE g.day=s.day AND g.source=s.source)",[])?;
     if now.time()<cutoff{return Ok(());}
-    let Some((sha,doc))=authority(app,&day)? else{return Ok(());};
+    let Some((sha,doc))=authority(&c,app,&day)? else{return Ok(());};
     if now.time()<cutoff+chrono::Duration::minutes(15) {
         let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let conflict:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_round_source_grants WHERE day=?1 AND grant_sha<>?2)",

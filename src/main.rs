@@ -1707,7 +1707,9 @@ async fn main() -> Result<()> {
                     .date_naive().to_string();
                 let release=site.join("docs").join("operations").join("runs").join(&day)
                     .join("first-pass/morning/native-forum-w2-release.json");
-                ensure!(!release.is_file(),
+                let continuous=morning_round::forum_reddit::ownership_decision(&connection_for_schema,&day)?
+                    .is_some_and(|v|v["owner"]=="workbench"&&v["enabled"]==true);
+                ensure!(!release.is_file()&&!continuous,
                     "论坛/W2 本班已让出工作台执行，但启动参数缺 --forum-w2-native；拒绝无声漏班");
             }
             drop(connection_for_schema);
