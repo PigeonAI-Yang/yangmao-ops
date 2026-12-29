@@ -14,64 +14,99 @@
 
   // An independent read-only shape check supplements the shared exact-text/media driver.
   function rootShape(url,scene) {
-    if(location.href!==url||location.origin!=="https://x.com")return false;
+    const shape=(ok,reason,extra={})=>({ok,reason,...extra});
+    if(location.href!==url||location.origin!=="https://x.com")
+      return shape(false,"location_mismatch",{href:String(location.href).slice(0,160)});
     const visible=node=>node instanceof Element&&node.getClientRects().length>0&&
       !node.closest('[hidden],[inert],[aria-hidden="true"]')&&getComputedStyle(node).visibility==="visible";
     const all=(root,sel)=>[...(root?.querySelectorAll(sel)||[])].filter(visible);
     // 12-20 testid 灭绝重建：legacy testid 全部保留为并联辅助证据，
     // 单锚失效降级不判死。编辑器锚=contenteditable+role=textbox+aria-label
-    // 中英并联；关联区=引用卡/回复上下文（role=link 需含 /status/ 链接或
-    // time[datetime] 才算）；主栏=primaryColumn legacy 或 main/[role=main]
-    // exactly-1；卡片=article。
+    // 中英并联；引用卡容器只认 div[role=link]/显式 quote testid——普通
+    // a[role=link] 也可能是本帖时间戳/浏览数，不应被当作引用卡。
     const related='[data-testid="replyingTo"],[data-testid="replyContext"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+    const quoteSel='div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
     const isQuoteBox=node=>node instanceof Element&&
-      (node.matches('[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')&&
+      (node.matches(quoteSel)&&
        (node.querySelector('a[href*="/status/"]')||node.querySelector('time[datetime]')||
         node.querySelector('[data-testid="tweetText"],[data-testid="tweetPhoto"]')));
+    const quoteRoots=card=>[...card.querySelectorAll(quoteSel)].filter(isQuoteBox);
+    const inQuote=(card,node,quotes)=>{
+      const quote=node?.closest?.(quoteSel);
+      return Boolean(quote&&card.contains(quote)&&quotes.includes(quote));
+    };
+    const canonicalOf=link=>{
+      const href=typeof link==="string"?link:(link?.getAttribute("href")||"");
+      const m=href.match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
+      return m?"https://x.com/"+m[1].toLowerCase()+"/status/"+m[2]:null;
+    };
     const textArea='[data-testid="tweetTextarea_0"][role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="true"],[contenteditable="true"],[role="dialog"] textarea';
     const cardSel='article[data-testid="tweet"],article';
     if(scene==="compose") {
       const boxes=all(document,textArea);
       const frame=boxes.length===1?boxes[0].closest('[role="dialog"],[data-testid="sheetDialog"],[role="alertdialog"]'):null;
-      const relatedNodes=all(frame,related+',article[data-testid="tweet"],article,[data-testid="card.wrapper"],[role="link"]').filter(isQuoteBox);
-      if(!visible(frame)||relatedNodes.length)return false;
+      const relatedNodes=all(frame,related+',article[data-testid="tweet"],article,[data-testid="card.wrapper"],div[role="link"]').filter(isQuoteBox);
+      if(!visible(frame))return shape(false,"composer_frame_unconfirmed",{editor_count:boxes.length});
+      if(relatedNodes.length)return shape(false,"composer_related_present",{count:relatedNodes.length});
       // A native Reply/Quote composer is not a safe fallback for a new post.
       const submitRe=/^(?:Reply|Quote|回复|回覆|引用)$/i;
-      return !all(frame,'[data-testid="tweetButton"],[data-testid="tweetButtonInline"],button,[role="button"]').some(node=>
-        submitRe.test((node.innerText||node.getAttribute("aria-label")||"").trim()));
+      const replyLike=all(frame,'[data-testid="tweetButton"],[data-testid="tweetButtonInline"],button,[role="button"]').filter(node=>
+        submitRe.test((node.innerText||node.getAttribute("aria-label")||"").trim())).length;
+      return replyLike?shape(false,"composer_reply_or_quote_submit",{count:replyLike}):shape(true,"ok");
     }
     const legacyCols=all(document,'[data-testid="primaryColumn"]');
     const columns=legacyCols.length?legacyCols:all(document,'main,[role="main"]');
-    if(columns.length!==1)return false;
+    if(columns.length!==1)return shape(false,"column_count",{count:columns.length,legacy_count:legacyCols.length});
     const articles=all(columns[0],cardSel).filter(row=>!row.parentElement?.closest(cardSel));
+    if(!articles.length)return shape(false,"article_count",{count:0});
     const focalStatus=(()=>{
       const m=location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
       return m?"https://x.com"+m[0]:null;
     })();
-    const matched=articles.filter((row,index)=>all(row,"time[datetime]").some(clock=>
-      clock.closest(cardSel)===row&&clock.closest("a[href]")?.href===url)||
-      (index===0&&focalStatus===url));
-    if(matched.length!==1||articles[0]!==matched[0])return false;
+    // Canonical/own 提取与 x-read-scan 同族：引用卡内链接不算本帖；
+    // time 是否在链接内不再决定归属。只在 canonical 全缺时保留 detail
+    // 首行兜底，避免旧 DOM 回退；兜底仍要求首行焦距。
+    const ownCanonical=row=>{
+      const quotes=quoteRoots(row);
+      const link=[...row.querySelectorAll('a[href*="/status/"]')]
+        .filter(a=>!inQuote(row,a,quotes)).map(canonicalOf).find(Boolean);
+      return link||null;
+    };
+    let matched=articles.filter(row=>ownCanonical(row)===url), focalKind="canonical";
+    if(!matched.length&&focalStatus===url&&articles.length) {
+      matched=[articles[0]];
+      focalKind="first_article_fallback";
+    }
+    if(matched.length!==1)return shape(false,"focal_match_count",{count:matched.length,article_count:articles.length,match_kind:focalKind});
+    if(articles[0]!==matched[0])
+      return shape(false,"focal_not_first",{index:articles.indexOf(matched[0]),article_count:articles.length,match_kind:focalKind});
     const root=matched[0];
-    const relatedInRoot=all(root,related+',article[data-testid="tweet"],article,[role="link"]').filter(isQuoteBox);
-    if(relatedInRoot.length)return false;
+    const relatedInRoot=all(root,related+',article[data-testid="tweet"],article,div[role="link"]').filter(isQuoteBox);
+    if(relatedInRoot.length)return shape(false,"related_in_root",{count:relatedInRoot.length,article_count:articles.length,match_kind:focalKind});
     // A quoted post has its own status link in the quote card, outside this
-    // post's normal body text and timestamp. If ambiguous, do not settle a root.
-    const links=all(root,"a[href]").filter(a=>a.href!==url&&
-      /^https:\/\/x\.com\/[a-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}(?:[/?#]|$)/i.test(a.href)&&
-      !a.closest('[data-testid="tweetText"],[data-testid="tweetPhoto"],[role="link"]')&&
-      !relatedInRoot.some(q=>q.contains(a)));
-    if(links.length)return false;
-    return !all(root,'[dir="auto"],[aria-label]').some(node=>!node.closest('[data-testid="tweetText"],[data-testid="User-Name"],[data-testid="UserName"]')&&
+    // post's normal body text and timestamp. Same-status permalink variants
+    // (trailing slash/query/photo subpage) are not foreign posts; media shape
+    // remains enforced by the exact public readback gate.
+    const links=all(root,"a[href]").map(a=>({a,canonical:canonicalOf(a)})).filter(x=>x.canonical&&x.canonical!==url&&
+      !x.a.closest('[data-testid="tweetText"],[data-testid="tweetPhoto"],div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')&&
+      !relatedInRoot.some(q=>q.contains(x.a)));
+    if(links.length)return shape(false,"foreign_status_link",{count:links.length,article_count:articles.length,match_kind:focalKind,
+      tails:links.slice(0,3).map(x=>x.canonical.slice(-6))});
+    const replyContext=all(root,'[dir="auto"],[aria-label]').some(node=>!node.closest('[data-testid="tweetText"],[data-testid="User-Name"],[data-testid="UserName"]')&&
       /^(?:Replying to|正在回复|回复给|回覆給)\s+@/i.test((node.getAttribute("aria-label")||node.innerText||"").trim()));
+    return replyContext?shape(false,"reply_context_in_root",{article_count:articles.length,match_kind:focalKind}):
+      shape(true,"ok",{article_count:articles.length,match_kind:focalKind});
   }
 
   async function assertShape(tabId,documentId,url,scene) {
     if(!hasDocument(documentId))fail("thread_document_unconfirmed");
     const [entry]=await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},
       func:rootShape,args:[url,scene]});
-    if(entry?.frameId!==0||entry.documentId!==documentId||entry.result!==true)
-      fail(scene==="compose"?"native_thread_root_unconfirmed":"public_root_relation_unconfirmed");
+    const base=scene==="compose"?"native_thread_root_unconfirmed":"public_root_relation_unconfirmed";
+    if(entry?.frameId!==0||entry.documentId!==documentId)fail(base+"_document");
+    const result=entry?.result;
+    if(result!==true&&result?.ok!==true)
+      fail(base+(result?.reason?":"+String(result.reason).slice(0,80):""));
   }
 
   async function guard(adapter,scope) {
