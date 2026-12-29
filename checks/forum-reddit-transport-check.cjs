@@ -285,8 +285,30 @@ function transportWorld(listingForUrl) {
   vm.createContext(expansionPage);
   vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), expansionPage);
   const expanded = await expansionPage.YangmaoForumReddit.expandInPage("reddit", nowMs - 24 * 3600000, 10, 1);
-  ck("Reddit 虚拟列表数量不变时仍按最旧时间继续翻页", expanded.oldest <= nowMs - 24 * 3600000 && scrolls >= 3,
+  ck("Reddit 虚拟列表数量不变时仍按最旧时间继续翻页", Number.isFinite(expanded.oldest) && expanded.oldest <= nowMs - 24 * 3600000 && scrolls >= 3,
     JSON.stringify({oldest: expanded.oldest, scrolls}));
+
+  const createdOnlyStates = [
+    [1, 2, 3], [4, 5, 6], [20, 25, 26],
+  ].map(group => group.map(h => ({getAttribute: name => name === "created" ? isoHours(h) : null, querySelector: () => null})));
+  let createdOnlyState = 0, createdOnlyScrolls = 0;
+  const createdOnlyDocument = {
+    body: {scrollHeight: 1000},
+    documentElement: {scrollHeight: 1000},
+    querySelectorAll: sel => sel === "shreddit-post" ? createdOnlyStates[createdOnlyState] : [],
+  };
+  const createdOnlyPage = {
+    document: createdOnlyDocument, setTimeout, URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error, Object, Array, Promise,
+  };
+  createdOnlyPage.window = Object.assign(createdOnlyPage, {scrollTo: () => {
+    createdOnlyScrolls += 1;
+    createdOnlyState = Math.min(createdOnlyState + 1, createdOnlyStates.length - 1);
+  }});
+  vm.createContext(createdOnlyPage);
+  vm.runInContext(fs.readFileSync(path.join(EXT, "forum-reddit.js"), "utf8"), createdOnlyPage);
+  const createdOnlyExpanded = await createdOnlyPage.YangmaoForumReddit.expandInPage("reddit", nowMs - 24 * 3600000, 10, 1);
+  ck("Reddit created fallback 时间也驱动虚拟列表继续翻页", Number.isFinite(createdOnlyExpanded.oldest) && createdOnlyExpanded.oldest <= nowMs - 24 * 3600000 && createdOnlyScrolls >= 2,
+    JSON.stringify({oldest: createdOnlyExpanded.oldest, scrolls: createdOnlyScrolls}));
 
   console.log(`PASS ${pass} checks`);
   if (fail) process.exit(1);

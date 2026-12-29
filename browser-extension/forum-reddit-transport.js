@@ -84,7 +84,7 @@
       }), []);
     }
 
-    async function navigateExtract(tabId, windowId, url, kind, mode, deadline, windowStartMs, ownerKey) {
+    async function navigateExtract(tabId, windowId, url, kind, mode, deadline, windowStartMs, expansionStepMs, ownerKey) {
       await chrome.windows.update(windowId, {state: "normal", focused: true}).catch(() => {});
       await chrome.tabs.update(tabId, {url, active: true});
       if (globalThis.YangmaoTabLedger && typeof globalThis.YangmaoTabLedger.annotate === "function")
@@ -123,13 +123,15 @@
         if (Date.now() >= navDeadline) throw new Error("forum_reddit_hydration_timeout");
         await waiting(650);
       }
+      let expansion = null;
       if (mode === "listing" && (kind === "reddit" || /(^|\.)linux\.do$/.test(new URL(url).hostname))) {
-        await execute(tabId, documentId, globalThis.YangmaoForumReddit.expandInPage,
-          [kind, windowStartMs || 0, kind === "reddit" ? 30 : 8]).catch(() => null);
+        expansion = await execute(tabId, documentId, globalThis.YangmaoForumReddit.expandInPage,
+          [kind, windowStartMs || 0, kind === "reddit" ? 120 : 8, expansionStepMs]).catch(() => null);
       }
       const result = await execute(tabId, documentId, globalThis.YangmaoForumReddit.extractInPage, [kind, mode]);
       if (!result || typeof result !== "object") throw new Error("forum_reddit_empty_extract");
       result.document_id = documentId;
+      if (expansion) result.expansion = expansion;
       if (globalThis.YangmaoTabLedger && typeof globalThis.YangmaoTabLedger.annotate === "function")
         await globalThis.YangmaoTabLedger.annotate(tabId, {url: result.final_url || result.url || url, document_id: documentId, windowId},
           {expectedLane: LANE, expectedKey: ownerKey}).catch(() => {});
@@ -188,7 +190,8 @@
       };
       async function open(url, mode) {
         if (Date.now() >= deadlineMs) throw new Error("forum_reddit_time_budget");
-        const page = await navigateExtract(tabId, windowId, url, kind, mode, packet.deadline, startMs, ownerKey);
+        const expansionStepMs = kind === "reddit" ? Math.max(1200, interval) : 900;
+        const page = await navigateExtract(tabId, windowId, url, kind, mode, packet.deadline, startMs, expansionStepMs, ownerKey);
         pages.push(page);
         capture.final_url = page.final_url || page.url || url;
         if (page.stop) throw Object.assign(new Error("forum_reddit_access_stop"), {

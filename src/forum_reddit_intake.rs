@@ -226,11 +226,29 @@ fn capture_listing_window_proven(capture:&Value)->Option<bool> {
     Some(last.is_some_and(|at|at<=start))
 }
 
+fn capture_reddit_window_unreached(capture:&Value)->bool{
+    let Some(end_raw)=capture["window"]["end"].as_str() else{return false};
+    let Ok(end)=chrono::DateTime::parse_from_rfc3339(end_raw) else{return false};
+    let end_ms=end.timestamp_millis();
+    let mut seen=false;
+    let Some(pages)=capture["pages"].as_array() else{return false};
+    for page in pages{
+        if page["page_kind"]!="listing"{continue}
+        for item in page["posts"].as_array().into_iter().flatten(){
+            let Some(at_raw)=item["active_at"].as_str() else{return false};
+            let Ok(at)=chrono::DateTime::parse_from_rfc3339(at_raw) else{return false};
+            if at.timestamp_millis()<=end_ms{return false}
+            seen=true;
+        }
+    }
+    seen
+}
+
 fn repair_received(c:&Connection,day:&str,source_id:&str,actor:&str,at:&str,reason:&str,
     settings:&crate::task_parameters::ForumW2)->anyhow::Result<Value>{
     anyhow::ensure!(reason.chars().count()>=8,"修复重采需要说明原回执缺陷");
     let s=source(source_id).ok_or_else(||anyhow::anyhow!("来源不在论坛/Reddit 受管车道"))?;
-    anyhow::ensure!(s.1=="forum","窗口误证毕修复只适用于分页论坛来源");
+    anyhow::ensure!(s.1=="forum"||s.1=="reddit","覆盖证据修复只适用于论坛/Reddit 来源");
     let snap=crate::browser_routing::browser_snapshot(c,BROWSER_LANE)?;
     anyhow::ensure!(snap["engine"]=="chrome"&&snap["managed_by"]=="yangmao-ops",
         "论坛/Reddit 车道只接受管 Chrome；未借用其他浏览器");
@@ -245,9 +263,19 @@ fn repair_received(c:&Connection,day:&str,source_id:&str,actor:&str,at:&str,reas
     let raw:Vec<u8>=c.query_row("SELECT body FROM native_round_materials WHERE day=?1 AND source=?2 AND id=?3",
         params![day,s.0,raw_id],|r|r.get(0))?;
     let capture:Value=serde_json::from_slice(&raw)?;
-    anyhow::ensure!(capture["coverage"]["window_proven"]==true,"原回执未声称窗口已证毕；不按此缺陷重采");
-    anyhow::ensure!(capture_listing_window_proven(&capture)==Some(false),
-        "按列表顺序复核最后一条带时间帖子仍已越过窗口起点；未发现可修复的误证毕");
+    match s.1{
+        "forum"=>{
+            anyhow::ensure!(capture["coverage"]["window_proven"]==true,"原回执未声称窗口已证毕；不按此缺陷重采");
+            anyhow::ensure!(capture_listing_window_proven(&capture)==Some(false),
+                "按列表顺序复核最后一条带时间帖子仍已越过窗口起点；未发现可修复的误证毕");
+        },
+        "reddit"=>{
+            anyhow::ensure!(capture["coverage"]["window_proven"]==false,"Reddit 原回执已声称窗口证毕；不按未达窗口缺陷重采");
+            anyhow::ensure!(capture_reddit_window_unreached(&capture),
+                "Reddit 列表已覆盖窗口内或窗口前证据；真实部分覆盖不能用修复洗成重采");
+        },
+        _=>return Err(anyhow::anyhow!("覆盖证据修复只适用于论坛/Reddit 来源")),
+    }
     let old_packet:Value=serde_json::from_str(&package_raw)?;
     let auth=old_packet["authorization_sha256"].as_str().unwrap_or("manual-managed-chrome-grant");
     let body=packet(day,s,settings,auth);
@@ -964,6 +992,57 @@ mod tests{
             "posts":[{"url":format!("https://www.reddit.com/r/{source}/comments/abc123/post/"),"title":"真实帖","author":"tester","active_at":"2026-12-28T06:00:00+08:00","score":2,"reported_replies":1}],
             "coverage":{"listed":1,"selected":1,"bodies":1,"pages":2,"window_proven":true,
                 "missing_time_or_identity":0,"state":"sampled","reason":"window_oldest_item_before_start"}})
+    }
+
+    #[tokio::test]
+    async fn repair_requeues_reddit_capture_that_never_reached_window(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let app=fixture();
+        let grant=post(&app,headers(None),json!({"action":"grant","day":DAY,"source":"ClaudeAI","actor":"tester"})).await.unwrap().0;
+        let id=grant["job_id"].as_i64().unwrap();
+        let claim=post(&app,headers(Some(TOKEN)),json!({"action":"claim","id":id,"browser":browser()})).await.unwrap().0;
+        let mut unreached=reddit_capture("ClaudeAI");
+        unreached["pages"][0]["posts"]=json!([
+            {"url":"https://www.reddit.com/r/ClaudeAI/comments/new1/post/","title":"窗口后的新帖","author":"a","active_at":"2026-12-28T08:00:00.000Z","score":1,"reported_replies":1},
+            {"url":"https://www.reddit.com/r/ClaudeAI/comments/new2/post/","title":"列表尾部仍晚于窗口终点","author":"b","active_at":"2026-12-28T06:00:00.000Z","score":1,"reported_replies":1}
+        ]);
+        unreached["posts"]=json!([]);
+        unreached["coverage"]=json!({"listed":2,"selected":0,"bodies":0,"pages":1,"window_proven":false,
+            "missing_time_or_identity":0,"state":"partial","reason":"page_or_time_limit_before_window_start","reported_replies":0});
+        let finish=post(&app,headers(Some(TOKEN)),json!({"action":"finish","id":id,"lease":claim["job"]["lease"],"browser":browser(),
+            "outcome":"capture","capture":unreached})).await;
+        assert!(finish.is_ok(),"未达窗口捕获交回失败: {:?}",finish.err().map(|e|e.1));
+        let repair=post(&app,headers(None),json!({"action":"repair","day":DAY,"source":"ClaudeAI","actor":"tester",
+            "reason":"列表尾部仍在窗口终点之后，原捕获对目标窗口没有任何覆盖证据"})).await;
+        assert!(repair.is_ok(),"未达窗口捕获应可修复重采: {:?}",repair.err().map(|e|e.1));
+        assert_eq!(repair.unwrap().0["job_id"],json!(id));
+        let c=crate::connection(&app.db).unwrap();
+        let state:String=c.query_row("SELECT state FROM forum_reddit_intake_jobs WHERE id=?1",[id],|r|r.get(0)).unwrap();
+        assert_eq!(state,"queued");
+        let events:i64=c.query_row("SELECT COUNT(*) FROM forum_reddit_intake_events WHERE job_id=?1 AND kind='repair_requeued'",[id],|r|r.get(0)).unwrap();
+        assert_eq!(events,1);
+    }
+
+    #[tokio::test]
+    async fn repair_rejects_reddit_true_partial_coverage(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let app=fixture();
+        let grant=post(&app,headers(None),json!({"action":"grant","day":DAY,"source":"cursor","actor":"tester"})).await.unwrap().0;
+        let id=grant["job_id"].as_i64().unwrap();
+        let claim=post(&app,headers(Some(TOKEN)),json!({"action":"claim","id":id,"browser":browser()})).await.unwrap().0;
+        let mut partial=reddit_capture("cursor");
+        partial["pages"][0]["posts"]=json!([
+            {"url":"https://www.reddit.com/r/cursor/comments/in1/post/","title":"窗内帖","author":"a","active_at":"2026-12-28T06:00:00+08:00","score":1,"reported_replies":1},
+            {"url":"https://www.reddit.com/r/cursor/comments/in2/post/","title":"仍未到窗口起点","author":"b","active_at":"2026-12-27T08:00:00+08:00","score":1,"reported_replies":1}
+        ]);
+        partial["coverage"]=json!({"listed":2,"selected":2,"bodies":1,"pages":2,"window_proven":false,
+            "missing_time_or_identity":0,"state":"partial","reason":"page_or_time_limit_before_window_start","reported_replies":2});
+        let finish=post(&app,headers(Some(TOKEN)),json!({"action":"finish","id":id,"lease":claim["job"]["lease"],"browser":browser(),
+            "outcome":"capture","capture":partial})).await;
+        assert!(finish.is_ok(),"真实部分覆盖捕获交回失败: {:?}",finish.err().map(|e|e.1));
+        let repair=post(&app,headers(None),json!({"action":"repair","day":DAY,"source":"cursor","actor":"tester",
+            "reason":"真实部分覆盖不能用修复洗掉"})).await;
+        assert!(repair.is_err(),"已有窗内证据的真实 partial 不得修复重采");
     }
 
     #[tokio::test]
