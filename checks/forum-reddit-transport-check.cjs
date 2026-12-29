@@ -71,25 +71,41 @@ function transportWorld(listingForUrl) {
     scripting: {executeScript: async ({target, func, args}) => {
       world.scriptCalls += 1;
       const source = String(func);
+      if (args && args.length === 4) {
+        world.expansionCalls = world.expansionCalls || [];
+        world.expansionCalls.push(args);
+        return [{result: {count: 27, oldest: 0, rounds: 1, scrolls: 0, stable: 0, stop_reason: "window_start_reached"},
+          documentId: target.documentIds ? target.documentIds[0] : "doc-1"}];
+      }
       if (args && args.length === 2) {
         const [kind, mode] = args;
         const tab = world.tabs.get(target.tabId);
         const customListing = mode === "listing" && listingForUrl ? listingForUrl(tab && tab.url || "") : null;
-        const result = mode === "listing" ? {
+        const result = mode === "listing" ? (kind === "reddit" ? {
+          page_kind: "listing", url: "https://www.reddit.com/r/ClaudeAI/new/", final_url: "https://www.reddit.com/r/ClaudeAI/new/",
+          observed_at: new Date().toISOString(), posts: [
+            {url: "https://www.reddit.com/r/ClaudeAI/comments/in1/post/", title: "窗内帖", author: "a", active_at: "2026-12-28T06:00:00+08:00", reported_replies: 2},
+            {url: "https://www.reddit.com/r/ClaudeAI/comments/old1/post/", title: "窗前旧帖", author: "b", active_at: "2026-12-27T06:00:00+08:00", reported_replies: 1},
+          ],
+        } : {
           page_kind: "listing", url: "https://www.v2ex.com/go/deals", final_url: "https://www.v2ex.com/go/deals",
           observed_at: new Date().toISOString(), items: customListing ? customListing.items : [
             {url: "https://www.v2ex.com/t/123", title: "测试优惠", active_at: "2026-12-28T06:00:00+08:00", reported_replies: 2},
             {url: "https://www.v2ex.com/t/100", title: "窗前旧帖", active_at: "2026-12-27T06:00:00+08:00", reported_replies: 1},
           ], next_url: customListing ? customListing.next_url || null : null,
+        }) : (kind === "reddit" ? {
+          page_kind: "topic", url: "https://www.reddit.com/r/ClaudeAI/comments/in1/post/", final_url: "https://www.reddit.com/r/ClaudeAI/comments/in1/post/",
+          observed_at: new Date().toISOString(), body: "真实正文", body_truncated: false,
+          replies: [{author: "a", body: "回复"}], visible_replies: 1,
         } : {
           page_kind: "topic", url: "https://www.v2ex.com/t/123", final_url: "https://www.v2ex.com/t/123",
           observed_at: new Date().toISOString(), body: "真实正文", body_truncated: false,
           replies: [{author: "a", body: "回复"}], visible_replies: 1,
-        };
+        });
         return [{result, documentId: target.documentIds ? target.documentIds[0] : "doc-1"}];
       }
       if (/=> 1|=>1/.test(source)) return [{result: 1, documentId: "doc-1"}];
-      return [{result: {href: "https://www.v2ex.com/go/deals", ready: "complete", text: 1000, forum: true, reddit: false}, documentId: "doc-1"}];
+      return [{result: {href: "https://www.v2ex.com/go/deals", ready: "complete", text: 1000, forum: true, reddit: true}, documentId: "doc-1"}];
     }},
   };
   const packet = {source_id: "v2ex-deals", kind: "forum", url: "https://www.v2ex.com/go/deals", readonly: true,
@@ -149,6 +165,23 @@ function transportWorld(listingForUrl) {
   ck("lane 锚点是 reader-blank marker", !!win && typeof win.url === "string" && win.url.includes("reader-blank#ym-lane-forum-reddit"), win && win.url);
   ck("前台窗口已恢复", world.focusRestored === true);
   ck("transport 忙态复位", transport.busy() === false);
+
+  const redditFixture = transportWorld();
+  redditFixture.job.packet = {source_id: "ClaudeAI", kind: "reddit", url: "https://www.reddit.com/r/ClaudeAI/new/", readonly: true,
+    window: {date: "2026-12-28", start: "2026-12-27T07:30:00+08:00", end: "2026-12-28T07:30:00+08:00"},
+    collect: {request_interval_seconds: 4, reddit_topic_limit: 1, forum_page_limit: 1, forum_topic_limit: 0}};
+  const redditTransport = redditFixture.sandbox.YangmaoForumRedditTransport.create({
+    engine: () => "chrome", pairingToken: async () => "token", waiting: async () => {}, reloading: () => false, stops: new Map(),
+  });
+  await redditTransport.poll();
+  const expansionCall = redditFixture.world.expansionCalls && redditFixture.world.expansionCalls[0];
+  ck("Reddit 滚动扩展按请求间隔传步长并使用有界深度", !!expansionCall && expansionCall[0] === "reddit" &&
+    expansionCall[1] === Date.parse("2026-12-27T07:30:00+08:00") && expansionCall[2] === 120 && expansionCall[3] === 4000,
+    JSON.stringify(expansionCall));
+  const redditFinish = redditFixture.world.finishBodies[0] || {};
+  ck("Reddit listing 回执带 expansion 诊断", !!(redditFinish.capture && redditFinish.capture.pages && redditFinish.capture.pages[0] &&
+    redditFinish.capture.pages[0].expansion && redditFinish.capture.pages[0].expansion.stop_reason),
+    JSON.stringify(redditFinish.capture && redditFinish.capture.pages && redditFinish.capture.pages[0] && redditFinish.capture.pages[0].expansion));
 
   const background = fs.readFileSync(path.join(EXT, "background.js"), "utf8");
   ck("background 装载 forum-reddit 模块", background.includes('importScripts("forum-reddit.js")') && background.includes('importScripts("forum-reddit-transport.js")'));
