@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -328,6 +329,129 @@ def inventory(folder):
             require(path.is_file(),f"缺图，报 CEO：{path}")
             result.setdefault(f"{kind}{number:02}",[]).append(str(path))
     return result
+
+
+def project_fps(project):
+    index = project / "index.html"
+    require(index.is_file(), f"sample-shots 缺少工程 index.html：{index}")
+    match = re.search(r'data-fps="(\d+)"', index.read_text(encoding="utf-8-sig"))
+    require(match, f"sample-shots 无法从工程 index.html 读取 data-fps：{index}")
+    fps = int(match.group(1))
+    require(fps > 0, f"sample-shots 工程 fps 无效：{fps}")
+    return fps
+
+
+def round_timeline_frame(seconds, fps):
+    return int(math.floor(seconds * fps + 0.5))
+
+
+def sample_shot_plan(project, guide_path=None):
+    project = Path(project)
+    guide_path = Path(guide_path) if guide_path else project.parent / "guide.json"
+    timeline_path = project / "timeline.json"
+    require(guide_path.is_file(), f"sample-shots 缺少 guide.json：{guide_path}")
+    require(timeline_path.is_file(), f"sample-shots 缺少 timeline.json：{timeline_path}")
+    fps = project_fps(project)
+    guide = assembly.read(guide_path)
+    timeline = assembly.read(timeline_path)
+    guide_shots = guide.get("shots")
+    timeline_shots = timeline.get("shots")
+    require(isinstance(guide_shots, list) and bool(guide_shots), f"sample-shots guide.json 没有 shots：{guide_path}")
+    require(isinstance(timeline_shots, list) and bool(timeline_shots), f"sample-shots timeline.json 没有 shots：{timeline_path}")
+    by_id = {row.get("shot") or row.get("id"): row for row in timeline_shots if row.get("shot") or row.get("id")}
+    rows = []
+    for ordinal, guide_row in enumerate(sorted(guide_shots, key=lambda row: (row.get("start", 0), row.get("id") or row.get("shot") or "")), 1):
+        shot_id = guide_row.get("id") or guide_row.get("shot")
+        require(isinstance(shot_id, str) and shot_id.strip(), f"sample-shots guide.json 第 {ordinal} 镜缺少 id")
+        timeline_row = by_id.get(shot_id)
+        require(timeline_row is not None, f"sample-shots guide 镜头不在 timeline.json：{shot_id}")
+        for field in ("start", "end"):
+            require(type(guide_row.get(field)) in (int, float) and type(timeline_row.get(field)) in (int, float),
+                    f"sample-shots {shot_id} 缺少数值 {field}")
+            require(abs(float(guide_row[field]) - float(timeline_row[field])) <= 0.002,
+                    f"sample-shots {shot_id} guide/timeline {field} 不一致：{guide_row[field]} vs {timeline_row[field]}")
+        start, end = float(timeline_row["start"]), float(timeline_row["end"])
+        require(end > start, f"sample-shots {shot_id} 时间区间无效：{start}–{end}")
+        start_exact, end_exact = start * fps, end * fps
+        start_frame, end_frame = round(start_exact), round(end_exact)
+        require(abs(start_exact - start_frame) <= 0.002 and abs(end_exact - end_frame) <= 0.002,
+                f"sample-shots {shot_id} timeline 边界不在工程帧网格上：{start}–{end} @ {fps}fps")
+        mid_sec = (start + end) / 2
+        frame = round_timeline_frame(mid_sec, fps)
+        rows.append({
+            "shot": shot_id,
+            "ordinal": ordinal,
+            "start": start,
+            "end": end,
+            "mid_sec": mid_sec,
+            "fps": fps,
+            "frame": frame,
+            "timeline_start_frame": int(start_frame),
+            "timeline_end_frame": int(end_frame),
+            "spoken": timeline_row.get("spoken") or guide_row.get("spoken") or "",
+        })
+    return {"project": str(project), "guide": str(guide_path), "fps": fps, "shots": rows}
+
+
+def sample_shots(project, output, workers=2, guide=None):
+    project = Path(project)
+    output = Path(output)
+    require(type(workers) is int and workers >= 1, f"sample-shots workers 必须是正整数：{workers}")
+    plan = sample_shot_plan(project, guide)
+    frames = [row["frame"] for row in plan["shots"]]
+    first_frame, last_frame = min(frames), max(frames) + 1
+    workers = min(workers, last_frame - first_frame)
+    spans = []
+    for slot in range(workers):
+        start = first_frame + math.floor((last_frame - first_frame) * slot / workers)
+        stop = first_frame + math.floor((last_frame - first_frame) * (slot + 1) / workers)
+        spans.append((start, stop))
+    render_dir = output / "rendered-parts"
+    frames_dir = output / "frames"
+    render_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    spans_arg = ",".join(f"{start}:{stop}" for start, stop in spans)
+    subprocess.run(["node", str(HERE / "render-edition.mjs"), str(project), str(render_dir), spans_arg,
+                    str(first_frame), str(workers), "full"], check=True)
+    for row in plan["shots"]:
+        slot = next((index for index, (start, stop) in enumerate(spans) if start <= row["frame"] < stop), None)
+        require(slot is not None, f"sample-shots 帧号不在渲染区间内：{row['shot']} frame {row['frame']}")
+        part = render_dir / f"part-{slot}.mp4"
+        require(part.is_file(), f"sample-shots 渲染器未产出：{part}")
+        local_frame = row["frame"] - spans[slot][0]
+        target = frames_dir / f"{row['ordinal']:03d}-{row['shot']}-f{row['frame']}.jpg"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(part), "-vf", f"select=eq(n\\,{local_frame})",
+                        "-vframes", "1", str(target)], check=True)
+        require(target.is_file() and target.stat().st_size > 0, f"sample-shots 抽帧失败：{target}")
+        row["image"] = str(target)
+        row["span"] = list(spans[slot])
+
+    from PIL import Image, ImageDraw
+    thumb_width, label_height, columns = 480, 44, 3
+    tiles = []
+    for row in plan["shots"]:
+        with Image.open(row["image"]) as source:
+            image = source.convert("RGB")
+        ratio = thumb_width / image.width
+        image = image.resize((thumb_width, max(1, round(image.height * ratio))))
+        tile = Image.new("RGB", (thumb_width, image.height + label_height), "white")
+        tile.paste(image, (0, label_height))
+        draw = ImageDraw.Draw(tile)
+        draw.text((8, 5), f"{row['shot']}  {row['mid_sec']:.3f}s", fill="black")
+        draw.text((8, 24), f"frame {row['frame']} @ {row['fps']}fps", fill="black")
+        tiles.append(tile)
+    cell_height = max(tile.height for tile in tiles)
+    rows_count = math.ceil(len(tiles) / columns)
+    sheet = Image.new("RGB", (columns * thumb_width, rows_count * cell_height), "#dddddd")
+    for index, tile in enumerate(tiles):
+        sheet.paste(tile, ((index % columns) * thumb_width, (index // columns) * cell_height))
+    contact_sheet = output / "sample-shots-contact-sheet.jpg"
+    sheet.save(contact_sheet, quality=92)
+    report = {**plan, "output": str(output), "spans": [list(span) for span in spans],
+              "workers": workers, "contact_sheet": str(contact_sheet)}
+    assembly.write(output / "sample-shots.json", report)
+    print(json.dumps({"contact_sheet": str(contact_sheet), "shots": len(plan["shots"]), "fps": plan["fps"]}, ensure_ascii=False))
+    return contact_sheet
 
 
 def gate(stage, project, *args):
@@ -672,6 +796,13 @@ def prepare_episode(day, revision):
 
 def run(args):
     check_tools()
+    if args.stage == "sample-shots":
+        require(args.project, "sample-shots 需要 --project <已装配工程目录>")
+        require(args.output, "sample-shots 需要 --output <拼图输出目录>")
+        sample_shots(args.project, args.output, workers=args.workers, guide=args.guide)
+        return
+    require(args.date, "需要 --date YYYY-MM-DD")
+    require(args.revision, "需要 --revision daily-vN")
     day = date.fromisoformat(args.date).isoformat()
     require(re.fullmatch(r"daily-v[1-9]\d*",args.revision), "版本格式：daily-v1 / daily-v2")
     if args.stage == "preflight":
@@ -866,12 +997,16 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage",choices=["preflight","prepare-episode","plan","build","preview","export"])
-    parser.add_argument("--date",required=True)
-    parser.add_argument("--revision",required=True)
+    parser.add_argument("stage",choices=["preflight","prepare-episode","plan","build","preview","export","sample-shots"])
+    parser.add_argument("--date")
+    parser.add_argument("--revision")
     parser.add_argument("--approved")
     parser.add_argument("--cut")
     parser.add_argument("--editions",choices=["auto","all","cn,hant","x"],default="auto")
     parser.add_argument("--covers-dir")
     parser.add_argument("--review")
+    parser.add_argument("--project")
+    parser.add_argument("--guide")
+    parser.add_argument("--output")
+    parser.add_argument("--workers",type=int,default=2)
     run(parser.parse_args())

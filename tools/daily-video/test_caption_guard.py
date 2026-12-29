@@ -37,6 +37,16 @@ class CaptionGuardTest(unittest.TestCase):
         for token in ("OpenAI", "Antigravity", "Devin", "Hy4.1 flash", "Grok 4.8", "1.8T"):
             self.assertIn(token, joined_display)
 
+    def test_build_captions_never_splits_dialogue_bigram(self):
+        text = "ChatGPT Plus 的普通 High 文本对话现在也开始消耗 Work 和 Codex 的共享额度。"
+        spoken, display = common.build_captions(text)
+        self.assertEqual(common.chars("".join(spoken)), common.chars(text))
+        self.assertTrue(any("对话" in line for line in display), display)
+        self.assertFalse(any(line.endswith("对") for line in display), display)
+        self.assertFalse(any(line.startswith("话") for line in display), display)
+        for line in display:
+            self.assertLessEqual(len(line), common.MAX_DISPLAY_CAPTION_LEN)
+
     def test_format_display_caption_preserves_valid_tokens(self):
         self.assertEqual(common.format_display_caption("北京明早 08:00 前落地，"), "北京明早 08:00 前落地")
         self.assertEqual(common.format_display_caption("六天冲上一千六百颗星。"), "6 天冲上 1,600 颗星")

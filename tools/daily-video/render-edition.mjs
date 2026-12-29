@@ -5,11 +5,57 @@ import { once } from 'node:events';
 import { join, resolve } from 'node:path';
 
 const [projectArg, outputArg, firstArg, lastArg, workersArg, phoneArg] = process.argv.slice(2);
+function frameUsageError(param, received, expectation) {
+  console.error(`render-edition 帧号参数错误：${param} 收到 ${JSON.stringify(received)}。${expectation}。正确示例：node render-edition.mjs <project> <out> "0:30" 0 1 full`);
+  console.error(`render-edition frame argument error: ${param} received ${JSON.stringify(received)}. ${expectation}. Correct example: node render-edition.mjs <project> <out> "0:30" 0 1 full`);
+  process.exit(2);
+}
+function nonNegativeFrame(value, param) {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+    frameUsageError(param, value, '必须是非负整数帧号 / must be a non-negative integer frame number');
+  }
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    frameUsageError(param, value, '必须是非负整数帧号 / must be a non-negative integer frame number');
+  }
+  return parsed;
+}
+if (!projectArg || !outputArg || !firstArg || lastArg === undefined) {
+  frameUsageError('arguments', process.argv.slice(2), '必须提供 project、output、first/spans、last、workers、mode / project, output, first-or-spans, last, workers and mode are required');
+}
+const workers = Number(workersArg ?? 1);
+if (!Number.isInteger(workers) || workers < 1) {
+  frameUsageError('workers', workersArg, 'workers 必须是正整数，且 spans 数量必须等于 workers / must be a positive integer matching the span count');
+}
+let spans = null;
+let first;
+if (firstArg.includes(':')) {
+  spans = firstArg.split(',').map((piece, index) => {
+    const parts = piece.split(':');
+    if (parts.length !== 2) {
+      frameUsageError(`spans[${index}]`, piece, '每个区间必须是 start:stop / each span must be start:stop');
+    }
+    const start = nonNegativeFrame(parts[0], `spans[${index}].start`);
+    const stop = nonNegativeFrame(parts[1], `spans[${index}].stop`);
+    if (stop <= start) {
+      frameUsageError(`spans[${index}]`, piece, 'stop 必须大于 start / stop must be greater than start');
+    }
+    return [start, stop];
+  });
+  if (spans.length !== workers) {
+    frameUsageError('spans.length', `${spans.length} (workers=${workers})`, 'spans.length 必须等于 workers，例如 workers=2 时传 "0:30,30:60" / spans.length must equal workers');
+  }
+  first = spans[0][0];
+} else {
+  first = nonNegativeFrame(firstArg, 'first');
+}
+const last = nonNegativeFrame(lastArg, 'last');
+if (!spans && last <= first) {
+  frameUsageError('first,last', `${first}:${last}`, 'last 必须大于 first；如需分段请传 "0:30,30:60" / last must be greater than first');
+}
 const project = resolve(projectArg);
 const out = resolve(outputArg);
-const spans = firstArg.includes(":") ? firstArg.split(",").map(s => s.split(":").map(Number)) : null; const first = Number(firstArg);
-const last = Number(lastArg);
-const workers = Number(workersArg ?? 1); const phone = phoneArg === "phone"; const fps = phone ? 15 : 30;
+const phone = phoneArg === "phone"; const fps = phone ? 15 : 30;
 // hyperframes dist internals are hash-named build artifacts that change on every
 // upgrade (0.10.52 refresh destroyed the pinned filenames). Discover the barrel
 // file for each symbol by scanning export statements at runtime instead.
