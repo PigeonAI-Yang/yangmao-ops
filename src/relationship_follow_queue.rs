@@ -384,6 +384,7 @@ fn serve_next(app:&App,policy_auto:bool)->ApiResult<Value>{
     drop(reader);
     match plan {
         NextPlan::Return(value)=>Ok(value),
+        NextPlan::DailyBudgetExhausted(attempts)=>finish_next_daily_budget_exhausted(&app.db,&attempts,now),
         NextPlan::SourceChanged(task)=>finish_next_source_changed(&app.db,task,now),
         NextPlan::PolicyChanged(task)=>finish_next_policy_changed(&app.db,task,now),
         NextPlan::Unknown(task,reason)=>finish_next_unknown(&app.db,task,&reason,now),
@@ -416,6 +417,7 @@ struct NextJobPlan {
 
 enum NextPlan {
     Return(Value),
+    DailyBudgetExhausted(Vec<(String,f64)>),
     SourceChanged(i64),
     PolicyChanged(i64),
     Unknown(i64,String),
@@ -474,6 +476,9 @@ fn plan_next(c:&Connection,reader:&Path,policy_auto:bool,now:DateTime<Utc>)->Api
     ){
         Ok(_)=>{},
         Err(crate::ApiError(StatusCode::CONFLICT,reason))=>{
+            if automatic&&execution::is_daily_budget_conflict(&reason){
+                return Ok(NextPlan::DailyBudgetExhausted(legacy.follow_attempts.clone()));
+            }
             if automatic&&(reason.starts_with("同一对象已有未决动作")||reason.starts_with("原关系流水")){
                 return Ok(NextPlan::Unknown(task,reason));
             }
@@ -483,6 +488,43 @@ fn plan_next(c:&Connection,reader:&Path,policy_auto:bool,now:DateTime<Utc>)->Api
     };
     Ok(NextPlan::Commit(NextJobPlan{task,day,actor,uid,target,deadline,
         budget_version,automatic,policy_auto,legacy}))
+}
+
+fn close_daily_budget_exhausted(c:&Connection,legacy:&[(String,f64)],now:DateTime<Utc>)->ApiResult<usize>{
+    let tasks={
+        let mut q=c.prepare("SELECT q.task FROM relationship_follow_queue q
+            JOIN relationship_follow_auto a ON a.task=q.task WHERE q.state='queued'").map_err(sql)?;
+        let rows=q.query_map([],|r|r.get::<_,i64>(0)).map_err(sql)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
+        rows
+    };
+    let mut closed=0;
+    for task in tasks {
+        let version=budget_version(c,task).map_err(sql)?;
+        let blocked=match execution::check_follow_budget(c,now,legacy,version){
+            Ok(_)=>false,
+            Err(crate::ApiError(StatusCode::CONFLICT,reason))=>execution::is_daily_budget_conflict(&reason),
+            Err(error)=>return Err(error),
+        };
+        if !blocked{continue;}
+        let changed=c.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
+            reason='daily_budget_exhausted' WHERE task=?1 AND state='queued'",
+            params![task,now.to_rfc3339()]).map_err(sql)?;
+        if changed==1{
+            c.execute("UPDATE role_work SET state='received' WHERE id=?1 AND state='claimed'",[task]).map_err(sql)?;
+            closed+=1;
+        }
+    }
+    Ok(closed)
+}
+
+fn finish_next_daily_budget_exhausted(db:&Path,legacy:&[(String,f64)],now:DateTime<Utc>)->ApiResult<Value>{
+    let mut c=crate::connection(db)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let meter=crate::tx_meter::TxMeter::enter("relationship_follow_queue.next_commit");
+    let closed=close_daily_budget_exhausted(&tx,legacy,now)?;
+    tx.commit().map_err(sql)?;meter.committed();
+    Ok(json!({"job":null,"waiting_reason":"daily_budget_exhausted","closed":closed}))
 }
 
 fn finish_next_source_changed(db:&Path,task:i64,now:DateTime<Utc>)->ApiResult<Value>{
@@ -582,6 +624,11 @@ fn commit_next(db:&Path,plan:NextJobPlan,now:DateTime<Utc>)->ApiResult<Value>{
     let authorized=match lane.authorize_with_legacy(&tx,&plan.legacy,&target,&uid,now,plan.budget_version){
         Ok(config)=>config,
         Err(crate::ApiError(StatusCode::CONFLICT,reason))=>{
+            if plan.automatic&&execution::is_daily_budget_conflict(&reason){
+                let closed=close_daily_budget_exhausted(&tx,&plan.legacy.follow_attempts,now)?;
+                tx.commit().map_err(sql)?;meter.committed();
+                return Ok(json!({"job":null,"waiting_reason":"daily_budget_exhausted","closed":closed}));
+            }
             if plan.automatic&&(reason.starts_with("同一对象已有未决动作")||reason.starts_with("原关系流水")){
                 tx.execute("UPDATE relationship_follow_queue SET state='not_submitted',finished_at=?2,
                     reason='relationship_result_unknown' WHERE task=?1 AND state='queued'",
@@ -817,4 +864,101 @@ mod tests {
         let retry=serve_readback_next(&app).unwrap();
         assert!(retry["job"].is_null(),"readback retry must not issue a second lease: {retry}");
     }
+
+    #[test]
+    fn daily_budget_exhausted_automatic_queue_closes_terminal_and_leaves_downstream_idle() {
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("yma-follow-budget-{}-{nonce}",std::process::id()));
+        std::fs::create_dir_all(root.join(".scratch")).unwrap();
+        let db=root.join("ops.sqlite3");
+        let reader=root.join("reader");
+        std::fs::create_dir_all(reader.join(".scratch")).unwrap();
+        drop(crate::connection(&db).unwrap());
+        {
+            let legacy=Connection::open(reader.join(".scratch/x_executor.sqlite3")).unwrap();
+            legacy.execute_batch(
+                "CREATE TABLE follow_action(id INTEGER PRIMARY KEY,verdict TEXT,button_id TEXT,
+                    handle TEXT,pressed_at REAL);").unwrap();
+        }
+        {
+            let review=Connection::open(reader.join(".scratch/firefox_nightly_review.sqlite3")).unwrap();
+            review.execute_batch(
+                "CREATE TABLE target(id INTEGER PRIMARY KEY,handle TEXT);
+                 CREATE TABLE review_submit(id INTEGER PRIMARY KEY,target_id INTEGER,account TEXT,
+                    uid TEXT,confirmed_at TEXT,cancelled_at TEXT,dispatched_at TEXT,intended_at TEXT);").unwrap();
+        }
+        let now=Utc::now();
+        let day=now.with_timezone(&FixedOffset::east_opt(28_800).unwrap()).date_naive().to_string();
+        let at=now.to_rfc3339();
+        let due=(now-Duration::seconds(1)).to_rfc3339();
+        let spent_at=(now-Duration::seconds(30)).to_rfc3339();
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute(
+                "INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at)
+                 VALUES('relationship_follow',1,'00:00:00',NULL,3,'2026-01-01T00:00:00Z')",[]).unwrap();
+            c.execute(
+                "INSERT INTO task_parameter_versions(task,version,saved_at,actor,reason,body)
+                 VALUES('relationship_follow',7,'2026-01-01T00:00:00Z','CEO','test',?1)",
+                [json!({"daily_limit":1,"rolling_hour_limit":1,
+                    "empty_discovery_min_seconds":55,"empty_discovery_max_seconds":90,
+                    "manual_gap_min_seconds":1,"manual_gap_max_seconds":1}).to_string()]).unwrap();
+            c.execute(
+                "INSERT INTO growth_browser_batches(day,batch_key,run,started_at,finished_at,body)
+                 VALUES(?1,'budget-capture',151,?2,?2,?3)",
+                params![day,at,json!({"sha256":"sha-budget","policy_version":11,
+                    "parameter_version":7,"status":"captured","source":"workbench_chrome",
+                    "follow_mode":"automatic_uid_policy"}).to_string()]).unwrap();
+            for (task,target,uid) in [(9710_i64,"carol","123456789"),(9711,"dana","223456789"),(9712,"erin","323456789")] {
+                c.execute(
+                    "INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                     VALUES(?1,?2,'r'||?1,'relationship','关注候选','测试','工作台日历','采集','采集','claimed',?3)",
+                    params![task,day,at]).unwrap();
+                c.execute(
+                    "INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+                     VALUES(?1,?2,?3,'follow_candidate','test','test')",params![task,ACCOUNT,target]).unwrap();
+                c.execute(
+                    "INSERT INTO relationship_follow_queue(task,day,actor,uid,due_at,deadline,authorized_at,state)
+                     VALUES(?1,?2,'采集',?3,?4,?5,?4,'queued')",
+                    params![task,day,uid,due,NO_QUEUE_DEADLINE]).unwrap();
+                c.execute("INSERT INTO relationship_follow_auto(task,growth_sha,policy_version,config_version)
+                    VALUES(?1,'sha-budget',11,3)",[task]).unwrap();
+            }
+            c.execute(
+                "INSERT INTO relationship_rounds(day,kind,due,snapshot_rev,state,body)
+                 VALUES(?1,'follow_candidate','08:00',1,'closed',?2)",
+                params![day,json!({"assigned":[
+                    {"task":9710,"target":"carol","uid":"123456789"},
+                    {"task":9711,"target":"dana","uid":"223456789"},
+                    {"task":9712,"target":"erin","uid":"323456789"}]}).to_string()]).unwrap();
+            c.execute(
+                "INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                 VALUES(9709,?1,'r9709','relationship','已用额度','测试','工作台日历','采集','采集','received',?2)",
+                params![day,at]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence,confirmed_at)
+                 VALUES(9709,?1,'spenttarget','follow_candidate','采集','555555',?2,'{}','{}',?2)",
+                params![ACCOUNT,spent_at]).unwrap();
+        }
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=db.clone();
+        fixture.reader=reader;
+        let app=Arc::new(fixture);
+        let _role=crate::pool::enter_http_write_role("test follow daily budget Next");
+        let reply=serve_next(&app,true).unwrap();
+        assert!(reply["job"].is_null(),"daily-budget refusal must not lease the job: {reply}");
+        assert_eq!(reply["waiting_reason"],"daily_budget_exhausted");
+        assert_eq!(reply["closed"],3);
+        let c=crate::connection(&db).unwrap();
+        let row:(String,String,Option<String>,String)=c.query_row(
+            "SELECT q.state,q.reason,q.finished_at,w.state FROM relationship_follow_queue q
+             JOIN role_work w ON w.id=q.task WHERE q.task=9710",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!((row.0.as_str(),row.1.as_str(),row.2.is_some(),row.3.as_str()),
+            ("not_submitted","daily_budget_exhausted",true,"received"));
+        let downstream_busy:bool=c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM relationship_follow_queue WHERE day=?1 AND state IN ('queued','leased'))",
+            [&day],|r|r.get(0)).unwrap();
+        assert!(!downstream_busy,"closed over-budget rows must not count as growth downstream busy");
+    }
+
 }
