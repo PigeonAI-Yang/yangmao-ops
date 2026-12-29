@@ -45,35 +45,91 @@ function makePayload({ shape = "new", withFocal = true, replies = 1 } = {}) {
   ] } } };
 }
 
+function makeXwebPayload() {
+  const tweet = (id, text, screenName, verified) => ({
+    rest_id: id, legacy: {},
+    details: { full_text: text, created_at_ms: 1700000000000 + Number(id.slice(-3)) },
+    core: { user_results: { result: { core: { screen_name: screenName }, verification: { is_blue_verified: verified } } } },
+  });
+  return { data: { threaded_conversation_with_injections_v2: { instructions: [
+    { __typename: "TimelineAddEntries", entries: [
+      { entry_id: "tweet-" + FOCAL, sort_index: "1",
+        content: { __typename: "TimelineTimelineItem", content: { __typename: "TimelineTweet", tweet_results: { result: tweet(FOCAL, ROOT_TEXT, "alice", true) } } } },
+      { entry_id: "conversationthread-222", sort_index: "2",
+        content: { __typename: "TimelineTimelineModule", items: [
+          { item: { content: { tweet_results: { result: tweet("222", REPLY_TEXT, "bob", false) } } } },
+        ] } },
+    ] },
+  ] } } };
+}
+
+function makeXwebOperationHtml(variables) {
+  const encoded = JSON.stringify(variables).replace(/"/g, '\\"');
+  return '<!DOCTYPE html><html><body><script>key:"QWEBID12345' + encoded +
+    '",name:"TweetDetail";</script></body></html>';
+}
+
 function makeHtml(payload) {
   return "<!DOCTYPE html><html><body><script>var x={kind:0," +
     "value:" + JSON.stringify(JSON.stringify(payload)) +
     "};</script></body></html>" + " ".repeat(2048);
 }
 
-async function runScan(html, { status = 200, documentSsr = true, probe = null, hangFetch = false, hangText = false } = {}) {
+async function runScan(html, { status = 200, documentSsr = true, probe = null, hangFetch = false, hangText = false, fetcher = null, template = null } = {}) {
   // 假时钟：负例走模板等待循环时立即推进 Date.now，不真睡 26 秒。
   let now = Date.parse("2026-12-22T10:00:00Z");
   class FakeDate extends Date {
     constructor(...a) { if (a.length === 0) super(now); else super(...a); }
     static now() { return now; }
   }
+  const timers = [];
   const ctx = {
-    console, clearTimeout, AbortController, URL, URLSearchParams, JSON, Math,
+    console, AbortController, URL, URLSearchParams, JSON, Math,
     Date: FakeDate,
-    setTimeout: (fn, ms) => { now += (ms || 0); fn(); return 0; },
-    window: { __ymGqlHook: { template: () => null, entries: [], shadow: { batches: [] } } },
-    document: { cookie: "", readyState: "complete", visibilityState: "hidden",
+    setTimeout: (fn, ms) => {
+      const timer = { fn, due: now + (ms || 0), cancelled: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: (timer) => { if (timer) timer.cancelled = true; },
+    window: { __ymGqlHook: { template: () => template, entries: [], shadow: { batches: [] } } },
+    document: { cookie: "ct0=test-csrf", readyState: "complete", visibilityState: "hidden",
       getElementsByTagName: tag => tag === "script" && documentSsr ? [{ textContent: html }] : [] },
     location: { href: "https://x.com/alice/status/" + FOCAL + "?sort_replies=recency" },
-    fetch: async () => { ctx.fetchCalls = (ctx.fetchCalls || 0) + 1;
+    fetch: async (url) => { ctx.fetchCalls = (ctx.fetchCalls || 0) + 1;
+      ctx.fetchUrls = ctx.fetchUrls || [];
+      ctx.fetchUrls.push(String(url));
+      if (fetcher) return fetcher(url);
       if (hangFetch) return new Promise(() => {});
       return { status, text: async () => hangText ? new Promise(() => {}) : html, json: async () => JSON.parse(html) }; },
   };
   vm.createContext(ctx);
   vm.runInContext(SRC, ctx);
-  const raw = await ctx.chromeGrowthApiScan({ focalTweetId: FOCAL, budget_ms: 9000 });
-  if (probe) probe.fetchCalls = ctx.fetchCalls || 0;
+  const scanPromise = ctx.chromeGrowthApiScan({ focalTweetId: FOCAL, budget_ms: 9000 });
+  let finished = false;
+  let raw = null;
+  let scanError = null;
+  scanPromise.then(value => { finished = true; raw = value; }, error => { finished = true; scanError = error; });
+  for (let guard = 0; guard < 1000 && !finished; guard++) {
+    await new Promise(resolve => setImmediate(resolve));
+    if (finished) break;
+    const pending = timers.filter(timer => !timer.cancelled);
+    if (!pending.length) {
+      await new Promise(resolve => setTimeout(resolve, 1));
+      continue;
+    }
+    pending.sort((a, b) => a.due - b.due);
+    const timer = pending[0];
+    timer.cancelled = true;
+    now = Math.max(now, timer.due);
+    timer.fn();
+  }
+  if (!finished) throw new Error("scan harness event loop stalled");
+  if (scanError) throw scanError;
+  if (probe) {
+    probe.fetchCalls = ctx.fetchCalls || 0;
+    probe.fetchUrls = ctx.fetchUrls || [];
+  }
   return JSON.parse(raw);
 }
 
@@ -125,6 +181,74 @@ async function runScan(html, { status = 200, documentSsr = true, probe = null, h
     const body = await runScan("<html><body>" + "x".repeat(3000) + "</body></html>", { documentSsr: false, hangText: true });
     ck("response.text 永悬同样收口", body.status === "template_timeout" && body.ssr?.error === "timeout",
       JSON.stringify({ status: body.status, ssr: body.ssr }));
+  }
+  // 5c. x-web Relay SSR operation 记录 → 还原 queryId/变量模板，直接合成 TweetDetail API；新蛇形/深包装形状可解析
+  {
+    const probe = {};
+    const apiPayload = makeXwebPayload();
+    apiPayload.data.threaded_conversation_with_injections_v2.instructions[0].entries.push({
+      entry_id: "cursor-bottom-1", sort_index: "9",
+      content: { __typename: "TimelineTimelineCursor", cursor_type: "Bottom", value: "XWEB_CURSOR" },
+    });
+    const xwebHtml = makeXwebOperationHtml({
+      focalTweetId: "0", rankingMode: "Relevance", withFocalTweet: true,
+      cursor: "SSR_CURSOR", __relay_internal__pv__TestSwitch: true,
+    });
+    let apiUrl = null;
+    const apiUrls = [];
+    const j = await runScan("<html><body>empty</body></html>", {
+      documentSsr: false,
+      probe,
+      fetcher: async (url) => {
+        const text = String(url);
+        if (text.startsWith("https://x.com/i/web/status/")) {
+          return { status: 200, text: async () => xwebHtml, json: async () => ({}) };
+        }
+        if (text.includes("/i/api/graphql/QWEBID12345/TweetDetail")) {
+          apiUrl = apiUrl || text;
+          apiUrls.push(text);
+          return { status: 200, text: async () => JSON.stringify(apiPayload), json: async () => apiPayload };
+        }
+        return { status: 404, text: async () => "not found", json: async () => ({}) };
+      },
+    });
+    ck("x-web operation 扫描成功", j.status === "scanned", JSON.stringify(j).slice(0, 300));
+    ck("x-web transport=api_synthetic", j.transport === "api_synthetic", j.transport);
+    ck("x-web 深包装 root/reply 解析", j.root?.text === ROOT_TEXT && j.replies?.[0]?.text === REPLY_TEXT,
+      JSON.stringify({ root: j.root, replies: j.replies }));
+    ck("x-web 先取 /i/web/status 再取 GraphQL", probe.fetchUrls?.[0]?.startsWith("https://x.com/i/web/status/") && Boolean(apiUrl),
+      JSON.stringify(probe.fetchUrls));
+    ck("x-web SSR 诊断记录 query id", j.diagnostics?.ssr?.operation?.query_id === "QWEBID12345", JSON.stringify(j.diagnostics?.ssr));
+    const sent = apiUrl ? JSON.parse(new URL(apiUrl).searchParams.get("variables") || "{}") : {};
+    ck("x-web 变量覆盖 focal/ranking 且保留 Relay 开关",
+      sent.focalTweetId === FOCAL && sent.rankingMode === "Recency" && sent.withFocalTweet === true && sent.__relay_internal__pv__TestSwitch === true,
+      JSON.stringify(sent));
+    ck("x-web 首页 cursor 置 null", sent.cursor === null, JSON.stringify(sent));
+    const second = apiUrls[1] ? JSON.parse(new URL(apiUrls[1]).searchParams.get("variables") || "{}") : {};
+    ck("x-web 蛇形 Bottom cursor 触发第二页", second.cursor === "XWEB_CURSOR", JSON.stringify({ apiUrls, second }));
+  }
+  // 5d. 既有 hydration 模板路径不回归：模板优先、变量覆盖 focal/ranking、首页 cursor 删除
+  {
+    const probe = {};
+    const apiPayload = makePayload({ shape: "old" });
+    const templateVars = { focalTweetId: "0", rankingMode: "Relevance", cursor: "TEMPLATE_CURSOR", withQuickPromoteEligibilityTweetFields: true };
+    const templateUrl = "https://x.com/i/api/graphql/OLDQUERYID/TweetDetail?variables=" + encodeURIComponent(JSON.stringify(templateVars));
+    let apiUrl = null;
+    const j = await runScan("<html><body>empty</body></html>", {
+      documentSsr: false,
+      probe,
+      template: { url: templateUrl },
+      fetcher: async (url) => {
+        if (!apiUrl) apiUrl = String(url);
+        return { status: 200, text: async () => JSON.stringify(apiPayload), json: async () => apiPayload };
+      },
+    });
+    ck("hydration 模板扫描成功", j.status === "scanned", JSON.stringify(j).slice(0, 240));
+    ck("hydration 模板直取 API 不做 SSR refetch", apiUrl && apiUrl.includes("/OLDQUERYID/TweetDetail") && (probe.fetchUrls || []).every(u => u.includes("/OLDQUERYID/TweetDetail")), JSON.stringify(probe.fetchUrls));
+    const sent = apiUrl ? JSON.parse(new URL(apiUrl).searchParams.get("variables") || "{}") : {};
+    ck("hydration 模板变量覆盖且删除 cursor",
+      sent.focalTweetId === FOCAL && sent.rankingMode === "Recency" && !("cursor" in sent) && sent.withQuickPromoteEligibilityTweetFields === true,
+      JSON.stringify(sent));
   }
   // 6. 零回复（只有根帖+cursor）→ scanned, replies 0
   {
