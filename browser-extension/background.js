@@ -1460,7 +1460,7 @@ async function inspect(phase, expected) {
   // exactly-1 与 composer_ambiguous 语义不变。非回复模式此段完全不执行。
   if(replyMode){
     const parentHandle=expected.reply_to.replace(/^@/,"").toLowerCase().replace(/[^a-z0-9_]/g,"");
-    const ctxRe=new RegExp("(?:replying to|正在回复|回复给|回覆給|回覆给)\s+@"+parentHandle+"\b","i");
+    const ctxRe=new RegExp("(?:replying to|正在回复|回复给|回覆給|回覆给)\\s+@"+parentHandle+"\\b","i");
     for(const item of checks){
       if(item.reason)continue;
       const scope=item.root||item.node.parentElement;
