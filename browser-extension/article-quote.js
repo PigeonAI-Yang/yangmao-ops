@@ -68,15 +68,18 @@
     if(!column&&action==="readback")return {diag:{reason:"no_column",href:location.href.slice(0,120)}};
     const articles=column?[...column.querySelectorAll("article")].filter(a=>!a.parentElement?.closest("article")):[];
     const INTERACTIVE='a,button,[role="button"],[role="link"],[role="group"],time,[role="menu"],nav';
-    const leafBody=article=>{
+    // r162 实证（quote_readback_unknown, 2026-12-29 11589）：引用长文的钩帖行内嵌文章卡，
+    // 卡片摘要叶块比多段评论的单段叶块更长，最长叶pick会拿到卡片文本而非评论正文，
+    // 导致钩帖已发且逐字正确仍 no_match。改为叶块候选集：逐叶匹配，任一叶逐字命中即算。
+    const leafBodies=article=>{
       const td=article.querySelector('[data-testid="tweetText"]');
-      if(td)return td.innerText.trim();
+      if(td)return [(td.innerText||"").trim()].filter(Boolean);
       const cands=[...article.querySelectorAll('div,span,p')].map(el=>{
         if(el.closest(INTERACTIVE))return null;
         if(el.closest('article')!==article)return null;
         return {el,text:el.innerText||""};
       }).filter(c=>c&&c.text.trim());
-      if(!cands.length)return "";
+      if(!cands.length)return [];
       const leaves=cands.filter(c=>!cands.some(o=>o.el!==c.el&&c.el.contains(o.el)));
       const pool=leaves.length?leaves:cands;
       const lang=pool.filter(c=>c.el.tagName==="DIV"&&c.el.hasAttribute("lang"));
@@ -86,10 +89,11 @@
       const META=/^(?:@[\w.]{1,20}|\d+\s*(?:小时|分钟|秒|天|周|月|年)|刚刚|now)$/i;
       const base=lang.length?lang:pool;
       const content=base.filter(c=>!META.test(c.text.trim()));
-      const pick=(content.length?content:base)
-        .sort((a,b)=>b.text.length-a.text.length||((a.el.tagName==="SPAN")?1:0)-((b.el.tagName==="SPAN")?1:0))[0];
-      return pick?pick.text.trim():"";
+      const sorted=(content.length?content:base)
+        .sort((a,b)=>b.text.length-a.text.length||((a.el.tagName==="SPAN")?1:0)-((b.el.tagName==="SPAN")?1:0));
+      return [...new Set(sorted.map(c=>c.text.trim()))];
     };
+    const leafBody=article=>leafBodies(article)[0]||"";
     const statusHref=article=>{
       const t=article.querySelector("time")?.closest("a")?.href;
       if(t)return t;
@@ -154,10 +158,17 @@
       const isDetail=/\/status\/\d+$/.test(url);
       let ambiguous=false;
       for(const article of articles){
-        const raw=leafBody(article)||"";
-        const match=matchQuoteText(raw);
+        const bodies=leafBodies(article);
+        const raw=bodies[0]||"";
+        // 逐叶匹配：任一候选叶 exact/exact_flat 即命中；仅截断命中时保留最强 clipped。
+        let match=null;
+        for(const b of bodies){
+          const m=matchQuoteText(b);
+          if(m&&m.kind!=="clipped_prefix"){match=m;break;}
+          if(m&&!match)match=m;
+        }
         const link=statusHref(article);
-        const prefix=Boolean(raw)&&raw.includes(text.slice(0,15));
+        const prefix=bodies.some(b=>b&&b.includes(text.slice(0,15)));
         rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
           ...(match?.shown_units?{shown_units:match.shown_units}: {})});
         if(!match)continue;
