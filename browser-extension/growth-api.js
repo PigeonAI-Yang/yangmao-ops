@@ -304,6 +304,41 @@ function growthSsrNormalizeThread(data, focalId) {
   return found;
 }
 
+function growthSsrExtractXwebEscapedLiteral(html, start) {
+  if (typeof html !== "string" || html[start] !== "{") return null;
+  let end = -1;
+  let j = start + 1;
+  while (j < html.length) {
+    const c = html.charCodeAt(j);
+    if (c === 92) { j += 2; continue; }
+    if (c === 34) { end = j; break; }
+    j++;
+  }
+  if (end < 0) return null;
+  return { literal: html.slice(start, end).replace(/\\"/g, '"'), end };
+}
+
+function growthSsrExtractXwebOperation(html, operationName) {
+  if (typeof html !== "string" || html.length > 8388608) return null;
+  const recordPattern = /key:"([A-Za-z0-9_-]{10,44})\{/g;
+  let match;
+  while ((match = recordPattern.exec(html))) {
+    const start = match.index + match[0].length - 1;
+    const part = growthSsrExtractXwebEscapedLiteral(html, start);
+    if (!part) continue;
+    const tail = html.slice(part.end + 1, part.end + 180);
+    const nameMatch = /^,name:"([A-Za-z][A-Za-z0-9_]*)"/.exec(tail);
+    if (!nameMatch || nameMatch[1] !== operationName) continue;
+    try {
+      const variables = JSON.parse(part.literal);
+      if (variables && typeof variables === "object") {
+        return { queryId: match[1], operationName, variables };
+      }
+    } catch {}
+  }
+  return null;
+}
+
 function growthSsrExtractThreadPayload(html, focalId) {
   if (typeof html !== "string" || html.length < 2048 || html.length > 8388608) return null;
   const marker = '\\"threaded_conversation_with_injections_v2\\"';
@@ -332,17 +367,23 @@ function growthSsrExtractThreadPayload(html, focalId) {
 }
 
 async function growthSsrThreadPayload(focalId, budgetMs) {
-  const probe = { payload: null, source: null, html_bytes: 0, error: null };
+  const probe = { payload: null, source: null, html_bytes: 0, error: null, operation: null, operation_source: null };
   try {
     const scripts = document.getElementsByTagName("script");
     for (const script of scripts) {
       const html = script && script.textContent || "";
-      if (!html.includes("threaded_conversation_with_injections_v2")) continue;
+      if (!html.includes("threaded_conversation_with_injections_v2") && !html.includes('name:"TweetDetail"')) continue;
       probe.html_bytes = html.length;
       const data = growthSsrExtractThreadPayload(html, focalId);
       if (data) {
         probe.payload = data;
         probe.source = "document";
+        return probe;
+      }
+      const operation = growthSsrExtractXwebOperation(html, "TweetDetail");
+      if (operation) {
+        probe.operation = operation;
+        probe.operation_source = "document";
         return probe;
       }
     }
@@ -362,7 +403,7 @@ async function growthSsrThreadPayload(focalId, budgetMs) {
   });
   try {
     const response = await Promise.race([
-      fetch(location.href, { credentials: "include", signal: controller.signal }),
+      fetch("https://x.com/i/web/status/" + encodeURIComponent(focalId), { credentials: "include", signal: controller.signal }),
       timeout,
     ]);
     if (response.status !== 200) {
@@ -374,7 +415,13 @@ async function growthSsrThreadPayload(focalId, budgetMs) {
     const data = growthSsrExtractThreadPayload(html, focalId);
     if (data) {
       probe.payload = data;
-      probe.source = "same_document_fetch";
+      probe.source = "i_web_status_fetch";
+      return probe;
+    }
+    const operation = growthSsrExtractXwebOperation(html, "TweetDetail");
+    if (operation) {
+      probe.operation = operation;
+      probe.operation_source = "i_web_status_fetch";
     } else {
       probe.error = "payload_absent";
     }
@@ -554,24 +601,28 @@ async function chromeGrowthApiScan(options) {
     : 26000;
   const templateDeadline = Date.now() + innerBudget;
   let template = hook.template(focalId);
-  // 12-22 X 改版后 Thread 页不再发 TweetDetail XHR（模板恒缺席）。改为先读同一页面
-  // SSR 内嵌的 GraphQL 响应（结构与 API 响应一致；?sort_replies=recency 的 Recency
-  // 变量落在 SSR 载荷里）。只有真的合成 API 请求才记 api_synthetic，SSR 路径如实
-  // 记 transport=ssr_embedded，不冒充。
+  // 12-22 X 改版后 Thread 页不再发 TweetDetail XHR（模板恒缺席）。先读页面/嵌入状态页
+  // SSR：旧版直接内嵌 GraphQL 响应，x-web 内嵌 Relay operation 记录（queryId+变量模板）。
+  // 只有真的合成 API 请求才记 api_synthetic，SSR 响应直读路径如实记 transport=ssr_embedded。
   const ssrProbe = template ? null : await growthSsrThreadPayload(focalId,
     Math.min(8000, Math.max(1200, templateDeadline - Date.now() - 500)));
   const ssrPayload = ssrProbe && ssrProbe.payload;
+  const xwebOperation = ssrProbe && ssrProbe.operation;
   const ssrMode = Boolean(ssrPayload);
   const ssrDiagnostic = ssrProbe ? {
     source: ssrProbe.source,
     html_bytes: ssrProbe.html_bytes,
     error: ssrProbe.error,
+    operation: xwebOperation ? {
+      query_id: xwebOperation.queryId,
+      source: ssrProbe.operation_source,
+    } : null,
   } : null;
-  while (!template && !ssrPayload && Date.now() < templateDeadline) {
+  while (!template && !ssrPayload && !xwebOperation && Date.now() < templateDeadline) {
     await sleeping(Math.min(600, Math.max(0, templateDeadline - Date.now())));
     template = hook.template(focalId);
   }
-  if (!template && !ssrPayload) return out("template_timeout", { ssr: ssrDiagnostic });
+  if (!template && !ssrPayload && !xwebOperation) return out("template_timeout", { ssr: ssrDiagnostic });
   let base = null;
   let headers = null;
   if (template) {
@@ -590,6 +641,20 @@ async function chromeGrowthApiScan(options) {
     variables.rankingMode = "Recency";
     delete variables.cursor;
     base.searchParams.set("variables", JSON.stringify(variables));
+  } else if (xwebOperation) {
+    try {
+      base = new URL("https://x.com/i/api/graphql/" + xwebOperation.queryId + "/" + xwebOperation.operationName);
+      const variables = { ...(xwebOperation.variables || {}) };
+      variables.focalTweetId = focalId;
+      variables.rankingMode = "Recency";
+      variables.withFocalTweet = true;
+      variables.cursor = null;
+      base.searchParams.set("variables", JSON.stringify(variables));
+    } catch {
+      return out("template_malformed");
+    }
+  }
+  if (base) {
     const ct0 = (document.cookie.match(/(?:^|; )ct0=([^;]+)/) || [])[1];
     if (!ct0) return out("credentials_unconfirmed");
     headers = {
@@ -651,8 +716,18 @@ async function chromeGrowthApiScan(options) {
   }
   const firstInstructions = first?.data?.threaded_conversation_with_injections_v2?.instructions;
   if (!Array.isArray(firstInstructions)) return out("api_scan_unconfirmed", { shape: "no_instructions" });
-  const firstEntries = firstInstructions.find(i => i.type === "TimelineAddEntries");
-  if (!firstEntries || !Array.isArray(firstEntries.entries)) return out("api_scan_unconfirmed", { shape: "no_add_entries" });
+  const instructionEntries = (instructions) => {
+    const entries = [];
+    for (const instruction of instructions || []) {
+      if (Array.isArray(instruction && instruction.entries)) entries.push(...instruction.entries);
+      if (Array.isArray(instruction && instruction.addEntries && instruction.addEntries.entries)) entries.push(...instruction.addEntries.entries);
+      if (instruction && instruction.entry) entries.push(instruction.entry);
+      if (instruction && instruction.pinEntry && instruction.pinEntry.entry) entries.push(instruction.pinEntry.entry);
+    }
+    return entries;
+  };
+  const firstEntries = instructionEntries(firstInstructions);
+  if (!firstEntries.length) return out("api_scan_unconfirmed", { shape: "no_add_entries" });
   const parseEpoch = value => {
     const ms = Date.parse(value || "");
     return Number.isFinite(ms) ? ms : null;
@@ -665,9 +740,23 @@ async function chromeGrowthApiScan(options) {
   let malformed = 0;
   let orderViolations = 0;
   let lastEpoch = null;
+  const findTweetResult = (node) => {
+    const queue = [node];
+    let visited = 0;
+    while (queue.length && visited < 64) {
+      const current = queue.shift();
+      visited++;
+      if (!current || typeof current !== "object") continue;
+      if (current.tweet_results && current.tweet_results.result) return current.tweet_results.result;
+      for (const child of Object.values(current)) {
+        if (child && typeof child === "object") queue.push(child);
+      }
+    }
+    return null;
+  };
   const collect = (itemContent) => {
     if (!itemContent) return;
-    const result = itemContent.tweet_results && itemContent.tweet_results.result;
+    const result = itemContent.tweet_results && itemContent.tweet_results.result || findTweetResult(itemContent);
     if (!result) return;
     const tweet = result.tweet || result;
     if (!tweet.rest_id) return;
@@ -707,27 +796,28 @@ async function chromeGrowthApiScan(options) {
   };
   const parseEntries = (entries) => {
     for (const entry of entries) {
-      const entryId = String(entry.entryId || "");
-      const content = entry.content || {};
+      const entryId = String((entry && (entry.entryId || entry.entry_id)) || "");
+      const content = entry && entry.content || {};
       if (entryId.startsWith("tweet-" + focalId)) {
-        collect(content.itemContent);
+        collect(content.itemContent || content);
         continue;
       }
       if (entryId.startsWith("tweetdetailrelatedtweets")) { unrelated++; continue; }
       if (entryId.startsWith("conversationthread")) {
         for (const item of (content.items || [])) {
-          collect(item.item && item.item.itemContent);
+          collect((item && item.item) || item);
         }
         continue;
       }
-      if (entryId.startsWith("tweet-")) collect(content.itemContent);
+      if (entryId.startsWith("tweet-")) collect(content.itemContent || content);
     }
   };
   const bottomCursorOf = (instructions) => {
     let cursor = null;
     const walk = (node, depth) => {
       if (!node || typeof node !== "object" || depth > 8) return;
-      if (node.cursorType === "Bottom" && typeof node.value === "string") cursor = node.value;
+      const cursorType = node.cursorType || node.cursor_type;
+      if ((cursorType === "Bottom" || cursorType === "ShowMore") && typeof node.value === "string") cursor = node.value;
       for (const value of Object.values(node)) {
         if (value && typeof value === "object") walk(value, depth + 1);
       }
@@ -751,18 +841,16 @@ async function chromeGrowthApiScan(options) {
   let payload = first;
   for (let pageIndex = 0; pageIndex < 3; pageIndex++) {
     const instructions = payload?.data?.threaded_conversation_with_injections_v2?.instructions;
-    const addEntries = Array.isArray(instructions)
-      ? instructions.find(i => i.type === "TimelineAddEntries")
-      : null;
-    if (!addEntries || !Array.isArray(addEntries.entries)) {
+    const addEntries = Array.isArray(instructions) ? instructionEntries(instructions) : [];
+    if (!addEntries.length) {
       paginationEnd = "page_shape_unconfirmed";
       break;
     }
     const before = replies.length;
-    parseEntries(addEntries.entries);
-    entriesSeen += addEntries.entries.length;
+    parseEntries(addEntries);
+    entriesSeen += addEntries.length;
     const pageReplies = replies.length - before;
-    pages.push({ entries: addEntries.entries.length, new_replies: pageReplies });
+    pages.push({ entries: addEntries.length, new_replies: pageReplies });
     if (replies.length >= 60) { paginationEnd = "reply_limit"; break; }
     const cursor = bottomCursorOf(instructions);
     if (!cursor) { paginationEnd = "cursor_absent"; break; }

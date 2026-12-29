@@ -329,7 +329,7 @@ Content-Type: application/json
 
 `browser_tab_error` 不再是空理由：存执 `reply_diagnostic.api_scan` 会有界保留 `rounds/last/ssr/errors/failure`。`failure.error` 至少保留 `name/message`，有则保留 `code/phase/budget_ms`；`failure.tab/active_tab` 与 tab-ledger 归属只用于判断冻结标签、活动标签和车道冲突。长字符串、数组与对象会被明确截断并带 `truncated` 标记；不要把缺字段解读成“没有发生”，先以保留字段为准。
 
-线程页 SSR 兜底优先读取当前 document 内已有 `<script>` 载荷；只有 document 中没有可用 payload 时才同页 refetch，且 fetch/读 body 有内部超时。`diagnostics.ssr.source` 区分 `document` 与 `same_document_fetch`，`error` 可为 `document_read/http_N/payload_absent/timeout/network`。这只是证据口径，不改变候选素材授权与人工审定边界。
+线程页 SSR 兜底优先读取当前 document 内已有 `<script>` 载荷；没有可用 payload/operation 时改取 `https://x.com/i/web/status/<id>`（fetch/读 body 有内部超时），因为 x-web 只在该嵌入状态页携带 `TweetDetail` Relay operation/result 记录。若页面包含 `key:"<queryId>{...}",name:"TweetDetail"`，扩展保留 Relay 变量模板、覆盖 `focalTweetId/rankingMode=Recency/withFocalTweet` 后直接合成 GraphQL API 请求；`diagnostics.ssr.operation` 记录有界 `query_id/source`，`source` 可为 `document` 或 `i_web_status_fetch`。`diagnostics.ssr.error` 仍可为 `document_read/http_N/payload_absent/timeout/network`。这只是证据口径，不改变候选素材授权与人工审定边界。
 
 ## 取关死单未派发平账
 
