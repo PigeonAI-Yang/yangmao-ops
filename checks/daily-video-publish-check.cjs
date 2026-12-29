@@ -1095,8 +1095,12 @@ async function runBehaviorChecks() {
     assert.match(foreignResult.error, /不一致/);
 
     const navOnly = await runDeleteScenario({ useNavProfile: true });
+    const navOnlyResult = navOnly.calls.find((c) => c.action === "x_delete_target_result");
     const navOnlyFinish = navOnly.calls.find((c) => c.action === "finish");
     assert.strictEqual(navOnly.harness.isDeleted(), true);
+    assert.strictEqual(navOnlyResult.receipt.ownership.self_handle, "ymtuanlive");
+    assert.strictEqual(navOnlyResult.receipt.ownership.nav_candidate_count, 1);
+    assert.strictEqual(navOnlyResult.receipt.ownership.labeled_profile_count, 1);
     assert.strictEqual(navOnlyFinish.state, "completed");
 
     const blocked = await runDeleteScenario({ precheckStatus: 500 });
