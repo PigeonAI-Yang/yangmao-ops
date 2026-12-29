@@ -226,7 +226,12 @@ fn load(db: &Connection, task: i64) -> Result<Option<Entry>> {
 }
 const ARTICLE_GUARD: &str = "SELECT CASE
     WHEN EXISTS(SELECT 1 FROM x_local_dispatch WHERE origin=?1 AND account=?2 AND task<>?3
-      AND channel='x_article' AND intent IS NOT NULL AND state<>'published') THEN 'article_unresolved'
+      AND channel='x_article' AND intent IS NOT NULL AND state<>'published'
+      AND NOT (state='awaiting_reconciliation' AND post IS NOT NULL AND json_valid(outcome)
+        AND json_extract(outcome,'$.delivery.article')='published'
+        AND json_extract(outcome,'$.delivery.complete')=0
+        AND json_extract(outcome,'$.delivery.incident')='quote_hook_missing'
+        AND julianday(intent)<=julianday('now','-75 minutes'))) THEN 'article_unresolved'
     WHEN ?1='https://x.com' AND EXISTS(SELECT 1 FROM firefox_article_work w
       LEFT JOIN article_workbench_receipts b USING(task)
       WHERE w.task<>?3 AND w.public_url IS NULL AND
@@ -584,10 +589,12 @@ pub(crate) fn retry_direct_article_browser(
         .as_deref()
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .filter(|outcome| {
-            old.intent.is_none()
-                && old.payload.is_none()
-                && old.post.is_none()
-                && outcome["runner"] == SHELL_RUNNER
+            if old.intent.is_some() || old.payload.is_some() || old.post.is_some() {
+                return false;
+            }
+            let never_submitted_miss = old.state == "missed"
+                && outcome["reason"] == "window_elapsed_before_submit";
+            let shell_failure = outcome["runner"] == SHELL_RUNNER
                 && ((old.state == "blocked"
                     && outcome["reason"] == "thin_shell_preparation_failed"
                     && matches!(
@@ -597,9 +604,10 @@ pub(crate) fn retry_direct_article_browser(
                     || (old.state == "awaiting_reconciliation"
                         && outcome["reason"] == "thin_shell_exit_unknown"
                         && outcome["stage"] == "publish"
-                        && publish_evidence_without_submit(outcome)))
+                        && publish_evidence_without_submit(outcome)));
+            never_submitted_miss || shell_failure
         })
-        .ok_or_else(|| no("只有未离开本机且尚未点发布的失败可沿原排期补发；结果不明先对账"))?;
+        .ok_or_else(|| no("只有未离开本机且尚未点发布的失败、或未提交即过窗的 missed 直接排期可沿原排期补发；结果不明先对账"))?;
     window.check_due(day, Utc::now(), true)?;
     if pack.quote_copy().is_none() {
         return Err(no("本版缺 quote 钩帖文案；先把钩帖文案并入审定稿版再补发"));
@@ -610,8 +618,8 @@ pub(crate) fn retry_direct_article_browser(
     let at = now();
     let retry_of = json!({"reason":failure["reason"],"stage":failure["stage"],
         "updated_at":old.updated,"evidence_dir":failure["evidence_dir"]});
-    let data = json!({"reason":"thin_shell_materialize_retry_granted","runner":SHELL_RUNNER,
-        "retry_of":retry_of});
+    let data = json!({"reason":if old.state=="missed"{"thin_shell_missed_reschedule_granted"}else{"thin_shell_materialize_retry_granted"},
+        "runner":SHELL_RUNNER,"retry_of":retry_of});
     let changed = db
         .execute(
             "UPDATE x_local_dispatch SET due=?2,granted=?3,state='queued',outcome=?4,updated=?3
@@ -3027,6 +3035,280 @@ mod direct_article_schedule_tests {
             1,
             "补发必须沿原 dispatch row，不新增第二发布链"
         );
+    }
+
+    fn insert_prior_quote_only_reconciliation(
+        c: &Connection,
+        day: &str,
+        task: i64,
+        intent: DateTime<Utc>,
+    ) {
+        let stamp = intent.to_rfc3339();
+        let outcome = json!({
+            "url": format!("https://x.com/ymtuanlive/status/{POST_ID}"),
+            "reason": "thin_shell_delivered",
+            "runner": SHELL_RUNNER,
+            "delivery": {"article": "published", "quote_hook": "unconfirmed",
+                "complete": false, "incident": "quote_hook_missing"},
+        });
+        c.execute(
+            "INSERT INTO x_local_dispatch(task,day,fact,channel,rev,digest,actor,account,object,profile,origin,due,granted,state,intent,payload,post,outcome,updated,carrier)
+             VALUES(?1,?2,?3,'x_article',1,?4,?5,'@ymtuanlive',?6,'','https://x.com',?7,?7,'awaiting_reconciliation',?7,'{}',?8,?9,?7,'article_workbench')",
+            params![
+                task,
+                day,
+                format!("F-prior-{task}"),
+                "c".repeat(64),
+                ACTOR,
+                DIRECT_ARTICLE_OBJECT,
+                stamp,
+                POST_ID,
+                outcome.to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn tick_once(app: &Arc<App>, path: &Path) {
+        let mut tick_db = connection(path).unwrap();
+        tick_article_browser(app, &mut tick_db).unwrap();
+    }
+
+    #[test]
+    fn aged_quote_only_reconciliation_does_not_block_the_next_article() {
+        let (app, path) = store();
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        insert_prior_quote_only_reconciliation(
+            &db,
+            &day,
+            TASK + 1,
+            Utc::now() - Duration::minutes(76),
+        );
+        let (due_at, closes_at, due) = stamps(1);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+
+        let mut ready = false;
+        for _ in 0..60 {
+            if Utc::now() > due {
+                tick_once(&app, &path);
+            }
+            if load(&db, TASK).unwrap().unwrap().state == "ready_for_browser" {
+                ready = true;
+                break;
+            }
+            thread::sleep(StdDuration::from_millis(100));
+        }
+        assert!(ready, "已 published 仅 quote 待对账超过 75 分钟后不得继续拦截后续文章");
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(article_gate(&db, &row).unwrap(), None);
+    }
+
+    #[test]
+    fn fresh_quote_only_reconciliation_can_miss_but_the_same_row_reschedules() {
+        let (app, path) = store();
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        insert_prior_quote_only_reconciliation(&db, &day, TASK + 1, Utc::now());
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+
+        // 复现 11580：到点未过窗时，前篇 quote-only 未闭环仍让本单保持 queued。
+        db.execute(
+            "UPDATE x_local_dispatch SET due=?2 WHERE task=?1",
+            params![TASK, (Utc::now() - Duration::seconds(1)).to_rfc3339()],
+        )
+        .unwrap();
+        tick_once(&app, &path);
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert_eq!(
+            article_gate(&db, &row).unwrap().as_deref(),
+            Some("article_unresolved")
+        );
+
+        // 过最终时限后仍按未提交错过结算；随后同一原行可显式重排，不新增第二发布链。
+        db.execute(
+            "UPDATE x_dispatch_windows SET closes=?2 WHERE task=?1",
+            params![TASK, (Utc::now() - Duration::seconds(1)).to_rfc3339()],
+        )
+        .unwrap();
+        tick_once(&app, &path);
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "missed");
+        let missed: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(missed["reason"], "window_elapsed_before_submit");
+
+        let (due_at, closes_at, _) = stamps(120);
+        article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert!(row.intent.is_none() && row.payload.is_none() && row.post.is_none());
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "thin_shell_missed_reschedule_granted");
+        assert_eq!(data["retry_of"]["reason"], "window_elapsed_before_submit");
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&row.due).unwrap().to_utc(),
+            DateTime::parse_from_rfc3339(&due_at).unwrap().to_utc()
+        );
+        let closes: String = db
+            .query_row("SELECT closes FROM x_dispatch_windows WHERE task=?1", [TASK], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&closes).unwrap().to_utc(),
+            DateTime::parse_from_rfc3339(&closes_at).unwrap().to_utc()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM x_local_dispatch WHERE task=?1",
+                [TASK],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+
+        let error = article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("尚未点发布的失败"), "{}", error.1);
+    }
+
+    fn approve_revision_two(c: &Connection, day: &str, cover_id: &str) {
+        c.execute(
+            "INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at)
+             VALUES(?1,?2,'x_article',2,'直接排期的长文','第一段正文。\n\n第二段正文有改动。',?3)",
+            params![day, FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_reviews(day,fact,channel,rev,decision,note,reviewed_at)
+             VALUES(?1,?2,'x_article',2,'approved','无硬错',?3)",
+            params![day, FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO layout_reviews(day,fact,channel,rev,reviewed_at)
+             VALUES(?1,?2,'x_article',2,?3)",
+            params![day, FACT, now()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO draft_layouts(day,fact,channel,rev,body)
+             VALUES(?1,?2,'x_article',2,?3)",
+            params![day, FACT, json!({"cover":cover_id,"images":[],"quote_copy":QUOTE}).to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE role_work_packages SET rev=2 WHERE task_id=?1 AND day=?2 AND fact=?3 AND channel='x_article'",
+            params![AUTHOR, day, FACT],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn missed_retry_refuses_edited_revision_or_submission_marks() {
+        for marker in ["revision", "intent", "payload", "post"] {
+            let (app, path) = store();
+            drop(app);
+            let db = connection(&path).unwrap();
+            let day = today();
+            let cover_id = seed(&db, &day);
+            let (first_due, first_close, _) = stamps(90);
+            article_workbench::schedule_direct(
+                &db,
+                &day,
+                TASK,
+                ACTOR,
+                true,
+                publish_window(&first_due, &first_close),
+            )
+            .unwrap();
+            let row = load(&db, TASK).unwrap().unwrap();
+            outcome(
+                &db,
+                &row,
+                "missed",
+                None,
+                &json!({"reason":"window_elapsed_before_submit","channel_enabled":true}),
+            )
+            .unwrap();
+            match marker {
+                "revision" => approve_revision_two(&db, &day, &cover_id),
+                "intent" => {
+                    db.execute(
+                        "UPDATE x_local_dispatch SET intent=?2 WHERE task=?1",
+                        params![TASK, now()],
+                    )
+                    .unwrap();
+                }
+                "payload" => {
+                    db.execute(
+                        "UPDATE x_local_dispatch SET payload='{}' WHERE task=?1",
+                        [TASK],
+                    )
+                    .unwrap();
+                }
+                "post" => {
+                    db.execute(
+                        "UPDATE x_local_dispatch SET post=?2 WHERE task=?1",
+                        params![TASK, POST_ID],
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let (due_at, closes_at, _) = stamps(120);
+            let error = article_workbench::retry_direct(
+                &db,
+                &day,
+                TASK,
+                ACTOR,
+                true,
+                publish_window(&due_at, &closes_at),
+            )
+            .unwrap_err();
+            if marker == "revision" {
+                assert!(error.1.contains("审定稿版已变化"), "{}", error.1);
+            } else {
+                assert!(error.1.contains("尚未点发布的失败"), "{}: {}", marker, error.1);
+            }
+            let row = load(&db, TASK).unwrap().unwrap();
+            assert_eq!(row.state, "missed");
+        }
     }
 
     #[test]
