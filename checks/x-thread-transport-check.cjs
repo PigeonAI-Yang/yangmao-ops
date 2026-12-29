@@ -393,6 +393,23 @@ function xDetailArticleHtml(statusId, body) {
     <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
 }
 
+// X 也大量使用 a[role=link] 作为普通站内链接；焦距帖自己的时间戳/浏览数
+// 链接不是引用卡。作者详情页还可能出现同 status 的 analytics/query 变体，
+// 核验必须 canonical 化，不能把它误判成外链/引用帖。
+function xDetailRoleLinkArticleHtml(statusId, body, extra = "") {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a href="/ymtuanlive/status/${statusId}" role="link"><time datetime="2026-12-29T13:11:51.000Z">21:11 · 2026年12月29日</time></a></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div>
+    <a href="/ymtuanlive/status/${statusId}/analytics"><span>查看帖子分析</span></a>
+    <a href="/ymtuanlive/status/${statusId}?ref_src=twsrc" role="link"><span>340 浏览</span></a>${extra}</article>
+    <article data-testid="tweet"><div><a href="/kuk47377341"><span>Kithe</span></a>
+    <a href="/kuk47377341/status/2137905994244165774"><span>3小时</span></a></div>
+    <div data-testid="tweetText" dir="auto">Kimi 那价格是真香啊</div></article>`;
+}
+
 // ── 生产形状页面夹具：真实 identity-proof.js 在 jsdom 里运行 ─────────────
 function makeProofPage(html, url, documentId) {
   const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`,
@@ -700,7 +717,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     const statusId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
     const visiblePrefix = longBody.slice(0, 120);
     const profileHtml = "<main>" + xArticleUntimedStatusLinkHtml(statusId, visiblePrefix + " … Show more") + "</main>";
-    const detailHtml = "<main>" + xDetailArticleHtml(statusId, longBody) + "</main>";
+    const detailHtml = "<main>" + xDetailRoleLinkArticleHtml(statusId, longBody) + "</main>";
     const transport = transportMock({rootBody: longBody});
     transport.state.nextJobs = [jobRoot("reconcile", longBody)];
     const scan = {realScanner: true};
@@ -723,6 +740,34 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("longroot: text-only root reports zero loaded media to the backend ledger",
        rec && rec.observation && rec.observation.image_count === 0 && rec.observation.loaded_image_count === 0,
        rec && rec.observation && {image_count: rec.observation.image_count, loaded_image_count: rec.observation.loaded_image_count});
+  }
+
+  // ── 10.56 quote cards remain fatal even though ordinary a[role=link] self links are accepted ──
+  {
+    const longBody = "引用卡形状闸回归：" + "正文内容".repeat(90);
+    const statusId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const visiblePrefix = longBody.slice(0, 120);
+    const quote = `<div role="link" tabindex="0"><a href="/otheruser/status/2137900000000000001">
+      <time datetime="2026-12-29T12:00:00.000Z">2h</time></a>
+      <div data-testid="tweetText">被引用的另一帖</div></div>`;
+    const profileHtml = "<main>" + xArticleUntimedStatusLinkHtml(statusId, visiblePrefix + " … Show more") + "</main>";
+    const detailHtml = "<main>" + xDetailRoleLinkArticleHtml(statusId, longBody, quote) + "</main>";
+    const transport = transportMock({rootBody: longBody});
+    transport.state.nextJobs = [jobRoot("reconcile", longBody)];
+    const scan = {realScanner: true};
+    const pages = {
+      ["https://x.com/ymtuanlive"]: makeProofPage(profileHtml, "https://x.com/ymtuanlive", "e".repeat(32)),
+      [ROOT_PERMALINK]: makeProofPage(detailHtml, ROOT_PERMALINK, "f".repeat(32)),
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("quoteroot: quote card still fails closed with a structured shape reason",
+       result && result.status === "awaiting_public_readback" &&
+       String(result.reason || "").startsWith("public_root_relation_unconfirmed:related_in_root"),
+       result);
+    ck("quoteroot: shape rejection happens before backend reconciliation",
+       !transport.calls.some(c => c.action === "reconcile_segment"), transport.calls.map(c => c.action));
   }
 
   // ── 10.55 scan failure evidence exposes bounded row counts without copying post text ──
