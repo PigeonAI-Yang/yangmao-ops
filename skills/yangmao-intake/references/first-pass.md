@@ -64,6 +64,8 @@ The legacy morning runner and direct morning List command read the same official
 
 晨班、晨班续读和独立单页命令的晨班收据目录会核对记录；直接打开页面办理 W2 前，采集岗也必须核对同一份记录。已让出该来源就不在旧班读；归属不符先对账，别把接收者尚未认领当成旧班恢复权限。未让出的来源继续由旧岗办。签署后不要修改或删除原件；看 `/api/days/:date/morning-round` 和当日收件箱，确认接收和实际采集是两件事。工作台 HN 最新页采样不替代原有专题检索；常规搜索还没有在线执行器，需要继续做检索的来源留在原岗。
 
+论坛和 Reddit 全量迁入受管 Chrome 后，工作台可用版本化任务配置保存持续归属：只对尚未到 07:30 的未来班次生效，固定覆盖 Linux DO、4 个 V2EX 节点和 4 个 Reddit 板块，不接管 HN 或 routine-search。单日 `native-forum-w2-release.json` 仍优先；持续归属存在时，工作台不再要求每天重复签署同一来源集。持续归属不能追溯授权当天；开班后缺车道的恢复只能走工作台逐源授单。旧端论坛/Reddit 浏览器入口已停止直读，只能回读工作台原件；缺单日文件不再被解释成旧端可以重启这些入口。
+
 For a distinct morning rerun, save W1 in `docs/operations/sources/official/raw/YYYY-MM-DD-redo/index.json` and new Reddit reads in `first-pass/morning/reddit-fresh.json` under the dated run. Use `status --redo` before either file arrives. To explicitly reuse an earlier verified same-day source, put the individual source in `first-pass/morning/reuse-w1-w2.json`, for example `{"w1":{"S01":"sources/official/raw/2026-11-26-morning/index.json"},"w2":{"ClaudeAI":"reddit-morning.json"}}`. W1 paths are relative to `docs/operations/`, and W2 paths to the dated run. The checker labels new reads and reuse per source, retains the actual observation times, and will not substitute an earlier successful read for a new access stop. If the dated run has a `first-pass-morning-run.log` with a `START` timestamp, a new read must be at or after that start.
 
 ### Transferring the whole W1 round to the workbench

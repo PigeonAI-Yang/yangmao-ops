@@ -15,7 +15,7 @@
 | W1 修复重读 | `POST /api/days/:date/morning-w1`，body `{action:"repair","groups":["<w1_groups.id>"],"actor":"采集","reason":"<为什么原回执是读取器缺陷>","allow_access_stop_retry":false}`；`allow_access_stop_retry` 省略等同 false，只重排已结账的 `partial/not_read` 组。登录、拒绝、验证、401/403/407/429 证据不能用它绕过。仅当人工核对旧停点已失效时，才可对个别 `protected_stop` 组显式传 `allow_access_stop_retry:true`；每组重试仍由正式读取器重新取证 |
 | W1 静态 JS shell 渲染补跑 | `POST /api/days/:date/morning-w1`，body `{action:"render","groups":["<w1_groups.id>"],"actor":"采集","reason":"<为什么要补跑渲染>"}`；只接受已结账、HTTP 200、静态正文不足且保存原件被服务端判定为 SPA/JS shell 的 `partial` 组。登录/验证、401/403/404/407/429、DNS/TLS/传输失败、非 shell 正文都不是候选；重复调用对在途渲染单幂等返回 `already_active`，终态单按同一组重排；该动作只复核已结账证据，可用于前一业务日补跑，不受“仅本日开班”限制 |
 | W1 render intake | `POST /api/w1-render-intake`（大请求上限 8MB）；`next/claim/finish` 属已配对受管 Chrome 扩展执行端，AI 只可用 same-host `summary` 查看渲染单 |
-| Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB）；AI 常用 same-host 动作 `summary/grant/repair`，`next/claim/finish` 属已配对扩展执行端 |
+| Forum / Reddit intake | `POST /api/forum-reddit-intake`（大请求上限 24MB）；AI 常用 same-host 动作 `summary/grant/repair/set_ownership`，`next/claim/finish` 属已配对扩展执行端 |
 
 X 名单领取租约由服务端权威结算：claimed/capturing 超过 deadline、15 分钟无进展，或同一浏览器实例的新一代扩展 worker 在领取后启动，都会结算为 `undelivered`、写 `finished_at`、清空活动 lease 并释放串行位；提前失活/孤儿单的回执 reason 是 `lease_heartbeat_expired`。扩展的 `heartbeat` 只在 `progress` 前进时续租，同序号返回 `renewed:false`。操作岗撤销或租约失活后，只有在确认属于采集通道中断时才用 `continue` + `expected_receipt_sha256`（当前 undelivered 回执散列）显式补缺；服务端会把 `finished_at` 或回执 `revoked_at/settled_at` 转入 prior attempt，重排后由 `batch_base` 接着原断点批次编号继续上行。不要用 SQL 改单，也不要重新 `grant` 同日同名单。
 
@@ -30,6 +30,14 @@ W1 Native 读取器的传输层失败（TLS/DNS/连接不可达，如 OS Error 1
 W1 损耗裁定与重试策略参数：`GET /api/task-admin/morning_w1_loss/parameters` 返回 `defaults`、`latest`、`history` 与 `limits`（默认版本 0）；同一路径 `PUT` 接受 `{"action":"save","expected_version":0,"actor":"实际办理人","reason":"依据","parameters":{...}}` 或 `{"action":"restore_defaults",...}`。`parameters` 字段与默认值：`enabled:true`、`min_read_permille:950`（允许 900–1000）、`max_external_stop_permille:50`（允许 0–100）、`transport_max_attempts:3`（允许 1–4）、`transport_retry_interval_ms:1500`（允许 0–5000）。`enabled:false` 恢复“21 条车道全部 healthy 才算完成”的严格判定；`min_read_permille` 越高越严，`max_external_stop_permille` 越低越严；阈值按精确比例比较（`read_groups*1000 >= groups_total*min_read_permille` 且 `external_stop_count*1000 <= groups_total*max_external_stop_permille`，报告里的 `read_permille`/`external_stop_permille` 只是向下取整展示值），边界外 fail-closed。修改即时生效：下一组 W1 读取使用最新重试次数/间隔，下一次 `morning-round` 读取使用最新裁定阈值。
 
 Forum/Reddit 的 `grant` 只重授 `failed` 单；已经形成 `received` 捕获但窗口证毕证据本身矛盾时，使用 `{action:"repair","day":"YYYY-MM-DD","source":"<source>","actor":"采集","reason":"<原回执缺陷证据>"}`。修复只在服务端按列表顺序复核出「原 capture 声称 `window_proven:true`，但最后一条带时间的列表行仍晚于窗口起点」时入队；它清空的是执行单回执并重新排队，不改写或删除原 capture/材料，原 raw id 会写入 `repair_requeued` 事件与新 stage 的 `repair_of_raw`。健康捕获、真实部分覆盖、访问停点都不能用此动作洗成重采。
+
+Forum/Reddit 的持续归属用 `set_ownership` 登记，防止每天漏签单日 `native-forum-w2-release.json` 后整组车道静默不开班：
+
+```json
+{"action":"set_ownership","effective_day":"YYYY-MM-DD","owner":"workbench","confirmed_handoff":true,"actor":"实际办理人","reason":"唯一执行者与无在途请求的依据","expected_version":0}
+```
+
+`effective_day` 必须是尚未到 07:30 的未来班次；它不能追溯授权当天。`owner` 为 `workbench` 或 `legacy`；交回旧采集时用 `owner:"legacy"`。`confirmed_handoff:true` 是硬前置，表示统筹/原采集已确认唯一执行者且旧边或新边无未决请求。持续记录固定覆盖 9 条受管来源（Linux DO、4 个 V2EX 节点、4 个 Reddit 板块），不接管 HN 或 routine-search。`summary` 的 `ownership.current/latest/continuous_authority` 是读回口径；`GET /api/days/:date/morning-round` 的 `release_state.authority_kind` 会区分 `continuous` 与单日原件 `single_day`，单日签署文件始终优先。已有授权/采集单的生效班次禁止换人或覆盖版本。当天已开班后的恢复仍用逐源 `grant`，不要用 `set_ownership` 伪造本班授权。
 
 ## 清单、铸槽与存稿
 

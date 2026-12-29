@@ -4,7 +4,7 @@ use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::{fs, path::Path, sync::{Arc,Mutex}};
+use std::{collections::BTreeSet, fs, path::Path, sync::{Arc,Mutex}};
 
 // 论坛/Reddit 受管 Chrome 只读采集车道。服务端拥有授权、授单、串行与结算；
 // 扩展只按单张指令打开页面、读 DOM、交回原件。任何平台写操作都不存在。
@@ -18,6 +18,110 @@ fn is_lane_source(kind:&str)->bool{matches!(kind,"forum"|"reddit")}
 fn sources()->impl Iterator<Item=&'static super::Source>{QUEUE.iter().filter(|s|is_lane_source(s.1))}
 fn source(id:&str)->Option<&'static super::Source>{sources().find(|s|s.0==id)}
 fn ordinal(id:&str)->Option<usize>{QUEUE.iter().position(|s|s.0==id)}
+
+pub(crate) const OWNERSHIP_TASK:&str="morning_forum_w2";
+
+fn ownership_due(day:&str)->anyhow::Result<chrono::DateTime<chrono::FixedOffset>>{
+    Ok(chrono::DateTime::parse_from_rfc3339(&format!("{day}T07:30:00+08:00"))?)
+}
+
+fn managed_source_ids()->Vec<&'static str>{
+    sources().map(|s|s.0).collect()
+}
+
+fn validate_managed_source_ids(value:&Value)->anyhow::Result<()>{
+    let ids=value.as_array().ok_or_else(||anyhow::anyhow!("持续归属缺来源编号"))?;
+    let supplied=ids.iter().map(|id|id.as_str().ok_or_else(||anyhow::anyhow!("持续归属来源编号无效"))).collect::<anyhow::Result<BTreeSet<_>>>()?;
+    let wanted=managed_source_ids().into_iter().collect::<BTreeSet<_>>();
+    anyhow::ensure!(!ids.is_empty()&&supplied.len()==ids.len()&&supplied.iter().all(|id|wanted.contains(id)),
+        "论坛/Reddit 持续归属来源必须属于受管车道且不重复");
+    Ok(())
+}
+
+// 与 W1 一样，持续归属是版本化、提前生效的执行权记录；单日签署原件仍优先。
+pub(crate) fn ownership_decision(c:&Connection,day:&str)->anyhow::Result<Option<Value>>{
+    let row=c.query_row("SELECT body FROM task_config_events WHERE task=?1
+        AND json_extract(body,'$.forum_w2.effective_day')<=?2
+        ORDER BY json_extract(body,'$.forum_w2.effective_day') DESC,version DESC LIMIT 1",
+        params![OWNERSHIP_TASK,day],|r|r.get::<_,String>(0)).optional()?;
+    row.map(|raw|->anyhow::Result<Value>{
+        let doc:Value=serde_json::from_str(&raw)?;
+        let mut decision=doc["forum_w2"].clone();
+        validate_managed_source_ids(&decision["source_ids"])?;
+        anyhow::ensure!(matches!(decision["owner"].as_str(),Some("workbench"|"legacy")) &&
+            decision["enabled"].is_boolean()&&decision["version"].as_i64().is_some_and(|v|v>0) &&
+            decision["confirmed_handoff"]==true&&
+            decision["actor"].as_str().is_some_and(|s|!s.trim().is_empty()) &&
+            decision["saved_at"].as_str().and_then(|at|chrono::DateTime::parse_from_rfc3339(at).ok())
+                .zip(decision["effective_day"].as_str().and_then(|d|ownership_due(d).ok()))
+                .is_some_and(|(saved,due)|saved<due&&saved<=chrono::Utc::now()),
+            "论坛/Reddit 持续归属记录不完整");
+        decision["sha256"]=format!("{:x}",sha2::Sha256::digest(raw.as_bytes())).into();
+        Ok(decision)
+    }).transpose()
+}
+
+pub(crate) fn latest_ownership(c:&Connection)->anyhow::Result<Option<Value>>{
+    let raw=c.query_row("SELECT body FROM task_config_events WHERE task=?1 ORDER BY version DESC LIMIT 1",
+        [OWNERSHIP_TASK],|r|r.get::<_,String>(0)).optional()?;
+    raw.map(|s|->anyhow::Result<Value>{let doc:Value=serde_json::from_str(&s)?;Ok(doc["forum_w2"].clone())}).transpose()
+}
+
+pub(crate) fn continuous_authority(c:&Connection,day:&str)->anyhow::Result<Option<(String,Value)>>{
+    let Some(plan)=ownership_decision(c,day)?.filter(|v|v["owner"]=="workbench"&&v["enabled"]==true) else{return Ok(None);};
+    let doc=json!({"date":day,"workflow":"information-morning","previous_owner":"legacy-intake",
+        "next_owner":"yangmao-ops","role":"采集","legacy_stopped_for_sources":true,"no_requests_in_flight":true,
+        "released_by":plan["actor"],"released_at":plan["saved_at"],"source_ids":plan["source_ids"],
+        "authority_kind":"continuous","config_version":plan["version"],"effective_day":plan["effective_day"]});
+    Ok(Some((plan["sha256"].as_str().unwrap_or_default().to_owned(),doc)))
+}
+
+pub(crate) fn save_ownership(c:&Connection,raw_day:&str,actor:&str,reason:&str,expect:i64,
+    owner:&str,confirmed:bool,can_run:bool)->anyhow::Result<()>{
+    let day=chrono::NaiveDate::parse_from_str(raw_day,"%Y-%m-%d")?;
+    anyhow::ensure!(day.to_string()==raw_day,"填写标准业务日期 YYYY-MM-DD");
+    let now=chrono::Utc::now();
+    let planned=ownership_due(raw_day)?;
+    anyhow::ensure!(planned>now,"只能从尚未开始的 07:30 班生效；本班和历史留在原账");
+    anyhow::ensure!(!actor.trim().is_empty()&&actor.chars().count()<=80&&!reason.trim().is_empty()&&reason.chars().count()<=500,
+        "请填写责任人和变更原因");
+    anyhow::ensure!(confirmed,"交接或交还前须确认唯一执行者，且旧边或新边无未决请求要在本班接手");
+    let old=latest_ownership(c)?;
+    let old_version=old.as_ref().and_then(|v|v["version"].as_i64()).unwrap_or(0);
+    anyhow::ensure!(old_version==expect,"归属配置已更新，请刷新后重填");
+    let previously_scheduled=old.as_ref().and_then(|v|v["effective_day"].as_str()).unwrap_or("");
+    anyhow::ensure!(raw_day>=previously_scheduled,"已有更晚的生效安排；可在该生效日修订，不能在其前插入一条会被覆盖的安排");
+    let (enabled,source)=match owner {
+        "workbench"=>{
+            anyhow::ensure!(can_run,"此实例未启论坛/W2 执行器，不可登记为自动运行");
+            (true,"transfer_to_workbench")
+        },
+        "legacy"=>(false,"return_to_legacy"),
+        _=>anyhow::bail!("执行者必须为 workbench 或 legacy"),
+    };
+    let handled:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM native_round_source_grants WHERE day=?1
+        UNION ALL SELECT 1 FROM forum_reddit_intake_jobs WHERE day=?1)",
+        [raw_day],|r|r.get(0))?;
+    anyhow::ensure!(!handled,"拟生效班次已有领取、交接或未决；不得换人再跑");
+    let version=old_version.checked_add(1).ok_or_else(||anyhow::anyhow!("论坛/W2 配置版本超出可用范围"))?;
+    let saved=now.with_timezone(planned.offset()).to_rfc3339();
+    let source_ids=managed_source_ids();
+    let next=json!({"owner":owner,"enabled":enabled,"version":version,"effective_day":raw_day,
+        "actor":actor.trim(),"reason":reason.trim(),"saved_at":saved,"confirmed_handoff":confirmed,
+        "source_ids":source_ids});
+    let current=json!({"enabled":enabled,"at":"07:30","weekday":null,"version":version,"effective_at":planned.to_rfc3339()});
+    let previous=old.as_ref().map_or_else(||json!({"enabled":false,"at":"07:30","weekday":null,"version":0,"effective_at":""}),|v|
+        json!({"enabled":v["enabled"],"at":"07:30","weekday":null,"version":v["version"],
+            "effective_at":v["effective_day"].as_str().and_then(|d|ownership_due(d).ok()).map(|d|d.to_rfc3339())}));
+    c.execute("INSERT INTO task_configs VALUES(?1,?2,'07:30',NULL,?3,?4)
+        ON CONFLICT(task) DO UPDATE SET enabled=excluded.enabled,version=excluded.version,effective_at=excluded.effective_at",
+        params![OWNERSHIP_TASK,enabled,version,planned.to_rfc3339()])?;
+    c.execute("INSERT INTO task_config_events VALUES(?1,?2,?3,?4)",params![OWNERSHIP_TASK,version,saved,
+        json!({"source":source,"owner":"采集","timezone":"Asia/Shanghai","forum_w2":next,"previous_forum_w2":old,
+            "previous":previous,"current":current}).to_string()])?;
+    Ok(())
+}
+
 fn url_host(url:&str)->&str{url.strip_prefix("https://").and_then(|rest|rest.split('/').next()).unwrap_or("")}
 
 pub(crate) fn schema(c:&Connection)->anyhow::Result<()>{
@@ -540,6 +644,19 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             event(&tx,Some(id),"finished",&json!({"outcome":outcome,"stage":stage_state,"raw":raw_id}))?;
             json!({"ok":true,"id":id,"receipt":receipt})
         },
+        "set_ownership"=>{
+            if !crate::daily_database(&app.db){return Err(crate::invalid(StatusCode::FORBIDDEN,"持续论坛/Reddit 归属只登记在正式工作台"));}
+            let day=v["effective_day"].as_str().filter(|s|s.len()==10).ok_or_else(||no("缺生效业务日"))?;
+            crate::valid_day(day)?;
+            let owner=v["owner"].as_str().ok_or_else(||no("缺执行者"))?;
+            let actor=v["actor"].as_str().unwrap_or("").trim();
+            let reason=v["reason"].as_str().unwrap_or("").trim();
+            let expected=v["expected_version"].as_i64().ok_or_else(||no("缺预期归属版本"))?;
+            save_ownership(&tx,day,actor,reason,expected,owner,
+                v["confirmed_handoff"].as_bool().unwrap_or(false),app.forum_w2_native)
+                .map_err(|e|no(&format!("{e:#}")))?;
+            json!({"ok":true,"ownership":{"current":ownership_decision(&tx,day)?,"latest":latest_ownership(&tx)?}})
+        },
         "grant"=>{
             let day=v["day"].as_str().filter(|s|s.len()==10).ok_or_else(||no("缺业务日"))?;
             crate::valid_day(day)?;
@@ -573,7 +690,11 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
                 rows.push(json!({"source":s.0,"kind":s.1,"url":s.2,"job":row.map(|(id,state,claimed,finished,due,deadline)|
                     json!({"id":id,"state":state,"claimed_at":claimed,"finished_at":finished,"due_at":due,"deadline":deadline}))}));
             }
-            json!({"day":day,"lane":LANE,"sources":rows})
+            json!({"day":day,"lane":LANE,"sources":rows,
+                "ownership":{"current":ownership_decision(&tx,day)?,"latest":latest_ownership(&tx)?,
+                    "continuous_authority":continuous_authority(&tx,day)?.map(|(sha,doc)|
+                        json!({"sha256":sha,"source_ids":doc["source_ids"],"config_version":doc["config_version"],
+                            "effective_day":doc["effective_day"]}))}})
         },
         _=>return Err(no("未知动作")),
     };
@@ -615,6 +736,7 @@ mod tests{
         let mut base=(*crate::finish_entry_tests::test_app()).clone();
         base.db=dir.join("ops.sqlite3");
         base.docs=dir.join("docs");
+        base.forum_w2_native=true;
         let app=Arc::new(base);
         let at=chrono::Utc::now().to_rfc3339();
         let exe="isolated://chrome/managed-profile";
@@ -645,6 +767,72 @@ mod tests{
             "items":[{"url":"https://linux.do/t/topic/123/1","title":"测试主题"}],
             "coverage":{"listed":1,"selected":1,"bodies":1,"pages":2,"window_proven":true,
                 "missing_time_or_identity":0,"state":"sampled","reason":"window_oldest_item_before_start"}})
+    }
+
+    fn beijing_day(offset_days:i64)->String{
+        (chrono::Utc::now()+chrono::Duration::days(offset_days))
+            .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive().to_string()
+    }
+
+    #[tokio::test]
+    async fn continuous_ownership_supplies_authority_without_daily_release_file(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let app=fixture();
+        let day=beijing_day(1);
+        let unconfirmed=post(&app,headers(None),json!({"action":"set_ownership","effective_day":day,"owner":"workbench",
+            "confirmed_handoff":false,"actor":"tester","reason":"未确认唯一执行者不得交接","expected_version":0})).await;
+        assert!(unconfirmed.is_err(),"未确认唯一执行者不得登记持续归属");
+        let granted=post(&app,headers(None),json!({"action":"set_ownership","effective_day":day,"owner":"workbench",
+            "confirmed_handoff":true,"actor":"tester","reason":"Issue 181 已批准论坛/Reddit 全量迁入受管 Chrome","expected_version":0})).await;
+        assert!(granted.is_ok(),"持续归属登记失败: {:?}",granted.err().map(|e|e.1));
+        let body=granted.unwrap().0;
+        assert_eq!(body["ownership"]["current"]["version"],json!(1));
+        assert_eq!(body["ownership"]["current"]["owner"],json!("workbench"));
+        let c=crate::connection(&app.db).unwrap();
+        let release=crate::morning_round::native::release_status(&c,&app,&day).unwrap();
+        assert_eq!(release["state"],json!("released"));
+        assert_eq!(release["authority_kind"],json!("continuous"));
+        assert_eq!(release["config_version"],json!(1));
+        assert_eq!(release["accepted"],json!(false));
+        let ids=release["source_ids"].as_array().unwrap();
+        assert_eq!(ids.len(),9);
+        assert!(ids.iter().any(|id|id=="linux-do-welfare"));
+        assert!(ids.iter().any(|id|id=="GoogleGeminiAI"));
+        assert!(!ids.iter().any(|id|id=="HN"||id=="routine-search"),"持续受管车道不接管 HN/常规检索");
+        let summary=post(&app,headers(None),json!({"action":"summary","day":day})).await.unwrap().0;
+        assert_eq!(summary["ownership"]["continuous_authority"]["config_version"],json!(1));
+        let conflict=post(&app,headers(None),json!({"action":"set_ownership","effective_day":day,"owner":"legacy",
+            "confirmed_handoff":true,"actor":"tester","reason":"版本冲突必须失败","expected_version":0})).await;
+        assert!(conflict.is_err(),"过期版本不得覆盖持续归属");
+        let returned=post(&app,headers(None),json!({"action":"set_ownership","effective_day":day,"owner":"legacy",
+            "confirmed_handoff":true,"actor":"tester","reason":"测试交还原采集，验证持续授权会关闭","expected_version":1})).await;
+        assert!(returned.is_ok(),"交还登记失败: {:?}",returned.err().map(|e|e.1));
+        let release=crate::morning_round::native::release_status(&c,&app,&day).unwrap();
+        assert_eq!(release["state"],json!("legacy_owner"));
+    }
+
+    #[tokio::test]
+    async fn single_day_release_file_wins_over_continuous_authority(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let app=fixture();
+        let day=beijing_day(1);
+        let granted=post(&app,headers(None),json!({"action":"set_ownership","effective_day":day,"owner":"workbench",
+            "confirmed_handoff":true,"actor":"tester","reason":"持续归属作为兜底","expected_version":0})).await;
+        assert!(granted.is_ok(),"持续归属登记失败: {:?}",granted.err().map(|e|e.1));
+        let release=json!({"date":day,"workflow":"information-morning","previous_owner":"legacy-intake",
+            "next_owner":"yangmao-ops","role":"采集","legacy_stopped_for_sources":true,"no_requests_in_flight":true,
+            "released_by":"tester","released_at":chrono::Utc::now().to_rfc3339(),
+            "source_ids":["linux-do-welfare"]});
+        let raw=serde_json::to_vec_pretty(&release).unwrap();
+        let dir=app.docs.join("runs").join(&day).join("first-pass/morning");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("native-forum-w2-release.json"),&raw).unwrap();
+        let c=crate::connection(&app.db).unwrap();
+        let status=crate::morning_round::native::release_status(&c,&app,&day).unwrap();
+        assert_eq!(status["state"],json!("released"));
+        assert_eq!(status["authority_kind"],json!("single_day"));
+        assert_eq!(status["sha256"],json!(format!("{:x}",sha2::Sha256::digest(&raw))));
+        assert_eq!(status["source_ids"],json!(["linux-do-welfare"]));
     }
 
     #[tokio::test]

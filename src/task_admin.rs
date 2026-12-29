@@ -1914,6 +1914,9 @@ pub(crate) async fn read(State(app): State<Arc<App>>, h: HeaderMap) -> ApiResult
             task["forum_w2"]=json!({"engine_enabled":app.forum_w2_native,
                 "today":crate::morning_round::native::release_status(&c,&app,&day)?,
                 "accepted":crate::morning_round::native::available(&c,&day)?,
+                "ownership":{"today":crate::morning_round::forum_reddit::ownership_decision(&c,&day)?,
+                    "tomorrow":crate::morning_round::forum_reddit::ownership_decision(&c,&tomorrow.to_string())?,
+                    "latest":crate::morning_round::forum_reddit::latest_ownership(&c)?},
                 "receipt_url":format!("/api/days/{day}/morning-round"),
                 "parameters_url":"/api/task-admin/morning_forum_w2/parameters"});
         }
