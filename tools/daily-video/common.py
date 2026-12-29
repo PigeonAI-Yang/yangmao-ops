@@ -150,6 +150,11 @@ _BANNED_DISPLAY_PUNCT = re.compile(r'[，。！？；：、!?;]|(?<!\d),|,(?!\d)
 _STRIP_DISPLAY_PUNCT = re.compile(r'[，。！？；：、!?;""\'\'“”‘’「」『』（）()【】《》…—–]|(?<!\d),|,(?!\d)|(?<!\d):|:(?!\d)|(?<!\w)\.(?=\s|$)')
 _ASCII_WORD_CHAR = re.compile(r'[A-Za-z0-9._/%$-]')
 _SOFT_SPLIT_AFTER = set('的了在和跟与但而把让给用是就也还后里上下能会都要对向从到按为将及或并且再更只已仍正刚却又把被')
+_PROTECTED_BIGRAMS = {
+    '对话', '对应', '对比', '对象', '现在', '以后', '然后', '正在',
+    '可以', '已经', '还是', '还有', '或者', '并且', '使用', '进行',
+    '功能', '能力',
+}
 
 
 def _transcribe_caption(text):
@@ -185,6 +190,8 @@ def _safe_split_positions(segment):
         left, right = segment[i - 1], segment[i]
         # Never cut inside an ASCII word, number, version, domain, or currency token.
         if _ASCII_WORD_CHAR.match(left) and _ASCII_WORD_CHAR.match(right):
+            continue
+        if segment[i - 1:i + 1] in _PROTECTED_BIGRAMS:
             continue
         positions.append(i)
     return positions

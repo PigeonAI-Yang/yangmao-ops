@@ -129,6 +129,34 @@ def transcribe(text):
 
     work = re.sub(r"《[^》]*》", _hold, text)
 
+    def _monthday(match):
+        month = parse_cjk_number(match.group(1))
+        day = parse_cjk_number(match.group(2))
+        if month and day:
+            return f"{month[0]} 月 {day[0]} {match.group(3)}"
+        return match.group(0)
+
+    work = re.sub(r"([一二两三四五六七八九十]{1,3})月([一二两三四五六七八九十]{1,3})(号|日)",
+                  _monthday, work)
+
+    def _monthend(match):
+        month = parse_cjk_number(match.group(1))
+        if month:
+            return f"{month[0]} 月底"
+        return match.group(0)
+
+    work = re.sub(r"([一二两三四五六七八九十]{1,3})月底", _monthend, work)
+
+    def _duration_range(match):
+        start_value = parse_cjk_number(match.group(1))
+        end_value = parse_cjk_number(match.group(2))
+        if start_value and end_value:
+            return f"{start_value[0]} 到 {end_value[0]}"
+        return match.group(0)
+
+    work = re.sub(r"([一二两三四五六七八九十]{1,3})到([一二两三四五六七八九十]{1,3})(?=(?:分钟|小时|秒钟|秒|天|周|个月))",
+                  _duration_range, work)
+
     edits = []
     for m in NUMRUN.finditer(work):
         token = m.group()
@@ -162,6 +190,11 @@ def transcribe(text):
             continue
 
         idiom = _overlaps_idiom(work, start, end)
+        if prev == "第":
+            if idiom and idiom.startswith("第") and work[start - 1:start - 1 + len(idiom)] == idiom:
+                continue
+            edits.append((start, end, _fmt(value, trailing)))
+            continue
         if idiom:
             # Quantities inside cyclers (每天两百多万, 每周送一小时) are real
             # magnitudes when they carry units or are multi-digit.
@@ -169,10 +202,6 @@ def transcribe(text):
                 pass
             else:
                 continue
-        # Ordinal 第N
-        if prev == "第":
-            edits.append((start, end, _fmt(value, trailing)))
-            continue
         # Cardinal carrying explicit units
         if trailing or (has_unit and not single):
             edits.append((start, end, _fmt(value, trailing)))
@@ -195,16 +224,6 @@ def transcribe(text):
     for start, end, rep in sorted(edits, key=lambda e: e[0], reverse=True):
         result = result[:start] + rep + result[end:]
 
-    # Month-day dates: N月N号/日 -> arabic with spaces
-    def _monthday(match):
-        month = parse_cjk_number(match.group(1))
-        day = parse_cjk_number(match.group(2))
-        if month and day:
-            return f"{month[0]} 月 {day[0]} {match.group(3)}"
-        return match.group(0)
-
-    result = re.sub(r"([一二两三四五六七八九十]{1,3})月([一二两三四五六七八九十]{1,3})(号|日)",
-                    _monthday, result)
     # Fractions: X分之Y -> Y/X  (十分之一 -> 1/10)
     result = re.sub(r"(\d+) ?分之 ?(\d+)", lambda mm: f"{mm.group(2)}/{mm.group(1)}", result)
     # Half hours: N个半小时 -> N.5 小时

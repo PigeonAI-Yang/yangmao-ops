@@ -36,6 +36,17 @@ class TestOrdinalsAndDates(unittest.TestCase):
     def test_month_day(self):
         self.assertEqual(transcribe("十二月十七号"), "12 月 17 号")
 
+    def test_january_thirty_first(self):
+        self.assertEqual(transcribe("一月三十一号"), "1 月 31 号")
+        self.assertEqual(transcribe("Perplexity 付费用户到一月三十一号前免费用"),
+                         "Perplexity 付费用户到 1 月 31 号前免费用")
+
+    def test_month_end(self):
+        self.assertEqual(transcribe("一月底"), "1 月底")
+
+    def test_first_item_ordinal(self):
+        self.assertEqual(transcribe("先看第一条"), "先看第 1 条")
+
 
 class TestDurationsAndFractions(unittest.TestCase):
     def test_half_hour(self):
@@ -49,6 +60,11 @@ class TestDurationsAndFractions(unittest.TestCase):
 
     def test_clock_time(self):
         self.assertEqual(transcribe("早上八点"), "早上 8 点")
+
+    def test_duration_range_both_ends(self):
+        self.assertEqual(transcribe("十到十五分钟"), "10 到 15 分钟")
+        self.assertEqual(transcribe("全世界大概十到十五分钟就能注意到"),
+                         "全世界大概 10 到 15 分钟就能注意到")
 
 
 class TestIdiomsUnchanged(unittest.TestCase):
@@ -69,6 +85,11 @@ class TestIdiomsUnchanged(unittest.TestCase):
 
     def test_guiling(self):
         self.assertEqual(transcribe("归零重置"), "归零重置")
+
+    def test_issue_281_exemptions(self):
+        for text in ("唯一", "一条命令", "一个开关", "逐家实测了一遍", "十几家"):
+            with self.subTest(text=text):
+                self.assertEqual(transcribe(text), text)
 
 
 class TestUnitsTight(unittest.TestCase):

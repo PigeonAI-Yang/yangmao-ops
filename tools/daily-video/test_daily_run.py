@@ -1,3 +1,7 @@
+import io
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -512,3 +516,101 @@ class FixedDailyTest(unittest.TestCase):
             self.assertEqual(data["platforms"]["youtube"]["subtitle"], "YouTube-繁中/2026-12-26-yangmao-zh-Hant.srt")
             self.assertFalse(data["platforms"]["youtube"]["made_for_kids"])
             self.assertIn("要点一", data["platforms"]["x"]["text"])
+
+    def write_sample_shots_fixture(self, root):
+        project = root / "cut01" / "openmotion-zh-CN-review-cut01"
+        project.mkdir(parents=True)
+        (project / "index.html").write_text('<main data-composition-id="main" data-fps="24"></main>', encoding="utf-8")
+        timeline_rows = [
+            {"shot": "story-001", "start": 1.0, "end": 3.0, "spoken": "第一句"},
+            {"shot": "story-002", "start": 3.0, "end": 4.5, "spoken": "第二句"},
+            {"shot": "body-chrome", "start": 1.0, "end": 4.5, "spoken": "底框"},
+        ]
+        guide_rows = [
+            {"id": "story-001", "start": 1.0, "end": 3.0, "spoken": "第一句"},
+            {"id": "story-002", "start": 3.0, "end": 4.5, "spoken": "第二句"},
+        ]
+        (project / "timeline.json").write_text(json.dumps({"shots": timeline_rows}, ensure_ascii=False), encoding="utf-8")
+        (project.parent / "guide.json").write_text(json.dumps({"shots": guide_rows}, ensure_ascii=False), encoding="utf-8")
+        return project
+
+    def test_sample_shot_plan_reads_project_fps_and_matches_timeline_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self.write_sample_shots_fixture(Path(tmp))
+            plan = run.sample_shot_plan(project)
+            self.assertEqual(plan["fps"], 24)
+            self.assertEqual([row["frame"] for row in plan["shots"]], [48, 90])
+            self.assertEqual(plan["shots"][0]["timeline_start_frame"], 24)
+            self.assertEqual(plan["shots"][0]["timeline_end_frame"], 72)
+            self.assertEqual(plan["shots"][1]["timeline_start_frame"], 72)
+            self.assertEqual(plan["shots"][1]["timeline_end_frame"], 108)
+            for row in plan["shots"]:
+                self.assertEqual(row["frame"], run.round_timeline_frame(row["mid_sec"], 24))
+                self.assertLess(row["timeline_start_frame"], row["timeline_end_frame"])
+
+    def test_sample_shot_plan_reports_missing_guide_and_timeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self.write_sample_shots_fixture(Path(tmp))
+            guide = project.parent / "guide.json"
+            guide_text = guide.read_text(encoding="utf-8")
+            guide.unlink()
+            with self.assertRaisesRegex(ValueError, "缺少 guide.json"):
+                run.sample_shot_plan(project)
+            guide.write_text(guide_text, encoding="utf-8")
+            (project / "timeline.json").unlink()
+            with self.assertRaisesRegex(ValueError, "缺少 timeline.json"):
+                run.sample_shot_plan(project)
+
+    def test_sample_shot_plan_rejects_guide_timeline_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self.write_sample_shots_fixture(Path(tmp))
+            timeline_path = project / "timeline.json"
+            timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
+            timeline["shots"][0]["end"] = 3.5
+            timeline_path.write_text(json.dumps(timeline, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "guide/timeline end 不一致"):
+                run.sample_shot_plan(project)
+
+    def test_sample_shots_invokes_renderer_with_integer_spans_and_writes_contact_sheet(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = self.write_sample_shots_fixture(root)
+            before_project_files = sorted(path.name for path in project.iterdir())
+            payload = io.BytesIO()
+            Image.new("RGB", (32, 18), (200, 30, 30)).save(payload, format="JPEG")
+            payload = payload.getvalue()
+            calls = []
+
+            def fake_run(cmd, check=False):
+                calls.append([str(part) for part in cmd])
+                if cmd[0] == "node":
+                    render_dir = Path(cmd[3])
+                    render_dir.mkdir(parents=True, exist_ok=True)
+                    (render_dir / "part-0.mp4").write_bytes(b"fake-video")
+                elif cmd[0] == "ffmpeg":
+                    Path(cmd[-1]).write_bytes(payload)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            output = root / "sample-output"
+            with patch.object(run.subprocess, "run", fake_run):
+                contact = run.sample_shots(project, output, workers=1)
+
+            node_call = next(call for call in calls if call[0] == "node")
+            self.assertEqual(node_call[4], "48:91")
+            self.assertEqual(node_call[5], "48")
+            self.assertEqual(node_call[6], "1")
+            self.assertEqual(node_call[7], "full")
+            ffmpeg_calls = [call for call in calls if call[0] == "ffmpeg"]
+            self.assertEqual(len(ffmpeg_calls), 2)
+            self.assertIn("select=eq(n\\,0)", ffmpeg_calls[0])
+            self.assertIn("select=eq(n\\,42)", ffmpeg_calls[1])
+            self.assertTrue(contact.is_file())
+            report = json.loads((output / "sample-shots.json").read_text(encoding="utf-8"))
+            self.assertEqual([row["frame"] for row in report["shots"]], [48, 90])
+            self.assertEqual(sorted(path.name for path in project.iterdir()), before_project_files)
+
+    def test_help_lists_sample_shots(self):
+        result = subprocess.run([sys.executable, str(Path(run.__file__)), "--help"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sample-shots", result.stdout)

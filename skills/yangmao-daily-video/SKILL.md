@@ -70,6 +70,7 @@ After the core AI stories and before the fixed outro, run **免费实用工具�
 - 常规每期目标 **105–135 秒**（长文改编可更长），**1920×1080 / 16:9 / 30 fps**。
 - **锁音先行**：先跑完 `voice`（本地 CosyVoice 3 + Serena 参考音、自然温和中文、每组 3 句、**1.05x** 语速）并经 `align` 锁定最终音轨时钟，再据此派生字幕、切镜、高亮与音效；纯画面微调保留原录音，严禁绕过顺序逐镜 TTS 或二次变速。
 - **OpenMotion 五步闭环与 390px 审核细则**：详见[OpenMotion 故事板与模板速查](references/openmotion-shots.md)。
+- **逐镜抽帧自检唯一入口（2026-12-29 工具链加固）**：装配完成后如需逐镜核对真实画面，使用 `python -X utf8 J:/PigeonYang/yangmao-ops/tools/daily-video/daily_run.py sample-shots --project <已装配工程目录> --output <拼图输出目录> [--workers 2]`。该命令只读工程，读取 `guide.json`/`timeline.json` 与工程 `data-fps`，按整数帧号调用渲染器并在拼图上标注真实秒数与帧号。**禁止手写临时脚本直调 `render-edition.mjs` 拼帧号，必须走 `sample-shots`**；`render-edition.mjs` 只接受非负整数帧区间，小数秒、负数、`start>=stop` 或 spans 数量不等于 workers 都会拒绝退出。
 
 ### 2. 品牌视觉、字幕与数字铁律
 - **统一节目名与封装**：所有对外文本和口播统一称 **羊毛团日报**。开屏、摘要与两段黄黑纸带转场沿用 [r18 核准模板](../../video/templates/daily-accepted-v1/README.md)，片尾固定用 **8.6 秒 `咩酱帮你找`**；角色统一使用**保守版咩酱**（[通用表情](../../brand/miejiang/approved/conservative-stickers-v1/README.md) · [专用动作](../../brand/miejiang/drafts/conservative-template-poses-v1/README.md)），终端标题栏右上角使用[新 VI 羊头](../../brand/identity-v1/logos/symbol.svg)。
