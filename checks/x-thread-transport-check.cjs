@@ -37,10 +37,12 @@ const HEX64 = "b".repeat(64);
 const DAY = "2026-12-28";
 const ROOT_BODY = "首段正文：今天的第一段。";
 const SEG2_BODY = "第二段正文：补充细节。";
+const SEG3_BODY = "第三段正文：继续补充。";
 // 雪片 ID 必须落在 intent 之后、校验余量之内：按当前时刻+60s 生成。
 const flake = ms => String((BigInt(ms - 1288834974657) << 22n) | 1n);
 const ROOT_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 60000);
 const SEG2_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 61000);
+const SEG3_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 62000);
 const OPENS = new Date(Date.now() - 60000).toISOString();
 const EXPIRES = new Date(Date.now() + 3600000).toISOString();
 
@@ -77,8 +79,8 @@ function transportMock(bodies = {}) {
       }});
     if (body.action === "begin_segment")
       return reply({dispatch: {
-        release_id: 1, index: body.index, body: SEG2_BODY,
-        parent_url: ROOT_PERMALINK, media: [], attempt_id: HEX48,
+        release_id: 1, index: body.index, body: body.index === 2 ? SEG2_BODY : SEG3_BODY,
+        parent_url: body.index === 2 ? ROOT_PERMALINK : SEG2_PERMALINK, media: [], attempt_id: HEX48,
         intent_at: new Date().toISOString(), expires_at: EXPIRES,
       }});
     if (body.action === "reconcile_segment") {
@@ -174,13 +176,14 @@ function chromeMock(scan, pages) {
         if (spec.mode === "find_root")
           return ret({permalink: scan.rootVisible ? ROOT_PERMALINK : null, scanned: 5});
         if (spec.mode === "find_reply")
-          return ret({permalink: scan.replyVisible ? SEG2_PERMALINK : null, scanned: 5});
+          return ret({permalink: scan.replyVisible ?
+            (spec.parent_url === ROOT_PERMALINK ? SEG2_PERMALINK : SEG3_PERMALINK) : null, scanned: 5});
         if (spec.mode === "read_post") {
           if (!scan.readConfirmed) return ret({found: false, scanned: 5});
           const isRoot = spec.permalink === ROOT_PERMALINK;
           return ret({
             found: true, permalink: spec.permalink, author: "ymtuanlive",
-            body: isRoot ? ROOT_BODY : SEG2_BODY,
+            body: isRoot ? ROOT_BODY : (spec.permalink === SEG2_PERMALINK ? SEG2_BODY : SEG3_BODY),
             replyContext: !isRoot, replyTo: isRoot ? null : "ymtuanlive",
             imageCount: 0, loadedCount: 0, first: true,
           });
@@ -225,8 +228,13 @@ function chromeMock(scan, pages) {
         return ret({seeded: true});
       }
       // replyTrigger(parentUrl)
-      if (typeof a[0] === "string" && a[0].includes("/status/") && a.length === 1)
+      if (typeof a[0] === "string" && a[0].includes("/status/") && a.length === 1) {
+        if (scan.realReplyTrigger && page) {
+          const result = page.window.eval("(" + String(func) + ")(" + JSON.stringify(a[0]) + ")");
+          return ret(result);
+        }
         return ret({clicked: true});
+      }
       // 无参探针：文档探针 () => 1 与水合探针
       const src = String(func).replace(/\s+/g, "");
       if (src === "()=>1") return [{frameId: 0, documentId: docId, result: 1}];
@@ -335,6 +343,13 @@ function jobSeg2(state) {
     ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
 }
 
+function jobSeg3(state) {
+  return {day: DAY, task: 900, release_id: 1, account: "@ymtuanlive", publisher: "CEO",
+    index: 3, total: 3, state, parent_url: SEG2_PERMALINK, body: SEG3_BODY, media: [],
+    opens_at: OPENS, expires_at: EXPIRES,
+    ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
+}
+
 function xArticleHtml(statusId, body) {
   const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -353,6 +368,19 @@ function xArticleUntimedStatusLinkHtml(statusId, body) {
     <a href="/ymtuanlive/status/${statusId}" aria-label="打开帖子" hidden><span>帖子</span></a>
     <time datetime="2026-12-29T13:11:51.000Z">1m</time></div>
     <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
+}
+
+// 回复详情页生产形状：父级上下文与焦距帖都只有 untimed canonical status 链接；
+// 每行有自己的回复按钮，测试用它分辨点击是否落在正确父帖。
+function xReplyContextArticleHtml(statusId, body, marker) {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a href="/ymtuanlive/status/${statusId}" aria-label="打开帖子" hidden><span>帖子</span></a>
+    <time datetime="2026-12-29T13:11:51.000Z">1m</time></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div>
+    <button data-testid="reply" data-marker="${esc(marker)}">回复</button></article>`;
 }
 
 // X 详情页焦距帖的时间戳是纯文本，不像时间线卡片那样包在 status 链接里。
@@ -827,6 +855,38 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("replyid: composer phase carries confirmed identity_proof",
        world.inspectCalls.filter(c => c.phase === "composer").every(c => c.identity_verdict === "confirmed"),
        world.inspectCalls);
+  }
+
+  // ── 12.5 seg3 reply opener: untimed canonical links must select the focal parent,
+  // not the parent-context article rendered above it on a reply detail page ──
+  {
+    const rootId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const seg2Id = SEG2_PERMALINK.match(/\/(\d+)$/)[1];
+    const detailHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "root-context") +
+      xReplyContextArticleHtml(seg2Id, SEG2_BODY, "focal-parent") +
+      "</main>";
+    const parentPage = makeProofPage(detailHtml, SEG2_PERMALINK, "d".repeat(32));
+    parentPage.window.document.querySelectorAll('[data-testid="reply"]').forEach(button =>
+      button.addEventListener("click", () => {
+        parentPage.window.clickedReplyMarker = button.getAttribute("data-marker");
+      }));
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg3("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true, realReplyTrigger: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_PAGE_HTML, HOME_URL, "1".repeat(32)),
+      [SEG2_PERMALINK]: parentPage,
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("replyparent: canonical opener clicks the focal parent, not context above it",
+       parentPage.window.clickedReplyMarker === "focal-parent",
+       {clicked: parentPage.window.clickedReplyMarker});
+    ck("replyparent: seg3 reaches confirmed through the correctly bound parent",
+       result && result.status === "confirmed" && result.index === 3 && result.permalink === SEG3_PERMALINK,
+       result);
   }
 
   } else {
