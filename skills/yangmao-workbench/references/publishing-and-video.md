@@ -106,6 +106,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 - 文章已在网但 quote 钩帖漏发的 `awaiting_reconciliation`（`delivery.incident='quote_hook_missing'`、`delivery.article='published'`、`delivery.complete=false`）有 canonical 对账补发入口 `quote_redeliver`，**只补发钩帖、绝不重发正文**：
 
   ```json
+  POST /api/days/:date/role-work/:id/browser/draft
   {
     "action": "article_workbench",
     "actor": "<原发布单办理人>",
