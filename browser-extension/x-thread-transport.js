@@ -784,15 +784,29 @@
           !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
         const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')].filter(visible)
           .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
-        // 焦距帖时间戳不是链接：父帖页 location 即 canonical 指派，首个
-        // 顶层 article 就是父帖本身（与 scanPostsInPage 同一回填口径）。
-        const focal = (() => {
-          const m = location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/[1-9][0-9]{14,19}/);
-          return m ? "https://x.com" + m[0] : null;
-        })();
-        const parent = articles.find(row => [...row.querySelectorAll("a[href]")].some(a =>
-          a.querySelector("time[datetime]") && (a.href || "").split(/[?#]/)[0] === parentUrl)) ||
-          (focal === parentUrl && articles.length ? articles[0] : null);
+        // X 现在常把 canonical status 链接放在 time 之外；而回复详情页
+        // 上方可能还有父级上下文。父帖必须由该行自己的 canonical 链接精确
+        // 命中，绝不能把首个顶层 article 当焦距帖——否则自串帖 3–5 段会
+        // 点到上一段的父级而不是上一段。找不到就 fail-closed。
+        const quoteSel = '[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+        const quoteRoots = card => [...card.querySelectorAll(quoteSel)].filter(el =>
+          el.querySelector('a[href*="/status/"]') || el.querySelector("time[datetime]") ||
+          el.querySelector('[data-testid="tweetText"],[data-testid="tweetPhoto"],[data-testid="quoteTweet"]'));
+        const inQuote = (card, node, quotes) => {
+          const quote = node.closest(quoteSel);
+          return Boolean(quote && card.contains(quote) && quotes.includes(quote));
+        };
+        const canonicalOf = link => {
+          const href = link.getAttribute("href") || "";
+          const m = href.match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})(?=[/?#]|$)/i);
+          return m ? "https://x.com/" + m[1].toLowerCase() + "/status/" + m[2] : null;
+        };
+        const parent = articles.find(row => {
+          const quotes = quoteRoots(row);
+          return [...row.querySelectorAll('a[href*="/status/"]')]
+            .filter(link => !inQuote(row, link, quotes))
+            .some(link => canonicalOf(link) === parentUrl);
+        }) || null;
         if (!parent) return {reason: "parent_article_not_found"};
         const trigger = parent.querySelector('[data-testid="reply"],button[aria-label*="Reply"],button[aria-label*="回复"],button[aria-label*="回覆"],[role="button"][aria-label*="Reply"],[role="button"][aria-label*="回复"]');
         if (!trigger || trigger.disabled) return {reason: "reply_trigger_unconfirmed"};

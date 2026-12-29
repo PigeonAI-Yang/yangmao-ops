@@ -413,9 +413,37 @@ POST /api/x-thread/transport
 - 全部段未办或下一段可办：`state="execute"`，带本段正文、审定配图（`id/mime/href`）、父帖 permalink（2 段起绑定前一已入账 permalink）、`opens_at/expires_at`。
 - 任何一段已有 intent 未入账：`state="reconcile"` 且带原 `attempt_id/intent_at`——扩展只许凭原 attempt 读本段原帖对账，车道内不存在重投路径。
 
-车道办理序列：首段 `prepare_root`（原生首帖编辑器备齐）→ `begin_root` 登记唯一 intent → 只许一次提交点击 → 公开回读 `reconcile_segment` 入账 permalink；2–5 段在父帖页开原生回复撰写器，备齐后才 `begin_segment` 落 intent，同样一次点击、公开回读入账。主页/线程列表扫描只负责发现候选：X 折叠长帖时可用唯一且足够长的逐字前缀定位 permalink；时间线卡片的 `time[datetime]` 不一定包在 status 链接中，候选 permalink 可按排除引用卡后的 canonical status 链接识别（timed canonical 优先、首个 canonical 兜底）；为穿过 X 时间线虚拟化，候选发现可在本车道业务标签内最多 18 次只读纵向滚动（不点击、不输入、不写页面），但是否入账永远由 permalink 详情页全文精确回读决定。X 详情页焦距帖的时间戳可以是纯文本而不是 status 链接；形状核验按 canonical URL 把首个顶层 article 认定为该焦距帖，但正文、作者、引用/回复关系与全文精确回读闸不放宽。纯文段的 `image_count` 与 `loaded_image_count` 都必须入账为 0。扫描失败证据只保留有界计数（含 article/permalink/status link/timed status link/author/eligible/exact/folded）、前缀重叠长度、permalink 尾号、滚动步数与注入错误，不复制时间线正文。命令代理只转发 `prepare_root/begin_root/inspect_root/begin_segment/reconcile_segment` 进同一套账本授权，`actor` 由服务端按原 publish 单 publisher 强制注入——扩展交来的 actor 字段一律丢弃，`release` 不在动作白名单内。派单开关 `x_short_local_dispatch` 关闭或账号访问停点未清时 `next` 只回 `job:null`。
+车道办理序列：首段 `prepare_root`（原生首帖编辑器备齐）→ `begin_root` 登记唯一 intent → 只许一次提交点击 → 公开回读 `reconcile_segment` 入账 permalink；2–5 段在父帖页开原生回复撰写器；回复详情页上方可能有父级上下文，父帖行必须由该行自己的 canonical status 链接精确命中（排除引用卡，找不到即 fail-closed），再把撰写器备齐后才 `begin_segment` 落 intent，同样一次点击、公开回读入账。主页/线程列表扫描只负责发现候选：X 折叠长帖时可用唯一且足够长的逐字前缀定位 permalink；时间线卡片的 `time[datetime]` 不一定包在 status 链接中，候选 permalink 可按排除引用卡后的 canonical status 链接识别（timed canonical 优先、首个 canonical 兜底）；为穿过 X 时间线虚拟化，候选发现可在本车道业务标签内最多 18 次只读纵向滚动（不点击、不输入、不写页面），但是否入账永远由 permalink 详情页全文精确回读决定。X 详情页焦距帖的时间戳可以是纯文本而不是 status 链接；形状核验按 canonical URL 把首个顶层 article 认定为该焦距帖，但正文、作者、引用/回复关系与全文精确回读闸不放宽。纯文段的 `image_count` 与 `loaded_image_count` 都必须入账为 0。扫描失败证据只保留有界计数（含 article/permalink/status link/timed status link/author/eligible/exact/folded）、前缀重叠长度、permalink 尾号、滚动步数与注入错误，不复制时间线正文。命令代理只转发 `prepare_root/begin_root/inspect_root/begin_segment/reconcile_segment` 进同一套账本授权，`actor` 由服务端按原 publish 单 publisher 强制注入——扩展交来的 actor 字段一律丢弃，`release` 不在动作白名单内。派单开关 `x_short_local_dispatch` 关闭或账号访问停点未清时 `next` 只回 `job:null`。
 
 原文直读 `/api/days/:date/media/:fact/:sha` 取审定配图；扩展逐字节核 SHA-256 与类型后才装图。首段当前只接纯文或单图（协议约束），后续段最多 4 图。车道遥测随扩展心跳进 `diagnostics.x_thread_transport`（polls/note/last_job/last_result/last_error/active）；服务端只保留有界遥测，极端超限时落可解析的 `{"truncated":true,"omitted_chars":N}` 标记，不写半截 JSON。
+
+## 多平台发布中心：X 自有帖删除
+
+端点：
+
+```text
+POST /api/publisher/x-delete-posts
+```
+
+这是删除本账号已发 X 帖的正式 API + 受管扩展车道，不是 x_thread 签发链的一部分。请求必须显式确认：
+
+```json
+{
+  "confirm": true,
+  "confirmation_phrase": "DELETE_OWN_X_POSTS",
+  "operation": "cleanup_orphan_thread_segments",
+  "context": {"source_issue": 305, "scope": "old_orphan_chain_3_to_5"},
+  "preserve_post_ids": ["<保留帖ID>"],
+  "targets": [
+    {"permalink": "https://x.com/ymtuanlive/status/<待删帖ID>", "thread_segment": 3}
+  ],
+  "idempotency_key": "issue-305-cleanup-old-chain-3-5"
+}
+```
+
+服务端硬闸：目标 1–12 个，接受 x/twitter status permalink 或数字 `post_id` 并规范化；重复目标、无效目标、命中 `preserve_post_ids` 一律拒绝。缺省幂等键按目标 ID 集合生成；同键同目标重发返回原任务 `deduplicated:true`，同键换目标 409。X 平台有在途任务、目标已在在途/未知删除任务中、目标已删除或已被正式拒绝时均 409。重建 reply chain 时也可在 `POST /api/publisher/x-reply-chain` 或 X dispatch payload 携带同形 `cleanup_posts`，服务端额外防止误删本次父帖/根帖/新链帖。
+
+执行账本挂在 `daily_video_publish_x_delete_targets`，`GET /api/publisher/jobs/:id` 以 `delete_targets` 返回 `intent_id/state/stop_kind/intent_at/deleted_at/precheck/public_readback/receipt/error`。受管扩展先公开 oEmbed 预检与作者/登录账号交叉确认，确认按钮唯一定位后才落 `x_delete_intent`；预检非明确 200/404 时禁止进入删除点击，`deleted` 终态必须带 `public_readback.http_status=404`。点击后中断或证据矛盾结 `unknown`，任务进 `awaiting_reconciliation`，禁止重复删除。对账用既有 `POST /api/publisher/jobs/:id/reconcile`，传 `delete_target_index`、原 `intent_id` 和 `resolution:"confirmed_deleted"`（必须同时给新的 `public_readback.http_status=404`）或 `resolution:"confirmed_not_deleted"`（非空 `note`，复位 `pending`）；清零 unknown 后 retry 原单续跑，已删除目标自动跳过。删除-only 任务全部完成的终态是 `completed`。
 
 ## X 短帖排期放行
 

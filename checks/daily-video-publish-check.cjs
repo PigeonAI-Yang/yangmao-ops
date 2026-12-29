@@ -1159,6 +1159,156 @@ async function runBehaviorChecks() {
     }
 
   }
+
+  // X own-post deletion lane: strict ownership probe, one durable intent before confirm, public oembed 404 receipt.
+  {
+    function makeXDeleteHarness({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive" } = {}) {
+      const postId = "2137449044675056046";
+      const permalink = `https://x.com/ymtuanlive/status/${postId}`;
+      let deleted = false;
+      let menuOpen = false;
+      let confirmOpen = false;
+      const rect = { x: 1, y: 1, width: 100, height: 30, left: 1, top: 1, right: 101, bottom: 31 };
+      const el = (extra = {}) => ({
+        getClientRects: () => [rect],
+        getBoundingClientRect: () => rect,
+        getAttribute: (k) => extra.attrs?.[k] || null,
+        innerText: extra.innerText || "",
+        textContent: extra.innerText || "",
+        click: extra.click || (() => {}),
+        querySelectorAll: extra.querySelectorAll || (() => []),
+        querySelector: extra.querySelector || (() => null),
+        ...extra,
+      });
+      const statusLink = el({ attrs: { href: `/ymtuanlive/status/${postId}` } });
+      const authorLink = el({ attrs: { href: `/${authorHandle}` } });
+      const caret = el({
+        attrs: { "data-testid": "caret", "aria-label": "More" },
+        click: () => { menuOpen = true; },
+      });
+      const article = el({
+        innerText: "orphan post",
+        querySelectorAll: (sel) => {
+          if (sel === 'a[href]' || sel.includes('a[href]')) return [statusLink, authorLink];
+          if (sel.includes('caret') || sel.includes('button')) return [caret];
+          return [];
+        },
+      });
+      const main = el({
+        querySelectorAll: (sel) => {
+          if (sel === 'article[data-testid="tweet"],article') return deleted ? [] : [article];
+          return [];
+        },
+      });
+      const profileLink = el({ attrs: { href: `/${selfHandle}` } });
+      const deleteItem = el({
+        innerText: "Delete",
+        attrs: { "aria-label": "Delete" },
+        click: () => { confirmOpen = true; menuOpen = false; },
+      });
+      const confirmBtn = el({
+        innerText: "Delete",
+        attrs: { "data-testid": "confirmationSheetConfirm", "aria-label": "Delete" },
+        click: () => { deleted = true; confirmOpen = false; },
+      });
+      const document = {
+        body: el({ innerText: "normal x page" }),
+        querySelector: (sel) => {
+          if (sel === '[data-testid="AppTabBar_Profile_Link"]') return profileLink;
+          return null;
+        },
+        querySelectorAll: (sel) => {
+          if (sel === '[data-testid="primaryColumn"]') return [main];
+          if (sel.includes('[role="menu"]') || sel.includes('Dropdown')) return menuOpen ? [deleteItem] : [];
+          if (sel.includes('confirmationSheetConfirm') || sel.includes('alertdialog') || sel.includes('[role="dialog"]')) return confirmOpen ? [confirmBtn] : [];
+          return [];
+        },
+      };
+      const location = { href: permalink, origin: "https://x.com" };
+      function buildPage() { return { document, location, URL, Set }; }
+      const chrome = fakeChrome((c) => {
+        c.debugger.sendCommand = async (_target, method, params) => {
+          if (method === "Runtime.evaluate") {
+            const val = vm.runInNewContext(params.expression, buildPage());
+            return params.returnByValue ? { result: { value: val } } : { result: { objectId: "obj" } };
+          }
+          return {};
+        };
+      });
+      return { chrome, postId, permalink, isDeleted: () => deleted };
+    }
+
+    async function runDeleteScenario({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive", precheckStatus = 200 } = {}) {
+      const harness = makeXDeleteHarness({ authorHandle, selfHandle });
+      const calls = [];
+      let claims = 0;
+      const m = loadModule({
+        chrome: harness.chrome,
+        fastTimers: true,
+        fetch: async (url, opts = {}) => {
+          if (String(url).includes("publish.twitter.com/oembed")) {
+            return { status: harness.isDeleted() ? 404 : precheckStatus };
+          }
+          const body = JSON.parse(opts.body);
+          calls.push(body);
+          if (body.action === "claim") {
+            claims += 1;
+            if (claims === 1) {
+              return jsonResponse({
+                job: {
+                  id: 305,
+                  platform: "x",
+                  lease: "lease-305",
+                  auto_submit: true,
+                  payload: {
+                    mode: "delete_posts",
+                    cleanup_posts: {
+                      operation: "cleanup_orphan_thread_segments",
+                      targets: [{ target_index: 1, intent_id: "dvp-305-del-1", permalink: harness.permalink, post_id: harness.postId, thread_segment: 3 }],
+                    },
+                  },
+                  delete_targets: [{ target_index: 1, intent_id: "dvp-305-del-1", permalink: harness.permalink, post_id: harness.postId, thread_segment: 3, state: "pending" }],
+                },
+              });
+            }
+            return jsonResponse({ job: null });
+          }
+          if (body.action === "x_delete_intent") return jsonResponse({ ok: true, action: "confirm_delete", intent_id: body.intent_id, post_id: harness.postId, permalink: harness.permalink });
+          return jsonResponse({ ok: true });
+        },
+      });
+      const lane = m.create({ engine: () => "chrome", pairingToken: async () => "token", reloading: () => false });
+      await lane.poll();
+      return { calls, harness };
+    }
+
+    const ok = await runDeleteScenario();
+    const intent = ok.calls.find((c) => c.action === "x_delete_intent");
+    const result = ok.calls.find((c) => c.action === "x_delete_target_result");
+    const finish = ok.calls.find((c) => c.action === "finish");
+    assert(intent, "deletion must persist intent before confirmation click");
+    assert.strictEqual(intent.intent_id, "dvp-305-del-1");
+    assert.strictEqual(result.state, "deleted");
+    assert.strictEqual(result.public_readback.http_status, 404);
+    assert.strictEqual(result.receipt.confirmation_clicked, true);
+    assert.strictEqual(finish.state, "completed");
+
+    const foreign = await runDeleteScenario({ authorHandle: "someone_else" });
+    const foreignResult = foreign.calls.find((c) => c.action === "x_delete_target_result");
+    assert(!foreign.calls.some((c) => c.action === "x_delete_intent"), "non-self target must never reach destructive intent");
+    assert.strictEqual(foreignResult.state, "rejected");
+    assert.match(foreignResult.error, /不一致/);
+
+    const blocked = await runDeleteScenario({ precheckStatus: 500 });
+    const blockedResult = blocked.calls.find((c) => c.action === "x_delete_target_result");
+    const blockedFinish = blocked.calls.find((c) => c.action === "finish");
+    assert(!blocked.calls.some((c) => c.action === "x_delete_intent"), "ambiguous public precheck must never reach destructive intent");
+    assert.strictEqual(blocked.harness.isDeleted(), false);
+    assert.strictEqual(blockedResult.state, "failed");
+    assert.strictEqual(blockedResult.stop_kind, "platform_access");
+    assert.match(blockedResult.error, /公开预检未确认目标可见/);
+    assert.strictEqual(blockedFinish.state, "awaiting_manual");
+  }
 }
 
 runBehaviorChecks()
