@@ -385,6 +385,7 @@ pub(super) fn legacy_state(
     })
 }
 
+#[cfg(test)]
 pub(super) fn discovery_budget(c: &Connection, reader: &Path, now: DateTime<Utc>) -> ApiResult<Value> {
     let dir=reader.join(".scratch");
     let legacy=Connection::open_with_flags(dir.join("x_executor.sqlite3"),
@@ -395,7 +396,11 @@ pub(super) fn discovery_budget(c: &Connection, reader: &Path, now: DateTime<Utc>
     check_follow_budget(c,now,&attempts,None)
 }
 
-fn check_follow_budget(
+pub(super) fn is_daily_budget_conflict(reason:&str)->bool {
+    reason.starts_with("关注已到原每日额度")
+}
+
+pub(super) fn check_follow_budget(
     c: &Connection,
     now: DateTime<Utc>,
     legacy: &[(String, f64)],

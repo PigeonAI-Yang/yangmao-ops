@@ -293,6 +293,23 @@ POST /api/days/:date/role-work/:id/advance-writing
 - receive 必须指定包号：`{"action":"receive","actor":"CEO","package":1}`。
 - 写作交接任务不要走旧通用 `POST /api/days/:date/role-work` 的 claim/deliver/receive；服务端会用 409 指向 `advance-writing`，避免重复办理。
 
+## 关注自动队列日额度结案
+
+端点：
+
+```text
+POST /api/relationship-follow-dispatch
+Content-Type: application/json
+
+{"action":"next","policy_auto":true}
+```
+
+`next/begin/permit/click_observed/finish` 都是已配对受管扩展执行端动作，AI 不手动重放。自动关注单命中「关注已到原每日额度（北京时间）」时不再是永久等待：服务端在同一事务内逐张复核当前所有自动 `queued` 单的冻结参数版本，把仍因日额度不可授权的单结案为 `state="not_submitted"`、`reason="daily_budget_exhausted"`、写 `finished_at`，并把对应 `role_work` 从 `claimed` 回 `received`；响应为 `{"job":null,"waiting_reason":"daily_budget_exhausted","closed":<本次结案数>}`。滚动一小时额度、车道间隔、访问停点等可恢复等待仍返回原 `waiting_reason`，不落终态。
+
+关注日额度只约束关注执行，不再作为 growth 首页发现扫描的续批闸；超额自动单按上段结案后，growth dispatch 按自身 preflight/downstream/retry 条件继续评估。若仍 `withheld`，以新的 `reason` 为准，不把扫描暂停误读成关注队列死单。
+
+`not_submitted/daily_budget_exhausted` 是终态历史账，不会原 task 重放；后续是否再生成新原单由正常策略与派单链决定。终态行不再是 `queued/leased`，因此不计入 growth 首页派单的 downstream busy。不要用 SQL 手改存量 queued 单，也不要为了清队列伪造扩展 `finish`。
+
 ## 取关死单未派发平账
 
 端点：
