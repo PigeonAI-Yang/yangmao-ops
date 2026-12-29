@@ -370,6 +370,8 @@ async function runBehaviorChecks() {
       let currentSegIndex = 0;
       let tabActive = false;
       let windowFocused = false;
+      let visibilityState = hiddenVisibility ? "hidden" : "visible";
+      let hideOnIntent = false;
       const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
       let hitElement = null;
 
@@ -467,7 +469,7 @@ async function runBehaviorChecks() {
 
         const document = {
           readyState: "complete",
-          visibilityState: hiddenVisibility ? "hidden" : "visible",
+          visibilityState,
           elementFromPoint: () => (forceHitMiss ? hitOverlay : hitElement),
           body: makeEl({ innerText: isStopPage ? "Who can reply - 无法回复此帖" : `parent ${currentPid}` }),
           querySelector: (sel) => {
@@ -557,6 +559,9 @@ async function runBehaviorChecks() {
         activation,
         get triggerClicks() { return triggerClicks; },
         setSeg(n) { currentSegIndex = n; },
+        setVisibilityState(v) { visibilityState = v; },
+        armHideOnIntent() { hideOnIntent = true; },
+        shouldHideOnIntent() { return hideOnIntent; },
       };
     }
 
@@ -602,6 +607,7 @@ async function runBehaviorChecks() {
           }
           if (body.action === "x_reply_intent") {
             harness.setSeg(body.segment_index);
+            if (harness.shouldHideOnIntent()) harness.setVisibilityState("hidden");
             return jsonResponse({ ok: true, action: "submit", intent_id: body.intent_id });
           }
           return jsonResponse({ ok: true });
@@ -1142,6 +1148,22 @@ async function runBehaviorChecks() {
       assert.strictEqual(result.receipt.phase, "activate_publish_tab");
       assert.strictEqual(result.receipt.activation.visibility_state, "hidden");
       assert.strictEqual(finish.state, "failed");
+    }
+
+    // Scenario K: document becomes hidden after the pre-submit activation but before click dispatch — exactly zero clicks, unknown ledger preserved
+    {
+      const harness = makeXReplyHarness();
+      harness.armHideOnIntent();
+      const { calls } = await runSingleReplySegmentJob(harness, { jobId: 102 });
+      const result = calls.find((c) => c.action === "x_reply_segment_result");
+      const finish = calls.find((c) => c.action === "finish");
+      assert.strictEqual(calls.filter((c) => c.action === "x_reply_intent").length, 1);
+      assert.strictEqual(harness.submitClicks.length, 0, "hidden document must not receive a synthetic submit click");
+      assert.strictEqual(result.state, "unknown");
+      assert.strictEqual(result.receipt.click_outcome, "not_dispatched");
+      assert.strictEqual(result.receipt.submit_click.reason, "document_not_visible");
+      assert.strictEqual(result.receipt.submit_click.target.visibility_state, "hidden");
+      assert.strictEqual(finish.state, "awaiting_reconciliation");
     }
 
     // Scenario I: generic X error toast after a verified click — classified as rejected evidence, still no duplicate submit
