@@ -22,3 +22,6 @@ __pycache__/
 !.env.example
 *.pem
 *.key
+
+/tools/x-article-publish/production-evidence/quote-quote-*.json
+/video/
