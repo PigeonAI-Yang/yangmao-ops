@@ -186,10 +186,17 @@ function chromeMock(scan, pages) {
           });
         }
       }
-      // rootShape(url, scene) — x-post-forms 的独立形状核验
+      // rootShape(url, scene) — x-post-forms 的独立形状核验。realScanner
+      // 夹具同样执行生产函数本身，避免扫描器已承认焦距帖、独立形状闸却仍按
+      // 时间线卡片结构误拒。
       if (typeof a[0] === "string" && a[0].startsWith("https://x.com/") && typeof a[1] === "string" &&
-          ["compose", "public"].includes(a[1]))
+          ["compose", "public"].includes(a[1])) {
+        if (scan.realScanner && page) {
+          const result = page.window.eval("(" + String(func) + ")(" + JSON.stringify(a[0]) + "," + JSON.stringify(a[1]) + ")");
+          return ret(result);
+        }
         return ret(true);
+      }
       // identityProofInPage(account, expectedUrl) — 身份证明函数引用注入。
       // pages 在场时直接调用该 jsdom 页面 realm 的真实 identity-proof 函数；
       // 否则用契约忠实桩：expectedUrl 必须是精确 /home URL 才可能 confirmed，
@@ -334,6 +341,16 @@ function xArticleHtml(statusId, body) {
   return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
     <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
     <a href="/ymtuanlive/status/${statusId}"><time datetime="2026-12-29T13:11:51.000Z">1m</time></a></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
+}
+
+// X 详情页焦距帖的时间戳是纯文本，不像时间线卡片那样包在 status 链接里。
+function xDetailArticleHtml(statusId, body) {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <time datetime="2026-12-29T13:11:51.000Z">2026年12月29日</time></div>
     <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
 }
 
@@ -644,7 +661,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     const statusId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
     const visiblePrefix = longBody.slice(0, 120);
     const profileHtml = "<main>" + xArticleHtml(statusId, visiblePrefix + " … Show more") + "</main>";
-    const detailHtml = "<main>" + xArticleHtml(statusId, longBody) + "</main>";
+    const detailHtml = "<main>" + xDetailArticleHtml(statusId, longBody) + "</main>";
     const transport = transportMock({rootBody: longBody});
     transport.state.nextJobs = [jobRoot("reconcile", longBody)];
     const scan = {realScanner: true};
@@ -664,6 +681,9 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("longroot: reconciliation carries the discovered permalink and exact full body",
        rec && rec.observation && rec.observation.permalink === ROOT_PERMALINK && rec.observation.body === longBody,
        rec && rec.observation && {permalink: rec.observation.permalink, body_len: rec.observation.body.length});
+    ck("longroot: text-only root reports zero loaded media to the backend ledger",
+       rec && rec.observation && rec.observation.image_count === 0 && rec.observation.loaded_image_count === 0,
+       rec && rec.observation && {image_count: rec.observation.image_count, loaded_image_count: rec.observation.loaded_image_count});
   }
 
   // ── 10.55 scan failure evidence exposes bounded row counts without copying post text ──
