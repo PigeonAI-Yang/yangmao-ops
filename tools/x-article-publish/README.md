@@ -83,7 +83,8 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 不能排期；执行准备失败写 `blocked`，其中 direct 排期行的 `stage` 为 `workspace`/`materialize`/`package`
 且未写 intent/payload/post 时，canonical 补发入口是原发布单 article_workbench `retry_direct`；`publish` 阶段退出非零走后
 `awaiting_reconciliation`，但 `publish-evidence` 最新一份 `ok=false` 且 `stage` 仍是
-`create`/`load`/`client_verify`/`server_verify`（尚未点发布）且无 `postUrl`/`postId` 时，`retry_direct` 同样受理并沿原行补发
+`create`/`load`/`client_verify`/`server_verify`（尚未点发布）且无 `postUrl`/`postId` 时，`retry_direct` 同样受理并沿原行补发；
+未提交即过窗的 direct `missed` 行（`reason='window_elapsed_before_submit'`、`intent/payload/post` 全空）也可由 `retry_direct` 沿原行重排
 （只重置同一 dispatch row 的窗口，不新增行）；提交后任何未知都写 `awaiting_reconciliation`。
 
 排期行的来源不由本引擎区分：原发布单对已办旧装版的稿件用 `schedule`，对已审定但从未
