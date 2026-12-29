@@ -25,6 +25,10 @@
     // 在办 job 的证据上下文：阶段、期望落点、最近身份证明/停点/页内探测。
     // busy 保证同一时刻只有一次 execute，run 只活在 execute 生命周期内。
     let run = null;
+    // 台账归属同步只服务当前 execute：车道自己导航后的业务落点必须登记，
+    // 否则 verifyMine 按初始 about:blank 严格核验，必然误判 url_drifted。
+    let activeLedgerKey = null;
+    const ledgerAnnotations = new Map();
 
     function cleanStop(stop) {
       if (!stop) return null;
@@ -159,6 +163,24 @@
       return entry && entry.reason ? {reason: entry.reason, http_status: entry.http_status, endpoint: entry.endpoint} : null;
     }
 
+    // 业务导航后的归属登记：以浏览器此刻真实的顶层 URL 与同文档探针为准，
+    // 一并更新 URL/document_id。只在同 lane/key 下 annotate；用户接管或改址
+    // 导致 owner 不符时保持台账原状，绝不把别人的标签说成本车道的。
+    async function annotateOwnedCurrent(tabId, expectedUrl) {
+      if (!tabLedger?.annotate || !activeLedgerKey) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab || tab.incognito || tab.pendingUrl || typeof tab.url !== "string" || !tab.url) return;
+      if (typeof expectedUrl === "string" && tab.url !== expectedUrl) return;
+      const [doc] = await chrome.scripting.executeScript({target: {tabId, frameIds: [0]},
+        func: url => location.href === url, args: [tab.url]}).catch(() => [null]);
+      if (doc?.frameId !== 0 || typeof doc.documentId !== "string" || doc.result !== true) return;
+      const signature = activeLedgerKey + "\u0000" + tab.url + "\u0000" + doc.documentId;
+      if (ledgerAnnotations.get(tabId) === signature) return;
+      const ok = await tabLedger.annotate(tabId, {url: tab.url, document_id: doc.documentId},
+        {expectedLane: LANE, expectedKey: activeLedgerKey}).catch(() => false);
+      if (ok) ledgerAnnotations.set(tabId, signature);
+    }
+
     function snowflakeIso(permalink) {
       const m = typeof permalink === "string" && permalink.match(/\/status\/([1-9][0-9]{14,19})/);
       if (!m) return null;
@@ -242,6 +264,7 @@
       await chrome.tabs.update(tabId, {url: expected.startURL});
       try {
         await waitHydrated(tabId, windowEnd);
+        await annotateOwnedCurrent(tabId, expected.startURL);
       } catch (error) {
         if (error?.stop) return {stop: error.stop};
         return {reason: String(error?.message || error).slice(0, 160)};
@@ -389,6 +412,7 @@
         await waiting(600);
       }
       if (!documentId) return {reason: "public_document_unbound"};
+      await annotateOwnedCurrent(tabId, permalink);
       const spec = {mode: "read_post", permalink};
       for (let round = 0; round < 30; round++) {
         const stop = networkStop(tabId);
@@ -528,6 +552,7 @@
           if (run) { run.phase = "compose_navigate"; run.target_url = COMPOSE; }
           await chrome.tabs.update(tab.id, {url: COMPOSE});
           await waitHydrated(tab.id, windowEnd);
+          await annotateOwnedCurrent(tab.id, COMPOSE);
           if (!mediaList.length && packet.media.length) mediaList = await sourceThreadMedia(packet.media);
           // 传引用不传副本：装图相位会把 media/orderedMedia 校验期望写回
           // expected——submit/act 的出手前复核共用同一份，副本会让带图稿
@@ -536,6 +561,7 @@
           if (prepared.stop) return {stop: prepared.stop};
           if (!prepared.editor || prepared.ready !== true) return {reason: prepared.reason || "thread_preparation_unconfirmed",
             ...(prepared.identity_proof ? {identity_proof: prepared.identity_proof} : {})};
+          await annotateOwnedCurrent(tab.id, COMPOSE);
           if (run) run.phase = "begin_root";
           return {
             tab_id: tab.id, document_id: prepared.documentId, url: COMPOSE, account: ACCOUNT,
@@ -599,6 +625,7 @@
         const current = await chrome.tabs.get(tabId).catch(() => null);
         if (!current) return null;
         if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
+          await annotateOwnedCurrent(tabId, target);
           const scan = await evalIn(tabId, null, scanPostsInPage,
             [{mode: parentUrl ? "find_reply" : "find_root", handle: HANDLE, body, parent_url: parentUrl}]).catch(() => null);
           if (scan?.permalink && POST_RE.test(scan.permalink)) return scan.permalink;
@@ -630,6 +657,7 @@
       if (run) { run.phase = "reply_parent"; run.target_url = job.parent_url; }
       await chrome.tabs.update(tab.id, {url: job.parent_url});
       await waitHydrated(tab.id, windowEnd);
+      await annotateOwnedCurrent(tab.id, job.parent_url);
       const [doc] = await chrome.scripting.executeScript({target: {tabId: tab.id, frameIds: [0]}, func: () => 1}).catch(() => [null]);
       if (!doc?.documentId) throw new Error("thread_document_unbound");
       const documentId = doc.documentId;
@@ -679,6 +707,7 @@
       }
       if (!openedPath) throw new Error("reply_open_unconfirmed");
       expected.composePath = openedPath;
+      await annotateOwnedCurrent(tab.id, openedPath === "/compose/post" ? COMPOSE : job.parent_url);
       // 5. 回复撰写器就绪管线（对话/内联回复由 inspect reply_to 模式甄别）。
       const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd, home.identity_proof);
       if (prepared.stop) throw Object.assign(new Error("thread_access_stop"), {stop: prepared.stop});
@@ -784,6 +813,7 @@
 
     async function execute(token, job) {
       const key = job.task + "/" + job.release_id;
+      activeLedgerKey = key;
       diag.active = {day: job.day, task: job.task, release_id: job.release_id, index: job.index, state: job.state, at: new Date().toISOString()};
       run = {phase: "start", target_url: job.index === 1 ? COMPOSE : job.parent_url || null, proof: null, stop: null, observed: null};
       let win = null, tab = null, result = null;
@@ -812,6 +842,7 @@
         run = null;
         if (tab && Number.isSafeInteger(tab.id)) {
           stops.delete(tab.id);
+          ledgerAnnotations.delete(tab.id);
           if (tabLedger?.release) await tabLedger.release(tab.id).catch(() => {});
           if (tabLedger?.finishAuto) {
             // finishAuto 只按登记的 URL 名单收 tab——车道自行导航过的落点
@@ -823,6 +854,7 @@
               urls, reason: result?.status || result?.reason}).catch(() => {});
           }
         }
+        activeLedgerKey = null;
       }
     }
 

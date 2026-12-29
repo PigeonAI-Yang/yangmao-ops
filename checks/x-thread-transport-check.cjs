@@ -138,6 +138,10 @@ function chromeMock(scan, pages) {
       const docId = (target?.documentIds && target.documentIds[0]) ||
         (page ? page.documentId : "dddddddddddddddddddddddddddddddd");
       const ret = result => [{frameId: 0, documentId: docId, result}];
+      // 台账 annotate/verifyMine 的同文档 URL 探针：url => location.href === url。
+      const probeSource = String(func).replace(/\s+/g, "");
+      if (probeSource === "url=>location.href===url" && a.length === 1 && typeof a[0] === "string")
+        return ret(true);
       // inspect 相位桩（经 deps 注入，源码含 FAKE_INSPECT 注释）
       if (typeof a[0] === "string" && ["composer", "prepare_text", "upload", "act"].includes(a[0])) {
         const [phase, expected] = a;
@@ -213,8 +217,62 @@ function chromeMock(scan, pages) {
   return {world, chrome};
 }
 
-async function bootLane(scan, transport, pages) {
+// 生产 tab-ledger 的最小忠实契约：open 登记 about:blank，annotate 只能由同 lane/key
+// 更新业务终态 URL/文档，verifyMine 严格核对当前 tab 与登记值。这个 mock 专门复现
+// 「车道导航了但台账没跟随 → url_drifted → thread_guard_refused」的接线缺陷。
+function tabLedgerMock(world, chrome) {
+  const entries = new Map();
+  const calls = [];
+  const api = {
+    entries, calls,
+    open: async (tabId, opts) => {
+      entries.set(tabId, {lane: opts.lane, key: String(opts.key ?? ""), url: opts.url,
+        window_id: opts.windowId ?? null, document_id: null, retention: opts.retention || "in_progress"});
+      calls.push({op: "open", tabId, url: opts.url});
+      return true;
+    },
+    use: async tabId => { calls.push({op: "use", tabId}); },
+    release: async tabId => { calls.push({op: "release", tabId}); },
+    annotate: async (tabId, fields, owner = {}) => {
+      const entry = entries.get(tabId);
+      const owned = entry && (!owner.expectedLane ||
+        (entry.lane === owner.expectedLane && entry.key === owner.expectedKey));
+      calls.push({op: "annotate", tabId, fields, owner, accepted: Boolean(owned)});
+      if (!owned) return false;
+      if (typeof fields.url === "string") entry.url = fields.url;
+      if (typeof fields.document_id === "string") entry.document_id = fields.document_id;
+      return true;
+    },
+    verifyMine: async tabId => {
+      const entry = entries.get(tabId);
+      const tab = world.tabs.get(tabId);
+      if (!entry) return {mine: false, reason: "unregistered"};
+      if (!tab || tab.incognito) return {mine: false, reason: "incognito"};
+      if (entry.window_id != null && tab.windowId !== entry.window_id) return {mine: false, reason: "window_changed"};
+      if (tab.url !== entry.url || (tab.pendingUrl && tab.pendingUrl !== entry.url))
+        return {mine: false, reason: tab.pendingUrl ? "navigation_in_flight" : "url_drifted"};
+      if (entry.document_id) {
+        try {
+          const [probe] = await chrome.scripting.executeScript({target: {tabId, documentIds: [entry.document_id]},
+            func: url => location.href === url, args: [entry.url]});
+          if (probe?.documentId !== entry.document_id || probe.result !== true)
+            return {mine: false, reason: "document_changed"};
+        } catch { return {mine: false, reason: "document_unreachable"}; }
+      }
+      return {mine: true, entry, tab};
+    },
+    finishAuto: async (tabId, opts) => {
+      calls.push({op: "finishAuto", tabId, opts});
+      entries.delete(tabId);
+      return {closed: true};
+    },
+  };
+  return api;
+}
+
+async function bootLane(scan, transport, pages, useLedger) {
   const {world, chrome} = chromeMock(scan, pages);
+  const ledger = useLedger ? tabLedgerMock(world, chrome) : null;
   const sandbox = {
     console, chrome, AbortSignal, URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error,
     Object, Array, Promise, Intl, BigInt, btoa, atob,
@@ -223,6 +281,7 @@ async function bootLane(scan, transport, pages) {
     setTimeout, clearTimeout,
     YangmaoIdentityProof: {source: "/*identity*/", inPage: (account, url) => ({})},
   };
+  sandbox.__laneTabLedger = ledger;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   for (const file of ["desktop-identity.js", "x-post-forms.js", "x-thread-transport.js"])
@@ -237,10 +296,10 @@ async function bootLane(scan, transport, pages) {
     engine: () => "chrome", pairingToken: async () => "tok",
     waiting: globalThis.__waiting, reloading: () => false, stops: new Map(),
     inspect: globalThis.__fakeInspect, typeComposerBody: globalThis.__typer,
-    tabLedger: null, desktopIdentity: globalThis.__desktopIdentity,
+    tabLedger: globalThis.__laneTabLedger, desktopIdentity: globalThis.__desktopIdentity,
     workWindow: () => globalThis.YangmaoDesktopIdentity.workWindow(),
   })`, sandbox);
-  return {world, sandbox, lane};
+  return {world, sandbox, lane, ledger};
 }
 
 function jobRoot(state) {
@@ -344,6 +403,25 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("root: never touches segment commands", !actions.includes("begin_segment"), actions);
     const result = lane.diagnostics().last_result;
     ck("root: result confirmed", result && result.status === "confirmed" && result.permalink === ROOT_PERMALINK, result);
+  }
+
+  // ── 1.5 tab-ledger ownership regression: navigation must annotate the business landing ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobRoot("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true};
+    const {lane, ledger} = await bootLane(scan, transport, null, true);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("ledger: root reaches confirmed with strict ownership guard",
+       result && result.status === "confirmed" && result.permalink === ROOT_PERMALINK, result);
+    ck("ledger: failure is not thread_guard_refused", result?.reason !== "thread_guard_refused", result);
+    const annotated = ledger.calls.filter(c => c.op === "annotate" && c.accepted).map(c => c.fields.url);
+    for (const url of [HOME_URL, COMPOSE_URL, "https://x.com/ymtuanlive", ROOT_PERMALINK])
+      ck("ledger: business navigation annotated " + url, annotated.includes(url), annotated);
+    ck("ledger: annotate scoped to x-thread owner", ledger.calls.filter(c => c.op === "annotate").length > 0 &&
+       ledger.calls.filter(c => c.op === "annotate").every(c =>
+         c.owner.expectedLane === "x-thread" && c.owner.expectedKey === "900/1"), ledger.calls);
   }
 
   // ── 2. unknown outcome → reconcile-only, never re-posts ──
