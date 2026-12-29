@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const {randomUUID} = require("node:crypto");
 
 const EXT = path.join(__dirname, "../browser-extension");
+const BACKGROUND_SOURCE = fs.readFileSync(path.join(EXT, "background.js"), "utf8");
 
 class FakeClock {
   constructor(){this.now = Date.parse("2026-12-29T12:00:00Z");}
@@ -190,6 +191,8 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   const world = new ReadWorld(clock);
   const finishes = [];
   let scanCalls = 0;
+  let busyDuringScan = null;
+  let transport;
   world.scanResult = tab => {
     if(world.visibility(tab) === "visible")
       return {found: {status_id: "1234567890123456789"}, article_count: 1};
@@ -197,6 +200,7 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   };
   const scanRunner = async (_grant, adapter) => {
     for(;;) {
+      if(busyDuringScan == null)busyDuringScan = transport?.busy?.() ?? null;
       if(stealEveryScan)world.stealFocus();
       scanCalls++;
       const result = await adapter.evalIn(function readProbe(){}, []);
@@ -207,7 +211,7 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   };
   const server = makeServer(clock, finishes, deadlineMs);
   const sandbox = makeContext(world, clock, server, scanRunner);
-  const transport = sandbox.YangmaoReadScanTransport.create({
+  transport = sandbox.YangmaoReadScanTransport.create({
     engine: () => "chrome",
     pairingToken: async () => "pairing",
     waiting: async ms => {clock.advance(ms);},
@@ -215,15 +219,21 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
     stops: new Map(),
   });
   await transport.poll();
-  return {clock, world, finishes, scanCalls, transport};
+  return {clock, world, finishes, scanCalls, transport, busyDuringScan};
 }
 
 (async () => {
+  assert.ok(BACKGROUND_SOURCE.includes("x_read_transport:readScanTransport.diagnostics?.()"),
+    "x-read diagnostics.last_result 必须接入运行时遥测");
   // (a)+(d) 健康路径：扫描标签导航前激活、窗口聚焦；结案归还 workWindow
   // 原 active 标签与激活前前台窗口。
   {
-    const {world, finishes, scanCalls} = await runScenario({});
+    const {world, finishes, scanCalls, transport, busyDuringScan} = await runScenario({});
     assert.equal(scanCalls, 1);
+    assert.equal(busyDuringScan, true, "扫描执行期 diagnostics busy 必须挡住扩展换装");
+    assert.equal(transport.busy(), false);
+    assert.equal(transport.diagnostics().lane, "x-read");
+    assert.equal(transport.diagnostics().busy, false);
     assert.equal(finishes.length, 1);
     const finish = finishes[0];
     assert.equal(finish.outcome, "read", JSON.stringify(finish));
@@ -249,7 +259,9 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   // (b)+(c) 每轮探测都被抢焦：重激活最多 3 次；visibility 永不可见时
   // 到上限按明确失败码交回，不再无限等。
   {
-    const {clock, world, finishes, scanCalls} = await runScenario({stealEveryScan: true});
+    const {clock, world, finishes, scanCalls, transport, busyDuringScan} = await runScenario({stealEveryScan: true});
+    assert.equal(busyDuringScan, true);
+    assert.equal(transport.busy(), false);
     assert.equal(finishes.length, 1);
     const finish = finishes[0];
     assert.equal(finish.outcome, "failed", JSON.stringify(finish));

@@ -66,6 +66,39 @@
         detail.diagnostics = {last_result: diagnosticsState.last_result};
         return detail;
       };
+      // 运行时 telemetry 只有 4KB 预算；完整窗口几何/取证留在 finish receipt，
+      // 车道 diagnostics.last_result 只保留激活纪律所需的紧凑账目（次数、
+      // 每次重激活/API 成败、归还结果、最后错误），既满足排查也不挤占其他车道。
+      const compactActivationTelemetry = () => ({
+        window_birth: activationTelemetry.window_birth ? {
+          id: activationTelemetry.window_birth.id,
+          state: activationTelemetry.window_birth.state,
+          focused: activationTelemetry.window_birth.focused,
+          type: activationTelemetry.window_birth.type,
+        } : null,
+        pre_nav: activationTelemetry.pre_nav ? {
+          phase: activationTelemetry.pre_nav.phase,
+          foreground_window_id: activationTelemetry.pre_nav.foreground_window_id,
+          prior_work_tab_id: activationTelemetry.pre_nav.prior_work_tab_id,
+          win_focused_before: activationTelemetry.pre_nav.win_focused_before,
+          tab_active_before: activationTelemetry.pre_nav.tab_active_before,
+          win_focused_after: activationTelemetry.pre_nav.win_focused_after,
+          tab_active_after: activationTelemetry.pre_nav.tab_active_after,
+          win_update_ok: activationTelemetry.pre_nav.win_update_ok,
+          tab_update_ok: activationTelemetry.pre_nav.tab_update_ok,
+        } : null,
+        recoveries: activationTelemetry.recoveries.map(item => ({
+          seq: item.seq, phase: item.phase, delay_ms: item.delay_ms,
+          tab_active_before: item.tab_active_before,
+          win_focused_before: item.win_focused_before,
+          tab_active_after: item.tab_active_after,
+          win_focused_after: item.win_focused_after,
+          api: item.api ?? null,
+        })),
+        focus_recoveries: activationTelemetry.focus_recoveries,
+        last_error: activationTelemetry.last_error,
+        restore: activationTelemetry.restore ? {...activationTelemetry.restore} : null,
+      });
       const snapshot = async promise => {
         try { return await promise; } catch (error) {
           return {error: String(error?.message || error).slice(0, 120)};
@@ -292,8 +325,7 @@
           await globalThis.YangmaoTabLedger.annotate(tabId,{url:packet.url,document_id:documentId},
             {expectedLane:"x-read",expectedKey:String(job.id)}).catch(()=>{});
         const scan = await globalThis.YangmaoReadScan.run({packet, deadline: job.deadline}, adapter);
-        noteResult("read", {job_id: job.id, focus_recoveries: activationTelemetry.focus_recoveries,
-            activation: activationTelemetry});
+        noteResult("read", {job_id: job.id, focus_recoveries: activationTelemetry.focus_recoveries});
         finish = {outcome: "read", scan,
           detail: {activation: activationTelemetry, diagnostics: {last_result: diagnosticsState.last_result}}};
       } catch (error) {
@@ -301,7 +333,6 @@
           job_id: job.id,
           reason: String(error?.message || error).slice(0, 180),
           focus_recoveries: activationTelemetry.focus_recoveries,
-          activation: activationTelemetry,
         });
         finish = {
           outcome: error?.accessStop ? "stop" : "failed",
@@ -352,6 +383,10 @@
           }
           foregroundWindowId = null;
         }
+        if (diagnosticsState.last_result?.job_id === job.id) {
+          diagnosticsState.last_result.activation = compactActivationTelemetry();
+          diagnosticsState.last_result.focus_recoveries = activationTelemetry.focus_recoveries;
+        }
       }
       // 交回: 窗口已关, finish 失败也要如实上报失败本身。
       try {
@@ -382,7 +417,7 @@
     return {
       poll,
       busy: () => busy,
-      diagnostics: () => ({last_result: diagnosticsState.last_result}),
+      diagnostics: () => ({lane: "x-read", busy, last_result: diagnosticsState.last_result}),
     };
   }
 
