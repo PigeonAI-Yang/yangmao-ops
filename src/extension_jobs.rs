@@ -492,13 +492,17 @@ pub(crate) fn runtime_seen_diagnostics(c:&Connection,rt:&Value,diag:Option<&Valu
     runtime_seen_diag(c,rt,diag)
 }
 fn runtime_seen_diag(c:&Connection,rt:&Value,diag:Option<&Value>)->ApiResult<()>{
+    const RUNTIME_DIAGNOSTICS_CAP:usize=20000;
     let Some(build_id)=rt["build_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=96)else{return Ok(())};
     let txt=|k:&str,max:usize|->Option<String>{
         rt[k].as_str().filter(|s|!s.is_empty()).map(|s|s[..s.len().min(max)].to_owned())
     };
     let stamp=chrono::Utc::now().to_rfc3339();
     let diag_text=diag.and_then(|d|serde_json::to_string(d).ok())
-        .map(|s|s.chars().take(4000).collect::<String>());
+        .map(|s|{
+            let len=s.chars().count();
+            if len<=RUNTIME_DIAGNOSTICS_CAP{s}else{json!({"truncated":true,"omitted_chars":len}).to_string()}
+        });
     c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,diagnostics,first_seen_at,last_seen_at,seen_count)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,1)
         ON CONFLICT(build_id,booted_at) DO UPDATE SET last_seen_at=excluded.last_seen_at,seen_count=seen_count+1,
@@ -2236,7 +2240,7 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
 
 #[cfg(test)]
 mod tests {
-    use super::{health, ordered_session_ids, ordered_upload_evidence, runtime_seen};
+    use super::{health, ordered_session_ids, ordered_upload_evidence, runtime_seen, runtime_seen_diagnostics};
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use super::scan_preconfirmed_evidence;
     use super::non_submission_proven;
@@ -2666,6 +2670,37 @@ mod tests {
         assert_eq!(diagnostics["short_post_jobs"][0]["id"], json!(77));
         let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
         assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn runtime_diagnostics_remain_valid_json_when_bounded() {
+        let db = Connection::open_in_memory().unwrap();
+        super::schema(&db).unwrap();
+        let runtime = |build_id: &str| json!({
+            "build_id": build_id,
+            "booted_at": "2026-12-18T16:00:00Z",
+            "manifest_version": "r1",
+            "extension_url": "chrome-extension://test",
+            "instance_uuid": "instance-test",
+            "engine": "chrome",
+            "profile_tag": "profile-test"
+        });
+        let large = json!({"x_thread_transport":{"evidence":"a".repeat(5000)}});
+        runtime_seen_diagnostics(&db, &runtime("managed-large-diagnostics"), Some(&large)).unwrap();
+        let raw: String = db.query_row(
+            "SELECT diagnostics FROM browser_extension_runtime WHERE build_id='managed-large-diagnostics'",
+            [], |r| r.get(0)).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["x_thread_transport"]["evidence"].as_str().unwrap().len(), 5000);
+
+        let oversized = json!({"x_thread_transport":{"evidence":"b".repeat(21000)}});
+        runtime_seen_diagnostics(&db, &runtime("managed-oversized-diagnostics"), Some(&oversized)).unwrap();
+        let raw: String = db.query_row(
+            "SELECT diagnostics FROM browser_extension_runtime WHERE build_id='managed-oversized-diagnostics'",
+            [], |r| r.get(0)).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["truncated"], json!(true));
+        assert!(parsed["omitted_chars"].as_u64().unwrap() > 20000);
     }
 
     #[test]

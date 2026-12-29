@@ -103,7 +103,7 @@ function transportMock(bodies = {}) {
 // shows, and stale documentIds are rejected like real chrome.scripting.
 function chromeMock(scan, pages) {
   const world = {tabs: new Map(), nextTabId: 500, clicks: 0, createdTabs: [],
-    navigations: [], identityCalls: [], seeds: [], inspectCalls: []};
+    navigations: [], identityCalls: [], seeds: [], inspectCalls: [], scrolls: 0};
   const pageFor = url => pages && Object.prototype.hasOwnProperty.call(pages, url) ? pages[url] : null;
   const chrome = {
     windows: {
@@ -156,6 +156,11 @@ function chromeMock(scan, pages) {
         if (phase === "prepare_text") return ret({focused: true});
         if (phase === "upload") return ret({imageSent: true});
         if (phase === "act") {world.clicks++; return ret({clicked: true});}
+      }
+      if (scan.realScanner && page && a.length === 0 && String(func).includes("scrollBy")) {
+        world.scrolls++;
+        const result = page.window.eval("(" + String(func) + ")()");
+        return ret(result);
       }
       // scanPostsInPage(spec)
       if (a[0] && typeof a[0] === "object" && typeof a[0].mode === "string") {
@@ -659,6 +664,73 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("longroot: reconciliation carries the discovered permalink and exact full body",
        rec && rec.observation && rec.observation.permalink === ROOT_PERMALINK && rec.observation.body === longBody,
        rec && rec.observation && {permalink: rec.observation.permalink, body_len: rec.observation.body.length});
+  }
+
+  // ── 10.55 scan failure evidence exposes bounded row counts without copying post text ──
+  {
+    const longBody = "扫描诊断回归：" + "没有命中".repeat(80);
+    const profileHtml = "<main>" + xArticleHtml("2137900342604144877", "另一条更新") + "</main>";
+    const transport = transportMock({rootBody: longBody});
+    const job = jobRoot("reconcile", longBody);
+    job.expires_at = new Date(Date.now() + 2500).toISOString();
+    transport.state.nextJobs = [job];
+    const scan = {realScanner: true};
+    const pages = {
+      ["https://x.com/ymtuanlive"]: makeProofPage(profileHtml, "https://x.com/ymtuanlive", "c".repeat(32)),
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    const det = result?.evidence?.observed?.detection;
+    ck("scandiag: missing candidate remains honest awaiting", result && result.status === "awaiting_public_readback", result);
+    ck("scandiag: evidence carries bounded scan counts",
+       det && det.phase === "discover_candidate" && det.mode === "find_root" &&
+       det.article_count === 1 && det.permalink_count === 1 && det.author_match_count === 1 &&
+       det.reply_context_count === 0 && det.eligible_count === 1 && det.exact_count === 0 &&
+       det.folded_count === 0 && typeof det.max_overlap === "number" && det.scan_error === null,
+       det);
+    ck("scandiag: overlap rows carry no post body text",
+       det && Array.isArray(det.overlap_rows) && det.overlap_rows.every(row =>
+         !("body" in row) && typeof row.probe_len === "number" && typeof row.overlap === "number"),
+       det?.overlap_rows);
+  }
+
+  // ── 10.6 reconcile-only root discovery: virtualized timeline reveals the folded post after scrolling ──
+  {
+    const longBody = "OpenAI 额度连着 4 天重置！虚拟化时间线根因回归。" + "后续内容".repeat(90);
+    const statusId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const visiblePrefix = longBody.slice(0, 120);
+    const initialHtml = "<main>" + xArticleHtml("2137900342604144877", "另一条更新") + "</main>";
+    const detailHtml = "<main>" + xArticleHtml(statusId, longBody) + "</main>";
+    const profile = makeProofPage(initialHtml, "https://x.com/ymtuanlive", "a".repeat(32));
+    let revealed = false;
+    let profileScrolls = 0;
+    Object.defineProperty(profile.window, "innerHeight", {value: 800, configurable: true});
+    Object.defineProperty(profile.window, "scrollY", {value: 0, writable: true, configurable: true});
+    profile.window.scrollBy = (x, y) => {
+      profile.window.scrollY += y;
+      profileScrolls++;
+      if (!revealed && profileScrolls >= 7) {
+        revealed = true;
+        profile.window.document.querySelector("main").insertAdjacentHTML("beforeend",
+          xArticleHtml(statusId, visiblePrefix + " … Show more"));
+      }
+    };
+    const transport = transportMock({rootBody: longBody});
+    const job = jobRoot("reconcile", longBody);
+    job.expires_at = new Date(Date.now() + 12000).toISOString();
+    transport.state.nextJobs = [job];
+    const scan = {realScanner: true};
+    const pages = {
+      ["https://x.com/ymtuanlive"]: profile,
+      [ROOT_PERMALINK]: makeProofPage(detailHtml, ROOT_PERMALINK, "b".repeat(32)),
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("virtualroot: folded candidate below the first viewport is discovered after read-only scrolling",
+       result && result.status === "confirmed" && result.permalink === ROOT_PERMALINK, result);
+    ck("virtualroot: discovery actually scrolled", revealed === true, {revealed});
   }
 
   // ── 11. wrong account on home: rejected at the identity gate with anchors, no side effects ──
