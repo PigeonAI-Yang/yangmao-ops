@@ -864,6 +864,10 @@ Exit-RuntimeDeployLock -Lock $lock
       Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
   }
+  $testRootPattern = [regex]::Escape($testRoot)
+  foreach ($proc in @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -match $testRootPattern })) {
+    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+  }
   if (Test-Path -LiteralPath $testRoot) {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
   }

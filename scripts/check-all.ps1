@@ -35,7 +35,9 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     if (-not $env:CI) {
       & (Join-Path $root 'scripts\repo-hygiene-check.ps1')
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
+    pwsh -NoProfile -NonInteractive -File (Join-Path $root 'checks\repo-hygiene-check-test.ps1')
   }
 
   Invoke-Step '2. Browser extension syntax (node --check)' {

@@ -9,7 +9,9 @@
 param(
   [switch]$Strict,
   [int]$MaxWorktrees = 3,
-  [int]$MaxExtraBranches = 5
+  [int]$MaxExtraBranches = 5,
+  [int]$MaxWorktreesHard = 8,
+  [int]$GhTimeoutSeconds = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,17 +38,161 @@ if ($swFiles.Count -gt 0) {
   Add-Issue 'no-runtime-sw-in-repo' "Found $($swFiles.Count) runtime background-sw-r*.js file(s) inside git repo browser-extension/. Deploy extension via scripts/deploy-runtime.ps1 into J:\PigeonYang\yangmao-ops-runtime\browser-extension instead." $true
 }
 
-# 2. Check worktrees: forbid nested worktrees inside main repo root, enforce cap
+# 2. Check worktrees: forbid nested worktrees inside main repo root, enforce caps,
+# and hard-fail clean worktrees whose branch PR has already merged.
 $wtLines = @(git -C $mainRoot worktree list --porcelain)
-$wtPaths = @($wtLines | Where-Object { $_ -like 'worktree *' } | ForEach-Object { [IO.Path]::GetFullPath($_.Substring(9).Trim()).TrimEnd('\') })
+$wtEntries = New-Object System.Collections.Generic.List[object]
+$currentWt = $null
+foreach ($line in $wtLines) {
+  if ($line -like 'worktree *') {
+    if ($null -ne $currentWt) { $wtEntries.Add([pscustomobject]$currentWt) }
+    $currentWt = [ordered]@{
+      Path = [IO.Path]::GetFullPath($line.Substring(9).Trim()).TrimEnd('\')
+      Branch = ''
+    }
+  } elseif ($null -ne $currentWt -and $line -like 'branch refs/heads/*') {
+    $currentWt.Branch = $line.Substring('branch refs/heads/'.Length).Trim()
+  }
+}
+if ($null -ne $currentWt) { $wtEntries.Add([pscustomobject]$currentWt) }
+$wtPaths = @($wtEntries | ForEach-Object { $_.Path })
 $mainNorm = [IO.Path]::GetFullPath($mainRoot).TrimEnd('\')
 foreach ($w in $wtPaths) {
   if ($w -ine $mainNorm -and $w.StartsWith($mainNorm + '\', [StringComparison]::OrdinalIgnoreCase)) {
     Add-Issue 'no-nested-worktree' "Nested worktree inside main repo root: $w. Create temporary worktrees in sibling folder J:\PigeonYang\yangmao-ops-wt\<branch> instead." $true
   }
 }
-if ($wtPaths.Count -gt $MaxWorktrees) {
-  Add-Issue 'worktree-cap' "Found $($wtPaths.Count) worktrees (limit $MaxWorktrees). Run scripts/pr-finish.ps1 or prune finished worktrees." $false
+if ($wtPaths.Count -gt $MaxWorktreesHard) {
+  Add-Issue 'worktree-hard-cap' "Found $($wtPaths.Count) worktrees (hard limit $MaxWorktreesHard). Remove finished worktrees before running the gate again." $true
+} elseif ($wtPaths.Count -gt $MaxWorktrees) {
+  Add-Issue 'worktree-cap' "Found $($wtPaths.Count) worktrees (soft limit $MaxWorktrees, hard limit $MaxWorktreesHard). Run scripts/pr-finish.ps1 or prune finished worktrees." $false
+}
+
+function Get-PrIndexWithTimeout([string]$RepoPath, [int]$TimeoutSeconds) {
+  $ghCommand = Get-Command gh -ErrorAction SilentlyContinue
+  if ($null -eq $ghCommand) {
+    return @{ Ok = $false; Rows = @(); Reason = 'gh executable was not found on PATH' }
+  }
+  $ghPath = $ghCommand.Source
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.WorkingDirectory = $RepoPath
+  $ghArgs = @('pr','list','--state','all','--json','number,state,headRefName,mergedAt','--limit','1000')
+  if ([IO.Path]::GetExtension($ghPath) -in @('.cmd','.bat')) {
+    $psi.FileName = $(if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' })
+    $quotedGh = '"' + $ghPath + '"'
+    $psi.Arguments = '/d /s /c "' + $quotedGh + ' ' + ($ghArgs -join ' ') + '"'
+  } else {
+    $psi.FileName = $ghPath
+    foreach ($arg in $ghArgs) { $psi.ArgumentList.Add($arg) }
+  }
+  $proc = [System.Diagnostics.Process]::new()
+  $proc.StartInfo = $psi
+  try {
+    if (-not $proc.Start()) {
+      return @{ Ok = $false; Rows = @(); Reason = 'gh process failed to start' }
+    }
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+      try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+      return @{ Ok = $false; Rows = @(); Reason = "gh pr list timed out after $TimeoutSeconds seconds" }
+    }
+    $proc.WaitForExit()
+    $stdout = $stdoutTask.Result
+    $stderr = $stderrTask.Result.Trim()
+    if ($proc.ExitCode -ne 0) {
+      $detail = $(if ($stderr) { $stderr } else { "exit $($proc.ExitCode)" })
+      return @{ Ok = $false; Rows = @(); Reason = "gh pr list failed: $detail" }
+    }
+    try {
+      $rows = @($stdout | ConvertFrom-Json)
+    } catch {
+      return @{ Ok = $false; Rows = @(); Reason = 'gh pr list did not return valid JSON' }
+    }
+    return @{ Ok = $true; Rows = $rows; Reason = '' }
+  } catch {
+    return @{ Ok = $false; Rows = @(); Reason = "gh pr list could not run: $($_.Exception.Message)" }
+  } finally {
+    $proc.Dispose()
+  }
+}
+
+function ConvertTo-NormalizedRepoPath([string]$PathValue) {
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { return '' }
+  try {
+    $full = [IO.Path]::GetFullPath($PathValue).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    return $full.Replace([IO.Path]::DirectorySeparatorChar, '/')
+  } catch {
+    return ''
+  }
+}
+
+function Get-ActiveHerdrDirectories {
+  $terminalsPath = if ($env:YANGMAO_HERDR_TERMINALS_JSON) { $env:YANGMAO_HERDR_TERMINALS_JSON } else { 'J:\Applications\Alma-Data\local-herdr-core\default\terminals.json' }
+  if (-not (Test-Path -LiteralPath $terminalsPath)) { return @() }
+  try {
+    $data = (Get-Content -LiteralPath $terminalsPath -Raw | ConvertFrom-Json)
+  } catch {
+    return @()
+  }
+  if ($null -eq $data -or $null -eq $data.terminals) { return @() }
+  $livePids = @{}
+  foreach ($proc in Get-Process -ErrorAction SilentlyContinue) { $livePids[$proc.Id] = $true }
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $currentTerminalAddress = $env:HC_TERMINAL_ID
+  foreach ($prop in $data.terminals.PSObject.Properties) {
+    $terminal = $prop.Value
+    if ($currentTerminalAddress -and $terminal.address -eq $currentTerminalAddress) { continue }
+    if ($terminal.state -ne 'live') { continue }
+    if ($null -eq $terminal.status -or $terminal.status.state -ne 'working') { continue }
+    $pidAlive = $false
+    foreach ($candidatePid in @($terminal.pid, $(if ($terminal.foreground) { $terminal.foreground.pid } else { $null }))) {
+      if ($candidatePid -and $livePids.ContainsKey([int]$candidatePid)) { $pidAlive = $true }
+    }
+    if (-not $pidAlive) { continue }
+    $candidateDirs = @($terminal.cwd, $terminal.last_cwd)
+    if ($terminal.foreground) { $candidateDirs += $terminal.foreground.cwd }
+    foreach ($dir in $candidateDirs) {
+      $norm = ConvertTo-NormalizedRepoPath $dir
+      if ($norm -and -not $dirs.Contains($norm)) { $dirs.Add($norm) }
+    }
+  }
+  return @($dirs)
+}
+
+function Test-PathInside([string]$ChildPath, [string]$ParentPath) {
+  $child = ConvertTo-NormalizedRepoPath $ChildPath
+  $parent = ConvertTo-NormalizedRepoPath $ParentPath
+  if (-not $child -or -not $parent) { return $false }
+  return ($child -ieq $parent -or $child.StartsWith($parent + '/', [StringComparison]::OrdinalIgnoreCase))
+}
+
+$cleanBranchWts = @($wtEntries | Where-Object {
+  $_.Path -ine $mainNorm -and $_.Branch -and @(git -C $_.Path status --porcelain=v1 --untracked-files=all 2>$null).Count -eq 0
+})
+if ($cleanBranchWts.Count -gt 0) {
+  $prIndex = Get-PrIndexWithTimeout $mainRoot $GhTimeoutSeconds
+  if (-not $prIndex.Ok) {
+    $warnings.Add("[merged-worktree-scan-skipped] $($prIndex.Reason); only the hard worktree count cap was enforced.")
+  } else {
+    $activeHerdrDirs = @(Get-ActiveHerdrDirectories)
+    foreach ($wt in $cleanBranchWts) {
+      $hasActiveHerdrLease = $false
+      foreach ($activeDir in $activeHerdrDirs) {
+        if (Test-PathInside $activeDir $wt.Path) { $hasActiveHerdrLease = $true; break }
+      }
+      if ($hasActiveHerdrLease) { continue }
+      $prs = @($prIndex.Rows | Where-Object { $_.headRefName -eq $wt.Branch })
+      if (@($prs | Where-Object { $_.state -eq 'OPEN' }).Count -gt 0) { continue }
+      $mergedPr = @($prs | Where-Object { $_.state -eq 'MERGED' } | Select-Object -First 1)
+      if ($mergedPr.Count -gt 0) {
+        Add-Issue 'merged-worktree' "Clean worktree $($wt.Path) is still registered for merged branch $($wt.Branch) (PR #$($mergedPr[0].number)). Finish with scripts/pr-finish.ps1 or remove the worktree." $true
+      }
+    }
+  }
 }
 
 # 3. Check stale local branches
@@ -138,4 +284,4 @@ if ($failures.Count -gt 0) {
   exit 1
 }
 
-Write-Host "PASS repo-hygiene-check: worktrees=$($wtPaths.Count)/$MaxWorktrees, extra_branches=$($localBranches.Count)/$MaxExtraBranches, sw_litter=0, state_junk=0, main_branch=$mainBranch" -ForegroundColor Green
+Write-Host "PASS repo-hygiene-check: worktrees=$($wtPaths.Count)/$MaxWorktrees soft/$MaxWorktreesHard hard, extra_branches=$($localBranches.Count)/$MaxExtraBranches, sw_litter=0, state_junk=0, main_branch=$mainBranch" -ForegroundColor Green

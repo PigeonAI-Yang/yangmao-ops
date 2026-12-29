@@ -32,6 +32,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 | 取关未派发死单 | 正式平账入口是原关系单 `POST /api/days/:date/role-work/:id/browser/relationship` 的 `reconcile_unfollow_not_dispatched`；只有执行迹明确 `confirm_dispatch="not_dispatched"` 的 `unknown/result_pending` 单可结案，证据不足保持 `unknown` | [api-contracts.md](references/api-contracts.md#取关死单未派发平账) |
 | X 短帖排期 | 签发链完成后，CEO 在 x-handoff `prepare` → `authorize_schedule`；`authorize_schedule` 原子写入 `browser_extension_jobs` | [api-contracts.md](references/api-contracts.md#x-短帖排期放行) |
 | 受管扩展换装激活 | 唯一 canonical 入口是官方 CLI `pwsh -NoProfile -File scripts/activate-extension-runtime.ps1`（底层 `POST /api/browser-extension/runtime-activation`）；服务端 fail-closed 检查在途/危险单后只停止受管 Chrome，watchdog 自动恢复，CLI 机检新 `build_id`、manifest 版本、heartbeat 与 posting 车道 | [onboarding-and-webhooks.md](references/onboarding-and-webhooks.md#受管扩展换装激活) |
+| yangmao-ops 代码 PR 合并收尾 | 唯一 canonical 入口是 `pwsh -File scripts/pr-finish.ps1 -PrNumber <n>`：先看 CI，再 squash 合并、删远端/本地分支、移除任务 worktree、ff main、跑 hygiene；禁止只用裸 `gh pr merge` 了事。Windows 目录被终端/Agent 占用导致移除失败时，按脚本提示关闭占用后从主仓或中性目录用 `-WorktreePath <任务worktree>` 补跑收尾 | [onboarding-and-webhooks.md](references/onboarding-and-webhooks.md#代码-pr-合并与-worktree-收尾) |
 | X 串帖发布 | 签发链完成后，哈基米在原 publish 单 `POST /api/days/:date/role-work/:id/x-thread` 办 `release`（时窗在 24h 上限内尽量开足，开窗前先自检 x_thread 车道：扩展在线、车道遥测正常、投递开关开启、账号无停点）；时窗过期且尚无任何分段 intent 时，哈基米用同路径 `extend_window` 在原放行记录上延期（不改原 release、已有 intent 只对账）；放行时窗内由受管扩展 x_thread 车道（`POST /api/x-thread/transport`）自动办理首段与顺序 2–5 段，候选发现只做只读扫描/有限滚动，入账以 permalink 全文精确回读为准，纯文段按零媒体入账，结果不明只对账不重投 | [api-contracts.md](references/api-contracts.md#x-串帖放行与分段办理) |
 | X 已发帖指标回采 | 自动 `x_post_metrics` 车道；排查读 `GET /api/days/:date/x-post-metrics`，人工补排用 `POST /api/x-post-metrics` `scan/grant`；只读回读使用受管扩展专用不聚焦窗口 | [api-contracts.md](references/api-contracts.md#x-已发帖指标回采) |
 | X 只读扫描 | `POST /api/x-read-scan`；受管扩展扫描标签导航前激活并聚焦 workWindow，失焦有界重激活，连续不可见最多等 `min(10分钟, deadline-15秒)` 后按 `read_scan_visibility_timeout` 明确交回；不豁免 `visibilityState` | [api-contracts.md](references/api-contracts.md#x-只读扫描x-read) |
@@ -48,6 +49,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 4. **不伪造身份和授权。** `actor` 必须与当前步骤角色一致；发布、排期、放行只在签发链和正式任务关系齐备后办理。
 5. **故障走 GitHub Issue。** 工作台/扩展/视频工具/技能/自动化属于 `PigeonAI-Yang/yangmao-ops`；官网与博客属于 `PigeonAI-Yang/yangmao-operations`。优先用 `scripts/report-issue.ps1` 提交自包含、脱敏 Issue；不要走已退役的口头升级路径。
 6. **技能同步是合并门槛。** 任何改变 AI 可见工作台 API、CLI、配置或业务流程的 PR，必须在同一 PR 更新本 skill 与 references。
+7. **代码合并不准绕过收尾。** yangmao-ops 的 PR 合并必须走 `scripts/pr-finish.ps1`；裸 `gh pr merge` 只允许作为脚本内部实现细节，不允许作为人工/Agent 的完成路径。
 
 ## 参考文档索引
 
