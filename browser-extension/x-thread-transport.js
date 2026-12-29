@@ -16,6 +16,7 @@
 
   function create(deps) {
     const {engine, pairingToken, waiting, reloading, stops, inspect, typeComposerBody} = deps;
+    const debuggerSessions = deps.debuggerSessions || null;
     const tabLedger = deps.tabLedger || globalThis.YangmaoTabLedger;
     // desktopIdentity.shared() 只返回 {fields}，取窗口走模块级 workWindow 访问器
     // （与 screenshotTransport 一致）；绝不能对 shared() 返回值调 workWindow。
@@ -101,6 +102,24 @@
             reply_binding: item?.reply_binding == null ? null : String(item.reply_binding).slice(0, 40),
             reply_foreign: Boolean(item?.reply_foreign),
             in_dialog: Boolean(item?.in_dialog),
+          }));
+        }
+        if (Array.isArray(d.dialog_topology)) {
+          det.dialog_topology = d.dialog_topology.slice(0, 4).map(item => ({
+            role: item?.role == null ? null : String(item.role).slice(0, 24),
+            nested_child: Boolean(item?.nested_child),
+            inside_ancestor_dialog: Boolean(item?.inside_ancestor_dialog),
+            contains_textarea: typeof item?.contains_textarea === "number" ? item.contains_textarea : null,
+            aria_hidden_ancestor: Boolean(item?.aria_hidden_ancestor),
+            child_count: typeof item?.child_count === "number" ? item.child_count : null,
+            descendant_count: typeof item?.descendant_count === "number" ? item.descendant_count : null,
+          }));
+        }
+        if (typeof d.mount_signature === "string") det.mount_signature = d.mount_signature.slice(0, 240);
+        if (Array.isArray(d.recent_scripts)) {
+          det.recent_scripts = d.recent_scripts.slice(-4).map(item => ({
+            name: item?.name == null ? null : String(item.name).slice(0, 64),
+            ms: typeof item?.ms === "number" ? item.ms : null,
           }));
         }
         if (d.author_check && typeof d.author_check === "object") {
@@ -256,6 +275,126 @@
         run.observed = compactDetection(phase, result);
       }
       return result;
+    }
+
+    function compactClickReading(reading) {
+      if (!reading || typeof reading !== "object") return null;
+      return {
+        x: Number.isFinite(reading.x) ? reading.x : null,
+        y: Number.isFinite(reading.y) ? reading.y : null,
+        width: Number.isFinite(reading.width) ? reading.width : null,
+        height: Number.isFinite(reading.height) ? reading.height : null,
+        hit: typeof reading.hit === "boolean" ? reading.hit : null,
+        visible: typeof reading.visible === "boolean" ? reading.visible : null,
+        visibility_state: reading.visibility_state == null ? null : String(reading.visibility_state).slice(0, 24),
+        label: reading.label == null ? null : String(reading.label).slice(0, 40),
+        reason: reading.reason == null ? null : String(reading.reason).slice(0, 80),
+        error: reading.error == null ? null : String(reading.error).slice(0, 120),
+      };
+    }
+
+    async function activateForInteraction(tabId, phase) {
+      const errors = [];
+      const readTab = () => chrome.tabs.get(tabId).catch(error => {
+        errors.push("tabs_get:" + String(error?.message || error).slice(0, 100));
+        return null;
+      });
+      const readWindow = windowId => chrome.windows.get(windowId).catch(error => {
+        errors.push("windows_get:" + String(error?.message || error).slice(0, 100));
+        return null;
+      });
+      const beforeTab = await readTab();
+      if (!beforeTab) return {ok: false, phase, errors};
+      const beforeWin = await readWindow(beforeTab.windowId);
+      let tabUpdateOk = null, windowUpdateOk = null;
+      if (beforeTab.active !== true) {
+        const updated = await chrome.tabs.update(tabId, {active: true}).catch(error => {
+          errors.push("tabs_update:" + String(error?.message || error).slice(0, 100));
+          return null;
+        });
+        tabUpdateOk = updated != null;
+      }
+      if (beforeWin && beforeWin.focused !== true) {
+        const updated = await chrome.windows.update(beforeWin.id, {focused: true}).catch(error => {
+          errors.push("windows_update:" + String(error?.message || error).slice(0, 100));
+          return null;
+        });
+        windowUpdateOk = updated != null;
+      }
+      const afterTab = await readTab();
+      const afterWin = afterTab ? await readWindow(afterTab.windowId) : null;
+      let visibilityState = null;
+      if (afterTab?.active === true)
+        visibilityState = await evalIn(tabId, null, () => document.visibilityState || null).catch(() => null);
+      const ok = afterTab?.active === true && afterWin?.focused === true &&
+        visibilityState !== "hidden" && visibilityState !== "prerender";
+      return {
+        ok, phase, errors,
+        tab_active_before: beforeTab.active ?? null,
+        window_focused_before: beforeWin?.focused ?? null,
+        window_state_before: beforeWin?.state ?? null,
+        tab_update_ok: tabUpdateOk,
+        window_update_ok: windowUpdateOk,
+        tab_active_after: afterTab?.active ?? null,
+        window_focused_after: afterWin?.focused ?? null,
+        window_state_after: afterWin?.state ?? null,
+        visibility_state: visibilityState,
+      };
+    }
+
+    async function trustedClick(tabId, aim, owner) {
+      if (!debuggerSessions?.acquire || !debuggerSessions?.release || !chrome.debugger?.sendCommand)
+        return {dispatched: false, reason: "debugger_sessions_unavailable"};
+      let acquired = false;
+      try {
+        await debuggerSessions.acquire(tabId, owner);
+        acquired = true;
+      } catch (error) {
+        return {dispatched: false, reason: "debugger_attach_unconfirmed", error: String(error?.message || error).slice(0, 120)};
+      }
+      try {
+        const readings = [];
+        for (let round = 0; round < 3; round++) {
+          let reading = null;
+          try { reading = await aim(); }
+          catch (error) { reading = {error: String(error?.message || error).slice(0, 120)}; }
+          readings.push(reading);
+          if (round < 2) await waiting(130);
+        }
+        const target = readings.at(-1) || null;
+        const previous = readings.length > 1 ? readings.at(-2) : null;
+        const base = {readings: readings.map(compactClickReading)};
+        if (target?.stop) return {...base, dispatched: false, stop: target.stop, reason: "access_stop"};
+        if (!target || target.error) return {...base, dispatched: false, reason: "target_missing", target: compactClickReading(target)};
+        if (target.reason) return {...base, dispatched: false, reason: target.reason, target: compactClickReading(target)};
+        const finite = target && Number.isFinite(target.x) && Number.isFinite(target.y);
+        if (!finite || target.visible !== true) return {...base, dispatched: false, reason: "target_not_visible", target: compactClickReading(target)};
+        if (target.visibility_state && target.visibility_state !== "visible")
+          return {...base, dispatched: false, reason: "document_not_visible", target: compactClickReading(target)};
+        if (target.hit !== true) return {...base, dispatched: false, reason: "hit_miss", target: compactClickReading(target)};
+        const stable = previous && Number.isFinite(previous.x) && Number.isFinite(previous.y) &&
+          previous.hit === true && previous.visible === true &&
+          Math.abs(previous.x - target.x) < 0.5 && Math.abs(previous.y - target.y) < 0.5;
+        if (!stable) return {...base, dispatched: false, reason: "target_unstable", target: compactClickReading(target)};
+        const {x, y} = target;
+        try {
+          await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent", {type: "mouseMoved", x, y, button: "none"});
+          await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent", {type: "mousePressed", x, y, button: "left", clickCount: 1});
+        } catch (error) {
+          return {...base, dispatched: false, reason: "click_dispatch_unconfirmed", click_unknown: true,
+            error: String(error?.message || error).slice(0, 120), target: compactClickReading(target)};
+        }
+        await waiting(60);
+        try {
+          await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent", {type: "mouseReleased", x, y, button: "left", clickCount: 1});
+        } catch (error) {
+          return {...base, dispatched: false, reason: "click_release_unconfirmed", click_unknown: true,
+            error: String(error?.message || error).slice(0, 120), target: compactClickReading(target)};
+        }
+        return {...base, dispatched: true, reason: "dispatched", target: compactClickReading(target)};
+      } finally {
+        if (acquired) await debuggerSessions.release(tabId, owner).catch(() => {});
+      }
     }
 
     // 身份确认（与短帖 identity 相位同语义，background.js:3909-3955）：
@@ -791,7 +930,12 @@
       if (!seeded.seeded) throw new Error(seeded.reason || "composer_seed_unconfirmed");
       // 3. 点父帖的回复控件，开原生回复撰写器。
       if (run) run.phase = "reply_open";
-      const openReplyEditor = parentUrl => {
+      const openActivation = await activateForInteraction(tab.id, "reply_open");
+      if (!openActivation.ok) {
+        if (run) run.observed = {phase: "reply_open", reason: "reply_tab_activation_unconfirmed", activation: openActivation};
+        throw new Error("reply_tab_activation_unconfirmed");
+      }
+      const replyTriggerTarget = parentUrl => {
         const visible = node => node instanceof Element && node.getClientRects().length > 0 &&
           !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
         const articles = [...document.querySelectorAll('article[data-testid="tweet"],article')].filter(visible)
@@ -822,26 +966,49 @@
         if (!parent) return {reason: "parent_article_not_found"};
         const trigger = parent.querySelector('[data-testid="reply"],button[aria-label*="Reply"],button[aria-label*="回复"],button[aria-label*="回覆"],[role="button"][aria-label*="Reply"],[role="button"][aria-label*="回复"]');
         if (!trigger || trigger.disabled) return {reason: "reply_trigger_unconfirmed"};
-        trigger.click();
-        return {clicked: true};
+        trigger.scrollIntoView({block: "center"});
+        const rect = trigger.getBoundingClientRect();
+        const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+        let hit = false;
+        if (typeof document.elementFromPoint === "function") {
+          const probe = document.elementFromPoint(x, y);
+          hit = Boolean(probe && (probe === trigger || trigger.contains(probe)));
+        }
+        return {
+          x, y, width: rect.width, height: rect.height, hit,
+          visible: rect.width > 0 && rect.height > 0 && visible(trigger),
+          visibility_state: document.visibilityState || null,
+          label: String(trigger.innerText || trigger.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 40) || null,
+        };
       };
-      // canonical 链接/回复控件可能晚于首个 article 水合（12-30 生产交替
-      // parent_article_not_found 实证）。只在尚未定位/控件未就绪时有界重试；
-      // 一旦点击立即停，绝不重复触发。
-      let opened = null, openRounds = 0;
+      const aimReplyTrigger = () => evalIn(tab.id, documentId, replyTriggerTarget, [job.parent_url]);
+      const retryableOpen = reason => ["parent_article_not_found", "reply_trigger_unconfirmed",
+        "target_not_visible", "hit_miss", "target_unstable", "document_not_visible"].includes(reason);
+      let opened = null, openRounds = 0, openClick = null, lastActivation = openActivation;
       for (;;) {
-        opened = await evalIn(tab.id, documentId, openReplyEditor, [job.parent_url]);
+        const probe = await aimReplyTrigger().catch(error => ({error: String(error?.message || error).slice(0, 120)}));
         openRounds++;
-        if (opened?.clicked === true ||
-            !["parent_article_not_found", "reply_trigger_unconfirmed"].includes(opened?.reason) ||
-            openRounds >= 20 || Date.now() + 500 >= windowEnd) break;
+        if (probe && Number.isFinite(probe.x) && Number.isFinite(probe.y)) {
+          openClick = await trustedClick(tab.id, aimReplyTrigger, "x-thread-open");
+          opened = {clicked: openClick.dispatched === true, reason: openClick.reason,
+            click_unknown: openClick.click_unknown === true, stop: openClick.stop || null};
+        } else opened = probe;
+        if (opened?.clicked === true || opened?.click_unknown === true || opened?.stop ||
+            !retryableOpen(opened?.reason) || openRounds >= 20 || Date.now() + 500 >= windowEnd) break;
+        if (opened?.reason === "document_not_visible") {
+          lastActivation = await activateForInteraction(tab.id, "reply_open_retry");
+          if (!lastActivation.ok) break;
+        }
         await waiting(500);
       }
+      if (opened?.stop) throw Object.assign(new Error("thread_access_stop"), {stop: opened.stop});
       if (opened?.clicked !== true) {
         if (run) run.observed = {phase: "reply_open", reason: opened?.reason || "reply_open_unconfirmed",
-          open_rounds: openRounds};
+          open_rounds: openRounds, activation: lastActivation, click: openClick};
         throw new Error(opened?.reason || "reply_open_unconfirmed");
       }
+      if (run) run.observed = {phase: "reply_open", clicked: true, open_rounds: openRounds,
+        activation: lastActivation, click: openClick};
       // 4. 回复撰写器落点：原生回复撰写器开在父帖页（保留父帖路径）；
       //    若平台把回复改址到 /compose/post，以实际落点为准。只接受这两处
       //    语义落点——inspect 的 wrong_composer 精确路径闸继续生效，不放松。
@@ -861,6 +1028,11 @@
       expected.composePath = openedPath;
       await annotateOwnedCurrent(tab.id, openedPath === "/compose/post" ? COMPOSE : job.parent_url);
       // 5. 回复撰写器就绪管线（对话/内联回复由 inspect reply_to 模式甄别）。
+      const prepareActivation = await activateForInteraction(tab.id, "reply_prepare");
+      if (!prepareActivation.ok) {
+        if (run) run.observed = {phase: "reply_prepare", reason: "reply_tab_activation_unconfirmed", activation: prepareActivation};
+        throw new Error("reply_tab_activation_unconfirmed");
+      }
       const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd, home.identity_proof);
       if (prepared.stop) throw Object.assign(new Error("thread_access_stop"), {stop: prepared.stop});
       if (!prepared.editor || prepared.ready !== true) throw new Error(prepared.reason || "reply_preparation_unconfirmed");
@@ -884,13 +1056,19 @@
       if (check.stop) return {status: "access_stop", stop: check.stop, intent_recorded: true, attempt_id: issued.attempt_id};
       if (!check.editor || check.ready !== true)
         return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: check.reason || "composer_changed_after_intent"};
-      const actExpected = {...expected, windowEnd: Date.parse(issued.expires_at)};
+      const actExpected = {...expected, windowEnd: Date.parse(issued.expires_at), trusted_click: true};
       if (check.previewSrc) actExpected.previewSrc = check.previewSrc;
       if (Array.isArray(check.orderedTiles)) actExpected.orderedSnapshot = check.orderedTiles.map(t => ({key: t.key, src: t.src}));
-      const act = await view(tab.id, composerDocumentId, "act", actExpected);
+      const submitActivation = await activateForInteraction(tab.id, "reply_submit");
+      if (!submitActivation.ok)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id,
+          reason: "reply_submit_activation_unconfirmed", activation: submitActivation};
+      const act = await trustedClick(tab.id,
+        () => view(tab.id, composerDocumentId, "act", actExpected), "x-thread-submit");
       if (act.stop) return {status: "access_stop", stop: act.stop, intent_recorded: true, attempt_id: issued.attempt_id};
-      if (act.clicked !== true)
-        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, reason: act.reason || "thread_submit_not_confirmed"};
+      if (act.dispatched !== true)
+        return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id,
+          reason: act.reason || "thread_submit_not_confirmed", click: act};
       // 6. 提交后只回读不重投：在线程页找绑定父帖的逐字一致回复。
       await waiting(2500);
       const candidate = await discoverCandidate(tab.id, job.body, job.parent_url, windowEnd);

@@ -44,6 +44,7 @@ function makeDom(html, url) {
   w.Element.prototype.getClientRects = function () {
     return [{x: 0, y: 0, width: 10, height: 10, top: 0, left: 0, right: 10, bottom: 10}];
   };
+  w.Element.prototype.scrollIntoView = function () {};
   // jsdom isContentEditable 恒 undefined——按 contenteditable 属性语义补齐。
   Object.defineProperty(w.HTMLElement.prototype, "isContentEditable",
     {get() { const v = this.getAttribute && this.getAttribute("contenteditable");
@@ -278,6 +279,34 @@ async function main() {
     const r = await inspect("act", expected);
     ck("A5R2b article Reply action excluded from submit exactly-one gate", r.clicked === true, r);
     ck("A5R2b only composer submit clicked", w.__composerClicks === 1, w.__composerClicks);
+  }
+
+  // —— A5R2c trusted_click 只返回命中核验过的提交钮坐标，不在页内 synthetic click ——
+  {
+    const parentPath = `/ymtuanlive/status/${SID}`;
+    const modal = `<main><div role="dialog" aria-modal="true" aria-label="Reply">
+      <article data-testid="tweet"><a href="/ymtuanlive/status/${SID}"><time datetime="${POSTED_AT}">21:11</time></a>
+        <div data-testid="tweetText">parent post</div></article>
+      <a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg" alt="羊毛团"></a>
+      <div id="replyed" contenteditable="true">reply body</div>
+      <button id="composer-submit" aria-label="Reply">Reply</button>
+    </div></main>`;
+    const dom = makeDom(modal, ORIGIN + parentPath);
+    const w = dom.window;
+    const editor = w.document.getElementById("replyed");
+    const submit = w.document.getElementById("composer-submit");
+    w.__ymOwnComposer = {nonce: "n1", account: ACCOUNT, editor};
+    submit.addEventListener("click", () => { w.__composerClicks = (w.__composerClicks || 0) + 1; });
+    const rect = {x: 300, y: 200, left: 300, top: 200, right: 380, bottom: 232, width: 80, height: 32};
+    Object.defineProperty(submit, "getBoundingClientRect", {value: () => rect, configurable: true});
+    w.document.elementFromPoint = (x, y) => (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom ? submit : null);
+    const inspect = loadInspect(dom);
+    const expected = {...EXPECTED_BASE, composePath: parentPath, reply_to: "ymtuanlive", parent_url: PERM,
+      body: "reply body", trusted_click: true};
+    const r = await inspect("act", expected);
+    ck("A5R2c trusted act returns click target", r.click_target === true && r.hit === true &&
+      r.x === rect.x + rect.width / 2 && r.y === rect.y + rect.height / 2 && r.visible === true, r);
+    ck("A5R2c trusted act does not synthetic-click", !w.__composerClicks, w.__composerClicks);
   }
 
   // —— A5R3 reply modal 出现他人 canonical 卡片：不得当成本父帖回复器 ——

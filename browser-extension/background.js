@@ -1874,6 +1874,25 @@ async function inspect(phase, expected) {
     Math.abs((image.naturalWidth/image.naturalHeight)/(expected.media.width/expected.media.height)-1)<=0.02);
   const previewSrc=image?.currentSrc||image?.src||null;
   const button=submitButton();
+  const submitTarget=()=>{
+    button.scrollIntoView({block:"center"});
+    const rect=button.getBoundingClientRect();
+    const x=rect.x+rect.width/2,y=rect.y+rect.height/2;
+    let hit=false;
+    if(typeof document.elementFromPoint==="function"){
+      const probe=document.elementFromPoint(x,y);
+      hit=Boolean(probe&&(probe===button||button.contains(probe)));
+    }
+    return {click_target:true,x,y,width:rect.width,height:rect.height,hit,
+      visible:rect.width>0&&rect.height>0&&visible(button),
+      visibility_state:document.visibilityState||null,
+      label:String(button.innerText||button.getAttribute("aria-label")||"").replace(/\s+/g," ").trim().slice(0,40)||null};
+  };
+  const deliverSubmit=()=>{
+    if(expected.trusted_click===true)return submitTarget();
+    button.click();
+    return {clicked:true};
+  };
   if(readPrepared){
     const removers=controls('button[data-testid="removeMedia"],[role="button"][data-testid="removeMedia"],button[aria-label],[role="button"][aria-label]')
       .filter(node=>node.getAttribute("data-testid")==="removeMedia"||
@@ -2064,13 +2083,11 @@ async function inspect(phase, expected) {
       const same=nowTiles.length===expected.orderedSnapshot.length&&
         expected.orderedSnapshot.every((snap,i)=>nowTiles[i]&&nowTiles[i].key===snap.key&&nowTiles[i].src===snap.src);
       if(!ready||!same)return {reason:"composer_changed_after_intent"};
-      button.click();
-      return {clicked:true};
+      return deliverSubmit();
     }
     if(!ready||(expected.media&&(!expected.previewSrc||expected.previewSrc!==(image?.currentSrc||image?.src))))
       return {reason:"composer_changed_after_intent"};
-    button.click();
-    return {clicked:true};
+    return deliverSubmit();
   }
   return {account,accountBinding:proof?.reused?"retained_owned_prepared_tab":"same_document_home_to_composer",
     body:value,ready:Boolean(ready),editor:true,
@@ -4848,7 +4865,7 @@ const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{b
 // 车道内不存在任何重投路径。
 const xThreadTransport = globalThis.YangmaoXThreadTransport.create({
   engine,pairingToken,waiting,reloading:()=>reloading,stops,inspect,typeComposerBody,
-  tabLedger,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),
+  debuggerSessions,tabLedger,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),
 });
 const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,runtime:desktopRuntime});
 const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,
