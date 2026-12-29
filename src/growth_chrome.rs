@@ -516,6 +516,113 @@ fn technical_streak(c:&Connection,day:&str,run:i64,current:&Value)->Result<u32>{
     Ok(streak)
 }
 
+fn growth_table_exists(c:&Connection,table:&str)->Result<bool>{
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],|r|r.get(0))?)
+}
+
+fn rfc3339(value:Option<&str>)->Option<DateTime<FixedOffset>>{
+    value.and_then(|s|DateTime::parse_from_rfc3339(s).ok())
+}
+
+fn publish_lane_hold(c:&Connection,now:DateTime<FixedOffset>,before_seconds:i64,after_seconds:i64)->Result<Option<Value>>{
+    if !growth_table_exists(c,"browser_extension_jobs")?{return Ok(None)}
+    let recent=now-Duration::hours(2);
+    let mut q=c.prepare("SELECT id,state,due_at,deadline,claimed_at,intent_at,json_extract(receipt,'$.published_at')
+        FROM browser_extension_jobs
+        WHERE purpose='publish' AND (state IN ('queued','preparing','unknown') OR state='confirmed')
+        ORDER BY id DESC LIMIT 30")?;
+    let rows=q.query_map([],|r|Ok((
+        r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
+        r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,
+        r.get::<_,Option<String>>(6)?)))?;
+    for row in rows{
+        let (id,state,due,deadline,claimed,intent,published)=row?;
+        let detail=||json!({"lane":"x_short_publish","job_id":id,"state":state,
+            "due_at":due,"deadline":deadline,"claimed_at":claimed,"intent_at":intent});
+        if state=="queued"{
+            if rfc3339(due.as_deref()).is_some_and(|at|at<=now+Duration::seconds(before_seconds.max(0))){
+                return Ok(Some(detail()));
+            }
+            continue;
+        }
+        if matches!(state.as_str(),"preparing"|"unknown")
+            && rfc3339(deadline.as_deref()).is_none_or(|deadline|deadline>now){
+            return Ok(Some(detail()));
+        }
+        if state=="confirmed"{
+            let completed=rfc3339(published.as_deref()).or_else(||rfc3339(intent.as_deref()));
+            if completed.is_some_and(|done|done<recent){continue;}
+            if let Some(done)=completed{
+                let until=done+Duration::seconds(after_seconds.max(0));
+                if until>now{
+                    let mut out=detail();
+                    out["published_at"]=json!(published);
+                    out["hold_until"]=json!(until.to_rfc3339());
+                    return Ok(Some(out));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn x_thread_lane_hold(c:&Connection,now:DateTime<FixedOffset>)->Result<Option<Value>>{
+    if !growth_table_exists(c,"browser_extension_runtime")?{return Ok(None)}
+    let row:Option<(String,Option<String>)>=c.query_row(
+        "SELECT last_seen_at,diagnostics FROM browser_extension_runtime
+         WHERE engine='chrome' ORDER BY last_seen_at DESC,rowid DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?)))
+        .optional()?;
+    let Some((seen,Some(raw)))=row else{return Ok(None)};
+    let Some(seen_at)=rfc3339(Some(&seen)) else{return Ok(None)};
+    if now.signed_duration_since(seen_at)>Duration::seconds(crate::extension_jobs::WORKER_HEARTBEAT_FRESHNESS_SECONDS){
+        return Ok(None);
+    }
+    let Ok(diagnostics)=serde_json::from_str::<Value>(&raw) else{return Ok(None)};
+    let active=&diagnostics["x_thread_transport"]["active"];
+    if !active.is_object(){return Ok(None)}
+    Ok(Some(json!({"lane":"x_thread","release_id":active["release_id"],"task":active["task"],
+        "index":active["index"],"state":active["state"],"active_at":active["at"],"worker_seen_at":seen})))
+}
+
+fn managed_lane_hold(c:&Connection,now:DateTime<FixedOffset>,before_seconds:i64,after_seconds:i64)->Result<Option<(&'static str,Value)>>{
+    if let Some(hold)=publish_lane_hold(c,now,before_seconds,after_seconds)?{
+        return Ok(Some(("publish_lane_active",hold)));
+    }
+    if let Some(hold)=x_thread_lane_hold(c,now)?{
+        return Ok(Some(("x_thread_lane_active",hold)));
+    }
+    Ok(None)
+}
+
+fn thread_api_scan_error_hold(c:&Connection,day:&str,run:i64,now:DateTime<FixedOffset>,
+    cooldown_seconds:i64)->Result<Option<Value>>{
+    let mut q=c.prepare("SELECT phase,json_extract(receipt,'$.reason'),json_extract(receipt,'$.finished_at'),
+        json_type(receipt,'$.reply_diagnostic.api_scan')
+        FROM growth_chrome_samples WHERE day=?1 AND task_run=?2 ORDER BY id DESC LIMIT 12")?;
+    let rows=q.query_map(params![day,run],|r|Ok((
+        r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,
+        r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?;
+    let mut streak=0u32;
+    let mut latest:Option<DateTime<FixedOffset>>=None;
+    for row in rows{
+        let (phase,reason,finished,api_scan)=row?;
+        if phase=="stopped"&&reason.as_deref()==Some("browser_tab_error")&&api_scan.as_deref()==Some("object"){
+            streak+=1;
+            if latest.is_none(){
+                latest=finished.as_deref().and_then(|s|DateTime::parse_from_rfc3339(s).ok());
+            }
+        }else{break}
+    }
+    if streak<3{return Ok(None)}
+    let cooldown=Duration::seconds(cooldown_seconds.max(60));
+    let last=latest.unwrap_or(now);
+    let retry_after=last+cooldown;
+    if retry_after<=now{return Ok(None)}
+    Ok(Some(json!({"streak":streak,"last_failure_at":last.to_rfc3339(),
+        "retry_after":retry_after.to_rfc3339(),"cooldown_seconds":cooldown.num_seconds()})))
+}
+
 fn next_downstream_busy(c: &Connection, day: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(
@@ -554,6 +661,11 @@ fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>
     let busy=next_downstream_busy(c,day)?;
     if busy {
         return withheld("downstream_busy", json!({"batch":home_batch(receipt)}));
+    }
+    let (_,follow_settings)=crate::task_parameters::follow(c)?;
+    if let Some((reason,hold))=managed_lane_hold(c,now,
+        follow_settings.publish_hold_before_seconds,follow_settings.publish_hold_after_seconds)? {
+        return withheld(reason,hold);
     }
     let Some(home_finished)=receipt["finished_at"].as_str() else {
         return withheld("malformed_receipt", json!({"missing":"finished_at","batch":home_batch(receipt)}));
@@ -596,7 +708,6 @@ fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>
     // 软刹车（CEO msg_6eac2f3289c3 拍板）：连续技术死亡按 2^(N-1) 倍拉长间隔、
     // technical_retry_max_seconds 封顶——冷却降速不硬撞。间隔写回收据留痕，
     // 历史收据里的既有值不受影响。
-    let (_,follow_settings)=crate::task_parameters::follow(c)?;
     let mut seconds=base_seconds;
     let mut streak=0u32;
     if technical_stop {
@@ -1105,6 +1216,33 @@ fn api_scan_evidence(thread:&Value,replies:usize)->Result<Option<Value>>{
         "malformed_skipped":scan["malformed_skipped"].as_u64().unwrap_or(0)})))
 }
 
+fn bounded_diagnostic_json(value:&Value,depth:usize)->Value{
+    match value{
+        Value::Null|Value::Bool(_)=>value.clone(),
+        Value::Number(n)=>if n.as_f64().is_none_or(|v|v.is_finite()){value.clone()}else{Value::Null},
+        Value::String(s)=>{
+            if s.chars().count()<=500{return value.clone()}
+            let kept:String=s.chars().take(500).collect();
+            json!(format!("{kept}…[truncated {}B]",s.len()))
+        },
+        Value::Array(rows)=>{
+            if depth==0{return json!({"_truncated":true,"_items":rows.len()})}
+            let mut out:Vec<Value>=rows.iter().take(8).map(|v|bounded_diagnostic_json(v,depth-1)).collect();
+            if rows.len()>8{out.push(json!({"_truncated_items":rows.len()-8}));}
+            Value::Array(out)
+        },
+        Value::Object(map)=>{
+            if depth==0{return json!({"_truncated":true,"_keys":map.len()})}
+            let mut out=Map::new();
+            for (key,value) in map.iter().take(32){
+                if key.chars().count()<=80{out.insert(key.clone(),bounded_diagnostic_json(value,depth-1));}
+            }
+            if map.len()>32{out.insert("_truncated_keys".to_owned(),json!(map.len()-32));}
+            Value::Object(out)
+        },
+    }
+}
+
 fn reply_diagnostic(raw:&Value)->Value{
     let Some(screens)=raw["viewports"].as_array().filter(|v|v.len()<=11)
         else {return Value::Null;};
@@ -1152,7 +1290,9 @@ fn reply_diagnostic(raw:&Value)->Value{
         }).collect::<Vec<_>>();
         json!({"first":first,"last":last,"attempts":attempts})
     });
-    if screens.is_empty()&&first_screen_wait.is_none()&&sort.is_none(){return Value::Null;}
+    let api_scan=raw["api_scan"].as_object().filter(|map|!map.is_empty())
+        .map(|_|bounded_diagnostic_json(&raw["api_scan"],5));
+    if screens.is_empty()&&first_screen_wait.is_none()&&sort.is_none()&&api_scan.is_none(){return Value::Null;}
     let viewports=screens.iter().map(|screen|{
         let r=&screen["rejected"];
         json!({"root_reply_count":read_count(&screen["root_reply_count"]),
@@ -1181,6 +1321,7 @@ fn reply_diagnostic(raw:&Value)->Value{
     let mut diagnostic=json!({"root_reply_count":displayed,"viewports":viewports,"end_reason":end,"last_scroll":motion});
     if let Some(wait)=first_screen_wait{diagnostic["first_screen_wait"]=wait;}
     if let Some(sort)=sort{diagnostic["sort"]=sort;}
+    if let Some(api_scan)=api_scan{diagnostic["api_scan"]=api_scan;}
     diagnostic
 }
 
@@ -2117,6 +2258,16 @@ fn plan_next_read(c: &Connection, app: &App, day: &str, home_refill: bool,
         });
     }
     let pending = pending_sample(c, day)?;
+    let thread_withheld = if let Some((run, _)) = round {
+        let (_, follow_settings) = crate::task_parameters::follow(c)?;
+        if let Some((reason, detail)) = managed_lane_hold(c, now,
+            follow_settings.publish_hold_before_seconds, follow_settings.publish_hold_after_seconds)? {
+            Some(json!({"reason":reason,"detail":detail}))
+        } else {
+            thread_api_scan_error_hold(c, day, run, now, follow_settings.technical_retry_max_seconds)?
+                .map(|detail|json!({"reason":"thread_browser_tab_error_streak","detail":detail}))
+        }
+    } else { None };
     let job = match pending {
         Some((id, phase, run))
             if phase != "authorized" ||
@@ -2124,6 +2275,10 @@ fn plan_next_read(c: &Connection, app: &App, day: &str, home_refill: bool,
                     && require_previous_consumed(c, app, day, now, Some(id)).is_ok()) =>
             Some(json!({"id":id,"phase":phase})),
         _ => None,
+    };
+    let job = match job {
+        Some(job) if thread_withheld.is_some() && job["phase"].as_str() == Some("authorized") => None,
+        other => other,
     };
     let mut commit = None;
     let offer_home = if let Some((run, _)) = round.filter(|_| job.is_none()) {
@@ -2146,7 +2301,7 @@ fn plan_next_read(c: &Connection, app: &App, day: &str, home_refill: bool,
     } else { None };
     Ok(NextReadPlan {
         response: json!({"status":"growth_dispatch","business_day":day,"job":job,"home":offer_home,
-            "request_pacing":request_pacing(c)?}),
+            "thread_withheld":thread_withheld,"request_pacing":request_pacing(c)?}),
         commit,
     })
 }
@@ -2224,7 +2379,7 @@ pub(super) fn apply(app: &App, day: &str, actor: &str, input: Input) -> ApiResul
 mod tests {
     use super::{process_home_shadow, schema};
     use chrono::{FixedOffset, Utc};
-    use rusqlite::Connection;
+    use rusqlite::{params, Connection};
 
     #[test]
     fn paired_status_probe_uses_extension_pairing_without_granting_host_writes() {
@@ -2275,6 +2430,117 @@ mod tests {
         db.query_row("SELECT hydration_batches,entries_total,post_entries,candidates,inserted,
             filtered_topic,filtered_used,termination_reason FROM growth_chrome_home_shadow LIMIT 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap()
+    }
+
+    #[test]
+    fn reply_diagnostic_preserves_bounded_api_scan_failure_evidence() {
+        let long="x".repeat(700);
+        let raw=json!({"viewports":[],"api_scan":{
+            "rounds":1,"last":"browser_tab_error","ssr":{"source":null,"html_bytes":0,"error":"timeout"},
+            "failure":{"stage":"injection","expected_url":"https://x.com/alice/status/123456789012345678",
+                "tab_id":123,"window_id":456,"document":"doc","opened_document":"opened",
+                "error":{"name":"Error","message":"script_injection_timeout","code":"script_injection_timeout",
+                    "phase":"growth_api_scan","budget_ms":17300},
+                "tab":{"url":"https://x.com/alice/status/123456789012345678?sort_replies=recency",
+                    "status":"complete","active":false,"window_id":456},
+                "active_tab":{"id":99,"url":"https://x.com/compose/post","is_scan_tab":false,
+                    "ledger":{"lane":"x-thread","key":"12418"}},
+                "long":long}}});
+        let out=super::reply_diagnostic(&raw);
+        assert_eq!(out["api_scan"]["last"],"browser_tab_error");
+        assert_eq!(out["api_scan"]["failure"]["error"]["code"],"script_injection_timeout");
+        assert_eq!(out["api_scan"]["failure"]["tab"]["status"],"complete");
+        assert_eq!(out["api_scan"]["failure"]["active_tab"]["ledger"]["lane"],"x-thread");
+        assert!(out["api_scan"]["failure"]["long"].as_str().unwrap().contains("truncated"));
+    }
+
+    fn insert_thread_sample(db:&Connection,id:i64,phase:&str,reason:&str,finished:&str,with_api:bool){
+        let diagnostic=if with_api{json!({"rounds":1,"last":"browser_tab_error","failure":{"error":{"code":"script_injection_timeout"}}})}else{Value::Null};
+        let receipt=json!({"reason":reason,"finished_at":finished,"reply_diagnostic":{"api_scan":diagnostic}});
+        db.execute("INSERT INTO growth_chrome_samples(id,day,task_run,policy_version,source_id,source_url,
+            authorizer,approval_reference,authorized_at,phase,receipt)
+            VALUES(?1,'2026-12-29',186,3,?2,?3,'shadow-hydration','passive_hydration_only',?4,?5,?6)",
+            params![id,format!("post-{id}"),format!("https://x.com/a/status/{id}"),finished,phase,receipt.to_string()]).unwrap();
+    }
+
+    #[test]
+    fn publish_lane_hold_covers_due_preparing_unknown_and_recently_published() {
+        let db=shadow_db();
+        db.execute_batch("CREATE TABLE browser_extension_jobs(id INTEGER PRIMARY KEY,purpose TEXT,state TEXT,
+            due_at TEXT,deadline TEXT,claimed_at TEXT,intent_at TEXT,receipt TEXT);").unwrap();
+        let at=now();
+        let due=(at+chrono::Duration::minutes(4)).to_rfc3339();
+        db.execute("INSERT INTO browser_extension_jobs(id,purpose,state,due_at) VALUES(1,'publish','queued',?1)",[&due]).unwrap();
+        assert_eq!(super::publish_lane_hold(&db,at,300,60).unwrap().unwrap()["job_id"],1);
+        db.execute("UPDATE browser_extension_jobs SET due_at=?1 WHERE id=1",
+            [&(at+chrono::Duration::minutes(6)).to_rfc3339()]).unwrap();
+        assert!(super::publish_lane_hold(&db,at,300,60).unwrap().is_none());
+        db.execute("UPDATE browser_extension_jobs SET state='preparing',due_at=NULL,deadline=?1 WHERE id=1",
+            [&(at+chrono::Duration::minutes(30)).to_rfc3339()]).unwrap();
+        assert!(super::publish_lane_hold(&db,at,300,60).unwrap().is_some());
+        db.execute("UPDATE browser_extension_jobs SET state='unknown',deadline=?1 WHERE id=1",
+            [&(at-chrono::Duration::minutes(1)).to_rfc3339()]).unwrap();
+        assert!(super::publish_lane_hold(&db,at,300,60).unwrap().is_none(),
+            "deadline expired stale unknown rows are accounting risk, not live lane occupancy");
+        db.execute("UPDATE browser_extension_jobs SET state='preparing',deadline=?1 WHERE id=1",
+            [&(at+chrono::Duration::minutes(30)).to_rfc3339()]).unwrap();
+        db.execute("UPDATE browser_extension_jobs SET state='confirmed',intent_at=?1,receipt=?2 WHERE id=1",
+            params![(at-chrono::Duration::seconds(90)).to_rfc3339(),
+                json!({"published_at":(at-chrono::Duration::seconds(30)).to_rfc3339()}).to_string()]).unwrap();
+        assert!(super::publish_lane_hold(&db,at,300,60).unwrap().is_some());
+        db.execute("UPDATE browser_extension_jobs SET receipt=?1 WHERE id=1",
+            [json!({"published_at":(at-chrono::Duration::seconds(90)).to_rfc3339()}).to_string()]).unwrap();
+        assert!(super::publish_lane_hold(&db,at,300,60).unwrap().is_none());
+    }
+
+    #[test]
+    fn x_thread_lane_hold_uses_fresh_valid_worker_active_telemetry() {
+        let db=shadow_db();
+        db.execute_batch("CREATE TABLE browser_extension_runtime(build_id TEXT,engine TEXT,last_seen_at TEXT,diagnostics TEXT);").unwrap();
+        let at=now();
+        let diagnostics=json!({"x_thread_transport":{"active":{"release_id":2,"task":12418,"index":1,
+            "state":"reconcile","at":at.to_rfc3339()}}});
+        db.execute("INSERT INTO browser_extension_runtime VALUES('b','chrome',?1,?2)",
+            params![(at-chrono::Duration::seconds(20)).to_rfc3339(),diagnostics.to_string()]).unwrap();
+        let hold=super::x_thread_lane_hold(&db,at).unwrap().unwrap();
+        assert_eq!(hold["release_id"],2);
+        db.execute("UPDATE browser_extension_runtime SET last_seen_at=?1",
+            [&(at-chrono::Duration::seconds(180)).to_rfc3339()]).unwrap();
+        assert!(super::x_thread_lane_hold(&db,at).unwrap().is_none());
+    }
+
+    #[test]
+    fn thread_api_scan_error_streak_holds_then_allows_probe_after_cooldown() {
+        let db=shadow_db();
+        let at=now();
+        for id in 1..=3 {
+            insert_thread_sample(&db,id,"stopped","browser_tab_error",
+                &(at-chrono::Duration::seconds(30+id)).to_rfc3339(),true);
+        }
+        let hold=super::thread_api_scan_error_hold(&db,"2026-12-29",186,at,1800).unwrap().unwrap();
+        assert_eq!(hold["streak"],3);
+        insert_thread_sample(&db,4,"captured","",&at.to_rfc3339(),false);
+        assert!(super::thread_api_scan_error_hold(&db,"2026-12-29",186,at,1800).unwrap().is_none(),
+            "captured probe breaks the technical streak");
+    }
+
+    #[test]
+    fn thread_api_scan_error_streak_ignores_legacy_evidenceless_and_expired_cooldown() {
+        let db=shadow_db();
+        let at=now();
+        for id in 1..=3 {
+            insert_thread_sample(&db,id,"stopped","browser_tab_error",
+                &(at-chrono::Duration::seconds(id)).to_rfc3339(),false);
+        }
+        assert!(super::thread_api_scan_error_hold(&db,"2026-12-29",186,at,1800).unwrap().is_none(),
+            "pre-fix rows without api_scan evidence must not block the first post-fix probe");
+        db.execute("DELETE FROM growth_chrome_samples",[]).unwrap();
+        for id in 1..=3 {
+            insert_thread_sample(&db,id,"stopped","browser_tab_error",
+                &(at-chrono::Duration::seconds(1900+id)).to_rfc3339(),true);
+        }
+        assert!(super::thread_api_scan_error_hold(&db,"2026-12-29",186,at,1800).unwrap().is_none(),
+            "cooldown expiry permits exactly one new probe");
     }
 
     #[test]

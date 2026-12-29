@@ -196,7 +196,7 @@ async function runSsrBatch(html, { status = 200, seenPostIds = [] } = {}) {
   // 10. 接线断言：growth-chrome.js 有 SSR 兜底注入与调用
   const chrome = fs.readFileSync(path.join(__dirname, "..", "browser-extension", "growth-chrome.js"), "utf8");
   ck("growth-chrome 有 fetchGrowthHomeSsrBatch", chrome.includes("async function fetchGrowthHomeSsrBatch("));
-  ck("growth-chrome home 流程调 SSR 兜底", chrome.includes("await fetchGrowthHomeSsrBatch(job.root.tab,seenIds)"));
+  ck("growth-chrome home 流程调 SSR 兜底", chrome.includes("await fetchGrowthHomeSsrBatch(job,job.root.tab,seenIds)"));
   ck("growth-chrome SSR 在 drain 为 null 时触发", chrome.includes("if(!shadow)"));
   ck("growth-chrome 跨批去重 homeSsrSeen", chrome.includes("job.homeSsrSeen"));
   // 11. 服务端兼容：process_home_shadow 对 transport 字段无强校验（不需要改 rust）
