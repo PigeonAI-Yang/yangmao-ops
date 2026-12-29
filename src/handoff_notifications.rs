@@ -50,7 +50,7 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn config_path(db: &Path) -> PathBuf {
+pub(crate) fn config_path(db: &Path) -> PathBuf {
     let stem = db
         .file_stem()
         .and_then(|v| v.to_str())
@@ -70,7 +70,7 @@ fn file_lock() -> &'static Mutex<()> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Endpoint<'a> {
+pub(crate) struct Endpoint<'a> {
     scheme: &'a str,
     host: &'a str,
     port: u16,
@@ -79,7 +79,7 @@ struct Endpoint<'a> {
 }
 
 impl Endpoint<'_> {
-    fn target(&self) -> String {
+    pub(crate) fn target(&self) -> String {
         let default_port = if self.secure { 443 } else { 80 };
         if self.port == default_port {
             format!("{}://{}", self.scheme, self.host)
@@ -89,7 +89,7 @@ impl Endpoint<'_> {
     }
 }
 
-fn endpoint(url: &str) -> Result<Endpoint<'_>> {
+pub(crate) fn endpoint(url: &str) -> Result<Endpoint<'_>> {
     ensure!(
         !url.trim().is_empty() && url.chars().count() <= MAX_URL_CHARS,
         "Webhook 网址不能为空，且不能超过 {MAX_URL_CHARS} 字符"
@@ -278,10 +278,14 @@ fn post_json(_address: Endpoint<'_>, _body: &[u8]) -> Result<u32> {
     anyhow::bail!("当前构建平台不支持本机 Webhook 推送")
 }
 
-fn post_webhook(url: &str, payload: &Value) -> Result<()> {
+pub(crate) fn post_webhook_status(url: &str, payload: &Value) -> Result<u32> {
     let address = endpoint(url)?;
     let body = serde_json::to_vec(payload)?;
-    let status = post_json(address, &body)?;
+    post_json(address, &body)
+}
+
+pub(crate) fn post_webhook(url: &str, payload: &Value) -> Result<()> {
+    let status = post_webhook_status(url, payload)?;
     ensure!(
         (200..300).contains(&status),
         "Webhook 返回 HTTP {status}，本次通知未被接收"
@@ -594,6 +598,7 @@ pub(crate) async fn save_config(
     validate(&config)?;
     config.updated_at = now();
     save(&app.db, &config)?;
+    crate::workbench_webhooks::sync_legacy_config(&app.db)?;
     let requeued = requeue_after_config_change(&app.db, &config)?;
     let mut body = public_config(&config);
     body["stats"] = stats(&app.db)?;

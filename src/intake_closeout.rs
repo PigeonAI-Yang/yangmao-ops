@@ -395,6 +395,12 @@ pub(crate) fn confirm_closeout(
         return Ok(out);
     }
     let at = Utc::now().to_rfc3339();
+    c.execute_batch("SAVEPOINT intake_closeout_confirm").map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("收口写入事务开启失败：{e}"),
+        )
+    })?;
     let won = match c.execute(
         "INSERT INTO intake_closeouts(business_day,actor,channels,partial_channels,note,confirmed_at)
          VALUES(?1,?2,?3,?4,?5,?6)",
@@ -414,6 +420,7 @@ pub(crate) fn confirm_closeout(
             false
         }
         Err(e) => {
+            let _ = c.execute_batch("ROLLBACK TO intake_closeout_confirm; RELEASE intake_closeout_confirm");
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("收口记录写入失败：{e}"),
@@ -421,6 +428,36 @@ pub(crate) fn confirm_closeout(
         }
     };
     if won {
+        if let Err(error) = crate::workbench_webhooks::emit_tx_keyed(
+            c,
+            "intake.closed",
+            day,
+            &format!("intake-closeout-{day}"),
+            &format!("{day} 采集收口"),
+            "",
+            actor,
+            json!({
+                "business_day": day,
+                "actor": actor,
+                "channels": channels,
+                "partial_channels": partials,
+                "note": note,
+                "confirmed_at": at,
+            }),
+            Some(&format!("intake.closed:{day}")),
+        ) {
+            let _ = c.execute_batch("ROLLBACK TO intake_closeout_confirm; RELEASE intake_closeout_confirm");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("收口事件落账失败：{error:#}"),
+            ));
+        }
+        c.execute_batch("RELEASE intake_closeout_confirm").map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("收口写入事务提交失败：{e}"),
+            )
+        })?;
         return Ok(json!({
             "business_day": day,
             "actor": actor,
@@ -431,6 +468,7 @@ pub(crate) fn confirm_closeout(
             "already_confirmed": false,
         }));
     }
+    let _ = c.execute_batch("RELEASE intake_closeout_confirm");
     // 并发首签败方：读回胜者记录原样返回，签字人与时间与胜者一致。
     let winner = closeout_row(c, day).map_err(|e| {
         (

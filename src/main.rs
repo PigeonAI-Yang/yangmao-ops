@@ -33,6 +33,7 @@ mod task_parameters;
 mod growth_observation;
 mod handoff;
 mod handoff_notifications;
+mod workbench_webhooks;
 mod import;
 mod insights;
 mod jobs;
@@ -86,7 +87,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get,post},
+    routing::{get,post,put},
     Json, Router,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -372,6 +373,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     morning_x::schema(&c)?;
     work_handoffs::schema(&c)?;
     writing_handoff::schema(&c)?;
+    workbench_webhooks::schema(&c)?;
     relationship::schema(&c)?;
     relationship_schedule::schema(&c)?;
     growth_policy::schema(&c)?;
@@ -1739,6 +1741,7 @@ async fn main() -> Result<()> {
             let handoff_webhook_stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
             if !fixed_observation {
                 handoff_notifications::spawn(app.db.clone(), handoff_webhook_stop.clone());
+                workbench_webhooks::spawn(app.db.clone(), handoff_webhook_stop.clone());
             }
             plugin_host::register_bundled(&app)?;
             let router=Router::new().route("/",get(index)).route("/assets/:file",get(asset))
@@ -1879,6 +1882,10 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/drafts/:fact/:channel",axum::routing::put(save_draft))
                 .route("/api/days/:date/drafts/:fact/:channel/writing-handoff",get(writing_handoff::read).post(writing_handoff::apply))
                 .route("/api/writing-handoff/notification-config",get(handoff_notifications::read_config).put(handoff_notifications::save_config))
+                .route("/api/webhooks/subscriptions",get(workbench_webhooks::list_subscriptions).post(workbench_webhooks::create_subscription))
+                .route("/api/webhooks/subscriptions/:id",put(workbench_webhooks::update_subscription).delete(workbench_webhooks::delete_subscription))
+                .route("/api/webhooks/subscriptions/:id/ping",post(workbench_webhooks::ping_subscription))
+                .route("/api/webhooks/deliveries",get(workbench_webhooks::list_deliveries))
                 .route("/api/days/:date/drafts/:fact/x_article/markdown",axum::routing::post(article_markdown::import)
                     .layer(axum::extract::DefaultBodyLimit::max(article_markdown::MAX_REQUEST)))
                 .route("/api/days/:date/draft-slots",get(creative_plan::draft_choices).put(mint_draft_slot))
