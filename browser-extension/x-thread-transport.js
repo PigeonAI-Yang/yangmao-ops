@@ -331,6 +331,24 @@
         !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === "visible";
       const all = (root, sel) => [...(root?.querySelectorAll(sel) || [])].filter(visible);
       const norm = s => String(s || "").replace(/\r\n/g, "\n").replace(/[  ]/g, " ").replace(/​/g, "").replace(/\n+$/, "");
+      // 长帖在本号主页/线程列表会被 X 折叠：可见正文只是全文前缀，尾部常带
+      // ellipsis 或 Show more。列表扫描只负责找候选，允许「唯一且足够长的
+      // 逐字前缀」出线；是否确认仍由 permalink 详情页全文精确回读把守。
+      const canon = s => norm(s).replace(/\s+/g, " ").trim();
+      const stripFoldTail = s => canon(s)
+        .replace(/(?:\s*(?:…|\.\.\.|show more|show this thread|显示更多|查看更多|展开更多))+$/i, "")
+        .trim();
+      const foldedPrefixMatch = rowBody => {
+        const expectedProbe = stripFoldTail(spec.body);
+        const rowProbe = stripFoldTail(rowBody);
+        if (!rowProbe || !expectedProbe) return false;
+        if (rowProbe === expectedProbe) return true;
+        return rowProbe.length >= Math.min(80, expectedProbe.length) && expectedProbe.startsWith(rowProbe);
+      };
+      const uniqueFoldedCandidate = candidates => {
+        const matches = candidates.filter(r => foldedPrefixMatch(r.body));
+        return matches.length === 1 ? matches[0] : null;
+      };
       const articles = all(document, 'article[data-testid="tweet"],article')
         .filter(row => !row.parentElement?.closest('article[data-testid="tweet"],article'));
       // X 详情页的焦距帖时间戳是纯文本不是链接（12-28 实证风险）：此时
@@ -370,13 +388,15 @@
       };
       const rows = articles.map(read);
       if (spec.mode === "find_root") {
-        const hit = rows.find(r => r.permalink && r.author === spec.handle && !r.replyContext && r.body === spec.body);
+        const rootRows = rows.filter(r => r.permalink && r.author === spec.handle && !r.replyContext);
+        const hit = rootRows.find(r => r.body === spec.body) || uniqueFoldedCandidate(rootRows);
         return {permalink: hit?.permalink || null, scanned: rows.length};
       }
       if (spec.mode === "find_reply") {
         const parentIndex = rows.findIndex(r => r.permalink === spec.parent_url);
-        const hit = rows.find(r => r.permalink && r.permalink !== spec.parent_url && r.author === spec.handle &&
-          r.replyTo === spec.handle && r.body === spec.body);
+        const replyRows = rows.filter(r => r.permalink && r.permalink !== spec.parent_url && r.author === spec.handle &&
+          r.replyTo === spec.handle);
+        const hit = replyRows.find(r => r.body === spec.body) || uniqueFoldedCandidate(replyRows);
         return {permalink: hit?.permalink || null, parent_index: parentIndex, scanned: rows.length};
       }
       if (spec.mode === "read_post") {

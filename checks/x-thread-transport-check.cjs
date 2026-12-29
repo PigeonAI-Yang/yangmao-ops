@@ -44,7 +44,8 @@ const SEG2_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 6
 const OPENS = new Date(Date.now() - 60000).toISOString();
 const EXPIRES = new Date(Date.now() + 3600000).toISOString();
 
-function transportMock() {
+function transportMock(bodies = {}) {
+  const rootBody = bodies.rootBody || ROOT_BODY;
   const calls = [];
   const state = {nextJobs: [], inspectPublicUrl: null};
   const fetch = async (url, init) => {
@@ -57,13 +58,13 @@ function transportMock() {
       return reply({preparation: {
         execution: "prepare_thread_root", day: DAY, task: 900, release_id: 1, revision: 2,
         fingerprint: HEX64, index: 1, parent_url: null, account: "@ymtuanlive",
-        body: ROOT_BODY, media: [], opens_at: OPENS, expires_at: EXPIRES,
+        body: rootBody, media: [], opens_at: OPENS, expires_at: EXPIRES,
       }});
     if (body.action === "begin_root")
       return reply({dispatch: {
         execution: "submit_thread_root_once", day: DAY, task: 900, release_id: 1, revision: 2,
         fingerprint: HEX64, index: 1, parent_url: null, account: "@ymtuanlive",
-        body: ROOT_BODY, media: [], opens_at: OPENS, expires_at: EXPIRES,
+        body: rootBody, media: [], opens_at: OPENS, expires_at: EXPIRES,
         tab_id: body.observed.tab_id, document_id: body.observed.document_id,
         attempt_id: HEX48, intent_at: new Date().toISOString(),
       }});
@@ -71,7 +72,7 @@ function transportMock() {
       return reply({preparation: {
         execution: "reconcile_thread_root_only", day: DAY, task: 900, release_id: 1, revision: 2,
         fingerprint: HEX64, index: 1, parent_url: null, account: "@ymtuanlive",
-        body: ROOT_BODY, media: [], opens_at: OPENS, expires_at: EXPIRES,
+        body: rootBody, media: [], opens_at: OPENS, expires_at: EXPIRES,
         attempt_id: HEX48, intent_at: new Date().toISOString(), public_url: state.inspectPublicUrl,
       }});
     if (body.action === "begin_segment")
@@ -159,6 +160,12 @@ function chromeMock(scan, pages) {
       // scanPostsInPage(spec)
       if (a[0] && typeof a[0] === "object" && typeof a[0].mode === "string") {
         const spec = a[0];
+        // 长帖折叠回归：让生产 scanPostsInPage 真在 jsdom 页面里跑，
+        // 不用桩绕过候选发现逻辑本身。
+        if (scan.realScanner && page) {
+          const result = page.window.eval("(" + String(func) + ")(" + JSON.stringify(spec) + ")");
+          return ret(result);
+        }
         if (spec.mode === "find_root")
           return ret({permalink: scan.rootVisible ? ROOT_PERMALINK : null, scanned: 5});
         if (spec.mode === "find_reply")
@@ -302,9 +309,9 @@ async function bootLane(scan, transport, pages, useLedger) {
   return {world, sandbox, lane, ledger};
 }
 
-function jobRoot(state) {
+function jobRoot(state, body = ROOT_BODY) {
   return {day: DAY, task: 900, release_id: 1, account: "@ymtuanlive", publisher: "CEO",
-    index: 1, total: 3, state, parent_url: null, body: ROOT_BODY, media: [],
+    index: 1, total: 3, state, parent_url: null, body, media: [],
     opens_at: OPENS, expires_at: EXPIRES,
     ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
 }
@@ -314,6 +321,15 @@ function jobSeg2(state) {
     index: 2, total: 3, state, parent_url: ROOT_PERMALINK, body: SEG2_BODY, media: [],
     opens_at: OPENS, expires_at: EXPIRES,
     ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
+}
+
+function xArticleHtml(statusId, body) {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a href="/ymtuanlive/status/${statusId}"><time datetime="2026-12-29T13:11:51.000Z">1m</time></a></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
 }
 
 // ── 生产形状页面夹具：真实 identity-proof.js 在 jsdom 里运行 ─────────────
@@ -614,6 +630,35 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("realid: exactly one click and one begin_root", world.clicks === 1 &&
        transport.calls.filter(c => c.action === "begin_root").length === 1,
        {clicks: world.clicks, actions: transport.calls.map(c => c.action)});
+  }
+
+  // ── 10.5 reconcile-only root discovery: folded long post still yields its permalink ──
+  {
+    const longBody = "OpenAI 额度连着 4 天重置！这是一段需要完整公开回读核验的长串帖首段。" +
+      "后续内容".repeat(90);
+    const statusId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const visiblePrefix = longBody.slice(0, 120);
+    const profileHtml = "<main>" + xArticleHtml(statusId, visiblePrefix + " … Show more") + "</main>";
+    const detailHtml = "<main>" + xArticleHtml(statusId, longBody) + "</main>";
+    const transport = transportMock({rootBody: longBody});
+    transport.state.nextJobs = [jobRoot("reconcile", longBody)];
+    const scan = {realScanner: true};
+    const pages = {
+      ["https://x.com/ymtuanlive"]: makeProofPage(profileHtml, "https://x.com/ymtuanlive", "8".repeat(32)),
+      [ROOT_PERMALINK]: makeProofPage(detailHtml, ROOT_PERMALINK, "9".repeat(32)),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("longroot: reconcile-only folded profile post reaches confirmed",
+       result && result.status === "confirmed" && result.permalink === ROOT_PERMALINK, result);
+    ck("longroot: reconcile-only never clicks or re-begins", world.clicks === 0 &&
+       !transport.calls.some(c => c.action === "begin_root" || c.action === "begin_segment"),
+       {clicks: world.clicks, actions: transport.calls.map(c => c.action)});
+    const rec = transport.calls.find(c => c.action === "reconcile_segment");
+    ck("longroot: reconciliation carries the discovered permalink and exact full body",
+       rec && rec.observation && rec.observation.permalink === ROOT_PERMALINK && rec.observation.body === longBody,
+       rec && rec.observation && {permalink: rec.observation.permalink, body_len: rec.observation.body.length});
   }
 
   // ── 11. wrong account on home: rejected at the identity gate with anchors, no side effects ──
