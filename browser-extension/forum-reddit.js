@@ -245,17 +245,43 @@
     const count = () => kind === "reddit" ?
       document.querySelectorAll("shreddit-post").length :
       document.querySelectorAll("tr.topic-list-item,.topic-list-item").length;
+    const parseTime = value => {
+      const raw = String(value || "").trim();
+      if (!raw) return null;
+      if (/^\d{10,13}$/.test(raw)) {
+        const numeric = Number(raw);
+        return numeric < 1000000000000 ? numeric * 1000 : numeric;
+      }
+      const ms = Date.parse(raw);
+      return Number.isFinite(ms) ? ms : null;
+    };
+    const postTime = el => {
+      const own = parseTime(el.getAttribute("created-timestamp") || el.getAttribute("created"));
+      if (own !== null) return own;
+      const child = el.querySelector && el.querySelector("faceplate-timeago[ts],time[datetime],time[title],[data-time]");
+      if (!child || !child.getAttribute) return null;
+      for (const name of ["ts", "datetime", "title", "data-time"]) {
+        const value = parseTime(child.getAttribute(name));
+        if (value !== null) return value;
+      }
+      return null;
+    };
     const oldest = () => {
       if (kind !== "reddit") return null;
       const posts = [...document.querySelectorAll("shreddit-post")];
-      const times = posts.map(el => Date.parse(el.getAttribute("created-timestamp") || "")).filter(Number.isFinite);
+      const times = posts.map(postTime).filter(Number.isFinite);
       return times.length ? Math.min(...times) : null;
     };
-    let before = count(), stable = 0, oldestSeen = oldest();
+    let before = count(), stable = 0, oldestSeen = oldest(), rounds = 0, scrolls = 0, stopReason = "round_limit";
     for (let round = 0; round < maxRounds; round++) {
+      rounds = round + 1;
       const old = oldest();
-      if (kind === "reddit" && old !== null && old <= startMs) break;
+      if (kind === "reddit" && old !== null && old <= startMs) {
+        stopReason = "window_start_reached";
+        break;
+      }
       window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
+      scrolls += 1;
       await wait(stepMs);
       const now = count();
       const currentOldest = oldest();
@@ -263,9 +289,12 @@
       if (now === before && !reachedOlder) stable += 1;
       else {stable = 0; before = now;}
       if (reachedOlder) oldestSeen = currentOldest;
-      if (stable >= 2) break;
+      if (stable >= 2) {
+        stopReason = "stable_without_progress";
+        break;
+      }
     }
-    return {count: before, oldest: oldest()};
+    return {count: count(), oldest: oldest(), rounds, scrolls, stable, stop_reason: stopReason};
   }
 
   globalThis.YangmaoForumReddit = {extractInPage, expandInPage};
