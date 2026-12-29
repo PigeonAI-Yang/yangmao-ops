@@ -528,15 +528,11 @@ fn next_downstream_busy(c: &Connection, day: &str) -> Result<bool> {
 fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>,
     enabled:bool,now:DateTime<FixedOffset>)->Result<Option<HomeDecision>>{
     // 12-23 站长裁定提速：解除与关注 pacing 的耦合（原 runner_paused 等待）。
-    use crate::relationship::follow_queue::discovery_budget_available;
     let Some((phase,lease,_,_,receipt))=home else {
         if let Err(e)=home_preflight(c,app,day,run,now) {
             return withheld("preflight", json!({"detail":e.to_string()}));
         }
-        let budget=discovery_budget_available(c,&app.reader,now.with_timezone(&Utc))
-            .map_err(|e|anyhow::anyhow!("{}",e.1))?;
-        return Ok(Some(if budget { HomeDecision::Offer(1) }
-            else { HomeDecision::Withheld("discovery_budget", json!({"first_batch":true})) }));
+        return Ok(Some(HomeDecision::Offer(1)));
     };
     if !enabled {
         return withheld("refill_disabled", json!({"home_refill":false}));
@@ -617,11 +613,6 @@ fn next_home_batch(c:&Connection,app:&App,day:&str,run:i64,home:Option<&HomeRow>
     if now<next_at&&!operator_reset {
         return withheld("retry_wait", json!({"wait_seconds":seconds,"base_seconds":base_seconds,
             "technical_streak":streak,"next_batch_at":next_at.to_rfc3339(),"batch":home_batch(receipt)}));
-    }
-    let budget=discovery_budget_available(c,&app.reader,now.with_timezone(&Utc))
-        .map_err(|e|anyhow::anyhow!("{}",e.1))?;
-    if !budget {
-        return withheld("discovery_budget", json!({"batch":home_batch(receipt)}));
     }
     Ok(Some(HomeDecision::Offer(home_batch(receipt)+1)))
 }
@@ -2673,4 +2664,71 @@ mod tests {
             lat.len(), p(&lat, 0.50), p(&lat, 0.95), p(&lat, 1.0), writes,
             p(&wlat, 0.50), p(&wlat, 0.95), p(&wlat, 1.0), after["write_overloads"]);
     }
+
+    #[test]
+    fn home_refill_offer_ignores_exhausted_follow_daily_budget() {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("ym-growth-budget-{}-{nonce}",std::process::id()));
+        let db=root.join("ops.sqlite3");
+        let reader=root.join("reader");
+        std::fs::create_dir_all(reader.join(".scratch")).unwrap();
+        drop(crate::connection(&db).unwrap());
+        {
+            let legacy=Connection::open(reader.join(".scratch/x_executor.sqlite3")).unwrap();
+            legacy.execute_batch(
+                "CREATE TABLE follow_action(id INTEGER PRIMARY KEY,verdict TEXT,button_id TEXT,
+                    handle TEXT,pressed_at REAL);").unwrap();
+        }
+        let now=super::local_now();
+        let day=now.date_naive().to_string();
+        let at=now.to_rfc3339();
+        let started=(now-chrono::Duration::minutes(10)).to_rfc3339();
+        let finished=(now-chrono::Duration::minutes(5)).to_rfc3339();
+        let spent_at=(now-chrono::Duration::seconds(30)).to_rfc3339();
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute(
+                "INSERT INTO task_configs(task,enabled,at,version,effective_at)
+                 VALUES('relationship_follow',1,?1,3,?1)",[&at]).unwrap();
+            c.execute(
+                "INSERT INTO task_parameter_versions(task,version,saved_at,actor,reason,body)
+                 VALUES('relationship_follow',7,?1,'CEO','test',?2)",
+                rusqlite::params![at,json!({"daily_limit":1,"rolling_hour_limit":1,
+                    "empty_discovery_min_seconds":55,"empty_discovery_max_seconds":90,
+                    "manual_gap_min_seconds":1,"manual_gap_max_seconds":1}).to_string()]).unwrap();
+            c.execute(
+                "INSERT INTO task_runs(id,task,slot_day,business_day,due,version,enabled,status,started,finished,reason,body)
+                 VALUES(7001,'relationship_follow',?1,?1,?1,1,1,'success',?2,?2,'test','{\"strategy_version\":1}')",
+                rusqlite::params![day,at]).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO desktop_browser_preferences VALUES('x-follow','chrome','{at}');
+                 INSERT INTO desktop_browser_identities VALUES('x-follow','test-instance','test-profile',
+                     'isolated://chrome/managed-profile','yangmao-ops','{at}');"
+            )).unwrap();
+            c.execute(
+                "INSERT INTO role_work(id,day,request_key,kind,title,brief,dispatcher,assignee,recipient,state,created_at)
+                 VALUES(9709,?1,'r9709','relationship','已用额度','测试','工作台日历','采集','采集','received',?2)",
+                rusqlite::params![day,at]).unwrap();
+            c.execute(
+                "INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,decision_evidence,confirmed_at)
+                 VALUES(9709,?1,'spenttarget','follow_candidate','采集','555555',?2,'{}','{}',?2)",
+                rusqlite::params![crate::relationship::ACCOUNT,spent_at]).unwrap();
+        }
+        let c=crate::connection(&db).unwrap();
+        assert!(!crate::relationship::follow_queue::discovery_budget_available(
+            &c,&reader,now.with_timezone(&Utc)).unwrap(),
+            "fixture must really sit at the exhausted daily-follow budget");
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=db.clone();
+        fixture.reader=reader;
+        let app=fixture;
+        let home=("completed".to_string(),None,1,started.clone(),json!({
+            "batch":131,"started_at":started,"finished_at":finished,
+            "empty_discovery_wait_seconds":55,"source":super::HOME_URL
+        }));
+        let decision=super::next_home_batch(&c,&app,&day,7001,Some(&home),true,now).unwrap();
+        assert!(matches!(decision,Some(super::HomeDecision::Offer(132))),
+            "follow execution budget must not freeze independent home discovery refills");
+    }
+
 }

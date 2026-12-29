@@ -385,6 +385,7 @@ pub(super) fn legacy_state(
     })
 }
 
+#[cfg(test)]
 pub(super) fn discovery_budget(c: &Connection, reader: &Path, now: DateTime<Utc>) -> ApiResult<Value> {
     let dir=reader.join(".scratch");
     let legacy=Connection::open_with_flags(dir.join("x_executor.sqlite3"),

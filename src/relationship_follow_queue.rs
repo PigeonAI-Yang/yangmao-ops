@@ -69,6 +69,7 @@ pub(crate) fn next_action_time(c:&Connection)->rusqlite::Result<Option<DateTime<
     pacing::next_at(c)
 }
 
+#[cfg(test)]
 pub(crate) fn discovery_budget_available(c:&Connection,reader:&Path,now:DateTime<Utc>)->ApiResult<bool>{
     match execution::discovery_budget(c,reader,now){
         Ok(_)=>Ok(true),
