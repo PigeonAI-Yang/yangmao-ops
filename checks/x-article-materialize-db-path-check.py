@@ -133,9 +133,67 @@ def check_package(material_json, tmp_path):
     print(f"PASS materialize.mjs package plain_path={out_dir}")
 
 
+def check_overlapping_mark_roundtrip():
+    with tempfile.TemporaryDirectory(prefix="ym-materialize-roundtrip-") as tmp:
+        tmp_path = Path(tmp)
+        material_path = tmp_path / "material.json"
+        out_dir = tmp_path / "package"
+        out_dir.mkdir()
+        material = {
+            "title": "重叠标记往返",
+            "blocks": [
+                {
+                    "kind": "ul",
+                    "text": "/anime：把文字剧本转化为长篇动漫片段。",
+                    "marks": [
+                        {"kind": "strong", "start": 0, "end": 6},
+                        {"kind": "code", "start": 0, "end": 6},
+                    ],
+                },
+                {
+                    "kind": "p",
+                    "text": "abcdef",
+                    "marks": [
+                        {"kind": "strong", "start": 0, "end": 4},
+                        {"kind": "code", "start": 2, "end": 6},
+                    ],
+                },
+                {"kind": "hr", "text": ""},
+                {"kind": "p", "text": "收尾段落。"},
+            ],
+            "images": [],
+            "quote_copy": "钩帖文案",
+        }
+        material_path.write_text(json.dumps(material, ensure_ascii=False), encoding="utf8")
+        proc = subprocess.run(
+            ["node", str(TOOLS / "materialize.mjs"), str(material_path), str(out_dir), "--api-base", "http://127.0.0.1:1"],
+            cwd=TOOLS,
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"overlapping-mark materialize failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        report = json.loads((out_dir / "materialize-report.json").read_text(encoding="utf8"))
+        expected = {"blocks": 4, "source_text_blocks": 3, "textless_blocks_omitted": 1, "roundtrip_blocks": 3}
+        for key, value in expected.items():
+            if report.get(key) != value:
+                raise AssertionError(f"report {key}: got {report.get(key)!r}, want {value!r}; report={report}")
+        if not report.get("ok") or report.get("problems"):
+            raise AssertionError(f"overlapping-mark roundtrip rejected valid conversion: {report}")
+        note = (out_dir / "note.md").read_text(encoding="utf8")
+        if "- **`/anime`**：把文字剧本转化为长篇动漫片段。" not in note:
+            raise AssertionError(f"exact-overlap strong/code markdown malformed:\n{note}")
+        if "**ab****`cd`**`ef`" not in note:
+            raise AssertionError(f"partial-overlap markdown is not split into non-crossing spans:\n{note}")
+        print("PASS materialize overlapping-mark roundtrip")
+
+
 def main():
     check_normalization()
     check_materialize()
+    check_overlapping_mark_roundtrip()
     print("PASS x-article-materialize-db-path-check")
 
 
