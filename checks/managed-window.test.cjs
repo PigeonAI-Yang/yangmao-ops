@@ -13,9 +13,14 @@ function mock({moved=false,empty=false}={}) {
   const job={task:1,id:1,lease:"test",day:"2026-12-17",actor:"tester",action:"observe_public",public_url:packet.url,packet};
   const ctx=vm.createContext({AbortSignal,chrome:{
     storage:{local:{get:async()=>({ym_instance_uuid:"12345678-1111-2222-3333-123456789012",ym_profile_tag:"managed"})}},
-    windows:{getAll:async()=>empty?windows.slice(0,2):windows},
+    windows:{
+      getAll:async()=>empty?windows.slice(0,2):windows,
+      get:async id=>windows.find(w=>w.id===id)||null,
+      update:async id=>windows.find(w=>w.id===id)||null,
+    },
     tabs:{
       create:async opts=>{opened.push(opts);return {...opts,id:31}},
+      query:async()=>[{id:30,windowId:3,active:true}],
       get:async()=>({id:31,windowId:moved?8:3,url:packet.url,status:"complete"}),
       update:async()=>{throw Error("simulated load error")},
       remove:async id=>{removed.push(id)}

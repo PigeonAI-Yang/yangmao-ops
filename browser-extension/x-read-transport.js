@@ -3,9 +3,28 @@
 (() => {
   const origin = "http://127.0.0.1:8774";
   const endpoint = origin + "/api/x-read-scan";
+  // x-read 受管窗口激活纪律（Issue #287，沿用站长 12-20 批准的
+  // x-list hydration 激活模式）：扫描页必须保持 visible，但不得无限
+  // 等 visibility。常量集中于此并保留依据，便于门禁与事故复盘核对。
+  // READ_SCAN_FOCUS_REACTIVATE_MAX / DELAYS：与 x-list
+  // INTAKE_FOCUS_REACTIVATE_MAX=3、[300,1000,2000] 同量级；受管
+  // 工作台浏览器是业务专用窗口，短暂激活可接受，但重激活必须有界。
+  const READ_SCAN_FOCUS_REACTIVATE_MAX = 3;
+  const READ_SCAN_FOCUS_REACTIVATE_DELAYS_MS = [300, 1000, 2000];
+  // READ_SCAN_VISIBILITY_WAIT_CAP_MS：照 x-list VISIBILITY_WAIT_CAP_MS
+  // 的 10 分钟裁决。超时不再等到 lease deadline 变 undelivered，而是
+  // 明确 failed 交回并带窗口/标签/前台取证。
+  const READ_SCAN_VISIBILITY_WAIT_CAP_MS = 10 * 60 * 1000;
+  // deadline 前余量：上限取 min(10min, deadline-15s)，给关闭标签、
+  // 归还前台和 finish 上报留时间，避免客户端成功了却仍被服务端判过期。
+  const READ_SCAN_DEADLINE_RESERVE_MS = 15000;
 
   function create({engine, pairingToken, waiting, reloading, stops}) {
     let busy = false;
+    const diagnosticsState = {last_result: null};
+    const noteResult = (result, extra) => {
+      diagnosticsState.last_result = {at: new Date().toISOString(), result, ...(extra || {})};
+    };
 
     async function call(token, body) {
       const response = await fetch(endpoint, {method: "POST", signal: AbortSignal.timeout(8000), headers: {
@@ -21,12 +40,133 @@
       const deadline = Date.parse(job.deadline);
       let win = null, tabId = null;
       let finish = null;
+      let foregroundWindowId = null;
+      let priorWorkTabId = null;
+      let focusRecoveries = 0;
+      const activationTelemetry = {
+        window_birth: null,
+        pre_nav: null,
+        recoveries: [],
+        focus_recoveries: 0,
+        last_error: null,
+      };
+      // 上限从「连续不可见首次发生」起算，并同时受 lease deadline 前
+      // 15 秒余量约束；扫描前半段已耗时时，后半段不能借满 10 分钟冲出 deadline。
+      const visibilityWaitCapFor = startedAt => Math.max(0, Math.min(
+        READ_SCAN_VISIBILITY_WAIT_CAP_MS,
+        deadline - startedAt - READ_SCAN_DEADLINE_RESERVE_MS,
+      ));
+      let visibilityWaitCapMs = null;
+      let visibilityWaitStartedAt = null;
+      let lastVisibilityState = null;
+      const scanErrorDetail = error => {
+        const detail = error?.stopEvidence ? {stop_evidence: error.stopEvidence} : {};
+        if (error?.visibilityTimeout) detail.visibility_timeout = error.visibilityTimeout;
+        detail.activation = activationTelemetry;
+        detail.diagnostics = {last_result: diagnosticsState.last_result};
+        return detail;
+      };
+      const snapshot = async promise => {
+        try { return await promise; } catch (error) {
+          return {error: String(error?.message || error).slice(0, 120)};
+        }
+      };
+      async function activateNow(phase) {
+        const winBefore = await chrome.windows.get(win.id).catch(() => null);
+        const tabBefore = await chrome.tabs.get(tabId).catch(() => null);
+        const winResult = await chrome.windows.update(win.id, {focused: true}).catch(error => {
+          activationTelemetry.last_error = String(error?.message || error).slice(0, 120);
+          return null;
+        });
+        const tabResult = await chrome.tabs.update(tabId, {active: true}).catch(error => {
+          activationTelemetry.last_error = String(error?.message || error).slice(0, 120);
+          return null;
+        });
+        const winAfter = await chrome.windows.get(win.id).catch(() => null);
+        const tabAfter = await chrome.tabs.get(tabId).catch(() => null);
+        return {
+          phase, at: Date.now(),
+          win_focused_before: winBefore?.focused ?? null,
+          tab_active_before: tabBefore?.active ?? null,
+          win_focused_after: winAfter?.focused ?? null,
+          tab_active_after: tabAfter?.active ?? null,
+          win_update_ok: winResult != null,
+          tab_update_ok: tabResult != null,
+        };
+      }
+      async function reactivateIfNeeded(phase) {
+        if (focusRecoveries >= READ_SCAN_FOCUS_REACTIVATE_MAX || win == null || tabId == null) return false;
+        const winState = await chrome.windows.get(win.id).catch(() => null);
+        const tabState = await chrome.tabs.get(tabId).catch(() => null);
+        if (!winState || !tabState) return false;
+        if (winState.focused === true && tabState.active === true) return false;
+        focusRecoveries++;
+        activationTelemetry.focus_recoveries = focusRecoveries;
+        const delay = READ_SCAN_FOCUS_REACTIVATE_DELAYS_MS[focusRecoveries - 1] ?? 2000;
+        if (delay > 0) await waiting(delay);
+        const attempt = {
+          at: Date.now(), seq: focusRecoveries, phase,
+          tab_active_before: tabState.active === true,
+          win_focused_before: winState.focused === true,
+          delay_ms: delay,
+        };
+        activationTelemetry.recoveries.push(attempt);
+        const activated = await activateNow(phase);
+        Object.assign(attempt, {
+          api: {
+            win_update_ok: activated.win_update_ok,
+            tab_update_ok: activated.tab_update_ok,
+          },
+          tab_active_after: activated.tab_active_after,
+          win_focused_after: activated.win_focused_after,
+        });
+        return true;
+      }
+      async function visibilityTimeout(phase, startedAt) {
+        const [winNow, tabNow, fgWins] = await Promise.all([
+          snapshot(chrome.windows.get(win.id)),
+          snapshot(chrome.tabs.get(tabId)),
+          snapshot(chrome.windows.getAll({windowTypes: ["normal"]})),
+        ]);
+        const w = winNow && !winNow.error ? winNow : null;
+        const t = tabNow && !tabNow.error ? tabNow : null;
+        const fg = Array.isArray(fgWins) ? fgWins.find(item => item?.focused) || null : null;
+        const error = new Error("read_scan_visibility_timeout");
+        error.visibilityTimeout = {
+          phase,
+          waited_ms: Date.now() - startedAt,
+          cap_ms: visibilityWaitCapMs,
+          configured_cap_ms: READ_SCAN_VISIBILITY_WAIT_CAP_MS,
+          deadline_reserve_ms: READ_SCAN_DEADLINE_RESERVE_MS,
+          last_visibility_state: lastVisibilityState,
+          window: w ? {id: w.id, state: w.state, focused: w.focused, left: w.left, top: w.top,
+            width: w.width, height: w.height, type: w.type} : winNow,
+          tab: t ? {id: t.id, active: t.active, status: t.status, url: t.url,
+            pendingUrl: t.pendingUrl, windowId: t.windowId} : tabNow,
+          foreground_window: fg ? {id: fg.id, focused: fg.focused, state: fg.state} : null,
+          window_birth: activationTelemetry.window_birth,
+          activation: {
+            focus_recoveries: activationTelemetry.focus_recoveries,
+            recoveries: activationTelemetry.recoveries,
+            last_error: activationTelemetry.last_error,
+          },
+        };
+        return error;
+      }
       try {
         if (!packet || typeof packet.url !== "string" || !packet.url.startsWith("https://x.com/") ||
             !["status_verify", "timeline_scan"].includes(packet.kind)) {
           throw new Error("read_scan_packet_invalid");
         }
         win = await globalThis.YangmaoDesktopIdentity.workWindow();
+        const winBirth = await chrome.windows.get(win.id).catch(() => null);
+        activationTelemetry.window_birth = winBirth ? {
+          id: winBirth.id, state: winBirth.state, focused: winBirth.focused,
+          left: winBirth.left, top: winBirth.top, width: winBirth.width,
+          height: winBirth.height, type: winBirth.type,
+        } : null;
+        const existingTabs = await chrome.tabs.query({windowId: win.id}).catch(() => []);
+        priorWorkTabId = existingTabs.find(tab => tab.active)?.id ?? null;
         const tab = await chrome.tabs.create({windowId:win.id,url:"about:blank",active:false});
         if (!tab || !Number.isSafeInteger(tab.id)) throw new Error("read_scan_tab_unavailable");
         tabId = tab.id;
@@ -39,6 +179,20 @@
             windowId:win.id,retention:"in_progress"}).catch(()=>{});
         if(typeof globalThis.YangmaoTabLedger?.use==="function")await globalThis.YangmaoTabLedger.use(tabId).catch(()=>{});
         stops.set(tabId, null);
+
+        // 受管窗口激活纪律（Issue #287）：导航前把扫描标签置为 active 并
+        // 聚焦 workWindow 受管窗口；只记录/归还受管 Chrome 内原前台窗口，
+        // 不碰用户日常浏览器。x-read 与 article 车道一样复用工作台窗口，
+        // 因此还要记住该窗口原 active 标签，结案时一并归还。
+        const normalWindows = await chrome.windows.getAll({windowTypes: ["normal"]}).catch(() => []);
+        const foreground = normalWindows.find(item => item?.focused);
+        if (foreground && foreground.id !== win.id) foregroundWindowId = foreground.id;
+        activationTelemetry.pre_nav = {
+          at: Date.now(),
+          foreground_window_id: foreground?.id ?? null,
+          prior_work_tab_id: priorWorkTabId,
+          ...(await activateNow("before_navigation")),
+        };
 
         // 访问停点守卫: 登录墙/验证码/cooldown 由共享 inspect 在导航后判读,
         // 判定证据（可见文本片段）随回执落账——站长 12-12 要件: 没快照的结论不算数。
@@ -58,6 +212,7 @@
             {accessStop: true, stopEvidence: stop});
           const current = await chrome.tabs.get(tabId).catch(() => null);
           if (!current) throw new Error("read_scan_tab_lost");
+          await reactivateIfNeeded("navigation_probe");
           if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
             const [probe] = await chrome.scripting.executeScript({
               target: {tabId, frameIds: [0]},
@@ -109,11 +264,26 @@
             const stop = networkStop();
             if (stop) throw Object.assign(new Error("read_scan_access_stop"),
               {accessStop: true, stopEvidence: stop});
+            await reactivateIfNeeded("extraction_probe");
             const [entry] = await chrome.scripting.executeScript({
               target: {tabId, documentIds: [documentId]}, func, args,
             }).catch(err => [null, err]);
             if (!entry || entry.documentId !== documentId) throw new Error("read_scan_document_changed");
             if (entry.error) throw new Error("read_scan_eval_error");
+            if (entry.result?.read_scan_visibility_wait) {
+              if (visibilityWaitStartedAt == null) {
+                visibilityWaitStartedAt = Date.now();
+                visibilityWaitCapMs = visibilityWaitCapFor(visibilityWaitStartedAt);
+              }
+              lastVisibilityState = "hidden";
+              if (Date.now() - visibilityWaitStartedAt >= visibilityWaitCapMs) {
+                throw await visibilityTimeout("extraction_probe", visibilityWaitStartedAt);
+              }
+            } else {
+              visibilityWaitStartedAt = null;
+              visibilityWaitCapMs = null;
+              lastVisibilityState = null;
+            }
             return entry.result;
           },
         };
@@ -122,12 +292,21 @@
           await globalThis.YangmaoTabLedger.annotate(tabId,{url:packet.url,document_id:documentId},
             {expectedLane:"x-read",expectedKey:String(job.id)}).catch(()=>{});
         const scan = await globalThis.YangmaoReadScan.run({packet, deadline: job.deadline}, adapter);
-        finish = {outcome: "read", scan};
+        noteResult("read", {job_id: job.id, focus_recoveries: activationTelemetry.focus_recoveries,
+            activation: activationTelemetry});
+        finish = {outcome: "read", scan,
+          detail: {activation: activationTelemetry, diagnostics: {last_result: diagnosticsState.last_result}}};
       } catch (error) {
+        noteResult(error?.accessStop ? "stop" : "failed", {
+          job_id: job.id,
+          reason: String(error?.message || error).slice(0, 180),
+          focus_recoveries: activationTelemetry.focus_recoveries,
+          activation: activationTelemetry,
+        });
         finish = {
           outcome: error?.accessStop ? "stop" : "failed",
           reason: String(error?.message || error).slice(0, 180),
-          detail: error?.stopEvidence ? {stop_evidence: error.stopEvidence} : {},
+          detail: scanErrorDetail(error),
         };
       } finally {
         if (tabId !== null) stops.delete(tabId);
@@ -141,6 +320,37 @@
             if(live&&live.windowId===win.id&&!live.pinned&&!live.incognito&&!live.pendingUrl&&
                (live.url==="about:blank"||live.url===packet.url))await chrome.tabs.remove(tabId).catch(()=>{});
           }
+        }
+        // 结案/失败清理归还前台：先还 workWindow 原 active 标签，再还激活前
+        // 的前台窗口。仅归还本车道取证时记录的目标，用户后来自己切走的不抢回。
+        const restoreTelemetry = {
+          at: Date.now(),
+          prior_work_tab_id: priorWorkTabId,
+          foreground_window_id: foregroundWindowId,
+          prior_tab_update_ok: null,
+          foreground_window_update_ok: null,
+        };
+        activationTelemetry.restore = restoreTelemetry;
+        if (win && Number.isSafeInteger(priorWorkTabId) && priorWorkTabId !== tabId) {
+          const prior = await chrome.tabs.get(priorWorkTabId).catch(() => null);
+          if (prior && prior.windowId === win.id && !prior.active) {
+            const restoredTab = await chrome.tabs.update(priorWorkTabId, {active: true}).catch(error => {
+              activationTelemetry.last_error = String(error?.message || error).slice(0, 120);
+              return null;
+            });
+            restoreTelemetry.prior_tab_update_ok = restoredTab != null;
+          }
+        }
+        if (foregroundWindowId != null) {
+          const foreground = await chrome.windows.get(foregroundWindowId).catch(() => null);
+          if (foreground && foreground.focused !== true) {
+            const restoredWindow = await chrome.windows.update(foregroundWindowId, {focused: true}).catch(error => {
+              activationTelemetry.last_error = String(error?.message || error).slice(0, 120);
+              return null;
+            });
+            restoreTelemetry.foreground_window_update_ok = restoredWindow != null;
+          }
+          foregroundWindowId = null;
         }
       }
       // 交回: 窗口已关, finish 失败也要如实上报失败本身。
@@ -169,7 +379,11 @@
       }
     }
 
-    return {poll, busy: () => busy};
+    return {
+      poll,
+      busy: () => busy,
+      diagnostics: () => ({last_result: diagnosticsState.last_result}),
+    };
   }
 
   globalThis.YangmaoReadScanTransport = {create};
