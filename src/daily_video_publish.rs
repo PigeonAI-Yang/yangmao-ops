@@ -2874,6 +2874,28 @@ fn record_recent_dir(c: &mut Connection, dir: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn business_day_from_dir(dir: &str) -> Option<String> {
+    for part in dir.split(['/', '\\']) {
+        let candidate = if part.len() == 10 {
+            Some(part)
+        } else {
+            part.strip_suffix("-daily")
+        };
+        if let Some(day) = candidate {
+            if day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok() {
+                return Some(day.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn recent_dir_label(dir: &str, label: &str) -> String {
+    business_day_from_dir(dir)
+        .map(|day| format!("日报 {day}"))
+        .unwrap_or_else(|| label.to_string())
+}
+
 fn list_recent_dirs(c: &Connection) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(
         "SELECT dir, label, last_used_at FROM publisher_recent_dirs ORDER BY last_used_at DESC LIMIT 10",
@@ -2890,7 +2912,8 @@ fn list_recent_dirs(c: &Connection) -> Result<Vec<Value>> {
         .into_iter()
         .filter(|(dir, _, _)| FsPath::new(dir).is_dir())
         .map(|(dir, label, last_used_at)| {
-            json!({ "dir": dir, "label": label, "last_used_at": last_used_at })
+            let display_label = recent_dir_label(&dir, &label);
+            json!({ "dir": dir, "label": display_label, "last_used_at": last_used_at })
         })
         .collect())
 }
@@ -4121,6 +4144,46 @@ mod tests {
         .unwrap();
         assert_eq!(second["settings"]["activation"], 2);
         assert!(second["settings"].get("restart").is_none());
+    }
+
+    #[test]
+    fn recent_dirs_use_daily_label_when_path_has_business_day() {
+        let windows_dir: String = "G:/Yangmao-Media/video/2026-12-25/delivery"
+            .chars()
+            .map(|ch| if ch == '/' { char::from(92) } else { ch })
+            .collect();
+        assert_eq!(
+            business_day_from_dir("G:/Yangmao-Media/video/2026-12-26-daily/daily-v1/fixed/cut02/daily-v1/delivery"),
+            Some("2026-12-26".to_string())
+        );
+        assert_eq!(
+            business_day_from_dir(&windows_dir),
+            Some("2026-12-25".to_string())
+        );
+        assert_eq!(business_day_from_dir("G:/video/2026-99-99-daily/delivery"), None);
+
+        let base = std::env::temp_dir().join(format!(
+            "ym-recent-dirs-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let daily = base.join("video/2026-12-25-daily/daily-v1/fixed/cut03/daily-v1/delivery");
+        let plain = base.join("plain/delivery");
+        fs::create_dir_all(&daily).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+        let daily_dir = daily.to_string_lossy().replace(char::from(92), "/");
+        let plain_dir = plain.to_string_lossy().replace(char::from(92), "/");
+
+        let mut c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        record_recent_dir(&mut c, &daily_dir, "delivery").unwrap();
+        record_recent_dir(&mut c, &plain_dir, "delivery").unwrap();
+        let rows = list_recent_dirs(&c).unwrap();
+        let daily_row = rows.iter().find(|r| r["dir"] == daily_dir).unwrap();
+        let plain_row = rows.iter().find(|r| r["dir"] == plain_dir).unwrap();
+        assert_eq!(daily_row["label"], "日报 2026-12-25");
+        assert_eq!(plain_row["label"], "delivery");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

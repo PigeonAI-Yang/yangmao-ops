@@ -48,7 +48,8 @@ export function Writing({day,date,writing:w,error}:Props){
     const el=list.current;
     function fit(){
       const room=el.clientHeight-(el.querySelector(".stack-head")?.clientHeight||90)-50;
-      setRows(Math.max(1,Math.min(12,Math.floor(room/60))));
+      const rowHeight=el.querySelector(".item")?.clientHeight||66;
+      setRows(Math.max(1,Math.min(12,Math.floor(room/Math.max(60,rowHeight)))));
     }
     fit();
     const ro=new ResizeObserver(fit);

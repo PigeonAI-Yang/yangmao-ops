@@ -69,7 +69,7 @@ html[data-desktop] .top{padding-right:126px}
 [data-view=today] .tbl :is(th,td):not(:first-child){white-space:nowrap}
 [data-view=today] .cell-title .chip{flex:none}
 [data-view=today] .cell-title .ellipsis{width:0;flex:1 1 0%;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
-[data-view=write] .item-two .entry>.ellipsis{align-self:stretch}
+[data-view=write] .item-two .entry>.ellipsis{align-self:stretch;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;text-overflow:clip}
 
 @scope (:root) to (.business-content) {
 /* Apple HIG macOS desktop palette: 3-tier optical neutrals + Neutral Graphite accent + semantic states. */
