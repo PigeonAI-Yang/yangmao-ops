@@ -344,6 +344,17 @@ function xArticleHtml(statusId, body) {
     <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
 }
 
+// X 时间线还可能保留 canonical status 链接、但不再把 time[datetime] 包进链接。
+function xArticleUntimedStatusLinkHtml(statusId, body) {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a href="/ymtuanlive/status/${statusId}" aria-label="打开帖子" hidden><span>帖子</span></a>
+    <time datetime="2026-12-29T13:11:51.000Z">1m</time></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
+}
+
 // X 详情页焦距帖的时间戳是纯文本，不像时间线卡片那样包在 status 链接里。
 function xDetailArticleHtml(statusId, body) {
   const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -660,7 +671,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
       "后续内容".repeat(90);
     const statusId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
     const visiblePrefix = longBody.slice(0, 120);
-    const profileHtml = "<main>" + xArticleHtml(statusId, visiblePrefix + " … Show more") + "</main>";
+    const profileHtml = "<main>" + xArticleUntimedStatusLinkHtml(statusId, visiblePrefix + " … Show more") + "</main>";
     const detailHtml = "<main>" + xDetailArticleHtml(statusId, longBody) + "</main>";
     const transport = transportMock({rootBody: longBody});
     transport.state.nextJobs = [jobRoot("reconcile", longBody)];
@@ -705,7 +716,8 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("scandiag: missing candidate remains honest awaiting", result && result.status === "awaiting_public_readback", result);
     ck("scandiag: evidence carries bounded scan counts",
        det && det.phase === "discover_candidate" && det.mode === "find_root" &&
-       det.article_count === 1 && det.permalink_count === 1 && det.author_match_count === 1 &&
+       det.article_count === 1 && det.permalink_count === 1 && det.status_link_count === 1 &&
+       det.timed_status_link_count === 1 && det.author_match_count === 1 &&
        det.reply_context_count === 0 && det.eligible_count === 1 && det.exact_count === 0 &&
        det.folded_count === 0 && typeof det.max_overlap === "number" && det.scan_error === null,
        det);
@@ -733,7 +745,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
       if (!revealed && profileScrolls >= 7) {
         revealed = true;
         profile.window.document.querySelector("main").insertAdjacentHTML("beforeend",
-          xArticleHtml(statusId, visiblePrefix + " … Show more"));
+          xArticleUntimedStatusLinkHtml(statusId, visiblePrefix + " … Show more"));
       }
     };
     const transport = transportMock({rootBody: longBody});
