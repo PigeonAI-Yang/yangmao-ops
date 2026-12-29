@@ -155,6 +155,8 @@ jobs:
           node checks/verify-inflight-recovery.cjs browser-extension/background.js
       - name: Run x article quote closeout regression
         run: python3 checks/x-article-quote-closeout-check.py
+      - name: Run x article materialize roundtrip regression
+        run: python3 checks/x-article-materialize-db-path-check.py
       - name: Upload isolated report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

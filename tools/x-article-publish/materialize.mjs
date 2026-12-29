@@ -37,16 +37,32 @@ function writeMedia(asset, name) {
 // marks → markdown 行内语法（kind: strong=** code=` link=[](href)）
 function renderInline(text, marks = []) {
   if (!marks.length) return text;
-  // 按位置降序插入标记，避免偏移污染
-  const inserts = [];
+  const normalized = [];
+  const points = new Set([0, text.length]);
   for (const mk of marks) {
-    const open = mk.kind === "strong" ? "**" : mk.kind === "code" ? "`" : "[";
-    const close = mk.kind === "strong" ? "**" : mk.kind === "code" ? "`" : `](${mk.href || mk.url || ""})`;
-    inserts.push({ pos: mk.start, s: open, order: 1 }, { pos: mk.end, s: close, order: 0 });
+    const start = Math.max(0, Math.min(text.length, mk.start ?? 0));
+    const end = Math.max(0, Math.min(text.length, mk.end ?? 0));
+    if (end <= start) continue;
+    normalized.push({ ...mk, start, end });
+    points.add(start); points.add(end);
   }
-  inserts.sort((a, b) => b.pos - a.pos || a.order - b.order);
-  let out = text;
-  for (const ins of inserts) out = out.slice(0, ins.pos) + ins.s + out.slice(ins.pos);
+  if (!normalized.length) return text;
+  const orderedPoints = [...points].sort((a, b) => a - b);
+  const rank = { strong: 0, link: 1, code: 2 };
+  let out = "";
+  for (let i = 0; i + 1 < orderedPoints.length; i++) {
+    const start = orderedPoints[i], end = orderedPoints[i + 1];
+    if (end <= start) continue;
+    const active = normalized.filter(mk => mk.start <= start && mk.end >= end)
+      .sort((a, b) => (rank[b.kind] ?? 1) - (rank[a.kind] ?? 1));
+    let part = text.slice(start, end);
+    for (const mk of active) {
+      if (mk.kind === "strong") part = `**${part}**`;
+      else if (mk.kind === "code") part = `\`${part}\``;
+      else part = `[${part}](${mk.href || mk.url || ""})`;
+    }
+    out += part;
+  }
   return out;
 }
 
@@ -90,7 +106,7 @@ for (const im of images) writeMedia(im, im._ref);
 
 // round-trip 自检：parseNote 还原，逐条比对
 const back = parseNote(readFileSync(join(outDir, "note.md"), "utf8"));
-const srcTexts = blocks.map(b => b.text.trim());
+const srcTexts = blocks.map(b => b.text.trim()).filter(Boolean);
 const backTexts = [];
 for (const seg of back.segments) {
   if (seg.type !== "html") continue;
@@ -101,13 +117,21 @@ const problems = [];
 if (back.title !== title) problems.push(`title 不一致: "${back.title}" vs "${title}"`);
 if (imgCount !== images.length + (cover ? 0 : 0)) { /* 封面在 frontmatter 不占 segment；inline 图计数比对 */ }
 if (imgCount !== images.length) problems.push(`inline 图数量: 还原 ${imgCount} vs 源 ${images.length}`);
-// 文本序列：标题不算块（H1 是 md.js 的标题规则），从 H1 之后比对
-const missing = srcTexts.filter(t => !backTexts.some(bt => bt.includes(t.slice(0, 20)) || t.slice(0, 20).includes(bt.slice(0, 20))));
-if (missing.length) problems.push(`${missing.length} 段文本往返丢失，样例: ${missing[0]?.slice(0, 40)}`);
+// 文本序列：标题不算块（H1 是 md.js 的标题规则），从 H1 之后比对；hr 等无文本块合法不占往返文本序列
+const missing = [], mismatched = [], extra = [];
+for (let i = 0; i < Math.max(srcTexts.length, backTexts.length); i++) {
+  if (srcTexts[i] === undefined) extra.push(backTexts[i].slice(0, 40));
+  else if (backTexts[i] === undefined) missing.push(srcTexts[i].slice(0, 40));
+  else if (srcTexts[i] !== backTexts[i]) mismatched.push({ index: i, source: srcTexts[i].slice(0, 40), roundtrip: backTexts[i].slice(0, 40) });
+}
+if (missing.length) problems.push(`${missing.length} 段文本往返丢失，样例: ${missing[0]}`);
+if (extra.length) problems.push(`${extra.length} 段往返多余文本，样例: ${extra[0]}`);
+if (mismatched.length) problems.push(`${mismatched.length} 段文本往返不一致，样例: index ${mismatched[0].index} source "${mismatched[0].source}" vs roundtrip "${mismatched[0].roundtrip}"`);
 const report = {
   source_sha: createHash("sha256").update(readFileSync(srcPath)).digest("hex").slice(0, 16),
   md_sha: createHash("sha256").update(md).digest("hex").slice(0, 16),
-  blocks: blocks.length, images: images.length, quote_copy_chars: [...quoteCopy].length,
+  blocks: blocks.length, source_text_blocks: srcTexts.length, textless_blocks_omitted: blocks.length - srcTexts.length,
+  images: images.length, quote_copy_chars: [...quoteCopy].length,
   roundtrip_blocks: backTexts.length, roundtrip_images: imgCount,
   problems,
   ok: problems.length === 0,

@@ -60,7 +60,8 @@ node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode p
 # 1) 签发库提取 material（blocks/cover/images，复刻服务端 article_delivery.rs 语义，带权威自检）
 python materialize-from-db.py J:/PigeonYang/yangmao-ops/state/ops.sqlite3 2026-12-08 D-20261208-0002 1 material.json
 
-# 2) material → Obsidian 笔记 md + 图片写盘（round-trip 自检不过即拒输出）
+# 2) material → Obsidian 笔记 md + 图片写盘（round-trip 自检不过即拒输出；
+#    文本块逐条 exact 比对，hr 等无文本块是报告明示的合法省略）
 node materialize.mjs material.json outdir/
 
 # 3) 发布（production=真稿留网并自动落账 x_local_dispatch；手工直跑 carrier=x-article-publish-shell）
