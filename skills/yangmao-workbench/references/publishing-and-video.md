@@ -338,7 +338,7 @@ POST /api/publisher/x-delete-posts
 - `idempotency_key` 省略时按目标 ID 集合生成内容键；重复同内容请求返回原任务 `deduplicated:true`。显式 key 已绑定另一组目标时 409，禁止同键换内容。
 - 同一 X 平台有 `queued/claimed/running` 在途任务时不能新派删除；目标若已处于在途/未知删除任务、已由任务确认删除，或曾被正式判定非自有/不可删，也会 409，不能换单绕过。
 - 也可以在 `POST /api/publisher/x-reply-chain` 或 X 平台 dispatch payload 中带同形 `cleanup_posts`，让新链发布成功后由同一受管任务清理明确列出的旧孤儿段；服务端会拒绝把本次父帖、根帖或本任务新链帖列入删除目标。
-- 扩展执行时先做公开 oEmbed 预检，再导航目标帖详情页，交叉确认目标行作者与当前登录账号一致，并要求更多按钮、删除菜单项、确认按钮均为唯一候选。只有确认按钮已定位后才向服务端落 `x_delete_intent`；点击确认后若扩展崩溃、页面证据矛盾或公开回读失败，目标固定 `unknown`、任务固定 `awaiting_reconciliation`，绝不重复点删。
+- 扩展执行时先做公开 oEmbed 预检；除明确 200（可删候选）或 404（已不存在、幂等入账）外，其他状态都停止在点击前。随后再导航目标帖详情页，交叉确认目标行作者与当前登录账号一致，并要求更多按钮、删除菜单项、确认按钮均为唯一候选。只有确认按钮已定位后才向服务端落 `x_delete_intent`；点击确认后若扩展崩溃、页面证据矛盾或公开回读失败，目标固定 `unknown`、任务固定 `awaiting_reconciliation`，绝不重复点删。
 - 终态 `deleted` 必须带公开回读证据：`public_readback.http_status=404`（publish.twitter.com/oembed）。预检已经 404 的帖子可按幂等终态入账并标 `already_deleted_before_action`；作者与登录账号明确不一致时目标结 `rejected` 并保留原因，不能借重试绕过。
 - `GET /api/publisher/jobs/:id` 在 `delete_targets` 中返回每帖 `intent_id/state/stop_kind/intent_at/deleted_at/precheck/public_readback/receipt/error`。删除-only 任务全部完成后 job 终态为 `completed`；嵌在发布任务中的清理完成后仍按发布任务终态入账。
 - 删除结果 unknown 的对账使用同一 reconcile 端点，但传 `delete_target_index`（不是 `segment_index`）和原 `intent_id`；确认已删除必须重新提供公开 404 证据：

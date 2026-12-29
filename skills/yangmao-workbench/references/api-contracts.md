@@ -443,7 +443,7 @@ POST /api/publisher/x-delete-posts
 
 服务端硬闸：目标 1–12 个，接受 x/twitter status permalink 或数字 `post_id` 并规范化；重复目标、无效目标、命中 `preserve_post_ids` 一律拒绝。缺省幂等键按目标 ID 集合生成；同键同目标重发返回原任务 `deduplicated:true`，同键换目标 409。X 平台有在途任务、目标已在在途/未知删除任务中、目标已删除或已被正式拒绝时均 409。重建 reply chain 时也可在 `POST /api/publisher/x-reply-chain` 或 X dispatch payload 携带同形 `cleanup_posts`，服务端额外防止误删本次父帖/根帖/新链帖。
 
-执行账本挂在 `daily_video_publish_x_delete_targets`，`GET /api/publisher/jobs/:id` 以 `delete_targets` 返回 `intent_id/state/stop_kind/intent_at/deleted_at/precheck/public_readback/receipt/error`。受管扩展先公开 oEmbed 预检与作者/登录账号交叉确认，确认按钮唯一定位后才落 `x_delete_intent`；`deleted` 终态必须带 `public_readback.http_status=404`。点击后中断或证据矛盾结 `unknown`，任务进 `awaiting_reconciliation`，禁止重复删除。对账用既有 `POST /api/publisher/jobs/:id/reconcile`，传 `delete_target_index`、原 `intent_id` 和 `resolution:"confirmed_deleted"`（必须同时给新的 `public_readback.http_status=404`）或 `resolution:"confirmed_not_deleted"`（非空 `note`，复位 `pending`）；清零 unknown 后 retry 原单续跑，已删除目标自动跳过。删除-only 任务全部完成的终态是 `completed`。
+执行账本挂在 `daily_video_publish_x_delete_targets`，`GET /api/publisher/jobs/:id` 以 `delete_targets` 返回 `intent_id/state/stop_kind/intent_at/deleted_at/precheck/public_readback/receipt/error`。受管扩展先公开 oEmbed 预检与作者/登录账号交叉确认，确认按钮唯一定位后才落 `x_delete_intent`；预检非明确 200/404 时禁止进入删除点击，`deleted` 终态必须带 `public_readback.http_status=404`。点击后中断或证据矛盾结 `unknown`，任务进 `awaiting_reconciliation`，禁止重复删除。对账用既有 `POST /api/publisher/jobs/:id/reconcile`，传 `delete_target_index`、原 `intent_id` 和 `resolution:"confirmed_deleted"`（必须同时给新的 `public_readback.http_status=404`）或 `resolution:"confirmed_not_deleted"`（非空 `note`，复位 `pending`）；清零 unknown 后 retry 原单续跑，已删除目标自动跳过。删除-only 任务全部完成的终态是 `completed`。
 
 ## X 短帖排期放行
 

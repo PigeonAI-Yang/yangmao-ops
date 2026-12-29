@@ -1636,6 +1636,18 @@
       });
       return { status: "deleted", already_deleted: true, target };
     }
+    if (precheck.http_status !== 200) {
+      const errMsg = `${label} 公开预检未确认目标可见（http=${precheck.http_status}），证据链不足，未执行删除`;
+      await reportDeleteResult({
+        targetIndex: target.target_index,
+        state: "failed",
+        stopKind: "platform_access",
+        error: errMsg,
+        precheck,
+        receipt: { phase: "precheck", blocked_before_delete: true, target, precheck },
+      });
+      return { status: "platform_stop", stop_kind: "platform_access", error: errMsg, target };
+    }
 
     await progress("x_delete_navigate", `正在打开 ${label}：${target.permalink}`);
     const curHref = String(await evaluate(T, `location.href`).catch(() => "") || "");
@@ -1771,7 +1783,11 @@
       verifyStep = await evaluate(T, xDeleteDomStepExpr("delete_verify", target)).catch(() => null);
       domGone = verifyStep?.deleted === true;
     }
-    const publicReadback = await xOembedProbe(target.permalink);
+    let publicReadback = await xOembedProbe(target.permalink);
+    for (let i = 0; i < 8 && publicReadback.http_status !== 404; i++) {
+      await sleep(1200);
+      publicReadback = await xOembedProbe(target.permalink);
+    }
     const receipt = {
       phase: "post_delete_verify",
       intent_id: target.intent_id,

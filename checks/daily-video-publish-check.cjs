@@ -1031,7 +1031,7 @@ async function runBehaviorChecks() {
       return { chrome, postId, permalink, isDeleted: () => deleted };
     }
 
-    async function runDeleteScenario({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive" } = {}) {
+    async function runDeleteScenario({ authorHandle = "ymtuanlive", selfHandle = "ymtuanlive", precheckStatus = 200 } = {}) {
       const harness = makeXDeleteHarness({ authorHandle, selfHandle });
       const calls = [];
       let claims = 0;
@@ -1040,7 +1040,7 @@ async function runBehaviorChecks() {
         fastTimers: true,
         fetch: async (url, opts = {}) => {
           if (String(url).includes("publish.twitter.com/oembed")) {
-            return { status: harness.isDeleted() ? 404 : 200 };
+            return { status: harness.isDeleted() ? 404 : precheckStatus };
           }
           const body = JSON.parse(opts.body);
           calls.push(body);
@@ -1091,6 +1091,16 @@ async function runBehaviorChecks() {
     assert(!foreign.calls.some((c) => c.action === "x_delete_intent"), "non-self target must never reach destructive intent");
     assert.strictEqual(foreignResult.state, "rejected");
     assert.match(foreignResult.error, /不一致/);
+
+    const blocked = await runDeleteScenario({ precheckStatus: 500 });
+    const blockedResult = blocked.calls.find((c) => c.action === "x_delete_target_result");
+    const blockedFinish = blocked.calls.find((c) => c.action === "finish");
+    assert(!blocked.calls.some((c) => c.action === "x_delete_intent"), "ambiguous public precheck must never reach destructive intent");
+    assert.strictEqual(blocked.harness.isDeleted(), false);
+    assert.strictEqual(blockedResult.state, "failed");
+    assert.strictEqual(blockedResult.stop_kind, "platform_access");
+    assert.match(blockedResult.error, /公开预检未确认目标可见/);
+    assert.strictEqual(blockedFinish.state, "awaiting_manual");
   }
 }
 
