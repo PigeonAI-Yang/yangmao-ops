@@ -704,11 +704,13 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">æ
     const detailHtml = "<main>" + xArticleHtml(statusId, longBody) + "</main>";
     const profile = makeProofPage(initialHtml, "https://x.com/ymtuanlive", "a".repeat(32));
     let revealed = false;
+    let profileScrolls = 0;
     Object.defineProperty(profile.window, "innerHeight", {value: 800, configurable: true});
     Object.defineProperty(profile.window, "scrollY", {value: 0, writable: true, configurable: true});
     profile.window.scrollBy = (x, y) => {
       profile.window.scrollY += y;
-      if (!revealed) {
+      profileScrolls++;
+      if (!revealed && profileScrolls >= 7) {
         revealed = true;
         profile.window.document.querySelector("main").insertAdjacentHTML("beforeend",
           xArticleHtml(statusId, visiblePrefix + " â€¦ Show more"));
@@ -716,7 +718,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">æ
     };
     const transport = transportMock({rootBody: longBody});
     const job = jobRoot("reconcile", longBody);
-    job.expires_at = new Date(Date.now() + 8000).toISOString();
+    job.expires_at = new Date(Date.now() + 12000).toISOString();
     transport.state.nextJobs = [job];
     const scan = {realScanner: true};
     const pages = {

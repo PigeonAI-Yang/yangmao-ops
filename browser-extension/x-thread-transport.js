@@ -710,7 +710,7 @@
           };
           if (scan?.permalink && POST_RE.test(scan.permalink)) return scan.permalink;
           const articleCount = summary?.article_count ?? scan?.scanned ?? 0;
-          if (articleCount > 0 && scrollSteps < 6 && !scrollExhausted) {
+          if (articleCount > 0 && scrollSteps < 18 && !scrollExhausted) {
             const scroll = await evalIn(tabId, null, scrollTimelineForScan).catch(() => null);
             if (scroll) {
               scrollSteps++;
