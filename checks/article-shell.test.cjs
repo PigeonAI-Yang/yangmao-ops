@@ -508,7 +508,9 @@ test("a clipped quote, unrelated profile post or duplicate is not a verified quo
   const wrapped=body.slice(0,18)+"\n"+body.slice(18,45)+"…more";
   assert.equal(scan(profile,[row(post+"1",wrapped,[post])]).candidate,post+"1");
   assert.equal(scan(post+"/quotes",[item,row(post+"2",body)]).url,undefined);
-  assert.throws(()=>scan(post+"/quotes",[row(post+"1",clip)],"scan"),/ambiguous/);
+  // r162：scan 遇截断命中不再直接抛 ambiguous，而是交出 candidate 由编排层导航 detail 页
+  // 逐字坐实（exact 才 dedup 关账，否则 quote_scan_candidate_unconfirmed fail-closed 不点发）。
+  assert.equal(scan(post+"/quotes",[row(post+"1",clip)],"scan").candidate,post+"1");
   assert.equal(scan(post+"/quotes",[item,item]).url,post+"1");
 });
 

@@ -194,7 +194,7 @@
         throw Error("quote_ambiguous");
       }
       if(scanned.hit)return {url:scanned.hit};
-      if(scanned.candidate&&action==="readback")return {candidate:scanned.candidate};
+      if(scanned.candidate&&(action==="readback"||action==="scan"))return {candidate:scanned.candidate};
       const prefixed=scanned.rows.some(row=>row.prefix);
       if(action==="readback")return {diag:{reason:prefixed?"body_mismatch":articles.length?"no_match":"no_articles",
         href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
@@ -325,6 +325,21 @@
       throw e;
     });
     if(existing.url)return {ok:true,quoteUrl:existing.url,dedup:true};
+    // r162：截断命中（clipped_prefix）在 /quotes 预扫同样构成强候选——逐字坐实链：
+    // 导航候选 detail 页读全文本，exact 命中才按 dedup 关账；任何不坐实都 fail-closed 不点发。
+    if(existing.candidate){
+      const scanCandidate=existing.candidate;
+      if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(scanCandidate)||scanCandidate===postUrl)
+        throw Error("quote_ambiguous");
+      await navigate(scanCandidate);
+      let detail=null;
+      for(let k=0;k<12&&!detail?.url;k++){
+        detail=await act("readback");
+        if(!detail?.url)await sleep(500);
+      }
+      if(detail?.url===scanCandidate)return {ok:true,quoteUrl:scanCandidate,dedup:true};
+      throw Error("quote_scan_candidate_unconfirmed");
+    }
     await navigate(postUrl);
     await check();
     let menuDiag=null,quoteDiag=null,pasteDiag=null;
