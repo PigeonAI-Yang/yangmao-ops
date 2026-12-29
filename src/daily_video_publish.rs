@@ -10,6 +10,7 @@ use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -167,7 +168,29 @@ pub fn schema(c: &Connection) -> Result<()> {
             FOREIGN KEY(job_id) REFERENCES daily_video_publish_jobs(id)
         );
         CREATE INDEX IF NOT EXISTS idx_dvp_x_reply_parent
-            ON daily_video_publish_x_reply_segments(parent_post_id, state);",
+            ON daily_video_publish_x_reply_segments(parent_post_id, state);
+        CREATE TABLE IF NOT EXISTS daily_video_publish_x_delete_targets(
+            job_id INTEGER NOT NULL,
+            target_index INTEGER NOT NULL CHECK(target_index >= 1),
+            intent_id TEXT NOT NULL UNIQUE,
+            permalink TEXT NOT NULL,
+            post_id TEXT NOT NULL,
+            thread_segment INTEGER,
+            operation_context TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'pending',
+            stop_kind TEXT,
+            intent_at TEXT,
+            deleted_at TEXT,
+            precheck_json TEXT,
+            public_readback_json TEXT,
+            receipt_json TEXT,
+            error TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(job_id, target_index),
+            FOREIGN KEY(job_id) REFERENCES daily_video_publish_jobs(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_dvp_x_delete_post
+            ON daily_video_publish_x_delete_targets(post_id, state);",
     )?;
     Ok(())
 }
@@ -182,6 +205,172 @@ struct ValidatedReplySegment {
     thread_segment: i64,
     text: String,
     images: Vec<String>,
+}
+
+const MAX_X_DELETE_TARGETS: usize = 12;
+const X_DELETE_CONFIRMATION_PHRASE: &str = "DELETE_OWN_X_POSTS";
+
+#[derive(Clone, Debug)]
+struct ValidatedDeleteTarget {
+    target_index: i64,
+    thread_segment: Option<i64>,
+    permalink: String,
+    post_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct ValidatedDeleteCleanup {
+    operation: String,
+    context: Value,
+    targets: Vec<ValidatedDeleteTarget>,
+}
+
+fn parse_x_post_id_loose(raw: &str) -> Option<String> {
+    parse_x_status_id(raw).map(|(id, _)| id)
+}
+
+fn validate_x_delete_cleanup(raw_cleanup: &Value) -> Result<ValidatedDeleteCleanup> {
+    let obj = raw_cleanup
+        .as_object()
+        .ok_or_else(|| anyhow!("cleanup_posts 必须为对象且显式确认"))?;
+    ensure!(
+        obj.get("confirm").and_then(Value::as_bool) == Some(true)
+            && obj.get("confirmation_phrase").and_then(Value::as_str)
+                == Some(X_DELETE_CONFIRMATION_PHRASE),
+        "删除自有 X 帖必须显式 confirm=true 且 confirmation_phrase=DELETE_OWN_X_POSTS"
+    );
+    let operation = obj
+        .get("operation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual_cleanup")
+        .to_string();
+    ensure!(
+        operation.chars().count() <= 80 && !operation.contains('\0'),
+        "cleanup_posts.operation 最长 80 字符且不能含空字节"
+    );
+    let context = obj
+        .get("context")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let raw_targets = obj
+        .get("targets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("cleanup_posts.targets 必须为数组"))?;
+    ensure!(
+        !raw_targets.is_empty() && raw_targets.len() <= MAX_X_DELETE_TARGETS,
+        "cleanup_posts.targets 需包含 1–{MAX_X_DELETE_TARGETS} 个明确 permalink/post_id"
+    );
+
+    let mut preserved = std::collections::HashSet::new();
+    if let Some(raw_preserve) = obj.get("preserve_post_ids").and_then(Value::as_array) {
+        for item in raw_preserve {
+            let raw = item.as_str().unwrap_or("").trim();
+            let Some(id) = parse_x_post_id_loose(raw) else {
+                anyhow::bail!("cleanup_posts.preserve_post_ids 包含无效 X 帖 ID/URL：{raw}")
+            };
+            preserved.insert(id);
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::with_capacity(raw_targets.len());
+    for (idx, item) in raw_targets.iter().enumerate() {
+        let target_index = (idx as i64) + 1;
+        let target_obj = item
+            .as_object()
+            .ok_or_else(|| anyhow!("cleanup_posts.targets 第 {target_index} 项必须为对象"))?;
+        let permalink_raw = target_obj
+            .get("permalink")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let post_id_raw = target_obj
+            .get("post_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let (post_id, canonical_url) = match (permalink_raw.is_empty(), post_id_raw.is_empty()) {
+            (false, true) => parse_x_status_id(permalink_raw)
+                .ok_or_else(|| anyhow!("cleanup_posts 第 {target_index} 项 permalink 不是有效 X status URL"))?,
+            (true, false) => parse_x_status_id(post_id_raw)
+                .ok_or_else(|| anyhow!("cleanup_posts 第 {target_index} 项 post_id 不是有效数字 ID"))?,
+            (false, false) => {
+                let (from_url, url_norm) = parse_x_status_id(permalink_raw)
+                    .ok_or_else(|| anyhow!("cleanup_posts 第 {target_index} 项 permalink 不是有效 X status URL"))?;
+                let (from_id, _) = parse_x_status_id(post_id_raw)
+                    .ok_or_else(|| anyhow!("cleanup_posts 第 {target_index} 项 post_id 不是有效数字 ID"))?;
+                ensure!(
+                    from_url == from_id,
+                    "cleanup_posts 第 {target_index} 项 permalink 与 post_id 不一致：{from_url} != {from_id}"
+                );
+                (from_url, url_norm)
+            }
+            (true, true) => anyhow::bail!("cleanup_posts 第 {target_index} 项必须提供 permalink 或 post_id"),
+        };
+        ensure!(
+            seen.insert(post_id.clone()),
+            "cleanup_posts.targets 含重复 post_id：{post_id}"
+        );
+        ensure!(
+            !preserved.contains(&post_id),
+            "cleanup_posts 第 {target_index} 项命中 preserve_post_ids，拒绝删除保护帖 {post_id}"
+        );
+        let thread_segment = match target_obj.get("thread_segment") {
+            Some(v) if !v.is_null() => {
+                let n = v.as_i64()
+                    .ok_or_else(|| anyhow!("cleanup_posts 第 {target_index} 项 thread_segment 必须为整数"))?;
+                ensure!(
+                    (2..=99).contains(&n),
+                    "cleanup_posts 第 {target_index} 项 thread_segment 必须在 2–99 之间"
+                );
+                Some(n)
+            }
+            _ => None,
+        };
+        targets.push(ValidatedDeleteTarget {
+            target_index,
+            thread_segment,
+            permalink: canonical_url,
+            post_id,
+        });
+    }
+    Ok(ValidatedDeleteCleanup {
+        operation,
+        context,
+        targets,
+    })
+}
+
+fn x_delete_cleanup_payload(cleanup: &ValidatedDeleteCleanup) -> Value {
+    json!({
+        "confirm": true,
+        "confirmation_phrase": X_DELETE_CONFIRMATION_PHRASE,
+        "operation": cleanup.operation,
+        "context": cleanup.context,
+        "targets": cleanup.targets.iter().map(|t| json!({
+            "target_index": t.target_index,
+            "thread_segment": t.thread_segment,
+            "permalink": t.permalink,
+            "post_id": t.post_id,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn x_delete_request_key(cleanup: &ValidatedDeleteCleanup, explicit: Option<&str>) -> Result<String> {
+    if let Some(key) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        ensure!(
+            key.chars().count() <= 120
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')),
+            "idempotency_key 最长 120 字符，仅允许字母数字以及 - _ : ."
+        );
+        return Ok(key.to_string());
+    }
+    let mut ids = cleanup.targets.iter().map(|t| t.post_id.clone()).collect::<Vec<_>>();
+    ids.sort();
+    Ok(format!("sha256:{:x}", Sha256::digest(ids.join(",").as_bytes())))
 }
 
 fn parse_x_status_id(raw: &str) -> Option<(String, String)> {
@@ -613,6 +802,167 @@ fn insert_reply_segments_from_payload(
     Ok(())
 }
 
+fn list_delete_targets(c: &Connection, job_id: i64) -> Result<Vec<Value>> {
+    let mut stmt = c.prepare(
+        "SELECT target_index, intent_id, permalink, post_id, thread_segment, operation_context,
+                state, stop_kind, intent_at, deleted_at, precheck_json, public_readback_json,
+                receipt_json, error, updated_at
+         FROM daily_video_publish_x_delete_targets
+         WHERE job_id=?1
+         ORDER BY target_index ASC",
+    )?;
+    let rows = stmt
+        .query_map([job_id], |r| {
+            let precheck: Option<Value> = r
+                .get::<_, Option<String>>(10)?
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let public_readback: Option<Value> = r
+                .get::<_, Option<String>>(11)?
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let receipt: Option<Value> = r
+                .get::<_, Option<String>>(12)?
+                .and_then(|s| serde_json::from_str(&s).ok());
+            Ok(json!({
+                "target_index": r.get::<_, i64>(0)?,
+                "intent_id": r.get::<_, String>(1)?,
+                "permalink": r.get::<_, String>(2)?,
+                "post_id": r.get::<_, String>(3)?,
+                "thread_segment": r.get::<_, Option<i64>>(4)?,
+                "operation": r.get::<_, String>(5)?,
+                "state": r.get::<_, String>(6)?,
+                "stop_kind": r.get::<_, Option<String>>(7)?,
+                "intent_at": r.get::<_, Option<String>>(8)?,
+                "deleted_at": r.get::<_, Option<String>>(9)?,
+                "precheck": precheck,
+                "public_readback": public_readback,
+                "receipt": receipt,
+                "error": r.get::<_, Option<String>>(13)?,
+                "updated_at": r.get::<_, String>(14)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn insert_delete_targets_from_payload(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: i64,
+    payload: &Value,
+    at: &str,
+) -> Result<()> {
+    let Some(targets) = payload["cleanup_posts"]["targets"].as_array() else {
+        return Ok(());
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let operation = payload["cleanup_posts"]["operation"]
+        .as_str()
+        .unwrap_or("manual_cleanup");
+    for (idx, target) in targets.iter().enumerate() {
+        let target_index = target["target_index"].as_i64().unwrap_or((idx as i64) + 1);
+        let intent_id = format!("dvp-{job_id}-del-{target_index}");
+        tx.execute(
+            "INSERT INTO daily_video_publish_x_delete_targets(
+                job_id, target_index, intent_id, permalink, post_id, thread_segment,
+                operation_context, state, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+            params![
+                job_id,
+                target_index,
+                intent_id,
+                target["permalink"].as_str().unwrap_or(""),
+                target["post_id"].as_str().unwrap_or(""),
+                target["thread_segment"].as_i64(),
+                operation,
+                at,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn delete_targets_from_payload(payload: &Value) -> Vec<ValidatedDeleteTarget> {
+    payload["cleanup_posts"]["targets"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .enumerate()
+                .map(|(idx, t)| ValidatedDeleteTarget {
+                    target_index: t["target_index"].as_i64().unwrap_or((idx as i64) + 1),
+                    thread_segment: t["thread_segment"].as_i64(),
+                    permalink: t["permalink"].as_str().unwrap_or("").to_string(),
+                    post_id: t["post_id"].as_str().unwrap_or("").to_string(),
+                })
+                .filter(|t| !t.post_id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn unresolved_x_delete_count(tx: &rusqlite::Transaction<'_>, job_id: i64) -> Result<i64> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_x_delete_targets
+         WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
+        [job_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn x_delete_public_gone_evidence(v: &Value) -> bool {
+    let candidates = [
+        v.get("public_readback"),
+        v.get("receipt").and_then(|r| r.get("public_readback")),
+        v.get("receipt").and_then(|r| r.get("oembed_after")),
+    ];
+    candidates.into_iter().flatten().any(|readback| {
+        readback["http_status"].as_i64() == Some(404)
+            || readback["status"].as_i64() == Some(404)
+            || readback["oembed_http_status"].as_i64() == Some(404)
+    })
+}
+
+fn check_x_delete_target_conflicts(
+    tx: &rusqlite::Transaction<'_>,
+    targets: &[ValidatedDeleteTarget],
+) -> ApiResult<()> {
+    for target in targets {
+        let mut stmt = tx.prepare(
+            "SELECT d.job_id, j.state, d.state
+             FROM daily_video_publish_x_delete_targets d
+             JOIN daily_video_publish_jobs j ON j.id=d.job_id
+             WHERE d.post_id=?1",
+        )?;
+        let rows = stmt
+            .query_map([&target.post_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if let Some((job_id, _, _)) = rows.iter().find(|(_, _, state)| state == "rejected") {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("X 帖 {} 已在任务 #{job_id} 被正式拒绝（非自有/不存在/不可删），禁止换单绕过", target.post_id),
+            ));
+        }
+        if let Some((job_id, _, _)) = rows.iter().find(|(_, _, state)| state == "deleted") {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("X 帖 {} 已由任务 #{job_id} 删除并留 404 回执；重复删除请使用原 idempotency_key 回读原单", target.post_id),
+            ));
+        }
+        if let Some((job_id, job_state, target_state)) = rows.iter().find(|(_, job_state, target_state)| {
+            matches!(job_state.as_str(), "queued" | "claimed" | "running" | "awaiting_reconciliation")
+                || matches!(target_state.as_str(), "pending" | "intent_recorded" | "unknown")
+        }) {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("X 帖 {} 已在删除任务 #{job_id} 中（job={job_state}, target={target_state}），禁止重复派发", target.post_id),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_parent_reconciliation_conflict(
     tx: &rusqlite::Transaction<'_>,
     payload: &Value,
@@ -683,8 +1033,10 @@ fn load_job_by_id(c: &Connection, id: i64) -> Result<Option<Value>> {
         return Ok(None);
     };
     let segs = list_reply_segments(c, id)?;
+    let delete_targets = list_delete_targets(c, id)?;
     if let Some(obj) = job.as_object_mut() {
         obj.insert("reply_segments".into(), json!(segs));
+        obj.insert("delete_targets".into(), json!(delete_targets));
     }
     Ok(Some(job))
 }
@@ -1265,6 +1617,10 @@ fn validate_platform_payload(platform: &str, delivery_dir: &FsPath, p: &Value) -
                     );
                 }
             }
+            if let Some(raw_cleanup) = p.get("cleanup_posts").filter(|v| !v.is_null()) {
+                let cleanup = validate_x_delete_cleanup(raw_cleanup)?;
+                out.insert("cleanup_posts".into(), x_delete_cleanup_payload(&cleanup));
+            }
         }
         _ => anyhow::bail!("不支持的平台：{platform}"),
     }
@@ -1342,6 +1698,7 @@ pub async fn dispatch_day(
         }
         if plat == "x" {
             check_parent_reconciliation_conflict(&tx, &payload)?;
+            check_x_delete_target_conflicts(&tx, &delete_targets_from_payload(&payload))?;
         }
         let init_progress = serde_json::to_string(&json!([{"at": at, "step": "queued", "message": "已入队，等待受管 Chrome 扩展领取"}]))?;
         tx.execute(
@@ -1363,6 +1720,7 @@ pub async fn dispatch_day(
         let job_id = tx.last_insert_rowid();
         if plat == "x" {
             insert_reply_segments_from_payload(&tx, job_id, &payload, &at)?;
+            insert_delete_targets_from_payload(&tx, job_id, &payload, &at)?;
         }
         created_ids.push(job_id);
     }
@@ -1386,6 +1744,15 @@ pub async fn cancel_job(
          SET state='unknown',
              stop_kind=coalesce(stop_kind, 'manual_review'),
              error=coalesce(error, '任务在提交后被取消，分段结果未知，需先对账原 intent'),
+             updated_at=?2
+         WHERE job_id=?1 AND state='intent_recorded'",
+        params![id, at],
+    )?;
+    tx.execute(
+        "UPDATE daily_video_publish_x_delete_targets
+         SET state='unknown',
+             stop_kind=coalesce(stop_kind, 'manual_review'),
+             error=coalesce(error, '任务在删除确认后被取消，删除结果未知，需先对账原 intent'),
              updated_at=?2
          WHERE job_id=?1 AND state='intent_recorded'",
         params![id, at],
@@ -1434,6 +1801,19 @@ pub async fn transport(
         params![at, stale_before],
     )?;
     tx.execute(
+        "UPDATE daily_video_publish_x_delete_targets
+         SET state='unknown',
+             stop_kind=coalesce(stop_kind, 'program_defect'),
+             error=coalesce(error, '扩展在删除确认后超时中断，结果未知，需先对账原 intent'),
+             updated_at=?1
+         WHERE state='intent_recorded'
+           AND job_id IN (
+               SELECT id FROM daily_video_publish_jobs
+               WHERE state IN ('claimed','running') AND updated_at < ?2
+           )",
+        params![at, stale_before],
+    )?;
+    tx.execute(
         "UPDATE daily_video_publish_jobs
          SET state='awaiting_reconciliation', finished_at=?1, updated_at=?1,
              error=coalesce(error, '扩展在提交后超时中断，存在结果未知的分段 intent，需先对账后再决定是否继续')
@@ -1442,6 +1822,19 @@ pub async fn transport(
                SELECT 1 FROM daily_video_publish_x_reply_segments s
                WHERE s.job_id = daily_video_publish_jobs.id
                  AND s.state IN ('intent_recorded','unknown')
+           )",
+        params![at, stale_before],
+    )?;
+    tx.execute(
+        "UPDATE daily_video_publish_jobs
+         SET state='awaiting_reconciliation', finished_at=?1, updated_at=?1,
+             error=coalesce(error, '扩展在删除确认后超时中断，存在结果未知的删除 intent，需先对账后再决定是否继续')
+         WHERE state IN ('claimed','running') AND updated_at < ?2
+           AND state <> 'awaiting_reconciliation'
+           AND EXISTS (
+               SELECT 1 FROM daily_video_publish_x_delete_targets d
+               WHERE d.job_id = daily_video_publish_jobs.id
+                 AND d.state IN ('intent_recorded','unknown')
            )",
         params![at, stale_before],
     )?;
@@ -1496,6 +1889,7 @@ pub async fn transport(
                 )?;
                 let payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
                 let reply_segments = list_reply_segments(&tx, id)?;
+                let delete_targets = list_delete_targets(&tx, id)?;
                 json!({
                     "job": {
                         "id": id,
@@ -1507,6 +1901,7 @@ pub async fn transport(
                         "schedule": schedule,
                         "published_url": published_url,
                         "reply_segments": reply_segments,
+                        "delete_targets": delete_targets,
                         "lease": lease,
                     }
                 })
@@ -1795,6 +2190,239 @@ pub async fn transport(
                 "post_id": final_post_id,
             })
         }
+        "x_delete_intent" => {
+            let id = v["id"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
+            let lease = v["lease"].as_str().unwrap_or("");
+            let target_idx = v["target_index"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 target_index"))?;
+            let intent_id = v["intent_id"].as_str().unwrap_or("").trim();
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT state, progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, prog_raw)) = row else {
+                return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
+            };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
+            let target: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT intent_id, post_id, permalink, state
+                     FROM daily_video_publish_x_delete_targets
+                     WHERE job_id=?1 AND target_index=?2",
+                    params![id, target_idx],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((stored_intent_id, post_id, permalink, target_state)) = target else {
+                return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 X 删除目标"));
+            };
+            if !intent_id.is_empty() && intent_id != stored_intent_id {
+                return Err(invalid(StatusCode::CONFLICT, "删除目标 intent_id 不匹配"));
+            }
+            if target_state == "deleted" {
+                json!({
+                    "ok": true,
+                    "action": "skip",
+                    "intent_id": stored_intent_id,
+                    "post_id": post_id,
+                    "permalink": permalink,
+                })
+            } else if matches!(target_state.as_str(), "intent_recorded" | "unknown") {
+                return Err(invalid(
+                    StatusCode::CONFLICT,
+                    &format!("删除目标 {post_id}（{stored_intent_id}）已记录删除意图或结果未知，禁止重复删除，请先对账原 intent"),
+                ));
+            } else if target_state == "rejected" {
+                return Err(invalid(
+                    StatusCode::CONFLICT,
+                    &format!("删除目标 {post_id} 已被正式拒绝，禁止借重试绕过非自有/不存在/不可删判定"),
+                ));
+            } else {
+                let mut protected = std::collections::HashSet::<String>::new();
+                let root_url: Option<String> = tx.query_row(
+                    "SELECT published_url FROM daily_video_publish_jobs WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if let Some(raw) = root_url.as_deref() {
+                    if let Some(pid) = parse_x_post_id_loose(raw) {
+                        protected.insert(pid);
+                    }
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT post_id, published_url FROM daily_video_publish_x_reply_segments WHERE job_id=?1",
+                )?;
+                let rows = stmt.query_map([id], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (seg_post_id, seg_url) = row?;
+                    if let Some(raw) = seg_post_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        protected.insert(raw.to_string());
+                    }
+                    if let Some(raw) = seg_url.as_deref() {
+                        if let Some(pid) = parse_x_post_id_loose(raw) {
+                            protected.insert(pid);
+                        }
+                    }
+                }
+                if protected.contains(&post_id) {
+                    return Err(invalid(
+                        StatusCode::CONFLICT,
+                        &format!("删除目标 {post_id} 命中本任务根帖/新链帖保护集合，拒绝删除"),
+                    ));
+                }
+                tx.execute(
+                    "UPDATE daily_video_publish_x_delete_targets
+                     SET state='intent_recorded', intent_at=?3, stop_kind=NULL, error=NULL, updated_at=?3
+                     WHERE job_id=?1 AND target_index=?2",
+                    params![id, target_idx, at],
+                )?;
+                let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+                progress.push(json!({"at": at, "step": "x_delete_intent", "message": format!("已落库 X 帖 {post_id} 删除确认意图（{stored_intent_id}）")}));
+                tx.execute(
+                    "UPDATE daily_video_publish_jobs SET state='running', updated_at=?2, progress_json=?3 WHERE id=?1",
+                    params![id, at, serde_json::to_string(&progress)?],
+                )?;
+                json!({
+                    "ok": true,
+                    "action": "confirm_delete",
+                    "intent_id": stored_intent_id,
+                    "intent_at": at,
+                    "post_id": post_id,
+                    "permalink": permalink,
+                })
+            }
+        }
+        "x_delete_target_result" => {
+            let id = v["id"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少任务 id"))?;
+            let lease = v["lease"].as_str().unwrap_or("");
+            let target_idx = v["target_index"]
+                .as_i64()
+                .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 target_index"))?;
+            let req_state = v["state"].as_str().unwrap_or("failed");
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT state, progress_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, prog_raw)) = row else {
+                return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
+            };
+            if !matches!(state.as_str(), "claimed" | "running") {
+                return Err(invalid(StatusCode::CONFLICT, "任务已不在执行中"));
+            }
+            let target: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT intent_id, post_id, state
+                     FROM daily_video_publish_x_delete_targets
+                     WHERE job_id=?1 AND target_index=?2",
+                    params![id, target_idx],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((stored_intent_id, post_id, prev_target_state)) = target else {
+                return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 X 删除目标"));
+            };
+            if prev_target_state == "deleted" && req_state == "deleted" {
+                return Err(invalid(StatusCode::CONFLICT, "该删除目标已确认删除，无需重复回执"));
+            }
+            let err_msg = v["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let stop_kind_req = match v["stop_kind"].as_str().map(str::trim) {
+                Some("platform_access") => Some("platform_access"),
+                Some("program_defect") => Some("program_defect"),
+                Some("manual_review") => Some("manual_review"),
+                _ => None,
+            };
+            let precheck_json = v.get("precheck").map(|r| r.to_string());
+            let public_readback_json = v.get("public_readback").map(|r| r.to_string());
+            let receipt_json = v.get("receipt").map(|r| r.to_string());
+
+            let (final_state, final_stop_kind) = match req_state {
+                "deleted" => {
+                    if !x_delete_public_gone_evidence(&v) {
+                        return Err(invalid(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "deleted 回执必须带公开 oembed 404 证据（public_readback.http_status/status=404），拒绝标记已删除",
+                        ));
+                    }
+                    ("deleted", None)
+                }
+                "rejected" => {
+                    if prev_target_state == "intent_recorded" {
+                        ("unknown", Some(stop_kind_req.unwrap_or("program_defect")))
+                    } else {
+                        if err_msg.as_deref().unwrap_or("").is_empty() {
+                            return Err(invalid(StatusCode::BAD_REQUEST, "rejected 必须提供拒绝原因 error"));
+                        }
+                        ("rejected", Some(stop_kind_req.unwrap_or("manual_review")))
+                    }
+                }
+                "unknown" => ("unknown", Some(stop_kind_req.unwrap_or("program_defect"))),
+                _ => {
+                    if prev_target_state == "intent_recorded" {
+                        ("unknown", Some(stop_kind_req.unwrap_or("program_defect")))
+                    } else {
+                        ("failed", Some(stop_kind_req.unwrap_or("program_defect")))
+                    }
+                }
+            };
+
+            tx.execute(
+                "UPDATE daily_video_publish_x_delete_targets
+                 SET state=?3, stop_kind=?4, deleted_at=CASE WHEN ?3='deleted' THEN coalesce(deleted_at, ?9) ELSE deleted_at END,
+                     precheck_json=coalesce(?5, precheck_json), public_readback_json=coalesce(?6, public_readback_json),
+                     receipt_json=coalesce(?7, receipt_json), error=?8, updated_at=?9
+                 WHERE job_id=?1 AND target_index=?2",
+                params![
+                    id,
+                    target_idx,
+                    final_state,
+                    final_stop_kind,
+                    precheck_json,
+                    public_readback_json,
+                    receipt_json,
+                    err_msg,
+                    at,
+                ],
+            )?;
+            let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+            let note = match final_state {
+                "deleted" => format!("X 帖 {post_id} 已删除并完成公开 404 回读"),
+                "rejected" => format!("X 帖 {post_id} 删除被正式拒绝：{}", err_msg.as_deref().unwrap_or("")),
+                "unknown" => format!("X 帖 {post_id} 删除确认后结果未知（{stored_intent_id}），保持 unknown/reconciliation"),
+                _ => format!("X 帖 {post_id} 删除执行失败：{}", err_msg.as_deref().unwrap_or("")),
+            };
+            progress.push(json!({"at": at, "step": format!("x_delete_{final_state}"), "message": note}));
+            tx.execute(
+                "UPDATE daily_video_publish_jobs SET state='running', updated_at=?2, progress_json=?3 WHERE id=?1",
+                params![id, at, serde_json::to_string(&progress)?],
+            )?;
+            json!({
+                "ok": true,
+                "target_index": target_idx,
+                "intent_id": stored_intent_id,
+                "state": final_state,
+                "stop_kind": final_stop_kind,
+                "post_id": post_id,
+            })
+        }
         "finish" => {
             let id = v["id"]
                 .as_i64()
@@ -1802,6 +2430,7 @@ pub async fn transport(
             let lease = v["lease"].as_str().unwrap_or("");
             let mut next_state = match v["state"].as_str().unwrap_or("failed") {
                 "published" => "published",
+                "completed" => "completed",
                 "awaiting_manual" => "awaiting_manual",
                 "awaiting_reconciliation" => "awaiting_reconciliation",
                 _ => "failed",
@@ -1840,15 +2469,25 @@ pub async fn transport(
                  WHERE job_id=?1 AND state='intent_recorded'",
                 params![id, at],
             )?;
+            tx.execute(
+                "UPDATE daily_video_publish_x_delete_targets
+                 SET state='unknown',
+                     stop_kind=coalesce(stop_kind, 'program_defect'),
+                     error=coalesce(error, '任务结束时该删除目标确认结果未知，需先对账原 intent'),
+                     updated_at=?2
+                 WHERE job_id=?1 AND state='intent_recorded'",
+                params![id, at],
+            )?;
             let unresolved_unknown: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
                  WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
                 [id],
                 |r| r.get(0),
             )?;
-            if unresolved_unknown > 0 {
+            let unresolved_delete_unknown = unresolved_x_delete_count(&tx, id)?;
+            if unresolved_unknown + unresolved_delete_unknown > 0 {
                 next_state = "awaiting_reconciliation";
-            } else if next_state == "published" {
+            } else if matches!(next_state, "published" | "completed") {
                 let total_segs: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments WHERE job_id=?1",
                     [id],
@@ -1865,11 +2504,28 @@ pub async fn transport(
                         next_state = "failed";
                     }
                 }
+                let total_delete_targets: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM daily_video_publish_x_delete_targets WHERE job_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if total_delete_targets > 0 {
+                    let not_deleted: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM daily_video_publish_x_delete_targets
+                         WHERE job_id=?1 AND state <> 'deleted'",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    if not_deleted > 0 {
+                        next_state = "failed";
+                    }
+                }
             }
             let summary_msg = v["message"]
                 .as_str()
                 .unwrap_or(match next_state {
                     "published" => "已发布并完成回读",
+                    "completed" => "清理动作已完成并留公开回读回执",
                     "awaiting_manual" => "已填满全部字段，等待人工确认或人机验证",
                     "awaiting_reconciliation" => "存在结果未知的提交 intent，保持待对账状态，禁止二次提交",
                     _ => "执行失败",
@@ -3360,6 +4016,7 @@ pub async fn publisher_dispatch(
         }
         if plat == "x" {
             check_parent_reconciliation_conflict(&tx, &payload)?;
+            check_x_delete_target_conflicts(&tx, &delete_targets_from_payload(&payload))?;
         }
         let init_progress = serde_json::to_string(
             &json!([{"at": at, "step": "queued", "message": "已入队，等待受管 Chrome 扩展领取"}]),
@@ -3383,6 +4040,7 @@ pub async fn publisher_dispatch(
         let job_id = tx.last_insert_rowid();
         if plat == "x" {
             insert_reply_segments_from_payload(&tx, job_id, &payload, &at)?;
+            insert_delete_targets_from_payload(&tx, job_id, &payload, &at)?;
         }
         created_ids.push(job_id);
     }
@@ -3449,6 +4107,21 @@ pub async fn publisher_x_reply_chain(
     };
     let (reply_mode, segs) = validate_x_reply_chain(base_dir, &v["reply_chain"], v["reply_mode"].as_str())
         .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let cleanup = match v.get("cleanup_posts").filter(|v| !v.is_null()) {
+        Some(raw) => Some(
+            validate_x_delete_cleanup(raw)
+                .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?,
+        ),
+        None => None,
+    };
+    if let Some(cleanup) = cleanup.as_ref() {
+        if cleanup.targets.iter().any(|t| t.post_id == post_id) {
+            return Err(invalid(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cleanup_posts 命中本次重建根帖 parent_post_id，拒绝派发",
+            ));
+        }
+    }
     let auto_submit = v["auto_submit"].as_bool().unwrap_or(true);
     let day_tag = match v["day"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         Some(d) => {
@@ -3467,7 +4140,7 @@ pub async fn publisher_x_reply_chain(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default()
     };
-    let payload = json!({
+    let mut payload = json!({
         "mode": "reply_chain",
         "video": "",
         "parent_url": canonical_url,
@@ -3481,6 +4154,9 @@ pub async fn publisher_x_reply_chain(
             "images": s.images,
         })).collect::<Vec<_>>(),
     });
+    if let Some(cleanup) = cleanup.as_ref() {
+        payload["cleanup_posts"] = x_delete_cleanup_payload(cleanup);
+    }
 
     let at = Utc::now().to_rfc3339();
     let mut c = connection(&app.db)?;
@@ -3498,6 +4174,9 @@ pub async fn publisher_x_reply_chain(
         ));
     }
     check_parent_reconciliation_conflict(&tx, &payload)?;
+    if let Some(cleanup) = cleanup.as_ref() {
+        check_x_delete_target_conflicts(&tx, &cleanup.targets)?;
+    }
     let init_progress = serde_json::to_string(&json!([{
         "at": at,
         "step": "queued",
@@ -3519,6 +4198,7 @@ pub async fn publisher_x_reply_chain(
     )?;
     let job_id = tx.last_insert_rowid();
     insert_reply_segments_from_payload(&tx, job_id, &payload, &at)?;
+    insert_delete_targets_from_payload(&tx, job_id, &payload, &at)?;
     tx.commit()?;
     let job = load_job_by_id(&c, job_id)?;
     let jobs = list_recent_jobs(&c, 50)?;
@@ -3527,6 +4207,122 @@ pub async fn publisher_x_reply_chain(
     let queue = publisher_queue_state(&c, now)?;
     Ok(Json(json!({
         "created_id": job_id,
+        "job": job,
+        "jobs": jobs,
+        "browser": browser,
+        "queue": queue,
+    })))
+}
+
+pub async fn publisher_x_delete_posts(
+    State(app): State<Arc<App>>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let cleanup = validate_x_delete_cleanup(&v)
+        .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let request_key = x_delete_request_key(
+        &cleanup,
+        v["idempotency_key"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+    )
+    .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let day_tag = match v["day"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            valid_day(d)?;
+            d.to_string()
+        }
+        None => infer_day_tag_for_dir(""),
+    };
+
+    let at = Utc::now().to_rfc3339();
+    let mut c = connection(&app.db)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing_row: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT id, payload_json FROM daily_video_publish_jobs
+             WHERE platform='x' AND json_extract(payload_json, '$.delete_request_key')=?1
+             ORDER BY id DESC LIMIT 1",
+            [&request_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((existing, existing_payload_raw)) = existing_row {
+        let existing_payload: Value = serde_json::from_str(&existing_payload_raw).unwrap_or_else(|_| json!({}));
+        let mut existing_ids = existing_payload["cleanup_posts"]["targets"]
+            .as_array()
+            .map(|rows| rows.iter().filter_map(|t| t["post_id"].as_str().map(str::to_string)).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut requested_ids = cleanup.targets.iter().map(|t| t.post_id.clone()).collect::<Vec<_>>();
+        existing_ids.sort();
+        requested_ids.sort();
+        if existing_ids != requested_ids {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("idempotency_key {request_key} 已绑定另一组 X 删除目标（原任务 #{existing}），禁止换内容复用"),
+            ));
+        }
+        tx.commit()?;
+        let job = load_job_by_id(&c, existing)?;
+        let jobs = list_recent_jobs(&c, 50)?;
+        return Ok(Json(json!({
+            "created_id": existing,
+            "deduplicated": true,
+            "idempotency_key": request_key,
+            "job": job,
+            "jobs": jobs,
+        })));
+    }
+
+    let active: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_jobs
+         WHERE platform='x' AND state IN ('queued','claimed','running')",
+        [],
+        |r| r.get(0),
+    )?;
+    if active > 0 {
+        return Err(invalid(
+            StatusCode::CONFLICT,
+            "x 已有在途发布/清理任务，请等待完成或取消后再派发删除",
+        ));
+    }
+    check_x_delete_target_conflicts(&tx, &cleanup.targets)?;
+
+    let mut cleanup_payload = x_delete_cleanup_payload(&cleanup);
+    cleanup_payload["request_key"] = json!(request_key);
+    let payload = json!({
+        "mode": "delete_posts",
+        "video": "",
+        "auto_submit": true,
+        "delete_request_key": request_key,
+        "cleanup_posts": cleanup_payload,
+    });
+    let count = cleanup.targets.len();
+    let init_progress = serde_json::to_string(&json!([{
+        "at": at,
+        "step": "queued",
+        "message": format!("X 自有帖删除/清理（{count} 帖，{request_key}）已入队，等待受管 Chrome 扩展领取")
+    }]))?;
+    tx.execute(
+        "INSERT INTO daily_video_publish_jobs(
+            day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
+            created_at, updated_at, progress_json
+         ) VALUES(?1, 'x', 'queued', 1, '', ?2, NULL, ?3, ?3, ?4)",
+        params![day_tag, payload.to_string(), at, init_progress],
+    )?;
+    let job_id = tx.last_insert_rowid();
+    insert_delete_targets_from_payload(&tx, job_id, &payload, &at)?;
+    tx.commit()?;
+
+    let job = load_job_by_id(&c, job_id)?;
+    let jobs = list_recent_jobs(&c, 50)?;
+    let now = Utc::now();
+    let browser = publisher_browser_state(&c, app.host_control.as_deref(), now)?;
+    let queue = publisher_queue_state(&c, now)?;
+    Ok(Json(json!({
+        "created_id": job_id,
+        "deduplicated": false,
+        "idempotency_key": request_key,
         "job": job,
         "jobs": jobs,
         "browser": browser,
@@ -3554,27 +4350,34 @@ pub async fn publisher_reconcile_job(
     Json(v): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     same_host(&app, &h)?;
-    let seg_idx = v["segment_index"]
-        .as_i64()
-        .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 segment_index（0=主帖，>=1=reply_chain 分段）"))?;
+    let seg_idx = if v["delete_target_index"].as_i64().is_some() {
+        v["segment_index"].as_i64().unwrap_or(0)
+    } else {
+        v["segment_index"]
+            .as_i64()
+            .ok_or_else(|| invalid(StatusCode::BAD_REQUEST, "缺少 segment_index（0=主帖，>=1=reply_chain 分段）"))?
+    };
     let resolution = v["resolution"].as_str().unwrap_or("").trim();
-    if !matches!(resolution, "confirmed_published" | "confirmed_not_posted") {
+    if !matches!(
+        resolution,
+        "confirmed_published" | "confirmed_not_posted" | "confirmed_deleted" | "confirmed_not_deleted"
+    ) {
         return Err(invalid(
             StatusCode::BAD_REQUEST,
-            "resolution 仅支持 confirmed_published 或 confirmed_not_posted",
+            "resolution 仅支持 confirmed_published / confirmed_not_posted / confirmed_deleted / confirmed_not_deleted",
         ));
     }
     let at = Utc::now().to_rfc3339();
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let job_row: Option<(String, String, Option<String>)> = tx
+    let job_row: Option<(String, String, Option<String>, String)> = tx
         .query_row(
-            "SELECT state, progress_json, published_url FROM daily_video_publish_jobs WHERE id=?1",
+            "SELECT state, progress_json, published_url, payload_json FROM daily_video_publish_jobs WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((job_state, prog_raw, existing_root_url)) = job_row else {
+    let Some((job_state, prog_raw, existing_root_url, job_payload_raw)) = job_row else {
         return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的发布任务"));
     };
     if matches!(job_state.as_str(), "queued" | "claimed" | "running") {
@@ -3582,7 +4385,139 @@ pub async fn publisher_reconcile_job(
     }
 
     let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+    if let Some(delete_idx) = v["delete_target_index"].as_i64() {
+        if !matches!(resolution, "confirmed_deleted" | "confirmed_not_deleted") {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "删除目标对账 resolution 仅支持 confirmed_deleted 或 confirmed_not_deleted",
+            ));
+        }
+        let intent_id_req = v["intent_id"].as_str().unwrap_or("").trim();
+        if intent_id_req.is_empty() {
+            return Err(invalid(StatusCode::BAD_REQUEST, "对账删除目标必须提供原 intent_id"));
+        }
+        let target: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT intent_id, post_id, state
+                 FROM daily_video_publish_x_delete_targets
+                 WHERE job_id=?1 AND target_index=?2",
+                params![id, delete_idx],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((stored_intent_id, post_id, target_state)) = target else {
+            return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的 X 删除目标"));
+        };
+        if stored_intent_id != intent_id_req {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("intent_id 不匹配：期望 {stored_intent_id}，收到 {intent_id_req}"),
+            ));
+        }
+        if !matches!(target_state.as_str(), "intent_recorded" | "unknown") {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                &format!("删除目标当前状态为 {target_state}，仅 intent_recorded/unknown 可对账"),
+            ));
+        }
+        let note = v["note"].as_str().unwrap_or("").trim();
+        if resolution == "confirmed_deleted" {
+            if !x_delete_public_gone_evidence(&v) {
+                return Err(invalid(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "confirmed_deleted 必须提供公开 oembed 404 证据（public_readback.http_status/status=404）",
+                ));
+            }
+            let receipt = json!({
+                "reconciled": true,
+                "resolution": "confirmed_deleted",
+                "previous_state": target_state,
+                "intent_id": stored_intent_id,
+                "at": at,
+                "note": note,
+                "public_readback": v.get("public_readback").cloned().unwrap_or(Value::Null),
+                "detail": v.get("receipt").cloned().unwrap_or(Value::Null),
+            });
+            tx.execute(
+                "UPDATE daily_video_publish_x_delete_targets
+                 SET state='deleted', stop_kind=NULL, deleted_at=coalesce(deleted_at, ?3),
+                     public_readback_json=coalesce(?4, public_readback_json), receipt_json=?5,
+                     error=NULL, updated_at=?3
+                 WHERE job_id=?1 AND target_index=?2",
+                params![
+                    id,
+                    delete_idx,
+                    at,
+                    v.get("public_readback").map(|r| r.to_string()),
+                    receipt.to_string(),
+                ],
+            )?;
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认 X 帖 {post_id}（{stored_intent_id}）删除成功并具备公开 404 证据")}));
+        } else {
+            if note.is_empty() {
+                return Err(invalid(StatusCode::BAD_REQUEST, "confirmed_not_deleted 必须提供核查说明 note"));
+            }
+            let receipt = json!({
+                "reconciled": true,
+                "resolution": "confirmed_not_deleted",
+                "previous_state": target_state,
+                "intent_id": stored_intent_id,
+                "at": at,
+                "note": note,
+                "detail": v.get("receipt").cloned().unwrap_or(Value::Null),
+            });
+            tx.execute(
+                "UPDATE daily_video_publish_x_delete_targets
+                 SET state='pending', stop_kind=NULL, intent_at=NULL, deleted_at=NULL,
+                     receipt_json=?3, error=NULL, updated_at=?4
+                 WHERE job_id=?1 AND target_index=?2",
+                params![id, delete_idx, receipt.to_string(), at],
+            )?;
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已对账确认 X 帖 {post_id}（{stored_intent_id}）未删除，目标复位 pending：{note}")}));
+        }
+
+        let unresolved_reply: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1 AND state IN ('intent_recorded','unknown')",
+            [id],
+            |r| r.get(0),
+        )?;
+        let unresolved_delete = unresolved_x_delete_count(&tx, id)?;
+        let unfinished_reply: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_reply_segments
+             WHERE job_id=?1 AND state != 'published'",
+            [id],
+            |r| r.get(0),
+        )?;
+        let unfinished_delete: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_delete_targets
+             WHERE job_id=?1 AND state <> 'deleted'",
+            [id],
+            |r| r.get(0),
+        )?;
+        let payload: Value = serde_json::from_str(&job_payload_raw).unwrap_or_else(|_| json!({}));
+        let delete_only = payload["mode"].as_str() == Some("delete_posts");
+        let next_job_state = if unresolved_reply + unresolved_delete > 0 {
+            "awaiting_reconciliation"
+        } else if unfinished_reply + unfinished_delete == 0 {
+            if delete_only { "completed" } else { "published" }
+        } else {
+            "failed"
+        };
+        tx.execute(
+            "UPDATE daily_video_publish_jobs
+             SET state=?2, error=NULL, updated_at=?3, progress_json=?4
+             WHERE id=?1",
+            params![id, next_job_state, at, serde_json::to_string(&progress)?],
+        )?;
+        tx.commit()?;
+        let job = load_job_by_id(&c, id)?;
+        return Ok(Json(json!({"ok": true, "job": job})));
+    }
     if seg_idx == 0 {
+        if !matches!(resolution, "confirmed_published" | "confirmed_not_posted") {
+            return Err(invalid(StatusCode::BAD_REQUEST, "主帖/分段对账不能使用删除 resolution"));
+        }
         if resolution == "confirmed_published" {
             let raw_url = v["published_url"].as_str().unwrap_or("").trim();
             let (_pid, canonical_url) = parse_x_status_id(raw_url)
@@ -3760,6 +4695,15 @@ pub async fn publisher_cancel_job(
          WHERE job_id=?1 AND state='intent_recorded'",
         params![id, at],
     )?;
+    tx.execute(
+        "UPDATE daily_video_publish_x_delete_targets
+         SET state='unknown',
+             stop_kind=coalesce(stop_kind, 'manual_review'),
+             error=coalesce(error, '任务在删除确认后被取消，删除结果未知，需先对账原 intent'),
+             updated_at=?2
+         WHERE job_id=?1 AND state='intent_recorded'",
+        params![id, at],
+    )?;
     let updated = tx.execute(
         "UPDATE daily_video_publish_jobs
          SET state='canceled', finished_at=?2, updated_at=?2, error='已由用户在发布中心取消'
@@ -3846,6 +4790,29 @@ pub async fn publisher_retry_job(
             return Err(invalid(StatusCode::CONFLICT, "所有 reply_chain 分段均已发布，无需重试"));
         }
     }
+    let total_delete_targets: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM daily_video_publish_x_delete_targets WHERE job_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if total_delete_targets > 0 {
+        let unresolved_delete = unresolved_x_delete_count(&tx, id)?;
+        if unresolved_delete > 0 {
+            return Err(invalid(
+                StatusCode::CONFLICT,
+                "存在结果未知的删除 intent，禁止重复删除；请先调用 /api/publisher/jobs/:id/reconcile 对账原 intent",
+            ));
+        }
+        let remaining_delete: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_video_publish_x_delete_targets
+             WHERE job_id=?1 AND state <> 'deleted'",
+            [id],
+            |r| r.get(0),
+        )?;
+        if remaining_delete == 0 && total_segs == 0 {
+            return Err(invalid(StatusCode::CONFLICT, "所有 X 删除目标均已完成，无需重试"));
+        }
+    }
     let active: i64 = tx.query_row(
         "SELECT COUNT(*) FROM daily_video_publish_jobs
          WHERE platform=?1 AND state IN ('queued','claimed','running')",
@@ -3858,9 +4825,9 @@ pub async fn publisher_retry_job(
             &format!("{platform} 当前已有在途任务，请稍后再重试"),
         ));
     }
-    if total_segs > 0 {
+    if total_segs > 0 || total_delete_targets > 0 {
         let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
-        progress.push(json!({"at": at, "step": "queued", "message": format!("原任务 #{id} 重新入队续跑未完成分段，已发布分段将自动跳过")}));
+        progress.push(json!({"at": at, "step": "queued", "message": format!("原任务 #{id} 重新入队续跑未完成分段/删除目标，已完成分段与已删除目标将自动跳过")}));
         tx.execute(
             "UPDATE daily_video_publish_jobs
              SET state='queued', lease=NULL, finished_at=NULL, error=NULL, updated_at=?2, progress_json=?3
@@ -4842,6 +5809,361 @@ mod tests {
         assert_eq!(claimed2["job"]["reply_segments"][2]["state"], "published");
         assert_eq!(claimed2["job"]["reply_segments"][3]["state"], "pending");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn x_delete_posts_transport_lifecycle_and_idempotency() {
+        let app = fixture_app("x-delete-posts-success");
+        let h = host_headers();
+        let body = || {
+            json!({
+                "confirm": true,
+                "confirmation_phrase": "DELETE_OWN_X_POSTS",
+                "operation": "cleanup_orphan_thread_segments",
+                "context": {"source_issue": 305, "scope": "old_orphan_chain_3_to_5"},
+                "preserve_post_ids": [
+                    "2137437491233984905",
+                    "2137940910461882419",
+                    "2137943020913971540",
+                    "2137943096768029084",
+                    "2137943168972996769"
+                ],
+                "targets": [
+                    {"permalink": "https://twitter.com/ymtuanlive/status/2137449044675056046?s=20", "thread_segment": 3}
+                ],
+                "idempotency_key": "issue-305-test-delete-success"
+            })
+        };
+
+        let Json(created) = publisher_x_delete_posts(State(app.clone()), h.clone(), Json(body()))
+            .await
+            .unwrap();
+        let job_id = created["job"]["id"].as_i64().unwrap();
+        assert_eq!(created["deduplicated"], false);
+        assert_eq!(created["job"]["state"], "queued");
+        assert_eq!(created["job"]["payload"]["mode"], "delete_posts");
+        assert_eq!(created["job"]["delete_targets"][0]["post_id"], "2137449044675056046");
+        assert_eq!(
+            created["job"]["delete_targets"][0]["permalink"],
+            "https://x.com/ymtuanlive/status/2137449044675056046"
+        );
+
+        let Json(deduped) = publisher_x_delete_posts(State(app.clone()), h.clone(), Json(body()))
+            .await
+            .unwrap();
+        assert_eq!(deduped["deduplicated"], true);
+        assert_eq!(deduped["job"]["id"].as_i64(), Some(job_id));
+        let mut changed = body();
+        changed["targets"] = json!([{"permalink": "https://x.com/ymtuanlive/status/2137452057573671317", "thread_segment": 4}]);
+        let err = publisher_x_delete_posts(State(app.clone()), h.clone(), Json(changed))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+
+        let Json(claimed) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        assert_eq!(claimed["job"]["id"].as_i64(), Some(job_id));
+        assert_eq!(claimed["job"]["delete_targets"].as_array().unwrap().len(), 1);
+        let lease = claimed["job"]["lease"].as_str().unwrap().to_string();
+        let intent_id = claimed["job"]["delete_targets"][0]["intent_id"].as_str().unwrap().to_string();
+
+        let Json(intent) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_delete_intent",
+                "id": job_id,
+                "lease": lease,
+                "target_index": 1,
+                "intent_id": intent_id,
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(intent["action"], "confirm_delete");
+        assert_eq!(intent["post_id"], "2137449044675056046");
+
+        // A deleted terminal receipt without public 404 evidence is refused.
+        let err = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_delete_target_result",
+                "id": job_id,
+                "lease": lease,
+                "target_index": 1,
+                "state": "deleted",
+                "public_readback": {"http_status": 200}
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let Json(result) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_delete_target_result",
+                "id": job_id,
+                "lease": lease,
+                "target_index": 1,
+                "state": "deleted",
+                "precheck": {"http_status": 200, "checked_at": "2026-12-28T00:00:00Z"},
+                "public_readback": {"http_status": 404, "gone": true, "checked_at": "2026-12-28T00:00:05Z"},
+                "receipt": {"confirmation_clicked": true, "dom_gone": true}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["state"], "deleted");
+
+        let Json(fin) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "finish",
+                "id": job_id,
+                "lease": lease,
+                "state": "completed",
+                "message": "测试删除完成"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fin["state"], "completed");
+        let job = load_job_by_id(&crate::connection(&app.db).unwrap(), job_id).unwrap().unwrap();
+        assert_eq!(job["delete_targets"][0]["state"], "deleted");
+        assert_eq!(job["delete_targets"][0]["public_readback"]["http_status"], 404);
+        assert!(job["delete_targets"][0]["deleted_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn x_delete_posts_unknown_intent_blocks_retry_until_reconciled() {
+        let app = fixture_app("x-delete-posts-reconcile");
+        let h = host_headers();
+        let Json(created) = publisher_x_delete_posts(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "confirm": true,
+                "confirmation_phrase": "DELETE_OWN_X_POSTS",
+                "operation": "cleanup_orphan_thread_segments",
+                "context": {"source_issue": 305},
+                "targets": [
+                    {"permalink": "https://x.com/ymtuanlive/status/2137449044675056046", "thread_segment": 3},
+                    {"permalink": "https://x.com/ymtuanlive/status/2137452057573671317", "thread_segment": 4}
+                ],
+                "idempotency_key": "issue-305-test-delete-reconcile"
+            })),
+        )
+        .await
+        .unwrap();
+        let job_id = created["job"]["id"].as_i64().unwrap();
+        let Json(claimed) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        let lease = claimed["job"]["lease"].as_str().unwrap().to_string();
+        let intent_id = claimed["job"]["delete_targets"][0]["intent_id"].as_str().unwrap().to_string();
+
+        let _ = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_delete_intent",
+                "id": job_id,
+                "lease": lease,
+                "target_index": 1,
+                "intent_id": intent_id,
+            })),
+        )
+        .await
+        .unwrap();
+        let Json(unknown) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "x_delete_target_result",
+                "id": job_id,
+                "lease": lease,
+                "target_index": 1,
+                "state": "unknown",
+                "stop_kind": "program_defect",
+                "error": "点击确认后扩展崩溃",
+                "public_readback": {"http_status": 0, "error": "network timeout"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown["state"], "unknown");
+        let Json(fin) = transport(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "action": "finish",
+                "id": job_id,
+                "lease": lease,
+                "state": "completed"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fin["state"], "awaiting_reconciliation");
+
+        let err = publisher_retry_job(State(app.clone()), Path(job_id), h.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+
+        let err = publisher_reconcile_job(
+            State(app.clone()),
+            Path(job_id),
+            h.clone(),
+            Json(json!({
+                "delete_target_index": 1,
+                "intent_id": intent_id,
+                "resolution": "confirmed_deleted",
+                "note": "缺少公开证据，应拒绝"
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let Json(rec) = publisher_reconcile_job(
+            State(app.clone()),
+            Path(job_id),
+            h.clone(),
+            Json(json!({
+                "delete_target_index": 1,
+                "intent_id": intent_id,
+                "resolution": "confirmed_deleted",
+                "note": "人工核查 oembed 已 404",
+                "public_readback": {"http_status": 404, "checked_at": "2026-12-28T00:10:00Z"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec["job"]["delete_targets"][0]["state"], "deleted");
+        assert_eq!(rec["job"]["state"], "failed"); // target 2 remains pending, retry is resumable
+
+        let Json(retried) = publisher_retry_job(State(app.clone()), Path(job_id), h.clone())
+            .await
+            .unwrap();
+        assert_eq!(retried["new_id"].as_i64(), Some(job_id));
+        assert_eq!(retried["resumed"], true);
+        let Json(claimed2) = transport(State(app.clone()), h.clone(), Json(json!({"action": "claim"})))
+            .await
+            .unwrap();
+        assert_eq!(claimed2["job"]["id"].as_i64(), Some(job_id));
+        assert_eq!(claimed2["job"]["delete_targets"][0]["state"], "deleted");
+        assert_eq!(claimed2["job"]["delete_targets"][1]["state"], "pending");
+    }
+
+    #[tokio::test]
+    async fn x_embedded_cleanup_dispatch_creates_delete_targets() {
+        let app = fixture_app("x-delete-posts-embedded-dispatch");
+        let h = host_headers();
+        let dir = std::env::temp_dir().join(format!("ym-dvp-x-delete-dispatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("v.mp4"), b"video").unwrap();
+
+        let Json(created) = publisher_dispatch(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "dir": dir.to_string_lossy(),
+                "platforms": ["x"],
+                "payloads": {
+                    "x": {
+                        "video": "v.mp4",
+                        "text": "主帖正文",
+                        "auto_submit": false,
+                        "cleanup_posts": {
+                            "confirm": true,
+                            "confirmation_phrase": "DELETE_OWN_X_POSTS",
+                            "operation": "cleanup_orphan_thread_segments",
+                            "targets": [
+                                {"permalink": "https://x.com/ymtuanlive/status/2137452057573671317", "thread_segment": 4}
+                            ]
+                        }
+                    }
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        let job_id = created["created_ids"][0].as_i64().unwrap();
+        let Json(view) = publisher_get_job(State(app), Path(job_id), h).await.unwrap();
+        let target = &view["job"]["delete_targets"][0];
+        assert_eq!(target["post_id"], "2137452057573671317");
+        assert_eq!(target["thread_segment"].as_i64(), Some(4));
+        assert_eq!(target["state"], "pending");
+        assert_eq!(target["operation"], "cleanup_orphan_thread_segments");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn x_delete_posts_validation_and_parent_protection_are_fail_closed() {
+        let app = fixture_app("x-delete-posts-validation");
+        let h = host_headers();
+        let err = publisher_x_delete_posts(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "confirm": true,
+                "targets": [{"permalink": "https://x.com/ymtuanlive/status/2137449044675056046"}]
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let err = publisher_x_delete_posts(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "confirm": true,
+                "confirmation_phrase": "DELETE_OWN_X_POSTS",
+                "operation": "cleanup_orphan_thread_segments",
+                "targets": [
+                    {"permalink": "https://x.com/ymtuanlive/status/2137449044675056046"},
+                    {"permalink": "https://twitter.com/ymtuanlive/status/2137449044675056046"}
+                ]
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let dir = std::env::temp_dir().join(format!("ym-dvp-x-delete-protect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("c1.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let err = publisher_x_reply_chain(
+            State(app.clone()),
+            h.clone(),
+            Json(json!({
+                "parent_url": "https://x.com/ymtuanlive/status/2137437491233984905",
+                "delivery_dir": dir.to_string_lossy(),
+                "reply_mode": "chain",
+                "reply_chain": [{"text": "2/5", "images": ["c1.png"]}],
+                "cleanup_posts": {
+                    "confirm": true,
+                    "confirmation_phrase": "DELETE_OWN_X_POSTS",
+                    "operation": "cleanup_orphan_thread_segments",
+                    "targets": [
+                        {"permalink": "https://x.com/ymtuanlive/status/2137437491233984905"}
+                    ]
+                }
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
         let _ = fs::remove_dir_all(&dir);
     }
 }
