@@ -602,27 +602,68 @@ async function chromeGrowthApiScan(options) {
   const templateDeadline = Date.now() + innerBudget;
   let template = hook.template(focalId);
   // 12-22 X 改版后 Thread 页不再发 TweetDetail XHR（模板恒缺席）。先读页面/嵌入状态页
-  // SSR：旧版直接内嵌 GraphQL 响应，x-web 内嵌 Relay operation 记录（queryId+变量模板）。
-  // 只有真的合成 API 请求才记 api_synthetic，SSR 响应直读路径如实记 transport=ssr_embedded。
+  // SSR：旧版直接内嵌 GraphQL 响应，x-web 内嵌 Relay operation 记录（queryId+变量模板）；
+  // 两者缺席时用静态 TweetDetail 合同合成 API。SSR 响应直读路径如实记 transport=ssr_embedded。
   const ssrProbe = template ? null : await growthSsrThreadPayload(focalId,
     Math.min(8000, Math.max(1200, templateDeadline - Date.now() - 500)));
+  if (!template) template = hook.template(focalId);
   const ssrPayload = ssrProbe && ssrProbe.payload;
-  const xwebOperation = ssrProbe && ssrProbe.operation;
+  const staticOperation = !template && !ssrPayload && !(ssrProbe && ssrProbe.operation) ? {
+    queryId: "dQDdKtt882nl-Km98FJGSQ",
+    operationName: "TweetDetail",
+    variables: {
+      count: 40,
+      focalTweetId: "0",
+      referrer: "tweet",
+      with_rux_injections: false,
+      includePromotedContent: true,
+      rankingMode: "Relevance",
+      withCommunity: true,
+      withQuickPromoteEligibilityTweetFields: true,
+      withBirdwatchNotes: true,
+      withVoice: true,
+    },
+    features: {
+      responsive_web_graphql_exclude_directive_enabled: true,
+      creator_subscriptions_tweet_preview_api_enabled: true,
+      responsive_web_graphql_timeline_navigation_enabled: true,
+      c9s_tweet_anatomy_moderator_badge_enabled: true,
+      tweetypie_unmention_optimization_enabled: true,
+      responsive_web_edit_tweet_api_enabled: true,
+      graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+      view_counts_everywhere_api_enabled: true,
+      longform_notetweets_consumption_enabled: true,
+      responsive_web_twitter_article_tweet_consumption_enabled: true,
+      longform_notetweets_rich_text_read_enabled: true,
+      longform_notetweets_inline_media_enabled: true,
+      rweb_video_timestamps_enabled: true,
+      responsive_web_media_download_video_enabled: true,
+      freedom_of_speech_not_reach_fetch_enabled: true,
+      standardized_nudges_misinfo: true,
+    },
+    fieldToggles: {
+      withArticleRichContentState: true,
+      withArticlePlainText: false,
+      withGrokAnalyze: false,
+      withDisallowedReplyControls: false,
+    },
+  } : null;
+  const operation = (ssrProbe && ssrProbe.operation) || staticOperation;
   const ssrMode = Boolean(ssrPayload);
   const ssrDiagnostic = ssrProbe ? {
     source: ssrProbe.source,
     html_bytes: ssrProbe.html_bytes,
     error: ssrProbe.error,
-    operation: xwebOperation ? {
-      query_id: xwebOperation.queryId,
-      source: ssrProbe.operation_source,
+    operation: operation ? {
+      query_id: operation.queryId,
+      source: ssrProbe.operation_source || (operation === staticOperation ? "static_tweetdetail_contract" : null),
     } : null,
   } : null;
-  while (!template && !ssrPayload && !xwebOperation && Date.now() < templateDeadline) {
+  while (!template && !ssrPayload && !operation && Date.now() < templateDeadline) {
     await sleeping(Math.min(600, Math.max(0, templateDeadline - Date.now())));
     template = hook.template(focalId);
   }
-  if (!template && !ssrPayload && !xwebOperation) return out("template_timeout", { ssr: ssrDiagnostic });
+  if (!template && !ssrPayload && !operation) return out("template_timeout", { ssr: ssrDiagnostic });
   let base = null;
   let headers = null;
   if (template) {
@@ -641,14 +682,20 @@ async function chromeGrowthApiScan(options) {
     variables.rankingMode = "Recency";
     delete variables.cursor;
     base.searchParams.set("variables", JSON.stringify(variables));
-  } else if (xwebOperation) {
+  } else if (operation) {
     try {
-      base = new URL("https://x.com/i/api/graphql/" + xwebOperation.queryId + "/" + xwebOperation.operationName);
-      const variables = { ...(xwebOperation.variables || {}) };
+      base = new URL("https://x.com/i/api/graphql/" + operation.queryId + "/" + operation.operationName);
+      const variables = { ...(operation.variables || {}) };
       variables.focalTweetId = focalId;
       variables.rankingMode = "Recency";
-      variables.withFocalTweet = true;
-      variables.cursor = null;
+      if (operation === staticOperation) {
+        delete variables.cursor;
+        base.searchParams.set("features", JSON.stringify(operation.features || {}));
+        base.searchParams.set("fieldToggles", JSON.stringify(operation.fieldToggles || {}));
+      } else {
+        variables.withFocalTweet = true;
+        variables.cursor = null;
+      }
       base.searchParams.set("variables", JSON.stringify(variables));
     } catch {
       return out("template_malformed");
@@ -714,7 +761,9 @@ async function chromeGrowthApiScan(options) {
       return out("rate_limit", { fetch_errors: fetchErrors });
     return out("api_scan_unconfirmed", { fetch_errors: fetchErrors });
   }
-  const firstInstructions = first?.data?.threaded_conversation_with_injections_v2?.instructions;
+  const threadInstructionsOf = payload => payload?.data?.threaded_conversation_with_injections_v2?.instructions
+    || payload?.data?.tweetResult?.result?.timeline?.instructions;
+  const firstInstructions = threadInstructionsOf(first);
   if (!Array.isArray(firstInstructions)) return out("api_scan_unconfirmed", { shape: "no_instructions" });
   const instructionEntries = (instructions) => {
     const entries = [];
@@ -840,7 +889,7 @@ async function chromeGrowthApiScan(options) {
   let paginationEnd = null;
   let payload = first;
   for (let pageIndex = 0; pageIndex < 3; pageIndex++) {
-    const instructions = payload?.data?.threaded_conversation_with_injections_v2?.instructions;
+    const instructions = threadInstructionsOf(payload);
     const addEntries = Array.isArray(instructions) ? instructionEntries(instructions) : [];
     if (!addEntries.length) {
       paginationEnd = "page_shape_unconfirmed";
