@@ -20,21 +20,31 @@ const INTAKE_ACCOUNT:&str="@ymtuanlive";
 // 注意该间隔从 finish 交回起算（旧班从拿到互斥起算），两者都把串行压力下
 // 的连续滚动隔开；真正的时间消耗始终是采集本身。
 const INTAKE_GAP_SECONDS:i64=30;
+const LEASE_INACTIVITY_TIMEOUT_SECONDS:i64=15*60;
 
 // 名单晨班的业务日结构：采集窗口是业务日截止（当天 03:30 北京）向前 24 小时,
 // 执行窗从截止开始到下一个业务日边界（次日 03:30）为止。这个地平线来自
 // 班结构本身（收据窗 end 是当天 03:30、projection 按同一截止判定）,不是
 // 运营规则；旧班没有任何时限常量（collect_list_posts 边界扫描模式连批次
 // 上限都没有,死单靠人工监督发现）,所以本通道不编造"十二小时"之类的
-// 运营截止。代价如实记录：领单后浏览器死掉的单,最坏要到业务日结束才自动
-// 结算释放串行位；其间由操作岗用 revoke 人工判定放行——这与旧班的人工
-// 监督同构,是判断不是规则。
+// 运营截止。领取租约另有 15 分钟无进展线：服务端以领取、批次落账、可见性
+// 回执和扩展续租心跳的最大值衡量活动；同实例更新一代 Service Worker 启动
+// 时间晚于领取时间时，旧 worker 已不可能再持有该租约，立即按孤儿单结算并
+// 释放串行位，不再等满整个业务日。
 pub(crate) fn business_day(now:&chrono::DateTime<chrono::Utc>)->String{
     // 北京时间减去七个半小时落到自然日,就是当前业务日:
     // 03:30 之前属于昨天的班,03:30 起属于今天的班。
     let shifted=*now-chrono::Duration::minutes(210);
     shifted.with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
         .date_naive().to_string()
+}
+
+fn released_lease_matches(receipt:Option<&str>,lease:&str)->bool{
+    if lease.len()!=32{return false}
+    let want=digest(lease.as_bytes());
+    receipt.and_then(|raw|serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v|v["released_lease_sha256"].as_str().map(str::to_owned))
+        .is_some_and(|found|found==want)
 }
 
 pub(crate) fn intake_schema(c:&Connection)->anyhow::Result<()>{
@@ -59,6 +69,9 @@ pub(crate) fn intake_schema(c:&Connection)->anyhow::Result<()>{
     }
     if !existing.contains("visibility_wait"){
         c.execute_batch("ALTER TABLE x_list_intake_jobs ADD COLUMN visibility_wait TEXT")?;
+    }
+    if !existing.contains("lease_heartbeat"){
+        c.execute_batch("ALTER TABLE x_list_intake_jobs ADD COLUMN lease_heartbeat TEXT")?;
     }
     c.execute_batch("CREATE TABLE IF NOT EXISTS x_list_intake_lane(
       day TEXT PRIMARY KEY,hold_until TEXT NOT NULL,reason TEXT NOT NULL,
@@ -234,6 +247,12 @@ pub(crate) fn technical_partial(receipt:&Value)->bool{
             |"boundary_reached"|"empty_window"))
          || (receipt["stop"].as_str()==Some("x_list_collect_failed:list_intake_document_changed")
              && receipt["detail"].is_null() && receipt["outcome"].is_null()))
+}
+
+
+fn operational_interruption(receipt:&Value)->bool{
+    receipt["outcome"]=="undelivered" &&
+        matches!(receipt["reason"].as_str(),Some("operator_revoked"|"lease_heartbeat_expired"))
 }
 
 fn recent_delivery(c:&Connection,at:&str)->anyhow::Result<bool>{
@@ -439,29 +458,121 @@ fn record_account_hold(tx:&Connection,day:&str,job:i64,reason:&str,at:&str)->any
     Ok(())
 }
 
-// 届满结算：领单后超过 deadline 仍无交回（浏览器休眠、系统挂起、扩展断线），
-// 本单明确转为 undelivered——收据写明清算时刻、原租约与领取时刻，lease 列
-// 原样保留供对账，原单(package/窗口)一律不动。结算后它不再占用全局串行位，
-// 其他名单照常放行；同一天 UNIQUE(day,list_id) 依然阻止重授，恢复只能靠
-// 人工撤销后重新授单，绝不自动补采。本函数在每个读写事务开头惰性执行，
-// 不依赖浏览器在线或任何人打开页面。
-fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
-    let mut st=tx.prepare("SELECT id,state,lease,claimed_at,visibility_wait FROM x_list_intake_jobs
-        WHERE state IN ('queued','claimed','capturing') AND julianday(deadline)<=julianday(?1)")?;
+// 届满/失活结算：领单后超过 deadline 仍无交回（浏览器休眠、系统挂起、
+// 扩展断线），或租约 15 分钟没有领取后进展证据，本单明确转为 undelivered。
+// 收据写明清算时刻、检测方式、原租约与领取/最后活动时刻，lease 列原样保留
+// 供迟交对账，原单(package/窗口)一律不动。结算后它不再占用全局串行位，其他
+// 名单照常放行；同一天 UNIQUE(day,list_id) 依然阻止重授，恢复只能走带原
+// 回执散列的 continue 补缺。本函数在每个读写事务开头惰性执行，不依赖浏览器
+// 在线或任何人打开页面。
+fn parse_utc(raw:&str)->Option<chrono::DateTime<chrono::Utc>>{
+    chrono::DateTime::parse_from_rfc3339(raw).ok().map(|d|d.with_timezone(&chrono::Utc))
+}
+
+fn later_time(a:Option<chrono::DateTime<chrono::Utc>>,b:Option<chrono::DateTime<chrono::Utc>>)
+    ->Option<chrono::DateTime<chrono::Utc>>{
+    match (a,b){(Some(x),Some(y))=>Some(x.max(y)),(Some(x),None)=>Some(x),(None,y)=>y}
+}
+
+fn json_observed(value:&Option<Value>)->Option<chrono::DateTime<chrono::Utc>>{
+    value.as_ref().and_then(|v|v["observed_at"].as_str()).and_then(parse_utc)
+}
+
+fn intake_batch_activity(tx:&Connection,id:i64,claimed:Option<chrono::DateTime<chrono::Utc>>)
+    ->anyhow::Result<(Option<chrono::DateTime<chrono::Utc>>,i64,Option<String>)>{
+    // 批次表跨补缺保留断点账；当前租约的活动只认本次 claimed_at 之后
+    // 收到的批次，上一发留下的旧批次不能替新租约续命。
+    let claimed_raw=claimed.map(|d|d.to_rfc3339());
+    let (raw,count):(Option<String>,i64)=tx.query_row(
+        "SELECT MAX(received_at),COUNT(*) FROM x_list_intake_batches
+         WHERE job_id=?1 AND (?2 IS NULL OR julianday(received_at)>=julianday(?2))",
+        params![id,claimed_raw],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let parsed=raw.as_deref().and_then(parse_utc);
+    Ok((parsed,count,raw))
+}
+
+fn worker_restart_after_claim(tx:&Connection,engine:Option<&str>,instance:Option<&str>,
+    claimed:chrono::DateTime<chrono::Utc>)->anyhow::Result<Option<chrono::DateTime<chrono::Utc>>>{
+    let (Some(engine),Some(instance))=(engine,instance) else{return Ok(None)};
+    let mut st=tx.prepare("SELECT booted_at FROM browser_extension_runtime WHERE engine=?1 AND instance_uuid=?2")?;
+    let rows=st.query_map(params![engine,instance],|r|r.get::<_,String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.iter().filter_map(|raw|parse_utc(raw)).filter(|booted|*booted>claimed).max())
+}
+
+pub(crate) fn settle_expired(tx:&Connection,at:&str)->anyhow::Result<u64>{
+    let now=parse_utc(at).ok_or_else(||anyhow::anyhow!("结算时刻格式错误"))?;
+    let mut st=tx.prepare("SELECT id,state,lease,claimed_at,visibility_wait,lease_heartbeat,browser_engine,browser_instance_id,deadline
+        FROM x_list_intake_jobs
+        WHERE (state='queued' AND julianday(deadline)<=julianday(?1))
+           OR state IN ('claimed','capturing')")?;
     let rows=st.query_map([at],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
-        r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?)))?
+        r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,
+        r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,String>(8)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut settled=0;
-    for (id,state,lease,claimed,wait) in rows{
+    for (id,state,lease,claimed,wait,heartbeat,browser_engine,browser_instance,deadline) in rows{
+        let deadline_expired=parse_utc(&deadline).is_some_and(|cutoff|cutoff<=now);
+        if state=="queued"&&!deadline_expired{continue}
         let wait=wait.and_then(|value|serde_json::from_str::<Value>(&value).ok());
-        let reason=if state=="queued"{"window_closed_before_claim"}
+        let heartbeat=heartbeat.and_then(|value|serde_json::from_str::<Value>(&value).ok());
+        let mut detection=None;
+        let mut latest_activity=None;
+        let mut worker_reboot=None;
+        let mut batch_count=0;
+        let mut last_batch_raw=None;
+        if state!="queued"{
+            let claimed_dt=claimed.as_deref().and_then(parse_utc);
+            latest_activity=later_time(latest_activity,claimed_dt);
+            latest_activity=later_time(latest_activity,json_observed(&wait));
+            latest_activity=later_time(latest_activity,json_observed(&heartbeat));
+            let (batch_latest,count,batch_raw)=intake_batch_activity(tx,id,claimed_dt)?;
+            batch_count=count;
+            last_batch_raw=batch_raw;
+            latest_activity=later_time(latest_activity,batch_latest);
+            if let Some(claimed_dt)=claimed_dt{
+                worker_reboot=worker_restart_after_claim(tx,browser_engine.as_deref(),browser_instance.as_deref(),claimed_dt)?;
+            }
+            if !deadline_expired{
+                if worker_reboot.is_some(){
+                    detection=Some("worker_restart");
+                }else{
+                    let inactive=latest_activity
+                        .map(|last|(now-last).num_seconds()>=LEASE_INACTIVITY_TIMEOUT_SECONDS)
+                        .unwrap_or(true);
+                    if inactive{detection=Some("inactivity_timeout")}
+                }
+                if detection.is_none(){continue}
+            }
+        }
+        let reason=if !deadline_expired{"lease_heartbeat_expired"}
+            else if state=="queued"{"window_closed_before_claim"}
             else if wait.as_ref().is_some_and(|v|v["status"]=="waiting"){"window_closed_while_waiting_for_visibility"}
             else{"claim_expired_without_receipt"};
-        let receipt=serde_json::json!({"outcome":"undelivered","reason":reason,"visibility_wait":wait,
+        let mut receipt=serde_json::json!({"outcome":"undelivered","reason":reason,"visibility_wait":wait,
             "settled_at":at,"claimed_at":claimed,
-            "lease_evidence":lease.map(|s|format!("{s:.8}")),
-            "note":"业务窗口已关闭；原派单、领取记录及租约原样保留，不重授"});
-        settled+=tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3
+            "lease_evidence":lease.as_deref().map(|s|format!("{s:.8}")),
+            "released_lease_sha256":lease.as_deref().map(|s|digest(s.as_bytes()))});
+        if state!="queued"{
+            receipt["batches_received"]=json!(batch_count);
+            receipt["last_batch_received_at"]=json!(last_batch_raw);
+            receipt["last_activity_at"]=json!(latest_activity.map(|d|d.to_rfc3339()));
+            receipt["lease_heartbeat"]=json!(heartbeat);
+            if let Some(booted)=worker_reboot{
+                receipt["worker_restart"]=json!({"booted_at":booted.to_rfc3339(),"browser_engine":browser_engine,
+                    "browser_instance_id":browser_instance});
+            }
+        }
+        receipt["note"]=json!(if deadline_expired{
+            "业务窗口已关闭；原派单与领取记录保留，活动租约已释放，不重授"
+        }else{
+            "领取租约无进展或所属 Service Worker 已被新一代取代；原派单与领取记录保留，活动租约已释放，不重授"
+        });
+        if let Some(kind)=detection{
+            receipt["detection"]=json!(kind);
+            receipt["inactivity_timeout_seconds"]=json!(LEASE_INACTIVITY_TIMEOUT_SECONDS);
+        }
+        settled+=tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3,lease=NULL,lease_heartbeat=NULL
             WHERE id=?1 AND state IN ('queued','claimed','capturing')",
             rusqlite::params![id,receipt.to_string(),at])?;
     }
@@ -570,7 +681,8 @@ fn reservation(c:&Connection,day:&str,list:&str)->anyhow::Result<Option<Value>>{
 fn settle_due(app:&App,at:&str)->anyhow::Result<()> {
     let due:bool=crate::connection_read(&app.db)?.query_row(
         "SELECT EXISTS(SELECT 1 FROM x_list_intake_jobs
-            WHERE state IN ('queued','claimed','capturing') AND julianday(deadline)<=julianday(?1))",
+            WHERE (state='queued' AND julianday(deadline)<=julianday(?1))
+               OR state IN ('claimed','capturing'))",
         [at],|r|r.get(0))?;
     if due {
         let _role=crate::pool::enter_http_write_role("x-list-intake/settle");
@@ -582,6 +694,12 @@ fn settle_due(app:&App,at:&str)->anyhow::Result<()> {
     Ok(())
 }
 
+fn runtime_activation_pending(c:&Connection,at:&str)->anyhow::Result<bool>{
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_activation
+        WHERE id=1 AND state='pending' AND julianday(expires_at)>julianday(?1))",
+        [at],|r|r.get(0))?)
+}
+
 fn poll_next(app:&App,reader_recovery:bool)->ApiResult<Value> {
     let at=chrono::Utc::now().to_rfc3339();
     settle_due(app,&at)?;
@@ -590,6 +708,9 @@ fn poll_next(app:&App,reader_recovery:bool)->ApiResult<Value> {
     let tx=reader.transaction().map_err(anyhow::Error::from)?;
     if !crate::task_admin::dispatch_enabled(&tx,"x-intake")? {
         return Ok(json!({"job":null,"channel_enabled":false}));
+    }
+    if runtime_activation_pending(&tx,&at)? {
+        return Ok(json!({"job":null,"channel_enabled":true,"activation_pending":true}));
     }
     if let Some(hold)=lane_hold(&tx,&at)? {
         return Ok(json!({"job":null,"channel_enabled":true,"lane_hold":hold}));
@@ -644,13 +765,18 @@ fn intake_lists(app:&App,day:&str)->ApiResult<Value>{
                 && attempts.len()<=2 && receipt.as_deref().zip(parsed.as_ref()).is_some_and(|(raw,p)|
                     environment_failed(id,day,list.0,raw,p));
             let partial=state=="received" && parsed.as_ref().is_some_and(technical_partial);
+            let operational_finish=finished.is_some() || parsed.as_ref()
+                .and_then(|p|p["settled_at"].as_str().or_else(||p["revoked_at"].as_str())).is_some();
+            let operational=state=="undelivered" && file.is_none() && operational_finish &&
+                parsed.as_ref().is_some_and(operational_interruption);
             let continuation_eligible=enabled && hold.is_none() && day==business_day(&now)
                 && chrono::DateTime::parse_from_rfc3339(&deadline).is_ok_and(|cutoff|cutoff>now)
-                && (local||known_preproof||environment||partial);
+                && (local||known_preproof||environment||partial||operational);
             let continuation_kind=if !continuation_eligible{None}else if local{Some("local_entry_before_navigation")}
                 else if known_preproof{Some("known_reader_099_failure")}
-                else if environment{Some("environment_zero_capture")}else{Some("technical_partial")};
-            let expected_receipt_sha256=if continuation_eligible&&(local||known_preproof||environment){
+                else if environment{Some("environment_zero_capture")}
+                else if operational{Some("operational_interruption")}else{Some("technical_partial")};
+            let expected_receipt_sha256=if continuation_eligible&&(local||known_preproof||environment||operational){
                 receipt.as_deref().map(|r|digest(r.as_bytes()))}else{None};
             Some(json!({"id":id,"state":state,"claimed_at":claimed,"due_at":due,"deadline":deadline,"finished_at":finished,
                 "handover":handover.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
@@ -671,7 +797,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     // 动作分两层与短帖同构：授单/授予/维护只在工作台页面；领取、交回原件
     // 与只读查询允许已配对扩展。本通道永远只读时间线，没有任何写平台动作。
     let action_field=v["action"].as_str().unwrap_or("");
-    if matches!(action_field,"claim"|"finish"|"batch") {
+    if matches!(action_field,"claim"|"finish"|"batch"|"heartbeat") {
         crate::extension_jobs::require_paired(&app,&h)?;
     } else if matches!(action_field,"next"|"visibility"|"reader_terminal") {
         crate::extension_jobs::host_or_paired(&app,&h)?;
@@ -693,13 +819,26 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
         let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
         let lease=v["lease"].as_str().filter(|s|s.len()==32);
         let c=crate::connection_read(&app.db)?;
-        let found=match lease{
-            Some(l)=>c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
-                params![id,l],|r|Ok((r.get(0)?,r.get(1)?))),
+        let row:Option<(String,String)>=match lease{
+            Some(l)=>{
+                let exact=c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
+                    params![id,l],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+                match exact{
+                    Some(row)=>Some(row),
+                    None=>{
+                        let terminal=c.query_row("SELECT state,deadline,receipt FROM x_list_intake_jobs WHERE id=?1",
+                            params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))
+                            .optional().map_err(anyhow::Error::from)?;
+                        terminal.and_then(|(state,deadline,receipt)|{
+                            (matches!(state.as_str(),"received"|"failed"|"undelivered")
+                                &&released_lease_matches(receipt.as_deref(),l)).then_some((state,deadline))
+                        })
+                    }
+                }
+            },
             None=>c.query_row("SELECT state,deadline FROM x_list_intake_jobs WHERE id=?1",
-                params![id],|r|Ok((r.get(0)?,r.get(1)?))),
+                params![id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?,
         };
-        let row:Option<(String,String)>=found.optional().map_err(anyhow::Error::from)?;
         let Some((state,deadline))=row else{return Ok(Json(json!({"confirmed":false,"reason":"job_or_lease_mismatch"})));};
         let terminal=matches!(state.as_str(),"received"|"failed"|"undelivered");
         let expired=matches!(state.as_str(),"claimed"|"capturing") &&
@@ -709,7 +848,7 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
     let mut c=crate::connection(&app.db)?;
     let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|anyhow::Error::from(e))?;
     let now=chrono::Utc::now();let at=now.to_rfc3339();
-    let browser_snapshot=if matches!(action_field,"claim"|"finish"|"batch") {
+    let browser_snapshot=if matches!(action_field,"claim"|"finish"|"batch"|"heartbeat") {
         Some(crate::browser_routing::browser_snapshot(&tx,"x-intake").map_err(|e|no(&e.to_string()))?)
     } else { None };
     // 先结算届满在办单：任何后续串行判定看到的世界都必须已经释放掉
@@ -771,20 +910,20 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let expected_receipt=v["expected_receipt_sha256"].as_str().unwrap_or("");
             let previous_finish=v["expected_finished_at"].as_str();
             if actor.is_empty() || actor.chars().count()>64 || reason.is_empty() || reason.chars().count()>300 ||
-                (expected.len()!=64 && (previous_finish.is_none() || expected_receipt.len()!=64)){
+                (expected.len()!=64 && expected_receipt.len()!=64){
                 return Err(no("补缺需要办理人、具体原因和上次原件或回执指纹"));
             }
             if !crate::task_admin::dispatch_enabled(&tx,"x-intake")? || lane_hold(&tx,&at)?.is_some(){
                 return Err(no("名单采集已暂停或账号有停点，未登记补缺"));
             }
             let row=tx.query_row("SELECT day,list_id,due_at,deadline,claimed_at,finished_at,file_name,receipt,state,visibility_wait
-                FROM x_list_intake_jobs WHERE id=?1 AND state IN ('received','failed') AND julianday(deadline)>julianday(?2)",
+                FROM x_list_intake_jobs WHERE id=?1 AND state IN ('received','failed','undelivered') AND julianday(deadline)>julianday(?2)",
                 rusqlite::params![id,at],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
                     r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,
                     r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,String>(8)?,
                     r.get::<_,Option<String>>(9)?)))
                 .optional().map_err(anyhow::Error::from)?;
-            let Some((day,list,due,deadline,claimed,Some(finished),file,Some(receipt),state,visibility_wait))=row else{
+            let Some((day,list,due,deadline,claimed,finished,file,Some(receipt),state,visibility_wait))=row else{
                 return Err(no("本班采集单不在可补缺窗口"));
             };
             if day!=business_day(&now){return Err(no("已跨业务日，原单不补采"));}
@@ -792,7 +931,15 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let attempt:i64=tx.query_row("SELECT coalesce(max(attempt),0)+1 FROM x_list_intake_prior_attempts WHERE job_id=?1",
                 [id],|r|r.get(0)).map_err(anyhow::Error::from)?;
             let failed=state=="failed";
+            let received=state=="received";
+            // prior_attempts.finished_at 是 NOT NULL。修复前撤销/超时可能只有
+            // receipt.revoked_at/settled_at 而主行 finished_at 为空；这里把该
+            // 终局时刻显式转入 prior attempt，原行随后重新排队，不手改数据库。
+            let prior_finished:String;
             if failed{
+                let Some(finished)=finished.clone() else{
+                    return Err(no("上次失败缺少完成时刻，未登记补缺"));
+                };
                 let local=attempt==1 && visibility_wait.is_none() && local_entry_failure(id,&day,&list,&receipt,&previous);
                 // Exact #19 receipt, not a general retry for document change after reaching X.
                 let known=attempt==2 && known_preproof_failed(id,&day,&list,&receipt,&previous,visibility_wait.as_deref())
@@ -819,7 +966,11 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 if known && v["known_reader_recovery"]!=true{
                     return Err(no("本单已到过平台但未产出原件；确认已部署改正后的名单读取器再恢复原单"));
                 }
-            }else{
+                prior_finished=finished;
+            }else if received{
+                let Some(finished)=finished.clone() else{
+                    return Err(no("上次原件缺少完成时刻，未登记补缺"));
+                };
                 let file=file.as_ref().ok_or_else(||no("原件记录缺失，未登记补缺"))?;
                 if !technical_partial(&previous) || previous["source_sha256"]!=expected || previous["file"]!=file.as_str(){
                     return Err(no("上次原件已变、已到界或属于访问停点，未登记补缺"));
@@ -836,6 +987,25 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                     || !matches!(window::inspect_x(&raw,&day,&cutoff,&list),Some((_,false))){
                     return Err(no("上次原件不能证明是同名单的技术中断，未登记补缺"));
                 }
+                prior_finished=finished;
+            }else{
+                // 操作岗撤销或租约失活不是访问停点，也不是免费重试：必须仍携
+                // 带原 undelivered 回执散列。该散列绑定撤销人/撤销时刻或租约
+                // 失活证据，因此 operational 臂不另要求冗余 finished_at 输入；
+                // 这是修复前 revoke 未写 finished_at 的 job98 的唯一 canonical
+                // 重排路径。
+                let receipt_finish=previous["settled_at"].as_str()
+                    .or_else(||previous["revoked_at"].as_str())
+                    .map(str::to_owned);
+                let Some(effective_finished)=finished.clone().or(receipt_finish) else{
+                    return Err(no("上次未交回缺少终局时刻，未登记补缺"));
+                };
+                let proof_matches=expected_receipt.len()==64 && expected_receipt==digest(receipt.as_bytes());
+                if !operational_interruption(&previous) || file.is_some() || !expected.is_empty() || !proof_matches ||
+                    parse_utc(&effective_finished).is_none(){
+                    return Err(no("不能证明此未交回属于已核实的采集中断，未登记补缺"));
+                }
+                prior_finished=effective_finished;
             }
             if shift_evidence(&app,&day,&list).as_array().is_some_and(|entries|entries.iter().any(|e|e["complete"]==true)){
                 return Err(no("同名单已有到界原件，未登记补缺"));
@@ -846,9 +1016,9 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let requeued_due=if failed{due.as_str()}else{at.as_str()};
             tx.execute("INSERT INTO x_list_intake_prior_attempts(job_id,attempt,due_at,claimed_at,finished_at,file_name,receipt,requeued_at,actor,reason)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                rusqlite::params![id,attempt,due,claimed,finished,prior_file,receipt,at,actor,reason]).map_err(anyhow::Error::from)?;
+                rusqlite::params![id,attempt,due,claimed,prior_finished,prior_file,receipt,at,actor,reason]).map_err(anyhow::Error::from)?;
             tx.execute("UPDATE x_list_intake_jobs SET state='queued',due_at=?2,claimed_at=NULL,finished_at=NULL,
-                lease=NULL,file_name=NULL,receipt=NULL,visibility_wait=NULL WHERE id=?1",rusqlite::params![id,requeued_due]).map_err(anyhow::Error::from)?;
+                lease=NULL,file_name=NULL,receipt=NULL,visibility_wait=NULL,lease_heartbeat=NULL WHERE id=?1",rusqlite::params![id,requeued_due]).map_err(anyhow::Error::from)?;
             json!({"id":id,"list_id":list,"state":"queued","attempt":attempt+1,"due_at":requeued_due,"deadline":deadline,
                 "previous_receipt":previous})
         },
@@ -872,6 +1042,9 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             if !crate::task_admin::dispatch_enabled(&tx,"x-intake").map_err(|e|anyhow::Error::from(e))?{
                 return Err(no("名单采集车道已暂停，不能领取"));
             }
+            if runtime_activation_pending(&tx,&at)?{
+                return Err(no("扩展运行时装载中，暂停领取新单"));
+            }
             if let Some(hold)=lane_hold(&tx,&at)?{
                 return Err(no(&format!("账户级停点未解除（{}），不能领取",
                     hold["reason"].as_str().unwrap_or("unknown"))))
@@ -892,8 +1065,15 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 "SELECT package,due_at,deadline FROM x_list_intake_jobs WHERE id=?1",
                 [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|anyhow::Error::from(e))?;
             let packet:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
+            // 批次 UNIQUE(job_id,batch_no) 同时也是补缺后的断点账。原 job 行
+            // 重排后 batch_no 不能重新从 0 覆盖/幂等吞掉旧批次；claim 显式给
+            // 出本发应从哪个批次号继续编号，扩展不得自行推断。
+            let batch_base:i64=tx.query_row(
+                "SELECT COALESCE(MAX(batch_no)+1,0) FROM x_list_intake_batches WHERE job_id=?1",
+                [id],|r|r.get(0)).map_err(|e|anyhow::Error::from(e))?;
             let snap=browser_snapshot.ok_or_else(||no("未解析到受管浏览器实例"))?;
             json!({"job":{"id":id,"lease":lease,"packet":packet,"due_at":due_at,"deadline":deadline,
+                "batch_base":batch_base,
                 "browser":{"engine":snap["engine"],"instance_id":snap["instance_id"],"profile_id":snap["profile_id"],"config_version":snap["config_version"]}}})
         },
         "visibility"=>{
@@ -915,6 +1095,38 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             tx.execute("UPDATE x_list_intake_jobs SET visibility_wait=?2 WHERE id=?1",params![id,evidence.to_string()])
                 .map_err(anyhow::Error::from)?;
             json!({"id":id,"visibility_wait":evidence})
+        },
+        "heartbeat"=>{
+            let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
+            let lease=v["lease"].as_str().filter(|value|value.len()==32).ok_or_else(||no("缺原单租约"))?;
+            let progress=v["progress"].as_i64().filter(|value|*value>=0)
+                .ok_or_else(||no("缺非负采集进度序号"))?;
+            let row:Option<(String,Option<String>)>=tx.query_row(
+                "SELECT state,lease_heartbeat FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",
+                rusqlite::params![id,lease],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(anyhow::Error::from)?;
+            let Some((state,old))=row else{return Err(no("采集单或租约不符"))};
+            match frozen_browser_state(&tx,id,browser_snapshot.as_ref()).map_err(anyhow::Error::from)?{
+                FrozenBrowser::Unchanged=>{}
+                FrozenBrowser::Missing=>return Err(no("原采集单没有冻结浏览器实例，不能续租")),
+                FrozenBrowser::Changed=>return Err(no("浏览器实例或配置已变化；本次续租不落账")),
+            }
+            if state!="claimed"&&state!="capturing"{
+                return Err(no("这份采集单不在采集状态，不能续租"));
+            }
+            let old=old.and_then(|value|serde_json::from_str::<Value>(&value).ok());
+            let old_progress=old.as_ref().and_then(|value|value["progress"].as_i64());
+            let advanced=old_progress.is_none_or(|previous|progress>previous);
+            if advanced{
+                let phase=v["phase"].as_str().map(|value|value.chars().take(64).collect::<String>());
+                let evidence=json!({"observed_at":at,"progress":progress,"phase":phase});
+                tx.execute("UPDATE x_list_intake_jobs SET lease_heartbeat=?2 WHERE id=?1",
+                    params![id,evidence.to_string()]).map_err(anyhow::Error::from)?;
+                json!({"ok":true,"id":id,"renewed":true,"lease_heartbeat":evidence})
+            }else{
+                // 同序号心跳只证明 worker 进程还在，不证明采集状态机前进；
+                // 因此如实返回 renewed=false，且绝不用它延长失活计时。
+                json!({"ok":true,"id":id,"renewed":false,"lease_heartbeat":old})
+            }
         },
         "batch"=>{
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
@@ -948,6 +1160,10 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(job_id,batch_no) DO NOTHING",
                 rusqlite::params![id,batch_no,rows_json,row_count,first_id,last_id,sha256,at])
                 .map_err(|e|anyhow::Error::from(e))?;
+            if changed!=0{
+                tx.execute("UPDATE x_list_intake_jobs SET state='capturing' WHERE id=?1 AND state='claimed'",
+                    [id]).map_err(anyhow::Error::from)?;
+            }
             if changed==0{
                 json!({"ok":true,"idempotent":true,"id":id,"batch_no":batch_no})
             }else{
@@ -960,6 +1176,20 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             let row:Option<(String,String,String,String,Option<String>)>=tx.query_row("SELECT day,list_id,state,package,visibility_wait
                 FROM x_list_intake_jobs WHERE id=?1 AND lease=?2",rusqlite::params![id,lease],
                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|anyhow::Error::from(e))?;
+            let row=match row{
+                Some(row)=>Some(row),
+                None=>{
+                    let terminal:Option<(String,String,String,String,Option<String>,Option<String>)>=tx.query_row(
+                        "SELECT day,list_id,state,package,visibility_wait,receipt FROM x_list_intake_jobs WHERE id=?1",
+                        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))
+                        .optional().map_err(|e|anyhow::Error::from(e))?;
+                    terminal.and_then(|(day,list_id,state,package,visibility_wait,receipt)|{
+                        (matches!(state.as_str(),"received"|"failed"|"undelivered")
+                            &&released_lease_matches(receipt.as_deref(),lease))
+                            .then_some((day,list_id,state,package,visibility_wait))
+                    })
+                }
+            };
             let Some((day,list_id,state,package,visibility_wait))=row else{return Err(no("采集单或租约不符"))};
             match frozen_browser_state(&tx,id,browser_snapshot.as_ref()).map_err(anyhow::Error::from)?{
                 FrozenBrowser::Unchanged=>{}
@@ -1099,23 +1329,27 @@ pub(crate) async fn intake_apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):
             // 最坏要到业务日结束才发生。这与旧班的人工监督同构——撤销是判断
             // 不是规则,所以必须由原岗在工作台显式办理并留痕,绝不自动触发。
             // 撤销只影响 queued/claimed/capturing 的在办单:未开始的作废,
-            // 在途的按 claim_expired 同族结算;已终结的单不接受撤销。
-            // 撤销不构成补缺依据；只允许沿已验原件办理补缺。
+            // 在途的按领取失活同族终结;已终结的单不接受撤销。撤销必须同步写
+            // finished_at，否则它不是完整终局，也无法 canonical 转入 prior
+            // attempt。活动 lease 同步清空；原租约只以 SHA-256 证据留在回执里，
+            // 用于识别迟交并留 late_delivery 证据，不能再作为活动租约占用或领取。
             let actor=v["actor"].as_str().unwrap_or("").trim().to_string();
             if actor.is_empty(){return Err(no("撤销需要办理人"))}
             let id=v["id"].as_i64().ok_or_else(||no("缺编号"))?;
-            let row:Option<(String,Option<String>)>=tx.query_row("SELECT state,claimed_at FROM x_list_intake_jobs WHERE id=?1",
-                [id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|anyhow::Error::from(e))?;
-            let Some((state,claimed))=row else{return Err(no("采集单不存在"))};
+            let row:Option<(String,Option<String>,Option<String>)>=tx.query_row("SELECT state,claimed_at,lease FROM x_list_intake_jobs WHERE id=?1",
+                [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|anyhow::Error::from(e))?;
+            let Some((state,claimed,lease))=row else{return Err(no("采集单不存在"))};
             if !matches!(state.as_str(),"queued"|"claimed"|"capturing"){
                 return Err(no("这份采集单已终结，不接受撤销"))
             }
             let reason=v["reason"].as_str().unwrap_or("").trim().to_string();
             if reason.is_empty(){return Err(no("撤销需要写明原因"))}
             let receipt=json!({"outcome":"undelivered","reason":"operator_revoked",
-                "detail":reason,"revoked_by":actor,"revoked_at":at,"prior_state":state,"claimed_at":claimed});
-            tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2 WHERE id=?1",
-                rusqlite::params![id,receipt.to_string()]).map_err(|e|anyhow::Error::from(e))?;
+                "detail":reason,"revoked_by":actor,"revoked_at":at,"prior_state":state,"claimed_at":claimed,
+                "lease_evidence":lease.as_deref().map(|s|format!("{s:.8}")),
+                "released_lease_sha256":lease.as_deref().map(|s|digest(s.as_bytes()))});
+            tx.execute("UPDATE x_list_intake_jobs SET state='undelivered',receipt=?2,finished_at=?3,lease=NULL,lease_heartbeat=NULL WHERE id=?1",
+                rusqlite::params![id,receipt.to_string(),at]).map_err(|e|anyhow::Error::from(e))?;
             json!({"ok":true,"id":id,"receipt":receipt})
         },
         "clear_hold"=>{
@@ -1305,7 +1539,8 @@ mod batch_tests{
         let at=chrono::Utc::now().to_rfc3339();
         let exe="isolated://chrome/managed-profile";
         let c=crate::connection(&app.db).unwrap();
-        for table in ["x_list_intake_batches","x_list_intake_jobs","browser_extension_pairing",
+        for table in ["x_list_intake_batches","x_list_intake_prior_attempts","x_list_intake_lane",
+            "x_list_intake_jobs","browser_extension_runtime","browser_extension_pairing","browser_extension_activation",
             "desktop_browser_preferences","desktop_browser_identities","desktop_browser_config_versions"]{
             c.execute(&format!("DELETE FROM {table}"),[]).unwrap();
         }
@@ -1468,6 +1703,240 @@ mod batch_tests{
         assert!(dup.is_err(),"UNIQUE(job_id,batch_no) 必须拦截重复行");
         assert!(insert(1,1).is_ok(),"同单不同批次号必须允许");
         assert!(insert(2,0).is_ok(),"不同采集单的同批次号必须允许");
+    }
+
+
+
+    fn settle_now(app:&Arc<App>)->u64{
+        let mut c=crate::connection(&app.db).unwrap();
+        let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let settled=settle_expired(&tx,&chrono::Utc::now().to_rfc3339()).unwrap();
+        tx.commit().unwrap();
+        settled
+    }
+
+    fn receipt_of(app:&Arc<App>)->(String,Option<String>,Value){
+        let c=crate::connection(&app.db).unwrap();
+        let (state,finished,receipt):(String,Option<String>,String)=c.query_row(
+            "SELECT state,finished_at,receipt FROM x_list_intake_jobs WHERE id=1",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        (state,finished,serde_json::from_str(&receipt).unwrap())
+    }
+
+    #[test]
+    fn worker_restart_settles_orphaned_claim_and_releases_following_job(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let now=chrono::Utc::now();
+        let booted=(now-chrono::Duration::minutes(1)).to_rfc3339();
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+                VALUES('new-worker',?1,'0.3.999','chrome-extension://new-worker','instance-orphan','chrome','managed-test',?1,?1,1)",
+                [&booted]).unwrap();
+            // 冻结身份使用 fixture 里的 managed-chrome 实例名；这里直接把 runtime
+            // 行改成同一实例，验证的是服务端孤儿判定而不是浏览器路由夹具。
+            c.execute("UPDATE browser_extension_runtime SET instance_uuid=(SELECT browser_instance_id FROM x_list_intake_jobs WHERE id=1)",[]).unwrap();
+            let due=(now-chrono::Duration::minutes(2)).to_rfc3339();
+            let deadline=(now+chrono::Duration::hours(1)).to_rfc3339();
+            c.execute("INSERT INTO x_list_intake_jobs(id,day,list_id,actor,package,state,granted_at,due_at,deadline)
+                VALUES(2,?1,'2082167563086151821','tester','{}','queued',?2,?2,?3)",
+                params![DAY,due,deadline]).unwrap();
+        }
+        assert_eq!(settle_now(&f.app),1,"新一代 worker boot 必须立即结算旧租约");
+        let (state,finished,receipt)=receipt_of(&f.app);
+        assert_eq!(state,"undelivered");
+        assert!(finished.is_some(),"孤儿结算必须写 finished_at");
+        assert_eq!(receipt["reason"],json!("lease_heartbeat_expired"));
+        assert_eq!(receipt["detection"],json!("worker_restart"));
+        assert_eq!(receipt["released_lease_sha256"],json!(digest(LEASE.as_bytes())));
+        let c=crate::connection(&f.app.db).unwrap();
+        let lease:Option<String>=c.query_row("SELECT lease FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert!(lease.is_none(),"孤儿结算必须释放活动 lease，只保留回执散列证据");
+        let at=chrono::Utc::now().to_rfc3339();
+        let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM x_list_intake_jobs
+            WHERE state IN ('claimed','capturing') AND julianday(deadline)>julianday(?1))",[&at],|r|r.get(0)).unwrap();
+        assert!(!busy,"孤儿终局后不得继续占用串行位");
+        assert_eq!(next_queue_entry(&c,&at,false).unwrap(),Some(2),"后续 queued 单必须变为可领取");
+    }
+
+    #[test]
+    fn inactive_claim_settles_after_timeout_but_recent_batch_keeps_lease_active(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let inactive=fixture("claimed",true);
+        let old=(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339();
+        {
+            let c=crate::connection(&inactive.app.db).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET claimed_at=?1 WHERE id=1",[&old]).unwrap();
+        }
+        assert_eq!(settle_now(&inactive.app),1,"20 分钟无任何进展必须失活结算");
+        let (state,finished,receipt)=receipt_of(&inactive.app);
+        assert_eq!(state,"undelivered");
+        assert!(finished.is_some());
+        assert_eq!(receipt["reason"],json!("lease_heartbeat_expired"));
+        assert_eq!(receipt["detection"],json!("inactivity_timeout"));
+
+        let active=fixture("claimed",true);
+        let old=(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339();
+        let recent=(chrono::Utc::now()-chrono::Duration::minutes(2)).to_rfc3339();
+        {
+            let c=crate::connection(&active.app.db).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET claimed_at=?1 WHERE id=1",[&old]).unwrap();
+            c.execute("INSERT INTO x_list_intake_batches(job_id,batch_no,rows_json,row_count,first_id,last_id,sha256,received_at)
+                VALUES(1,0,'[]',0,NULL,NULL,'x',?1)",[&recent]).unwrap();
+        }
+        assert_eq!(settle_now(&active.app),0,"最近批次必须计入租约活动");
+        let state:String=crate::connection(&active.app.db).unwrap()
+            .query_row("SELECT state FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(state,"claimed");
+
+        let requeued=fixture("claimed",true);
+        let claimed=(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339();
+        let prior_batch=(chrono::Utc::now()-chrono::Duration::minutes(25)).to_rfc3339();
+        {
+            let c=crate::connection(&requeued.app.db).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET claimed_at=?1 WHERE id=1",[&claimed]).unwrap();
+            c.execute("INSERT INTO x_list_intake_batches(job_id,batch_no,rows_json,row_count,first_id,last_id,sha256,received_at)
+                VALUES(1,0,'[]',0,NULL,NULL,'x',?1)",[&prior_batch]).unwrap();
+        }
+        assert_eq!(settle_now(&requeued.app),1,"上一发旧批次不得替当前租约续命");
+    }
+
+    #[tokio::test]
+    async fn released_lease_is_cleared_but_late_finish_is_recorded_by_receipt_proof(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let old=(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339();
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET claimed_at=?1 WHERE id=1",[&old]).unwrap();
+        }
+        assert_eq!(settle_now(&f.app),1);
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            let (lease,heartbeat):(Option<String>,Option<String>)=c.query_row(
+                "SELECT lease,lease_heartbeat FROM x_list_intake_jobs WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert!(lease.is_none()&&heartbeat.is_none(),"失活结算必须清空活动租约痕迹");
+        }
+        let terminal=post_batch(&f.app,headers(Some(TOKEN)),json!({"action":"reader_terminal","id":1,"lease":LEASE})).await.unwrap().0;
+        assert_eq!(terminal["confirmed"],json!(true),"原租约散列必须仍能确认终局");
+        let wrong=post_batch(&f.app,headers(Some(TOKEN)),json!({"action":"finish","id":1,
+            "lease":"f".repeat(32),"outcome":"failed","reason":"wrong lease"})).await;
+        assert!(wrong.is_err(),"错租约不得借终态单写迟交证据");
+        let late=post_batch(&f.app,headers(Some(TOKEN)),json!({"action":"finish","id":1,"lease":LEASE,
+            "outcome":"failed","reason":"worker woke after settlement"})).await.unwrap().0;
+        assert_eq!(late["late"],json!(true),"已释放租约的迟到交回必须按回执散列识别并只留证据: {late}");
+        let (_state,_finished,receipt)=receipt_of(&f.app);
+        assert_eq!(receipt["late_delivery"]["reason"],json!("worker woke after settlement"));
+        assert_eq!(receipt["late_delivery"]["outcome"],json!("failed_arrived_after_settlement"));
+
+        let revoked=fixture("claimed",true);
+        let out=post_batch(&revoked.app,headers(None),json!({"action":"revoke","id":1,"actor":"站长","reason":"测试撤销释放租约"})).await.unwrap().0;
+        assert_eq!(out["ok"],json!(true));
+        let c=crate::connection(&revoked.app.db).unwrap();
+        let (lease,finished,receipt):(Option<String>,Option<String>,String)=c.query_row(
+            "SELECT lease,finished_at,receipt FROM x_list_intake_jobs WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert!(lease.is_none()&&finished.is_some(),"revoke 必须写 finished_at 并清空活动 lease");
+        let receipt:Value=serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["released_lease_sha256"],json!(digest(LEASE.as_bytes())));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_renews_only_when_capture_progress_advances(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let h=headers(Some(TOKEN));
+        let first=post_batch(&f.app,h.clone(),json!({"action":"heartbeat","id":1,"lease":LEASE,"progress":0})).await;
+        assert!(first.is_ok(),"首次 heartbeat 必须接受: {:?}",first.err().map(|e|e.1));
+        assert_eq!(first.unwrap().0["renewed"],json!(true));
+        let observed:String={
+            let c=crate::connection(&f.app.db).unwrap();
+            let raw:String=c.query_row("SELECT lease_heartbeat FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["observed_at"].as_str().unwrap().to_owned()
+        };
+        let same=post_batch(&f.app,h.clone(),json!({"action":"heartbeat","id":1,"lease":LEASE,"progress":0})).await.unwrap().0;
+        assert_eq!(same["renewed"],json!(false),"同进度心跳不得续租");
+        let advanced=post_batch(&f.app,h.clone(),json!({"action":"heartbeat","id":1,"lease":LEASE,"progress":1})).await.unwrap().0;
+        assert_eq!(advanced["renewed"],json!(true));
+        let regressed=post_batch(&f.app,h,json!({"action":"heartbeat","id":1,"lease":LEASE,"progress":0})).await.unwrap().0;
+        assert_eq!(regressed["renewed"],json!(false),"进度倒退不得续租");
+        let c=crate::connection(&f.app.db).unwrap();
+        let raw:String=c.query_row("SELECT lease_heartbeat FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        let evidence:Value=serde_json::from_str(&raw).unwrap();
+        assert_eq!(evidence["progress"],json!(1));
+        assert_ne!(evidence["observed_at"].as_str().unwrap(),observed,"进度前进必须更新续租时刻");
+    }
+
+
+
+    #[tokio::test]
+    async fn activation_pending_blocks_x_list_next_and_claim(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("queued",true);
+        let now=chrono::Utc::now();
+        let at=now.to_rfc3339();
+        let expires=(now+chrono::Duration::minutes(2)).to_rfc3339();
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            c.execute("INSERT OR REPLACE INTO task_configs(task,enabled,at,weekday,version,effective_at)
+                VALUES('x_list_intake',1,'07:30',NULL,1,'2026-01-01T00:00:00Z')",[]).unwrap();
+            c.execute("INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,instance_uuid,engine,profile_tag,first_seen_at,last_seen_at,seen_count)
+                VALUES('activation-gate-test',?1,'0.3.999','chrome-extension://activation-gate-test','managed-chrome','chrome','managed-chrome-profile',?1,?1,1)",
+                [&at]).unwrap();
+            c.execute("INSERT INTO browser_extension_activation(id,request_id,state,requested_at,expires_at,actor,prior_worker,prior_jobs,target,updated_at)
+                VALUES(1,'activation-gate-test','pending',?1,?2,'tester','{}','{}','{}',?1)",
+                params![at,expires]).unwrap();
+        }
+        let next=intake_apply(State(f.app.clone()),headers(Some(TOKEN)),Json(json!({"action":"next"}))).await.unwrap().0;
+        assert_eq!(next["job"],json!(null));
+        assert_eq!(next["activation_pending"],json!(true),"pending activation must stop a new x-list lease from being handed out");
+        let claim=intake_apply(State(f.app.clone()),headers(Some(TOKEN)),Json(json!({"action":"claim","id":1,
+            "browser":{"engine":"chrome","instance_id":"managed-chrome","profile_id":"managed-chrome-profile"}}))).await;
+        assert!(claim.is_err(),"pending activation must fail closed in the writer-side claim re-check");
+        let state:String=crate::connection(&f.app.db).unwrap()
+            .query_row("SELECT state FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(state,"queued","activation gate must not claim or mutate the queued job");
+    }
+
+    #[tokio::test]
+    async fn continue_requeues_legacy_operator_revoked_job_using_receipt_proof(){
+        let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("claimed",true);
+        let now=chrono::Utc::now();
+        let day=business_day(&now);
+        let revoked=(now-chrono::Duration::minutes(5)).to_rfc3339();
+        let receipt=json!({"outcome":"undelivered","reason":"operator_revoked","detail":"SW restart orphan",
+            "revoked_by":"operator","revoked_at":revoked,"prior_state":"capturing","claimed_at":now.to_rfc3339()}).to_string();
+        let sha=digest(receipt.as_bytes());
+        {
+            let c=crate::connection(&f.app.db).unwrap();
+            c.execute("INSERT OR IGNORE INTO task_configs(task,enabled,at,weekday,version,effective_at)
+                VALUES('x_list_intake',1,'07:30',NULL,1,'2026-01-01T00:00:00Z')",[]).unwrap();
+            c.execute("UPDATE x_list_intake_jobs SET day=?1,state='undelivered',receipt=?2,finished_at=NULL WHERE id=1",
+                params![day,receipt]).unwrap();
+        }
+        let wrong=post_batch(&f.app,headers(None),json!({"action":"continue","id":1,"actor":"站长",
+            "reason":"错误指纹不得重排","expected_receipt_sha256":"0".repeat(64)})).await;
+        assert!(wrong.is_err(),"错误回执证据不得重排未交回单");
+        let state:String=crate::connection(&f.app.db).unwrap()
+            .query_row("SELECT state FROM x_list_intake_jobs WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(state,"undelivered","错误证据不得改动原单");
+        let out=post_batch(&f.app,headers(None),json!({"action":"continue","id":1,"actor":"站长",
+            "reason":"修复后恢复被孤儿化的晨采单","expected_receipt_sha256":sha})).await;
+        assert!(out.is_ok(),"旧 revoke 缺 finished_at 也必须可按回执散列 canonical 重排: {:?}",out.err().map(|e|e.1));
+        let body=out.unwrap().0;
+        assert_eq!(body["state"],json!("queued"));
+        assert_eq!(body["attempt"],json!(2));
+        let c=crate::connection(&f.app.db).unwrap();
+        let (state,finished,lease,lease_heartbeat):(String,Option<String>,Option<String>,Option<String>)=c.query_row(
+            "SELECT state,finished_at,lease,lease_heartbeat FROM x_list_intake_jobs WHERE id=1",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(state,"queued");
+        assert!(finished.is_none()&&lease.is_none()&&lease_heartbeat.is_none(),"重排发必须清掉本次租约痕迹");
+        let prior_finished:String=c.query_row(
+            "SELECT finished_at FROM x_list_intake_prior_attempts WHERE job_id=1 AND attempt=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(prior_finished,revoked,"prior attempt 必须承接 receipt.revoked_at 终局时刻");
+
     }
 
     #[tokio::test]

@@ -6,10 +6,10 @@
 
 ## 服务端接口
 
-- `POST /api/x-list-intake`：`reserve / grant / grant_reserved / next / claim / visibility / finish / summary / continue / revoke / clear_hold`。
-- `GET /api/days/:date/x-list-intake`（工作台只读总览，读前自动结算届满在办单）
+- `POST /api/x-list-intake`：`reserve / grant / grant_reserved / next / claim / visibility / batch / heartbeat / finish / summary / continue / revoke / clear_hold`；`reader_terminal` 只作扩展终局确认，不是恢复入口。
+- `GET /api/days/:date/x-list-intake`（工作台只读总览，读前自动结算届满/失活/孤儿在办单）
 - 配对/同主规则：`grant` 与 `summary` 只允许工作台页面（same_host）；
-  `next / claim / visibility / finish` 允许已配对扩展。车道开关是任务卡 `x_list_intake`
+  `next / claim / visibility / batch / heartbeat / finish` 允许已配对扩展。车道开关是任务卡 `x_list_intake`
   （dispatch_channel=x-intake），关闭即拒绝新授单与新派发；在途单照旧交回，
   过窗由服务端结算，绝不补采。
 
@@ -40,11 +40,11 @@
   七天；找不到证明时从最老可核边界起读，绝不凭空缩短窗口），
   `end` 是当天 07:30，`due_at=max(now,end)`，**`deadline=end+24h`（业务日
   结束，次日 07:30）**。执行窗已过的授单一律拒绝。deadline 的地平线来自
-  班结构本身（收据窗 end 与 projection 截止同构），不是运营规则；旧班
-  没有任何时限常量（collect_list_posts 边界扫描模式连批次上限都没有，
-  死单靠人工监督发现），故不设"十二小时"之类的运营截止。代价如实记录：
-  领单后浏览器死掉的单，最坏到业务日结束才自动结算释放串行位；其间由
-  操作岗用 `revoke` 人工判定放行——与旧班人工监督同构，是判断不是规则。
+  班结构本身（收据窗 end 与 projection 截止同构），不是运营规则。领取后的
+  租约另有服务端 15 分钟无进展线：领取、批次落账、可见性回执和进度前进的
+  `heartbeat` 都算活动；同一代浏览器实例的新一代 Service Worker 在领取后
+  启动时，旧 worker 已不可能继续控制本次采集，服务端立即按孤儿单结算。
+  这让换装/崩溃造成的死租约及时释放串行位，不再等到业务日结束。
 
 ## 同一采集单补缺
 
@@ -53,6 +53,13 @@
 服务端核对上次原件指纹、同名单与未到界证据；到界、访问停点、账号暂停和
 没有原件的记录均不能用这条入口补采。没有可靠的时间线续读位置时，仍用原
 冻结时间窗读取，不能把上次最旧帖子的时间直接当成已覆盖边界。
+
+对 `operator_revoked` 或 `lease_heartbeat_expired` 的未交回单，例外入口是
+`{action:"continue", id, actor, reason, expected_receipt_sha256}`：散列必须
+逐字绑定当前 undelivered 回执（含撤销人/时刻或租约失活证据），服务端把
+`finished_at` 或回执里的 `revoked_at/settled_at` 转入 `prior_attempts` 后
+重新排队。它不是免费重试，也不覆盖访问停点；重排后 `claim` 会下发
+`batch_base`，扩展批次号必须在原断点账上继续递增。
 
 仍使用原 `job_id` 和交接记录，按新登记时间排在已排任务之后、沿用同一串行
 间隔。之前的租约不能领取或交回新一轮；原时间、结束原因、原件、补缺办理人
@@ -63,8 +70,8 @@
 
 `next` 三个条件缺一不可，否则答 `{"job":null}`：
 
-1. 没有其他在办单（任何业务日；届满死单已在事务开头结算为 undelivered，
-   不占位置）；
+1. 没有其他在办单（任何业务日；届满、失活或新一代 worker 证实的孤儿单
+   已在事务开头结算为 undelivered，不占位置）；
 2. 最近完成/失败的采集交回后已隔 **30 秒**（`finished_at` 起算）。
    间隔出处说明：旧班脚本 `yangmao-x.ps1` 拿到全局互斥后有 30 秒启动
    缓冲，是唯一有文献出处的时间常量；名单间的主要间隔从来是采集时长
@@ -74,7 +81,13 @@
 
 `claim` 在同一事务重守全部条件（车道开关、账户级持有、他单在办、
 30 秒间隔、due_at、deadline）——`next` 答出的只是那一刻可办，扩展拿到
-再 claim 之间世界可以变。claim 回执含 `packet / due_at / deadline`。
+再 claim 之间世界可以变。claim 回执含 `packet / due_at / deadline / batch_base`。
+
+受管扩展换装激活与采集租约共用同一把写锁消除竞态：激活事务落下 `pending`
+领取闸后，X 名单 `next` 答 `job:null, activation_pending:true`、`claim` 拒绝新领；
+已在协议上收尾的 `batch/heartbeat/finish` 不拦。激活前若仍有未失活的
+`claimed/capturing` 采集单，`runtime-activation` fail-closed 拒绝停止 Chrome；
+若该单已被新一代 worker 证实孤儿或 15 分钟无进展，先在事务内结算再放行。
 
 ## 浏览器窗口不可见
 
@@ -108,20 +121,34 @@
 新的账户级停点会重新持有。账号字段只比对，不发登录不重试。
 
 `revoke`（工作台，需 actor+原因）：人工判定出口，把 queued/claimed/
-capturing 在办单结算为 undelivered 并留痕（撤销人/时刻/原状态）。已终结
-的单不接受撤销；撤销不构成补缺依据，也不会重新授单。
+capturing 在办单结算为 undelivered，写 `finished_at` 并留痕（撤销人/时刻/
+原状态）。已终结的单不接受撤销；撤销不会重新授单，也不自动重排。若随后
+确认这是采集通道中断而不是访问停点，只能用上节 `expected_receipt_sha256`
+的 continue 入口显式补缺。
 
-## 届满结算（claimed 无回执）
+## 届满/失活结算（claimed 无回执）
 
-任何读写事务开头惰性执行：超过 `deadline` 仍是 `claimed/capturing` 的单
-转 `undelivered`，receipt 记录 `claim_expired_without_receipt`、清算时刻、
-原 claimed_at 与租约前 8 位证据；**lease 列与 package 原样保留**，原单未
-改动。结算后该单不再占用全局串行位，其他名单照常放行；同日 UNIQUE 依然
-阻止重授；当班用 `continue` 补缺仍需要已验的局部原件，绝不自动补采。
+任何读写事务开头惰性执行三类结算：queued 超过 `deadline` 未领取；claimed/
+capturing 超过 `deadline` 未交回；或 claimed/capturing 租约 15 分钟没有
+进展证据。进展证据取领取时刻、批次 `received_at`、可见性回执 `observed_at`
+和 `heartbeat.observed_at` 的最大值；`heartbeat` 只有 `progress` 序号前进
+才续租，同序号只证明 worker 活着、不证明采集前进，不得延长租约。若同一
+`browser_engine` + `browser_instance_id` 的新一代 worker `booted_at` 晚于
+`claimed_at`，立即按 `detection:"worker_restart"` 结算；否则到 15 分钟线按
+`detection:"inactivity_timeout"` 结算。扩展 Service Worker 启动时先把本次
+boot 遥测落库，再发起本轮 `next`，不让孤儿识别退化成请求竞态。提前失活/
+孤儿结算的 reason 固定为
+`lease_heartbeat_expired`；届满未交回仍是 `claim_expired_without_receipt` 或
+可见性等待族。receipt 记录清算时刻、检测方式、批次计数、最后批次/活动时间、
+原 claimed_at、租约前 8 位证据与原租约 SHA-256；**活动 lease 列与
+lease_heartbeat 清空**，package 与原单身份事实保留。结算写 `finished_at`，
+该单不再占用全局串行位，其他名单照常放行；同日 UNIQUE 依然阻止重授，
+绝不自动补采。
 
-终态后的迟到交回（休眠唤醒的浏览器回来）：不改单、不落账，但把
-`late_delivery` 事实（到达时刻、outcome、到达时状态）记进回执证据，
-响应 `{ok:false, late:true}`。已 `received` 的单幂等重交直接回回执。
+终态后的迟到交回（休眠唤醒的浏览器回来）：服务端用回执里的原租约
+SHA-256 识别这枚已释放 lease；不改单、不落账，但把 `late_delivery` 事实
+（到达时刻、outcome、到达时状态）记进回执证据，响应 `{ok:false, late:true}`。
+已 `received` 的单幂等重交直接回回执。
 
 ## finish 交回
 
@@ -177,8 +204,10 @@ adapter 由共享后台提供，不暴露给页面：
    模块自行决定 narrow（子请求 429）在本通道构成全停点。
 3. 模块未接 `networkStops`（旧 background）时照样工作，但回执
    `boundary.network_stops="adapter_not_wired"`，绝不冒充已核。
-4. 采集不注册消息/定时器/标签管理；派发、领取、交回全部走
-   `POST /api/x-list-intake` 的 next/claim/finish。
+4. 采集不注册消息/标签管理；派发、领取、批次、续租与交回全部走
+   `POST /api/x-list-intake` 的 next/claim/batch/heartbeat/finish。运输层
+   可用一个本地计时器发送 `heartbeat`：`progress` 只在页面脚本/批次处理
+   真实前进时递增；服务端对同序号返回 `renewed:false`，不续租。
 5. 停点交回（`outcome:"stop"/"failed"`）时把网络证据放进
    `detail.network_evidence`：`{http_status, endpoint, request_type,
    retry_after, reset}`——服务端按它区分主文档级 429（账户级）与分页等

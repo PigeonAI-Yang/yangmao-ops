@@ -21,7 +21,9 @@ check("due-poll alarm explicitly persists across browser sessions",
 check("closeout alarm explicitly persists across browser sessions",
   /chrome\.alarms\.create\(CLOSEOUT_ALARM,\{periodInMinutes:cfg\.interval_minutes,persistAcrossSessions:true\}\)/.test(src));
 check("boot telemetry still runs during top-level worker evaluation",
-  /chrome\.alarms\.create\(POLL,\{periodInMinutes:0\.5,persistAcrossSessions:true\}\);\s*\nvoid reportTelemetry\(\);/.test(src));
+  /chrome\.alarms\.create\(POLL,\{periodInMinutes:0\.5,persistAcrossSessions:true\}\);[\s\S]{0,500}?void reportBootTelemetryAndReleaseListLane\(\);/.test(src));
+check("x-list orphan release poll waits for durable boot telemetry",
+  /async function reportBootTelemetryAndReleaseListLane\(\)\{\s*(?:\/\/[^\n]*\n\s*)*await reportTelemetry\(\);\s*await listTransport\.poll\(\)\.catch\(\(\)=>\{\}\);/.test(src));
 
 const failed = results.filter(r => !r.pass);
 for (const r of results) console.log(`${r.pass ? "PASS" : "FAIL"} ${r.name}${r.detail ? " — " + r.detail : ""}`);

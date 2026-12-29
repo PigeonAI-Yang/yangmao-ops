@@ -627,9 +627,27 @@ fn activation_desktop_shot_rows(c:&Connection)->ApiResult<Vec<Value>>{
     Ok(rows)
 }
 
+fn activation_x_list_rows(c:&Connection)->ApiResult<Vec<Value>>{
+    if !activation_table_exists(c,"x_list_intake_jobs")?{
+        return Ok(vec![json!({"reason":"x_list_intake_jobs_schema_missing"})]);
+    }
+    let mut q=c.prepare("SELECT id,day,list_id,state,claimed_at,deadline FROM x_list_intake_jobs
+        WHERE state IN ('claimed','capturing') ORDER BY id LIMIT 20").map_err(db)?;
+    let rows=q.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"list_id":r.get::<_,String>(2)?,
+        "state":r.get::<_,String>(3)?,"claimed_at":r.get::<_,Option<String>>(4)?,
+        "deadline":r.get::<_,String>(5)?,
+    }))).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    Ok(rows)
+}
+
 fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
     let at=now.to_rfc3339();
     settle_expired(c,&at)?;
+    // X 名单有独立租约账本。激活前先把 SW 重启孤儿/15 分钟无进展单
+    // 按服务端时钟结清；仍是真实在办的 claimed/capturing 再由下方 fail-closed
+    // 阻断，避免重复制造 job98 型 mid-capture 孤儿。
+    crate::morning_round::x_lists::settle_expired(c,&at)?;
     let preparing=activation_row_briefs(c,"WHERE state='preparing'",[])?;
     let unknown=activation_row_briefs(c,
         "WHERE state='unknown' AND receipt IS NULL AND intent_at IS NOT NULL
@@ -659,12 +677,14 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
     }
     let desktop_open=activation_desktop_open_rows(c)?;
     let desktop_shot=activation_desktop_shot_rows(c)?;
+    let x_list_active=activation_x_list_rows(c)?;
     Ok(json!({
         "preparing":preparing,
         "unknown_submission_risk":unknown,
         "queued_deadline_within_activation_window":deadline_risk,
         "desktop_open_requests":desktop_open,
         "desktop_shot_requests":desktop_shot,
+        "x_list_active_captures":x_list_active,
         "worker_telemetry_busy":telemetry_busy,
         "windows":{
             "activation_gate_seconds":ACTIVATION_GATE_SECONDS,
@@ -675,7 +695,7 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
 }
 
 fn activation_has_blockers(blockers:&Value)->bool{
-    ["preparing","unknown_submission_risk","queued_deadline_within_activation_window","desktop_open_requests","desktop_shot_requests","worker_telemetry_busy"]
+    ["preparing","unknown_submission_risk","queued_deadline_within_activation_window","desktop_open_requests","desktop_shot_requests","x_list_active_captures","worker_telemetry_busy"]
         .iter().any(|key|blockers[*key].as_array().is_some_and(|rows|!rows.is_empty()))
 }
 
@@ -2389,6 +2409,53 @@ mod tests {
              VALUES(?1,'2026-12-28',?1,'writer',1,'publish','chrome','{}',?2,?3,?4,?3,?5,?6)",
             rusqlite::params![id, state, &now, deadline, intent_at.as_ref().map(|_| &now), intent_at],
         ).unwrap();
+    }
+
+    fn activation_insert_x_list_job(app: &crate::App, id: i64, state: &str) {
+        let c = crate::connection(&app.db).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let deadline = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        c.execute(
+            "INSERT INTO x_list_intake_jobs(id,day,list_id,actor,package,state,granted_at,due_at,deadline,claimed_at)
+             VALUES(?1,'2026-12-28',?1,'tester','{}',?2,?3,?3,?4,?3)",
+            rusqlite::params![id, state, now, deadline],
+        ).unwrap();
+    }
+
+    #[test]
+    fn activation_refuses_active_x_list_capture_without_touching_chrome() {
+        let (app, _root) = activation_fixture("refuse-x-list", "activation-target-test-r162");
+        activation_insert_x_list_job(&app, 801, "capturing");
+        let ran = std::cell::Cell::new(false);
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            ran.set(true);
+            Ok(json!({"stopped": true}))
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["blockers"]["x_list_active_captures"].as_array().unwrap().len(), 1);
+        assert!(!ran.get(), "active x-list capture must fail closed before Chrome is stopped");
+    }
+
+    #[test]
+    fn activation_settles_inactive_x_list_lease_before_lifting_gate() {
+        let (app, _root) = activation_fixture("settle-x-list", "activation-target-test-r162");
+        activation_insert_x_list_job(&app, 802, "claimed");
+        let old = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+        crate::connection(&app.db).unwrap()
+            .execute("UPDATE x_list_intake_jobs SET claimed_at=?1 WHERE id=802", [&old]).unwrap();
+        let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
+            Ok(json!({"stopped": true}))
+        }).unwrap();
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED,
+            "inactive x-list lease must be settled instead of blocking activation forever: {body}");
+        let c = crate::connection(&app.db).unwrap();
+        let (state, receipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM x_list_intake_jobs WHERE id=802", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "undelivered");
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["reason"], json!("lease_heartbeat_expired"));
+        assert_eq!(receipt["detection"], json!("inactivity_timeout"));
     }
 
     #[test]

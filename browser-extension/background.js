@@ -4721,6 +4721,15 @@ async function reportTelemetry(){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
   }
 }
+async function reportBootTelemetryAndReleaseListLane(){
+  // 顺序是契约：先让服务端 durable 登记本次 BOOTED_AT，再询问 X 名单 next。
+  // 服务端只有在看到同实例新一代 boot 后，才能把上一代 worker 留下的
+  // claimed/capturing 判定为孤儿并释放串行位；并发发请求会把这步退化成
+  // 最长 30 秒的竞态。reportTelemetry 自己记录错误且不抛出，因此即使
+  // 遥测失败也仍会进入 list poll 的正常 30 秒重试链。
+  await reportTelemetry();
+  await listTransport.poll().catch(()=>{});
+}
 let pollDueBusy=false;
 async function pollDue(){
   // 12-23 r146：短帖投递串行闸。旧版每个30秒alarm都问next并立刻claim；前一单在预算等待(preparing)时
@@ -4789,7 +4798,10 @@ chrome.runtime.onStartup.addListener(()=>{
   void pollDue();
 });
 chrome.alarms.create(POLL,{periodInMinutes:0.5,persistAcrossSessions:true});
-void reportTelemetry();
+// Service-worker 启动本身就是孤儿回收触发点：先 durable 登记新 boot，
+// 再询问服务端 next；服务端据此识别上一代 worker 留下的 claimed/capturing
+// 并结算释放串行位。失败不吞进业务路径，30 秒 alarm 仍会重试。
+void reportBootTelemetryAndReleaseListLane();
 chrome.alarms.onAlarm.addListener(async alarm=>{
   if(alarm.name===CLOSEOUT_ALARM){
     if(!reloading)void runOrphanSweep("periodic").catch(()=>{});

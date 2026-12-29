@@ -95,6 +95,7 @@
     const note=(result,extra)=>{pollDiag.last={at:iso(),result,...(extra||{})};};
     const skip=(reason)=>{pollDiag.calls++;pollDiag.skipped[reason]=(pollDiag.skipped[reason]||0)+1;note("skipped_"+reason);};
     const diagnostics=()=>({calls:pollDiag.calls,skipped:{...pollDiag.skipped},last:pollDiag.last,
+      busy,lease_heartbeat:pollDiag.lease_heartbeat||null,
       held:pollDiag.held||0,next_id:pollDiag.next_id,claim_id:pollDiag.claim_id,error:pollDiag.error});
     function claimSourcePage(sender) {
       const slot=sourcePage;
@@ -142,6 +143,38 @@
         dom_forensics: null,  // 判死路径临终 DOM 取证
       };
       let finish;
+      // 领取租约续租心跳：序号只在页面脚本/批次处理真实前进时递增。
+      // 服务端只接受序号变化的心跳；worker 进程活着但采集状态机不前进时，
+      // 同序号心跳不会延长失活计时。SW 崩溃后心跳自然停止。
+      let leaseProgress=0;
+      let heartbeatTimer=null;
+      let heartbeatInFlight=false;
+      const noteProgress=()=>{leaseProgress+=1;};
+      async function sendLeaseHeartbeat(){
+        if(heartbeatInFlight)return;
+        heartbeatInFlight=true;
+        try{
+          const result=await call(token,{action:"heartbeat",id:job.id,lease,
+            progress:leaseProgress,phase:proven?"capture":"entry"},ep);
+          pollDiag.lease_heartbeat={at:iso(),progress:leaseProgress,
+            renewed:result?.renewed===true,error:null};
+        }catch(error){
+          pollDiag.lease_heartbeat={at:iso(),progress:leaseProgress,renewed:false,
+            error:String(error?.message||error).slice(0,120)};
+        }finally{
+          heartbeatInFlight=false;
+        }
+      }
+      function startLeaseHeartbeat(){
+        if(heartbeatTimer!==null)return;
+        heartbeatTimer=setInterval(()=>{void sendLeaseHeartbeat()},60_000);
+        void sendLeaseHeartbeat();
+      }
+      function stopLeaseHeartbeat(){
+        if(heartbeatTimer===null)return;
+        clearInterval(heartbeatTimer);
+        heartbeatTimer=null;
+      }
       // 裸吞审计（12-20 四期裁决）：有记账价值的静默 catch 一律进 swallowLog,
       // 随 finish detail（失败单）或 capture 原文（成功单）上交；收尾阶段
       // （finish 已寄出后）的记账走 note() 进 pollDiag 心跳诊断。
@@ -161,6 +194,7 @@
           throw new Error("list_intake_packet_unconfirmed");
         }
         assertWindow();
+        startLeaseHeartbeat();
         const family=ep===shadowEndpoint?"shadow":"authority";
         if(!await tabLedger.reserveList(job.id,waitingPage,packet.list_url,family,lease))
           throw new Error("list_intake_previous_window_pending");
@@ -319,7 +353,10 @@
             const [entry] = await chrome.scripting.executeScript({target:{tabId:id,documentIds:[documentId]},func,args});
             guardStop();
             if (!entry || entry.documentId !== documentId || entry.error) throw new Error("list_intake_document_changed");
-            if (!entry.result?.list_intake_visibility_wait) return entry.result;
+            if (!entry.result?.list_intake_visibility_wait){
+              noteProgress();
+              return entry.result;
+            }
           }
         }
         async function navigate(id, url) {
@@ -484,26 +521,30 @@
         }
 
         // 批次级增量落盘（设计 a）：每批一次上行，失败只记 note() 静默降级，
-        // 不 throw、不重试到阻塞采集；finish 仍是权威全集。
+        // 不 throw、不重试到阻塞采集；finish 仍是权威全集。服务端在补缺重排后
+        // 下发 batch_base；批次号在原 job 的断点账上继续递增，绝不从 0 覆盖。
+        const batchBase=Number.isSafeInteger(job.batch_base)&&job.batch_base>=0?Math.floor(job.batch_base):0;
         async function onBatch(batchNo, batchRows) {
+          noteProgress();
           const rows = Array.isArray(batchRows) ? batchRows : [];
+          const uploadBatchNo=batchBase+batchNo;
           const idOf = row => {
             const id = row?.status_id ?? row?.id;
             return typeof id === "string" || typeof id === "number" ? String(id) : null;
           };
           try {
             const result = await call(token, {
-              action: "batch", id: job.id, lease, batch_no: batchNo, rows,
+              action: "batch", id: job.id, lease, batch_no: uploadBatchNo, rows,
               first_id: idOf(rows[0]), last_id: idOf(rows[rows.length - 1]),
             }, ep);
             if (result?.ok !== true) {
-              note("batch_rejected", {id:job.id, batch_no:batchNo, rows:rows.length});
+              note("batch_rejected", {id:job.id, batch_no:uploadBatchNo, rows:rows.length});
             } else {
               note(result.idempotent ? "batch_idempotent" : "batch_stored",
-                {id:job.id, batch_no:batchNo, rows:rows.length});
+                {id:job.id, batch_no:uploadBatchNo, rows:rows.length});
             }
           } catch (error) {
-            note("batch_upload_failed", {id:job.id, batch_no:batchNo,
+            note("batch_upload_failed", {id:job.id, batch_no:uploadBatchNo,
               error:String(error?.message || error).slice(0,120)});
           }
         }
@@ -577,6 +618,7 @@
             ...(error?.visibilityTimeout?{visibility_timeout:error.visibilityTimeout}:{}),
             ...(!proven&&identity?{list_identity:identity}:{})}};
       }
+      stopLeaseHeartbeat();
       if(localEntryUnavailable && finish.outcome==="failed" &&
           /^(?:x_list_collect_failed:)?list_intake_local_entry_unavailable$/.test(finish.reason)){
         finish.detail.local_entry={phase:"before_navigation",reason:"address_unavailable",navigation_dispatched:false};
