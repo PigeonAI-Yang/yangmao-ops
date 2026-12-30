@@ -7,7 +7,9 @@ type Subscription={
   id:string;
   name:string;
   configured?:boolean;
+  delivery_type?:"http"|"orca_cli";
   target?:string;
+  orca_target?:string|null;
   enabled?:boolean;
   events?:string[];
   debounce_seconds?:number;
@@ -34,6 +36,8 @@ type Delivery={
   latest_at?:string;
   attempted_at?:string|null;
   http_status?:number|null;
+  last_status?:number|null;
+  delivery_type?:"http"|"orca_cli";
   error?:string|null;
 };
 type LegacyConfig={
@@ -77,6 +81,8 @@ function SubscriptionEditor({
   onDelete?:(id:string)=>Promise<void>;
 }){
   const editing=!!subscription;
+  const originalDeliveryType=subscription?.delivery_type||"http";
+  const [deliveryType,setDeliveryType]=useState<"http"|"orca_cli">(originalDeliveryType);
   const [min,max]=defaults?.debounce_range||[0,300];
   const allEvents=subscription?.events?.includes("*")||false;
   const selected=new Set(subscription?.events||[]);
@@ -87,14 +93,19 @@ function SubscriptionEditor({
     const events=picked.includes("*")?["*"]:picked;
     const body:Record<string,unknown>={
       name:String(form.get("name")||""),
+      delivery_type:deliveryType,
       enabled:form.get("enabled")==="on",
       events,
       debounce_seconds:Number(form.get("debounce_seconds")||0),
       channel:String(form.get("channel")||""),
       recipient:String(form.get("recipient")||""),
     };
-    const url=String(form.get("url")||"").trim();
-    if(url)body.url=url;
+    if(deliveryType==="orca_cli"){
+      body.orca_target=String(form.get("orca_target")||"").trim();
+    }else{
+      const url=String(form.get("url")||"").trim();
+      if(url)body.url=url;
+    }
     await onSubmit(body,!editing);
   };
   return (
@@ -107,17 +118,41 @@ function SubscriptionEditor({
               <td><input name="name" defaultValue={subscription?.name||""} maxLength={80} required placeholder="例如：COO 哈基米-采集与终审"/></td>
             </tr>
             <tr>
+              <th scope="row">投递方式</th>
+              <td>
+                <div className="ds-inline-actions">
+                  <label><input type="radio" name="delivery_type" value="http" checked={deliveryType==="http"} onChange={()=>setDeliveryType("http")}/> HTTP Webhook</label>
+                  <label><input type="radio" name="delivery_type" value="orca_cli" checked={deliveryType==="orca_cli"} onChange={()=>setDeliveryType("orca_cli")}/> 本机 Orca CLI</label>
+                </div>
+              </td>
+            </tr>
+            {deliveryType==="http"?(
+            <tr>
               <th scope="row">Webhook 地址{subscription?.configured?`（已配置：${subscription.target||"本机"}）`:""}</th>
               <td>
                 <input
                   type="password"
                   name="url"
                   autoComplete="off"
-                  required={!editing}
-                  placeholder={editing?"留空保持原地址；粘贴新地址即轮换":"粘贴 Orca 或通用 Agent Webhook 地址"}
+                  required={!editing||originalDeliveryType!=="http"}
+                  placeholder={editing&&originalDeliveryType==="http"?"留空保持原地址；粘贴新地址即轮换":"粘贴 Orca 或通用 Agent Webhook 地址"}
                 />
               </td>
             </tr>
+            ):(
+            <tr>
+              <th scope="row">Orca 目标</th>
+              <td>
+                <input
+                  name="orca_target"
+                  defaultValue={subscription?.orca_target||""}
+                  maxLength={80}
+                  required
+                  placeholder="bot:CEO SWE / automation:<uuid> / session:<orca_session_id>"
+                />
+              </td>
+            </tr>
+            )}
             <tr>
               <th scope="row">订阅事件</th>
               <td>
@@ -152,7 +187,7 @@ function SubscriptionEditor({
         </table>
         <div className="ds-inline-actions">
           <Button variant="primary" size="sm" type="submit" disabled={busy}>{editing?"保存订阅":"创建订阅"}</Button>
-          {editing&&onPing&&<Button size="sm" disabled={busy} onClick={()=>void onPing(subscription.id)}>发送测试 Ping</Button>}
+          {editing&&onPing&&<Button size="sm" disabled={busy} onClick={()=>void onPing(subscription.id)}>{deliveryType==="orca_cli"?"只读连通校验":"发送测试 Ping"}</Button>}
           {editing&&onDelete&&<Button variant="danger" size="sm" disabled={busy} onClick={()=>void onDelete(subscription.id)}>删除订阅</Button>}
         </div>
       </fieldset>
@@ -270,7 +305,7 @@ export function EventWebhooksCard(){
         actions={<Button variant="primary" size="sm" onClick={()=>setShowCreate(v=>!v)}>{showCreate?"收起新建":"新建订阅"}</Button>}
       >
         <p className="ds-note">
-          Webhook 只是门铃：下游收到轻量事件后按 `pull_hint` 拉取权威 API。完整地址等同密码，保存后页面与 API 只回显主机；`http://` 仅允许本机回环地址，远端必须使用 `https://`。
+          Webhook 只是门铃：下游收到轻量事件后按 `pull_hint` 拉取权威 API。本机团队首选「本机 Orca CLI」，无需粘贴密钥 URL；HTTP 完整地址等同密码，保存后页面与 API 只回显主机，`http://` 仅允许本机回环地址，远端必须使用 `https://`。Orca CLI 的默认 Ping 只做只读连通校验，不向 Bot 发测试消息。
         </p>
         <details className="ds-details">
           <summary>标准事件目录（{catalog.length} 类）</summary>
@@ -294,7 +329,7 @@ export function EventWebhooksCard(){
         )}
         {error&&<p className="ds-note ds-note--danger">{error}</p>}
         {!error&&!data&&<p className="ds-note">正在读取订阅…</p>}
-        {data&&subscriptions.length===0&&<p className="ds-note">还没有订阅。新建一条订阅，或先在 Orca/通用 Agent 侧准备接收地址。</p>}
+        {data&&subscriptions.length===0&&<p className="ds-note">还没有订阅。本机团队可直接新建 Orca CLI 订阅；外部系统先准备 HTTP 接收地址。</p>}
         {subscriptions.map(subscription=>(
           <details className="ds-details" key={subscription.id}>
             <summary>
@@ -318,17 +353,18 @@ export function EventWebhooksCard(){
       <Panel title="最近投递" meta={<Badge tone="info">最多 30 条</Badge>}>
         {deliveries.length===0?<p className="ds-note">暂无投递记录。创建订阅后可点击「发送测试 Ping」。</p>:(
           <table className="tbl data-table">
-            <thead><tr><th>状态</th><th>订阅</th><th>事件</th><th>业务日</th><th>合并数</th><th>尝试</th><th>HTTP</th><th>最近时间</th><th>错误</th></tr></thead>
+            <thead><tr><th>状态</th><th>订阅</th><th>方式</th><th>事件</th><th>业务日</th><th>合并数</th><th>尝试</th><th>状态码</th><th>最近时间</th><th>错误</th></tr></thead>
             <tbody>
               {deliveries.map(item=>(
                 <tr key={item.id}>
                   <td><Badge tone={statusTone(item.status)}>{item.status}</Badge></td>
                   <td>{item.subscription_name}</td>
+                  <td>{item.delivery_type==="orca_cli"?"Orca CLI":"HTTP"}</td>
                   <td><code>{item.event}</code></td>
                   <td>{item.day}</td>
                   <td>{item.count}</td>
                   <td>{item.attempts}</td>
-                  <td>{item.http_status||"—"}</td>
+                  <td>{item.last_status??item.http_status??"—"}</td>
                   <td>{bjTime(item.attempted_at||item.latest_at)}</td>
                   <td>{item.error?<span title={item.error}>{item.error.slice(0,80)}</span>:"—"}</td>
                 </tr>

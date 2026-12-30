@@ -119,21 +119,25 @@ GET    /api/webhooks/deliveries?limit=30
 ```json
 {
   "name": "COO 哈基米-采集与终审",
-  "url": "<完整 webhook URL；仅创建或轮换时提交>",
+  "delivery_type": "orca_cli",
+  "orca_target": "bot:COO 哈基米",
   "enabled": true,
-  "events": ["intake.closed", "writing.approved"],
+  "events": ["intake.closed", "writing.proofed"],
   "debounce_seconds": 20,
   "channel": "x",
   "recipient": "哈基米"
 }
 ```
 
+- `delivery_type` 可选 `"orca_cli"`（本机团队首选）或 `"http"`（外部系统通用）；省略时按旧契约默认 `"http"`。
+- `delivery_type:"orca_cli"` 时不传 `url`，必须传 `orca_target`。受控格式只有三种：`bot:<name>`（如 `bot:CEO SWE`）、`automation:<uuid>`（标准 UUID）、`session:<orca_session_id>`（也接受裸 UUID）。目标最长 80 字符，空值、控制字符、换行、非法前缀或非 UUID 一律 400。
+- `delivery_type:"http"` 时沿用旧契约提交完整 `url`；不能同时携带 `orca_target`。`url` 密钥级保管：GET 永不回显完整路径，只返回 `configured:true` 与主机级 `target`。`https://` 可配置远端；`http://` 只允许 `127.0.0.1`/`localhost`。URL 不能带用户名密码或 fragment。**完整 webhook URL 等同密码，不复制到聊天、Issue、日志或本文档。**
+- 编辑时切换投递方式会清除不再使用的一侧配置：切到 `orca_cli` 清除已存 HTTP URL 密钥，切回 `http` 清除 `orca_target`；从 Orca 切回 HTTP 必须同时提交新 `url`。
 - `events` 必填，可精确多选，也可用 `["*"]` 订阅全部标准事件。
-- `debounce_seconds` 范围 `0–300`，默认 `20`。同一 `(subscription_id,event_type,day)` 在窗口内合并为一次 POST。
+- `debounce_seconds` 范围 `0–300`，默认 `20`。同一 `(subscription_id,event_type,day)` 在窗口内合并为一次投递。
 - `channel`/`recipient` 是可选轻量过滤；留空或省略表示不过滤。更新时把字段传空字符串可清除过滤。
-- `url` 密钥级保管：GET 永不回显完整路径，只返回 `configured:true` 与主机级 `target`。`https://` 可配置远端；`http://` 只允许 `127.0.0.1`/`localhost`。URL 不能带用户名密码或 fragment。**完整 webhook URL 等同密码，不复制到聊天、Issue、日志或本文档。**
-- `POST /api/webhooks/subscriptions/:id/ping` 写入 `webhook.ping` 并立即尝试投递；这是显式连通性测试，不受订阅事件多选、轻量过滤或停用状态影响。响应与 `/api/webhooks/deliveries` 可查看 `status/attempts/http_status/error`。
-- 推送失败按 5s、15s、60s、300s 退避重试；接收端必须用 `delivery_id` 幂等去重。
+- `POST /api/webhooks/subscriptions/:id/ping` 写入 `webhook.ping` 并立即尝试投递；这是显式连通性测试，不受订阅事件多选、轻量过滤或停用状态影响。HTTP 订阅仍真实 POST；`orca_cli` 订阅默认只做只读连通校验（`orca status` + 目标存在性核对），不向 Bot 发测试消息、不消耗 AI Token。只有请求体显式传 `{"live":true}` 才发送一次真实测试门铃。
+- 推送失败按 5s、15s、60s、300s 退避重试；接收端必须用 `delivery_id` 幂等去重。`/api/webhooks/deliveries` 的 `last_status` 对 HTTP 是响应状态码，对 Orca CLI 是进程退出码；`error` 是截断后的 stderr/stdout 摘要。
 
 ### 4.2 标准事件目录
 
@@ -174,9 +178,55 @@ GET    /api/webhooks/deliveries?limit=30
 
 `entities` 最多 20 条摘要，超出时 `truncated:true`；完整状态必须按 `pull_hint` 拉取。`subject` 是稳定折叠键，适配 Orca 的 `subject-from=body.subject`。
 
-### 4.4 Orca 自动化卡（推荐宿主）
+### 4.4 本机 Orca CLI 投递（本机团队首选）
 
-按职责创建一张或多张 bot automation；接收端自行决定订阅哪些事件。事件规则建议：
+`delivery_type:"orca_cli"` 让工作台在投递线程里直接调用本机官方 `orca` CLI，不经过 webhook URL，也不需要 Owner 手工 Copy URL。服务端使用 `std::process::Command::new` 逐参数执行，不经过 `cmd /c`、PowerShell 或 shell 拼接；可用 `YANGMAO_ORCA_CLI` 覆盖 CLI 路径（默认 `orca`），每次调用 15 秒超时强杀并进入既有 Outbox 重试。
+
+目标与执行映射：
+
+| `orca_target` | 投递命令 | 适用 |
+| --- | --- | --- |
+| `bot:<name>` | `orca orchestration send --to <target> --type handoff --subject <subject> --body-file - --retry-request <delivery_id> --json`，门铃正文走 stdin | 首选：直接唤醒本机岗位 Bot 的 Home Chat |
+| `automation:<uuid>` | `orca automations run <uuid> --json` | 触发一张已配置好的 Orca 自动化卡；事件详情不在命令中传递，自动化应自行回读权威 API |
+| `session:<orca_session_id>` | `orca agent send <id> <text> --retry-request <delivery_id> --json` | 精确投递到既有会话；裸 UUID 会补成 `orca_session_id:<uuid>` |
+
+发给 Bot/Session 的门铃正文是简洁中文摘要，包含 `event`、`day`、`count`、`delivery_id`、`pull_hint`、摘要和前 5 个实体提示，并明确要求接收端回读权威 API。`--retry-request <delivery_id>` 在 5s/15s/60s/300s 重试间保持不变，供 Orca 侧幂等去重。
+
+AI 自助创建 4 岗本机订阅的推荐配置（按现场 Bot 名；只在 Owner/lead 授权配置生产订阅时执行）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8774/api/webhooks/subscriptions \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"name":"工作台事件·校对","delivery_type":"orca_cli","orca_target":"bot:校对","enabled":true,"events":["writing.submitted_for_review"],"debounce_seconds":20}'
+
+curl -sS -X POST http://127.0.0.1:8774/api/webhooks/subscriptions \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"name":"工作台事件·写手","delivery_type":"orca_cli","orca_target":"bot:写手","enabled":true,"events":["plan.updated"],"debounce_seconds":20}'
+
+curl -sS -X POST http://127.0.0.1:8774/api/webhooks/subscriptions \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"name":"工作台事件·COO 哈基米","delivery_type":"orca_cli","orca_target":"bot:COO 哈基米","enabled":true,"events":["intake.closed","writing.proofed"],"debounce_seconds":20}'
+
+curl -sS -X POST http://127.0.0.1:8774/api/webhooks/subscriptions \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"name":"工作台事件·CEO SWE","delivery_type":"orca_cli","orca_target":"bot:CEO SWE","enabled":true,"events":["writing.approved","writing.assignment_overdue","ops.incident"],"debounce_seconds":20}'
+```
+
+验收口径：
+
+```bash
+curl -sS http://127.0.0.1:8774/api/webhooks/subscriptions
+curl -sS -X POST http://127.0.0.1:8774/api/webhooks/subscriptions/<id>/ping
+curl -sS 'http://127.0.0.1:8774/api/webhooks/deliveries?limit=30'
+```
+
+GET 应返回每条订阅的 `delivery_type:"orca_cli"`、`configured:true` 与完整 `orca_target`（无密钥）。不带请求体的 Ping 只验证 `orca status` 和目标存在性：Bot 核对 `orca bot list`，Automation 核对 `orca automations show <uuid>`，Session 核对 `orca agent show <id>`；它不会向岗位发消息。需要真实唤醒演练时必须显式 `POST {"live":true}`，并由 Owner/lead 授权，因为那会消耗 Bot Token。
+
+### 4.5 Orca 自动化卡（HTTP Webhook 宿主）
+
+已有的「工作台事件·岗位」Orca webhook automation 仍可作为 HTTP 接收宿主使用；它适合保留旧链路或比较投递语义，但创建/轮换 webhook URL 仍需要 Owner 在 Orca 卡上点 **Copy URL**。本机新接入优先使用上一节 `orca_cli` 直连，AI 不根据 hook id 拼 URL，不要求、不代收、不转发 webhook URL。
+
+若确需新建 HTTP webhook 自动化卡，事件规则建议：
 
 - 事件：`webhook.call`
 - 精确过滤：`where="body.event = writing.submitted_for_review"`（或接收端实际订阅的事件）；不要用裸 `webhook.call`
@@ -190,9 +240,7 @@ CLI 形状（按实际 bot 名替换；注意 shell 引号）：
 orca automations create   --bot <岗位bot>   --name "工作台事件·送校校对"   --on 'webhook.call where="body.event = writing.submitted_for_review" pick=body.text,body.event,body.day,body.count,body.pull_hint subject-from=body.subject'   --runs-in chat   --enabled   --prompt '你是羊毛团写作交接链的校对。被 webhook 唤醒时，先按 pull_hint 或 http://127.0.0.1:8774/api/role-work/open 回读原任务，再按 yangmao-workbench skill 办理。delivery_id 只用于去重；重复唤醒先对账，不重复交付。'   --json
 ```
 
-Orca 不提供打印 webhook URL 的命令；创建后让 Owner 在 Orca 卡上点 **Copy URL**，再由本人粘贴到工作台「设置 → 事件 Webhook」。AI 不根据 hook id 拼 URL，不要求、不代收、不转发 webhook URL。
-
-### 4.5 通用 HTTP webhook 宿主
+### 4.6 通用 HTTP webhook 宿主
 
 非 Orca 接收端也必须满足同一契约：
 
@@ -202,7 +250,7 @@ Orca 不提供打印 webhook URL 的命令；创建后让 Owner 在 Orca 卡上�
 4. 用 `pull_hint` 与 `entities` 回读原单，按当前状态决定动作；webhook 只是提醒，不是业务授权或状态真相。
 5. webhook URL 不外传；跨机器接收优先 HTTPS，本机回环才可 HTTP。
 
-### 4.6 旧写作交接 webhook 兼容
+### 4.7 旧写作交接 webhook 兼容
 
 `GET/PUT /api/writing-handoff/notification-config` 仍保留，旧 payload 类型仍是 `yangmao.writing_handoff_notification`；旧链路仍按顶层 `recipient` 分流，既有 Orca 自动化可继续使用 `subject-from=body.recipient` 直到完成切换。`assigned_timeout_minutes` 仍控制看板未领取高亮，也作为 `writing.assignment_overdue` 的阈值。
 

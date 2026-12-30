@@ -4,14 +4,20 @@ use rusqlite::Connection;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
-fn temp_db(name: &str) -> (PathBuf, PathBuf) {
+fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "ym-workbench-webhooks-{name}-{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     ));
     fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn temp_db(name: &str) -> (PathBuf, PathBuf) {
+    let dir = temp_dir(name);
     let db = dir.join("ops.sqlite3");
     let _ = crate::connection(&db).unwrap();
     (dir, db)
@@ -35,7 +41,9 @@ fn event_count(db: &Path, event_type: &str) -> i64 {
 fn add_subscription(c: &Connection, url: &str, events: Vec<String>, debounce: i64) -> String {
     insert_subscription(c, &SubscriptionCreate {
         name: "测试订阅".into(),
-        url: url.into(),
+        delivery_type: None,
+        url: Some(url.into()),
+        orca_target: None,
         enabled: Some(true),
         events,
         debounce_seconds: Some(debounce),
@@ -100,6 +108,154 @@ fn request_body(request: &str) -> &str {
     request.split("\r\n\r\n").nth(1).unwrap_or("")
 }
 
+struct OrcaEnvGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+}
+impl Drop for OrcaEnvGuard<'_> {
+    fn drop(&mut self) {
+        std::env::remove_var("YANGMAO_ORCA_CLI");
+        std::env::remove_var("MOCK_ORCA_DIR");
+    }
+}
+
+fn orca_env(mock: &Path, mock_dir: &Path) -> OrcaEnvGuard<'static> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::env::set_var("YANGMAO_ORCA_CLI", mock);
+    std::env::set_var("MOCK_ORCA_DIR", mock_dir);
+    OrcaEnvGuard { _lock: lock }
+}
+
+fn compile_mock_orca(dir: &Path) -> PathBuf {
+    let source = r#"
+use std::{env,fs,io::{Read,Write},process,thread,time::Duration};
+fn json_text(value:&str)->String{
+    let mut out=String::from("\"");
+    for ch in value.chars(){
+        match ch{
+            '\\'=>out.push_str("\\\\"),
+            '\"'=>out.push_str("\\\""),
+            '\n'=>out.push_str("\\n"),
+            '\r'=>out.push_str("\\r"),
+            '\t'=>out.push_str("\\t"),
+            ch if ch.is_control()=>out.push_str(&format!("\\u{:04x}",ch as u32)),
+            ch=>out.push(ch),
+        }
+    }
+    out.push('\"');
+    out
+}
+fn main(){
+    let args:Vec<String>=env::args().skip(1).collect();
+    let mut input=String::new();
+    let _=std::io::stdin().read_to_string(&mut input);
+    let dir=env::var("MOCK_ORCA_DIR").expect("MOCK_ORCA_DIR");
+    let dir=std::path::Path::new(&dir);
+    let args_json=args.iter().map(|x|json_text(x)).collect::<Vec<_>>().join(",");
+    let line=format!("{{\"args\":[{}],\"input\":{}}}\n",args_json,json_text(&input));
+    fs::OpenOptions::new().create(true).append(true).open(dir.join("invocations.jsonl")).unwrap().write_all(line.as_bytes()).unwrap();
+    let mode=fs::read_to_string(dir.join("mode.txt")).unwrap_or_default();
+    let key=args.join(" ");
+    if mode.trim()=="hang" && key.starts_with("orchestration send"){
+        loop{thread::sleep(Duration::from_secs(60))}
+    }
+    let mut code=0;
+    if mode.trim()=="fail" && key.starts_with("orchestration send"){
+        code=7;
+        eprintln!("mock orca failure");
+    }
+    let stdout=if args.first().map(String::as_str)==Some("status"){
+        "{\"ok\":true,\"result\":{\"runtime\":{\"state\":\"ready\",\"reachable\":true}}}"
+    }else if args.first().map(String::as_str)==Some("bot") && args.get(1).map(String::as_str)==Some("list"){
+        "{\"ok\":true,\"result\":{\"bots\":[{\"name\":\"CEO SWE\"},{\"name\":\"COO 哈基米\"},{\"name\":\"写手\"},{\"name\":\"校对\"}]}}"
+    }else{
+        "{\"ok\":true,\"result\":{\"accepted\":true}}"
+    };
+    println!("{stdout}");
+    process::exit(code);
+}
+"#;
+    let rs = dir.join("mock-orca.rs");
+    let exe = dir.join(if cfg!(windows) { "mock-orca.exe" } else { "mock-orca" });
+    fs::write(&rs, source).unwrap();
+    let output = std::process::Command::new("rustc")
+        .arg(&rs)
+        .arg("-O")
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "mock rustc failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    exe
+}
+
+fn install_mock_orca(dir: &Path, mode: &str) -> (PathBuf, OrcaEnvGuard<'static>) {
+    fs::write(dir.join("mode.txt"), mode).unwrap();
+    let exe = compile_mock_orca(dir);
+    let guard = orca_env(&exe, dir);
+    (exe, guard)
+}
+
+fn set_mock_mode(dir: &Path, mode: &str) {
+    fs::write(dir.join("mode.txt"), mode).unwrap();
+}
+
+fn mock_invocations(dir: &Path) -> Vec<Value> {
+    fs::read_to_string(dir.join("invocations.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn add_orca_subscription(c: &Connection, target: &str, events: Vec<String>, debounce: i64) -> String {
+    insert_subscription(c, &SubscriptionCreate {
+        name: "Orca 测试订阅".into(),
+        delivery_type: Some("orca_cli".into()),
+        url: None,
+        orca_target: Some(target.into()),
+        enabled: Some(true),
+        events,
+        debounce_seconds: Some(debounce),
+        channel: None,
+        recipient: None,
+    }).unwrap()
+}
+
+fn emit_test_event(c: &Connection, n: i64) {
+    let tx = c.unchecked_transaction().unwrap();
+    emit_tx(
+        &tx,
+        "writing.approved",
+        "2026-12-29",
+        &format!("WH-{n}"),
+        &format!("第 {n} 篇"),
+        "x",
+        "哈基米",
+        json!({"n":n}),
+    ).unwrap();
+    tx.commit().unwrap();
+}
+
+fn force_due(db: &Path) {
+    let c = Connection::open(db).unwrap();
+    c.execute("UPDATE workbench_webhook_deliveries SET next_attempt_at=NULL", []).unwrap();
+}
+
+fn delivery_row(db: &Path) -> (String, String, i64, Option<i64>, Option<String>) {
+    let c = Connection::open(db).unwrap();
+    c.query_row(
+        "SELECT delivery_id,status,attempts,last_status,error FROM workbench_webhook_deliveries ORDER BY created_at LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).unwrap()
+}
+
 #[test]
 fn url_validation_matches_secret_and_loopback_policy() {
     assert!(validate_url("https://hooks.example.test/orca/secret").is_ok());
@@ -120,7 +276,9 @@ async fn subscription_crud_redacts_secret_and_validates_events() {
         crate::finish_entry_tests::host_headers(),
         Json(SubscriptionCreate {
             name: "外部监控".into(),
-            url: "https://hooks.example.test/orca/secret-key".into(),
+            delivery_type: None,
+            url: Some("https://hooks.example.test/orca/secret-key".into()),
+            orca_target: None,
             enabled: Some(true),
             events: vec!["ops.incident".into(), "writing.approved".into()],
             debounce_seconds: Some(45),
@@ -139,7 +297,9 @@ async fn subscription_crud_redacts_secret_and_validates_events() {
         Route(id.clone()),
         Json(SubscriptionPatch {
             name: Some("外部监控-改名".into()),
+            delivery_type: None,
             url: None,
+            orca_target: None,
             enabled: Some(false),
             events: Some(vec!["*".into()]),
             debounce_seconds: Some(0),
@@ -181,6 +341,7 @@ async fn ping_subscription_posts_immediately_and_records_delivery() {
             State(app),
             crate::finish_entry_tests::host_headers(),
             Route(id),
+            None,
         ).await.unwrap()
     };
     assert_eq!(result.0["delivery"]["status"], json!("delivered"));
@@ -519,5 +680,412 @@ fn legacy_role_webhook_migrates_as_disabled_copy_without_secret_echo() {
         |r| r.get(0),
     ).unwrap();
     assert!(!remaining, "旧配置清除角色后，未接管的停用迁移副本必须随密钥一起删除");
+    let _ = fs::remove_dir_all(dir);
+}
+
+
+#[test]
+fn orca_target_validation_accepts_controlled_shapes_and_rejects_injection() {
+    assert!(validate_orca_target("bot:CEO SWE").is_ok());
+    assert!(validate_orca_target("bot:COO 哈基米").is_ok());
+    assert!(validate_orca_target("automation:497bafa9-5a97-4f85-9e48-2b211b8f31fa").is_ok());
+    assert!(validate_orca_target("session:orca_session_id:3540ecf3-47c3-4876-b825-81bf5d6b3595").is_ok());
+    assert!(validate_orca_target("session:3540ecf3-47c3-4876-b825-81bf5d6b3595").is_ok());
+    for bad in [
+        "",
+        "bot:",
+        "shell:CEO SWE",
+        "automation:not-a-uuid",
+        "session:orca_session_id:not-a-uuid",
+        "bot:CEO\nSWE",
+        "bot:CEO\tSWE",
+    ] {
+        assert!(validate_orca_target(bad).is_err(), "应拒绝非法目标 {bad:?}");
+    }
+    let long = format!("bot:{}", "长".repeat(80));
+    assert!(validate_orca_target(&long).is_err(), "超过 80 字符必须拒绝");
+    assert!(validate_delivery_config("orca_cli", Some("https://hooks.example.test/x"), Some("bot:CEO SWE")).is_err());
+    assert!(validate_delivery_config("http", None, Some("bot:CEO SWE")).is_err());
+}
+
+#[tokio::test]
+async fn orca_subscription_crud_returns_target_and_rejects_bad_api_input() {
+    let (dir, db) = temp_db("orca-crud");
+    let app = test_app(&db);
+    let created = create_subscription(
+        State(app.clone()),
+        crate::finish_entry_tests::host_headers(),
+        Json(SubscriptionCreate {
+            name: "CEO SWE 门铃".into(),
+            delivery_type: Some("orca_cli".into()),
+            url: None,
+            orca_target: Some("bot:CEO SWE".into()),
+            enabled: Some(true),
+            events: vec!["writing.approved".into()],
+            debounce_seconds: Some(20),
+            channel: None,
+            recipient: None,
+        }),
+    ).await.unwrap();
+    let subscription = created.0["subscription"].clone();
+    let id = subscription["id"].as_str().unwrap().to_owned();
+    assert_eq!(subscription["delivery_type"], json!("orca_cli"));
+    assert_eq!(subscription["configured"], json!(true));
+    assert_eq!(subscription["target"], json!("bot:CEO SWE"));
+    assert_eq!(subscription["orca_target"], json!("bot:CEO SWE"));
+    assert!(subscription.get("url").is_none(), "API 不得凭空暴露或要求 URL 字段");
+
+    for bad_target in [
+        "shell:CEO SWE",
+        "automation:not-a-uuid",
+        "session:not-a-uuid",
+        "bot:CEO\nSWE",
+    ] {
+        let err = update_subscription(
+            State(app.clone()),
+            crate::finish_entry_tests::host_headers(),
+            Route(id.clone()),
+            Json(SubscriptionPatch {
+                name: None,
+                delivery_type: None,
+                url: None,
+                orca_target: Some(bad_target.into()),
+                enabled: None,
+                events: None,
+                debounce_seconds: None,
+                channel: None,
+                recipient: None,
+            }),
+        ).await.err().expect("非法 Orca 目标必须 400");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+    let err = create_subscription(
+        State(app),
+        crate::finish_entry_tests::host_headers(),
+        Json(SubscriptionCreate {
+            name: "坏订阅".into(),
+            delivery_type: Some("orca_cli".into()),
+            url: None,
+            orca_target: Some("automation:not-a-uuid".into()),
+            enabled: Some(true),
+            events: vec!["writing.approved".into()],
+            debounce_seconds: None,
+            channel: None,
+            recipient: None,
+        }),
+    ).await.err().expect("非法 automation UUID 必须 400");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn old_subscription_table_migrates_without_losing_http_rows() {
+    let dir = temp_dir("orca-schema-migration");
+    let db = dir.join("ops.sqlite3");
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE workbench_webhook_subscriptions(
+              subscription_id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              url TEXT NOT NULL,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              events TEXT NOT NULL,
+              debounce_seconds INTEGER NOT NULL DEFAULT 20,
+              channel TEXT,
+              recipient TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO workbench_webhook_subscriptions(
+              subscription_id,name,url,enabled,events,debounce_seconds,created_at,updated_at)
+             VALUES('old-http','旧 HTTP','https://hooks.example.test/secret',1,'[\"writing.approved\"]',20,'2026-12-29T00:00:00Z','2026-12-29T00:00:00Z');",
+        ).unwrap();
+        schema(&c).unwrap();
+        let (delivery_type, orca_target, url): (String, Option<String>, String) = c.query_row(
+            "SELECT delivery_type,orca_target,url FROM workbench_webhook_subscriptions WHERE subscription_id='old-http'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(delivery_type, "http");
+        assert_eq!(orca_target, None);
+        assert_eq!(url, "https://hooks.example.test/secret");
+        let public = subscription_json(&c, "old-http").unwrap().to_string();
+        assert!(public.contains("https://hooks.example.test"));
+        assert!(!public.contains("secret"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_bot_delivery_uses_independent_args_stdin_and_marks_delivered() {
+    let (dir, db) = temp_db("orca-bot-delivery");
+    let (_exe, _guard) = install_mock_orca(&dir, "");
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, "bot:CEO SWE", vec!["writing.approved".into()], 0);
+        emit_test_event(&c, 1);
+    }
+    assert_eq!(drain_once(&db, 2).unwrap(), 1);
+    let invocations = mock_invocations(&dir);
+    assert_eq!(invocations.len(), 1);
+    let args = invocations[0]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(args[0..3], ["orchestration", "send", "--to"]);
+    assert_eq!(args[3], "bot:CEO SWE");
+    assert_eq!(args[4..10], ["--type", "handoff", "--subject", "writing.approved:2026-12-29", "--body-file", "-"]);
+    assert_eq!(args[10], "--retry-request");
+    let (delivery_id, status, attempts, last_status, error) = delivery_row(&db);
+    assert_eq!(args[11], delivery_id);
+    assert_eq!(args[12], "--json");
+    let input = invocations[0]["input"].as_str().unwrap();
+    assert!(input.contains("event: writing.approved"));
+    assert!(input.contains("day: 2026-12-29"));
+    assert!(input.contains("pull_hint: /api/role-work/open"));
+    assert!(input.contains(&format!("delivery_id: {delivery_id}")));
+    assert_eq!((status.as_str(), attempts, last_status, error.as_deref()), ("delivered", 1, Some(0), None));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_automation_delivery_runs_uuid_without_message_body() {
+    let (dir, db) = temp_db("orca-automation-delivery");
+    let (_exe, _guard) = install_mock_orca(&dir, "");
+    let uuid = "497bafa9-5a97-4f85-9e48-2b211b8f31fa";
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, &format!("automation:{uuid}"), vec!["writing.approved".into()], 0);
+        emit_test_event(&c, 1);
+    }
+    assert_eq!(drain_once(&db, 2).unwrap(), 1);
+    let invocations = mock_invocations(&dir);
+    assert_eq!(invocations.len(), 1);
+    let args = invocations[0]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(args, vec!["automations", "run", uuid, "--json"]);
+    assert_eq!(invocations[0]["input"], json!(""));
+    assert_eq!(delivery_row(&db).1, "delivered");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_failure_retries_with_same_retry_request_id() {
+    let (dir, db) = temp_db("orca-retry");
+    let (_exe, _guard) = install_mock_orca(&dir, "fail");
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, "bot:CEO SWE", vec!["writing.approved".into()], 0);
+        emit_test_event(&c, 1);
+    }
+    assert_eq!(drain_once(&db, 2).unwrap(), 0);
+    let (delivery_id, status, attempts, last_status, error) = delivery_row(&db);
+    assert_eq!((status.as_str(), attempts, last_status), ("retry", 1, Some(7)));
+    assert!(error.unwrap().contains("mock orca failure"));
+
+    set_mock_mode(&dir, "");
+    force_due(&db);
+    assert_eq!(drain_once(&db, 2).unwrap(), 1);
+    let invocations = mock_invocations(&dir);
+    assert_eq!(invocations.len(), 2);
+    for invocation in &invocations {
+        let args = invocation["args"].as_array().unwrap();
+        let retry_pos = args.iter().position(|x| x == "--retry-request").unwrap();
+        assert_eq!(args[retry_pos + 1], json!(delivery_id));
+    }
+    let (_, status, attempts, last_status, _) = delivery_row(&db);
+    assert_eq!((status.as_str(), attempts, last_status), ("delivered", 2, Some(0)));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_timeout_is_killed_and_recorded_as_retryable() {
+    let (dir, db) = temp_db("orca-timeout");
+    let (_exe, _guard) = install_mock_orca(&dir, "hang");
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, "bot:CEO SWE", vec!["writing.approved".into()], 0);
+        emit_test_event(&c, 1);
+    }
+    assert_eq!(drain_once(&db, 2).unwrap(), 0);
+    let (_, status, attempts, _, error) = delivery_row(&db);
+    assert_eq!((status.as_str(), attempts), ("retry", 1));
+    assert!(error.unwrap().contains("超时"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_coalesced_window_invokes_cli_once() {
+    let (dir, db) = temp_db("orca-coalesce");
+    let (_exe, _guard) = install_mock_orca(&dir, "");
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, "bot:CEO SWE", vec!["writing.approved".into()], 300);
+        for n in 1..=5 {
+            emit_test_event(&c, n);
+        }
+    }
+    force_due(&db);
+    assert_eq!(drain_once(&db, 4).unwrap(), 1);
+    let invocations = mock_invocations(&dir);
+    assert_eq!(invocations.len(), 1, "合并窗口内只能调用一次 Orca CLI");
+    assert!(invocations[0]["input"].as_str().unwrap().contains("count: 5"));
+    assert_eq!(delivery_row(&db).1, "delivered");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn orca_ping_defaults_to_readonly_check_and_live_true_sends_doorbell() {
+    let (dir, db) = temp_db("orca-ping");
+    let (_exe, _guard) = install_mock_orca(&dir, "");
+    let app = test_app(&db);
+    let id = {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, "bot:CEO SWE", vec!["writing.approved".into()], 300)
+    };
+    let readonly = {
+        let _write_role = crate::pool::enter_http_write_role("test orca readonly ping");
+        ping_subscription(
+            State(app.clone()),
+            crate::finish_entry_tests::host_headers(),
+            Route(id.clone()),
+            None,
+        ).await.unwrap()
+    };
+    assert_eq!(readonly.0["delivery"]["status"], json!("delivered"));
+    assert_eq!(readonly.0["delivery"]["last_status"], json!(0));
+    let before = mock_invocations(&dir);
+    let kinds = before.iter().map(|row| row["args"].as_array().unwrap().iter().take(2).map(|x| x.as_str().unwrap()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    assert_eq!(kinds, vec!["status --json", "bot list"]);
+    assert!(!before.iter().any(|row| row["args"][0] == "orchestration"), "默认 Ping 不得向 Bot 发消息");
+
+    let live = {
+        let _write_role = crate::pool::enter_http_write_role("test orca live ping");
+        ping_subscription(
+            State(app),
+            crate::finish_entry_tests::host_headers(),
+            Route(id),
+            Some(Json(PingRequest { live: Some(true) })),
+        ).await.unwrap()
+    };
+    assert_eq!(live.0["delivery"]["status"], json!("delivered"));
+    let after = mock_invocations(&dir);
+    assert_eq!(after.len(), before.len() + 1);
+    let send = after.last().unwrap();
+    assert_eq!(send["args"][0], json!("orchestration"));
+    assert!(send["input"].as_str().unwrap().contains("event: webhook.ping"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn switching_delivery_type_clears_the_inactive_secret_or_target() {
+    let (dir, db) = temp_db("delivery-type-switch");
+    let app = test_app(&db);
+    let created = create_subscription(
+        State(app.clone()),
+        crate::finish_entry_tests::host_headers(),
+        Json(SubscriptionCreate {
+            name: "切换投递方式".into(),
+            delivery_type: Some("http".into()),
+            url: Some("https://hooks.example.test/orca/switch-secret".into()),
+            orca_target: None,
+            enabled: Some(true),
+            events: vec!["writing.approved".into()],
+            debounce_seconds: None,
+            channel: None,
+            recipient: None,
+        }),
+    ).await.unwrap();
+    let id = created.0["subscription"]["id"].as_str().unwrap().to_owned();
+
+    let switched = update_subscription(
+        State(app.clone()),
+        crate::finish_entry_tests::host_headers(),
+        Route(id.clone()),
+        Json(SubscriptionPatch {
+            name: None,
+            delivery_type: Some("orca_cli".into()),
+            url: None,
+            orca_target: Some("bot:CEO SWE".into()),
+            enabled: None,
+            events: None,
+            debounce_seconds: None,
+            channel: None,
+            recipient: None,
+        }),
+    ).await.unwrap();
+    assert_eq!(switched.0["subscription"]["delivery_type"], json!("orca_cli"));
+    assert_eq!(switched.0["subscription"]["orca_target"], json!("bot:CEO SWE"));
+    {
+        let c = Connection::open(&db).unwrap();
+        let stored_url: String = c.query_row(
+            "SELECT url FROM workbench_webhook_subscriptions WHERE subscription_id=?1",
+            [&id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(stored_url, "", "切到 Orca 后 HTTP 密钥 URL 必须清除");
+    }
+
+    let missing_url = update_subscription(
+        State(app.clone()),
+        crate::finish_entry_tests::host_headers(),
+        Route(id.clone()),
+        Json(SubscriptionPatch {
+            name: None,
+            delivery_type: Some("http".into()),
+            url: None,
+            orca_target: None,
+            enabled: None,
+            events: None,
+            debounce_seconds: None,
+            channel: None,
+            recipient: None,
+        }),
+    ).await.err().expect("切回 HTTP 但不给 URL 必须 400");
+    assert_eq!(missing_url.0, StatusCode::BAD_REQUEST);
+
+    let switched_back = update_subscription(
+        State(app),
+        crate::finish_entry_tests::host_headers(),
+        Route(id),
+        Json(SubscriptionPatch {
+            name: None,
+            delivery_type: Some("http".into()),
+            url: Some("https://hooks.example.test/orca/new-secret".into()),
+            orca_target: None,
+            enabled: None,
+            events: None,
+            debounce_seconds: None,
+            channel: None,
+            recipient: None,
+        }),
+    ).await.unwrap();
+    assert_eq!(switched_back.0["subscription"]["delivery_type"], json!("http"));
+    assert_eq!(switched_back.0["subscription"]["orca_target"], Value::Null);
+    assert!(!switched_back.0["subscription"].to_string().contains("new-secret"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_session_delivery_sends_text_as_independent_argument() {
+    let (dir, db) = temp_db("orca-session-delivery");
+    let (_exe, _guard) = install_mock_orca(&dir, "");
+    let uuid = "3540ecf3-47c3-4876-b825-81bf5d6b3595";
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, &format!("session:{uuid}"), vec!["writing.approved".into()], 0);
+        emit_test_event(&c, 1);
+    }
+    assert_eq!(drain_once(&db, 2).unwrap(), 1);
+    let invocations = mock_invocations(&dir);
+    assert_eq!(invocations.len(), 1);
+    let args = invocations[0]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(args[0], "agent");
+    assert_eq!(args[1], "send");
+    assert_eq!(args[2], format!("orca_session_id:{uuid}"));
+    assert!(args[3].contains("pull_hint: /api/role-work/open"));
+    assert!(args[3].contains("event: writing.approved"));
+    assert_eq!(args[4], "--retry-request");
+    assert_eq!(args[5], delivery_row(&db).0);
+    assert_eq!(args[6], "--json");
+    assert_eq!(invocations[0]["input"], json!(""));
+    assert_eq!(delivery_row(&db).1, "delivered");
     let _ = fs::remove_dir_all(dir);
 }
