@@ -648,21 +648,33 @@
       }
       if (spec.mode === "find_reply") {
         const parentIndex = rows.findIndex(r => r.permalink === spec.parent_url);
-        const replyRows = rows.filter(r => r.permalink && r.permalink !== spec.parent_url && r.author === spec.handle &&
-          r.replyTo === spec.handle);
+        // issue #256 迭代3 生产实证：线程页里对父帖的直接回复从不渲染
+        // 「回复 @…」上下文行（2026-12-30 线程页全部 5 行含外人回复的
+        // reply_context_count 均为 0）——上下文只在嵌套更深（深度≥2）
+        // 的回复与时间线卡片上出现。线程页的串帖证据是位置：X 把祖先链
+        // 渲染在焦距父帖上方、后代回复渲染在其下方，因此「作者行出现在
+        // 父帖行之后」本身就是串帖证据，与逐字正文/唯一折叠前缀共同构成
+        // 资格；replyTo 上下文保留为并列的强证据（嵌套/时间线场景）。
+        const replyRows = rows.filter((r, i) => r.permalink && r.permalink !== spec.parent_url && r.author === spec.handle &&
+          (r.replyTo === spec.handle || (parentIndex >= 0 && i > parentIndex)));
         const hit = replyRows.find(r => r.body === spec.body) || uniqueFoldedCandidate(replyRows);
         return {permalink: hit?.permalink || null, parent_index: parentIndex, scanned: rows.length, scan: scanSummary(replyRows)};
       }
       if (spec.mode === "read_post") {
-        const hit = rows.find(r => r.permalink === spec.permalink);
-        if (!hit) return {found: false, scanned: rows.length};
-        return {found: true, ...hit, first: rows[0]?.permalink === spec.permalink};
+        const hitIndex = rows.findIndex(r => r.permalink === spec.permalink);
+        if (hitIndex < 0) return {found: false, scanned: rows.length};
+        const hit = rows[hitIndex];
+        // 回复详情页的焦距帖同样不渲染「回复 @…」上下文行；该页的串帖
+        // 证据是 X 把父帖（及祖先链）渲染在焦距帖上方的上下文区。
+        const parentAbove = spec.parent_url ?
+          rows.slice(0, hitIndex).some(r => r.permalink === spec.parent_url) : false;
+        return {found: true, ...hit, first: rows[0]?.permalink === spec.permalink, parent_above: parentAbove};
       }
       return {reason: "unknown_scan_mode"};
     }
 
     // 公开原帖精确回读：导航到永久链接所在页，逐字核正文/作者/形态/媒体实载。
-    async function readPublicPost(tabId, permalink, expectedBody, expectsReply, expectImages) {
+    async function readPublicPost(tabId, permalink, expectedBody, expectsReply, expectImages, parentUrl) {
       if (run) { run.phase = "public_readback"; run.target_url = permalink; }
       await chrome.tabs.update(tabId, {url: permalink});
       const deadline = Date.now() + 30000;
@@ -687,7 +699,7 @@
       }
       if (!documentId) return {reason: "public_document_unbound"};
       await annotateOwnedCurrent(tabId, permalink);
-      const spec = {mode: "read_post", permalink};
+      const spec = {mode: "read_post", permalink, parent_url: parentUrl || null};
       for (let round = 0; round < 30; round++) {
         const stop = networkStop(tabId);
         if (stop) return {stop};
@@ -695,7 +707,10 @@
         if (scan?.found) {
           if (scan.author !== HANDLE || scan.body !== expectedBody) return {reason: "public_post_unconfirmed"};
           if (!expectsReply && scan.replyContext) return {reason: "public_post_unconfirmed"};
-          if (expectsReply && scan.replyTo !== HANDLE) return {reason: "public_post_unconfirmed"};
+          // 迭代3：焦距回复自身不渲染「回复 @…」上下文；父帖在上方
+          // 上下文区出现（parent_above）与 replyTo 互为并列串帖证据。
+          if (expectsReply && scan.replyTo !== HANDLE && !scan.parent_above)
+            return {reason: "public_post_unconfirmed"};
           const published = snowflakeIso(permalink);
           if (!published) return {reason: "public_post_unconfirmed"};
           return {
@@ -1376,7 +1391,7 @@
     }
 
     async function settleReplySegment(token, job, tab, issued, permalink) {
-      const read = await readPublicPost(tab.id, permalink, job.body, true, job.media.length);
+      const read = await readPublicPost(tab.id, permalink, job.body, true, job.media.length, job.parent_url);
       if (read.stop) return {status: "access_stop", stop: read.stop, intent_recorded: true, attempt_id: issued.attempt_id};
       if (read.reason)
         return {status: "awaiting_public_readback", intent_recorded: true, attempt_id: issued.attempt_id, permalink, reason: read.reason};
