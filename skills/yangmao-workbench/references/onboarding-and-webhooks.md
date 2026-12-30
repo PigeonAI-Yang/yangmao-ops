@@ -182,6 +182,8 @@ GET    /api/webhooks/deliveries?limit=30
 
 `delivery_type:"orca_cli"` 让工作台在投递线程里直接调用本机官方 `orca` CLI，不经过 webhook URL，也不需要 Owner 手工 Copy URL。服务端使用 `std::process::Command::new` 逐参数执行，不经过 `cmd /c`、PowerShell 或 shell 拼接；可用 `YANGMAO_ORCA_CLI` 覆盖 CLI 路径（默认 `orca`），每次调用 15 秒超时强杀并进入既有 Outbox 重试。
 
+适用范围边界：`orca_cli` 仅适用于本机 Orca，投递线程只能在本机调用官方 `orca` CLI 唤醒 Orca 可解析的 `bot:<name>`、`automation:<uuid>` 或 `session:<id>`；它不是通用 agent 通道。其他本机 agent 或外部系统继续使用 §4.6 通用 HTTP Webhook。以后若要接别的本机 agent（如 Alma、herdr 会话等），照同样模式新增一种 `delivery_type` 并在投递线程适配其 CLI；当前版本只实现 `http` 与 `orca_cli`。
+
 目标与执行映射：
 
 | `orca_target` | 投递命令 | 适用 |
@@ -242,7 +244,7 @@ orca automations create   --bot <岗位bot>   --name "工作台事件·送校校
 
 ### 4.6 通用 HTTP webhook 宿主
 
-非 Orca 接收端也必须满足同一契约：
+非 Orca 的 agent 或外部系统一律走本通道；接收端也必须满足同一契约：
 
 1. 收到 POST 后立刻持久化或入队，快速返回 2xx；不要在请求内同步跑长任务。
 2. 只处理 `type`/`version` 匹配且 `event` 属于本端职责的事件。

@@ -246,7 +246,7 @@ POST   /api/webhooks/subscriptions/:id/ping
 GET    /api/webhooks/deliveries?limit=30
 ```
 
-创建字段为 `name/delivery_type/events`，可选 `url/orca_target/enabled/debounce_seconds/channel/recipient`；更新字段同名但均可选。`delivery_type` 省略时按旧契约默认 `"http"`：此时 `url` 必填，`https://` 可远端，`http://` 仅 `127.0.0.1/localhost`；GET 只返回 `configured:true` 和主机级 `target`，永不回显完整 URL。`delivery_type:"orca_cli"` 是本机团队首选：不传 `url`，必填 `orca_target`，格式限 `bot:<name>`、`automation:<uuid>`、`session:<orca_session_id>`（可裸 UUID），最长 80 字符且不得含控制字符/换行；GET 可回显无密钥的 `orca_target`。编辑时切换投递方式会清除不再使用的一侧配置。`events` 是标准事件多选或 `["*"]`，`debounce_seconds` 为 `0–300`（默认 `20`）。
+创建字段为 `name/delivery_type/events`，可选 `url/orca_target/enabled/debounce_seconds/channel/recipient`；更新字段同名但均可选。`delivery_type` 省略时按旧契约默认 `"http"`：此时 `url` 必填，`https://` 可远端，`http://` 仅 `127.0.0.1/localhost`；GET 只返回 `configured:true` 和主机级 `target`，永不回显完整 URL。`delivery_type:"orca_cli"` 是本机团队首选：不传 `url`，必填 `orca_target`，格式限 `bot:<name>`、`automation:<uuid>`、`session:<orca_session_id>`（可裸 UUID），最长 80 字符且不得含控制字符/换行；GET 可回显无密钥的 `orca_target`。编辑时切换投递方式会清除不再使用的一侧配置。适用范围上，`orca_cli` 仅是本机 Orca 专用通道，其他 agent/外部系统使用 HTTP；未来接其他本机 agent 时按同一模式新增一种 `delivery_type` 并适配其 CLI，当前版本只实现 `http` 与 `orca_cli`。`events` 是标准事件多选或 `["*"]`，`debounce_seconds` 为 `0–300`（默认 `20`）。
 
 标准事件：`intake.closed`、`plan.updated`、`writing.submitted_for_review`、`writing.proofed`、`writing.approved`、`writing.assignment_overdue`、`ops.incident`、`webhook.ping`。
 
