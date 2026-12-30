@@ -331,6 +331,21 @@ Content-Type: application/json
 
 线程页 SSR 兜底优先读取当前 document 内已有 `<script>` 载荷；没有可用 payload/operation 时改取 `https://x.com/i/web/status/<id>`（fetch/读 body 有内部超时），因为 x-web 只在该嵌入状态页携带 `TweetDetail` Relay operation/result 记录。若页面包含 `key:"<queryId>{...}",name:"TweetDetail"`，扩展保留 Relay 变量模板、覆盖 `focalTweetId/rankingMode=Recency/withFocalTweet` 后直接合成 GraphQL API 请求。若 SSR payload 与 Relay operation 都缺席，扩展改用合同化静态 `TweetDetail` 操作（固定 queryId + 完整 variables/features/fieldToggles，覆盖 `focalTweetId/rankingMode=Recency`，首页不带 cursor）直接合成 GraphQL API；该 queryId 随 X 前端轮换失效时失败会保留在 `fetch_errors`，不会伪装成扫描成功。`diagnostics.ssr.operation` 记录有界 `query_id/source`，`source` 可为 `document`、`i_web_status_fetch` 或 `static_tweetdetail_contract`。`diagnostics.ssr.error` 仍可为 `document_read/http_N/payload_absent/timeout/network`。这只是证据口径，不改变候选素材授权与人工审定边界。
 
+## 取关夜班回关信号与 ssr_diag
+
+端点：
+
+```text
+POST /api/relationship-unfollow-dispatch
+Content-Type: application/json
+
+{"action":"next"}
+```
+
+`next/navigate/observe/target_request_stop/begin/confirm/readback/finish` 都是已配对受管扩展执行端动作，AI 不手动重放。夜班确认目标是否回关时，扩展只接受三类证据：原生 `UserByScreenName` XHR、当前 document 重取 SSR 后按精确目标 UID 命中的 escaped/plain 序列化关系对象，或 SSR 关系对象缺席时用同页 `ct0` 与公开 web bearer 合同化读取 `UserByScreenName` 的结构化 JSON。结构化回包必须同时满足 screen_name 精确一致、`rest_id` 等于目标 UID、`relationship_perspectives.followed_by`（或一致的 legacy 同名字段）为布尔值；wrong user、wrong uid、字段缺失、多值冲突、非 200、文档不一致都不能改判。
+
+执行迹 `execution_trace.ssr_diag` 只落脱敏计数和分类：`http_status/html_len/has_perspectives/has_uid/reason`、escaped/plain 命中计数、rest_id 位置、邻近关系字段偏移、`api_status/api_len/api_reason/signal_source`。它不得包含 Cookie、bearer、ct0、HTML 正文或完整 API 响应。`followback_unknown` 依旧禁止提交取关；不要为了清队列手改数据库或伪造扩展 finish。
+
 ## 取关死单未派发平账
 
 端点：
