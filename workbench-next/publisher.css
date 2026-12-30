@@ -41,6 +41,14 @@
   color: var(--ds-ink-muted);
 }
 
+.pub-error-raw {
+  display: block;
+  margin-top: 2px;
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-text-meta);
+  overflow-wrap: anywhere;
+}
+
 .pub-chip {
   display: inline-flex;
   align-items: center;

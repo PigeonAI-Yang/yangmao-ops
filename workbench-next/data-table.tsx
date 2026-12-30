@@ -24,6 +24,8 @@ export type DTCol<R>={
  weight?:number;
  // 列宽下限（px）：内容驱动分配时的保底宽度，来自 schema 的 min_width_px 契约。
  minWidth?:number;
+ // 低信息量 fit 列的压缩上限（px）：超过上限允许省略，把剩余宽度让给 long 文本列。
+ maxWidth?:number;
  // 移动端卡片占位：1=半行（窄字段两两配对平铺），2=独占整行（默认）。
  span?:1|2;
  // 长文本列：整格渲染 .dt-text 省略，页面可用它配合单击展开逻辑。
@@ -259,7 +261,7 @@ export function DataTable<R>(props:DataTableProps<R>){
   const base=cols.map((c,i)=>{
    const minW=minOf(c);
    if(c.long)return minW;
-   const cap=Math.max(minW,hostW*0.32);
+   const cap=Math.max(minW,c.maxWidth??hostW*0.32);
    // +3px 安全边距：取整漂移与字体次像素会让「刚好等于内容宽」的列在末行折行，
    // 折行又连锁抬高行高、打翻分页预算（今天页时间列 22:31 折行的实测教训）。
    return Math.min(cap,Math.max(minW,(natW[i]||0)+3));

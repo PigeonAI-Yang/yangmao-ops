@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useMemo,useRef,useState} from "react";
+import React,{useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from "react";
 import {DataTable,useMedia,type DTCol} from "./data-table";
 import {CellEditor,cpCount,type EditorSchemaField} from "./cell-editors";
 import {Badge,Button,PageHeader} from "./primitives";
@@ -43,20 +43,20 @@ type FieldSchema={version:number;fields:SchemaField[]};
 // mobile_span 决定移动卡片占 1 列还是整行。缺省键用通用默认值，不新增第二套散落配置。
 // 这里的回填值就是现有 14 列视觉调优结果，服务端 schema 落地后同名回填。
 const LAYOUT_DEFAULTS:Record<string,Required<SchemaLayout>>={
- priority:{width_weight:5.5,min_width_px:52,mobile_span:1},
- format:{width_weight:6,min_width_px:56,mobile_span:1},
- section:{width_weight:4.5,min_width_px:48,mobile_span:1},
- title:{width_weight:13,min_width_px:110,mobile_span:2},
- direction:{width_weight:12,min_width_px:100,mobile_span:2},
- materials:{width_weight:8.5,min_width_px:84,mobile_span:2},
- carrier:{width_weight:4.5,min_width_px:48,mobile_span:1},
- gate:{width_weight:7,min_width_px:72,mobile_span:2},
- body:{width_weight:7,min_width_px:72,mobile_span:1},
- next_role:{width_weight:6,min_width_px:60,mobile_span:1},
- schedule:{width_weight:9.5,min_width_px:90,mobile_span:2},
- state:{width_weight:6,min_width_px:60,mobile_span:1},
- entered_by:{width_weight:6,min_width_px:60,mobile_span:1},
- op:{width_weight:4.5,min_width_px:52,mobile_span:1},
+ priority:{width_weight:4.2,min_width_px:34,mobile_span:1},
+ format:{width_weight:4.8,min_width_px:40,mobile_span:1},
+ section:{width_weight:3.2,min_width_px:28,mobile_span:1},
+ title:{width_weight:17,min_width_px:110,mobile_span:2},
+ direction:{width_weight:16,min_width_px:110,mobile_span:2},
+ materials:{width_weight:3.5,min_width_px:56,mobile_span:2},
+ carrier:{width_weight:3.2,min_width_px:28,mobile_span:1},
+ gate:{width_weight:1,min_width_px:76,mobile_span:2},
+ body:{width_weight:5,min_width_px:52,mobile_span:1},
+ next_role:{width_weight:4.5,min_width_px:44,mobile_span:1},
+ schedule:{width_weight:7.5,min_width_px:68,mobile_span:2},
+ state:{width_weight:5,min_width_px:50,mobile_span:1},
+ entered_by:{width_weight:4,min_width_px:42,mobile_span:1},
+ op:{width_weight:3,min_width_px:34,mobile_span:1},
 };
 const GENERIC_LAYOUT:Required<SchemaLayout>={width_weight:7,min_width_px:70,mobile_span:1};
 
@@ -85,21 +85,21 @@ const FALLBACK_SCHEMA:FieldSchema={
 
 // 计字口径（CTO 12-07 联验裁定）：与服务端 Rust chars().count() 一致，按 Unicode 码点计，
 // 展示层属性（标签、列宽类、长文标记、移动端占宽）属于前端职责，不进服务端元数据。
-const PRESENTATION:Record<string,{label:string;cls:string;long?:boolean}>={
- priority:{label:"优先级",cls:"cp-c-priority"},
- format:{label:"文体",cls:"cp-c-format"},
- section:{label:"分区",cls:"cp-c-section"},
+const PRESENTATION:Record<string,{label:string;cls:string;long?:boolean;maxWidth?:number}>={
+ priority:{label:"优先级",cls:"cp-c-priority",maxWidth:48},
+ format:{label:"文体",cls:"cp-c-format",maxWidth:40},
+ section:{label:"分区",cls:"cp-c-section",maxWidth:36},
  title:{label:"选题题目",cls:"cp-c-title",long:true},
  direction:{label:"内容方向",cls:"cp-c-direction",long:true},
  materials:{label:"素材卡",cls:"cp-c-materials",long:true},
- carrier:{label:"载体",cls:"cp-c-carrier"},
+ carrier:{label:"载体",cls:"cp-c-carrier",maxWidth:36},
  gate:{label:"核验门禁",cls:"cp-c-gate",long:true},
- body:{label:"正文",cls:"cp-c-body"},
- next_role:{label:"下一岗位",cls:"cp-c-next"},
- schedule:{label:"发布排期",cls:"cp-c-schedule"},
- state:{label:"自动状态",cls:"cp-c-state"},
- entered_by:{label:"填单人",cls:"cp-c-entered"},
- op:{label:"操作",cls:"cp-c-op"},
+ body:{label:"正文",cls:"cp-c-body",maxWidth:52},
+ next_role:{label:"岗位",cls:"cp-c-next",maxWidth:40},
+ schedule:{label:"排期",cls:"cp-c-schedule"},
+ state:{label:"状态",cls:"cp-c-state"},
+ entered_by:{label:"填单",cls:"cp-c-entered",maxWidth:48},
+ op:{label:"操作",cls:"cp-c-op",maxWidth:36},
 };
 const SYSTEM_FIELDS=["body","next_role","schedule","state","entered_by","op"];
 
@@ -112,10 +112,22 @@ function chipTone(field:string,value:string){
 
 const stateText:Record<string,string>={planned:"已列单",drafting:"已成稿待核",needs_changes:"待修改",approved:"已签发",in_delivery:"交付中",delivered:"已交接",scheduled:"已排期",publish_unknown:"待对账",published:"已发布",withdrawn:"已撤题"};
 
-// 行成本以像素计：桌面每行 34px（展开 102px），移动端卡片按列布局估算。
+// 行成本以像素计：桌面三行长文本约 60px（展开 150px），移动端卡片按列布局估算。
 // 分页由 data-table 组件贪心填充，一行放不下整行顺延下一页，绝不溢出滚动。
-const ROW_H=34,EXPAND_COST=102,MOBILE_ROW=316,MOBILE_EXPAND_EXTRA=150;
+const ROW_H=60,EXPAND_COST=150,MOBILE_ROW=336,MOBILE_EXPAND_EXTRA=170;
 
+// 核验门禁在网格里只承载核对要点；全文仍在悬停与行展开中保留。
+function gateChips(raw:string){
+ const clauses=raw.split(/[；;\n]+/).map(s=>s.trim()).filter(Boolean);
+ const chips:string[]=[];
+ if(/标题[^；;\n]{0,16}(?:<=|≤|不超过)\s*100/.test(raw))chips.push("标题≤100");
+ const shot=raw.match(/(?:实拍图|截图|配图)[^；;\n]{0,10}(?:>=|≥|至少)\s*(\d+)\s*张/);
+ if(shot)chips.push(`图≥${shot[1]}`);
+ if(/免费(?:可实证|商用)?/.test(raw))chips.push("免费实证");
+ if(/引流短帖/.test(raw))chips.push("引流同步");
+ if(!chips.length&&clauses[0])chips.push(clauses[0].replace(/[。；;\s]+$/,"").slice(0,8));
+ return chips.slice(0,2);
+}
 function writingUrl(date:string,row:Row){
  if(!row.draft)return "";
  const q=new URLSearchParams({view:"write",date,channel:row.draft.channel,fact:row.draft.fact});
@@ -358,13 +370,13 @@ export function CreativePlan({date}:{date:string}){
    // 契约要求新增字段只需登记 schema：前端未见过的键用键名作标签、通用布局兜底，照常可编辑。
    const p=PRESENTATION[f.key]||{label:f.key,cls:"",long:false};
    const ly=layoutFor(f.key,f.layout);
-   out.push({key:f.key,label:p.label,cls:p.cls,editable:!!f.editable,long:p.long,weight:ly.width_weight,minWidth:ly.min_width_px,span:ly.mobile_span});
+   out.push({key:f.key,label:p.label,cls:p.cls,editable:!!f.editable,long:p.long,weight:ly.width_weight,minWidth:ly.min_width_px,maxWidth:p.maxWidth,span:ly.mobile_span,title:p.label});
   }
   for(const key of SYSTEM_FIELDS){
    const p=PRESENTATION[key];
    const ly=layoutFor(key);
    // 操作是行级动作：移动端独占整行，不与数据字段拼格。
-   out.push({key,label:p.label,cls:p.cls,editable:false,weight:ly.width_weight,minWidth:ly.min_width_px,span:key==="op"?2:ly.mobile_span});
+   out.push({key,label:p.label,cls:p.cls,editable:false,weight:ly.width_weight,minWidth:ly.min_width_px,maxWidth:p.maxWidth,span:key==="op"?2:ly.mobile_span,title:p.label});
   }
   return out;
  },[schema]);
@@ -388,7 +400,7 @@ export function CreativePlan({date}:{date:string}){
  // 可见行由 data-table 组件回传：Tab 串格沿当前页可见行前进，出界即关闭编辑器。
  const rowsRef=useRef<Row[]>([]);
  const onVisibleRows=useCallback((rs:Row[])=>{rowsRef.current=rs},[]);
- // 行成本：桌面每行 34px（展开 102px），移动端卡片按列布局估算（展开追加余量）。
+ // 行成本：桌面三行长文本约 60px（展开 150px），移动端卡片按列布局估算（展开追加余量）。
  const rowCost=useCallback((r:Row)=>{
   if(mobile)return expanded[r.request_key]?MOBILE_ROW+MOBILE_EXPAND_EXTRA:MOBILE_ROW;
   return expanded[r.request_key]?EXPAND_COST:ROW_H;
@@ -425,7 +437,7 @@ export function CreativePlan({date}:{date:string}){
    }
    const text=fieldKey==="materials"?(row.materials||[]).join(", "):(row[fieldKey as keyof Row] as string)||"";
    const wrap=c.long&&expanded[key];
-   const cls=wrap?"cp-text wrap":"cp-text";
+   const cls=(wrap?"cp-text wrap":"cp-text")+((fieldKey==="title"||fieldKey==="direction")?" cp-lines":"");
    // 枚举值用药丸；未知历史值原样展示并标 invalid，悬停给出修复方法。
    if(sf&&sf.type==="enum"&&text){
     const valid=(sf.options||[]).some(o=>o.value===text);
@@ -435,6 +447,10 @@ export function CreativePlan({date}:{date:string}){
      return <span className={cls2} title={text}>{text}</span>;
     }
     if(fieldKey==="format")return <span className="cp-chip cp-chip-format" title={text}>{text}</span>;
+    return <span className="dt-text" title={text}>{text}</span>;
+   }
+   if(fieldKey==="gate"&&text&&!wrap){
+    return <span className="cp-gate" title={text}>{gateChips(text).map(x=><span className="cp-gate-chip" key={x} title={text}>{x}</span>)}</span>;
    }
    return <span className={cls} title={text||undefined}>{text||""}</span>;
   }
@@ -446,9 +462,9 @@ export function CreativePlan({date}:{date:string}){
   }
   if(c.key==="body"){
    if(!row.draft)return <span className="dim">—</span>;
-   return <a href={writingUrl(date,row)} target="_blank" rel="noreferrer" title={`${row.draft.fact} · ${row.draft.channel}`} onClick={e=>e.stopPropagation()}>r{row.draft.revision} 打开稿</a>;
+   return <a href={writingUrl(date,row)} target="_blank" rel="noreferrer" title={`打开稿：${row.draft.fact} · ${row.draft.channel}`} onClick={e=>e.stopPropagation()}>r{row.draft.revision}</a>;
   }
-  if(c.key==="next_role")return <span className="cp-text">{row.next_role||"—"}</span>;
+  if(c.key==="next_role")return <span className="dt-text" title={row.next_role||undefined}>{row.next_role||"—"}</span>;
   if(c.key==="schedule")return <ScheduleCell row={row} date={date} actor={actor} onDone={refresh} onError={setNotice}/>;
   if(c.key==="state"){
    if(row.pending)return <span className="dim">未创建</span>;
@@ -456,7 +472,7 @@ export function CreativePlan({date}:{date:string}){
    const cls=st==="published"?"cp-state ok":st==="publish_unknown"||st==="needs_changes"?"cp-state warn":st==="withdrawn"?"cp-state dim":"cp-state";
    return <span className={cls} title={stateText[st]||st||undefined}>{stateText[st]||st||"—"}</span>;
   }
-  if(c.key==="entered_by")return <span className="cp-text">{row.entered_by||"—"}</span>;
+  if(c.key==="entered_by")return <span className="dt-text" title={row.entered_by||undefined}>{row.entered_by||"—"}</span>;
   return null;
  };
 
@@ -595,6 +611,18 @@ function ScheduleCell({row,date,actor,onDone,onError}:{row:Row;date:string;actor
  </span>;
 }
 
+function QuotaNoteInput({value,setValue}:{value:string;setValue:(v:string)=>void}){
+ const ref=useRef<HTMLTextAreaElement>(null);
+ useLayoutEffect(()=>{
+  const el=ref.current;
+  if(!el)return;
+  el.style.height="0px";
+  el.style.height=`${Math.max(26,el.scrollHeight+2)}px`;
+ },[value]);
+ return <textarea ref={ref} className="cp-quota-note" aria-label="配额备注" value={value} title={value} rows={1}
+  onChange={e=>setValue(e.target.value)} placeholder="一句话交代当日定案"/>;
+}
+
 // 配额判定区：站主 12-06 裁定禁止折叠式交互，改为常显表式布局——
 // 逐行字段与值，编辑控件就地可见；关键配额汇总在首行常显。
 function QuotaPanel({quotas,setQuotas,onSave}:{quotas:Record<string,unknown>;setQuotas:(q:Record<string,unknown>)=>void;onSave:()=>void}){
@@ -617,7 +645,7 @@ function QuotaPanel({quotas,setQuotas,onSave}:{quotas:Record<string,unknown>;set
     {cell("日报口播","daily_script")}
     {cell("日报线索目标","daily_notes_target","8-15")}
     <td data-th="现有线索" className={low?"cp-low":""}><input inputMode="numeric" aria-label="现有线索" value={num("daily_notes_on_hand")} onChange={e=>set("daily_notes_on_hand",e.target.value)}/></td>
-    <td data-th="备注"><input aria-label="配额备注" value={note} title={note} onChange={e=>set("note",e.target.value)} placeholder="一句话交代当日定案"/></td>
+    <td data-th="备注"><QuotaNoteInput value={note} setValue={v=>set("note",v)}/></td>
    </tr></tbody>
   </table>
  </section>;
