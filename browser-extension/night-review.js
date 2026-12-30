@@ -53,10 +53,10 @@ function nightRequestTiming(headers,now){
 }
 
 // 12-22 X 主页停发 UserByScreenName XHR 兜底（followback_unknown 根因）：
-// 主页 SSR HTML 仍内嵌当前账号视角的关系对象——
-// \"relationship_perspectives\":{...\"followed_by\":false...},\"rest_id\":\"<uid>\"
-// nightWatch（debugger 抓 XHR）取不到信号时，页内重取同一 URL 的 SSR 文本按 uid 精确
-// 取值。多条记录值冲突、字段缺失或非 200 一律不给信号（宁缺勿猜）。
+// 主页 SSR HTML 仍内嵌当前账号视角的关系对象（escaped/plain 两种序列化兼容）。
+// nightWatch（debugger 抓 XHR）取不到信号时，页内先重取同一 URL 的 SSR 文本按 uid 精确
+// 取值；SSR 不再内嵌关系对象时，用同页登录凭证读取同一 UserByScreenName 操作的结构化
+// JSON。多条记录值冲突、账号/UID 不符、字段缺失或非 200 一律不给信号（宁缺勿猜）。
 async function nightSsrSignal(tabId,ctx,seen,diagOut){
   const publish=(payload,override)=>{
     const diag=payload&&typeof payload==="object"&&payload.diag&&typeof payload.diag==="object"?payload.diag:{reason:"malformed_result"};
@@ -72,7 +72,7 @@ async function nightSsrSignal(tabId,ctx,seen,diagOut){
   };
   try{
     const [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},injectImmediately:true,
-      func:async uid=>{
+      func:async (uid,target)=>{
         const count=(text,needle)=>{
           if(!needle)return 0;
           let n=0,at=0;
@@ -86,10 +86,63 @@ async function nightSsrSignal(tabId,ctx,seen,diagOut){
         };
         const diag={http_status:null,html_len:0,has_perspectives:false,has_uid:false,
           reason:null,rp_count:0,rp_plain_count:0,fb_count:0,fb_plain_count:0,uid_count:0,
-          rest_uid_count:0,legacy_hits:0,legacy_fb_hits:0,rest_positions:[],nearest_rp:[]};
+          rest_uid_count:0,legacy_hits:0,legacy_fb_hits:0,rest_positions:[],nearest_rp:[],
+          api_status:null,api_len:0,api_reason:null,signal_source:null};
         const finish=(signal,reason)=>{
           diag.reason=reason;
           return {signal,diag};
+        };
+        const apiSignal=async()=>{
+          try{
+            const screenName=typeof target==="string"?target.replace(/^@/,"").toLowerCase():"";
+            if(!screenName)return "target_unconfirmed";
+            const ct0=((typeof document==="object"&&document?document.cookie||"":"").match(/(?:^|;\s*)ct0=([^;]+)/)||[])[1];
+            if(!ct0)return "credentials_unconfirmed";
+            const variables={screen_name:screenName,withGrokTranslatedBio:true};
+            const features={hidden_profile_subscriptions_enabled:true,
+              profile_label_improvements_pcf_label_in_post_enabled:true,
+              responsive_web_profile_redirect_enabled:true,
+              rweb_tipjar_consumption_enabled:false,
+              verified_phone_label_enabled:false,
+              subscriptions_verification_info_is_identity_verified_enabled:true,
+              subscriptions_verification_info_verified_since_enabled:true,
+              highlights_tweets_tab_ui_enabled:true,
+              responsive_web_twitter_article_notes_tab_enabled:true,
+              subscriptions_feature_can_gift_premium:false,
+              creator_subscriptions_tweet_preview_api_enabled:true,
+              responsive_web_graphql_timeline_navigation_enabled:true};
+            const fieldToggles={withPayments:false,withAuxiliaryUserLabels:true};
+            const query="variables="+encodeURIComponent(JSON.stringify(variables))+
+              "&features="+encodeURIComponent(JSON.stringify(features))+
+              "&fieldToggles="+encodeURIComponent(JSON.stringify(fieldToggles));
+            const bearer="AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+            const response=await fetch("https://x.com/i/api/graphql/AMIBMjtxEEATh4z8V9GtRg/UserByScreenName?"+query,{
+              credentials:"include",
+              headers:{
+                "authorization":"Bearer "+decodeURIComponent(bearer),
+                "x-csrf-token":ct0,
+                "x-twitter-active-user":"yes",
+                "x-twitter-auth-type":"OAuth2Session"
+              }
+            });
+            diag.api_status=response.status;
+            if(response.status!==200)return "api_non_200";
+            const raw=await response.text();
+            diag.api_len=typeof raw==="string"?raw.length:0;
+            if(typeof raw!=="string"||raw.length>262144)return "api_length_out_of_range";
+            let data;
+            try{data=JSON.parse(raw);}catch{return "api_malformed_json";}
+            const user=data?.data?.user?.result;
+            if(!user||typeof user!=="object")return "api_missing_user";
+            const names=[user?.core?.screen_name,user?.legacy?.screen_name].filter(n=>typeof n==="string");
+            if(!names.length||names.some(n=>n.toLowerCase()!==screenName))return "api_wrong_user";
+            if(user.rest_id!==uid)return "api_wrong_uid";
+            const values=[user.relationship_perspectives?.followed_by,user.legacy?.followed_by]
+              .filter(v=>typeof v==="boolean");
+            if(!values.length)return "api_missing_followed_by";
+            if(values.some(v=>v!==values[0]))return "api_conflict";
+            return {signal:{uid,followed_by:values[0],observed_at:new Date().toISOString()}};
+          }catch{return "api_fetch_error";}
         };
         try{
           const response=await fetch(location.href,{credentials:"include"});
@@ -124,25 +177,41 @@ async function nightSsrSignal(tabId,ctx,seen,diagOut){
             }
             return best;
           });
-          const row=/\\"relationship_perspectives\\":\{([^{}]*)\},\\"rest_id\\":\\"(\d+)\\"/g;
+          const rowForms=[
+            {row:/\\"relationship_perspectives\\":\{([^{}]*)\},\\"rest_id\\":\\"(\d+)\\"/g,
+              fb:/\\"followed_by\\":(true|false)/},
+            {row:/"relationship_perspectives":\{([^{}]*)\},"rest_id":"(\d+)"/g,
+              fb:/"followed_by":(true|false)/},
+          ];
           let value=null,hit,rows=0,fbRows=0,conflict=false;
-          while((hit=row.exec(html))!==null){
-            if(hit[2]!==uid)continue;
-            rows++;
-            const found=/\\"followed_by\\":(true|false)/.exec(hit[1]);
-            if(!found)continue;
-            fbRows++;
-            const v=found[1]==="true";
-            if(value===null)value=v;
-            else if(value!==v)conflict=true;
+          for(const form of rowForms){
+            while((hit=form.row.exec(html))!==null){
+              if(hit[2]!==uid)continue;
+              rows++;
+              const found=form.fb.exec(hit[1]);
+              if(!found)continue;
+              fbRows++;
+              const v=found[1]==="true";
+              if(value===null)value=v;
+              else if(value!==v)conflict=true;
+            }
           }
           diag.legacy_hits=rows;
           diag.legacy_fb_hits=fbRows;
           if(conflict)return finish(null,"conflict");
-          if(value===null)return finish(null,"no_match");
+          if(value===null){
+            const api=await apiSignal();
+            if(api?.signal){
+              diag.signal_source="graphql_user_by_screen_name";
+              return finish(api.signal,null);
+            }
+            diag.api_reason=typeof api==="string"?api:"api_malformed_result";
+            return finish(null,"no_match");
+          }
+          diag.signal_source="ssr_html";
           return finish({uid,followed_by:value,observed_at:new Date().toISOString()},null);
         }catch{return finish(null,"fetch_error");}
-      },args:[ctx.uid]});
+      },args:[ctx.uid,ctx.target]});
     if(!entry||entry.frameId!==0)return publish(entry?.result,"frame_mismatch");
     if(seen?.entry?.documentId&&entry.documentId!==seen.entry.documentId)return publish(entry.result,"doc_mismatch");
     return publish(entry.result,null);
