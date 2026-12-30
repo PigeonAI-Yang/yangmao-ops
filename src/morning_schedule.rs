@@ -380,6 +380,9 @@ pub(crate) fn spawn(
                     if let Err(err) = with_clock_role("extension-jobs",||crate::extension_jobs::tick(&app)) {
                         eprintln!("扩展短帖过窗结算：{err:#}");
                     }
+                    if let Err(err) = with_clock_role("x-short-autoschedule",||crate::manual_x::auto_schedule_tick_at(&app,Utc::now())) {
+                        eprintln!("X 短帖签发自动排期时钟错误：{err:#}");
+                    }
                     if let Err(err) = with_clock_role("follow-settle",||crate::relationship::follow_queue::tick(&app)) {
                         eprintln!("关注过窗结算：{err:#}");
                     }

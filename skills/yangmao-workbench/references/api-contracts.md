@@ -478,15 +478,17 @@ GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
 
 `x-handoff` 端点接受 `x` 与 `x_article` 的交接证据链；`authorize_schedule` 排期放行只支持 `x`。X 长文可用同一端点 `prepare` 冻结 `receipt.approved_fingerprint` 供正式发布链抄取；它要求当前版已 approved 且已完成 `approve_layout`，但不等于已经发布或排期。X 长文不要调用 `authorize_schedule`；排期入口是原 publish 单的 `/api/days/:date/role-work/:id/browser` article_workbench，两条并列路径：`schedule_direct`（`{"step":"schedule_direct","confirmed":true,"window":{…}}`，不要 `operation`、不产生 receipts）用于从未开始旧 `firefox_article_work` 装版的审定稿——要求当前版 approved、`approve_layout` 已完成、`quote_copy` 非空、发布岗已签收并 claimed，且唯一当前 X 长文交付包来自签发链 canonical `kind='article'` 正式交付单（修复前存量精确互链的 legacy `kind='short'` 交付单同样可核），排期行 `object` 记哨兵 `direct:article-workbench`；`schedule` 仍只接受已完成同稿私有预览/重开核对的原 `operation`。若直接排期行因 `thin_shell_preparation_failed` 停在 `stage` 为 `workspace`/`materialize`/`package` 之一的准备阶段，或因 `thin_shell_exit_unknown` 停在 `stage='publish'` 但 `publish-evidence` 证明薄壳仍在 `create`/`load`/`client_verify`/`server_verify` 阶段失败（未点发布、无 `postUrl`/`postId`），或未提交即过窗停在 `state='missed'`/`reason='window_elapsed_before_submit'`，且未写 `intent/payload/post`、仍无平台排期或原帖，canonical 补发/重排入口是同一端点的 `retry_direct`（`{"step":"retry_direct","confirmed":true,"window":{…}}`）：它只把原 dispatch row 改回 `queued` 并替换窗口，不新增行、不重建 publish 单；结果不明、已点发布或无证据、旧装版行、稿版变化或已离开本机的状态一律 409。`article_unresolved` 对「已 published 仅 quote_hook_missing」的前序文章只从原 intent 有界拦截 75 分钟；正文结果不明或封面缺陷仍持续 fail-closed。文章已在网但 quote 钩帖漏发的对账事故（`awaiting_reconciliation`、`delivery.incident='quote_hook_missing'`、`delivery.article='published'`、`complete=false`、post 与 outcome.url 一致、稿版未变）用同一 `/browser/draft` 端点的 `quote_redeliver`（`{"step":"quote_redeliver","confirmed":true}`） canonical 补发：原子领行入 `quote_redelivering` 后只跑一次 `quote-post.mjs`（发前只读扫描 `/quotes` 幂等，绝不重发正文、绝不重复提交），结果由 `update-quote-ledger.py` 合入同一 dispatch row 结算 `published` 或落回待对账；封面缺陷、文章发出不明、钩帖已闭环或稿版变化一律 409。两条路径都写 `x_local_dispatch`（`carrier='article_workbench'`），到点后由工作台自动执行薄壳链与钩帖闭环，详见 [publishing-and-video.md](publishing-and-video.md#x-长文发布链)。长文文件交付包一键导入用 `scripts/article-delivery-import.py`，无卡长文走同一处的 `PUT draft-slots` `mode:"external"`。canonical X 短帖顺序：
 
-1. writing-handoff 签发链已闭环，存在该 CEO/负责人已签收的唯一短帖交付单，且原 publish 单已被同一负责人领取。
-2. `POST` 登记本版交接：
+1. writing-handoff 签发链闭环（`chain=formal_handoff`、handoff `registered`、当前 approved 指纹、唯一正式交付单已签收、原 publish 单已被 CEO 领取）后，不需要人肉逐条调用排期。工作台业务时钟的 `x-short-autoschedule` sweep 会在同一业务日内自动补排：从触发时刻起至少提前 10 分钟，落到 10 分钟整分槽；多条按签发完成顺序在已占槽位后顺错 10 分钟，槽位不足时按短帖最小间隔允许压缩到 5 分钟，最晚不超过北京时间当日 23:55；滚动 24 小时/1 小时上限与最小间隔沿用 `short_post_budget` 当前参数。
+2. 自动排期只处理签发所属北京业务日，不回填过去日、不跨日补发；引用/文章回复关系稿仍走目标绑定的人工路径。同一 fact 任一版本已有 `short_schedule_authorizations` 一律跳过，已 posted/已撤回/已取消或已有平台冲突的不再排。满足前置时服务端以 `actor:"CEO"`、`evidence:"签发闭环自动排期…"` 复用 `authorize_schedule` 同一校验/写账/入队核心，原子写入 `short_schedule_authorizations` 并 enqueue 到 `browser_extension_jobs`；重复 sweep 幂等，不重复授权、不重复入队。
+3. 任一前置不满足（指纹、交付包、publish claim、浏览器快照、访问停点、平台冲突、槽位/配额不足等）都 fail-closed 不入队，并在工作台事件中登记 `ops.incident`（body `kind:"x_short_schedule_pending"`，含 fact/rev/handoff/reason；同一签发版本用稳定事件键幂等）。修复原因后 sweep 可重试；需要人工判断时按事件原文处理，不得静默停留。
+4. 人工修复、特殊时刻或授权退回后的重排仍可走原 x-handoff 入口。`POST` 可先登记本版交接：
 
    ```json
    {"action":"prepare"}
    ```
 
    `prepare` 会冻结当前审定指纹。对 X 短帖，`authorize_schedule` 在缺少该行时会自动补同样的 prepare；显式两步仍是可读、可排错的首选。
-3. `POST` 放行排期：
+5. `POST` 人工放行排期：
 
    ```json
    {
