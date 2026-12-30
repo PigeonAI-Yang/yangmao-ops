@@ -38,11 +38,13 @@ const DAY = "2026-12-28";
 const ROOT_BODY = "首段正文：今天的第一段。";
 const SEG2_BODY = "第二段正文：补充细节。";
 const SEG3_BODY = "第三段正文：继续补充。";
-// 雪片 ID 必须落在 intent 之后、校验余量之内：按当前时刻+60s 生成。
+// 雪片 ID 必须落在 intent 之后、校验余量之内：按当前时刻+240s 生成
+// （上限是 snowflakeIso 的 now+300s 拒绝线；60s 余量在夹具套件随真实
+// 扫描器/发现循环变重后会在时间敏感用例上产生时序假阴性）。
 const flake = ms => String((BigInt(ms - 1288834974657) << 22n) | 1n);
-const ROOT_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 60000);
-const SEG2_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 61000);
-const SEG3_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 62000);
+const ROOT_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 240000);
+const SEG2_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 241000);
+const SEG3_PERMALINK = "https://x.com/ymtuanlive/status/" + flake(Date.now() + 242000);
 const OPENS = new Date(Date.now() - 60000).toISOString();
 const EXPIRES = new Date(Date.now() + 3600000).toISOString();
 
@@ -1319,6 +1321,86 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("barectx: backend observation binds exact parent and permalink",
        rec && rec.observation.parent_url === ROOT_PERMALINK && rec.observation.permalink === SEG2_PERMALINK,
        rec && rec.observation);
+  }
+
+  // ── 10.8 生产形态（2026-12-30 扫描 181/183 实证）：线程页直接回复无「回复 @…」
+  //    上下文行、长帖折叠带「显示更多」尾；详情页焦距行无上下文但父帖在上方。
+  {
+    const rootId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const seg2Id = SEG2_PERMALINK.match(/\/(\d+)$/)[1];
+    const longBody = "头条展开·OpenAI 第四次圣诞重置：Codex 团队的 Tibo 前一天预告，" +
+      "太平洋时间 12-28 16:00 按下开关。" + "后续细节逐字展开。".repeat(24);
+    const folded = longBody.slice(0, 140) + " 显示更多";
+    // 生产线程页：根帖 + 外人回复 + 作者自己的另一条不相干回复 + 目标回复，
+    // 全部没有任何回复上下文行；目标回复正文折叠。
+    const noCtxSelf = (statusId, body) => `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+      <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+      <a href="/ymtuanlive/status/${statusId}"><time datetime="2026-12-30T03:03:56.000Z">19m</time></a></div>
+      <div data-testid="tweetText" dir="auto" lang="zh">${body}</div></article>`;
+    const foreignReply = `<article data-testid="tweet"><div><a href="/kuk47377341"><span>Kithe</span></a>
+      <a href="/kuk47377341/status/2137905994244165774"><time datetime="2026-12-30T01:12:00.000Z">2h</time></a></div>
+      <div data-testid="tweetText" dir="auto">Kimi 那价格是真香啊</div></article>`;
+    const otherSelfReply = noCtxSelf("2137900000000000099", "作者回复外人的另一条不相干内容，正文完全不同。");
+    const parentHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "parent") +
+      foreignReply +
+      otherSelfReply +
+      noCtxSelf(seg2Id, folded) +
+      "</main>";
+    // 生产详情页：父帖在上方上下文区（canonical timed 链接），焦距回复全文
+    // 展开、时间戳在 canonical status 链接里，同样没有回复上下文行。
+    const detailHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "parent-context") +
+      xDetailRoleLinkArticleHtml(seg2Id, longBody) +
+      "</main>";
+    const transport = transportMock();
+    transport.state.nextJobs = [{...jobSeg2("reconcile"), body: longBody}];
+    const scan = {realScanner: true};
+    const pages = {
+      [ROOT_PERMALINK]: makeProofPage(parentHtml, ROOT_PERMALINK, "a".repeat(32)),
+      [SEG2_PERMALINK]: makeProofPage(detailHtml, SEG2_PERMALINK, "b".repeat(32)),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("prodshape: no-context folded thread reply is discovered and confirmed",
+       result && result.status === "confirmed" && result.index === 2 && result.permalink === SEG2_PERMALINK, result);
+    ck("prodshape: no click or re-begin during reconcile-only",
+       world.clicks === 0 && !transport.calls.some(c => c.action === "begin_segment"),
+       {clicks: world.clicks, actions: transport.calls.map(c => c.action)});
+    const rec = transport.calls.find(c => c.action === "reconcile_segment");
+    ck("prodshape: observation binds exact parent, permalink and full unfolded body",
+       rec && rec.observation.parent_url === ROOT_PERMALINK && rec.observation.permalink === SEG2_PERMALINK &&
+       rec.observation.body === longBody,
+       rec && {parent: rec.observation.parent_url, permalink: rec.observation.permalink, body_len: (rec.observation.body || "").length});
+  }
+
+  // ── 10.9 负形态：位置证据不得放行正文不符的作者行（防误吞无关回复）──
+  {
+    const rootId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const noCtxSelf = (statusId, body) => `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+      <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+      <a href="/ymtuanlive/status/${statusId}"><time datetime="2026-12-30T03:03:56.000Z">19m</time></a></div>
+      <div data-testid="tweetText" dir="auto" lang="zh">${body}</div></article>`;
+    const parentHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "parent") +
+      noCtxSelf("2137900000000000099", "作者的另一条回复，正文与本段完全不符。") +
+      "</main>";
+    const transport = transportMock();
+    transport.state.nextJobs = [{...jobSeg2("reconcile"),
+      expires_at: new Date(Date.now() + 5000).toISOString()}];
+    const scan = {realScanner: true};
+    const pages = {
+      [ROOT_PERMALINK]: makeProofPage(parentHtml, ROOT_PERMALINK, "c".repeat(32)),
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("negshape: mismatched body below parent never confirms",
+       !result || result.status !== "confirmed", result);
+    ck("negshape: backend reconcile never called for mismatched body",
+       !transport.calls.some(c => c.action === "reconcile_segment"),
+       transport.calls.map(c => c.action));
   }
 
   // ── 11. wrong account on home: rejected at the identity gate with anchors, no side effects ──
