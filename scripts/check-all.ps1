@@ -82,6 +82,7 @@ try {
       @('checks/x-post-metrics-navigation.cjs'),
       @('checks/x-read-activation-check.cjs'),
       @('checks/article-shell.test.cjs'),
+      @('tools/x-article-publish/article-blocks.test.mjs'),
       @('checks/file-delivery-convert-check.cjs'),
       @('checks/night-dispatch-check.cjs'),
       @('checks/daily-video-publish-check.cjs'),

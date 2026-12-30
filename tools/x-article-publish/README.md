@@ -64,6 +64,10 @@ python materialize-from-db.py J:/PigeonYang/yangmao-ops/state/ops.sqlite3 2026-1
 #    文本块逐条 exact 比对，hr 等无文本块是报告明示的合法省略）
 node materialize.mjs material.json outdir/
 
+#    块内软换行不是新正文块：materialize 把它序列化为 Markdown 行尾硬换行（`\`），
+#    md.js 往返还原为同一段内 <br>/`\n`；连续同类 ul/ol 项之间不插空行，
+#    避免一个有序列表被拆成多组重新编号。
+
 # 3) 发布（production=真稿留网并自动落账 x_local_dispatch；手工直跑 carrier=x-article-publish-shell）
 node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002 \
   --day 2026-12-08 --rev 1 --digest <current_fingerprint> --task <publish单task>
@@ -149,4 +153,6 @@ tweet_rest_id 或活跃 SLOT 不因该开关放行。
 
 Regenerate the extension core after editing the source modules:
 node tools/x-article-publish/build-extension.mjs
-Check it with --check and run node --test checks/article-shell.test.cjs.
+Check it with node --check browser-extension/article-core.js, then run
+node checks/article-shell.test.cjs and node tools/x-article-publish/article-blocks.test.mjs
+(both behavior suites are also wired into scripts/check-all.ps1 and CI).
