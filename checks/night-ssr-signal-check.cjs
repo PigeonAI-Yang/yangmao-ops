@@ -58,8 +58,9 @@ async function runScenario({ html = null, status = 200, documentId = "doc-a", se
   vm.createContext(sandbox);
   vm.runInContext(FN + "\nthis.__nightSsrSignal=nightSsrSignal;", sandbox);
   const seen = { entry: { documentId: seenDoc } };
-  const out = await sandbox.__nightSsrSignal(12345, { uid }, seen);
-  return { out, calls };
+  const diag = {};
+  const out = await sandbox.__nightSsrSignal(12345, { uid }, seen, diag);
+  return { out, calls, diag };
 }
 
 (async () => {
@@ -130,10 +131,24 @@ async function runScenario({ html = null, status = 200, documentId = "doc-a", se
     const { out } = await runScenario({ html, frameId: 3 });
     ck("frameId 非 0 → null", out === null, JSON.stringify(out));
   }
-  // 12. 接线源级断言：循环里兜底调用 + 只试一次 + trace 诊断字段
-  ck("接线：循环内调用 nightSsrSignal", SRC.includes("signal=await nightSsrSignal(tabId,ctx,seen);"));
+  // 12. ssr_diag：成功与失败都落结构化原因/计数，不含 HTML 或凭证。
+  {
+    const html = PAD + seg(UID, false);
+    const ok = await runScenario({ html });
+    ck("成功 diag 标 http/html/位置计数", ok.diag.http_status === 200 && ok.diag.html_len === html.length &&
+      ok.diag.reason === null && ok.diag.rest_uid_count >= 1 && ok.diag.legacy_fb_hits >= 1, JSON.stringify(ok.diag));
+    const forbidden = await runScenario({ html, status: 403 });
+    ck("非 200 diag reason=non_200", forbidden.diag.reason === "non_200" && forbidden.diag.http_status === 403, JSON.stringify(forbidden.diag));
+    const missing = await runScenario({ html: PAD });
+    ck("无命中 diag 含 has_perspectives/has_uid", missing.diag.reason === "no_match" &&
+      missing.diag.has_perspectives === false && missing.diag.has_uid === false, JSON.stringify(missing.diag));
+    const doc = await runScenario({ html, documentId: "doc-b", seenDoc: "doc-a" });
+    ck("文档不一致 diag reason=doc_mismatch", doc.out === null && doc.diag.reason === "doc_mismatch", JSON.stringify(doc.diag));
+  }
+  // 13. 接线源级断言：循环里兜底调用 + 只试一次 + trace 诊断字段
+  ck("接线：循环内调用 nightSsrSignal", SRC.includes("signal=await nightSsrSignal(tabId,ctx,seen,ssrDiag);"));
   ck("接线：每文档只试一次", SRC.includes("let ssrTried=null;") && SRC.includes("ssrTried!==seen.entry.documentId"));
-  ck("接线：trace.ssr_signal 诊断", SRC.includes("trace.ssr_signal=signal?{followed_by:signal.followed_by}:null;"));
+  ck("接线：trace.ssr_signal/ssr_diag 诊断", SRC.includes("trace.ssr_signal=signal?{followed_by:signal.followed_by}:null;") && SRC.includes("trace.ssr_diag=ssrDiag;"));
   ck("接线：badge 为真不走 SSR", SRC.includes("&&!seen.result.badge&&"));
 
   console.log(`${pass} pass, ${failn} fail`);
