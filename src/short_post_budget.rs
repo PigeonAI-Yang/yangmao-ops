@@ -65,6 +65,50 @@ fn stamp(raw: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(raw)?.with_timezone(&Utc))
 }
 
+pub(crate) fn configured_limits(c: &Connection) -> Result<(usize, usize, i64)> {
+    let (_, limits) = current(c)?;
+    Ok((limits.rolling_24h_limit, limits.rolling_1h_limit, limits.min_interval_seconds))
+}
+
+pub(crate) struct OrdinaryPostTiming {
+    pub(crate) day: String,
+    pub(crate) fact: String,
+    pub(crate) rev: i64,
+    pub(crate) state: String,
+    pub(crate) intent_at: Option<DateTime<Utc>>,
+    pub(crate) due_at: Option<DateTime<Utc>>,
+}
+
+pub(crate) fn ordinary_post_timings(c: &Connection) -> Result<Vec<OrdinaryPostTiming>> {
+    let statement = format!(
+        "SELECT j.day,json_extract(j.package,'$.fact'),j.rev,j.state,j.intent_at,j.due_at
+         FROM browser_extension_jobs j WHERE {ORDINARY}"
+    );
+    let mut q = c.prepare(&statement)?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(day, fact, rev, state, intent, due)| {
+            Ok(OrdinaryPostTiming {
+                day,
+                fact,
+                rev,
+                state,
+                intent_at: intent.as_deref().map(stamp).transpose()?,
+                due_at: due.as_deref().map(stamp).transpose()?,
+            })
+        })
+        .collect()
+}
+
 fn current(c: &Connection) -> Result<(i64, Limits)> {
     let (version, limits) = match super::current(c, TASK)? {
         Some((version, _, _, _, raw)) => (version, serde_json::from_str(&raw)?),

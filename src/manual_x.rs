@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -198,6 +198,7 @@ pub(crate) fn short_publish_conflicts(c: &Connection, key: &review::Key, rev: i6
     );
     c.query_row(&statement, params![key.0,key.1,rev], |r|r.get(0)).map_err(err)
 }
+
 
 fn state(c: &Connection, key: &review::Key, rev: i64) -> ApiResult<Value> {
     let layout=crate::layout::Layout::read(c,&key.0,&key.1,&key.2,rev)?;
@@ -485,6 +486,364 @@ fn verify_observation(
 }
 
 
+
+// AuthorizeSchedule 的完整校验、授权写账与扩展入队核心。人工入口与签发闭环
+// 自动排期共用这一份逻辑:任何前置不满足都报错,调用方所在事务整体回滚,
+// 不允许出现只有授权没有队列单(或反向)的半截状态。
+#[allow(clippy::too_many_arguments)]
+fn authorize_schedule_tx(
+    tx:&Connection,
+    reader:Option<&std::path::Path>,
+    key:&review::Key,
+    rev:i64,
+    at:&str,
+    actor:&str,
+    evidence:&str,
+    now:DateTime<Utc>,
+    prefetched_package:Option<(i64,ApiResult<Value>)>,
+)->ApiResult<()>{
+    let conflict = |s| invalid(StatusCode::CONFLICT, s);
+    let due = DateTime::parse_from_rfc3339(at).map_err(|_| conflict("填写带时区的目标时刻"))?;
+    let hash = review::approved_fingerprint(tx, key, rev)?;
+    // 2026-12-14 文案级修复（CEO 记账缺陷）：目标时刻已过期的真实原因
+    // 此前被统一的授权文案吞掉，重排操作者看到的是误导性提示。
+    // 时刻校验前置并独立报错；其余授权形状保持原合并判定不变。
+    if due <= now {
+        return Err(conflict("目标时刻已过期：重排请选一个将来的时刻"));
+    }
+    let layout=crate::layout::Layout::read(tx,&key.0,&key.1,&key.2,rev)?;
+    let relation=layout.post_relation();
+    let mut receipt = state(tx, key, rev)?["receipt"].clone();
+    let gate = if key.2 == "x" { short_gate(tx, key, rev)? } else { None };
+    // 方案 B3(签发即排期的最小一步):AuthorizeSchedule 开头若无本版
+    // manual_x_handoffs 行则自动 prepare。该行只承载 digest+prepared_at,
+    // 不带 planned_at/post_id,不会在 short_publish_conflicts 里制造伪冲突;
+    // INSERT OR IGNORE 保证重复放行/重排幂等。digest 用刚算出的审定指纹,
+    // 与下方 receipt["approved_fingerprint"]==hash 复核一致——稿版/正文/配图/
+    // 声明任何变化都会改变 hash,自动行随之对不上,授权在复核处被拒。
+    // 仅限 x 短帖;长文/其他渠道的 prepare 仍走原人工入口。
+    if key.2 == "x" {
+        tx.execute("INSERT OR IGNORE INTO manual_x_handoffs(day,fact,channel,rev,digest,prepared_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![key.0,key.1,key.2,rev,hash,now.to_rfc3339()]).map_err(err)?;
+        // 自动行落账后重读 receipt,使下方指纹复核看到本版已交接状态。
+        if receipt["approved_fingerprint"].is_null() {
+            receipt = state(tx, key, rev)?["receipt"].clone();
+        }
+    }
+    if key.2 != "x"
+        || receipt["approved_fingerprint"] != hash
+        || receipt["planned_at"].is_string()
+        || receipt["post_id"].is_string()
+        || !evidence_text(evidence)
+        || actor.trim().is_empty()
+    {
+        return Err(conflict("请由稿件接收负责人对当前已交接短帖登记具体排期授权"));
+    }
+    // 原子放行:原业务页点一次即同时登记排期授权与队列时刻,
+    // 不再去 /browser-extension 二次确认。同一决定幂等——重复点击
+    // 看到相同的授权与已在办理的队列单时,照常返回成功状态。
+    let same_decision=if let Some(g)=gate.as_ref().filter(|g|
+        g["digest"]==hash && g["actor"]==actor.trim() && stamp(&g["target_at"])==Some(due)) {
+        // A fact can have older publishing tasks. Match the actual frozen
+        // package, including its source delivery, not the first task id.
+        let (count,active):(i64,i64)=tx.query_row(
+            "SELECT count(*),count(*) FILTER (WHERE j.state IN ('queued','preparing')
+                  AND j.intent_at IS NULL AND j.actor=?4
+                  AND json_extract(j.package,'$.source_task')=?5
+                  AND json_extract(j.package,'$.fingerprint')=?6)
+             FROM browser_extension_jobs j JOIN role_work w ON w.id=j.task AND w.day=j.day
+             WHERE j.day=?1 AND w.fact=?2 AND w.kind='publish' AND j.rev=?3
+                 AND j.purpose='publish' AND json_extract(j.package,'$.fact')=?2",
+            params![key.0,key.1,rev,actor.trim(),g["role_task"].as_i64(),hash],
+            |r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+        g["platform_evidence"].is_null() && if relation.is_some(){
+            g["state"]=="authorized" && count==0
+        }else{
+            g["state"]=="extension_dispatch" && count==1 && active==1
+        }
+    }else{false};
+    if same_decision{
+        // 同一放行决定只回读，不改写原记录。
+        return Ok(());
+    }
+    // 原授权退回重排:同版授权在无意图失败或过窗后由服务端结算退回
+    // authorized(稿件从未投出),原负责人可以在原业务页更新目标时刻
+    // 重新排期——更新的是同一条授权行,不新建第二份授权。授权行本身
+    // 就是「同一决定被退回过」的证据;从未提交与平台证据为空是前提,
+    // 已提交或结果未决(其余状态)在上面 gate.is_some 处已经被挡,
+    // 只能对账。
+    let re_release=gate.as_ref().is_some_and(|g|
+        (g["state"]=="authorized" || (g["state"]=="withdrawn" && stamp(&g["target_at"])!=Some(due)))
+        &&g["platform_evidence"].is_null()&&g["digest"]==hash&&g["actor"]==actor.trim());
+    if gate.is_some()&&!re_release{
+        if gate.as_ref().is_some_and(|g|g["state"]=="withdrawn" && stamp(&g["target_at"])==Some(due)){
+            return Err(conflict("该时刻的放行已撤销；如需发布，请由原负责人登记新的目标时刻"));
+        }
+        return Err(conflict("排期已放行；结果未确认时只对账，不新建、不重排"));
+    }
+    if short_publish_conflicts(tx, key, rev)? {
+        return Err(conflict("该短帖已有排期或原帖，请先对账"));
+    }
+    let mut q=tx.prepare("SELECT p.task_id FROM role_work_packages p JOIN role_work w ON p.task_id=w.id
+        WHERE w.day=?1 AND w.kind='short' AND w.state='received' AND p.day=?1 AND p.fact=?2
+        AND w.request_key NOT LIKE 'writing:%:ceo-register' AND w.request_key NOT LIKE 'writing:%:signoff'
+        AND p.channel='x' AND p.rev=?3 AND p.received_at IS NOT NULL AND p.received_by=?4 AND w.recipient=?4").map_err(err)?;
+    let rows = q
+        .query_map(params![key.0, key.1, rev, actor.trim()], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    drop(q);
+    let [task] = rows.as_slice() else {
+        return Err(conflict("找不到这位负责人已签收的唯一短帖交付单"));
+    };
+    if let Some(rel)=relation{
+        let reader=reader.ok_or_else(||conflict("关系稿自动排期缺少原帖索引，未放行"))?;
+        post_relation::article_targets(tx,reader,key,rev,rel)?;
+    }
+    if re_release{
+        if let (Some(_),Some(previous))=(relation,gate.as_ref()){
+            tx.execute("INSERT INTO short_schedule_changes(day,fact,rev,previous_gate,next_at,actor,evidence,at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![key.0,key.1,rev,previous.to_string(),due.to_rfc3339(),actor.trim(),evidence.trim(),now.to_rfc3339()]).map_err(err)?;
+        }
+        // 退回重排更新同一条授权行:角色/指纹/办理人不变(前面已核),
+        // 只换目标时刻与新证据,状态立即被下方消费为 extension_dispatch。
+        // 旧的退回轨迹留在 browser_extension_regrants 与队列单回执里,
+        // 授权行只承载当前有效决定。
+        let changed=tx.execute("UPDATE short_schedule_authorizations SET target_at=?4,authorization=?5,authorized_at=?6,state='authorized'
+            WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?9 AND role_task=?7 AND actor=?8
+            AND state IN ('authorized','withdrawn') AND platform_evidence IS NULL",
+            params![key.0,key.1,rev,due.to_rfc3339(),evidence.trim(),now.to_rfc3339(),task,actor.trim(),hash]).map_err(err)?;
+        if changed!=1{return Err(conflict("原放行已变化，未重排;请刷新后核对"))}
+    }else{
+        tx.execute("INSERT INTO short_schedule_authorizations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'authorized',NULL)",
+            params![key.0,key.1,rev,hash,task,due.to_rfc3339(),actor.trim(),now.to_rfc3339(),evidence.trim()]).map_err(err)?;
+    }
+    // 两种发布路径均需原发布单和访问准入，失败时回滚放行。
+    let publish_tasks:Vec<i64>={
+        claimed_publish_tasks(tx, &key.0, &key.1, actor.trim(), rev).map_err(err)?
+    };
+    let &[publish_task]=publish_tasks.as_slice() else{
+        return Err(conflict("找不到这位负责人已领取的唯一原发布单，未排期;请先按原接单关系领取发布单"));
+    };
+    if crate::browser_work::held_for(tx,crate::relationship::ACCOUNT,"x-short")?.is_some(){
+        return Err(conflict("短帖有访问停点，未排期"));
+    }
+    let (_,package)=prefetched_package.filter(|(id,_)|*id==publish_task)
+        .ok_or_else(||conflict("原发布单已变化，请核对签收关系，未排期"))?;
+    let package=package?;
+    crate::article_delivery::check_short_assignment(tx,&key.0,publish_task,actor.trim(),&package)?;
+    if package["fingerprint"]!=hash || package["source_task"]!=*task
+        || package["post_relation"]!=json!(relation) {
+        return Err(conflict("稿图包与已签收的审定版本不一致，未排期"));
+    }
+    if relation.is_some(){
+        // Related posts retain their separate, target-bound submission path.
+        return Ok(());
+    }
+    let snap=crate::browser_routing::browser_snapshot(tx,"x-short").map_err(|_|conflict("选定的受管浏览器不可用；没有切换浏览器，未排期"))?;
+    let engine=snap["engine"].as_str().unwrap_or_default().to_owned();
+    if engine!="chrome" && engine!="edge"{
+        return Err(conflict("当前扩展仅接 Chrome / Edge；没有切换浏览器，未排期"));
+    }
+    let consumed=tx.execute("UPDATE short_schedule_authorizations SET state='extension_dispatch'
+        WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='authorized' AND platform_evidence IS NULL",
+        params![key.0,key.1,rev,hash]).map_err(err)?;
+    if consumed!=1{
+        return Err(conflict("本版放行登记未能消费，未排期"));
+    }
+    let enqueued=crate::extension_jobs::enqueue_publish(tx,&key.0,publish_task,actor.trim(),&package,&engine,
+        "publish",due.with_timezone(&Utc),due.with_timezone(&Utc)+chrono::Duration::hours(1),&now.to_rfc3339())?;
+    tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(?1,'atomic_release','',?2,?3)",
+        params![enqueued["job_id"].as_i64().unwrap_or(0),now.to_rfc3339(),
+            json!({"actor":actor.trim(),"writer_task":task,"publish_task":publish_task,
+                "target_at":due.to_rfc3339()}).to_string()]).map_err(err)?;
+    Ok(())
+}
+
+fn align_up(mut at:DateTime<Utc>,seconds:i64)->DateTime<Utc>{
+    let rem=at.timestamp().rem_euclid(seconds);
+    if rem!=0{at=at+chrono::Duration::seconds(seconds-rem)}
+    at
+}
+
+fn auto_slot_valid(events:&[DateTime<Utc>],candidate:DateTime<Utc>,spacing_seconds:i64,limit_24h:usize,limit_1h:usize)->bool{
+    if events.iter().any(|at|(*at-candidate).num_seconds().abs()<spacing_seconds){return false}
+    let day_count=events.iter().filter(|at|**at<=candidate&&**at>candidate-chrono::Duration::hours(24)).count();
+    let hour_count=events.iter().filter(|at|**at<=candidate&&**at>candidate-chrono::Duration::hours(1)).count();
+    day_count+1<=limit_24h&&hour_count+1<=limit_1h
+}
+
+// 签发闭环自动排期选槽:只在签发所属北京业务日内,从触发时刻起至少提前
+// 十分钟,落十分钟整分槽;多帖按已占槽位向后顺错。23:55 是当天最后一槽,
+// 历史日与跨日一律不补排。预算使用现行滚动 24h/1h/最小间隔配置。占用按
+// 逻辑帖去重:已出手的只算 intent,未出手的队列单只算 due,避免同一授权
+// 行/队列单把一小时或一天额度重复计两次。
+fn auto_schedule_target(tx:&Connection,day:&str,now:DateTime<Utc>)->ApiResult<DateTime<FixedOffset>>{
+    let conflict=|s|invalid(StatusCode::CONFLICT,s);
+    let beijing=FixedOffset::east_opt(8*3600).unwrap();
+    let business_day=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").map_err(|_|conflict("业务日无效，未自动排期"))?;
+    if now.with_timezone(&beijing).date_naive()!=business_day{
+        return Err(conflict("签发闭环自动排期只处理当天签发，不补排历史或跨日"));
+    }
+    let (limit_24h,limit_1h,min_interval)=crate::task_parameters::short_post_budget::configured_limits(tx)?;
+    let timings=crate::task_parameters::short_post_budget::ordinary_post_timings(tx)?;
+    let mut events=Vec::new();
+    let mut planned=Vec::new();
+    let mut job_keys=std::collections::HashSet::new();
+    for row in timings{
+        job_keys.insert((row.day.clone(),row.fact.clone(),row.rev));
+        if let Some(at)=row.intent_at{
+            events.push(at);
+        }else if matches!(row.state.as_str(),"queued"|"preparing"){
+            if let Some(due)=row.due_at{
+                events.push(due);
+                planned.push(due);
+            }
+        }
+    }
+    let mut q=tx.prepare("SELECT a.fact,a.rev,a.target_at FROM short_schedule_authorizations a
+        WHERE a.day=?1 AND a.state='authorized'
+          AND NOT EXISTS(SELECT 1 FROM draft_layouts l WHERE l.day=a.day AND l.fact=a.fact AND l.rev=a.rev
+              AND l.channel='x' AND coalesce(json_type(l.body,'$.post_relation'),'null')<>'null')").map_err(err)?;
+    let rows=q.query_map([day],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))
+        .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+    drop(q);
+    for (fact,rev,raw) in rows{
+        if job_keys.contains(&(day.to_owned(),fact,rev)){continue}
+        let at=DateTime::parse_from_rfc3339(&raw)
+            .map_err(|_|conflict("已有排期授权时刻损坏，未自动排期"))?
+            .with_timezone(&Utc);
+        if at>now{
+            events.push(at);
+            planned.push(at);
+        }
+    }
+    events.sort_unstable();
+    events.dedup();
+    planned.sort_unstable();
+    planned.dedup();
+    let last_local=business_day.and_hms_opt(23,55,0).unwrap();
+    let last=beijing.from_local_datetime(&last_local).single().unwrap().with_timezone(&Utc);
+    let first=align_up(now+chrono::Duration::minutes(10),600);
+    let spacings={
+        let normal=min_interval.max(600);
+        let compressed=min_interval.max(300);
+        if normal==compressed{vec![normal]}else{vec![normal,compressed]}
+    };
+    for spacing in spacings{
+        let mut lower=align_up(first,spacing);
+        if let Some(max_planned)=planned.iter().filter(|at|at.with_timezone(&beijing).date_naive()==business_day).max(){
+            let after=align_up(*max_planned+chrono::Duration::seconds(spacing),spacing);
+            if after>lower{lower=after}
+        }
+        let mut candidate=lower;
+        while candidate<=last{
+            if auto_slot_valid(&events,candidate,spacing,limit_24h,limit_1h){
+                return Ok(candidate.with_timezone(&beijing));
+            }
+            candidate=candidate+chrono::Duration::seconds(spacing);
+        }
+    }
+    Err(conflict("今日剩余槽位或短帖预算不足，无法自动排期"))
+}
+
+fn record_auto_schedule_pending(tx:&Connection,day:&str,fact:&str,rev:i64,handoff:&str,reason:&str)->ApiResult<()>{
+    crate::workbench_webhooks::emit_tx_keyed(
+        tx,"ops.incident",day,handoff,fact,"x","CEO",
+        json!({"kind":"x_short_schedule_pending","fact":fact,"revision":rev,"handoff_id":handoff,
+            "reason":reason,"action_required":"核对该签发闭环的交付/领取/停点/槽位后人工办理或修复后等待重试"}),
+        Some(&format!("x-short-schedule-pending:{day}:{fact}:r{rev}:{handoff}")),
+    ).map_err(crate::ApiError::from)?;
+    Ok(())
+}
+
+fn attempt_auto_schedule_tx(tx:&Connection,key:&review::Key,rev:i64,handoff:&str,now:DateTime<Utc>,prefetched_package:Option<(i64,ApiResult<Value>)>)->ApiResult<()>{
+    let conflict=|s|invalid(StatusCode::CONFLICT,s);
+    crate::creative_plan::require_binding(tx,&key.0,&key.1,&key.2)?;
+    let handoff_row=tx.query_row("SELECT state,final_revision,review_revision,source_task FROM writing_handoffs
+        WHERE handoff_id=?1 AND day=?2 AND fact=?3 AND channel='x'",
+        params![handoff,key.0,key.1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))
+        .optional().map_err(err)?
+        .ok_or_else(||conflict("签发交接单已变化，未自动排期"))?;
+    let (handoff_state,final_revision,review_revision,source_task)=handoff_row;
+    let latest:Option<i64>=tx.query_row("SELECT MAX(rev) FROM draft_versions WHERE day=?1 AND fact=?2 AND channel='x'",
+        params![key.0,key.1],|r|r.get(0)).map_err(err)?;
+    let formal:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM writing_handoff_chains
+        WHERE source_task=?1 AND day=?2 AND fact=?3 AND channel='x' AND revision=?4 AND state='formal_handoff')",
+        params![source_task,key.0,key.1,review_revision],|r|r.get(0)).map_err(err)?;
+    if handoff_state!="registered" || final_revision!=Some(rev) || latest!=Some(rev) || !formal{
+        return Err(conflict("签发闭环或当前稿版已变化，未自动排期"));
+    }
+    let layout=crate::layout::Layout::read(tx,&key.0,&key.1,&key.2,rev)?;
+    if layout.post_relation().is_some(){
+        return Err(invalid(StatusCode::CONFLICT,"关系稿沿用目标绑定的人工放行路径，不进入普通短帖自动排期"));
+    }
+    if short_gate(tx,key,rev)?.is_some(){
+        return Ok(());
+    }
+    let target=auto_schedule_target(tx,&key.0,now)?;
+    let evidence=format!("签发闭环自动排期：交接单 {handoff} 完成 formal_handoff 后，服务端按当日可用槽位自动入队");
+    authorize_schedule_tx(tx,None,key,rev,&target.to_rfc3339(),"CEO",&evidence,now,prefetched_package)
+}
+
+fn auto_schedule_candidates(reader:&Connection,day:&str)->rusqlite::Result<Vec<(String,String,i64)>>{
+    let mut q=reader.prepare("SELECT h.handoff_id,h.fact,h.final_revision
+        FROM writing_handoffs h
+        WHERE h.day=?1 AND h.channel='x' AND h.state='registered' AND h.final_revision IS NOT NULL
+          AND h.final_revision=(SELECT MAX(v.rev) FROM draft_versions v
+              WHERE v.day=h.day AND v.fact=h.fact AND v.channel='x')
+          AND NOT EXISTS(SELECT 1 FROM short_schedule_authorizations a
+              WHERE a.day=h.day AND a.fact=h.fact)
+          AND NOT EXISTS(SELECT 1 FROM manual_x_handoffs m
+              WHERE m.day=h.day AND m.fact=h.fact AND m.channel='x'
+                AND (m.planned_at IS NOT NULL OR m.post_id IS NOT NULL))
+          AND NOT EXISTS(SELECT 1 FROM draft_layouts l
+              WHERE l.day=h.day AND l.fact=h.fact AND l.channel='x' AND l.rev=h.final_revision
+                AND coalesce(json_type(l.body,'$.post_relation'),'null')<>'null')
+          AND EXISTS(SELECT 1 FROM writing_handoff_chains ch
+              WHERE ch.source_task=h.source_task AND ch.day=h.day AND ch.fact=h.fact
+                AND ch.channel='x' AND ch.revision=h.review_revision AND ch.state='formal_handoff')
+        ORDER BY COALESCE((SELECT e.at FROM writing_handoff_events e
+              WHERE e.handoff_id=h.handoff_id AND e.action='sign_off'),h.created_at),h.handoff_id")?;
+    let rows=q.query_map([day],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect();
+    rows
+}
+
+pub(crate) fn auto_schedule_tick_at(app:&App,now:DateTime<Utc>)->anyhow::Result<()>{
+    if !app.daily{return Ok(())}
+    let beijing=FixedOffset::east_opt(8*3600).unwrap();
+    let day=now.with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+    let reader=crate::connection_read(&app.db)?;
+    let candidates=auto_schedule_candidates(&reader,&day)?;
+    if candidates.is_empty(){return Ok(())}
+    for (handoff,fact,rev) in candidates{
+        let key=(day.clone(),fact.clone(),"x".to_owned());
+        let prefetched={
+            let tasks=claimed_publish_tasks(&reader,&day,&fact,"CEO",rev)?;
+            if let [task]=tasks.as_slice(){
+                Some((*task,crate::article_delivery::scheduled_short_package(&reader,&day,*task,"CEO")))
+            }else{None}
+        };
+        let mut writer=connection(&app.db)?;
+        let tx=writer.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+        tx.execute_batch("SAVEPOINT x_short_auto_schedule").map_err(err)?;
+        let result=attempt_auto_schedule_tx(&tx,&key,rev,&handoff,now,prefetched);
+        match result{
+            Ok(())=>{tx.execute_batch("RELEASE x_short_auto_schedule").map_err(err)?;}
+            Err(error)=>{
+                tx.execute_batch("ROLLBACK TO x_short_auto_schedule; RELEASE x_short_auto_schedule").map_err(err)?;
+                record_auto_schedule_pending(&tx,&day,&fact,rev,&handoff,&error.1)?;
+            }
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
+}
+
 pub async fn apply(
     State(app): State<Arc<App>>,
     Path(input): Path<(String, String, String, i64)>,
@@ -511,7 +870,7 @@ pub async fn apply(
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
-    let mut receipt = state(&tx, &key, rev)?["receipt"].clone();
+    let receipt = state(&tx, &key, rev)?["receipt"].clone();
     let layout=crate::layout::Layout::read(&tx,&key.0,&key.1,&key.2,rev)?;
     let relation=layout.post_relation();
     let gate = if key.2 == "x" {
@@ -612,171 +971,8 @@ pub async fn apply(
             tx.execute("INSERT OR IGNORE INTO manual_x_handoffs(day,fact,channel,rev,digest,prepared_at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![key.0,key.1,key.2,rev,hash,now.to_rfc3339()]).map_err(err)?;
         }
-        Action::AuthorizeSchedule {
-            at,
-            actor,
-            evidence,
-        } => {
-            let due =
-                DateTime::parse_from_rfc3339(&at).map_err(|_| conflict("填写带时区的目标时刻"))?;
-            let hash = review::approved_fingerprint(&tx, &key, rev)?;
-            // 2026-12-14 文案级修复（CEO 记账缺陷）：目标时刻已过期的真实原因
-            // 此前被统一的授权文案吞掉，重排操作者看到的是误导性提示。
-            // 时刻校验前置并独立报错；其余授权形状保持原合并判定不变。
-            if due <= now {
-                return Err(conflict(
-                    "目标时刻已过期：重排请选一个将来的时刻",
-                ));
-            }
-            // 方案 B3(签发即排期的最小一步):AuthorizeSchedule 开头若无本版
-            // manual_x_handoffs 行则自动 prepare。该行只承载 digest+prepared_at,
-            // 不带 planned_at/post_id,不会在 short_publish_conflicts 里制造伪冲突;
-            // INSERT OR IGNORE 保证重复放行/重排幂等。digest 用刚算出的审定指纹,
-            // 与下方 receipt["approved_fingerprint"]==hash 复核一致——稿版/正文/配图/
-            // 声明任何变化都会改变 hash,自动行随之对不上,授权在复核处被拒。
-            // 仅限 x 短帖;长文/其他渠道的 prepare 仍走原人工入口。
-            if key.2 == "x" {
-                tx.execute("INSERT OR IGNORE INTO manual_x_handoffs(day,fact,channel,rev,digest,prepared_at) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![key.0,key.1,key.2,rev,hash,now.to_rfc3339()]).map_err(err)?;
-                // 自动行落账后重读 receipt,使下方指纹复核看到本版已交接状态。
-                if receipt["approved_fingerprint"].is_null() {
-                    receipt = state(&tx, &key, rev)?["receipt"].clone();
-                }
-            }
-            if key.2 != "x"
-                || receipt["approved_fingerprint"] != hash
-                || receipt["planned_at"].is_string()
-                || receipt["post_id"].is_string()
-                || !evidence_text(&evidence)
-                || actor.trim().is_empty()
-            {
-                return Err(conflict(
-                    "请由稿件接收负责人对当前已交接短帖登记具体排期授权",
-                ));
-            }
-            // 原子放行:原业务页点一次即同时登记排期授权与队列时刻,
-            // 不再去 /browser-extension 二次确认。同一决定幂等——重复点击
-            // 看到相同的授权与已在办理的队列单时,照常返回成功状态。
-            let same_decision=if let Some(g)=gate.as_ref().filter(|g|
-                g["digest"]==hash && g["actor"]==actor.trim() && stamp(&g["target_at"])==Some(due)) {
-                // A fact can have older publishing tasks. Match the actual frozen
-                // package, including its source delivery, not the first task id.
-                let (count,active):(i64,i64)=tx.query_row(
-                    "SELECT count(*),count(*) FILTER (WHERE j.state IN ('queued','preparing')
-                          AND j.intent_at IS NULL AND j.actor=?4
-                          AND json_extract(j.package,'$.source_task')=?5
-                          AND json_extract(j.package,'$.fingerprint')=?6)
-                     FROM browser_extension_jobs j JOIN role_work w ON w.id=j.task AND w.day=j.day
-                     WHERE j.day=?1 AND w.fact=?2 AND w.kind='publish' AND j.rev=?3
-                         AND j.purpose='publish' AND json_extract(j.package,'$.fact')=?2",
-                    params![key.0,key.1,rev,actor.trim(),g["role_task"].as_i64(),hash],
-                    |r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
-                g["platform_evidence"].is_null() && if relation.is_some(){
-                    g["state"]=="authorized" && count==0
-                }else{
-                    g["state"]=="extension_dispatch" && count==1 && active==1
-                }
-            }else{false};
-            if same_decision{
-                // 同一放行决定只回读，不改写原记录。
-                let outcome = state(&tx, &key, rev)?;
-                tx.commit().map_err(err)?;
-                return Ok(Json(outcome));
-            }
-            // 原授权退回重排:同版授权在无意图失败或过窗后由服务端结算退回
-            // authorized(稿件从未投出),原负责人可以在原业务页更新目标时刻
-            // 重新排期——更新的是同一条授权行,不新建第二份授权。授权行本身
-            // 就是「同一决定被退回过」的证据;从未提交与平台证据为空是前提,
-            // 已提交或结果未决(其余状态)在上面 gate.is_some 处已经被挡,
-            // 只能对账。
-            let re_release=gate.as_ref().is_some_and(|g|
-                (g["state"]=="authorized" || (g["state"]=="withdrawn" && stamp(&g["target_at"])!=Some(due)))
-                &&g["platform_evidence"].is_null()&&g["digest"]==hash&&g["actor"]==actor.trim());
-            if gate.is_some()&&!re_release{
-                if gate.as_ref().is_some_and(|g|g["state"]=="withdrawn" && stamp(&g["target_at"])==Some(due)){
-                    return Err(conflict("该时刻的放行已撤销；如需发布，请由原负责人登记新的目标时刻"));
-                }
-                return Err(conflict("排期已放行；结果未确认时只对账，不新建、不重排"));
-            }
-            if short_publish_conflicts(&tx, &key, rev)? {
-                return Err(conflict("该短帖已有排期或原帖，请先对账"));
-            }
-            let mut q=tx.prepare("SELECT p.task_id FROM role_work_packages p JOIN role_work w ON p.task_id=w.id
-                WHERE w.day=?1 AND w.kind='short' AND w.state='received' AND p.day=?1 AND p.fact=?2
-                AND w.request_key NOT LIKE 'writing:%:ceo-register' AND w.request_key NOT LIKE 'writing:%:signoff'
-                AND p.channel='x' AND p.rev=?3 AND p.received_at IS NOT NULL AND p.received_by=?4 AND w.recipient=?4").map_err(err)?;
-            let rows = q
-                .query_map(params![key.0, key.1, rev, actor.trim()], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .map_err(err)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(err)?;
-            drop(q);
-            let [task] = rows.as_slice() else {
-                return Err(conflict("找不到这位负责人已签收的唯一短帖交付单"));
-            };
-            if let Some(rel)=relation{post_relation::article_targets(&tx,&app.reader,&key,rev,rel)?;}
-            if re_release{
-                if let (Some(_),Some(previous))=(relation,gate.as_ref()){
-                    tx.execute("INSERT INTO short_schedule_changes(day,fact,rev,previous_gate,next_at,actor,evidence,at)
-                        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                        params![key.0,key.1,rev,previous.to_string(),due.to_rfc3339(),actor.trim(),evidence.trim(),now.to_rfc3339()]).map_err(err)?;
-                }
-                // 退回重排更新同一条授权行:角色/指纹/办理人不变(前面已核),
-                // 只换目标时刻与新证据,状态立即被下方消费为 extension_dispatch。
-                // 旧的退回轨迹留在 browser_extension_regrants 与队列单回执里,
-                // 授权行只承载当前有效决定。
-                let changed=tx.execute("UPDATE short_schedule_authorizations SET target_at=?4,authorization=?5,authorized_at=?6,state='authorized'
-                    WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?9 AND role_task=?7 AND actor=?8
-                    AND state IN ('authorized','withdrawn') AND platform_evidence IS NULL",
-                    params![key.0,key.1,rev,due.to_rfc3339(),evidence.trim(),now.to_rfc3339(),task,actor.trim(),hash]).map_err(err)?;
-                if changed!=1{return Err(conflict("原放行已变化，未重排;请刷新后核对"))}
-            }else{
-                tx.execute("INSERT INTO short_schedule_authorizations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'authorized',NULL)",
-                    params![key.0,key.1,rev,hash,task,due.to_rfc3339(),actor.trim(),now.to_rfc3339(),evidence.trim()]).map_err(err)?;
-            }
-            // 两种发布路径均需原发布单和访问准入，失败时回滚放行。
-            let publish_tasks:Vec<i64>={
-                claimed_publish_tasks(&tx, &key.0, &key.1, actor.trim(), rev).map_err(err)?
-            };
-            let &[publish_task]=publish_tasks.as_slice() else{
-                return Err(conflict("找不到这位负责人已领取的唯一原发布单，未排期;请先按原接单关系领取发布单"));
-            };
-            if crate::browser_work::held_for(&tx,crate::relationship::ACCOUNT,"x-short")?.is_some(){
-                return Err(conflict("短帖有访问停点，未排期"));
-            }
-            let (_,package)=prefetched_package.filter(|(id,_)|*id==publish_task)
-                .ok_or_else(||conflict("原发布单已变化，请核对签收关系，未排期"))?;
-            let package=package?;
-            crate::article_delivery::check_short_assignment(&tx,&key.0,publish_task,actor.trim(),&package)?;
-            if package["fingerprint"]!=hash || package["source_task"]!=*task
-                || package["post_relation"]!=json!(relation) {
-                return Err(conflict("稿图包与已签收的审定版本不一致，未排期"));
-            }
-            if relation.is_some(){
-                // Related posts retain their separate, target-bound submission path.
-                let outcome=state(&tx,&key,rev)?;
-                tx.commit().map_err(err)?;
-                return Ok(Json(outcome));
-            }
-            let snap=crate::browser_routing::browser_snapshot(&tx,"x-short").map_err(|_|conflict("选定的受管浏览器不可用；没有切换浏览器，未排期"))?;
-            let engine=snap["engine"].as_str().unwrap_or_default().to_owned();
-            if engine!="chrome" && engine!="edge"{
-                return Err(conflict("当前扩展仅接 Chrome / Edge；没有切换浏览器，未排期"));
-            }
-            let consumed=tx.execute("UPDATE short_schedule_authorizations SET state='extension_dispatch'
-                WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='authorized' AND platform_evidence IS NULL",
-                params![key.0,key.1,rev,hash]).map_err(err)?;
-            if consumed!=1{
-                return Err(conflict("本版放行登记未能消费，未排期"));
-            }
-            let enqueued=crate::extension_jobs::enqueue_publish(&tx,&key.0,publish_task,actor.trim(),&package,&engine,
-                "publish",due.with_timezone(&Utc),due.with_timezone(&Utc)+chrono::Duration::hours(1),&now.to_rfc3339())?;
-            tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(?1,'atomic_release','',?2,?3)",
-                params![enqueued["job_id"].as_i64().unwrap_or(0),now.to_rfc3339(),
-                    json!({"actor":actor.trim(),"writer_task":task,"publish_task":publish_task,
-                        "target_at":due.to_rfc3339()}).to_string()]).map_err(err)?;
+        Action::AuthorizeSchedule{at,actor,evidence} => {
+            authorize_schedule_tx(&tx,Some(app.reader.as_path()),&key,rev,&at,&actor,&evidence,now,prefetched_package)?;
         }
         Action::WithdrawSchedule{job_id,previous_at,authorized_at,actor} => {
             withdraw_schedule(&tx,&key,rev,job_id,&previous_at,&authorized_at,actor.trim(),gate.as_ref(),&receipt,now)?;

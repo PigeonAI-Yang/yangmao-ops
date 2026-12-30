@@ -1980,6 +1980,7 @@ mod tests {
     use super::*;
     use crate::{article_delivery::signed_assignment, creative_plan, work_handoffs};
     use sha2::Digest;
+    use chrono::TimeZone;
 
     fn db() -> pool::Conn {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2038,6 +2039,305 @@ mod tests {
         approve(c,final_rev);
         let (title,body)=c.query_row("SELECT title,body FROM draft_versions WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='x' AND rev=?1",[final_rev],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
         apply_local(c,&key(),Action::SignOff{actor:"哈基米".into(),handoff_id:id.into(),expected_revision:rev,final_revision:final_rev,title,body,change_category:category.into(),basis:"依据校对两栏改写，保持价格不变".into(),signed_scope:"X 短帖标题、正文与配图顺序".into(),audience:None,cover_text:None})
+    }
+
+    // 自动排期回归夹具使用真实当前北京业务日:生产 sweep 只处理当天签发,
+    // 固定历史日期会让测试永远落在「不补排历史」分支。
+    fn auto_schedule_db(day:&str)->(pool::Conn,std::path::PathBuf){
+        static SEQ: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+        let id=SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let path=std::env::temp_dir().join(format!("ym-writing-auto-schedule-test-{}-{id}.sqlite",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        let mut c=connection(&path).unwrap();
+        let tx=c.transaction().unwrap();
+        let snapshot=json!({"facts":[
+            {"id":"P-AUTO-SHORT-01","title":"自动排期事实一"},
+            {"id":"P-AUTO-SHORT-02","title":"自动排期事实二"}
+        ]}).to_string();
+        tx.execute("INSERT INTO snapshots VALUES (?1,?2,1)",params![day,snapshot]).unwrap();
+        tx.execute("INSERT INTO plan_items(plan_item_id,business_day,request_key,created_at,created_by,current_version) VALUES ('PLAN-AUTO-SHORT',?1,'auto-wh-plan',?2,'哈基米',1)",params![day,format!("{day}T00:00:00Z")]).unwrap();
+        tx.execute("INSERT INTO plan_item_versions(plan_item_id,version,event,snapshot,actor,reason,changed_at) VALUES ('PLAN-AUTO-SHORT',1,'create',?1,'哈基米','自动排期试点',?2)",
+            params![r#"{"request_key":"auto-wh-plan","title":"自动排期 X 稿","materials":["P-AUTO-SHORT-01","P-AUTO-SHORT-02"],"carrier":"X"}"#,format!("{day}T00:00:00Z")]).unwrap();
+        let at=chrono::Utc::now().to_rfc3339();
+        let exe=crate::browser_routing::find_engine("chrome").unwrap().to_string_lossy().into_owned();
+        tx.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)",[&at]).unwrap();
+        tx.execute("INSERT INTO desktop_browser_identities VALUES('global','inst-auto-short','prof-auto-short',?1,'yangmao-ops',?2)",params![exe,at]).unwrap();
+        tx.execute("INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at) VALUES('global','chrome','inst-auto-short','prof-auto-short',?1)",[&at]).unwrap();
+        tx.commit().unwrap();
+        (c,path)
+    }
+    fn auto_key(day:&str,fact:&str)->Key{Key{day:day.into(),fact:fact.into(),channel:"x".into()}}
+    fn save_auto_short(c:&mut Connection,day:&str,fact:&str,rev:i64,title:&str,body:&str)->String{
+        let media=format!("{:x}",sha2::Sha256::digest(b"writing-auto-short-image"));
+        let layout=json!({"cover":null,"images":[{"media":media,"after":1,"alt":"自动排期截图"}]});
+        let tx=c.transaction().unwrap();
+        tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES (?1,?2,'x','写手','{}')",params![day,fact]).unwrap();
+        tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES (?1,?2,'x',?3,?4,?5,?6) ON CONFLICT(day,fact,channel,rev) DO UPDATE SET title=excluded.title,body=excluded.body",
+            params![day,fact,rev,title,body,format!("{day}T01:00:00Z")]).unwrap();
+        tx.execute("INSERT OR IGNORE INTO local_media(day,fact,id,mime,bytes) VALUES (?1,?2,?3,'image/png',?4)",params![day,fact,media,b"writing-auto-short-image".as_slice()]).unwrap();
+        tx.execute("INSERT OR REPLACE INTO draft_layouts(day,fact,channel,rev,body) VALUES (?1,?2,'x',?3,?4)",params![day,fact,rev,layout.to_string()]).unwrap();
+        creative_plan::bind_draft(&tx,day,fact,"x",rev,"PLAN-AUTO-SHORT",1).unwrap();
+        tx.commit().unwrap();
+        media
+    }
+    fn auto_role_act(c:&mut Connection,day:&str,fact:&str,id:i64,action:&str,actor:&str,rev:i64){
+        let req=json!({"action":action,"actor":actor,"session":format!("auto-{id}-{actor}"),"result":format!("{action} by {actor}"),"artifact":"HANDOFF-STEP","binding":{"fact":fact,"channel":"x","revision":rev}});
+        advance_for_role_work(c,day,id,&req).unwrap();
+    }
+    fn signoff_auto_short_chain(c:&mut Connection,day:&str,fact:&str,seq:i64)->(String,i64){
+        let key=auto_key(day,fact);
+        let media=save_auto_short(c,day,fact,1,&format!("{fact} r1"),"自动排期正文 r1");
+        let layout=json!({"cover":null,"images":[{"media":media,"after":1,"alt":"自动排期截图"}]});
+        let submitted=apply_local(c,&key,Action::SubmitForReview{
+            actor:"写手".into(),request_key:format!("auto-wh-{seq}"),revision:1,title:format!("{fact} r1"),body:"自动排期正文 r1".into(),source_task:7100+seq,
+            layout:Some(layout),media_ids:vec![media.clone()],material_refs:vec![fact.into()],
+        }).unwrap();
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        let proof_task=chain_task_id(c,&chain_id_for(&id),"submit_for_review").unwrap();
+        auto_role_act(c,day,fact,proof_task,"claim","校对",1);
+        auto_role_act(c,day,fact,proof_task,"deliver","校对",1);
+        apply_local(c,&key,Action::RecordProof{
+            actor:"校对".into(),handoff_id:id.clone(),expected_revision:1,hard_errors:vec![],fact_bottom_lines:vec!["价格以官方页为准".into()],scope:"逐字核正文、逐张看原图".into(),
+            checked_media:vec![media],evidence_refs:vec!["官方页快照".into()],actual_result:None,reason:None,repair_notification_only:false,
+        }).unwrap();
+        save_auto_short(c,day,fact,2,&format!("{fact} r2"),"自动排期正文 r2");
+        let sign_task=chain_task_id(c,&chain_id_for(&id),"sign_off").unwrap();
+        auto_role_act(c,day,fact,sign_task,"claim","哈基米",2);
+        auto_role_act(c,day,fact,sign_task,"deliver","哈基米",2);
+        {
+            let k=(day.to_owned(),fact.to_owned(),"x".to_owned());
+            let mut tx=c.transaction().unwrap();
+            crate::review::perform_for_test(&mut tx,&k,2,"approved","正式审核通过","CEO").unwrap();
+            tx.commit().unwrap();
+        }
+        let signed=apply_local(c,&key,Action::SignOff{
+            actor:"哈基米".into(),handoff_id:id.clone(),expected_revision:1,final_revision:2,title:format!("{fact} r2"),body:"自动排期正文 r2".into(),change_category:"wording".into(),
+            basis:"依据校对两栏终审签发".into(),signed_scope:"X 短帖".into(),audience:None,cover_text:None,
+        }).unwrap();
+        assert_eq!(signed["handoff"]["state"],"registered");
+        (id,2)
+    }
+    fn auto_schedule_app(path:&std::path::Path)->Arc<App>{
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=path.to_path_buf();
+        Arc::new(fixture)
+    }
+    fn auto_schedule_counts(c:&Connection)->(i64,i64){
+        c.query_row("SELECT (SELECT COUNT(*) FROM short_schedule_authorizations),(SELECT COUNT(*) FROM browser_extension_jobs WHERE purpose='publish')",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()
+    }
+
+    fn auto_hour_utc(day:&str,beijing:chrono::FixedOffset,hour:u32)->chrono::DateTime<chrono::Utc>{
+        let local=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").unwrap().and_hms_opt(hour,0,0).unwrap();
+        beijing.from_local_datetime(&local).unwrap().with_timezone(&chrono::Utc)
+    }
+    fn auto_noon_utc(day:&str,beijing:chrono::FixedOffset)->chrono::DateTime<chrono::Utc>{
+        auto_hour_utc(day,beijing,12)
+    }
+
+    #[test]
+    fn signoff_closed_x_shorts_are_auto_scheduled_in_order_and_idempotently(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let (_first,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let (_second,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-02",2);
+        let app=auto_schedule_app(&path);
+        let fake_now=auto_noon_utc(&day,beijing);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        let mut q=c.prepare("SELECT fact,target_at,state FROM short_schedule_authorizations ORDER BY target_at").unwrap();
+        let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows.len(),2,"签发闭环后应自动落两条排期授权，实际 {rows:?}");
+        assert_eq!(rows[0].0,"P-AUTO-SHORT-01");
+        assert_eq!(rows[1].0,"P-AUTO-SHORT-02");
+        assert!(rows.iter().all(|(_,_,state)|state=="extension_dispatch"));
+        assert!(rows[0].1.starts_with(&format!("{day}T12:10:00")),"第一条应落到最近十分钟槽，实际 {}",rows[0].1);
+        assert!(rows[1].1.starts_with(&format!("{day}T12:20:00")),"第二条应顺错一个十分钟槽，实际 {}",rows[1].1);
+        let queued:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE purpose='publish' AND state='queued' AND due_at IS NOT NULL",[],|r|r.get(0)).unwrap();
+        assert_eq!(queued,2,"每条授权都必须原子入扩展队列");
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(2,2),"重复 sweep 不得重复授权或重复入队");
+    }
+
+    #[test]
+    fn unsigned_or_unclosed_x_shorts_are_not_auto_scheduled(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let media=save_auto_short(&mut c,&day,"P-AUTO-SHORT-01",1,"未送审","未送审正文");
+        let key=auto_key(&day,"P-AUTO-SHORT-01");
+        apply_local(&mut c,&key,Action::SubmitForReview{
+            actor:"写手".into(),request_key:"auto-wh-unclosed".into(),revision:1,title:"未送审".into(),body:"未送审正文".into(),source_task:7190,
+            layout:Some(json!({"cover":null,"images":[{"media":media.clone(),"after":1,"alt":"自动排期截图"}]})),media_ids:vec![media],material_refs:vec!["P-AUTO-SHORT-01".into()],
+        }).unwrap();
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,chrono::Utc::now()).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(0,0),"未签发闭环的稿不得自动排期");
+    }
+
+    #[test]
+    fn auto_schedule_fail_closed_records_pending_incident_once(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let (handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let publish=task_id(&c,&handoff,"publisher_claim");
+        c.execute("UPDATE role_work SET state='assigned' WHERE id=?1",[publish]).unwrap();
+        let app=auto_schedule_app(&path);
+        let fake_now=auto_noon_utc(&day,beijing);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(0,0),"前置不满足时不得落授权或入队");
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND body LIKE '%x_short_schedule_pending%'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incidents,1,"fail-closed 必须留下待排事件");
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND body LIKE '%x_short_schedule_pending%'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incidents,1,"同一签发版本的待排事件必须幂等");
+    }
+
+    #[tokio::test]
+    async fn manual_authorize_still_works_and_withdrawn_auto_shape_is_not_rescheduled(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let (_handoff,rev)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let app=auto_schedule_app(&path);
+        let target=(chrono::Utc::now()+chrono::Duration::minutes(20)).to_rfc3339();
+        let authorize=crate::manual_x::Action::AuthorizeSchedule{
+            at:target.clone(),actor:"CEO".into(),evidence:"人工放行回归：签发闭环后人工入口仍可用".into(),
+        };
+        let released=crate::manual_x::apply(
+            axum::extract::State(app.clone()),
+            axum::extract::Path((day.clone(),"P-AUTO-SHORT-01".into(),"x".into(),rev)),
+            crate::finish_entry_tests::host_headers(),
+            axum::Json(authorize),
+        ).await.unwrap().0;
+        assert_eq!(released["receipt"]["schedule_authorization"]["state"],"extension_dispatch");
+        let (state,target_at,authorized_at):(String,String,String)=c.query_row(
+            "SELECT state,target_at,authorized_at FROM short_schedule_authorizations WHERE day=?1 AND fact='P-AUTO-SHORT-01' AND rev=?2",
+            params![day,rev],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)) ).unwrap();
+        assert_eq!(state,"extension_dispatch");
+        let job_id:i64=c.query_row("SELECT id FROM browser_extension_jobs WHERE purpose='publish' AND state='queued'",[],|r|r.get(0)).unwrap();
+        let withdrawn=crate::manual_x::apply(
+            axum::extract::State(app.clone()),
+            axum::extract::Path((day.clone(),"P-AUTO-SHORT-01".into(),"x".into(),rev)),
+            crate::finish_entry_tests::host_headers(),
+            axum::Json(crate::manual_x::Action::WithdrawSchedule{job_id,previous_at:target_at,authorized_at,actor:"CEO".into()}),
+        ).await.unwrap().0;
+        assert_eq!(withdrawn["receipt"]["schedule_authorization"]["state"],"withdrawn");
+        let state:String=c.query_row("SELECT state FROM short_schedule_authorizations WHERE day=?1 AND fact='P-AUTO-SHORT-01' AND rev=?2",params![day,rev],|r|r.get(0)).unwrap();
+        assert_eq!(state,"withdrawn");
+        let fake_now=auto_noon_utc(&day,beijing);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(1,1),"已撤回的授权不得被 sweep 当成未排重发");
+        let queued:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE purpose='publish' AND state='queued'",[],|r|r.get(0)).unwrap();
+        assert_eq!(queued,0,"撤回后不得重新入队");
+    }
+
+    #[test]
+    fn previous_business_day_signoff_is_never_backfilled(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let today=chrono::Utc::now().with_timezone(&beijing).date_naive();
+        let day=(today-chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let (_handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,chrono::Utc::now()).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(0,0),"过去业务日不得回填自动排期");
+    }
+
+    #[test]
+    fn auto_schedule_skips_fact_with_authorization_on_any_revision(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let (handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let role_task=task_id(&c,&handoff,"publisher_claim");
+        c.execute("INSERT INTO short_schedule_authorizations VALUES(?1,'P-AUTO-SHORT-01',1,'older-revision',?2,?3,'CEO',?4,'旧版人工排期','extension_dispatch',NULL)",
+            params![day,role_task,format!("{day}T12:30:00+08:00"),format!("{day}T11:00:00+08:00")]).unwrap();
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,auto_noon_utc(&day,beijing)).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(1,0),"同一 fact 任一版本已有授权时不得再给新版重复排期");
+    }
+
+    fn seed_queued_occupancy(c:&Connection,day:&str,beijing:chrono::FixedOffset,hour:u32,minute_offsets:&[i64]){
+        let date=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").unwrap();
+        for (i,offset) in minute_offsets.iter().enumerate(){
+            let local=date.and_hms_opt(hour,0,0).unwrap()+chrono::Duration::minutes(*offset);
+            let due=beijing.from_local_datetime(&local).unwrap().with_timezone(&chrono::Utc);
+            let package=json!({"fact":format!("P-OCCUPANCY-{i}"),"revision":1,"fingerprint":"occupied","source_task":9000+i}).to_string();
+            c.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at)
+                VALUES(?1,?2,'CEO',1,'publish','chrome',?3,'queued',?4,?5,?4)",
+                params![day,9000_i64+i as i64,package,due.to_rfc3339(),(due+chrono::Duration::hours(1)).to_rfc3339()]).unwrap();
+        }
+    }
+
+    fn seed_confirmed_intent_occupancy(c:&Connection,day:&str,beijing:chrono::FixedOffset,hour:u32,minute_offsets:&[i64]){
+        let date=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").unwrap();
+        for (i,offset) in minute_offsets.iter().enumerate(){
+            let local=date.and_hms_opt(hour,0,0).unwrap()+chrono::Duration::minutes(*offset);
+            let at=beijing.from_local_datetime(&local).unwrap().with_timezone(&chrono::Utc);
+            let package=json!({"fact":format!("P-INTENT-{i}"),"revision":1,"fingerprint":"confirmed","source_task":9100+i}).to_string();
+            c.execute("INSERT INTO browser_extension_jobs(day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at,intent_at)
+                VALUES(?1,?2,'CEO',1,'publish','chrome',?3,'confirmed',?4,?5,?4,?4)",
+                params![day,9100_i64+i as i64,package,at.to_rfc3339(),(at+chrono::Duration::hours(1)).to_rfc3339()]).unwrap();
+        }
+    }
+
+    #[test]
+    fn auto_schedule_counts_one_logical_post_once_in_rolling_budget(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let offsets=(1..20).collect::<Vec<_>>();
+        seed_confirmed_intent_occupancy(&c,&day,beijing,11,&offsets);
+        let (_handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,auto_noon_utc(&day,beijing)).unwrap();
+        let target:String=c.query_row("SELECT target_at FROM short_schedule_authorizations WHERE fact='P-AUTO-SHORT-01'",[],|r|r.get(0)).unwrap();
+        assert!(target.starts_with(&format!("{day}T12:10:00")),"已出手帖不得因授权/队列台账被重复计预算，实际 {target}");
+    }
+
+    #[test]
+    fn auto_schedule_respects_one_hour_budget_when_spacing_future_posts(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let offsets=(0..20).collect::<Vec<_>>();
+        seed_queued_occupancy(&c,&day,beijing,12,&offsets);
+        let (_handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,auto_noon_utc(&day,beijing)).unwrap();
+        let target:String=c.query_row("SELECT target_at FROM short_schedule_authorizations WHERE fact='P-AUTO-SHORT-01'",[],|r|r.get(0)).unwrap();
+        assert!(target.starts_with(&format!("{day}T13:00:00")),"滚动一小时 20 条预算必须把下一帖推出该小时，实际 {target}");
+    }
+
+    #[test]
+    fn auto_schedule_compresses_to_five_minutes_only_when_ten_minute_slots_are_full(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let offsets=(1..12).map(|i|i*10).collect::<Vec<_>>();
+        seed_queued_occupancy(&c,&day,beijing,22,&offsets);
+        let (_handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,auto_hour_utc(&day,beijing,22)).unwrap();
+        let target:String=c.query_row("SELECT target_at FROM short_schedule_authorizations WHERE fact='P-AUTO-SHORT-01'",[],|r|r.get(0)).unwrap();
+        assert!(target.starts_with(&format!("{day}T23:55:00")),"十分钟槽占满时才允许压缩到五分钟，实际 {target}");
+    }
+
+    #[test]
+    fn auto_schedule_never_schedules_after_last_beijing_slot(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        seed_queued_occupancy(&c,&day,beijing,23,&[55]);
+        let (_handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,auto_noon_utc(&day,beijing)).unwrap();
+        let auth:i64=c.query_row("SELECT COUNT(*) FROM short_schedule_authorizations WHERE fact='P-AUTO-SHORT-01'",[],|r|r.get(0)).unwrap();
+        assert_eq!(auth,0,"23:55 已占时不得跨日或午夜后排");
+        let incident:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND body LIKE '%槽位%'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incident,1,"无剩余槽位必须留下待排事件");
     }
 
     fn article_db() -> (pool::Conn,std::path::PathBuf) {
