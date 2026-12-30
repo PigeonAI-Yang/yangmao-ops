@@ -2997,4 +2997,85 @@ mod tests {
             "follow execution budget must not freeze independent home discovery refills");
     }
 
+    #[test]
+    fn publish_hold_with_authorized_sample_is_observable_and_recovers_after_clearance() {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("ym-growth-publish-hold-{}-{nonce}",std::process::id()));
+        let db=root.join("ops.sqlite3");
+        let reader=root.join("reader");
+        std::fs::create_dir_all(reader.join(".scratch")).unwrap();
+        let setup=Connection::open(&db).unwrap();
+        setup.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        crate::work_handoffs::schema(&setup).unwrap();
+        crate::browser_work::schema(&setup).unwrap();
+        crate::relationship::schema(&setup).unwrap();
+        crate::browser_routing::schema(&setup).unwrap();
+        crate::task_admin::schema(&setup).unwrap();
+        crate::task_parameters::schema(&setup).unwrap();
+        crate::growth_policy::schema(&setup).unwrap();
+        super::super::schema(&setup).unwrap();
+        let now=super::local_now();
+        let day=now.date_naive().to_string();
+        let at=now.to_rfc3339();
+        let started=(now-chrono::Duration::minutes(10)).to_rfc3339();
+        let finished=(now-chrono::Duration::minutes(5)).to_rfc3339();
+        setup.execute(
+            "INSERT INTO task_configs(task,enabled,at,version,effective_at)
+             VALUES('relationship_follow',1,?1,1,?1)",[&at]).unwrap();
+        setup.execute(
+            "INSERT INTO task_runs(id,task,slot_day,business_day,due,version,enabled,status,started,finished,reason,body)
+             VALUES(7001,'relationship_follow',?1,?1,?1,1,1,'success',?2,?2,'test','{\"strategy_version\":1}')",
+            params![day,at]).unwrap();
+        setup.execute_batch(&format!(
+            "INSERT INTO desktop_browser_preferences VALUES('x-follow','chrome','{at}');
+             INSERT INTO desktop_browser_identities VALUES('x-follow','test-instance','test-profile',
+                 'isolated://chrome/managed-profile','yangmao-ops','{at}');
+             INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at)
+                 VALUES('x-follow','chrome','test-instance','test-profile','{at}');"
+        )).unwrap();
+        setup.execute(
+            "INSERT INTO growth_chrome_home(day,task_run,policy_version,phase,lease,started_at,receipt)
+             VALUES(?1,7001,1,'completed',NULL,?2,?3)",
+            params![day,started,json!({"batch":1,"started_at":started,"finished_at":finished,
+                "empty_discovery_wait_seconds":55,"source":super::HOME_URL}).to_string()]).unwrap();
+        setup.execute(
+            "INSERT INTO growth_chrome_samples(id,day,task_run,policy_version,source_id,source_url,
+                authorizer,approval_reference,authorized_at,phase)
+             VALUES(13845,?1,7001,1,'source-13845','https://x.com/a/status/1234567890123456',
+                'tester','approval',?2,'authorized')",
+            params![day,at]).unwrap();
+        setup.execute_batch("CREATE TABLE browser_extension_jobs(id INTEGER PRIMARY KEY,day TEXT,purpose TEXT,state TEXT,
+            package TEXT,due_at TEXT,deadline TEXT,claimed_at TEXT,lease TEXT,intent_at TEXT,receipt TEXT);
+            CREATE TABLE browser_extension_runtime(engine TEXT,last_seen_at TEXT,diagnostics TEXT);").unwrap();
+        setup.execute(
+            "INSERT INTO browser_extension_jobs(id,day,purpose,state,package,deadline,claimed_at)
+             VALUES(687,?1,'publish','preparing','{}',?2,?3)",
+            params![day,(now+chrono::Duration::minutes(30)).to_rfc3339(),started]).unwrap();
+        drop(setup);
+
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=db.clone();
+        fixture.reader=reader;
+        let app=std::sync::Arc::new(fixture);
+
+        let held=super::apply(&app,&day,"采集",super::Input::Next{home_refill:true}).unwrap();
+        assert!(held["job"].is_null(),"live publish occupancy must withhold the authorized sample: {held}");
+        assert!(held["home"].is_null(),"the authorized sample still correctly suppresses a home refill: {held}");
+        assert_eq!(held["thread_withheld"]["reason"],json!("publish_lane_active"),
+            "withholding must carry its operational reason instead of looking like an empty queue: {held}");
+        assert_eq!(held["thread_withheld"]["detail"]["job_id"],json!(687));
+        let c=crate::connection(&db).unwrap();
+        let home_reason:String=c.query_row(
+            "SELECT reason FROM growth_home_dispatch WHERE day=?1 AND task_run=7001",
+            [&day],|r|r.get(0)).unwrap();
+        assert_eq!(home_reason,"downstream_busy");
+        c.execute("UPDATE browser_extension_jobs SET state='not_submitted' WHERE id=687",[]).unwrap();
+        drop(c);
+
+        let recovered=super::apply(&app,&day,"采集",super::Input::Next{home_refill:true}).unwrap();
+        assert_eq!(recovered["job"]["id"],json!(13845),
+            "once publish occupancy clears canonically the authorized sample must dispatch again: {recovered}");
+        assert!(recovered["thread_withheld"].is_null(), "{recovered}");
+    }
+
 }

@@ -15,7 +15,7 @@ const vm = require("vm");
 const SRC_PATH = process.argv[2] || require("path").join(__dirname, "..", "browser-extension", "background.js");
 const src = fs.readFileSync(SRC_PATH, "utf8").replace(/\r\n/g, "\n");
 const start = src.indexOf("async function markInflight(jobId,lease){");
-const end = src.indexOf("async function workbenchCall(", start);
+const end = src.indexOf("// 启动即补一次", start);
 if (start < 0 || end < 0) { console.error("in-flight recovery extract failed"); process.exit(1); }
 const span = src.slice(start, end);
 
@@ -43,12 +43,13 @@ function makeWorld(directCall) {
   const sandbox = {
     chrome: { storage: { local: area(localBacking), session: forbiddenSession } },
     console: { warn: () => {} }, Date, JSON, Object, Number, String, Promise, Error, RegExp,
+    jobs: new Map(),
     directCall,
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(span + "\n;globalThis.__api={markInflight,clearInflight,recoverInterruptedJobs};", sandbox);
-  return { api: sandbox.__api, localBacking, sessionBacking };
+  return { api: sandbox.__api, localBacking, sessionBacking, jobs: sandbox.jobs };
 }
 
 function seed(backing, id, lease, at) {
@@ -101,8 +102,43 @@ function seed(backing, id, lease, at) {
     check("T3a 网络失败只尝试 not_submitted,不制造 unknown 误报",
       calls.length === 1 && calls[0].state === "not_submitted",
       "calls=" + calls.length);
-    check("T3b 网络失败保留标记待下一次 SW 启动重试",
+    check("T3b 网络失败保留标记待下一次启动或业务心跳重试",
       world.localBacking["ym_inflight_592"]?.lease === "lease-592", JSON.stringify(world.localBacking));
+  }
+
+  // ————— T3c:同一 SW 的后续心跳可补跑网络失败留下的标记 —————
+  {
+    const calls = [];
+    let fail = true;
+    const world = makeWorld(async body => {
+      calls.push(body);
+      if (fail) throw new TypeError("fetch failed");
+      return { recorded: true };
+    });
+    seed(world.localBacking, 596, "lease-596");
+    await world.api.recoverInterruptedJobs();
+    fail = false;
+    await world.api.recoverInterruptedJobs();
+    check("T3c 后续心跳重试同一 local 标记并在落账后删键",
+      calls.length === 2 && calls.every(c => c.id === 596 && c.lease === "lease-596") && !("ym_inflight_596" in world.localBacking),
+      `calls=${calls.length} keys=${Object.keys(world.localBacking).length}`);
+  }
+
+  // ————— T3d:本 worker 仍在执行的长单不是孤儿,心跳补跑绝不能误结案 —————
+  {
+    const calls = [];
+    const world = makeWorld(async body => { calls.push(body); return { recorded: true }; });
+    seed(world.localBacking, 598, "lease-598");
+    world.jobs.set(598, { lease: "lease-598" });
+    await world.api.recoverInterruptedJobs();
+    check("T3d 内存活跃 jobs 中的 in-flight 标记跳过且零 finish",
+      calls.length === 0 && world.localBacking["ym_inflight_598"]?.lease === "lease-598",
+      `calls=${calls.length} keys=${Object.keys(world.localBacking).length}`);
+    world.jobs.delete(598);
+    await world.api.recoverInterruptedJobs();
+    check("T3e 执行帧释放后同一标记才按孤儿结算",
+      calls.length === 1 && calls[0].state === "not_submitted" && !("ym_inflight_598" in world.localBacking),
+      `calls=${calls.length} keys=${Object.keys(world.localBacking).length}`);
   }
 
   // ————— T4:永久结局清键,不反复重放 —————
@@ -137,6 +173,46 @@ function seed(backing, id, lease, at) {
       !/chrome\.storage\.session/.test(span), /chrome\.storage\.session/.test(span) ? "session reference in extracted span" : "");
     check("T5d execute 在业务副作用前 await markInflight",
       /if\(!daily\)await markInflight\(job\.id,job\.lease\);/.test(src), /if\(!daily\)await markInflight\(job\.id,job\.lease\);/.test(src) ? "" : "await wiring missing");
+    check("T5e 业务心跳周期补跑 in-flight recovery",
+      /void recoverInterruptedJobs\(\)\.catch\(\(\)=>\{\}\);[\s\S]{0,120}void pollDue\(\);/.test(src),
+      "alarm heartbeat wiring missing");
+    const startupAt = src.indexOf("void recoverInterruptedJobs().catch(()=>{});", end);
+    const workbenchAt = src.indexOf("async function workbenchCall(", end);
+    check("T5f 启动重放接线在函数/守卫/jobs 初始化之后",
+      startupAt > end && workbenchAt > startupAt,
+      `startup=${startupAt} extract_end=${end} workbench=${workbenchAt}`);
+  }
+
+  // ————— T6:finish 的 HTTP 5xx 是暂态不可达,不得被当成业务拒绝补试 unknown —————
+  {
+    const dcStart = src.indexOf("async function directCall(body,options={}){");
+    const dcEnd = src.indexOf("const waiting =", dcStart);
+    check("T6a directCall 抽取边界完整", dcStart >= 0 && dcEnd > dcStart, `start=${dcStart} end=${dcEnd}`);
+    const directSpan = src.slice(dcStart, dcEnd);
+    async function directWorld(status) {
+      const sandbox = {
+        ORIGIN: "http://127.0.0.1:8774", BUILD_ID: "test", VERSION: 3, BOOTED_AT: "boot",
+        chrome: { runtime: { getURL: () => "chrome-extension://test/" } },
+        YangmaoDesktopIdentity: { shared: () => ({ fields: async () => null }) },
+        engine: () => "chrome", pairingToken: async () => null,
+        fetch: async () => ({ ok: false, status, json: async () => ({ error: "db busy" }) }),
+        AbortSignal, Error, Object, Number, String, JSON, Promise, Uint8Array, btoa,
+      };
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext(directSpan + "\n;globalThis.__directCall=directCall;", sandbox);
+      try {
+        await sandbox.__directCall({ action: "finish", id: 597, lease: "lease-597", state: "not_submitted" });
+        return null;
+      } catch (error) { return error; }
+    }
+    const transient = await directWorld(500);
+    check("T6b finish 500 保持 localUnavailable 传输失败语义",
+      transient?.localUnavailable === true && !String(transient?.message || "").startsWith("refused:"),
+      String(transient && transient.message));
+    const refused = await directWorld(409);
+    check("T6c finish 409 仍保留 refused 业务拒绝前缀",
+      String(refused?.message || "").startsWith("refused:"), String(refused && refused.message));
   }
 
   const failed = results.filter(r => !r.pass);

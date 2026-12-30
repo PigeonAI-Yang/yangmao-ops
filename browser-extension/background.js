@@ -37,8 +37,8 @@ if(tabLedger&&tabLedger.sweepEvidenceOrphans)tabLedger.sweepEvidenceOrphans().ca
 // 冻结三件套之三:SW 崩溃/重启/换装后重放 chrome.storage.local 里的在途单
 // 标记,无意图按 not_submitted 快速退回、有意图按 unknown/execute_interrupted
 // 落账(实现见下),防止孤儿单永远悬在服务端无人收尾。幂等:local 键落账成功
-// 即删,重启重复启动不会重复落账。注意此处函数声明提升,调用先于定义安全。
-recoverInterruptedJobs().catch(()=>{});
+// 即删,重启重复启动不会重复落账。启动重放在函数与其重入守卫初始化后立即
+// 接线;不能在顶层抢先调用,否则 let/const 尚在 TDZ,启动恢复会静默失效。
 
 // item 235 硬化：jobs 由纯内存 Set 升格为带元数据的 Map。原罪是 execute()
 // 内部任何永不 resolve 的 await 会让 jobs.size 永久非零,pollDue 首行闸把
@@ -309,7 +309,11 @@ async function clearInflight(jobId){
     await chrome.storage.local.remove("ym_inflight_"+jobId);
   }catch{}
 }
+let recoverInterruptedJobsRunning=false;
 async function recoverInterruptedJobs(){
+  if(recoverInterruptedJobsRunning)return;
+  recoverInterruptedJobsRunning=true;
+  try{
   try{
     const all=await chrome.storage.local.get(null);
     for(const [key,value] of Object.entries(all||{})){
@@ -320,6 +324,11 @@ async function recoverInterruptedJobs(){
         await remove();
         continue;
       }
+      // 业务心跳也补跑回收后,必须先排除本 worker 内存里仍在执行的活单:
+      // in-flight 键要等 finish 落账后才清除,长单执行期间必然仍带键;
+      // 把它当孤儿重放会在点击前误落 not_submitted。SW 真重启时内存 jobs
+      // 已同灭,存活执行帧与孤儿判定不可能同时存在。
+      if(jobs.has(jobId))continue;
       // 死标记卫生:超过 24 小时的孤儿不再回放(服务端早已续批/核销,
       // 再落账只会污染),直接清键。
       const ageMs=Date.now()-Date.parse(value.at||0);
@@ -363,7 +372,10 @@ async function recoverInterruptedJobs(){
       }
     }
   }catch{}
+  }finally{recoverInterruptedJobsRunning=false;}
 }
+// 启动即补一次；后续每个业务心跳还会补跑，覆盖维护停服造成的首次网络失败。
+void recoverInterruptedJobs().catch(()=>{});
 
 async function workbenchCall(tabId,body){
   const result=await chrome.tabs.sendMessage(tabId,{type:"bridge",body},{frameId:0});
@@ -413,7 +425,7 @@ async function directCall(body,options={}){
     const reason=typeof result?.error==="string"&&result.error?result.error:"工作台请求未完成";
     if(body?.action==="intent"&&[403,409].includes(r.status)&&typeof result?.error==="string"&&result.error.trim())throw Error("refused: "+reason.slice(0,180));
     if(body?.action==="intent")throw Error("intent_response_uncertain:"+r.status);
-    if(r.status>=500&&(body.action==="claim"||body.action==="reconcile"&&body.metrics_reconcile))
+    if(r.status>=500&&(body.action==="claim"||body.action==="finish"||body.action==="reconcile"&&body.metrics_reconcile))
       throw Object.assign(Error("workbench_http_"+r.status),{localUnavailable:true});
     throw Error("refused: "+reason);
   }
@@ -4935,6 +4947,9 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   await Promise.resolve();
   void reportTelemetry();
   void jobsWatchdog().catch(()=>{});
+  // in-flight local 标记的启动重放可能撞上工作台维护停服;网络失败不是
+  // 永久结局,每个业务心跳都补跑一次幂等回收,直到 finish 真实落账。
+  void recoverInterruptedJobs().catch(()=>{});
   void pollDue();
   void listTransport.poll().catch(()=>{});
   void biliTransport.poll().catch(()=>{});

@@ -980,6 +980,20 @@ pub(crate) async fn runtime_activation_status(State(app):State<Arc<App>>,h:Heade
     Ok(Json(json!({"readonly":true,"target":target.clone(),"status":activation_public(&c,target.as_ref())?})))
 }
 
+// 部署维护预检:与正式激活共用同一组 fail-closed blocker 与同一 canonical
+// 过窗/孤儿结算,但绝不写 activation gate、绝不停受管 Chrome。auto-update /
+// deploy-runtime 在暂停工作台前调用它;有 blocker 时推迟维护窗口。
+pub(crate) async fn runtime_activation_preflight(State(app):State<Arc<App>>,h:HeaderMap)->ApiResult<Json<Value>>{
+    same_host(&app,&h)?;
+    let now=Utc::now();
+    let mut rc=connection(&app.db)?;
+    let tx=rc.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+    let blockers=activation_blockers(&tx,now)?;
+    let clear=!activation_has_blockers(&blockers);
+    tx.commit().map_err(db)?;
+    Ok(Json(json!({"preflight":true,"clear":clear,"now":now.to_rfc3339(),"blockers":blockers})))
+}
+
 pub(crate) async fn request_runtime_activation(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Value>)->ApiResult<Response>{
     same_host(&app,&h)?;
     let actor=v["actor"].as_str().unwrap_or("canonical-cli").trim();
@@ -1001,6 +1015,10 @@ fn handle_telemetry(app:&App,v:&Value)->ApiResult<Json<Value>>{
     let mut diagnostics=v.get("diagnostics").cloned().unwrap_or_else(||json!({}));
     if !diagnostics.is_object(){diagnostics=json!({"value":diagnostics});}
     if let Some(jobs)=v.get("jobs"){diagnostics["short_post_jobs"]=jobs.clone();}
+    // 业务动作也会刷新 runtime.last_seen_at；孤儿判据必须知道这份 jobs
+    // 快照本身是何时 attest 的,不能把后来的 claim/finish 心跳时间误当
+    // 成 jobs 列表的观察时间。服务端在收件时刻盖章,不依赖客户端时钟。
+    diagnostics["_recorded_at"]=json!(Utc::now().to_rfc3339());
     runtime_seen_diagnostics(&tx,&v["runtime"],Some(&diagnostics))?;
     tx.commit().map_err(db)?;
     Ok(Json(json!({"telemetry":"recorded","build_id":build_id})))
@@ -1306,13 +1324,86 @@ fn regrant_reschedule(tx:&Connection,id:i64,actor:&str,p:&Value,engine:&str,
 // not_submitted 终态,消费掉的放行授权退回 authorized。有 intent 的单
 // 不在这里碰,只能走对账。这是服务端业务时钟的结算,不依赖浏览器开着、
 // 不依赖有人打开扩展页;claim 领取与启动兜底共用同一结算。
+//
+// preparing 另有更早的孤儿判据:扩展 claim 前先把单放进本 SW 的 jobs
+// 遥测;足够新的 Chrome telemetry 快照群明确 attest 了各自 short_post_jobs,
+// 汇总后却没有该 job,说明持有 lease 的上一代 SW 已经灭失(或至少不再持有
+// 执行续体)。任一 fresh worker 的正证词都优先于其他空快照。
+// 这种单永远等不到 finish;在尚未产生 intent 的前提下终结它是 canonical
+// 对账,不会双发——迟到的 intent 会因 state 不再是 preparing 被服务端拒绝。
+const PREPARING_ORPHAN_MIN_CLAIM_AGE_SECONDS:i64=90;
+
+fn fresh_chrome_short_job_attestation(tx:&Connection,at:&str)->ApiResult<Option<(DateTime<Utc>,Vec<i64>)>>{
+    let Ok(now)=DateTime::parse_from_rfc3339(at).map(|t|t.with_timezone(&Utc))else{return Ok(None)};
+    let mut q=tx.prepare("SELECT diagnostics FROM browser_extension_runtime
+        WHERE engine='chrome' ORDER BY last_seen_at DESC,rowid DESC LIMIT 50").map_err(db)?;
+    let rows=q.query_map([],|r|r.get::<_,Option<String>>(0)).map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    let mut latest:Option<DateTime<Utc>>=None;
+    let mut ids=Vec::new();
+    let mut attestations=0usize;
+    // 汇总所有 fresh Chrome workers 的 jobs 快照,而不是只看 last_seen 最新
+    // 的一行:旁边一个空闲实例绝不能用「我没在办」覆盖真实执行 worker 的
+    // 「这个 job 在我内存里」。没有 short_post_jobs 形状或没有快照时刻的行
+    // 不构成证词,只能保守放弃孤儿结算。
+    for raw in rows.into_iter().flatten(){
+        let Ok(diagnostics)=serde_json::from_str::<Value>(&raw)else{continue};
+        let Some(recorded)=diagnostics.get("_recorded_at").and_then(Value::as_str)
+            .and_then(|s|DateTime::parse_from_rfc3339(s).ok()).map(|t|t.with_timezone(&Utc))else{continue};
+        if (now-recorded).num_seconds()>WORKER_HEARTBEAT_FRESHNESS_SECONDS{continue}
+        let Some(jobs)=diagnostics.get("short_post_jobs").and_then(Value::as_array)else{continue};
+        attestations+=1;
+        if latest.is_none_or(|seen|recorded>seen){latest=Some(recorded)}
+        ids.extend(jobs.iter().filter_map(|job|job["id"].as_i64()));
+    }
+    if attestations==0{return Ok(None)}
+    Ok(Some((latest.unwrap_or(now),ids)))
+}
+
+fn orphaned_preparing_rows(c:&Connection,at:&str)->ApiResult<Vec<(i64,String,String,String,DateTime<Utc>,usize)>>{
+    let mut orphaned=Vec::new();
+    let Some((worker_seen_at,active_ids))=fresh_chrome_short_job_attestation(c,at)? else{return Ok(orphaned)};
+    let now=DateTime::parse_from_rfc3339(at).map(|t|t.with_timezone(&Utc)).map_err(anyhow::Error::from)?;
+    let mut q=c.prepare("SELECT id,package,day,claimed_at FROM browser_extension_jobs
+        WHERE purpose='publish' AND state='preparing' AND intent_at IS NULL AND receipt IS NULL
+        AND claimed_at IS NOT NULL AND julianday(deadline)>julianday(?1)").map_err(db)?;
+    let rows=q.query_map([at],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
+        .map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+    for (id,package,day,claimed) in rows{
+        let Ok(claimed_at)=DateTime::parse_from_rfc3339(&claimed).map(|t|t.with_timezone(&Utc))else{continue};
+        let old_enough=(now-claimed_at).num_seconds()>=PREPARING_ORPHAN_MIN_CLAIM_AGE_SECONDS;
+        if old_enough&&worker_seen_at>=claimed_at&&!active_ids.contains(&id){
+            orphaned.push((id,package,day,claimed,worker_seen_at,active_ids.len()));
+        }
+    }
+    Ok(orphaned)
+}
+
 pub(crate) fn settle_expired(tx:&Connection,at:&str)->ApiResult<()>{
     let mut sweep=tx.prepare("SELECT id,package,day FROM browser_extension_jobs
         WHERE intent_at IS NULL AND receipt IS NULL AND purpose='publish'
         AND state IN ('queued','preparing') AND julianday(deadline)<=julianday(?1)").map_err(db)?;
     let expired=sweep.query_map([at],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(db)?
         .collect::<Result<Vec<_>,_>>().map_err(db)?;
-    for (_,package,day) in &expired{
+    let mut release=expired;
+    let orphaned=orphaned_preparing_rows(tx,at)?;
+    for (id,package,day,claimed,worker_seen_at,active_count) in &orphaned{
+        let receipt=json!({"reason":"orphaned_preparing_worker_absent",
+            "orphan_detection":"fresh_chrome_telemetry_short_post_jobs_omits_job",
+            "worker_seen_at":worker_seen_at.to_rfc3339(),
+            "telemetry_active_job_count":active_count,
+            "min_claim_age_seconds":PREPARING_ORPHAN_MIN_CLAIM_AGE_SECONDS}).to_string();
+        let settled=tx.execute("UPDATE browser_extension_jobs SET state='not_submitted',receipt=?2
+            WHERE id=?1 AND state='preparing' AND intent_at IS NULL AND receipt IS NULL",
+            params![id,receipt]).map_err(db)?;
+        if settled==1{
+            tx.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body)
+                VALUES(?1,'orphan_settled',?2,?3,?4)",
+                params![id,claimed,at,json!({"reason":"orphaned_preparing_worker_absent","worker_seen_at":worker_seen_at.to_rfc3339()}).to_string()]).map_err(db)?;
+            release.push((*id,package.clone(),day.clone()));
+        }
+    }
+    for (_,package,day) in &release{
         if let Ok(p)=serde_json::from_str::<Value>(package){
             tx.execute("UPDATE short_schedule_authorizations SET state='authorized'
                 WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
@@ -1340,9 +1431,11 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
     let at=Utc::now().to_rfc3339();
     let (before,expired_stops)={
         let c=crate::connection_read(&app.db)?;
-        let before:usize=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs
+        let expired:usize=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs
             WHERE intent_at IS NULL AND receipt IS NULL AND state IN ('queued','preparing')
             AND julianday(deadline)<=julianday(?1)",[&at],|r|r.get(0))?;
+        let orphaned=orphaned_preparing_rows(&c,&at)?.len();
+        let before=expired+orphaned;
         let expired_stops:usize=c.query_row("SELECT COUNT(*) FROM firefox_account_stops
             WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
             AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
@@ -2409,6 +2502,11 @@ mod tests {
         let c = crate::connection(&app.db).unwrap();
         let now = chrono::Utc::now().to_rfc3339();
         c.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+             VALUES(?1,'2026-12-28',?2,'publish','activation fixture','brief','f-orphan','tester','writer','writer','assigned',?3)",
+            rusqlite::params![id, format!("activation-fixture-{id}"), now],
+        ).unwrap();
+        c.execute(
             "INSERT INTO browser_extension_jobs(id,day,task,actor,rev,purpose,engine,package,state,granted_at,deadline,due_at,claimed_at,intent_at)
              VALUES(?1,'2026-12-28',?1,'writer',1,'publish','chrome','{}',?2,?3,?4,?3,?5,?6)",
             rusqlite::params![id, state, &now, deadline, intent_at.as_ref().map(|_| &now), intent_at],
@@ -2424,6 +2522,117 @@ mod tests {
              VALUES(?1,'2026-12-28',?1,'tester','{}',?2,?3,?3,?4,?3)",
             rusqlite::params![id, state, now, deadline],
         ).unwrap();
+    }
+
+    fn seed_orphaned_publish_job(app: &crate::App, id: i64, telemetry_has_job: bool) {
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        activation_insert_job(app, id, "preparing", None, deadline);
+        let claimed = (chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339();
+        let package = json!({"fact":"f-orphan","revision":1,"fingerprint":"fp-orphan"}).to_string();
+        let c = crate::connection(&app.db).unwrap();
+        c.execute(
+            "UPDATE browser_extension_jobs SET claimed_at=?2,lease='lease-test',package=?3 WHERE id=?1",
+            rusqlite::params![id, claimed, package],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO short_schedule_authorizations(day,fact,rev,digest,role_task,target_at,actor,authorized_at,authorization,state,platform_evidence)
+             VALUES('2026-12-28','f-orphan',1,'fp-orphan',?1,?2,'writer',?2,'test','extension_dispatch',NULL)",
+            rusqlite::params![id, chrono::Utc::now().to_rfc3339()],
+        ).unwrap();
+        drop(c);
+        let jobs = if telemetry_has_job { json!([{"id":id}]) } else { json!([]) };
+        let seen = chrono::Utc::now().to_rfc3339();
+        activation_insert_worker(
+            app,
+            "activation-orphan-witness",
+            &seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":seen,"short_post_jobs":jobs})),
+        );
+    }
+
+    #[test]
+    fn orphaned_preparing_settles_before_deadline_and_releases_authorization() {
+        let (app, _root) = activation_fixture("orphan-settle", "activation-target-test-r162");
+        seed_orphaned_publish_job(&app, 711, false);
+        let c = crate::connection(&app.db).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        super::settle_expired(&c, &at).unwrap();
+        let (state, receipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM browser_extension_jobs WHERE id=711", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "not_submitted");
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["reason"], json!("orphaned_preparing_worker_absent"));
+        let authorization: String = c.query_row(
+            "SELECT state FROM short_schedule_authorizations WHERE fact='f-orphan'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(authorization, "authorized");
+        let events: i64 = c.query_row(
+            "SELECT COUNT(*) FROM browser_extension_preparation_events WHERE job=711 AND kind='orphan_settled'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(events, 1, "orphan settlement must leave an auditable preparation event");
+    }
+
+    #[test]
+    fn preparing_listed_in_fresh_worker_telemetry_is_not_orphaned() {
+        let (app, _root) = activation_fixture("orphan-held", "activation-target-test-r162");
+        seed_orphaned_publish_job(&app, 712, true);
+        // 另一个空闲 Chrome 的最新空快照不得覆盖真实执行 worker 的正证词。
+        let idle_seen = chrono::Utc::now().to_rfc3339();
+        activation_insert_worker(
+            &app,
+            "activation-idle-witness",
+            &idle_seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":idle_seen,"short_post_jobs":[]})),
+        );
+        let c = crate::connection(&app.db).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        super::settle_expired(&c, &at).unwrap();
+        let state: String = c.query_row(
+            "SELECT state FROM browser_extension_jobs WHERE id=712", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(state, "preparing", "a live SW that still attests the job must keep exclusive ownership");
+        let authorization: String = c.query_row(
+            "SELECT state FROM short_schedule_authorizations WHERE fact='f-orphan'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(authorization, "extension_dispatch");
+    }
+
+    #[test]
+    fn stale_jobs_snapshot_is_not_orphan_attestation_even_if_runtime_row_is_fresh() {
+        let (app, _root) = activation_fixture("orphan-stale-diagnostics", "activation-target-test-r162");
+        seed_orphaned_publish_job(&app, 714, false);
+        let stale = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let c = crate::connection(&app.db).unwrap();
+        c.execute(
+            "UPDATE browser_extension_runtime SET diagnostics=?1,last_seen_at=?2 WHERE build_id='activation-orphan-witness'",
+            rusqlite::params![json!({"_recorded_at":stale,"short_post_jobs":[]}).to_string(), chrono::Utc::now().to_rfc3339()],
+        ).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        super::settle_expired(&c, &at).unwrap();
+        let state: String = c.query_row(
+            "SELECT state FROM browser_extension_jobs WHERE id=714", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(state, "preparing", "a fresh runtime row carrying a stale jobs snapshot is not proof of orphanhood");
+    }
+
+    #[tokio::test]
+    async fn runtime_activation_preflight_reports_blockers_without_opening_gate() {
+        let (app, _root) = activation_fixture("preflight-readonly", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        activation_insert_job(&app, 713, "preparing", None, deadline);
+        let body = super::runtime_activation_preflight(
+            axum::extract::State(app.clone()),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0;
+        assert_eq!(body["preflight"], json!(true));
+        assert_eq!(body["clear"], json!(false));
+        assert_eq!(body["blockers"]["preparing"].as_array().unwrap().len(), 1);
+        let count: i64 = crate::connection(&app.db).unwrap()
+            .query_row("SELECT COUNT(*) FROM browser_extension_activation", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "preflight must not open an activation gate or stop Chrome");
     }
 
     #[test]
@@ -2668,6 +2877,8 @@ mod tests {
         ).unwrap();
         let diagnostics: Value = serde_json::from_str(&diagnostics).unwrap();
         assert_eq!(diagnostics["short_post_jobs"][0]["id"], json!(77));
+        assert!(diagnostics["_recorded_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).is_some(),
+            "telemetry jobs snapshot must carry the server-side attestation time");
         let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
         assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 1);
     }

@@ -36,8 +36,45 @@ const server = http.createServer((req, res) => {
     res.writeHead(code, { 'content-type': 'application/json' });
     res.end(JSON.stringify(obj));
   };
+  if (apiMode === 'preflight-drop' &&
+      (url === '/api/browser-extension/runtime-activation/preflight' || url === '/api/browser-extension/jobs')) {
+    req.socket.destroy();
+    return;
+  }
   if (url === '/api/workbench-host') {
     return send(200, { managed: true, state: 'serving', service_pid: process.pid, version: version });
+  }
+  if (url === '/api/browser-extension/runtime-activation/preflight') {
+    if (req.method === 'POST') {
+      if (apiMode === 'preflight-blocked') {
+        return send(200, {
+          preflight: true,
+          clear: false,
+          now: new Date().toISOString(),
+          blockers: {
+            preparing: [{ id: 1, purpose: 'publish', state: 'preparing' }],
+            unknown_submission_risk: [],
+            queued_deadline_within_activation_window: [],
+            desktop_open_requests: [],
+            desktop_shot_requests: [],
+            x_list_active_captures: [],
+            worker_telemetry_busy: [],
+            windows: { activation_gate_seconds: 120 }
+          }
+        });
+      }
+      return send(200, {
+        preflight: true,
+        clear: true,
+        now: new Date().toISOString(),
+        blockers: {
+          preparing: [], unknown_submission_risk: [], queued_deadline_within_activation_window: [],
+          desktop_open_requests: [], desktop_shot_requests: [], x_list_active_captures: [], worker_telemetry_busy: [],
+          windows: { activation_gate_seconds: 120 }
+        }
+      });
+    }
+    return send(405, { error: 'method not allowed' });
   }
   if (url === '/api/browser-extension/runtime-activation') {
     const target = readTarget();
@@ -112,6 +149,10 @@ server.listen(port, '127.0.0.1');
 
 function Assert-True([bool]$Condition, [string]$Message) {
   if (-not $Condition) { throw "ASSERT FAILED: $Message" }
+}
+
+function Test-RequestLogLine([string]$LogText, [string]$Line) {
+  return (@($LogText -split "`r?`n" | Where-Object { $_ -eq $Line }).Count -gt 0)
 }
 
 function Pass([string]$Name) {
@@ -400,6 +441,24 @@ Write-Output 'deploy child output noise'
   Assert-True ((Get-Content -LiteralPath (Join-Path $ciRuntime 'auto-update.log') -Raw) -match 'SKIP ci-failed') 'failed CI did not skip deployment'
   Pass 'auto-update CI gate skips pending and failed check runs without merging'
 
+  $preflightCase = Join-Path $testRoot 'preflight-blocked'
+  $preflightFixture = New-FixtureRepo -Base $preflightCase -SecondDeployBody $successBody
+  $preflightRuntime = Join-Path $preflightCase 'runtime'
+  $preflightHost = Join-Path $preflightCase 'host'
+  $preflightGh = Write-FakeGh (Join-Path $preflightCase 'bin')
+  $preflightGhJson = Join-Path $preflightCase 'checks-green.json'
+  Write-CheckRunsJson -Path $preflightGhJson -Status 'completed' -Conclusion 'success'
+  $preflightHealth = Start-HealthServer (Join-Path $preflightCase 'health') -TargetPath (Join-Path $preflightRuntime 'extension-runtime-target.json') -Mode 'preflight-blocked'
+  $preflightRun = Invoke-AutoUpdateTest -Repo $preflightFixture.Repo -Runtime $preflightRuntime -HostDir $preflightHost -FakeGh $preflightGh -GhJson $preflightGhJson -HealthUrl $preflightHealth -Force
+  Assert-True ($preflightRun.ExitCode -eq 0) "preflight-blocked run exit $($preflightRun.ExitCode): $($preflightRun.Output)"
+  Assert-True ($preflightRun.Output -match 'activation-preflight-blocked') "preflight-blocked run did not skip explicitly: $($preflightRun.Output)"
+  Assert-True ($preflightRun.Output -match 'preparing=1') "preflight-blocked skip did not include blocker detail: $($preflightRun.Output)"
+  $headAfterPreflight = ((Invoke-TestGit $preflightFixture.Repo @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
+  Assert-True ($headAfterPreflight -eq $preflightFixture.FirstSha) 'preflight-blocked run merged the fixture repo'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $preflightRuntime 'workbench\deploy-marker.txt'))) 'preflight-blocked run deployed despite in-flight publish blocker'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $preflightRuntime 'pending-activation.json'))) 'preflight-blocked run created pending activation state without deploying'
+  Pass 'auto-update defers before merge/deploy when canonical activation preflight reports in-flight publish work'
+
   $forceCase = Join-Path $testRoot 'force-success'
   $forceFixture = New-FixtureRepo -Base $forceCase -SecondDeployBody $successBody
   $forceRuntime = Join-Path $forceCase 'runtime'
@@ -423,7 +482,7 @@ Write-Output 'deploy child output noise'
   Assert-True ($forceLogText -match 'OK deployed sha=') 'successful auto-update did not log OK deployed'
   Assert-True ($forceLogText -match 'activation=verified') 'successful auto-update OK log does not record activation=verified'
   $forceRequests = Read-Text $forceLog
-  Assert-True ($forceRequests -match 'POST /api/browser-extension/runtime-activation') 'auto-update did not call the canonical runtime activation API'
+  Assert-True (Test-RequestLogLine $forceRequests 'POST /api/browser-extension/runtime-activation') 'auto-update did not call the canonical runtime activation API'
   Assert-True ($forceRequests -match 'GET /api/browser-extension/health') 'auto-update did not verify /api/browser-extension/health after activation'
   Pass 'auto-update -Force overrides pending CI and deploys green-path fixture'
 
@@ -764,9 +823,19 @@ Exit-RuntimeDeployLock -Lock $lock
     Assert-True ($failLogText -notmatch 'ROLLBACK') "auto-update activation failure ($($failureMode.Mode)) rolled back a healthy deployment"
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $failRuntime 'deployed-sha.txt'))) "auto-update activation failure ($($failureMode.Mode)) wrote deployed-sha.txt"
     Assert-True ((Read-Text (Join-Path $failRuntime 'workbench\deploy-marker.txt')) -eq 'success') "auto-update activation failure ($($failureMode.Mode)) lost the deployed runtime marker"
-    Assert-True ((Read-Text $failLog) -match 'POST /api/browser-extension/runtime-activation') "auto-update activation failure ($($failureMode.Mode)) never called runtime activation"
+    Assert-True (Test-RequestLogLine (Read-Text $failLog) 'POST /api/browser-extension/runtime-activation') "auto-update activation failure ($($failureMode.Mode)) never called runtime activation"
+    Assert-True (Test-Path -LiteralPath (Join-Path $failRuntime 'pending-activation.json')) "auto-update activation failure ($($failureMode.Mode)) did not record pending activation state"
+
+    Remove-Item -LiteralPath (Join-Path $failRuntime 'workbench\deploy-marker.txt') -Force
+    $retryRun = Invoke-AutoUpdateTest -Repo $failFixture.Repo -Runtime $failRuntime -HostDir $failHost -FakeGh $failGh -GhJson $failGhJson -HealthUrl $failHealth -Force -ActivationHealthTimeoutSec 1
+    Assert-True ($retryRun.ExitCode -ne 0) "auto-update activation retry ($($failureMode.Mode)) unexpectedly exited 0"
+    Assert-True ($retryRun.Output -match 'activation-resume') "auto-update activation retry ($($failureMode.Mode)) did not use pending activation state: $($retryRun.Output)"
+    Assert-True ($retryRun.Output -notmatch 'deploying sha=') "auto-update activation retry ($($failureMode.Mode)) redeployed and restarted maintenance: $($retryRun.Output)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $failRuntime 'workbench\deploy-marker.txt'))) "auto-update activation retry ($($failureMode.Mode)) reran deploy-runtime"
+    $retryState = Get-Content -LiteralPath (Join-Path $failRuntime 'pending-activation.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-True ([int]$retryState.attempts -eq 2) "auto-update activation retry ($($failureMode.Mode)) did not increment attempts (got $($retryState.attempts))"
   }
-  Pass 'auto-update activation failure logs ERROR, skips deployed-sha, and does not roll back a healthy deploy'
+  Pass 'auto-update activation failure logs ERROR, skips deployed-sha, and retries activation-only without maintenance restart'
 
   function New-FullDeployFixture {
     param([string]$CaseDir, [string]$ApiMode)
@@ -802,6 +871,36 @@ Exit-RuntimeDeployLock -Lock $lock
 
   $expectedHead = ((Invoke-TestGit $repoRoot @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
 
+  $fullBlockedCase = Join-Path $testRoot 'deploy-full-preflight-blocked'
+  $fullBlocked = New-FullDeployFixture -CaseDir $fullBlockedCase -ApiMode 'preflight-blocked'
+  try {
+    $fullBlockedRun = Invoke-FullDeployRun -Fixture $fullBlocked
+    Assert-True ($fullBlockedRun.ExitCode -ne 0) 'full deploy with preflight blocked unexpectedly exited 0'
+    Assert-True ($fullBlockedRun.Output -match 'runtime activation preflight blocked live host maintenance') "full deploy blocked did not report preflight refusal: $($fullBlockedRun.Output)"
+    Assert-True ($fullBlockedRun.Output -match 'preparing=1') "full deploy blocked output missing preparing detail: $($fullBlockedRun.Output)"
+    Assert-True ((Read-Text (Join-Path $fullBlocked.Host 'yangmao-ops.exe')) -eq 'v1-old') 'preflight-blocked deploy swapped the live exe'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fullBlocked.Host 'host\paused'))) 'preflight-blocked deploy left the host paused'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fullBlocked.Runtime 'deployed-sha.txt'))) 'preflight-blocked deploy wrote deployed-sha'
+    Pass 'deploy-runtime refuses to enter live host maintenance while activation preflight reports in-flight publish work'
+  } finally {
+    Set-Content -LiteralPath $fullBlocked.Sup.StopFlag -Value 'stop' -Encoding ASCII
+  }
+
+  $fullBusyCase = Join-Path $testRoot 'deploy-full-preflight-listener-busy'
+  $fullBusy = New-FullDeployFixture -CaseDir $fullBusyCase -ApiMode 'preflight-drop'
+  try {
+    $fullBusyRun = Invoke-FullDeployRun -Fixture $fullBusy
+    Assert-True ($fullBusyRun.ExitCode -ne 0) 'full deploy with indeterminate preflight unexpectedly exited 0'
+    Assert-True ($fullBusyRun.Output -match 'runtime activation preflight blocked live host maintenance') "indeterminate preflight did not block maintenance: $($fullBusyRun.Output)"
+    Assert-True ($fullBusyRun.Output -match 'workbench_busy') "indeterminate preflight did not preserve the busy-probe source: $($fullBusyRun.Output)"
+    Assert-True ((Read-Text (Join-Path $fullBusy.Host 'yangmao-ops.exe')) -eq 'v1-old') 'indeterminate preflight deploy swapped the live exe'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fullBusy.Host 'host\paused'))) 'indeterminate preflight deploy left the host paused'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fullBusy.Runtime 'deployed-sha.txt'))) 'indeterminate preflight deploy wrote deployed-sha'
+    Pass 'deploy-runtime defers live host maintenance when activation probes drop while the workbench listener stays open'
+  } finally {
+    Set-Content -LiteralPath $fullBusy.Sup.StopFlag -Value 'stop' -Encoding ASCII
+  }
+
   $fullOkCase = Join-Path $testRoot 'deploy-full-activate'
   $fullOk = New-FullDeployFixture -CaseDir $fullOkCase -ApiMode 'healthy'
   try {
@@ -813,7 +912,7 @@ Exit-RuntimeDeployLock -Lock $lock
     Assert-True ($recordedSha -cmatch '^[0-9a-f]{40}$') "deployed-sha.txt is not a 40-char lowercase hex SHA: '$recordedSha'"
     Assert-True ($recordedSha -eq $expectedHead) "deployed-sha.txt '$recordedSha' != repo HEAD '$expectedHead'"
     $fullOkRequests = Read-Text $fullOk.LogPath
-    Assert-True ($fullOkRequests -match 'POST /api/browser-extension/runtime-activation') 'full deploy did not call runtime activation API'
+    Assert-True (Test-RequestLogLine $fullOkRequests 'POST /api/browser-extension/runtime-activation') 'full deploy did not call runtime activation API'
     Assert-True ($fullOkRequests -match 'GET /api/browser-extension/health') 'full deploy did not verify browser-extension health after activation'
     $installedTarget = (Read-Text (Join-Path $fullOk.Host 'host\chrome-watchdog\extension-runtime-target.json')) | ConvertFrom-Json
     $runtimeTarget = (Read-Text $fullOk.TargetPath) | ConvertFrom-Json
@@ -836,7 +935,7 @@ Exit-RuntimeDeployLock -Lock $lock
     $skipSha = Read-Text (Join-Path $fullSkip.Runtime 'deployed-sha.txt')
     Assert-True ($skipSha -eq $expectedHead) "full deploy -SkipActivate deployed-sha '$skipSha' != '$expectedHead'"
     $skipRequests = Read-Text $fullSkip.LogPath
-    Assert-True (-not ($skipRequests -match 'POST /api/browser-extension/runtime-activation')) 'full deploy -SkipActivate still called runtime activation API'
+    Assert-True (-not (Test-RequestLogLine $skipRequests 'POST /api/browser-extension/runtime-activation')) 'full deploy -SkipActivate still called runtime activation API'
     Assert-True (-not ($skipRequests -match 'GET /api/browser-extension/health')) 'full deploy -SkipActivate still verified browser-extension health'
     Pass 'deploy-runtime -SkipActivate records deployed-sha without calling activation'
   } finally {

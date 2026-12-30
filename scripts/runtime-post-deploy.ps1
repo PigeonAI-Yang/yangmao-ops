@@ -9,9 +9,12 @@
       activation CLI, then verify GET /api/browser-extension/health reports the
       deployed target (worker manifest_version == target manifest_version and
       worker build_id == target build_id).
-  The server-side activation gate remains the single authority on in-flight /
-  risky job protection: a 409 refusal is surfaced as activation_refused and is
-  never retried or bypassed here.
+  The server-side activation gate remains the authority on in-flight / risky
+  job protection. Deployers first call the preflight endpoint (no activation
+  gate and no Chrome stop) before live maintenance; a 409 refusal is surfaced as activation_refused and
+  is never bypassed here. auto-update may retry activation-only from its
+  persisted pending state, but never answers a refusal with another deploy or
+  maintenance restart.
 #>
 
 function Get-RepoHeadSha {
@@ -67,6 +70,114 @@ function Get-BlockerSummary {
     if ($count -gt 0) { $parts += ("{0}={1}" -f $prop.Name, $count) }
   }
   return ($parts -join ', ')
+}
+
+function Test-RuntimeListenerOpen {
+  param(
+    [Parameter(Mandatory)][string]$BaseUrl,
+    [int]$TimeoutMs = 800
+  )
+  $client = $null
+  try {
+    $uri = [Uri]$BaseUrl
+    $client = [System.Net.Sockets.TcpClient]::new()
+    $connect = $client.ConnectAsync($uri.Host, $uri.Port)
+    return ($connect.Wait($TimeoutMs) -and -not $connect.IsFaulted -and -not $connect.IsCanceled -and $client.Connected)
+  } catch {
+    return $false
+  } finally {
+    if ($null -ne $client) { $client.Dispose() }
+  }
+}
+
+function Get-RuntimeActivationPreflight {
+  param(
+    [Parameter(Mandatory)][string]$BaseUrl,
+    [int]$TimeoutSec = 8
+  )
+  $base = $BaseUrl.TrimEnd('/')
+  $result = [ordered]@{
+    Clear = $false
+    Available = $false
+    Source = 'unavailable'
+    Summary = ''
+    Detail = ''
+    StatusCode = 0
+  }
+  try {
+    $resp = Invoke-WebRequest -Method Post -Uri "$base/api/browser-extension/runtime-activation/preflight" `
+      -ContentType 'application/json' -Body '{"actor":"deploy-preflight"}' -TimeoutSec $TimeoutSec -SkipHttpErrorCheck
+    $result.StatusCode = [int]$resp.StatusCode
+    if ([int]$resp.StatusCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($resp.Content)) {
+      $body = $resp.Content | ConvertFrom-Json
+      if ($body.preflight -eq $true) {
+        $result.Available = $true
+        $result.Source = 'canonical_preflight'
+        $result.Clear = ($body.clear -eq $true)
+        $result.Summary = Get-BlockerSummary -Blockers $body.blockers
+        if (-not $result.Clear -and -not $result.Summary) { $result.Summary = 'unspecified_blockers' }
+        return [pscustomobject]$result
+      }
+    }
+    if ([int]$resp.StatusCode -notin @(404, 405)) {
+      $result.Detail = "canonical preflight returned HTTP $([int]$resp.StatusCode)"
+      return [pscustomobject]$result
+    }
+  } catch {
+    $result.Detail = "canonical preflight request failed: $($_.Exception.Message)"
+  }
+
+  # Transitional deploy compatibility: the live server can still be one release
+  # behind the preflight endpoint. Probe the long-standing jobs API for the
+  # publish-job subset of the same gate. Once the new server is live the exact
+  # canonical endpoint above is always used.
+  try {
+    $jobsResp = Invoke-WebRequest -Uri "$base/api/browser-extension/jobs" -TimeoutSec $TimeoutSec -SkipHttpErrorCheck
+    $result.StatusCode = [int]$jobsResp.StatusCode
+    if ([int]$jobsResp.StatusCode -ne 200 -or [string]::IsNullOrWhiteSpace($jobsResp.Content)) {
+      $result.Detail = "legacy jobs probe returned HTTP $([int]$jobsResp.StatusCode)"
+      return [pscustomobject]$result
+    }
+    $jobsBody = $jobsResp.Content | ConvertFrom-Json
+    $now = Get-Date
+    $risky = @()
+    foreach ($job in @($jobsBody.jobs)) {
+      if ([string]$job.purpose -ne 'publish') { continue }
+      $state = [string]$job.state
+      $isRisky = $false
+      if ($state -eq 'preparing') { $isRisky = $true }
+      if ($state -eq 'unknown' -and $job.intent_at) {
+        try { $isRisky = ((Get-Date) - [DateTime]::Parse([string]$job.intent_at).ToUniversalTime()).TotalMinutes -lt 10 } catch { $isRisky = $true }
+      }
+      if ($state -eq 'queued' -and $job.deadline) {
+        try { $isRisky = ([DateTime]::Parse([string]$job.deadline).ToUniversalTime() - $now.ToUniversalTime()).TotalSeconds -le 300 } catch { $isRisky = $true }
+      }
+      if ($isRisky) { $risky += $job }
+    }
+    $result.Available = $true
+    $result.Source = 'legacy_jobs_probe'
+    $result.Clear = ($risky.Count -eq 0)
+    if ($risky.Count -gt 0) { $result.Summary = "legacy_publish_risk=$($risky.Count)" }
+    return [pscustomobject]$result
+  } catch {
+    # A listening but non-answering workbench is an indeterminate live host, not
+    # proof that no publish execution can be interrupted; defer maintenance.
+    # Only a closed loopback listener means the request path is already down and
+    # deploy remains able to repair the host.
+    if (Test-RuntimeListenerOpen -BaseUrl $base) {
+      $result.Available = $false
+      $result.Clear = $false
+      $result.Source = 'workbench_busy'
+      $result.Summary = 'workbench API accepts TCP but activation probes did not answer; deferring maintenance'
+      $result.Detail = "legacy jobs probe request failed while listener remained open: $($_.Exception.Message)"
+      return [pscustomobject]$result
+    }
+    $result.Available = $true
+    $result.Clear = $true
+    $result.Source = 'workbench_unreachable'
+    $result.Summary = 'workbench API unreachable; host already down or restarting'
+    return [pscustomobject]$result
+  }
 }
 
 function Invoke-RuntimeActivationAndVerify {

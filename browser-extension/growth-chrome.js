@@ -1849,7 +1849,19 @@ async function pollGrowthObservation(){
       growthScheduleNextPoll();
       return;
     }
-    if(!Number.isSafeInteger(answer.job?.id)){growthPollNote("next_empty");return;}
+    if(!Number.isSafeInteger(answer.job?.id)){
+      if(answer.thread_withheld){
+        const detail=answer.thread_withheld.detail||{};
+        growthPollNote("next_thread_withheld",{
+          reason:answer.thread_withheld.reason||null,
+          lane:detail.lane||null,
+          job_id:Number.isSafeInteger(detail.job_id)?detail.job_id:null,
+          state:detail.state||null,
+          hold_until:detail.hold_until||null
+        });
+      }else growthPollNote("next_empty");
+      return;
+    }
     const candidate=day+":"+answer.job.id;
     if(chromeGrowthJobs.has(candidate))return;
     permit=candidate;chromeGrowthJobs.add(permit);

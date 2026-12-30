@@ -323,7 +323,7 @@ Content-Type: application/json
 
 已配对扩展执行端使用同一入口的 `home_claim/home_scan/home_finish/claim/thread/profile_progress/complete/stop` 等动作；AI 不手动重放扩展执行迹。`next` 响应新增 `thread_withheld`：`null` 表示没有线程样本专项压制；对象形状为 `{"reason":...,"detail":...}`。
 
-- `publish_lane_active`：X 短帖/媒体发布单处于避让窗。 queued 单按 `due_at - publish_hold_before_seconds` 开始避让；`preparing/unknown` 只在 deadline 未过期时视为活占用；刚 confirmed 的发布在 `publish_hold_after_seconds` 内继续避让。避让只压尚未领取的 `authorized` 新样本，已经在 `thread_pending/profiles_pending` 的样本照常收尾。
+- `publish_lane_active`：X 短帖/媒体发布单处于避让窗。 queued 单按 `due_at - publish_hold_before_seconds` 开始避让；`preparing/unknown` 只在 deadline 未过期时视为活占用；刚 confirmed 的发布在 `publish_hold_after_seconds` 内继续避让。避让只压尚未领取的 `authorized` 新样本，已经在 `thread_pending/profiles_pending` 的样本照常收尾。扩展轮询遇到这种响应时把 `growth_poll.stage:"next_thread_withheld"` 连同 `reason/lane/job_id/state` 写入心跳诊断；不要再把 `next_empty` 解读成无样本或死锁。发布占用经 canonical 结算清除后，同一 authorized 样本会在后续 next 正常派发。
 - `x_thread_lane_active`：新鲜（不超过 worker heartbeat freshness threshold）且完整可解析的受管扩展遥测报告 x-thread `active` 分段。遥测过期或不可解析时不能据此反推“空闲”，只是没有 x-thread 占用证据。
 - `thread_browser_tab_error_streak`：同一 growth run 尾部连续至少 3 个 `stopped/browser_tab_error` 且存执带 `reply_diagnostic.api_scan` 对象时，暂停发放新的 `authorized` 线程样本，到最近一次失败后 `technical_retry_max_seconds`（下限 60 秒）再放一只探针；任何 `captured`、访问停点或非 API-scan 形态会打断连击。修复前没有 `api_scan` 证据的历史行不计入连击，避免部署后旧账立即锁死验证。
 
@@ -576,4 +576,4 @@ POST /api/x-post-metrics
 1. `confirmed`：已闭环，核对公开 URL。
 2. `not_submitted`、`access_stop`、`published_deleted`、`published_unverified_delete_failed` 等终态：读 `receipt.reason` 与 preparation events；writeoff 不是独立 state，体现为 `state:"not_submitted"` 且 `receipt.reason:"writeoff_not_on_platform"`。不把平台合法停点当程序缺陷。
 3. `unknown`：已有提交意图但结果未核实，只能核原帖/原回执；禁止重发。
-4. `queued/preparing`：看 `due_at/deadline`（UTC）与扩展心跳；过窗无 intent 会由服务端结算/投影为未提交，不人工补发。
+4. `queued/preparing`：看 `due_at/deadline`（UTC）与扩展心跳；过窗无 intent 会由服务端结算为未提交并退回授权，不人工补发。`preparing` 另有更早的孤儿判据：领取至少 90 秒后，所有带服务端 `_recorded_at` 且仍新鲜的 Chrome telemetry 快照汇总后均不含该单、最新快照晚于领取时刻，服务端按 `not_submitted/orphaned_preparing_worker_absent` 结算并写 `orphan_settled` preparation event；任一 fresh worker 仍在 `short_post_jobs` 中列出该单就保持扩展独占，不按孤儿清理，过期 jobs 快照或没有快照时刻的 runtime 行不构成证词。扩展侧 `ym_inflight_*` 本地标记不仅在 service worker 启动时重放，也在每个业务心跳幂等补跑；本 worker 内存 `jobs` 仍在执行的活单先跳过（长单 finish 前标记本就仍在），只有执行帧消失或 SW 重启后才按孤儿重放。网络/HTTP 5xx 失败留键重试，已有终态/租约失效清键，意图已落库时按 `unknown` 对账，绝不双发。
