@@ -1392,6 +1392,39 @@ mod tests {
     }
 
     #[test]
+    fn finish_execution_trace_preserves_ssr_diag() {
+        let (_root, mut c) = dispatch_test_db("finish-ssr-diag");
+        seed_leased_dispatch_finish(&c, 9532, None);
+        let result = dispatch_finish(
+            &mut c,
+            9532,
+            serde_json::json!({
+                "stage":"open_profile","code":"no_match","checks":47,
+                "ssr_diag":{
+                    "failure_reason":"length_out_of_range","http_status":200,"html_len":4300000,
+                    "rp_positions":[4100000],"nearest_rp":null
+                }
+            }),
+        );
+        assert_eq!(result["status"], "unknown");
+        let stored: String = c
+            .query_row(
+                "SELECT request_evidence FROM relationship_unfollow_queue WHERE task=9532",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let evidence: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        let diag = evidence.as_array().unwrap().iter().rev()
+            .find_map(|item| item.pointer("/execution_trace/ssr_diag"))
+            .expect("execution_trace.ssr_diag must survive Finish evidence persistence");
+        assert_eq!(diag["failure_reason"], "length_out_of_range");
+        assert_eq!(diag["http_status"], 200);
+        assert_eq!(diag["html_len"], 4300000);
+        assert!(diag.get("html").is_none(), "诊断只能保留结构化计数/位置，不能保留 HTML 正文");
+    }
+
+    #[test]
     fn origin_chain_follows_queue_rows_only() {
         let db=test_db();
         seed(&db,11,"leased");
