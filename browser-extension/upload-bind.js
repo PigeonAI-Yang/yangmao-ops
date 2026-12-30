@@ -294,6 +294,222 @@ function extractTweetMedia(json, statusId) {
 }
 
 
-const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof };
+// ---- 上传链路证据（Issue #256 第二迭代,2026-12-30）----
+// 动机:段2实机取证——FINALIZE 双发、全 2xx、media_id 下发,但 X 客户端
+// 对 2.3MB PNG 的 FINALIZE URL 根本不带 original_md5(md5_sessions=0),
+// 纯 md5 会话绑定对该类上传永远不可能成立。链路证据把取证面拓宽:
+//   - 参数双通道解析:URL query 与 POST 表单体同权(X 客户端两种都用过);
+//   - INIT 响应体携带 media_id_string,把 INIT(total_bytes+media_type)
+//     与后续 FINALIZE 的 media_id 缝成一条链;
+//   - md5 优先、字节对位兜底:FINALIZE 带 md5 按 md5 绑,不带则按
+//     INIT 的精确字节数+MIME 与审定图对位;
+//   - 异步处理裁决:FINALIZE 响应 processing_info 与 STATUS 轮询终态
+//     逐链归并,「上传完成」以服务端处理终局为准而非 FINALIZE 到达。
+//
+// entries: [{url, postData?, responseStatus?, responseBody?, at?}]
+//   postData/responseBody 由 capture 截断供给,APPEND 二进制永不进入。
+// 输出 {chains, contradictions}。chain 形态:
+//   {media_id, total_bytes, media_type, init_at,
+//    finalize: {at, status, original_md5, processing_state, body_seen}|null,
+//    status_checks: [{state, at}], processing, last_activity_at}
+// processing 五态:
+//   complete  FINALIZE 响应无 processing_info——同步终局
+//   succeeded 任一响应(FINALIZE/STATUS)显式 succeeded
+//   pending   见过 pending/in_progress 且无终局
+//   failed    任一响应显式 failed——硬失败
+//   unknown   FINALIZE 响应体缺位,证据不完整
+function collectUploadChains(entries) {
+  const chains = new Map();
+  const orphanInits = [];
+  const contradictions = [];
+  const parseParams = (url, postData) => {
+    const out = {};
+    try { for (const [k, v] of new URL(url).searchParams) out[k] = v; } catch {}
+    if (typeof postData === "string" && postData && postData.length <= 8192) {
+      try { for (const [k, v] of new URLSearchParams(postData)) if (!(k in out)) out[k] = v; } catch {}
+    }
+    return out;
+  };
+  const parseBody = (responseBody) => {
+    if (typeof responseBody !== "string" || !responseBody) return null;
+    try { return JSON.parse(responseBody); } catch { return null; }
+  };
+  const chainFor = (mediaId) => {
+    if (!chains.has(mediaId)) chains.set(mediaId, {
+      media_id: mediaId, total_bytes: null, media_type: null, init_at: null,
+      finalize: null, status_checks: [], processing: "unknown", last_activity_at: 0,
+    });
+    return chains.get(mediaId);
+  };
+  const touch = (chain, at) => { if (typeof at === "number" && at > chain.last_activity_at) chain.last_activity_at = at; };
+  for (const entry of entries || []) {
+    const url = typeof entry === "string" ? entry : entry?.url;
+    if (typeof url !== "string") continue;
+    let host;
+    try { host = new URL(url).hostname; } catch { continue; }
+    if (!/(^|\.)upload\.x\.com$/.test(host) && host !== "upload.twitter.com") continue;
+    const params = parseParams(url, entry?.postData);
+    const command = params.command || "";
+    const at = typeof entry?.at === "number" ? entry.at : 0;
+    const body = parseBody(entry?.responseBody);
+    if (command === "INIT") {
+      const mediaId = body && (body.media_id_string || (body.media_id != null ? String(body.media_id) : null));
+      if (!mediaId) {
+        // INIT 响应体缺位:字节证据先收孤儿位,循环后按唯一性缝合——
+        // 恰恰一个孤儿 INIT 且恰恰一条链缺字节证据时归属无歧义。
+        const totalBytes = Number(params.total_bytes);
+        if (Number.isSafeInteger(totalBytes) && totalBytes > 0)
+          orphanInits.push({ total_bytes: totalBytes, media_type: params.media_type || "", at });
+        continue;
+      }
+      const chain = chainFor(mediaId);
+      const totalBytes = Number(params.total_bytes);
+      if (Number.isSafeInteger(totalBytes) && totalBytes > 0) {
+        if (chain.total_bytes !== null && chain.total_bytes !== totalBytes)
+          contradictions.push({ kind: "init_bytes_conflict", media_id: mediaId });
+        chain.total_bytes = totalBytes;
+      }
+      if (params.media_type) {
+        if (chain.media_type !== null && chain.media_type !== params.media_type)
+          contradictions.push({ kind: "init_media_type_conflict", media_id: mediaId });
+        chain.media_type = params.media_type;
+      }
+      if (at && (!chain.init_at || at < chain.init_at)) chain.init_at = at;
+      touch(chain, at);
+    } else if (command === "FINALIZE") {
+      const mediaId = params.media_id || "";
+      if (!/^\d{4,32}$/.test(mediaId)) continue;
+      const chain = chainFor(mediaId);
+      const md5 = (params.original_md5 || "").toLowerCase();
+      const validMd5 = /^[0-9a-f]{32}$/.test(md5) ? md5 : null;
+      const processingState = body && body.processing_info && typeof body.processing_info.state === "string"
+        ? body.processing_info.state : null;
+      const status = typeof entry?.responseStatus === "number" ? entry.responseStatus : null;
+      const seen = { at, status, original_md5: validMd5, processing_state: processingState, body_seen: body !== null };
+      // 双发/重试按内容归并:冲突的 md5 是脏数据,矛盾记录后整条链不可信。
+      if (!chain.finalize) chain.finalize = seen;
+      else {
+        if (chain.finalize.original_md5 && validMd5 && chain.finalize.original_md5 !== validMd5)
+          contradictions.push({ kind: "finalize_md5_conflict", media_id: mediaId });
+        if (!chain.finalize.original_md5 && validMd5) chain.finalize.original_md5 = validMd5;
+        if (processingState) chain.finalize.processing_state = processingState;
+        if (body !== null) chain.finalize.body_seen = true;
+        if (typeof status === "number" && status >= 200 && status < 300) chain.finalize.status = status;
+        if (at && at > (chain.finalize.at || 0)) chain.finalize.at = at;
+      }
+      touch(chain, at);
+    } else if (command === "STATUS") {
+      const mediaId = params.media_id || "";
+      if (!/^\d{4,32}$/.test(mediaId)) continue;
+      const chain = chainFor(mediaId);
+      const state = body && body.processing_info && typeof body.processing_info.state === "string"
+        ? body.processing_info.state : null;
+      chain.status_checks.push({ state, at });
+      touch(chain, at);
+    }
+  }
+  // 孤儿 INIT 缝合:恰恰一个孤儿且恰恰一条链缺字节证据时归属无歧义;
+  // 多孤儿或多链保持证据缺口,字节链绑不上即失败关闭,绝不猜测。
+  if (orphanInits.length === 1) {
+    const incomplete = [...chains.values()].filter(c => c.total_bytes === null);
+    if (incomplete.length === 1) {
+      incomplete[0].total_bytes = orphanInits[0].total_bytes;
+      if (!incomplete[0].media_type && orphanInits[0].media_type) incomplete[0].media_type = orphanInits[0].media_type;
+      if (orphanInits[0].at && (!incomplete[0].init_at || orphanInits[0].at < incomplete[0].init_at))
+        incomplete[0].init_at = orphanInits[0].at;
+    }
+  }
+  for (const chain of chains.values()) {
+    const states = [];
+    if (chain.finalize && chain.finalize.processing_state) states.push(chain.finalize.processing_state);
+    for (const check of chain.status_checks) if (check.state) states.push(check.state);
+    if (states.includes("failed")) chain.processing = "failed";
+    else if (states.includes("succeeded")) chain.processing = "succeeded";
+    else if (chain.finalize && chain.finalize.body_seen && !chain.finalize.processing_state) chain.processing = "complete";
+    else if (states.includes("pending") || states.includes("in_progress")) chain.processing = "pending";
+    else chain.processing = "unknown";
+  }
+  return { chains: [...chains.values()], contradictions };
+}
+
+// 逐位绑定(链路版):approved 是冻结包有序审定图 [{md5, bytes_len, mime}],
+// chains 来自 collectUploadChains。匹配规则:
+//   链 finalize 带 md5 → 按 md5 对位(强链,与初代会话绑定同权);
+//   链无 md5 → 按 INIT 精确字节数+MIME 对位(字节链)。
+// 一图一链、链全部被消费、media_id 互不相同才 all_bound。
+// 字节完全相同(同 md5)的图组内对调无可观察差异,按组配齐;
+// 不同 md5 的图若字节数+MIME 撞车,无 md5 链对两者都是候选——
+// 归属歧义失败关闭,绝不拣一个放行。
+function bindChains(approved, chains) {
+  const count = approved.length;
+  const list = chains || [];
+  // 组:同 md5 的审定图互为可换位。组签名冲突(字节+mime 相同但 md5 不同)
+  // 使字节链归属歧义——这些组只允许 md5 强链。
+  const groups = new Map();
+  approved.forEach((img, i) => {
+    if (!groups.has(img.md5)) groups.set(img.md5, { positions: [], bytes_len: img.bytes_len, mime: img.mime });
+    groups.get(img.md5).positions.push(i);
+  });
+  const signatureCount = new Map();
+  for (const g of groups.values()) {
+    const sig = g.bytes_len + "|" + g.mime;
+    signatureCount.set(sig, (signatureCount.get(sig) || 0) + 1);
+  }
+  const chainCandidates = list.map((chain) => {
+    const cands = new Set();
+    groups.forEach((g, md5) => {
+      const strong = chain.finalize && chain.finalize.original_md5 && chain.finalize.original_md5 === md5;
+      const byteMatch = !(chain.finalize && chain.finalize.original_md5) &&
+        chain.total_bytes === g.bytes_len && chain.media_type === g.mime &&
+        signatureCount.get(g.bytes_len + "|" + g.mime) === 1;
+      if (strong || byteMatch) for (const pos of g.positions) cands.add(pos);
+    });
+    return { chain, cands };
+  });
+  // 传播指派:唯一候选的链/位先行,配不了就按组对称性整组配齐。
+  const assigned = new Array(count).fill(null);
+  const usedChains = new Set();
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (const { chain, cands } of chainCandidates) {
+      if (usedChains.has(chain.media_id)) continue;
+      const free = [...cands].filter(p => !assigned[p]);
+      if (free.length === 1) {
+        assigned[free[0]] = chain;
+        usedChains.add(chain.media_id);
+        progress = true;
+      }
+    }
+    if (progress) continue;
+    // 对称整组:组内位置数与候选链数相等且候选链同集,字节相同对调无差异。
+    groups.forEach((g) => {
+      if (progress) return;
+      const freePositions = g.positions.filter(p => !assigned[p]);
+      if (!freePositions.length) return;
+      const avail = chainCandidates.filter(({ chain, cands }) =>
+        !usedChains.has(chain.media_id) && [...cands].some(p => freePositions.includes(p)));
+      if (avail.length === freePositions.length && avail.length > 0 &&
+          avail.every(({ cands }) => freePositions.every(p => cands.has(p)))) {
+        avail.forEach(({ chain }, k) => {
+          assigned[freePositions[k]] = chain;
+          usedChains.add(chain.media_id);
+        });
+        progress = true;
+      }
+    });
+  }
+  const positions = assigned.map((chain, i) => chain
+    ? { position: i + 1, media_id: chain.media_id, bound: true,
+        chain: chain.finalize && chain.finalize.original_md5 ? "upload_chain_md5" : "upload_chain_bytes",
+        processing: chain.processing }
+    : { position: i + 1, media_id: null, bound: false, reason: "no_upload_chain" });
+  const extras = list.filter(c => !usedChains.has(c.media_id)).map(c => c.media_id);
+  const allBound = positions.every(p => p.bound) && extras.length === 0 &&
+    new Set(positions.map(p => p.media_id)).size === count;
+  return { positions, all_bound: allBound, extra_sessions: extras };
+}
+
+const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof, collectUploadChains, bindChains };
 if (typeof module !== "undefined" && module.exports) module.exports = uploadBindApi;
 if (typeof globalThis !== "undefined") globalThis.YangmaoUploadBind = uploadBindApi;

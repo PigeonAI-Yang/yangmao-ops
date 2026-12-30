@@ -414,6 +414,10 @@ async function bootLane(scan, transport, pages, useLedger) {
       },
       detach: async () => { sandbox.__captureLog.push("detach"); },
       uploadRequests: () => (spec.requests || []).slice(),
+      uploadEvidence: async () => {
+        const ev = typeof spec.evidenceFn === "function" ? spec.evidenceFn() : (spec.evidence || []);
+        return ev.slice();
+      },
       uploadCounts: () => {
         const counts = typeof spec.countsFn === "function" ? spec.countsFn() : (spec.counts || zeros);
         return {...zeros, ...counts, responses: {...(counts.responses || {})}};
@@ -457,10 +461,31 @@ function mediaPacket() {
   const bytes = Buffer.from("fake-png-bytes-for-thread-upload-gate");
   const sha = nodeCrypto.createHash("sha256").update(bytes).digest("hex");
   const md5 = nodeCrypto.createHash("md5").update(bytes).digest("hex");
+  const mid = "2199888877766012928";
+  const up = "https://upload.x.com/i/media/upload.json?";
+  // 链路证据构造器（第二迭代）：init/finalize/status 三段，md5 可选——
+  // withMd5=false 即 12-30 段2生产实测形态（URL 无 original_md5，靠字节缝链）。
+  // 时间戳取构建时刻的相对值：默认留 1-2s 内的新鲜活动（静默兜底 3s
+  // 不触发，裁决只走显式处理终局），stale 时整体后撤 10s 专测静默兜底。
+  const evidence = ({withMd5 = true, finalizeBody = "{}", includeStatus = null, stale = false} = {}) => {
+    const t0 = Date.now() - (stale ? 10000 : 0);
+    const out = [
+      {url: up + "command=INIT&total_bytes=" + bytes.length + "&media_type=image%2Fpng",
+        command: "INIT", at: t0 - 2000, responseStatus: 200,
+        responseBody: JSON.stringify({media_id_string: mid, media_id: Number(mid), size: bytes.length})},
+      {url: up + "command=APPEND&media_id=" + mid + "&segment_index=0", command: "APPEND", at: t0 - 1500, responseStatus: 204, responseBody: null},
+    ];
+    const finUrl = up + "command=FINALIZE&media_id=" + mid + (withMd5 ? "&original_md5=" + md5 : "");
+    out.push({url: finUrl, command: "FINALIZE", at: t0 - 1000, responseStatus: 200, responseBody: finalizeBody});
+    if (includeStatus)
+      out.push({url: up + "command=STATUS&media_id=" + mid, command: "STATUS", at: t0 - 500,
+        responseStatus: 200, responseBody: JSON.stringify({processing_info: {state: includeStatus}})});
+    return out;
+  };
   return {
-    bytes, sha, md5,
+    bytes, sha, md5, mid, evidence,
     media: [{id: sha, href: "/api/days/" + DAY + "/media/fact1/" + sha, mime: "image/png"}],
-    finalizeUrl: "https://upload.x.com/i/media/upload.json?command=FINALIZE&media_id=2199888877766012928&original_md5=" + md5,
+    finalizeUrl: up + "command=FINALIZE&media_id=" + mid + "&original_md5=" + md5,
   };
 }
 
@@ -752,34 +777,104 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
        transport.calls.map(c => c.action));
   }
 
-  // ── 3.6 upload finalize gate: click waits for md5-bound FINALIZE sessions ──
+  // ── 3.6 upload finalize gate: click waits for bound upload chains ──
   // issue #256 根因回归：FINALIZE 未齐时点击被 X 静默吞掉（无 toast、撰写器
-  // 不关）。门禁必须先等绑定齐再落意图；上传计数零散的轮次不得提前放行。
+  // 不关）。门禁必须先等链路绑定齐+处理终局再落意图；在飞轮次不得提前放行。
   {
     const pkt = mediaPacket();
     const transport = transportMock({mediaBytes: pkt.bytes, mediaMime: "image/png"});
     transport.state.nextJobs = [jobSeg2("execute", pkt.media)];
-    let countCalls = 0;
+    let evidenceCalls = 0;
+    const full = pkt.evidence();
     const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
       capture: {
-        requests: [{url: pkt.finalizeUrl, type: "XHR"}],
-        countsFn: () => {
-          countCalls++;
+        evidenceFn: () => {
+          evidenceCalls++;
           // 前两轮 FINALIZE 未达（上传在飞），第三轮起齐——门禁必须等到第三轮。
-          const done = countCalls >= 3;
-          return {init: 1, append: 2, finalize: done ? 1 : 0, md5_sessions: done ? 1 : 0,
-            responses: {200: 2}, finalize_ms_span: done ? 4200 : null};
+          return evidenceCalls >= 3 ? full : full.slice(0, 2);
         },
+        counts: {init: 1, append: 2, finalize: 1, md5_sessions: 1, responses: {200: 2}, finalize_ms_span: 4200},
       }};
     const {lane, sandbox} = await bootLane(scan, transport);
     await lane.poll();
     const result = lane.diagnostics().last_result;
     ck("gate: media reply confirmed after finalize bound", result && result.status === "confirmed", result);
-    ck("gate: upload gate observed multiple rounds before click", countCalls >= 3, {countCalls});
+    ck("gate: upload gate observed multiple rounds before click", evidenceCalls >= 3, {evidenceCalls});
     ck("gate: begin_segment exactly once", transport.calls.filter(c => c.action === "begin_segment").length === 1);
     ck("gate: capture attach/detach paired",
        sandbox.__captureLog.filter(x => x === "attach").length === 1 &&
        sandbox.__captureLog.filter(x => x === "detach").length === 1, sandbox.__captureLog);
+  }
+
+  // ── 3.6b byte-chain fallback: FINALIZE without md5 binds by INIT bytes+mime ──
+  // 12-30 段2生产实测形态：X 客户端对该上传的 FINALIZE URL 根本不带
+  // original_md5（md5_sessions=0）。绑定必须靠 INIT 精确字节+MIME 缝链,
+  // 绝不能因 md5 缺位把已完成上传误判成未竟。
+  {
+    const pkt = mediaPacket();
+    const transport = transportMock({mediaBytes: pkt.bytes, mediaMime: "image/png"});
+    transport.state.nextJobs = [jobSeg2("execute", pkt.media)];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
+      capture: {
+        evidence: pkt.evidence({withMd5: false}),
+        counts: {init: 1, append: 2, finalize: 2, md5_sessions: 0,
+          responses: {200: 2, 201: 1, 202: 1, 204: 1}, finalize_ms_span: 4837},
+      }};
+    const {lane} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("bytechain: md5-less finalize still confirmed via byte binding",
+       result && result.status === "confirmed", result);
+    ck("bytechain: begin_segment exactly once", transport.calls.filter(c => c.action === "begin_segment").length === 1);
+  }
+
+  // ── 3.6c async processing: pending blocks until STATUS succeeded ──
+  // FINALIZE 响应带 processing_info pending 时上传未竟；STATUS 轮询
+  // succeeded 到达才放行——客户端静默吞点击的精确病根就在这个窗口。
+  {
+    const pkt = mediaPacket();
+    const transport = transportMock({mediaBytes: pkt.bytes, mediaMime: "image/png"});
+    transport.state.nextJobs = [jobSeg2("execute", pkt.media)];
+    let evidenceCalls = 0;
+    const pending = pkt.evidence({withMd5: false, finalizeBody: JSON.stringify({processing_info: {state: "pending", check_after_secs: 2}})});
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
+      capture: {
+        evidenceFn: () => {
+          evidenceCalls++;
+          // 前两轮只有 pending 的 FINALIZE,第三轮 STATUS succeeded 到达。
+          return evidenceCalls >= 3 ? pkt.evidence({withMd5: false, includeStatus: "succeeded"}) : pending;
+        },
+        counts: {init: 1, append: 1, finalize: 1, other: 1, md5_sessions: 0, responses: {200: 3}},
+      }};
+    const {lane} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("asyncproc: confirmed only after STATUS succeeded", result && result.status === "confirmed", result);
+    ck("asyncproc: gate waited through pending rounds", evidenceCalls >= 3, {evidenceCalls});
+  }
+
+  // ── 3.6d processing failed: hard fail-closed before intent ──
+  {
+    const pkt = mediaPacket();
+    const transport = transportMock({mediaBytes: pkt.bytes, mediaMime: "image/png"});
+    transport.state.nextJobs = [jobSeg2("execute", pkt.media)];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
+      capture: {
+        evidence: pkt.evidence({withMd5: false, includeStatus: "failed",
+          finalizeBody: JSON.stringify({processing_info: {state: "in_progress"}})}),
+        counts: {init: 1, append: 1, finalize: 1, other: 1, md5_sessions: 0, responses: {200: 3}},
+      }};
+    const {lane, world} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("procfail: processing failed surfaces as thread_upload_processing_failed",
+       result && result.reason === "thread_upload_processing_failed", result);
+    ck("procfail: never records intent", !transport.calls.some(c => c.action === "begin_segment"));
+    ck("procfail: never clicks", world.clicks === 0, {clicks: world.clicks});
+    ck("procfail: upload evidence transcript rides the failure",
+       result && result.capture_forensics && Array.isArray(result.capture_forensics.upload_evidence) &&
+       result.capture_forensics.upload_evidence.some(e => e.command === "FINALIZE"),
+       result && result.capture_forensics && result.capture_forensics.upload_evidence);
   }
 
   // ── 3.7 upload finalize never arrives: fail-closed before intent ──

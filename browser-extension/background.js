@@ -2334,8 +2334,15 @@ function createUploadCapture(){
         // first_init_at 是「上传管道是否醒来过」的判决性字段。
         let command=null;
         try{command=new URL(url).searchParams.get("command");}catch{}
+        // 表单参数双通道取证(Issue #256 第二迭代):X 客户端的 FINALIZE
+        // 参数可能落在 POST 表单而非 URL——12-30 段2实机取证 FINALIZE
+        // 全 2xx 但 URL 零 original_md5。INIT/FINALIZE/STATUS 表单极小,
+        // 8KB 截断录制;APPEND 是媒体二进制分块,永不进取证。
+        let postData=null;
+        if(command!=="APPEND"&&typeof params.request?.postData==="string"&&params.request.postData.length<=8192)
+          postData=params.request.postData;
         state.requests.push({kind:"upload",url,requestId:params.requestId,
-          command,type:params.type||"",wallTime:params.wallTime||0,at:Date.now()});
+          command,postData,type:params.type||"",wallTime:params.wallTime||0,at:Date.now()});
         if(command==="INIT"&&state.firstInitAt===null)state.firstInitAt=Date.now();
         // 慢的取证(站长要求区分「慢」与「没发」):FINALIZE 按 media_id
         // 记录到达时间,与首个 INIT 的差值就是上传管道的真实耗时跨度。
@@ -2399,6 +2406,10 @@ function createUploadCapture(){
       if(CFG.upload_url_re.test(url)){
         if(!state.responses)state.responses=[];
         state.responses.push({kind:"upload",url:url.slice(0,240),status:params.response.status,requestId:params.requestId});
+        // 上传响应体进提取名单(第二迭代):upload.json 全命令的响应都是
+        // 小 JSON——INIT 响应的 media_id_string 是缝链证据,FINALIZE 响应的
+        // processing_info 是异步处理裁决前提,2MB 体积闸远覆盖实际体量。
+        state.bodyRequests.add(params.requestId);
       }
     }else if(method==="Network.loadingFinished"){
       if(state.bodyRequests.has(params.requestId)){
@@ -2482,6 +2493,35 @@ function createUploadCapture(){
     // upload-bind 的 collectUploadSessions 里按内容做,这里原样上交)。
     uploadRequests(){
       return state.requests.filter(r=>r.kind==="upload").map(r=>({url:r.url,type:r.type}));
+    },
+    // 上传链路证据(第二迭代):逐请求缝合 URL/postData/响应状态/响应体,
+    // 供 upload-bind.collectUploadChains 归并。eager 在飞的提取先等收尾
+    // (同 collectBodies 缓存语义),体超 4KB 截断——upload.json 响应实测
+    // 都在数百字节,截断只防异常。APPEND 二进制分块永不进此表。
+    async uploadEvidence(){
+      const uploads=state.requests.filter(r=>r.kind==="upload");
+      const ids=uploads.map(r=>r.requestId);
+      if(state.eagerPending){
+        for(const rid of ids){
+          if(state.eagerPending.has(rid)&&!state.collectedBodies.has(rid)){
+            try{await state.eagerPending.get(rid);}catch{}
+          }
+        }
+      }
+      const statusById=new Map();
+      for(const s of state.responses||[]){
+        if(s.kind==="upload")statusById.set(s.requestId,s.status);
+      }
+      return uploads.map(r=>{
+        const collected=state.collectedBodies.get(r.requestId);
+        let responseBody=null;
+        if(collected&&typeof collected.body==="string")
+          responseBody=collected.body.length<=4096?collected.body:collected.body.slice(0,4096);
+        return {url:r.url,command:r.command||null,postData:r.postData||null,
+          at:r.at||0,responseStatus:statusById.get(r.requestId)??null,
+          responseBody,
+          bodyError:collected&&collected.error?String(collected.error).slice(0,80):null};
+      });
     },
     // 过程诊断:按 command 统计观察到的上传请求与响应状态。INIT 都没见
     // 与 FINALIZE 缺位在诊断上是两类病(派发没发生 vs 管道中断),回执
