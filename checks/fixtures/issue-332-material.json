@@ -1,0 +1,527 @@
+{
+ "title": "年底免费或开源 AI 创作与开发 8 个方案合集：免费商用配音、开源视频、抓网页与本地量化全拆解",
+ "blocks": [
+  {
+   "kind": "p",
+   "text": "写代码、剪视频、搭知识库、做独立开发，到了年底最让人头疼的不是没工具用，而是每一环都在按月收订阅费。配音软件按字数扣费，视频生成按秒烧积分，爬技术文档要租服务器配代理池，本地跑个大模型动不动显存炸掉，连给个人项目挑个顺手的编程工具都要货比三家。"
+  },
+  {
+   "kind": "p",
+   "text": "我把 12 月底冒出来的 8 个免费或开源 AI 方案一次拆透，里面包含 4 款开源或开放权重项目（VoxCPM2、MAGI-2、Unsloth Qwen4 GGUF、LiquidDroid）、2 款零成本工具与免费档服务（Cloudflare Browser Run、PixBento），以及 2 个正在窗口期的限免与订阅附带福利（Step Code Desktop、Perplexity 编排免单）。每一项都只讲干货：解决什么肉痛、怎么上手、真实门槛和边界在哪，最后附重叠选型和 4 步排错。短帖装不下，先把这篇收藏，写项目卡哪一环直接翻回来照着用。"
+  },
+  {
+   "kind": "h2",
+   "text": "01｜配音软件按字数收费太肉疼？清华开源 VoxCPM2，写一句话就能捏声音还免费商用"
+  },
+  {
+   "kind": "p",
+   "text": "做短视频口播、独立产品语音播报或者课程旁白，最烦两件事：一是商业配音平台按字符计费，改两遍稿子就得多花一笔；二是很多开源语音克隆工具非要你先录一段高质量参考音频，折腾半天音色还发飘。"
+  },
+  {
+   "kind": "p",
+   "text": "清华系团队开源的 VoxCPM2 把这两道门槛一起拆了。它是 2B 参数的配音模型，用超过 200 万小时语音数据训练，支持 30 种语种，输出采样率达到 48kHz，GitHub 已经拿下 4.49 万 Star。最省事的是它的 Voice Design 能力：不需要找参考音频，直接用自然语言写一句话描述说话人的年龄、语气、情绪和节奏，就能像捏脸一样捏出想要的声音。更重要的是它走 Apache-2.0 协议，个人和商业项目都能免费用。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "先拿一句 30 字以内的口播样稿做音色盲测，把年龄、语速、情绪三个维度写具体，比如“三十岁男性、语速偏快、像跟朋友聊天”。"
+  },
+  {
+   "kind": "ol",
+   "text": "固定好满意的描述词模板，后面整套系列视频都复用同一组描述，保证频道声音一致。"
+  },
+  {
+   "kind": "ol",
+   "text": "批量导出时优先用 48kHz 原生输出，进剪辑软件后少做二次重采样，人声更干净。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n2B 参数虽然不算庞然大物，但在老旧集显电脑上纯靠 CPU 跑批量长音频依然会偏慢，建议有独立显卡或苹果芯片机器优先本地跑，或者在云端按需开短时算力批量出完再关机。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "02｜闭源视频生成排队又烧积分？SandAI 开源 MAGI-2，4820 亿参数 MoE 排进盲测第 4"
+  },
+  {
+   "kind": "p",
+   "text": "拍 AI 短片的人今年最大的感受就是贵和不可控：抽卡十次九次崩角色，镜头切换全靠碰运气，闭源平台的月费和积分包动不动就见底。"
+  },
+  {
+   "kind": "p",
+   "text": "SandAI 正式放出了 MAGI-2 视频生成基础模型的权重与推理代码。它采用 4820 亿总参数的 MoE 架构，每个 token 激活约 270 亿参数。在 Higgsfield 超过 71,000 次盲测投票里，MAGI-2 直接冲到 Video Arena 第 4。官方放出的演示非常硬：能一镜到底连续切换五种画风，锁定主角跨三个花卉场景保持一致，还能按时间轴精确控制镜头切入、切镜和运镜。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "先看官方放出的多段 1080p 演示样片，重点观察时间轴切镜和角色跨镜头一致性的上限，判断是否匹配你的分镜需求。"
+  },
+  {
+   "kind": "ol",
+   "text": "普通创作者不要盲目买卡本地硬扛，等云端算力平台上线现成镜像后按秒或按次租用测试最划算。"
+  },
+  {
+   "kind": "ol",
+   "text": "写提示词时把时间轴节点和镜头运动分开写，比笼统一大段描述稳得多。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n本地部署门槛极高：官方 README 写明完整运行需要 8 张约 240GB 显存级别的 GPU（社区有开发者按 8 张 B200 估算，而单张 B200 显存为 192GB，依然有差异）。另外它的授权协议是 MAGI Model Community License，属于开放权重社区许可，商用前先核清对应条款，不要直接等同于 Apache-2.0 或 MIT。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "03｜自己搭爬虫总被反爬折磨？Cloudflare Browser Run 免费抓网页打包 Markdown 喂 AI"
+  },
+  {
+   "kind": "p",
+   "text": "给本地知识库或 AI 智能体喂技术文档，自己写爬虫是最消耗心力的苦差事：买云服务器、起无头浏览器、维护代理池，目标网站改一次页面结构，解析脚本就得跟着重写。"
+  },
+  {
+   "kind": "p",
+   "text": "最擅长防爬虫的 Cloudflare 反手把自家的 Browser Run 托管网页抓取服务免费放了出来。你不用买服务器，也不用自己搭浏览器环境，丢一个网址进去，Cloudflare 直接在云端帮你抓完并整理成适合喂给 AI 的 Markdown 文档。Workers Free 免费档每天提供 5 次抓取任务，单次最多抓取 100 个页面。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "把最常翻的官方文档站（比如新框架文档、API 手册）按子目录拆成不超过 100 页的小范围，一次抓干净。"
+  },
+  {
+   "kind": "ol",
+   "text": "抓出来的 Markdown 直接按项目目录归档，写代码时让 AI 编程工具只读对应文档目录，比全网瞎搜准得多。"
+  },
+  {
+   "kind": "ol",
+   "text": "每天 5 次免费额度留给真正更新频繁的技术文档，静态老文档抓一次存本地就行。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n先分清定性：Cloudflare Browser Run 是托管 API 服务，不是开源自部署工具，抓取过程也在 Cloudflare 云端完成，因此只适合抓公开技术文档和公开网页，不要拿去碰需要登录态或涉密的内网页面。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "04｜本地跑 35B 大模型显存直接爆掉？Unsloth Qwen4 GGUF Dynamic v3.5 把门槛压到 16GB 到 18GB"
+  },
+  {
+   "kind": "p",
+   "text": "想在自己电脑上离线跑一个真能写代码的大模型，以前 35B 级别的模型动辄吃掉二三十 GB 内存，普通 16GB 笔记本根本打不开，或者强行压成粗暴低比特量化后直接变笨。"
+  },
+  {
+   "kind": "p",
+   "text": "Unsloth 发布的 Qwen4-35B-A3B GGUF Dynamic v3.5 给出了新解法。普通量化是对所有网络层一刀切压缩，省了内存但关键推理层精度掉得厉害；Dynamic 动态量化会按层分配精度，把高比特留给对输出影响大的关键层。官方测试里，它在 Terminal Bench 4.1 和 DeepSWE 等基准上领先，思考长度最接近完整模型，而且比其它量化方案减少 10% 到 20% 的冗余推理步数。内存门槛方面，官方 X 帖称 16GB 内存可跑，Hugging Face 模型卡则给出通过 Unsloth Desktop 自动把 Engram 卸载到 SSD 后、3-bit 档位在 18GB 内存运行的实测路径。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "新手直接装 Unsloth Desktop，它会自动完成 Engram 到 SSD 的卸载配置，不用手动折腾复杂启动参数。"
+  },
+  {
+   "kind": "ol",
+   "text": "习惯命令行的开发者可以直接走 llama.cpp 拉对应 GGUF 权重，同时按需打开 MTP 选项提速。"
+  },
+  {
+   "kind": "ol",
+   "text": "18GB 内存机器用 Unsloth Desktop 自动卸载可跑 3-bit 档位；16GB 内存机器按官方 X 帖口径可运行，具体档位先对照模型卡选更轻的量化并关掉后台吃内存的浏览器标签页。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n它的基座模型是 Qwen/Qwen4-35B-A3B，走 Apache-2.0 协议。16GB 和 18GB 两个数字对应不同运行条件，如果机器同时开着重型 IDE 和几十个网页标签，实际可用内存不够依然会触发频繁换页导致变慢。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "05｜长周期改代码总丢上下文？阶跃 Step Code Desktop 首发带限免额度"
+  },
+  {
+   "kind": "p",
+   "text": "用对话式 AI 写几行脚本很容易，但一到跨十几个文件改接口、连续干活两三个小时，普通聊天框很快就会忘掉前面定好的约束，改完东墙拆西墙。"
+  },
+  {
+   "kind": "p",
+   "text": "阶跃星辰推出的 Step Code Desktop 是专门面向长周期开发的桌面工作空间，和 Step 模型深度集成。核心亮点有三个：持续维护项目上下文不易跑偏、支持子智能体并行处理跨文件修改，以及写完静态网站后一条命令就能直接发布上线。首发阶段配了一波限免额度，先到先得、送完即止。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "趁首发限免窗口，别拿超大型祖传仓库一上来就把额度烧空，先挑一个 5 到 15 个文件的小重构任务（比如统一改接口字段或重写一套样式）测它的跨文件准确率。"
+  },
+  {
+   "kind": "ol",
+   "text": "顺手跑一个静态文档站或个人展示页，直接验一下“一条命令发布静态网站”的完整流程。"
+  },
+  {
+   "kind": "ol",
+   "text": "连续追问十轮以上，重点观察它会不会忘掉你第一轮定下的目录规范和命名习惯。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n这不是永久免费开源软件，限免额度送完后就会按正常规则计费，适合趁首发窗口零成本测清手感，再决定要不要纳入主力工具链。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "06｜跑长链路智能体烧 token 太心疼？Perplexity 付费用户 1 月 31 日前两款模型直接免单"
+  },
+  {
+   "kind": "p",
+   "text": "手里本来就开了 Perplexity 付费订阅的人，这一个月别白白把额外福利浪费掉。Perplexity CEO Aravind Srinivas 刚宣布：在 1 月 31 日之前，付费订阅用户在 Mac、Windows 桌面应用和 CLI 里使用 DeepSeek Flash 和 Amazon Ergo，虽然按用量计费，但直接不收费。"
+  },
+  {
+   "kind": "p",
+   "text": "官方特别强调，这笔免单算在 1000 美元节日额度之外。只要把这两款开放权重模型选作编排模型，整个长链路里消耗的 token 全都免单。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "把原本在网页端跑的调研和代码拆解迁到 Mac、Windows 应用或 CLI 里执行。"
+  },
+  {
+   "kind": "ol",
+   "text": "在模型编排设置里优先指定 DeepSeek Flash 或 Amazon Ergo，专门拿来扛多步骤检索、批量整理文档和跨文件脚本生成。"
+  },
+  {
+   "kind": "ol",
+   "text": "把 1 月底前要交付的重复性重活尽量往前排，趁免单窗口跑完。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n两道硬前提必须满足：必须是 Perplexity 付费订阅用户，且只在 Mac、Windows 应用和 CLI 生效，网页端不在免单范围内；活动明确到 1 月 31 日结束。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "07｜安卓想做苹果液态玻璃质感太费劲？LiquidDroid 开源 51 个原生组件免费商用"
+  },
+  {
+   "kind": "p",
+   "text": "苹果推出液态玻璃视觉语言后，很多安卓开发者也想给自家应用提一档质感，但自己从零写着色器、做背景折射和滑动形变，动辄耗掉几周工时，买商业 UI 套件又要掏一笔授权费。"
+  },
+  {
+   "kind": "p",
+   "text": "开源项目 LiquidDroid 直接把整套苹果液态玻璃搬上了安卓原生，一口气给了 51 个 UI 组件，走 Apache-2.0 协议免费开源可商用。它的玻璃折射、背景扭曲和滑动形变都是真原生实现，不是糊一层半透明背景图凑数。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "先把示例工程拉到本地真机跑一遍，挑出你应用里最高频的 3 到 5 个核心组件（比如底部导航栏、悬浮卡片、弹窗容器）先替换，不要一上来全盘推倒重写。"
+  },
+  {
+   "kind": "ol",
+   "text": "在中低端安卓真机上实测滑动帧率，确认渲染开销在可接受范围内再全量上线。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n实时折射和背景模糊天然比纯色扁平卡片吃 GPU，给老旧低端机保留一个降级开关（关闭实时折射改普通半透明）是上线前必做的收尾动作。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "08｜报名照和表单卡死 100KB 怎么压不糊？PixBento 浏览器本地批量压图不上传云端"
+  },
+  {
+   "kind": "p",
+   "text": "填报名表、传证件照或者给老后台传图，最崩溃的就是系统卡死“文件不能超过 100KB”。用收费在线压图工具既花钱又担心身份证和私有素材传到别人服务器，随便拉低质量又会把字压成马赛克。"
+  },
+  {
+   "kind": "p",
+   "text": "免费网页工具 PixBento 把批量压缩和改尺寸全放在浏览器本地完成，图片压根不离开你的电脑，不上传云端。V2EX 上工具作者 xuxizhen 还顺手拆透了一个很多人踩过的坑：不少老系统按十进制 100,000 字节或者二进制留余量校验，原图 2400×1600 直接往 100KB 压很容易刚好超 2400 字节被拒；把目标设在 97KB（实测压出约 99,163 字节），先缩分辨率再微调压缩质量，既能一次过审又能保住清晰度。"
+  },
+  {
+   "kind": "p",
+   "text": "怎么上手最顺手",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 7
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "遇到卡 100KB 的表单，直接把目标体积设成 96KB 到 97KB，留出 3KB 安全余量。"
+  },
+  {
+   "kind": "ol",
+   "text": "先把宽边分辨率降到表单够用的尺寸（比如 1200px 或 1600px），再去压画质，比死保 4K 分辨率硬压画质清晰十倍。"
+  },
+  {
+   "kind": "ol",
+   "text": "涉及身份证、合同扫描件和未公开设计稿时，优先用这种纯本地离线处理的工具，省心又安全。"
+  },
+  {
+   "kind": "p",
+   "text": "真实边界\n它是一款免费网页工具，并非开源自托管项目；超大批量几千张原图同时塞进浏览器时受限于单个标签页内存，建议按 50 到 100 张一批分批处理。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 4
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "重叠场景怎么选？三组直接拍板"
+  },
+  {
+   "kind": "p",
+   "text": "第一组：写代码和跑长任务，选 Unsloth 本地跑、Step Code 还是 Perplexity？\n手里已经有 Perplexity 付费订阅的，1 月 31 日前优先在桌面应用和 CLI 里白用 DeepSeek Flash 和 Amazon Ergo 跑重活；追求完全离线、隐私敏感且电脑有 16GB 到 18GB 内存的，装 Unsloth Desktop 跑 Qwen4 35B；想专门测长周期跨文件桌面编程和一键发静态站的，趁 Step Code 首发限免试一轮。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 51
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "第二组：做内容创作，配音和视频怎么搭？\n配音直接上开源免费商用的 VoxCPM2，省掉按字数扣费的配音软件；视频生成想看开源上限就跟进 MAGI-2，但中小创作者等云端按次算力镜像，别为了尝鲜自己硬买显卡。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 19
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "第三组：日常开发辅助，抓文档和压图怎么配？\n公开技术文档转 Markdown 喂 AI 用 Cloudflare Browser Run（记住每天 5 次、单次 100 页）；本地图片批量压体积和证件照卡 100KB 直接用 PixBento；做安卓端界面升级直接拉 LiquidDroid 的 51 个组件。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 21
+    }
+   ]
+  },
+  {
+   "kind": "h2",
+   "text": "上手 4 步排错清单"
+  },
+  {
+   "kind": "ol",
+   "text": "本地跑 Unsloth Qwen4 卡成幻灯片：先确认是不是通过 Unsloth Desktop 自动完成了 Engram SSD 卸载，再关掉浏览器里吃内存的大标签页，保证物理内存有足够余量。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 23
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "Cloudflare Browser Run 抓取少了一截页面：检查是不是触发了单次 100 页上限，把大文档站按二级路径拆成两三次分批抓。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 31
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "Perplexity 用了两款模型却扣了额度：核对两个开关，一是不是在网页端误操作了（只限 Mac、Windows 应用和 CLI），二是不是把这两款模型选成了编排模型。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 22
+    }
+   ]
+  },
+  {
+   "kind": "ol",
+   "text": "PixBento 压到 100KB 还是传不上去：把目标体积从 100KB 下调到 97KB 左右，避开 100,000 字节边界，同时先适当缩小长宽像素再压缩。",
+   "marks": [
+    {
+     "kind": "strong",
+     "start": 0,
+     "end": 24
+    }
+   ]
+  },
+  {
+   "kind": "p",
+   "text": "这 8 个方案里，开源、免费档和限时免单各占一席，不用一次全装。先挑你眼下最花钱或最卡手的那一环换掉，省下来的订阅费和折腾时间立马就能见效。"
+  }
+ ],
+ "images": [
+  {
+   "after": 5,
+   "id": "20bf686b97f826cf39e973cd772a0349843dac13322191c0cd0006eab40693ba",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNw7VwOAAKMAXZVdRMUAAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 10,
+   "id": "ec12f288a4134894681c70c5335063fcb77b52b48eafc94d8eeedb0d721f73cf",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNI2rEDAANSAdMIateLAAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 15,
+   "id": "34188a3fb6bfc88d4468b3f11993353b24a95f21968ecff0d8c6912a11e26990",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOof34SAAQYAjDQ2lF6AAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 20,
+   "id": "2af8e40fabaf83a09bd383bf30305c2a5c7d10055263df4aee5abc62924f8057",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOYI3YLAALeAY3F4EPJAAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 25,
+   "id": "665b84a60688fba7c360d5025df1d4a81b7fa740073ea495b5088d8d918c4640",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPY6foaAAOkAepFJDSRAAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 30,
+   "id": "5e20291a4896f71a43e9dfb00e0992a515ef71c8334bd7f9f2f48a3007cdcddf",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4VvIHAARqAkcfmiF5AAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 35,
+   "id": "f9a387482a18fd7bed6e1357cae4fa191be25cfe17af9bc99ad07a76d92fd831",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4vJgXAAQwAaSMDUGAAAAAAElFTkSuQmCC"
+  },
+  {
+   "after": 40,
+   "id": "8eb99729adb85029e9befd8169bdd43f92a7a44ebe0e17967a3dd79872070aca",
+   "mime": "image/png",
+   "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQuCQHAAH2AQFp6gZhAAAAAElFTkSuQmCC"
+  }
+ ],
+ "cover": {
+  "id": "176b9df9311030953ab1707422eafb7c6a94965a80ffee08d630769c56b646ce",
+  "mime": "image/png",
+  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQiJoGAAHGARnY8czKAAAAAElFTkSuQmCC"
+ },
+ "markdown_stream": true,
+ "fact": "D-20261229-0036",
+ "rev": 2,
+ "day": "2026-12-29",
+ "quote_copy": "年底最让人肉疼的不是没 AI 工具，而是配音、抓文档、压图、写代码每一环都在按月扣订阅费。\n\n我把 12 月底冒出来的 8 个免费或开源 AI 方案一次拆透（含 4 款开源/开放权重 + 2 款零成本工具 + 2 个限时免单窗口）：清华 VoxCPM2 免费商用配音、SandAI 开源 4820 亿视频模型 MAGI-2、Cloudflare Browser Run 每天 5 次免费抓百页文档、Unsloth 16-18GB 跑 Qwen4 35B，还有 Step Code 首发限免、Perplexity 1 月底前免单、LiquidDroid 和 PixBento。\n\n每一项都拆清了怎么上手、真实边界、重叠选型和 4 步排错。先收藏，卡哪一环直接翻回来用👇",
+ "fixture_note": "Issue #332 regression fixture: exact signed text blocks and image positions from task 12330; media bytes minimized for repository size."
+}

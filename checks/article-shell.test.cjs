@@ -640,3 +640,14 @@ test("transient rewrite after image heals under polling; prefix verified verbati
   assert.equal(tabs.size,0);
   assert.ok(!calls.includes("publish"));
 });
+
+test("generated extension article core parses markdown hard breaks as one newline block",()=>{
+  const ctx=vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/article-core.js"),"utf8"),ctx);
+  const parsed=ctx.YangmaoArticleCore.parseNote(`# T\n\n**真实边界**${String.fromCharCode(92)}\n正文继续`);
+  const seg=parsed.segments.find(x=>x.type==="html");
+  assert.equal(seg.html,"<p><strong>真实边界</strong><br>正文继续</p>");
+  assert.equal(seg.texts.length,1);
+  assert.equal(seg.texts[0].t,"真实边界"+String.fromCharCode(10)+"正文继续");
+  assert.equal(seg.texts[0].type,"unstyled");
+});

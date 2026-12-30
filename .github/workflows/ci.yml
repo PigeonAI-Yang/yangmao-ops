@@ -150,6 +150,7 @@ jobs:
           node checks/x-post-metrics-navigation.cjs
           node checks/x-read-activation-check.cjs
           node checks/article-shell.test.cjs
+          node tools/x-article-publish/article-blocks.test.mjs
           node checks/file-delivery-convert-check.cjs
           node checks/night-dispatch-check.cjs
           node checks/verify-inflight-recovery.cjs browser-extension/background.js

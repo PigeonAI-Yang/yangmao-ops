@@ -439,17 +439,19 @@ function xEngine(cmd, arg) {
 // 约定：
 //   - frontmatter 里的 title / cover 优先
 //   - 否则第一个 H1 作为标题；H1 之后、正文文字之前的第一张图作为封面
-//   - 每一行非空文字是一个段落（与 X 长文的段落一致）
+//   - 每一行非空文字是一个段落（与 X 长文的段落一致）；行尾反斜杠是 Markdown 硬换行，
+//     只在同一段内换行，不拆成新正文块
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
 const VIDEO_EXT = /\.(mp4|mov|webm|m4v)$/i;
+const HARD_BREAK = String.fromCharCode(1);
 
 function escapeHTML(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 // 行内语法 → HTML
-function inline(src) {
+function inlineSingle(src) {
   const codes = [];
   let s = src.replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   s = escapeHTML(s);
@@ -465,8 +467,32 @@ function inline(src) {
   return s;
 }
 
+function inline(src) {
+  return src.split(HARD_BREAK).map(inlineSingle).join('<br>');
+}
+
 function plainText(html) {
-  return html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  return html.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+// Markdown 硬换行（行尾反斜杠）属于同一个块；先在块解析前把物理续行折成
+// 单行内 sentinel，inline 再转成 <br>。代码栅栏内容不是 Markdown 行内文本，不折叠。
+function joinMarkdownHardBreaks(input) {
+  const physical = input.split('\n');
+  const logical = [];
+  let inCode = false;
+  for (let i = 0; i < physical.length; i++) {
+    let line = physical[i];
+    const fence = /^```/.test(line.trim());
+    if (!inCode && !fence) {
+      while (line.endsWith(String.fromCharCode(92)) && i + 1 < physical.length && physical[i + 1].trim() !== '') {
+        line = line.slice(0, -1) + HARD_BREAK + physical[++i];
+      }
+    }
+    logical.push(line);
+    if (fence) inCode = !inCode;
+  }
+  return logical.join('\n');
 }
 
 // 单独一行的嵌入：![[a.png|300]] 或 ![alt](path)
@@ -494,7 +520,7 @@ function parseFrontmatter(text) {
 function parseNote(raw) {
   const warnings = [];
   const { fm, body } = parseFrontmatter(raw.replace(/\r\n/g, '\n'));
-  const text = body.replace(/%%[\s\S]*?%%/g, '').replace(/<!--[\s\S]*?-->/g, '');
+  const text = joinMarkdownHardBreaks(body.replace(/%%[\s\S]*?%%/g, '').replace(/<!--[\s\S]*?-->/g, ''));
 
   let title = fm.title || '';
   let coverRef = fm.cover ? (parseEmbed(fm.cover) || fm.cover.replace(/^\[\[|\]\]$/g, '')) : '';

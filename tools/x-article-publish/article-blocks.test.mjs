@@ -2,6 +2,7 @@ import {xEngine} from "./engine.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compareBlocks, waitForBlocks } from "./article-blocks.mjs";
+import { parseNote } from "./md.js";
 import { probeServerReadback } from "./cover-verify.mjs";
 import { listTabs } from "./cdp9368.mjs";
 
@@ -91,4 +92,33 @@ test("paste waits for the committed tail instead of replacing selected blocks", 
   }
   await xEngine("pasteHTML","<p>next</p>");
   assert.equal(count,1);
+});
+
+
+test("markdown hard break stays inside one article paragraph as a real newline", () => {
+  const hardBreak = String.fromCharCode(92) + "\n";
+  const parsed = parseNote(`# T\n\n**真实边界**${hardBreak}正文继续`);
+  const htmlSeg = parsed.segments.find(s => s.type === "html");
+  assert.equal(htmlSeg.html, "<p><strong>真实边界</strong><br>正文继续</p>");
+  assert.deepEqual(htmlSeg.texts, [{ t: "真实边界\n正文继续", type: "unstyled" }]);
+});
+
+test("hard-break folding does not alter code fences, headings, lists or image boundaries", () => {
+  const bs = String.fromCharCode(92);
+  const parsed = parseNote([
+    "# T", "", "```", "a" + bs, "b", "```", "", "### 小标题", "",
+    "1. 第一项", "1. 第二项", "", "![[images/a.png]]", "", "after",
+  ].join("\n"));
+  const types = parsed.segments.map(s => s.type);
+  assert.deepEqual(types, ["html", "image", "html"]);
+  const first = parsed.segments[0];
+  assert.deepEqual(first.texts.map(x => [x.t, x.type]), [
+    ["a" + bs + "\nb", "code-block"],
+    ["小标题", "header-three"],
+    ["第一项", "ordered-list-item"],
+    ["第二项", "ordered-list-item"],
+  ]);
+  assert.match(first.html, /<ol><li>第一项<\/li><li>第二项<\/li><\/ol>/);
+  assert.equal(parsed.segments[1].ref, "images/a.png");
+  assert.deepEqual(parsed.segments[2].texts, [{ t: "after", type: "unstyled" }]);
 });

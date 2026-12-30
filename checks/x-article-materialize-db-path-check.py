@@ -190,10 +190,61 @@ def check_overlapping_mark_roundtrip():
         print("PASS materialize overlapping-mark roundtrip")
 
 
+def check_issue332_fixture_roundtrip():
+    """Issue #332: exact 75 signed text blocks with 11 intra-block soft newlines.
+
+    The fixture keeps the real task-12330 text/image positions. Media bytes are
+    minimized deterministic PNGs so the regression can run in CI without copying
+    production images; package output still goes only to the OS temp directory.
+    """
+    fixture_path = ROOT / "checks" / "fixtures" / "issue-332-material.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf8"))
+    if len(fixture["blocks"]) != 75 or len(fixture["images"]) != 8:
+        raise AssertionError("issue-332 fixture shape changed unexpectedly")
+    if sum(1 for block in fixture["blocks"] if "\n" in block["text"]) != 11:
+        raise AssertionError("issue-332 fixture no longer carries the 11 soft-newline blocks")
+    with tempfile.TemporaryDirectory(prefix="ym-issue332-roundtrip-") as tmp:
+        out_dir = Path(tmp) / "package"
+        out_dir.mkdir()
+        proc = subprocess.run(
+            ["node", str(TOOLS / "materialize.mjs"), str(fixture_path), str(out_dir), "--api-base", "http://127.0.0.1:1"],
+            cwd=TOOLS,
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"issue-332 fixture materialize failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        report = json.loads((out_dir / "materialize-report.json").read_text(encoding="utf8"))
+        expected = {
+            "blocks": 75,
+            "source_text_blocks": 75,
+            "textless_blocks_omitted": 0,
+            "images": 8,
+            "roundtrip_blocks": 75,
+            "roundtrip_images": 8,
+        }
+        for key, value in expected.items():
+            if report.get(key) != value:
+                raise AssertionError(f"issue-332 report {key}: got {report.get(key)!r}, want {value!r}; report={report}")
+        if not report.get("ok") or report.get("problems"):
+            raise AssertionError(f"issue-332 fixture roundtrip rejected valid conversion: {report}")
+        note = (out_dir / "note.md").read_text(encoding="utf8")
+        if "**真实边界**" + chr(92) + chr(10) + "2B 参数虽然不算庞然大物" not in note:
+            raise AssertionError("soft newline inside a signed paragraph is not serialized as an explicit markdown hard break")
+        first = note.index("1. 先拿一句 30 字以内")
+        second = note.index("1. 固定好满意的描述词模板")
+        if "\n\n" in note[first:second]:
+            raise AssertionError("adjacent ordered-list items must remain in one markdown list")
+        print("PASS issue-332 75-block soft-newline/list fixture roundtrip")
+
+
 def main():
     check_normalization()
     check_materialize()
     check_overlapping_mark_roundtrip()
+    check_issue332_fixture_roundtrip()
     print("PASS x-article-materialize-db-path-check")
 
 

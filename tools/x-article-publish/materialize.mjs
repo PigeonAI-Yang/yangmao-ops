@@ -36,9 +36,11 @@ function writeMedia(asset, name) {
 
 // marks → markdown 行内语法（kind: strong=** code=` link=[](href)）
 function renderInline(text, marks = []) {
+  const newlinePoints = [];
+  for (let i = 0; i < text.length; i++) if (text[i] === "\n") newlinePoints.push(i, i + 1);
   if (!marks.length) return text;
   const normalized = [];
-  const points = new Set([0, text.length]);
+  const points = new Set([0, text.length, ...newlinePoints]);
   for (const mk of marks) {
     const start = Math.max(0, Math.min(text.length, mk.start ?? 0));
     const end = Math.max(0, Math.min(text.length, mk.end ?? 0));
@@ -53,9 +55,10 @@ function renderInline(text, marks = []) {
   for (let i = 0; i + 1 < orderedPoints.length; i++) {
     const start = orderedPoints[i], end = orderedPoints[i + 1];
     if (end <= start) continue;
+    let part = text.slice(start, end);
+    if (part === "\n") { out += part; continue; }
     const active = normalized.filter(mk => mk.start <= start && mk.end >= end)
       .sort((a, b) => (rank[b.kind] ?? 1) - (rank[a.kind] ?? 1));
-    let part = text.slice(start, end);
     for (const mk of active) {
       if (mk.kind === "strong") part = `**${part}**`;
       else if (mk.kind === "code") part = `\`${part}\``;
@@ -83,13 +86,15 @@ lines.push("");
 let idx = 0;
 for (const b of blocks) {
   idx++;
-  const body = renderInline(b.text, b.marks);
+  const body = renderInline(b.text, b.marks).replace(/\n/g, "\\\n");
   if (b.kind === "h2") lines.push(`## ${body}`);
   else if (b.kind === "h3") lines.push(`### ${body}`);
   else if (b.kind === "ul") lines.push(`- ${body}`);
   else if (b.kind === "ol") lines.push(`1. ${body}`);
   else lines.push(body);
-  lines.push("");
+  const next = blocks[idx];
+  const listContinues = (b.kind === "ul" || b.kind === "ol") && next?.kind === b.kind && !imgAfter.has(idx);
+  if (!listContinues) lines.push("");
   for (const im of imgAfter.get(idx) || []) {
     const name = `inline-after${idx}-${im.id.slice(0, 8)}${extOf(im.mime)}`;
     lines.push(`![[images/${name}]]`, "");
