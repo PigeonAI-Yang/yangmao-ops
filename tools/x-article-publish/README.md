@@ -153,4 +153,6 @@ tweet_rest_id 或活跃 SLOT 不因该开关放行。
 
 Regenerate the extension core after editing the source modules:
 node tools/x-article-publish/build-extension.mjs
-Check it with --check and run node --test checks/article-shell.test.cjs.
+Check it with node --check browser-extension/article-core.js, then run
+node checks/article-shell.test.cjs and node tools/x-article-publish/article-blocks.test.mjs
+(both behavior suites are also wired into scripts/check-all.ps1 and CI).
