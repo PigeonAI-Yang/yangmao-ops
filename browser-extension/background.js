@@ -4847,7 +4847,7 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),x_read_transport:readScanTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),w1_render_transport:w1RenderTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null}});
+      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),x_read_transport:readScanTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),w1_render_transport:w1RenderTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null,unfollow_dispatch:typeof nightUnfollowDiagnostics==="function"?nightUnfollowDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};

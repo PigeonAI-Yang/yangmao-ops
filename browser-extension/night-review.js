@@ -1,5 +1,17 @@
 const nightReviewJobs = new Set();
 let unfollowDispatchBusy=false;
+let unfollowDispatchDiag={at:null,stage:"not_started",reason:null,task:null,final_reason:null,last_skip:null};
+function noteUnfollowDispatch(stage,reason=null,extra={}){
+  unfollowDispatchDiag={at:new Date().toISOString(),stage,reason,
+    task:extra.task??null,final_reason:extra.final_reason??null,
+    last_skip:unfollowDispatchDiag.last_skip||null};
+}
+function skipUnfollowDispatch(reason){
+  unfollowDispatchDiag.last_skip={at:new Date().toISOString(),reason};
+}
+function nightUnfollowDiagnostics(){
+  return {...unfollowDispatchDiag,busy:unfollowDispatchBusy,open_jobs:nightReviewJobs.size};
+}
 const nightLane = "x-unfollow";
 const NIGHT_REVIEW_REPLY_MS = 23000;
 
@@ -569,21 +581,29 @@ async function nightReviewCommand(message,sender,run){
 
 
 async function pollScheduledUnfollow(){
-  if(unfollowDispatchBusy||reloading||engine()!=="chrome")return;
+  if(unfollowDispatchBusy||reloading||engine()!=="chrome"){
+    skipUnfollowDispatch(unfollowDispatchBusy?"busy":reloading?"reloading":"engine_unavailable");
+    return;
+  }
   unfollowDispatchBusy=true;
+  noteUnfollowDispatch("entered");
   if(globalThis.YangmaoTabLedger?.recoverTemporary){
     const recovery=await globalThis.YangmaoTabLedger.recoverTemporary(nightLane).catch(()=>null);
-    if(!recovery||recovery.blocked){unfollowDispatchBusy=false;return;}
+    if(!recovery||recovery.blocked){
+      noteUnfollowDispatch("recovery_blocked",recovery?.reason||"recovery_unconfirmed");
+      unfollowDispatchBusy=false;
+      return;
+    }
   }
   let run=null,key=null;
   let reason="handler_interrupted",detail=null;
   const started=Date.now();
   try{
     const token=await pairingToken();
-    if(!token)return;
+    if(!token){noteUnfollowDispatch("pairing_missing");return;}
     const windowId=await relationshipLaneWindow(nightLane).catch(()=>null);
-    if(!Number.isSafeInteger(windowId)||windowId<0)return;
-    if(await relationshipEditorBusy(windowId))return;
+    if(!Number.isSafeInteger(windowId)||windowId<0){noteUnfollowDispatch("lane_window_unavailable");return;}
+    if(await relationshipEditorBusy(windowId)){noteUnfollowDispatch("editor_busy");return;}
     const call=async (action,fields={})=>{
       // 传输失败不能据以推断是否登记。由原单结算核对意图和平台回执。
       let response,result;
@@ -611,12 +631,13 @@ async function pollScheduledUnfollow(){
     };
     const job=(await call("next")).job;
     if(!job||!Number.isSafeInteger(job.task)||job.task<1||typeof job.day!=="string"||
-      !/^[0-9a-f]{48}$/.test(job.lease))return;
+      !/^[0-9a-f]{48}$/.test(job.lease)){noteUnfollowDispatch("next_empty");return;}
+    noteUnfollowDispatch("job_claimed",null,{task:job.task});
     run={job,issues:[],stop:null,handle:null,
       trace:{stage:"claim",code:"not_started",checks:0},
       send:(action,fields)=>call(action,{task:job.task,lease:job.lease,...fields})};
     const local=job.day+":"+job.task;
-    if(nightReviewJobs.has(local)){reason="case_already_open";return;}
+    if(nightReviewJobs.has(local)){reason="case_already_open";noteUnfollowDispatch("case_already_open",null,{task:job.task});return;}
     key=local;
     nightReviewJobs.add(key);
     const v=await nightReviewCommand({day:job.day,id:job.task,actor:"采集",command:"night_execute"},
@@ -625,10 +646,12 @@ async function pollScheduledUnfollow(){
       profile_request_stopped:"profile_request_limited",not_submitted:"decision_not_eligible"};
     reason=mapped[v?.status]||(/^[a-z_]{1,70}$/.test(v?.status||"")?v.status:"result_unconfirmed");
     detail=v?.detail||v?.reason||null;
+    noteUnfollowDispatch("command_finished",reason,{task:job.task});
   }catch(error){
     detail=String(error?.message||error).slice(0,200);
     if(error?.workbenchStatus)reason="workbench_rejected";
     if(error?.serverReplyUnknown)reason="server_reply_unknown";
+    noteUnfollowDispatch("error",reason,{task:run?.job?.task});
   }finally{
     try{
       if(run){
@@ -644,6 +667,8 @@ async function pollScheduledUnfollow(){
           ...(run.targetRequestStop?{target_request_stop:run.targetRequestStop}:{})}).catch(()=>null);
         // requeue（服务端重入队）结案同样关闭工作标签：证据已随 finish 落库,
         // 退避窗口不需要页面活性,重试到点走全新导航。留尸体页反而回到冻结病理。
+        noteUnfollowDispatch("finish_reported",final?.status||"finish_unconfirmed",
+          {task:run.job?.task,final_reason:reason});
         const close=["confirmed","not_submitted","access_stop","requeued"].includes(final?.status);
         const managed=run.handle?.binding?.managed===true;
         await finishFollowTab(run.handle,managed||close,final?reason:"finish_unconfirmed").catch(()=>null);

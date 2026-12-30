@@ -20,6 +20,8 @@ async function run(mode) {
     YangmaoXRequestPacer:{consume:async()=>true}
   });
   vm.runInContext(source,context);
+  assert.equal(typeof context.nightUnfollowDiagnostics,"function");
+  assert.equal(context.nightUnfollowDiagnostics().stage,"not_started");
   context.nightPage = async (_h,_ctx,stage)=>{
     stages.push(stage||"read");
     const observed = {status:"observed",badge:false,viewer_relationship:"following"};
