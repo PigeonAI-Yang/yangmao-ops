@@ -188,11 +188,11 @@ GET    /api/webhooks/deliveries?limit=30
 
 | `orca_target` | 投递命令 | 适用 |
 | --- | --- | --- |
-| `bot:<name>` | `orca orchestration send --to <target> --type handoff --subject <subject> --body-file - --retry-request <delivery_id> --json`，门铃正文走 stdin | 首选：直接唤醒本机岗位 Bot 的 Home Chat |
+| `bot:<name>` | 先 `orca bot chats --bot <name> --json` 找到唯一 `home:true` 的 Home Chat id，再 `orca agent send orca_session_id:<home_chat_id> <text> --json` | 首选：直接唤醒本机岗位 Bot 的 Home Chat；独立服务进程不需要 `ORCA_TERMINAL_HANDLE` |
 | `automation:<uuid>` | `orca automations run <uuid> --json` | 触发一张已配置好的 Orca 自动化卡；事件详情不在命令中传递，自动化应自行回读权威 API |
-| `session:<orca_session_id>` | `orca agent send <id> <text> --retry-request <delivery_id> --json` | 精确投递到既有会话；裸 UUID 会补成 `orca_session_id:<uuid>` |
+| `session:<orca_session_id>` | `orca agent send <id> <text> --json` | 精确投递到既有会话；裸 UUID 会补成 `orca_session_id:<uuid>` |
 
-发给 Bot/Session 的门铃正文是简洁中文摘要，包含 `event`、`day`、`count`、`delivery_id`、`pull_hint`、摘要和前 5 个实体提示，并明确要求接收端回读权威 API。`--retry-request <delivery_id>` 在 5s/15s/60s/300s 重试间保持不变，供 Orca 侧幂等去重。
+发给 Bot/Session 的门铃正文是简洁中文摘要，包含 `event`、`day`、`count`、`delivery_id`、`pull_hint`、摘要和前 5 个实体提示，并明确要求接收端回读权威 API。首次 `orca agent send` 一律不传 `--retry-request`；只有上一次超时或结果不明但 Orca 已返回 request UUID 时，后续重试才把那个 Orca UUID 传给 `--retry-request`。`--retry-request` 不是工作台的 `delivery_id`；若响应明确 `ok:false` 且 `error.data.effectsApplied:false`，说明没有生效，正常退避重试且不携带旧 request UUID。
 
 AI 自助创建 4 岗本机订阅的推荐配置（按现场 Bot 名；只在 Owner/lead 授权配置生产订阅时执行）：
 
@@ -222,7 +222,7 @@ curl -sS -X POST http://127.0.0.1:8774/api/webhooks/subscriptions/<id>/ping
 curl -sS 'http://127.0.0.1:8774/api/webhooks/deliveries?limit=30'
 ```
 
-GET 应返回每条订阅的 `delivery_type:"orca_cli"`、`configured:true` 与完整 `orca_target`（无密钥）。不带请求体的 Ping 只验证 `orca status` 和目标存在性：Bot 核对 `orca bot list`，Automation 核对 `orca automations show <uuid>`，Session 核对 `orca agent show <id>`；它不会向岗位发消息。需要真实唤醒演练时必须显式 `POST {"live":true}`，并由 Owner/lead 授权，因为那会消耗 Bot Token。
+GET 应返回每条订阅的 `delivery_type:"orca_cli"`、`configured:true` 与完整 `orca_target`（无密钥）。不带请求体的 Ping 只验证 `orca status` 和目标可达性：Bot 通过 `orca bot chats --bot <name> --json` 核对能解析到唯一 `home:true` Home Chat，Automation 核对 `orca automations show <uuid>`，Session 核对 `orca agent show <id>`；它不会向岗位发消息。需要真实唤醒演练时必须显式 `POST {"live":true}`，并由 Owner/lead 授权，因为那会消耗 Bot Token。
 
 ### 4.5 Orca 自动化卡（HTTP Webhook 宿主）
 

@@ -127,57 +127,9 @@ fn orca_env(mock: &Path, mock_dir: &Path) -> OrcaEnvGuard<'static> {
 }
 
 fn compile_mock_orca(dir: &Path) -> PathBuf {
-    let source = r#"
-use std::{env,fs,io::{Read,Write},process,thread,time::Duration};
-fn json_text(value:&str)->String{
-    let mut out=String::from("\"");
-    for ch in value.chars(){
-        match ch{
-            '\\'=>out.push_str("\\\\"),
-            '\"'=>out.push_str("\\\""),
-            '\n'=>out.push_str("\\n"),
-            '\r'=>out.push_str("\\r"),
-            '\t'=>out.push_str("\\t"),
-            ch if ch.is_control()=>out.push_str(&format!("\\u{:04x}",ch as u32)),
-            ch=>out.push(ch),
-        }
-    }
-    out.push('\"');
-    out
-}
-fn main(){
-    let args:Vec<String>=env::args().skip(1).collect();
-    let mut input=String::new();
-    let _=std::io::stdin().read_to_string(&mut input);
-    let dir=env::var("MOCK_ORCA_DIR").expect("MOCK_ORCA_DIR");
-    let dir=std::path::Path::new(&dir);
-    let args_json=args.iter().map(|x|json_text(x)).collect::<Vec<_>>().join(",");
-    let line=format!("{{\"args\":[{}],\"input\":{}}}\n",args_json,json_text(&input));
-    fs::OpenOptions::new().create(true).append(true).open(dir.join("invocations.jsonl")).unwrap().write_all(line.as_bytes()).unwrap();
-    let mode=fs::read_to_string(dir.join("mode.txt")).unwrap_or_default();
-    let key=args.join(" ");
-    if mode.trim()=="hang" && key.starts_with("orchestration send"){
-        loop{thread::sleep(Duration::from_secs(60))}
-    }
-    let mut code=0;
-    if mode.trim()=="fail" && key.starts_with("orchestration send"){
-        code=7;
-        eprintln!("mock orca failure");
-    }
-    let stdout=if args.first().map(String::as_str)==Some("status"){
-        "{\"ok\":true,\"result\":{\"runtime\":{\"state\":\"ready\",\"reachable\":true}}}"
-    }else if args.first().map(String::as_str)==Some("bot") && args.get(1).map(String::as_str)==Some("list"){
-        "{\"ok\":true,\"result\":{\"bots\":[{\"name\":\"CEO SWE\"},{\"name\":\"COO 哈基米\"},{\"name\":\"写手\"},{\"name\":\"校对\"}]}}"
-    }else{
-        "{\"ok\":true,\"result\":{\"accepted\":true}}"
-    };
-    println!("{stdout}");
-    process::exit(code);
-}
-"#;
     let rs = dir.join("mock-orca.rs");
     let exe = dir.join(if cfg!(windows) { "mock-orca.exe" } else { "mock-orca" });
-    fs::write(&rs, source).unwrap();
+    fs::write(&rs, include_str!("mock_orca_cli.rs")).unwrap();
     let output = std::process::Command::new("rustc")
         .arg(&rs)
         .arg("-O")
@@ -211,6 +163,32 @@ fn mock_invocations(dir: &Path) -> Vec<Value> {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn invocation_args(invocation: &Value) -> Vec<String> {
+    invocation["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn agent_send_invocations(dir: &Path) -> Vec<Vec<String>> {
+    mock_invocations(dir)
+        .iter()
+        .filter(|invocation| invocation["args"][0] == "agent" && invocation["args"][1] == "send")
+        .map(invocation_args)
+        .collect()
+}
+
+fn stored_orca_request_id(db: &Path) -> Option<String> {
+    let c = Connection::open(db).unwrap();
+    c.query_row(
+        "SELECT orca_request_id FROM workbench_webhook_deliveries ORDER BY created_at LIMIT 1",
+        [],
+        |r| r.get(0),
+    ).unwrap()
 }
 
 fn add_orca_subscription(c: &Connection, target: &str, events: Vec<String>, debounce: i64) -> String {
@@ -818,7 +796,55 @@ fn old_subscription_table_migrates_without_losing_http_rows() {
 }
 
 #[test]
-fn orca_bot_delivery_uses_independent_args_stdin_and_marks_delivered() {
+fn old_delivery_table_migrates_with_orca_request_id_column() {
+    let dir = temp_dir("orca-delivery-schema-migration");
+    let db = dir.join("ops.sqlite3");
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE workbench_webhook_subscriptions(
+              subscription_id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              url TEXT NOT NULL,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              events TEXT NOT NULL,
+              debounce_seconds INTEGER NOT NULL DEFAULT 20,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE workbench_webhook_deliveries(
+              delivery_id TEXT PRIMARY KEY,
+              subscription_id TEXT NOT NULL,
+              dedupe_key TEXT NOT NULL,
+              event_type TEXT NOT NULL,
+              day TEXT NOT NULL,
+              status TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              first_at TEXT NOT NULL,
+              latest_at TEXT NOT NULL,
+              next_attempt_at TEXT,
+              attempted_at TEXT,
+              last_status INTEGER,
+              error TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );",
+        ).unwrap();
+        schema(&c).unwrap();
+        let columns = c
+            .prepare("PRAGMA table_info(workbench_webhook_deliveries)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(columns.iter().any(|column| column == "orca_request_id"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_bot_delivery_resolves_home_chat_then_agent_sends_without_initial_retry_request() {
     let (dir, db) = temp_db("orca-bot-delivery");
     let (_exe, _guard) = install_mock_orca(&dir, "");
     {
@@ -828,23 +854,30 @@ fn orca_bot_delivery_uses_independent_args_stdin_and_marks_delivered() {
     }
     assert_eq!(drain_once(&db, 2).unwrap(), 1);
     let invocations = mock_invocations(&dir);
-    assert_eq!(invocations.len(), 1);
-    let args = invocations[0]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(args[0..3], ["orchestration", "send", "--to"]);
-    assert_eq!(args[3], "bot:CEO SWE");
-    assert_eq!(args[4..10], ["--type", "handoff", "--subject", "writing.approved:2026-12-29", "--body-file", "-"]);
-    assert_eq!(args[10], "--retry-request");
+    assert_eq!(invocations.len(), 2);
+    assert_eq!(
+        invocation_args(&invocations[0]),
+        vec!["bot", "chats", "--bot", "CEO SWE", "--json"]
+    );
+    let bot_chats_size: usize = fs::read_to_string(dir.join("bot-chats-size.txt")).unwrap().parse().unwrap();
+    assert!(bot_chats_size > 100_000, "回归必须覆盖 >100KB 的 bot chats JSON，实际 {bot_chats_size}");
+    let send = agent_send_invocations(&dir);
+    assert_eq!(send.len(), 1);
+    let args = &send[0];
+    assert_eq!(args[0..3], ["agent", "send", "orca_session_id:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]);
+    assert!(!args.iter().any(|arg| arg == "--retry-request"), "首次 agent send 严禁携带 --retry-request");
+    assert_eq!(args.last().map(String::as_str), Some("--json"));
+    let text = &args[3];
     let (delivery_id, status, attempts, last_status, error) = delivery_row(&db);
-    assert_eq!(args[11], delivery_id);
-    assert_eq!(args[12], "--json");
-    let input = invocations[0]["input"].as_str().unwrap();
-    assert!(input.contains("event: writing.approved"));
-    assert!(input.contains("day: 2026-12-29"));
-    assert!(input.contains("pull_hint: /api/role-work/open"));
-    assert!(input.contains(&format!("delivery_id: {delivery_id}")));
+    assert!(text.contains("event: writing.approved"));
+    assert!(text.contains("day: 2026-12-29"));
+    assert!(text.contains("pull_hint: /api/role-work/open"));
+    assert!(text.contains(&format!("delivery_id: {delivery_id}")));
     assert_eq!((status.as_str(), attempts, last_status, error.as_deref()), ("delivered", 1, Some(0), None));
+    assert_eq!(stored_orca_request_id(&db), None, "成功后不得保留重试回执");
     let _ = fs::remove_dir_all(dir);
 }
+
 
 #[test]
 fn orca_automation_delivery_runs_uuid_without_message_body() {
@@ -867,8 +900,38 @@ fn orca_automation_delivery_runs_uuid_without_message_body() {
 }
 
 #[test]
-fn orca_failure_retries_with_same_retry_request_id() {
-    let (dir, db) = temp_db("orca-retry");
+fn orca_uncertain_failure_retries_with_orca_request_uuid() {
+    let (dir, db) = temp_db("orca-retry-uncertain");
+    let (_exe, _guard) = install_mock_orca(&dir, "uncertain-fail");
+    {
+        let c = crate::connection(&db).unwrap();
+        add_orca_subscription(&c, "bot:CEO SWE", vec!["writing.approved".into()], 0);
+        emit_test_event(&c, 1);
+    }
+    assert_eq!(drain_once(&db, 2).unwrap(), 0);
+    let (_, status, attempts, last_status, error) = delivery_row(&db);
+    assert_eq!((status.as_str(), attempts, last_status), ("retry", 1, Some(1)));
+    assert!(error.unwrap().contains("send_unconfirmed"));
+    let request_id = "22222222-2222-4222-8222-222222222222";
+    assert_eq!(stored_orca_request_id(&db).as_deref(), Some(request_id));
+
+    set_mock_mode(&dir, "");
+    force_due(&db);
+    assert_eq!(drain_once(&db, 2).unwrap(), 1);
+    let sends = agent_send_invocations(&dir);
+    assert_eq!(sends.len(), 2);
+    assert!(!sends[0].iter().any(|arg| arg == "--retry-request"), "首次失败前没有 Orca UUID，不能带 retry");
+    let retry_pos = sends[1].iter().position(|arg| arg == "--retry-request").unwrap();
+    assert_eq!(sends[1][retry_pos + 1], request_id, "结果不明但拿到 Orca UUID 后，重试必须复用该 UUID");
+    let (_, status, attempts, last_status, _) = delivery_row(&db);
+    assert_eq!((status.as_str(), attempts, last_status), ("delivered", 2, Some(0)));
+    assert_eq!(stored_orca_request_id(&db), None);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn orca_effects_applied_false_retries_without_receipt_and_error_stays_bounded() {
+    let (dir, db) = temp_db("orca-retry-effects-false");
     let (_exe, _guard) = install_mock_orca(&dir, "fail");
     {
         let c = crate::connection(&db).unwrap();
@@ -876,24 +939,42 @@ fn orca_failure_retries_with_same_retry_request_id() {
         emit_test_event(&c, 1);
     }
     assert_eq!(drain_once(&db, 2).unwrap(), 0);
-    let (delivery_id, status, attempts, last_status, error) = delivery_row(&db);
+    let (_, status, attempts, last_status, error) = delivery_row(&db);
     assert_eq!((status.as_str(), attempts, last_status), ("retry", 1, Some(7)));
-    assert!(error.unwrap().contains("mock orca failure"));
+    let error = error.unwrap();
+    assert!(error.contains("mock_send_failed"));
+    assert!(error.chars().count() <= MAX_ERROR_CHARS, "deliveries.error 必须受 MAX_ERROR_CHARS 限制");
+    assert_eq!(stored_orca_request_id(&db), None, "effectsApplied:false 表示未生效，不能保存重试回执");
 
     set_mock_mode(&dir, "");
     force_due(&db);
     assert_eq!(drain_once(&db, 2).unwrap(), 1);
-    let invocations = mock_invocations(&dir);
-    assert_eq!(invocations.len(), 2);
-    for invocation in &invocations {
-        let args = invocation["args"].as_array().unwrap();
-        let retry_pos = args.iter().position(|x| x == "--retry-request").unwrap();
-        assert_eq!(args[retry_pos + 1], json!(delivery_id));
+    let sends = agent_send_invocations(&dir);
+    assert_eq!(sends.len(), 2);
+    for args in sends {
+        assert!(!args.iter().any(|arg| arg == "--retry-request"), "effectsApplied:false 后的正常退避重试不得携带旧 retry id");
     }
-    let (_, status, attempts, last_status, _) = delivery_row(&db);
-    assert_eq!((status.as_str(), attempts, last_status), ("delivered", 2, Some(0)));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn agent_send_ok_false_is_failure_for_exit_zero_and_nonzero() {
+    for code in [Some(0), Some(1)] {
+        let outcome = interpret_agent_send(
+            OrcaRun {
+                code,
+                stdout: "{\"id\":\"22222222-2222-4222-8222-222222222222\",\"ok\":false,\"error\":{\"code\":\"agent_unknown\",\"message\":\"unknown agent\",\"data\":{\"effectsApplied\":false}}}".to_owned(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            "Orca agent send 测试",
+        );
+        assert!(!outcome.success, "ok:false 即使 exit {code:?} 也必须失败");
+        assert_eq!(outcome.request_update, OrcaRequestUpdate::Clear);
+        assert!(outcome.error.unwrap().contains("agent_unknown"));
+    }
+}
+
 
 #[test]
 fn orca_timeout_is_killed_and_recorded_as_retryable() {
@@ -924,9 +1005,9 @@ fn orca_coalesced_window_invokes_cli_once() {
     }
     force_due(&db);
     assert_eq!(drain_once(&db, 4).unwrap(), 1);
-    let invocations = mock_invocations(&dir);
-    assert_eq!(invocations.len(), 1, "合并窗口内只能调用一次 Orca CLI");
-    assert!(invocations[0]["input"].as_str().unwrap().contains("count: 5"));
+    let sends = agent_send_invocations(&dir);
+    assert_eq!(sends.len(), 1, "合并窗口内只能发出一次 agent send");
+    assert!(sends[0][3].contains("count: 5"));
     assert_eq!(delivery_row(&db).1, "delivered");
     let _ = fs::remove_dir_all(dir);
 }
@@ -953,8 +1034,12 @@ async fn orca_ping_defaults_to_readonly_check_and_live_true_sends_doorbell() {
     assert_eq!(readonly.0["delivery"]["last_status"], json!(0));
     let before = mock_invocations(&dir);
     let kinds = before.iter().map(|row| row["args"].as_array().unwrap().iter().take(2).map(|x| x.as_str().unwrap()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
-    assert_eq!(kinds, vec!["status --json", "bot list"]);
-    assert!(!before.iter().any(|row| row["args"][0] == "orchestration"), "默认 Ping 不得向 Bot 发消息");
+    assert_eq!(kinds, vec!["status --json", "bot chats"]);
+    assert!(!before.iter().any(|row| row["args"][0] == "agent"), "默认 Ping 不得向 Bot 发消息");
+    let status_size: usize = fs::read_to_string(dir.join("status-size.txt")).unwrap().parse().unwrap();
+    let bot_chats_size: usize = fs::read_to_string(dir.join("bot-chats-size.txt")).unwrap().parse().unwrap();
+    assert!(status_size > 25_000, "回归必须覆盖 >25KB 的 status JSON，实际 {status_size}");
+    assert!(bot_chats_size > 100_000, "回归必须覆盖 >100KB 的 bot chats JSON，实际 {bot_chats_size}");
 
     let live = {
         let _write_role = crate::pool::enter_http_write_role("test orca live ping");
@@ -967,10 +1052,13 @@ async fn orca_ping_defaults_to_readonly_check_and_live_true_sends_doorbell() {
     };
     assert_eq!(live.0["delivery"]["status"], json!("delivered"));
     let after = mock_invocations(&dir);
-    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.len(), before.len() + 2, "live ping 应先查 Home Chat 再 agent send");
     let send = after.last().unwrap();
-    assert_eq!(send["args"][0], json!("orchestration"));
-    assert!(send["input"].as_str().unwrap().contains("event: webhook.ping"));
+    let args = invocation_args(send);
+    assert_eq!(args[0..2], ["agent", "send"]);
+    assert_eq!(args[2], "orca_session_id:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert!(!args.iter().any(|arg| arg == "--retry-request"));
+    assert!(args[3].contains("event: webhook.ping"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1082,9 +1170,8 @@ fn orca_session_delivery_sends_text_as_independent_argument() {
     assert_eq!(args[2], format!("orca_session_id:{uuid}"));
     assert!(args[3].contains("pull_hint: /api/role-work/open"));
     assert!(args[3].contains("event: writing.approved"));
-    assert_eq!(args[4], "--retry-request");
-    assert_eq!(args[5], delivery_row(&db).0);
-    assert_eq!(args[6], "--json");
+    assert!(!args.iter().any(|arg| *arg == "--retry-request"), "首次 session 投递严禁携带 --retry-request");
+    assert_eq!(args[4], "--json");
     assert_eq!(invocations[0]["input"], json!(""));
     assert_eq!(delivery_row(&db).1, "delivered");
     let _ = fs::remove_dir_all(dir);
