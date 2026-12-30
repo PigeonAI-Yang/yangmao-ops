@@ -45,35 +45,102 @@ function nightRequestTiming(headers,now){
 // \"relationship_perspectives\":{...\"followed_by\":false...},\"rest_id\":\"<uid>\"
 // nightWatch（debugger 抓 XHR）取不到信号时，页内重取同一 URL 的 SSR 文本按 uid 精确
 // 取值。多条记录值冲突、字段缺失或非 200 一律不给信号（宁缺勿猜）。
-async function nightSsrSignal(tabId,ctx,seen){
+async function nightSsrSignal(tabId,ctx,seen,diagOut){
+  const publish=(payload,override)=>{
+    const diag=payload&&typeof payload==="object"&&payload.diag&&typeof payload.diag==="object"?payload.diag:{reason:"malformed_result"};
+    if(override)diag.reason=override;
+    if(diagOut&&typeof diagOut==="object"){
+      for(const key of Object.keys(diagOut))delete diagOut[key];
+      Object.assign(diagOut,diag);
+    }
+    if(override)return null;
+    const v=payload?.signal;
+    if(!v||v.uid!==ctx.uid||typeof v.followed_by!=="boolean"||typeof v.observed_at!=="string")return null;
+    return {uid:v.uid,followed_by:v.followed_by,observed_at:v.observed_at};
+  };
   try{
     const [entry]=await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},injectImmediately:true,
       func:async uid=>{
+        const count=(text,needle)=>{
+          if(!needle)return 0;
+          let n=0,at=0;
+          while((at=text.indexOf(needle,at))>=0){n++;at+=needle.length;}
+          return n;
+        };
+        const positions=(text,needle,cap)=>{
+          const out=[];let at=0;
+          while(out.length<cap&&(at=text.indexOf(needle,at))>=0){out.push(at);at+=needle.length;}
+          return out;
+        };
+        const diag={http_status:null,html_len:0,has_perspectives:false,has_uid:false,
+          reason:null,rp_count:0,rp_plain_count:0,fb_count:0,fb_plain_count:0,uid_count:0,
+          rest_uid_count:0,legacy_hits:0,legacy_fb_hits:0,rest_positions:[],nearest_rp:[]};
+        const finish=(signal,reason)=>{
+          diag.reason=reason;
+          return {signal,diag};
+        };
         try{
           const response=await fetch(location.href,{credentials:"include"});
-          if(response.status!==200)return null;
+          diag.http_status=response.status;
+          if(response.status!==200)return finish(null,"non_200");
           const html=await response.text();
-          if(typeof html!=="string"||html.length<1024||html.length>4194304)return null;
+          diag.html_len=typeof html==="string"?html.length:0;
+          if(typeof html!=="string"||html.length<1024||html.length>4194304)return finish(null,"length_out_of_range");
+          const rpNeedle='\\"relationship_perspectives\\"';
+          const rpPlain='"relationship_perspectives"';
+          const fbNeedle='\\"followed_by\\"';
+          const fbPlain='"followed_by"';
+          diag.rp_count=count(html,rpNeedle);
+          diag.rp_plain_count=count(html,rpPlain);
+          diag.fb_count=count(html,fbNeedle);
+          diag.fb_plain_count=count(html,fbPlain);
+          diag.uid_count=count(html,uid);
+          diag.has_perspectives=diag.rp_count+diag.rp_plain_count>0;
+          diag.has_uid=diag.uid_count>0;
+          const restPositions=[
+            ...positions(html,'\\"rest_id\\":\\"'+uid+'\\"',4),
+            ...positions(html,'"rest_id":"'+uid+'"',4),
+          ].sort((a,b)=>a-b).slice(0,6);
+          diag.rest_uid_count=restPositions.length;
+          diag.rest_positions=restPositions;
+          const rpPositions=[...positions(html,rpNeedle,10),...positions(html,rpPlain,10)].sort((a,b)=>a-b);
+          diag.nearest_rp=restPositions.slice(0,4).map(at=>{
+            let best=null;
+            for(const rp of rpPositions){
+              const d=rp-at;
+              if(best===null||Math.abs(d)<Math.abs(best))best=d;
+            }
+            return best;
+          });
           const row=/\\"relationship_perspectives\\":\{([^{}]*)\},\\"rest_id\\":\\"(\d+)\\"/g;
-          let value=null,hit;
+          let value=null,hit,rows=0,fbRows=0,conflict=false;
           while((hit=row.exec(html))!==null){
             if(hit[2]!==uid)continue;
+            rows++;
             const found=/\\"followed_by\\":(true|false)/.exec(hit[1]);
             if(!found)continue;
+            fbRows++;
             const v=found[1]==="true";
             if(value===null)value=v;
-            else if(value!==v)return null;
+            else if(value!==v)conflict=true;
           }
-          if(value===null)return null;
-          return {uid,followed_by:value,observed_at:new Date().toISOString()};
-        }catch{return null;}
+          diag.legacy_hits=rows;
+          diag.legacy_fb_hits=fbRows;
+          if(conflict)return finish(null,"conflict");
+          if(value===null)return finish(null,"no_match");
+          return finish({uid,followed_by:value,observed_at:new Date().toISOString()},null);
+        }catch{return finish(null,"fetch_error");}
       },args:[ctx.uid]});
-    if(!entry||entry.frameId!==0)return null;
-    if(seen?.entry?.documentId&&entry.documentId!==seen.entry.documentId)return null;
-    const v=entry.result;
-    if(!v||v.uid!==ctx.uid||typeof v.followed_by!=="boolean"||typeof v.observed_at!=="string")return null;
-    return {uid:v.uid,followed_by:v.followed_by,observed_at:v.observed_at};
-  }catch{return null;}
+    if(!entry||entry.frameId!==0)return publish(entry?.result,"frame_mismatch");
+    if(seen?.entry?.documentId&&entry.documentId!==seen.entry.documentId)return publish(entry.result,"doc_mismatch");
+    return publish(entry.result,null);
+  }catch{
+    if(diagOut&&typeof diagOut==="object"){
+      for(const key of Object.keys(diagOut))delete diagOut[key];
+      Object.assign(diagOut,{reason:"injection_error"});
+    }
+    return null;
+  }
 }
 
 async function nightWatch(tabId,ctx){
@@ -327,8 +394,12 @@ async function nightReviewCommand(message,sender,run){
       if(!signal&&!reconciling&&seen.result?.status==="observed"&&!seen.result.badge&&
          seen.entry?.documentId&&ssrTried!==seen.entry.documentId){
         ssrTried=seen.entry.documentId;
-        signal=await nightSsrSignal(tabId,ctx,seen);
-        if(trace)trace.ssr_signal=signal?{followed_by:signal.followed_by}:null;
+        const ssrDiag={};
+        signal=await nightSsrSignal(tabId,ctx,seen,ssrDiag);
+        if(trace){
+          trace.ssr_signal=signal?{followed_by:signal.followed_by}:null;
+          if(Object.keys(ssrDiag).length)trace.ssr_diag=ssrDiag;
+        }
       }
       if(seen.result?.status==="observed"&&(!watch||signal||data?.stop||seen.result.badge))break;
       if(["wrong_account","wrong_uid","wrong_page"].includes(seen.result?.status)||execute&&!automatic||reconciling)break;
