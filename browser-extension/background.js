@@ -4865,7 +4865,8 @@ const desktopRuntime=async()=>{const ids=await desktopIdentity.fields();return{b
 // 车道内不存在任何重投路径。
 const xThreadTransport = globalThis.YangmaoXThreadTransport.create({
   engine,pairingToken,waiting,reloading:()=>reloading,stops,inspect,typeComposerBody,
-  debuggerSessions,tabLedger,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),
+  debuggerSessions,tabLedger,createUploadCapture,
+  workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),
 });
 const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,runtime:desktopRuntime});
 const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,

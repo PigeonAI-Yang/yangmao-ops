@@ -17,6 +17,7 @@
   function create(deps) {
     const {engine, pairingToken, waiting, reloading, stops, inspect, typeComposerBody} = deps;
     const debuggerSessions = deps.debuggerSessions || null;
+    const createUploadCapture = deps.createUploadCapture || null;
     const tabLedger = deps.tabLedger || globalThis.YangmaoTabLedger;
     // desktopIdentity.shared() 只返回 {fields}，取窗口走模块级 workWindow 访问器
     // （与 screenshotTransport 一致）；绝不能对 shared() 返回值调 workWindow。
@@ -238,9 +239,13 @@
         const base64 = btoa(raw);
         const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
         if (sha !== img.id) throw new Error("thread_media_sha_mismatch");
+        // 上传会话绑定键（issue #256 点击静默吞帖根治）：FINALIZE URL 上的
+        // original_md5 即源文件字节 MD5，提交前门禁按它逐位绑定媒体会话。
+        const md5 = globalThis.YangmaoUploadBind?.md5hex ? globalThis.YangmaoUploadBind.md5hex(bytes) : null;
+        if (!md5) throw new Error("thread_media_packet_unconfirmed");
         const bmp = await createImageBitmap(new Blob([bytes], {type: blob.type}), {imageOrientation: "from-image"});
         try {
-          out.push({id: img.id, sha, mime: blob.type, base64, bytes_len: bytes.length, width: bmp.width, height: bmp.height});
+          out.push({id: img.id, sha, md5, mime: blob.type, base64, bytes_len: bytes.length, width: bmp.width, height: bmp.height});
         } finally { bmp.close(); }
       }
       return out;
@@ -275,6 +280,32 @@
         run.observed = compactDetection(phase, result);
       }
       return result;
+    }
+
+    // mutation 取证的有界副本：三态判决字段全留（seen/status/error_code/
+    // derived），响应体截到 1200 字节——X 错误回执的 errors 数组与 code
+    // 在前几百字节内，后段是模板填充；tail 样本留 12 条足够分辨「端点
+    // 改名 vs 整体不可见」。
+    function compactMutationEvidence(ev) {
+      if (!ev || typeof ev !== "object") return null;
+      if (ev.error) return {seen: ev.seen ?? null, error: String(ev.error).slice(0, 120)};
+      return {
+        seen: ev.seen === true,
+        truncated: ev.truncated || 0,
+        mutations: (ev.mutations || []).map(m => ({
+          seen: m.seen === true,
+          request_id: m.request_id == null ? null : String(m.request_id).slice(0, 40),
+          response_status: m.response_status ?? null,
+          error_code: m.error_code == null ? null : String(m.error_code).slice(0, 160),
+          ...(m.derived ? {derived: m.derived} : {}),
+          ...(typeof m.response_body === "string" ? {response_body: m.response_body.slice(0, 1200)} :
+            m.body_error ? {body_error: String(m.body_error).slice(0, 120)} : {}),
+        })),
+        graphql_tail_sample: ev.graphql_tail_sample ? {
+          tails: (ev.graphql_tail_sample.tails || []).slice(0, 12),
+          truncated: ev.graphql_tail_sample.truncated || 0,
+        } : null,
+      };
     }
 
     function compactClickReading(reading) {
@@ -656,9 +687,65 @@
       return {reason: "public_post_unconfirmed"};
     }
 
+    // 上传管线完成门禁（issue #256 点击静默吞帖根治）：预览瓷砖由 blob:
+    // 本地对象 URL 即时渲染，不代表平台已完成上传；X 回复提交钮在上传
+    // 未竟时不置 disabled，trusted click 机械命中却被客户端静默吞掉——
+    // 无 toast、无错误、撰写器不关。12-30 实机取证（attempt c6372112）
+    // 三读 hit=true/visible=true 而 final_composer_open 恒 true、零 toast
+    // 即此形态。段2 配图为 2.3MB PNG，注入到点击仅 2-3 秒，上传未竟即
+    // 出手是顺理根因。门禁语义与短帖 orderedObserve 同源：FINALIZE 会话
+    // 按 original_md5 逐位绑定齐、无矛盾、无失败响应才放行；等不到即
+    // 未提交（此时意图未落，车道下一拍安全重办，绝无重投风险）。
+    async function awaitThreadUploads(tabId, capture, mediaList, windowEnd) {
+      const bind = globalThis.YangmaoUploadBind;
+      const diag = [];
+      // 终态分辨（慢/没发/停滞三分）：零上传请求约 10s 即「管道没醒」——
+      // 注入没驱动平台上传是永久形态，死等无意；计数签名 15s 冻结即
+      // 「管道停滞」——慢速网络计数仍在增长时不在此列，宽限到 2 分钟
+      // 轮顶或窗尾。失败一律发生在意图落账前，重办无重投风险。
+      let lastSignature = null, frozenRounds = 0;
+      for (let round = 0; round < 240; round++) {
+        const stop = networkStop(tabId);
+        if (stop) return {stop};
+        const counts = capture.uploadCounts();
+        const collected = bind.collectUploadSessions(capture.uploadRequests());
+        const binding = bind.bindPositions(mediaList.map(m => ({md5: m.md5})), collected.sessions);
+        const badResponses = Object.entries(counts.responses || {})
+          .filter(([status]) => !(Number(status) >= 200 && Number(status) < 300))
+          .map(([status, n]) => ({status: Number(status), count: n}));
+        const ready = binding.all_bound && !collected.contradictions.length && !badResponses.length;
+        const uploadsTotal = counts.init + counts.append + counts.finalize + counts.other;
+        diag.push({round, at: Date.now(), init: counts.init, append: counts.append,
+          finalize: counts.finalize, md5_sessions: counts.md5_sessions,
+          bound: binding.all_bound, contradictions: collected.contradictions.length,
+          bad_responses: badResponses.length});
+        if (ready)
+          return {ready: true, rounds: round + 1, finalize_ms_span: counts.finalize_ms_span ?? null,
+            media_ids: binding.positions.map(p => p.media_id)};
+        if (uploadsTotal === 0 && round >= 20) {
+          const finalCounts = capture.uploadCounts();
+          return {reason: "thread_upload_never_started", stage: "upload_finalize",
+            upload_counts: finalCounts, upload_diag: diag.slice(-8)};
+        }
+        const signature = uploadsTotal + "/" + counts.finalize + "/" + counts.md5_sessions;
+        frozenRounds = signature === lastSignature ? frozenRounds + 1 : 0;
+        lastSignature = signature;
+        if (uploadsTotal > 0 && frozenRounds >= 30) {
+          const finalCounts = capture.uploadCounts();
+          return {reason: "thread_upload_finalize_unconfirmed", stage: "upload_finalize",
+            upload_counts: finalCounts, upload_diag: diag.slice(-8)};
+        }
+        if (Date.now() + 500 >= windowEnd) break;
+        await waiting(500);
+      }
+      const counts = capture.uploadCounts();
+      return {reason: "thread_upload_finalize_unconfirmed", stage: "upload_finalize",
+        upload_counts: counts, upload_diag: diag.slice(-8)};
+    }
+
     // 撰写器准备共用管线：首页身份已确认→导航原生撰写面→播种归属→
     // 等挂载→逐字输入→按序装图→就绪复读。返回简报或 {stop}/{reason}。
-    async function prepareComposerSurface(tabId, expected, mediaList, windowEnd, homeProof) {
+    async function prepareComposerSurface(tabId, expected, mediaList, windowEnd, homeProof, capture) {
       if (!homeProof || homeProof.verdict !== "confirmed")
         return {reason: "home_account_unconfirmed", ...(homeProof ? {identity_proof: homeProof} : {})};
       const mounted = {documentId: null};
@@ -711,6 +798,15 @@
         if (!sent.imageSent) return {reason: sent.reason || "image_not_bound", stage: "upload"};
         Object.assign(expected, uploadExpected.media ? {media: uploadExpected.media} :
           {orderedMedia: uploadExpected.orderedMedia, orderedSha: uploadExpected.orderedSha});
+        // 点击前必须坐实上传管线已完成： finalize 会话逐位 md5 绑定齐。
+        // 只在挂了网络取证的车道（回复流）启用；首段编排走 x-post-forms
+        // 自有语义，不在此加门。
+        if (capture) {
+          const uploads = await awaitThreadUploads(tabId, capture, mediaList, windowEnd);
+          if (uploads.stop) return uploads;
+          if (uploads.ready !== true) return uploads;
+          expected.upload_media_ids = uploads.media_ids;
+        }
       }
       // 就绪复读：正文逐字一致+媒体瓷砖实载+发表控件可用，连续两轮一致才交付。
       let stable = 0, last = null;
@@ -995,7 +1091,41 @@
     }
 
     // ─── 2-5 段执行：绑定父帖的原生回复 ───
+    // 包装层（issue #256 取证与门禁）：网络取证先于一切撰写动作挂上——
+    // 对齐短帖 r26 裁定 A：FINALIZE 会话只活在上传后几秒到十几秒的窗口
+    // 里，派发后再挂就来不及；挂不上=没有证据，绝不降级成无取证提交。
+    // 此时提交意图未落，车道下一拍安全重办，绝无重投风险。detach 在
+    // 核心返回或抛出后统一收，mutation 提取在核心内部、detach 之前完成。
     async function executeReplySegment(token, job, tab) {
+      if (!createUploadCapture) throw new Error("upload_capture_unavailable");
+      const capture = createUploadCapture();
+      try {
+        await capture.attach(tab.id);
+      } catch {
+        throw new Error("upload_capture_unavailable");
+      }
+      let outcome = null, thrown = null;
+      try {
+        outcome = await executeReplySegmentCore(token, job, tab, capture);
+      } catch (error) {
+        thrown = error;
+      }
+      // 核心未带取证（点击前失败/抛错）时补上传计数——便宜且同步；
+      // mutation 提取只在核心提交后路径做，点击前的失败没有 mutation 可证。
+      let counts = null;
+      try { counts = capture.uploadCounts(); } catch {}
+      if (thrown) {
+        if (counts) thrown.capture_forensics = {...(thrown.capture_forensics || {}), upload_counts: counts};
+        try { await capture.detach(); } catch {}
+        throw thrown;
+      }
+      if (outcome && typeof outcome === "object" && counts && !outcome.upload_counts)
+        outcome.upload_counts = counts;
+      try { await capture.detach(); } catch {}
+      return outcome;
+    }
+
+    async function executeReplySegmentCore(token, job, tab, capture) {
       if (!POST_RE.test(job.parent_url || "")) throw new Error("thread_parent_unconfirmed");
       if (!Array.isArray(job.media) || job.media.length > 4) throw new Error("thread_segment_capability_exceeded");
       const windowEnd = Date.parse(job.expires_at);
@@ -1128,9 +1258,11 @@
         if (run) run.observed = {phase: "reply_prepare", reason: "reply_tab_activation_unconfirmed", activation: prepareActivation};
         throw new Error("reply_tab_activation_unconfirmed");
       }
-      const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd, home.identity_proof);
+      const prepared = await prepareComposerSurface(tab.id, expected, mediaList, windowEnd, home.identity_proof, capture);
       if (prepared.stop) throw Object.assign(new Error("thread_access_stop"), {stop: prepared.stop});
-      if (!prepared.editor || prepared.ready !== true) throw new Error(prepared.reason || "reply_preparation_unconfirmed");
+      if (!prepared.editor || prepared.ready !== true)
+        throw Object.assign(new Error(prepared.reason || "reply_preparation_unconfirmed"),
+          prepared.upload_counts ? {capture_forensics: {upload_counts: prepared.upload_counts, upload_diag: prepared.upload_diag}} : {});
       // 6. 编辑器已备齐——此刻才落唯一提交意图。包体逐字段复核，不符不点击。
       if (run) run.phase = "begin_segment";
       const began = await call(token, {action: "begin_segment", day: job.day, task: job.task,
@@ -1168,7 +1300,16 @@
       //    toast 会被重新水合冲掉），再多轮扫描线程页找绑定父帖的逐字一致回复。
       //    点击 readings 与提交后证据随一切结果保留——awaiting 不再是黑盒。
       const postSubmit = await observePostSubmit(tab.id, job, windowEnd);
-      const forensics = {click: act, post_submit: postSubmit.summary};
+      // mutation 三态取证（r26 同义）：CreateTweet 服务端回执是「客户端
+      // 未提交 / 服务端收下 / 服务端拒绝」的判决层。必须在 detach 前提取
+      // （getResponseBody 依赖调试会话），异常安全、自带 12s 预算，拿不到
+      // 如实 null。上传计数终值同录——上传耗时跨度是慢/没发的分辨字段。
+      let mutationEvidence = null, uploadCountsFinal = null;
+      try { uploadCountsFinal = capture.uploadCounts(); } catch {}
+      try { mutationEvidence = await capture.mutationEvidence(); } catch {}
+      const forensics = {click: act, post_submit: postSubmit.summary,
+        mutation_evidence: compactMutationEvidence(mutationEvidence),
+        upload_counts: uploadCountsFinal};
       const withForensics = result =>
         result && typeof result === "object" ? {...result, ...forensics} : result;
       const candidate = postSubmit.candidate || postSubmit.toastCandidate;
@@ -1263,6 +1404,7 @@
         diag.last_error = {reason: String(error?.refusal || error?.message || error).slice(0, 200), index: job.index, at: new Date().toISOString()};
         result = {status: "error", reason: String(error?.message || error).slice(0, 200),
           ...(error?.stop ? {stop: error.stop} : {}),
+          ...(error?.capture_forensics ? {capture_forensics: error.capture_forensics} : {}),
           ...(error?.identity_proof ? {identity_proof: error.identity_proof} : {})};
       } finally {
         diag.active = null;

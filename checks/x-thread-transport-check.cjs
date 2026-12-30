@@ -51,6 +51,12 @@ function transportMock(bodies = {}) {
   const calls = [];
   const state = {nextJobs: [], inspectPublicUrl: null};
   const fetch = async (url, init) => {
+    // 媒体取件（GET，无 body）：按 scan 注入的字节回源，content-type 决定 blob.type。
+    if (!init || !init.body) {
+      if (bodies.mediaBytes)
+        return new Response(bodies.mediaBytes, {status: 200, headers: {"content-type": bodies.mediaMime || "image/png"}});
+      throw new Error("unexpected GET " + url);
+    }
     const body = JSON.parse(init.body);
     calls.push(body);
     const reply = obj => ({ok: true, json: async () => obj});
@@ -80,7 +86,10 @@ function transportMock(bodies = {}) {
     if (body.action === "begin_segment")
       return reply({dispatch: {
         release_id: 1, index: body.index, body: body.index === 2 ? SEG2_BODY : SEG3_BODY,
-        parent_url: body.index === 2 ? ROOT_PERMALINK : SEG2_PERMALINK, media: [], attempt_id: HEX48,
+        parent_url: body.index === 2 ? ROOT_PERMALINK : SEG2_PERMALINK,
+        // 媒体逐字段回放在队 job——车道核验 issued.media 与 job.media 的
+        // id 序列一致才点击，echo 空数组会让媒体段测试必死。
+        media: (state.nextJobs[0] && state.nextJobs[0].media) || [], attempt_id: HEX48,
         intent_at: new Date().toISOString(),
         // 回放在队 job 的 expires：缩短窗的取证回归依赖一致窗口，
         // 否则 begin 包核验必然 thread_begin_packet_changed。
@@ -359,10 +368,19 @@ function tabLedgerMock(world, chrome) {
 async function bootLane(scan, transport, pages, useLedger) {
   const {world, chrome} = chromeMock(scan, pages);
   const ledger = useLedger ? tabLedgerMock(world, chrome) : null;
+  const nodeCrypto = require("crypto");
   const sandbox = {
     console, chrome, AbortSignal, URL, Date, Number, String, Boolean, Set, Map, JSON, Math, RegExp, Error,
-    Object, Array, Promise, Intl, BigInt, btoa, atob,
-    crypto: {randomUUID: () => "uuid-1", subtle: {}},
+    Object, Array, Promise, Intl, BigInt, btoa, atob, Blob,
+    // 媒体取件链在沙箱内跑真 sourceThreadMedia：SHA-256 用 node crypto 对齐
+    // WebCrypto 语义，createImageBitmap 是尺寸桩（绑定核验不依赖解码）。
+    createImageBitmap: async () => ({width: 100, height: 100, close: () => {}}),
+    crypto: {randomUUID: () => "uuid-1",
+      subtle: {digest: async (alg, data) => {
+        const buf = Buffer.from(data instanceof ArrayBuffer ? data : data.buffer || data);
+        const hex = nodeCrypto.createHash("sha256").update(buf).digest("hex");
+        return Uint8Array.from(Buffer.from(hex, "hex")).buffer;
+      }}},
     fetch: transport.fetch,
     setTimeout, clearTimeout,
     YangmaoIdentityProof: {source: "/*identity*/", inPage: (account, url) => ({})},
@@ -370,7 +388,7 @@ async function bootLane(scan, transport, pages, useLedger) {
   sandbox.__laneTabLedger = ledger;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  for (const file of ["desktop-identity.js", "x-post-forms.js", "x-thread-transport.js"])
+  for (const file of ["upload-bind.js", "desktop-identity.js", "x-post-forms.js", "x-thread-transport.js"])
     vm.runInContext(fs.readFileSync(path.join(EXT, file), "utf8"), sandbox, {filename: file});
   sandbox.__waiting = ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5)));
   sandbox.__fakeInspect = eval("(" + "(phase, expected) => ({})" + ")");
@@ -380,6 +398,30 @@ async function bootLane(scan, transport, pages, useLedger) {
     acquire: async () => { sandbox.__debuggerSessions.acquires++; return true; },
     release: async () => { sandbox.__debuggerSessions.releases++; return true; },
   };
+  // 网络取证桩（issue #256 上传门禁）：scan.capture 控制形状——
+  // counts/countsFn 给上传计数，requests 给原始会话 URL，mutation 给
+  // CreateTweet 三态证据，attachFails 模拟调试器被占。生命周期计入
+  // captureLog 供断言传/收配对。
+  sandbox.__captureLog = [];
+  sandbox.__createUploadCapture = () => {
+    const spec = scan.capture || {};
+    const zeros = {init: 0, append: 0, finalize: 0, other: 0, responses: {},
+      md5_sessions: 0, first_init_at: null, finalize_events: [], finalize_ms_span: null};
+    return {
+      attach: async () => {
+        sandbox.__captureLog.push("attach");
+        if (spec.attachFails) throw new Error("debugger_occupied");
+      },
+      detach: async () => { sandbox.__captureLog.push("detach"); },
+      uploadRequests: () => (spec.requests || []).slice(),
+      uploadCounts: () => {
+        const counts = typeof spec.countsFn === "function" ? spec.countsFn() : (spec.counts || zeros);
+        return {...zeros, ...counts, responses: {...(counts.responses || {})}};
+      },
+      mutationEvidence: async () => spec.mutation ||
+        {seen: false, mutations: [], truncated: 0, graphql_tail_sample: {tails: [], truncated: 0}},
+    };
+  };
   // 生产同款注入：background.js 的 desktopIdentity 是 YangmaoDesktopIdentity.shared()
   // （只有 fields，没有 workWindow），取窗口走 workWindow 访问器。
   sandbox.__desktopIdentity = sandbox.YangmaoDesktopIdentity.shared();
@@ -388,6 +430,7 @@ async function bootLane(scan, transport, pages, useLedger) {
     waiting: globalThis.__waiting, reloading: () => false, stops: new Map(),
     inspect: globalThis.__fakeInspect, typeComposerBody: globalThis.__typer,
     debuggerSessions: globalThis.__debuggerSessions,
+    createUploadCapture: globalThis.__createUploadCapture,
     tabLedger: globalThis.__laneTabLedger, desktopIdentity: globalThis.__desktopIdentity,
     workWindow: () => globalThis.YangmaoDesktopIdentity.workWindow(),
   })`, sandbox);
@@ -401,11 +444,24 @@ function jobRoot(state, body = ROOT_BODY) {
     ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
 }
 
-function jobSeg2(state) {
+function jobSeg2(state, media = []) {
   return {day: DAY, task: 900, release_id: 1, account: "@ymtuanlive", publisher: "CEO",
-    index: 2, total: 3, state, parent_url: ROOT_PERMALINK, body: SEG2_BODY, media: [],
+    index: 2, total: 3, state, parent_url: ROOT_PERMALINK, body: SEG2_BODY, media,
     opens_at: OPENS, expires_at: EXPIRES,
     ...(state === "reconcile" ? {attempt_id: HEX48, intent_at: new Date().toISOString()} : {})};
+}
+
+// 单图媒体包：字节在 Node 侧算 sha/md5，href 由 transportMock 的 GET 分支回源。
+function mediaPacket() {
+  const nodeCrypto = require("crypto");
+  const bytes = Buffer.from("fake-png-bytes-for-thread-upload-gate");
+  const sha = nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+  const md5 = nodeCrypto.createHash("md5").update(bytes).digest("hex");
+  return {
+    bytes, sha, md5,
+    media: [{id: sha, href: "/api/days/" + DAY + "/media/fact1/" + sha, mime: "image/png"}],
+    finalizeUrl: "https://upload.x.com/i/media/upload.json?command=FINALIZE&media_id=2199888877766012928&original_md5=" + md5,
+  };
 }
 
 function jobSeg3(state) {
@@ -696,6 +752,99 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
        transport.calls.map(c => c.action));
   }
 
+  // ── 3.6 upload finalize gate: click waits for md5-bound FINALIZE sessions ──
+  // issue #256 根因回归：FINALIZE 未齐时点击被 X 静默吞掉（无 toast、撰写器
+  // 不关）。门禁必须先等绑定齐再落意图；上传计数零散的轮次不得提前放行。
+  {
+    const pkt = mediaPacket();
+    const transport = transportMock({mediaBytes: pkt.bytes, mediaMime: "image/png"});
+    transport.state.nextJobs = [jobSeg2("execute", pkt.media)];
+    let countCalls = 0;
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
+      capture: {
+        requests: [{url: pkt.finalizeUrl, type: "XHR"}],
+        countsFn: () => {
+          countCalls++;
+          // 前两轮 FINALIZE 未达（上传在飞），第三轮起齐——门禁必须等到第三轮。
+          const done = countCalls >= 3;
+          return {init: 1, append: 2, finalize: done ? 1 : 0, md5_sessions: done ? 1 : 0,
+            responses: {200: 2}, finalize_ms_span: done ? 4200 : null};
+        },
+      }};
+    const {lane, sandbox} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("gate: media reply confirmed after finalize bound", result && result.status === "confirmed", result);
+    ck("gate: upload gate observed multiple rounds before click", countCalls >= 3, {countCalls});
+    ck("gate: begin_segment exactly once", transport.calls.filter(c => c.action === "begin_segment").length === 1);
+    ck("gate: capture attach/detach paired",
+       sandbox.__captureLog.filter(x => x === "attach").length === 1 &&
+       sandbox.__captureLog.filter(x => x === "detach").length === 1, sandbox.__captureLog);
+  }
+
+  // ── 3.7 upload finalize never arrives: fail-closed before intent ──
+  {
+    const pkt = mediaPacket();
+    const transport = transportMock({mediaBytes: pkt.bytes, mediaMime: "image/png"});
+    // 缩短窗：门禁空转到窗尾必须 fail-closed，不能无限等。
+    const job = jobSeg2("execute", pkt.media);
+    job.expires_at = new Date(Date.now() + 3000).toISOString();
+    transport.state.nextJobs = [job];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true,
+      capture: {counts: {init: 1, append: 2, finalize: 0, md5_sessions: 0, responses: {200: 1}}}};
+    const {lane, world, sandbox} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("gateclosed: finalize missing fails as thread_upload_finalize_unconfirmed",
+       result && result.reason === "thread_upload_finalize_unconfirmed", result);
+    ck("gateclosed: never records intent", !transport.calls.some(c => c.action === "begin_segment"),
+       transport.calls.map(c => c.action));
+    ck("gateclosed: never clicks", world.clicks === 0, {clicks: world.clicks});
+    ck("gateclosed: upload evidence rides the failure",
+       result && result.capture_forensics && result.capture_forensics.upload_counts &&
+       result.capture_forensics.upload_counts.init === 1, result && result.capture_forensics);
+    ck("gateclosed: capture still detached", sandbox.__captureLog.includes("detach"), sandbox.__captureLog);
+  }
+
+  // ── 3.8 mutation evidence rides post-submit outcomes ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg2("execute")];
+    const scan = {rootVisible: true, replyVisible: false, readConfirmed: false,
+      capture: {mutation: {seen: true, truncated: 0,
+        mutations: [{seen: true, request_id: "r1", response_status: 200, error_code: null,
+          derived: {tweet_rest_id: "2199888877766012928", rate_limit_remaining: null, error_codes: null},
+          response_body: "{\"data\":{\"create_tweet\":{}}}"}],
+        graphql_tail_sample: {tails: [{query_id: "q", op_name: "CreateTweet", request_id: "r1",
+          type: "XHR", at: 1, status: 200, error_code: null}], truncated: 0}}}};
+    const {lane} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("mutation: evidence present on awaiting outcome",
+       result && result.status === "awaiting_public_readback" &&
+       result.mutation_evidence && result.mutation_evidence.seen === true &&
+       result.mutation_evidence.mutations.length === 1 &&
+       result.mutation_evidence.mutations[0].response_status === 200 &&
+       result.mutation_evidence.mutations[0].derived.tweet_rest_id === "2199888877766012928",
+       result && result.mutation_evidence);
+    ck("mutation: upload counts ride forensics", result && result.upload_counts && typeof result.upload_counts.init === "number",
+       result && result.upload_counts);
+  }
+
+  // ── 3.9 capture attach failure: fail-closed before any composer action ──
+  {
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg2("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true, capture: {attachFails: true}};
+    const {lane, world} = await bootLane(scan, transport);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("capfail: upload_capture_unavailable before intent", result && result.reason === "upload_capture_unavailable", result);
+    ck("capfail: never records intent", !transport.calls.some(c => c.action === "begin_segment"));
+    ck("capfail: never clicks", world.clicks === 0 && world.openTrustedClicks === 0,
+       {clicks: world.clicks, openTrustedClicks: world.openTrustedClicks});
+  }
+
   // ── 4. segment 2 reconcile-only: never re-begins, never clicks ──
   {
     const transport = transportMock();
@@ -821,6 +970,7 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
     ck("wiring: lane in telemetry diagnostics", /x_thread_transport:xThreadTransport\.diagnostics/.test(bg));
     ck("wiring: composer machinery passed to lane", /stops,inspect,typeComposerBody,/.test(bg));
     ck("wiring: debugger session arbitrator passed to lane", /typeComposerBody,[\s\S]{0,40}debuggerSessions,/.test(bg));
+    ck("wiring: upload capture factory passed to lane", /debuggerSessions,tabLedger,createUploadCapture,/.test(bg));
     const xThreadCreate = (bg.match(/const xThreadTransport = globalThis\.YangmaoXThreadTransport\.create\(\{[\s\S]*?\}\);/) || [""])[0];
     ck("wiring: lane receives workWindow accessor",
        /workWindow:\(\)=>globalThis\.YangmaoDesktopIdentity\.workWindow\(\)/.test(xThreadCreate), xThreadCreate);
