@@ -190,6 +190,80 @@ def check_overlapping_mark_roundtrip():
         print("PASS materialize overlapping-mark roundtrip")
 
 
+def check_soft_newline_marks_image_anchor_roundtrip():
+    """CTO acceptance supplement: soft newlines with strong/link/code marks and image anchor."""
+    with tempfile.TemporaryDirectory(prefix="ym-materialize-marks-image-") as tmp:
+        tmp_path = Path(tmp)
+        material_path = tmp_path / "material.json"
+        out_dir = tmp_path / "package"
+        out_dir.mkdir()
+        png_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNw7VwOAAKMAXZVdRMUAAAAAElFTkSuQmCC"
+        png_id = "20bf686b97f826cf39e973cd772a0349843dac13322191c0cd0006eab40693ba"
+        material = {
+            "title": "软换行标记图位往返",
+            "blocks": [
+                {
+                    "kind": "p",
+                    "text": "strong前\nstrong后",
+                    "marks": [{"kind": "strong", "start": 5, "end": 10}],
+                },
+                {
+                    "kind": "p",
+                    "text": "link前\nlink后",
+                    "marks": [{"kind": "link", "start": 3, "end": 8, "href": "https://example.com"}],
+                },
+                {
+                    "kind": "p",
+                    "text": "code前\ncode后",
+                    "marks": [{"kind": "code", "start": 2, "end": 7}],
+                },
+                {"kind": "p", "text": "图后收尾。"},
+            ],
+            "images": [{"after": 3, "id": png_id, "mime": "image/png", "data": png_data}],
+            "quote_copy": "钩帖文案",
+        }
+        material_path.write_text(json.dumps(material, ensure_ascii=False), encoding="utf8")
+        proc = subprocess.run(
+            ["node", str(TOOLS / "materialize.mjs"), str(material_path), str(out_dir), "--api-base", "http://127.0.0.1:1"],
+            cwd=TOOLS,
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"soft-newline marks/image materialize failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        report = json.loads((out_dir / "materialize-report.json").read_text(encoding="utf8"))
+        expected = {
+            "blocks": 4,
+            "source_text_blocks": 4,
+            "roundtrip_blocks": 4,
+            "images": 1,
+            "roundtrip_images": 1,
+            "source_image_positions": [3],
+            "roundtrip_image_positions": [3],
+        }
+        for key, value in expected.items():
+            if report.get(key) != value:
+                raise AssertionError(f"report {key}: got {report.get(key)!r}, want {value!r}; report={report}")
+        if not report.get("ok") or report.get("problems"):
+            raise AssertionError(f"soft-newline marks/image roundtrip rejected valid conversion: {report}")
+        note = (out_dir / "note.md").read_text(encoding="utf8")
+        hard_break = chr(92) + chr(10)
+        for fragment in (
+            "stron**g前**" + hard_break + "**st**rong后",
+            "lin[k前](https://example.com)" + hard_break + "[li](https://example.com)nk后",
+            "co`de前`" + hard_break + "`c`ode后",
+        ):
+            if fragment not in note:
+                raise AssertionError(f"soft-newline inline mark was dropped or malformed: {fragment!r}\n{note}")
+        image_at = note.index("![[images/inline-after3-")
+        tail_at = note.index("图后收尾。")
+        if not image_at < tail_at:
+            raise AssertionError(f"image anchor drifted after the closing paragraph:\n{note}")
+        print("PASS materialize soft-newline marks/image-anchor roundtrip")
+
+
 def check_issue332_fixture_roundtrip():
     """Issue #332: exact 75 signed text blocks with 11 intra-block soft newlines.
 
@@ -224,6 +298,8 @@ def check_issue332_fixture_roundtrip():
             "images": 8,
             "roundtrip_blocks": 75,
             "roundtrip_images": 8,
+            "source_image_positions": [5, 10, 15, 20, 25, 30, 35, 40],
+            "roundtrip_image_positions": [5, 10, 15, 20, 25, 30, 35, 40],
         }
         for key, value in expected.items():
             if report.get(key) != value:
@@ -244,6 +320,7 @@ def main():
     check_normalization()
     check_materialize()
     check_overlapping_mark_roundtrip()
+    check_soft_newline_marks_image_anchor_roundtrip()
     check_issue332_fixture_roundtrip()
     print("PASS x-article-materialize-db-path-check")
 
