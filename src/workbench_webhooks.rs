@@ -27,6 +27,7 @@ const MAX_DEBOUNCE_SECONDS: i64 = 300;
 const ENTITY_LIMIT: usize = 20;
 const MAX_ORCA_TARGET_CHARS: usize = 80;
 const ORCA_CLI_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ORCA_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) const EVENTS: [(&str, &str, &str); 8] = [
     ("intake.closed", "采集收口确认", "/api/days/{day}/morning-overview"),
@@ -114,6 +115,7 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
           attempted_at TEXT,
           last_status INTEGER,
           error TEXT,
+          orca_request_id TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           UNIQUE(subscription_id,dedupe_key)
@@ -141,6 +143,12 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         "workbench_webhook_subscriptions",
         "orca_target",
         "ALTER TABLE workbench_webhook_subscriptions ADD COLUMN orca_target TEXT",
+    )?;
+    ensure_column(
+        c,
+        "workbench_webhook_deliveries",
+        "orca_request_id",
+        "ALTER TABLE workbench_webhook_deliveries ADD COLUMN orca_request_id TEXT",
     )?;
     Ok(())
 }
@@ -749,13 +757,14 @@ struct DueDelivery {
     url: String,
     delivery_type: String,
     orca_target: Option<String>,
+    orca_request_id: Option<String>,
     subscription_enabled: bool,
 }
 
 fn due_deliveries(c: &Connection, limit: i64) -> Result<Vec<DueDelivery>> {
     let at = now();
     let mut q = c.prepare(
-        "SELECT d.delivery_id,d.subscription_id,d.event_type,d.day,d.attempts,d.first_at,d.latest_at,s.url,s.enabled,s.delivery_type,s.orca_target
+        "SELECT d.delivery_id,d.subscription_id,d.event_type,d.day,d.attempts,d.first_at,d.latest_at,s.url,s.enabled,s.delivery_type,s.orca_target,d.orca_request_id
          FROM workbench_webhook_deliveries d
          JOIN workbench_webhook_subscriptions s ON s.subscription_id=d.subscription_id
          WHERE d.status IN ('pending','retry')
@@ -775,6 +784,7 @@ fn due_deliveries(c: &Connection, limit: i64) -> Result<Vec<DueDelivery>> {
             subscription_enabled: r.get::<_, i64>(8)? != 0,
             delivery_type: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "http".to_owned()),
             orca_target: r.get(10)?,
+            orca_request_id: r.get(11)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -852,11 +862,19 @@ struct OrcaRun {
     timed_out: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OrcaRequestUpdate {
+    Keep,
+    Set(String),
+    Clear,
+}
+
 #[derive(Debug)]
 struct OrcaOutcome {
     success: bool,
     status: Option<u32>,
     error: Option<String>,
+    request_update: OrcaRequestUpdate,
 }
 
 fn orca_bin() -> String {
@@ -867,11 +885,25 @@ fn orca_bin() -> String {
         .unwrap_or_else(|| "orca".to_owned())
 }
 
+fn read_pipe_capped(pipe: &mut impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = MAX_ORCA_OUTPUT_BYTES.saturating_sub(bytes.len());
+                if remaining > 0 {
+                    bytes.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    bytes
+}
+
 fn process_text(bytes: Vec<u8>) -> String {
-    String::from_utf8_lossy(&bytes)
-        .chars()
-        .take(8000)
-        .collect()
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn run_orca_cli(args: &[&str], stdin: Option<&str>) -> Result<OrcaRun> {
@@ -893,17 +925,9 @@ fn run_orca_cli(args: &[&str], stdin: Option<&str>) -> Result<OrcaRun> {
         .map_err(|error| anyhow::anyhow!("无法启动 Orca CLI（{program}）：{error}"))?;
 
     let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
-    let stdout_thread = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut bytes);
-        bytes
-    });
+    let stdout_thread = thread::spawn(move || read_pipe_capped(&mut stdout_pipe));
     let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
-    let stderr_thread = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut bytes);
-        bytes
-    });
+    let stderr_thread = thread::spawn(move || read_pipe_capped(&mut stderr_pipe));
     if let Some(input) = stdin {
         if let Some(mut pipe) = child.stdin.take() {
             let _ = pipe.write_all(input.as_bytes());
@@ -972,6 +996,7 @@ fn outcome_from_run(run: OrcaRun, action: &str) -> OrcaOutcome {
         success: error.is_none(),
         status: exit_status(&run),
         error,
+        request_update: OrcaRequestUpdate::Keep,
     }
 }
 
@@ -987,6 +1012,7 @@ fn execute_orca(
             success: false,
             status: None,
             error: Some(bounded_error(&error)),
+            request_update: OrcaRequestUpdate::Keep,
         }),
     }
 }
@@ -996,6 +1022,143 @@ fn semantic_orca_failure(message: impl Into<String>, status: Option<u32>) -> Orc
         success: false,
         status,
         error: Some(message.into().chars().take(MAX_ERROR_CHARS).collect()),
+        request_update: OrcaRequestUpdate::Keep,
+    }
+}
+
+fn json_error_brief(value: &Value) -> Option<String> {
+    let error = value.get("error").filter(|error| error.is_object())?;
+    let code = error["code"].as_str().unwrap_or("unknown_error");
+    let message = error["message"].as_str().unwrap_or("");
+    if message.is_empty() {
+        Some(code.to_owned())
+    } else {
+        Some(format!("{code}: {message}"))
+    }
+}
+
+fn parse_bot_home_chat(stdout: &str, name: &str) -> std::result::Result<String, String> {
+    let parsed = serde_json::from_str::<Value>(stdout)
+        .map_err(|error| format!("无法解析 orca bot chats --json 输出：{error}"))?;
+    if parsed["ok"].as_bool() == Some(false) {
+        return Err(json_error_brief(&parsed)
+            .unwrap_or_else(|| "orca bot chats 返回 ok:false".to_owned()));
+    }
+    if parsed.pointer("/result/bot").and_then(Value::as_str) != Some(name) {
+        return Err(format!("orca bot chats 未确认目标 Bot：bot:{name}"));
+    }
+    let chats = parsed
+        .pointer("/result/chats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "orca bot chats 输出缺少 result.chats".to_owned())?;
+    let homes = chats
+        .iter()
+        .filter(|chat| chat["home"].as_bool() == Some(true))
+        .collect::<Vec<_>>();
+    if homes.len() != 1 {
+        return Err(format!(
+            "orca bot chats 未找到唯一 Home Chat：bot:{name}（{} 条 home=true）",
+            homes.len()
+        ));
+    }
+    let id = homes[0]["id"]
+        .as_str()
+        .filter(|id| valid_uuid(id))
+        .ok_or_else(|| format!("orca bot chats 的 Home Chat id 无效：bot:{name}"))?;
+    Ok(id.to_owned())
+}
+
+fn spawn_orca_failure(error: anyhow::Error) -> OrcaOutcome {
+    OrcaOutcome {
+        success: false,
+        status: None,
+        error: Some(bounded_error(&error)),
+        request_update: OrcaRequestUpdate::Keep,
+    }
+}
+
+fn interpret_agent_send(run: OrcaRun, action: &str) -> OrcaOutcome {
+    let status = exit_status(&run);
+    let parsed = serde_json::from_str::<Value>(&run.stdout).ok();
+    let request_id = parsed
+        .as_ref()
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| valid_uuid(id))
+        .map(str::to_owned);
+    let ok = parsed
+        .as_ref()
+        .and_then(|value| value.get("ok"))
+        .and_then(Value::as_bool);
+    let effects_applied = parsed
+        .as_ref()
+        .and_then(|value| value.pointer("/error/data/effectsApplied"))
+        .and_then(Value::as_bool);
+    let process_error = cli_error(&run, action);
+    let success = process_error.is_none() && ok == Some(true);
+    let error = if success {
+        None
+    } else {
+        let detail = if run.timed_out {
+            process_error.unwrap_or_else(|| format!("{action}超时，未能确认 Orca 回执"))
+        } else if ok == Some(false) {
+            parsed
+                .as_ref()
+                .and_then(|value| json_error_brief(value))
+                .unwrap_or_else(|| format!("{action}返回 ok:false"))
+        } else if parsed.is_none() {
+            let mut detail = process_error
+                .unwrap_or_else(|| format!("{action}未返回可解析 JSON，投递结果不明"));
+            if !detail.contains("stdout:") {
+                let stdout = compact_output(&run.stdout);
+                if !stdout.is_empty() {
+                    detail.push_str(&format!("；stdout: {stdout}"));
+                }
+            }
+            detail
+        } else if let Some(process_error) = process_error {
+            process_error
+        } else {
+            format!("{action}未确认 accepted")
+        };
+        Some(detail.chars().take(MAX_ERROR_CHARS).collect())
+    };
+    let request_update = if success || effects_applied == Some(false) {
+        OrcaRequestUpdate::Clear
+    } else if let Some(id) = request_id {
+        OrcaRequestUpdate::Set(id)
+    } else {
+        OrcaRequestUpdate::Keep
+    };
+    OrcaOutcome {
+        success,
+        status,
+        error,
+        request_update,
+    }
+}
+
+fn send_agent_message(
+    session: &str,
+    text: &str,
+    retry_request: Option<&str>,
+    action: &str,
+) -> OrcaOutcome {
+    let mut owned = vec![
+        "agent".to_owned(),
+        "send".to_owned(),
+        session.to_owned(),
+        text.to_owned(),
+    ];
+    if let Some(id) = retry_request {
+        owned.push("--retry-request".to_owned());
+        owned.push(id.to_owned());
+    }
+    owned.push("--json".to_owned());
+    let args = owned.iter().map(String::as_str).collect::<Vec<_>>();
+    match run_orca_cli(&args, None) {
+        Ok(run) => interpret_agent_send(run, action),
+        Err(error) => spawn_orca_failure(error),
     }
 }
 
@@ -1052,29 +1215,18 @@ fn readonly_orca_ping(target: &str) -> OrcaOutcome {
     };
     match kind {
         OrcaTarget::Bot(name) => {
-            let run = match execute_orca(&["bot", "list", "--json"], None, action) {
+            let run = match execute_orca(&["bot", "chats", "--bot", name, "--json"], None, action) {
                 Ok(run) => run,
                 Err(outcome) => return outcome,
             };
-            let parsed = serde_json::from_str::<Value>(&run.stdout).ok();
-            let bots = parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/result/bots"))
-                .and_then(Value::as_array);
-            let Some(bots) = bots else {
-                return semantic_orca_failure("无法解析 orca bot list --json 输出", exit_status(&run));
-            };
-            if bots.iter().any(|bot| bot["name"].as_str() == Some(name)) {
-                OrcaOutcome {
+            match parse_bot_home_chat(&run.stdout, name) {
+                Ok(_) => OrcaOutcome {
                     success: true,
                     status: exit_status(&run),
                     error: None,
-                }
-            } else {
-                semantic_orca_failure(
-                    format!("本机 Orca bot 不存在或不可达：bot:{name}"),
-                    exit_status(&run),
-                )
+                    request_update: OrcaRequestUpdate::Keep,
+                },
+                Err(error) => semantic_orca_failure(error, exit_status(&run)),
             }
         }
         OrcaTarget::Automation(id) => {
@@ -1139,29 +1291,26 @@ fn deliver_orca(row: &DueDelivery, payload: &Value) -> OrcaOutcome {
         return semantic_orca_failure("Orca 目标格式无效", None);
     };
     let text = doorbell_text(payload);
-    let subject = payload["subject"].as_str().unwrap_or("工作台事件");
+    let retry_request = row.orca_request_id.as_deref();
     match kind {
-        OrcaTarget::Bot(_) => execute_orca(
-            &[
-                "orchestration",
-                "send",
-                "--to",
-                target,
-                "--type",
-                "handoff",
-                "--subject",
-                subject,
-                "--body-file",
-                "-",
-                "--retry-request",
-                &row.delivery_id,
-                "--json",
-            ],
-            Some(&text),
-            "Orca bot 投递",
-        )
-        .map(|run| outcome_from_run(run, "Orca bot 投递"))
-        .unwrap_or_else(|outcome| outcome),
+        OrcaTarget::Bot(name) => {
+            let lookup = match execute_orca(
+                &["bot", "chats", "--bot", name, "--json"],
+                None,
+                "Orca bot Home Chat 查询",
+            ) {
+                Ok(run) => run,
+                Err(outcome) => return outcome,
+            };
+            let home_chat = match parse_bot_home_chat(&lookup.stdout, name) {
+                Ok(id) => id,
+                Err(error) => {
+                    return semantic_orca_failure(error, exit_status(&lookup));
+                }
+            };
+            let session = orca_session_arg(&home_chat);
+            send_agent_message(&session, &text, retry_request, "Orca bot 投递")
+        }
         OrcaTarget::Automation(id) => execute_orca(
             &["automations", "run", id, "--json"],
             None,
@@ -1171,21 +1320,7 @@ fn deliver_orca(row: &DueDelivery, payload: &Value) -> OrcaOutcome {
         .unwrap_or_else(|outcome| outcome),
         OrcaTarget::Session(id) => {
             let session = orca_session_arg(id);
-            execute_orca(
-                &[
-                    "agent",
-                    "send",
-                    &session,
-                    &text,
-                    "--retry-request",
-                    &row.delivery_id,
-                    "--json",
-                ],
-                None,
-                "Orca session 投递",
-            )
-            .map(|run| outcome_from_run(run, "Orca session 投递"))
-            .unwrap_or_else(|outcome| outcome)
+            send_agent_message(&session, &text, retry_request, "Orca session 投递")
         }
     }
 }
@@ -1211,6 +1346,7 @@ fn record_delivery_result(
     disabled: bool,
     status: Option<u32>,
     error: Option<String>,
+    request_update: OrcaRequestUpdate,
 ) -> Result<()> {
     let c = connection(db)?;
     let at = now();
@@ -1237,6 +1373,21 @@ fn record_delivery_result(
              WHERE delivery_id=?1",
             params![row.delivery_id, attempts, at, status.map(|v| v as i64), retry_at(attempts), error],
         )?;
+    }
+    match request_update {
+        OrcaRequestUpdate::Keep => {}
+        OrcaRequestUpdate::Set(id) => {
+            c.execute(
+                "UPDATE workbench_webhook_deliveries SET orca_request_id=?2 WHERE delivery_id=?1",
+                params![row.delivery_id, id],
+            )?;
+        }
+        OrcaRequestUpdate::Clear => {
+            c.execute(
+                "UPDATE workbench_webhook_deliveries SET orca_request_id=NULL WHERE delivery_id=?1",
+                params![row.delivery_id],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1283,7 +1434,7 @@ pub(crate) fn drain_once(db: &Path, limit: i64) -> Result<usize> {
             continue;
         }
         if !row.subscription_enabled && row.event_type != "webhook.ping" {
-            record_delivery_result(db, &row, false, true, None, None)?;
+            record_delivery_result(db, &row, false, true, None, None, OrcaRequestUpdate::Keep)?;
             continue;
         }
         let payload = {
@@ -1292,17 +1443,26 @@ pub(crate) fn drain_once(db: &Path, limit: i64) -> Result<usize> {
         };
         if row.delivery_type == "orca_cli" {
             let outcome = deliver_orca(&row, &payload);
+            let request_update = outcome.request_update.clone();
             if outcome.success {
                 delivered += 1;
-                record_delivery_result(db, &row, true, false, outcome.status, None)?;
+                record_delivery_result(db, &row, true, false, outcome.status, None, request_update)?;
             } else {
-                record_delivery_result(db, &row, false, false, outcome.status, outcome.error)?;
+                record_delivery_result(db, &row, false, false, outcome.status, outcome.error, request_update)?;
             }
         } else {
             match crate::handoff_notifications::post_webhook_status(&row.url, &payload) {
                 Ok(status) if (200..300).contains(&status) => {
                     delivered += 1;
-                    record_delivery_result(db, &row, true, false, Some(status), None)?;
+                    record_delivery_result(
+                        db,
+                        &row,
+                        true,
+                        false,
+                        Some(status),
+                        None,
+                        OrcaRequestUpdate::Keep,
+                    )?;
                 }
                 Ok(status) => {
                     record_delivery_result(
@@ -1312,10 +1472,19 @@ pub(crate) fn drain_once(db: &Path, limit: i64) -> Result<usize> {
                         false,
                         Some(status),
                         Some(format!("Webhook 返回 HTTP {status}，本次事件未被接收")),
+                        OrcaRequestUpdate::Keep,
                     )?;
                 }
                 Err(error) => {
-                    record_delivery_result(db, &row, false, false, None, Some(bounded_error(&error)))?;
+                    record_delivery_result(
+                        db,
+                        &row,
+                        false,
+                        false,
+                        None,
+                        Some(bounded_error(&error)),
+                        OrcaRequestUpdate::Keep,
+                    )?;
                 }
             }
         }

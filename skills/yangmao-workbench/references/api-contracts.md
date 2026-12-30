@@ -270,7 +270,7 @@ GET    /api/webhooks/deliveries?limit=30
 }
 ```
 
-`entities` 最多 20 条。HTTP 接收端快速返回 2xx、按 `delivery_id` 幂等，并按 `pull_hint` 拉权威 API。失败投递按 5s、15s、60s、300s 退避重试，最近状态由 `/api/webhooks/deliveries` 读取；`last_status` 对 HTTP 是响应状态码，对 Orca CLI 是进程退出码。`orca_cli` Bot 投递执行 `orca orchestration send --to <target> --type handoff --subject <subject> --body-file - --retry-request <delivery_id> --json`（正文走 stdin），Automation 投递执行 `orca automations run <uuid> --json`，Session 投递执行 `orca agent send <id> <text> --retry-request <delivery_id> --json`；全部逐参数调用，15 秒超时强杀。默认 Ping 对 `orca_cli` 只做 `orca status` 与目标存在性只读核对，不发消息；仅 `POST {"live":true}` 发送真实测试门铃。HTTP 宿主下 Orca 折叠主题使用 `subject-from=body.subject`。完整上岗配置、四岗推荐订阅和过滤示例见 [onboarding-and-webhooks.md](onboarding-and-webhooks.md#统一事件-webhook-订阅中心)。
+`entities` 最多 20 条。HTTP 接收端快速返回 2xx、按 `delivery_id` 幂等，并按 `pull_hint` 拉权威 API。失败投递按 5s、15s、60s、300s 退避重试，最近状态由 `/api/webhooks/deliveries` 读取；`last_status` 对 HTTP 是响应状态码，对 Orca CLI 是进程退出码。`orca_cli` Bot 投递先执行 `orca bot chats --bot <name> --json` 解析唯一 `home:true` Home Chat，再执行 `orca agent send orca_session_id:<home_chat_id> <text> --json`；Automation 投递执行 `orca automations run <uuid> --json`，Session 投递执行 `orca agent send <id> <text> --json`；全部逐参数调用，15 秒超时强杀。首次 `agent send` 不传 `--retry-request`；只有结果不明且已获得 Orca request UUID 时重试才携带该 UUID，明确 `effectsApplied:false` 的失败不携带。默认 Ping 对 `orca_cli` 只做 `orca status` 与目标存在性只读核对，不发消息；仅 `POST {"live":true}` 发送真实测试门铃。HTTP 宿主下 Orca 折叠主题使用 `subject-from=body.subject`。完整上岗配置、四岗推荐订阅和过滤示例见 [onboarding-and-webhooks.md](onboarding-and-webhooks.md#统一事件-webhook-订阅中心)。
 
 旧 `GET/PUT /api/writing-handoff/notification-config` 保持兼容；旧角色 URL 会镜像为默认停用的 `legacy-writing-handoff-<角色>` 订阅，防止双发。`assigned_timeout_minutes` 仍控制看板高亮并作为 `writing.assignment_overdue` 阈值。
 
