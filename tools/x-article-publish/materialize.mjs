@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // materialize.mjs：工作台签发稿 material（blocks/cover/images/title）→ Obsidian 风格笔记 md + 图片写盘。
 // 纯格式转换，零内容改写。自检契约：生成的 md 必须能被 md.js parseNote 往返还原（round-trip），
-// 还原后的段落文本序列与源 blocks 逐条一致、图片数量一致——不一致即拒绝输出。
+// 还原后的段落文本序列与源 blocks 逐条一致、图片数量与图片锚位一致——不一致即拒绝输出。
 // 用法: node materialize.mjs <material.json> <输出目录> [--title-prefix <前缀>]
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -118,10 +118,20 @@ for (const seg of back.segments) {
   for (const t of seg.texts) { const cl = t.t.trim(); if (cl) backTexts.push(cl); }
 }
 const imgCount = back.segments.filter(s => s.type === "image").length;
+const sourceImagePositions = images.map(im => blocks.slice(0, im.after).filter(b => b.text?.trim()).length);
+const roundtripImagePositions = [];
+{
+  let seenTexts = 0;
+  for (const seg of back.segments) {
+    if (seg.type === "html") for (const t of seg.texts) if (t.t.trim()) seenTexts++;
+    if (seg.type === "image") roundtripImagePositions.push(seenTexts);
+  }
+}
 const problems = [];
 if (back.title !== title) problems.push(`title 不一致: "${back.title}" vs "${title}"`);
 if (imgCount !== images.length + (cover ? 0 : 0)) { /* 封面在 frontmatter 不占 segment；inline 图计数比对 */ }
 if (imgCount !== images.length) problems.push(`inline 图数量: 还原 ${imgCount} vs 源 ${images.length}`);
+if (JSON.stringify(roundtripImagePositions) !== JSON.stringify(sourceImagePositions)) problems.push(`inline 图锚位: 还原 [${roundtripImagePositions.join(",")}] vs 源 [${sourceImagePositions.join(",")}]`);
 // 文本序列：标题不算块（H1 是 md.js 的标题规则），从 H1 之后比对；hr 等无文本块合法不占往返文本序列
 const missing = [], mismatched = [], extra = [];
 for (let i = 0; i < Math.max(srcTexts.length, backTexts.length); i++) {
@@ -137,7 +147,9 @@ const report = {
   md_sha: createHash("sha256").update(md).digest("hex").slice(0, 16),
   blocks: blocks.length, source_text_blocks: srcTexts.length, textless_blocks_omitted: blocks.length - srcTexts.length,
   images: images.length, quote_copy_chars: [...quoteCopy].length,
+  source_image_positions: sourceImagePositions,
   roundtrip_blocks: backTexts.length, roundtrip_images: imgCount,
+  roundtrip_image_positions: roundtripImagePositions,
   problems,
   ok: problems.length === 0,
 };

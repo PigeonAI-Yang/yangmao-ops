@@ -125,7 +125,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 
 1. `x_dispatch` 把到期 `queued` 排期核验后推进到 `ready_for_browser`。
 2. 扩展/受管 Chrome 可用且签发保护仍匹配时，服务端把同一 dispatch row 原子切入 `shell_dispatching`。
-3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。package 的 round-trip 校验按源文本块序列逐条 exact 比对；`hr` 等无文本块属于明确的合法省略并写入 `textless_blocks_omitted`，重叠 strong/code/link 标记会按边界拆成非交叉 Markdown 跨度，不再用交叉嵌套序列化。块内软换行序列化为 Markdown 行尾硬换行并还原为同一段内 `<br>`/`\n`（不得拆成两个正文块）；连续同类 ul/ol 项之间不插空行，保持同一列表分组。
+3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。package 的 round-trip 校验按源文本块序列逐条 exact 比对；`hr` 等无文本块属于明确的合法省略并写入 `textless_blocks_omitted`，重叠 strong/code/link 标记会按边界拆成非交叉 Markdown 跨度，不再用交叉嵌套序列化。块内软换行序列化为 Markdown 行尾硬换行并还原为同一段内 `<br>`/`\n`（不得拆成两个正文块）；连续同类 ul/ol 项之间不插空行，保持同一列表分组；inline 图除数量外还按源文本块锚位逐位比对并写入 `source_image_positions`/`roundtrip_image_positions`。
 4. 正文发布后自动按审定稿 `quote_copy` 发 X quote 引流钩帖。`--workbench-scheduled` 与 `--no-quote` 不兼容；工作台交付永远要求钩帖闭环。
 
 `final-text-to-note.mjs` 仍保留为外部文件交付包的兼容输入适配器，`publish-article.mjs` 手工入口也只是同一薄壳执行链的显式调用；它们不是第二套发布引擎，不得绕开台内签发、原单或台账。手工命令形状：

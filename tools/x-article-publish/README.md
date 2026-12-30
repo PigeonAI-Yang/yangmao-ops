@@ -61,7 +61,7 @@ node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode p
 python materialize-from-db.py J:/PigeonYang/yangmao-ops/state/ops.sqlite3 2026-12-08 D-20261208-0002 1 material.json
 
 # 2) material → Obsidian 笔记 md + 图片写盘（round-trip 自检不过即拒输出；
-#    文本块逐条 exact 比对，hr 等无文本块是报告明示的合法省略）
+#    文本块逐条 exact 比对，inline 图数量与锚位一致；hr 等无文本块是报告明示的合法省略）
 node materialize.mjs material.json outdir/
 
 #    块内软换行不是新正文块：materialize 把它序列化为 Markdown 行尾硬换行（`\`），
