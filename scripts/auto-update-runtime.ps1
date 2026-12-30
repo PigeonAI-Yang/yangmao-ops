@@ -339,6 +339,48 @@ function Uninstall-AutoUpdateTask {
   }
 }
 
+function Get-PendingActivationState([string]$RuntimeRoot) {
+  $path = Join-Path $RuntimeRoot 'pending-activation.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+  try {
+    $state = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$state.sha -match '^[0-9a-f]{40}$') { return $state }
+  } catch {}
+  return $null
+}
+
+function Write-PendingActivationState {
+  param(
+    [Parameter(Mandatory)][string]$RuntimeRoot,
+    [Parameter(Mandatory)][string]$Sha,
+    [int]$Attempts = 0,
+    [string]$Stage = 'deployed_pending_activation',
+    [string]$Detail = ''
+  )
+  $path = Join-Path $RuntimeRoot 'pending-activation.json'
+  $payload = [pscustomobject]@{
+    sha = $Sha
+    attempts = $Attempts
+    stage = $Stage
+    detail = $Detail
+    updated_at = [DateTime]::UtcNow.ToString('o')
+  }
+  [IO.File]::WriteAllText($path, ($payload | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Clear-PendingActivationState([string]$RuntimeRoot) {
+  $path = Join-Path $RuntimeRoot 'pending-activation.json'
+  if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+}
+
+function Test-ActivationPreflightClear {
+  param([Parameter(Mandatory)][string]$Sha)
+  $preflight = Get-RuntimeActivationPreflight -BaseUrl $script:HealthUri.GetLeftPart([UriPartial]::Authority)
+  if ($preflight.Clear) { return [pscustomobject]@{ Clear = $true; Detail = ''; Source = [string]$preflight.Source } }
+  $detail = if ($preflight.Summary) { [string]$preflight.Summary } elseif ($preflight.Detail) { [string]$preflight.Detail } else { 'unknown blocker' }
+  return [pscustomobject]@{ Clear = $false; Detail = $detail; Source = [string]$preflight.Source }
+}
+
 function Invoke-AutoUpdate {
   Write-AutoLog 'INFO' "start sha-check dryRun=$($DryRun.IsPresent) force=$($Force.IsPresent)"
   Invoke-Git -GitArgs @('fetch', 'origin', '--prune') | Out-Null
@@ -377,6 +419,31 @@ function Invoke-AutoUpdate {
     return 0
   }
 
+  $pendingActivation = Get-PendingActivationState -RuntimeRoot $RuntimeRoot
+  if ($null -ne $pendingActivation -and [string]$pendingActivation.sha -ine $targetSha) {
+    Clear-PendingActivationState -RuntimeRoot $RuntimeRoot
+    $pendingActivation = $null
+  }
+  $activationOnly = ($null -ne $pendingActivation)
+  $preflight = Test-ActivationPreflightClear -Sha $targetSha
+  if (-not $preflight.Clear) {
+    Write-AutoLog 'SKIP' "activation-preflight-blocked sha=$($targetSha.Substring(0, 12)) source=$($preflight.Source) detail=$($preflight.Detail) activation-only=$activationOnly"
+    return 0
+  }
+
+  $pwsh = ''
+  try { $pwsh = (Get-Process -Id $PID).Path } catch { $pwsh = '' }
+  if (-not $pwsh) {
+    $cmd = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($cmd) { $pwsh = $cmd.Source }
+  }
+  if (-not $pwsh) { throw 'pwsh.exe not found; cannot run deploy/activation scripts' }
+
+  if ($activationOnly) {
+    Write-AutoLog 'INFO' "activation-resume sha=$($targetSha.Substring(0, 12)) attempts=$([int]$pendingActivation.attempts) prior-stage=$($pendingActivation.stage)"
+  }
+
+  if (-not $activationOnly) {
   $merge = Invoke-Git -GitArgs @('merge', '--ff-only', 'origin/main') -AllowFail
   if ($merge.ExitCode -ne 0) {
     Write-AutoLog 'ABORT' "merge-failed sha=$($targetSha.Substring(0, 12)) detail=$(($merge.Output | Select-Object -First 2) -join ' | ')"
@@ -444,18 +511,29 @@ function Invoke-AutoUpdate {
     return 1
   }
 
+  }
+
   # Deployment is live; managed extension activation is the second half of the
   # same contract. Activation failure never rolls back a healthy live host and
-  # never records deployed-sha (so the next tick retries activation).
+  # never records deployed-sha. pending-activation.json makes the next tick an
+  # activation-only retry, so a transient 409 cannot become a maintenance
+  # stop/start loop.
+  if (-not $activationOnly) {
+    Write-PendingActivationState -RuntimeRoot $RuntimeRoot -Sha $targetSha -Attempts 0
+  }
   $activation = Invoke-RuntimeActivationAndVerify -RuntimeRoot $RuntimeRoot -BaseUrl $script:HealthUri.GetLeftPart([UriPartial]::Authority) -ActivationScript (Join-Path $PSScriptRoot 'activate-extension-runtime.ps1') -TimeoutSeconds $ActivationTimeoutSec -HealthTimeoutSeconds $ActivationHealthTimeoutSec -PwshExe $pwsh
   if (-not $activation.Ok) {
-    Write-AutoLog 'ERROR' "activation-failed sha=$($targetSha.Substring(0, 12)) stage=$($activation.Stage) detail=$($activation.Detail) deployed-sha=not-recorded"
+    $attempts = 1
+    if ($null -ne $pendingActivation) { $attempts = [int]$pendingActivation.attempts + 1 }
+    Write-PendingActivationState -RuntimeRoot $RuntimeRoot -Sha $targetSha -Attempts $attempts -Stage ([string]$activation.Stage) -Detail ([string]$activation.Detail)
+    Write-AutoLog 'ERROR' "activation-failed sha=$($targetSha.Substring(0, 12)) stage=$($activation.Stage) detail=$($activation.Detail) deployed-sha=not-recorded activation-only-next=true attempts=$attempts"
     Write-Host "FAIL runtime activation ($($activation.Stage)): $($activation.Detail)" -ForegroundColor Red
     if ($activation.Hint) { Write-Host $activation.Hint -ForegroundColor Yellow }
     return 1
   }
 
   [void](Write-DeployedSha -RuntimeRoot $RuntimeRoot -Sha $targetSha)
+  Clear-PendingActivationState -RuntimeRoot $RuntimeRoot
   Write-AutoLog 'OK' "deployed sha=$targetSha health=serving activation=verified worker-manifest=$($activation.WorkerManifest) build=$($activation.WorkerBuildId)"
   return 0
 }

@@ -436,7 +436,7 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   let tick,release,busy=false;
   const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
   const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",CLOSEOUT_ALARM:"ym-tab-closeout-sweep",wakeBudgetTickWaiters(){},growthPollFromAlarm:noop,
-    jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,listTransport:transport,biliTransport:transport,
+    jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,recoverInterruptedJobs:noop,listTransport:transport,biliTransport:transport,
     readScanTransport:transport,desktopTransport:transport,screenshotTransport:transport,postMetrics:transport,articleTransport:transport,forumRedditTransport:transport,xThreadTransport:transport,w1RenderTransport:transport,
     tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:true,followReadbackBusy:false,
     followJobs:new Set(),nightReviewJobs:new Set(),pollPendingFollowReadback:noop,pollGrowthObservation:noop,

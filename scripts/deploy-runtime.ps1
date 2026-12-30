@@ -550,6 +550,13 @@ function Invoke-DeployRuntimeMain {
 
   $liveHostSynced = $false
   if (($SyncLiveHost -or $LiveSwapOnly) -and (Test-Path -LiteralPath $HostWorkbenchDir)) {
+    $preflightBase = $healthUri.GetLeftPart([UriPartial]::Authority)
+    $preflight = Get-RuntimeActivationPreflight -BaseUrl $preflightBase
+    if (-not $preflight.Clear) {
+      $summary = if ($preflight.Summary) { $preflight.Summary } elseif ($preflight.Detail) { $preflight.Detail } else { 'unknown blocker' }
+      throw "runtime activation preflight blocked live host maintenance ($($preflight.Source)): $summary"
+    }
+    Write-Host "PASS runtime activation preflight clear before live host maintenance ($($preflight.Source))." -ForegroundColor Green
     if (-not $LiveSwapOnly) {
       Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
     }
