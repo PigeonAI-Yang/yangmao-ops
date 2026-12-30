@@ -151,6 +151,40 @@ ck("静态扫描：类型标注与字面量赋值未混写",offenders.length===0
             loaded.assignedOverdue({...waiting,state:"claimed"},30,now)===false,
             "claimed 状态误高亮");
         }
+        if(loaded.mergePublisherShortcuts&&loaded.publisherLaneErrorCopy){
+          const daily=[
+            {day:"2026-12-30",label:"日报 2026-12-30",dir:"G:/media/2026-12-30-daily/delivery"},
+            {day:"2026-12-29",label:"日报 2026-12-29",dir:"G:/media/2026-12-29-daily/delivery"},
+            {day:"2026-12-28",label:"日报 2026-12-28",dir:"G:/media/2026-12-28-daily/delivery"},
+          ];
+          const recent=[
+            {label:"日报 2026-12-25",dir:"G:/media/2026-12-25-daily/delivery",last_used_at:"2026-12-30T01:00:00Z"},
+            {label:"日报 2026-12-27",dir:"G:/media/2026-12-27-daily/delivery",last_used_at:"2026-12-30T00:30:00Z"},
+            {label:"日报 2026-12-26",dir:"G:/media/2026-12-26-daily/delivery",last_used_at:"2026-12-29T23:00:00Z"},
+            {label:"无日期素材",dir:"G:/media/misc",last_used_at:"2026-12-30T02:00:00Z"},
+          ];
+          const labels=loaded.mergePublisherShortcuts(daily,recent).map(x=>x.label);
+          const expect=["日报 2026-12-30","日报 2026-12-29","日报 2026-12-28","日报 2026-12-27","日报 2026-12-26","日报 2026-12-25"];
+          ck("发布中心快捷目录按业务日期倒序",
+            JSON.stringify(labels)===JSON.stringify(expect),
+            "实际得到："+JSON.stringify(labels));
+          const dup=loaded.mergePublisherShortcuts(
+            [daily[0]],
+            [{label:"旧同日期",dir:"G:/media/2026-12-30-other/delivery"},recent[3]],
+          ).map(x=>x.label);
+          ck("发布中心同日期快捷目录去重且非日期排后",
+            JSON.stringify(dup)===JSON.stringify(["日报 2026-12-30","无日期素材"]),
+            "实际得到："+JSON.stringify(dup));
+          const nowMs=Date.parse("2026-12-30T12:05:00Z");
+          const fetchCopy=loaded.publisherLaneErrorCopy("TypeError: Failed to fetch","2026-12-30T12:00:00Z",nowMs);
+          ck("Failed to fetch 报错翻译为中文恢复指引",
+            fetchCopy.text.includes("5 分钟前")&&fetchCopy.text.includes("连接中断")&&fetchCopy.raw==="TypeError: Failed to fetch",
+            "实际得到："+JSON.stringify(fetchCopy));
+          const unknownCopy=loaded.publisherLaneErrorCopy("HTTP 502 from upload adapter","2026-12-30T12:00:00Z",nowMs);
+          ck("未知发布错误保留原文并带中文前缀",
+            unknownCopy.text.includes("未分类错误")&&unknownCopy.raw==="HTTP 502 from upload adapter",
+            "实际得到："+JSON.stringify(unknownCopy));
+        }
       }catch(error){
         const message=String(error && error.message).slice(0,200);
         ck(`导入 ${mod} 无模块顶层异常`,false,`${error && error.constructor && error.constructor.name}: ${message}`);

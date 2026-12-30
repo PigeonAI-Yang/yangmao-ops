@@ -140,6 +140,7 @@ type ExtensionHealth = {
       busy?: boolean;
       active_job_id?: number | null;
       last_error?: string | null;
+      last_error_at?: string | null;
       normal_window_count?: number | null;
     };
   } | null;
@@ -236,6 +237,80 @@ function asStr(v: unknown, fallback = ""): string {
 
 function asBool(v: unknown, fallback = false): boolean {
   return typeof v === "boolean" ? v : fallback;
+}
+
+type PublisherShortcutInput = { dir: string; label: string; day?: string; last_used_at?: string };
+type PublisherShortcut = { dir: string; label: string; day: string | null };
+
+const SHORTCUT_DAY_RE = /(20\d{2}-\d{2}-\d{2})/;
+
+function shortcutDayOf(item: PublisherShortcutInput): string | null {
+  if (item.day && SHORTCUT_DAY_RE.test(item.day)) return item.day;
+  return item.label.match(SHORTCUT_DAY_RE)?.[1] || item.dir.replace(/\\/g, "/").match(SHORTCUT_DAY_RE)?.[1] || null;
+}
+
+// 发布中心快捷目录只按业务日期倒序；daily_shortcuts 优先于 recent_dirs，
+// 同日期只保留先出现（更权威）的目录，非日期目录稳定排在日期目录之后。
+export function mergePublisherShortcuts(
+  daily: PublisherShortcutInput[],
+  recent: PublisherShortcutInput[],
+  limit = 6
+): PublisherShortcut[] {
+  const seenDirs = new Set<string>();
+  const seenDays = new Set<string>();
+  const merged: (PublisherShortcut & { order: number })[] = [];
+  const push = (item: PublisherShortcutInput, order: number) => {
+    if (!item.dir || seenDirs.has(item.dir)) return;
+    const day = shortcutDayOf(item);
+    if (day && seenDays.has(day)) return;
+    seenDirs.add(item.dir);
+    if (day) seenDays.add(day);
+    merged.push({ dir: item.dir, label: item.label, day, order });
+  };
+  daily.forEach((item, i) => push(item, i));
+  recent.forEach((item, i) => push(item, daily.length + i));
+  return merged
+    .sort((a, b) => {
+      if (a.day && b.day) return b.day.localeCompare(a.day) || a.order - b.order;
+      if (a.day) return -1;
+      if (b.day) return 1;
+      return a.order - b.order;
+    })
+    .slice(0, limit)
+    .map(({ dir, label, day }) => ({ dir, label, day }));
+}
+
+function relativeErrorTime(rawAt?: string | null, nowMs = Date.now()): string {
+  const at = Date.parse(rawAt || "");
+  if (!Number.isFinite(at)) return "时间未知";
+  const seconds = Math.max(0, Math.floor((nowMs - at) / 1000));
+  if (seconds < 60) return "刚刚";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days} 天前`;
+  return new Date(at).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+// 扩展车道诊断面向运营而不是开发者控制台：主文案说人话，
+// 原始英文仍保留在次要文本与 title 里供排障。
+export function publisherLaneErrorCopy(error: string, at?: string | null, nowMs = Date.now()) {
+  const raw = String(error || "").trim();
+  const when = relativeErrorTime(at, nowMs);
+  const fetchBroken = /failed to fetch|networkerror|network error/i.test(raw);
+  const detail = fetchBroken
+    ? "发布扩展与工作台连接中断（常见于工作台重启/自动更新窗口），一般会自行恢复；持续出现请重新扫描目录后再试"
+    : "视频发布车道报告了未分类错误；持续出现请重新扫描目录后再试，并按原始错误信息排障";
+  return { when, detail, raw, text: `${when} · ${detail}` };
 }
 
 export function Publisher({ initialDir }: { initialDir?: string }) {
@@ -657,7 +732,10 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
   const browserMeta = BROWSER_STATE_LABEL[browser?.state || ""] || { text: "状态未知", tone: "neutral" as const };
   const queueMeta = QUEUE_STATE_LABEL[queue?.state || ""] || { text: "队列未知", tone: "neutral" as const };
   const heartbeatSeconds = browser?.extension?.heartbeat_age_seconds;
-  const laneError = browser?.extension?.diagnostics?.daily_video_publish?.last_error;
+  const laneDiagnostics = browser?.extension?.diagnostics?.daily_video_publish;
+  const laneError = laneDiagnostics?.last_error;
+  const laneErrorCopy = laneError ? publisherLaneErrorCopy(laneError, laneDiagnostics?.last_error_at) : null;
+  const shortcutItems = mergePublisherShortcuts(overview.daily_shortcuts, overview.recent_dirs);
   const browserNeedsAttention = browser?.state === "offline" || browser?.state === "blocked" || queue?.state === "stalled";
 
   return (
@@ -718,7 +796,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
             {queue.message}
           </p>
         )}
-        {laneError && <p className="ds-note ds-note--danger">视频发布车道最近错误：{laneError}</p>}
+        {laneErrorCopy && (
+          <p className="ds-note ds-note--danger" title={`原始错误：${laneErrorCopy.raw}`}>
+            视频发布车道最近错误：{laneErrorCopy.text}
+            {laneErrorCopy.raw && <span className="pub-error-raw">原始信息：{laneErrorCopy.raw}</span>}
+          </p>
+        )}
         {browser && !browser.can_launch && (
           <p className="ds-note ds-note--danger">
             当前工作台实例未接入受管 Chrome 守护，无法代为一键拉起；请手动打开受管 Chrome 或改用受管宿主实例后点击“刷新链路状态”。
@@ -759,10 +842,10 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
         {(overview.daily_shortcuts.length > 0 || overview.recent_dirs.length > 0) && (
           <div className="pub-shortcuts">
             <span className="pub-shortcuts-label">快捷目录：</span>
-            {overview.daily_shortcuts.map((s) => (
+            {shortcutItems.map((s) => (
               <button
                 type="button"
-                key={`daily-${s.dir}`}
+                key={`shortcut-${s.dir}`}
                 className={scan?.dir === s.dir ? "pub-chip pub-chip--active" : "pub-chip"}
                 title={s.dir}
                 onClick={() => void scanDir(s.dir)}
@@ -770,20 +853,6 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
                 {s.label}
               </button>
             ))}
-            {overview.recent_dirs
-              .filter((r) => !overview.daily_shortcuts.some((d) => d.dir === r.dir))
-              .slice(0, 6)
-              .map((r) => (
-                <button
-                  type="button"
-                  key={`recent-${r.dir}`}
-                  className={scan?.dir === r.dir ? "pub-chip pub-chip--active" : "pub-chip"}
-                  title={r.dir}
-                  onClick={() => void scanDir(r.dir)}
-                >
-                  {r.label}
-                </button>
-              ))}
           </div>
         )}
 

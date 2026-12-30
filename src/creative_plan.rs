@@ -148,21 +148,21 @@ pub(crate) fn field_schema() -> Value {
         "version": SCHEMA_VERSION,
         "fields": [
             {"key":"priority","type":"enum","editable":true,"required":true,
-             "options":enum_options(&PRIORITY_VALUES),"layout":layout(5.5,52,1)},
+             "options":enum_options(&PRIORITY_VALUES),"layout":layout(4.2,34,1)},
             {"key":"format","type":"enum","editable":true,"required":true,
-             "options":enum_options(&FORMAT_VALUES),"layout":layout(6.0,56,1)},
+             "options":enum_options(&FORMAT_VALUES),"layout":layout(4.8,40,1)},
             {"key":"section","type":"enum","editable":true,"required":true,
-             "options":enum_options(&SECTION_VALUES),"layout":layout(4.5,48,1)},
+             "options":enum_options(&SECTION_VALUES),"layout":layout(3.2,28,1)},
             {"key":"carrier","type":"enum","editable":true,"required":true,
-             "options":enum_options(&SECTION_VALUES),"layout":layout(4.5,48,1)},
+             "options":enum_options(&SECTION_VALUES),"layout":layout(3.2,28,1)},
             {"key":"title","type":"text","editable":true,"required":true,
-             "max_length":TITLE_MAX_LEN,"layout":layout(13.0,110,2)},
+             "max_length":TITLE_MAX_LEN,"layout":layout(17.0,110,2)},
             {"key":"direction","type":"text","editable":true,"required":false,
-             "max_length":DIRECTION_MAX_LEN,"layout":layout(12.0,100,2)},
+             "max_length":DIRECTION_MAX_LEN,"layout":layout(16.0,110,2)},
             {"key":"materials","type":"materials","editable":true,"required":false,
-             "max_items":MATERIALS_MAX_ITEMS,"pattern":"^[CP]-\\d{8}-\\d{2,3}$","layout":layout(8.5,84,2)},
+             "max_items":MATERIALS_MAX_ITEMS,"pattern":"^[CP]-\\d{8}-\\d{2,3}$","layout":layout(3.5,56,2)},
             {"key":"gate","type":"text","editable":true,"required":false,
-             "max_length":GATE_MAX_LEN,"layout":layout(7.0,72,2)},
+             "max_length":GATE_MAX_LEN,"layout":layout(1.0,76,2)},
         ]
     })
 }
@@ -1062,7 +1062,7 @@ mod tests {
         let dir = fields.iter().find(|f| f["key"] == "direction").unwrap();
         assert_eq!(dir["max_length"], 2000);
         // 布局键同名同值回填（前端 LAYOUT_DEFAULTS）
-        assert_eq!(prio["layout"]["width_weight"], 5.5);
+        assert_eq!(prio["layout"]["width_weight"], 4.2);
         assert_eq!(prio["layout"]["mobile_span"], 1);
         let title = fields.iter().find(|f| f["key"] == "title").unwrap();
         assert_eq!(title["layout"]["mobile_span"], 2);
