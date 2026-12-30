@@ -308,6 +308,29 @@
       };
     }
 
+    // 上传链路证据的有界副本：逐请求命令/参数/状态/响应体截断——回执
+    // 需要能复盘 INIT→FINALIZE 协议全谱，但 APPEND 与二进制永不进表。
+    function compactUploadEvidence(entries) {
+      if (!Array.isArray(entries)) return null;
+      const compactUrl = (url) => {
+        try {
+          const u = new URL(url);
+          return u.pathname + "?" + [...u.searchParams.entries()]
+            .filter(([k]) => ["command", "media_id", "total_bytes", "media_type", "original_md5", "segment_index"].includes(k))
+            .map(([k, v]) => k + "=" + v).join("&");
+        } catch { return String(url || "").slice(0, 160); }
+      };
+      return entries.slice(0, 24).map(e => ({
+        command: e.command || null,
+        at: e.at || 0,
+        url: compactUrl(e.url).slice(0, 240),
+        postData: typeof e.postData === "string" ? e.postData.slice(0, 600) : null,
+        status: e.responseStatus ?? null,
+        body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 800) : null,
+        body_error: e.bodyError || null,
+      }));
+    }
+
     function compactClickReading(reading) {
       if (!reading || typeof reading !== "object") return null;
       return {
@@ -693,54 +716,81 @@
     // 无 toast、无错误、撰写器不关。12-30 实机取证（attempt c6372112）
     // 三读 hit=true/visible=true 而 final_composer_open 恒 true、零 toast
     // 即此形态。段2 配图为 2.3MB PNG，注入到点击仅 2-3 秒，上传未竟即
-    // 出手是顺理根因。门禁语义与短帖 orderedObserve 同源：FINALIZE 会话
-    // 按 original_md5 逐位绑定齐、无矛盾、无失败响应才放行；等不到即
+    // 出手是顺理根因。门禁语义与短帖 orderedObserve 同源；第二迭代起
+    // 绑定键从单通道 md5 拓为链路证据（FINALIZE 带 md5 按 md5、缺位按
+    // INIT 精确字节+MIME 缝链），并要求服务端处理终局——等不到即
     // 未提交（此时意图未落，车道下一拍安全重办，绝无重投风险）。
     async function awaitThreadUploads(tabId, capture, mediaList, windowEnd) {
       const bind = globalThis.YangmaoUploadBind;
       const diag = [];
-      // 终态分辨（慢/没发/停滞三分）：零上传请求约 10s 即「管道没醒」——
-      // 注入没驱动平台上传是永久形态，死等无意；计数签名 15s 冻结即
-      // 「管道停滞」——慢速网络计数仍在增长时不在此列，宽限到 2 分钟
-      // 轮顶或窗尾。失败一律发生在意图落账前，重办无重投风险。
+      // 链路版门禁（第二迭代）：FINALIZE 不再绑 URL md5 单通道——12-30 实机
+      // 取证证明 X 客户端对该类上传根本不在 URL 带 original_md5。链路证据
+      // 按 INIT(字节+MIME)→响应 media_id→FINALIZE 2xx 缝合,异步处理以
+      // processing_info/STATUS 终局裁决;证据不完整时以管道静默 3s 兜底
+      // ——客户端对未竟处理必定持续轮询,静默即客户端自认终局。
+      // 终态分辨（慢/没发/停滞三分）语义不变,失败一律在意图落账前。
       let lastSignature = null, frozenRounds = 0;
+      const failClosed = async (reason, extra = {}) => ({
+        reason, stage: "upload_finalize",
+        upload_counts: capture.uploadCounts(),
+        upload_diag: diag.slice(-8),
+        upload_evidence: compactUploadEvidence(await capture.uploadEvidence()),
+        ...extra});
       for (let round = 0; round < 240; round++) {
         const stop = networkStop(tabId);
         if (stop) return {stop};
+        const evidence = await capture.uploadEvidence();
         const counts = capture.uploadCounts();
-        const collected = bind.collectUploadSessions(capture.uploadRequests());
-        const binding = bind.bindPositions(mediaList.map(m => ({md5: m.md5})), collected.sessions);
+        const collected = bind.collectUploadChains(evidence);
+        const binding = bind.bindChains(
+          mediaList.map(m => ({md5: m.md5, bytes_len: m.bytes_len, mime: m.mime})),
+          collected.chains);
         const badResponses = Object.entries(counts.responses || {})
           .filter(([status]) => !(Number(status) >= 200 && Number(status) < 300))
           .map(([status, n]) => ({status: Number(status), count: n}));
-        const ready = binding.all_bound && !collected.contradictions.length && !badResponses.length;
+        const boundIds = new Set(binding.positions.filter(p => p.bound).map(p => p.media_id));
+        const boundChains = collected.chains.filter(c => boundIds.has(c.media_id));
+        const failedChains = boundChains.filter(c => c.processing === "failed");
+        const lastActivity = Math.max(0, ...collected.chains.map(c => c.last_activity_at || 0),
+          ...evidence.map(e => e.at || 0));
+        const silentMs = lastActivity ? Date.now() - lastActivity : 0;
+        // 处理终局:显式 complete/succeeded 即决;failed 硬失败;pending/
+        // unknown 由静默兜底——客户端对未竟处理必定按 check_after_secs
+        // 持续轮询 STATUS,管道静默 3s 即客户端视角的终局到达。
+        const processingOk = boundChains.length > 0 && boundChains.every(c =>
+          c.processing === "complete" || c.processing === "succeeded" ||
+          (c.processing !== "failed" && silentMs >= 3000));
+        const finalizeOk = boundChains.length > 0 && boundChains.every(c =>
+          c.finalize && typeof c.finalize.status === "number" &&
+          c.finalize.status >= 200 && c.finalize.status < 300);
+        const ready = binding.all_bound && !collected.contradictions.length &&
+          !badResponses.length && finalizeOk && processingOk;
         const uploadsTotal = counts.init + counts.append + counts.finalize + counts.other;
         diag.push({round, at: Date.now(), init: counts.init, append: counts.append,
           finalize: counts.finalize, md5_sessions: counts.md5_sessions,
-          bound: binding.all_bound, contradictions: collected.contradictions.length,
+          chains: collected.chains.length, bound: binding.all_bound,
+          processing: boundChains.map(c => c.processing).join(","),
+          silent_ms: silentMs, contradictions: collected.contradictions.length,
           bad_responses: badResponses.length});
         if (ready)
           return {ready: true, rounds: round + 1, finalize_ms_span: counts.finalize_ms_span ?? null,
-            media_ids: binding.positions.map(p => p.media_id)};
-        if (uploadsTotal === 0 && round >= 20) {
-          const finalCounts = capture.uploadCounts();
-          return {reason: "thread_upload_never_started", stage: "upload_finalize",
-            upload_counts: finalCounts, upload_diag: diag.slice(-8)};
-        }
-        const signature = uploadsTotal + "/" + counts.finalize + "/" + counts.md5_sessions;
+            media_ids: binding.positions.map(p => p.media_id),
+            chain_proof: binding.positions.map(p => p.chain || null)};
+        if (failedChains.length)
+          return failClosed("thread_upload_processing_failed",
+            {failed_media_ids: failedChains.map(c => c.media_id)});
+        if (uploadsTotal === 0 && round >= 20)
+          return failClosed("thread_upload_never_started");
+        const signature = uploadsTotal + "/" + counts.finalize + "/" + collected.chains.length + "/" +
+          boundChains.map(c => c.processing).join(",");
         frozenRounds = signature === lastSignature ? frozenRounds + 1 : 0;
         lastSignature = signature;
-        if (uploadsTotal > 0 && frozenRounds >= 30) {
-          const finalCounts = capture.uploadCounts();
-          return {reason: "thread_upload_finalize_unconfirmed", stage: "upload_finalize",
-            upload_counts: finalCounts, upload_diag: diag.slice(-8)};
-        }
+        if (uploadsTotal > 0 && frozenRounds >= 30)
+          return failClosed("thread_upload_finalize_unconfirmed");
         if (Date.now() + 500 >= windowEnd) break;
         await waiting(500);
       }
-      const counts = capture.uploadCounts();
-      return {reason: "thread_upload_finalize_unconfirmed", stage: "upload_finalize",
-        upload_counts: counts, upload_diag: diag.slice(-8)};
+      return failClosed("thread_upload_finalize_unconfirmed");
     }
 
     // 撰写器准备共用管线：首页身份已确认→导航原生撰写面→播种归属→
@@ -806,6 +856,7 @@
           if (uploads.stop) return uploads;
           if (uploads.ready !== true) return uploads;
           expected.upload_media_ids = uploads.media_ids;
+          expected.upload_chain_proof = uploads.chain_proof || null;
         }
       }
       // 就绪复读：正文逐字一致+媒体瓷砖实载+发表控件可用，连续两轮一致才交付。
@@ -1262,7 +1313,12 @@
       if (prepared.stop) throw Object.assign(new Error("thread_access_stop"), {stop: prepared.stop});
       if (!prepared.editor || prepared.ready !== true)
         throw Object.assign(new Error(prepared.reason || "reply_preparation_unconfirmed"),
-          prepared.upload_counts ? {capture_forensics: {upload_counts: prepared.upload_counts, upload_diag: prepared.upload_diag}} : {});
+          prepared.upload_counts ? {capture_forensics: {
+            upload_counts: prepared.upload_counts,
+            upload_diag: prepared.upload_diag,
+            ...(prepared.upload_evidence ? {upload_evidence: prepared.upload_evidence} : {}),
+            ...(prepared.failed_media_ids ? {failed_media_ids: prepared.failed_media_ids} : {}),
+          }} : {});
       // 6. 编辑器已备齐——此刻才落唯一提交意图。包体逐字段复核，不符不点击。
       if (run) run.phase = "begin_segment";
       const began = await call(token, {action: "begin_segment", day: job.day, task: job.task,
