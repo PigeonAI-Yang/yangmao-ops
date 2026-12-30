@@ -246,11 +246,11 @@ POST   /api/webhooks/subscriptions/:id/ping
 GET    /api/webhooks/deliveries?limit=30
 ```
 
-创建字段为 `name/url/events`，可选 `enabled/debounce_seconds/channel/recipient`；更新字段同名但均可选。`events` 是标准事件多选或 `["*"]`，`debounce_seconds` 为 `0–300`（默认 `20`）。GET 只返回 `configured:true` 和主机级 `target`，永不回显完整 URL；`https://` 可远端，`http://` 仅 `127.0.0.1/localhost`。
+创建字段为 `name/delivery_type/events`，可选 `url/orca_target/enabled/debounce_seconds/channel/recipient`；更新字段同名但均可选。`delivery_type` 省略时按旧契约默认 `"http"`：此时 `url` 必填，`https://` 可远端，`http://` 仅 `127.0.0.1/localhost`；GET 只返回 `configured:true` 和主机级 `target`，永不回显完整 URL。`delivery_type:"orca_cli"` 是本机团队首选：不传 `url`，必填 `orca_target`，格式限 `bot:<name>`、`automation:<uuid>`、`session:<orca_session_id>`（可裸 UUID），最长 80 字符且不得含控制字符/换行；GET 可回显无密钥的 `orca_target`。编辑时切换投递方式会清除不再使用的一侧配置。`events` 是标准事件多选或 `["*"]`，`debounce_seconds` 为 `0–300`（默认 `20`）。
 
 标准事件：`intake.closed`、`plan.updated`、`writing.submitted_for_review`、`writing.proofed`、`writing.approved`、`writing.assignment_overdue`、`ops.incident`、`webhook.ping`。
 
-同一 `(subscription_id,event_type,day)` 在合并窗口内只发一次 POST。统一 payload：
+同一 `(subscription_id,event_type,day)` 在合并窗口内只发一次投递。统一 payload（HTTP 直接 POST；Orca CLI 用它生成门铃正文与 `--subject`）：
 
 ```json
 {
@@ -270,7 +270,7 @@ GET    /api/webhooks/deliveries?limit=30
 }
 ```
 
-`entities` 最多 20 条。接收端快速返回 2xx、按 `delivery_id` 幂等，并按 `pull_hint` 拉权威 API。失败投递按 5s、15s、60s、300s 退避重试，最近状态由 `/api/webhooks/deliveries` 读取。Orca 折叠主题使用 `subject-from=body.subject`。完整上岗配置和过滤示例见 [onboarding-and-webhooks.md](onboarding-and-webhooks.md#统一事件-webhook-订阅中心)。
+`entities` 最多 20 条。HTTP 接收端快速返回 2xx、按 `delivery_id` 幂等，并按 `pull_hint` 拉权威 API。失败投递按 5s、15s、60s、300s 退避重试，最近状态由 `/api/webhooks/deliveries` 读取；`last_status` 对 HTTP 是响应状态码，对 Orca CLI 是进程退出码。`orca_cli` Bot 投递执行 `orca orchestration send --to <target> --type handoff --subject <subject> --body-file - --retry-request <delivery_id> --json`（正文走 stdin），Automation 投递执行 `orca automations run <uuid> --json`，Session 投递执行 `orca agent send <id> <text> --retry-request <delivery_id> --json`；全部逐参数调用，15 秒超时强杀。默认 Ping 对 `orca_cli` 只做 `orca status` 与目标存在性只读核对，不发消息；仅 `POST {"live":true}` 发送真实测试门铃。HTTP 宿主下 Orca 折叠主题使用 `subject-from=body.subject`。完整上岗配置、四岗推荐订阅和过滤示例见 [onboarding-and-webhooks.md](onboarding-and-webhooks.md#统一事件-webhook-订阅中心)。
 
 旧 `GET/PUT /api/writing-handoff/notification-config` 保持兼容；旧角色 URL 会镜像为默认停用的 `legacy-writing-handoff-<角色>` 订阅，防止双发。`assigned_timeout_minutes` 仍控制看板高亮并作为 `writing.assignment_overdue` 阈值。
 
