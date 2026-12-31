@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -85,6 +85,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         return {id,focused:win.focused};},
       async getAll(){return [{id:9,focused:win.focused,tabs:[...tabs.values()]}];}
     },scripting:{async executeScript({target,args=[],func}){
+      if(func?.name==="apiQuoteScan")
+        return [{result:quoteApiHit?{status:"hit",url:post+"1",diag:{target_quotes:1}}:{status:"template_missing"}}];
       const [cmd,arg]=args;
       if(cmd===undefined)return [{result:timelineScan||{posts:[]}}];
       const tab=tabs.get(target.tabId);
@@ -100,7 +102,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           return [{result:{x:30+drift,y:50,w:80,h:30,hit:!noHit}}];
         }
         case "readback":
-          if(quoteCandidate&&tab?.url===post+"1"){
+          if((quoteCandidate||quoteApiHit)&&tab?.url===post+"1"){
             candidateReads++;
             return [{result:candidateReads<=quoteDetailDelay?null:{url:post+"1"}}];
           }
@@ -1207,4 +1209,125 @@ test("generated extension article core parses markdown hard breaks as one newlin
   assert.equal(seg.texts.length,1);
   assert.equal(seg.texts[0].t,"真实边界"+String.fromCharCode(10)+"正文继续");
   assert.equal(seg.texts[0].type,"unstyled");
+});
+
+test("a matched hydration shell is scrolled into view before waiting for its permalink",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const clipped=body.slice(0,45)+"…显示更多";
+  let wakeCount=0;
+  const article={parentElement:null,scrollIntoView(){wakeCount++;}};
+  const leaf={innerText:clipped,tagName:"DIV",hasAttribute:n=>n==="lang",closest:sel=>sel==="article"?article:null,contains:()=>false,parentElement:null};
+  const bareTime={closest:()=>null};
+  article.querySelector=q=>q==="time"?bareTime:null;
+  article.querySelectorAll=q=>{
+    if(q==="div,span,p")return [leaf];
+    if(q==="time")return [bareTime];
+    return [];
+  };
+  const column={querySelectorAll:q=>q==="article"?[article]:[],querySelector:()=>null};
+  const win={innerHeight:800,scrollY:0,scrollBy(){win.scrollY+=680;}};
+  const document={querySelector:()=>column,querySelectorAll:()=>[column],scrollingElement:{scrollTop:0},documentElement:{scrollTop:0}};
+  const page=vm.runInNewContext(source,{URL,location:{href:profile},document,window:win,setTimeout:fn=>fn()});
+  const result=await page("readback_deep",profile,body,"",identity(profile),post);
+  assert.equal(result.diag.reason,"quote_link_unconfirmed",JSON.stringify(result));
+  assert.equal(wakeCount,1,"the linkless matched row must be pulled into the viewport before hydration waits");
+});
+
+test("quote api scan uses the captured raw-search template and requires quoted-target evidence",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const start=src.indexOf("async function apiQuoteScan(");
+  assert.notEqual(start,-1,"apiQuoteScan must exist");
+  const end=src.indexOf("\n  globalThis.YangmaoArticleQuote",start);
+  const source="("+src.slice(start,end).trim()+")";
+  const target=post.split("/status/")[1],quoteId="1234567890123456790",quoteUrl="https://x.com/ymtuanlive/status/"+quoteId;
+  const quoteText="这篇把 4 步部署流程、模型选型门槛和必须避开的安全红线全拆清了，收藏备查👇";
+  const tweet=(id,text,quoted)=>({rest_id:id,legacy:{full_text:text,...(quoted?{quoted_status_id_str:quoted}:{})},
+    core:{user_results:{result:{core:{screen_name:"ymtuanlive"}}}}});
+  const modernNoteQuote=(id,text,quoted)=>({rest_id:id,legacy:{},
+    note_tweet:{note_tweet_results:{result:{text}}},
+    quoted_tweet_results:{result:{rest_id:quoted}},
+    core:{user_results:{result:{core:{screen_name:"ymtuanlive"}}}}});
+  const payload=tweets=>({data:{search_by_raw_query:{search_timeline:{timeline:{instructions:[
+    {__typename:"TimelineAddEntries",entries:tweets.map((tw,i)=>({entry_id:"tweet-"+i,
+      content:{__typename:"TimelineTimelineItem",content:{__typename:"TimelineTweet",tweet_results:{result:tw}}}}))}
+  ]}}}}});
+  const variables={rawQuery:"quoted_tweet_id:0",count:20,cursor:"CURSOR",querySource:"typed_query",product:"Latest"};
+  const template="https://x.com/i/api/graphql/query123/SearchTimeline?variables="+encodeURIComponent(JSON.stringify(variables))+"&features="+encodeURIComponent("{}");
+  const runScan=async(tweets,options={})=>{
+    const requests=[];
+    const hookEntries=options.hookEntries??[{op:"SearchByRawQuery",status:200,url:template}];
+    const scripts=options.scripts||[];
+    const sandbox={
+      URL,
+      window:{__ymGqlHook:{entries:hookEntries}},
+      document:{cookie:"ct0=test-csrf",getElementsByTagName:()=>scripts.map(text=>({textContent:text}))},
+      fetch:async url=>{requests.push(url);return {status:200,json:async()=>payload(tweets)};},
+    };
+    const fn=vm.runInNewContext(source,sandbox);
+    const result=await fn(post,quoteText);
+    return {result,requests};
+  };
+  const hit=await runScan([modernNoteQuote(quoteId,quoteText,target)]);
+  assert.equal(hit.result.status,"hit",JSON.stringify(hit.result));
+  assert.equal(hit.result.url,quoteUrl);
+  const sent=JSON.parse(new URL(hit.requests[0]).searchParams.get("variables"));
+  assert.equal(sent.rawQuery,"quoted_tweet_id:"+target);
+  assert.equal(sent.cursor,undefined);
+  assert.equal(sent.count,20);
+  assert.equal(sent.querySource,"tdqt");
+  assert.equal(sent.product,"Top");
+  const ssrVariables='{rawQuery:"quoted_tweet_id:0",count:20,product:"Latest",cursor:"CURSOR",'+
+    '__relay_internal__pv__quote_search:!0,optional:void 0}';
+  const ssrScript='window.x={id:"query1234567",name:"SearchByRawQuery",variables:'+ssrVariables+'};';
+  const ssrHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{hookEntries:[],scripts:[ssrScript]});
+  assert.equal(ssrHit.result.status,"hit",JSON.stringify(ssrHit.result));
+  assert.equal(ssrHit.result.url,quoteUrl);
+  assert.match(ssrHit.requests[0],/\/graphql\/query1234567\/SearchByRawQuery\?/);
+  assert.equal(new URL(ssrHit.requests[0]).searchParams.get("features"),"{}");
+  const ssrSent=JSON.parse(new URL(ssrHit.requests[0]).searchParams.get("variables"));
+  assert.equal(ssrSent.rawQuery,"quoted_tweet_id:"+target);
+  assert.equal(ssrSent.cursor,undefined);
+  assert.equal(ssrSent.__relay_internal__pv__quote_search,true);
+  assert.equal(ssrSent.optional,null);
+  const escapedB=JSON.stringify({rawQuery:"quoted_tweet_id:0",count:20,product:"Latest",cursor:"CURSOR"}).replaceAll('"','\\"');
+  const ssrScriptB='key:"query7654321'+escapedB+'",name:"SearchByRawQuery"';
+  const ssrBHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{hookEntries:[],scripts:[ssrScriptB]});
+  assert.equal(ssrBHit.result.status,"hit",JSON.stringify(ssrBHit.result));
+  assert.match(ssrBHit.requests[0],/\/graphql\/query7654321\/SearchByRawQuery\?/);
+  const missingEvidence=await runScan([tweet(quoteId,quoteText,null)]);
+  assert.notEqual(missingEvidence.result.status,"hit","same text without quoted-target evidence must never close the scan");
+  const wrongTarget=await runScan([tweet(quoteId,quoteText,"999999999999999999")]);
+  assert.notEqual(wrongTarget.result.status,"hit","a quote of another post must never close this scan");
+});
+
+test("readonly quote reconciliation confirms an api-discovered quote on its detail page",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteApiHit:true});
+  assert.equal(result.ok,true);
+  assert.equal(result.dedup,true);
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.scan.found,"api_candidate");
+  assert.ok(!calls.includes("menu"),"an api-discovered existing quote must never enter the publishing chain");
+  assert.ok(!calls.includes("submit"),"an api-discovered existing quote must never be reposted");
+});
+
+test("write-path quote preflight also stops at an api-confirmed existing quote",async()=>{
+  const {result,calls}=await replay({quote:true,quoteApiHit:true});
+  assert.equal(result.ok,true);
+  assert.equal(result.dedup,true);
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.scan.found,"api_candidate");
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"api preflight ran write step "+write);
+});
+
+test("write-path /quotes hydration uncertainty still yields to an api-confirmed existing quote",async()=>{
+  const {result,calls}=await replay({quote:true,quoteScanStuck:true,quoteApiHit:true});
+  assert.equal(result.ok,true);
+  assert.equal(result.dedup,true);
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.scan.found,"api_candidate");
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"uncertain preflight with api hit ran write step "+write);
 });
