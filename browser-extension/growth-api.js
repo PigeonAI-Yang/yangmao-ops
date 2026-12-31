@@ -17,6 +17,7 @@
 const GROWTH_X_BEARER = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const GROWTH_GQL_MAX_ENTRIES = 48;
 const GROWTH_GQL_MAX_BODY = 400000;
+const GROWTH_GQL_QUOTE_SEARCH_BODY_MAX_KEPT = 2;
 // HomeTimeline B shadow 测产（CTO msg_ad51133263e2 决议一）：被动解析既有水合
 // 捕获，零合成请求。内存税纪律不变——不持响应体，只在捕获当帧解析出候选摘要
 //（url+截断正文），整 body 随帧释放。缓冲容量有界：批次 30 条、候选累计 500、
@@ -171,13 +172,23 @@ function growthInstallApiCapture() {
     const op = opOf(url);
     if (!op) return;
     const truncated = typeof text === "string" && text.length > GROWTH_GQL_MAX_BODY;
+    const quoteTimelinePage = typeof location !== "undefined" &&
+      /^\/[^/]+\/status\/\d{15,20}\/quotes\/?$/.test(location.pathname || "");
+    const retainSearchBody = quoteTimelinePage && status === 200 && !truncated &&
+      (op === "SearchByRawQuery" || op === "SearchTimeline") && typeof text === "string";
+    if (retainSearchBody) {
+      const retained = entries.filter(entry => typeof entry.body === "string" && entry.body);
+      if (retained.length >= GROWTH_GQL_QUOTE_SEARCH_BODY_MAX_KEPT) retained[0].body = null;
+    }
     entries.push({
       op, url: String(url).slice(0, 4000), method, status,
       bytes: typeof text === "string" ? text.length : 0,
       truncated,
       // 响应体只在同 focal 调试时需要；模板只需要 URL（queryId+features）。
-      // 常态不持体——全站 x.com 标签都在跑此钩，持体是纯内存税。
-      body: null,
+      // 常态不持体——全站 x.com 标签都在跑此钩，持体是纯内存税。/quotes 是
+      // 唯一有界例外：Search 已被单用 transaction id 挡住，页自己的成功响应
+      // 是只读对账唯一能复用的正向证据，最多留两份且绝不跨操作/页面泛化。
+      body: retainSearchBody ? text : null,
       observedAt: Date.now(),
     });
     if (entries.length > GROWTH_GQL_MAX_ENTRIES) entries.splice(0, entries.length - GROWTH_GQL_MAX_ENTRIES);

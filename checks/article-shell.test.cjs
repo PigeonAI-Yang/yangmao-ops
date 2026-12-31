@@ -1277,6 +1277,14 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
   const hit=await runScan([modernNoteQuote(quoteId,quoteText,target)]);
   assert.equal(hit.result.status,"hit",JSON.stringify(hit.result));
   assert.equal(hit.result.url,quoteUrl);
+  const capturedQuote=modernNoteQuote(quoteId,quoteText,target);
+  const capturedBodyEntry={op:"SearchTimeline",status:200,url:template,
+    body:JSON.stringify(payload([capturedQuote]))};
+  const capturedBodyHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{hookEntries:[capturedBodyEntry]});
+  assert.equal(capturedBodyHit.result.status,"hit",JSON.stringify(capturedBodyHit.result));
+  assert.equal(capturedBodyHit.result.url,quoteUrl);
+  assert.equal(capturedBodyHit.requests.length,0,
+    "a successful /quotes search response already captured by the page must be reused without replaying the transaction-gated request");
   const sent=JSON.parse(new URL(hit.requests[0].url).searchParams.get("variables"));
   assert.equal(sent.rawQuery,"quoted_tweet_id:"+target);
   assert.equal(sent.cursor,undefined);
