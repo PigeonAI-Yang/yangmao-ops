@@ -575,17 +575,16 @@ fn terminal_verify_event(tx: &Connection, pub_id: i64, reason: &str, detail: Val
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn order_scan_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt: &Value, at: &str,
-    max_viewports: u64, retry_of: Option<i64>, due_delay_seconds: i64, ordered_by: &str) -> anyhow::Result<Option<i64>> {
-    settle_expired(tx, at)?;
-    if let Some(existing) = scan_in_flight(tx, pub_id)? { return Ok(Some(existing)); }
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let body_norm = norm(package["body"].as_str().unwrap_or(""));
-    let mut fingerprint: String = body_norm.chars().take(30).collect();
-    // item 274:创建响应只能贡献「唯一且可证成功」的直读目标。多个不同
-    // ID、成功 ID 与错误码同现、只有 ID 没有 200 成功响应,都按冲突保留
-    // 待核;此时不起后台扫描,更不能靠主页候选猜一个 ID 出来。
+// timeline_scan 补扫的决策窗:扫描最多读 6 个 viewport(几十帖)。intent
+// 早到沉出这个窗口后,新扫既证不成缺席(顶帖必然晚于 intent)也够不到
+// 候选——补扫纯属浪费,还给平台制造异常滚动行为。mutation 直读
+// (status_verify)与帖龄无关,不受此限。
+const TIMELINE_VERIFY_HORIZON_SECONDS: i64 = 12 * 3600;
+
+// mutation 取证的直读目标判读(item 274 规则,单一实现供下单与陈旧闸
+// 共用):(是否冲突, 直读目标, 全部有效 ID)。冲突=多个不同 ID、成功 ID
+// 与错误码同现、或只有 ID 没有 200 成功响应。
+fn mutation_rest_id_verdict(receipt: &Value) -> (bool, Option<String>, Vec<String>) {
     let mut rest_ids = std::collections::BTreeSet::new();
     let mut has_id_without_success = false;
     let mut has_error_alongside_id = false;
@@ -605,6 +604,21 @@ fn order_scan_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt
     }
     let conflicting = rest_ids.len() > 1 || has_id_without_success || has_error_alongside_id;
     let rest_id = if conflicting { None } else { rest_ids.iter().next().cloned() };
+    (conflicting, rest_id, rest_ids.into_iter().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_scan_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt: &Value, at: &str,
+    max_viewports: u64, retry_of: Option<i64>, due_delay_seconds: i64, ordered_by: &str) -> anyhow::Result<Option<i64>> {
+    settle_expired(tx, at)?;
+    if let Some(existing) = scan_in_flight(tx, pub_id)? { return Ok(Some(existing)); }
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body_norm = norm(package["body"].as_str().unwrap_or(""));
+    let mut fingerprint: String = body_norm.chars().take(30).collect();
+    // item 274:创建响应只能贡献「唯一且可证成功」的直读目标。多个不同
+    // ID、成功 ID 与错误码同现、只有 ID 没有 200 成功响应,都按冲突保留
+    // 待核;此时不起后台扫描,更不能靠主页候选猜一个 ID 出来。
+    let (conflicting, rest_id, rest_ids) = mutation_rest_id_verdict(receipt);
     let base = parse_rfc3339(at).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);
     let due_at = (base + chrono::Duration::seconds(due_delay_seconds)).to_rfc3339();
     let deadline = (base + chrono::Duration::minutes(30)).to_rfc3339();
@@ -667,13 +681,30 @@ fn order_followup_for_unknown(tx: &Connection, pub_id: i64, at: &str, force: boo
         terminal_verify_event(tx, pub_id, "verify_scan_attempts_exhausted", json!({"attempts": attempts}))?;
         return Ok(None);
     }
-    let row: Option<(String, String)> = tx.query_row(
-        "SELECT package,COALESCE(receipt,'') FROM browser_extension_jobs
+    let row: Option<(String, String, String)> = tx.query_row(
+        "SELECT package,COALESCE(receipt,''),intent_at FROM browser_extension_jobs
          WHERE id=?1 AND purpose='publish' AND state='unknown' AND intent_at IS NOT NULL",
-        [pub_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-    let Some((package, receipt)) = row else { return Ok(None) };
+        [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((package, receipt, intent_at)) = row else { return Ok(None) };
     let package: Value = serde_json::from_str(&package)?;
     let receipt: Value = serde_json::from_str(&receipt).unwrap_or_else(|_| json!({"unparsed_prior": receipt}));
+    // 陈旧闸门:intent 沉出 timeline_scan 决策窗后,无直读目标的补扫
+    // 永远证不成缺席也够不到候选,直接终局挂起等人工,不制造扫描风暴。
+    let stale = match (parse_rfc3339(&intent_at), parse_rfc3339(at)) {
+        (Some(intent_t), Some(now)) => now - intent_t > chrono::Duration::seconds(TIMELINE_VERIFY_HORIZON_SECONDS),
+        _ => false,
+    };
+    if stale {
+        let (_conflict, direct_id, _ids) = mutation_rest_id_verdict(&receipt);
+        if direct_id.is_none() {
+            terminal_verify_event(tx, pub_id, "verify_evidence_expired", json!({
+                "intent_at": intent_at,
+                "horizon_seconds": TIMELINE_VERIFY_HORIZON_SECONDS,
+                "meaning": "intent 已沉出 timeline_scan 可读窗口,缺席与候选都不可证,且无 status_verify 直读目标"
+            }))?;
+            return Ok(None);
+        }
+    }
     let retry_of = latest.as_ref().map(|row| row.0);
     let ordered = order_scan_for_unknown(tx, pub_id, &package, &receipt, at, 6, retry_of,
         VERIFY_SCAN_RETRY_DELAY_SECONDS, "auto_unknown_verify_retry")?;
@@ -1075,6 +1106,67 @@ mod tests {
         assert_eq!(queued, 0, "既有证据已能结案时不得再扫");
         let auth: String = c.query_row("SELECT state FROM short_schedule_authorizations WHERE role_task=7", [], |r| r.get(0)).unwrap();
         assert_eq!(auth, "authorized");
+    }
+
+    #[test]
+    fn stale_intent_timeline_scan_is_not_ordered_and_goes_terminal() {
+        // 部署后 sweep 会遇见积压在 unknown 的历史单：intent 早已沉到时间线
+        // 深处,新扫既证不成缺席(顶帖必然比 intent 新)也够不到候选——补扫是
+        // 纯浪费且给平台制造异常滚动。必须直接终局挂起,一单都不得下。
+        let c = memdb();
+        schema(&c).unwrap();
+        let prior = json!({"gen":"postverify-r1","reason":"no_progress",
+            "mutation_evidence":{"seen":false,"mutations":[]}}).to_string();
+        insert_unknown(&c, 517, &prior);
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-14T15:30:00Z").unwrap();
+        assert_eq!(changed, 0, "陈旧 intent 不得补扫");
+        let scans: i64 = c.query_row("SELECT COUNT(*) FROM x_read_scan_jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(scans, 0, "陈旧 intent 一张 scan 都不许下");
+        let terminal: Option<String> = c.query_row(
+            "SELECT json_extract(data,'$.reason') FROM x_read_scan_events WHERE kind='publish_verify_terminal'",
+            [], |r| r.get(0)).optional().unwrap();
+        assert_eq!(terminal.as_deref(), Some("verify_evidence_expired"), "必须留下终局挂起证据");
+        let state: String = c.query_row("SELECT state FROM browser_extension_jobs WHERE id=517", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "unknown", "终局挂起不是结案:状态保持 unknown 等人工");
+        // 幂等:第二轮 sweep 不重复写事件、不下单。
+        let changed2 = reconcile_unknown_publish_jobs(&c, "2026-12-14T15:31:00Z").unwrap();
+        assert_eq!(changed2, 0);
+        let events: i64 = c.query_row("SELECT COUNT(*) FROM x_read_scan_events WHERE kind='publish_verify_terminal'", [], |r| r.get(0)).unwrap();
+        assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn stale_intent_with_direct_mutation_id_still_orders_status_verify() {
+        // 陈旧只对 timeline_scan 成立:mutation 取证给出唯一成功 ID 时,
+        // status_verify 直读单帖与帖龄无关,任何时刻都是决定性证据。
+        let c = memdb();
+        schema(&c).unwrap();
+        let prior = json!({"gen":"postverify-r1","reason":"no_progress",
+            "mutation_evidence":{"seen":true,"mutations":[
+                {"response_status":200,"derived":{"tweet_rest_id":"2130000000000000123"}}
+            ]}}).to_string();
+        insert_unknown(&c, 518, &prior);
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-14T15:30:00Z").unwrap();
+        assert_eq!(changed, 1, "直读目标不受陈旧闸限制");
+        let packet: String = c.query_row("SELECT packet FROM x_read_scan_jobs WHERE state='queued'", [], |r| r.get(0)).unwrap();
+        let packet: Value = serde_json::from_str(&packet).unwrap();
+        assert_eq!(packet["kind"], json!("status_verify"));
+        assert_eq!(packet["url"], json!("https://x.com/ymtuanlive/status/2130000000000000123"));
+    }
+
+    #[test]
+    fn fresh_intent_without_prior_scan_still_orders_timeline_scan() {
+        // 新鲜 intent(12h  horizons 内)没有既有扫描时仍按节律补扫——
+        // 顶部缺席证明与候选发现在这个窗口内都还可能成立。
+        let c = memdb();
+        schema(&c).unwrap();
+        let prior = json!({"gen":"postverify-r1","reason":"no_progress",
+            "mutation_evidence":{"seen":false,"mutations":[]}}).to_string();
+        insert_unknown(&c, 519, &prior);
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-13T15:30:00Z").unwrap();
+        assert_eq!(changed, 1);
+        let packet: String = c.query_row("SELECT packet FROM x_read_scan_jobs WHERE state='queued'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&packet).unwrap()["kind"], json!("timeline_scan"));
     }
 
     #[test]
