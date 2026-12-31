@@ -122,6 +122,8 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS workbench_webhook_due
           ON workbench_webhook_deliveries(status,next_attempt_at,created_at);
+        CREATE INDEX IF NOT EXISTS workbench_webhook_open_batch
+          ON workbench_webhook_deliveries(subscription_id,event_type,day,status,created_at);
         CREATE TABLE IF NOT EXISTS workbench_webhook_delivery_events(
           delivery_id TEXT NOT NULL REFERENCES workbench_webhook_deliveries(delivery_id) ON DELETE CASCADE,
           event_id TEXT NOT NULL REFERENCES workbench_events(event_id) ON DELETE CASCADE,
@@ -398,20 +400,24 @@ pub(crate) fn emit_tx_keyed(
         {
             continue;
         }
-        let base_key = if debounce == 0 || event_type == "webhook.ping" {
-            format!("{event_type}:{day}:{event_id}")
+        let immediate = debounce == 0 || event_type == "webhook.ping";
+        let (delivery_id, dedupe_key, merge) = if immediate {
+            (new_id("whd"), format!("{event_type}:{day}:{event_id}"), false)
         } else {
-            format!("{event_type}:{day}")
-        };
-        let existing: Option<(String, String)> = c.query_row(
-            "SELECT delivery_id,status FROM workbench_webhook_deliveries WHERE subscription_id=?1 AND dedupe_key=?2",
-            params![subscription_id, base_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
-        let (delivery_id, dedupe_key, merge) = match existing {
-            Some((delivery_id, status)) if status == "pending" => (delivery_id, base_key, true),
-            Some(_) => (new_id("whd"), format!("{base_key}:{event_id}"), false),
-            None => (new_id("whd"), base_key, false),
+            let open_batch: Option<String> = c.query_row(
+                "SELECT delivery_id FROM workbench_webhook_deliveries
+                 WHERE subscription_id=?1 AND event_type=?2 AND day=?3 AND status='pending'
+                 ORDER BY created_at DESC LIMIT 1",
+                params![subscription_id, event_type, day],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(open_batch) = open_batch {
+                (open_batch, String::new(), true)
+            } else {
+                let delivery_id = new_id("whd");
+                let dedupe_key = format!("{event_type}:{day}:{delivery_id}");
+                (delivery_id, dedupe_key, false)
+            }
         };
         if merge {
             c.execute(

@@ -374,6 +374,266 @@ fn coalesced_window_posts_once_with_count_and_entities() {
 }
 
 #[test]
+fn debounced_batches_merge_across_multiple_waves_after_delivery() {
+    let (port, server) = spawn_http_server(&[204, 204, 204]);
+    let (dir, db) = temp_db("multiwave-merge");
+    let day = "2026-12-29";
+    {
+        let c = crate::connection(&db).unwrap();
+        add_subscription(&c, &format!("http://127.0.0.1:{port}/hooks/multiwave"), vec!["writing.approved".into()], 300);
+        let tx = c.unchecked_transaction().unwrap();
+        emit_tx(&tx, "writing.approved", day, "wave-1", "第一波", "x", "哈基米", json!({"wave":1})).unwrap();
+        tx.commit().unwrap();
+    }
+    force_due(&db);
+    assert_eq!(drain_once(&db, 4).unwrap(), 1);
+
+    {
+        let c = crate::connection(&db).unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        for n in 1..=3 {
+            let key = format!("wave-2-keyed-{n}");
+            emit_tx_keyed(
+                &tx,
+                "writing.approved",
+                day,
+                &format!("wave-2-keyed-entity-{n}"),
+                &format!("第二波 keyed {n}"),
+                "x",
+                "哈基米",
+                json!({"wave":2,"n":n}),
+                Some(&key),
+            ).unwrap();
+        }
+        for n in 4..=5 {
+            emit_tx(
+                &tx,
+                "writing.approved",
+                day,
+                &format!("wave-2-plain-{n}"),
+                &format!("第二波 plain {n}"),
+                "x",
+                "哈基米",
+                json!({"wave":2,"n":n}),
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let wave2_pending = {
+        let c = Connection::open(&db).unwrap();
+        let rows = c.prepare(
+            "SELECT d.delivery_id,d.status,COUNT(de.event_id)
+             FROM workbench_webhook_deliveries d
+             LEFT JOIN workbench_webhook_delivery_events de ON de.delivery_id=d.delivery_id
+             WHERE d.event_type='writing.approved' AND d.day=?1
+             GROUP BY d.delivery_id,d.status",
+        ).unwrap()
+            .query_map([day], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "第 1 波 delivered 后第 2 波只能新增一个批次");
+        assert!(rows.iter().any(|(_, status, count)| status == "delivered" && *count == 1));
+        let pending = rows.iter().find(|(_, status, _)| status == "pending").unwrap().clone();
+        assert_eq!(pending.2, 5, "第 2 波 keyed + plain 5 条事件必须合并进同一 pending 批次");
+        pending.0
+    };
+    force_due(&db);
+    assert_eq!(drain_once(&db, 4).unwrap(), 1);
+    {
+        let c = Connection::open(&db).unwrap();
+        let status: String = c.query_row(
+            "SELECT status FROM workbench_webhook_deliveries WHERE delivery_id=?1",
+            [wave2_pending],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(status, "delivered");
+    }
+
+    {
+        let c = crate::connection(&db).unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        for n in 1..=3 {
+            emit_tx(
+                &tx,
+                "writing.approved",
+                day,
+                &format!("wave-3-{n}"),
+                &format!("第三波 {n}"),
+                "x",
+                "哈基米",
+                json!({"wave":3,"n":n}),
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    {
+        let c = Connection::open(&db).unwrap();
+        let rows = c.prepare(
+            "SELECT d.status,COUNT(de.event_id)
+             FROM workbench_webhook_deliveries d
+             LEFT JOIN workbench_webhook_delivery_events de ON de.delivery_id=d.delivery_id
+             WHERE d.event_type='writing.approved' AND d.day=?1
+             GROUP BY d.delivery_id,d.status",
+        ).unwrap()
+            .query_map([day], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 3, "第 3 波应另起一个批次，而不是并入已 delivered 批次");
+        assert_eq!(rows.iter().filter(|(status, _)| status == "delivered").count(), 2);
+        assert!(rows.iter().any(|(status, count)| status == "pending" && *count == 3));
+    }
+    force_due(&db);
+    assert_eq!(drain_once(&db, 4).unwrap(), 1);
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3, "三波事件只能投递三次");
+    let counts = requests.iter()
+        .map(|request| serde_json::from_str::<Value>(request_body(request)).unwrap()["count"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(counts, vec![1, 5, 3]);
+    let c = Connection::open(&db).unwrap();
+    let pending: i64 = c.query_row(
+        "SELECT COUNT(*) FROM workbench_webhook_deliveries WHERE status='pending'",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(pending, 0);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn zero_debounce_and_ping_remain_per_event() {
+    let (dir, db) = temp_db("immediate-semantics");
+    {
+        let c = crate::connection(&db).unwrap();
+        let zero_sub = add_subscription(&c, "http://127.0.0.1:9/hooks/zero", vec!["ops.incident".into()], 0);
+        let ping_sub = add_subscription(&c, "http://127.0.0.1:9/hooks/ping", vec!["writing.approved".into()], 300);
+        let tx = c.unchecked_transaction().unwrap();
+        for n in 1..=2 {
+            emit_tx(&tx, "ops.incident", "2026-12-29", &format!("incident-{n}"), "事故", "x", "哈基米", json!({"n":n})).unwrap();
+            emit_tx(&tx, "webhook.ping", "2026-12-29", &ping_sub, "Ping", "", "", json!({"n":n})).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let immediate_rows: i64 = c.query_row(
+            "SELECT COUNT(*) FROM workbench_webhook_deliveries WHERE subscription_id=?1 AND next_attempt_at IS NULL",
+            [zero_sub],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(immediate_rows, 2, "debounce=0 必须保持逐条立即投递");
+        let ping_rows: i64 = c.query_row(
+            "SELECT COUNT(*) FROM workbench_webhook_deliveries WHERE subscription_id=?1 AND event_type='webhook.ping' AND next_attempt_at IS NULL",
+            [ping_sub],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(ping_rows, 2, "webhook.ping 必须保持逐条立即投递");
+        let merged_events: i64 = c.query_row(
+            "SELECT COUNT(*) FROM workbench_webhook_deliveries d
+             WHERE (SELECT COUNT(*) FROM workbench_webhook_delivery_events de WHERE de.delivery_id=d.delivery_id) != 1",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(merged_events, 0, "立即语义的每条投递必须只挂一条事件");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn debounced_batches_do_not_cross_subscription_event_type_or_day() {
+    let (dir, db) = temp_db("batch-isolation");
+    {
+        let c = crate::connection(&db).unwrap();
+        let sub1 = add_subscription(&c, "http://127.0.0.1:9/hooks/sub1", vec!["writing.approved".into(), "writing.proofed".into()], 300);
+        let sub2 = add_subscription(&c, "http://127.0.0.1:9/hooks/sub2", vec!["writing.approved".into()], 300);
+        let tx = c.unchecked_transaction().unwrap();
+        for n in 1..=2 {
+            emit_tx(&tx, "writing.approved", "2026-12-29", &format!("approved-{n}"), "签发", "x", "哈基米", json!({"n":n})).unwrap();
+            emit_tx(&tx, "writing.proofed", "2026-12-29", &format!("proofed-{n}"), "校对", "x", "哈基米", json!({"n":n})).unwrap();
+            emit_tx(&tx, "writing.approved", "2026-12-30", &format!("next-day-{n}"), "次日签发", "x", "哈基米", json!({"n":n})).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let mut q = c.prepare(
+            "SELECT d.subscription_id,d.event_type,d.day,COUNT(de.event_id)
+             FROM workbench_webhook_deliveries d
+             JOIN workbench_webhook_delivery_events de ON de.delivery_id=d.delivery_id
+             GROUP BY d.delivery_id,d.subscription_id,d.event_type,d.day",
+        ).unwrap();
+        let rows = q.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+        }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows.len(), 5, "不同订阅、事件类型和业务日必须各自成批");
+        for (subscription, event_type, day, count) in rows {
+            assert_eq!(count, 2, "{subscription}/{event_type}/{day} 被错误串批或拆批");
+            if event_type == "writing.proofed" {
+                assert_eq!(subscription, sub1, "sub2 未订阅 writing.proofed，不得入批");
+            } else {
+                assert!(subscription == sub1 || subscription == sub2);
+            }
+            assert!(day == "2026-12-29" || day == "2026-12-30");
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn retry_delivery_does_not_absorb_new_events() {
+    let (dir, db) = temp_db("retry-no-merge");
+    {
+        let c = crate::connection(&db).unwrap();
+        add_subscription(&c, "http://127.0.0.1:9/hooks/retry", vec!["plan.updated".into()], 300);
+        let tx = c.unchecked_transaction().unwrap();
+        emit_tx(&tx, "plan.updated", "2026-12-29", "plan-1", "第一条", "", "哈基米", json!({"n":1})).unwrap();
+        tx.commit().unwrap();
+        c.execute("UPDATE workbench_webhook_deliveries SET status='retry'", []).unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        emit_tx(&tx, "plan.updated", "2026-12-29", "plan-2", "第二条", "", "哈基米", json!({"n":2})).unwrap();
+        tx.commit().unwrap();
+    }
+    let c = Connection::open(&db).unwrap();
+    let rows = c.prepare(
+        "SELECT d.status,COUNT(de.event_id)
+         FROM workbench_webhook_deliveries d
+         JOIN workbench_webhook_delivery_events de ON de.delivery_id=d.delivery_id
+         GROUP BY d.delivery_id,d.status",
+    ).unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "retry 批次不得吞掉新事件；新事件必须另起 pending 批次");
+    assert!(rows.iter().any(|(status, count)| status == "retry" && *count == 1));
+    assert!(rows.iter().any(|(status, count)| status == "pending" && *count == 1));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn open_batch_lookup_uses_index() {
+    let (dir, db) = temp_db("open-batch-index");
+    {
+        let c = crate::connection(&db).unwrap();
+        let mut q = c.prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT delivery_id FROM workbench_webhook_deliveries
+             WHERE subscription_id='sub' AND event_type='writing.approved' AND day='2026-12-29' AND status='pending'
+             ORDER BY created_at DESC LIMIT 1",
+        ).unwrap();
+        let plan = q.query_map([], |r| r.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("USING INDEX workbench_webhook_open_batch")
+                || plan.contains("USING COVERING INDEX workbench_webhook_open_batch"),
+            "打开批次查询必须走新索引，实际计划：\n{plan}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn sending_delivery_does_not_absorb_new_events() {
     let (dir, db) = temp_db("sending-race");
     {
