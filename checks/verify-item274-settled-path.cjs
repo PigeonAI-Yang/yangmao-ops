@@ -6,7 +6,7 @@ const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "browser-extension/manifest.json"), "utf8"));
 const entry = manifest.background.service_worker;
 const source = fs.readFileSync(path.join(root, "browser-extension", entry), "utf8");
-const calls = {readPage: [], readLimits: [], navigate: [], finish: [], mutation: 0, waits: 0};
+const calls = {readPage: [], readLimits: [], navigate: [], finish: [], mutation: 0, waits: 0, reloads: []};
 const results = [];
 const assert = (name, ok, detail) => results.push({name, ok: Boolean(ok), detail});
 function assertSource(name, ok) { results.push({name, ok: Boolean(ok), detail: "source assertion"}); }
@@ -17,7 +17,8 @@ const chrome = {
   runtime: {id: "item274-test", lastError: null, getManifest: () => manifest, onMessage: event, onStartup: event},
   storage: {local: {get: async () => ({}), set: async () => {}, remove: async () => {}},
     session: {get: async () => ({}), set: async () => {}, remove: async () => {}}},
-  tabs: {get: async id => ({id, windowId: 1, url: "about:blank", active: true, incognito: false}),
+  tabs: {get: async id => ({id, windowId: 1, url: "about:blank", active: true, incognito: false, status: "complete"}),
+    reload: async id => {calls.reloads.push(id);},
     query: async () => [], sendMessage: async () => ({ok: true}),
     onUpdated: event, onDetached: event, onActivated: event},
   windows: {getLastFocused: async () => ({id: 1, incognito: false}), onFocusChanged: event},
@@ -61,7 +62,7 @@ const EXPECTED = {origin: "https://x.com", account: "@ymtuanlive", body: "sample
 const FINISH_DEADLINE = Date.parse("2026-12-16T09:00:00Z");
 function reset() {
   calls.readPage.length = 0; calls.readLimits.length = 0; calls.navigate.length = 0; calls.finish.length = 0;
-  calls.mutation = 0; calls.waits = 0; nowMs = Date.parse("2026-12-16T08:00:00Z");
+  calls.mutation = 0; calls.waits = 0; calls.reloads.length = 0; nowMs = Date.parse("2026-12-16T08:00:00Z");
 }
 function edge(opts = {}) {
   const edgeFinish={__last:null};
@@ -86,8 +87,8 @@ function edge(opts = {}) {
     finish: edgeFinish.fn = async (state, receipt) => {const rec={state, receipt, at: nowMs};calls.finish.push(rec);edgeFinish.__last=rec;return {state, recorded: true, id: 274};},
     mark(){}, checked: opts.checked || (() => null), readPost,
     navigate: async url => {calls.navigate.push({url, at: nowMs});},
-    annotate: async () => {}, now: clockNow, waiting: async () => {calls.waits++;},
-    tab: {id: 1}, tabLedger: null,
+    annotate: async () => {}, now: clockNow, waiting: opts.waiting || (async () => {calls.waits++;}),
+    tab: {id: 1}, tabLedger: null, onPublicReload: opts.onPublicReload || null,
     originalLink: (value, account) => typeof value === "string" && new URL(value).pathname.startsWith("/" + account.slice(1) + "/status/"),
   };
 }
@@ -128,6 +129,32 @@ async function replay() {
   const deadlineFinish = calls.finish.slice();
   assert("deadline finalizes once and late read is discarded", deadlineResult.state === "unknown" && deadlineFinish.length === 1 && deadlineFinish[0].state === "unknown" && deadlineFinish[0].receipt.reason === "execution_window_elapsed", {deadlineResult, finish: deadlineFinish});
   assert("absolute deadline not reset", FINISH_DEADLINE === Date.parse(edge().deadline), {finishAt: deadlineResult.at});
+  reset();
+  let publicRoundHook = null;
+  let publicReloadBindings = 0;
+  const staleEdge = edge({expectedExtra: {expectsImage: true}, onPublicReload: () => {publicReloadBindings++;}, waiting: async ms => {
+    calls.waits++;
+    // bounded() 的整窗超时也走同一个 waiting；本例专门检验逐轮 hook，
+    // 不让测试时钟的整窗 race 抢在 24 轮模拟读之前收口。
+    if(ms>10000)await new Promise(()=>{});
+  }, readPost: async (input, limit, onRound) => {
+    calls.readPage.push({url: input.permalink, at: nowMs});
+    publicRoundHook = onRound;
+    if(onRound){
+      for(let round = 0; round < 24; round++) {
+        await onRound({reason: "original_media_unconfirmed", image_count: 0,
+          public_diagnostics: {normal_count: 1, row_marks: [], columns: 1}});
+      }
+    }
+    return {media_verified: true, author: "ymtuanlive", permalink: input.permalink,
+      posted_at: "2026-12-16T08:02:00Z", text: "sample", image_count: 1, image_loaded: true,
+      documentId: "doc-status"};
+  }});
+  await settle(staleEdge);
+  assert("public media stale poll triggers one bounded reload", typeof publicRoundHook === "function" &&
+    calls.reloads.length === 1 && calls.reloads[0] === 1 && publicReloadBindings === 1,
+    {hook: typeof publicRoundHook, reloads: calls.reloads.slice(), publicReloadBindings});
+
   reset();
   await settle(edge({purpose: "reconcile", daily: true})); const reconcile = calls.finish[0];
   assert("readback uses readback_deadline after publish deadline", reconcile.state === "confirmed" && calls.finish.length === 1, {reconcile, calls});

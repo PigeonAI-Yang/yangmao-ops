@@ -1291,12 +1291,16 @@ async function main(){
       const row={querySelectorAll:()=>kind==="duplicate"?[img,img]:[img],
         querySelector:()=>kind==="loading"?{closest:q=>q==="article"?row:null,
           getBoundingClientRect:()=>({top:820,bottom:950}),scrollIntoView:()=>{scrolled=true;}}:null};
+      const cardRoot=kind==="card"?{closest:q=>q==="article"?row:null}:null;
       const img={shown:kind!=="hidden",complete:kind!=="loading",naturalWidth:100,naturalHeight:100,
-        closest:q=>q==="article"?(kind==="outside"?null:row):q==="card"&&kind==="card"?{}:null};
+        closest:q=>q==="article"?(kind==="outside"?null:row):
+          q==='[data-testid="card.wrapper"],[data-testid="cardWrapper"]'&&kind==="card"?cardRoot:null};
       const [result]=verifyPhoto({row,expected:{daily:true,expectsImage:true}});
       check("daily photo: "+kind,result.media_verified===(kind==="rendered")&&scrolled===(kind==="loading"));
       let shortScrolled=false;
-      const shortImg={...img,closest:q=>q==="article"?(kind==="outside"?null:shortRow):q==="card"&&kind==="card"?{}:null};
+      const shortCardRoot=kind==="card"?{closest:q=>q==="article"?shortRow:null}:null;
+      const shortImg={...img,closest:q=>q==="article"?(kind==="outside"?null:shortRow):
+        q==='[data-testid="card.wrapper"],[data-testid="cardWrapper"]'&&kind==="card"?shortCardRoot:null};
       const shortRow={querySelectorAll:()=>kind==="duplicate"?[shortImg,shortImg]:[shortImg],
         querySelector:()=>kind==="loading"?{closest:q=>q==="article"?shortRow:null,
           getBoundingClientRect:()=>({top:820,bottom:950}),scrollIntoView:()=>{shortScrolled=true;}}:null};

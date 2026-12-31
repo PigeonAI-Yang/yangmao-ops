@@ -128,6 +128,7 @@ class ReadWorld {
       },
       scripting: {
         executeScript: async ({target, func}) => {
+          if(world.hangDocumentScripts && target.documentIds)return new Promise(()=>{});
           const tab = world.tabs.get(target.tabId);
           if(!tab)throw new Error("No tab with id");
           if(target.documentIds && !target.documentIds.includes(tab.documentId))
@@ -156,6 +157,8 @@ function makeContext(world, clock, server, scanRunner){
   }
   const sandbox = {
     console, URL, structuredClone, AbortSignal,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 25)),
+    clearTimeout,
     crypto: {randomUUID},
     Date: FakeDate,
     chrome: world.api(),
@@ -192,6 +195,7 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   const finishes = [];
   let scanCalls = 0;
   let busyDuringScan = null;
+  let diagnosticsDuringScan = null;
   let transport;
   world.scanResult = tab => {
     if(world.visibility(tab) === "visible")
@@ -201,6 +205,7 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   const scanRunner = async (_grant, adapter) => {
     for(;;) {
       if(busyDuringScan == null)busyDuringScan = transport?.busy?.() ?? null;
+      if(diagnosticsDuringScan == null)diagnosticsDuringScan = transport?.diagnostics?.() ?? null;
       if(stealEveryScan)world.stealFocus();
       scanCalls++;
       const result = await adapter.evalIn(function readProbe(){}, []);
@@ -219,7 +224,7 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
     stops: new Map(),
   });
   await transport.poll();
-  return {clock, world, finishes, scanCalls, transport, busyDuringScan};
+  return {clock, world, finishes, scanCalls, transport, busyDuringScan, diagnosticsDuringScan};
 }
 
 (async () => {
@@ -228,9 +233,12 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
   // (a)+(d) 健康路径：扫描标签导航前激活、窗口聚焦；结案归还 workWindow
   // 原 active 标签与激活前前台窗口。
   {
-    const {world, finishes, scanCalls, transport, busyDuringScan} = await runScenario({});
+    const {world, finishes, scanCalls, transport, busyDuringScan, diagnosticsDuringScan} = await runScenario({});
     assert.equal(scanCalls, 1);
     assert.equal(busyDuringScan, true, "扫描执行期 diagnostics busy 必须挡住扩展换装");
+    assert.equal(diagnosticsDuringScan?.read_scan?.state, "claimed",
+      "claim 后必须立即露出 read_scan 在途诊断");
+    assert.equal(diagnosticsDuringScan?.read_scan?.job_id, 287);
     assert.equal(transport.busy(), false);
     assert.equal(transport.diagnostics().lane, "x-read");
     assert.equal(transport.diagnostics().busy, false);
@@ -273,9 +281,9 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
     assert.deepEqual(finish.detail.activation.recoveries.map(item => item.delay_ms), [300, 1000, 2000]);
     const activationAttempts = world.calls.filter(call => call === "tabs.update:100:active").length;
     assert.equal(activationAttempts, 4, "导航前 1 次 + 有界重激活 3 次，不得继续抢焦");
-    assert.ok(scanCalls > 100, "visibility 等待应持续多轮后由上限收口");
-    assert.equal(finish.detail.visibility_timeout.cap_ms, 600000,
-      "20min deadline 下 cap 应取 min(10min, deadline-15s)=600s");
+    assert.ok(scanCalls > 50, "visibility 等待应持续多轮后由上限收口");
+    assert.equal(finish.detail.visibility_timeout.cap_ms, 120000,
+      "status_verify 20min deadline 下 cap 应收紧为 min(2min, deadline-15s)=120s");
     assert.ok(finish.detail.visibility_timeout.waited_ms >= finish.detail.visibility_timeout.cap_ms);
     assert.equal(finish.detail.visibility_timeout.last_visibility_state, "hidden");
     assert.equal(finish.detail.visibility_timeout.window.id, 3);
@@ -290,14 +298,46 @@ async function runScenario({stealEveryScan = false, deadlineMs}){
     console.log("PASS x-read bounded reactivation and visibility timeout");
   }
 
-  // deadline 余量约束：短租约不能借满 10 分钟cap冲过 deadline-15s。
+  // executeScript 永悬必须有界收口：扫描提取注入被渲染面冻结时，
+  // 不能占住 claimed 到服务端租约过期。
+  {
+    const clock = new FakeClock();
+    const world = new ReadWorld(clock);
+    const finishes = [];
+    world.hangDocumentScripts = true;
+    world.scanResult = tab => ({found: {status_id: "1234567890123456789"}, article_count: 1});
+    const scanRunner = async (_grant, adapter) => {
+      await adapter.evalIn(function hangingProbe(){}, []);
+      return {kind: "status_verify", stop_reason: "unreachable"};
+    };
+    const server = makeServer(clock, finishes);
+    const sandbox = makeContext(world, clock, server, scanRunner);
+    const transport = sandbox.YangmaoReadScanTransport.create({
+      engine: () => "chrome",
+      pairingToken: async () => "pairing",
+      waiting: async ms => {clock.advance(ms);},
+      reloading: () => false,
+      stops: new Map(),
+    });
+    await transport.poll();
+    assert.equal(finishes.length, 1);
+    assert.equal(finishes[0].outcome, "failed", JSON.stringify(finishes[0]));
+    assert.equal(finishes[0].reason, "script_injection_timeout");
+    assert.equal(finishes[0].detail.injection_timeout.phase, "extraction_probe");
+    assert.equal(finishes[0].detail.injection_timeout.budget_ms, 20000);
+    assert.equal(finishes[0].detail.diagnostics.read_scan.state, "failed");
+    console.log("PASS x-read executeScript bounded timeout");
+  }
+
+  // deadline 余量约束：短租约不能借满 status_verify 2 分钟cap冲过 deadline-15s。
   {
     const {clock, finishes} = await runScenario({stealEveryScan: true, deadlineMs: 5 * 60 * 1000});
     const finish = finishes[0];
     assert.equal(finish.reason, "read_scan_visibility_timeout");
     assert.ok(finish.detail.visibility_timeout.cap_ms < 285000,
       "首次不可见发生在激活尝试后，cap 必须短于 deadline-15s 的理论上限");
-    assert.ok(finish.detail.visibility_timeout.cap_ms > 270000);
+    assert.ok(finish.detail.visibility_timeout.cap_ms >= 100000,
+      "status_verify 配置上限应收口到 2 分钟量级");
     assert.ok(clock.now <= Date.parse("2026-12-29T12:05:00Z"), "必须在短 deadline 前收口");
     console.log("PASS x-read visibility cap respects deadline reserve");
   }

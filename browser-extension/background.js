@@ -1230,7 +1230,19 @@ async function inspect(phase, expected) {
         // 形态（x-lists mediaImgs 同法）；quote/链接卡内的图经
         // quoteTweet+role=link 与 cardSelector 双重排除，不计入配图。
         const photoSelector='[data-testid="tweetPhoto"] img,img[src*="pbs.twimg.com/media/"]';
-        const notQuoted=img=>!img.closest('[data-testid="quoteTweet"],[role="link"]');
+        const quoteishSelector='[data-testid="quoteTweet"],[role="link"]';
+        const quoteRootOf=node=>{
+          const root=node.closest(quoteishSelector);
+          if(!root||root.closest(tweet)!==row)return null;
+          if(root.matches('[data-testid="quoteTweet"]'))return root;
+          const quoteStatusLink=Array.from(root.querySelectorAll('a[href*="/status/"]')).some(anchor=>{
+            const href=anchor.getAttribute("href")||anchor.href||"";
+            return /^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/[A-Za-z0-9_]{1,15}\/status\/\d{1,25}(?:\/?(?:[?#]|$))/i.test(href);
+          });
+          return quoteStatusLink||root.querySelector('time[datetime]')||
+            root.querySelector('[data-testid="tweetText"],[data-testid="quoteTweet"]')?root:null;
+        };
+        const notQuoted=img=>!quoteRootOf(img);
         const expectsImageEarly=expected.expectsImage===true;
         const orderedEarly=Number.isSafeInteger(expected.orderedCount)?expected.orderedCount:null;
         // 12-23 r145：纯文字短帖若正文含裸域名（job513: mistral.ai），X 可能生成外链预览卡；改版后卡片外层
@@ -1250,15 +1262,27 @@ async function inspect(phase, expected) {
             return true;
           }catch{return false;}
         };
-        const rawImgs=(expected.daily&&direct?Array.from(row.querySelectorAll(photoSelector))
-          .filter(img=>img.closest(tweet)===row&&rendered(img)&&notQuoted(img)):inRow(photoSelector).filter(notQuoted))
-          .filter(img=>!img.closest(cardSelector));
+        const externalPreviewRoot=node=>{
+          const testidCard=node.closest('[data-testid="card.wrapper"],[data-testid="cardWrapper"]');
+          if(testidCard&&testidCard.closest(tweet)===row)return testidCard;
+          const linked=node.closest('[role="link"]');
+          if(!linked||linked.closest(tweet)!==row)return null;
+          const anchors=linked.matches('a[href]')?[linked]:Array.from(linked.querySelectorAll('a[href]'));
+          return anchors.some(anchor=>{const target=linkTarget(anchor);return target&&target.origin!==expected.origin;})?linked:null;
+        };
+        // 媒体行内枚举不能再走 visible()/inRow：X 会把仍真实渲染的媒体
+        // 子树标成 aria-hidden（无障碍树去重），rendered() 已排除 hidden/
+        // display:none/零矩形；这里只按行归属与真实渲染过滤。
+        const rowMediaNodes=()=>Array.from(row.querySelectorAll(photoSelector))
+          .filter(img=>img.closest(tweet)===row);
+        const rawImgs=rowMediaNodes()
+          .filter(img=>rendered(img)&&notQuoted(img)&&!externalPreviewRoot(img));
         const previewImgs=rawImgs.filter(previewCardImage);
         const imgs=rawImgs.filter(img=>!previewCardImage(img));
         if(direct&&(expected.expectsImage||expected.orderedCount)&&
            (!imgs.length||imgs.some(img=>!img.complete||!img.naturalWidth))){
           const photo=row.querySelector('[data-testid="tweetPhoto"]')||row.querySelector('img[src*="pbs.twimg.com/media/"]');
-          if(photo&&photo.closest(tweet)===row&&!photo.closest(cardSelector)){
+          if(photo&&photo.closest(tweet)===row&&notQuoted(photo)&&!externalPreviewRoot(photo)){
             const rect=photo.getBoundingClientRect();
             if(rect.top>=innerHeight||rect.bottom<=0)photo.scrollIntoView({block:"center",behavior:"instant"});
           }
@@ -1275,6 +1299,23 @@ async function inspect(phase, expected) {
       // 配图核验按原稿已审媒体数(由办理时包里的 media 决定,reconcile 也照旧),
       // 有图稿必须一图且完整加载,纯文字稿必须零图。
       const expectsImage=expected.expectsImage===true;
+        const mediaSampleOf=node=>{
+          const ancestors=[];
+          for(let current=node.parentElement;current&&current!==row&&ancestors.length<4;current=current.parentElement){
+            const role=current.getAttribute("role")||null;
+            const ariaHidden=current.getAttribute("aria-hidden");
+            if(role||ariaHidden!==null)ancestors.push({role,aria_hidden:ariaHidden});
+          }
+          return {
+            src:String(node.currentSrc||node.src||"").slice(0,160),alt:String(node.alt||"").slice(0,48),
+            anchor:node.closest("a[href]")?.href?.slice(0,160)||null,loaded:Boolean(node.complete&&node.naturalWidth),
+            visible:Boolean(rendered(node)),closest_role:node.closest("[role]")?.getAttribute("role")||null,
+            closest_aria_hidden:Boolean(node.closest('[aria-hidden="true"]')),ancestors};
+        };
+        // 有图期望被过滤到零时，保留过滤前的 pbs media 原始节点。样本只作
+        // 诊断，不参与裁决；祖先 role/aria-hidden 用来分辨引用卡误杀、
+        // 无障碍树遮蔽与真缺图。
+        const mediaSampleNodes=expectsImage&&imgs.length===0?rowMediaNodes():imgs;
         return [{account:expected.account,body:checked.body,...clocks[0],link_evidence:checked.evidence,
         body_readback:checked.bodyReadback,...(expected.daily?{emoji_observation:emojiObservation}:{}),
         link_card_count:checked.cardCount,link_card_target_verified:checked.cardTargetVerified,
@@ -1287,9 +1328,7 @@ async function inspect(phase, expected) {
           expectsImage?(imgs.length===1&&Boolean(image)):imgs.length===0,
         ...(previewImgs.length?{preview_images_excluded:previewImgs.length}:{}),
         ...((orderedCount!=null?(imgs.length!==orderedCount||!mediaItems.every(item=>item.loaded)):
-             expectsImage?(imgs.length!==1||!image):imgs.length!==0)?{media_samples:imgs.slice(0,6).map(node=>({
-               src:String(node.currentSrc||node.src||"").slice(0,160),alt:String(node.alt||"").slice(0,48),
-               anchor:node.closest("a[href]")?.href?.slice(0,160)||null,loaded:Boolean(node.complete&&node.naturalWidth)}))}:{}),
+             expectsImage?(imgs.length!==1||!image):imgs.length!==0)?{media_samples:mediaSampleNodes.slice(0,6).map(mediaSampleOf)}:{}),
         ...(mediaItems?{media_items:mediaItems}:{})}];
       });
     }
@@ -3444,6 +3483,7 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
 // 浏览器读页、导航、时钟与写账通过参数进入，便于只从已提交后路径回放。
 async function settlePublishedReadback({job,expected,known,intentAt,deadline,daily,capture,
   finish,mark,checked,readPost,navigate,annotate,now,waiting,tab,tabLedger,
+  onPublicReload=null,
   originalLink:originalLinkFn=originalLink,isOrdered=false,mergeBindings=()=>{},
   orderedTileFacts=null,orderedApproved=[],view=null,
   intentAt:readbackIntentAt=null}){
@@ -3482,9 +3522,34 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
     if(remaining<=0)return Promise.resolve({reason:"execution_window_elapsed",stage:phase,deadline:job.deadline});
     return Promise.race([promise,waiting(remaining).then(()=>({reason:"execution_window_elapsed",stage:phase,deadline:job.deadline}))]);
   };
+  // 发后直读的 X 媒体懒加载偶发卡在同一文档：正文已连续命中而媒体仍为 0
+  // 时，继续原地轮询只是在重复同一快照。12 轮后最多做一次受控整页 reload，
+  // 重新水合后再读；不重载第二轮，避免 profile 扫描历史上出现过的 reload 风暴。
+  const publicMediaReload={staleRounds:0,used:false};
+  const publicMediaRoundHook=async value=>{
+    const stalled=value?.public_diagnostics?.normal_count===1&&(value?.image_count||0)===0;
+    publicMediaReload.staleRounds=stalled?publicMediaReload.staleRounds+1:0;
+    if(!stalled||publicMediaReload.used||publicMediaReload.staleRounds<12||!tab||!Number.isSafeInteger(tab.id))return;
+    publicMediaReload.used=true;
+    mark("public_media_reload",{stale_rounds:publicMediaReload.staleRounds});
+    try{
+      await chrome.tabs.reload(tab.id);
+      if(typeof onPublicReload==="function")await onPublicReload({reason:"stale_media"});
+      const settleUntil=now()+8000;
+      for(;;){
+        await waiting(400);
+        if(windowEnd!==null&&now()>=windowEnd)break;
+        const live=await chrome.tabs.get(tab.id).catch(()=>null);
+        if(live&&live.status==="complete"&&!live.pendingUrl)break;
+        if(now()>=settleUntil)break;
+      }
+    }catch{}
+  };
   const boundedUntil=async(phase,predicate,input,limit)=>{
-    if(readPost)return bounded(readPost({...input,phase},limit),phase);
-    return until(phase,predicate,input,limit);
+    const onRound=phase==="public"&&(input.expectsImage===true||Number.isSafeInteger(input.orderedCount))?
+      publicMediaRoundHook:null;
+    if(readPost)return bounded(readPost({...input,phase},limit,onRound),phase);
+    return until(phase,predicate,input,limit,onRound);
   };
   // The original r53 post-submit block is retained below with only injected
   // boundaries: `until` reads through readPost, finish writes through finishOnce,
@@ -3538,6 +3603,7 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
       lastRead=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt:readbackIntentAt});
       if(lastRead&&lastRead.reason==="execution_window_elapsed")return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_verify",deadline:job.deadline})};
       if(lastRead.stop)return {doc:publicDocument,booked:await finishOnce("access_stop",{...lastRead.stop,permalink:known})};
+      if(lastRead?.documentId)publicDocument=lastRead.documentId;
       tweetMedia=await readTweetMedia();
       const domItems=(lastRead.media_items||[]).map(it=>({position:it.position,loaded:it.loaded,media_key:it.media_id}));
       verdict=YangmaoUploadBind.evaluateMediaProof(domItems,tweetMedia,provenIds,orderedApproved.length,weakPolicy);
@@ -3553,6 +3619,7 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
         if(windowEnd!==null&&now()>=windowEnd)return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public_reload",deadline:job.deadline})};
         try{
           await chrome.tabs.reload(tab.id);
+          if(typeof onPublicReload==="function")await onPublicReload({reason:"ordered_verify_reload"});
           const settleUntil=now()+8000;
           for(;;){
             await waiting(400);
@@ -4016,7 +4083,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         value=await view(phase,input);
         // 逐轮观察钩子（issue #346）：toast 等实况证据生命周期短于整个
         // 轮询窗,只在末轮读快照必然漏采;钩子只做采集,不影响相位判定。
-        if(onRound)try{onRound(value);}catch{}
+        if(onRound)try{await onRound(value);}catch{}
         if(value.exception)lastException=value.exception;
         if(value.reason==="page_script_exception")return value;
         // 冻结三件套:注入超时说明页面/实例 JS 面已死,重试注进去
@@ -4773,9 +4840,10 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     const settledReadback=await settlePublishedReadback({
       job,expected,known,intentAt:filedIntentAt,deadline:job.deadline,daily,capture,finish,mark,checked,
       isOrdered,mergeBindings,
-      readPost:async(input,limit)=>{
-        return await until("public",x=>x.media_verified===true,input,limit);
+      readPost:async(input,limit,onRound)=>{
+        return await until("public",x=>x.media_verified===true,input,limit,onRound);
       },
+      onPublicReload:()=>{publicDocument=null;},
       navigate:async(url,t)=>{
         if((await chrome.tabs.get(t.id)).url!==url){
           if(isOrdered&&!capture){capture=createUploadCapture();try{await capture.attach(t.id);}catch{capture=null;}}

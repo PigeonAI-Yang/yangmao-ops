@@ -1017,6 +1017,80 @@ async function main() {
     ck("D8 split body accepted", !r.reason, r.reason);
   }
 
+  // ============ D350. public_readback 单图媒体选择（Issue #350 复现）============
+  function publicReadbackFixture(mediaHtml, body = "Hello world post body") {
+    return `<main><article>
+      <div class="header"><a href="/ymtuanlive"><span>羊毛团 @ymtuanlive</span></a>
+        <a href="${PERM}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
+      <div class="body" lang="en">${body}</div>
+      ${mediaHtml || ""}
+    </article></main>`;
+  }
+  function loadPublicImages(dom) {
+    for(const img of dom.window.document.querySelectorAll('img[src*="pbs.twimg.com/media/"]')) {
+      Object.defineProperty(img, "complete", {value: true});
+      Object.defineProperty(img, "naturalWidth", {value: 640});
+      Object.defineProperty(img, "naturalHeight", {value: 360});
+    }
+  }
+  function publicExpected(over = {}) {
+    return {...EXPECTED_BASE, body: "Hello world post body", permalink: PERM,
+      intentAt: POSTED_AT, expectsImage: true, ...over};
+  }
+
+  {
+    const media = `<div role="link" class="media-link">
+      <a href="${PERM}/photo/1"><img src="https://pbs.twimg.com/media/LINKWRAPPED/photo.jpg" alt="image"></a>
+    </div>`;
+    const dom = makeDom(publicReadbackFixture(media), PERM);
+    loadPublicImages(dom);
+    const inspect = loadInspect(dom);
+    const r = await inspect("public", publicExpected());
+    ck("D350 role=link wrapped media counted", r.media_verified === true && r.image_count === 1,
+      {reason: r.reason, image_count: r.image_count, samples: r.media_samples});
+  }
+
+  {
+    const media = `<div role="link" aria-hidden="true" class="media-link">
+      <a href="${PERM}/photo/1"><img src="https://pbs.twimg.com/media/ARIAHIDDEN/photo.jpg" alt="image"></a>
+    </div>`;
+    const dom = makeDom(publicReadbackFixture(media), PERM);
+    loadPublicImages(dom);
+    const inspect = loadInspect(dom);
+    const r = await inspect("public", publicExpected());
+    ck("D350 aria-hidden rendered media counted", r.media_verified === true && r.image_count === 1,
+      {reason: r.reason, image_count: r.image_count, samples: r.media_samples});
+  }
+
+  {
+    const quote = `<div role="link" class="quote">
+      <a href="${ORIGIN}/someone/status/${SID_OTHER}"><time datetime="${POSTED_AT}">Dec 18</time></a>
+      <div>quoted body</div>
+      <img src="https://pbs.twimg.com/media/QUOTED/photo.jpg" alt="quoted">
+    </div>`;
+    const dom = makeDom(publicReadbackFixture(quote), PERM);
+    loadPublicImages(dom);
+    const inspect = loadInspect(dom);
+    const r = await inspect("public", publicExpected({expectsImage: false}));
+    ck("D350 quote card media still excluded", r.media_verified === true && r.image_count === 0,
+      {reason: r.reason, image_count: r.image_count, samples: r.media_samples});
+  }
+
+  {
+    const media = `<div role="link" aria-hidden="true" hidden class="media-link">
+      <a href="${PERM}/photo/1"><img src="https://pbs.twimg.com/media/FILTERED/photo.jpg" alt="image"></a>
+    </div>`;
+    const dom = makeDom(publicReadbackFixture(media), PERM);
+    loadPublicImages(dom);
+    const inspect = loadInspect(dom);
+    const r = await inspect("public", publicExpected());
+    const sample = Array.isArray(r.media_samples) && r.media_samples[0];
+    ck("D350 media_samples raw fallback", r.reason === "original_media_unconfirmed" &&
+      r.image_count === 0 && sample && sample.src.includes("FILTERED") &&
+      sample.closest_role === "link" && sample.closest_aria_hidden === true,
+      {reason: r.reason, image_count: r.image_count, samples: r.media_samples});
+  }
+
   // ============ E. x-read-scan 批量/单帖提取 ============
   const SID_A = sidFor(Date.now() - 7200000);
   const SID_B = sidFor(Date.now() - 5400000);

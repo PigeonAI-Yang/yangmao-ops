@@ -11,20 +11,52 @@
   // 工作台浏览器是业务专用窗口，短暂激活可接受，但重激活必须有界。
   const READ_SCAN_FOCUS_REACTIVATE_MAX = 3;
   const READ_SCAN_FOCUS_REACTIVATE_DELAYS_MS = [300, 1000, 2000];
-  // READ_SCAN_VISIBILITY_WAIT_CAP_MS：照 x-list VISIBILITY_WAIT_CAP_MS
-  // 的 10 分钟裁决。超时不再等到 lease deadline 变 undelivered，而是
-  // 明确 failed 交回并带窗口/标签/前台取证。
+  // READ_SCAN_VISIBILITY_WAIT_CAP_MS：timeline 扫描仍照 x-list 的 10 分钟
+  // 裁决；status_verify 是单帖精准核验，10 分钟静默会压住后续对账（#350
+  // scan#285），收紧为 2 分钟。超时不再等到 lease deadline 变 undelivered，
+  // 而是明确 failed 交回并带窗口/标签/前台取证。
   const READ_SCAN_VISIBILITY_WAIT_CAP_MS = 10 * 60 * 1000;
-  // deadline 前余量：上限取 min(10min, deadline-15s)，给关闭标签、
+  const READ_SCAN_STATUS_VERIFY_VISIBILITY_WAIT_CAP_MS = 2 * 60 * 1000;
+  // executeScript 冻结三件套同口径：读路径注入 20 秒足够；promise 永悬时
+  // 必须按失败交回，不能占住 claimed 到服务端 lease deadline。
+  const READ_SCAN_INJECTION_TIMEOUT_MS = 20 * 1000;
+  // deadline 前余量：上限取 min(kind cap, deadline-15s)，给关闭标签、
   // 归还前台和 finish 上报留时间，避免客户端成功了却仍被服务端判过期。
   const READ_SCAN_DEADLINE_RESERVE_MS = 15000;
 
+  async function runInjection(init, phase, budgetMs = READ_SCAN_INJECTION_TIMEOUT_MS) {
+    let timer = null;
+    try {
+      return await Promise.race([
+        init,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("script_injection_timeout"), {
+            code: "script_injection_timeout", phase: typeof phase === "string" ? phase : null,
+            budget_ms: budgetMs,
+          })), budgetMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   function create({engine, pairingToken, waiting, reloading, stops}) {
     let busy = false;
-    const diagnosticsState = {last_result: null};
+    const diagnosticsState = {last_result: null, read_scan: null};
     const noteResult = (result, extra) => {
       diagnosticsState.last_result = {at: new Date().toISOString(), result, ...(extra || {})};
     };
+    const noteReadScan = (state, job, extra) => {
+      diagnosticsState.read_scan = {at: new Date().toISOString(), state,
+        job_id: job?.id ?? null, kind: job?.packet?.kind || null,
+        url: typeof job?.packet?.url === "string" ? job.packet.url.slice(0, 160) : null,
+        deadline: job?.deadline || null, ...(extra || {})};
+    };
+    const diagnosticsSnapshot = () => ({
+      last_result: diagnosticsState.last_result,
+      read_scan: diagnosticsState.read_scan,
+    });
 
     async function call(token, body) {
       const response = await fetch(endpoint, {method: "POST", signal: AbortSignal.timeout(8000), headers: {
@@ -52,8 +84,10 @@
       };
       // 上限从「连续不可见首次发生」起算，并同时受 lease deadline 前
       // 15 秒余量约束；扫描前半段已耗时时，后半段不能借满 10 分钟冲出 deadline。
+      const configuredVisibilityWaitCapMs = () => packet.kind === "status_verify" ?
+        READ_SCAN_STATUS_VERIFY_VISIBILITY_WAIT_CAP_MS : READ_SCAN_VISIBILITY_WAIT_CAP_MS;
       const visibilityWaitCapFor = startedAt => Math.max(0, Math.min(
-        READ_SCAN_VISIBILITY_WAIT_CAP_MS,
+        configuredVisibilityWaitCapMs(),
         deadline - startedAt - READ_SCAN_DEADLINE_RESERVE_MS,
       ));
       let visibilityWaitCapMs = null;
@@ -62,8 +96,11 @@
       const scanErrorDetail = error => {
         const detail = error?.stopEvidence ? {stop_evidence: error.stopEvidence} : {};
         if (error?.visibilityTimeout) detail.visibility_timeout = error.visibilityTimeout;
+        if (error?.code === "script_injection_timeout") detail.injection_timeout = {
+          phase: error.phase || null, budget_ms: error.budget_ms || null,
+        };
         detail.activation = activationTelemetry;
-        detail.diagnostics = {last_result: diagnosticsState.last_result};
+        detail.diagnostics = diagnosticsSnapshot();
         return detail;
       };
       // 运行时 telemetry 只有 4KB 预算；完整窗口几何/取证留在 finish receipt，
@@ -169,7 +206,7 @@
           phase,
           waited_ms: Date.now() - startedAt,
           cap_ms: visibilityWaitCapMs,
-          configured_cap_ms: READ_SCAN_VISIBILITY_WAIT_CAP_MS,
+          configured_cap_ms: configuredVisibilityWaitCapMs(),
           deadline_reserve_ms: READ_SCAN_DEADLINE_RESERVE_MS,
           last_visibility_state: lastVisibilityState,
           window: w ? {id: w.id, state: w.state, focused: w.focused, left: w.left, top: w.top,
@@ -247,7 +284,7 @@
           if (!current) throw new Error("read_scan_tab_lost");
           await reactivateIfNeeded("navigation_probe");
           if (current.url && current.url.startsWith("https://x.com/") && !current.pendingUrl) {
-            const [probe] = await chrome.scripting.executeScript({
+            const [probe] = await runInjection(chrome.scripting.executeScript({
               target: {tabId, frameIds: [0]},
               func: () => ({
                 href: location.href,
@@ -255,7 +292,7 @@
                 text_head: (document.body?.innerText || "").slice(0, 300),
                 visibility: document.visibilityState,
               }),
-            }).catch(() => [null]);
+            }), "navigation_probe").catch(() => [null]);
             if (probe?.result?.article || (probe?.result && /该页面不存在|doesn.?t exist/i.test(probe.result.text_head || ""))) {
               hydrated = true;
               break;
@@ -284,9 +321,9 @@
 
         // 文档绑定: 后续所有注入钉死在同一 documentId——SPA 重渲染或文档更换即中断,
         // 绝不读错文档。
-        const [docProbe] = await chrome.scripting.executeScript({
+        const [docProbe] = await runInjection(chrome.scripting.executeScript({
           target: {tabId, frameIds: [0]}, func: () => 1,
-        }).catch(() => [null]);
+        }), "document_bind").catch(() => [null]);
         if (!docProbe?.documentId) throw new Error("read_scan_document_unbound");
         const documentId = docProbe.documentId;
 
@@ -298,9 +335,15 @@
             if (stop) throw Object.assign(new Error("read_scan_access_stop"),
               {accessStop: true, stopEvidence: stop});
             await reactivateIfNeeded("extraction_probe");
-            const [entry] = await chrome.scripting.executeScript({
-              target: {tabId, documentIds: [documentId]}, func, args,
-            }).catch(err => [null, err]);
+            let entry = null;
+            try {
+              [entry] = await runInjection(chrome.scripting.executeScript({
+                target: {tabId, documentIds: [documentId]}, func, args,
+              }), "extraction_probe");
+            } catch (error) {
+              if (error?.code === "script_injection_timeout") throw error;
+              throw new Error("read_scan_document_changed");
+            }
             if (!entry || entry.documentId !== documentId) throw new Error("read_scan_document_changed");
             if (entry.error) throw new Error("read_scan_eval_error");
             if (entry.result?.read_scan_visibility_wait) {
@@ -326,11 +369,16 @@
             {expectedLane:"x-read",expectedKey:String(job.id)}).catch(()=>{});
         const scan = await globalThis.YangmaoReadScan.run({packet, deadline: job.deadline}, adapter);
         noteResult("read", {job_id: job.id, focus_recoveries: activationTelemetry.focus_recoveries});
+        noteReadScan("read", job, {focus_recoveries: activationTelemetry.focus_recoveries});
         finish = {outcome: "read", scan,
-          detail: {activation: activationTelemetry, diagnostics: {last_result: diagnosticsState.last_result}}};
+          detail: {activation: activationTelemetry, diagnostics: diagnosticsSnapshot()}};
       } catch (error) {
         noteResult(error?.accessStop ? "stop" : "failed", {
           job_id: job.id,
+          reason: String(error?.message || error).slice(0, 180),
+          focus_recoveries: activationTelemetry.focus_recoveries,
+        });
+        noteReadScan(error?.accessStop ? "stop" : "failed", job, {
           reason: String(error?.message || error).slice(0, 180),
           focus_recoveries: activationTelemetry.focus_recoveries,
         });
@@ -387,6 +435,8 @@
           diagnosticsState.last_result.activation = compactActivationTelemetry();
           diagnosticsState.last_result.focus_recoveries = activationTelemetry.focus_recoveries;
         }
+        if (diagnosticsState.read_scan?.job_id === job.id)
+          diagnosticsState.read_scan.focus_recoveries = activationTelemetry.focus_recoveries;
       }
       // 交回: 窗口已关, finish 失败也要如实上报失败本身。
       try {
@@ -407,6 +457,8 @@
         const id = next.job.id;
         const claimed = await call(token, {action: "claim", browser:await globalThis.YangmaoDesktopIdentity.caller(engine()), id});
         if (claimed.job?.id === id && typeof claimed.job.lease === "string" && claimed.job.lease) {
+          noteResult("claimed", {job_id: id, kind: claimed.job.packet?.kind || null});
+          noteReadScan("claimed", claimed.job);
           await run(token, claimed.job);
         }
       } catch {} finally {
@@ -417,7 +469,8 @@
     return {
       poll,
       busy: () => busy,
-      diagnostics: () => ({lane: "x-read", busy, last_result: diagnosticsState.last_result}),
+      diagnostics: () => ({lane: "x-read", busy,
+        last_result: diagnosticsState.last_result, read_scan: diagnosticsState.read_scan}),
     };
   }
 
