@@ -199,7 +199,7 @@
       const rows=[],matches=new Set(),clipped=new Set();
       const inQuotes=postUrl?url===postUrl+"/quotes":url.endsWith("/quotes");
       const isDetail=/\/status\/\d+$/.test(url);
-      let ambiguous=false;
+      let ambiguous=false,linkPending=false;
       for(const [articleIndex,article] of items.entries()){
         const bodies=leafBodies(article);
         const raw=bodies[0]||"";
@@ -222,7 +222,8 @@
         rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
           ...linkDiag,...(match?.shown_units?{shown_units:match.shown_units}: {})});
         if(!match)continue;
-        if(!link||!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
+        if(!link){linkPending=true;continue;}
+        if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
           ambiguous=true;continue;
         }
         if(isDetail&&link!==url)continue;
@@ -235,6 +236,7 @@
       }
       const candidates=new Set([...matches,...clipped]);
       if(ambiguous||candidates.size>1)return {ambiguous:true,rows};
+      if(linkPending&&!matches.size&&!clipped.size)return {linkPending:true,rows};
       return {hit:[...matches][0],candidate:[...clipped][0],rows};
     };
     if(action==="scan"||action==="readback"){
@@ -242,6 +244,10 @@
       if(scanned.ambiguous){
         if(action==="readback")return {diag:{reason:"quote_ambiguous",href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
         throw Error("quote_ambiguous");
+      }
+      if(scanned.linkPending){
+        if(action==="readback")return {diag:{reason:"quote_link_unconfirmed",href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
+        return {pending:"quote_link_unconfirmed"};
       }
       if(scanned.hit)return {url:scanned.hit};
       if(scanned.candidate&&(action==="readback"||action==="scan"))return {candidate:scanned.candidate};
@@ -262,13 +268,27 @@
       return (async()=>{
         const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
         const scroller=()=>document.scrollingElement||document.documentElement;
-        let maxArticles=0,lastRows=[],viewports=0,stationary=0;
+        let maxArticles=0,lastRows=[],viewports=0,stationary=0,sawLinkPending=false;
         for(let round=0;round<8;round++){
           viewports=round+1;
-          const live=collectArticles();
+          let live=collectArticles();
           maxArticles=Math.max(maxArticles,live.length);
-          const scanned=quoteScan(live);
+          let scanned=quoteScan(live);
           lastRows=scanned.rows.slice(0,8);
+          if(scanned.linkPending){
+            sawLinkPending=true;
+            //  matched text with zero permalink is a hydration shell, not negative
+            // evidence. Wait in place briefly; scrolling away can interrupt X's
+            // virtualized row hydration and would lose the only candidate.
+            for(let hydrate=0;hydrate<2&&scanned.linkPending;hydrate++){
+              await wait(1000);
+              live=collectArticles();
+              maxArticles=Math.max(maxArticles,live.length);
+              scanned=quoteScan(live);
+              lastRows=scanned.rows.slice(0,8);
+            }
+            if(scanned.linkPending)return {diag:{reason:"quote_link_unconfirmed",href:location.href.slice(0,120),articles:live.length,rows:lastRows,viewports,deep:true}};
+          }
           if(scanned.ambiguous)return {diag:{reason:"quote_ambiguous",href:location.href.slice(0,120),articles:live.length,rows:lastRows,viewports,deep:true}};
           if(scanned.hit)return {url:scanned.hit,scan:{viewports,deep:true}};
           if(scanned.candidate)return {candidate:scanned.candidate,scan:{viewports,deep:true}};
@@ -279,8 +299,8 @@
           stationary=Math.abs(after-before)<4?stationary+1:0;
           if(stationary>=2)break;
         }
-        return {diag:{reason:maxArticles?"no_match":"no_articles",href:location.href.slice(0,120),
-          articles:maxArticles,rows:lastRows,viewports,deep:true}};
+        return {diag:{reason:sawLinkPending?"quote_link_unconfirmed":maxArticles?"no_match":"no_articles",
+          href:location.href.slice(0,120),articles:maxArticles,rows:lastRows,viewports,deep:true}};
       })();
     }
     if(action==="menu"){
