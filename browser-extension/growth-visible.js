@@ -310,10 +310,78 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
         return hits.size===1?[...hits][0]:null;
       }catch(e){uidDiag.err=String(e&&e.message||e).slice(0,120);return null;}
     };
-    let uid=domUid||expectedUid||null;
-    let uidSource=domUid?"dom_script":expectedUid?"expected":"none";
+    // 12-31 实盘漂移：/with_replies SSR 仍是 200/数百 KB shell，但目标用户对象
+    // 不再内嵌（occ=0/rest_id=0）。与 nightSsrSignal 同规，用同页登录态只读
+    // UserByScreenName 结构化响应兜底；响应必须精确回到同一 screen_name，rest_id
+    // 形态合法且 base64 user id 交叉一致，否则仍按 uid_unconfirmed 存疑重试。
+    const gqlUid=async()=>{
+      try{
+        const ct0=((document.cookie||"").match(/(?:^|;\s*)ct0=([^;]+)/)||[])[1];
+        if(!ct0){uidDiag.api_reason="credentials_unconfirmed";return null;}
+        const variables={screen_name:h,withGrokTranslatedBio:true};
+        const features={hidden_profile_subscriptions_enabled:true,
+          profile_label_improvements_pcf_label_in_post_enabled:true,
+          responsive_web_profile_redirect_enabled:true,
+          rweb_tipjar_consumption_enabled:false,
+          verified_phone_label_enabled:false,
+          subscriptions_verification_info_is_identity_verified_enabled:true,
+          subscriptions_verification_info_verified_since_enabled:true,
+          highlights_tweets_tab_ui_enabled:true,
+          responsive_web_twitter_article_notes_tab_enabled:true,
+          subscriptions_feature_can_gift_premium:false,
+          creator_subscriptions_tweet_preview_api_enabled:true,
+          responsive_web_graphql_timeline_navigation_enabled:true};
+        const fieldToggles={withPayments:false,withAuxiliaryUserLabels:true};
+        const query="variables="+encodeURIComponent(JSON.stringify(variables))+
+          "&features="+encodeURIComponent(JSON.stringify(features))+
+          "&fieldToggles="+encodeURIComponent(JSON.stringify(fieldToggles));
+        const bearer="AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+        const res=await fetch("https://x.com/i/api/graphql/AMIBMjtxEEATh4z8V9GtRg/UserByScreenName?"+query,{
+          credentials:"include",
+          headers:{
+            "authorization":"Bearer "+decodeURIComponent(bearer),
+            "x-csrf-token":ct0,
+            "x-twitter-active-user":"yes",
+            "x-twitter-auth-type":"OAuth2Session"
+          }
+        });
+        uidDiag.api_status=res.status;
+        if(res.status!==200){uidDiag.api_reason="api_non_200";return null;}
+        const raw=await res.text();
+        uidDiag.api_len=typeof raw==="string"?raw.length:0;
+        if(typeof raw!=="string"||raw.length>262144){uidDiag.api_reason="api_length_out_of_range";return null;}
+        let data;
+        try{data=JSON.parse(raw);}catch{uidDiag.api_reason="api_malformed_json";return null;}
+        const user=data?.data?.user?.result;
+        if(!user||typeof user!=="object"){uidDiag.api_reason="api_missing_user";return null;}
+        const names=[user?.core?.screen_name,user?.legacy?.screen_name].filter(n=>typeof n==="string");
+        if(!names.length||names.some(n=>n.toLowerCase()!==h)){uidDiag.api_reason="api_wrong_user";return null;}
+        const rest=user.rest_id;
+        if(typeof rest!=="string"||!/^[1-9]\d{0,23}$/.test(rest)){uidDiag.api_reason="api_uid_unconfirmed";return null;}
+        if(typeof user.id==="string"&&user.id.startsWith("VXNlcjo")){
+          try{
+            const decoded=/^User:(\d{1,24})$/.exec(atob(user.id));
+            if(decoded&&decoded[1]!==rest){uidDiag.api_reason="api_uid_conflict";return null;}
+          }catch{uidDiag.api_reason="api_uid_conflict";return null;}
+        }
+        uidDiag.api_reason=null;
+        return rest;
+      }catch(e){
+        uidDiag.api_reason="api_fetch_error";
+        uidDiag.api_err=String(e&&e.message||e).slice(0,120);
+        return null;
+      }
+    };
+    const uidCache=globalThis.__ymGrowthProfileUid;
+    const cached=uidCache&&uidCache.handle===h&&uidCache.href===location.href&&
+      typeof uidCache.uid==="string"&&/^[1-9]\d{0,23}$/.test(uidCache.uid)?uidCache:null;
+    let uid=domUid||expectedUid||cached?.uid||null;
+    let uidSource=domUid?"dom_script":expectedUid?"expected":cached?cached.source||"cache":"none";
     if(!uid){const s=await ssrUid();if(s){uid=s;uidSource="ssr_html";}}
+    if(!uid){const g=await gqlUid();if(g){uid=g;uidSource="graphql_user_by_screen_name";}}
     if(!uid)return {status:"uid_unconfirmed",detail:uidDiag};
+    if(!cached||cached.uid!==uid)
+      globalThis.__ymGrowthProfileUid={handle:h,href:location.href,uid,source:uidSource};
     const FOLLOW_LABEL=/^(?:Follow|关注|關注)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
     const FOLLOWING_LABEL=/^(?:Following|正在关注|正在關注|正在跟隨|Unfollow|取消关注|取消關注|取消跟隨)(?:\s+@?([A-Za-z0-9_]{1,15}))?$/i;
     const selfLinkRe=new RegExp("^"+escapeRe(countsBase)+"(?:/|$)","i");
