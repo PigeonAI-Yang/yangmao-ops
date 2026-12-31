@@ -222,7 +222,17 @@
         rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
           ...linkDiag,...(match?.shown_units?{shown_units:match.shown_units}: {})});
         if(!match)continue;
-        if(!link){linkPending=true;continue;}
+        if(!link){
+          linkPending=true;
+          // Matched text with no permalink is usually a virtualized row whose
+          // timestamp anchor has not hydrated yet. Pulling it into view is a
+          // read-only visibility nudge; the following hydration waits decide.
+          if(typeof article.scrollIntoView==="function"&&article.__ymQuoteScanAwakened!==true){
+            article.__ymQuoteScanAwakened=true;
+            article.scrollIntoView({block:"center",behavior:"instant"});
+          }
+          continue;
+        }
         if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
           ambiguous=true;continue;
         }
@@ -433,6 +443,13 @@
       if(action==="scan"&&(!result||result.pending)){scanState=result?.pending||"page_unconfirmed";return null;}
       return result;
     };
+    const apiAct=async()=>{
+      await activateScanTab();
+      const t=await inspect(id);
+      if(t.pendingUrl||t.status!=="complete")return null;
+      try{return await invoke(id,apiQuoteScan,postUrl,text);}
+      catch(error){return {status:"invoke_error",error:String(error?.message||error).slice(0,120)};}
+    };
     async function navigate(url){
       const tab=await inspect(id);
       if(tab.url!==owned.get(id)||tab.pendingUrl)throw Error("quote_tab_changed");
@@ -449,21 +466,7 @@
       owned.set(id,url);
       await sleep(6000);
     }
-    await sleep(6000);
-    let quotesScanError=null;
-    const existing=await until(()=>act("scan"),20000,"quote_scan_uncertain").catch(e=>{
-      const message=e.message==="quote_scan_uncertain"?e.message+":"+scanState:e.message;
-      // verifyOnly 对账不允许 /quotes 的索引/水合失败挡住主页证据：先记下
-      // 不确定原因继续扫主页；只有显式空态+主页清空才给 scanClear。写路径
-      // 仍按原纪律在这里 fail-closed，绝不进入点击链。
-      if(readOnly===true&&e.message==="quote_scan_uncertain"){quotesScanError=message;return {};}
-      throw Error(message);
-    });
-    if(existing.url)return {ok:true,quoteUrl:existing.url,dedup:true};
-    // r162：截断命中（clipped_prefix）在 /quotes 预扫同样构成强候选——逐字坐实链：
-    // 导航候选 detail 页读全文本，exact 命中才按 dedup 关账；任何不坐实都 fail-closed 不点发。
-    if(existing.candidate){
-      const scanCandidate=existing.candidate;
+    const confirmQuoteCandidate=async scanCandidate=>{
       if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(scanCandidate)||scanCandidate===postUrl)
         throw Error("quote_ambiguous");
       await navigate(scanCandidate);
@@ -472,15 +475,48 @@
         detail=await act("readback");
         if(!detail?.url)await sleep(500);
       }
-      if(detail?.url===scanCandidate)return {ok:true,quoteUrl:scanCandidate,dedup:true};
+      return detail?.url===scanCandidate;
+    };
+    await sleep(6000);
+    let quotesScanError=null,quotesScanUncertain=false;
+    const existing=await until(()=>act("scan"),20000,"quote_scan_uncertain").catch(e=>{
+      const message=e.message==="quote_scan_uncertain"?e.message+":"+scanState:e.message;
+      // /quotes 水合不明先保留去API正向补扫：API 命中仍须 detail 坐实，
+      // 不命中时写路径按原纪律 fail-closed，绝不进入点击链。
+      if(e.message==="quote_scan_uncertain"){
+        quotesScanError=message;
+        if(readOnly===true)return {};
+        quotesScanUncertain=true;
+        return {};
+      }
+      throw Error(message);
+    });
+    if(existing.url)return {ok:true,quoteUrl:existing.url,dedup:true};
+    // r162：截断命中（clipped_prefix）在 /quotes 预扫同样构成强候选——逐字坐实链：
+    // 导航候选 detail 页读全文本，exact 命中才按 dedup 关账；任何不坐实都 fail-closed 不点发。
+    if(existing.candidate){
+      if(await confirmQuoteCandidate(existing.candidate))
+        return {ok:true,quoteUrl:existing.candidate,dedup:true};
       throw Error("quote_scan_candidate_unconfirmed");
     }
+    const apiExisting=await apiAct();
+    const apiDiag=apiExisting?{status:apiExisting.status,...(apiExisting.diag?{diag:apiExisting.diag}:{}),
+      ...(apiExisting.error?{error:apiExisting.error}:{})}:null;
+    if(apiExisting?.url&&(apiExisting.status==="hit"||apiExisting.status==="candidate")){
+      if(await confirmQuoteCandidate(apiExisting.url)){
+        const scan=scanWithActivation({found:"api_candidate",api:apiDiag});
+        return {ok:true,quoteUrl:apiExisting.url,dedup:true,...(readOnly===true?{readOnly:true}:{}),scan};
+      }
+      throw Error("quote_scan_candidate_unconfirmed");
+    }
+    if(quotesScanUncertain)throw Error(quotesScanError);
     if(readOnly===true){
       // verifyOnly quote 包是免 intent 的只读对账：/quotes 必须给显式空态，
       // 主页必须已经水合出时间线且没有同文案钩帖，两份证据都成立才报
       // scanClear。任何候选、歧义或加载不明都 fail-closed，绝不进入写路径。
       const scan={quotes_empty:existing.empty===true,profile_clear:false,
-        ...(quotesScanError?{quotes_scan_error:quotesScanError}:{})};
+        ...(quotesScanError?{quotes_scan_error:quotesScanError}:{}),
+        ...(apiDiag?{api_scan:apiDiag}:{})};
       await navigate(profile);
       let profileDiag=null;
       for(let round=1;round<=3&&!scan.profile_clear;round++){
@@ -491,16 +527,8 @@
         }
         if(result?.url)return {ok:true,quoteUrl:result.url,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile"}};
         if(result?.candidate){
-          const candidate=result.candidate;
-          if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
-            throw Error("quote_ambiguous");
-          await navigate(candidate);
-          let detail=null;
-          for(let k=0;k<12&&!detail?.url;k++){
-            detail=await act("readback");
-            if(!detail?.url)await sleep(500);
-          }
-          if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile_candidate"}};
+          if(await confirmQuoteCandidate(result.candidate))
+            return {ok:true,quoteUrl:result.candidate,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile_candidate"}};
           throw Error("quote_scan_candidate_unconfirmed");
         }
         profileDiag=result?.diag||null;
@@ -641,5 +669,281 @@
     if(quoteUrl)return {ok:true,quoteUrl,...(closeTabChanged?{closeTabChanged}:{})};
     throw Error("quote_readback_unknown:"+JSON.stringify({closeTabChanged,readbackLog}).slice(0,1800));
   }
+  // Read-only positive recognition through X's own already-authorized web API.
+  // DOM permalink hydration is unreliable on virtualized /quotes/profile rows;
+  // this supplements it only after the page captured or embedded a real
+  // SearchByRawQuery/SearchTimeline operation. The request is a GET, carries no mutation, and a hit is still
+  // confirmed on the canonical detail page before closure.
+  async function apiQuoteScan(postUrl,text){
+    const out=(status,fields={})=>({status,...fields});
+    const postMatch=String(postUrl||"").match(/\/status\/(\d{15,20})(?:[/?#]|$)/);
+    if(!postMatch)return out("invalid_post");
+    const statusId=postMatch[1];
+    const hook=window.__ymGqlHook;
+    const hookEntries=hook&&Array.isArray(hook.entries)?hook.entries:[];
+    const scanObjectLiteral=(html,start)=>{
+      if(typeof html!=="string"||html[start]!=="{")return null;
+      let depth=0,quote="",escaped=false;
+      for(let i=start;i<html.length;i++){
+        const ch=html[i];
+        if(quote){
+          if(escaped){escaped=false;continue;}
+          if(ch==="\\"){escaped=true;continue;}
+          if(ch===quote)quote="";
+          continue;
+        }
+        if(ch==="\""||ch==="'"||ch==="`"){quote=ch;continue;}
+        if(ch==="{")depth++;
+        if(ch==="}"){
+          depth--;
+          if(depth===0)return html.slice(start,i+1);
+        }
+      }
+      return null;
+    };
+    // Search SSR operation variables are a flat JS literal (bare keys, !0/!1,
+    // void 0, rare $R[n]). Parse only that data subset; never eval page content.
+    const parseFlatJsObject=literal=>{
+      if(typeof literal!=="string"||literal[0]!=="{"||literal[literal.length-1]!=="}")return null;
+      let i=1;
+      const end=literal.length-1,out={};
+      const ws=()=>{while(/\s/.test(literal[i]||""))i++;};
+      const string=()=>{
+        const quote=literal[i++];
+        let text="";
+        while(i<end){
+          const ch=literal[i++];
+          if(ch===quote)return text;
+          if(ch!=="\\"){text+=ch;continue;}
+          const esc=literal[i++];
+          if(esc==="n")text+="\n";
+          else if(esc==="r")text+="\r";
+          else if(esc==="t")text+="\t";
+          else if(esc==="u"){
+            const hex=literal.slice(i,i+4);
+            if(!/^[0-9a-fA-F]{4}$/.test(hex))return null;
+            text+=String.fromCharCode(parseInt(hex,16));
+            i+=4;
+          }else text+=esc||"";
+        }
+        return null;
+      };
+      const ident=()=>{
+        const match=/^[A-Za-z_$][A-Za-z0-9_$]*/.exec(literal.slice(i));
+        if(!match)return null;
+        i+=match[0].length;
+        return match[0];
+      };
+      const scalar=()=>{
+        ws();
+        const ch=literal[i];
+        if(ch==="\""||ch==="'")return string();
+        for(const [token,value] of [["!0",true],["!1",false],["true",true],["false",false],
+          ["null",null],["undefined",null]])
+          if(literal.startsWith(token,i)){i+=token.length;return value;}
+        if(literal.startsWith("void",i)){
+          i+=4;
+          ws();
+          const skipped=/^[+-]?(?:\d+\.?\d*|\.\d+)/.exec(literal.slice(i));
+          if(!skipped)return null;
+          i+=skipped[0].length;
+          return null;
+        }
+        if(literal[i]==="$"){
+          const ref=/^\$R(?:\[\d+\]|\d+)/.exec(literal.slice(i));
+          if(ref){i+=ref[0].length;return null;}
+          return null;
+        }
+        const num=/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(literal.slice(i));
+        if(num){i+=num[0].length;return Number(num[0]);}
+        return null;
+      };
+      while(i<end){
+        ws();
+        if(i>=end)break;
+        const key=(literal[i]==="\""||literal[i]==="'")?string():ident();
+        if(key==null)return null;
+        ws();
+        if(literal[i]!==":")return null;
+        i++;
+        const value=scalar();
+        out[key]=value;
+        ws();
+        if(i>=end)break;
+        if(literal[i]!==",")return null;
+        i++;
+      }
+      return out;
+    };
+    const extractEscapedLiteral=(html,start)=>{
+      if(html[start]!=="{")return null;
+      let end=-1,j=start+1;
+      while(j<html.length){
+        const code=html.charCodeAt(j);
+        if(code===92){j+=2;continue;}
+        if(code===34){end=j;break;}
+        j++;
+      }
+      if(end<0)return null;
+      return {literal:html.slice(start,end).replace(/\\"/g,"\""),end};
+    };
+    const extractSsrOperation=()=>{
+      if(typeof document.getElementsByTagName!=="function")return null;
+      for(const script of Array.from(document.getElementsByTagName("script")||[])){
+        const html=script&&script.textContent||"";
+        if(!html||html.length>8388608||(!html.includes("SearchByRawQuery")&&!html.includes("SearchTimeline")))continue;
+        const formatA=/id:\s*"([A-Za-z0-9_-]{10,44})",\s*name:\s*"(SearchByRawQuery|SearchTimeline)",\s*variables:\s*/g;
+        let match=null;
+        while((match=formatA.exec(html))){
+          const literal=scanObjectLiteral(html,formatA.lastIndex);
+          const variables=literal&&parseFlatJsObject(literal);
+          if(variables)return {queryId:match[1],operationName:match[2],variables,record_format:"A"};
+        }
+        const recordPattern=/key:"([A-Za-z0-9_-]{10,44})\{/g;
+        while((match=recordPattern.exec(html))){
+          const start=match.index+match[0].length-1;
+          const part=extractEscapedLiteral(html,start);
+          if(!part)continue;
+          const nameMatch=/^,name:"(SearchByRawQuery|SearchTimeline)"/.exec(html.slice(part.end+1,part.end+180));
+          if(!nameMatch)continue;
+          try{
+            const variables=JSON.parse(part.literal);
+            if(variables&&typeof variables==="object"&&!Array.isArray(variables))
+              return {queryId:match[1],operationName:nameMatch[1],variables,record_format:"B"};
+          }catch{}
+        }
+      }
+      return null;
+    };
+    const templateEntry=[...hookEntries].reverse().find(entry=>
+      entry&&(entry.op==="SearchByRawQuery"||entry.op==="SearchTimeline")&&
+      entry.status===200&&typeof entry.url==="string");
+    let base=null,variables=null,templateSource="";
+    if(templateEntry){
+      templateSource="captured_xhr";
+      try{base=new URL(templateEntry.url);}catch{return out("template_malformed");}
+      try{variables=JSON.parse(base.searchParams.get("variables")||"{}");}catch{return out("template_malformed");}
+    }else{
+      const operation=extractSsrOperation();
+      if(!operation)return out("template_missing",{
+        hook_entries:hookEntries.length,
+        ops:[...new Set(hookEntries.map(entry=>entry&&entry.op).filter(Boolean))].slice(-12)});
+      templateSource="ssr_operation_"+operation.record_format;
+      base=new URL("https://x.com/i/api/graphql/"+operation.queryId+"/"+operation.operationName);
+      base.searchParams.set("features","{}");
+      variables=operation.variables;
+    }
+    if(!variables||typeof variables!=="object"||Array.isArray(variables))return out("template_malformed");
+    variables={...variables};
+    delete variables.cursor;
+    delete variables.raw_query;
+    variables.rawQuery="quoted_tweet_id:"+statusId;
+    variables.count=20;
+    variables.querySource="tdqt";
+    variables.product="Top";
+    base.searchParams.set("variables",JSON.stringify(variables));
+    const ct0=(document.cookie.match(/(?:^|; )ct0=([^;]+)/)||[])[1];
+    if(!ct0)return out("credentials_unconfirmed");
+    const bearer="AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+    let response=null;
+    try{
+      response=await fetch(base.toString(),{credentials:"include",headers:{
+        "authorization":"Bearer "+decodeURIComponent(bearer),
+        "x-csrf-token":ct0,
+        "x-twitter-active-user":"yes",
+        "x-twitter-auth-type":"OAuth2Session",
+      }});
+    }catch{return out("api_network_error");}
+    if(!response||response.status!==200)return out("api_http_error",{http_status:response?response.status:null});
+    let payload=null;
+    try{payload=await response.json();}catch{return out("api_bad_json");}
+    const instructions=payload?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions;
+    if(!Array.isArray(instructions))return out("api_shape_unconfirmed",{shape:"no_instructions"});
+    const entries=[];
+    for(const instruction of instructions){
+      if(Array.isArray(instruction?.entries))entries.push(...instruction.entries);
+      if(Array.isArray(instruction?.addEntries?.entries))entries.push(...instruction.addEntries.entries);
+      if(instruction?.entry)entries.push(instruction.entry);
+      if(instruction?.pinEntry?.entry)entries.push(instruction.pinEntry.entry);
+    }
+    // x-web 2026 entries are snake_case and put the payload one wrapper deeper
+    // (content.content.tweet_results); older timelines use itemContent. Search
+    // bounded structurally for the first tweet_results carrier instead of
+    // hardcoding either path. quoted_tweet_results is a different key, so this
+    // cannot mistake the embedded original article for the quote row.
+    const tweetPayloads=[];
+    const findTweetPayload=root=>{
+      const queue=[{current:root,depth:0,promoted:false}];
+      let visited=0;
+      while(queue.length&&visited<96){
+        const frame=queue.shift();
+        visited++;
+        const current=frame.current;
+        if(!current||typeof current!=="object"||frame.depth>8)continue;
+        const promoted=frame.promoted||Boolean(current.promotedMetadata);
+        if(current.tweet_results?.result)return {result:current.tweet_results.result,promoted};
+        for(const child of Object.values(current))
+          if(child&&typeof child==="object")queue.push({current:child,depth:frame.depth+1,promoted});
+      }
+      return null;
+    };
+    for(const entry of entries){
+      const found=findTweetPayload(entry?.content||entry);
+      if(found)tweetPayloads.push(found);
+    }
+    const scalarId=value=>/^\d{15,20}$/.test(String(value||""))?String(value):null;
+    const normalize=value=>String(value||"").split(/\r?\n/).map(line=>line.trim()).filter(Boolean).join("\n");
+    const visibleFlat=value=>normalize(value)
+      .replace(/\s*(?:…|\.\.\.|显示更多|顯示更多|Show more|Show More)\s*$/,"")
+      .replace(/\s+/g," ").trim();
+    const compact=value=>visibleFlat(value).replace(/[\s\u200b\uFEFF]+/g,"");
+    const wantedFlat=visibleFlat(text),wantedCompact=compact(text);
+    const matchKind=value=>{
+      const flat=visibleFlat(value),cmp=compact(value);
+      if(!flat||!cmp)return null;
+      if(flat===wantedFlat||cmp===wantedCompact)return "exact";
+      if(wantedCompact.startsWith(cmp)&&cmp.length>=Math.min(24,Math.floor(wantedCompact.length*0.55)))
+        return "clipped_prefix";
+      return null;
+    };
+    const rows=[];
+    let promoted=0,malformed=0;
+    for(const {result,promoted:isPromoted} of tweetPayloads){
+      if(isPromoted){promoted++;continue;}
+      const tweet=result.tweet||result;
+      const restId=scalarId(tweet?.rest_id);
+      if(!restId){malformed++;continue;}
+      const user=tweet?.core?.user_results?.result;
+      const author=String(user?.core?.screen_name||user?.legacy?.screen_name||"").toLowerCase();
+      const legacy=tweet?.legacy||{};
+      const details=tweet?.details||{};
+      const noteText=tweet?.note_tweet?.note_tweet_results?.result?.text;
+      const body=typeof noteText==="string"?noteText:
+        typeof legacy.full_text==="string"?legacy.full_text:
+        typeof details.full_text==="string"?details.full_text:"";
+      const quotedContainer=tweet?.quoted_status_result||tweet?.quoted_tweet_results||tweet?.quoted_tweet_result;
+      const quotedResult=quotedContainer?.result;
+      const quotedTweet=quotedResult?.tweet||quotedResult;
+      const quotedId=scalarId(legacy.quoted_status_id_str)||scalarId(legacy.quoted_status_id)||
+        scalarId(tweet?.quoted_status_id_str)||scalarId(tweet?.quoted_status_id)||
+        scalarId(quotedTweet?.rest_id)||scalarId(tweet?.quoted_status?.rest_id);
+      rows.push({restId,author,body,quotedId,match:matchKind(body)});
+    }
+    const ownRows=rows.filter(row=>row.author==="ymtuanlive");
+    const targetRows=ownRows.filter(row=>row.quotedId===statusId);
+    const exact=targetRows.filter(row=>row.match==="exact");
+    const clipped=targetRows.filter(row=>row.match==="clipped_prefix");
+    const matchingWithoutTarget=ownRows.filter(row=>row.match&&row.quotedId!==statusId).length;
+    const diag={template_source:templateSource,entries:entries.length,items:tweetPayloads.length,tweets:rows.length,
+      own_tweets:ownRows.length,target_quotes:targetRows.length,promoted,malformed,
+      matching_without_target:matchingWithoutTarget};
+    if(exact.length===1)return out("hit",{url:"https://x.com/ymtuanlive/status/"+exact[0].restId,diag});
+    if(exact.length>1)return out("ambiguous",diag);
+    if(clipped.length===1)return out("candidate",{url:"https://x.com/ymtuanlive/status/"+clipped[0].restId,diag});
+    if(clipped.length>1)return out("ambiguous",diag);
+    if(targetRows.length)return out("text_unconfirmed",diag);
+    return out("empty",diag);
+  }
+
   globalThis.YangmaoArticleQuote={run};
 })();
