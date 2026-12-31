@@ -6,7 +6,7 @@ const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "browser-extension/manifest.json"), "utf8"));
 const entry = manifest.background.service_worker;
 const source = fs.readFileSync(path.join(root, "browser-extension", entry), "utf8");
-const calls = {readPage: [], navigate: [], finish: [], mutation: 0, waits: 0};
+const calls = {readPage: [], readLimits: [], navigate: [], finish: [], mutation: 0, waits: 0};
 const results = [];
 const assert = (name, ok, detail) => results.push({name, ok: Boolean(ok), detail});
 function assertSource(name, ok) { results.push({name, ok: Boolean(ok), detail: "source assertion"}); }
@@ -14,7 +14,7 @@ let nowMs = 0;
 const clockNow = () => nowMs;
 const event = {addListener(){}, removeListener(){}, hasListener(){return false;}};
 const chrome = {
-  runtime: {id: "item274-test", lastError: null, getManifest: () => manifest, onMessage: event},
+  runtime: {id: "item274-test", lastError: null, getManifest: () => manifest, onMessage: event, onStartup: event},
   storage: {local: {get: async () => ({}), set: async () => {}, remove: async () => {}},
     session: {get: async () => ({}), set: async () => {}, remove: async () => {}}},
   tabs: {get: async id => ({id, windowId: 1, url: "about:blank", active: true, incognito: false}),
@@ -60,7 +60,7 @@ const STATUS_URL = `https://x.com/ymtuanlive/status/${ID}`;
 const EXPECTED = {origin: "https://x.com", account: "@ymtuanlive", body: "sample"};
 const FINISH_DEADLINE = Date.parse("2026-12-16T09:00:00Z");
 function reset() {
-  calls.readPage.length = 0; calls.navigate.length = 0; calls.finish.length = 0;
+  calls.readPage.length = 0; calls.readLimits.length = 0; calls.navigate.length = 0; calls.finish.length = 0;
   calls.mutation = 0; calls.waits = 0; nowMs = Date.parse("2026-12-16T08:00:00Z");
 }
 function edge(opts = {}) {
@@ -71,8 +71,9 @@ function edge(opts = {}) {
       Object.prototype.hasOwnProperty.call(opts, "id") ? opts.id : ID}}]};
   }};
   if (capture) {capture.collectBodies=async()=>[];capture.detach=async()=>{};}
-  const readPost = opts.readPost || (async input => {
+  const readPost = opts.readPost || (async (input, limit) => {
     calls.readPage.push({url: input.permalink, at: nowMs});
+    calls.readLimits.push(limit);
     return {media_verified: true, author: "ymtuanlive", permalink: input.permalink,
       posted_at: "2026-12-16T08:02:00Z", text: "sample", image_count: 0, image_loaded: false,
       documentId: opts.documentId || "doc-status"};
@@ -80,7 +81,7 @@ function edge(opts = {}) {
   const job = {id: 274, purpose: opts.purpose || "publish", deadline: "2026-12-16T09:00:00Z",
     readback_deadline: "2026-12-17T09:00:00Z"};
   return {
-    job, expected: EXPECTED, known: opts.known || STATUS_URL, intentAt: "2026-12-16T08:01:00Z",
+    job, expected: {...EXPECTED, ...(opts.expectedExtra || {})}, known: opts.known || STATUS_URL, intentAt: "2026-12-16T08:01:00Z",
     deadline: job.deadline, daily: opts.daily || false, capture,
     finish: edgeFinish.fn = async (state, receipt) => {const rec={state, receipt, at: nowMs};calls.finish.push(rec);edgeFinish.__last=rec;return {state, recorded: true, id: 274};},
     mark(){}, checked: opts.checked || (() => null), readPost,
@@ -97,6 +98,10 @@ async function replay() {
   assert("352 reader got status URL", calls.readPage.length === 1 && calls.readPage[0].url === STATUS_URL, calls.readPage);
   assert("352 reader target navigated", calls.navigate.length === 1 && calls.navigate[0].url === STATUS_URL, calls.navigate);
   assert("352 unique id read once", calls.mutation === 1, calls.mutation);
+  assert("plain-text direct readback keeps bounded polling window", calls.readLimits[0] === 24, calls.readLimits);
+  reset();
+  await settle(edge({expectedExtra: {expectsImage: true}}));
+  assert("single-image direct readback extends polling window", calls.readLimits[0] === 48, calls.readLimits);
   reset();
   await settle(edge({id: "2130000000000000999"})); const wrong = calls.finish[0];
   const wrongReceipt = calls.finish[0] && calls.finish[0].receipt;

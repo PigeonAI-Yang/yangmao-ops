@@ -105,6 +105,46 @@ fn ordered_positions(p:&Value)->Vec<Value>{
     p["images"].as_array().cloned().unwrap_or_default()
 }
 
+// 上传终局证据的服务端结构复核（issue #350）：扩展已经按链路口径裁决，
+// 服务端不把客户端一句 ready 当唯一事实——media_id/chain_proof 数量、
+// upload_counts 的 FINALIZE 计数与非 2xx 缺席、upload_evidence 中逐媒体
+// 2xx FINALIZE、composer image_count/image_loaded 必须同形同数。静默兜底
+// 的时钟判定只能在执行端做；这里复核的是它必须落在共享证据字段里。
+fn upload_finality_evidence(evidence:&Value,expected_count:usize)->bool {
+    let finalize=&evidence["upload_finalize"];
+    let Some(ids)=finalize["media_ids"].as_array() else{return false};
+    let Some(chains)=finalize["chain_proof"].as_array() else{return false};
+    if finalize["ready"]!=true||ids.len()!=expected_count||chains.len()!=expected_count{return false}
+    if !ids.iter().all(|id|id.as_str().is_some_and(|s|(4..=32).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_digit()))){
+        return false
+    }
+    if !chains.iter().all(|c|matches!(c.as_str(),Some("upload_chain_md5"|"upload_chain_bytes"))){return false}
+    let counts=&evidence["upload_counts"];
+    if counts["init"].as_u64().unwrap_or(0)<expected_count as u64
+        ||counts["finalize"].as_u64().unwrap_or(0)<expected_count as u64{return false}
+    if let Some(responses)=counts["responses"].as_object(){
+        if responses.keys().any(|status|status.parse::<u64>().ok().is_none_or(|s|!(200..300).contains(&s))){return false}
+    }else{return false}
+    let composer=&evidence["composer_media"];
+    if composer["image_count"].as_u64()!=Some(expected_count as u64)||composer["image_loaded"]!=true{return false}
+    let Some(entries)=evidence["upload_evidence"].as_array() else{return false};
+    let finalize_entries:Vec<&Value>=entries.iter().filter(|entry|
+        entry["command"]=="FINALIZE"&&entry["status"].as_u64().is_some_and(|s|(200..300).contains(&s))).collect();
+    if finalize_entries.len()<expected_count{return false}
+    ids.iter().filter_map(Value::as_str).all(|id|finalize_entries.iter().any(|entry|
+        entry["url"].as_str().is_some_and(|u|u.contains(id))
+            ||entry["postData"].as_str().is_some_and(|u|u.contains(id))))
+}
+
+// 单图装版证据复核：原有「同一审定原图、一次上传、瓷砖加载」硬条件之外,
+// 2026-12-31 起必须有共享上传终局证据。缺证据一律 fail-closed,绝不因
+// blob 预览存在而落提交意图。
+fn single_upload_evidence(evidence:&Value,expected_sha:&str,rebind_ok:bool)->bool {
+    evidence["kind"]=="single_original_upload"&&evidence["source_sha256"]==expected_sha&&
+    evidence["empty_before_upload"]==true&&evidence["upload_count"]==1&&evidence["loaded_count"]==1&&
+    evidence["upload_error"]==false&&rebind_ok&&upload_finality_evidence(evidence,1)
+}
+
 // 有序多图装版证据的服务端结构校验(2026-12-05 两段式裁定):
 // 发前的媒体 ID/MD5 会话门禁整体退役——X 媒体复用与异步索引使提交前
 // 不存在可依赖的稳定身份,真伪裁决全部移到发后公开回读与删除流程。
@@ -114,7 +154,8 @@ fn ordered_positions(p:&Value)->Vec<Value>{
 // 缺席或 ID 缺失不再阻塞提交,上传会话原文留存仅供发后对照与诊断。
 fn ordered_upload_evidence(tx:&Connection,day:&str,fact:&str,positions:&[Value],proof:&Value)->bool {
     if !(2..=4).contains(&positions.len()) || proof["kind"]!="ordered_original_upload"
-        || proof["empty_before_upload"]!=true || proof["upload_count"]!=1 || proof["upload_error"]!=false {
+        || proof["empty_before_upload"]!=true || proof["upload_count"]!=1 || proof["upload_error"]!=false
+        || !upload_finality_evidence(proof,positions.len()) {
         return false;
     }
     let (Some(files),Some(tiles))=(proof["bound_files"].as_array(),proof["tiles"].as_array()) else{return false};
@@ -1918,9 +1959,7 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             // 纯文字稿必须声明零附件且无上传错误。证据形状随媒体数分流,
             // 不允许把单图证据套用到纯文,也不允许纯文携带假上传证据。
             let uploaded=if p["media"]["id"].is_string(){
-                evidence["kind"]=="single_original_upload"&&evidence["source_sha256"]==p["media"]["id"]&&
-                evidence["empty_before_upload"]==true&&evidence["upload_count"]==1&&evidence["loaded_count"]==1&&
-                evidence["upload_error"]==false&& (reuse.is_null()|| (reuse["media_mode"]=="replace_once"&&
+                single_upload_evidence(evidence,p["media"]["id"].as_str().unwrap_or(""),reuse.is_null()|| (reuse["media_mode"]=="replace_once"&&
                     tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_preparation_events WHERE job=?1 AND claimed_at=?2 AND kind='rebind')",
                     params![id,claimed],|r|r.get::<_,bool>(0)).map_err(db)?))
             }else if media_shape(&p)==MediaShape::OrderedV2{
@@ -2357,7 +2396,7 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
 
 #[cfg(test)]
 mod tests {
-    use super::{health, ordered_session_ids, ordered_upload_evidence, runtime_seen, runtime_seen_diagnostics};
+    use super::{health, ordered_session_ids, ordered_upload_evidence, runtime_seen, runtime_seen_diagnostics, single_upload_evidence};
     use super::{postverify_policy, effective_weak_policy, cap_receipt_diagnostics, RECEIPT_CAP};
     use super::scan_preconfirmed_evidence;
     use super::non_submission_proven;
@@ -3237,10 +3276,32 @@ mod tests {
         ]
     }
 
+    fn finality_evidence(ids: &[&str]) -> Value {
+        let count = ids.len();
+        json!({
+            "upload_finalize":{"ready":true,"rounds":1,
+                "media_ids":ids.iter().map(|id|json!(id)).collect::<Vec<_>>(),
+                "chain_proof":ids.iter().map(|_|json!("upload_chain_md5")).collect::<Vec<_>>()},
+            "upload_counts":{"init":count,"append":count,"finalize":count,"other":0,
+                "responses":{"200":count*2},"md5_sessions":count,"finalize_count":count},
+            "upload_evidence":ids.iter().flat_map(|id|[
+                json!({"command":"INIT","url":"/i/media/upload.json?command=INIT&total_bytes=10&media_type=image/png","status":200,"body":"{}"}),
+                json!({"command":"FINALIZE","url":format!("/i/media/upload.json?command=FINALIZE&media_id={id}"),"status":200,"body":"{}"})
+            ]).collect::<Vec<_>>(),
+            "composer_media":{"image_count":count,"image_loaded":true}
+        })
+    }
+
+    fn merge_json(target: &mut Value, extra: Value) {
+        if let (Some(t), Some(x)) = (target.as_object_mut(), extra.as_object()) {
+            for (k, v) in x { t.insert(k.clone(), v.clone()); }
+        }
+    }
+
     // 两段式后的装版证据形状:媒体 ID/会话不再是提交门,tiles 只带
     // 结构事实与(可选的)会话绑定;服务端提交门只核原图身份与加载事实。
     fn proof(ma: &str, mb: &str, ia: &str, ib: &str, id_a: &str, id_b: &str) -> Value {
-        json!({
+        let mut proof=json!({
             "kind":"ordered_original_upload","empty_before_upload":true,"upload_count":1,"upload_error":false,
             "bound_files":[
                 {"position":1,"sha256":ia},
@@ -3254,7 +3315,9 @@ mod tests {
                 {"position":1,"proof":"blob_sha","chain":"upload_session_md5","media_id":id_a,"loaded":true,"source_sha256":ia},
                 {"position":2,"proof":"blob_sha","chain":"upload_session_md5","media_id":id_b,"loaded":true,"source_sha256":ib}
             ]
-        })
+        });
+        merge_json(&mut proof, finality_evidence(&[id_a, id_b]));
+        proof
     }
 
     const IDA: &str = "2129079278390464512";
@@ -3266,6 +3329,39 @@ mod tests {
         let la = img_a().len(); let lb = img_b().len();
         let pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
         assert!(ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn missing_upload_finality_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr.as_object_mut().unwrap().remove("upload_finalize");
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr),
+            "没有 FINALIZE 终局证据的旧形状必须 fail-closed");
+    }
+
+    #[test]
+    fn composer_media_shape_mismatch_rejected() {
+        let (db, ia, ib, ma, mb) = setup();
+        let la = img_a().len(); let lb = img_b().len();
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr["composer_media"]["image_count"] = json!(1);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+        let mut pr = proof(&ma, &mb, &ia, &ib, IDA, IDB);
+        pr["composer_media"]["image_loaded"] = json!(false);
+        assert!(!ordered_upload_evidence(&db, "2026-12-05", "F-1", &positions(&ia, &ib, la, lb), &pr));
+    }
+
+    #[test]
+    fn single_upload_finality_required() {
+        let base=json!({"kind":"single_original_upload","source_sha256":"sha",
+            "empty_before_upload":true,"upload_count":1,"loaded_count":1,"upload_error":false});
+        assert!(!single_upload_evidence(&base,"sha",false),
+            "单图缺 upload_finalize/upload_counts/upload_evidence/composer_media 不得落提交意图");
+        let mut good=base.clone();
+        merge_json(&mut good,finality_evidence(&["901234567890123456"]));
+        assert!(single_upload_evidence(&good,"sha",true),"{good}");
     }
 
     #[test]
@@ -3364,7 +3460,7 @@ mod tests {
         // 同一张图在同帖占两个位置依旧合法:结构检查只看逐位原图身份。
         let (db, ia, _ib, _ma, _mb) = setup();
         let la = img_a().len();
-        let pr = json!({
+        let mut pr = json!({
             "kind":"ordered_original_upload","empty_before_upload":true,"upload_count":1,"upload_error":false,
             "bound_files":[{"position":1,"sha256":ia},{"position":2,"sha256":ia}],
             "tiles":[
@@ -3372,6 +3468,7 @@ mod tests {
                 {"position":2,"loaded":true,"source_sha256":ia}
             ]
         });
+        merge_json(&mut pr, finality_evidence(&[IDA, IDB]));
         let pos = vec![
             json!({"position":1,"id":ia,"mime":"image/png","bytes":la,"href":"h1"}),
             json!({"position":2,"id":ia,"mime":"image/png","bytes":la,"href":"h2"}),

@@ -1107,6 +1107,72 @@ async function main() {
     ck("E4 mismatch", typeof r.location_mismatch === "string", r);
   }
 
+  // —— E5 publish_verify 扫描媒体懒加载：命中正文指纹不等于可收割；
+  // expects_media 的目标必须唤醒/等待配图节点，不能把首轮空媒体快照当事实 ——
+  {
+    const lazyStatusHtml = `<main><article>
+      <div class="h"><a href="/ymtuanlive"><span>羊毛团</span></a>
+        <a href="${PERM}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
+      <div class="b">Lazy media direct post body</div>
+    </article></main>`;
+    const dom = makeDom(lazyStatusHtml, PERM);
+    const S = loadScan(dom);
+    let evals = 0;
+    const adapter = {
+      evalIn: async (fn, args) => {evals++; return fn(...args);},
+      waiting: async () => {
+        if(!dom.window.document.querySelector('img[src*="pbs.twimg.com/media/"]')){
+          const img = dom.window.document.createElement("img");
+          img.setAttribute("src", "https://pbs.twimg.com/media/lazy/photo.jpg");
+          Object.defineProperty(img, "complete", {value: true});
+          Object.defineProperty(img, "naturalWidth", {value: 640});
+          Object.defineProperty(img, "naturalHeight", {value: 360});
+          dom.window.document.querySelector("article").appendChild(img);
+        }
+      },
+    };
+    const out = await S.run({packet:{kind:"status_verify",url:PERM,
+        target:{kind:"publish_verify",expects_media:true}},
+      deadline:new Date(Date.now()+10000).toISOString()}, adapter);
+    ck("E5 status_verify waits lazy media", out.status_result?.found?.image_count === 1 &&
+      out.status_result?.found?.image_loaded === true && evals >= 2,
+      {evals, found: out.status_result && out.status_result.found});
+  }
+  {
+    const lazyTimelineHtml = `<main><article>
+      <div class="h"><a href="/alice"><span>Alice</span></a>
+        <a href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
+      <div class="b">Lazy timeline media fingerprint body</div>
+    </article></main>`;
+    const dom = makeDom(lazyTimelineHtml, "https://x.com/alice");
+    const S = loadScan(dom);
+    let batchEvals = 0;
+    const adapter = {
+      evalIn: async (fn, args) => {
+        if(fn === S.readScanBatchInPage)batchEvals++;
+        return fn(...args);
+      },
+      waiting: async () => {
+        if(!dom.window.document.querySelector('img[src*="pbs.twimg.com/media/"]')){
+          const img = dom.window.document.createElement("img");
+          img.setAttribute("src", "https://pbs.twimg.com/media/lazy-timeline/photo.jpg");
+          Object.defineProperty(img, "complete", {value: true});
+          Object.defineProperty(img, "naturalWidth", {value: 640});
+          Object.defineProperty(img, "naturalHeight", {value: 360});
+          dom.window.document.querySelector("article").appendChild(img);
+        }
+      },
+    };
+    const out = await S.run({packet:{kind:"timeline_scan",url:ORIGIN+"/alice",
+        fingerprint:"Lazy timeline media fingerprint",max_viewports:1,
+        target:{kind:"publish_verify",expects_media:true}},
+      deadline:new Date(Date.now()+10000).toISOString()}, adapter);
+    const hit = out.posts.find(p => p.status_id === SID_A);
+    ck("E5 timeline fingerprint waits lazy media", out.stop_reason === "fingerprint_matched" &&
+      hit?.image_count === 1 && hit?.image_loaded === true && batchEvals >= 2,
+      {stop_reason: out.stop_reason, hit, batchEvals});
+  }
+
   // —— R7 sourceMedia 生产函数：单图字节包必须携带 md5，供跨文档 rebound 的上传会话证据归位 ——
   {
     const start = swSrc.indexOf("async function sourceMedia(send,pack){");

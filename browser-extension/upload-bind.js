@@ -510,6 +510,31 @@ function bindChains(approved, chains) {
   return { positions, all_bound: allBound, extra_sessions: extras };
 }
 
-const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof, collectUploadChains, bindChains };
+
+// 上传链路证据的有界副本：逐请求命令/参数/状态/响应体截断——回执
+// 需要能复盘 INIT→FINALIZE 协议全谱，但 APPEND 与二进制永不进表。
+// 短帖与长文/线程车道共用同一形状，避免各分支证据字段漂移。
+function compactUploadEvidence(entries) {
+  if (!Array.isArray(entries)) return null;
+  const compactUrl = (url) => {
+    try {
+      const u = new URL(url);
+      return u.pathname + "?" + [...u.searchParams.entries()]
+        .filter(([k]) => ["command", "media_id", "total_bytes", "media_type", "original_md5", "segment_index"].includes(k))
+        .map(([k, v]) => k + "=" + v).join("&");
+    } catch { return String(url || "").slice(0, 160); }
+  };
+  return entries.slice(0, 24).map(e => ({
+    command: e.command || null,
+    at: e.at || 0,
+    url: compactUrl(e.url).slice(0, 240),
+    postData: typeof e.postData === "string" ? e.postData.slice(0, 600) : null,
+    status: e.responseStatus ?? null,
+    body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 800) : null,
+    body_error: e.bodyError || null,
+  }));
+}
+
+const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof, collectUploadChains, bindChains, compactUploadEvidence };
 if (typeof module !== "undefined" && module.exports) module.exports = uploadBindApi;
 if (typeof globalThis !== "undefined") globalThis.YangmaoUploadBind = uploadBindApi;

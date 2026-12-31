@@ -1252,7 +1252,7 @@ async function inspect(phase, expected) {
           .filter(img=>!img.closest(cardSelector));
         const previewImgs=rawImgs.filter(previewCardImage);
         const imgs=rawImgs.filter(img=>!previewCardImage(img));
-        if(expected.daily&&direct&&(expected.expectsImage||expected.orderedCount)&&
+        if(direct&&(expected.expectsImage||expected.orderedCount)&&
            (!imgs.length||imgs.some(img=>!img.complete||!img.naturalWidth))){
           const photo=row.querySelector('[data-testid="tweetPhoto"]')||row.querySelector('img[src*="pbs.twimg.com/media/"]');
           if(photo&&photo.closest(tweet)===row&&!photo.closest(cardSelector)){
@@ -1308,14 +1308,14 @@ async function inspect(phase, expected) {
       return urls.length===1?{candidate_url:urls[0],scan,articles_seen:articlesSeen}:{reason:"profile_post_not_verified",scan,articles_seen:articlesSeen,oldest:oldestPost};
     }
     let normal=matchesPost(all);
-    // Daily public posts can replace the tweetPhoto node on the next layout
+    // Public posts can replace the tweetPhoto node on the next layout
     // turn after scrollIntoView (lazy media virtualization).  The first
     // snapshot is therefore only a trigger to wake the image; give X two
     // animation frames, then re-read the row before reporting an
     // original_media_unconfirmed result.  The second pass keeps the same
     // strict loaded-image/count checks in matchesPost; scrolling alone never
     // marks media as verified.
-    if(expected.daily&&normal.length===1&&!normal[0].media_verified&&
+    if(direct&&(expected.expectsImage||expected.orderedCount)&&normal.length===1&&!normal[0].media_verified&&
        typeof requestAnimationFrame==="function"){
       await new Promise(resolve=>{
         const timer=setTimeout(resolve,500);
@@ -2121,6 +2121,8 @@ async function inspect(phase, expected) {
     body:value,ready:Boolean(ready),editor:true,
     textMatches:proof.editor===editor&&textMatches,unexpectedTextNodes:strayText,
     imageReady:imageShape,attachmentCount:attachments.length,uploadError,
+    image_count:images.length,
+    image_loaded:expected.orderedSha?images.length>0&&images.every(img=>img.complete&&img.naturalWidth>0&&img.naturalHeight>0):Boolean(image),
     uploadedSha:proof?.uploadedSha||null,imageWidth:image?.naturalWidth||null,imageHeight:image?.naturalHeight||null,
     previewSrc:image?.currentSrc||image?.src||null,
     // 有序多图失败取证(只观察不加行为):容器与图片节点计数、注入输入的
@@ -2175,7 +2177,7 @@ async function sourceMedia(send,pack){
   if(sha!==pack.media.id||original.mime!==pack.media.mime)throw Error("审定原图指纹或类型不符");
   const image=await createImageBitmap(new Blob([bytes],{type:original.mime}),{imageOrientation:"from-image"});
   try{return {sha,base64:original.base64,mime:original.mime,width:image.width,height:image.height,
-    md5:YangmaoUploadBind.md5hex(bytes)};}
+    md5:YangmaoUploadBind.md5hex(bytes),bytes_len:bytes.length};}
   finally{image.close();}
 }
 
@@ -3484,7 +3486,8 @@ async function settlePublishedReadback({job,expected,known,intentAt,deadline,dai
   // The original r53 post-submit block is retained below with only injected
   // boundaries: `until` reads through readPost, finish writes through finishOnce,
   // and the function returns the original booked result.
-  const originalPublicPost=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt},daily?40:24);
+  const originalPublicPost=await boundedUntil("public",x=>x.media_verified===true,{...expected,permalink:known,intentAt},
+    daily?40:(expected.expectsImage===true||Number.isSafeInteger(expected.orderedCount)?48:24));
   if(originalPublicPost&&originalPublicPost.reason==="execution_window_elapsed")
     return {doc:publicDocument,booked:await finishOnce("unknown",{reason:"execution_window_elapsed",stage:"public",permalink:known,deadline:job.deadline})};
   const publicPost=originalPublicPost;
@@ -4215,6 +4218,69 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       composerInput.text_verified=true;
       }
       let orderedUpload=null;
+      // 短帖上传终局门禁（issue #350）：blob 预览先行渲染，绝不代表
+      // upload.x.com 管线终局。单图/多图共用同一链路证据裁决——INIT
+      // 精确字节+MIME 或 FINALIZE md5 绑链、FINALIZE 2xx 齐全、处理
+      // complete/succeeded 或管道静默 3 秒兜底；任何一环不齐都在提交
+      // 意图落账前 fail-closed 为 not_submitted。证据字段随成功/失败
+      // 同形上交，两个分支不得各自发明一套口径。
+      const awaitShortUploads=async(mediaList)=>{
+        const bind=globalThis.YangmaoUploadBind;
+        const diag=[];
+        let lastSignature=null,frozenRounds=0;
+        const failClosed=async(reason,extra={})=>({
+          reason,stage:"upload_finalize",
+          upload_counts:capture.uploadCounts(),
+          upload_diag:diag.slice(-8),
+          upload_evidence:bind.compactUploadEvidence(await capture.uploadEvidence()),
+          ...extra});
+        for(let round=0;round<240;round++){
+          if(checked())return {stop:checked()};
+          const evidence=await capture.uploadEvidence();
+          const counts=capture.uploadCounts();
+          const collected=bind.collectUploadChains(evidence);
+          const binding=bind.bindChains(mediaList.map(m=>({md5:m.md5,bytes_len:m.bytes_len,mime:m.mime})),collected.chains);
+          const badResponses=Object.entries(counts.responses||{})
+            .filter(([status])=>!(Number(status)>=200&&Number(status)<300))
+            .map(([status,n])=>({status:Number(status),count:n}));
+          const boundIds=new Set(binding.positions.filter(p=>p.bound).map(p=>p.media_id));
+          const boundChains=collected.chains.filter(c=>boundIds.has(c.media_id));
+          const failedChains=boundChains.filter(c=>c.processing==="failed");
+          const lastActivity=Math.max(0,...collected.chains.map(c=>c.last_activity_at||0),...evidence.map(e=>e.at||0));
+          const silentMs=lastActivity?Date.now()-lastActivity:0;
+          const processingOk=boundChains.length>0&&boundChains.every(c=>
+            c.processing==="complete"||c.processing==="succeeded"||
+            (c.processing!=="failed"&&silentMs>=3000));
+          const finalizeOk=boundChains.length>0&&boundChains.every(c=>
+            c.finalize&&typeof c.finalize.status==="number"&&c.finalize.status>=200&&c.finalize.status<300);
+          const ready=binding.all_bound&&!collected.contradictions.length&&!badResponses.length&&finalizeOk&&processingOk;
+          const uploadsTotal=counts.init+counts.append+counts.finalize+counts.other;
+          diag.push({round,at:Date.now(),init:counts.init,append:counts.append,finalize:counts.finalize,
+            md5_sessions:counts.md5_sessions,chains:collected.chains.length,bound:binding.all_bound,
+            processing:boundChains.map(c=>c.processing).join(","),silent_ms:silentMs,
+            contradictions:collected.contradictions.length,bad_responses:badResponses.length});
+          if(ready)return {ready:true,rounds:round+1,finalize_ms_span:counts.finalize_ms_span??null,
+            media_ids:binding.positions.map(p=>p.media_id),chain_proof:binding.positions.map(p=>p.chain||null),
+            processing:binding.positions.map(p=>p.processing||null),
+            upload_counts:counts,upload_diag:diag.slice(-8),
+            upload_evidence:bind.compactUploadEvidence(evidence)};
+          if(failedChains.length)return failClosed("upload_processing_failed",
+            {failed_media_ids:failedChains.map(c=>c.media_id)});
+          if(uploadsTotal===0&&round>=20)return failClosed("upload_never_started");
+          const signature=uploadsTotal+"/"+counts.finalize+"/"+collected.chains.length+"/"+boundChains.map(c=>c.processing).join(",");
+          frozenRounds=signature===lastSignature?frozenRounds+1:0;
+          lastSignature=signature;
+          if(uploadsTotal>0&&frozenRounds>=30)return failClosed("upload_finalize_unconfirmed");
+          if(executeWindowEnd!==null&&Date.now()+500>=executeWindowEnd)break;
+          await waiting(500);
+        }
+        return failClosed("upload_finalize_unconfirmed");
+      };
+      const composerMediaReady=value=>{
+        if(isOrdered)return (value?.image_count??0)===orderedApproved.length&&value?.image_loaded===true;
+        if(media)return (value?.image_count??0)>=1&&value?.image_loaded===true;
+        return true;
+      };
       // 有序多图装版(2026-12-05 两段式裁定):上传后只确认瓷砖渲染与上传
       // 管线静默,不再维持连续性链与节点证明状态机;逐位位置事实(加载/
       // 尺寸/源字节 SHA)留作证据随回执上交。上传会话绑定按内容 md5 归位,
@@ -4226,7 +4292,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         // 它是区分「派发未发生」「派发后管道中断」「瓷砖存在但取证读不到」
         // 的唯一证据;成功路径不进回执,不扩散体积。
         const diag=[];
-        let quiescent=0,lastSignature=null;
+        let quiescent=0,lastSignature=null,lastObs=null;
         for(let round=0;round<40;round++){
           if(checked())return {stop:checked()};
           const obs=await view("composer");
@@ -4234,6 +4300,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           mark("upload_wait_round",{round});
           if(obs.stop)return obs;
           if(obs.reason==="page_script_exception")return obs;
+          lastObs=obs;
           const counts=capture?capture.uploadCounts():null;
           diag.push({round,
             at:Date.now(),
@@ -4259,7 +4326,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
             // 但瓷砖渲染与加载不变同样是「平台已消化这批输入」的实证;
             // 慢速网络下计数逐轮变化,静默计清零重新等,不超窗就继续。
             const allLoaded=obs.orderedTiles.length===orderedApproved.length&&
-              obs.orderedTiles.every(t=>t.loaded);
+              obs.orderedTiles.every(t=>t.loaded)&&composerMediaReady(obs);
             if(allLoaded&&!obs.uploadError&&obs.ready){
               const uploadsTotal=(counts?.init||0)+(counts?.append||0)+(counts?.finalize||0);
               const loadedCount=obs.orderedTiles.filter(t=>t.loaded).length;
@@ -4280,7 +4347,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
           await waiting(500);
         }
         if(orderedTimeline)orderedTimeline.terminal_at=Date.now();
-        return {reason:"ordered_upload_not_ready",ordered_diag:diag.slice(-6),diag_rounds:diag.length};
+        return {reason:lastObs&&!composerMediaReady(lastObs)?"composer_media_not_ready":"ordered_upload_not_ready",
+          ordered_diag:diag.slice(-6),diag_rounds:diag.length};
       };
       // 有序多图上传前必须先挂上网络取证:FINALIZE 会话只存在上传后
       // 几秒到十几秒的窗口里,上传一旦派发再挂取证就来不及。取证本身
@@ -4311,18 +4379,37 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         if(!upload.imageSent){mark("upload_not_sent",{reason:upload.reason||null});return finish("not_submitted",{reason:upload.reason||"image_upload_unconfirmed",stage:"image_upload",exception:upload.exception});}
         mark("upload_sent",{single:true});
       }
-      const ready=isOrdered?await orderedObserve():await stableComposer(x=>x.ready?(x.previewSrc||"text_only"):null);
-      if(!isOrdered)mark("observe_done",{stable:ready.stable===true,text_only:!media,reason:ready.reason||null});
+      let uploadFinality=null;
+      const uploadMedia=isOrdered?orderedApproved:media?[media]:null;
+      if(uploadMedia){
+        mark("upload_finalize_wait_start",{expected_count:uploadMedia.length});
+        uploadFinality=await awaitShortUploads(uploadMedia);
+        if(uploadFinality.stop)return finish("access_stop",uploadFinality.stop);
+        mark("upload_finalize_gate",{ready:uploadFinality.ready===true,reason:uploadFinality.reason||null,
+          rounds:uploadFinality.rounds??null,media_ids:uploadFinality.media_ids||null});
+        if(uploadFinality.ready!==true)return finish("not_submitted",{
+          reason:uploadFinality.reason||"upload_finalize_unconfirmed",stage:uploadFinality.stage||"upload_finalize",
+          upload_counts:uploadFinality.upload_counts||null,upload_diag:uploadFinality.upload_diag||null,
+          upload_evidence:uploadFinality.upload_evidence||null,
+          ...(uploadFinality.failed_media_ids?{failed_media_ids:uploadFinality.failed_media_ids}:{})});
+      }
+      const ready=isOrdered?await orderedObserve():await stableComposer(x=>x.ready&&composerMediaReady(x)?(x.previewSrc||"text_only"):null);
+      if(!isOrdered)mark("observe_done",{stable:ready.stable===true,text_only:!media,reason:ready.reason||null,
+        image_count:ready.image_count??null,image_loaded:ready.image_loaded??null});
       if(isOrdered)mark("observe_done",{proven:!!ready.orderedReady,reason:ready.reason||null,diag_len:Array.isArray(ready.ordered_diag)?ready.ordered_diag.length:null,uploads:capture?capture.uploadCounts():null});
       if(ready.stop)return finish("access_stop",ready.stop);
-      if(isOrdered?!ready.orderedReady:!ready.stable)return finish("not_submitted",{exception:ready.exception,reason:ready.reason||
-        (isOrdered?"ordered_upload_not_ready":
-        !ready.textMatches?"text_changed_after_input":media&&!ready.imageReady?"image_preview_unconfirmed":"submit_control_unconfirmed"),
-        stage:!ready.textMatches?"text":isOrdered?"ordered_preview":media&&!ready.imageReady?"image_preview":"submit_control",
-        ...(ready.ordered_diag?{ordered_diag:ready.ordered_diag}:{}),
-        ...(orderedTimeline?{timeline:{...orderedTimeline,terminal_at:orderedTimeline.terminal_at||Date.now()}}:{}),
-        ...(orderedUpload&&orderedUpload.injected_files?{injected_files:orderedUpload.injected_files}:{}),
-        ...(orderedTileFacts?{ordered_tiles:orderedTileFacts}:{})});
+      if(isOrdered?!ready.orderedReady:!ready.stable){
+        const composerMediaFailed=(isOrdered||Boolean(media))&&!composerMediaReady(ready);
+        return finish("not_submitted",{exception:ready.exception,reason:ready.reason||
+          (composerMediaFailed?"composer_media_not_ready":isOrdered?"ordered_upload_not_ready":
+          !ready.textMatches?"text_changed_after_input":media&&!ready.imageReady?"image_preview_unconfirmed":"submit_control_unconfirmed"),
+          stage:composerMediaFailed?"composer_media":!ready.textMatches?"text":isOrdered?"ordered_preview":media&&!ready.imageReady?"image_preview":"submit_control",
+          composer_media:{image_count:ready.image_count??null,image_loaded:ready.image_loaded??null},
+          ...(ready.ordered_diag?{ordered_diag:ready.ordered_diag}:{}),
+          ...(orderedTimeline?{timeline:{...orderedTimeline,terminal_at:orderedTimeline.terminal_at||Date.now()}}:{}),
+          ...(orderedUpload&&orderedUpload.injected_files?{injected_files:orderedUpload.injected_files}:{}),
+          ...(orderedTileFacts?{ordered_tiles:orderedTileFacts}:{})});
+      }
       if(job.purpose==="prepare_only")return finish("prepared",{reason:"prefilled_only",media_sha256:media?.sha});
       // Set local uncertainty before asking the server to persist the intent:
       // a lost response can never authorize a click.
@@ -4341,10 +4428,21 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         tiles:(orderedTileFacts||[]).map((tl,ti)=>({position:ti+1,
           media_id:tl.media_id||null,chain:tl.chain||null,loaded:tl.loaded,source_sha256:tl.sha||tl.source_sha256||null}))};
       };
-      let evidence=isOrdered?buildOrderedEvidence():media?{kind:"single_original_upload",source_sha256:ready.uploadedSha,
+      const sharedUploadEvidence=uploadMedia&&uploadFinality?{
+        upload_finalize:{ready:true,rounds:uploadFinality.rounds??null,
+          finalize_ms_span:uploadFinality.finalize_ms_span??null,
+          media_ids:uploadFinality.media_ids||[],chain_proof:uploadFinality.chain_proof||[],
+          processing:uploadFinality.processing||[]},
+        upload_counts:uploadFinality.upload_counts||null,
+        upload_diag:uploadFinality.upload_diag||null,
+        upload_evidence:uploadFinality.upload_evidence||null,
+        composer_media:{image_count:ready.image_count??null,image_loaded:ready.image_loaded===true}
+      }:{};
+      const baseEvidence=isOrdered?buildOrderedEvidence():media?{kind:"single_original_upload",source_sha256:ready.uploadedSha,
         empty_before_upload:true,upload_count:1,loaded_count:ready.attachmentCount,upload_error:ready.uploadError,
         source_width:media.width,source_height:media.height,image_width:ready.imageWidth,image_height:ready.imageHeight}
         :{kind:"text_only",attachment_count:ready.attachmentCount,upload_error:ready.uploadError};
+      let evidence={...baseEvidence,...sharedUploadEvidence};
       // 预算节奏完全在服务端:装版证据随 intent 上报,服务端预算未到时
       // 回 budget_wait 并留存装版记录;扩展不持计时,只按固定节拍轮询同一
       // 请求。预算到点、过窗、授权变化与否全由本机服务裁定——扩展不封顶
