@@ -874,6 +874,9 @@ test("issue 360 bullet paste rollback is repasted before the next image",async()
   assert.equal(result.verify.actual,19);
   assert.equal(calls.filter(c=>c==="pasteHTML").length,6,"five html segments plus one repaste");
   assert.equal(calls.filter(c=>c==="pasteImage").length,4);
+  const imagePositions=calls.map((cmd,index)=>cmd==="pasteImage"?index:-1).filter(index=>index>=0);
+  const beforeSegment6Image=calls.slice(0,imagePositions[2]).filter(cmd=>cmd==="pasteHTML").length;
+  assert.equal(beforeSegment6Image,4,"the reverted bullet segment is repasted before the image that split it");
   assert.equal(undoCalls,0,"a complete rollback is a zero-insert retry, not an undo of prior content");
   const segment6=result.imageEvidence.find(x=>x.segment===6);
   assert.equal(segment6.before.expected,6);
