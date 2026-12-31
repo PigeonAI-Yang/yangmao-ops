@@ -93,6 +93,8 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 
 Create 阶段不是盲点重试：薄壳先扫描 create home 草稿 ID 基线并要求其连续稳定、create 控件 exactly-1；nav 自链与同页 compose/articles 链接不算创建控件，点击分支/target 留 outcome.createClick 证据；点击后有界等待编辑器 URL。网络账本覆盖 `x.com`/`api.x.com` GraphQL。创建 mutation 已 2xx 但前端未跳转时，只有 exactly-1 个点击后 snowflake 新 draft 出现在列表才接管；8–20 秒窄窗口内无文章写入且无 pending 创建 mutation、控件身份连续稳定时最多补点一次 create。其他 `no_editor` 都是未提交失败，不写稿、不点发布；`createWait`（含末轮 URL、alert/toast 与 mainCandidates 快照）证据随 outcome/publish-evidence 留账。孤儿草稿不自动复写，恢复走 `retry_direct` 新建草稿或人工只读对账。封面裁剪兼容 X 嵌套 dialog shell，但只在裁剪链归属明确、启用 Apply/Done/Save/Confirm exactly-1 时点击；独立兄弟 dialog/多候选不点。`cropSeen` 只认裁剪链，瞬态非裁剪弹层不永久死锁；dialog 未关不放行，关闭后封面稳定可继续；已 applied 后只读 dialogScan 复核，不重复点击。apply/buttons/dialogTitles 与末轮 final 证据写入 `coverUpload`。
 
+正文装载不是单次命中即放行：每段 HTML 逐字命中后再静置 2 秒并连续两次读取一致；回滚或读数不稳按同一 `attempt <= 3` 补贴，完整回滚等同零插入，不用 undo 吃前序正文。每次 `pasteImage` 前先核验 `loaded` 前缀并把 `expected/actual/diff` 写 `imageEvidence.before`。段前缺失报 `pre_image_text_reverted`，插图后缺失才报 `image_changed_text`；只要 publish-evidence 仍是 `stage=load` 且无 `postUrl`/`postId`，两者都仍是未提交失败。
+
 排期行的来源不由本引擎区分：原发布单对已办旧装版的稿件用 `schedule`，对已审定但从未
 办旧装版的稿件用 `schedule_direct`；两者都写同一条 `x_local_dispatch`
 （`carrier=article_workbench`），`schedule_direct` 的行没有 `firefox_article_work`

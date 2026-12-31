@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -35,7 +35,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     return {name:path.basename(ref),b64:bytes.toString("base64"),mime:/\.png$/i.test(ref)?"image/png":"image/jpeg"};
   },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
-  let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null;
+  let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null,revertPaste=null,revertUsed=false,lateLoss=null;
   let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0;
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
   const oldDraftId=draft.split("/").pop();
@@ -176,11 +176,23 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           }
           return [{result:hit}];
         }
-        case "state":return [{result:{title,hasCover:cover&&(target.tabId===1||(!missingCover&&(!lateCrop||applied))),
-          dialogs:Number((!applied&&now>=cropAt)||now<transientUntil||(applied&&lingeringCrop&&now<appliedAt+1500)),composer:true,draftOk:true,textBlocks:texts.length,imgs,
-          focus:{docHasFocus:true,activeElement:"composer",activeInComposer:true,domSelCollapsed:true,
-            domSelInComposer:true,draftHasFocus:true,draftCollapsed:true,draftAnchorKey:"tail",
-            draftAnchorOffset:0,lastBlockKey:"tail",lastBlockType:"unstyled",lastBlockLen:0}}}];
+        case "state":{
+          // loseBeforeImage：segment5 已经通过 2 秒稳定复核后，才在 segment6
+          // 插图前的焦点/state 读取间隙回滚两条 bullet，用来钉住
+          // pre_image_text_reverted 与 image_changed_text 的分流。
+          if(lateLoss&&target.tabId===1&&imgs===2){
+            lateLoss.reads++;
+            if(lateLoss.reads===2){
+              texts.splice(-2);
+              lateLoss=null;
+            }
+          }
+          return [{result:{title,hasCover:cover&&(target.tabId===1||(!missingCover&&(!lateCrop||applied))),
+            dialogs:Number((!applied&&now>=cropAt)||now<transientUntil||(applied&&lingeringCrop&&now<appliedAt+1500)),composer:true,draftOk:true,textBlocks:texts.length,imgs,
+            focus:{docHasFocus:true,activeElement:"composer",activeInComposer:true,domSelCollapsed:true,
+              domSelInComposer:true,draftHasFocus:true,draftCollapsed:true,draftAnchorKey:"tail",
+              draftAnchorOffset:0,lastBlockKey:"tail",lastBlockType:"unstyled",lastBlockLen:0}}}];
+        }
         case "setTitle":title=arg;break;
         case "setCover":cover=true;if(lateCrop)cropAt=now+1800;if(stuckCrop)cropAt=now;
           if(transientDialog)transientUntil=now+1200;
@@ -200,7 +212,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         case "pasteHTML":{
           if(stealFocus)win.focused=false;
           const seg=ctx.YangmaoArticleCore.parseNote(note).segments.find(s=>s.html===arg);
-          const blocks=ctx.YangmaoArticleCore.expectedTexts(seg);
+          const blocks=seg.texts.map(x=>({text:x.t.replace(/\u200b/g,"").trim(),type:x.type})).filter(x=>x.text);
           const partial=partialOnce&&!partialUsed;
           if(partial)partialUsed=true;
           // dropAt/dropAlways 模拟粘贴零插入：不写块也不更新 undo 快照，
@@ -208,11 +220,28 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           const drop=dropAlways||(++pasteCount===dropAt);
           if(drop)break;
           undoSnapshot=texts.slice();
-          texts.push(...(partial||truncate?blocks.slice(0,1):blocks).map(text=>({text})));break;
+          const inserted=(partial||truncate?blocks.slice(0,1):blocks).map(x=>({...x}));
+          const startsWithList=/list-item/.test(inserted[0]?.type||"");
+          texts.push(...inserted.map(x=>({text:x.text})));
+          if(revertListPaste&&startsWithList&&!revertUsed){
+            revertPaste={snapshot:undoSnapshot.map(x=>({...x})),reads:0};
+            revertUsed=true;
+          }
+          if(loseBeforeImage&&startsWithList&&imgs===2)lateLoss={reads:0};
+          break;
         }
         // 真实 engine 每次返回新数组；这里必须复制，否则粘贴前后签名永远相等
         case "texts":{
           if(heal){heal.reads++;if(heal.reads>=3){texts.splice(0);texts.push(...heal.saved);heal=null;}}
+          // revertListPaste：第一次命中后的下一路读取才回滚到粘贴前快照，
+          // 模拟 X/Draft 在 2 秒静置/autosave 窗口里撤销纯 list 片段。
+          if(revertPaste){
+            revertPaste.reads++;
+            if(revertPaste.reads>=2){
+              texts.splice(0,texts.length,...revertPaste.snapshot.map(x=>({...x})));
+              revertPaste=null;
+            }
+          }
           return [{result:(badProbe&&target.tabId===2?[]:texts).slice()}];}
         case "confirm":
           if(confirmError)return [{result:{ok:false,error:confirmError}}];
@@ -830,6 +859,47 @@ test("transient rewrite after image heals under polling; prefix verified verbati
   assert.equal(result.verify.actual,3);
   assert.equal(result.imageEvidence?.length,1);
   assert.equal(result.imageEvidence[0].after.diff,undefined,"healed before timeout, no diff");
+  assert.equal(tabs.size,0);
+  assert.ok(!calls.includes("publish"));
+});
+
+test("issue 360 bullet paste rollback is repasted before the next image",async()=>{
+  // CTO 口径复现：纯 list 片段第一次读取命中，随后在 2 秒静置窗口被
+  // Draft/autosave 完整回滚。外壳必须把这视为本次粘贴失败并沿 attempt<=3
+  // 补贴；未补贴前不得进入 segment6 插图。
+  const note=fs.readFileSync(path.join(__dirname,"fixtures/issue-360-note.md"),"utf8");
+  const {result,calls,tabs,undoCalls}=await replay({note,revertListPaste:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"verified");
+  assert.equal(result.verify.actual,19);
+  assert.equal(calls.filter(c=>c==="pasteHTML").length,6,"five html segments plus one repaste");
+  assert.equal(calls.filter(c=>c==="pasteImage").length,4);
+  const imagePositions=calls.map((cmd,index)=>cmd==="pasteImage"?index:-1).filter(index=>index>=0);
+  const beforeSegment6Image=calls.slice(0,imagePositions[2]).filter(cmd=>cmd==="pasteHTML").length;
+  assert.equal(beforeSegment6Image,4,"the reverted bullet segment is repasted before the image that split it");
+  assert.equal(undoCalls,0,"a complete rollback is a zero-insert retry, not an undo of prior content");
+  const segment6=result.imageEvidence.find(x=>x.segment===6);
+  assert.equal(segment6.before.expected,6);
+  assert.equal(segment6.before.actual,6);
+  assert.equal(segment6.before.diff,undefined);
+  assert.equal(tabs.size,0);
+  assert.ok(!calls.includes("publish"));
+});
+
+test("issue 360 pre-image rollback is distinct from image mutation",async()=>{
+  // 若正文在稳定复核之后、pasteImage 之前仍回滚，必须停在插图前并给出
+  // pre_image_text_reverted/before.diff；不得把这段缺失混记为插图本身改写。
+  const note=fs.readFileSync(path.join(__dirname,"fixtures/issue-360-note.md"),"utf8");
+  const {result,calls,tabs}=await replay({note,loseBeforeImage:true});
+  assert.equal(result.ok,false);
+  assert.equal(result.error,"pre_image_text_reverted");
+  assert.equal(result.segment,6);
+  assert.equal(calls.filter(c=>c==="pasteImage").length,2,"the third image is never pasted");
+  const segment6=result.imageEvidence.find(x=>x.segment===6);
+  assert.equal(segment6.before.expected,6);
+  assert.equal(segment6.before.actual,4);
+  assert.equal(segment6.before.diff.missing.length,2);
+  assert.equal(segment6.after,undefined);
   assert.equal(tabs.size,0);
   assert.ok(!calls.includes("publish"));
 });
