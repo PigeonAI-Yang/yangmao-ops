@@ -1662,7 +1662,29 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             if recovering && (shape_blocked||claim_blocked){return Err(no("领取恢复条件已变化"))}
             if !shape_blocked&&claim_blocked{
                 let state=if hold.is_some(){"access_stop"}else{"not_submitted"};
-                tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,state,json!({"reason":"当前配置、审定版本或平台停点已变","hold":hold}).to_string()]).map_err(db)?;
+                let package_revision=p["revision"].as_i64();
+                let latest_revision:Option<i64>=if purpose=="publish"{
+                    tx.query_row("SELECT MAX(rev) FROM draft_versions WHERE day=?1 AND fact=?2 AND channel='x'",
+                        params![day,p["fact"].as_str().unwrap_or("")],|r|r.get(0)).map_err(db)?
+                }else{None};
+                let superseded_by_draft=package_revision.and_then(|rev|latest_revision.filter(|latest|*latest>rev));
+                let receipt=if let Some(latest)=superseded_by_draft{
+                    json!({"reason":"superseded_by_draft_revision","detail":"签发后同题稿版已前进，旧版未提交；只等待最新签发版自动重排",
+                        "superseded_by_draft_revision":latest,"hold":hold})
+                }else{
+                    json!({"reason":"当前配置、审定版本或平台停点已变","hold":hold})
+                };
+                tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,state,receipt.to_string()]).map_err(db)?;
+                if let Some(latest)=superseded_by_draft{
+                    let fact=p["fact"].as_str().unwrap_or("");
+                    crate::workbench_webhooks::emit_tx_keyed(
+                        &tx,"ops.incident",&day,&format!("extension-job-{id}"),&format!("X 短帖旧版未提交：{fact}"),"x",&actor,
+                        json!({"kind":"x_short_superseded_unapproved","job_id":id,"fact":fact,"prior_revision":p["revision"].clone(),
+                            "latest_revision":latest,"state":state,"reason":"superseded_by_draft_revision",
+                            "action_required":"旧版从未提交且已安全结案；等待最新签发版由自动排期补位，若签发后仍无队列单再查 x_short_schedule_pending"}),
+                        Some(&format!("ops.incident:x-short-superseded:{id}")),
+                    ).map_err(ApiError::from)?;
+                }
                 // 领取即中和的单从未投出且永不会有提交意图:授权退回,与
                 // finish 无意图终态同一原则。
                 if purpose=="publish"{

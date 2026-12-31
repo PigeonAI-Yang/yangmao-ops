@@ -2117,6 +2117,48 @@ mod tests {
         assert_eq!(signed["handoff"]["state"],"registered");
         (id,2)
     }
+    fn resubmit_signoff_auto_short_chain(c:&mut Connection,day:&str,fact:&str,seq:i64,review_rev:i64,final_rev:i64)->(String,i64){
+        let key=auto_key(day,fact);
+        let media=save_auto_short(c,day,fact,review_rev,&format!("{fact} r{review_rev}"),&format!("自动排期正文 r{review_rev}"));
+        let layout=json!({"cover":null,"images":[{"media":media,"after":1,"alt":"自动排期截图"}]});
+        let submitted=apply_local(c,&key,Action::ResubmitForReview{
+            actor:"写手".into(),request_key:format!("auto-wh-{seq}-r{review_rev}-correction"),revision:review_rev,
+            title:format!("{fact} r{review_rev}"),body:format!("自动排期正文 r{review_rev}"),source_task:7300+seq,
+            layout:Some(layout),media_ids:vec![media.clone()],material_refs:vec![fact.into()],
+        }).unwrap();
+        let id=submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        let proof_task=chain_task_id(c,&chain_id_for(&id),"submit_for_review").unwrap();
+        auto_role_act(c,day,fact,proof_task,"claim","校对",review_rev);
+        auto_role_act(c,day,fact,proof_task,"deliver","校对",review_rev);
+        apply_local(c,&key,Action::RecordProof{
+            actor:"校对".into(),handoff_id:id.clone(),expected_revision:review_rev,hard_errors:vec![],fact_bottom_lines:vec!["价格以官方页为准".into()],scope:"逐字核正文、逐张看原图".into(),
+            checked_media:vec![media],evidence_refs:vec!["官方页快照".into()],actual_result:None,reason:None,repair_notification_only:false,
+        }).unwrap();
+        save_auto_short(c,day,fact,final_rev,&format!("{fact} r{final_rev}"),&format!("自动排期正文 r{final_rev}"));
+        let sign_task=chain_task_id(c,&chain_id_for(&id),"sign_off").unwrap();
+        auto_role_act(c,day,fact,sign_task,"claim","哈基米",final_rev);
+        auto_role_act(c,day,fact,sign_task,"deliver","哈基米",final_rev);
+        let signed=apply_local(c,&key,Action::SignOff{
+            actor:"哈基米".into(),handoff_id:id.clone(),expected_revision:review_rev,final_revision:final_rev,
+            title:format!("{fact} r{final_rev}"),body:format!("自动排期正文 r{final_rev}"),change_category:"wording".into(),
+            basis:"依据校对两栏终审签发".into(),signed_scope:"X 短帖".into(),audience:None,cover_text:None,
+        }).unwrap();
+        assert_eq!(signed["handoff"]["state"],"registered");
+        (id,final_rev)
+    }
+    fn enable_auto_short_claim(c:&Connection){
+        let at=chrono::Utc::now().to_rfc3339();
+        c.execute("INSERT INTO browser_extension_pairing(id,token,paired_at) VALUES(1,'test-pairing-token',?1)",[&at]).unwrap();
+        c.execute("INSERT INTO task_configs(task,enabled,at,weekday,version,effective_at) VALUES('x_short_local_dispatch',1,'00:00',NULL,1,?1)",[&at]).unwrap();
+    }
+    fn auto_claim_payload(job_id:i64)->Value{
+        json!({
+            "action":"claim","id":job_id,"engine":"chrome","protocol":"account-home-v6","ordered_media":true,
+            "browser":{"engine":"chrome","instance_id":"inst-auto-short","profile_id":"prof-auto-short"},
+            "runtime":{"build_id":"managed-auto-short-test","booted_at":"2026-12-31T00:00:00Z","manifest_version":"test",
+                "extension_url":"chrome-extension://test","instance_uuid":"inst-auto-short","engine":"chrome","profile_tag":"prof-auto-short"}
+        })
+    }
     fn auto_schedule_app(path:&std::path::Path)->Arc<App>{
         let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
         fixture.db=path.to_path_buf();
@@ -2187,10 +2229,10 @@ mod tests {
         let fake_now=auto_noon_utc(&day,beijing);
         crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
         assert_eq!(auto_schedule_counts(&c),(0,0),"前置不满足时不得落授权或入队");
-        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND body LIKE '%x_short_schedule_pending%'",[],|r|r.get(0)).unwrap();
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
         assert_eq!(incidents,1,"fail-closed 必须留下待排事件");
         crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
-        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND body LIKE '%x_short_schedule_pending%'",[],|r|r.get(0)).unwrap();
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
         assert_eq!(incidents,1,"同一签发版本的待排事件必须幂等");
     }
 
@@ -2245,18 +2287,128 @@ mod tests {
         assert_eq!(auto_schedule_counts(&c),(0,0),"过去业务日不得回填自动排期");
     }
 
-    #[test]
-    fn auto_schedule_skips_fact_with_authorization_on_any_revision(){
+    #[tokio::test]
+    async fn unsigned_revision_kills_due_old_slot_once_and_signed_replacement_auto_schedules(){
         let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
         let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
         let (mut c,path)=auto_schedule_db(&day);
-        let (handoff,_)=signoff_auto_short_chain(&mut c,&day,"P-AUTO-SHORT-01",1);
-        let role_task=task_id(&c,&handoff,"publisher_claim");
-        c.execute("INSERT INTO short_schedule_authorizations VALUES(?1,'P-AUTO-SHORT-01',1,'older-revision',?2,?3,'CEO',?4,'旧版人工排期','extension_dispatch',NULL)",
-            params![day,role_task,format!("{day}T12:30:00+08:00"),format!("{day}T11:00:00+08:00")]).unwrap();
+        let fact="P-AUTO-SHORT-01";
+        let (_first,old_rev)=signoff_auto_short_chain(&mut c,&day,fact,1);
+        let app=auto_schedule_app(&path);
+        let fake_now=auto_noon_utc(&day,beijing);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(1,1));
+        enable_auto_short_claim(&c);
+        let old_job:i64=c.query_row("SELECT id FROM browser_extension_jobs WHERE rev=?1 AND purpose='publish'",[old_rev],|r|r.get(0)).unwrap();
+        let due=(chrono::Utc::now()-chrono::Duration::minutes(1)).to_rfc3339();
+        let deadline=(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339();
+        c.execute("UPDATE browser_extension_jobs SET due_at=?2,deadline=?3 WHERE id=?1",params![old_job,due,deadline]).unwrap();
+        save_auto_short(&mut c,&day,fact,3,&format!("{fact} r3"),"自动排期正文 r3");
+        let claimed=crate::extension_jobs::apply(
+            axum::extract::State(app.clone()),crate::finish_entry_tests::host_headers(),axum::Json(auto_claim_payload(old_job)),
+        ).await.unwrap().0;
+        assert_eq!(claimed["job"],Value::Null,"签发后改版未签发时旧冻结包不得投递");
+        let (old_state,old_intent,old_receipt):(String,Option<String>,String)=c.query_row(
+            "SELECT state,intent_at,receipt FROM browser_extension_jobs WHERE id=?1",[old_job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)) ).unwrap();
+        assert_eq!(old_state,"not_submitted");
+        assert_eq!(old_intent,None,"旧版不得留下提交意图；否则只能对账绝不能重排");
+        let old_receipt_json:Value=serde_json::from_str(&old_receipt).unwrap();
+        assert_eq!(old_receipt_json["reason"],"superseded_by_draft_revision","旧槽死亡必须明确是稿版前进，实际 {old_receipt}");
+        assert_eq!(old_receipt_json["superseded_by_draft_revision"],json!(3));
+        let superseded_incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND body LIKE '%x_short_superseded_unapproved%'",[],|r|r.get(0)).unwrap();
+        assert_eq!(superseded_incidents,1,"旧槽到点死亡必须留可行动 incident，不得只在队列里静默");
+        let returned:String=c.query_row("SELECT state FROM short_schedule_authorizations WHERE fact=?1 AND rev=?2",params![fact,old_rev],|r|r.get(0)).unwrap();
+        assert_eq!(returned,"authorized");
+        let (_correction,new_rev)=resubmit_signoff_auto_short_chain(&mut c,&day,fact,1,3,4);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        let rows={
+            let mut q=c.prepare("SELECT rev,state,intent_at FROM browser_extension_jobs WHERE purpose='publish' ORDER BY rev").unwrap();
+            q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(rows,vec![
+            (old_rev,"not_submitted".to_owned(),None),
+            (new_rev,"queued".to_owned(),None),
+        ],"旧版只能死一次，新版签发后必须自动补位且不得产生第二个提交意图");
+        let new_auth:String=c.query_row("SELECT state FROM short_schedule_authorizations WHERE fact=?1 AND rev=?2",params![fact,new_rev],|r|r.get(0)).unwrap();
+        assert_eq!(new_auth,"extension_dispatch");
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
+        let pending_reasons:String=c.query_row("SELECT coalesce(group_concat(body,'|'),'') FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incidents,0,"可安全自动补位时不得制造待排事故: {pending_reasons}");
+    }
+
+    #[test]
+    fn signed_replacement_supersedes_unclaimed_prior_slot_and_auto_schedules_once(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let fact="P-AUTO-SHORT-01";
+        let (_first,old_rev)=signoff_auto_short_chain(&mut c,&day,fact,1);
+        let app=auto_schedule_app(&path);
+        let fake_now=auto_noon_utc(&day,beijing);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(1,1));
+        let old_target:String=c.query_row("SELECT target_at FROM short_schedule_authorizations WHERE fact=?1 AND rev=?2",params![fact,old_rev],|r|r.get(0)).unwrap();
+        let (_correction,new_rev)=resubmit_signoff_auto_short_chain(&mut c,&day,fact,1,3,4);
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        crate::manual_x::auto_schedule_tick_at(&app,fake_now).unwrap();
+        let rows={
+            let mut q=c.prepare("SELECT rev,state,intent_at,coalesce(receipt,'') FROM browser_extension_jobs WHERE purpose='publish' ORDER BY rev").unwrap();
+            q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0].0,old_rev);
+        assert_eq!(rows[0].1,"not_submitted","旧版未出手槽位必须由服务端原子作废，不能继续排队到点");
+        assert_eq!(rows[0].2,None);
+        let superseded_receipt:Value=serde_json::from_str(&rows[0].3).unwrap();
+        assert_eq!(superseded_receipt["reason"],"superseded_by_signed_revision","旧版作废原因必须可读，实际 {}",rows[0].3);
+        assert_eq!(superseded_receipt["superseded_by_revision"],json!(new_rev));
+        assert_eq!(rows[1],(new_rev,"queued".to_owned(),None,"".to_owned()));
+        let states={
+            let mut q=c.prepare("SELECT rev,state FROM short_schedule_authorizations WHERE fact=?1 ORDER BY rev").unwrap();
+            q.query_map([fact],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(states,vec![(old_rev,"authorized".to_owned()),(new_rev,"extension_dispatch".to_owned())]);
+        let new_target:String=c.query_row("SELECT target_at FROM short_schedule_authorizations WHERE fact=?1 AND rev=?2",params![fact,new_rev],|r|r.get(0)).unwrap();
+        assert_eq!(new_target,old_target,"新版必须接替旧版未出手的原槽位，不能把可用槽位空丢");
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incidents,0,"安全替代不是待排失败；重复 sweep 也必须幂等");
+    }
+
+    #[test]
+    fn older_revision_manual_planned_row_fail_closed_records_pending_incident(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let fact="P-AUTO-SHORT-01";
+        let (_handoff,_rev)=signoff_auto_short_chain(&mut c,&day,fact,1);
+        c.execute("INSERT INTO manual_x_handoffs(day,fact,channel,rev,digest,prepared_at,planned_at)
+            VALUES(?1,?2,'x',1,'older-manual-plan',?3,?4)",
+            params![day,fact,format!("{day}T10:00:00+08:00"),format!("{day}T11:00:00+08:00")]).unwrap();
         let app=auto_schedule_app(&path);
         crate::manual_x::auto_schedule_tick_at(&app,auto_noon_utc(&day,beijing)).unwrap();
-        assert_eq!(auto_schedule_counts(&c),(1,0),"同一 fact 任一版本已有授权时不得再给新版重复排期");
+        assert_eq!(auto_schedule_counts(&c),(0,0),"旧版人工 planned_at 是平台排期证据，必须继续硬挡新版");
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incidents,1,"硬挡不得藏在候选过滤里静默跳过，必须留下待排事件");
+    }
+
+    #[test]
+    fn prior_revision_platform_evidence_still_fail_closed_records_pending_incident(){
+        let beijing=chrono::FixedOffset::east_opt(8*3600).unwrap();
+        let day=chrono::Utc::now().with_timezone(&beijing).date_naive().format("%Y-%m-%d").to_string();
+        let (mut c,path)=auto_schedule_db(&day);
+        let fact="P-AUTO-SHORT-01";
+        let (handoff,_)=signoff_auto_short_chain(&mut c,&day,fact,1);
+        let role_task=task_id(&c,&handoff,"publisher_claim");
+        c.execute("INSERT INTO short_schedule_authorizations VALUES(?1,?2,1,'older-revision',?3,?4,'CEO',?5,'旧版平台排期','confirmed','platform-evidence')",
+            params![day,fact,role_task,format!("{day}T12:30:00+08:00"),format!("{day}T11:00:00+08:00")]).unwrap();
+        let app=auto_schedule_app(&path);
+        crate::manual_x::auto_schedule_tick_at(&app,auto_noon_utc(&day,beijing)).unwrap();
+        assert_eq!(auto_schedule_counts(&c),(1,0),"已有平台证据的旧版必须继续硬挡新版，不能自动双发");
+        let incidents:i64=c.query_row("SELECT COUNT(*) FROM workbench_events WHERE event_type='ops.incident' AND json_extract(body,'$.kind')='x_short_schedule_pending'",[],|r|r.get(0)).unwrap();
+        assert_eq!(incidents,1,"硬挡不得静默跳过，必须留下待排事件");
     }
 
     fn seed_queued_occupancy(c:&Connection,day:&str,beijing:chrono::FixedOffset,hour:u32,minute_offsets:&[i64]){

@@ -167,18 +167,40 @@ fn other_short_authorization_blocks(c: &Connection, key: &review::Key, rev: i64)
            UNION ALL
            SELECT 1 FROM short_schedule_authorizations g
            WHERE g.day=?1 AND g.fact=?2 AND g.rev<>?3
-             AND (g.state<>'withdrawn' OR g.platform_evidence IS NOT NULL) AND NOT (
-               g.state='authorized' AND g.platform_evidence IS NULL AND EXISTS (
-                 SELECT 1 FROM other_jobs j WHERE j.rev=g.rev AND (
-                   j.written_off OR (j.state IN ('not_submitted','access_stop')
-                     AND j.receipt IS NOT NULL AND j.intent_at IS NULL))
-                 AND json_extract(j.package,'$.fingerprint')=g.digest
-                 AND json_extract(j.package,'$.source_task')=g.role_task
-               )
-             )
+             AND (g.state<>'withdrawn' OR g.platform_evidence IS NOT NULL)
+             AND NOT (g.state='authorized' AND g.platform_evidence IS NULL)
          )"
     );
     c.query_row(&statement, params![key.0,key.1,rev], |r|r.get(0)).map_err(err)
+}
+
+fn supersede_prior_no_intent_dispatches(c:&Connection,key:&review::Key,rev:i64,actor:&str,now:&DateTime<Utc>)->ApiResult<()>{
+    let conflict=|s|invalid(StatusCode::CONFLICT,s);
+    let mut q=c.prepare("SELECT id,rev,package,COALESCE(claimed_at,'') FROM browser_extension_jobs
+        WHERE day=?1 AND rev<?3 AND purpose='publish' AND json_extract(package,'$.fact')=?2
+          AND state IN ('queued','preparing') AND intent_at IS NULL AND receipt IS NULL ORDER BY id").map_err(err)?;
+    let rows=q.query_map(params![key.0,key.1,rev],|r|Ok((
+        r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?
+    ))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+    drop(q);
+    let at=now.to_rfc3339();
+    for (job_id,job_rev,package,claimed_at) in rows{
+        let p:Value=serde_json::from_str(&package).map_err(anyhow::Error::from)?;
+        let notice=json!({"reason":"superseded_by_signed_revision","superseded_by_revision":rev,
+            "prior_revision":job_rev,"actor":actor,"at":at});
+        let changed=c.execute("UPDATE browser_extension_jobs SET state='not_submitted',receipt=?2
+            WHERE id=?1 AND state IN ('queued','preparing') AND intent_at IS NULL AND receipt IS NULL",
+            params![job_id,notice.to_string()]).map_err(err)?;
+        if changed!=1{
+            return Err(conflict("旧版排队单已变化，未替代；请刷新核对"));
+        }
+        c.execute("INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(?1,'superseded_by_signed_revision',?2,?3,?4)",
+            params![job_id,claimed_at,at,notice.to_string()]).map_err(err)?;
+        c.execute("UPDATE short_schedule_authorizations SET state='authorized'
+            WHERE day=?1 AND fact=?2 AND rev=?3 AND digest=?4 AND state='extension_dispatch' AND platform_evidence IS NULL",
+            params![key.0,key.1,job_rev,p["fingerprint"].as_str().unwrap_or("")]).map_err(err)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn short_publish_conflicts(c: &Connection, key: &review::Key, rev: i64) -> ApiResult<bool> {
@@ -581,6 +603,9 @@ fn authorize_schedule_tx(
         }
         return Err(conflict("排期已放行；结果未确认时只对账，不新建、不重排"));
     }
+    if relation.is_none(){
+        supersede_prior_no_intent_dispatches(tx,key,rev,actor.trim(),&now)?;
+    }
     if short_publish_conflicts(tx, key, rev)? {
         return Err(conflict("该短帖已有排期或原帖，请先对账"));
     }
@@ -681,8 +706,9 @@ fn auto_slot_valid(events:&[DateTime<Utc>],candidate:DateTime<Utc>,spacing_secon
 // 十分钟,落十分钟整分槽;多帖按已占槽位向后顺错。23:55 是当天最后一槽,
 // 历史日与跨日一律不补排。预算使用现行滚动 24h/1h/最小间隔配置。占用按
 // 逻辑帖去重:已出手的只算 intent,未出手的队列单只算 due,避免同一授权
-// 行/队列单把一小时或一天额度重复计两次。
-fn auto_schedule_target(tx:&Connection,day:&str,now:DateTime<Utc>)->ApiResult<DateTime<FixedOffset>>{
+// 行/队列单把一小时或一天额度重复计两次。签发后继版即将替代的同 fact
+// 旧版无 intent 队列不算占用——它会在同一授权事务内作废,否则原槽会被空丢。
+fn auto_schedule_target(tx:&Connection,day:&str,fact:&str,rev:i64,now:DateTime<Utc>)->ApiResult<DateTime<FixedOffset>>{
     let conflict=|s|invalid(StatusCode::CONFLICT,s);
     let beijing=FixedOffset::east_opt(8*3600).unwrap();
     let business_day=chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").map_err(|_|conflict("业务日无效，未自动排期"))?;
@@ -695,6 +721,10 @@ fn auto_schedule_target(tx:&Connection,day:&str,now:DateTime<Utc>)->ApiResult<Da
     let mut planned=Vec::new();
     let mut job_keys=std::collections::HashSet::new();
     for row in timings{
+        if row.day==day && row.fact==fact && row.rev<rev && row.intent_at.is_none()
+            && matches!(row.state.as_str(),"queued"|"preparing"){
+            continue;
+        }
         job_keys.insert((row.day.clone(),row.fact.clone(),row.rev));
         if let Some(at)=row.intent_at{
             events.push(at);
@@ -712,8 +742,9 @@ fn auto_schedule_target(tx:&Connection,day:&str,now:DateTime<Utc>)->ApiResult<Da
     let rows=q.query_map([day],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))
         .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
     drop(q);
-    for (fact,rev,raw) in rows{
-        if job_keys.contains(&(day.to_owned(),fact,rev)){continue}
+    for (row_fact,row_rev,raw) in rows{
+        if row_fact==fact && row_rev<rev {continue}
+        if job_keys.contains(&(day.to_owned(),row_fact,row_rev)){continue}
         let at=DateTime::parse_from_rfc3339(&raw)
             .map_err(|_|conflict("已有排期授权时刻损坏，未自动排期"))?
             .with_timezone(&Utc);
@@ -785,7 +816,7 @@ fn attempt_auto_schedule_tx(tx:&Connection,key:&review::Key,rev:i64,handoff:&str
     if short_gate(tx,key,rev)?.is_some(){
         return Ok(());
     }
-    let target=auto_schedule_target(tx,&key.0,now)?;
+    let target=auto_schedule_target(tx,&key.0,&key.1,rev,now)?;
     let evidence=format!("签发闭环自动排期：交接单 {handoff} 完成 formal_handoff 后，服务端按当日可用槽位自动入队");
     authorize_schedule_tx(tx,None,key,rev,&target.to_rfc3339(),"CEO",&evidence,now,prefetched_package)
 }
@@ -797,10 +828,10 @@ fn auto_schedule_candidates(reader:&Connection,day:&str)->rusqlite::Result<Vec<(
           AND h.final_revision=(SELECT MAX(v.rev) FROM draft_versions v
               WHERE v.day=h.day AND v.fact=h.fact AND v.channel='x')
           AND NOT EXISTS(SELECT 1 FROM short_schedule_authorizations a
-              WHERE a.day=h.day AND a.fact=h.fact)
+              WHERE a.day=h.day AND a.fact=h.fact AND a.rev=h.final_revision)
           AND NOT EXISTS(SELECT 1 FROM manual_x_handoffs m
               WHERE m.day=h.day AND m.fact=h.fact AND m.channel='x'
-                AND (m.planned_at IS NOT NULL OR m.post_id IS NOT NULL))
+                AND (m.post_id IS NOT NULL OR (m.rev=h.final_revision AND m.planned_at IS NOT NULL)))
           AND NOT EXISTS(SELECT 1 FROM draft_layouts l
               WHERE l.day=h.day AND l.fact=h.fact AND l.channel='x' AND l.rev=h.final_revision
                 AND coalesce(json_type(l.body,'$.post_relation'),'null')<>'null')
