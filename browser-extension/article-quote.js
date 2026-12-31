@@ -122,18 +122,28 @@
       const owner=el.closest("article");
       return !owner||owner===article;
     };
+    const canonicalStatusUrl=el=>{
+      const raw=el?.getAttribute?.("href")||el?.href||"";
+      const m=String(raw).match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{15,20})(?=[/?#]|$)/i);
+      return m?"https://x.com/"+m[1].toLowerCase()+"/status/"+m[2]:null;
+    };
+    const statusAnchors=article=>{
+      const scoped=[...(article.querySelectorAll?.('a[href*="/status/"]')||[])];
+      return scoped.length?scoped:[...(article.querySelectorAll?.('a[href]')||[])];
+    };
     const statusHref=article=>{
       const quotes=quoteRoots(article);
+      const usable=el=>el&&ownToArticle(el,article)&&!inQuoteish(article,el,quotes);
       const times=[...(article.querySelectorAll?.("time")||[])];
       if(!times.length){const one=article.querySelector?.("time");if(one)times.push(one);}
       for(const time of times){
-        const a=time.closest?.("a");
-        if(a?.href&&ownToArticle(a,article)&&!inQuoteish(article,a,quotes))return a.href;
+        const a=time.closest?.("a"),url=canonicalStatusUrl(a);
+        if(url&&usable(a))return url;
       }
-      const a=[...article.querySelectorAll('a[href]')].find(el=>
-        /^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(el.href)&&
-        !inQuoteish(article,el,quotes)&&ownToArticle(el,article));
-      return a?.href||null;
+      const links=statusAnchors(article).filter(usable).map(el=>({url:canonicalStatusUrl(el),time:Boolean(el.querySelector?.("time"))}))
+        .filter(link=>link.url);
+      const own=links.find(link=>link.time)||links[0];
+      return own?.url||null;
     };
     const label=el=>(el.getAttribute("aria-label")||el.innerText||"").trim();
     const repostControl=article=>{
@@ -203,8 +213,14 @@
         let link=statusHref(article);
         if(!link&&isDetail&&articleIndex===0)link=url;
         const prefix=bodies.some(b=>b&&b.includes(text.slice(0,15)));
+        const linkDiag=(()=>{
+          const quotes=quoteRoots(article);
+          const usable=statusAnchors(article).filter(el=>ownToArticle(el,article)&&!inQuoteish(article,el,quotes));
+          return {status_links:usable.length,canonical_status_links:usable.filter(el=>canonicalStatusUrl(el)).length,
+            timed_status_links:usable.filter(el=>el.querySelector?.("time")).length};
+        })();
         rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
-          ...(match?.shown_units?{shown_units:match.shown_units}: {})});
+          ...linkDiag,...(match?.shown_units?{shown_units:match.shown_units}: {})});
         if(!match)continue;
         if(!link||!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
           ambiguous=true;continue;
@@ -213,7 +229,7 @@
         // A matching post on the profile alone does not prove that it quotes
         // this article. A detail URL is followed only from a scoped candidate.
         if(!inQuotes&&!isDetail&&![...article.querySelectorAll('a[href]')].some(a=>
-          a.href.split(/[?#]/)[0]===postUrl))continue;
+          canonicalStatusUrl(a)===postUrl||a.href.split(/[?#]/)[0]===postUrl))continue;
         if(match.kind==="clipped_prefix")clipped.add(link);
         else matches.add(link);
       }
@@ -437,7 +453,11 @@
           if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
             throw Error("quote_ambiguous");
           await navigate(candidate);
-          const detail=await act("readback");
+          let detail=null;
+          for(let k=0;k<12&&!detail?.url;k++){
+            detail=await act("readback");
+            if(!detail?.url)await sleep(500);
+          }
           if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scan,found:"profile_candidate"}};
           throw Error("quote_scan_candidate_unconfirmed");
         }

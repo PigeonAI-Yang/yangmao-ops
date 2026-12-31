@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteDetailDelay=0}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -36,7 +36,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:quoteReadOnly===true});
   let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null,revertPaste=null,revertUsed=false,lateLoss=null;
-  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0;
+  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0;
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
   const oldDraftId=draft.split("/").pop();
   const calls=[],texts=[],tabs=new Map();
@@ -92,8 +92,16 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           return [{result:{x:30+drift,y:50,w:80,h:30,hit:!noHit}}];
         }
         case "readback":
-        case "readback_deep":return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
-          quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
+          if(quoteCandidate&&tab?.url===post+"1"){
+            candidateReads++;
+            return [{result:candidateReads<=quoteDetailDelay?null:{url:post+"1"}}];
+          }
+          return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
+            quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
+        case "readback_deep":
+          if(quoteCandidate)return [{result:{candidate:post+"1",scan:{viewports:1,deep:true}}}];
+          return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
+            quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
         case "ready":return [{result:notReady?{pending:"button"}:true}];
         case "closed":if(neverClose)return [{result:false}];break;
         case "menu":case "quote":case "paste":case "submit":break;
@@ -438,6 +446,17 @@ test("quote readonly scan still uses profile evidence when /quotes never hydrate
   for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
     assert.ok(!calls.includes(write),"read-only scan ran write step "+write);
 });
+test("quote readonly profile candidate waits for detail hydration before closing",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteScanStuck:true,quoteCandidate:true,quoteDetailDelay:2});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.dedup,true);
+  assert.equal(result.scan?.found,"profile_candidate");
+  assert.ok(calls.filter(c=>c==="readback").length>=3);
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"candidate read-only scan ran write step "+write);
+});
+
 test("quote readonly zero evidence is impossible while /quotes hydration is unknown",async()=>{
   const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteScanStuck:true});
   assert.equal(result.ok,false);
@@ -871,6 +890,36 @@ test("a quote row whose longest leaf is the embedded article card still matches 
   const cardOnly=leafRow(post+"1",[cardExcerpt],[post]);
   assert.equal(scan(profile,[cardOnly]).url,undefined);
   assert.equal(scan(profile,[cardOnly]).candidate,undefined);
+});
+
+test("a timeline clipped candidate uses a canonical status link outside the quote card",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const clipped=body.slice(0,45)+"…显示更多";
+  const candidate=post+"1",candidateHref="/ymtuanlive/status/"+candidate.split("/status/")[1]+"?sort_replies=recency";
+  const article={parentElement:null};
+  const leaf={innerText:clipped,tagName:"DIV",hasAttribute:n=>n==="lang",closest:sel=>sel==="article"?article:null,contains:()=>false,parentElement:null};
+  const quoteBox={};
+  const embeddedArticle={};
+  const embeddedLink={href:post+"/",getAttribute:()=>post+"/",closest:sel=>sel==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]'?quoteBox:sel==="article"?embeddedArticle:null};
+  const ownLink={href:"https://x.com"+candidateHref,getAttribute:()=>candidateHref,querySelector:()=>null,closest:sel=>sel==="article"?article:null};
+  quoteBox.querySelector=q=>q==='a[href*="/status/"]'?embeddedLink:null;
+  const bareTime={closest:()=>null};
+  article.querySelector=q=>{
+    if(q==="time")return bareTime;
+    return null;
+  };
+  article.querySelectorAll=q=>{
+    if(q==="time")return [bareTime];
+    if(q==='a[href*="/status/"]'||q==='a[href]')return [embeddedLink,ownLink];
+    if(q==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')return [quoteBox];
+    if(q==="div,span,p")return [leaf];
+    return [];
+  };
+  const page=vm.runInNewContext(source,{URL,location:{href:profile},document:{querySelector:()=>({querySelectorAll:()=>[article]})}});
+  const result=page("readback",profile,body,"",identity(profile),post);
+  assert.equal(result.candidate,candidate,JSON.stringify(result));
 });
 
 test("quote detail confirmation accepts the focal article and reads emoji alt text",()=>{
