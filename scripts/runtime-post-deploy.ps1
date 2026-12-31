@@ -9,6 +9,10 @@
       activation CLI, then verify GET /api/browser-extension/health reports the
       deployed target (worker manifest_version == target manifest_version and
       worker build_id == target build_id).
+    - Ensure-FrontendDependencies: fail explicitly or repair missing frontend
+      dependencies with npm ci before any deployment path can touch the live host.
+    - Live-swap helpers: shared pause/swap/serve recovery primitives used by both
+      canonical deployment and auto-update rollback so failure cleanup cannot diverge.
   The server-side activation gate remains the authority on in-flight / risky
   job protection. Deployers first call the preflight endpoint (no activation
   gate and no Chrome stop) before live maintenance; a 409 refusal is surfaced as activation_refused and
@@ -47,6 +51,49 @@ function Write-DeployedSha {
   return $shaFile
 }
 
+function Test-FrontendDependencyInstallation {
+  param([Parameter(Mandatory)][string]$RepoRoot)
+  $vitePackage = Join-Path (Join-Path $RepoRoot 'node_modules\vite') 'package.json'
+  $binDir = Join-Path $RepoRoot 'node_modules\.bin'
+  $viteBin = @('vite.cmd', 'vite') | Where-Object { Test-Path -LiteralPath (Join-Path $binDir $_) -PathType Leaf } | Select-Object -First 1
+  return ((Test-Path -LiteralPath $vitePackage -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($viteBin))
+}
+
+function Ensure-FrontendDependencies {
+  param([Parameter(Mandatory)][string]$RepoRoot)
+  foreach ($name in @('package.json', 'package-lock.json')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $name) -PathType Leaf)) {
+      throw "frontend-dependencies missing $name in $RepoRoot; refusing to start deployment"
+    }
+  }
+  $nodeModules = Join-Path $RepoRoot 'node_modules'
+  $nodeModulesItem = Get-Item -LiteralPath $nodeModules -Force -ErrorAction SilentlyContinue
+  if ($nodeModulesItem -and (($nodeModulesItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    throw "frontend-dependencies node_modules is a junction/symlink at $nodeModules; refusing to let npm or worktree cleanup write through it"
+  }
+  if (Test-FrontendDependencyInstallation -RepoRoot $RepoRoot) { return $false }
+
+  Push-Location $RepoRoot
+  try {
+    Write-Host 'frontend-dependencies incomplete; running npm ci --no-audit --no-fund before deployment' -ForegroundColor Yellow
+    try {
+      npm ci --no-audit --no-fund | Out-Host
+    } catch {
+      throw "frontend-dependencies npm ci could not start in $RepoRoot : $($_.Exception.Message)"
+    }
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+      throw "frontend-dependencies npm ci failed with exit $code in $RepoRoot; deployment stopped before touching the live host"
+    }
+  } finally {
+    Pop-Location
+  }
+  if (-not (Test-FrontendDependencyInstallation -RepoRoot $RepoRoot)) {
+    throw "frontend-dependencies npm ci completed but node_modules still lacks vite/package binaries in $RepoRoot; deployment stopped before touching the live host"
+  }
+  return $true
+}
+
 function Resolve-RuntimePwshExe {
   $pwsh = ''
   try { $pwsh = (Get-Process -Id $PID).Path } catch { $pwsh = '' }
@@ -63,7 +110,7 @@ function Get-BlockerSummary {
   if ($null -eq $Blockers) { return '' }
   $parts = @()
   foreach ($prop in $Blockers.PSObject.Properties) {
-    if ($prop.Name -eq 'windows') { continue }
+    if ($prop.Name -in @('windows', 'interruptible_read_only')) { continue }
     $value = $prop.Value
     if ($null -eq $value) { continue }
     $count = @($value).Count
@@ -331,4 +378,175 @@ function Invoke-RuntimeActivationAndVerify {
   $result.Detail = "health verification failed after ${HealthTimeoutSeconds}s: $lastErr"
   $result.Hint = 'Activation CLI returned OK but the worker on /api/browser-extension/health does not equal the deployed target; deployed-sha was not recorded.'
   return [pscustomobject]$result
+}
+
+function Get-LiveExeProcessIds {
+  param([string]$LiveExePath, [string]$HostDir, [int]$Port)
+  $fullTarget = [IO.Path]::GetFullPath($LiveExePath)
+  $pids = New-Object System.Collections.Generic.HashSet[int]
+
+  $childReceipt = Join-Path $HostDir 'child.json'
+  if (Test-Path -LiteralPath $childReceipt -PathType Leaf) {
+    try {
+      $rec = Get-Content -LiteralPath $childReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($rec -and $rec.pid) {
+        $proc = Get-Process -Id ([int]$rec.pid) -ErrorAction SilentlyContinue
+        if ($proc -and -not $proc.HasExited) {
+          $pPath = ''
+          try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
+          if (-not $pPath -or $pPath -ieq $fullTarget) {
+            [void]$pids.Add($proc.Id)
+          }
+        }
+      }
+    } catch {}
+  }
+
+  $baseName = [IO.Path]::GetFileNameWithoutExtension($fullTarget)
+  if ($baseName) {
+    foreach ($proc in @(Get-Process -Name $baseName -ErrorAction SilentlyContinue)) {
+      if (-not $proc -or $proc.HasExited) { continue }
+      $pPath = ''
+      try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
+      if ($pPath -and $pPath -ieq $fullTarget) {
+        [void]$pids.Add($proc.Id)
+      }
+    }
+  }
+
+  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+    foreach ($conn in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+      $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+      if (-not $proc -or $proc.HasExited) { continue }
+      $pPath = ''
+      try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
+      if ($pPath -and $pPath -ieq $fullTarget) {
+        [void]$pids.Add($proc.Id)
+      }
+    }
+  }
+
+  return @($pids)
+}
+
+function Test-PortListening {
+  param([int]$Port)
+  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+    return (@(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue).Count -gt 0)
+  }
+  return $false
+}
+
+function Acquire-SwapLock {
+  param([string]$LockPath, [int]$TimeoutSec)
+  New-Item -ItemType Directory -Force -Path (Split-Path $LockPath -Parent) | Out-Null
+  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
+  while ($true) {
+    try {
+      return [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+      if ((Get-Date) -ge $deadline) {
+        throw "Timed out waiting for deploy swap lock: $LockPath"
+      }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
+
+function Remove-OwnedPause {
+  param([string]$PausedFlag, [string]$Token)
+  if (-not (Test-Path -LiteralPath $PausedFlag -PathType Leaf)) { return }
+  $current = ''
+  try { $current = (Get-Content -LiteralPath $PausedFlag -Raw -Encoding UTF8).Trim() } catch { $current = '' }
+  if ($current -eq $Token) {
+    Remove-Item -LiteralPath $PausedFlag -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Stop-LiveExeAndWait {
+  param([string]$LiveExePath, [string]$HostDir, [int]$Port, [int]$TimeoutSec)
+  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
+  while ((Get-Date) -lt $deadline) {
+    $livePids = @(Get-LiveExeProcessIds -LiveExePath $LiveExePath -HostDir $HostDir -Port $Port)
+    $listening = Test-PortListening -Port $Port
+    if ($livePids.Count -eq 0 -and -not $listening) { return }
+    Start-Sleep -Milliseconds 250
+  }
+
+  $remaining = @(Get-LiveExeProcessIds -LiveExePath $LiveExePath -HostDir $HostDir -Port $Port)
+  if ($remaining.Count -eq 0 -and (Test-PortListening -Port $Port)) {
+    # Fallback only if port is still held by an unattributed listener whose path matches live exe
+    foreach ($conn in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+      $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+      if (-not $proc) { continue }
+      $pPath = ''
+      try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
+      if ($pPath -ieq [IO.Path]::GetFullPath($LiveExePath)) {
+        $remaining += $proc.Id
+      }
+    }
+  }
+
+  foreach ($procId in ($remaining | Select-Object -Unique)) {
+    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+  }
+
+  if ($remaining.Count -gt 0) {
+    $killDeadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $killDeadline) {
+      $stillAlive = @(Get-LiveExeProcessIds -LiveExePath $LiveExePath -HostDir $HostDir -Port $Port)
+      if ($stillAlive.Count -eq 0) { break }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+}
+
+function Copy-ExeWithRetry {
+  param([string]$Source, [string]$Destination, [string]$HostDir, [int]$Port, [int]$MaxAttempts = 12)
+  $attempts = [Math]::Max(1, $MaxAttempts)
+  $lastErr = $null
+  for ($i = 1; $i -le $attempts; $i++) {
+    try {
+      [IO.File]::Copy($Source, $Destination, $true)
+      return
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+      $lastErr = $_
+      $holders = @(Get-LiveExeProcessIds -LiveExePath $Destination -HostDir $HostDir -Port $Port)
+      foreach ($procId in $holders) {
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+      }
+      if ($i -lt $attempts) {
+        Start-Sleep -Milliseconds 250
+      }
+    }
+  }
+  throw "Failed to replace $Destination after $attempts attempts: $($lastErr.Exception.Message)"
+}
+
+function Wait-LiveServing {
+  param([string]$Url, [int]$TimeoutSec, [int]$Port)
+  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
+  $taskPokeAttempted = $false
+  $startedAt = Get-Date
+  while ((Get-Date) -lt $deadline) {
+    try {
+      $r = Invoke-RestMethod -Uri $Url -TimeoutSec 3
+      if ($r -and $r.state -eq 'serving') { return $r }
+    } catch {}
+    if (-not $taskPokeAttempted -and $Port -eq 8774 -and ((Get-Date) - $startedAt).TotalSeconds -ge 3) {
+      $taskPokeAttempted = $true
+      if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+        $task = Get-ScheduledTask -TaskName 'Yangmao-Workbench-Host' -ErrorAction SilentlyContinue
+        if ($task -and $task.State -eq 'Ready') {
+          try { Start-ScheduledTask -TaskName 'Yangmao-Workbench-Host' -ErrorAction SilentlyContinue } catch {}
+        }
+      }
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  try {
+    $r = Invoke-RestMethod -Uri $Url -TimeoutSec 3
+    if ($r -and $r.state -eq 'serving') { return $r }
+  } catch {}
+  return $null
 }

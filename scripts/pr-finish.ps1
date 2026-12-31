@@ -14,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worktree-cleanup.ps1')
 
 function Get-NormalizedPath([string]$PathValue) {
   $full = [IO.Path]::GetFullPath($PathValue).TrimEnd([IO.Path]::DirectorySeparatorChar)
@@ -83,6 +84,10 @@ git fetch origin --prune
 $cleanupIncomplete = $false
 if (-not $isMainDir) {
   Write-Host "==> Removing temporary worktree: $here" -ForegroundColor Cyan
+  $unlinkedReparsePoints = Remove-WorktreeReparsePoints -Root $here
+  if ($unlinkedReparsePoints -gt 0) {
+    Write-Host "Unlinked $unlinkedReparsePoints NTFS reparse point(s) inside the worktree before recursive removal." -ForegroundColor Yellow
+  }
   $removeOut = git worktree remove --force $here 2>&1
   $removeCode = $LASTEXITCODE
   git worktree prune

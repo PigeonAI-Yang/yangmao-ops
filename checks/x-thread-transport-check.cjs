@@ -1104,6 +1104,8 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
     ck("wiring: lane instantiated", /YangmaoXThreadTransport\.create\(\{/.test(bg));
     ck("wiring: lane polled in alarm", /xThreadTransport\.poll\(\)/.test(bg));
     ck("wiring: lane in telemetry diagnostics", /x_thread_transport:xThreadTransport\.diagnostics/.test(bg));
+    const xt = fs.readFileSync(path.join(EXT, "x-thread-transport.js"), "utf8");
+    ck("wiring: lane diagnostics expose live busy state", /diagnostics:\s*\(\)\s*=>\s*\(\{[\s\S]*?busy,/.test(xt));
     ck("wiring: composer machinery passed to lane", /stops,inspect,typeComposerBody,/.test(bg));
     ck("wiring: debugger session arbitrator passed to lane", /typeComposerBody,[\s\S]{0,40}debuggerSessions,/.test(bg));
     ck("wiring: upload capture factory passed to lane", /debuggerSessions,tabLedger,createUploadCapture,/.test(bg));

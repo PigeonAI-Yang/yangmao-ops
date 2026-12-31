@@ -591,6 +591,15 @@ const ACTIVATION_GATE_SECONDS:i64=120;
 const ACTIVATION_DEADLINE_MARGIN_SECONDS:i64=300;
 const ACTIVATION_UNKNOWN_RISK_MINUTES:i64=10;
 const ACTIVATION_WORKER_TELEMETRY_SECONDS:i64=120;
+const ACTIVATION_READ_ONLY_TELEMETRY_LANES:&[&str]=&[
+    "list_transport","x_read_transport","forum_reddit_transport","w1_render_transport",
+];
+
+fn telemetry_lane_is_read_only(key:&str)->bool{
+    let normalize=|lane:&str|lane.trim().to_ascii_lowercase().replace('-',"_");
+    let key=normalize(key);
+    ACTIVATION_READ_ONLY_TELEMETRY_LANES.contains(&key.as_str())
+}
 
 fn activation_row(c:&Connection)->ApiResult<Option<Value>>{
     let row:Option<(String,String,String,String,String,String,String,String,Option<String>,Option<String>,Option<String>,Option<String>,String)>=c.query_row(
@@ -710,8 +719,8 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
     let at=now.to_rfc3339();
     settle_expired(c,&at)?;
     // X 名单有独立租约账本。激活前先把 SW 重启孤儿/15 分钟无进展单
-    // 按服务端时钟结清；仍是真实在办的 claimed/capturing 再由下方 fail-closed
-    // 阻断，避免重复制造 job98 型 mid-capture 孤儿。
+    // 按服务端时钟结清；仍在办的 claimed/capturing 是只读采集，列入
+    // interruptible_read_only 供部署审计，不作为发布/点击风险硬阻断。
     crate::morning_round::x_lists::settle_expired(c,&at)?;
     let preparing=activation_row_briefs(c,"WHERE state='preparing'",[])?;
     let unknown=activation_row_briefs(c,
@@ -722,6 +731,7 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
         "WHERE state='queued' AND receipt IS NULL AND intent_at IS NULL AND julianday(deadline)<=julianday(?1)",
         params![deadline_cutoff])?;
     let mut telemetry_busy=Vec::new();
+    let mut read_only_telemetry_busy=Vec::new();
     if let Some(worker)=latest_chrome_worker(c)?{
         let telemetry_fresh=worker["last_seen_at"].as_str().and_then(parse_rfc3339)
             .is_some_and(|seen|(now-seen).num_seconds()<=ACTIVATION_WORKER_TELEMETRY_SECONDS);
@@ -734,7 +744,12 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
                 }
                 for (lane,value) in diag{
                     if value.get("busy").and_then(Value::as_bool)==Some(true){
-                        telemetry_busy.push(json!({"lane":lane,"reason":"diagnostics_busy"}));
+                        let row=json!({"lane":lane,"reason":"diagnostics_busy"});
+                        if telemetry_lane_is_read_only(lane){
+                            read_only_telemetry_busy.push(row);
+                        }else{
+                            telemetry_busy.push(row);
+                        }
                     }
                 }
             }
@@ -749,8 +764,11 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
         "queued_deadline_within_activation_window":deadline_risk,
         "desktop_open_requests":desktop_open,
         "desktop_shot_requests":desktop_shot,
-        "x_list_active_captures":x_list_active,
         "worker_telemetry_busy":telemetry_busy,
+        "interruptible_read_only":{
+            "x_list_active_captures":x_list_active,
+            "worker_telemetry_busy":read_only_telemetry_busy,
+        },
         "windows":{
             "activation_gate_seconds":ACTIVATION_GATE_SECONDS,
             "deadline_margin_seconds":ACTIVATION_DEADLINE_MARGIN_SECONDS,
@@ -760,7 +778,7 @@ fn activation_blockers(c:&Connection,now:DateTime<Utc>)->ApiResult<Value>{
 }
 
 fn activation_has_blockers(blockers:&Value)->bool{
-    ["preparing","unknown_submission_risk","queued_deadline_within_activation_window","desktop_open_requests","desktop_shot_requests","x_list_active_captures","worker_telemetry_busy"]
+    ["preparing","unknown_submission_risk","queued_deadline_within_activation_window","desktop_open_requests","desktop_shot_requests","worker_telemetry_busy"]
         .iter().any(|key|blockers[*key].as_array().is_some_and(|rows|!rows.is_empty()))
 }
 
@@ -2719,17 +2737,77 @@ mod tests {
     }
 
     #[test]
-    fn activation_refuses_active_x_list_capture_without_touching_chrome() {
-        let (app, _root) = activation_fixture("refuse-x-list", "activation-target-test-r162");
-        activation_insert_x_list_job(&app, 801, "capturing");
+    fn activation_treats_active_x_list_capture_as_interruptible_read_only_work() {
+        let (app, _root) = activation_fixture("allow-x-list", "activation-target-test-r162");
+        activation_insert_x_list_job(&app, 803, "capturing");
         let ran = std::cell::Cell::new(false);
         let (status, body) = super::request_activation_with_runner(&app, "test", |_app| {
             ran.set(true);
             Ok(json!({"stopped": true}))
         }).unwrap();
-        assert_eq!(status, axum::http::StatusCode::CONFLICT);
-        assert_eq!(body["blockers"]["x_list_active_captures"].as_array().unwrap().len(), 1);
-        assert!(!ran.get(), "active x-list capture must fail closed before Chrome is stopped");
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED,
+            "read-only x-list captures are continuation-safe and must not freeze routine runtime repair: {body}");
+        assert!(ran.get(), "read-only x-list capture must not prevent the canonical activation runner");
+        let c = crate::connection(&app.db).unwrap();
+        let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
+        assert_eq!(blockers["interruptible_read_only"]["x_list_active_captures"].as_array().unwrap().len(), 1);
+        assert_eq!(blockers["x_list_active_captures"].as_array().map(|rows| rows.len()).unwrap_or(0), 0,
+            "read-only x-list captures are audit evidence, not hard blockers: {blockers}");
+    }
+
+    #[test]
+    fn activation_telemetry_read_only_lanes_do_not_block_but_write_or_unknown_lanes_do() {
+        let (app, _root) = activation_fixture("telemetry-lane-classes", "activation-target-test-r162");
+        let runtime = || json!({
+            "build_id": "activation-old-test-r161",
+            "booted_at": chrono::Utc::now().to_rfc3339(),
+            "manifest_version": "0.3.299",
+            "extension_url": "chrome-extension://activation-old-test-r161",
+            "instance_uuid": "instance-test",
+            "engine": "chrome",
+            "profile_tag": "managed-test"
+        });
+        let _ = super::handle_telemetry(&app, &json!({
+            "runtime": runtime(),
+            "jobs": [],
+            "diagnostics": {
+                "list_transport": {"busy": true},
+                "x_read_transport": {"busy": true},
+                "x_thread_transport": {"busy": false}
+            }
+        })).unwrap();
+        let c = crate::connection(&app.db).unwrap();
+        let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
+        assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 0,
+            "read-only capture/scan telemetry must not hard-block activation: {blockers}");
+        assert_eq!(blockers["interruptible_read_only"]["worker_telemetry_busy"].as_array().unwrap().len(), 2);
+
+        let _ = super::handle_telemetry(&app, &json!({
+            "runtime": runtime(),
+            "jobs": [],
+            "diagnostics": {"x_thread_transport": {"busy": true}}
+        })).unwrap();
+        let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
+        assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 1,
+            "x-thread publishing/click work must remain a hard activation blocker: {blockers}");
+
+        let _ = super::handle_telemetry(&app, &json!({
+            "runtime": runtime(),
+            "jobs": [],
+            "diagnostics": {"growth_surface": {"busy": true}}
+        })).unwrap();
+        let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
+        assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 1,
+            "growth collection can click navigation controls and must remain a hard activation blocker: {blockers}");
+
+        let _ = super::handle_telemetry(&app, &json!({
+            "runtime": runtime(),
+            "jobs": [],
+            "diagnostics": {"future_unknown_lane": {"busy": true, "lane": "x-read"}}
+        })).unwrap();
+        let blockers = super::activation_blockers(&c, chrono::Utc::now()).unwrap();
+        assert_eq!(blockers["worker_telemetry_busy"].as_array().unwrap().len(), 1,
+            "unknown busy lanes must fail closed until classified: {blockers}");
     }
 
     #[test]

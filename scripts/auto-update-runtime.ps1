@@ -267,40 +267,82 @@ function Restore-LiveHostFromRuntime {
   New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
   $pause = Join-Path $hostDir 'paused'
   $ownerStamp = 'auto-update-rollback-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-  $owned = Get-OwnedWorkbenchListener
-  if ($owned) {
-    [IO.File]::WriteAllText($pause, $ownerStamp, [Text.UTF8Encoding]::new($false))
-    for ($i = 0; $i -lt 20 -and (Get-OwnedWorkbenchListener); $i++) {
-      Start-Sleep -Milliseconds 500
+  $lockPath = Join-Path $hostDir 'deploy-swap.lock'
+  $swapLock = Acquire-SwapLock -LockPath $lockPath -TimeoutSec 30
+  $pausedByUs = $false
+  $copyError = $null
+  $errors = New-Object System.Collections.Generic.List[string]
+  $healthPort = if ($script:HealthUri.Port -gt 0) { $script:HealthUri.Port } else { 8774 }
+
+  try {
+    if (Test-Path -LiteralPath $pause -PathType Leaf) {
+      $existingPause = ''
+      try { $existingPause = (Get-Content -LiteralPath $pause -Raw -Encoding UTF8).Trim() } catch { $existingPause = '' }
+      if ($existingPause -and $existingPause -notmatch '^(deploy-runtime|auto-update)-') {
+        throw "Host is already paused manually ($existingPause). Clear $pause before rollback restore."
+      }
     }
-    $owned = Get-OwnedWorkbenchListener
-    if ($owned) {
-      Stop-Process -Id $owned.ProcessId -Force -ErrorAction SilentlyContinue
-      Start-Sleep -Milliseconds 800
+
+    [IO.File]::WriteAllText($pause, $ownerStamp + "`n", [Text.UTF8Encoding]::new($false))
+    $pausedByUs = $true
+    Stop-LiveExeAndWait -LiveExePath $liveExe -HostDir $hostDir -Port $healthPort -TimeoutSec 20
+    try {
+      Copy-ExeWithRetry -Source $rtExe -Destination $liveExe -HostDir $hostDir -Port $healthPort -MaxAttempts 12
+    } catch {
+      $copyError = $_
+    }
+
+    $rtAssets = Join-Path (Join-Path $RuntimeRoot 'workbench') 'assets'
+    if (Test-Path -LiteralPath $rtAssets -PathType Container) {
+      try { Copy-DirectoryExact -Source $rtAssets -Destination (Join-Path $HostWorkbenchDir 'assets') } catch { $errors.Add("assets restore failed: $($_.Exception.Message)") }
+    }
+    $rtWatchdog = Join-Path $RuntimeRoot 'watchdog'
+    if (Test-Path -LiteralPath $rtWatchdog -PathType Container) {
+      try {
+        $hostWd = Join-Path $HostWorkbenchDir 'watchdog'
+        New-Item -ItemType Directory -Force -Path $hostWd | Out-Null
+        Copy-Item -Path (Join-Path $rtWatchdog '*') -Destination $hostWd -Recurse -Force
+      } catch { $errors.Add("watchdog restore failed: $($_.Exception.Message)") }
+    }
+    $watchdogControlDir = Join-Path $hostDir 'chrome-watchdog'
+    $hostTarget = Join-Path $watchdogControlDir 'extension-runtime-target.json'
+    $rtTarget = Join-Path $RuntimeRoot 'extension-runtime-target.json'
+    try {
+      if (Test-Path -LiteralPath $rtTarget -PathType Leaf) {
+        New-Item -ItemType Directory -Force -Path $watchdogControlDir | Out-Null
+        Copy-Item -LiteralPath $rtTarget -Destination $hostTarget -Force
+      } elseif (Test-Path -LiteralPath $hostTarget -PathType Leaf) {
+        Remove-Item -LiteralPath $hostTarget -Force
+      }
+    } catch { $errors.Add("activation target restore failed: $($_.Exception.Message)") }
+  } catch {
+    $errors.Add($_.Exception.Message)
+  } finally {
+    if ($pausedByUs) {
+      Remove-OwnedPause -PausedFlag $pause -Token $ownerStamp
+    }
+    if ($swapLock) { $swapLock.Dispose() }
+  }
+
+  if ($null -ne $copyError) {
+    $alreadyEquivalent = $false
+    try {
+      if (Test-Path -LiteralPath $liveExe -PathType Leaf) {
+        $srcItem = Get-Item -LiteralPath $rtExe -Force
+        $dstItem = Get-Item -LiteralPath $liveExe -Force
+        if ($srcItem.Length -eq $dstItem.Length) {
+          $srcHash = (Get-FileHash -LiteralPath $rtExe -Algorithm SHA256).Hash
+          $dstHash = (Get-FileHash -LiteralPath $liveExe -Algorithm SHA256).Hash
+          $alreadyEquivalent = ($srcHash -eq $dstHash)
+        }
+      }
+    } catch { $alreadyEquivalent = $false }
+    if (-not $alreadyEquivalent) {
+      $errors.Add("rollback exe copy failed: $($copyError.Exception.Message)")
     }
   }
-  Copy-Item -LiteralPath $rtExe -Destination $liveExe -Force
-  $rtAssets = Join-Path (Join-Path $RuntimeRoot 'workbench') 'assets'
-  if (Test-Path -LiteralPath $rtAssets -PathType Container) {
-    Copy-DirectoryExact -Source $rtAssets -Destination (Join-Path $HostWorkbenchDir 'assets')
-  }
-  $rtWatchdog = Join-Path $RuntimeRoot 'watchdog'
-  if (Test-Path -LiteralPath $rtWatchdog -PathType Container) {
-    $hostWd = Join-Path $HostWorkbenchDir 'watchdog'
-    New-Item -ItemType Directory -Force -Path $hostWd | Out-Null
-    Copy-Item -Path (Join-Path $rtWatchdog '*') -Destination $hostWd -Recurse -Force
-  }
-  $watchdogControlDir = Join-Path $hostDir 'chrome-watchdog'
-  $hostTarget = Join-Path $watchdogControlDir 'extension-runtime-target.json'
-  $rtTarget = Join-Path $RuntimeRoot 'extension-runtime-target.json'
-  if (Test-Path -LiteralPath $rtTarget -PathType Leaf) {
-    New-Item -ItemType Directory -Force -Path $watchdogControlDir | Out-Null
-    Copy-Item -LiteralPath $rtTarget -Destination $hostTarget -Force
-  } elseif (Test-Path -LiteralPath $hostTarget -PathType Leaf) {
-    Remove-Item -LiteralPath $hostTarget -Force
-  }
-  if ((Test-Path -LiteralPath $pause -PathType Leaf) -and ((Get-Content -LiteralPath $pause -Raw -Encoding ASCII).Trim() -eq $ownerStamp)) {
-    Remove-Item -LiteralPath $pause -Force
+  if ($errors.Count -gt 0) {
+    throw ($errors -join '; ')
   }
 }
 
@@ -461,6 +503,16 @@ function Invoke-AutoUpdate {
     return 2
   }
 
+  try {
+    $repairedDependencies = Ensure-FrontendDependencies -RepoRoot $RepoRoot
+    if ($repairedDependencies) {
+      Write-AutoLog 'INFO' "frontend-dependencies repaired npm-ci sha=$($targetSha.Substring(0, 12))"
+    }
+  } catch {
+    Write-AutoLog 'ERROR' "frontend-dependencies sha=$($targetSha.Substring(0, 12)) error=$($_.Exception.Message)"
+    return 1
+  }
+
   $snapshot = $null
   try {
     $snapshot = New-RuntimeSnapshot
@@ -500,13 +552,14 @@ function Invoke-AutoUpdate {
   } catch {
     $deployError = $_.Exception.Message
     Write-AutoLog 'ERROR' "deploy-failed sha=$($targetSha.Substring(0, 12)) error=$deployError"
-    try {
-      Restore-RuntimeSnapshot -SnapshotPath $snapshot
-      Restore-LiveHostFromRuntime
-      Ensure-WorkbenchServing
+    $rollbackErrors = @()
+    try { Restore-RuntimeSnapshot -SnapshotPath $snapshot } catch { $rollbackErrors += "snapshot restore failed: $($_.Exception.Message)" }
+    try { Restore-LiveHostFromRuntime } catch { $rollbackErrors += "live host restore failed: $($_.Exception.Message)" }
+    try { Ensure-WorkbenchServing } catch { $rollbackErrors += "serving recovery failed: $($_.Exception.Message)" }
+    if ($rollbackErrors.Count -eq 0) {
       Write-AutoLog 'ROLLBACK' "rollback-complete restored-snapshot=$(Split-Path $snapshot -Leaf)"
-    } catch {
-      Write-AutoLog 'ERROR' "rollback-failed error=$($_.Exception.Message)"
+    } else {
+      Write-AutoLog 'ERROR' "rollback-failed error=$($rollbackErrors -join '; ')"
     }
     return 1
   }
