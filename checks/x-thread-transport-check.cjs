@@ -663,6 +663,17 @@ ${HOME_TIMELINE}</div></div>
   <div><a href="/satoruxgojo7"><span>Satoru</span><span>@satoruxgojo7</span></a><button>Follow</button></div>
   <div><a href="/elonmusk"><span>Elon Musk</span><span>@elonmusk</span></a><button>Follow</button></div>
 </section></div></div>`;
+// Issue #353 实盘 stop #39 形态：扫描对象个人资料页自己的页签 nav
+// （Posts/Replies/Media）天然包含 /target 单段链接。它是内容页导航，
+// 不是登录账号主导航；不得被 nav_profile_href 当作 wrong-account contradiction。
+const PROFILE_TABS_NAV_URL = "https://x.com/ai_earlybird/with_replies";
+const PROFILE_TABS_NAV_HTML = `<div id="react-root"><div>
+<nav role="navigation" aria-label="Primary"><a href="/home">Home</a><a href="/ymtuanlive" aria-label="Profile"></a>
+  <button data-testid="SideNav_AccountSwitcher_Button"><div data-testid="UserAvatar-Container-ymtuanlive"></div></button></nav>
+<main role="main"><nav aria-label="Profile tabs"><a href="/ai_earlybird" aria-current="page">Posts</a>
+  <a href="/ai_earlybird/with_replies">Replies</a><a href="/ai_earlybird/media">Media</a></nav>
+  <article><a href="/ai_earlybird"><span>AI EarlyBird</span><span>@ai_earlybird</span></a></article></main>
+</div></div>`;
 // 弹层/抽屉/HoverCard 同样不是账号切换区：其中他人链接与 handle 只能被排除，
 // 不能压过本号 nav/header 正信号形成 wrong。
 const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELINE}
@@ -1163,6 +1174,12 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
        !srp.evidence.some(e => e.state === "contradiction" &&
          (e.handles || []).some(h => ["@zhngly165618", "@satoruxgojo7", "@elonmusk"].includes(h))),
        srp);
+    const profileTabs = makeProofPage(PROFILE_TABS_NAV_HTML, PROFILE_TABS_NAV_URL, "a".repeat(32));
+    const ptp = profileTabs.window.YangmaoIdentityProof.inPage("@ymtuanlive", PROFILE_TABS_NAV_URL);
+    ck("proof: profile-page tab nav does not contradict own account",
+       ptp.verdict === "confirmed" && ptp.contradictions === 0 &&
+       !ptp.evidence.some(e => e.signal === "nav_profile_href" && e.state === "contradiction" && e.href === "/ai_earlybird"),
+       ptp);
     const overlay = makeProofPage(HOME_OVERLAY_RECOMMENDATIONS_HTML, HOME_URL, "6".repeat(32));
     const op = overlay.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
     ck("proof: hovercard/dm/dialog profile links are not account-row contradictions",
