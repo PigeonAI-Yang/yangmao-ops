@@ -216,7 +216,11 @@
     }
     async function invoke(id,func,...args){
       const t=await ensureActive(id);
-      if(t.pendingUrl||!sameUrl(t.url,owned.get(id))||!t.active)throw Error("tab_changed");
+      if(t.pendingUrl||!sameUrl(t.url,owned.get(id))||!t.active){
+        const detail={action:args[0]??null,cur_url:t.url||null,owned_url:owned.get(id)||null,
+          pending_url:t.pendingUrl||null,active:t.active===true,status:t.status||null};
+        throw Error("tab_changed:"+JSON.stringify(detail));
+      }
       let res;
       try{
         [res]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:"MAIN",func,args});
@@ -263,9 +267,10 @@
     }
     try{
       if(quote){
-        if(packet.verifyOnly!==false)throw Error("invalid_quote_mode");
+        if(typeof packet.verifyOnly!=="boolean")throw Error("invalid_quote_mode");
         outcome.stage="quote";
-        const result=await YangmaoArticleQuote.run(quote,{open,inspect,invoke,check,until,sleep,owned,
+        const quotePacket={...quote,readOnly:packet.verifyOnly===true};
+        const result=await YangmaoArticleQuote.run(quotePacket,{open,inspect,invoke,check,until,sleep,owned,
           markDirty:id=>{main=id;}});
         return Object.assign(outcome,result);
       }

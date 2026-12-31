@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -34,7 +34,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     assert.ok(bytes.length>0);
     return {name:path.basename(ref),b64:bytes.toString("base64"),mime:/\.png$/i.test(ref)?"image/png":"image/jpeg"};
   },verifyOnly);
-  if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
+  if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:quoteReadOnly===true});
   let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null;
   let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0;
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
@@ -49,8 +49,9 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},URL,
     ...(netEvents?{YangmaoNetLedger:{snapshot:()=>netEvents.slice(),pending:()=>(netPending||[]).slice()}}:{}),
     YangmaoDesktopIdentity:{workWindow:async()=>({id:9,focused:win.focused})},
-    chrome:{debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async(_,__,p)=>{
+    chrome:{debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async(target,__,p)=>{
       calls.push(p.type);if(releaseLost&&p.type==="mouseReleased")throw Error("lost response");
+      if(postSubmitUrl&&p.type==="mouseReleased"){const t=tabs.get(target.tabId);if(t)t.url=postSubmitUrl;}
     }},tabs:{
       async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};
         if(createMode==="homeSlash"&&url==="https://x.com/compose/articles")t.url=url+"/";
@@ -83,14 +84,16 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       const tab=tabs.get(target.tabId);
       calls.push(cmd);
       switch(cmd){
-        case "scan":return [{result:{empty:true}}];
+        case "scan":if(quoteScanAmbiguous)throw Error("quote_ambiguous");return [{result:quoteScanStuck?null:{empty:true}}];
         case "target":{
           if(legacyTarget)return [{result:true}];
           // unstableAim：每次瞄准坐标都漂移（布局/平滑滚动未稳定），绝不允许落点。
           const drift=unstableAim?(calls.filter(c=>c==="target").length%7):0;
           return [{result:{x:30+drift,y:50,w:80,h:30,hit:!noHit}}];
         }
-        case "readback":return [{result:calls.includes("submit")||calls.includes("mouseReleased")?{url:post+"1"}:null}];
+        case "readback":
+        case "readback_deep":return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
+          quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
         case "ready":return [{result:notReady?{pending:"button"}:true}];
         case "closed":if(neverClose)return [{result:false}];break;
         case "menu":case "quote":case "paste":case "submit":break;
@@ -379,6 +382,101 @@ test("confirm page failure is explicit and never treated as a lost click",async(
     assert.equal(result.postUrl,undefined);
     assert.equal(calls.filter(c=>c==="confirm").length,1);
   }
+});
+test("quote post-submit navigation still reaches readback instead of dying on tab_changed",async()=>{
+  const {result,calls}=await replay({quote:true,postSubmitUrl:"https://x.com/explore"});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(calls.filter(c=>c==="mouseReleased").length,1);
+  assert.match(String(result.closeTabChanged),/^tab_changed:/);
+  assert.match(String(result.closeTabChanged),/"action":"closed"/);
+  assert.match(String(result.closeTabChanged),/x\.com\/explore/);
+});
+test("quote readonly scan finds an existing quote without any write step",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteExisting:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.dedup,true);
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"read-only scan ran write step "+write);
+});
+test("quote readonly scan still uses profile evidence when /quotes never hydrates",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteExisting:true,quoteScanStuck:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.dedup,true);
+  assert.ok(calls.includes("readback_deep"));
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"read-only scan ran write step "+write);
+});
+test("quote readonly zero evidence is impossible while /quotes hydration is unknown",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteScanStuck:true});
+  assert.equal(result.ok,false);
+  assert.match(String(result.error),/^quote_readonly_scan_uncertain:/);
+  assert.match(String(result.error),/quotes_scan_error/);
+  assert.ok(!result.scanClear);
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"uncertain read-only scan ran write step "+write);
+});
+test("quote readonly ambiguous /quotes evidence remains fatal",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteExisting:true,quoteScanAmbiguous:true});
+  assert.equal(result.ok,false);
+  assert.equal(result.error,"quote_ambiguous");
+  assert.ok(!calls.includes("readback_deep"),"ambiguous scoped evidence must not fall through to a profile closeout");
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"ambiguous read-only scan ran write step "+write);
+});
+test("quote readonly zero scan is explicit evidence and never clicks",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.scanClear,true);
+  assert.equal(result.quoteUrl,undefined);
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"read-only zero scan ran write step "+write);
+});
+test("quote-post existing intent switches to readonly scan and closes ALREADY QUOTED",async()=>{
+  const {createHash}=await import("node:crypto");
+  const http=await import("node:http");
+  const os=await import("node:os");
+  const {spawn}=await import("node:child_process");
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"ym-quote-post-"));
+  const postId=post.split("/").pop();
+  const intent=createHash("sha256").update(`quote:${postId}`).digest("hex");
+  fs.writeFileSync(path.join(tmp,intent),"");
+  const textPath=path.join(tmp,"quote-copy.txt");
+  fs.writeFileSync(textPath,"quote\n");
+  const submitPackets=[];
+  const server=http.createServer((req,res)=>{
+    let body="";
+    req.on("data",chunk=>body+=chunk);
+    req.on("end",()=>{
+      const v=JSON.parse(body||"{}");
+      if(v.action==="submit"){
+        submitPackets.push(v.packet);
+        res.end(JSON.stringify({queued:true}));
+      }else if(v.action==="result")res.end(JSON.stringify({outcome:{ok:true,quoteUrl:post+"1",dedup:true}}));
+      else res.end(JSON.stringify({ok:true}));
+    });
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const port=server.address().port;
+  const args=[path.join(__dirname,"../tools/x-article-publish/quote-post.mjs"),
+    "--url",post,"--text",textPath,"--day","2026-12-30","--fact","fact-q","--task","13069",
+    "--digest","b".repeat(64),"--shell-dir",tmp,"--api-base","http://127.0.0.1:"+port,"--label","test"];
+  const child=spawn(process.execPath,args,{stdio:["ignore","pipe","pipe"]});
+  let stdout="",stderr="";
+  child.stdout.on("data",chunk=>stdout+=chunk);
+  child.stderr.on("data",chunk=>stderr+=chunk);
+  const code=await new Promise(resolve=>child.on("close",resolve));
+  server.close();
+  const evidence=(stdout.match(/^evidence=(.+)$/m)||[])[1]?.trim();
+  if(evidence&&fs.existsSync(evidence)&&/quote-test-\d+\.json$/.test(evidence))fs.unlinkSync(evidence);
+  fs.rmSync(tmp,{recursive:true,force:true});
+  assert.equal(code,0,stdout+stderr);
+  assert.match(stdout,/write_intent_present/);
+  assert.match(stdout,new RegExp("ALREADY QUOTED "+post.replace(/[/.]/g,"\\$&")+"1"));
+  assert.equal(submitPackets.length,1);
+  assert.equal(submitPackets[0].verifyOnly,true,"existing intent must not even attempt the write submit");
 });
 test("quote mouse release without a response cannot fall through to a second submit",async()=>{
   const {result,calls}=await replay({quote:true,releaseLost:true});
@@ -744,6 +842,25 @@ test("a quote row whose longest leaf is the embedded article card still matches 
   const cardOnly=leafRow(post+"1",[cardExcerpt],[post]);
   assert.equal(scan(profile,[cardOnly]).url,undefined);
   assert.equal(scan(profile,[cardOnly]).candidate,undefined);
+});
+
+test("readonly deep scan picks up a quote revealed only after scrolling",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const row=(href,text,links=[])=>({querySelector:q=>q==="time"?{closest:()=>({href})}:{innerText:text},
+    querySelectorAll:q=>q==='a[href]'?links.map(href=>({href})):[]});
+  const unrelated=row(post+"9","unrelated"),hit=row(post+"1",body,[post]);
+  const visible=[unrelated];
+  let scrolls=0;
+  const column={querySelectorAll:q=>q==="article"?visible.slice():[],querySelector:()=>null};
+  const win={innerHeight:800,scrollY:0,scrollBy(){scrolls++;win.scrollY+=680;if(scrolls===1)visible.push(hit);}};
+  const document={querySelector:()=>column,querySelectorAll:()=>[column],scrollingElement:{scrollTop:0},documentElement:{scrollTop:0}};
+  const page=vm.runInNewContext(source,{URL,location:{href:profile},document,window:win,setTimeout:fn=>fn()});
+  const result=await page("readback_deep",profile,body,"",identity(profile),post);
+  assert.equal(result.url,post+"1",JSON.stringify(result));
+  assert.equal(scrolls,1);
+  assert.equal(result.scan.deep,true);
 });
 
 test("the server probe stops at the first access denial without reloading",async()=>{

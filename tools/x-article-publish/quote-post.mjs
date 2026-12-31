@@ -2,10 +2,11 @@
 // 链：Chrome 标签 → 打开长文帖 → repost 菜单 → 引用 → ClipboardEvent 粘贴文案 → tweetButton → 主页时间线回读 + oEmbed rich
 // 铁律：核验不确定时绝不自动重试（12-08 双发事故）；输出 uncertain 交人工实证。
 // 用法: node quote-post.mjs --url <长文帖URL> --text <文案文件路径> --day DAY --fact FACT --task TASK --digest SHA [--label <标签>]
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { runShell } from "./managed-shell.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -51,11 +52,41 @@ function oembed(postUrl) {
 }
 
 if(args.includes("--tab"))fail("input","managed_tab_only");
+const SHELL_DIR=opt("--shell-dir",null)||"J:/PigeonYang/yangmao-ops/state/article-shell";
+const shellOptions={dir:SHELL_DIR,apiBase:opt("--api-base",null)||undefined};
+const writePacket={day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),digest:opt("--digest"),verifyOnly:false,note:"",quote:{postUrl:POST_URL,text:QUOTE_TEXT}};
+const postId=POST_URL.split("/").pop()||"";
+const quoteIntent=createHash("sha256").update(`quote:${postId}`).digest("hex");
+async function readonlyReconcile(stepName,detail){
+  // 首跑已过 confirm 时，写 intent 文件必须继续硬挡重复提交；但 intent 存在
+  // 不能把对账判死。verifyOnly quote 包免 intent 跑只读 /quotes + 主页回查：
+  // 命中同文案钩帖即按 ALREADY QUOTED 闭环；两路都证明零钩帖也只输出证据，
+  // intent 仍必须走审计化 cleanup，绝不自动删除。
+  step(stepName,detail);
+  let scan;
+  try {
+    scan=await runShell({...writePacket,verifyOnly:true},shellOptions);
+  } catch(scanError){ uncertain("readonly_transport",scanError.message); }
+  step("readonly_scan",scan);
+  if(scan?.ok&&scan.scanClear)
+    fail("readonly_scan","no_live_quote_intent_preserved",{scan:scan.scan,
+      note:"只读回查未见钩帖；原 intent 未动，须按审计 cleanup 后再核领补发"});
+  if(!scan?.ok||!scan.quoteUrl)
+    uncertain("readonly_scan",scan?.error||"quote_readonly_unclear",{scan:scan?.scan||null});
+  return scan;
+}
 let result;
-try {
-  result=await runShell({day:opt("--day"),fact:opt("--fact"),task:Number(opt("--task")),digest:opt("--digest"),verifyOnly:false,note:"",quote:{postUrl:POST_URL,text:QUOTE_TEXT}},
-    {dir:opt("--shell-dir",null)||undefined,apiBase:opt("--api-base",null)||undefined});
-} catch(e){ uncertain("transport",e.message); }
+if(existsSync(join(SHELL_DIR,quoteIntent))){
+  result=await readonlyReconcile("write_intent_present",{intent:quoteIntent});
+}else{
+  try {
+    result=await runShell(writePacket,shellOptions);
+  } catch(e){
+    const conflict=e.httpStatus===409||/local_submit_article_shell_submit_409/.test(String(e&&e.message||e));
+    if(!conflict)uncertain("transport",e.message);
+    result=await readonlyReconcile("write_intent_conflict",{error:String(e&&e.message||e).slice(0,180)});
+  }
+}
 step("managed",result);
 if(!result.ok||!result.quoteUrl)uncertain("managed",result.error||"quote_unknown");
 const quoteUrl=result.quoteUrl;

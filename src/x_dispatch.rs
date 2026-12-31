@@ -644,7 +644,7 @@ pub(crate) fn retry_direct_article_browser(
 // 「文章已发、quote 钩帖漏发」的 awaiting_reconciliation 单的对账补发领取。
 // 只动 quote 钩帖，绝不重发正文：行必须已完成文章落账（post/outcome.url 齐），
 // 且 delivery 明确是 quote_hook_missing 事故。幂等由两层承重：这里原子切
-// quote_redelivering 只领一次；补发链 quote-post.mjs 内部先发前只读扫描
+// quote_redelivering 只领一次；补发链 quote-post.mjs 内部先做只读幂等回查/扫描
 // /quotes，已有同文案钩帖直接回既有链接（dedup），不会再点提交。
 // 返回补发所需的 (post_url, quote_copy)；调用方在事务提交后拉起执行线程。
 pub(crate) fn claim_quote_redelivery(
@@ -700,7 +700,7 @@ pub(crate) fn claim_quote_redelivery(
         "started_at": now(),
         "runner": SHELL_RUNNER,
         "post_url": post_url,
-        "verification": "quote-post.mjs 发前只读扫描 /quotes，命中同文案既有钩帖即幂等收口，绝不重复提交",
+        "verification": "quote-post.mjs 发前只读扫描 /quotes+主页，命中同文案既有钩帖即幂等收口，绝不重复提交；已有 intent 时先免 intent 只读对账",
     });
     let at = now();
     let changed = db
@@ -1449,7 +1449,8 @@ fn fail_article_shell_launch(db_path: &Path, task: i64, error: &str) {
 }
 
 // ── quote 钩帖对账补发执行链 ──
-// 只跑 quote-post.mjs 一次（其内部先发前只读扫描 /quotes 幂等），随后用
+// 只跑 quote-post.mjs 一次（无 intent 时先发前只读扫描 /quotes；已有 quote intent
+// 时先 verifyOnly 免 intent 只读回查 /quotes+主页），随后用
 // update-quote-ledger.py 把结果合入同一 dispatch row outcome——与薄壳链首发
 // 时的钩帖闭环完全同一本账，不另立第二套。补发绝不触碰正文：
 // quote-post.mjs 只接收 post_url + 钩帖文案，没有文章发布入口。
