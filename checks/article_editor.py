@@ -58,12 +58,26 @@ def check(page):
         '<div role="dialog"><canvas></canvas><button disabled onclick="clicked++">应用</button></div>')""")
     assert not engine("applyDialog")["clicked"]
     page.locator("[role=dialog] button").evaluate("b=>b.disabled=false")
-    assert engine("applyDialog")["clicked"]
+    first = engine("applyDialog")
+    assert first["clicked"] and first["crop"] and "应用" in first["buttons"]
     assert page.evaluate("clicked") == 1
+    page.locator("[role=dialog] button").evaluate("b=>b.textContent='保存'")
+    assert engine("applyDialog")["clicked"]
+    assert page.evaluate("clicked") == 2
+    page.locator("[role=dialog]").evaluate("""d => {
+      const inner = document.createElement('div');
+      inner.setAttribute('role', 'dialog');
+      inner.append(d.querySelector('canvas'), d.querySelector('button'));
+      d.append(inner);
+    }""")
+    nested = engine("applyDialog")
+    assert nested["clicked"] and nested["crop"] and nested["dialogs"] == 2 and nested["cropDialogs"] == 2
+    assert page.evaluate("clicked") == 3
     page.locator("main").evaluate("""e => e.insertAdjacentHTML('beforeend',
         '<div role="dialog"><button onclick="clicked++">应用</button></div>')""")
-    assert not engine("applyDialog")["clicked"]
-    assert page.evaluate("clicked") == 1
+    sibling = engine("applyDialog")
+    assert not sibling["clicked"] and not sibling["crop"] and sibling["dialogs"] == 3
+    assert page.evaluate("clicked") == 3
     print("PASS: mixed upload fields, unchanged text, cover detection and crop controls")
 
 

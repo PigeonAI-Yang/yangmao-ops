@@ -74,8 +74,9 @@ ck("静态扫描：类型标注与字面量赋值未混写",offenders.length===0
 // ===== 第二道闸：真实 import 每个模块 =====
 (async()=>{
   const os=require("os");
-  const dir=fs.mkdtempSync(path.join(ROOT,".ui-load-check-"));
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"ui-load-check-"));
   try{
+    fs.symlinkSync(path.join(ROOT,"node_modules"),path.join(dir,"node_modules"),"junction");
     for(const mod of MODULES){
       const out=path.join(dir,mod.replace(/[\\/]/g,"_")+".mjs");
       let built;

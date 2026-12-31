@@ -1,6 +1,13 @@
 (() => {
   const home="https://x.com/compose/articles";
-  const editor=/^https:\/\/x\.com\/compose\/articles\/edit\/(\d{15,20})(?:[?#].*)?$/;
+  const editor=/^https:\/\/x\.com\/compose\/articles\/edit\/(\d{15,20})\/?(?:[?#].*)?$/;
+  const editorUrl=u=>{
+    const m=typeof u==="string"?editor.exec(u):null;
+    return m?"https://x.com/compose/articles/edit/"+m[1]:null;
+  };
+  const snowflakeMs=id=>{
+    try{return Number((BigInt(id)>>22n)+1288834974657n);}catch{return null;}
+  };
   const published=/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}(?:[?#].*)?$/i;
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   async function until(read,ms,reason){
@@ -20,7 +27,9 @@
   // SW 侧 YangmaoIdentityProof.source 传入，页内 eval 取回（单源无副本）。
   function page(action,url,identitySrc,identityProof){
     try{
-    if(location.href!==url&&!location.href.startsWith(url+"?")&&!location.href.startsWith(url+"#"))throw Error("page_changed");
+    const stripSlash=u=>String(u||"").replace(/\/+(?=[?#]|$)/,"");
+    const here=stripSlash(location.href), want=stripSlash(url);
+    if(here!==want&&!here.startsWith(want+"?")&&!here.startsWith(want+"#"))throw Error("page_changed");
     const buttons=root=>[...root.querySelectorAll("button,[role=button]")];
     const label=b=>(b.getAttribute("aria-label")||b.innerText||"").trim();
     const dialogs=document.querySelectorAll('[role="dialog"]');
@@ -42,38 +51,70 @@
         throw Error(proof.verdict==="uncertain"?"account_uncertain":"account_unconfirmed");
       }
     }
-    if(action==="create"){
-      const b=buttons(document).find(b=>b.getAttribute("aria-label")==="create");
-      if(b){b.click();return true;}
-      const a=document.querySelector('a[data-testid="empty_state_button_text"]');
-      if(a){
-        const r=a.getBoundingClientRect();
-        for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
-          a.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
-        return true;
-      }
-      // 12-23 新 DOM（testid 灭绝）：文章列表页主区有唯一「撰写」按钮。
-      // 主区 create 语义按钮 exactly-1 优先（nav 的「文章」链接指向本页，点了原地无操作）。
-      // 其次回溯 12-20 逻辑：compose/articles 目的地 exactly-1、再 main/nav 语义控件 exactly-1。
-      // 多候选一律 false 不动作——create 是写入路径，绝不盲点。
+    if(action==="create"||action==="create_scan"){
       const createLabel=/^(?:create|write|new article|撰写|撰寫|创建|創建|新建|写文章|寫文章|compose articles?)$/i;
-      const mainScope=[...document.querySelectorAll('main button,main [role="button"],main a[href],[role="main"] button,[role="main"] [role="button"],[role="main"] a[href]')].filter(el=>!el.closest("nav"));
-      const mainCreate=mainScope.filter(el=>createLabel.test(label(el)));
-      if(mainCreate.length===1){mainCreate[0].click();return true;}
-      const composePath=/^\/compose\/articles(?:[/?#]|$)/;
+      const composePath=/^\/compose\/articles\/?(?:[?#]|$)/;
+      const editPath=/^\/compose\/articles\/edit\/(\d{15,20})(?:[/?#]|$)/;
       const pathOf=el=>{try{return new URL(el.getAttribute("href")||"",location.href).pathname;}catch{return "";}};
-      const scoped=[...document.querySelectorAll('main a[href],main button,main [role="button"],nav a[href],nav button,nav [role="button"],[role="navigation"] a[href],[role="navigation"] button,[role="navigation"] [role="button"]')];
-      const dest=scoped.filter(el=>composePath.test(pathOf(el)));
-      const labeled=scoped.filter(el=>createLabel.test(label(el)));
-      if(dest.length>1)return false;
-      const target=dest.length===1?dest[0]:(labeled.length===1?labeled[0]:null);
-      if(!target)return false;
-      if(target instanceof HTMLAnchorElement){
-        const r=target.getBoundingClientRect();
-        for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
-          target.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
-      }else target.click();
-      return true;
+      const createResolution=()=>{
+        const aria=buttons(document).filter(b=>b.getAttribute("aria-label")==="create");
+        if(aria.length===1)return {target:aria[0],via:"aria_create",counts:{aria_create:1}};
+        if(aria.length>1)return {target:null,via:null,counts:{aria_create:aria.length}};
+        const empty=[...document.querySelectorAll('a[data-testid="empty_state_button_text"]')];
+        if(empty.length===1)return {target:empty[0],via:"empty_state",counts:{empty_state:1}};
+        if(empty.length>1)return {target:null,via:null,counts:{empty_state:empty.length}};
+        // 12-23 新 DOM（testid 灭绝）：文章列表页主区有唯一「撰写」按钮。
+        // 主区 create 语义按钮 exactly-1 优先（nav 的「文章」链接指向本页，点了原地无操作）。
+        // 同页 compose/articles 链接不再当作创建控件（无论是否在 nav，点自链都是 no-op）；
+        // 只允许剩余候选里的语义新建控件 exactly-1。多候选一律 false 不动作。
+        const mainScope=[...document.querySelectorAll('main button,main [role="button"],main a[href],[role="main"] button,[role="main"] [role="button"],[role="main"] a[href]')].filter(el=>!el.closest("nav"));
+        const mainCreate=mainScope.filter(el=>createLabel.test(label(el)));
+        if(mainCreate.length===1)return {target:mainCreate[0],via:"main_label",counts:{main_create:1}};
+        const scoped=[...document.querySelectorAll('main a[href],main button,main [role="button"],nav a[href],nav button,nav [role="button"],[role="navigation"] a[href],[role="navigation"] button,[role="navigation"] [role="button"]')];
+        const inNav=el=>!!el.closest('nav,[role="navigation"]');
+        const navSelf=scoped.filter(el=>inNav(el)&&composePath.test(pathOf(el)));
+        const candidates=scoped.filter(el=>!(inNav(el)&&composePath.test(pathOf(el))));
+        const dest=candidates.filter(el=>composePath.test(pathOf(el)));
+        const labeled=candidates.filter(el=>createLabel.test(label(el)));
+        const counts={compose_dest:dest.length,labeled:labeled.length,nav_self:navSelf.length};
+        const target=labeled.length===1?labeled[0]:null;
+        return {target,via:target?"labeled":null,counts};
+      };
+      const clickTarget=target=>{
+        if(typeof HTMLAnchorElement!=="undefined"&&target instanceof HTMLAnchorElement){
+          const r=target.getBoundingClientRect();
+          for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])
+            target.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));
+        }else target.click();
+      };
+      const targetSummary=el=>el?{
+        tag:String(el.tagName||"").toLowerCase(),
+        label:label(el).slice(0,80),
+        aria:(el.getAttribute("aria-label")||"").slice(0,80),
+        text:(el.innerText||"").trim().slice(0,80),
+        href:(()=>{try{const raw=el.getAttribute("href");return raw?new URL(raw,location.href).pathname:null;}catch{return null;}})(),
+        inNav:!!el.closest('nav,[role="navigation"]'),
+      }:null;
+      const resolution=createResolution();
+      if(action==="create_scan"){
+        const ids=[...new Set([...document.querySelectorAll("a[href]")].map(a=>{
+          const m=editPath.exec(pathOf(a));
+          return m?m[1]:null;
+        }).filter(Boolean))].sort();
+        return {
+          ids,
+          control:!!resolution.target,
+          via:resolution.via,
+          counts:resolution.counts,
+          target:targetSummary(resolution.target),
+          busy:document.querySelectorAll('[aria-busy="true"],[role="progressbar"],[data-testid*="skeleton" i]').length>0,
+          ready:document.readyState,
+          dialogs:document.querySelectorAll('[role="dialog"],[role="alertdialog"]').length,
+        };
+      }
+      if(!resolution.target)return {ok:true,clicked:false,via:null,counts:resolution.counts};
+      clickTarget(resolution.target);
+      return {ok:true,clicked:true,via:resolution.via,counts:resolution.counts,target:targetSummary(resolution.target)};
     }
     if(action==="cover"){
       const view=document.querySelector('[data-testid="twitterArticleReadView"]')||
@@ -116,7 +157,12 @@
     const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[],
       env:{window:{id:win.id,focused:win.focused===true}}};
     let main;
-    const sameUrl=(cur,want)=>!!cur&&!!want&&(cur===want||cur.startsWith(want+"?")||cur.startsWith(want+"#"));
+    const sameUrl=(cur,want)=>{
+      if(!cur||!want)return false;
+      const strip=u=>u.replace(/\/+(?=[?#]|$)/,"");
+      cur=strip(cur);want=strip(want);
+      return cur===want||cur.startsWith(want+"?")||cur.startsWith(want+"#");
+    };
     const canonUrl=u=>typeof u==="string"?u.replace(/\?+$/,""):u;
     async function open(url){
       const tab=await chrome.tabs.create({windowId:win.id,url,active:true});
@@ -241,27 +287,136 @@
         return Object.assign(outcome,{ok:true,stage:"verified"});
       }
       main=(await open(home)).id;
-      let createDiag={};
+      let createDiag={}, createBaseline=[], createWaitDiag={};
+      const netEvent=e=>({op:e.op||null,status:e.status??null,type:e.type||null,error:e.error||null,path:e.path||null});
+      const createOp=e=>{
+        const text=(e.op||"")+"/"+(e.path||"");
+        return /create/i.test(text)&&/(?:article|draft|notetweet)/i.test(text);
+      };
+      const writeish=e=>{
+        const text=(e.op||"")+"/"+(e.path||"");
+        return /(?:Create|Update|Delete|Publish)/i.test(text)&&/(?:Article|Draft|NoteTweet)/i.test(text);
+      };
+      const controlKey=scan=>JSON.stringify({via:scan?.via||null,counts:scan?.counts||{},target:scan?.target||null});
+      const noteControl=scan=>{
+        const key=controlKey(scan);
+        if(createDiag.controlKey!==key){createDiag.controlKey=key;createDiag.controlStable=0;}
+        else createDiag.controlStable=(createDiag.controlStable||0)+1;
+        return createDiag.controlStable;
+      };
+      const createNetwork=()=>{
+        const ledger=globalThis.YangmaoNetLedger;
+        if(typeof ledger?.snapshot!=="function")return {status:"ledger_missing"};
+        const mark=createDiag.netMark;
+        const events=(ledger.snapshot(main)||[]).filter(e=>!mark||!e.started_at||e.started_at>=mark);
+        const pendingEvents=(typeof ledger.pending==="function"?ledger.pending(main):[])
+          .filter(e=>!mark||!e.started_at||e.started_at>=mark);
+        const creates=events.filter(createOp);
+        const createsPending=pendingEvents.filter(createOp);
+        return {
+          status:creates.some(e=>e.status>=200&&e.status<300)?"create_accepted":creates.length?"create_seen":
+            createsPending.length?"create_pending":"no_create_seen",
+          writeFree:!events.some(writeish)&&!pendingEvents.some(writeish),
+          create:creates.slice(-4).map(netEvent),
+          pending:pendingEvents.slice(-4).map(netEvent),
+          tail:events.slice(-8).map(netEvent),
+        };
+      };
       try{
         await until(async()=>{
           const t=await inspect(main);
-          createDiag={u:t?.url||null,p:t?.pendingUrl||null,s:t?.status||null,a:t?.active??null,called:!!createDiag.called};
+          createDiag.u=t?.url||null;createDiag.p=t?.pendingUrl||null;createDiag.s=t?.status||null;
+          createDiag.a=t?.active??null;createDiag.called=!!createDiag.called;
           if(!t||!sameUrl(t.url,owned.get(main))||t.pendingUrl||t.status!=="complete")return false;
-          let ok=false;
-          try{ok=await act("create");}catch(e){createDiag.err=String(e.message||e).slice(0,60);throw e;}
+          const scan=await act("create_scan");
+          createDiag.scan=scan&&typeof scan==="object"?{
+            ids:Array.isArray(scan.ids)?scan.ids.length:null,control:scan.control===true,via:scan.via||null,
+            busy:scan.busy===true,ready:scan.ready||null,dialogs:scan.dialogs??null,counts:scan.counts||{},
+            target:scan.target||null,
+          }:null;
+          if(!scan||scan.busy||scan.dialogs||!scan.control||!Array.isArray(scan.ids))return false;
+          noteControl(scan);
+          const key=scan.ids.join(",");
+          if(createDiag.key!==key){createDiag.key=key;createDiag.same=0;return false;}
+          createDiag.same=(createDiag.same||0)+1;
+          createBaseline=scan.ids.slice();
+          createDiag.via=scan.via||null;
+          createDiag.clickedAt=Date.now();
+          try{createDiag.netMark=new Date(createDiag.clickedAt).toISOString();}catch{createDiag.netMark=null;}
+          let result=null,ok=false;
+          try{result=await act("create");}catch(e){createDiag.err=String(e.message||e).slice(0,60);throw e;}
+          ok=result===true||result?.clicked===true;
           createDiag.called=true;createDiag.act=ok;
+          createDiag.click=result&&typeof result==="object"?{clicked:result.clicked===true,via:result.via||null,
+            counts:result.counts||{},target:result.target||null}:null;
+          outcome.createClick=createDiag.click;
           return ok;
         },30000,"no_create");
       }catch(e){
         if(e.message==="no_create")throw Error(e.message+"@"+JSON.stringify({...createDiag,proof:outcome.createProof||null}));
         throw e;
       }
-      const draftUrl=await until(async()=>{
-        const t=await inspect(main);
-        return !t.pendingUrl&&editor.test(t.url)&&canonUrl(t.url);
-      },30000,"no_editor");
+      const createEvidence=()=>({clickedAt:createDiag.clickedAt||null,netMark:createDiag.netMark||null,
+        retried:createDiag.retried===true,retryAt:createDiag.retryAt||null,retryAct:createDiag.retryAct??null,
+        via:createDiag.via||null,scan:createDiag.scan||null,click:createDiag.click||null,retryClick:createDiag.retryClick||null});
+      let found=null;
+      try{
+        found=await until(async()=>{
+          const t=await inspect(main);
+          createWaitDiag={u:t?.url||null,p:t?.pendingUrl||null,s:t?.status||null,a:t?.active??null,
+            polls:(createWaitDiag.polls||0)+1,scan:createWaitDiag.scan||null,scanErr:createWaitDiag.scanErr||null};
+          if(!t)return false;
+          const direct=!t.pendingUrl&&editorUrl(t.url);
+          if(direct)return {url:direct,via:"tab_url"};
+          if(!t.pendingUrl&&sameUrl(t.url,home)&&t.status==="complete"){
+            let scan=null;
+            try{scan=await act("create_scan");}catch(e){createWaitDiag.scanErr=String(e.message||e).slice(0,80);}
+            if(scan&&Array.isArray(scan.ids)){
+              const controlStable=noteControl(scan);
+              const fresh=scan.ids.filter(id=>!createBaseline.includes(id));
+              const recent=fresh.filter(id=>{
+                const stamp=snowflakeMs(id);
+                return stamp!=null&&typeof createDiag.clickedAt==="number"&&stamp>=createDiag.clickedAt-10000;
+              });
+              const network=createNetwork();
+              createWaitDiag.scan={ids:scan.ids.length,fresh,recent,control:scan.control===true,via:scan.via||null,
+                busy:scan.busy===true,dialogs:scan.dialogs??null,network:network.status,target:scan.target||null,
+                controlStable};
+              if(fresh.length===1&&recent.length===1&&network.status==="create_accepted")
+                return {url:"https://x.com/compose/articles/edit/"+fresh[0],via:"create_home_diff"};
+              const elapsed=typeof createDiag.clickedAt==="number"?Date.now()-createDiag.clickedAt:0;
+              if(!createDiag.retried&&elapsed>=8000&&elapsed<=20000&&!recent.length&&network.writeFree&&
+                network.status==="no_create_seen"&&scan.control&&controlStable>=1&&!scan.busy&&!scan.dialogs){
+                createDiag.retried=true;
+                createDiag.retryAt=Date.now();
+                const retryResult=await act("create");
+                createDiag.retryAct=retryResult===true||retryResult?.clicked===true;
+                createDiag.retryClick=retryResult&&typeof retryResult==="object"?{clicked:retryResult.clicked===true,
+                  via:retryResult.via||null,counts:retryResult.counts||{},target:retryResult.target||null}:null;
+                outcome.createRetryClick=createDiag.retryClick;
+                if(createDiag.retryAct){
+                  createDiag.clickedAt=Date.now();
+                  try{createDiag.netMark=new Date(createDiag.clickedAt).toISOString();}catch{createDiag.netMark=null;}
+                  createBaseline=scan.ids.slice();
+                }
+              }
+            }
+          }
+          return false;
+        },45000,"no_editor");
+      }catch(e){
+        if(e.message==="no_editor"){
+          let dom=null;
+          try{dom=await exec(main,"diag");}catch(x){dom={diagErr:String(x.message||x).slice(0,80)};}
+          outcome.createWait={...createWaitDiag,baseline:createBaseline,create:createEvidence(),network:createNetwork(),dom};
+        }
+        throw e;
+      }
+      if(!sameUrl((await inspect(main)).url,found.url))await chrome.tabs.update(main,{url:found.url});
+      const draftUrl=found.url;
       owned.set(main,draftUrl);
       outcome.draftUrl=draftUrl;
+      outcome.createWait={polls:createWaitDiag.polls||0,via:found.via,baseline:createBaseline.length,create:createEvidence()};
       outcome.stage="load";
       const state=()=>exec(main,"state");
       // 窗口级聚焦（统一受管 Chrome 修复）：workWindow 可能命中未聚焦窗口，
@@ -311,20 +466,39 @@
         const evidence=outcome.coverUpload={via:upload.via,cropSeen:false,applied:false};
         let stableAt;
         // A preview may render before the crop dialog or its enabled button.
-        await until(async()=>{
-          const s=await state();
-          if(s.dialogs){
-            stableAt=undefined;
-            evidence.cropSeen=true;
-            if(!evidence.applied&&s.dialogs===1)
-              evidence.applied=(await exec(main,"applyDialog")).clicked===true;
-            return false;
+        try{
+          await until(async()=>{
+            const s=await state();
+            if(s.dialogs){
+              stableAt=undefined;
+              if(!evidence.applied){
+                const apply=await exec(main,"applyDialog");
+                evidence.apply={clicked:apply.clicked===true,crop:apply.crop===true,isCropDialog:apply.isCropDialog===true,
+                  dialogs:apply.dialogs??null,dialogCount:apply.dialogCount??null,cropDialogs:apply.cropDialogs??null,
+                  appliers:apply.appliers??null,buttons:apply.buttons||[],dialogTitles:apply.dialogTitles||[]};
+                evidence.dialogDiag={titles:apply.dialogTitles||[],buttons:apply.buttons||[]};
+                if(apply.crop===true)evidence.cropSeen=true;
+                evidence.applied=apply.clicked===true;
+              }else{
+                const scan=await exec(main,"dialogScan");
+                evidence.dialogScan={crop:scan.crop===true,isCropDialog:scan.isCropDialog===true,
+                  dialogs:scan.dialogs??null,dialogCount:scan.dialogCount??null,cropDialogs:scan.cropDialogs??null,
+                  appliers:scan.appliers??null,buttons:scan.buttons||[],dialogTitles:scan.dialogTitles||[]};
+                evidence.dialogDiag={titles:scan.dialogTitles||[],buttons:scan.buttons||[]};
+              }
+              return false;
+            }
+            if(!s.hasCover||s.busy){stableAt=undefined;return false;}
+            stableAt??=Date.now();
+            return Date.now()-stableAt>=2000;
+          },30000,"cover_pending");
+        }catch(e){
+          if(e.message==="cover_pending"){
+            const final=await state().catch(()=>null);
+            if(final)evidence.final={dialogs:final.dialogs??null,hasCover:final.hasCover===true,busy:final.busy===true};
           }
-          if(!s.hasCover||s.busy){stableAt=undefined;return false;}
-          if(evidence.cropSeen&&!evidence.applied)return false;
-          stableAt??=Date.now();
-          return Date.now()-stableAt>=2000;
-        },30000,"cover_pending");
+          throw e;
+        }
       }
       const loaded=[];
       for(const [index,seg] of parsed.segments.entries()){

@@ -45,11 +45,14 @@ export function xEngine(cmd, arg) {
   };
 
   // 12-23 新文章编辑器 = Lexical（单个 contenteditable.x-article-editor，role=textbox，
-  // aria-label 文章正文；无 Draft.js editorState）。以下 DOM 分支仅当 .x-article-editor
-  // 恰为 1 个时启用；旧 Draft.js 分支原样保留。
+  // aria-label 文章正文；无 Draft.js editorState）。以下 DOM 分支仅在 class/
+  // data-lexical-editor/aria 签名 exactly-1 时启用；旧 Draft.js 分支原样保留。
   const lexRoot = () => {
-    const xs = [...document.querySelectorAll('.x-article-editor')];
-    return xs.length === 1 ? xs[0] : null;
+    const xs = [...document.querySelectorAll('.x-article-editor,[data-lexical-editor]')];
+    if (xs.length) return xs.length === 1 ? xs[0] : null;
+    const labeled = [...document.querySelectorAll('[contenteditable="true"][role="textbox"]')]
+      .filter(el => /文章正文|文章内容|文章內容|article body|article content/i.test(el.getAttribute('aria-label') || ''));
+    return labeled.length === 1 ? labeled[0] : null;
   };
   const lexText = el => (el.innerText != null ? el.innerText : (el.textContent || ''));
   const lexBlocks = () => {
@@ -260,6 +263,34 @@ export function xEngine(cmd, arg) {
     };
   };
 
+  const cropDialogSnapshot = () => {
+    const dialogs = [...document.querySelectorAll('[role=dialog],[role=alertdialog]')];
+    const labelsIn = root => [...root.querySelectorAll('[role=button],button')]
+      .map(b => label(b)).filter(Boolean).slice(0, 12);
+    const dialogTitles = dialogs.map(d => label(d.querySelector('h1,h2,[role="heading"]') || d).slice(0, 80)).filter(Boolean).slice(0, 6);
+    const marked = dialogs.filter(d => d.querySelector('canvas,img,[role=slider],input[type=range]'));
+    const inner = marked.filter(d => !marked.some(other => other !== d && d.contains(other)));
+    const dialog = inner.length === 1 ? inner[0] : null;
+    const nested = dialog && dialogs.every(d => d === dialog || d.contains(dialog) || dialog.contains(d));
+    if (!dialog || !nested)
+      return { crop: false, isCropDialog: false, dialogs: dialogs.length,
+        dialogCount: dialogs.length, cropDialogs: marked.length, appliers: 0,
+        buttons: dialogs.flatMap(labelsIn).slice(0, 12), dialogTitles, apply: [] };
+    const ancestors = dialogs.filter(d => d !== dialog && d.contains(dialog));
+    const scope = ancestors.find(d => !ancestors.some(other => other !== d && other.contains(d))) || dialog;
+    const buttons = labelsIn(scope);
+    const apply = [...scope.querySelectorAll('[role=button],button')].filter(b =>
+      /^(?:Apply|应用|套用|應用|Done|完成|Save|保存|儲存|Confirm|确认|確認|确定|確定)$/i.test(label(b)) &&
+      b.getClientRects().length && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+    return { crop: true, isCropDialog: true, dialogs: dialogs.length,
+      dialogCount: dialogs.length, cropDialogs: marked.length, appliers: apply.length,
+      buttons, dialogTitles, apply };
+  };
+  const dialogResult = (snapshot, clicked) => {
+    const { apply, ...out } = snapshot;
+    return { ok: true, clicked, ...out };
+  };
+
   switch (cmd) {
     case 'state':
       if (lexRoot()) return lexState();
@@ -317,17 +348,14 @@ export function xEngine(cmd, arg) {
       return { ok: true, via: field.via };
     }
 
+    case 'dialogScan':
+      return dialogResult(cropDialogSnapshot(), false);
+
     case 'applyDialog': {
-      const dialogs = [...document.querySelectorAll('[role=dialog],[role=alertdialog]')];
-      const dialog = dialogs.length === 1 && dialogs[0];
-      if (!dialog || !dialog.querySelector('canvas,img,[role=slider],input[type=range]'))
-        return { ok: true, clicked: false };
-      const apply = [...dialog.querySelectorAll('[role=button],button')].filter(b =>
-        /^(?:Apply|应用|套用|應用|Done|完成)$/i.test(label(b)) && b.getClientRects().length &&
-        !b.disabled && b.getAttribute('aria-disabled') !== 'true');
-      if (apply.length !== 1) return { ok: true, clicked: false };
-      apply[0].click();
-      return { ok: true, clicked: true };
+      const snapshot = cropDialogSnapshot();
+      if (snapshot.appliers !== 1) return dialogResult(snapshot, false);
+      snapshot.apply[0].click();
+      return dialogResult(snapshot, true);
     }
 
     case 'cleanup': {
@@ -421,7 +449,24 @@ export function xEngine(cmd, arg) {
         out.dataBlocks = document.querySelectorAll('[data-block="true"]').length;
         out.textbox = document.querySelectorAll('[role="textbox"]').length;
         out.buttons = document.querySelectorAll('button').length;
-        out.dialogs = document.querySelectorAll('[role="dialog"]').length;
+        out.dialogs = document.querySelectorAll('[role="dialog"],[role="alertdialog"]').length;
+        const textOf = el => String(el.innerText != null ? el.innerText : (el.textContent || '')).replace(/\s+/g, ' ').trim();
+        out.alerts = [...document.querySelectorAll('[role="alert"],[role="status"],[data-testid="toast"],[data-testid*="toast" i]')]
+          .slice(0, 6).map(el => ({
+            role: el.getAttribute('role') || '',
+            testid: el.getAttribute('data-testid') || '',
+            text: textOf(el).slice(0, 120),
+          }));
+        out.mainCandidates = [...document.querySelectorAll('main button,main [role="button"],main a[href],[role="main"] button,[role="main"] [role="button"],[role="main"] a[href]')]
+          .slice(0, 20).map(el => ({
+            tag: String(el.tagName || '').toLowerCase(),
+            label: label(el).slice(0, 80),
+            aria: (el.getAttribute('aria-label') || '').slice(0, 80),
+            text: textOf(el).slice(0, 80),
+            href: (() => { try { const raw = el.getAttribute('href'); return raw ? new URL(raw, location.href).pathname : null; } catch { return null; } })(),
+            disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true',
+            inNav: !!(el.closest && el.closest('nav,[role="navigation"]')),
+          }));
         out.text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 240);
       } catch (x) { out.err = String(x && x.message || x).slice(0, 120); }
       return out;

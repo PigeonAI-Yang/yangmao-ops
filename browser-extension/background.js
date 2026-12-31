@@ -534,7 +534,7 @@ const YangmaoFocusRecovery = globalThis.YangmaoFocusRecovery || (()=>{
 })();
 globalThis.YangmaoFocusRecovery=YangmaoFocusRecovery;
 // 被动网络记账簿(item:X 指标链诊断,CTO msg_b41ead993ba5 批准方向):
-// 按 tabId 记录 x.com 请求的操作名、起止、HTTP 状态与网络异常,不存
+// 按 tabId 记录 x.com/api.x.com 请求的操作名、起止、HTTP 状态与网络异常,不存
 // 令牌、不存正文、不拦截任何请求。记账对象只覆盖已在 stops 台账登记
 // 的业务标签(stops.set 是各传输层开工前的既有注册点),与停点分级
 // 侦听器并存互不干扰。用途:诊断「分析面板容器空渲染」等平台交互
@@ -577,7 +577,7 @@ const YangmaoNetLedger = (() => {
       const keys = [...pending.keys()].slice(0, 250);
       for (const k of keys) pending.delete(k);
     }
-  }, { urls: ["https://x.com/*"] });
+  }, { urls: ["https://x.com/*", "https://api.x.com/*"] });
   chrome.webRequest.onHeadersReceived.addListener(info => {
     const p = pending.get(info.requestId);
     if (p && p.tabId === info.tabId) {
@@ -586,7 +586,7 @@ const YangmaoNetLedger = (() => {
       record(info.tabId, p.entry);
       pending.delete(info.requestId);
     }
-  }, { urls: ["https://x.com/*"] });
+  }, { urls: ["https://x.com/*", "https://api.x.com/*"] });
   chrome.webRequest.onErrorOccurred.addListener(info => {
     const p = pending.get(info.requestId);
     if (p && p.tabId === info.tabId) {
@@ -595,9 +595,12 @@ const YangmaoNetLedger = (() => {
       record(info.tabId, p.entry);
       pending.delete(info.requestId);
     }
-  }, { urls: ["https://x.com/*"] });
+  }, { urls: ["https://x.com/*", "https://api.x.com/*"] });
   return {
     snapshot(tabId) { return (tabs.get(tabId) || []).slice(); },
+    pending(tabId) {
+      return [...pending.values()].filter(p => p.tabId === tabId).map(p => ({ ...p.entry, pending: true }));
+    },
     clear(tabId) { tabs.delete(tabId); },
   };
 })();

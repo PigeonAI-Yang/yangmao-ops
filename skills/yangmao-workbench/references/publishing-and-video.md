@@ -128,6 +128,10 @@ POST /api/days/:date/role-work/:id/browser/draft
 3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。package 的 round-trip 校验按源文本块序列逐条 exact 比对；`hr` 等无文本块属于明确的合法省略并写入 `textless_blocks_omitted`，重叠 strong/code/link 标记会按边界拆成非交叉 Markdown 跨度，不再用交叉嵌套序列化。块内软换行序列化为 Markdown 行尾硬换行并还原为同一段内 `<br>`/`\n`（不得拆成两个正文块）；连续同类 ul/ol 项之间不插空行，保持同一列表分组；inline 图除数量外还按源文本块锚位逐位比对并写入 `source_image_positions`/`roundtrip_image_positions`。
 4. 正文发布后自动按审定稿 `quote_copy` 发 X quote 引流钩帖。`--workbench-scheduled` 与 `--no-quote` 不兼容；工作台交付永远要求钩帖闭环。
 
+薄壳 create 的现行恢复口径：进入 `https://x.com/compose/articles` 后先只读扫描草稿 ID 基线，要求页面完成、无 dialog/busy、create 控件 exactly-1 且基线连续稳定后才点击。create 控件只认 aria/empty-state 或语义新建控件 exactly-1；nav/[role=navigation] 自链与同页 `compose/articles` 目的地链接都不是创建控件，主区尚未水合时返回 false 继续等待。点击分支、counts 与 target 摘要留在 `outcome.createClick`/`createRetryClick`。点击后最多 45 秒等编辑器 URL（尾斜杠/query 会归一为 canonical draft URL）。网络账本同时覆盖 `x.com` 与 `api.x.com` GraphQL：若创建 mutation 已 2xx 但 X 前端没有跳转，只有 exactly-1 个不在基线内、snowflake 时间戳落在点击之后的新草稿 ID 出现在列表时，薄壳才接管该草稿继续装稿；若 8–20 秒窄窗口内账本证明没有文章创建/更新/发布写入、也没有 pending 创建 mutation，且 create 控件 exactly-1 且身份连续稳定，最多补点一次 create。除此之外 `no_editor` 都按未提交 fail-closed：不写标题/正文、不点发布、不把结果当已提交；证据在 outcome `createWait`（baseline、fresh/recent scan、network tail/pending、DOM diag/alerts/mainCandidates）。孤儿草稿不自动复写或续用，canonical 恢复仍是原单 `retry_direct`/人工对账；`retry_direct` 重跑会新建草稿，旧草稿只准只读核验。
+
+封面裁剪弹层允许 X 的嵌套 dialog shell，但只有裁剪内层 exactly-1、所有 dialog 同属一条嵌套链且启用 Apply/Done/Save/Confirm（含中文）控件 exactly-1 时才点击；独立兄弟 dialog 或多候选一律不点。`cropSeen` 只在 applyDialog 确认裁剪链后置位，瞬态非裁剪弹层不会把封面上传永久锁死；任何 dialog 仍开着都不得放行，弹层关闭且封面非 busy 稳定 2 秒即可继续；已 applied 后只用只读 `dialogScan` 复核，绝不重复点击确认。每次 apply 判定（clicked/isCropDialog/dialogCount/cropDialogs/appliers/buttons/dialogTitles）写入 outcome `coverUpload.apply`/`dialogDiag`，`cover_pending` 超时会附末轮 `coverUpload.final`（dialogs/hasCover/busy），仍是未提交失败，不靠人工猜。
+
 `final-text-to-note.mjs` 仍保留为外部文件交付包的兼容输入适配器，`publish-article.mjs` 手工入口也只是同一薄壳执行链的显式调用；它们不是第二套发布引擎，不得绕开台内签发、原单或台账。手工命令形状：
 
 ```powershell

@@ -71,6 +71,70 @@ test("a stale editor branch cannot overwrite the committed article during cleanu
   assert.throws(()=>xEngine("cleanup"), /unconfirmed/);
 });
 
+test("classless Lexical roots are accepted only by exactly-one data or aria signature", t => {
+  const block = { tagName: "P", innerText: "body", getAttribute: () => null };
+  const ed = {
+    children: [block], querySelectorAll: () => [], contains: () => false,
+    getAttribute: name => name === "data-lexical-editor" ? "true" : null,
+  };
+  const oldDocument = globalThis.document;
+  globalThis.document = {
+    querySelector: () => null,
+    querySelectorAll: sel => sel === ".x-article-editor,[data-lexical-editor]" ? [ed] : [],
+  };
+  t.after(() => { if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument; });
+  assert.deepEqual(xEngine("texts"), [{ key: "", type: "unstyled", text: "body" }]);
+  globalThis.document.querySelectorAll = sel => {
+    if (sel === "[contenteditable=\"true\"][role=\"textbox\"]") return [ed];
+    return [];
+  };
+  ed.getAttribute = name => name === "aria-label" ? "文章正文" : null;
+  assert.deepEqual(xEngine("texts"), [{ key: "", type: "unstyled", text: "body" }]);
+  const other = { ...ed, children: [block] };
+  globalThis.document.querySelectorAll = sel => {
+    if (sel === "[contenteditable=\"true\"][role=\"textbox\"]") return [ed, other];
+    return [];
+  };
+  assert.throws(() => xEngine("texts"), /unconfirmed|Cannot read properties|null/);
+});
+
+
+test("diag captures toast alerts and bounded main create candidates", t => {
+  const el = (attrs = {}, text = "") => ({
+    tagName: attrs.tagName || "BUTTON", innerText: text, textContent: text,
+    disabled: attrs.disabled === true,
+    getAttribute: name => attrs[name] ?? null,
+    querySelector: () => null, querySelectorAll: () => [], contains: () => false,
+    closest: sel => attrs.inNav && sel === 'nav,[role="navigation"]' ? {} : null,
+  });
+  const toast = el({ role: "alert", tagName: "DIV" }, "Something went wrong");
+  const candidate = el({ tagName: "A", href: "/compose/articles", "aria-label": "create" }, "Create");
+  const mainSelector = 'main button,main [role="button"],main a[href],[role="main"] button,[role="main"] [role="button"],[role="main"] a[href]';
+  const alertSelector = '[role="alert"],[role="status"],[data-testid="toast"],[data-testid*="toast" i]';
+  const oldDocument = globalThis.document, oldLocation = globalThis.location;
+  globalThis.location = { href: "https://x.com/compose/articles" };
+  globalThis.document = {
+    body: { innerText: "Articles" },
+    querySelectorAll: sel => {
+      if (sel === alertSelector) return [toast];
+      if (sel === mainSelector) return [candidate];
+      return [];
+    },
+  };
+  t.after(() => {
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+    if (oldLocation === undefined) delete globalThis.location; else globalThis.location = oldLocation;
+  });
+  const out = xEngine("diag");
+  assert.equal(out.alerts.length, 1);
+  assert.equal(out.alerts[0].role, "alert");
+  assert.match(out.alerts[0].text, /Something went wrong/);
+  assert.equal(out.mainCandidates.length, 1);
+  assert.equal(out.mainCandidates[0].aria, "create");
+  assert.equal(out.mainCandidates[0].href, "/compose/articles");
+  assert.equal(out.mainCandidates[0].inNav, false);
+});
+
 test("paste waits for the committed tail instead of replacing selected blocks", async t => {
   const last={getKey:()=>"end",getLength:()=>4};
   let collapsed=false, count=0;
