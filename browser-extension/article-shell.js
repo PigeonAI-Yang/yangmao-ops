@@ -272,6 +272,13 @@
       if(quote){
         if(typeof packet.verifyOnly!=="boolean")throw Error("invalid_quote_mode");
         outcome.stage="quote";
+        // Quote reconciliation depends on timeline hydration. An owned tab in an
+        // unfocused/occluded managed window can remain a zero-link shell even
+        // though its text is visible, so activate the window before scanning.
+        // This is browser-window activation only; the read-only path still never
+        // opens the repost menu or clicks any platform control.
+        try{await chrome.windows.update(win.id,{focused:true});}catch(e){}
+        try{outcome.env.window.focused=(await chrome.windows.get(win.id)).focused===true;}catch(e){}
         const quotePacket={...quote,readOnly:packet.verifyOnly===true};
         const result=await YangmaoArticleQuote.run(quotePacket,{open,inspect,invoke,check,until,sleep,owned,
           markDirty:id=>{main=id;}});

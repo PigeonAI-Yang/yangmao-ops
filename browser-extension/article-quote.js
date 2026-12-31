@@ -396,7 +396,29 @@
     const postSubmitPage=u=>{try{const x=new URL(u);return x.origin==="https://x.com"&&(x.pathname==="/home"||x.pathname==="/ymtuanlive"||/^\/ymtuanlive\/status\/\d{15,20}(?:\/|$)/.test(x.pathname)||x.pathname===new URL(postUrl).pathname);}catch{return false;}};
     const id=(await open(quotes)).id;
     let scanState="loading";
+    // Reuse the x-read activation discipline in bounded form: all lanes share
+    // the managed workbench window, so another lane can steal the OS focus or
+    // active tab while a quote scan is waiting for X hydration. Positive DOM
+    // evidence remains valid even then, but zero/ambiguous hydration evidence
+    // is not; reactivate only when needed, at most three times per run.
+    const SCAN_FOCUS_REACTIVATE_MAX=3;
+    let scanFocusRecoveries=0;
+    const activateScanTab=async()=>{
+      if(scanFocusRecoveries>=SCAN_FOCUS_REACTIVATE_MAX)return false;
+      const t=await inspect(id);
+      const win=chrome.windows?.get?await chrome.windows.get(t.windowId).catch(()=>null):null;
+      if(!win)return false;
+      if(win.focused===true&&t.active===true)return false;
+      scanFocusRecoveries++;
+      if(win.focused!==true&&chrome.windows?.update)
+        await chrome.windows.update(t.windowId,{focused:true}).catch(()=>null);
+      if(t.active!==true&&chrome.tabs?.update)
+        await chrome.tabs.update(id,{active:true}).catch(()=>null);
+      return true;
+    };
+    const scanWithActivation=scan=>({...scan,focus_recoveries:scanFocusRecoveries});
     const act=async action=>{
+      if(action==="scan"||action==="readback"||action==="readback_deep")await activateScanTab();
       const t=await inspect(id);
       if(t.pendingUrl||t.status!=="complete")return null;
       // r143：让 owned 跟随合法的本流程 URL——目标帖/引用列表/带 quote_tweet_id 的引用编辑器（以及提交后只读 closed 的本号落点）。
@@ -467,7 +489,7 @@
           result=await act("readback_deep");
           if(!result)await sleep(500);
         }
-        if(result?.url)return {ok:true,quoteUrl:result.url,dedup:true,readOnly:true,scan:{...scan,found:"profile"}};
+        if(result?.url)return {ok:true,quoteUrl:result.url,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile"}};
         if(result?.candidate){
           const candidate=result.candidate;
           if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
@@ -478,7 +500,7 @@
             detail=await act("readback");
             if(!detail?.url)await sleep(500);
           }
-          if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scan,found:"profile_candidate"}};
+          if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile_candidate"}};
           throw Error("quote_scan_candidate_unconfirmed");
         }
         profileDiag=result?.diag||null;
@@ -487,8 +509,8 @@
       }
       scan.profile_diag=profileDiag;
       if(scan.quotes_empty===true&&scan.profile_clear===true)
-        return {ok:true,readOnly:true,scanClear:true,scan};
-      throw Error("quote_readonly_scan_uncertain:"+JSON.stringify(scan).slice(0,700));
+        return {ok:true,readOnly:true,scanClear:true,scan:scanWithActivation(scan)};
+      throw Error("quote_readonly_scan_uncertain:"+JSON.stringify(scanWithActivation(scan)).slice(0,700));
     }
     await navigate(postUrl);
     await check();

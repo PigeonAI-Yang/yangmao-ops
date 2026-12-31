@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteDetailDelay=0}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -36,7 +36,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:quoteReadOnly===true});
   let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null,revertPaste=null,revertUsed=false,lateLoss=null;
-  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0;
+  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0,quoteStealUsed=false,tabActivations=0;
+  const scanActivationStates=[];
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
   const oldDraftId=draft.split("/").pop();
   const calls=[],texts=[],tabs=new Map();
@@ -63,10 +64,15 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           if(liveCoverRace>0&&/\/status\/\d+$/.test(url)){t.pendingUrl=url;t.url="https://x.com/ymtuanlive";raceLeft=liveCoverRace;}
           else t.url=url;
         }
-        if(active===true)t.active=true;
+        if(active===true){t.active=true;tabActivations++;}
       },
       async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");
         const t=tabs.get(id);
+        if(quoteStealBeforeScan&&quote&&id===1&&!quoteStealUsed){
+          quoteStealUsed=true;
+          t.active=false;
+          win.focused=false;
+        }
         if(createNavTicks>0&&t.url==="https://x.com/compose/articles"&&--createNavTicks===0)t.url=draft;
         if(t.pendingUrl&&--raceLeft<=0){t.url=t.pendingUrl;delete t.pendingUrl;}
         return t;},
@@ -82,6 +88,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       const [cmd,arg]=args;
       if(cmd===undefined)return [{result:timelineScan||{posts:[]}}];
       const tab=tabs.get(target.tabId);
+      if(["scan","readback","readback_deep"].includes(cmd))
+        scanActivationStates.push({cmd,active:tab?.active===true,focused:win.focused===true});
       calls.push(cmd);
       switch(cmd){
         case "scan":if(quoteScanAmbiguous)throw Error("quote_ambiguous");return [{result:quoteScanStuck?null:{empty:true}}];
@@ -273,7 +281,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     if(truncate)texts.pop();
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
-  return {result,calls,tabs,undoCalls,win,createdId};
+  return {result,calls,tabs,undoCalls,win,createdId,scanActivationStates,
+    get tabActivations(){return tabActivations}};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
 test("badge 429 is recorded; document and save stops still block",async()=>{
@@ -475,13 +484,23 @@ test("quote readonly ambiguous /quotes evidence remains fatal",async()=>{
     assert.ok(!calls.includes(write),"ambiguous read-only scan ran write step "+write);
 });
 test("quote readonly zero scan is explicit evidence and never clicks",async()=>{
-  const {result,calls}=await replay({quote:true,quoteReadOnly:true});
+  const {result,calls,win}=await replay({quote:true,quoteReadOnly:true});
+  assert.ok(win.calls.some(c=>c.focused===true),"read-only quote scan must activate the managed window before relying on timeline hydration");
   assert.equal(result.ok,true,JSON.stringify(result));
   assert.equal(result.scanClear,true);
   assert.equal(result.quoteUrl,undefined);
   for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
     assert.ok(!calls.includes(write),"read-only zero scan ran write step "+write);
 });
+test("quote readonly scan reactivates its managed tab before relying on hydration",async()=>{
+  const {result,scanActivationStates,tabActivations,win}=await replay({quote:true,quoteReadOnly:true,quoteStealBeforeScan:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.ok(scanActivationStates.length>0);
+  assert.ok(scanActivationStates.every(s=>s.active&&s.focused),JSON.stringify(scanActivationStates));
+  assert.ok(tabActivations>0,"scan tab reactivated after a competing lane steals it");
+  assert.ok(win.calls.filter(c=>c.focused===true).length>=2,"initial activation plus bounded scan reactivation");
+});
+
 test("quote-post existing intent switches to readonly scan and closes ALREADY QUOTED",async()=>{
   const {createHash}=await import("node:crypto");
   const http=await import("node:http");
