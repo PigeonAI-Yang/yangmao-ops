@@ -103,6 +103,22 @@ body { margin:0; }
   clip-path:inset(0 100% 0 0);transform:rotate(-4deg);z-index:1;
 }
 #artboard-accent {stroke:#24211e;stroke-width:3.7;stroke-linecap:round;stroke-linejoin:round;opacity:0;z-index:3}
+#artboard-promo {
+  position:absolute;left:240px;top:862px;z-index:4;width:max-content;max-width:980px;
+  padding:10px 24px 11px 58px;color:#1C1917;background:#FFFDF2;
+  border:3px solid #1C1917;border-radius:29px 24px 31px 25px;
+  box-shadow:4px 6px 0 rgba(28,25,23,.18);
+  font:900 30px/1.12 YangmaoDisplay,serif;letter-spacing:-.8px;white-space:nowrap;
+  opacity:0;
+}
+#artboard-promo::before {
+  content:"";position:absolute;left:21px;top:50%;width:17px;height:17px;margin-top:-8.5px;
+  border-radius:50%;background:#FFD43B;border:2.5px solid #1C1917;
+}
+#artboard-promo::after {
+  content:"";position:absolute;left:26px;top:17px;width:5px;height:5px;border-radius:50%;
+  background:#FFFDF2;opacity:.9;
+}
 
 #layer-orbit {z-index:5}
 #outro-orbit {position:absolute;inset:0;overflow:hidden;color:#25211f}
