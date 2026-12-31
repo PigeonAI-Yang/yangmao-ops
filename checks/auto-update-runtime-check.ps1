@@ -57,8 +57,8 @@ const server = http.createServer((req, res) => {
             queued_deadline_within_activation_window: [],
             desktop_open_requests: [],
             desktop_shot_requests: [],
-            x_list_active_captures: [],
             worker_telemetry_busy: [],
+            interruptible_read_only: { x_list_active_captures: [], worker_telemetry_busy: [] },
             windows: { activation_gate_seconds: 120 }
           }
         });
@@ -69,7 +69,8 @@ const server = http.createServer((req, res) => {
         now: new Date().toISOString(),
         blockers: {
           preparing: [], unknown_submission_risk: [], queued_deadline_within_activation_window: [],
-          desktop_open_requests: [], desktop_shot_requests: [], x_list_active_captures: [], worker_telemetry_busy: [],
+          desktop_open_requests: [], desktop_shot_requests: [], worker_telemetry_busy: [],
+          interruptible_read_only: { x_list_active_captures: [], worker_telemetry_busy: [] },
           windows: { activation_gate_seconds: 120 }
         }
       });
@@ -199,6 +200,8 @@ Set-Content -LiteralPath (Join-Path $RuntimeRoot 'workbench\deploy-marker.txt') 
 '@
   Write-FakeDeploy -Repo $repo -Body $firstBody
   Set-Content -LiteralPath (Join-Path $repo 'version.txt') -Value 'v1' -Encoding ASCII
+  Set-Content -LiteralPath (Join-Path $repo 'package.json') -Value '{"name":"auto-update-fixture","private":true}' -Encoding ASCII
+  Set-Content -LiteralPath (Join-Path $repo 'package-lock.json') -Value '{"name":"auto-update-fixture","lockfileVersion":3,"packages":{}}' -Encoding ASCII
   Invoke-TestGit $repo @('add', '.') | Out-Null
   Invoke-TestGit $repo @('commit', '-m', 'fixture v1') | Out-Null
   Invoke-TestGit $repo @('branch', '-M', 'main') | Out-Null
@@ -228,6 +231,31 @@ Get-Content -LiteralPath $env:FAKE_GH_JSON -Raw
   return $path
 }
 
+function Write-FakeNpm([string]$Dir, [string]$LogPath, [switch]$Fail) {
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  $path = Join-Path $Dir 'npm.cmd'
+  $logWin = $LogPath -replace '/', '\'
+  $installLines = if ($Fail) { 'exit /b 1' } else {
+    @'
+mkdir "%CD%\node_modules\.bin" 2>nul
+mkdir "%CD%\node_modules\vite" 2>nul
+echo @rem fake vite>"%CD%\node_modules\.bin\vite.cmd"
+echo {"name":"vite"}>"%CD%\node_modules\vite\package.json"
+exit /b 0
+'@
+  }
+  $body = @"
+@echo off
+echo npm %* >>"$logWin"
+if /I "%~1"=="ci" (
+$installLines
+)
+exit /b 0
+"@
+  [IO.File]::WriteAllText($path, $body, [Text.Encoding]::ASCII)
+  return $path
+}
+
 function Write-CheckRunsJson([string]$Path, [string]$Status, [string]$Conclusion) {
   $run = [pscustomobject]@{ name = 'fixture-ci'; status = $Status; conclusion = $Conclusion }
   $payload = [pscustomobject]@{ total_count = 1; check_runs = @($run) }
@@ -242,12 +270,21 @@ function Invoke-AutoUpdateTest {
     [string]$FakeGh,
     [string]$GhJson,
     [string]$HealthUrl = 'http://127.0.0.1:9/api/workbench-host',
+    [string]$PathPrefix = '',
     [switch]$DryRun,
     [switch]$Force,
     [int]$ActivationHealthTimeoutSec = 0
   )
+  if (-not $PathPrefix) {
+    $PathPrefix = Join-Path $testRoot 'default-fake-npm'
+    if (-not (Test-Path -LiteralPath (Join-Path $PathPrefix 'npm.cmd') -PathType Leaf)) {
+      Write-FakeNpm -Dir $PathPrefix -LogPath (Join-Path $testRoot 'default-npm-called.log') | Out-Null
+    }
+  }
   $oldGhJson = $env:FAKE_GH_JSON
+  $oldPath = $env:PATH
   $env:FAKE_GH_JSON = $GhJson
+  if ($PathPrefix) { $env:PATH = $PathPrefix + [IO.Path]::PathSeparator + $env:PATH }
   try {
     $procArgs = @(
       '-NoProfile', '-NonInteractive', '-File', $autoScript,
@@ -267,6 +304,7 @@ function Invoke-AutoUpdateTest {
   } finally {
     if ($null -eq $oldGhJson) { Remove-Item Env:FAKE_GH_JSON -ErrorAction SilentlyContinue }
     else { $env:FAKE_GH_JSON = $oldGhJson }
+    $env:PATH = $oldPath
   }
   return [pscustomobject]@{ ExitCode = $code; Output = ($out | ForEach-Object { [string]$_ }) -join "`n" }
 }
@@ -486,6 +524,76 @@ Write-Output 'deploy child output noise'
   Assert-True ($forceRequests -match 'GET /api/browser-extension/health') 'auto-update did not verify /api/browser-extension/health after activation'
   Pass 'auto-update -Force overrides pending CI and deploys green-path fixture'
 
+  function New-DependencyFixture([string]$CaseDir) {
+    $fixture = New-FixtureRepo -Base $CaseDir -SecondDeployBody $successBody
+    $runtime = Join-Path $CaseDir 'runtime'
+    $hostDir = Join-Path $CaseDir 'host'
+    New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $hostDir 'yangmao-ops.exe') -Value 'old-live' -Encoding ASCII
+    $bin = Join-Path $CaseDir 'bin'
+    $gh = Write-FakeGh $bin
+    $ghJson = Join-Path $CaseDir 'checks-green.json'
+    Write-CheckRunsJson -Path $ghJson -Status 'completed' -Conclusion 'success'
+    $npmLog = Join-Path $CaseDir 'npm-invocations.log'
+    $healthUrl = Start-HealthServer (Join-Path $CaseDir 'health') -TargetPath (Join-Path $runtime 'extension-runtime-target.json')
+    return [pscustomobject]@{ Fixture = $fixture; Runtime = $runtime; Host = $hostDir; Bin = $bin; Gh = $gh; GhJson = $ghJson; NpmLog = $npmLog; HealthUrl = $healthUrl }
+  }
+
+  $depMissingCase = Join-Path $testRoot 'deps-missing-self-heal'
+  $depMissing = New-DependencyFixture $depMissingCase
+  Write-FakeNpm -Dir $depMissing.Bin -LogPath $depMissing.NpmLog | Out-Null
+  $depMissingRun = Invoke-AutoUpdateTest -Repo $depMissing.Fixture.Repo -Runtime $depMissing.Runtime -HostDir $depMissing.Host -FakeGh $depMissing.Gh -GhJson $depMissing.GhJson -PathPrefix $depMissing.Bin -HealthUrl $depMissing.HealthUrl -Force
+  Assert-True ($depMissingRun.ExitCode -eq 0) "missing dependency self-heal run exit $($depMissingRun.ExitCode): $($depMissingRun.Output)"
+  Assert-True (Test-Path -LiteralPath $depMissing.NpmLog -PathType Leaf) 'missing node_modules did not invoke npm ci before deploy'
+  Assert-True ((Read-Text $depMissing.NpmLog) -match '^npm ci') "dependency self-heal did not run npm ci first: $(Read-Text $depMissing.NpmLog)"
+  Assert-True (Test-Path -LiteralPath (Join-Path $depMissing.Fixture.Repo 'node_modules\vite\package.json') -PathType Leaf) 'npm ci self-heal did not produce the vite package before deploy'
+  Assert-True ((Read-Text (Join-Path $depMissing.Runtime 'workbench\deploy-marker.txt')) -eq 'success') 'dependency self-heal did not continue into a successful deploy'
+  Pass 'auto-update self-heals missing frontend dependencies with npm ci before deploy-runtime can touch the live host'
+
+  $depFailCase = Join-Path $testRoot 'deps-install-fails-before-live-host'
+  $depFail = New-DependencyFixture $depFailCase
+  Write-FakeNpm -Dir $depFail.Bin -LogPath $depFail.NpmLog -Fail | Out-Null
+  $depFailRun = Invoke-AutoUpdateTest -Repo $depFail.Fixture.Repo -Runtime $depFail.Runtime -HostDir $depFail.Host -FakeGh $depFail.Gh -GhJson $depFail.GhJson -PathPrefix $depFail.Bin -HealthUrl $depFail.HealthUrl -Force
+  Assert-True ($depFailRun.ExitCode -ne 0) 'npm ci failure unexpectedly continued deployment'
+  Assert-True (Test-Path -LiteralPath $depFail.NpmLog -PathType Leaf) 'npm failure fixture never invoked npm ci'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $depFail.Runtime 'workbench\deploy-marker.txt'))) 'npm ci failure still ran deploy-runtime'
+  Assert-True ((Read-Text (Join-Path $depFail.Host 'yangmao-ops.exe')) -eq 'old-live') 'npm ci failure changed the live host exe'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $depFail.Host 'host\paused'))) 'npm ci failure left the live host paused'
+  Assert-True ($depFailRun.Output -match 'frontend-dependencies') "npm ci failure did not produce an explicit frontend-dependencies error: $($depFailRun.Output)"
+  Pass 'auto-update fails explicitly before live-host maintenance when npm ci cannot repair frontend dependencies'
+
+  $depJunctionCase = Join-Path $testRoot 'deps-junction-refused-before-live-host'
+  $depJunction = New-DependencyFixture $depJunctionCase
+  Write-FakeNpm -Dir $depJunction.Bin -LogPath $depJunction.NpmLog | Out-Null
+  $junctionTarget = Join-Path $depJunctionCase 'shared-node-modules-target'
+  New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
+  Set-Content -LiteralPath (Join-Path $junctionTarget 'keep.txt') -Value 'shared-target' -Encoding ASCII
+  $junctionLink = Join-Path $depJunction.Fixture.Repo 'node_modules'
+  & cmd.exe /c "mklink /J `"$junctionLink`" `"$junctionTarget`" >nul"
+  if ($LASTEXITCODE -ne 0) { throw 'test junction creation failed' }
+  $depJunctionRun = Invoke-AutoUpdateTest -Repo $depJunction.Fixture.Repo -Runtime $depJunction.Runtime -HostDir $depJunction.Host -FakeGh $depJunction.Gh -GhJson $depJunction.GhJson -PathPrefix $depJunction.Bin -HealthUrl $depJunction.HealthUrl -Force
+  Assert-True ($depJunctionRun.ExitCode -ne 0) 'junctioned node_modules unexpectedly continued deployment'
+  Assert-True ($depJunctionRun.Output -match 'junction/symlink') "junctioned node_modules did not fail explicitly: $($depJunctionRun.Output)"
+  Assert-True (-not (Test-Path -LiteralPath $depJunction.NpmLog)) 'junctioned node_modules invoked npm ci instead of refusing deployment'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $depJunction.Runtime 'workbench\deploy-marker.txt'))) 'junctioned node_modules still ran deploy-runtime'
+  Assert-True ((Read-Text (Join-Path $junctionTarget 'keep.txt')) -eq 'shared-target') 'junction target was modified during refusal'
+  Assert-True ((Read-Text (Join-Path $depJunction.Host 'yangmao-ops.exe')) -eq 'old-live') 'junctioned node_modules changed the live host exe'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $depJunction.Host 'host\paused'))) 'junctioned node_modules left the live host paused'
+  Pass 'auto-update refuses junctioned node_modules explicitly before npm or live-host mutation'
+
+  $depPresentCase = Join-Path $testRoot 'deps-present-no-reinstall'
+  $depPresent = New-DependencyFixture $depPresentCase
+  Write-FakeNpm -Dir $depPresent.Bin -LogPath $depPresent.NpmLog | Out-Null
+  $presentBin = Join-Path $depPresent.Fixture.Repo 'node_modules\.bin'
+  $presentVite = Join-Path $depPresent.Fixture.Repo 'node_modules\vite'
+  New-Item -ItemType Directory -Force -Path $presentBin, $presentVite | Out-Null
+  Set-Content -LiteralPath (Join-Path $presentBin 'vite.cmd') -Value '@rem existing vite' -Encoding ASCII
+  Set-Content -LiteralPath (Join-Path $presentVite 'package.json') -Value '{"name":"vite"}' -Encoding ASCII
+  $depPresentRun = Invoke-AutoUpdateTest -Repo $depPresent.Fixture.Repo -Runtime $depPresent.Runtime -HostDir $depPresent.Host -FakeGh $depPresent.Gh -GhJson $depPresent.GhJson -PathPrefix $depPresent.Bin -HealthUrl $depPresent.HealthUrl -Force
+  Assert-True ($depPresentRun.ExitCode -eq 0) "present dependency run exit $($depPresentRun.ExitCode): $($depPresentRun.Output)"
+  Assert-True (-not (Test-Path -LiteralPath $depPresent.NpmLog)) 'healthy node_modules was reinstalled unnecessarily'
+  Pass 'auto-update reuses a healthy vite installation instead of running npm ci on every deploy'
+
   $rollbackCase = Join-Path $testRoot 'rollback'
   $failureBody = @'
 Set-Content -LiteralPath (Join-Path $RuntimeRoot 'workbench\yangmao-ops.exe') -Value 'broken-runtime' -Encoding ASCII
@@ -619,6 +727,61 @@ try {
     Assert-True $ready "mock host supervisor ($Mode) did not reach serving on $url"
     return [pscustomobject]@{ Process = $proc; Url = $url; StopFlag = (Join-Path $HostWbDir 'host\mock-stop') }
   }
+
+  function New-AutoRollbackLockFixture {
+    param([string]$CaseDir, [string]$Mode, [string]$LiveContent = 'old-runtime-exe')
+    $failureBody = @'
+New-Item -ItemType Directory -Force -Path (Join-Path $RuntimeRoot 'workbench') | Out-Null
+Set-Content -LiteralPath (Join-Path $RuntimeRoot 'workbench\yangmao-ops.exe') -Value 'broken-runtime' -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $RuntimeRoot 'workbench\broken.txt') -Value 'broken' -Encoding ASCII
+throw 'simulated deploy failure before live swap'
+'@
+    $fixture = New-FixtureRepo -Base $CaseDir -SecondDeployBody $failureBody
+    $runtime = Join-Path $CaseDir 'runtime'
+    $hostWb = Join-Path $CaseDir 'host-wb'
+    $wb = Join-Path $runtime 'workbench'
+    $assets = Join-Path $wb 'assets'
+    $ext = Join-Path $runtime 'browser-extension'
+    $wd = Join-Path $runtime 'watchdog'
+    New-Item -ItemType Directory -Force -Path $assets, $ext, $wd, (Join-Path $hostWb 'host') | Out-Null
+    Set-Content -LiteralPath (Join-Path $wb 'yangmao-ops.exe') -Value 'old-runtime-exe' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $assets 'index.html') -Value 'old-asset' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $ext 'old.txt') -Value 'old-extension' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $wd 'workbench-chrome.ps1') -Value 'old-watchdog' -Encoding ASCII
+    [IO.File]::WriteAllText((Join-Path $runtime 'deployed-sha.txt'), $fixture.FirstSha + "`n", [Text.UTF8Encoding]::new($false))
+    Set-Content -LiteralPath (Join-Path $hostWb 'yangmao-ops.exe') -Value $LiveContent -Encoding ASCII
+    New-Item -ItemType Directory -Force -Path (Join-Path $hostWb 'assets'), (Join-Path $hostWb 'watchdog') | Out-Null
+    Set-Content -LiteralPath (Join-Path $hostWb 'assets\index.html') -Value 'old-asset' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $hostWb 'watchdog\workbench-chrome.ps1') -Value 'old-watchdog' -Encoding ASCII
+    $gh = Write-FakeGh (Join-Path $CaseDir 'bin')
+    $ghJson = Join-Path $CaseDir 'checks-green.json'
+    Write-CheckRunsJson -Path $ghJson -Status 'completed' -Conclusion 'success'
+    $port = Get-FreePort
+    $sup = Start-MockHostSupervisor -CaseDir $CaseDir -HostWbDir $hostWb -Port $port -Mode $Mode
+    return [pscustomobject]@{ Fixture = $fixture; Runtime = $runtime; Host = $hostWb; Gh = $gh; GhJson = $ghJson; Sup = $sup }
+  }
+
+  function Invoke-AutoRollbackLockCase {
+    param([string]$Name, [string]$Mode, [string]$LiveContent = 'old-runtime-exe')
+    $caseDir = Join-Path $testRoot $Name
+    $case = New-AutoRollbackLockFixture -CaseDir $caseDir -Mode $Mode -LiveContent $LiveContent
+    try {
+      $run = Invoke-AutoUpdateTest -Repo $case.Fixture.Repo -Runtime $case.Runtime -HostDir $case.Host -FakeGh $case.Gh -GhJson $case.GhJson -HealthUrl $case.Sup.Url -Force
+      Assert-True ($run.ExitCode -eq 1) "auto-update rollback lock case $Name exit $($run.ExitCode): $($run.Output)"
+      Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Host 'host\paused'))) "auto-update rollback $Mode left host/paused behind"
+      Assert-True ((Read-Text (Join-Path $case.Host 'yangmao-ops.exe')) -eq 'old-runtime-exe') "auto-update rollback $Mode did not preserve or restore the old live exe"
+      $res = Invoke-RestMethod -Uri $case.Sup.Url -TimeoutSec 3
+      Assert-True ($res.state -eq 'serving' -and $res.version -eq 'old-runtime-exe') "auto-update rollback $Mode did not restore old-version serving: $($res | ConvertTo-Json -Compress)"
+    } finally {
+      Set-Content -LiteralPath $case.Sup.StopFlag -Value 'stop' -Encoding ASCII
+    }
+  }
+
+  Invoke-AutoRollbackLockCase -Name 'auto-rollback-delayed-lock' -Mode 'delayed-release' -LiveContent 'drifted-live-exe'
+  Pass 'auto-update rollback waits through a brief live-exe lock, restores the old binary, clears paused, and resumes serving'
+
+  Invoke-AutoRollbackLockCase -Name 'auto-rollback-stubborn-lock' -Mode 'stubborn-lock'
+  Pass 'auto-update rollback never strands host/paused even when the old exe copy remains locked; intact old version resumes serving'
 
   # Suite A: live exe still locked briefly after port closes -> deploy waits/retries and succeeds
   $swapOkCase = Join-Path $testRoot 'swap-delayed-lock'

@@ -28,6 +28,8 @@ When implementation and acceptance are complete, archive the evidence, confirm t
 
 Never use a forced removal on an uncommitted worktree without first preserving its branch, HEAD, status, staged and unstaged binary patches, and all non-ignored untracked files under `state/worktree-archives/<date>/`. Keep the branch unless its changes are proven merged and the owner explicitly asks for branch deletion.
 
+Do not create NTFS junctions or symlinks inside a task worktree that point at shared dependency directories such as the primary checkout's `node_modules`. Recursive worktree deletion can otherwise traverse the link and empty the shared target. `scripts/pr-finish.ps1` fail-safes by unlinking reparse points before `git worktree remove`, but shared mutable dependency links remain prohibited; install dependencies locally or use the tool's supported cache.
+
 Do not remove a repository's primary worktree, a bot home directory, or a worktree belonging to another project. A display name that looks historical does not make a primary worktree disposable; check `isMainWorktree`, the path, the agent/task owner, and `git status` first.
 
 ## Release boundary

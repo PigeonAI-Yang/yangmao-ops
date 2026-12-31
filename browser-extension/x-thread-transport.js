@@ -1558,7 +1558,7 @@
       poll,
       busy: () => busy,
       diagnostics: () => ({
-        lane: LANE, polls: diag.polls, note: diag.last_note, last_job: diag.last_job,
+        lane: LANE, busy, polls: diag.polls, note: diag.last_note, last_job: diag.last_job,
         last_result: diag.last_result, recent_results: diag.recent_results.map(entry => ({...entry})),
         last_error: diag.last_error, active: diag.active,
       }),

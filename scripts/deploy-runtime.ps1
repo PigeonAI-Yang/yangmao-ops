@@ -230,177 +230,6 @@ function Deploy-FrontendAssets {
   Copy-Item (Join-Path $dist 'assets\*') (Join-Path $TargetAssetsDir 'assets') -Force
 }
 
-function Get-LiveExeProcessIds {
-  param([string]$LiveExePath, [string]$HostDir, [int]$Port)
-  $fullTarget = [IO.Path]::GetFullPath($LiveExePath)
-  $pids = New-Object System.Collections.Generic.HashSet[int]
-
-  $childReceipt = Join-Path $HostDir 'child.json'
-  if (Test-Path -LiteralPath $childReceipt -PathType Leaf) {
-    try {
-      $rec = Get-Content -LiteralPath $childReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
-      if ($rec -and $rec.pid) {
-        $proc = Get-Process -Id ([int]$rec.pid) -ErrorAction SilentlyContinue
-        if ($proc -and -not $proc.HasExited) {
-          $pPath = ''
-          try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
-          if (-not $pPath -or $pPath -ieq $fullTarget) {
-            [void]$pids.Add($proc.Id)
-          }
-        }
-      }
-    } catch {}
-  }
-
-  $baseName = [IO.Path]::GetFileNameWithoutExtension($fullTarget)
-  if ($baseName) {
-    foreach ($proc in @(Get-Process -Name $baseName -ErrorAction SilentlyContinue)) {
-      if (-not $proc -or $proc.HasExited) { continue }
-      $pPath = ''
-      try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
-      if ($pPath -and $pPath -ieq $fullTarget) {
-        [void]$pids.Add($proc.Id)
-      }
-    }
-  }
-
-  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-    foreach ($conn in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
-      $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
-      if (-not $proc -or $proc.HasExited) { continue }
-      $pPath = ''
-      try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
-      if ($pPath -and $pPath -ieq $fullTarget) {
-        [void]$pids.Add($proc.Id)
-      }
-    }
-  }
-
-  return @($pids)
-}
-
-function Test-PortListening {
-  param([int]$Port)
-  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-    return (@(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue).Count -gt 0)
-  }
-  return $false
-}
-
-function Acquire-SwapLock {
-  param([string]$LockPath, [int]$TimeoutSec)
-  New-Item -ItemType Directory -Force -Path (Split-Path $LockPath -Parent) | Out-Null
-  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
-  while ($true) {
-    try {
-      return [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    } catch [IO.IOException] {
-      if ((Get-Date) -ge $deadline) {
-        throw "Timed out waiting for deploy swap lock: $LockPath"
-      }
-      Start-Sleep -Milliseconds 250
-    }
-  }
-}
-
-function Remove-OwnedPause {
-  param([string]$PausedFlag, [string]$Token)
-  if (-not (Test-Path -LiteralPath $PausedFlag -PathType Leaf)) { return }
-  $current = ''
-  try { $current = (Get-Content -LiteralPath $PausedFlag -Raw -Encoding UTF8).Trim() } catch { $current = '' }
-  if ($current -eq $Token) {
-    Remove-Item -LiteralPath $PausedFlag -Force -ErrorAction SilentlyContinue
-  }
-}
-
-function Stop-LiveExeAndWait {
-  param([string]$LiveExePath, [string]$HostDir, [int]$Port, [int]$TimeoutSec)
-  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
-  while ((Get-Date) -lt $deadline) {
-    $livePids = @(Get-LiveExeProcessIds -LiveExePath $LiveExePath -HostDir $HostDir -Port $Port)
-    $listening = Test-PortListening -Port $Port
-    if ($livePids.Count -eq 0 -and -not $listening) { return }
-    Start-Sleep -Milliseconds 250
-  }
-
-  $remaining = @(Get-LiveExeProcessIds -LiveExePath $LiveExePath -HostDir $HostDir -Port $Port)
-  if ($remaining.Count -eq 0 -and (Test-PortListening -Port $Port)) {
-    # Fallback only if port is still held by an unattributed listener whose path matches live exe
-    foreach ($conn in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
-      $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
-      if (-not $proc) { continue }
-      $pPath = ''
-      try { if ($proc.Path) { $pPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $pPath = '' }
-      if ($pPath -ieq [IO.Path]::GetFullPath($LiveExePath)) {
-        $remaining += $proc.Id
-      }
-    }
-  }
-
-  foreach ($procId in ($remaining | Select-Object -Unique)) {
-    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-  }
-
-  if ($remaining.Count -gt 0) {
-    $killDeadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $killDeadline) {
-      $stillAlive = @(Get-LiveExeProcessIds -LiveExePath $LiveExePath -HostDir $HostDir -Port $Port)
-      if ($stillAlive.Count -eq 0) { break }
-      Start-Sleep -Milliseconds 200
-    }
-  }
-}
-
-function Copy-ExeWithRetry {
-  param([string]$Source, [string]$Destination, [string]$HostDir, [int]$Port, [int]$MaxAttempts = 12)
-  $attempts = [Math]::Max(1, $MaxAttempts)
-  $lastErr = $null
-  for ($i = 1; $i -le $attempts; $i++) {
-    try {
-      [IO.File]::Copy($Source, $Destination, $true)
-      return
-    } catch [IO.IOException], [UnauthorizedAccessException] {
-      $lastErr = $_
-      $holders = @(Get-LiveExeProcessIds -LiveExePath $Destination -HostDir $HostDir -Port $Port)
-      foreach ($procId in $holders) {
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-      }
-      if ($i -lt $attempts) {
-        Start-Sleep -Milliseconds 250
-      }
-    }
-  }
-  throw "Failed to replace $Destination after $attempts attempts: $($lastErr.Exception.Message)"
-}
-
-function Wait-LiveServing {
-  param([string]$Url, [int]$TimeoutSec, [int]$Port)
-  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
-  $taskPokeAttempted = $false
-  $startedAt = Get-Date
-  while ((Get-Date) -lt $deadline) {
-    try {
-      $r = Invoke-RestMethod -Uri $Url -TimeoutSec 3
-      if ($r -and $r.state -eq 'serving') { return $r }
-    } catch {}
-    if (-not $taskPokeAttempted -and $Port -eq 8774 -and ((Get-Date) - $startedAt).TotalSeconds -ge 3) {
-      $taskPokeAttempted = $true
-      if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
-        $task = Get-ScheduledTask -TaskName 'Yangmao-Workbench-Host' -ErrorAction SilentlyContinue
-        if ($task -and $task.State -eq 'Ready') {
-          try { Start-ScheduledTask -TaskName 'Yangmao-Workbench-Host' -ErrorAction SilentlyContinue } catch {}
-        }
-      }
-    }
-    Start-Sleep -Milliseconds 500
-  }
-  try {
-    $r = Invoke-RestMethod -Uri $Url -TimeoutSec 3
-    if ($r -and $r.state -eq 'serving') { return $r }
-  } catch {}
-  return $null
-}
-
 function Swap-LiveServerExe {
   param([string]$ExeSource, [string]$WorkbenchDir)
   $liveExe = Join-Path $WorkbenchDir 'yangmao-ops.exe'
@@ -500,6 +329,7 @@ function Invoke-DeployRuntimeMain {
   }
 
   if ($FrontendOnly) {
+    if (-not $SkipBuild) { Ensure-FrontendDependencies -RepoRoot $repoRoot | Out-Null }
     Deploy-FrontendAssets -TargetAssetsDir $rtAssets
     if ($SyncLiveHost -and (Test-Path -LiteralPath $HostWorkbenchDir)) {
       Deploy-FrontendAssets -TargetAssetsDir (Join-Path $HostWorkbenchDir 'assets')
@@ -511,6 +341,7 @@ function Invoke-DeployRuntimeMain {
 
   # Full decoupled deployment (unless -LiveSwapOnly)
   if (-not $LiveSwapOnly) {
+    if (-not $SkipBuild) { Ensure-FrontendDependencies -RepoRoot $repoRoot | Out-Null }
     Deploy-ExtensionRuntime
     Deploy-WatchdogRuntime
     Deploy-FrontendAssets -TargetAssetsDir $rtAssets

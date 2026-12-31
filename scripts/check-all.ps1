@@ -38,6 +38,8 @@ try {
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     pwsh -NoProfile -NonInteractive -File (Join-Path $root 'checks\repo-hygiene-check-test.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    pwsh -NoProfile -NonInteractive -File (Join-Path $root 'checks\worktree-cleanup-check.ps1')
   }
 
   Invoke-Step '2. Browser extension syntax (node --check)' {
