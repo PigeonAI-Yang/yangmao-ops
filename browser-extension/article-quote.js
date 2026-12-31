@@ -72,13 +72,27 @@
     // r162 实证（quote_readback_unknown, 2026-12-29 11589）：引用长文的钩帖行内嵌文章卡，
     // 卡片摘要叶块比多段评论的单段叶块更长，最长叶pick会拿到卡片文本而非评论正文，
     // 导致钩帖已发且逐字正确仍 no_match。改为叶块候选集：逐叶匹配，任一叶逐字命中即算。
+    const textWithEmoji=root=>{
+      const plain=root?.innerText||"";
+      if(!root?.querySelector?.("img[alt]"))return plain;
+      let out="";
+      const visit=node=>{
+        if(node?.nodeType===3){out+=node.nodeValue||"";return;}
+        if(node?.nodeType!==1)return;
+        if(node.tagName==="IMG"){out+=node.getAttribute("alt")||"";return;}
+        if(node.tagName==="BR"){out+=String.fromCharCode(10);return;}
+        for(const child of node.childNodes||[])visit(child);
+      };
+      visit(root);
+      return out||plain;
+    };
     const leafBodies=article=>{
       const td=article.querySelector('[data-testid="tweetText"]');
-      if(td)return [(td.innerText||"").trim()].filter(Boolean);
+      if(td)return [textWithEmoji(td).trim()].filter(Boolean);
       const cands=[...article.querySelectorAll('div,span,p')].map(el=>{
         if(el.closest(INTERACTIVE))return null;
         if(el.closest('article')!==article)return null;
-        return {el,text:el.innerText||""};
+        return {el,text:textWithEmoji(el)};
       }).filter(c=>c&&c.text.trim());
       if(!cands.length)return [];
       const leaves=cands.filter(c=>!cands.some(o=>o.el!==c.el&&c.el.contains(o.el)));
@@ -95,12 +109,30 @@
       return [...new Set(sorted.map(c=>c.text.trim()))];
     };
     const leafBody=article=>leafBodies(article)[0]||"";
+    const QUOTEISH='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+    const quoteRoots=article=>[...(article.querySelectorAll?.(QUOTEISH)||[])].filter(el=>
+      el.querySelector?.('a[href*="/status/"]')||el.querySelector?.('time[datetime]')||
+      el.querySelector?.('[data-testid="tweetText"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]'));
+    const inQuoteish=(article,node,quotes)=>{
+      const q=node?.closest?.(QUOTEISH);
+      return Boolean(q&&quotes.includes(q)&&(typeof article.contains!=="function"||article.contains(q)));
+    };
+    const ownToArticle=(el,article)=>{
+      if(typeof el.closest!=="function")return true;
+      const owner=el.closest("article");
+      return !owner||owner===article;
+    };
     const statusHref=article=>{
-      const t=article.querySelector("time")?.closest("a")?.href;
-      if(t)return t;
+      const quotes=quoteRoots(article);
+      const times=[...(article.querySelectorAll?.("time")||[])];
+      if(!times.length){const one=article.querySelector?.("time");if(one)times.push(one);}
+      for(const time of times){
+        const a=time.closest?.("a");
+        if(a?.href&&ownToArticle(a,article)&&!inQuoteish(article,a,quotes))return a.href;
+      }
       const a=[...article.querySelectorAll('a[href]')].find(el=>
         /^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(el.href)&&
-        !el.closest('[role="link"]')&&el.closest('article')===article);
+        !inQuoteish(article,el,quotes)&&ownToArticle(el,article));
       return a?.href||null;
     };
     const label=el=>(el.getAttribute("aria-label")||el.innerText||"").trim();
@@ -158,7 +190,7 @@
       const inQuotes=postUrl?url===postUrl+"/quotes":url.endsWith("/quotes");
       const isDetail=/\/status\/\d+$/.test(url);
       let ambiguous=false;
-      for(const article of items){
+      for(const [articleIndex,article] of items.entries()){
         const bodies=leafBodies(article);
         const raw=bodies[0]||"";
         // 逐叶匹配：任一候选叶 exact/exact_flat 即命中；仅截断命中时保留最强 clipped。
@@ -168,7 +200,8 @@
           if(m&&m.kind!=="clipped_prefix"){match=m;break;}
           if(m&&!match)match=m;
         }
-        const link=statusHref(article);
+        let link=statusHref(article);
+        if(!link&&isDetail&&articleIndex===0)link=url;
         const prefix=bodies.some(b=>b&&b.includes(text.slice(0,15)));
         rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
           ...(match?.shown_units?{shown_units:match.shown_units}: {})});

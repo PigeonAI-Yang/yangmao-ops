@@ -873,6 +873,42 @@ test("a quote row whose longest leaf is the embedded article card still matches 
   assert.equal(scan(profile,[cardOnly]).candidate,undefined);
 });
 
+test("quote detail confirmation accepts the focal article and reads emoji alt text",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾👇";
+  const withoutEmoji=body.replace(/👇$/u,"");
+  const detail=post+"1";
+  const article={parentElement:null};
+  const textSpan={nodeType:1,tagName:"SPAN",childNodes:[{nodeType:3,nodeValue:withoutEmoji}]};
+  const tweetText={nodeType:1,tagName:"DIV",innerText:withoutEmoji,querySelector:q=>q==="img[alt]"?{}:null,
+    childNodes:[textSpan,{nodeType:1,tagName:"IMG",getAttribute:n=>n==="alt"?"👇":null,childNodes:[]}]};
+  const quoteBox={};
+  const embeddedArticle={};
+  const embeddedLink={href:post,closest:sel=>sel==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]'?quoteBox:sel==="article"?embeddedArticle:null};
+  quoteBox.querySelector=q=>q==='a[href*="/status/"]'?embeddedLink:null;
+  const time={closest:()=>null};
+  let embeddedTime=null;
+  article.querySelector=q=>{
+    if(q==="time")return time;
+    if(q==='[data-testid="tweetText"]')return tweetText;
+    return null;
+  };
+  article.querySelectorAll=q=>{
+    if(q==='a[href]')return [embeddedLink];
+    if(q==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')return [quoteBox];
+    if(q==="time")return embeddedTime?[embeddedTime]:[];
+    return [];
+  };
+  const column={querySelectorAll:q=>q==="article"?[article]:[],querySelector:()=>null};
+  const page=vm.runInNewContext(source,{URL,location:{href:detail},document:{querySelector:()=>column,querySelectorAll:()=>[column]}});
+  const result=page("readback",detail,body,"",identity(detail),post);
+  assert.equal(result.url,detail,JSON.stringify(result));
+  embeddedTime={closest:sel=>sel==="a"?embeddedLink:null};
+  const embeddedTimeResult=page("readback",detail,body,"",identity(detail),post);
+  assert.equal(embeddedTimeResult.url,detail,JSON.stringify(embeddedTimeResult));
+});
+
 test("readonly deep scan picks up a quote revealed only after scrolling",async()=>{
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
   const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
