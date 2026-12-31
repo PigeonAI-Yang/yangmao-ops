@@ -170,11 +170,11 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-// 告警开关唯一入口：只在批次终态转移时调用，不在派单评估里重复评估。
-// technical 死亡连击 >=3 开一次（同日同班同 kind 未 resolve 即不重复开），
-// 任何非技术死亡收口把未解决的告警 resolve——连击断裂即恢复。
+// 告警开关唯一入口：只在批次终态转移/正式迁移时调用，不在派单评估里重复评估。
+// technical 死亡连击 >=3 开一次；access_stop 终态开 access 告警（同日同班同 kind
+// 未 resolve 即不重复开），对应非同类终态收口把未解决告警 resolve——连击/停点断裂即恢复。
 fn growth_home_alert_transition(c:&Connection,day:&str,run:i64,scope:Option<&str>,
-    streak:u32,reason:&str,now:DateTime<FixedOffset>)->Result<()>{
+    streak:u32,reason:&str,phase:&str,batch:u64,now:DateTime<FixedOffset>)->Result<()>{
     if scope==Some("page_technical")&&streak>=3 {
         let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM growth_home_alerts
             WHERE kind='technical_streak' AND resolved_at IS NULL)",
@@ -193,6 +193,23 @@ fn growth_home_alert_transition(c:&Connection,day:&str,run:i64,scope:Option<&str
         // 12-12 15:16 开，41+ 干净批触达不到）；同病还导致开闸按班重复放行。
         c.execute("UPDATE growth_home_alerts SET resolved_at=?1
             WHERE kind='technical_streak' AND resolved_at IS NULL",
+            params![now.to_rfc3339()])?;
+    }
+
+    if scope==Some("access")&&phase=="access_stop" {
+        let open:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM growth_home_alerts
+            WHERE kind='access_stop' AND resolved_at IS NULL)",
+            [],|r|r.get(0))?;
+        if !open {
+            c.execute("INSERT INTO growth_home_alerts(day,task_run,kind,opened_at,detail)
+                VALUES(?1,?2,'access_stop',?3,?4)",
+                params![day,run,now.to_rfc3339(),
+                    json!({"batch":batch,"phase":phase,"reason":reason,"end_scope":scope,
+                        "note":"首页访问/账号停点：需要核查 canonical account stop 并人工解除，解除后下一批自动续跑"}).to_string()])?;
+        }
+    } else {
+        c.execute("UPDATE growth_home_alerts SET resolved_at=?1
+            WHERE kind='access_stop' AND resolved_at IS NULL",
             params![now.to_rfc3339()])?;
     }
     Ok(())
@@ -879,7 +896,10 @@ fn home_check(c: &Connection, app: &App, day: &str, run: i64, now: DateTime<Fixe
 }
 
 fn growth_stop_network(raw:&Value, reason:&str, now:DateTime<FixedOffset>)->Value{
-    let expected=match reason {"rate_limit"=>429,"forbidden"=>403,"login"=>401,_=>return Value::Null};
+    let expected=match reason {
+        "rate_limit"|"subrequest_limited"|"rate_limit_unconfirmed"=>429,
+        "forbidden"=>403,"login"=>401,_=>return Value::Null,
+    };
     if raw["http_status"].as_u64()!=Some(expected){return Value::Null;}
     let net=&raw["network"];
     let Some(kind)=net["request_type"].as_str().filter(|v|matches!(*v,"document"|"page_api")) else {
@@ -899,6 +919,54 @@ fn growth_stop_network(raw:&Value, reason:&str, now:DateTime<FixedOffset>)->Valu
     };
     json!({"http_status":expected,"network":{"observed_at":at.to_rfc3339(),"request_type":kind,
         "retry_after":bound("retry_after"),"reset":bound("reset")}})
+}
+
+fn identity_proof_evidence(raw:&Value)->Option<Value>{
+    let proof=&raw["identity_proof"];
+    if !proof.is_object(){return None;}
+    let verdict=proof["verdict"].as_str()?;
+    if !matches!(verdict,"confirmed"|"wrong"|"uncertain"|"unconfirmed"){return None;}
+    let mut copy=proof.clone();
+    if serde_json::to_string(&copy).map(|s|s.len()>16000).unwrap_or(true) {
+        let items=proof["evidence"].as_array();
+        let evidence=items.map(|rows|rows.iter().take(12).collect::<Vec<_>>());
+        copy=json!({"verdict":verdict,"exact_url":proof["exact_url"],"dialogs":proof["dialogs"],
+            "hits":proof["hits"],"contradictions":proof["contradictions"],
+            "wrong_handle":proof["wrong_handle"],"account":proof["account"],"url":proof["url"],
+            "evidence":evidence,"evidence_total":items.map_or(0,Vec::len),
+            "evidence_truncated":items.is_some_and(|rows|rows.len()>12),"truncated":true});
+        if serde_json::to_string(&copy).map(|s|s.len()>16000).unwrap_or(true) {
+            copy["evidence"]=json!([]);
+            copy["evidence_truncated"]=json!(true);
+        }
+    }
+    Some(copy)
+}
+
+fn active_x_follow_stop_id(c:&Connection,reason:&str)->Result<Option<i64>>{
+    Ok(c.query_row("SELECT s.number FROM firefox_effective_stops s
+        WHERE s.account=?1 AND s.scope='x-follow' AND s.task=0 AND s.reason=?2
+        AND s.cleared_at IS NULL
+        AND NOT (s.reason='rate_limit' AND s.not_before IS NOT NULL
+            AND julianday(s.not_before)<=julianday('now'))
+        ORDER BY s.number DESC LIMIT 1",
+        params![crate::relationship::ACCOUNT,reason],|r|r.get(0)).optional()?)
+}
+
+fn growth_access_record(raw:&Value,reason:&str,access_stop:bool,now:DateTime<FixedOffset>)->Value{
+    let mut record=growth_stop_network(raw,reason,now);
+    if access_stop {
+        if record.is_null() {
+            record=json!({"network":{"observed_at":now.to_rfc3339()}});
+        }
+        if let Some(surface)=raw["surface"].as_str().filter(|s|matches!(*s,"home"|"thread"|"profile")) {
+            record["surface"]=json!(surface);
+        }
+    }
+    if let Some(proof)=identity_proof_evidence(raw) {
+        record["identity_proof"]=proof;
+    }
+    record
 }
 
 fn visible_stop_notice(raw:&Value)->Option<&str>{
@@ -941,15 +1009,29 @@ fn scoped_request_issues(issues:&[Value],legacy:&Value,surface:&str,now:DateTime
 
 fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt: Value,
     reason: &str, now: DateTime<FixedOffset>, raw: &Value, request_issues:&[Value]) -> Result<Value> {
-    let reason=stop_scope(reason,raw,now);
+    let mut reason=stop_scope(reason,raw,now).to_string();
+    if reason=="account_stop" {
+        if let Some(guard_reason)=account_guard(c,"x-follow")?
+            .and_then(|g|g["stop"]["reason"].as_str().map(str::to_owned))
+            .filter(|r|home_end_scope(r).is_some()) {
+            reason=guard_reason;
+        }
+    }
+    let reason=reason.as_str();
     let remote=matches!(reason,"login"|"challenge"|"forbidden"|"rate_limit");
-    let network=growth_stop_network(raw,reason,now);
-    if remote && account_guard(c,"x-follow")?.is_none() {
-        crate::browser_work::record_observed_stop(c,crate::relationship::ACCOUNT,0,reason,"x-follow",
-            "x_growth_home","Chrome 增长首页",&network)?;
-        receipt["stop_id"]=account_guard(c,"x-follow")?.and_then(|g|g["stop"]["id"].as_i64()).into();
+    let no_viewport_read=receipt["viewports"].as_u64().is_none_or(|n|n==0);
+    let access_stop=remote||matches!(reason,"wrong_account"|"rate_limit_unconfirmed"|"account_stop")
+        ||(reason=="subrequest_limited"&&no_viewport_read);
+    let network=growth_access_record(raw,reason,access_stop,now);
+    if access_stop {
+        if active_x_follow_stop_id(c,reason)?.is_none() {
+            crate::browser_work::record_observed_stop(c,crate::relationship::ACCOUNT,0,reason,"x-follow",
+                "x_growth_home","Chrome 增长首页",&network)?;
+        }
+        receipt["stop_id"]=active_x_follow_stop_id(c,reason)?.into();
     }
     if !network.is_null(){receipt["stop_evidence"]=network;}
+    if let Some(proof)=identity_proof_evidence(raw){receipt["identity_proof"]=proof;}
     if let Some(notice)=visible_stop_notice(raw){receipt["visible_stop_notice"]=json!(notice);}
     let issues=scoped_request_issues(request_issues,raw,"home",now);
     if !issues.is_empty(){receipt["request_issues"]=json!(issues);}
@@ -972,7 +1054,7 @@ fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt:
         receipt["source_ids"]=json!(source_ids);
         receipt["consumed_source_ids"]=json!([]);
     }
-    let phase=if remote||reason=="account_stop" {"access_stop"}
+    let phase=if access_stop {"access_stop"}
         else if captured {"completed"}
         else {"stopped"};
     receipt["status"]=json!(phase);
@@ -983,7 +1065,7 @@ fn home_terminal(c: &Connection, day: &str, run: i64, version: i64, mut receipt:
     // 连续技术死亡告警：本批的技术连击数与档案合并计数（终态行尚未入档）。
     let scope=home_end_scope(reason);
     let streak=technical_streak(c,day,run,&receipt)?;
-    growth_home_alert_transition(c,day,run,scope,streak,&reason,now)?;
+    growth_home_alert_transition(c,day,run,scope,streak,reason,phase,home_batch(&receipt),now)?;
     if phase=="completed" || phase=="stopped"&&(stopped_home_can_continue(&receipt)||abandoned_home_can_continue(&receipt)) {
         // Batches claimed before this release retain the historical default.
         let settings:crate::task_parameters::Follow=receipt.get("parameters").cloned()
@@ -2094,8 +2176,9 @@ fn stop_read(c: &Connection, day: &str, id: i64, lease: &str, reason: String,
                 | "existing_access_stop"),
         "不识别的结束原因"
     );
-    let network = growth_stop_network(&stop_evidence, reason, now);
-    let needs_stop = remote && account_guard(c, "x-follow")?.is_none();
+    let access_stop = remote || reason == "wrong_account";
+    let network = growth_access_record(&stop_evidence, reason, access_stop, now);
+    let needs_stop = access_stop && active_x_follow_stop_id(c, reason)?.is_none();
     let thread = job.thread.as_deref().map(serde_json::from_str::<Value>).transpose()?;
     let mut checked_authors = Vec::new();
     let (partial, report) = if let Some(thread) = thread {
@@ -2110,7 +2193,7 @@ fn stop_read(c: &Connection, day: &str, id: i64, lease: &str, reason: String,
         ensure!(profiles.is_empty(), "原帖未核，不能交回资料样本");
         (Value::Null, Value::Null)
     };
-    let phase = if remote || reason == "existing_access_stop" { "access_stop" } else { "stopped" };
+    let phase = if access_stop || reason == "existing_access_stop" { "access_stop" } else { "stopped" };
     let mut receipt = json!({
         "status":phase,"reason":reason,"parent_run":job.run,"thread":job.url,
         "request_pacing":pacing,"profile_report":report,"partial_profiles":partial,
@@ -2123,6 +2206,9 @@ fn stop_read(c: &Connection, day: &str, id: i64, lease: &str, reason: String,
     if !issues.is_empty() { receipt["request_issues"] = json!(issues); }
     if let Some(notice) = visible_stop_notice(&stop_evidence) {
         receipt["visible_stop_notice"] = json!(notice);
+    }
+    if let Some(proof) = identity_proof_evidence(&stop_evidence) {
+        receipt["identity_proof"] = proof;
     }
     Ok(StopReadPlan {
         old_thread: job.thread,
@@ -2143,7 +2229,7 @@ fn stop_commit(c: &Connection, day: &str, id: i64, lease: &str,
         "没有可结束的同一采样"
     );
     ensure!(job.thread == plan.old_thread, "资料进度已并发更新，请回读后再结束");
-    if plan.needs_stop && account_guard(c, "x-follow")?.is_none() {
+    if plan.needs_stop && active_x_follow_stop_id(c, plan.receipt["reason"].as_str().unwrap_or(""))?.is_none() {
         let category = match plan.receipt["stop_evidence"]["surface"].as_str() {
             Some("profile") => "x_growth_profile",
             Some("thread") => "x_growth_thread",
@@ -2155,7 +2241,15 @@ fn stop_commit(c: &Connection, day: &str, id: i64, lease: &str,
             "x-follow", category, "Chrome 增长采样", &plan.network,
         )?;
     }
-    let receipt = plan.receipt.clone();
+    let mut receipt = plan.receipt.clone();
+    if plan.phase == "access_stop" {
+        let stop_reason=plan.receipt["reason"].as_str().unwrap_or("");
+        receipt["stop_id"] = if stop_reason=="existing_access_stop" {
+            account_guard(c, "x-follow")?.and_then(|g| g["stop"]["id"].as_i64()).into()
+        } else {
+            active_x_follow_stop_id(c, stop_reason)?.into()
+        };
+    }
     let changed = c.execute(
         "UPDATE growth_chrome_samples SET phase=?3,receipt=?4,lease=NULL
          WHERE id=?1 AND day=?2 AND lease=?5 AND thread IS ?6",
@@ -2237,6 +2331,65 @@ struct NextReadPlan {
 // Next 是扩展每 30 秒乃至样本完成后立刻调用的热入口。所有大表读取、文件完整性
 // 检查与候选规划先在读池完成；只有确实要刷新 growth_home_dispatch 时才短暂取写池。
 // 提交前用主键级状态快照复核，发现并发变化就丢弃计划重读，不能把整个函数包进写事务。
+fn legacy_access_home_shape(home:&HomeRow)->bool{
+    let (phase,lease,_,_,receipt)=home;
+    phase=="stopped"&&lease.is_none()
+        &&receipt["source"]==HOME_URL
+        &&receipt["status"]=="stopped"
+        &&matches!(receipt["reason"].as_str(),Some("wrong_account"|"login"|"challenge"|"forbidden"|"rate_limit"
+            |"account_stop"|"subrequest_limited"|"rate_limit_unconfirmed"))
+        &&receipt["end_scope"]=="access"
+        &&receipt["stop_id"].is_null()
+        &&receipt["platform_actions"].as_u64()==Some(0)
+        &&receipt["queued_sources"].as_u64()==Some(0)
+}
+
+fn legacy_access_home_repair_needed(c:&Connection,day:&str)->Result<bool>{
+    let Some((run,_))=round(c,day)? else{return Ok(false)};
+    Ok(home_row(c,day,run)?.as_ref().is_some_and(legacy_access_home_shape))
+}
+
+// Issue #353 正式恢复路径：r353 前的 access 事故行停在
+// stopped+access 且无 stop_id，既不是可审停点也不可续批。这里不是后台
+// 数据修补脚本，而是派单入口的幂等状态机迁移：只在原回执完整证明零平台
+// 写入/零入池时，把同一批次登记为 canonical account stop；原 reason、
+// end_scope、finished_at 与批次内容保留，迁移事实写回收据与告警。
+fn repair_legacy_access_home(c:&Connection,day:&str,now:DateTime<FixedOffset>)->Result<bool>{
+    let Some((run,_))=round(c,day)? else{return Ok(false)};
+    let Some((home,_raw))=home_row_raw(c,day,run)? else{return Ok(false)};
+    if !legacy_access_home_shape(&home){return Ok(false)}
+    let (phase,_,_,_,mut receipt)=home;
+    let batch=home_batch(&receipt);
+    let reason=receipt["reason"].as_str().unwrap_or("wrong_account").to_string();
+    let original_status=receipt["status"].as_str().unwrap_or("").to_string();
+    let observed_at=receipt["finished_at"].as_str().map(str::to_owned)
+        .unwrap_or_else(||now.to_rfc3339());
+    let repair=json!({"repair":"issue_353_canonical_access_stop","repaired_at":now.to_rfc3339(),
+        "original_phase":phase,"original_status":original_status,"batch":batch,
+        "note":"legacy stopped+access terminal lacked stop_id; canonicalized through the audited dispatch repair path"});
+    let mut record=json!({"network":{"observed_at":observed_at},"surface":"home",
+        "legacy_repair":repair.clone()});
+    if let Some(proof)=identity_proof_evidence(&receipt){record["identity_proof"]=proof;}
+    if active_x_follow_stop_id(c,&reason)?.is_none() {
+        crate::browser_work::record_observed_stop(c,crate::relationship::ACCOUNT,0,&reason,"x-follow",
+            "x_growth_home","Chrome 增长首页 legacy access 修复",&record)?;
+    }
+    let Some(stop_id)=active_x_follow_stop_id(c,&reason)? else {
+        anyhow::bail!("legacy access canonical stop creation missing")
+    };
+    receipt["status"]=json!("access_stop");
+    receipt["stop_id"]=json!(stop_id);
+    receipt["canonical_stop_repair"]=repair;
+    if receipt["identity_proof"].is_null() {
+        if let Some(proof)=record.get("identity_proof").cloned(){receipt["identity_proof"]=proof;}
+    }
+    let changed=c.execute("UPDATE growth_chrome_home SET phase='access_stop',lease=NULL,receipt=?3
+        WHERE day=?1 AND task_run=?2",params![day,run,receipt.to_string()])?;
+    ensure!(changed==1,"legacy access 首页批次并发变化，未执行修复");
+    growth_home_alert_transition(c,day,run,Some("access"),0,&reason,"access_stop",batch,now)?;
+    Ok(true)
+}
+
 fn plan_next_read(c: &Connection, app: &App, day: &str, home_refill: bool,
     now: DateTime<FixedOffset>) -> Result<NextReadPlan> {
     if let Some(stop) = guard(c)? {
@@ -2325,6 +2478,18 @@ fn next_dispatch(app: &App, day: &str, actor: &str, home_refill: bool) -> Result
     // 重试，不占着唯一写连接扫描历史样本。多次复核仍变化时返回可重试冲突。
     for _ in 0..4 {
         let reader = crate::connection_read(&app.db)?;
+        let repair_needed=legacy_access_home_repair_needed(&reader,day)?;
+        drop(reader);
+        if repair_needed {
+            let mut writer = crate::connection(&app.db)?;
+            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if repair_legacy_access_home(&tx,day,now)? {
+                tx.commit()?;
+                continue;
+            }
+            tx.rollback()?;
+        }
+        let reader = crate::connection_read(&app.db)?;
         let plan = plan_next_read(&reader, app, day, home_refill, now)?;
         let Some(candidate) = plan.commit else { return Ok(plan.response); };
         drop(reader);
@@ -2379,7 +2544,7 @@ pub(super) fn apply(app: &App, day: &str, actor: &str, input: Input) -> ApiResul
 mod tests {
     use super::{process_home_shadow, schema};
     use chrono::{FixedOffset, Utc};
-    use rusqlite::{params, Connection};
+    use rusqlite::{params, Connection, OptionalExtension};
 
     #[test]
     fn paired_status_probe_uses_extension_pairing_without_granting_host_writes() {
@@ -2390,7 +2555,7 @@ mod tests {
         }.paired());
         assert!(!super::Input::Close { id: 1 }.paired());
     }
-    use serde_json::{json, Value};
+    use serde_json::{json, Map, Value};
     use crate::growth_policy::GrowthPolicy;
 
     fn shadow_db() -> Connection {
@@ -3076,6 +3241,214 @@ mod tests {
         assert_eq!(recovered["job"]["id"],json!(13845),
             "once publish occupancy clears canonically the authorized sample must dispatch again: {recovered}");
         assert!(recovered["thread_withheld"].is_null(), "{recovered}");
+    }
+
+    fn growth_access_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf, String, chrono::DateTime<FixedOffset>) {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("ym-growth-access-{label}-{}-{nonce}",std::process::id()));
+        let db=root.join("ops.sqlite3");
+        let reader=root.join("reader");
+        std::fs::create_dir_all(reader.join(".scratch")).unwrap();
+        let setup=Connection::open(&db).unwrap();
+        setup.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        crate::work_handoffs::schema(&setup).unwrap();
+        crate::browser_work::schema(&setup).unwrap();
+        crate::relationship::schema(&setup).unwrap();
+        crate::browser_routing::schema(&setup).unwrap();
+        crate::task_admin::schema(&setup).unwrap();
+        crate::task_parameters::schema(&setup).unwrap();
+        crate::growth_policy::schema(&setup).unwrap();
+        super::super::schema(&setup).unwrap();
+        let now=super::local_now();
+        let day=now.date_naive().to_string();
+        let at=now.to_rfc3339();
+        setup.execute(
+            "INSERT INTO task_configs(task,enabled,at,version,effective_at)
+             VALUES('relationship_follow',1,?1,1,?1)",[&at]).unwrap();
+        setup.execute(
+            "INSERT INTO task_runs(id,task,slot_day,business_day,due,version,enabled,status,started,finished,reason,body)
+             VALUES(7001,'relationship_follow',?1,?1,?1,1,1,'success',?2,?2,'test','{\"strategy_version\":1}')",
+            params![day,at]).unwrap();
+        setup.execute_batch(&format!(
+            "INSERT INTO desktop_browser_preferences VALUES('x-follow','chrome','{at}');
+             INSERT INTO desktop_browser_identities VALUES('x-follow','test-instance','test-profile',
+                 'isolated://chrome/managed-profile','yangmao-ops','{at}');
+             INSERT INTO desktop_browser_config_versions(scope,engine,instance_id,profile_id,updated_at)
+                 VALUES('x-follow','chrome','test-instance','test-profile','{at}');"
+        )).unwrap();
+        drop(setup);
+        (db,reader,day,now)
+    }
+
+    fn growth_test_app(db:std::path::PathBuf,reader:std::path::PathBuf)->std::sync::Arc<crate::App>{
+        let mut fixture=(*crate::finish_entry_tests::test_app()).clone();
+        fixture.db=db;
+        fixture.reader=reader;
+        std::sync::Arc::new(fixture)
+    }
+
+    #[test]
+    fn wrong_account_home_terminal_creates_reviewable_access_stop_with_evidence_and_alert() {
+        let (db,reader,day,now)=growth_access_fixture("terminal");
+        let terminal_at=now-chrono::Duration::minutes(3);
+        let started_at=(terminal_at-chrono::Duration::minutes(1)).to_rfc3339();
+        let initial=json!({"batch":61,"business_day":day,"parent_run":7001,"policy_version":1,
+            "source":super::HOME_URL,"started_at":started_at,"viewports":0,"seen":[],"roots":[],
+            "platform_actions":0,"parameter_version":0});
+        let proof=json!({"verdict":"wrong","exact_url":true,"dialogs":0,"hits":2,"contradictions":1,
+            "wrong_handle":"@recommended","evidence":[
+                {"signal":"account_row_href","state":"contradiction","href":"/recommended",
+                 "handle":"@recommended","selector":"test recommendation row"}
+            ]});
+        let raw=json!({"reason":"wrong_account","surface":"home","identity_proof":proof});
+        let c=crate::connection(&db).unwrap();
+        c.execute(
+            "INSERT INTO growth_chrome_home(day,task_run,policy_version,phase,lease,started_at,receipt)
+             VALUES(?1,7001,1,'observing','lease',?2,?3)",
+            params![day,started_at,initial.to_string()]).unwrap();
+        let receipt=super::home_terminal(&c,&day,7001,1,initial,"wrong_account",terminal_at,&raw,&[]).unwrap();
+        assert_eq!(receipt["status"],json!("access_stop"),
+            "wrong_account is account-scope access evidence, not an unrecoverable plain stopped batch: {receipt}");
+        assert_eq!(receipt["end_scope"],json!("access"));
+        let stop_id=receipt["stop_id"].as_i64().expect("wrong_account must link its canonical account stop");
+        assert_eq!(receipt["identity_proof"]["evidence"][0]["href"],json!("/recommended"),
+            "the home receipt must carry the identity contradiction detail for review: {receipt}");
+        let network:String=c.query_row("SELECT body FROM firefox_account_stop_network WHERE number=?1",
+            [stop_id],|r|r.get(0)).unwrap();
+        assert!(network.contains("x_growth_home")&&network.contains("recommended"),
+            "the canonical stop itself must be reviewable without guessing from prose: {network}");
+        let alert:Option<(String,String)>=c.query_row(
+            "SELECT kind,detail FROM growth_home_alerts WHERE day=?1 AND task_run=7001 AND resolved_at IS NULL",
+            [&day],|r|Ok((r.get(0)?,r.get(1)?))).optional().unwrap();
+        let (kind,detail)=alert.expect("wrong_account access stops must be visible without waiting for the 2h precheck");
+        assert_eq!(kind,"access_stop");
+        assert!(detail.contains("wrong_account")&&detail.contains("\"batch\":61"),"{detail}");
+
+        crate::browser_work::acknowledge(&c,stop_id,"复核：同窗口发布回执均为 @ymtuanlive，错号证据不成立").unwrap();
+        let home=super::home_row(&c,&day,7001).unwrap().unwrap();
+        assert_eq!(super::cleared_home_stop(&c,&day,7001,&home.4).unwrap(),Some(stop_id));
+        let app=growth_test_app(db.clone(),reader);
+        let decision=super::next_home_batch(&c,&app,&day,7001,Some(&home),true,now).unwrap();
+        assert!(matches!(decision,Some(super::HomeDecision::Offer(62))),
+            "a reviewed and cleared wrong_account stop must resume the next home batch");
+    }
+
+    #[test]
+    fn zero_read_access_failures_become_reviewable_access_stops_without_blocking_partial_reads() {
+        for (label,reason,viewports,expect_access) in [
+            ("rate-unconfirmed","rate_limit_unconfirmed",0,true),
+            ("subrequest-zero","subrequest_limited",0,true),
+            ("subrequest-partial","subrequest_limited",2,false),
+        ] {
+            let (db,_reader,day,now)=growth_access_fixture(label);
+            let terminal_at=now-chrono::Duration::minutes(3);
+            let raw=if reason=="rate_limit_unconfirmed" { json!({}) } else { json!({
+                "http_status":429,"surface":"home","network":{
+                    "observed_at":(terminal_at-chrono::Duration::seconds(20)).to_rfc3339(),
+                    "request_type":"page_api"}
+            }) };
+            let started_at=(terminal_at-chrono::Duration::minutes(1)).to_rfc3339();
+            let initial=json!({"batch":61,"business_day":day,"parent_run":7001,"policy_version":1,
+                "source":super::HOME_URL,"started_at":started_at,"viewports":viewports,"seen":[],"roots":[],
+                "platform_actions":0,"parameter_version":0});
+            let c=crate::connection(&db).unwrap();
+            c.execute(
+                "INSERT INTO growth_chrome_home(day,task_run,policy_version,phase,lease,started_at,receipt)
+                 VALUES(?1,7001,1,'observing','lease',?2,?3)",
+                params![day,started_at,initial.to_string()]).unwrap();
+            let receipt=super::home_terminal(&c,&day,7001,1,initial,reason,terminal_at,&raw,&[]).unwrap();
+            if expect_access {
+                assert_eq!(receipt["status"],json!("access_stop"),"{label}: {receipt}");
+                assert!(receipt["stop_id"].as_i64().is_some(),"{label}: access terminal must link a canonical stop: {receipt}");
+                let alert_open:bool=c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM growth_home_alerts WHERE kind='access_stop' AND resolved_at IS NULL)",
+                    [],|r|r.get(0)).unwrap();
+                assert!(alert_open,"{label}: access terminal must open an immediate review alert");
+            } else {
+                assert_eq!(receipt["status"],json!("completed"),
+                    "a subrequest limit after real viewport reads remains a completed partial read, not a new access stop: {receipt}");
+                assert!(receipt["stop_id"].is_null(),"{receipt}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_wrong_account_home_is_repaired_by_next_dispatch_and_resumes_after_review() {
+        let (db,reader,day,now)=growth_access_fixture("legacy");
+        let finished=(now-chrono::Duration::minutes(4)).to_rfc3339();
+        let started=(now-chrono::Duration::minutes(5)).to_rfc3339();
+        let legacy=json!({"batch":61,"business_day":day,"parent_run":7001,"policy_version":1,
+            "source":super::HOME_URL,"started_at":started,"finished_at":finished,"status":"stopped",
+            "reason":"wrong_account","end_scope":"access","viewports":0,"seen":[],"roots":[],
+            "queued_sources":0,"platform_actions":0});
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute(
+                "INSERT INTO growth_chrome_home(day,task_run,policy_version,phase,lease,started_at,receipt)
+                 VALUES(?1,7001,1,'stopped',NULL,?2,?3)",
+                params![day,started,legacy.to_string()]).unwrap();
+        }
+        let app=growth_test_app(db.clone(),reader);
+        let first=super::apply(&app,&day,"采集",super::Input::Next{home_refill:true}).unwrap();
+        assert_eq!(first["stop"]["stop"]["reason"],json!("wrong_account"),
+            "the legacy stopped+access batch must be canonicalized into a visible account stop: {first}");
+        assert!(first["home"].is_null()&&first["job"].is_null(),"{first}");
+        let c=crate::connection(&db).unwrap();
+        let (phase,raw):(String,String)=c.query_row(
+            "SELECT phase,receipt FROM growth_chrome_home WHERE day=?1 AND task_run=7001",
+            [&day],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(phase,"access_stop");
+        let receipt:Value=serde_json::from_str(&raw).unwrap();
+        let stop_id=receipt["stop_id"].as_i64().expect("legacy repair must link the new canonical stop");
+        let open_alert:bool=c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM growth_home_alerts WHERE kind='access_stop' AND resolved_at IS NULL)",
+            [],|r|r.get(0)).unwrap();
+        assert!(open_alert,"legacy repair must open the same auditable access alert");
+
+        crate::browser_work::acknowledge(&c,stop_id,"复核：同窗口发布回执均为 @ymtuanlive，解除错号停点").unwrap();
+        drop(c);
+        let resumed=super::apply(&app,&day,"采集",super::Input::Next{home_refill:true}).unwrap();
+        assert_eq!(resumed["home"]["batch"],json!(62),
+            "after formal stop review the same batch-61 lane must offer batch 62 without SQL repair: {resumed}");
+    }
+
+    #[test]
+    fn wrong_account_sample_stop_creates_reviewable_access_stop_with_identity_evidence() {
+        let (db,reader,day,now)=growth_access_fixture("sample");
+        let at=now.to_rfc3339();
+        {
+            let c=crate::connection(&db).unwrap();
+            c.execute(
+                "INSERT INTO growth_chrome_samples(id,day,task_run,policy_version,source_id,source_url,
+                    authorizer,approval_reference,authorized_at,phase,lease)
+                 VALUES(13846,?1,7001,1,'source-13846','https://x.com/a/status/1234567890123457',
+                    'tester','approval',?2,'thread_pending','lease')",
+                params![day,at]).unwrap();
+        }
+        let proof=json!({"verdict":"wrong","exact_url":true,"dialogs":0,"hits":2,"contradictions":1,
+            "wrong_handle":"@recommended","evidence":[
+                {"signal":"account_row_href","state":"contradiction","href":"/recommended",
+                 "handles":["@recommended"],"selector":"test recommendation row"}
+            ]});
+        let evidence=json!({"reason":"wrong_account","surface":"thread","identity_proof":proof});
+        let app=growth_test_app(db.clone(),reader);
+        let receipt=super::stop_command(&app,&day,"采集",13846,"lease","wrong_account".into(),
+            Map::new(),json!({}),evidence,Value::Null,Vec::new()).unwrap();
+        assert_eq!(receipt["status"],json!("access_stop"));
+        let stop_id=receipt["stop_id"].as_i64().expect("sample wrong_account receipt must link its canonical stop");
+        assert_eq!(receipt["identity_proof"]["evidence"][0]["href"],json!("/recommended"),"{receipt}");
+        let c=crate::connection(&db).unwrap();
+        let (reason,category,body):(String,String,String)=c.query_row(
+            "SELECT s.reason,json_extract(n.body,'$.request_category'),n.body
+             FROM firefox_effective_stops s JOIN firefox_account_stop_network n ON n.number=s.number
+             WHERE s.number=?1",
+            [stop_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(reason,"wrong_account");
+        assert_eq!(category,"x_growth_thread");
+        assert!(body.contains("/recommended"),"{body}");
+        crate::browser_work::acknowledge(&c,stop_id,"复核：错号证据不成立").unwrap();
+        assert!(crate::browser_work::held_for(&c,crate::relationship::ACCOUNT,"x-follow").unwrap().is_none(),
+            "formal review must clear the guard created by wrong_account");
     }
 
 }

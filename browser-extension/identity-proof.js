@@ -73,7 +73,8 @@
       "settings", "more", "bookmarks", "jobs", "communities", "premium",
       "verified", "history", "money", "lists", "search", "help", "display",
       "logout", "i", "compose", "account", "hashtag", "download",
-      "monetization", "creator", "organizations"]);
+      "monetization", "creator", "organizations", "tos", "privacy", "about",
+      "grok", "chat", "articles", "spaces", "live", "studio"]);
     const profileName = p => {
       const m = /^\/([a-z0-9_]{1,15})$/.exec(p || "");
       return m && !NAV_STATIC.has(m[1]) ? m[1] : null;
@@ -90,9 +91,44 @@
     // 显示本号 handle 落在排除区内，既不命中也不矛盾。behindDialog 模式下
     // 额外排除 dialog 内部，防止取关确认弹层中的 @target 文本/链接污染账号行。
     const EXCLUDED = behindDialog
-      ? 'main,article,[role="main"],nav,[role="dialog"],[role="alertdialog"],dialog'
-      : 'main,article,[role="main"],nav';
+      ? 'main,article,[role="main"],nav,aside,[role="complementary"],footer,[role="contentinfo"],[role="dialog"],[role="alertdialog"],dialog,[data-testid="DMDrawer"],[data-testid="HoverCard"],#layers'
+      : 'main,article,[role="main"],nav,aside,[role="complementary"],footer,[role="contentinfo"],[role="dialog"],[role="alertdialog"],dialog,[data-testid="DMDrawer"],[data-testid="HoverCard"],#layers';
     const inExcluded = el => !!el?.closest?.(EXCLUDED);
+    const inAccountChrome = el => !!el?.closest?.('header,[role="banner"],[role="dialog"],[role="alertdialog"],dialog');
+    const RECOMMENDATION_RE = /who to follow|you might like|suggested|recommended|推荐关注|为你推荐|可能感兴趣|关注谁/i;
+    const FOLLOW_CONTROL_RE = /^(?:follow|following|unfollow|关注|正在关注|正在關注|取消关注|取消關注)(?:\s+@?[A-Za-z0-9_]{1,15})?[.!。]?$/i;
+    // 推荐位不是账号行：Who to follow/为你推荐标题、同容器多个资料锚、
+    // 或资料锚旁有 Follow 控件，都说明这是内容推荐/用户列表。账号身份
+    // 只许由账号 chrome（header/banner/dialog）或自证 handle 的独立账号行承证。
+    const recommendationLike = el => {
+      for (let p = el?.parentElement, depth = 0; p && depth < 7; p = p.parentElement, depth++) {
+        if (p === document.body || p === document.documentElement) break;
+        const label = (p.getAttribute?.("aria-label") || "").trim();
+        if (RECOMMENDATION_RE.test(label)) return true;
+        const heading = [...(p.children || [])].find(child =>
+          /^H[1-6]$/.test(child.tagName || "") || child.getAttribute?.("role") === "heading");
+        if (heading && RECOMMENDATION_RE.test(textOf(heading).slice(0, 120))) return true;
+        const profileLinks = new Set();
+        let followControl = false;
+        for (const node of p.querySelectorAll?.('a[href],button,[role="button"]') || []) {
+          if (node.matches?.("a[href]")) {
+            const named = profileName(pathOf(node));
+            if (named) profileLinks.add(named);
+          } else {
+            const labelText = `${textOf(node).trim()}\n${node.getAttribute?.("aria-label") || ""}`;
+            if (labelText.split(/\n+/).some(line => FOLLOW_CONTROL_RE.test(line.trim()))) followControl = true;
+          }
+          if (profileLinks.size >= 2 || (followControl && profileLinks.size >= 1)) return true;
+        }
+      }
+      return false;
+    };
+    const accountRowLink = a => {
+      if (inExcluded(a) || recommendationLike(a)) return false;
+      if (inAccountChrome(a)) return true;
+      const named = profileName(pathOf(a));
+      return Boolean(named && handlesOf(a).includes("@" + named));
+    };
     // 祖先标签链三层（近→远），再失败时 trace 直接指认 chip 住所。
     const ancestorsOf = el => {
       const chain = [];
@@ -128,14 +164,15 @@
     {
       const enumerated = [...(document.querySelectorAll("a[href]") || [])];
       const anchors = [];
-      let excluded = 0, filtered = 0;
+      let excluded = 0, filtered = 0, nonAccount = 0;
       for (const a of enumerated) {
         if (inExcluded(a)) { excluded++; continue; }
         if (!visible(a)) { filtered++; continue; }
+        if (!accountRowLink(a)) { nonAccount++; continue; }
         anchors.push(a);
       }
       exclusionStats = { enumerated: enumerated.length,
-        excluded_region: excluded, filtered_invisible: filtered };
+        excluded_region: excluded, filtered_invisible: filtered, non_account_row: nonAccount };
       const hits = [], wrongs = [];
       for (const a of anchors) {
         const p = pathOf(a);
@@ -162,7 +199,7 @@
     // 排除区外候选元素；只含他人 handle 而无本号 = 矛盾。
     {
       const blocks = all(document, 'a[href],button,[role="button"],[role="link"],[aria-label],div,span')
-        .filter(el => !inExcluded(el)).filter(el => handlesOf(el).length > 0);
+        .filter(el => handlesOf(el).length > 0).filter(el => !inExcluded(el) && !recommendationLike(el));
       const withOwn = blocks.filter(el => handlesOf(el).includes(handle));
       if (withOwn.length) {
         accountRow = accountRow || withOwn[0];

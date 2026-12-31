@@ -62,7 +62,8 @@ async function chromeGrowthVisible(expected, identitySrc, proof) {
   const iHits=proofResult?proofResult.hits:0,iContra=proofResult?proofResult.contradictions:0,iDialogs=proofResult?proofResult.dialogs:0;
   const proofOk=!!proofResult&&iHits>=2&&iContra===0&&iDialogs===0;
   const legacy=legacyIdentity();
-  if(proofResult?.verdict==="wrong"||iContra>0||legacy==="mismatch")return out("account_mismatch");
+  if(proofResult?.verdict==="wrong"||iContra>0||legacy==="mismatch")
+    return out("account_mismatch",{identity_proof:proofResult});
   if(!proofOk&&legacy!=="ok")return out("account_unconfirmed");
   // 主列容器：primaryColumn testid 优先（旧形态），其次 main/[role=main]
   // 地标（排除 nav/header 内嵌），再退到「有 article 时用 body」——宁可
