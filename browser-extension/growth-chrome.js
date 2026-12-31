@@ -293,6 +293,11 @@ function rememberGrowthStop(job,reason){
     job.stopEvidence={...(job.stopEvidence?.reason===reason?job.stopEvidence:{}),
       reason,surface:notice.surface,[key]:notice.text};
   }
+  if(reason==="wrong_account"&&job.identityProof&&typeof job.identityProof==="object"){
+    const current=job.stopEvidence?.reason===reason?job.stopEvidence:{};
+    job.stopEvidence={...current,reason,surface:current.surface||job.identityProofSurface,
+      identity_proof:job.identityProof};
+  }
   return job.stopEvidence?.reason===reason?job.stopEvidence:undefined;
 }
 
@@ -807,6 +812,10 @@ async function growthProbe(job,read,args,sortStep) {
       func:chromeGrowthVisible,args:[{...accepted,sortStep},globalThis.YangmaoIdentityProof?.source,identityProof]}),"growth_read",growthInjectionMs(job));
     if(entry?.frameId!==0||typeof entry.result!=="string")return {status:"page_unconfirmed"};
     const result=JSON.parse(entry.result);
+    if(result.status==="account_mismatch"&&result.identity_proof&&typeof result.identity_proof==="object"){
+      job.identityProof=result.identity_proof;
+      job.identityProofSurface=growthSurface(job,read);
+    }
     if(threadRead&&result.sortDiagnostic){
       job.sortDiagnostic??={attempts:[]};
       job.sortDiagnostic.first??=result.sortDiagnostic;

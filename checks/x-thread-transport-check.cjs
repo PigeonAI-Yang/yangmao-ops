@@ -616,6 +616,7 @@ const HOME_NAV = `<nav role="navigation" aria-label="Primary">
   <a href="/home">Home</a><a href="/explore">Explore</a><a href="/notifications">Notifications</a>
   <a href="/messages">Messages</a><a href="/i/bookmarks">Bookmarks</a><a href="/jobs">Jobs</a>
   <a href="/i/communities">Communities</a><a href="/settings">Settings</a><a href="/more">More</a>
+  <a href="/grok">Grok</a><a href="/articles">Articles</a><a href="/spaces">Spaces</a>
   <a href="/ymtuanlive">Profile</a><a href="/compose/post">Post</a></nav>`;
 const HOME_CHIP = `<header><a href="/ymtuanlive">羊毛团 | Dibo @ymtuanlive</a><a href="/compose/post">发帖</a></header>`;
 const HOME_TIMELINE = `<main role="main"><div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
@@ -643,6 +644,18 @@ const COMPOSE_DIALOG = `<div role="dialog" aria-label="发帖">
 // inPage(account, null) 判 wrong」的失败形态。
 const COMPOSE_CLEAN_HTML = `${HOME_NAV}${COMPOSE_DIALOG}`;
 const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">服务条款</a><a href="/privacy">隐私政策</a></footer>`;
+// Issue #353 现场形态：本号 nav/账号行正常，右侧 Who to follow 推荐另一位作者。
+// 推荐链接是内容/推荐位，不是登录账号行；身份证明不得把它当 contradiction。
+const HOME_SIDEBAR_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELINE}
+<aside aria-label="Who to follow"><h2>Who to follow</h2>
+  <a href="/recommended"><span>Recommended Person</span><span>@recommended</span></a>
+</aside>`;
+// 弹层/抽屉/HoverCard 同样不是账号切换区：其中他人链接与 handle 只能被排除，
+// 不能压过本号 nav/header 正信号形成 wrong。
+const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELINE}
+<div id="layers"><div data-testid="HoverCard"><a href="/hovercarduser"><span>Hover Card</span><span>@hovercarduser</span></a></div></div>
+<div data-testid="DMDrawer"><a href="/dmuser"><span>DM User</span><span>@dmuser</span></a></div>
+<div role="dialog" aria-label="Profile preview"><a href="/dialoguser"><span>Dialog User</span><span>@dialoguser</span></a></div>`;
 
 (async () => {
   // ── 0. production injection: desktopIdentity=shared() (fields only) must not break workWindow ──
@@ -1120,10 +1133,23 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">�
 
     const dirty = makeProofPage(COMPOSE_DIRTY_HTML, COMPOSE_URL, "3".repeat(32));
     const dpNull = dirty.window.YangmaoIdentityProof.inPage("@ymtuanlive", null);
-    ck("proof: /compose/post shell contradiction yields wrong under null URL",
-       dpNull.verdict === "wrong" && dpNull.contradictions >= 1 &&
-       dpNull.evidence.some(e => e.signal === "account_row_href" && e.state === "contradiction" && e.href === "/tos"),
+    ck("proof: /compose/post footer static links are not account-row contradictions",
+       dpNull.verdict !== "wrong" &&
+       !dpNull.evidence.some(e => e.signal === "account_row_href" && e.state === "contradiction" && e.href === "/tos"),
        dpNull);
+    const sidebar = makeProofPage(HOME_SIDEBAR_RECOMMENDATIONS_HTML, HOME_URL, "5".repeat(32));
+    const sp = sidebar.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
+    ck("proof: sidebar who-to-follow recommendations do not contradict own account",
+       sp.verdict === "confirmed" && sp.contradictions === 0 &&
+       !sp.evidence.some(e => e.state === "contradiction" && (e.href === "/recommended" || (e.handles || []).includes("@recommended"))),
+       sp);
+    const overlay = makeProofPage(HOME_OVERLAY_RECOMMENDATIONS_HTML, HOME_URL, "6".repeat(32));
+    const op = overlay.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
+    ck("proof: hovercard/dm/dialog profile links are not account-row contradictions",
+       op.verdict !== "wrong" && op.contradictions === 0 &&
+       !op.evidence.some(e => e.state === "contradiction" &&
+         ["/hovercarduser", "/dmuser", "/dialoguser"].includes(e.href)),
+       op);
     const wrongHome = makeProofPage(HOME_WRONG_HTML, HOME_URL, "4".repeat(32));
     const wp = wrongHome.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
     ck("proof: wrong-account home yields wrong with wrong_handle",

@@ -56,6 +56,28 @@ ck("static.check_readships_frozen_follow_parameters",
     (GROWTH_RS_SRC.match(/parameter_version/g) || []).length >= 8,
   "growth check parameter plumbing missing");
 
+// Issue #353 证据链回归：growthProbe 必须把身份闸逐项证据带到 wrong_account 的
+// stop_evidence，服务端回执与 canonical 停点审查才有得看，而不是只剩一个 reason。
+ck("static.growth_probe_stores_identity_proof_for_account_mismatch",
+  /job\.identityProof\s*=\s*result\.identity_proof/.test(GC_SRC),
+  "growthProbe does not store result.identity_proof");
+{
+  const start = GC_SRC.indexOf("function rememberGrowthStop(job,reason){");
+  const end = GC_SRC.indexOf("\nfunction growthUrl", start);
+  ck("harness.remember_growth_stop_extractable", start >= 0 && end > start, {start, end});
+  if (start >= 0 && end > start) {
+    const sandbox = {growthNetworkEvent: () => null};
+    vm.createContext(sandbox);
+    vm.runInContext(GC_SRC.slice(start, end) + "\nthis.__remember=rememberGrowthStop;", sandbox);
+    const proof = {verdict:"wrong",evidence:[{signal:"account_row_href",state:"contradiction",href:"/recommended"}]};
+    const job = {identityProof: proof};
+    const observed = sandbox.__remember(job, "wrong_account");
+    ck("behavior.wrong_account_stop_evidence_carries_identity_proof",
+      observed?.identity_proof?.evidence?.[0]?.href === "/recommended",
+      JSON.stringify(observed));
+  }
+}
+
 // ── 行为承重：注入永悬 + runInjection 超时 → growthProbe 立刻返回，不等冻结页 ──
 function extractGrowthProbe() {
   const start = GC_SRC.indexOf("async function growthProbe(job,read,args,sortStep) {");

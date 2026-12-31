@@ -323,6 +323,10 @@ Content-Type: application/json
 
 已配对扩展执行端使用同一入口的 `home_claim/home_scan/home_finish/claim/thread/profile_progress/complete/stop` 等动作；AI 不手动重放扩展执行迹。`next` 响应新增 `thread_withheld`：`null` 表示没有线程样本专项压制；对象形状为 `{"reason":...,"detail":...}`。
 
+首页 access 终态的唯一可恢复形状是 canonical account stop：`wrong_account`、登录/挑战/拒绝/整页限流、`rate_limit_unconfirmed`、以及零 viewport 的 `subrequest_limited` 会登记 `firefox_account_stops`，首页回执带 `status:"access_stop"` 与 `stop_id`；样本车道的 `wrong_account` 与既有 remote access stop 也同样链接 canonical stop。`wrong_account` 同时在回执和停点证据里保留有界 `identity_proof`（逐项 signal/href/handle/selector），首页停点立即开 `growth_home_alerts` 的 `access_stop` 告警。审查清除该 stop 后，下一次 `next/home_claim` 自动续下一批；不要用 SQL 改行。已有真实 viewport 读取后才遇到 `subrequest_limited` 的批次仍按部分读取 `completed` 收口，不把已完成的供给扫描硬改成账号停点。修复前遗留的 `phase:"stopped" + end_scope:"access" + stop_id:null` 首页行，由 `next` 在确认零平台写入/零入池后幂等迁移为同一种 canonical access stop，回执保留原现场并增加 `canonical_stop_repair`；这不是手工修库，迁移后仍必须走正常停点审查清除才续批。
+
+身份证明把主时间线、nav、aside/complementary、footer、dialog/HoverCard/DM drawer/#layers 等非账号切换区排除在账号行证据外；Who to follow/推荐位、静态页脚链接和 X 新静态路由（如 grok/articles/spaces）不再因为出现他人 profile 链接而构成 contradiction。真实切号仍以 nav/account chrome 的异账号锚或账号切换器证据判 `wrong`。
+
 - `publish_lane_active`：X 短帖/媒体发布单处于避让窗。 queued 单按 `due_at - publish_hold_before_seconds` 开始避让；`preparing/unknown` 只在 deadline 未过期时视为活占用；刚 confirmed 的发布在 `publish_hold_after_seconds` 内继续避让。避让只压尚未领取的 `authorized` 新样本，已经在 `thread_pending/profiles_pending` 的样本照常收尾。扩展轮询遇到这种响应时把 `growth_poll.stage:"next_thread_withheld"` 连同 `reason/lane/job_id/state` 写入心跳诊断；不要再把 `next_empty` 解读成无样本或死锁。发布占用经 canonical 结算清除后，同一 authorized 样本会在后续 next 正常派发。
 - `x_thread_lane_active`：新鲜（不超过 worker heartbeat freshness threshold）且完整可解析的受管扩展遥测报告 x-thread `active` 分段。遥测过期或不可解析时不能据此反推“空闲”，只是没有 x-thread 占用证据。
 - `thread_browser_tab_error_streak`：同一 growth run 尾部连续至少 3 个 `stopped/browser_tab_error` 且存执带 `reply_diagnostic.api_scan` 对象时，暂停发放新的 `authorized` 线程样本，到最近一次失败后 `technical_retry_max_seconds`（下限 60 秒）再放一只探针；任何 `captured`、访问停点或非 API-scan 形态会打断连击。修复前没有 `api_scan` 证据的历史行不计入连击，避免部署后旧账立即锁死验证。

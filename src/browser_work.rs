@@ -320,6 +320,11 @@ pub(crate) fn record_observed_stop(c:&Connection, account:&str, task:i64, reason
         if let Some(op)=result["operation"].as_str(){safe["operation"]=json!(op);}
         if let Some(notice)=result["visible_notice"].as_str(){safe["visible_notice"]=json!(notice);}
     }
+    if matches!(category,"x_growth_home"|"x_growth_thread"|"x_growth_profile") {
+        if result["identity_proof"].is_object(){safe["identity_proof"]=result["identity_proof"].clone();}
+        if let Some(surface)=result["surface"].as_str(){safe["surface"]=json!(surface);}
+        if result["legacy_repair"].is_object(){safe["legacy_repair"]=result["legacy_repair"].clone();}
+    }
     c.execute("INSERT INTO firefox_account_stop_network VALUES(?1,?2)",params![number,safe.to_string()])?;
     Ok(())
 }
