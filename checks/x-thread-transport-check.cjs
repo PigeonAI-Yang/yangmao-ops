@@ -650,6 +650,19 @@ const HOME_SIDEBAR_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
 <aside aria-label="Who to follow"><h2>Who to follow</h2>
   <a href="/recommended"><span>Recommended Person</span><span>@recommended</span></a>
 </aside>`;
+// Issue #353 实盘 stop #38 的更精确形态：推荐模块不是语义 aside，而是与
+// 应用根并列的 body 直接子级容器；容器自身的 innerText 汇聚多个推荐 handle。
+// 它既不是 nav/main/article，也不是账号 chrome，绝不能被 account_row_text
+// 当作登录账号矛盾证据。
+const HOME_SIBLING_RECOMMENDATION_ROOT_HTML = `<div id="react-root"><div>
+<nav role="navigation" aria-label="Primary"><a href="/home">Home</a><a href="/ymtuanlive" aria-label="Profile"></a>
+  <button data-testid="SideNav_AccountSwitcher_Button"><div data-testid="UserAvatar-Container-ymtuanlive"></div></button></nav>
+${HOME_TIMELINE}</div></div>
+<div><div><section><h2>Who to follow</h2>
+  <div><a href="/zhngly165618"><span>Zhang</span><span>@zhngly165618</span></a><button>Follow</button></div>
+  <div><a href="/satoruxgojo7"><span>Satoru</span><span>@satoruxgojo7</span></a><button>Follow</button></div>
+  <div><a href="/elonmusk"><span>Elon Musk</span><span>@elonmusk</span></a><button>Follow</button></div>
+</section></div></div>`;
 // 弹层/抽屉/HoverCard 同样不是账号切换区：其中他人链接与 handle 只能被排除，
 // 不能压过本号 nav/header 正信号形成 wrong。
 const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELINE}
@@ -1143,6 +1156,13 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
        sp.verdict === "confirmed" && sp.contradictions === 0 &&
        !sp.evidence.some(e => e.state === "contradiction" && (e.href === "/recommended" || (e.handles || []).includes("@recommended"))),
        sp);
+    const siblingRoot = makeProofPage(HOME_SIBLING_RECOMMENDATION_ROOT_HTML, HOME_URL, "7".repeat(32));
+    const srp = siblingRoot.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
+    ck("proof: body-level sibling recommendation root does not contradict own account",
+       srp.verdict === "confirmed" && srp.contradictions === 0 &&
+       !srp.evidence.some(e => e.state === "contradiction" &&
+         (e.handles || []).some(h => ["@zhngly165618", "@satoruxgojo7", "@elonmusk"].includes(h))),
+       srp);
     const overlay = makeProofPage(HOME_OVERLAY_RECOMMENDATIONS_HTML, HOME_URL, "6".repeat(32));
     const op = overlay.window.YangmaoIdentityProof.inPage("@ymtuanlive", HOME_URL);
     ck("proof: hovercard/dm/dialog profile links are not account-row contradictions",

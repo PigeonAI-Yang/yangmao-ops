@@ -32,13 +32,14 @@
   //                                按 pathname 比较）
   //     (b) account_row_href      全文档枚举 a[href]、排除区外路径匹配
   //                               （排除 main/article/[role=main]/nav 内部）
-  //     (c) account_row_text      排除区外元素 innerText 或 aria-label
-  //                               含 @handle（无 href 依赖）
+  //     (c) account_row_text      排除区外小型账号行 innerText 或 aria-label
+  //                               含 @handle（无 href 依赖）；布局容器、
+  //                               推荐列表和内容聚合块只作缺失，不作矛盾
   //     (d) legacy_testid         switcher/Profile_Link/avatar names 旧锚组
   //                               （X 放量期可能仍有旧 markup 会话）
   //   判 confirmed：exact_url 成立 + 无矛盾证据 + (a)(b)(c)(d) 至少两条独立命中。
   //   判 wrong（矛盾优先于一切）：任何证据锚点明确命中不同 account
-  //   （href 指向他人、文本只含他人 handle）。
+  //   （href 指向他人、账号 chrome 文本只含他人 handle）。
   //   中间态：只有一条独立证据命中、其余缺失（非矛盾）→ uncertain，
   //   探测循环不判 confirmed；零命中零矛盾 → unconfirmed。
   //   每条命中/矛盾/缺失逐项记账（信号名、命中值、来源选择器形态）。
@@ -101,7 +102,7 @@
     // 或资料锚旁有 Follow 控件，都说明这是内容推荐/用户列表。账号身份
     // 只许由账号 chrome（header/banner/dialog）或自证 handle 的独立账号行承证。
     const recommendationLike = el => {
-      for (let p = el?.parentElement, depth = 0; p && depth < 7; p = p.parentElement, depth++) {
+      for (let p = el, depth = 0; p && depth < 8; p = p.parentElement, depth++) {
         if (p === document.body || p === document.documentElement) break;
         const label = (p.getAttribute?.("aria-label") || "").trim();
         if (RECOMMENDATION_RE.test(label)) return true;
@@ -123,9 +124,24 @@
       }
       return false;
     };
+    // 文本证据必须来自一个小型账号行，不能来自包裹 main/nav/aside 的布局
+    // 容器或聚合多个 handle 的推荐/列表容器。实盘 X DOM 会把 Who to follow
+    // 作为 body 直接子级兄弟根挂载；这种根自身既不是排除区后代，也不是
+    // 账号 chrome，但它的 innerText 会汇聚全部推荐 handle。
+    const containsExcludedRegion = el => Boolean(el?.querySelector?.(EXCLUDED));
+    const accountTextCandidate = el => {
+      if (inExcluded(el)) return false;
+      const chrome = inAccountChrome(el);
+      if (!chrome && recommendationLike(el)) return false;
+      if (containsExcludedRegion(el)) return false;
+      if (handlesOf(el).length > 1) return false;
+      if (textOf(el).trim().length > 240) return false;
+      return true;
+    };
     const accountRowLink = a => {
-      if (inExcluded(a) || recommendationLike(a)) return false;
+      if (inExcluded(a)) return false;
       if (inAccountChrome(a)) return true;
+      if (recommendationLike(a)) return false;
       const named = profileName(pathOf(a));
       return Boolean(named && handlesOf(a).includes("@" + named));
     };
@@ -196,10 +212,12 @@
     }
 
     // (c) 账号行/块 innerText 或 aria-label 含 @handle（无 href 依赖）。
-    // 排除区外候选元素；只含他人 handle 而无本号 = 矛盾。
+    // 只有账号 chrome 里的异账号文本可作矛盾；推荐/列表/布局容器最多算缺失，
+    // 否则 body 兄弟根里的 Who to follow 会压过 nav/legacy 两条本号正信号。
     {
       const blocks = all(document, 'a[href],button,[role="button"],[role="link"],[aria-label],div,span')
-        .filter(el => handlesOf(el).length > 0).filter(el => !inExcluded(el) && !recommendationLike(el));
+        .filter(el => handlesOf(el).length > 0).filter(accountTextCandidate);
+      const contradictionBlocks = blocks.filter(inAccountChrome);
       const withOwn = blocks.filter(el => handlesOf(el).includes(handle));
       if (withOwn.length) {
         accountRow = accountRow || withOwn[0];
@@ -207,14 +225,14 @@
           handles: handlesOf(withOwn[0]).slice(0, 4),
           ancestors: ancestorsOf(withOwn[0]),
           selector: "row innerText/aria-label outside main/article/[role=main]/nav" });
-      } else if (blocks.length) {
+      } else if (contradictionBlocks.length) {
         rec("account_row_text", "contradiction", {
-          handles: [...new Set(blocks.flatMap(handlesOf))].slice(0, 6),
-          ancestors: ancestorsOf(blocks[0]),
-          selector: "row innerText/aria-label outside main/article/[role=main]/nav" });
+          handles: [...new Set(contradictionBlocks.flatMap(handlesOf))].slice(0, 6),
+          ancestors: ancestorsOf(contradictionBlocks[0]),
+          selector: "account chrome innerText/aria-label outside main/article/[role=main]/nav" });
       } else {
         rec("account_row_text", "miss",
-          { candidates: 0, exclusion_stats: exclusionStats });
+          { candidates: blocks.length, exclusion_stats: exclusionStats });
       }
     }
 
