@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -36,7 +36,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:quoteReadOnly===true});
   let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null,revertPaste=null,revertUsed=false,lateLoss=null;
-  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0;
+  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0,quoteStealUsed=false,tabActivations=0;
+  const scanActivationStates=[];
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
   const oldDraftId=draft.split("/").pop();
   const calls=[],texts=[],tabs=new Map();
@@ -63,10 +64,15 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           if(liveCoverRace>0&&/\/status\/\d+$/.test(url)){t.pendingUrl=url;t.url="https://x.com/ymtuanlive";raceLeft=liveCoverRace;}
           else t.url=url;
         }
-        if(active===true)t.active=true;
+        if(active===true){t.active=true;tabActivations++;}
       },
       async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");
         const t=tabs.get(id);
+        if(quoteStealBeforeScan&&quote&&id===1&&!quoteStealUsed){
+          quoteStealUsed=true;
+          t.active=false;
+          win.focused=false;
+        }
         if(createNavTicks>0&&t.url==="https://x.com/compose/articles"&&--createNavTicks===0)t.url=draft;
         if(t.pendingUrl&&--raceLeft<=0){t.url=t.pendingUrl;delete t.pendingUrl;}
         return t;},
@@ -82,6 +88,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       const [cmd,arg]=args;
       if(cmd===undefined)return [{result:timelineScan||{posts:[]}}];
       const tab=tabs.get(target.tabId);
+      if(["scan","readback","readback_deep"].includes(cmd))
+        scanActivationStates.push({cmd,active:tab?.active===true,focused:win.focused===true});
       calls.push(cmd);
       switch(cmd){
         case "scan":if(quoteScanAmbiguous)throw Error("quote_ambiguous");return [{result:quoteScanStuck?null:{empty:true}}];
@@ -92,8 +100,16 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           return [{result:{x:30+drift,y:50,w:80,h:30,hit:!noHit}}];
         }
         case "readback":
-        case "readback_deep":return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
-          quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
+          if(quoteCandidate&&tab?.url===post+"1"){
+            candidateReads++;
+            return [{result:candidateReads<=quoteDetailDelay?null:{url:post+"1"}}];
+          }
+          return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
+            quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
+        case "readback_deep":
+          if(quoteCandidate)return [{result:{candidate:post+"1",scan:{viewports:1,deep:true}}}];
+          return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
+            quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
         case "ready":return [{result:notReady?{pending:"button"}:true}];
         case "closed":if(neverClose)return [{result:false}];break;
         case "menu":case "quote":case "paste":case "submit":break;
@@ -265,7 +281,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     if(truncate)texts.pop();
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
-  return {result,calls,tabs,undoCalls,win,createdId};
+  return {result,calls,tabs,undoCalls,win,createdId,scanActivationStates,
+    get tabActivations(){return tabActivations}};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
 test("badge 429 is recorded; document and save stops still block",async()=>{
@@ -438,6 +455,17 @@ test("quote readonly scan still uses profile evidence when /quotes never hydrate
   for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
     assert.ok(!calls.includes(write),"read-only scan ran write step "+write);
 });
+test("quote readonly profile candidate waits for detail hydration before closing",async()=>{
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteScanStuck:true,quoteCandidate:true,quoteDetailDelay:2});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(result.dedup,true);
+  assert.equal(result.scan?.found,"profile_candidate");
+  assert.ok(calls.filter(c=>c==="readback").length>=3);
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"candidate read-only scan ran write step "+write);
+});
+
 test("quote readonly zero evidence is impossible while /quotes hydration is unknown",async()=>{
   const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteScanStuck:true});
   assert.equal(result.ok,false);
@@ -456,13 +484,23 @@ test("quote readonly ambiguous /quotes evidence remains fatal",async()=>{
     assert.ok(!calls.includes(write),"ambiguous read-only scan ran write step "+write);
 });
 test("quote readonly zero scan is explicit evidence and never clicks",async()=>{
-  const {result,calls}=await replay({quote:true,quoteReadOnly:true});
+  const {result,calls,win}=await replay({quote:true,quoteReadOnly:true});
+  assert.ok(win.calls.some(c=>c.focused===true),"read-only quote scan must activate the managed window before relying on timeline hydration");
   assert.equal(result.ok,true,JSON.stringify(result));
   assert.equal(result.scanClear,true);
   assert.equal(result.quoteUrl,undefined);
   for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
     assert.ok(!calls.includes(write),"read-only zero scan ran write step "+write);
 });
+test("quote readonly scan reactivates its managed tab before relying on hydration",async()=>{
+  const {result,scanActivationStates,tabActivations,win}=await replay({quote:true,quoteReadOnly:true,quoteStealBeforeScan:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.ok(scanActivationStates.length>0);
+  assert.ok(scanActivationStates.every(s=>s.active&&s.focused),JSON.stringify(scanActivationStates));
+  assert.ok(tabActivations>0,"scan tab reactivated after a competing lane steals it");
+  assert.ok(win.calls.filter(c=>c.focused===true).length>=2,"initial activation plus bounded scan reactivation");
+});
+
 test("quote-post existing intent switches to readonly scan and closes ALREADY QUOTED",async()=>{
   const {createHash}=await import("node:crypto");
   const http=await import("node:http");
@@ -873,6 +911,51 @@ test("a quote row whose longest leaf is the embedded article card still matches 
   assert.equal(scan(profile,[cardOnly]).candidate,undefined);
 });
 
+test("a timeline clipped candidate uses a canonical status link outside the quote card",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const clipped=body.slice(0,45)+"…显示更多";
+  const candidate=post+"1",candidateHref="/ymtuanlive/status/"+candidate.split("/status/")[1]+"?sort_replies=recency";
+  const article={parentElement:null};
+  const leaf={innerText:clipped,tagName:"DIV",hasAttribute:n=>n==="lang",closest:sel=>sel==="article"?article:null,contains:()=>false,parentElement:null};
+  const quoteBox={};
+  const embeddedArticle={};
+  const embeddedLink={href:post+"/",getAttribute:()=>post+"/",closest:sel=>sel==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]'?quoteBox:sel==="article"?embeddedArticle:null};
+  const ownLink={href:"https://x.com"+candidateHref,getAttribute:()=>candidateHref,querySelector:()=>null,closest:sel=>sel==="article"?article:null};
+  quoteBox.querySelector=q=>q==='a[href*="/status/"]'?embeddedLink:null;
+  const bareTime={closest:()=>null};
+  article.querySelector=q=>{
+    if(q==="time")return bareTime;
+    return null;
+  };
+  article.querySelectorAll=q=>{
+    if(q==="time")return [bareTime];
+    if(q==='a[href*="/status/"]'||q==='a[href]')return [embeddedLink,ownLink];
+    if(q==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')return [quoteBox];
+    if(q==="div,span,p")return [leaf];
+    return [];
+  };
+  const page=vm.runInNewContext(source,{URL,location:{href:profile},document:{querySelector:()=>({querySelectorAll:()=>[article]})}});
+  const result=page("readback",profile,body,"",identity(profile),post);
+  assert.equal(result.candidate,candidate,JSON.stringify(result));
+});
+
+test("a confirmed quote hit wins over another linkless hydrating match",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0],clip=body.slice(0,45)+"…显示更多";
+  const row=(href,text,links=[])=>({querySelector:q=>q==="time"?{closest:()=>({href})}:{innerText:text},
+    querySelectorAll:q=>q==='a[href]'?links.map(href=>({href})):[]});
+  const linkless={querySelector:q=>q==="time"?{closest:()=>null}:{innerText:clip},querySelectorAll:()=>[]};
+  const scan=(articles)=>{
+    const page=vm.runInNewContext(source,{URL,location:{href:profile},document:{querySelector:()=>({querySelectorAll:()=>articles})}});
+    return page("readback",profile,body,"",identity(profile),post);
+  };
+  assert.equal(scan([linkless,row(post+"1",body,[post])]).url,post+"1");
+  assert.equal(scan([linkless,row(post+"1",clip,[post])]).candidate,post+"1");
+});
+
 test("quote detail confirmation accepts the focal article and reads emoji alt text",()=>{
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
   const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
@@ -926,6 +1009,64 @@ test("readonly deep scan picks up a quote revealed only after scrolling",async()
   assert.equal(result.url,post+"1",JSON.stringify(result));
   assert.equal(scrolls,1);
   assert.equal(result.scan.deep,true);
+});
+
+test("readonly deep scan waits for a matched row permalink to hydrate",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const clipped=body.slice(0,45)+"…显示更多",candidate=post+"1";
+  const article={parentElement:null};
+  const leaf={innerText:clipped,tagName:"DIV",hasAttribute:n=>n==="lang",closest:sel=>sel==="article"?article:null,contains:()=>false,parentElement:null};
+  const quoteBox={};
+  const embeddedArticle={};
+  const embeddedLink={href:post,getAttribute:()=>post,closest:sel=>sel==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]'?quoteBox:sel==="article"?embeddedArticle:null};
+  const ownLink={href:"https://x.com/ymtuanlive/status/"+candidate.split("/status/")[1],getAttribute:()=>"/ymtuanlive/status/"+candidate.split("/status/")[1],querySelector:()=>null,closest:sel=>sel==="article"?article:null};
+  quoteBox.querySelector=q=>q==='a[href*="/status/"]'?embeddedLink:null;
+  const bareTime={closest:()=>null};
+  let bodyReads=0,hydrated=false;
+  article.querySelector=q=>q==="time"?bareTime:null;
+  article.querySelectorAll=q=>{
+    if(q==="div,span,p"){
+      bodyReads++;
+      if(bodyReads>=2)hydrated=true;
+      return [leaf];
+    }
+    if(q==="time")return [bareTime];
+    if(q==='a[href*="/status/"]'||q==='a[href]')return hydrated?[embeddedLink,ownLink]:[];
+    if(q==='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')return [quoteBox];
+    return [];
+  };
+  const column={querySelectorAll:q=>q==="article"?[article]:[],querySelector:()=>null};
+  const win={innerHeight:800,scrollY:0,scrollBy(){win.scrollY+=680;}};
+  const document={querySelector:()=>column,querySelectorAll:()=>[column],scrollingElement:{scrollTop:0},documentElement:{scrollTop:0}};
+  const page=vm.runInNewContext(source,{URL,location:{href:profile},document,window:win,setTimeout:fn=>fn()});
+  const result=await page("readback_deep",profile,body,"",identity(profile),post);
+  assert.equal(result.candidate,candidate,JSON.stringify(result));
+  assert.equal(win.scrollY,0,"matched row permalink hydration must be waited for in place before scrolling away");
+});
+
+test("a vanished linkless text match still blocks negative quote evidence",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
+  const source="("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")";
+  const body="内容".repeat(40)+"正确结尾",profile=post.split("/status/")[0];
+  const clipped=body.slice(0,45)+"…显示更多";
+  const article={parentElement:null};
+  const leaf={innerText:clipped,tagName:"DIV",hasAttribute:n=>n==="lang",closest:sel=>sel==="article"?article:null,contains:()=>false,parentElement:null};
+  const bareTime={closest:()=>null};
+  let bodyReads=0;
+  article.querySelector=q=>q==="time"?bareTime:null;
+  article.querySelectorAll=q=>{
+    if(q==="div,span,p")return ++bodyReads===1?[leaf]:[];
+    if(q==="time")return [bareTime];
+    return [];
+  };
+  const column={querySelectorAll:q=>q==="article"?[article]:[],querySelector:()=>null};
+  const win={innerHeight:800,scrollY:0,scrollBy(){win.scrollY+=680;}};
+  const document={querySelector:()=>column,querySelectorAll:()=>[column],scrollingElement:{scrollTop:0},documentElement:{scrollTop:0}};
+  const page=vm.runInNewContext(source,{URL,location:{href:profile},document,window:win,setTimeout:fn=>fn()});
+  const result=await page("readback_deep",profile,body,"",identity(profile),post);
+  assert.equal(result.diag?.reason,"quote_link_unconfirmed",JSON.stringify(result));
 });
 
 test("the server probe stops at the first access denial without reloading",async()=>{

@@ -122,18 +122,28 @@
       const owner=el.closest("article");
       return !owner||owner===article;
     };
+    const canonicalStatusUrl=el=>{
+      const raw=el?.getAttribute?.("href")||el?.href||"";
+      const m=String(raw).match(/^(?:https?:\/\/(?:www\.)?(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\/(\d{15,20})(?=[/?#]|$)/i);
+      return m?"https://x.com/"+m[1].toLowerCase()+"/status/"+m[2]:null;
+    };
+    const statusAnchors=article=>{
+      const scoped=[...(article.querySelectorAll?.('a[href*="/status/"]')||[])];
+      return scoped.length?scoped:[...(article.querySelectorAll?.('a[href]')||[])];
+    };
     const statusHref=article=>{
       const quotes=quoteRoots(article);
+      const usable=el=>el&&ownToArticle(el,article)&&!inQuoteish(article,el,quotes);
       const times=[...(article.querySelectorAll?.("time")||[])];
       if(!times.length){const one=article.querySelector?.("time");if(one)times.push(one);}
       for(const time of times){
-        const a=time.closest?.("a");
-        if(a?.href&&ownToArticle(a,article)&&!inQuoteish(article,a,quotes))return a.href;
+        const a=time.closest?.("a"),url=canonicalStatusUrl(a);
+        if(url&&usable(a))return url;
       }
-      const a=[...article.querySelectorAll('a[href]')].find(el=>
-        /^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(el.href)&&
-        !inQuoteish(article,el,quotes)&&ownToArticle(el,article));
-      return a?.href||null;
+      const links=statusAnchors(article).filter(usable).map(el=>({url:canonicalStatusUrl(el),time:Boolean(el.querySelector?.("time"))}))
+        .filter(link=>link.url);
+      const own=links.find(link=>link.time)||links[0];
+      return own?.url||null;
     };
     const label=el=>(el.getAttribute("aria-label")||el.innerText||"").trim();
     const repostControl=article=>{
@@ -189,7 +199,7 @@
       const rows=[],matches=new Set(),clipped=new Set();
       const inQuotes=postUrl?url===postUrl+"/quotes":url.endsWith("/quotes");
       const isDetail=/\/status\/\d+$/.test(url);
-      let ambiguous=false;
+      let ambiguous=false,linkPending=false;
       for(const [articleIndex,article] of items.entries()){
         const bodies=leafBodies(article);
         const raw=bodies[0]||"";
@@ -203,22 +213,30 @@
         let link=statusHref(article);
         if(!link&&isDetail&&articleIndex===0)link=url;
         const prefix=bodies.some(b=>b&&b.includes(text.slice(0,15)));
+        const linkDiag=(()=>{
+          const quotes=quoteRoots(article);
+          const usable=statusAnchors(article).filter(el=>ownToArticle(el,article)&&!inQuoteish(article,el,quotes));
+          return {status_links:usable.length,canonical_status_links:usable.filter(el=>canonicalStatusUrl(el)).length,
+            timed_status_links:usable.filter(el=>el.querySelector?.("time")).length};
+        })();
         rows.push({link:link?String(link).slice(-32):null,body_len:raw.length,prefix,match:match?match.kind:null,
-          ...(match?.shown_units?{shown_units:match.shown_units}: {})});
+          ...linkDiag,...(match?.shown_units?{shown_units:match.shown_units}: {})});
         if(!match)continue;
-        if(!link||!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
+        if(!link){linkPending=true;continue;}
+        if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(link)||url===link+"/quotes"||link===postUrl){
           ambiguous=true;continue;
         }
         if(isDetail&&link!==url)continue;
         // A matching post on the profile alone does not prove that it quotes
         // this article. A detail URL is followed only from a scoped candidate.
         if(!inQuotes&&!isDetail&&![...article.querySelectorAll('a[href]')].some(a=>
-          a.href.split(/[?#]/)[0]===postUrl))continue;
+          canonicalStatusUrl(a)===postUrl||a.href.split(/[?#]/)[0]===postUrl))continue;
         if(match.kind==="clipped_prefix")clipped.add(link);
         else matches.add(link);
       }
       const candidates=new Set([...matches,...clipped]);
       if(ambiguous||candidates.size>1)return {ambiguous:true,rows};
+      if(linkPending&&!matches.size&&!clipped.size)return {linkPending:true,rows};
       return {hit:[...matches][0],candidate:[...clipped][0],rows};
     };
     if(action==="scan"||action==="readback"){
@@ -226,6 +244,10 @@
       if(scanned.ambiguous){
         if(action==="readback")return {diag:{reason:"quote_ambiguous",href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
         throw Error("quote_ambiguous");
+      }
+      if(scanned.linkPending){
+        if(action==="readback")return {diag:{reason:"quote_link_unconfirmed",href:location.href.slice(0,120),articles:articles.length,rows:scanned.rows.slice(0,8)}};
+        return {pending:"quote_link_unconfirmed"};
       }
       if(scanned.hit)return {url:scanned.hit};
       if(scanned.candidate&&(action==="readback"||action==="scan"))return {candidate:scanned.candidate};
@@ -246,13 +268,27 @@
       return (async()=>{
         const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
         const scroller=()=>document.scrollingElement||document.documentElement;
-        let maxArticles=0,lastRows=[],viewports=0,stationary=0;
+        let maxArticles=0,lastRows=[],viewports=0,stationary=0,sawLinkPending=false;
         for(let round=0;round<8;round++){
           viewports=round+1;
-          const live=collectArticles();
+          let live=collectArticles();
           maxArticles=Math.max(maxArticles,live.length);
-          const scanned=quoteScan(live);
+          let scanned=quoteScan(live);
           lastRows=scanned.rows.slice(0,8);
+          if(scanned.linkPending){
+            sawLinkPending=true;
+            //  matched text with zero permalink is a hydration shell, not negative
+            // evidence. Wait in place briefly; scrolling away can interrupt X's
+            // virtualized row hydration and would lose the only candidate.
+            for(let hydrate=0;hydrate<2&&scanned.linkPending;hydrate++){
+              await wait(1000);
+              live=collectArticles();
+              maxArticles=Math.max(maxArticles,live.length);
+              scanned=quoteScan(live);
+              lastRows=scanned.rows.slice(0,8);
+            }
+            if(scanned.linkPending)return {diag:{reason:"quote_link_unconfirmed",href:location.href.slice(0,120),articles:live.length,rows:lastRows,viewports,deep:true}};
+          }
           if(scanned.ambiguous)return {diag:{reason:"quote_ambiguous",href:location.href.slice(0,120),articles:live.length,rows:lastRows,viewports,deep:true}};
           if(scanned.hit)return {url:scanned.hit,scan:{viewports,deep:true}};
           if(scanned.candidate)return {candidate:scanned.candidate,scan:{viewports,deep:true}};
@@ -263,8 +299,8 @@
           stationary=Math.abs(after-before)<4?stationary+1:0;
           if(stationary>=2)break;
         }
-        return {diag:{reason:maxArticles?"no_match":"no_articles",href:location.href.slice(0,120),
-          articles:maxArticles,rows:lastRows,viewports,deep:true}};
+        return {diag:{reason:sawLinkPending?"quote_link_unconfirmed":maxArticles?"no_match":"no_articles",
+          href:location.href.slice(0,120),articles:maxArticles,rows:lastRows,viewports,deep:true}};
       })();
     }
     if(action==="menu"){
@@ -360,7 +396,29 @@
     const postSubmitPage=u=>{try{const x=new URL(u);return x.origin==="https://x.com"&&(x.pathname==="/home"||x.pathname==="/ymtuanlive"||/^\/ymtuanlive\/status\/\d{15,20}(?:\/|$)/.test(x.pathname)||x.pathname===new URL(postUrl).pathname);}catch{return false;}};
     const id=(await open(quotes)).id;
     let scanState="loading";
+    // Reuse the x-read activation discipline in bounded form: all lanes share
+    // the managed workbench window, so another lane can steal the OS focus or
+    // active tab while a quote scan is waiting for X hydration. Positive DOM
+    // evidence remains valid even then, but zero/ambiguous hydration evidence
+    // is not; reactivate only when needed, at most three times per run.
+    const SCAN_FOCUS_REACTIVATE_MAX=3;
+    let scanFocusRecoveries=0;
+    const activateScanTab=async()=>{
+      if(scanFocusRecoveries>=SCAN_FOCUS_REACTIVATE_MAX)return false;
+      const t=await inspect(id);
+      const win=chrome.windows?.get?await chrome.windows.get(t.windowId).catch(()=>null):null;
+      if(!win)return false;
+      if(win.focused===true&&t.active===true)return false;
+      scanFocusRecoveries++;
+      if(win.focused!==true&&chrome.windows?.update)
+        await chrome.windows.update(t.windowId,{focused:true}).catch(()=>null);
+      if(t.active!==true&&chrome.tabs?.update)
+        await chrome.tabs.update(id,{active:true}).catch(()=>null);
+      return true;
+    };
+    const scanWithActivation=scan=>({...scan,focus_recoveries:scanFocusRecoveries});
     const act=async action=>{
+      if(action==="scan"||action==="readback"||action==="readback_deep")await activateScanTab();
       const t=await inspect(id);
       if(t.pendingUrl||t.status!=="complete")return null;
       // r143：让 owned 跟随合法的本流程 URL——目标帖/引用列表/带 quote_tweet_id 的引用编辑器（以及提交后只读 closed 的本号落点）。
@@ -431,14 +489,18 @@
           result=await act("readback_deep");
           if(!result)await sleep(500);
         }
-        if(result?.url)return {ok:true,quoteUrl:result.url,dedup:true,readOnly:true,scan:{...scan,found:"profile"}};
+        if(result?.url)return {ok:true,quoteUrl:result.url,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile"}};
         if(result?.candidate){
           const candidate=result.candidate;
           if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
             throw Error("quote_ambiguous");
           await navigate(candidate);
-          const detail=await act("readback");
-          if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scan,found:"profile_candidate"}};
+          let detail=null;
+          for(let k=0;k<12&&!detail?.url;k++){
+            detail=await act("readback");
+            if(!detail?.url)await sleep(500);
+          }
+          if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scanWithActivation(scan),found:"profile_candidate"}};
           throw Error("quote_scan_candidate_unconfirmed");
         }
         profileDiag=result?.diag||null;
@@ -447,8 +509,8 @@
       }
       scan.profile_diag=profileDiag;
       if(scan.quotes_empty===true&&scan.profile_clear===true)
-        return {ok:true,readOnly:true,scanClear:true,scan};
-      throw Error("quote_readonly_scan_uncertain:"+JSON.stringify(scan).slice(0,700));
+        return {ok:true,readOnly:true,scanClear:true,scan:scanWithActivation(scan)};
+      throw Error("quote_readonly_scan_uncertain:"+JSON.stringify(scanWithActivation(scan)).slice(0,700));
     }
     await navigate(postUrl);
     await check();
