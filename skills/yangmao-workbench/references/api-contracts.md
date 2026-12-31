@@ -552,11 +552,11 @@ GET/POST /api/days/:date/drafts/:fact/:channel/x-handoff/:rev
 - 上传链证据要求：每张审定图按内容 md5 强链（无 md5 时用 INIT 精确字节数+MIME 字节链）绑定到唯一 `media_id`；对应 FINALIZE 必须为 2xx；处理状态为同步 complete/succeeded，或整段上传管道静默约 3 秒的兜底成立。显式 failed、链绑定歧义、非 2xx、FINALIZE 不到终局或长时间无进展都 fail-closed。
 - composer 媒体要求：单图至少 `image_count>=1 && image_loaded=true`；有序多图数量必须等于审定图数且全部 loaded。未就绪不会点击发帖，终态是 `not_submitted`、常见 reason 为 `upload_never_started`、`upload_finalize_unconfirmed`、`upload_processing_failed` 或 `composer_media_not_ready`；这些失败发生在 intent 落库前，可安全重排，不构成半成品帖。
 - 成功 intent 的 `attachment_evidence` 必须带共享证据字段：`upload_finalize{ready,rounds,finalize_ms_span,media_ids,chain_proof,processing}`、`upload_counts`、`upload_diag`、有界脱敏 `upload_evidence` 与 `composer_media{image_count,image_loaded}`。服务端在落 intent 前复核数量、media_id、FINALIZE 2xx 与 composer 形状；缺字段或形状不符直接 409，意图确定未落盘，不接受旧版只凭 blob 预览的证据形状。
-- 提交后公开直读也会唤醒懒加载媒体：所有 expects-image/有序短帖都会 scrollIntoView 后等两个动画帧重读，媒体帖直读轮询窗比纯文更长。`image_count=0/image_loaded=false` 的首轮快照是 pending 证据，不是缺图定论。
+- 提交后公开直读也会唤醒懒加载媒体：所有 expects-image/有序短帖都会 scrollIntoView 后等两个动画帧重读，媒体帖直读轮询窗比纯文更长。媒体选择只排除真引用卡与外链预览卡；媒体被普通 `role=link` 包装或祖先带 `aria-hidden` 但仍有真实布局时仍计入作者配图。正文连续命中而 `image_count=0` 约 12 轮后允许一次受控整页 reload 再读，不能无限 reload；若仍不符，`media_samples` 会保留过滤前 pbs 媒体节点与祖先 `role/aria-hidden` 诊断。`image_count=0/image_loaded=false` 的首轮快照是 pending 证据，不是缺图定论。
 
 ## X 只读扫描（x-read）
 
-`POST /api/x-read-scan` 的 `order/list` 是同源只读排查口；`next/claim/finish` 只归已配对受管扩展。扫描标签在受管 workWindow 内导航前激活并聚焦窗口，探测期失焦最多按 `[300,1000,2000]` 毫秒延迟重激活 3 次，结案/失败归还激活前前台窗口与原 active 标签；`visibilityState` 仍是硬要求，但连续不可见最多等 `min(10分钟, deadline-15秒)`，超时以 `read_scan_visibility_timeout` 明确失败交回，receipt `detail.activation` 与 `detail.visibility_timeout` 带激活遥测、窗口几何/状态、扫描标签和前台取证。不得豁免 visibility，也不得把长时间不可见继续等到 lease 到期。
+`POST /api/x-read-scan` 的 `order/list` 是同源只读排查口；`next/claim/finish` 只归已配对受管扩展。扫描标签在受管 workWindow 内导航前激活并聚焦窗口，探测期失焦最多按 `[300,1000,2000]` 毫秒延迟重激活 3 次，结案/失败归还激活前前台窗口与原 active 标签；`visibilityState` 仍是硬要求，但 `timeline_scan` 连续不可见最多等 `min(10分钟, deadline-15秒)`，单帖 `status_verify` 收紧为 `min(2分钟, deadline-15秒)`，超时以 `read_scan_visibility_timeout` 明确失败交回，receipt `detail.activation` 与 `detail.visibility_timeout` 带激活遥测、窗口几何/状态、扫描标签和前台取证。所有 `executeScript` 注入都有 20 秒有界超时，永悬按 `script_injection_timeout` 明确失败交回；claim 后扩展心跳立即露出 `diagnostics.read_scan` 在途 job/kind/url/deadline，完成或失败后保留对应状态，不再只剩 null。不得豁免 visibility，也不得把长时间不可见或注入永悬继续等到 lease 到期。
 
 发布核验单在 `target.expects_media=true` 时会把媒体懒加载当 pending 处理：`status_verify` 找到正文骨架后先 scroll 唤醒并重读到完整直读窗，`timeline_scan` 命中指纹后也不立即收割，而是唤醒该候选并重读批量快照；扫描结果可用 `media_wait_rounds` 佐证等待发生过。这样仍读不到图才进入媒体裁决。队列同批到期时 publish_verify 的 `status_verify` 优先于 timeline 深扫；intent 已超出 12 小时 timeline 决策窗的旧补扫不再排头压制新直读单。
 
