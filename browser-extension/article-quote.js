@@ -54,7 +54,7 @@
     const onComposer=isComposeUrl(location.href);
     const composerAction=onComposer&&["paste","ready","target","submit"].includes(action);
     if(proof.verdict!=="confirmed"&&!composerAction&&action!=="closed"){
-      if(action==="readback")return {diag:{reason:"account_unconfirmed",verdict:proof.verdict||null,href:location.href.slice(0,120)}};
+      if(action==="readback"||action==="readback_deep")return {diag:{reason:"account_unconfirmed",verdict:proof.verdict||null,href:location.href.slice(0,120)}};
       return action==="scan"?{pending:"account"}:null;
     }
     // 12-20 testid 灭绝重建：primaryColumn→main/role=main exactly-1 兜底；
@@ -65,8 +65,9 @@
       return mains.length===1?mains[0]:null;
     })();
     if(!column&&action==="scan")return {pending:"column"};
-    if(!column&&action==="readback")return {diag:{reason:"no_column",href:location.href.slice(0,120)}};
-    const articles=column?[...column.querySelectorAll("article")].filter(a=>!a.parentElement?.closest("article")):[];
+    if(!column&&(action==="readback"||action==="readback_deep"))return {diag:{reason:"no_column",href:location.href.slice(0,120)}};
+    const collectArticles=()=>column?[...column.querySelectorAll("article")].filter(a=>!a.parentElement?.closest("article")):[];
+    const articles=collectArticles();
     const INTERACTIVE='a,button,[role="button"],[role="link"],[role="group"],time,[role="menu"],nav';
     // r162 实证（quote_readback_unknown, 2026-12-29 11589）：引用长文的钩帖行内嵌文章卡，
     // 卡片摘要叶块比多段评论的单段叶块更长，最长叶pick会拿到卡片文本而非评论正文，
@@ -152,12 +153,12 @@
       const leaves=pool.filter(el=>!pool.some(o=>o!==el&&el.contains(o)));
       return leaves.length===1?{el:leaves[0],kind:"contenteditable"}:null;
     };
-    const quoteScan=()=>{
+    const quoteScan=(items=collectArticles())=>{
       const rows=[],matches=new Set(),clipped=new Set();
       const inQuotes=postUrl?url===postUrl+"/quotes":url.endsWith("/quotes");
       const isDetail=/\/status\/\d+$/.test(url);
       let ambiguous=false;
-      for(const article of articles){
+      for(const article of items){
         const bodies=leafBodies(article);
         const raw=bodies[0]||"";
         // 逐叶匹配：任一候选叶 exact/exact_flat 即命中；仅截断命中时保留最强 clipped。
@@ -204,6 +205,34 @@
         .some(e=>!e.closest('article,aside,[role="dialog"]')&&e.getClientRects().length&&
           /^(还没有引用|還沒有引用|暂无引用|No quotes yet)[.!。]?$/i.test(e.innerText.trim()));
       return empty?{empty:true}:null;
+    }
+    if(action==="readback_deep"){
+      // 只读对账不能只信首屏：X 时间线是虚拟列表，quotes 页也可能延迟索引。
+      // 在同一页内有界向下扫描最多 8 屏；命中/候选立即交出，扫到底仍无命中
+      // 才给 no_match/no_articles 证据。它不点任何控件，也不构成自动删除授权。
+      return (async()=>{
+        const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+        const scroller=()=>document.scrollingElement||document.documentElement;
+        let maxArticles=0,lastRows=[],viewports=0,stationary=0;
+        for(let round=0;round<8;round++){
+          viewports=round+1;
+          const live=collectArticles();
+          maxArticles=Math.max(maxArticles,live.length);
+          const scanned=quoteScan(live);
+          lastRows=scanned.rows.slice(0,8);
+          if(scanned.ambiguous)return {diag:{reason:"quote_ambiguous",href:location.href.slice(0,120),articles:live.length,rows:lastRows,viewports,deep:true}};
+          if(scanned.hit)return {url:scanned.hit,scan:{viewports,deep:true}};
+          if(scanned.candidate)return {candidate:scanned.candidate,scan:{viewports,deep:true}};
+          const before=window.scrollY||scroller()?.scrollTop||0;
+          window.scrollBy(0,Math.max(500,(window.innerHeight||800)*0.85));
+          await wait(900);
+          const after=window.scrollY||scroller()?.scrollTop||0;
+          stationary=Math.abs(after-before)<4?stationary+1:0;
+          if(stationary>=2)break;
+        }
+        return {diag:{reason:maxArticles?"no_match":"no_articles",href:location.href.slice(0,120),
+          articles:maxArticles,rows:lastRows,viewports,deep:true}};
+      })();
     }
     if(action==="menu"){
       // 12-23 r140：不再依赖 column（main exactly-1）——全文档查目标 article，带诊断。
@@ -287,10 +316,11 @@
     throw Error("unknown_quote_action");
   }
 
-  async function run({postUrl,text},{open,inspect,invoke,check,until,sleep,owned,markDirty}){
+  async function run({postUrl,text,readOnly},{open,inspect,invoke,check,until,sleep,owned,markDirty}){
     if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(postUrl)||!text?.trim())throw Error("invalid_quote");
     const quotes=postUrl+"/quotes";
     const statusId=postUrl.split("/").pop();
+    const profile=postUrl.replace(/\/status\/\d+$/i,"");
     // r143：只接受本次目标帖的引用编辑器 URL（裸 /compose/post 兼容，带 quote_tweet_id 时必须等于目标帖 id）。
     const composeForThisQuote=u=>{try{const x=new URL(u);if(x.origin!=="https://x.com"||x.pathname.replace(/\/+$/,"")!=="/compose/post")return false;const q=x.searchParams.get("quote_tweet_id");return !q||q===statusId;}catch{return false;}};
     // 提交后 tab 可能回到目标帖、新引用帖、个人页或 home；closed 只读放行这些本号落点。
@@ -319,10 +349,24 @@
       owned.set(id,url);
       await sleep(6000);
     }
+    // 提交点击已经发出后，X 可能自行把本 tab 带离 composer/目标帖。此时再
+    // 用提交前 ownership 闸拦截只会丢掉 readback 证据；readback 导航强制把
+    // 同一个受管 tab 带回只读页面，绝不因此再点一次提交。
+    async function navigateReadback(url){
+      await inspect(id);
+      await chrome.tabs.update(id,{url});
+      owned.set(id,url);
+      await sleep(6000);
+    }
     await sleep(6000);
+    let quotesScanError=null;
     const existing=await until(()=>act("scan"),20000,"quote_scan_uncertain").catch(e=>{
-      if(e.message==="quote_scan_uncertain")throw Error(e.message+":"+scanState);
-      throw e;
+      const message=e.message==="quote_scan_uncertain"?e.message+":"+scanState:e.message;
+      // verifyOnly 对账不允许 /quotes 的索引/水合失败挡住主页证据：先记下
+      // 不确定原因继续扫主页；只有显式空态+主页清空才给 scanClear。写路径
+      // 仍按原纪律在这里 fail-closed，绝不进入点击链。
+      if(readOnly===true&&e.message==="quote_scan_uncertain"){quotesScanError=message;return {};}
+      throw Error(message);
     });
     if(existing.url)return {ok:true,quoteUrl:existing.url,dedup:true};
     // r162：截断命中（clipped_prefix）在 /quotes 预扫同样构成强候选——逐字坐实链：
@@ -339,6 +383,39 @@
       }
       if(detail?.url===scanCandidate)return {ok:true,quoteUrl:scanCandidate,dedup:true};
       throw Error("quote_scan_candidate_unconfirmed");
+    }
+    if(readOnly===true){
+      // verifyOnly quote 包是免 intent 的只读对账：/quotes 必须给显式空态，
+      // 主页必须已经水合出时间线且没有同文案钩帖，两份证据都成立才报
+      // scanClear。任何候选、歧义或加载不明都 fail-closed，绝不进入写路径。
+      const scan={quotes_empty:existing.empty===true,profile_clear:false,
+        ...(quotesScanError?{quotes_scan_error:quotesScanError}:{})};
+      await navigate(profile);
+      let profileDiag=null;
+      for(let round=1;round<=3&&!scan.profile_clear;round++){
+        let result=null;
+        for(let k=0;k<12&&!result;k++){
+          result=await act("readback_deep");
+          if(!result)await sleep(500);
+        }
+        if(result?.url)return {ok:true,quoteUrl:result.url,dedup:true,readOnly:true,scan:{...scan,found:"profile"}};
+        if(result?.candidate){
+          const candidate=result.candidate;
+          if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
+            throw Error("quote_ambiguous");
+          await navigate(candidate);
+          const detail=await act("readback");
+          if(detail?.url===candidate)return {ok:true,quoteUrl:candidate,dedup:true,readOnly:true,scan:{...scan,found:"profile_candidate"}};
+          throw Error("quote_scan_candidate_unconfirmed");
+        }
+        profileDiag=result?.diag||null;
+        if(profileDiag?.reason==="no_match"&&(profileDiag.articles|0)>0)scan.profile_clear=true;
+        else if(round<3){try{await chrome.tabs.reload(id);}catch(e){}await sleep(8000);}
+      }
+      scan.profile_diag=profileDiag;
+      if(scan.quotes_empty===true&&scan.profile_clear===true)
+        return {ok:true,readOnly:true,scanClear:true,scan};
+      throw Error("quote_readonly_scan_uncertain:"+JSON.stringify(scan).slice(0,700));
     }
     await navigate(postUrl);
     await check();
@@ -417,14 +494,30 @@
     }else if(target===true){
       if(await act("submit")!==true)throw Error("quote_submit_unconfirmed");
     }else throw Error("quote_submit_unconfirmed");
-    await until(()=>act("closed"),25000,"quote_close_timeout");
+    let closeTabChanged=null;
+    await until(async()=>{
+      try{return await act("closed");}
+      catch(e){
+        const message=String(e&&e.message||e);
+        // 点击已 dispatch 后，X 的自动导航/瞬态换页不是提交失败证据；
+        // 记录诊断并放行到只读 readback，由平台事实裁决，绝不直接判死。
+        if(message.startsWith("tab_changed")){
+          closeTabChanged=message;
+          try{
+            const detail=JSON.parse(message.slice(12));
+            if(detail.pending_url||detail.status!=="complete")return false;
+          }catch{}
+          return true;
+        }
+        throw e;
+      }
+    },25000,"quote_close_timeout");
     markDirty(id,false);
     // 12-23 r144：r143 实证新引用帖已公开在 @ymtuanlive 主页（status2135602362970730609），但 /quotes 回扫无果。
     // 同时查自己的主页时间线和目标 /quotes；每个落点最多3次，间隔受控 reload，全部带诊断。
-    const profile=postUrl.replace(/\/status\/\d+$/i,"");
     const readbackLog=[];
     async function readback(target,label){
-      await navigate(target);
+      await navigateReadback(target);
       for(let i=0;i<3;i++){
         let result=null;
         for(let k=0;k<12&&!result;k++){
@@ -436,7 +529,7 @@
           const candidate=result.candidate;
           if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
             throw Error("quote_ambiguous");
-          await navigate(candidate);
+          await navigateReadback(candidate);
           const detail=await act("readback");
           if(detail?.url===candidate)return candidate;
           readbackLog.push({page:"detail",round:i+1,reason:"quote_text_unconfirmed"});
@@ -450,8 +543,8 @@
     }
     let quoteUrl=await readback(profile,"profile");
     if(!quoteUrl)quoteUrl=await readback(quotes,"quotes");
-    if(quoteUrl)return {ok:true,quoteUrl};
-    throw Error("quote_readback_unknown:"+JSON.stringify(readbackLog).slice(0,1800));
+    if(quoteUrl)return {ok:true,quoteUrl,...(closeTabChanged?{closeTabChanged}:{})};
+    throw Error("quote_readback_unknown:"+JSON.stringify({closeTabChanged,readbackLog}).slice(0,1800));
   }
   globalThis.YangmaoArticleQuote={run};
 })();

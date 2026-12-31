@@ -87,8 +87,13 @@ fn intent_fields(p: &Value) -> ApiResult<Option<(IntentKind, String)>> {
             .and_then(|u| u.strip_prefix("https://x.com/ymtuanlive/status/"))
             .filter(|s| (15..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
             .ok_or_else(conflict)?;
-        if verify || q["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        if q["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err(conflict());
+        }
+        // verifyOnly 的 quote 包是只读幂等回查：允许进入扩展扫描，
+        // 但绝不推导/占用 quote intent，也不会进入 confirm 写路径。
+        if verify {
+            return Ok(None);
         }
         return Ok(Some((IntentKind::Quote, format!("quote:{post}"))));
     }
@@ -103,6 +108,22 @@ fn intent_fields(p: &Value) -> ApiResult<Option<(IntentKind, String)>> {
 
 pub(crate) fn intent(db: &rusqlite::Connection, p: &Value) -> ApiResult<Option<String>> {
     let Some((kind, preimage)) = intent_fields(p)? else {
+        // verifyOnly quote 不占 intent，但仍必须绑定同一 canonical dispatch row；
+        // 否则任何本地调用都能借只读扫描占用薄壳 SLOT。shape 已由 intent_fields
+        // 校验，此处只补与写路径同一 DB 事实闸。
+        if p["verifyOnly"].as_bool() == Some(true) && p.get("quote").is_some() {
+            let post = p["quote"]["postUrl"]
+                .as_str()
+                .and_then(|u| u.strip_prefix("https://x.com/ymtuanlive/status/"))
+                .ok_or_else(conflict)?;
+            let task = p["task"].as_i64().unwrap_or_default();
+            let day = p["day"].as_str().unwrap_or_default();
+            let fact = p["fact"].as_str().unwrap_or_default();
+            let digest = p["digest"].as_str().unwrap_or_default();
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM x_local_dispatch WHERE task=?1 AND day=?2 AND fact=?3 AND digest=?4 AND post=?5 AND channel='x_article' AND account='@ymtuanlive' AND state IN ('published','awaiting_quote_closure','quote_redelivering'))",rusqlite::params![task,day,fact,digest,post],|r|r.get::<_,bool>(0))? {
+                return Err(conflict());
+            }
+        }
         return Ok(None);
     };
     // intent_fields 已完成全部形状校验；此处只补 DB 判重。参数值从 packet
@@ -853,6 +874,29 @@ mod tests {
         c.execute("UPDATE x_local_dispatch SET state='awaiting_reconciliation'", []).unwrap();
         assert!(intent(&c, &p).is_err());
     }
+    #[test]
+    fn readonly_quote_scan_reserves_no_intent() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE x_local_dispatch(task,day,fact,channel,digest,post,state,account,carrier,intent,origin)",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO x_local_dispatch VALUES(13069,'2026-12-30','fact-q','x_article',?1,'2138622763204243933','quote_redelivering','@ymtuanlive','article_workbench',NULL,'https://x.com')",
+            ["b".repeat(64)],
+        )
+        .unwrap();
+        let mut p = json!({"task":13069,"day":"2026-12-30","fact":"fact-q","digest":"b".repeat(64),
+            "note":"","media":{},"verifyOnly":false,
+            "quote":{"postUrl":"https://x.com/ymtuanlive/status/2138622763204243933","text":"quote"}});
+        assert!(intent(&c, &p).unwrap().is_some());
+        p["verifyOnly"] = json!(true);
+        assert_eq!(intent(&c, &p).unwrap(), None);
+        c.execute("UPDATE x_local_dispatch SET state='awaiting_reconciliation'", [])
+            .unwrap();
+        assert!(intent(&c, &p).is_err());
+    }
+
     #[test]
     fn claim_once_and_never_replay_an_uncertain_submit() {
         let mut r = Run {
