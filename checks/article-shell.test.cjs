@@ -10,11 +10,15 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
     getAttribute(name){return name==="href"?this.href:null;}
     querySelectorAll(){return [];}
   }
-  const anchors=links.map(href=>Object.assign(new Element(),{href}));
-  const nav=Object.assign(new Element(),{querySelectorAll:()=>anchors});
+  const profileAnchors=links.map(href=>Object.assign(new Element(),{href}));
+  // 账号主导航夹具必须带运营静态路由：identity-proof 现在把个人资料页
+  // 页签 nav（只含 /target）排除在 nav_profile_href 外，避免扫描对象误作切号。
+  const homeAnchor=Object.assign(new Element(),{href:"https://x.com/home"});
+  const navAnchors=[homeAnchor,...profileAnchors];
+  const nav=Object.assign(new Element(),{querySelectorAll:()=>navAnchors});
   const switcher=Object.assign(new Element(),{innerText:handles});
   const ctx={Element,URL,location:new URL(href),getComputedStyle:()=>({visibility:"visible"}),
-    document:{querySelectorAll:q=>q==="nav"?[nav]:q.includes("Profile_Link")?anchors:
+    document:{querySelectorAll:q=>q==="nav"?[nav]:q.includes("Profile_Link")?profileAnchors:
       q.includes("AccountSwitcher")?[switcher]:q.includes("alertdialog")?Array.from({length:dialogs},()=>new Element()):[]}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);

@@ -84,7 +84,17 @@
     const rec = (signal, state, detail) => { evidence.push({ signal, state, ...(detail || {}) }); };
 
     const dialogs = [...(document.querySelectorAll('[role="dialog"],[role="alertdialog"]') || [])].filter(actualVisible);
-    const navs = all(document, "nav");
+    // nav_profile_href 只承证账号主导航。X 个人资料页自己的 Posts/Replies/Media
+    // 页签也是 nav，且天然含 /target 单段链接；若把任意 nav 都当账号导航，
+    // 采样对象本人会被误判成登录错号（实盘 stop #39）。账号主导航的判别
+    // 保持保守：不在 main/article/[role=main] 内容区内，且至少含一个运营
+    // 静态路由（home/explore/notifications/messages）。
+    const ACCOUNT_NAV_STATIC_PATHS = new Set(["/home", "/explore", "/notifications", "/messages"]);
+    const accountChromeNav = nav => {
+      if (nav.closest('main,article,[role="main"]')) return false;
+      return all(nav, "a[href]").some(a => ACCOUNT_NAV_STATIC_PATHS.has(pathOf(a)));
+    };
+    const navs = all(document, "nav").filter(accountChromeNav);
     // 账号行候选：全文档枚举 + 区域排除。census 形态 X 新 DOM 里 nav 无
     // header/banner 祖先（job46 解剖 scoped=false 死因），改用排除区保安全：
     // main/article/[role=main] 内部防撞自己帖子与名单头部的 handle 碰撞；
@@ -155,7 +165,7 @@
     let accountRow = null;
     let exclusionStats = { enumerated: 0, excluded_region: 0, filtered_invisible: 0 };
 
-    // (a) nav 内 a[href] 路径精确匹配
+    // (a) 账号主导航内 a[href] 路径精确匹配
     {
       const anchors = navs.flatMap(n => all(n, "a[href]"));
       const hits = [], wrongs = [];
