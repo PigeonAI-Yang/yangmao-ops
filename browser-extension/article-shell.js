@@ -19,8 +19,11 @@
     } while(Date.now()<end);
     throw Error(reason);
   }
-  // 全块签名（忽略 key）：粘贴前后比对，签名没变=编辑器零插入。
-  const blockSig=blocks=>blocks.map(b=>b.type+"\u0001"+b.text).join("\u0002");
+  // 正文签名（忽略 key、零宽占位字符和无正文 unstyled 块）：粘贴前后比对，
+  // 签名没变=编辑器零插入或完整回滚；atomic 空块保留，图片缺失不会混进来。
+  const blockSig=blocks=>blocks
+    .filter(b=>b.type!=="unstyled"||(b.text||"").replace(/\u200b/g,"").trim())
+    .map(b=>b.type+"\u0001"+(b.text||"").replace(/\u200b/g,"")).join("\u0002");
 
   // Serialized by chrome.scripting. No caller-supplied selectors or expressions.
   // 身份证明已迁 identity-proof.js（12-20 testid 灭绝重建）：identitySrc 由
@@ -509,6 +512,15 @@
           outcome.windowFocus=await focusWindow();
           const imageEvidence={segment:outcome.segment,before:{window:await readWindowFocus(),page:await pageFocus()}};
           (outcome.imageEvidence??=[]).push(imageEvidence);
+          // 插图之前先核验已装载正文。Draft 可能在两段之间异步回滚；
+          // 不把这步分开时，段前丢文本会被误记成插图改坏正文。
+          const preImage=await waitForBlocks(loaded,()=>exec(main,"texts"),sleep,8000);
+          imageEvidence.before.expected=loaded.length;
+          imageEvidence.before.actual=preImage.actual.length;
+          if(preImage.missing.length||preImage.mismatched.length){
+            imageEvidence.before.diff={missing:preImage.missing.slice(0,5),mismatched:preImage.mismatched.slice(0,5)};
+            throw Error("pre_image_text_reverted");
+          }
           await exec(main,"pasteImage",packet.media[seg.ref]);
           await until(async()=>{const s=await state();return s.imgs===before+1&&!s.busy;},60000,"image_missing");
           await sleep(6000);
@@ -539,15 +551,32 @@
             pasteDebug.attempts=attempt;
             pasteDebug.missing=result.missing.length;
             pasteDebug.mismatched=result.mismatched.length;
+            let postPaste=null;
             if(!result.missing.length&&!result.mismatched.length){
-              loaded.push(...segmentTexts);
-              pasted=true;
-              break;
+              // 单次命中不等于落地：X/Draft 可能在 autosave/重提交时把刚粘贴的
+              // 片段回滚。沿用原 2 秒静置窗口后连续读两次，读数一致且仍逐字
+              // 匹配才允许进入下一段；回滚按本次粘贴失败走同一 retry/undo 路径。
+              await sleep(2000);
+              const settledFirst=await exec(main,"texts");
+              await sleep(250);
+              const settledSecond=await exec(main,"texts");
+              const consistent=blockSig(settledFirst)===blockSig(settledSecond);
+              const settled=compareBlocks(candidate,settledSecond);
+              pasteDebug.stability={consistent,missing:settled.missing.length,mismatched:settled.mismatched.length};
+              pasteDebug.missing=settled.missing.length;
+              pasteDebug.mismatched=settled.mismatched.length;
+              postPaste=settledSecond;
+              if(consistent&&!settled.missing.length&&!settled.mismatched.length){
+                loaded.push(...segmentTexts);
+                pasted=true;
+                break;
+              }
             }
-            // 粘贴零插入时编辑器没有产生新 undo 级，此时 undo 会吃掉上一次
-            // 真实编辑（图片块或前段文字）。签名没变=零插入，跳过撤销直接
-            // 重试；签名变了才是真实的部分插入，撤销并核对恢复到精确前缀。
-            const postPaste=await exec(main,"texts");
+            // 粘贴零插入或静置期完整回滚时编辑器没有保留新 undo 级，此时 undo
+            // 会吃掉上一次真实编辑（图片块或前段文字）。签名没变=零插入/完整
+            // 回滚，跳过撤销直接重试；签名变了才是真实的部分插入，撤销并核对
+            // 恢复到精确前缀。
+            postPaste??=await exec(main,"texts");
             if(blockSig(prePaste)===blockSig(postPaste)){
               pasteDebug.zeroInsert++;
               await sleep(500);
@@ -564,7 +593,6 @@
             await sleep(500);
           }
           if(!pasted)throw Error("text_paste_incomplete");
-          await sleep(2000);
         }
       }
       await exec(main,"cleanup");
