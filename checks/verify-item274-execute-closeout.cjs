@@ -62,6 +62,15 @@ function sha256Hex(bytes) {
   return nodeCrypto.createHash("sha256").update(bytes).digest("hex");
 }
 
+function md5Hex(bytes) {
+  return nodeCrypto.createHash("md5").update(bytes).digest("hex");
+}
+
+function singleImage() {
+  const bytes = Buffer.from("item274-single-image-finality");
+  return {bytes, mime: "image/png", href: "/api/days/2026-12-16/media/single/" + sha256Hex(bytes), id: sha256Hex(bytes)};
+}
+
 function orderedImages() {
   return [
     {bytes: Buffer.from("item274-ordered-image-1"), mime: "image/png", href: "/api/days/2026-12-16/media/ordered-a/" + sha256Hex(Buffer.from("item274-ordered-image-1"))},
@@ -109,6 +118,31 @@ function addGraphql(state, {requestId, url, status = 200, body}) {
   );
 }
 
+function addUploadEvent(state, {requestId, url, status = 200, body = "{}", postData = ""}) {
+  state.networkBodies[requestId] = body;
+  state.networkQueue.push(
+    {method: "Network.requestWillBeSent", params: {requestId, request: {url, postData}, type: "XHR", wallTime: state.now / 1000}},
+    {method: "Network.responseReceived", params: {requestId, response: {url, status}}},
+    {method: "Network.loadingFinished", params: {requestId, encodedDataLength: body.length}},
+  );
+}
+
+function addUploadChain(state, image, mediaId, {finalize = true, processingBody = "{}"} = {}) {
+  const base = "https://upload.x.com/i/media/upload.json";
+  addUploadEvent(state, {
+    requestId: "up-init-" + mediaId,
+    url: base + "?command=INIT&total_bytes=" + image.bytes.length + "&media_type=" + encodeURIComponent(image.mime),
+    body: JSON.stringify({media_id_string: mediaId}),
+  });
+  if (finalize) {
+    addUploadEvent(state, {
+      requestId: "up-finalize-" + mediaId,
+      url: base + "?command=FINALIZE&media_id=" + mediaId + "&original_md5=" + md5Hex(image.bytes),
+      body: processingBody,
+    });
+  }
+}
+
 function tweetCreateBody(restId) {
   const result = {
     rest_id: restId,
@@ -131,6 +165,12 @@ function tweetDetailBody(statusId, media) {
 }
 
 function setupNetwork(state, opts) {
+  if (opts.media && opts.uploadFinalized) addUploadChain(state, opts.media, "901234567890123456");
+  if (opts.media && opts.uploadInitOnly) addUploadChain(state, opts.media, "901234567890123456", {finalize: false});
+  if (opts.ordered && (opts.uploadFinalized || opts.uploadInitOnly)) {
+    opts.images.forEach((im, i) => addUploadChain(state, im, "90223456789012345" + i,
+      {finalize: opts.uploadFinalized === true}));
+  }
   if (opts.mutationDirect) {
     addGraphql(state, {
       requestId: "req-create-direct",
@@ -180,19 +220,32 @@ function shortFailureState(opts, url, possiblyDirty, account) {
 function composerResult(state, opts, tabId, input) {
   const doc = state.docByTab.get(tabId) || `doc-${tabId}`;
   const ordered = Array.isArray(input?.orderedSha);
+  const single = Boolean(input?.media);
   const tiles = ordered ? (opts.orderedTiles || [
     {key: "tile-1", src: "blob:item274-1", loaded: true, sha: "sha-1", img_complete: true, img_nw: 100, img_nh: 100, src_kind: "blob", media_id: null, aspect: 1},
     {key: "tile-2", src: "blob:item274-2", loaded: true, sha: "sha-2", img_complete: true, img_nw: 100, img_nh: 100, src_kind: "blob", media_id: null, aspect: 1},
   ]) : null;
+  const singleCount = opts.composerImageCount ?? (single ? 1 : 0);
+  const singleLoaded = opts.composerImageLoaded ?? single;
+  const orderedCount = ordered ? tiles.length : 0;
+  const imageCount = ordered ? orderedCount : singleCount;
+  const imageLoaded = ordered ? tiles.every(t => t.loaded) : Boolean(single && singleLoaded);
+  const legacyReady = opts.composerLegacyReady ?? true;
   return {
     account: input?.account,
     body: input?.body,
-    ready: true,
+    ready: legacyReady,
     textMatches: true,
     editor: true,
     documentId: doc,
-    previewSrc: null,
-    attachmentCount: ordered ? tiles.length : 0,
+    previewSrc: single ? "blob:item274-single" : null,
+    attachmentCount: imageCount,
+    image_count: imageCount,
+    image_loaded: imageLoaded,
+    imageReady: single ? imageLoaded : false,
+    uploadedSha: single ? input.media.sha : null,
+    imageWidth: single ? input.media.width : null,
+    imageHeight: single ? input.media.height : null,
     uploadError: false,
     diagnostics: {mount_signature: "stable", location_href: COMPOSE},
     ...(ordered ? {orderedTiles: tiles, orderedDiag: {containers: 1, tileImages: tiles.length, inputFiles: [tiles.length], inputCount: 1, alertText: ""}} : {}),
@@ -371,6 +424,8 @@ function makeChrome(state, opts) {
       getManifest: () => manifest,
       getURL: p => "chrome-extension://item274-test/" + String(p || "").replace(/^\//, ""),
       onMessage: runtimeEvents.onMessage,
+      onInstalled: runtimeEvents.onInstalled,
+      onStartup: runtimeEvents.onStartup,
       sendMessage: async () => ({}),
     },
     storage: {local: storageApi(state.localStore), session: storageApi(state.sessionStore)},
@@ -477,6 +532,7 @@ function fakeDirect(state, opts, body) {
     return hit;
   }
   if (body?.action === "intent") {
+    state.intentCalls.push(body);
     return opts.intentResponse || {recorded: true, id: state.job.id, intent_at: opts.intentAt || "2026-12-16T08:01:00Z"};
   }
   if (body?.action === "bind_tab") return {ok: true};
@@ -508,6 +564,7 @@ function harness(opts = {}) {
     finishCalls: [],
     finishResolvers: [],
     mediaCalls: [],
+    intentCalls: [],
     mediaByPath: {},
     editorText: "",
     networkBodies: {},
@@ -645,6 +702,7 @@ async function run() {
   {
     const h = harness({
       ordered: true,
+      uploadFinalized: true,
       tweetDetail: {media: [
         {id_str: "1111111111", media_key: "TWEETKEY1"},
         {id_str: "2222222222", media_key: "TWEETKEY2"},
@@ -711,6 +769,52 @@ async function run() {
       h.state.finishCalls[0].receipt?.reason === "tab_navigation_not_started" &&
       h.state.finishCalls[0].receipt?.stage === "published_profile",
       JSON.stringify({result, finish: finishSummary(h.state), windows: h.state.windowCreates}));
+  }
+  {
+    const media = singleImage();
+    const h = harness({media, uploadInitOnly: true, mutationDirect: true, hintPermalink: null});
+    await h.execute({id: h.job.id}, null);
+    check("single image without FINALIZE fails closed before intent", h.state.finishCalls.length === 1 &&
+      h.state.finishCalls[0].state === "not_submitted" &&
+      h.state.finishCalls[0].receipt?.reason === "upload_finalize_unconfirmed" &&
+      h.state.intentCalls.length === 0 &&
+      h.state.finishCalls[0].receipt?.upload_counts?.init === 1,
+      JSON.stringify({finish: finishSummary(h.state), intents: h.state.intentCalls.length,
+        receipt: h.state.finishCalls[0]?.receipt}));
+  }
+  {
+    const media = singleImage();
+    const h = harness({media, uploadFinalized: true, composerImageCount: 0, composerImageLoaded: false, mutationDirect: true, hintPermalink: null});
+    await h.execute({id: h.job.id}, null);
+    check("single composer media count/load mismatch fails closed before intent", h.state.finishCalls.length === 1 &&
+      h.state.finishCalls[0].state === "not_submitted" &&
+      h.state.finishCalls[0].receipt?.reason === "composer_media_not_ready" &&
+      h.state.intentCalls.length === 0,
+      JSON.stringify({finish: finishSummary(h.state), intents: h.state.intentCalls.length,
+        receipt: h.state.finishCalls[0]?.receipt}));
+  }
+  {
+    const media = singleImage();
+    const h = harness({media, uploadFinalized: true, mutationDirect: true, hintPermalink: null,
+      publicImageCount: 1, publicOverride: () => ({image_loaded: true})});
+    const result = await h.execute({id: h.job.id}, null);
+    const evidence = h.state.intentCalls[0]?.attachment_evidence;
+    check("single finalized upload records shared finality evidence", result && result.state === "confirmed" &&
+      h.state.intentCalls.length === 1 && evidence?.upload_finalize?.ready === true &&
+      evidence?.upload_counts?.finalize === 1 && Array.isArray(evidence?.upload_evidence) &&
+      evidence?.composer_media?.image_count === 1 && evidence?.composer_media?.image_loaded === true,
+      JSON.stringify({result, finish: finishSummary(h.state), intents: h.state.intentCalls.length, evidence}));
+  }
+  {
+    const h = harness({ordered: true, uploadInitOnly: true, mutationDirect: true, hintPermalink: null});
+    await h.execute({id: h.job.id}, null);
+    check("ordered images without FINALIZE use same fail-closed finality gate", h.state.finishCalls.length === 1 &&
+      h.state.finishCalls[0].state === "not_submitted" &&
+      h.state.finishCalls[0].receipt?.reason === "upload_finalize_unconfirmed" &&
+      h.state.intentCalls.length === 0 &&
+      Array.isArray(h.state.finishCalls[0].receipt?.upload_evidence),
+      JSON.stringify({finish: finishSummary(h.state), intents: h.state.intentCalls.length,
+        receipt: h.state.finishCalls[0]?.receipt}));
   }
   for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"} ${r.name}${r.ok ? "" : " — " + JSON.stringify(r.detail)}`);
   console.log("execute closeout assertions: " + results.filter(r => r.ok).length + "/" + results.length);

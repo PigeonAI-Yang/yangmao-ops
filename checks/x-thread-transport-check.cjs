@@ -875,7 +875,9 @@ const COMPOSE_DIRTY_HTML = `${HOME_NAV}${COMPOSE_DIALOG}<footer><a href="/tos">æ
     ck("procfail: never clicks", world.clicks === 0, {clicks: world.clicks});
     ck("procfail: upload evidence transcript rides the failure",
        result && result.capture_forensics && Array.isArray(result.capture_forensics.upload_evidence) &&
-       result.capture_forensics.upload_evidence.some(e => e.command === "FINALIZE"),
+       result.capture_forensics.upload_evidence.some(e => e.command === "FINALIZE") &&
+       !result.capture_forensics.upload_evidence.some(e => e.command === "APPEND") &&
+       JSON.stringify(result.capture_forensics.upload_evidence).length <= 12000,
        result && result.capture_forensics && result.capture_forensics.upload_evidence);
   }
 

@@ -1107,6 +1107,72 @@ async function main() {
     ck("E4 mismatch", typeof r.location_mismatch === "string", r);
   }
 
+  // —— E5 publish_verify 扫描媒体懒加载：命中正文指纹不等于可收割；
+  // expects_media 的目标必须唤醒/等待配图节点，不能把首轮空媒体快照当事实 ——
+  {
+    const lazyStatusHtml = `<main><article>
+      <div class="h"><a href="/ymtuanlive"><span>羊毛团</span></a>
+        <a href="${PERM}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
+      <div class="b">Lazy media direct post body</div>
+    </article></main>`;
+    const dom = makeDom(lazyStatusHtml, PERM);
+    const S = loadScan(dom);
+    let evals = 0;
+    const adapter = {
+      evalIn: async (fn, args) => {evals++; return fn(...args);},
+      waiting: async () => {
+        if(!dom.window.document.querySelector('img[src*="pbs.twimg.com/media/"]')){
+          const img = dom.window.document.createElement("img");
+          img.setAttribute("src", "https://pbs.twimg.com/media/lazy/photo.jpg");
+          Object.defineProperty(img, "complete", {value: true});
+          Object.defineProperty(img, "naturalWidth", {value: 640});
+          Object.defineProperty(img, "naturalHeight", {value: 360});
+          dom.window.document.querySelector("article").appendChild(img);
+        }
+      },
+    };
+    const out = await S.run({packet:{kind:"status_verify",url:PERM,
+        target:{kind:"publish_verify",expects_media:true}},
+      deadline:new Date(Date.now()+10000).toISOString()}, adapter);
+    ck("E5 status_verify waits lazy media", out.status_result?.found?.image_count === 1 &&
+      out.status_result?.found?.image_loaded === true && evals >= 2,
+      {evals, found: out.status_result && out.status_result.found});
+  }
+  {
+    const lazyTimelineHtml = `<main><article>
+      <div class="h"><a href="/alice"><span>Alice</span></a>
+        <a href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
+      <div class="b">Lazy timeline media fingerprint body</div>
+    </article></main>`;
+    const dom = makeDom(lazyTimelineHtml, "https://x.com/alice");
+    const S = loadScan(dom);
+    let batchEvals = 0;
+    const adapter = {
+      evalIn: async (fn, args) => {
+        if(fn === S.readScanBatchInPage)batchEvals++;
+        return fn(...args);
+      },
+      waiting: async () => {
+        if(!dom.window.document.querySelector('img[src*="pbs.twimg.com/media/"]')){
+          const img = dom.window.document.createElement("img");
+          img.setAttribute("src", "https://pbs.twimg.com/media/lazy-timeline/photo.jpg");
+          Object.defineProperty(img, "complete", {value: true});
+          Object.defineProperty(img, "naturalWidth", {value: 640});
+          Object.defineProperty(img, "naturalHeight", {value: 360});
+          dom.window.document.querySelector("article").appendChild(img);
+        }
+      },
+    };
+    const out = await S.run({packet:{kind:"timeline_scan",url:ORIGIN+"/alice",
+        fingerprint:"Lazy timeline media fingerprint",max_viewports:1,
+        target:{kind:"publish_verify",expects_media:true}},
+      deadline:new Date(Date.now()+10000).toISOString()}, adapter);
+    const hit = out.posts.find(p => p.status_id === SID_A);
+    ck("E5 timeline fingerprint waits lazy media", out.stop_reason === "fingerprint_matched" &&
+      hit?.image_count === 1 && hit?.image_loaded === true && batchEvals >= 2,
+      {stop_reason: out.stop_reason, hit, batchEvals});
+  }
+
   // —— R7 sourceMedia 生产函数：单图字节包必须携带 md5，供跨文档 rebound 的上传会话证据归位 ——
   {
     const start = swSrc.indexOf("async function sourceMedia(send,pack){");
@@ -1118,7 +1184,7 @@ async function main() {
       const md5 = nodeCrypto.createHash("md5").update(bytes).digest("hex");
       const sandbox = {console, Uint8Array, DataView, Math, Number, String, Object, Array, Error, Promise, Blob,
         atob: value => Buffer.from(value, "base64").toString("binary"),
-        crypto,
+        crypto, URL,
         createImageBitmap: async () => ({width: 20, height: 10, close(){}})};
       sandbox.globalThis = sandbox;
       vm.createContext(sandbox);
@@ -1131,6 +1197,35 @@ async function main() {
       ck("R7 sourceMedia carries upload md5", got && got.sha === sha && got.md5 === md5 &&
         got.width === 20 && got.height === 10, got && {sha: got.sha, md5: got.md5, width: got.width, height: got.height});
     }
+  }
+
+  // —— R8 compactUploadEvidence 回执副本：APPEND 二进制不进表,
+  // INIT/FINALIZE 优先保留,诊断总量必须远在 receipt 存档帽以内 ——
+  {
+    const sandbox = {console, URL};
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(EXT, "upload-bind.js"), "utf8"), sandbox);
+    const entries = [
+      {command: "APPEND", at: 0, url: "https://upload.x.com/i/media/upload.json?command=APPEND&media_id=1",
+        postData: "binary".repeat(1000), responseStatus: 200, responseBody: "x".repeat(1000)},
+    ];
+    for (let i = 0; i < 4; i++) entries.push({command: "INIT", at: i + 1,
+      url: "https://upload.x.com/i/media/upload.json?command=INIT&total_bytes=100&media_type=image/png",
+      postData: "p".repeat(500), responseStatus: 200, responseBody: "b".repeat(700)});
+    for (let i = 0; i < 30; i++) entries.push({command: "STATUS", at: 10 + i,
+      url: "https://upload.x.com/i/media/upload.json?command=STATUS&media_id=90" + i,
+      postData: "p".repeat(500), responseStatus: 200, responseBody: "b".repeat(700)});
+    for (let i = 0; i < 4; i++) entries.push({command: "FINALIZE", at: 50 + i,
+      url: "https://upload.x.com/i/media/upload.json?command=FINALIZE&media_id=90123456789012345" + i,
+      postData: "p".repeat(500), responseStatus: 200, responseBody: "b".repeat(700)});
+    const compact = sandbox.YangmaoUploadBind.compactUploadEvidence(entries);
+    const bytes = JSON.stringify(compact).length;
+    ck("R8 compact upload evidence bounded and keeps finalize chain", bytes <= 12000 &&
+      !compact.some(e => e.command === "APPEND") &&
+      compact.filter(e => e.command === "FINALIZE").length === 4 &&
+      compact.filter(e => e.command === "INIT").length === 4,
+      {bytes, commands: compact.map(e => e.command)});
   }
 
   console.log(`shortpost-anchor-check: ${pass} passed, ${failn} failed`);

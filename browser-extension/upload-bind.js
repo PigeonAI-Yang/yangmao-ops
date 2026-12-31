@@ -510,6 +510,50 @@ function bindChains(approved, chains) {
   return { positions, all_bound: allBound, extra_sessions: extras };
 }
 
-const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof, collectUploadChains, bindChains };
+
+// 上传链路证据的有界副本：逐请求命令/参数/状态/响应体截断——回执
+// 需要能复盘 INIT→FINALIZE 协议全谱，但 APPEND 与二进制永不进表。
+// 短帖与长文/线程车道共用同一形状，避免各分支证据字段漂移。
+function compactUploadEvidence(entries) {
+  if (!Array.isArray(entries)) return null;
+  const compactUrl = (url) => {
+    try {
+      const u = new URL(url);
+      return u.pathname + "?" + [...u.searchParams.entries()]
+        .filter(([k]) => ["command", "media_id", "total_bytes", "media_type", "original_md5", "segment_index"].includes(k))
+        .map(([k, v]) => k + "=" + v).join("&");
+    } catch { return String(url || "").slice(0, 160); }
+  };
+  // APPEND 是分片二进制通道,请求体绝不进回执;INIT/FINALIZE 是服务端
+  // 复核链路的必需证据,优先于 STATUS/其他补充条目。再按 JSON 字节预算
+  // 截尾——这层证据是诊断,不允许把 finish receipt 顶破服务端存档帽。
+  const critical = [];
+  const supplemental = [];
+  for (const e of entries) {
+    if ((e.command || "") === "APPEND") continue;
+    (["INIT", "FINALIZE"].includes(e.command) ? critical : supplemental).push(e);
+  }
+  const out = [];
+  let budget = 12000;
+  for (const e of critical.concat(supplemental)) {
+    const item = {
+      command: e.command || null,
+      at: e.at || 0,
+      url: compactUrl(e.url).slice(0, 240),
+      postData: typeof e.postData === "string" ? e.postData.slice(0, 240) : null,
+      status: e.responseStatus ?? null,
+      body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 320) : null,
+      body_error: e.bodyError || null,
+    };
+    const cost = JSON.stringify(item).length + 1;
+    if (cost > budget) break;
+    out.push(item);
+    budget -= cost;
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof, collectUploadChains, bindChains, compactUploadEvidence };
 if (typeof module !== "undefined" && module.exports) module.exports = uploadBindApi;
 if (typeof globalThis !== "undefined") globalThis.YangmaoUploadBind = uploadBindApi;

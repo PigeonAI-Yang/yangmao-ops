@@ -114,9 +114,23 @@ fn regex_lite_status_url(url: &str) -> bool {
 // 待领取的最早到期单。串行纪律: 同一时间只有一份扫描在飞,
 // claimed 单未交回前不授下一单（与影子车道同一族约束）。
 fn next_queue_entry(tx: &Connection, at: &str) -> anyhow::Result<Option<i64>> {
-    Ok(tx.query_row("SELECT id FROM x_read_scan_jobs WHERE state='queued'
-        AND julianday(due_at)<=julianday(?1) AND julianday(deadline)>julianday(?1)
-        ORDER BY due_at,id LIMIT 1", [at], |r| r.get(0)).optional()?)
+    // 串行队列的生产 choke point 是「老 unknown 的 timeline 补扫排在前面,
+    // 一张一张 18 分钟深扫,后面的 status_verify 直读永远轮不到」。陈旧
+    // publish_verify timeline 单按 12h 决策窗已经不可证,直接跳过到 deadline
+    // 过期;publish_verify 的 status_verify 直读快且一锤定音,在同批到期单里
+    // 优先于 timeline 深扫。普通人工/读侧扫描仍按 due_at 先进先出。
+    Ok(tx.query_row("SELECT x.id FROM x_read_scan_jobs x WHERE x.state='queued'
+        AND julianday(x.due_at)<=julianday(?1) AND julianday(x.deadline)>julianday(?1)
+        AND NOT EXISTS(
+          SELECT 1 FROM browser_extension_jobs b
+          WHERE b.id=json_extract(x.packet,'$.target.publish_job_id')
+            AND json_extract(x.packet,'$.kind')='timeline_scan'
+            AND json_extract(x.packet,'$.target.kind')='publish_verify'
+            AND b.intent_at IS NOT NULL
+            AND julianday(?1)-julianday(b.intent_at)>0.5)
+        ORDER BY CASE WHEN json_extract(x.packet,'$.kind')='status_verify'
+            AND json_extract(x.packet,'$.target.kind')='publish_verify' THEN 0 ELSE 1 END,
+          x.due_at,x.id LIMIT 1", [at], |r| r.get(0)).optional()?)
 }
 
 pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
@@ -472,11 +486,29 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
         "intent_recorded": intent.is_some(),
     });
     let all_ok = checks.as_object().is_some_and(|m| m.values().all(|v| v == &json!(true)));
+    let non_media_ok = checks.as_object().is_some_and(|m| m.iter()
+        .all(|(k, v)| k == "media_match" || v == &json!(true)));
     out["candidate"] = cand.clone();
     out["checks"] = checks.clone();
     if !all_ok {
         out["settled"] = json!(false);
-        out["reason"] = json!("candidate_checks_failed");
+        // 媒体形状失配必须与「候选证据一般性不符」分开:正文/作者/时间窗/
+        // 链接全部吻合而媒体缺失或未加载时,帖子极有可能已发但缺图。
+        // 这绝不能靠 timeline 再扫消解,也不是可安全重发的 no_candidate;
+        // 终局事件沿用同一 reason,给 canonical 人工对账一个可机器分拣出口。
+        if matches!(media_shape,"single_v1"|"pure_text") && !media_ok && non_media_ok {
+            out["reason"] = json!("published_media_mismatch");
+            out["media_evidence"] = json!({
+                "expected_shape": media_shape,
+                "observed_image_count": cand["image_count"].clone(),
+                "observed_image_loaded": cand["image_loaded"].clone(),
+                "candidate_url": url,
+                "verify_kind": packet["kind"].clone(),
+                "canonical_disposition": "manual_reconcile_required_do_not_repost"
+            });
+        } else {
+            out["reason"] = json!("candidate_checks_failed");
+        }
         return Ok(out);
     }
     if media_heavy {
@@ -534,6 +566,33 @@ fn scan_in_flight(tx: &Connection, pub_id: i64) -> anyhow::Result<Option<i64>> {
         "SELECT id FROM x_read_scan_jobs WHERE state IN ('queued','claimed')
          AND json_extract(packet,'$.target.publish_job_id')=?1 LIMIT 1",
         [pub_id], |r| r.get(0)).optional()?)
+}
+
+// 已有精确 status_verify 在飞时，普通在途去重必须复用它；反之只有
+// 无 ID timeline_scan 在飞时，不得挡住 finish/mutation 刚拿到的直读目标。
+fn direct_scan_in_flight(tx: &Connection, pub_id: i64) -> anyhow::Result<Option<i64>> {
+    Ok(tx.query_row(
+        "SELECT id FROM x_read_scan_jobs WHERE state IN ('queued','claimed')
+         AND json_extract(packet,'$.target.publish_job_id')=?1
+         AND json_extract(packet,'$.target.tweet_rest_id') IS NOT NULL LIMIT 1",
+        [pub_id], |r| r.get(0)).optional()?)
+}
+
+fn status_id_from_url(url: &str) -> Option<String> {
+    let tail = url.split("/status/").nth(1)?;
+    let id: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    ((15..=20).contains(&id.len())).then_some(id)
+}
+
+fn unknown_package_receipt(tx: &Connection, pub_id: i64) -> anyhow::Result<Option<(Value, Value)>> {
+    let row: Option<(String, String)> = tx.query_row(
+        "SELECT package,COALESCE(receipt,'') FROM browser_extension_jobs
+         WHERE id=?1 AND purpose='publish' AND state='unknown' AND intent_at IS NOT NULL",
+        [pub_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((package, receipt)) = row else { return Ok(None) };
+    let package: Value = serde_json::from_str(&package)?;
+    let receipt: Value = serde_json::from_str(&receipt).unwrap_or_else(|_| json!({"unparsed_prior": receipt}));
+    Ok(Some((package, receipt)))
 }
 
 fn terminal_reconcile_event_exists(tx: &Connection, pub_id: i64) -> anyhow::Result<bool> {
@@ -609,16 +668,26 @@ fn mutation_rest_id_verdict(receipt: &Value) -> (bool, Option<String>, Vec<Strin
 
 #[allow(clippy::too_many_arguments)]
 fn order_scan_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt: &Value, at: &str,
-    max_viewports: u64, retry_of: Option<i64>, due_delay_seconds: i64, ordered_by: &str) -> anyhow::Result<Option<i64>> {
+    max_viewports: u64, retry_of: Option<i64>, due_delay_seconds: i64, ordered_by: &str,
+    direct_id_override: Option<&str>) -> anyhow::Result<Option<i64>> {
     settle_expired(tx, at)?;
-    if let Some(existing) = scan_in_flight(tx, pub_id)? { return Ok(Some(existing)); }
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let body_norm = norm(package["body"].as_str().unwrap_or(""));
     let mut fingerprint: String = body_norm.chars().take(30).collect();
     // item 274:创建响应只能贡献「唯一且可证成功」的直读目标。多个不同
     // ID、成功 ID 与错误码同现、只有 ID 没有 200 成功响应,都按冲突保留
     // 待核;此时不起后台扫描,更不能靠主页候选猜一个 ID 出来。
-    let (conflicting, rest_id, rest_ids) = mutation_rest_id_verdict(receipt);
+    let (mut conflicting, mut rest_id, rest_ids) = mutation_rest_id_verdict(receipt);
+    if let Some(id) = direct_id_override {
+        conflicting = false;
+        rest_id = Some(id.to_owned());
+    }
+    if let Some(existing) = scan_in_flight(tx, pub_id)? {
+        // 无直读目标的 timeline 对在途单一律复用；有直读目标时，旧的无 ID
+        // timeline 不得挡住精准 status_verify（#350 缺陷 A 的收口）。
+        if rest_id.is_none() { return Ok(Some(existing)); }
+        if let Some(direct) = direct_scan_in_flight(tx, pub_id)? { return Ok(Some(direct)); }
+    }
     let base = parse_rfc3339(at).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);
     let due_at = (base + chrono::Duration::seconds(due_delay_seconds)).to_rfc3339();
     let deadline = (base + chrono::Duration::minutes(30)).to_rfc3339();
@@ -641,13 +710,19 @@ fn order_scan_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt
             if h.chars().count() >= 12 { fingerprint = h.chars().take(30).collect(); }
         }
     }
+    let mut expects_media = package["media"]["id"].is_string()
+        || package["images"].as_array().is_some_and(|images| !images.is_empty());
+    if direct_id_override.is_some() { expects_media = true; }
     let mut packet = json!({
         "kind": kind, "url": url, "fingerprint": fingerprint,
         "max_viewports": max_viewports.min(6),
-        "target": {"publish_job_id": pub_id, "kind": "publish_verify"},
+        "target": {"publish_job_id": pub_id, "kind": "publish_verify", "expects_media": expects_media},
     });
     if let Some(id) = rest_id {
         packet["target"]["tweet_rest_id"] = json!(id);
+    }
+    if direct_id_override.is_some() {
+        packet["target"]["upgrade_from_timeline_media_pending"] = json!(true);
     }
     if let Some(prior) = retry_of {
         packet["target"]["retry_of"] = json!(prior);
@@ -663,7 +738,7 @@ fn order_scan_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt
 }
 
 pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Value, receipt: &Value, at: &str) -> anyhow::Result<Option<i64>> {
-    order_scan_for_unknown(tx, pub_id, package, receipt, at, 3, None, 0, "auto_unknown_verify")
+    order_scan_for_unknown(tx, pub_id, package, receipt, at, 3, None, 0, "auto_unknown_verify", None)
 }
 
 // viewport_cap/读取失败后的跟进下单。第一轮仍按 3 个 viewport 控制成本；
@@ -671,7 +746,9 @@ pub(crate) fn auto_order_for_unknown(tx: &Connection, pub_id: i64, package: &Val
 // 扫描完时贴着打满只读车道；force 只绕过「距离上一单至少 20 秒」的等候，
 // 不绕过在途单去重、次数帽或 mutation 冲突闸。
 fn order_followup_for_unknown(tx: &Connection, pub_id: i64, at: &str, force: bool) -> anyhow::Result<Option<i64>> {
-    if scan_in_flight(tx, pub_id)?.is_some() || terminal_reconcile_event_exists(tx, pub_id)? { return Ok(None); }
+    // 在途去重留在 order_scan_for_unknown 内按「是否有精准直读目标」分流：
+    // 无 ID timeline 可压住无目标补扫，但不得压住 mutation 已给出的 status_verify。
+    if terminal_reconcile_event_exists(tx, pub_id)? { return Ok(None); }
     let latest = latest_verify_scan(tx, pub_id)?;
     if let Some(row) = latest.as_ref() {
         if !verify_retry_waited(row, at, force) { return Ok(None); }
@@ -681,13 +758,12 @@ fn order_followup_for_unknown(tx: &Connection, pub_id: i64, at: &str, force: boo
         terminal_verify_event(tx, pub_id, "verify_scan_attempts_exhausted", json!({"attempts": attempts}))?;
         return Ok(None);
     }
-    let row: Option<(String, String, String)> = tx.query_row(
-        "SELECT package,COALESCE(receipt,''),intent_at FROM browser_extension_jobs
+    let intent_at: Option<String> = tx.query_row(
+        "SELECT intent_at FROM browser_extension_jobs
          WHERE id=?1 AND purpose='publish' AND state='unknown' AND intent_at IS NOT NULL",
-        [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    let Some((package, receipt, intent_at)) = row else { return Ok(None) };
-    let package: Value = serde_json::from_str(&package)?;
-    let receipt: Value = serde_json::from_str(&receipt).unwrap_or_else(|_| json!({"unparsed_prior": receipt}));
+        [pub_id], |r| r.get(0)).optional()?;
+    let Some(intent_at) = intent_at else { return Ok(None) };
+    let Some((package, receipt)) = unknown_package_receipt(tx, pub_id)? else { return Ok(None) };
     // 陈旧闸门:intent 沉出 timeline_scan 决策窗后,无直读目标的补扫
     // 永远证不成缺席也够不到候选,直接终局挂起等人工,不制造扫描风暴。
     let stale = match (parse_rfc3339(&intent_at), parse_rfc3339(at)) {
@@ -707,7 +783,7 @@ fn order_followup_for_unknown(tx: &Connection, pub_id: i64, at: &str, force: boo
     }
     let retry_of = latest.as_ref().map(|row| row.0);
     let ordered = order_scan_for_unknown(tx, pub_id, &package, &receipt, at, 6, retry_of,
-        VERIFY_SCAN_RETRY_DELAY_SECONDS, "auto_unknown_verify_retry")?;
+        VERIFY_SCAN_RETRY_DELAY_SECONDS, "auto_unknown_verify_retry", None)?;
     if ordered.is_none() {
         terminal_verify_event(tx, pub_id, "verify_scan_not_orderable",
             json!({"attempts": attempts, "retry_of": retry_of}))?;
@@ -719,10 +795,21 @@ fn order_followup_for_unknown(tx: &Connection, pub_id: i64, at: &str, force: boo
 // 修复前已经跑完的扫描），证据不足才按节律补扫。返回 true 表示本次事务
 // 要么改变了发布单/授权，要么补了一张新的核验单。
 fn reconcile_unknown_publish_job(tx: &Connection, pub_id: i64, at: &str) -> anyhow::Result<bool> {
-    if scan_in_flight(tx, pub_id)?.is_some() || terminal_reconcile_event_exists(tx, pub_id)? { return Ok(false); }
-    let state: Option<String> = tx.query_row("SELECT state FROM browser_extension_jobs
-        WHERE id=?1 AND purpose='publish' AND intent_at IS NOT NULL", [pub_id], |r| r.get(0)).optional()?;
-    if state.as_deref() != Some("unknown") { return Ok(false); }
+    if terminal_reconcile_event_exists(tx, pub_id)? { return Ok(false); }
+    let state_receipt: Option<(String, String)> = tx.query_row("SELECT state,COALESCE(receipt,'') FROM browser_extension_jobs
+        WHERE id=?1 AND purpose='publish' AND intent_at IS NOT NULL", [pub_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((state, receipt_raw)) = state_receipt else { return Ok(false) };
+    if state != "unknown" { return Ok(false); }
+    let mut direct_upgrade_overrides_inflight = false;
+    if scan_in_flight(tx, pub_id)?.is_some() {
+        // #350 缺陷 A 的兼容收口：若 finish 已给出唯一直读 ID，而在飞的是
+        // 抢跑的无 ID timeline_scan，允许继续补发 status_verify；否则沿用
+        // 在途去重，绝不让多张核验单并发打只读车道。
+        let receipt: Value = serde_json::from_str(&receipt_raw).unwrap_or_else(|_| json!({}));
+        let (conflicting, direct_id, _ids) = mutation_rest_id_verdict(&receipt);
+        if conflicting || direct_id.is_none() || direct_scan_in_flight(tx, pub_id)?.is_some() { return Ok(false); }
+        direct_upgrade_overrides_inflight = true;
+    }
     let latest = latest_verify_scan(tx, pub_id)?;
     if let Some(row) = latest.as_ref() {
         if row.1 == "done" {
@@ -741,16 +828,43 @@ fn reconcile_unknown_publish_job(tx: &Connection, pub_id: i64, at: &str) -> anyh
                     }
                     // 明确候选/媒体/冲突类证据不是「再扫一遍」能消解的，保留人工
                     // 对账事件；只有 no_candidate 才进入补扫。
+                    if settle["reason"] == "published_media_mismatch" && packet["kind"] == "timeline_scan" {
+                        // timeline 的 image_count=0/image_loaded=false 经常是懒加载
+                        // 未就绪快照。候选已按正文指纹命中，先把该候选升级为单帖
+                        // status_verify；只有完整直读仍缺图才允许 terminal。
+                        if let Some((package, receipt)) = unknown_package_receipt(tx, pub_id)? {
+                            let (_conflict, mutation_id, _ids) = mutation_rest_id_verdict(&receipt);
+                            let candidate_id = settle["candidate"]["url"].as_str().and_then(status_id_from_url);
+                            if let Some(direct_id) = mutation_id.or(candidate_id) {
+                                if let Some(scan_id) = order_scan_for_unknown(tx, pub_id, &package, &receipt, at, 6,
+                                    Some(row.0), VERIFY_SCAN_RETRY_DELAY_SECONDS, "auto_media_pending_status_verify",
+                                    Some(&direct_id))? {
+                                    event(tx, Some(scan_id), "publish_verify_status_upgrade", &json!({
+                                        "publish_job_id": pub_id,
+                                        "timeline_scan_job_id": row.0,
+                                        "tweet_rest_id": direct_id,
+                                        "why": "timeline candidate media observation is pending, not proof of absence"
+                                    }))?;
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
                     if settle["reason"] != "no_candidate" {
-                        terminal_verify_event(tx, pub_id, "verify_requires_manual_review", settle)?;
+                        let terminal_reason = if settle["reason"] == "published_media_mismatch" {
+                            "published_media_mismatch"
+                        } else {
+                            "verify_requires_manual_review"
+                        };
+                        terminal_verify_event(tx, pub_id, terminal_reason, settle)?;
                         return Ok(false);
                     }
                 }
             }
         }
-        if !verify_retry_waited(row, at, false) { return Ok(false); }
+        if !verify_retry_waited(row, at, direct_upgrade_overrides_inflight) { return Ok(false); }
     }
-    Ok(order_followup_for_unknown(tx, pub_id, at, false)?.is_some())
+    Ok(order_followup_for_unknown(tx, pub_id, at, direct_upgrade_overrides_inflight)?.is_some())
 }
 
 // 业务时钟入口：所有仍处 unknown 的发布单都不能静默挂账。已过 deadline
@@ -758,8 +872,11 @@ fn reconcile_unknown_publish_job(tx: &Connection, pub_id: i64, at: &str) -> anyh
 pub(crate) fn reconcile_unknown_publish_jobs(tx: &Connection, at: &str) -> anyhow::Result<usize> {
     let ids = {
         let mut st = tx.prepare("SELECT id FROM browser_extension_jobs
-            WHERE purpose='publish' AND state='unknown' AND intent_at IS NOT NULL ORDER BY id")?;
-        { let v = st.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?; v }
+            WHERE purpose='publish' AND state='unknown' AND intent_at IS NOT NULL
+              AND (receipt IS NOT NULL OR julianday(deadline)<=julianday(?1)
+                   OR (julianday(?1)-julianday(intent_at))*86400.0>90.0)
+            ORDER BY id")?;
+        { let v = st.query_map([at], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?; v }
     };
     let mut changed = 0usize;
     for id in ids {
@@ -773,11 +890,22 @@ pub(crate) fn reconcile_unknown_publish_jobs(tx: &Connection, at: &str) -> anyho
 pub(crate) fn unknown_reconcile_needed(c: &Connection, at: &str) -> anyhow::Result<bool> {
     let ids = {
         let mut st = c.prepare("SELECT id FROM browser_extension_jobs
-            WHERE purpose='publish' AND state='unknown' AND intent_at IS NOT NULL ORDER BY id")?;
-        { let v = st.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?; v }
+            WHERE purpose='publish' AND state='unknown' AND intent_at IS NOT NULL
+              AND (receipt IS NOT NULL OR julianday(deadline)<=julianday(?1)
+                   OR (julianday(?1)-julianday(intent_at))*86400.0>90.0)
+            ORDER BY id")?;
+        { let v = st.query_map([at], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?; v }
     };
     for id in ids {
-        if scan_in_flight(c, id)?.is_some() || terminal_reconcile_event_exists(c, id)? { continue; }
+        if terminal_reconcile_event_exists(c, id)? { continue; }
+        if scan_in_flight(c, id)?.is_some() {
+            let receipt_raw: String = c.query_row("SELECT COALESCE(receipt,'') FROM browser_extension_jobs WHERE id=?1",
+                [id], |r| r.get(0)).unwrap_or_default();
+            let receipt: Value = serde_json::from_str(&receipt_raw).unwrap_or_else(|_| json!({}));
+            let (conflicting, direct_id, _ids) = mutation_rest_id_verdict(&receipt);
+            if !conflicting && direct_id.is_some() && direct_scan_in_flight(c, id)?.is_none() { return Ok(true); }
+            continue;
+        }
         let latest = latest_verify_scan(c, id)?;
         let Some(row) = latest else { return Ok(true) };
         if row.1 == "done" || verify_retry_waited(&row, at, false) { return Ok(true); }
@@ -1002,7 +1130,8 @@ mod tests {
         assert_eq!(ms[4]["derived"]["tweet_rest_id"], json!("2130000000000000123"));
         assert_eq!(ms[0]["endpoint"], json!("CreateNoteTweet"), "结构化判定字段不动");
         // 落库→status_verify:auto_order 从裁剪后回执提出 rest_id,下 status_verify 单。
-        let package = json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7});
+        let package = json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7,
+            "media":{"id":"single-sha","mime":"image/png","href":"m"}});
         let scan_id = auto_order_for_unknown(&c, 42, &package, &capped, "2026-12-13T13:01:00Z").unwrap();
         assert!(scan_id.is_some(), "必须能下单");
         let packet: String = c.query_row(
@@ -1010,6 +1139,7 @@ mod tests {
         let pv: Value = serde_json::from_str(&packet).unwrap();
         assert_eq!(pv["kind"], json!("status_verify"), "快速通道不许退化成 timeline_scan");
         assert_eq!(pv["url"], json!("https://x.com/ymtuanlive/status/2130000000000000123"));
+        assert_eq!(pv["target"]["expects_media"], json!(true), "有图发布核验必须驱动扫描端等待媒体");
     }
 
     #[test]
@@ -1185,6 +1315,141 @@ mod tests {
         let id = auto_order_for_unknown(&c, 502, &package, &no_id, "2026-12-13T13:01:00Z").unwrap().unwrap();
         let packet: String = c.query_row("SELECT packet FROM x_read_scan_jobs WHERE id=?1", [id], |r| r.get(0)).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&packet).unwrap()["kind"], json!("timeline_scan"));
+    }
+
+    fn insert_single_unknown(c: &Connection, id: i64) {
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(?1,'unknown',?2,'2026-12-13','2026-12-13T13:00:00Z','{}','2026-12-13T14:00:00Z')",
+            params![id, json!({"body":"单图正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7,
+                "media":{"id":"single-sha","mime":"image/png","href":"m"}}).to_string()]).unwrap();
+    }
+
+    fn single_media_mismatch_scan() -> Value {
+        json!({"status_result":{"found":{"author":"ymtuanlive",
+            "url":"https://x.com/ymtuanlive/status/2130000000000000123",
+            "text":"单图正文锚定指纹abcdefghijklmnopqrstuvwxyz 后续内容",
+            "posted_at":"2026-12-13T13:00:05Z","image_count":0,"image_loaded":false}}})
+    }
+
+    #[test]
+    fn single_media_mismatch_is_distinguishable_not_generic_candidate_failure() {
+        let c = memdb();
+        insert_single_unknown(&c, 730);
+        let packet = json!({"kind":"status_verify","target":{"publish_job_id":730,"tweet_rest_id":"2130000000000000123"}});
+        let out = settle_publish_verify(&c, 730, &single_media_mismatch_scan(), &packet, "2026-12-13T13:02:00Z").unwrap();
+        assert_eq!(out["settled"], json!(false));
+        assert_eq!(out["reason"], json!("published_media_mismatch"), "{out}");
+        assert_eq!(out["checks"]["media_match"], json!(false));
+        assert_eq!(out["media_evidence"]["expected_shape"], json!("single_v1"));
+    }
+
+    #[test]
+    fn media_mismatch_reconcile_terminal_keeps_distinguishable_reason() {
+        let c = memdb();
+        schema(&c).unwrap();
+        insert_single_unknown(&c, 741);
+        let packet = json!({"kind":"status_verify","target":{"publish_job_id":741,"tweet_rest_id":"2130000000000000123"}});
+        c.execute("INSERT INTO x_read_scan_jobs(id,ordered_at,due_at,deadline,packet,state,finished_at,receipt,ordered_by)
+            VALUES(191,'2026-12-13T13:00:20Z','2026-12-13T13:00:20Z','2026-12-13T13:30:00Z',?1,'done','2026-12-13T13:01:00Z',?2,'auto_unknown_verify')",
+            params![packet.to_string(),json!({"outcome":"read","scan":single_media_mismatch_scan()}).to_string()]).unwrap();
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-13T14:00:01Z").unwrap();
+        assert_eq!(changed, 0, "媒体失配不得靠补扫或状态改写消化");
+        let terminal: Option<String> = c.query_row(
+            "SELECT json_extract(data,'$.reason') FROM x_read_scan_events WHERE kind='publish_verify_terminal'",
+            [], |r| r.get(0)).optional().unwrap();
+        assert_eq!(terminal.as_deref(), Some("published_media_mismatch"));
+        let detail_reason: Option<String> = c.query_row(
+            "SELECT json_extract(data,'$.detail.reason') FROM x_read_scan_events WHERE kind='publish_verify_terminal'",
+            [], |r| r.get(0)).optional().unwrap();
+        assert_eq!(detail_reason.as_deref(), Some("published_media_mismatch"));
+    }
+
+    #[test]
+    fn sweep_does_not_race_finish_before_receipt_exists() {
+        let c = memdb();
+        schema(&c).unwrap();
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(810,'unknown',?1,'2026-12-13','2026-12-13T13:00:00Z',NULL,'2026-12-13T14:00:00Z')",
+            [json!({"body":"测试正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7}).to_string()]).unwrap();
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-13T13:00:01Z").unwrap();
+        assert_eq!(changed, 0, "finish 尚未落库时 sweep 不得抢跑退化 timeline_scan");
+        let scans: i64 = c.query_row("SELECT COUNT(*) FROM x_read_scan_jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(scans, 0);
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-13T13:01:31Z").unwrap();
+        assert_eq!(changed, 1, "finish 宽限期过后才允许 sweep 接管");
+    }
+
+    #[test]
+    fn mutation_direct_id_overrides_inflight_blind_timeline_scan() {
+        let c = memdb();
+        schema(&c).unwrap();
+        let receipt = json!({"gen":"postverify-r1","reason":"original_media_unconfirmed",
+            "mutation_evidence":{"seen":true,"mutations":[
+                {"response_status":200,"derived":{"tweet_rest_id":"2130000000000000456"}}
+            ]}}).to_string();
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(812,'unknown',?1,'2026-12-13','2026-12-13T13:00:00Z',?2,'2026-12-13T14:00:00Z')",
+            params![json!({"body":"直读优先正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7,
+                "media":{"id":"single-sha","mime":"image/png","href":"m"}}).to_string(),receipt]).unwrap();
+        let blind = json!({"kind":"timeline_scan","url":"https://x.com/ymtuanlive","fingerprint":"直读优先正文锚定指纹",
+            "target":{"publish_job_id":812,"kind":"publish_verify"}});
+        c.execute("INSERT INTO x_read_scan_jobs(ordered_at,due_at,deadline,packet,state,ordered_by)
+            VALUES('2026-12-13T13:00:00Z','2026-12-13T13:00:00Z','2026-12-13T13:30:00Z',?1,'claimed','auto_unknown_verify')",
+            [blind.to_string()]).unwrap();
+        assert!(unknown_reconcile_needed(&c, "2026-12-13T13:00:01Z").unwrap(),
+            "写事务前预判不得被无 ID timeline 在途单蒙蔽");
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-13T13:00:01Z").unwrap();
+        assert_eq!(changed, 1, "拿到唯一 mutation rest_id 后不得被无 ID timeline 在途单压住");
+        let packet: String = c.query_row("SELECT packet FROM x_read_scan_jobs WHERE state='queued'", [], |r| r.get(0)).unwrap();
+        let packet: Value = serde_json::from_str(&packet).unwrap();
+        assert_eq!(packet["kind"], json!("status_verify"));
+        assert_eq!(packet["target"]["tweet_rest_id"], json!("2130000000000000456"));
+    }
+
+    #[test]
+    fn timeline_media_pending_upgrades_to_status_verify_instead_of_terminal() {
+        let c = memdb();
+        schema(&c).unwrap();
+        let prior = json!({"gen":"postverify-r1","reason":"original_media_unconfirmed"}).to_string();
+        c.execute("INSERT INTO browser_extension_jobs(id,state,package,day,intent_at,receipt,deadline)
+            VALUES(811,'unknown',?1,'2026-12-13','2026-12-13T13:00:00Z',?2,'2026-12-13T14:00:00Z')",
+            params![json!({"body":"单图正文锚定指纹abcdefghijklmnopqrstuvwxyz","fact":"F1","revision":1,"source_task":7,
+                "media":{"id":"single-sha","mime":"image/png","href":"m"}}).to_string(),prior]).unwrap();
+        let scan = json!({"posts":[{"author":"ymtuanlive",
+            "url":"https://x.com/ymtuanlive/status/2130000000000000123",
+            "text":"单图正文锚定指纹abcdefghijklmnopqrstuvwxyz 后续内容",
+            "posted_at":"2026-12-13T13:00:05Z","image_count":0,"image_loaded":false}]});
+        let packet = json!({"kind":"timeline_scan","target":{"publish_job_id":811,"kind":"publish_verify"}});
+        c.execute("INSERT INTO x_read_scan_jobs(id,ordered_at,due_at,deadline,packet,state,finished_at,receipt,ordered_by)
+            VALUES(192,'2026-12-13T13:00:20Z','2026-12-13T13:00:20Z','2026-12-13T13:30:00Z',?1,'done','2026-12-13T13:01:00Z',?2,'auto_unknown_verify')",
+            params![packet.to_string(),json!({"outcome":"read","scan":scan}).to_string()]).unwrap();
+        let changed = reconcile_unknown_publish_jobs(&c, "2026-12-13T13:01:25Z").unwrap();
+        assert_eq!(changed, 1, "timeline 瞬态缺图必须升级直读而不是终局");
+        let terminal: i64 = c.query_row("SELECT COUNT(*) FROM x_read_scan_events WHERE kind='publish_verify_terminal'", [], |r| r.get(0)).unwrap();
+        assert_eq!(terminal, 0);
+        let packet: String = c.query_row("SELECT packet FROM x_read_scan_jobs WHERE state='queued' AND id<>192", [], |r| r.get(0)).unwrap();
+        let packet: Value = serde_json::from_str(&packet).unwrap();
+        assert_eq!(packet["kind"], json!("status_verify"), "{packet}");
+        assert_eq!(packet["target"]["tweet_rest_id"], json!("2130000000000000123"));
+        assert_eq!(packet["target"]["expects_media"], json!(true),
+            "媒体 pending 升级单必须让扫描端等待懒加载配图");
+    }
+
+    #[test]
+    fn stale_timeline_verify_scan_never_heads_reconcile_queue() {
+        let c = memdb();
+        schema(&c).unwrap();
+        insert_unknown(&c, 800, "{}");
+        let stale_packet = json!({"kind":"timeline_scan","target":{"publish_job_id":800,"kind":"publish_verify"}});
+        let fresh_packet = json!({"kind":"timeline_scan","url":"https://x.com/ymtuanlive","target":{"kind":"manual"}});
+        c.execute("INSERT INTO x_read_scan_jobs(id,ordered_at,due_at,deadline,packet,state,ordered_by)
+            VALUES(201,'2026-12-14T00:00:00Z','2026-12-14T01:00:00Z','2026-12-14T02:30:00Z',?1,'queued','auto_unknown_verify_retry')",
+            [stale_packet.to_string()]).unwrap();
+        c.execute("INSERT INTO x_read_scan_jobs(id,ordered_at,due_at,deadline,packet,state,ordered_by)
+            VALUES(202,'2026-12-14T00:10:00Z','2026-12-14T01:10:00Z','2026-12-14T02:30:00Z',?1,'queued','manual')",
+            [fresh_packet.to_string()]).unwrap();
+        assert_eq!(next_queue_entry(&c, "2026-12-14T01:20:00Z").unwrap(), Some(202),
+            "陈旧 publish_verify timeline 补扫不得压住整条串行对账队列");
     }
 }
 

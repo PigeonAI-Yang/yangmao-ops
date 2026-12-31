@@ -1283,7 +1283,8 @@ async function main(){
     if(startMedia<0||endMedia<0)throw Error("photo verification extraction failed");
     const verifyPhoto=vm.runInNewContext("(input=>{const {row,expected}=input;"+
       "const direct=true, tweet='article', cardSelector='card', checked={},clocks=[{}],"+
-      "rendered=e=>e.shown,emojiObservation=null,innerHeight=600;"+
+      "rendered=e=>e.shown,emojiObservation=null,innerHeight=600,"+
+      "inRow=sel=>Array.from(row.querySelectorAll(sel)).filter(e=>e.shown&&e.closest('article')===row);"+
       source.slice(startMedia,endMedia)+"})");
     for(const kind of ["rendered","loading","outside","card","hidden","duplicate"]){
       let scrolled=false;
@@ -1294,6 +1295,13 @@ async function main(){
         closest:q=>q==="article"?(kind==="outside"?null:row):q==="card"&&kind==="card"?{}:null};
       const [result]=verifyPhoto({row,expected:{daily:true,expectsImage:true}});
       check("daily photo: "+kind,result.media_verified===(kind==="rendered")&&scrolled===(kind==="loading"));
+      let shortScrolled=false;
+      const shortImg={...img,closest:q=>q==="article"?(kind==="outside"?null:shortRow):q==="card"&&kind==="card"?{}:null};
+      const shortRow={querySelectorAll:()=>kind==="duplicate"?[shortImg,shortImg]:[shortImg],
+        querySelector:()=>kind==="loading"?{closest:q=>q==="article"?shortRow:null,
+          getBoundingClientRect:()=>({top:820,bottom:950}),scrollIntoView:()=>{shortScrolled=true;}}:null};
+      const [shortResult]=verifyPhoto({row:shortRow,expected:{daily:false,expectsImage:true,origin:"https://x.com"}});
+      check("short single-image lazy wake: "+kind,shortResult.media_verified===(kind==="rendered")&&shortScrolled===(kind==="loading"));
     }
 
     // Drive the real try-to-finally scope of execute. The harness supplies

@@ -231,6 +231,23 @@
       body_probe: absence ? body.slice(0, 240) : null};
   }
 
+  // 命中候选后的懒加载唤醒：只滚动/等待，不点击不写。时间线虚拟化
+  // 常在正文已渲染时还没插入媒体节点；status 页同样可能先出正文骨架。
+  function wakeScanMediaInPage(statusId) {
+    if (document.visibilityState !== "visible") return {read_scan_visibility_wait: true};
+    const wanted = String(statusId || "");
+    for (const node of document.querySelectorAll('article[data-testid="tweet"],article')) {
+      const hit = [...node.querySelectorAll('a[href*="/status/"]')].some(link =>
+        (link.getAttribute("href") || "").includes("/status/" + wanted));
+      if (!hit) continue;
+      node.scrollIntoView({block: "center", behavior: "instant"});
+      const media = node.querySelector('[data-testid="tweetPhoto"],img[src*="pbs.twimg.com/media/"]');
+      if (media) media.scrollIntoView({block: "center", behavior: "instant"});
+      return {awakened: true, media_node_seen: Boolean(media)};
+    }
+    return {awakened: false};
+  }
+
   function scrollDownInPage(pixels) {
     if (document.visibilityState !== "visible") return {read_scan_visibility_wait: true};
     const top = window.scrollY;
@@ -248,18 +265,32 @@
     const seen = new Set();
     const viewportCap = Math.max(1, Math.min(6, spec.max_viewports || 3));
 
+    const expectsMedia = spec.target?.expects_media === true;
+    const mediaPending = post => expectsMedia && post &&
+      ((post.image_count || 0) === 0 || post.image_loaded !== true);
+
     if (kind === "status_verify") {
       // X 慢网下 article 晚到是常态，轮询到 deadline 或首个 article/absence。
+      // publish_verify 的有图目标不能在正文骨架刚出现时收割：媒体节点懒加载
+      // 未插入/未解码只是 pending，必须唤醒并读满这段窗口后才算完整直读。
       const waitUntil = Math.min(deadline, Date.now() + 20000);
       let last = null;
+      let mediaWaits = 0;
       for (;;) {
         last = await adapter.evalIn(readScanStatusInPage, [spec.url]);
         if (last?.read_scan_visibility_wait) {await adapter.waiting(1200); continue;}
+        if (last?.found && mediaPending(last.found) && Date.now() < waitUntil) {
+          mediaWaits++;
+          await adapter.evalIn(wakeScanMediaInPage, [last.found.status_id]);
+          await adapter.waiting(900);
+          continue;
+        }
         if (last?.found || last?.absent || (last?.article_count ?? 0) > 0 || Date.now() >= waitUntil) break;
         await adapter.waiting(800);
         if (Date.now() >= deadline) break;
       }
       out.status_result = last || null;
+      if (mediaWaits) out.media_wait_rounds = mediaWaits;
       out.stop_reason = last?.found ? "post_found" :
         last?.absent ? "post_absent" :
         (last?.article_count ?? 0) > 0 ? "post_not_in_articles" :
@@ -286,7 +317,24 @@
         added++;
       }
       if (batch?.probes?.length) out.probes.push(...batch.probes.slice(0, 4));
-      if (fingerprint && out.posts.some(p => p.text && p.text.replace(/\s+/g, " ").includes(fingerprint))) {
+      const fingerprintHit = fingerprint && out.posts.find(p => p.text && p.text.replace(/\s+/g, " ").includes(fingerprint));
+      if (fingerprintHit) {
+        // 先唤醒并重读命中帖，再收割。首轮正文命中时媒体节点尚未插入是
+        // X 时间线虚拟化常态；这轮空快照绝不能进入媒体匹配裁决。
+        if (mediaPending(fingerprintHit)) {
+          let mediaWaits = out.media_wait_rounds || 0;
+          for (let waitRound = 0; waitRound < 6 && mediaPending(fingerprintHit); waitRound++) {
+            if (Date.now() >= deadline) break;
+            await adapter.evalIn(wakeScanMediaInPage, [fingerprintHit.status_id]);
+            await adapter.waiting(1000);
+            mediaWaits++;
+            const refreshed = await adapter.evalIn(readScanBatchInPage, []);
+            const updated = (refreshed?.posts || []).find(p =>
+              p.author === fingerprintHit.author && p.status_id === fingerprintHit.status_id);
+            if (updated) Object.assign(fingerprintHit, updated);
+          }
+          if (mediaWaits) out.media_wait_rounds = mediaWaits;
+        }
         out.stop_reason = "fingerprint_matched";
         break;
       }
@@ -304,5 +352,5 @@
     return out;
   }
 
-  globalThis.YangmaoReadScan = {run, readScanBatchInPage, readScanStatusInPage};
+  globalThis.YangmaoReadScan = {run, readScanBatchInPage, readScanStatusInPage, wakeScanMediaInPage};
 })();
