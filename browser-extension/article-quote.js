@@ -500,8 +500,7 @@
       throw Error("quote_scan_candidate_unconfirmed");
     }
     const apiExisting=await apiAct();
-    const apiDiag=apiExisting?{status:apiExisting.status,...(apiExisting.diag?{diag:apiExisting.diag}:{}),
-      ...(apiExisting.error?{error:apiExisting.error}:{})}:null;
+    const apiDiag=apiExisting?{...apiExisting}:null;
     if(apiExisting?.url&&(apiExisting.status==="hit"||apiExisting.status==="candidate")){
       if(await confirmQuoteCandidate(apiExisting.url)){
         const scan=scanWithActivation({found:"api_candidate",api:apiDiag});
@@ -789,6 +788,13 @@
     };
     const extractSsrOperation=()=>{
       if(typeof document.getElementsByTagName!=="function")return null;
+      let legacy=null;
+      const choose=candidate=>{
+        if(!candidate)return null;
+        if(candidate.operationName==="SearchByRawQuery")return candidate;
+        if(!legacy)legacy=candidate;
+        return null;
+      };
       for(const script of Array.from(document.getElementsByTagName("script")||[])){
         const html=script&&script.textContent||"";
         if(!html||html.length>8388608||(!html.includes("SearchByRawQuery")&&!html.includes("SearchTimeline")))continue;
@@ -797,7 +803,10 @@
         while((match=formatA.exec(html))){
           const literal=scanObjectLiteral(html,formatA.lastIndex);
           const variables=literal&&parseFlatJsObject(literal);
-          if(variables)return {queryId:match[1],operationName:match[2],variables,record_format:"A"};
+          if(variables){
+            const chosen=choose({queryId:match[1],operationName:match[2],variables,record_format:"A"});
+            if(chosen)return chosen;
+          }
         }
         const recordPattern=/key:"([A-Za-z0-9_-]{10,44})\{/g;
         while((match=recordPattern.exec(html))){
@@ -808,57 +817,81 @@
           if(!nameMatch)continue;
           try{
             const variables=JSON.parse(part.literal);
-            if(variables&&typeof variables==="object"&&!Array.isArray(variables))
-              return {queryId:match[1],operationName:nameMatch[1],variables,record_format:"B"};
+            if(variables&&typeof variables==="object"&&!Array.isArray(variables)){
+              const chosen=choose({queryId:match[1],operationName:nameMatch[1],variables,record_format:"B"});
+              if(chosen)return chosen;
+            }
           }catch{}
         }
       }
-      return null;
+      return legacy;
     };
-    const templateEntry=[...hookEntries].reverse().find(entry=>
+    const searchEntries=[...hookEntries].reverse().filter(entry=>
       entry&&(entry.op==="SearchByRawQuery"||entry.op==="SearchTimeline")&&
       entry.status===200&&typeof entry.url==="string");
-    let base=null,variables=null,templateSource="";
+    const templateEntry=searchEntries.find(entry=>entry.op==="SearchByRawQuery")||searchEntries[0]||null;
+    const templates=[];
     if(templateEntry){
-      templateSource="captured_xhr";
-      try{base=new URL(templateEntry.url);}catch{return out("template_malformed");}
-      try{variables=JSON.parse(base.searchParams.get("variables")||"{}");}catch{return out("template_malformed");}
-    }else{
-      const operation=extractSsrOperation();
-      if(!operation)return out("template_missing",{
+      try{
+        const capturedBase=new URL(templateEntry.url);
+        const capturedVariables=JSON.parse(capturedBase.searchParams.get("variables")||"{}");
+        if(capturedVariables&&typeof capturedVariables==="object"&&!Array.isArray(capturedVariables))
+          templates.push({source:"captured_xhr",base:capturedBase,variables:capturedVariables,
+            queryId:capturedBase.pathname.split("/").slice(-2,-1)[0]||"",operationName:capturedBase.pathname.split("/").pop()||""});
+      }catch{}
+    }
+    const ssrTemplate=extractSsrOperation();
+    if(ssrTemplate)templates.push({source:"ssr_operation_"+ssrTemplate.record_format,
+      base:new URL("https://api.x.com/graphql/"+ssrTemplate.queryId+"/"+ssrTemplate.operationName),
+      variables:ssrTemplate.variables,queryId:ssrTemplate.queryId,operationName:ssrTemplate.operationName});
+    if(!templates.length){
+      if(templateEntry)return out("template_malformed");
+      return out("template_missing",{
         hook_entries:hookEntries.length,
         ops:[...new Set(hookEntries.map(entry=>entry&&entry.op).filter(Boolean))].slice(-12)});
-      templateSource="ssr_operation_"+operation.record_format;
-      base=new URL("https://x.com/i/api/graphql/"+operation.queryId+"/"+operation.operationName);
-      base.searchParams.set("features","{}");
-      variables=operation.variables;
     }
-    if(!variables||typeof variables!=="object"||Array.isArray(variables))return out("template_malformed");
-    variables={...variables};
-    delete variables.cursor;
-    delete variables.raw_query;
-    variables.rawQuery="quoted_tweet_id:"+statusId;
-    variables.count=20;
-    variables.querySource="tdqt";
-    variables.product="Top";
-    base.searchParams.set("variables",JSON.stringify(variables));
     const ct0=(document.cookie.match(/(?:^|; )ct0=([^;]+)/)||[])[1];
     if(!ct0)return out("credentials_unconfirmed");
+    const clientLang=(document.cookie.match(/(?:^|; )lang=([^;]+)/)||[])[1]||document.documentElement?.lang||"en";
     const bearer="AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
-    let response=null;
-    try{
-      response=await fetch(base.toString(),{credentials:"include",headers:{
-        "authorization":"Bearer "+decodeURIComponent(bearer),
-        "x-csrf-token":ct0,
-        "x-twitter-active-user":"yes",
-        "x-twitter-auth-type":"OAuth2Session",
-      }});
-    }catch{return out("api_network_error");}
+    let response=null,responseText="",failure=null,templateSource="",templateQueryId="",templateOperationName="";
+    for(const [templateIndex,template] of templates.entries()){
+      templateSource=template.source;templateQueryId=template.queryId;templateOperationName=template.operationName;
+      const variables={...template.variables};
+      delete variables.cursor;
+      delete variables.raw_query;
+      variables.rawQuery="quoted_tweet_id:"+statusId;
+      variables.count=20;
+      variables.querySource="tdqt";
+      variables.product="Top";
+      template.base.searchParams.set("variables",JSON.stringify(variables));
+      const templateDiag={template_source:template.source,query_id:template.queryId,operation_name:template.operationName};
+      try{
+        response=await fetch(template.base.toString(),{credentials:"include",headers:{
+          "authorization":"Bearer "+bearer,
+          "content-type":"application/json",
+          "x-csrf-token":ct0,
+          "x-twitter-active-user":"yes",
+          "x-twitter-auth-type":"OAuth2Session",
+          "x-twitter-client-language":clientLang,
+          "accept":"*/*",
+        }});
+      }catch{
+        failure={status:"api_network_error",...templateDiag};
+        break;
+      }
+      try{responseText=await response.text();}catch{responseText="";}
+      if(response&&response.status===200){failure=null;break;}
+      failure={status:"api_http_error",http_status:response?response.status:null,
+        response_excerpt:String(responseText||"").slice(0,180),...templateDiag};
+      if(!response||![404,422].includes(response.status)||templateIndex+1>=templates.length)break;
+    }
+    if(failure)return out(failure.status,{...failure});
     if(!response||response.status!==200)return out("api_http_error",{http_status:response?response.status:null});
     let payload=null;
-    try{payload=await response.json();}catch{return out("api_bad_json");}
+    try{payload=JSON.parse(responseText);}catch{return out("api_bad_json",{template_source:templateSource,query_id:templateQueryId,operation_name:templateOperationName});}
     const instructions=payload?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions;
-    if(!Array.isArray(instructions))return out("api_shape_unconfirmed",{shape:"no_instructions"});
+    if(!Array.isArray(instructions))return out("api_shape_unconfirmed",{shape:"no_instructions",template_source:templateSource,query_id:templateQueryId,operation_name:templateOperationName,response_excerpt:String(responseText||"").slice(0,180)});
     const entries=[];
     for(const instruction of instructions){
       if(Array.isArray(instruction?.entries))entries.push(...instruction.entries);
