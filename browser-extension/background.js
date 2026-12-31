@@ -765,7 +765,18 @@ async function inspect(phase, expected) {
     const controls=all(document,'[data-testid="toast"] a[href],[role="alert"] a[href],[role="status"] a[href],[aria-live] a[href]');
     const urls=[...new Set([location.href,...controls.map(a=>a.href)]
       .filter(u=>u.startsWith(profileURL+"/status/")&&/^[1-9]\d{14,19}$/.test(u.slice(profileURL.length+8))))];
-    return {permalink:urls.length===1?urls[0]:null};
+    // 提交后实况诊断（issue #346，只读不加行为）：permalink 判定语义
+    // 不变，顺带把同批实况节点的文本、错误态与撰写器存亡如实带回——
+    // 「点击落空（撰写器不闭、全程零 toast）」与「平台拒发（error
+    // toast）」在 trace 里首次可分辨，不需要真机复核猜点击。文本截
+    // 断保留前段，X 回执文案的诊断主体（未发送/重复/限制）都在开头。
+    const liveText=node=>String(node.innerText||node.textContent||"").replace(/\s+/g," ").trim();
+    const toastNodes=all(document,'[data-testid="toast"],[role="alert"],[role="status"]');
+    const toastTexts=[...new Set(toastNodes.map(liveText).filter(Boolean))].slice(0,6).map(t=>t.slice(0,160));
+    const alertNodes=all(document,'[role="alert"]');
+    const errorTexts=[...new Set(alertNodes.map(liveText).filter(Boolean))].slice(0,4).map(t=>t.slice(0,160));
+    const composerOpen=Boolean(document.querySelector('[data-testid="tweetTextarea_0"],div[contenteditable="true"][role="textbox"],textarea[data-testid]'));
+    return {permalink:urls.length===1?urls[0]:null,toast_texts:toastTexts,error_toasts:errorTexts,composer_open:composerOpen};
   }
   // 发后删除流程(两段式核验的失败去向):同一永久链接页面上分四步走,
   // 每步只做一件事、结果可独立复核——打开 caret 菜单、选中删除项、确认
@@ -1902,8 +1913,13 @@ async function inspect(phase, expected) {
   };
   const deliverSubmit=()=>{
     if(expected.trusted_click===true)return submitTarget();
+    // 点击命中诊断（issue #346）：DOM click 不走坐标，但提交按钮是否
+    // 被遮挡/可见/几何实态是「点击落空 vs 提交未生效」判别的一半证据，
+    // 点击前原地取证随返回值带出，不改变点击行为本身。
+    const target=submitTarget();
     button.click();
-    return {clicked:true};
+    return {clicked:true,x:target.x,y:target.y,width:target.width,height:target.height,
+      hit:target.hit,visible:target.visible,visibility_state:target.visibility_state,label:target.label};
   };
   if(readPrepared){
     const removers=controls('button[data-testid="removeMedia"],[role="button"][data-testid="removeMedia"],button[aria-label],[role="button"][aria-label]')
@@ -3408,6 +3424,13 @@ async function resolveIntentForAct({send,core,expected,ready,media,isOrdered,evi
   if(click.stop)return {outcome:"finish",value:await finish("access_stop",click.stop)};
   if(!click.clicked)return {outcome:"finish",value:await finish("unknown",
     {reason:click.reason||"click_unconfirmed",stage:"act",exception:click.exception})};
+  // 提交点击落账（issue #346）：hit=false 不阻提交（DOM click 不依赖
+  // 坐标命中），但配合 post_submit_observe 的 toast/撰写器实况,「点击
+  // 落空」「平台静默吞帖」「平台拒发」三类根因首次可分诊。
+  progress("submit_click",{hit:click.hit??null,visible:click.visible??null,
+    x:click.x??null,y:click.y??null,width:click.width??null,height:click.height??null,
+    visibility_state:click.visibility_state||null,label:click.label||null,
+    ms_since_intent:Number.isFinite(Date.parse(sent.intent_at))?Date.now()-Date.parse(sent.intent_at):null});
   return {outcome:"act",intent:sent};
 }
 
@@ -3978,13 +4001,16 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
         },tab_observation:tabObservation};
       }
     }
-    async function until(phase,predicate,input=expected,limit=24){
+    async function until(phase,predicate,input=expected,limit=24,onRound=null){
       let value={},lastException;
       for(let i=0;i<limit;i++){
         await waiting(500);
         if(executeWindowEnd!==null&&Date.now()>=executeWindowEnd)
           return {...value,reason:"execution_window_elapsed",stage:phase};
         value=await view(phase,input);
+        // 逐轮观察钩子（issue #346）：toast 等实况证据生命周期短于整个
+        // 轮询窗,只在末轮读快照必然漏采;钩子只做采集,不影响相位判定。
+        if(onRound)try{onRound(value);}catch{}
         if(value.exception)lastException=value.exception;
         if(value.reason==="page_script_exception")return value;
         // 冻结三件套:注入超时说明页面/实例 JS 面已死,重试注进去
@@ -4340,10 +4366,27 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       if(gate.outcome==="finish")return gate.value;
       const sent=gate.intent;
       filedIntentAt=sent.intent_at;
-      const hinted=await until("hint",x=>originalLink(x.permalink,expected.account),expected,16);
+      // 提交后实况采集（issue #346）：hint 轮询本身是原地不导航的
+      // 有界观察,逐轮并集采 toast 文本/错误态/撰写器存亡——成功 toast
+      // 链不上 permalink、平台 error toast、零 toast 且撰写器不闭三种
+      // 形态在 trace 中首次直接可分,事后不必真机猜点击是否落空。
+      const toastUnion=[],errorUnion=[];
+      let composerOpenLast=null,toastRounds=0;
+      const collectSubmitObserve=value=>{
+        if(!value||typeof value!=="object")return;
+        for(const t of value.toast_texts||[])if(!toastUnion.includes(t)&&toastUnion.length<6)toastUnion.push(t);
+        for(const t of value.error_toasts||[])if(!errorUnion.includes(t)&&errorUnion.length<4)errorUnion.push(t);
+        if((value.toast_texts||[]).length||(value.error_toasts||[]).length)toastRounds++;
+        if(typeof value.composer_open==="boolean")composerOpenLast=value.composer_open;
+      };
+      const hinted=await until("hint",x=>originalLink(x.permalink,expected.account),expected,16,collectSubmitObserve);
       if(hinted.stop)return finish("access_stop",hinted.stop);
       known=hinted.permalink;
       if(known)mark("permalink_hint");
+      mark("post_submit_observe",{hint_observed:Boolean(known),
+        toast_texts:toastUnion,error_toasts:errorUnion,
+        composer_open:composerOpenLast,toast_rounds:toastRounds,
+        ms_since_intent:Number.isFinite(Date.parse(sent.intent_at))?Date.now()-Date.parse(sent.intent_at):null});
       if(job.purpose!=="reconcile"&&capture){
         let mevEarly=null;
         try{mevEarly=await capture.mutationEvidence();}catch{}

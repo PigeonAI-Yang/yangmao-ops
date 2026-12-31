@@ -1439,13 +1439,15 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
         let expired_stops:usize=c.query_row("SELECT COUNT(*) FROM firefox_account_stops
             WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
             AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
-        (before,expired_stops)
+        let unknown_reconcile=crate::x_read_scan::unknown_reconcile_needed(&c,&at).unwrap_or(false);
+        (before+usize::from(unknown_reconcile),expired_stops)
     };
     if before==0&&expired_stops==0{return Ok(0);}
     let mut c=connection(&app.db)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     browser_work::release_short_rate_limit_stops(&tx,chrono::DateTime::parse_from_rfc3339(&at).unwrap().with_timezone(&Utc))?;
     settle_expired(&tx,&at)?;
+    crate::x_read_scan::reconcile_unknown_publish_jobs(&tx,&at)?;
     tx.commit()?;
     Ok(before)
 }
