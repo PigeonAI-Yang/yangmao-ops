@@ -19,8 +19,8 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false}={}){
-  let cropAt=Infinity,applied=false,raceLeft=0;
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false}={}){
+  let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
     if(!process.env.ARTICLE_REPLAY_NOTE||note!==fs.readFileSync(process.env.ARTICLE_REPLAY_NOTE,"utf8"))
@@ -31,7 +31,10 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     return {name:path.basename(ref),b64:bytes.toString("base64"),mime:/\.png$/i.test(ref)?"image/png":"image/jpeg"};
   },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:false});
-  let now=0,seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null;
+  let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null;
+  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0;
+  const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
+  const oldDraftId=draft.split("/").pop();
   const calls=[],texts=[],tabs=new Map();
   const stops=new Map();
   // 受管窗口焦点夹具：初始 unfocused；windows.update({focused:true}) 是
@@ -40,12 +43,14 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   const win={focused:false,calls:[],atImage:null};
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
   const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},URL,
-    ...(netEvents?{YangmaoNetLedger:{snapshot:()=>netEvents.slice()}}:{}),
+    ...(netEvents?{YangmaoNetLedger:{snapshot:()=>netEvents.slice(),pending:()=>(netPending||[]).slice()}}:{}),
     YangmaoDesktopIdentity:{workWindow:async()=>({id:9,focused:win.focused})},
     chrome:{debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async(_,__,p)=>{
       calls.push(p.type);if(releaseLost&&p.type==="mouseReleased")throw Error("lost response");
     }},tabs:{
-      async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};tabs.set(seq,t);return t;},
+      async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};
+        if(createMode==="homeSlash"&&url==="https://x.com/compose/articles")t.url=url+"/";
+        tabs.set(seq,t);return t;},
       async update(id,{url,active}){
         const t=tabs.get(id);
         if(typeof url==="string"){
@@ -57,6 +62,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       },
       async get(id){if(stop)stops.set(id,stop);if(!tabs.has(id))throw Error("closed");
         const t=tabs.get(id);
+        if(createNavTicks>0&&t.url==="https://x.com/compose/articles"&&--createNavTicks===0)t.url=draft;
         if(t.pendingUrl&&--raceLeft<=0){t.url=t.pendingUrl;delete t.pendingUrl;}
         return t;},
       async remove(id){assert.ok(tabs.delete(id));},
@@ -97,15 +103,20 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           if(!last||last.text)texts.push({text:"",type:"unstyled"});
           return [{result:{ok:true}}];
         }
+        case "create_scan":scanInvocations++;return [{result:{ids:createdId?[createdId]:[],
+          control:true,via:flakyControl&&createInvocations?(scanInvocations%2?"mock_a":"mock_b"):"mock",
+          counts:{},busy:false,ready:"complete",dialogs:0}}];
         case "create":{
+          createInvocations++;
           let clicks=0;
-          const button={getAttribute:()=>"create",click:()=>clicks++};
-          const run=(handles,links)=>vm.runInNewContext("("+func.toString()+")('create',location.href,'',proof)",{
-            proof:identity(tab.url,handles,links),location:{href:tab.url},document:{
-              querySelector:()=>({innerText:handles}),
-              querySelectorAll:s=>s.includes("AccountSwitcher")?[{innerText:handles}]:
-                s.includes("Profile_Link")?links.map(href=>({href})):s.includes("button")?[button]:[]
-            }
+          const button={tagName:"BUTTON",innerText:"",getAttribute:name=>name==="aria-label"?"create":null,closest:()=>null,click:()=>clicks++};
+          const runWithDocument=(handles,links,document)=>vm.runInNewContext("("+func.toString()+")('create',location.href,'',proof)",{
+            proof:identity(tab.url,handles,links),location:{href:tab.url},document
+          });
+          const run=(handles,links)=>runWithDocument(handles,links,{
+            querySelector:()=>({innerText:handles}),
+            querySelectorAll:s=>s.includes("AccountSwitcher")?[{innerText:handles}]:
+              s.includes("Profile_Link")?links.map(href=>({href})):s.includes("button")?[button]:[]
           });
           const own="https://x.com/ymtuanlive",other="https://x.com/other";
           assert.equal(run("",[]),false);
@@ -113,18 +124,69 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           assert.throws(()=>run("@ymtuanlive",[other]),/wrong_account/);
           assert.throws(()=>run("",[own,other]),/wrong_account/);
           assert.equal(clicks,0);
-          assert.equal(run("",[own]),true);
+          const hit=run("",[own]);
+          assert.equal(hit.clicked,true);
+          assert.equal(hit.via,"aria_create");
           assert.equal(clicks,1);
-          tab.url=draft;break;
+          const fakeEl=(attrs,text,inNav,clicks)=>({tagName:attrs.href?"A":"BUTTON",innerText:text,
+            getAttribute:name=>attrs[name]??null,closest:()=>inNav?{}:null,click:()=>clicks.n++,
+            getBoundingClientRect:()=>({x:0,y:0,width:1,height:1}),dispatchEvent:()=>true});
+          const docFor=(mainEls,navEls)=>({
+            querySelector:()=>null,
+            querySelectorAll:sel=>{
+              if(sel==='[role="dialog"]')return [];
+              if(sel==='button,[role=button]')return [];
+              if(sel.startsWith("main button"))return mainEls;
+              if(sel.startsWith("main a[href]"))return [...mainEls,...navEls];
+              if(sel==="a[href]")return [...mainEls,...navEls];
+              return [];
+            }
+          });
+          const navClicks={n:0},mainClicks={n:0},draftClicks={n:0};
+          const navSelf=()=>fakeEl({href:"/compose/articles"},"文章",true,navClicks);
+          const navOnly=runWithDocument("",[own],docFor([],[navSelf()]));
+          assert.equal(navOnly.clicked,false);
+          assert.equal(navClicks.n,0);
+          const mainWrite=fakeEl({},"撰写",false,mainClicks);
+          const mainHit=runWithDocument("",[own],docFor([mainWrite],[navSelf()]));
+          assert.equal(mainHit.clicked,true);
+          assert.equal(mainHit.via,"main_label");
+          assert.equal(mainClicks.n,1);
+          assert.equal(navClicks.n,0);
+          const oldDraft=fakeEl({href:"/compose/articles/edit/2138532361008717824"},"",false,draftClicks);
+          const draftOnly=runWithDocument("",[own],docFor([oldDraft],[navSelf()]));
+          assert.equal(draftOnly.clicked,false);
+          assert.equal(draftClicks.n,0);
+          assert.equal(navClicks.n,0);
+          const mainSelf=fakeEl({href:"/compose/articles"},"文章",false,draftClicks);
+          const mainSelfOnly=runWithDocument("",[own],docFor([mainSelf],[navSelf()]));
+          assert.equal(mainSelfOnly.clicked,false);
+          assert.equal(draftClicks.n,0);
+          assert.equal(navClicks.n,0);
+          if(!(createMode==="swallowed"&&createInvocations===1)){
+            if(["url","swallowed","homeSlash"].includes(createMode))tab.url=draft;
+            else if(createMode==="slash")tab.url=draft+"/?compose=1";
+            else if(createMode==="late")createNavTicks=5;
+            else if(createMode==="adopt")createdId=snowflakeId(now+2000);
+            else if(createMode==="adopt_old")createdId=oldDraftId;
+          }
+          return [{result:hit}];
         }
         case "state":return [{result:{title,hasCover:cover&&(target.tabId===1||(!missingCover&&(!lateCrop||applied))),
-          dialogs:Number(!applied&&now>=cropAt),composer:true,draftOk:true,textBlocks:texts.length,imgs,
+          dialogs:Number((!applied&&now>=cropAt)||now<transientUntil||(applied&&lingeringCrop&&now<appliedAt+1500)),composer:true,draftOk:true,textBlocks:texts.length,imgs,
           focus:{docHasFocus:true,activeElement:"composer",activeInComposer:true,domSelCollapsed:true,
             domSelInComposer:true,draftHasFocus:true,draftCollapsed:true,draftAnchorKey:"tail",
             draftAnchorOffset:0,lastBlockKey:"tail",lastBlockType:"unstyled",lastBlockLen:0}}}];
         case "setTitle":title=arg;break;
-        case "setCover":cover=true;if(lateCrop)cropAt=now+1800;return [{result:{ok:true,via:"image_only"}}];
-        case "applyDialog":applied=true;return [{result:{clicked:true}}];
+        case "setCover":cover=true;if(lateCrop)cropAt=now+1800;if(stuckCrop)cropAt=now;
+          if(transientDialog)transientUntil=now+1200;
+          return [{result:{ok:true,via:"image_only"}}];
+        case "applyDialog":
+          if(stuckCrop)return [{result:{clicked:false,crop:true,isCropDialog:true,dialogs:1,dialogCount:1,cropDialogs:1,appliers:0,buttons:["保存"],dialogTitles:["裁剪封面"]}}];
+          if(now<transientUntil)return [{result:{clicked:false,crop:false,isCropDialog:false,dialogs:1,dialogCount:1,cropDialogs:0,appliers:0,buttons:["Learn more"],dialogTitles:["Learn more"]}}];
+          applied=true;appliedAt=now;return [{result:{clicked:true,crop:true,isCropDialog:true,dialogs:1,dialogCount:1,cropDialogs:1,appliers:1,buttons:["保存"],dialogTitles:["裁剪封面"]}}];
+        case "dialogScan":
+          return [{result:{clicked:false,crop:true,isCropDialog:true,dialogs:1,dialogCount:1,cropDialogs:1,appliers:1,buttons:["保存"],dialogTitles:["裁剪封面"]}}];
         case "pasteImage":win.atImage=win.focused;imgs++;
           // loseOnImage=永久改写（必须失败）；healOnImage=前 3 次 texts 读到空、
           // 第 3 次读时恢复原块（模拟 Draft 异步回写后自愈），验证轮询容忍瞬态改写。
@@ -167,7 +229,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     if(truncate)texts.pop();
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
-  return {result,calls,tabs,undoCalls,win};
+  return {result,calls,tabs,undoCalls,win,createdId};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
 test("badge 429 is recorded; document and save stops still block",async()=>{
@@ -208,6 +270,9 @@ test("cover preview before the crop dialog is not a completed upload",async()=>{
   assert.equal(result.ok,true,JSON.stringify(result));
   assert.equal(calls.filter(c=>c==="applyDialog").length,1);
   assert.ok(calls.indexOf("applyDialog")<calls.indexOf("pasteHTML"));
+  assert.equal(result.coverUpload.cropSeen,true);
+  assert.equal(result.coverUpload.applied,true);
+  assert.equal(result.coverUpload.apply.crop,true);
   assert.equal(result.verify.cover_ok,true);
   const lost=await replay({note,missingCover:true,verifyOnly:false});
   assert.equal(lost.result.ok,false);
@@ -215,6 +280,38 @@ test("cover preview before the crop dialog is not a completed upload",async()=>{
   assert.equal(lost.result.error,"server_cover_missing");
   assert.equal(lost.calls.filter(c=>c==="setCover").length,1);
   assert.ok(!lost.calls.includes("publish")&&!lost.calls.includes("reserved"));
+});
+test("an applied crop dialog that lingers is not clicked a second time",async()=>{
+  const note="---\ncover: c.png\n---\n# Title\n\none\n\n![[i.png]]\n\ntwo";
+  const {result,calls}=await replay({note,lateCrop:true,lingeringCrop:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(calls.filter(c=>c==="applyDialog").length,1);
+  assert.equal(result.coverUpload.applied,true);
+});
+test("a transient non-crop dialog neither marks cropSeen nor deadlocks a stable cover",async()=>{
+  const note="---\ncover: c.png\n---\n# Title\n\none\n\n![[i.png]]\n\ntwo";
+  const {result,calls}=await replay({note,transientDialog:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(calls.filter(c=>c==="applyDialog").length,2);
+  assert.notEqual(result.coverUpload.cropSeen,true);
+  assert.equal(result.coverUpload.applied,false);
+  assert.equal(result.coverUpload.apply.crop,false);
+  assert.equal(result.verify.cover_ok,true);
+});
+test("a crop dialog without an enabled apply control fails with final dialog evidence",async()=>{
+  const note="---\ncover: c.png\n---\n# Title\n\none\n\n![[i.png]]\n\ntwo";
+  const {result,calls}=await replay({note,stuckCrop:true});
+  assert.equal(result.ok,false);
+  assert.equal(result.stage,"load");
+  assert.equal(result.error,"cover_pending");
+  assert.equal(result.coverUpload.cropSeen,true);
+  assert.equal(result.coverUpload.applied,false);
+  assert.equal(result.coverUpload.apply.crop,true);
+  assert.ok(result.coverUpload.apply.buttons.includes("保存"));
+  assert.equal(result.coverUpload.final.dialogs,1);
+  assert.equal(result.coverUpload.final.hasCover,true);
+  assert.equal(result.coverUpload.final.busy,false);
+  assert.ok(!calls.includes("pasteHTML")&&!calls.includes("publish")&&!calls.includes("confirm"));
 });
 test("a missing confirm response is resolved by URL, without another publish",async()=>{
   const {result,calls}=await replay({verifyOnly:false,confirmLost:true});
@@ -329,6 +426,92 @@ test("the expected publish dialog does not require modal-hidden account hits",()
     assert.equal(page("confirm",draft,"",live),true);
   assert.equal(clicks,2);
 });
+test("late editor navigation is waited without a second create click",async()=>{
+  const {result,calls,tabs}=await replay({createMode:"late"});
+  assert.equal(result.stage,"verified",JSON.stringify(result));
+  assert.equal(result.createWait.via,"tab_url");
+  assert.equal(result.createClick.via,"aria_create");
+  assert.equal(result.createClick.target.aria,"create");
+  assert.ok(result.createWait.polls>1);
+  assert.equal(calls.filter(c=>c==="create").length,1);
+  assert.equal(tabs.size,0);
+});
+test("a swallowed first create click retries once only after positive no-write evidence",async()=>{
+  const netEvents=[{op:"ViewerBadgeCounts",type:"xmlhttprequest",status:200,
+    started_at:"2026-12-31T07:00:01.000Z",ended_at:"2026-12-31T07:00:01.300Z"}];
+  const {result,calls,tabs}=await replay({createMode:"swallowed",netEvents});
+  assert.equal(result.stage,"verified",JSON.stringify(result));
+  assert.equal(calls.filter(c=>c==="create").length,2);
+  assert.equal(result.createWait.create.retried,true);
+  assert.equal(result.createWait.create.retryAct,true);
+  assert.equal(tabs.size,0);
+});
+test("an unstable create control blocks the bounded retry",async()=>{
+  const netEvents=[{op:"ViewerBadgeCounts",type:"xmlhttprequest",status:200,
+    started_at:"2026-12-31T07:00:01.000Z",ended_at:"2026-12-31T07:00:01.300Z"}];
+  const {result,calls,tabs}=await replay({createMode:"swallowed",flakyControl:true,netEvents});
+  assert.equal(result.ok,false);
+  assert.equal(result.error,"no_editor");
+  assert.equal(result.createWait.create.retried,false);
+  assert.equal(calls.filter(c=>c==="create").length,1);
+  assert.equal(tabs.size,0);
+});
+test("a still-pending creation mutation blocks any second click",async()=>{
+  const netEvents=[{op:"ViewerBadgeCounts",type:"xmlhttprequest",status:200,
+    started_at:"2026-12-31T07:00:01.000Z",ended_at:"2026-12-31T07:00:01.300Z"}];
+  const netPending=[{op:"ArticleEntityDraftCreate",type:"xmlhttprequest",status:null,
+    started_at:"2026-12-31T07:00:01.100Z"}];
+  const {result,calls,tabs}=await replay({createMode:"swallowed",netEvents,netPending});
+  assert.equal(result.ok,false);
+  assert.equal(result.error,"no_editor");
+  assert.equal(result.createWait.network.status,"create_pending");
+  assert.equal(calls.filter(c=>c==="create").length,1);
+  assert.equal(tabs.size,0);
+});
+test("a created draft link is adopted when client navigation never commits",async()=>{
+  const netEvents=[{op:"CreateArticleDraft",type:"xmlhttprequest",status:200,
+    started_at:"2026-12-31T07:00:01.000Z",ended_at:"2026-12-31T07:00:01.300Z"}];
+  const {result,calls,tabs,createdId}=await replay({createMode:"adopt",netEvents});
+  assert.equal(result.stage,"verified",JSON.stringify(result));
+  assert.equal(result.draftUrl,"https://x.com/compose/articles/edit/"+createdId);
+  assert.equal(result.createWait.via,"create_home_diff");
+  assert.equal(calls.filter(c=>c==="create").length,1);
+  assert.equal(tabs.size,0);
+});
+test("a stale lazy-loaded draft link is not adopted as the new creation",async()=>{
+  const netEvents=[{op:"ArticleEntityDraftCreate",type:"xmlhttprequest",status:200,
+    started_at:"2026-12-31T07:00:01.000Z",ended_at:"2026-12-31T07:00:01.300Z"}];
+  const {result,calls,tabs}=await replay({createMode:"adopt_old",netEvents});
+  assert.equal(result.ok,false);
+  assert.equal(result.error,"no_editor");
+  assert.equal(result.createWait.scan.network,"create_accepted");
+  assert.deepEqual(result.createWait.scan.recent,[]);
+  assert.ok(!calls.includes("setTitle")&&!calls.includes("publish")&&!calls.includes("confirm"));
+  assert.equal(tabs.size,0);
+});
+test("a trailing-slash create home URL is still the same owned page",async()=>{
+  const {result,tabs}=await replay({createMode:"homeSlash"});
+  assert.equal(result.stage,"verified",JSON.stringify(result));
+  assert.equal(tabs.size,0);
+});
+test("editor URLs with trailing slash and query are canonicalized",async()=>{
+  const {result,tabs}=await replay({createMode:"slash"});
+  assert.equal(result.stage,"verified",JSON.stringify(result));
+  assert.equal(result.draftUrl,draft);
+  assert.equal(tabs.size,0);
+});
+test("no editor transition fails closed with creation evidence and no write or publish intent",async()=>{
+  const netEvents=[{op:"ArticleEntityDraftCreate",type:"xmlhttprequest",status:200,
+    started_at:"2026-12-31T07:00:01.000Z",ended_at:"2026-12-31T07:00:01.300Z"}];
+  const {result,calls,tabs}=await replay({createMode:"never",netEvents});
+  assert.equal(result.ok,false);
+  assert.equal(result.stage,"create");
+  assert.equal(result.error,"no_editor");
+  assert.equal(result.createWait.network.status,"create_accepted");
+  assert.equal(calls.filter(c=>c==="create").length,1);
+  assert.ok(!calls.includes("setTitle")&&!calls.includes("publish")&&!calls.includes("confirm"));
+  assert.equal(tabs.size,0);
+});
 test("verify only: client and server, close both, no publish",async()=>{
   const {result,calls,tabs}=await replay();
   assert.equal(result.stage,"verified",JSON.stringify(result));assert.equal(result.verify.actual,3);
@@ -393,6 +576,12 @@ if(process.env.ARTICLE_REPLAY_NOTE)test("local article with original media, simu
   assert.equal(calls.filter(x=>x==="pasteImage").length,count);
   assert.equal(calls.filter(x=>x==="pasteHTML").length,count+1);
   assert.equal(tabs.size,0);assert.ok(!calls.includes("publish"));
+});
+test("network ledger watches the current api.x.com GraphQL domain and exposes pending writes",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/background.js"),"utf8");
+  const pair='urls: ["https://x.com/*", "https://api.x.com/*"]';
+  assert.equal(src.split(pair).length-1,3);
+  assert.ok(src.includes("pending(tabId)"));
 });
 test("local timeout: query only the existing result; never resubmit",async()=>{
   const {waitForReceipt,driveShell,submitCauseOf}=await import("../tools/x-article-publish/managed-shell.mjs");

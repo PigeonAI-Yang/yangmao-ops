@@ -273,19 +273,61 @@ console.log('article-shell.js page()');
   const home='https://x.com/home';
   t('shell/create/new-dom Create link → true',()=>{
     const {w}=boot(`<main><a href="/compose/articles/new">Create</a></main>`,home);
-    assert.equal(call(w,SRC.shell,'create',home,IDENTITY),true);
+    const r=call(w,SRC.shell,'create',home,IDENTITY);
+    assert.equal(r.clicked,true);
+    assert.equal(r.via,'main_label');
+    assert.equal(r.target.label,'Create');
   });
   t('shell/create/two candidates → false（不动作）',()=>{
     const {w}=boot(`<main><a href="/a">Create</a><a href="/b">New article</a></main>`,home);
-    assert.equal(call(w,SRC.shell,'create',home,IDENTITY),false);
+    assert.equal(call(w,SRC.shell,'create',home,IDENTITY).clicked,false);
   });
   t('shell/create/legacy empty_state → true（并联兼容）',()=>{
     const {w}=boot(`<main><a data-testid="empty_state_button_text" href="/compose/articles">Create</a></main>`,home);
-    assert.equal(call(w,SRC.shell,'create',home,IDENTITY),true);
+    const r=call(w,SRC.shell,'create',home,IDENTITY);
+    assert.equal(r.clicked,true);
+    assert.equal(r.via,'empty_state');
+  });
+  t('shell/create/nav self-link and same-page compose link stay inert',()=>{
+    const {w}=boot(`<nav><a id=navself href="/compose/articles">文章</a></nav><main><a id=mainself href="/compose/articles">文章</a></main>`,home);
+    let clicks=0;
+    w.document.querySelector('#navself').addEventListener('click',()=>clicks++);
+    w.document.querySelector('#mainself').addEventListener('click',()=>clicks++);
+    const scan=call(w,SRC.shell,'create_scan',home,IDENTITY);
+    assert.equal(scan.control,false);
+    assert.equal(scan.counts.nav_self,1);
+    const r=call(w,SRC.shell,'create',home,IDENTITY);
+    assert.equal(r.clicked,false);
+    assert.equal(clicks,0);
+  });
+  t('shell/create/nav self-link never shadows a unique main write control',()=>{
+    const {w}=boot(`<nav><a href="/compose/articles">文章</a></nav><main><button>撰写</button></main>`,home);
+    let navClicks=0;
+    w.document.querySelector('nav a').addEventListener('click',()=>navClicks++);
+    const r=call(w,SRC.shell,'create',home,IDENTITY);
+    assert.equal(r.clicked,true);
+    assert.equal(r.via,'main_label');
+    assert.equal(navClicks,0);
   });
   t('shell/create/wrong account → throw（不动作）',()=>{
     const {w}=boot(`<main><a href="/compose/articles/new">Create</a></main>`,home);
     assert.throws(()=>call(w,SRC.shell,'create',home,IDENTITY_WRONG));
+  });
+  t('shell/create_scan/reports sorted draft ids and the unique create control',()=>{
+    const older=snowflake(NOW-7200000),newer=snowflake(NOW-3600000);
+    const html=`<main><a href="/compose/articles/edit/${newer}/">draft newer</a><a href="/compose/articles/edit/${older}">draft older</a><button>撰写</button></main>`;
+    const {w}=boot(html,home);
+    const r=call(w,SRC.shell,'create_scan',home,IDENTITY);
+    assert.deepEqual(r.ids,[older,newer].sort());
+    assert.equal(r.control,true);
+    assert.equal(r.via,'main_label');
+    assert.equal(r.busy,false);
+  });
+  t('shell/create_scan/ambiguous create controls stay inert',()=>{
+    const {w}=boot(`<main><button>撰写</button><button>Create</button></main>`,home);
+    const r=call(w,SRC.shell,'create_scan',home,IDENTITY);
+    assert.equal(r.control,false);
+    assert.equal(call(w,SRC.shell,'create',home,IDENTITY).clicked,false);
   });
   const postUrl=PERMALINK;
   t('shell/cover/new-dom article+h1+media img → confirmed',()=>{
