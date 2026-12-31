@@ -236,7 +236,7 @@ const growthNarrow=read=>{
 };
 const growthReadOperations=new Map([
   ["HomeTimeline","home"],["HomeLatestTimeline","home"],
-  ["TweetDetail","thread"],["UserTweetsAndReplies","profile"]
+  ["TweetDetail","thread"],["UserTweetsAndReplies","profile"],["UserByScreenName","profile"]
 ]);
 const growthOperation=event=>typeof event.endpoint==="string"?
   /^\/(?:i\/api\/)?graphql\/[A-Za-z0-9_-]+\/([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(event.endpoint)?.[1]:undefined;

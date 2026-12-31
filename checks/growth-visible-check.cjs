@@ -150,6 +150,17 @@ const SSR_LEO_HTML = String.raw`<html><body><script>self.__r={kind:0,value:"{\"d
 const SSR_LEO_NOISY = SSR_LEO_HTML.replace("</script>", ',"screen_name\\":\\"leo114119\\",\\"rest_id\\":\\"2135355124323397650\\"</script>');
 // 12-22 jjbrainloot 实证：作者名小写、SSR 规范大小写（JJBrainLoot）；旧 indexOf 精确匹配 occ=0。
 const SSR_LEO_CASE = SSR_LEO_HTML.replace('\\"screen_name\\":\\"leo114119\\"','\\"screen_name\\":\\"Leo114119\\"');
+// 12-31 实盘 shell-only 漂移：/with_replies 200/320KB 但 SSR 已不内嵌目标用户对象；
+// 与 nightSsrSignal 同规，用同页登录态合成只读 UserByScreenName 结构化取 UID。
+const SSR_SHELL_HTML = `<html><body><script>${"x".repeat(4096)}</script></body></html>`;
+const GQL_LEO_BODY = JSON.stringify({data:{user:{result:{__typename:"User",rest_id:"1647958531461480448",
+  id:"VXNlcjoxNjQ3OTU4NTMxNDYxNDgwNDQ4",core:{screen_name:"leo114119"},relationship_perspectives:{following:false}}}}});
+const shellThenGql=(calls,body=GQL_LEO_BODY,status=200)=>async(url,init)=>{
+  calls.push({url:String(url),init});
+  if(String(url).includes("/graphql/")&&String(url).includes("/UserByScreenName"))
+    return {status,text:async()=>body};
+  return {status:200,text:async()=>SSR_SHELL_HTML};
+};
 (async () => {
 // —— ① 新 markup 四 mode
 
@@ -219,6 +230,53 @@ const SSR_LEO_CASE = SSR_LEO_HTML.replace('\\"screen_name\\":\\"leo114119\\"','\
     ck("rel.ssruid.uid", r.uid === "1647958531461480448", r);
     ck("rel.ssruid.source", r.uid_source === "ssr_html", r);
     ck("rel.ssruid.control", r.viewer_relationship === "not_following" && r.follow_control === "present", r);
+  }
+  {
+    // 12-31 shell-only 实盘形态：SSR 200 但无 screen_name/rest_id；必须落 UserByScreenName 结构化兜底。
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119/with_replies");
+    dom.window.document.cookie = "ct0=test-csrf";
+    const calls = [];
+    dom.window.fetch = shellThenGql(calls);
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119/with_replies",handle:"leo114119"});
+    ck("rel.shellgql.status", r.status === "relationship", r);
+    ck("rel.shellgql.uid", r.uid === "1647958531461480448" && r.uid_source === "graphql_user_by_screen_name", r);
+    const gql = calls.find(c=>c.url.includes("/graphql/")&&c.url.includes("/UserByScreenName"));
+    ck("rel.shellgql.request", gql && decodeURIComponent(gql.url).includes('"screen_name":"leo114119"') &&
+      gql.init?.credentials === "include" && gql.init?.headers?.["x-csrf-token"] === "test-csrf", gql && {url:gql.url,init:gql.init});
+  }
+  {
+    // SSR 已给出 UID 时不追加 GraphQL 读请求。
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119/with_replies");
+    dom.window.document.cookie = "ct0=test-csrf";
+    const calls = [];
+    dom.window.fetch = async url => { calls.push(String(url)); return {status:200,text:async()=>SSR_LEO_HTML}; };
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119/with_replies",handle:"leo114119"});
+    ck("rel.ssruid.no_extra_gql", r.status === "relationship" && r.uid_source === "ssr_html" &&
+      !calls.some(url=>url.includes("/graphql/")), {r,calls});
+  }
+  {
+    // 控件尚未水合的重复探针不得重复打 GraphQL：同一 document/handle 的 UID 证据页内缓存复用。
+    const noControl = PROFILE_SSR_UID.replace('<div id="actions"><button aria-label="Follow @leo114119">Follow</button></div>','<div id="actions"></div>');
+    const dom = makeDom(noControl, "https://x.com/leo114119/with_replies");
+    dom.window.document.cookie = "ct0=test-csrf";
+    const calls = [];
+    dom.window.fetch = shellThenGql(calls);
+    const expected = {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119/with_replies",handle:"leo114119"};
+    const r1 = await runVisible(dom, expected);
+    const r2 = await runVisible(dom, expected);
+    const gqlCalls = calls.filter(c=>c.url.includes("/graphql/")&&c.url.includes("/UserByScreenName"));
+    ck("rel.shellgql.repeat_status", r1.status === "uid_unconfirmed" && r2.status === "uid_unconfirmed", {r1,r2});
+    ck("rel.shellgql.repeat_single_fetch", gqlCalls.length === 1, {calls:gqlCalls.length});
+  }
+  {
+    // GraphQL 返回对象账号不符时宁缺勿猜，仍按 uid_unconfirmed 存疑重试。
+    const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119/with_replies");
+    dom.window.document.cookie = "ct0=test-csrf";
+    const calls = [];
+    const wrong = JSON.stringify({data:{user:{result:{rest_id:"1647958531461480448",core:{screen_name:"otheruser"},relationship_perspectives:{following:false}}}}});
+    dom.window.fetch = shellThenGql(calls,wrong);
+    const r = await runVisible(dom, {origin:"https://x.com",account:"@ymtuanlive",mode:"relationship",path:"/leo114119/with_replies",handle:"leo114119"});
+    ck("rel.shellgql.wrong_user", r.status === "uid_unconfirmed", r);
   }
   {
     const dom = makeDom(PROFILE_SSR_UID, "https://x.com/leo114119");
@@ -343,6 +401,7 @@ const SSR_LEO_CASE = SSR_LEO_HTML.replace('\\"screen_name\\":\\"leo114119\\"','\
     ck("death.identity.hits", proof.hits >= 2 && proof.contradictions === 0, {hits:proof.hits,contra:proof.contradictions});
   }
   ck("wire.probe_identity_src", GC_SRC.includes("globalThis.YangmaoIdentityProof?.source"), "");
+  ck("wire.profile_uid_gql_surface", GC_SRC.includes('["UserByScreenName","profile"]'), "");
   // —— ⑦ SW 直引 proof 通道（12-21 CSP 修复回归门）——
   {
     // proof 对象由 SW func 直引产出（与页内 eval 同函数同参），优先于

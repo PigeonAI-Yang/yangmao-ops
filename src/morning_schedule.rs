@@ -739,7 +739,7 @@ mod positive_tests {
     }
     #[tokio::test]
     async fn tick_creates_authoritative_job_and_paired_extension_completes_it() {
-        let dir = std::env::temp_dir().join(format!("item377-positive-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("item377-positive-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or_default()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("ops.sqlite3");
         let at = Utc::now().to_rfc3339();

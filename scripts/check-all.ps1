@@ -94,6 +94,7 @@ try {
       $suites += ,@('checks/publish-anchor-check.cjs')
       $suites += ,@('checks/relationship-anchor-check.cjs')
       $suites += ,@('checks/shortpost-anchor-check.cjs')
+      $suites += ,@('checks/growth-visible-check.cjs')
     }
     foreach ($s in $suites) {
       node @s | Out-Null

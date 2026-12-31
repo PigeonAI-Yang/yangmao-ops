@@ -335,6 +335,8 @@ Content-Type: application/json
 
 线程页 SSR 兜底优先读取当前 document 内已有 `<script>` 载荷；没有可用 payload/operation 时改取 `https://x.com/i/web/status/<id>`（fetch/读 body 有内部超时），因为 x-web 只在该嵌入状态页携带 `TweetDetail` Relay operation/result 记录。若页面包含 `key:"<queryId>{...}",name:"TweetDetail"`，扩展保留 Relay 变量模板、覆盖 `focalTweetId/rankingMode=Recency/withFocalTweet` 后直接合成 GraphQL API 请求。若 SSR payload 与 Relay operation 都缺席，扩展改用合同化静态 `TweetDetail` 操作（固定 queryId + 完整 variables/features/fieldToggles，覆盖 `focalTweetId/rankingMode=Recency`，首页不带 cursor）直接合成 GraphQL API；该 queryId 随 X 前端轮换失效时失败会保留在 `fetch_errors`，不会伪装成扫描成功。`diagnostics.ssr.operation` 记录有界 `query_id/source`，`source` 可为 `document`、`i_web_status_fetch` 或 `static_tweetdetail_contract`。`diagnostics.ssr.error` 仍可为 `document_read/http_N/payload_absent/timeout/network`。这只是证据口径，不改变候选素材授权与人工审定边界。
 
+资料页 UID 兜底沿用同一 fail-closed 口径：DOM script 与 SSR HTML 都没有可核 `rest_id` 时，扩展用同页 `ct0` 与公开 web bearer 对目标 handle 合同化读取 `UserByScreenName` 的结构化 JSON。只有响应 200、形状在界内、screen_name 精确一致、`rest_id` 为合法 UID 且 base64 user id 不冲突时才把 `uid_source` 记为 `graphql_user_by_screen_name`；wrong user、UID 缺失/冲突、非 200、JSON 畸形或网络错误都仍是 `uid_unconfirmed` 存疑重试。该读请求计入 profile 车道的限流关联，不能为了补齐 UID 手工重放或伪造。
+
 ## 取关夜班回关信号与 ssr_diag
 
 端点：
