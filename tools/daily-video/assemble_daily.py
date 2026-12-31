@@ -58,6 +58,10 @@ from common import ROOT as R
 T = R/"video/templates/openmotion-projects"
 MASTER = R/"video/templates/daily-openmotion-v1"
 
+OUTRO_PROMO_ZH_CN = "GPT / Gemini 订阅最低 5 折起 · 留言或私信领取"
+OUTRO_PROMO_ZH_HANT = "GPT / Gemini 訂閱最低 5 折起 · 留言或私訊領取"
+OUTRO_PROMO_ZH_HANT_MECHANICAL = "GPT / Gemini 訂閱最低 5 折起 · 留言或私信領取"
+
 def file(p): return Path(p).read_text(encoding="utf-8-sig")
 def read(p): return json.loads(Path(p).read_text(encoding="utf-8-sig"))
 def write(p, obj): Path(p).write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -790,6 +794,8 @@ def build(args):
         if name == "outro":
             s = s.replace("查 AI 省钱资讯", "要查 AI 羊毛资讯").replace("找羊毛团", "来逛逛羊毛团")
             s = s.replace("font-size:184px;font-weight:900", "font-size:135px;font-weight:900")
+            if OUTRO_PROMO_ZH_CN not in s:
+                raise ValueError("miejiang-find outro missing the approved subscription promo strip")
         actual_end = dur if b == 8.6 else close+b
         if actual_end > close+b+.01:
             s = re.sub(r'(data-duration=")[0-9.]+(")', lambda m: m[1]+f"{actual_end-close-a:.6f}"+m[2], s, count=1)
@@ -979,6 +985,7 @@ def clone_hant(project, storyboard=None):
         else:
             out = conv.convert(src)
         out = out.replace("臺", "台").replace("髮送", "發送").replace("摺合", "折合")
+        out = out.replace(OUTRO_PROMO_ZH_HANT_MECHANICAL, OUTRO_PROMO_ZH_HANT)
         if path.stem in signed and path.suffix==".html":
             # 逐字回贴签发繁体：机械 s2tw 转换是兜底，签发件里已有编辑定稿的
             # 繁体原文，正文细节列用签发原文替换转换产物，一个标点都不漂移。
