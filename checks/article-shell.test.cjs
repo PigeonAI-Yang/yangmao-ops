@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteApiResult=null,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -86,7 +86,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       async getAll(){return [{id:9,focused:win.focused,tabs:[...tabs.values()]}];}
     },scripting:{async executeScript({target,args=[],func}){
       if(func?.name==="apiQuoteScan")
-        return [{result:quoteApiHit?{status:"hit",url:post+"1",diag:{target_quotes:1}}:{status:"template_missing"}}];
+        return [{result:quoteApiResult||(quoteApiHit?{status:"hit",url:post+"1",diag:{target_quotes:1}}:{status:"template_missing"})}];
       const [cmd,arg]=args;
       if(cmd===undefined)return [{result:timelineScan||{posts:[]}}];
       const tab=tabs.get(target.tabId);
@@ -1254,7 +1254,7 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
       content:{__typename:"TimelineTimelineItem",content:{__typename:"TimelineTweet",tweet_results:{result:tw}}}}))}
   ]}}}}});
   const variables={rawQuery:"quoted_tweet_id:0",count:20,cursor:"CURSOR",querySource:"typed_query",product:"Latest"};
-  const template="https://x.com/i/api/graphql/query123/SearchTimeline?variables="+encodeURIComponent(JSON.stringify(variables))+"&features="+encodeURIComponent("{}");
+  const template="https://api.x.com/graphql/query123/SearchByRawQuery?variables="+encodeURIComponent(JSON.stringify(variables));
   const runScan=async(tweets,options={})=>{
     const requests=[];
     const hookEntries=options.hookEntries??[{op:"SearchByRawQuery",status:200,url:template}];
@@ -1263,7 +1263,12 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
       URL,
       window:{__ymGqlHook:{entries:hookEntries}},
       document:{cookie:"ct0=test-csrf",getElementsByTagName:()=>scripts.map(text=>({textContent:text}))},
-      fetch:async url=>{requests.push(url);return {status:200,json:async()=>payload(tweets)};},
+      fetch:async(url,init)=>{
+        requests.push({url,headers:init&&init.headers||{}});
+        if(options.failFirst&&requests.length===1)return {status:422,text:async()=>'{"errors":[{"code":"GRAPHQL_VALIDATION_FAILED","message":"must be defined"}]}'};
+        const body=JSON.stringify(payload(tweets));
+        return {status:200,text:async()=>body};
+      },
     };
     const fn=vm.runInNewContext(source,sandbox);
     const result=await fn(post,quoteText);
@@ -1272,7 +1277,7 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
   const hit=await runScan([modernNoteQuote(quoteId,quoteText,target)]);
   assert.equal(hit.result.status,"hit",JSON.stringify(hit.result));
   assert.equal(hit.result.url,quoteUrl);
-  const sent=JSON.parse(new URL(hit.requests[0]).searchParams.get("variables"));
+  const sent=JSON.parse(new URL(hit.requests[0].url).searchParams.get("variables"));
   assert.equal(sent.rawQuery,"quoted_tweet_id:"+target);
   assert.equal(sent.cursor,undefined);
   assert.equal(sent.count,20);
@@ -1281,12 +1286,21 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
   const ssrVariables='{rawQuery:"quoted_tweet_id:0",count:20,product:"Latest",cursor:"CURSOR",'+
     '__relay_internal__pv__quote_search:!0,optional:void 0}';
   const ssrScript='window.x={id:"query1234567",name:"SearchByRawQuery",variables:'+ssrVariables+'};';
-  const ssrHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{hookEntries:[],scripts:[ssrScript]});
+  const legacyTimelineScript='window.x={id:"legacyquery",name:"SearchTimeline",variables:{rawQuery:"legacy",count:20}};';
+  const ssrHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{hookEntries:[],scripts:[legacyTimelineScript,ssrScript]});
+  const requestUrl=request=>typeof request==="string"?request:request.url;
   assert.equal(ssrHit.result.status,"hit",JSON.stringify(ssrHit.result));
   assert.equal(ssrHit.result.url,quoteUrl);
-  assert.match(ssrHit.requests[0],/\/graphql\/query1234567\/SearchByRawQuery\?/);
-  assert.equal(new URL(ssrHit.requests[0]).searchParams.get("features"),"{}");
-  const ssrSent=JSON.parse(new URL(ssrHit.requests[0]).searchParams.get("variables"));
+  assert.match(requestUrl(ssrHit.requests[0]),/\/graphql\/query1234567\/SearchByRawQuery\?/);
+  const ssrRequestUrl=new URL(requestUrl(ssrHit.requests[0]));
+  assert.equal(ssrRequestUrl.origin,"https://api.x.com","current x-web GraphQL traffic uses the api.x.com host");
+  assert.equal(ssrRequestUrl.pathname,"/graphql/query1234567/SearchByRawQuery");
+  assert.equal(ssrHit.requests[0].headers.authorization,
+    "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA",
+    "current x-web sends the percent-encoded bearer verbatim");
+  assert.equal(ssrRequestUrl.searchParams.get("features"),null,
+    "current x-web SSR templates carry relay switches inside variables; an empty features parameter must not be synthesized");
+  const ssrSent=JSON.parse(ssrRequestUrl.searchParams.get("variables"));
   assert.equal(ssrSent.rawQuery,"quoted_tweet_id:"+target);
   assert.equal(ssrSent.cursor,undefined);
   assert.equal(ssrSent.__relay_internal__pv__quote_search,true);
@@ -1295,11 +1309,35 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
   const ssrScriptB='key:"query7654321'+escapedB+'",name:"SearchByRawQuery"';
   const ssrBHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{hookEntries:[],scripts:[ssrScriptB]});
   assert.equal(ssrBHit.result.status,"hit",JSON.stringify(ssrBHit.result));
-  assert.match(ssrBHit.requests[0],/\/graphql\/query7654321\/SearchByRawQuery\?/);
+  assert.match(requestUrl(ssrBHit.requests[0]),/\/graphql\/query7654321\/SearchByRawQuery\?/);
+  assert.equal(new URL(requestUrl(ssrBHit.requests[0])).searchParams.get("features"),null);
+
+  const retryHit=await runScan([modernNoteQuote(quoteId,quoteText,target)],{scripts:[ssrScript],failFirst:true});
+  assert.equal(retryHit.result.status,"hit",JSON.stringify(retryHit.result));
+  assert.equal(retryHit.requests.length,2);
+  assert.match(requestUrl(retryHit.requests[1]),/\/graphql\/query1234567\/SearchByRawQuery\?/);
+  assert.equal(new URL(requestUrl(retryHit.requests[1])).searchParams.get("features"),null);
+
+  const failed=await runScan([], {hookEntries:[],scripts:[ssrScript],failFirst:true});
+  assert.equal(failed.result.status,"api_http_error");
+  assert.equal(failed.result.http_status,422);
+  assert.equal(failed.result.template_source,"ssr_operation_A");
+  assert.match(String(failed.result.response_excerpt||""),/GRAPHQL_VALIDATION_FAILED/);
   const missingEvidence=await runScan([tweet(quoteId,quoteText,null)]);
   assert.notEqual(missingEvidence.result.status,"hit","same text without quoted-target evidence must never close the scan");
   const wrongTarget=await runScan([tweet(quoteId,quoteText,"999999999999999999")]);
   assert.notEqual(wrongTarget.result.status,"hit","a quote of another post must never close this scan");
+});
+
+test("readonly quote scan preserves api failure diagnostics",async()=>{
+  const failure={status:"api_http_error",http_status:422,template_source:"ssr_operation_A",response_excerpt:"GRAPHQL_VALIDATION_FAILED"};
+  const {result,calls}=await replay({quote:true,quoteReadOnly:true,quoteScanStuck:true,quoteApiResult:failure});
+  assert.match(String(result.error),/quote_readonly_scan_uncertain:/);
+  assert.match(String(result.error),/"http_status":422/);
+  assert.match(String(result.error),/ssr_operation_A/);
+  assert.match(String(result.error),/GRAPHQL_VALIDATION_FAILED/);
+  for(const write of ["menu","quote","paste","ready","reserved","mousePressed","mouseReleased","submit"])
+    assert.ok(!calls.includes(write),"api diagnostic scan ran write step "+write);
 });
 
 test("readonly quote reconciliation confirms an api-discovered quote on its detail page",async()=>{
