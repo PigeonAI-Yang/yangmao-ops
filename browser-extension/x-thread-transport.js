@@ -320,15 +320,33 @@
             .map(([k, v]) => k + "=" + v).join("&");
         } catch { return String(url || "").slice(0, 160); }
       };
-      return entries.slice(0, 24).map(e => ({
-        command: e.command || null,
-        at: e.at || 0,
-        url: compactUrl(e.url).slice(0, 240),
-        postData: typeof e.postData === "string" ? e.postData.slice(0, 600) : null,
-        status: e.responseStatus ?? null,
-        body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 800) : null,
-        body_error: e.bodyError || null,
-      }));
+      // 与 upload-bind.js 的短帖证据同形:APPEND 分片二进制不进表,
+      // INIT/FINALIZE 关键链优先,诊断副本按预算截尾,不能顶破回执存档帽。
+      const critical = [];
+      const supplemental = [];
+      for (const e of entries) {
+        if ((e.command || "") === "APPEND") continue;
+        (["INIT", "FINALIZE"].includes(e.command) ? critical : supplemental).push(e);
+      }
+      const out = [];
+      let budget = 12000;
+      for (const e of critical.concat(supplemental)) {
+        const item = {
+          command: e.command || null,
+          at: e.at || 0,
+          url: compactUrl(e.url).slice(0, 240),
+          postData: typeof e.postData === "string" ? e.postData.slice(0, 240) : null,
+          status: e.responseStatus ?? null,
+          body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 320) : null,
+          body_error: e.bodyError || null,
+        };
+        const cost = JSON.stringify(item).length + 1;
+        if (cost > budget) break;
+        out.push(item);
+        budget -= cost;
+        if (out.length >= 24) break;
+      }
+      return out;
     }
 
     function compactClickReading(reading) {

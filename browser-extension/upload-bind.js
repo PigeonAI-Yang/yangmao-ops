@@ -524,15 +524,34 @@ function compactUploadEvidence(entries) {
         .map(([k, v]) => k + "=" + v).join("&");
     } catch { return String(url || "").slice(0, 160); }
   };
-  return entries.slice(0, 24).map(e => ({
-    command: e.command || null,
-    at: e.at || 0,
-    url: compactUrl(e.url).slice(0, 240),
-    postData: typeof e.postData === "string" ? e.postData.slice(0, 600) : null,
-    status: e.responseStatus ?? null,
-    body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 800) : null,
-    body_error: e.bodyError || null,
-  }));
+  // APPEND 是分片二进制通道,请求体绝不进回执;INIT/FINALIZE 是服务端
+  // 复核链路的必需证据,优先于 STATUS/其他补充条目。再按 JSON 字节预算
+  // 截尾——这层证据是诊断,不允许把 finish receipt 顶破服务端存档帽。
+  const critical = [];
+  const supplemental = [];
+  for (const e of entries) {
+    if ((e.command || "") === "APPEND") continue;
+    (["INIT", "FINALIZE"].includes(e.command) ? critical : supplemental).push(e);
+  }
+  const out = [];
+  let budget = 12000;
+  for (const e of critical.concat(supplemental)) {
+    const item = {
+      command: e.command || null,
+      at: e.at || 0,
+      url: compactUrl(e.url).slice(0, 240),
+      postData: typeof e.postData === "string" ? e.postData.slice(0, 240) : null,
+      status: e.responseStatus ?? null,
+      body: typeof e.responseBody === "string" ? e.responseBody.slice(0, 320) : null,
+      body_error: e.bodyError || null,
+    };
+    const cost = JSON.stringify(item).length + 1;
+    if (cost > budget) break;
+    out.push(item);
+    budget -= cost;
+    if (out.length >= 24) break;
+  }
+  return out;
 }
 
 const uploadBindApi = { md5hex, collectUploadSessions, bindPositions, decidePublicOrderV2, extractTweetMedia, evaluateMediaProof, collectUploadChains, bindChains, compactUploadEvidence };

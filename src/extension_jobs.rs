@@ -367,6 +367,26 @@ pub(crate) fn cap_receipt_diagnostics(r: &mut Value) {
         }
     }
     if r.to_string().len() <= RECEIPT_CAP { return; }
+    // upload_evidence 是上传终局门禁的诊断副本,不是业务锚点。极端长
+    // 协议体先截字符串再截条目;条数保留前 12 条——compactUploadEvidence
+    // 已把 INIT/FINALIZE 关键证据排在前面,截尾不会反过来吃掉终局链。
+    if let Some(arr) = r["upload_evidence"].as_array_mut() {
+        let mut trimmed = false;
+        for entry in arr.iter_mut() {
+            for key in ["url", "postData", "body"] {
+                if let Some(s) = entry[key].as_str() {
+                    if s.chars().count() > 180 {
+                        let kept: String = s.chars().take(180).collect();
+                        entry[key] = json!(format!("{kept}\u{2026}[receipt_cap_clipped]"));
+                        trimmed = true;
+                    }
+                }
+            }
+        }
+        if arr.len() > 12 { arr.truncate(12); trimmed = true; }
+        if trimmed { r["receipt_cap_upload_trimmed"] = json!(true); }
+    }
+    if r.to_string().len() <= RECEIPT_CAP { return; }
     // 第三层:mutation 长文串再降档(400→160 字符)。条目仍全保——
     // 它们是逐条独立的结构事实,诊断文本的可读性可以为体量让步。
     if let Some(ms) = r["mutation_evidence"]["mutations"].as_array_mut() {
@@ -3499,6 +3519,34 @@ mod tests {
         let trace = r["trace"].as_array().unwrap();
         assert_eq!(trace[0]["step"], json!("profile_rescan_round"));
         assert!(trace.len() <= 32);
+    }
+
+    #[test]
+    fn receipt_cap_bounds_upload_evidence_without_losing_mutation_id() {
+        // issue #350 失败回执必须能落库:upload_evidence 只是诊断,
+        // 不许把 receipt 顶出存档帽;mutation 的 tweet_rest_id 仍是
+        // status_verify 快速通道身份凭证,裁剪任何诊断都不得吃掉它。
+        let mut r = json!({
+            "state":"not_submitted","reason":"upload_finalize_unconfirmed","stage":"upload_finalize",
+            "upload_counts":{"init":4,"append":80,"finalize":0,"responses":{"200":84}},
+            "upload_evidence":(0..24).map(|i|json!({
+                "command":if i%3==0{"INIT"}else if i%3==1{"STATUS"}else{"FINALIZE"},
+                "url":format!("/i/media/upload.json?command=FINALIZE&media_id={}{}",i,"9".repeat(900)),
+                "postData":"p".repeat(900),"status":200,"body":"b".repeat(900)
+            })).collect::<Vec<_>>(),
+            "mutation_evidence":{"mutations":[
+                {"response_status":200,"response_body":"r".repeat(2000),
+                 "derived":{"tweet_rest_id":"2130000000000000456"}}
+            ]},
+            "trace":(0..200).map(|i|json!({"step":"upload_wait","round":i})).collect::<Vec<_>>()
+        });
+        assert!(r.to_string().len() > RECEIPT_CAP);
+        cap_receipt_diagnostics(&mut r);
+        assert!(r.to_string().len() <= RECEIPT_CAP, "len={}", r.to_string().len());
+        assert_eq!(r["mutation_evidence"]["mutations"][0]["derived"]["tweet_rest_id"],
+            json!("2130000000000000456"));
+        assert_eq!(r["receipt_cap_upload_trimmed"], json!(true));
+        assert!(r["upload_evidence"].as_array().unwrap().len() <= 12);
     }
 
     #[test]
