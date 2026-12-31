@@ -316,12 +316,73 @@ def check_issue332_fixture_roundtrip():
         print("PASS issue-332 75-block soft-newline/list fixture roundtrip")
 
 
+def check_issue360_fixture_roundtrip():
+    """Issue #360: exact task-13072 material keeps a bullet list split by inline images.
+
+    The production failure was not a materialize error; this fixture locks the
+    authoritative note/material pair so the article-shell regression always uses
+    the incident's real 19 blocks and image anchors. Media bytes are minimized
+    deterministic images, so only the content hash portion of each image name
+    differs from production.
+    """
+    fixture_path = ROOT / "checks" / "fixtures" / "issue-360-material.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf8"))
+    if len(fixture["blocks"]) != 19 or len(fixture["images"]) != 4:
+        raise AssertionError("issue-360 fixture shape changed unexpectedly")
+    if [im["after"] for im in fixture["images"]] != [2, 4, 6, 8]:
+        raise AssertionError("issue-360 fixture no longer carries the production image anchors")
+    with tempfile.TemporaryDirectory(prefix="ym-issue360-roundtrip-") as tmp:
+        out_dir = Path(tmp) / "package"
+        out_dir.mkdir()
+        proc = subprocess.run(
+            ["node", str(TOOLS / "materialize.mjs"), str(fixture_path), str(out_dir), "--api-base", "http://127.0.0.1:1"],
+            cwd=TOOLS,
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"issue-360 fixture materialize failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        report = json.loads((out_dir / "materialize-report.json").read_text(encoding="utf8"))
+        expected = {
+            "blocks": 19,
+            "source_text_blocks": 19,
+            "textless_blocks_omitted": 0,
+            "images": 4,
+            "roundtrip_blocks": 19,
+            "roundtrip_images": 4,
+            "source_image_positions": [2, 4, 6, 8],
+            "roundtrip_image_positions": [2, 4, 6, 8],
+        }
+        for key, value in expected.items():
+            if report.get(key) != value:
+                raise AssertionError(f"issue-360 report {key}: got {report.get(key)!r}, want {value!r}; report={report}")
+        if not report.get("ok") or report.get("problems"):
+            raise AssertionError(f"issue-360 fixture roundtrip rejected valid conversion: {report}")
+        note = (out_dir / "note.md").read_text(encoding="utf8")
+        xs8 = note.index("- **XS-8GB 档**")
+        xs = note.index("- **XS 档**")
+        image = note.index("![[images/inline-after6-")
+        small = note.index("- **S 档**")
+        medium = note.index("- **M 档**")
+        if not (xs8 < xs < image < small < medium):
+            raise AssertionError("issue-360 material no longer serializes the split bullet list in production order")
+        import re
+        normalize = lambda text: re.sub(r"(inline-after\d+-)[0-9a-f]{8}", r"\1<hash>", text)
+        incident_note = (ROOT / "checks" / "fixtures" / "issue-360-note.md").read_text(encoding="utf8")
+        if normalize(note) != normalize(incident_note):
+            raise AssertionError("issue-360 material fixture does not round-trip to the incident note fixture")
+        print("PASS issue-360 task13072 material/note fixture roundtrip")
+
+
 def main():
     check_normalization()
     check_materialize()
     check_overlapping_mark_roundtrip()
     check_soft_newline_marks_image_anchor_roundtrip()
     check_issue332_fixture_roundtrip()
+    check_issue360_fixture_roundtrip()
     print("PASS x-article-materialize-db-path-check")
 
 
