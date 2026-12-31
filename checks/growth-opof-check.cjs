@@ -120,5 +120,57 @@ ck("growth-chrome.js growthOperation 兼容新路径",
 ck("relationship-follow.js followOperation 兼容新路径",
   FOLLOW.includes("(?:i\\/api\\/)?graphql"));
 
+// ---- /quotes 页 Search 捕获正文留存 ----
+// SearchTimeline/SearchByRawQuery 已被 x-client-transaction-id 单用时值挡住，
+// 空 404 与 queryId 旋转不可分辨；但 /quotes 页自己的成功响应本来就精确描述
+// 当前 quote 搜索。捕获钩必须只在 quote timeline 页有界保留这类响应体，供
+// article-quote 只读识别 reuse；其他页面/操作仍不持体。
+function installCaptureHarness(pathname) {
+  class FakeXHR {
+    constructor() { this.listeners = {}; }
+    open(method, url) { this.method = method; this.url = url; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    send() {
+      this.status = 200;
+      this.responseText = this.responseText || "{}";
+      for (const fn of this.listeners.load || []) fn.call(this);
+    }
+  }
+  const ctx = {
+    console, JSON, String, Number, Boolean, Array, Object, Set, Map, Date, RegExp, Error, Promise,
+    location: { hostname: "x.com", pathname },
+    window: {}, document: {}, XMLHttpRequest: FakeXHR,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(SRC, ctx);
+  return ctx;
+}
+function captureOne(ctx, op, body) {
+  const xhr = new ctx.XMLHttpRequest();
+  xhr.responseText = body;
+  xhr.open("GET", "https://api.x.com/graphql/query123/" + op);
+  xhr.send();
+}
+const quoteHarness = installCaptureHarness("/ymtuanlive/status/2138622763204243933/quotes");
+const searchBody = JSON.stringify({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
+captureOne(quoteHarness, "SearchTimeline", searchBody);
+const quoteEntries = quoteHarness.window.__ymGqlHook.entries;
+ck("quotes 页 SearchTimeline 200 保留响应体", quoteEntries[0]?.body === searchBody,
+  JSON.stringify(quoteEntries[0] || null));
+captureOne(quoteHarness, "TweetDetail", JSON.stringify({ data: { threaded_conversation_with_injections_v2: {} } }));
+ck("quotes 页非 Search 操作仍不持体", quoteHarness.window.__ymGqlHook.entries[1]?.body === null,
+  JSON.stringify(quoteHarness.window.__ymGqlHook.entries[1] || null));
+captureOne(quoteHarness, "SearchTimeline", JSON.stringify({ seq: 2 }));
+captureOne(quoteHarness, "SearchTimeline", JSON.stringify({ seq: 3 }));
+const retainedBodies = quoteHarness.window.__ymGqlHook.entries.filter(entry => typeof entry.body === "string" && entry.body);
+ck("quotes 页 Search 响应体最多有界保留两份", retainedBodies.length <= 2,
+  "retained=" + retainedBodies.length);
+ck("quotes 页保留最新 Search 响应体", retainedBodies.some(entry => entry.body === JSON.stringify({ seq: 3 })),
+  JSON.stringify(retainedBodies.map(entry => entry.body)));
+const homeHarness = installCaptureHarness("/home");
+captureOne(homeHarness, "SearchTimeline", searchBody);
+ck("非 quotes 页 SearchTimeline 仍不持体", homeHarness.window.__ymGqlHook.entries[0]?.body === null,
+  JSON.stringify(homeHarness.window.__ymGqlHook.entries[0] || null));
+
 console.log(`${pass} pass, ${failn} fail`);
 process.exit(failn ? 1 : 0);

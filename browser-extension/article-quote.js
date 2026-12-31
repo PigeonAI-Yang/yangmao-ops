@@ -829,6 +829,17 @@
     const searchEntries=[...hookEntries].reverse().filter(entry=>
       entry&&(entry.op==="SearchByRawQuery"||entry.op==="SearchTimeline")&&
       entry.status===200&&typeof entry.url==="string");
+    const instructionsFrom=payload=>payload?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions;
+    let capturedPayload=null,capturedBodyText="",capturedEntry=null;
+    for(const entry of searchEntries){
+      if(entry.truncated||typeof entry.body!=="string"||!entry.body)continue;
+      try{
+        const payload=JSON.parse(entry.body);
+        if(Array.isArray(instructionsFrom(payload))){
+          capturedPayload=payload;capturedBodyText=entry.body;capturedEntry=entry;break;
+        }
+      }catch{}
+    }
     const templateEntry=searchEntries.find(entry=>entry.op==="SearchByRawQuery")||searchEntries[0]||null;
     const templates=[];
     if(templateEntry){
@@ -844,18 +855,25 @@
     if(ssrTemplate)templates.push({source:"ssr_operation_"+ssrTemplate.record_format,
       base:new URL("https://api.x.com/graphql/"+ssrTemplate.queryId+"/"+ssrTemplate.operationName),
       variables:ssrTemplate.variables,queryId:ssrTemplate.queryId,operationName:ssrTemplate.operationName});
-    if(!templates.length){
+    if(!templates.length&&!capturedPayload){
       if(templateEntry)return out("template_malformed");
       return out("template_missing",{
         hook_entries:hookEntries.length,
         ops:[...new Set(hookEntries.map(entry=>entry&&entry.op).filter(Boolean))].slice(-12)});
     }
     const ct0=(document.cookie.match(/(?:^|; )ct0=([^;]+)/)||[])[1];
-    if(!ct0)return out("credentials_unconfirmed");
+    if(!ct0&&!capturedPayload)return out("credentials_unconfirmed");
     const clientLang=(document.cookie.match(/(?:^|; )lang=([^;]+)/)||[])[1]||document.documentElement?.lang||"en";
     const bearer="AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
     let response=null,responseText="",failure=null,templateSource="",templateQueryId="",templateOperationName="";
-    for(const [templateIndex,template] of templates.entries()){
+    if(capturedPayload){
+      response={status:200};responseText=capturedBodyText;templateSource="captured_xhr_body";
+      try{
+        const capturedUrl=new URL(capturedEntry.url);
+        templateQueryId=capturedUrl.pathname.split("/").slice(-2,-1)[0]||"";
+        templateOperationName=capturedUrl.pathname.split("/").pop()||"";
+      }catch{}
+    }else for(const [templateIndex,template] of templates.entries()){
       templateSource=template.source;templateQueryId=template.queryId;templateOperationName=template.operationName;
       const variables={...template.variables};
       delete variables.cursor;
