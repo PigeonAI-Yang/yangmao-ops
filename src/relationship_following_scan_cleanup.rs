@@ -910,6 +910,67 @@ pub(crate) async fn create_batch(
     Ok(Json(value))
 }
 
+fn unfollow_detail_json(r: &rusqlite::Row<'_>, linkage: &str) -> rusqlite::Result<Value> {
+    let request: Option<String> = r.get(10)?;
+    let before: Option<String> = r.get(11)?;
+    let readback: Option<String> = r.get(12)?;
+    Ok(json!({
+        "batch_id":r.get::<_,Option<i64>>(0)?,
+        "task":r.get::<_,Option<i64>>(1)?,
+        "state":r.get::<_,Option<String>>(2)?,
+        "reason":r.get::<_,Option<String>>(3)?,
+        "detail":r.get::<_,Option<String>>(4)?,
+        "due_at":r.get::<_,Option<String>>(5)?,
+        "deadline":r.get::<_,Option<String>>(6)?,
+        "claimed_at":r.get::<_,Option<String>>(7)?,
+        "finished_at":r.get::<_,Option<String>>(8)?,
+        "retry_count":r.get::<_,Option<i64>>(9)?,
+        "request_evidence":request.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
+        "before_state":before.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
+        "last_readback":readback.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
+        "confirmed_at":r.get::<_,Option<String>>(13)?,
+        "linkage":linkage,
+    }))
+}
+
+fn unfollow_evidence_for_entry(
+    c: &Connection,
+    entry_id: i64,
+    uid: &str,
+    target: &str,
+) -> rusqlite::Result<Option<Value>> {
+    let batched = c.query_row(
+        "SELECT b.batch_id,q.task,q.state,q.reason,q.detail,q.due_at,q.deadline,q.claimed_at,q.finished_at,
+            q.retry_count,q.request_evidence,a.before_state,a.last_readback,a.confirmed_at
+         FROM relationship_following_scan_batch_items b
+         LEFT JOIN relationship_unfollow_queue q ON q.task=b.task
+         LEFT JOIN relationship_manual_actions a ON a.task=q.task
+         WHERE b.entry_id=?1",
+        [entry_id],
+        |r| unfollow_detail_json(r, "scan_batch"),
+    ).optional()?;
+    if batched.is_some() {
+        return Ok(batched);
+    }
+    const HISTORY_COLUMNS: &str = "SELECT NULL,q.task,q.state,q.reason,q.detail,q.due_at,q.deadline,q.claimed_at,q.finished_at,
+        q.retry_count,q.request_evidence,a.before_state,a.last_readback,a.confirmed_at
+        FROM relationship_unfollow_queue q
+        LEFT JOIN relationship_manual_actions a ON a.task=q.task";
+    let by_uid = c.query_row(
+        &format!("{HISTORY_COLUMNS} WHERE q.uid=?1 ORDER BY q.task DESC LIMIT 1"),
+        [uid],
+        |r| unfollow_detail_json(r, "uid_history"),
+    ).optional()?;
+    if by_uid.is_some() {
+        return Ok(by_uid);
+    }
+    c.query_row(
+        &format!("{HISTORY_COLUMNS} WHERE q.target=?1 ORDER BY q.task DESC LIMIT 1"),
+        [target],
+        |r| unfollow_detail_json(r, "target_history"),
+    ).optional()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EvidenceQuery {
@@ -943,29 +1004,7 @@ pub(crate) async fn evidence(
         return Err(conflict("扫描条目不存在"));
     };
     let scan_evidence = serde_json::from_str::<Value>(&scan_evidence).unwrap_or(Value::Null);
-    let queue = c.query_row(
-        "SELECT b.batch_id,q.task,q.state,q.reason,q.detail,q.due_at,q.deadline,q.claimed_at,q.finished_at,
-            q.retry_count,q.request_evidence,a.before_state,a.last_readback,a.confirmed_at
-         FROM relationship_following_scan_batch_items b
-         LEFT JOIN relationship_unfollow_queue q ON q.task=b.task
-         LEFT JOIN relationship_manual_actions a ON a.task=q.task
-         WHERE b.entry_id=?1",
-        [entry_id],
-        |r| {
-            let request: Option<String> = r.get(10)?;
-            let before: Option<String> = r.get(11)?;
-            let readback: Option<String> = r.get(12)?;
-            Ok(json!({"batch_id":r.get::<_,i64>(0)?,"task":r.get::<_,Option<i64>>(1)?,
-                "state":r.get::<_,Option<String>>(2)?,"reason":r.get::<_,Option<String>>(3)?,
-                "detail":r.get::<_,Option<String>>(4)?,"due_at":r.get::<_,Option<String>>(5)?,
-                "deadline":r.get::<_,Option<String>>(6)?,"claimed_at":r.get::<_,Option<String>>(7)?,
-                "finished_at":r.get::<_,Option<String>>(8)?,"retry_count":r.get::<_,Option<i64>>(9)?,
-                "request_evidence":request.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
-                "before_state":before.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
-                "last_readback":readback.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
-                "confirmed_at":r.get::<_,Option<String>>(13)?}))
-        },
-    ).optional().map_err(sql)?;
+    let queue = unfollow_evidence_for_entry(&c, entry_id, &uid, &target).map_err(sql)?;
     let mut audit_q = c.prepare(
         "SELECT seq,batch_id,action,actor,at,detail FROM relationship_cleanup_audit
          WHERE entry_id=?1 ORDER BY seq DESC LIMIT 50",
@@ -991,6 +1030,70 @@ pub(crate) async fn evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn evidence_history_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY)").unwrap();
+        crate::relationship::schema(&c).unwrap();
+        c
+    }
+
+    #[test]
+    fn evidence_falls_back_to_uid_target_unfollow_history() {
+        let c = evidence_history_db();
+        c.execute_batch(
+            r#"INSERT INTO relationship_following_scan_runs(id,account,handle,state,created_at,updated_at,
+                expected_count,unique_count,scanned_count,malformed_count,finished_at)
+             VALUES(9,'@ymtuanlive','ymtuanlive','complete','2026-12-27T20:00:00+00:00',
+                '2026-12-27T20:00:00+00:00',1,1,1,0,'2026-12-27T20:00:00+00:00');
+             INSERT INTO relationship_following_scan_entries(id,run_id,position,uid,screen_name,followback,scanned_at,page_index,evidence)
+             VALUES(91,9,1,'9988776655','histcase','yes','2026-12-27T20:00:01+00:00',1,'{}');
+             INSERT INTO role_work(id) VALUES(81063);
+             INSERT INTO relationship_cases(task,account,target,intent,source,rationale)
+             VALUES(81063,'@ymtuanlive','histcase','unfollow_review','https://x.com/histcase','history');
+             INSERT INTO relationship_manual_actions(task,account,target,intent,actor,uid,prepared_at,before_state,last_readback,confirmed_at)
+             VALUES(81063,'@ymtuanlive','histcase','unfollow_review','采集','9988776655',
+                '2026-12-27T20:38:53+00:00','{"viewer_relationship":"following"}',
+                '{"viewer_relationship":"not_following","observed_at":"2026-12-27T20:38:54Z"}',
+                '2026-12-27T20:38:54Z');
+             INSERT INTO relationship_unfollow_queue(task,original_task,original_observation,uid,target,
+                due_at,deadline,created_at,state,finished_at,reason,request_evidence,origin_kind)
+             VALUES(81063,81000,81001,'9988776655','histcase',
+                '2026-12-27T20:38:53+00:00','2026-12-28T20:38:53+00:00','2026-12-27T20:38:53+00:00',
+                'confirmed','2026-12-27T20:38:54+00:00','relationship_readback_confirmed',
+                '[{"stage":"prepare"}]','manual_follow');"#,
+        ).unwrap();
+
+        let got = unfollow_evidence_for_entry(&c, 91, "9988776655", "histcase")
+            .unwrap()
+            .expect("历史 confirmed unfollow 应按 uid/target 聚合到证据端点");
+        assert_eq!(got["batch_id"], Value::Null);
+        assert_eq!(got["linkage"], "uid_history");
+        assert_eq!(got["task"], 81063);
+        assert_eq!(got["state"], "confirmed");
+        assert_eq!(got["reason"], "relationship_readback_confirmed");
+        assert_eq!(got["confirmed_at"], "2026-12-27T20:38:54Z");
+        assert_eq!(got["last_readback"]["viewer_relationship"], "not_following");
+        assert_eq!(got["request_evidence"][0]["stage"], "prepare");
+        let by_target = unfollow_evidence_for_entry(&c, 92, "different-uid", "histcase")
+            .unwrap()
+            .expect("uid 不匹配但 target 匹配时仍应回查历史 unfollow");
+        assert_eq!(by_target["linkage"], "target_history");
+        assert_eq!(by_target["task"], 81063);
+        assert!(unfollow_evidence_for_entry(&c, 92, "no-such-uid", "nobody").unwrap().is_none());
+
+        c.execute_batch(
+            "INSERT INTO relationship_following_scan_batches(id,run_id,actor,created_at,requested_limit,status)
+             VALUES(7,9,'CEO','2026-12-27T20:39:00+00:00',20,'open');
+             INSERT INTO relationship_following_scan_batch_items(batch_id,run_id,entry_id,task,uid,target,created_at)
+             VALUES(7,9,91,81063,'9988776655','histcase','2026-12-27T20:39:00+00:00');",
+        ).unwrap();
+        let batched = unfollow_evidence_for_entry(&c, 91, "9988776655", "histcase")
+            .unwrap()
+            .expect("scan batch item 必须保持精确链路");
+        assert_eq!(batched["linkage"], "scan_batch");
+        assert_eq!(batched["batch_id"], 7);
+    }
 
     #[test]
     fn machine_groups_are_conservative_and_explainable() {
