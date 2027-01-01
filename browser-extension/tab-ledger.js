@@ -776,7 +776,7 @@
     catch{return {blocked:true,reason:"tabs_unavailable",cleaned:0,released:0,anomalies:[{lane,reason:"tabs_unavailable"}]};}
     const store=await read();
     // Recover only unique local placeholders, never infer ownership from an X URL.
-    if(lane==="x-follow"||lane==="x-unfollow"){
+    if(lane==="x-follow"||lane==="x-unfollow"||lane==="x-following-scan"){
       const prefix="http://127.0.0.1:8774/browser-extension/reader-blank#ym-"+lane+"-";
       const safe=t=>t&&!t.active&&!t.pinned&&!t.incognito&&t.groupId===-1&&!t.pendingUrl&&t.status==="complete";
       const unbound=t=>!refs.get(keyOf(t.id))&&!closing.has(keyOf(t.id))&&!store[keyOf(t.id)]&&
@@ -1250,7 +1250,7 @@
     for (const [k,e] of Object.entries(store)) {
       const tabId = Number(k);
       if(!Number.isSafeInteger(tabId)||e.retention!=="evidence"||closing.has(k)||refs.get(k)>0)continue;
-      if(e.lane!=="x-follow"&&e.lane!=="x-unfollow")continue;
+      if(e.lane!=="x-follow"&&e.lane!=="x-unfollow"&&e.lane!=="x-following-scan")continue;
       closing.add(k);
       try{
         const outcome=await closeOwned(tabId,{expectedLane:e.lane,expectedKey:e.key});
@@ -1339,6 +1339,7 @@
   const ORPHAN_MARKER_PATTERNS=[
     {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-follow-",lane:"x-follow"},
     {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-unfollow-",lane:"x-unfollow"},
+    {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-following-scan-",lane:"x-following-scan"},
     {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-x-post-metrics-",lane:"x-post-metrics"},
     {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-list-",lane:"x-list"},
     {prefix:"http://127.0.0.1:8774/browser-extension/reader-blank#ym-growth-reader-",lane:"x-growth-read"},

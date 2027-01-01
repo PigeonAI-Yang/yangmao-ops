@@ -5,6 +5,7 @@ import {useOverview} from "../ui/social-overview";
 import {TaskAdmin,ScheduleControl,taskResult,type TaskLayoutProps} from "../ui/task-admin";
 import {GrowthPolicyPanel} from "../ui/growth-policy";
 import {FollowParameters} from "./follow-parameters";
+import {FollowingScanPanel} from "./following-scan";
 import {Sheet,bjDay,bjTime,route,useRead} from "./controls";
 import {DataTable} from "./data-table";
 import {Badge,Button,EmptyState,LinkAction,PageHeader,Panel,Segmented} from "./primitives";
@@ -151,12 +152,14 @@ function RelationshipLayout(control:TaskLayoutProps){
         <Segmented
           label="账号互动视图"
           value={tab}
-          options={["复核单","动作台账","运行参数","增长规则"].map(k=>({value:k,label:k}))}
+          options={["复核单","动作台账","不回关清查","运行参数","增长规则"].map(k=>({value:k,label:k}))}
           onChange={k=>{select(k);search("")}}
         />
       </div>
 
-      {tab==="运行参数"?(
+      {tab==="不回关清查"?(
+        <FollowingScanPanel/>
+      ):tab==="运行参数"?(
         <div className="ds-stack">
           <FollowParameters/>
           <Panel title="取关复核定时">

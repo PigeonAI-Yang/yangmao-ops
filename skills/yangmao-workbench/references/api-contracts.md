@@ -429,6 +429,22 @@ Content-Type: application/json
 
 新执行的单不需要人工调用本入口：扩展 `finish` 上报的执行迹若已含 `confirm_dispatch="not_dispatched"`，服务端会在结案时自动按同一口径落 `not_submitted/confirm_not_dispatched`。
 
+## 全量 following 扫描与不回关分批取关（Issue #373）
+
+三个入口分工：
+
+```text
+GET  /api/relationship-following-scan?filter=all|yes|no|unknown&limit=200&offset=0
+POST /api/relationship-following-scan/control     {"action":"start|cancel|enqueue_batch|verify_batch",...}
+POST /api/relationship-following-scan-dispatch    {"action":"next|page|finish",...}   # 已配对扩展执行端
+```
+
+- `control/start` 发起一轮只读全量扫描；服务端台账是事实源，扩展 `next` 领取 lease 后在 `x-following-scan` 专用车道逐页回传 `page`（游标分页、uid/screen_name/回关判定/脱敏证据）。计数双源（`relationship_counts.following` 与 `legacy.friends_count`）不一致、账号/UID/模板错位、hook 缺失、429、页证据不齐一律 fail-closed：轮次结 `incomplete`，绝不产生取关动作。`rp` 与 `legacy` 的 `followed_by` 冲突或双缺席的账号落 `followback="unknown"`，永不进入取关批。
+- 轮次只有 `complete` 且 `expected_count`（X 页面 following 数）与台账唯一账号数对平（`count_match:true`）才可排批；任一轮**更新的** complete 扫描中该目标缺席或不再 `no`，旧扫描来源的取关 episode 在执行闸前一律失效。
+- `control/enqueue_batch` 按既有 unfollow pacing 把 `followback="no"` 且无保护的账号排成取关批：**第一批硬上限 20**，首批必须由人工 `verify_batch` 销记核验后才允许放量；白名单/宽限（`review_grace` 与 `unfollow_final`）不可核时排批闸整体关闭。批次行带 scan run/entry 溯源（`origin_kind="following_scan"`），执行仍走原取关车道现场 UID/未回关复核与 readback，证据链不缺口。
+- `read` 供工作台「账号互动 · 不回关清查」页展示轮次、条目、批次与队列状态；`filter` 只影响返回条目，不改台账。
+
+
 ## X 串帖放行与分段办理
 
 端点：

@@ -36,6 +36,9 @@ pub(super) fn schema(c:&Connection)->anyhow::Result<()> {
     if !columns.iter().any(|n|n=="retry_count"){
         c.execute("ALTER TABLE relationship_unfollow_queue ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",[])?;
     }
+    if !columns.iter().any(|n|n=="origin_kind"){
+        c.execute("ALTER TABLE relationship_unfollow_queue ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'manual_follow'",[])?;
+    }
     Ok(())
 }
 
@@ -57,9 +60,9 @@ pub(crate) fn active(c:&Connection,id:i64)->rusqlite::Result<bool>{
 // a queued unfollow case, or None for cases that never entered the queue. The
 // preflight eligibility gate anchors on this chain rather than on the case id
 // appearing in any round body, so re-injected and requeued jobs stay eligible.
-pub(crate) fn origin_chain(c:&Connection,id:i64)->rusqlite::Result<Option<(i64,i64)>>{
-    c.query_row("SELECT original_task,original_observation FROM relationship_unfollow_queue WHERE task=?1",
-        [id],|r|Ok((r.get(0)?,r.get(1)?))).optional()
+pub(crate) fn origin_chain(c:&Connection,id:i64)->rusqlite::Result<Option<(i64,i64,String)>>{
+    c.query_row("SELECT original_task,original_observation,coalesce(origin_kind,'manual_follow') FROM relationship_unfollow_queue WHERE task=?1",
+        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,String>(2)?))).optional()
 }
 
 pub(crate) fn terminal_episode(c:&Connection,seq:i64)->rusqlite::Result<bool> {
@@ -110,9 +113,14 @@ pub(super) fn view(c:&Connection,id:i64)->anyhow::Result<Option<Value>>{
 #[derive(PartialEq)]
 pub(crate) struct Origin {
     pub(crate) observation:i64,
-    task:i64,
+    pub(crate) task:i64,
     pub(crate) uid:String,
     target:String,
+    scan:bool,
+}
+
+pub(crate) fn scan_origin(scan_run:i64,scan_entry:i64,uid:&str,target:&str)->Origin {
+    Origin{observation:scan_entry,task:scan_run,uid:uid.into(),target:target.into(),scan:true}
 }
 
 pub(crate) fn origin(c:&Connection,target:&str,task:Option<i64>,seq:Option<i64>)->rusqlite::Result<Option<Origin>> {
@@ -123,7 +131,7 @@ pub(crate) fn origin(c:&Connection,target:&str,task:Option<i64>,seq:Option<i64>)
             AND a.intent='follow_candidate' AND a.account=o.account AND a.target=o.target AND a.confirmed_at IS NOT NULL",
         params![observation,task,ACCOUNT,target],|r|r.get(0)).optional()?;
     Ok(uid.filter(|v|!v.starts_with('0')&&(1..=24).contains(&v.len())&&v.bytes().all(|b|b.is_ascii_digit()))
-        .map(|uid|Origin{observation,task,uid,target:target.into()}))
+        .map(|uid|Origin{observation,task,uid,target:target.into(),scan:false}))
 }
 
 pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,now:DateTime<Utc>)->anyhow::Result<&'static str>{
@@ -135,11 +143,22 @@ pub(crate) fn enqueue(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,no
     }
     let deadline=due+Duration::days(1);
     c.execute("INSERT INTO relationship_unfollow_queue
-        (task,original_task,original_observation,uid,target,due_at,deadline,created_at,state)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'queued')",
+        (task,original_task,original_observation,uid,target,due_at,deadline,created_at,state,origin_kind)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'queued','manual_follow')",
         params![id,original.task,original.observation,original.uid,original.target,due.to_rfc3339(),
             deadline.to_rfc3339(),now.to_rfc3339()])?;
     Ok("queued_for_paired_chrome")
+}
+
+pub(crate) fn enqueue_scan(c:&Connection,id:i64,original:&Origin,due:DateTime<Utc>,now:DateTime<Utc>)->anyhow::Result<()> {
+    if !original.scan {return Err(anyhow::anyhow!("扫描来源取关必须使用扫描台账证据"));}
+    let deadline=due+Duration::days(1);
+    c.execute("INSERT INTO relationship_unfollow_queue
+        (task,original_task,original_observation,uid,target,due_at,deadline,created_at,state,origin_kind)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'queued','following_scan')",
+        params![id,original.task,original.observation,original.uid,original.target,due.to_rfc3339(),
+            deadline.to_rfc3339(),now.to_rfc3339()])?;
+    Ok(())
 }
 
 // 入队按 UID 幂等：已有行时不再创建新 task。活跃或已产生事实的行保持原状；
@@ -166,10 +185,10 @@ pub(crate) fn reuse_by_uid(c:&Connection,original:&Origin,due:DateTime<Utc>,now:
         "UPDATE relationship_unfollow_queue SET original_task=?2,original_observation=?3,
             uid=?4,target=?5,due_at=?6,deadline=?7,state='queued',lease=NULL,claimed_at=NULL,
             claimed_until=NULL,navigation_at=NULL,finished_at=NULL,reason=NULL,detail=NULL,
-            retry_count=retry_count+1
+            retry_count=retry_count+1,origin_kind=?8
          WHERE task=?1 AND state='not_submitted'",
         params![task,original.task,original.observation,&original.uid,&original.target,
-            due.to_rfc3339(),deadline.to_rfc3339()])?;
+            due.to_rfc3339(),deadline.to_rfc3339(),if original.scan{"following_scan"}else{"manual_follow"}])?;
     if changed==0{
         return Ok(Some((task,"requeue_raced",false)));
     }
@@ -293,7 +312,10 @@ fn serve_begin(app:&App,task:i64,lease:&str,browser_evidence:FollowBrowserRead)-
         }
         plan_prepare_inner(&reader,&app.reader,&job.day,task,ROLE,before,"chrome_unfollow_round",Some(json!({
             "actor":ACTOR,"source":"scheduled_unfollow_policy","original_observation":job.origin.observation,
-            "round_due":job.due,"scheduled_claim_expires_at":job.until
+            "round_due":job.due,"scheduled_claim_expires_at":job.until,
+            "origin_kind":if job.origin.scan{"following_scan"}else{"manual_follow"},
+            "scan_run_id":job.origin.scan.then_some(job.origin.task),
+            "scan_entry_id":job.origin.scan.then_some(job.origin.observation)
         })))?
     };
     let mut c=crate::connection(&app.db)?;
@@ -382,31 +404,47 @@ impl Job {
             "profile_url":format!("https://x.com/{}",self.origin.target)})
     }
     fn verify_origin(&self,c:&Connection)->ApiResult<()>{
-        if origin(c,&self.origin.target,Some(self.origin.task),Some(self.origin.observation)).map_err(sql)?.as_ref()!=Some(&self.origin) {
+        if self.origin.scan {
+            if !super::following_scan::scan_origin_still_valid(c,self.origin.task,self.origin.observation,
+                &self.origin.target,&self.origin.uid,self.task).map_err(sql)? {
+                return Err(conflict("扫描台账或较新扫描证据已不再支持取关"));
+            }
+        } else if origin(c,&self.origin.target,Some(self.origin.task),Some(self.origin.observation)).map_err(sql)?.as_ref()!=Some(&self.origin) {
             return Err(conflict("原关注流水或 UID 已变化"));
         }
         // 超龄死单的挂起人工动作不再拦截新单(unf349 修复):与扫描播种闸 has_conflict
         // 同一豁免形状——原属取关队列行已过 deadline 且非活跃态的动作视为死单遗物,
         // 否则旧 unknown 单的存在本身就会让每一张重扫新单在领单即死,修复形同虚设。
-        let changed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_observations
-            WHERE account=?1 AND target=?2 AND seq>?3 AND outcome IN
-              ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown'))
-            OR EXISTS(SELECT 1 FROM relationship_manual_actions a WHERE a.task<>?4 AND a.account=?1
-              AND a.confirmed_at IS NULL AND (a.uid=?5 OR a.target=?2)
+        let observation_changed:bool=if self.origin.scan {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_observations o
+                JOIN relationship_following_scan_entries e ON e.id=?3
+                WHERE o.account=?1 AND o.target=?2 AND julianday(o.at)>julianday(e.scanned_at)
+                  AND o.outcome IN ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown'))",
+                params![ACCOUNT,self.origin.target,self.origin.observation],|r|r.get(0)).map_err(sql)?
+        } else {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_observations
+                WHERE account=?1 AND target=?2 AND seq>?3 AND outcome IN
+                  ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown'))",
+                params![ACCOUNT,self.origin.target,self.origin.observation],|r|r.get(0)).map_err(sql)?
+        };
+        let manual_pending:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_manual_actions a
+            WHERE a.task<>?2 AND a.account=?1 AND a.confirmed_at IS NULL
+              AND (a.uid=?3 OR a.target=?4)
               AND NOT EXISTS(SELECT 1 FROM relationship_unfollow_queue dead WHERE dead.task=a.task
                   AND dead.state NOT IN ('queued','leased') AND julianday(dead.deadline)<julianday('now')))",
-            params![ACCOUNT,self.origin.target,self.origin.observation,self.task,self.origin.uid],|r|r.get(0)).map_err(sql)?;
-        if changed{return Err(conflict("本对象的原关注周期或未决已变化"));}
+            params![ACCOUNT,self.task,self.origin.uid,self.origin.target],|r|r.get(0)).map_err(sql)?;
+        if observation_changed||manual_pending{return Err(conflict("本对象的原关系周期或未决已变化"));}
         Ok(())
     }
 }
 
 fn leased(c:&Connection,id:i64,lease:&str)->ApiResult<Job>{
-    let job=c.query_row("SELECT w.day,q.target,q.uid,q.original_task,q.original_observation,q.due_at,q.claimed_until
+    let job=c.query_row("SELECT w.day,q.target,q.uid,q.original_task,q.original_observation,q.due_at,q.claimed_until,
+        coalesce(q.origin_kind,'manual_follow')='following_scan'
         FROM relationship_unfollow_queue q JOIN role_work w ON w.id=q.task
         WHERE q.task=?1 AND q.lease=?2 AND q.state='leased' AND julianday(q.claimed_until)>julianday('now') AND w.state='claimed'",
         params![id,lease],|r|Ok(Job{task:id,day:r.get(0)?,origin:Origin{target:r.get(1)?,uid:r.get(2)?,task:r.get(3)?,
-            observation:r.get(4)?},due:r.get(5)?,until:r.get(6)?}))
+            observation:r.get(4)?,scan:r.get(7)?},due:r.get(5)?,until:r.get(6)?}))
         .optional().map_err(sql)?.ok_or_else(||conflict("取关原单无有效领取，已出手结果只对账"))?;
     claim_role(c,&job.day,id,ROLE,false)?;
     Ok(job)
@@ -700,12 +738,13 @@ fn plan_next(c:&Connection,now:DateTime<Utc>)->ApiResult<NextPlan>{
         crate::browser_work::held_for(c,ACCOUNT,LANE)?.is_some() {
         return Ok(NextPlan{closes:Vec::new(),job:None});
     }
-    let jobs=c.prepare("SELECT q.task,w.day,q.target,q.uid,q.original_task,q.original_observation,q.due_at,q.deadline,w.state
+    let jobs=c.prepare("SELECT q.task,w.day,q.target,q.uid,q.original_task,q.original_observation,q.due_at,q.deadline,w.state,
+        coalesce(q.origin_kind,'manual_follow')='following_scan'
         FROM relationship_unfollow_queue q JOIN role_work w ON w.id=q.task
         WHERE q.state='queued' AND julianday(q.due_at)<=julianday(?1) AND julianday(q.deadline)>julianday(?1)
         ORDER BY julianday(q.due_at),q.task LIMIT 16").map_err(sql)?
         .query_map([now.to_rfc3339()],|r|Ok((Job{task:r.get(0)?,day:r.get(1)?,
-            origin:Origin{target:r.get(2)?,uid:r.get(3)?,task:r.get(4)?,observation:r.get(5)?},
+            origin:Origin{target:r.get(2)?,uid:r.get(3)?,task:r.get(4)?,observation:r.get(5)?,scan:r.get(9)?},
             due:r.get(6)?,until:r.get(7)?},r.get::<_,String>(8)?))).map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
     let mut closes=Vec::new();
@@ -1022,7 +1061,7 @@ mod tests {
     fn enqueue_is_idempotent_by_uid() {
         let db=test_db();
         seed(&db,20,"queued");
-        let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into()};
+        let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into(),scan:false};
         let due=Utc::now()+Duration::minutes(5);
         assert_eq!(enqueue(&db,21,&original,due,Utc::now()).unwrap(),"existing_uid");
         let rows:i64=db.query_row(
@@ -1036,7 +1075,7 @@ mod tests {
         seed(&db,22,"not_submitted");
         db.execute("UPDATE role_work SET state='received' WHERE id=22",[]).unwrap();
         db.execute("UPDATE relationship_unfollow_queue SET reason='profile_unconfirmed',retry_count=0 WHERE task=22",[]).unwrap();
-        let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into()};
+        let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into(),scan:false};
         let due=Utc::now()+Duration::minutes(10);
         assert_eq!(reuse_by_uid(&db,&original,due,Utc::now()).unwrap(),
             Some((22,"requeued_same_uid",true)));
@@ -1060,7 +1099,7 @@ mod tests {
         for (state,expected) in [("confirmed","already_confirmed"),("unknown","already_unknown")]{
             let db=test_db();
             seed(&db,23,state);
-            let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into()};
+            let original=Origin{observation:1,task:1,uid:"11".into(),target:"someone".into(),scan:false};
             assert_eq!(reuse_by_uid(&db,&original,Utc::now()+Duration::minutes(5),Utc::now()).unwrap(),
                 Some((23,expected,false)));
             assert_eq!(queue_row(&db,23).0,state);
@@ -1086,6 +1125,7 @@ mod tests {
             task: 1,
             uid: "11".into(),
             target: "someone".into(),
+            scan:false,
         };
         let due = Utc::now() + Duration::minutes(10);
         assert_eq!(
@@ -1429,7 +1469,7 @@ mod tests {
         let db=test_db();
         seed(&db,11,"leased");
         // seed() writes original_task=1, original_observation=1.
-        assert_eq!(origin_chain(&db,11).unwrap(),Some((1,1)));
+        assert_eq!(origin_chain(&db,11).unwrap(),Some((1,1,"manual_follow".into())));
         assert_eq!(origin_chain(&db,99).unwrap(),None);
     }
 
@@ -1463,7 +1503,7 @@ mod tests {
     }
 
     fn probe_job(task:i64) -> Job {
-        Job{task,day:"2026-12-14".into(),origin:Origin{observation:1,task:1,uid:"11".into(),target:"shitunote".into()},
+        Job{task,day:"2026-12-14".into(),origin:Origin{observation:1,task:1,uid:"11".into(),target:"shitunote".into(),scan:false},
             due:"2026-12-14T16:00:00+00:00".into(),until:"2026-12-15T16:00:00+00:00".into()}
     }
 

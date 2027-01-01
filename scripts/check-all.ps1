@@ -74,6 +74,7 @@ try {
       @('checks/verify-x-list-shadow-transport.cjs'),
       @('checks/lane-window-check.cjs'),
       @('checks/night-ssr-signal-check.cjs'),
+      @('checks/following-scan-check.cjs'),
       @('checks/growth-ssr-thread-check.cjs'),
       @('checks/growth-injection-timeout-check.cjs'),
       @('checks/follow-close-check.cjs'),

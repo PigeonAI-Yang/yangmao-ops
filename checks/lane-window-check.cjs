@@ -100,7 +100,7 @@ const DISP = [{id: "1", isPrimary: true, bounds: {left: 0, top: 0, width: 3440, 
   {
     const {world, chrome} = makeWorld({displays: DISP});
     const M = await loadLaneWin(chrome, {workbench: WB});
-    ck("A1 注册表 x-follow=1 x-unfollow=2", M.slots["x-follow"] === 1 && M.slots["x-unfollow"] === 2, JSON.stringify(M.slots));
+    ck("A1 注册表 x-follow=1 x-unfollow=2 x-following-scan=3", M.slots["x-follow"] === 1 && M.slots["x-unfollow"] === 2 && M.slots["x-following-scan"] === 3, JSON.stringify(M.slots));
     const inside = (g) => DISP.some(d => {
       const cx = g.left + g.width / 2, cy = g.top + g.height / 2;
       return cx >= d.bounds.left && cx <= d.bounds.left + d.bounds.width &&
@@ -314,7 +314,7 @@ const DISP = [{id: "1", isPrimary: true, bounds: {left: 0, top: 0, width: 3440, 
     ck("C nightReviewCommand 用 laneWindowId 不读 sender.tab.windowId", /laneWindowId/.test(night) && !/loadFollowTab\(key,sender\.tab\.windowId/.test(night) && !/openFollowTab\(key,sender\.tab\.windowId/.test(night));
     ck("C pollScheduledFollow/Unfollow 不再 getLastFocused 选窗", !/pollScheduledFollow[\s\S]*?getLastFocused/.test(SRC.slice(SRC.indexOf("async function pollScheduledFollow"))) && !/pollScheduledUnfollow[\s\S]*?getLastFocused/.test(night.slice(night.indexOf("async function pollScheduledUnfollow"))));
     // 注册表与 marker 常量在 relationship-follow.js。
-    ck("C 注册表 RELATIONSHIP_LANE_WINDOW_SLOTS 在 relationship-follow.js", /RELATIONSHIP_LANE_WINDOW_SLOTS=\{"x-follow":1,"x-unfollow":2\}/.test(SRC));
+    ck("C 注册表 RELATIONSHIP_LANE_WINDOW_SLOTS 在 relationship-follow.js", /RELATIONSHIP_LANE_WINDOW_SLOTS=\{"x-follow":1,"x-unfollow":2,"x-following-scan":3\}/.test(SRC));
     ck("C 几何 fork 自 x-list laneWindowGeometry 注释在", /fork 自 x-list-transport\.js laneWindowGeometry|x-list-transport\.js laneWindowGeometry 的 fork/.test(SRC));
     // lane-windows.js 已删、YangmaoLaneWindows 零引用、background 不再 import。
     ck("C lane-windows.js 文件已删除", !fs.existsSync(path.join(EXT, "lane-windows.js")));
