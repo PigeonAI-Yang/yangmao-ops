@@ -142,7 +142,7 @@ export function FollowingScanPanel(){
 
       <Panel title="分批取关保护闸">
         <div className="ds-stack">
-          <p className="ds-note">第一批最多 20 个；首批全部脱离在办/未知且至少一个 confirmed 后，必须由人工销记核验，之后才允许放量。每次执行仍会走既有取关 pacing、现场 UID/文档/未回关复核与 readback。</p>
+          <p className="ds-note">第一批最多 20 个；首批全部脱离在办/未知且至少一个 confirmed 后，必须由人工销记核验，之后才允许放量。只有「关系清理」中人工确认/修正并批准、且未加白名单或排除的账号会入批；每次执行仍会走既有取关 pacing、现场 UID/文档/未回关复核与 readback。</p>
           <div className="ds-inline-actions">
             <label className="ds-note">本批数量 <input aria-label="本批数量" inputMode="numeric" className="scan-limit-input" value={limit} onChange={e=>setLimit(e.target.value)}/></label>
             <Button variant="primary" size="sm" disabled={busy||!canEnqueue} onClick={()=>act({action:"enqueue_batch",run_id:run?.id,limit:requested},"已按保护闸生成取关批。")}>生成取关批</Button>

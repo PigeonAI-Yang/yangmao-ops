@@ -12,6 +12,20 @@
 - `pwsh -File scripts/check-all.ps1` 全门禁通过：扩展 16/16 行为套件（含新增 `verify-inflight-recovery` 14 格）、ESLint/语法、前端 typecheck+build、Rust clippy、Rust 373 测试。
 - GitHub Actions PR #210 六项检查全绿后合并。
 
+## [Unreleased] Issue #382 — 关注/粉丝关系清理工作台（未发布）
+
+### 新功能
+
+- 账号互动新增「关系清理」工作台：运营可以查看最新 following 扫描、机器预筛分组和扫描计数，逐账号人工确认/修正、写备注、批准清理、排除或加入白名单，并按显式选择创建小批量取关批。
+- 工作台同页展示批次状态、pacing、首批核验要求、访问停点/熔断、审计台账、单账号 scan/request/readback 证据和只读反向粉丝观察清单；移动宽度下可复核和执行批量标记。
+- 扫描来源取关单在扩展实际执行前会再次核对人工批准仍有效；入队后加白、排除、撤销复核或台账缺失时 fail-closed 结案，不点击取关。`verify_batch` 仍只能人工销记，没有自动放量入口。
+
+### 验证
+
+- `pwsh -NoProfile -File scripts/check-all.ps1` 完整退出 0，输出 `ALL GATES PASSED`；Rust 607 passed、0 failed、4 ignored。
+- 本地 seeded 临时库 curl 实证：未复核创建批次 409；人工批准后显式批次 200，白名单账号按 `manual_whitelist` 跳过；证据端点可见 scan/review/unfollow/audit；在办首批 `verify_batch` 409。
+- Headless Chrome DOM 包含人工复核清单、批量批准/排除/白名单和管控限额区域；390px 移动宽度截图可读。未做生产部署、真实手机或真实 X 页面验证。
+
 ## [Unreleased] Issue #194 — X 长文文件交付规范转换（未发布）
 
 ### 新功能

@@ -6,6 +6,7 @@ import {TaskAdmin,ScheduleControl,taskResult,type TaskLayoutProps} from "../ui/t
 import {GrowthPolicyPanel} from "../ui/growth-policy";
 import {FollowParameters} from "./follow-parameters";
 import {FollowingScanPanel} from "./following-scan";
+import {RelationshipCleanupPanel} from "./relationship-cleanup";
 import {Sheet,bjDay,bjTime,route,useRead} from "./controls";
 import {DataTable} from "./data-table";
 import {Badge,Button,EmptyState,LinkAction,PageHeader,Panel,Segmented} from "./primitives";
@@ -120,7 +121,7 @@ export function Relationships(props:PageData){
 function RelationshipLayout(control:TaskLayoutProps){
   const {date,day,error}=useContext(PageContext)!;
   const reviewTask=control.tasks.find(t=>t.id==="relationship_review");
-  const [tab,select]=useState("复核单");
+  const [tab,select]=useState(()=>new URLSearchParams(location.search).get("relTab")||"复核单");
   const [filter,setFilter]=useState("全部");
   const [history,showHistory]=useState(false);
   const [query,search]=useState("");
@@ -152,12 +153,19 @@ function RelationshipLayout(control:TaskLayoutProps){
         <Segmented
           label="账号互动视图"
           value={tab}
-          options={["复核单","动作台账","不回关清查","运行参数","增长规则"].map(k=>({value:k,label:k}))}
-          onChange={k=>{select(k);search("")}}
+          options={["复核单","动作台账","关系清理","不回关清查","运行参数","增长规则"].map(k=>({value:k,label:k}))}
+          onChange={k=>{
+            select(k);search("");
+            const url=new URL(location.href);
+            if(k==="复核单")url.searchParams.delete("relTab");else url.searchParams.set("relTab",k);
+            window.history.pushState(null,"",url);
+          }}
         />
       </div>
 
-      {tab==="不回关清查"?(
+      {tab==="关系清理"?(
+        <RelationshipCleanupPanel/>
+      ):tab==="不回关清查"?(
         <FollowingScanPanel/>
       ):tab==="运行参数"?(
         <div className="ds-stack">

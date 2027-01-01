@@ -18,6 +18,9 @@ const LATER_BATCH_LIMIT: i64 = 100;
 const MAX_PAGES: i64 = 500;
 const MAX_PAGE_USERS: usize = 100;
 
+#[path = "relationship_following_scan_cleanup.rs"]
+pub(crate) mod cleanup;
+
 pub(crate) fn schema(c: &Connection) -> anyhow::Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS relationship_following_scan_runs(
@@ -94,6 +97,7 @@ pub(crate) fn schema(c: &Connection) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS relationship_following_scan_batch_tasks
           ON relationship_following_scan_batch_items(task);",
     )?;
+    cleanup::schema(c)?;
     Ok(())
 }
 
@@ -911,6 +915,7 @@ fn enqueue_batch(
     run_id: i64,
     actor: &str,
     requested_limit: Option<i64>,
+    selected_entries: Option<Vec<i64>>,
 ) -> ApiResult<Value> {
     if !valid_actor(actor) {
         return Err(conflict("缺有效操作者"));
@@ -923,7 +928,12 @@ fn enqueue_batch(
     }
     let protections = crate::relationship_parity::current_unfollow_protections(reader, Utc::now())
         .map_err(|_| conflict("原夜审白名单/宽限不可核，按保护失败拒绝排批"))?;
-    let limit = requested_limit.unwrap_or(FIRST_BATCH_LIMIT);
+    let limit = requested_limit.unwrap_or_else(|| {
+        selected_entries
+            .as_ref()
+            .map(|ids| ids.len() as i64)
+            .unwrap_or(FIRST_BATCH_LIMIT)
+    });
     if !(1..=LATER_BATCH_LIMIT).contains(&limit) {
         return Err(conflict("取关批量超出安全上限"));
     }
@@ -950,28 +960,68 @@ fn enqueue_batch(
         .date_naive()
         .to_string();
     let stamp = now.to_rfc3339();
-    let candidates = {
+    struct Candidate {
+        entry_id: i64,
+        position: i64,
+        uid: String,
+        target: String,
+        evidence: String,
+        pre_skip: Option<&'static str>,
+    }
+    let mut pre_skipped = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(ids) = selected_entries.as_ref() {
+        for id in ids {
+            let row = c.query_row(
+                "SELECT id,position,uid,screen_name,followback,evidence,
+                    EXISTS(SELECT 1 FROM relationship_following_scan_batch_items i WHERE i.entry_id=e.id)
+                 FROM relationship_following_scan_entries e WHERE e.run_id=?1 AND e.id=?2",
+                params![run_id, id],
+                |r| Ok((
+                    r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,r.get::<_, String>(4)?,r.get::<_, String>(5)?,
+                    r.get::<_, bool>(6)?,
+                )),
+            ).optional().map_err(sql)?;
+            let Some((entry_id, position, uid, target, followback, evidence, batched)) = row else {
+                pre_skipped.push(json!({"entry_id":id,"reason":"unknown_entry"}));
+                continue;
+            };
+            let pre_skip = if followback != "no" {
+                Some("followback_not_no_fail_closed")
+            } else if target.is_empty() {
+                Some("screen_name_unconfirmed")
+            } else if batched {
+                Some("already_batched")
+            } else {
+                None
+            };
+            candidates.push(Candidate{entry_id,position,uid,target,evidence,pre_skip});
+        }
+        candidates.sort_by_key(|candidate| candidate.position);
+    } else {
         let mut q = c
             .prepare(
-                "SELECT id,uid,screen_name,evidence FROM relationship_following_scan_entries e
+                "SELECT id,position,uid,screen_name,evidence FROM relationship_following_scan_entries e
                  WHERE e.run_id=?1 AND e.followback='no' AND e.screen_name<>''
                    AND NOT EXISTS(SELECT 1 FROM relationship_following_scan_batch_items i WHERE i.entry_id=e.id)
-                 ORDER BY e.position LIMIT ?2",
+                 ORDER BY e.position",
             )
             .map_err(sql)?;
-        let rows=q.query_map(params![run_id, limit * 4], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
+        candidates = q.query_map(params![run_id], |r| {
+            Ok(Candidate{
+                entry_id:r.get::<_, i64>(0)?,
+                position:r.get::<_, i64>(1)?,
+                uid:r.get::<_, String>(2)?,
+                target:r.get::<_, String>(3)?,
+                evidence:r.get::<_, String>(4)?,
+                pre_skip:None,
+            })
         })
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-        rows
-    };
+    }
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
@@ -983,16 +1033,47 @@ fn enqueue_batch(
     .map_err(sql)?;
     let batch_id = tx.last_insert_rowid();
     let mut items = Vec::new();
-    let mut skipped = Vec::new();
-    for (entry_id, uid, target, evidence) in candidates {
+    let mut skipped = pre_skipped;
+    for candidate in candidates {
         if items.len() as i64 >= limit {
             break;
+        }
+        let Candidate{entry_id,uid,target,evidence,pre_skip,..} = candidate;
+        if let Some(reason) = pre_skip {
+            skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,"reason":reason}));
+            continue;
         }
         if let Some(protection) = crate::relationship_parity::permanent_unfollow_protection(&target)
             .or_else(|| protections.get(&target).copied())
         {
             skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,
                 "reason":"protected","protection":{"code":protection.code(),"explanation":protection.explanation()}}));
+            continue;
+        }
+        let manual = tx.query_row(
+            "SELECT review_state,cleanup_decision,whitelist FROM relationship_cleanup_marks
+             WHERE account=?1 AND uid=?2",
+            params![ACCOUNT, uid],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?!=0)),
+        ).optional().map_err(sql)?;
+        let Some((review_state, cleanup_decision, whitelist)) = manual else {
+            skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,"reason":"not_human_reviewed"}));
+            continue;
+        };
+        if whitelist {
+            skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,"reason":"manual_whitelist"}));
+            continue;
+        }
+        if cleanup_decision == "excluded" {
+            skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,"reason":"cleanup_excluded"}));
+            continue;
+        }
+        if !matches!(review_state.as_str(), "confirmed" | "corrected") {
+            skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,"reason":"not_human_reviewed"}));
+            continue;
+        }
+        if cleanup_decision != "approved" {
+            skipped.push(json!({"entry_id":entry_id,"target":target,"uid":uid,"reason":"not_human_approved"}));
             continue;
         }
         let queue_exists: bool = tx
@@ -1012,7 +1093,7 @@ fn enqueue_batch(
             source: format!("https://x.com/{target}"),
             rationale: json!({
                 "kind":"following_scan_non_followback","scan_run":run_id,"scan_entry":entry_id,
-                "batch_candidate":true
+                "batch_candidate":true,"human_reviewed":true
             })
             .to_string(),
         };
@@ -1021,7 +1102,7 @@ fn enqueue_batch(
             continue;
         }
         let brief = format!(
-            "全量 following 扫描 #{run_id} 判定未回关；条目 #{entry_id}。只按扫描证据排队，执行前仍需扩展现场复核。"
+            "全量 following 扫描 #{run_id} 判定未回关；条目 #{entry_id} 已经人工批准。执行前仍需扩展现场复核。"
         );
         let task = crate::work_handoffs::assign_relationship(&tx, &day, &stamp, &draft, None, &brief)?;
         let origin = super::unfollow_queue::scan_origin(run_id, entry_id, &uid, &target);
@@ -1034,17 +1115,39 @@ fn enqueue_batch(
         )
         .map_err(sql)?;
         let parsed_evidence = serde_json::from_str::<Value>(&evidence).unwrap_or(Value::Null);
+        cleanup::audit(
+            &tx,
+            Some(entry_id),
+            Some(run_id),
+            Some(batch_id),
+            Some(&uid),
+            Some(&target),
+            "batch_item_enqueued",
+            actor,
+            json!({"task":task,"scan_evidence":parsed_evidence,"selected":selected_entries.is_some()}),
+        ).map_err(sql)?;
         items.push(json!({"entry_id":entry_id,"task":task,"uid":uid,"target":target,
             "scan_evidence":parsed_evidence}));
     }
     if items.is_empty() {
-        return Err(conflict("没有符合取关条件且未受保护的扫描条目"));
+        return Err(conflict("没有符合取关条件且已人工批准的扫描条目"));
     }
+    cleanup::audit(
+        &tx,
+        None,
+        Some(run_id),
+        Some(batch_id),
+        None,
+        None,
+        "batch_created",
+        actor,
+        json!({"created_count":items.len(),"skipped_count":skipped.len(),"selected":selected_entries.is_some()}),
+    ).map_err(sql)?;
     let stats = batch_stats(&tx, batch_id).map_err(sql)?;
     tx.commit().map_err(sql)?;
     Ok(json!({"status":"enqueued","batch_id":batch_id,"run_id":run_id,"limit":limit,
         "created_count":items.len(),"items":items,"skipped":skipped,"queue_states":stats,
-        "protection":"permanent_and_legacy_review_holds_enforced"}))
+        "protection":"permanent_legacy_review_holds_and_manual_cleanup_marks_enforced"}))
 }
 
 fn verify_batch(
@@ -1101,6 +1204,17 @@ fn verify_batch(
     if changed != 1 {
         return Err(conflict("批次核验状态已变化"));
     }
+    cleanup::audit(
+        &tx,
+        None,
+        None,
+        Some(batch_id),
+        None,
+        None,
+        "batch_verified",
+        actor,
+        json!({"note":note,"queue_states":stats.clone()}),
+    ).map_err(sql)?;
     tx.commit().map_err(sql)?;
     Ok(json!({"status":"verified","batch_id":batch_id,"verified_at":now,"verified_by":actor,
         "queue_states":stats}))
@@ -1128,7 +1242,7 @@ pub(crate) async fn control(
                 run_id,
                 actor,
                 limit,
-            } => enqueue_batch(&mut c, &app.reader, run_id, &actor, limit),
+            } => enqueue_batch(&mut c, &app.reader, run_id, &actor, limit, None),
             ControlCommand::VerifyBatch {
                 batch_id,
                 actor,
@@ -1219,18 +1333,21 @@ pub(crate) async fn read(
             .prepare(
                 &format!(
                     "SELECT e.id,e.position,e.uid,e.screen_name,e.followback,e.scanned_at,e.evidence,
-                        q.task,q.state,q.reason,q.finished_at,coalesce(q.origin_kind,'manual_follow'),b.batch_id
+                        q.task,q.state,q.reason,q.finished_at,coalesce(q.origin_kind,'manual_follow'),b.batch_id,
+                        m.review_state,m.cleanup_decision,m.whitelist
                      FROM relationship_following_scan_entries e
                      LEFT JOIN relationship_unfollow_queue q ON q.uid=e.uid AND q.task=(
                         SELECT max(x.task) FROM relationship_unfollow_queue x WHERE x.uid=e.uid)
                      LEFT JOIN relationship_following_scan_batch_items b ON b.entry_id=e.id
+                     LEFT JOIN relationship_cleanup_marks m ON m.account=?4 AND m.uid=e.uid
                      WHERE e.run_id=?1 {where_filter}
                      ORDER BY e.position LIMIT ?2 OFFSET ?3"
                 ),
             )
             .map_err(sql)?;
-        let rows=q.query_map(params![run_id, limit, offset], |r| {
+        let rows=q.query_map(params![run_id, limit, offset, ACCOUNT], |r| {
             let evidence: String = r.get(6)?;
+            let whitelist = r.get::<_,Option<i64>>(15)?.unwrap_or(0) != 0;
             Ok(json!({
                 "id":r.get::<_,i64>(0)?,"position":r.get::<_,i64>(1)?,"uid":r.get::<_,String>(2)?,
                 "screen_name":r.get::<_,String>(3)?,"followback":r.get::<_,String>(4)?,
@@ -1241,7 +1358,12 @@ pub(crate) async fn read(
                     "reason":r.get::<_,Option<String>>(9).ok().flatten(),
                     "finished_at":r.get::<_,Option<String>>(10).ok().flatten(),
                     "origin_kind":r.get::<_,Option<String>>(11).ok().flatten()})),
-                "batch_id":r.get::<_,Option<i64>>(12)?
+                "batch_id":r.get::<_,Option<i64>>(12)?,
+                "cleanup_review":{
+                    "review_state":r.get::<_,Option<String>>(13)?.unwrap_or_else(||"unreviewed".into()),
+                    "cleanup_decision":r.get::<_,Option<String>>(14)?.unwrap_or_else(||"undecided".into()),
+                    "whitelist":whitelist,
+                }
             }))
         })
         .map_err(sql)?
@@ -1306,9 +1428,16 @@ pub(crate) async fn read(
                         "until":p.until().map(|v|v.to_rfc3339())})
                 })
                 .unwrap_or(Value::Null);
+            let cleanup = entry["cleanup_review"].clone();
+            let human_approved = matches!(cleanup["review_state"].as_str(), Some("confirmed" | "corrected"))
+                && cleanup["cleanup_decision"] == "approved"
+                && cleanup["whitelist"] != true;
             entry["eligible"] = json!(
                 entry["followback"] == "no"
+                    && protections.is_some()
                     && entry["protection"].is_null()
+                    && human_approved
+                    && entry["batch_id"].is_null()
                     && entry["unfollow"].is_null()
                     && run["state"] == "complete"
                     && run["count_match"] == true
@@ -1418,12 +1547,21 @@ mod tests {
         (9, 91, 92)
     }
 
+    fn approve_entry(c: &Connection, run_id: i64, entry_id: i64, uid: &str, target: &str) {
+        let now = Utc::now().to_rfc3339();
+        c.execute("INSERT INTO relationship_cleanup_marks(account,uid,target,entry_id,run_id,review_state,human_group,
+            cleanup_decision,whitelist,note,updated_at,updated_by)
+            VALUES(?1,?2,?3,?4,?5,'confirmed','normal','approved',0,'test approval',?6,'CEO')",
+            params![ACCOUNT, uid, target, entry_id, run_id, now]).unwrap();
+    }
+
     #[test]
     fn first_batch_is_capped_and_whitelist_never_enqueued() {
         let (mut c, root) = batch_db();
         let (run_id, entry_id, protected_entry) = seed_complete_scan(&c);
-        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(21)).is_err());
-        let batch = enqueue_batch(&mut c, &root, run_id, "CEO", Some(20)).unwrap();
+        approve_entry(&c, run_id, entry_id, "101", "alice");
+        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(21), None).is_err());
+        let batch = enqueue_batch(&mut c, &root, run_id, "CEO", Some(20), None).unwrap();
         assert_eq!(batch["created_count"], 1);
         assert_eq!(batch["items"][0]["target"], "alice");
         assert!(batch["skipped"].as_array().unwrap().iter().any(|v| v["reason"] == "protected" && v["target"] == "markbaii"));
@@ -1434,7 +1572,33 @@ mod tests {
         let protected_rows: i64 = c.query_row("SELECT count(*) FROM relationship_following_scan_batch_items WHERE entry_id=?1",
             [protected_entry], |r| r.get(0)).unwrap();
         assert_eq!(protected_rows, 0);
-        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(20)).is_err(), "首批未销记不得继续放量");
+        let audit_rows: i64 = c.query_row("SELECT count(*) FROM relationship_cleanup_audit WHERE entry_id=?1 AND action='batch_item_enqueued'",
+            [entry_id], |r| r.get(0)).unwrap();
+        assert_eq!(audit_rows, 1);
+        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(20), None).is_err(), "首批未销记不得继续放量");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manual_cleanup_marks_gate_batch_creation() {
+        let (mut c, root) = batch_db();
+        let (run_id, entry_id, _) = seed_complete_scan(&c);
+        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(1), Some(vec![entry_id])).is_err(),
+            "未人工复核的条目不得入批");
+        let now = Utc::now().to_rfc3339();
+        c.execute("INSERT INTO relationship_cleanup_marks(account,uid,target,entry_id,run_id,review_state,human_group,
+            cleanup_decision,whitelist,note,updated_at,updated_by)
+            VALUES(?1,'101','alice',?2,?3,'confirmed','normal','undecided',1,'manual keep',?4,'CEO')",
+            params![ACCOUNT, entry_id, run_id, now]).unwrap();
+        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(1), Some(vec![entry_id])).is_err(),
+            "白名单条目不得入批");
+        c.execute("UPDATE relationship_cleanup_marks SET whitelist=0,cleanup_decision='excluded' WHERE uid='101'",[]).unwrap();
+        assert!(enqueue_batch(&mut c, &root, run_id, "CEO", Some(1), Some(vec![entry_id])).is_err(),
+            "排除条目不得入批");
+        c.execute("UPDATE relationship_cleanup_marks SET cleanup_decision='approved' WHERE uid='101'",[]).unwrap();
+        let batch = enqueue_batch(&mut c, &root, run_id, "CEO", None, Some(vec![entry_id])).unwrap();
+        assert_eq!(batch["created_count"], 1);
+        assert_eq!(batch["items"][0]["entry_id"], entry_id);
         let _ = std::fs::remove_dir_all(root);
     }
 
