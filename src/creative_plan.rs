@@ -563,6 +563,38 @@ pub async fn save(
 
 // —— 只读聚合：状态全部由底层对象实时推导 ——
 
+fn website_publication_summary(
+    c: &rusqlite::Connection,
+    day: &str,
+    fact: &str,
+    channel: &str,
+) -> anyhow::Result<Option<Value>> {
+    let row: Option<(i64, String, String, Option<String>, Option<String>, Option<String>, Option<i64>)> = c
+        .query_row(
+            "SELECT id,source_kind,status,slug,zh_url,en_url,role_work_id FROM website_publications
+             WHERE source_day=?1 AND source_fact=?2 AND source_channel=?3",
+            params![day, fact, channel],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(id, source_kind, status, slug, zh_url, en_url, role_work_id)| {
+        json!({
+            "id": id,
+            "source_kind": source_kind,
+            "status": status,
+            "label": match status.as_str() {
+                "published" => "官网已双语上线",
+                "zh_published" => "待补英文",
+                _ => "待同步官网",
+            },
+            "slug": slug,
+            "zh_url": zh_url,
+            "en_url": en_url,
+            "role_work_id": role_work_id,
+        })
+    }))
+}
+
 fn evidence(object: &str, detail: Value) -> Value {
     json!({"object":object,"detail":detail})
 }
@@ -658,9 +690,18 @@ fn derive(
         draft_ref["image_count"] = count.into();
         draft_ref["media_gap"] = minimum.saturating_sub(count).into();
     }
+    let website_sync = if channel == "x_article" {
+        website_publication_summary(c, day, &fact, "x_article")?
+    } else {
+        None
+    };
     let base = |state: &str, role: Value, ev: Vec<Value>| {
-        json!({"derived_state":state,"next_role":role,"evidence":ev,
-            "draft":draft_ref,"schedule":null,"effect":null,"unknown_reason":null})
+        let mut row = json!({"derived_state":state,"next_role":role,"evidence":ev,
+            "draft":draft_ref,"schedule":null,"effect":null,"unknown_reason":null});
+        if let Some(ws) = &website_sync {
+            row["website_sync"] = ws.clone();
+        }
+        row
     };
     if decision.as_deref() == Some("changes_requested") {
         return Ok(base("needs_changes", json!("写手"), evidence_list));
@@ -673,9 +714,9 @@ fn derive(
         .query_row(
             "SELECT w.state,p.received_at,p.received_by,pub.id,pub.state FROM role_work_packages p
              JOIN role_work w ON w.id=p.task_id
-             LEFT JOIN role_work pub ON pub.day=w.day AND pub.kind='publish' AND pub.fact=p.fact
+             LEFT JOIN role_work pub ON pub.day=w.day AND pub.kind IN ('publish','website_publish') AND pub.fact=p.fact
                AND pub.request_key=('writing:' || w.artifact || ':publish')
-             WHERE p.day=?1 AND p.fact=?2 AND p.channel=?3 AND p.rev=?4 AND w.kind IN ('short','article','thread','image')
+             WHERE p.day=?1 AND p.fact=?2 AND p.channel=?3 AND p.rev=?4 AND w.kind IN ('short','article','thread','image','web')
                AND (?3<>'x' OR (w.kind='short' AND
                  (w.request_key NOT LIKE 'writing:%' OR w.request_key LIKE 'writing:%:delivery')))
              ORDER BY p.delivered_at DESC LIMIT 1",
@@ -692,6 +733,32 @@ fn derive(
     ));
     if received_at.is_none() {
         return Ok(base("in_delivery", json!("CEO"), evidence_list));
+    }
+    if channel == "web" {
+        if let Some(ws) = website_publication_summary(c, day, &fact, "web")? {
+            evidence_list.push(evidence(
+                "website_publications",
+                json!({"id":ws["id"],"status":ws["status"],"zh_url":ws["zh_url"],"en_url":ws["en_url"]}),
+            ));
+            let status = ws["status"].as_str().unwrap_or("pending_sync");
+            let mut row = base(
+                match status {
+                    "published" => "published",
+                    "zh_published" => "zh_published",
+                    _ => "delivered",
+                },
+                if status == "published" { Value::Null } else { json!("写手") },
+                evidence_list,
+            );
+            row["website"] = ws.clone();
+            if let Some(url) = ws["zh_url"].as_str() {
+                row["permalink"] = json!(url);
+            }
+            if status == "zh_published" {
+                row["unknown_reason"] = json!("中文官网已上线，待补英文译本");
+            }
+            return Ok(row);
+        }
     }
     // 排期与发布：只认 browser_extension_jobs 冻结包里的精确联接。
     let job: Option<(i64, String, Option<String>, Option<String>, Option<String>)> = {
@@ -1162,6 +1229,51 @@ mod tests {
         assert!(validate_enums(&x, None).is_ok());
         x.gate = Some("门".repeat(501));
         assert!(validate_enums(&x, None).is_err());
+    }
+
+    fn seed_web_derive_fixture(c: &rusqlite::Connection, fact: &str) {
+        let day = "2026-12-20";
+        c.execute("INSERT INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES (?1,?2,'web','写手','{}')", params![day, fact]).unwrap();
+        c.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES (?1,?2,'web',1,'官网稿','正文','2026-12-20T01:00:00Z')", params![day, fact]).unwrap();
+        c.execute("INSERT INTO draft_reviews(day,fact,channel,rev,decision,note,reviewed_at) VALUES (?1,?2,'web',1,'approved','通过','2026-12-20T01:10:00Z')", params![day, fact]).unwrap();
+        c.execute("INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at,artifact) VALUES (500,?1,'web-delivery','web','交付','交付',?2,'CEO','写手','CEO','received','2026-12-20T01:20:00Z','WH-WEB-1')", params![day, fact]).unwrap();
+        c.execute("INSERT INTO role_work_packages(task_id,seq,day,fact,channel,rev,result,artifact,delivered_at,received_by,received_at) VALUES (500,1,?1,?2,'web',1,'正文','WH-WEB-1','2026-12-20T01:21:00Z','CEO','2026-12-20T01:22:00Z')", params![day, fact]).unwrap();
+    }
+
+    #[test]
+    fn web_derive_uses_website_publication_permalink() {
+        let c = crate::connection(std::path::Path::new(":memory:")).unwrap();
+        let day = "2026-12-20";
+        let fact = "P-WEB-DERIVE-1";
+        seed_web_derive_fixture(&c, fact);
+        c.execute("INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at) VALUES (900,?1,'web-publish','website_publish','官网发布','发布',?2,'CEO','写手','CEO','received','2026-12-20T01:30:00Z')", params![day, fact]).unwrap();
+        c.execute(
+            "INSERT INTO website_publications(source_kind,source_day,source_fact,source_channel,title,slug,zh_url,en_url,zh_published_at,en_published_at,verification_mode,role_work_id,status,created_at,updated_at)
+             VALUES ('web_original',?1,?2,'web','官网稿','site-post','https://ymtuan.live/blog/site-post','https://ymtuan.live/en/blog/site-post','2026-12-20T02:00:00Z','2026-12-20T03:00:00Z','recorded',900,'published','2026-12-20T01:30:00Z','2026-12-20T03:00:00Z')",
+            params![day, fact],
+        ).unwrap();
+        let out = derive(&c, day, "PLAN-WEB-1", false, &[fact.to_owned()]).unwrap();
+        assert_eq!(out["derived_state"], "published");
+        assert_eq!(out["permalink"], "https://ymtuan.live/blog/site-post");
+        assert_eq!(out["website"]["en_url"], "https://ymtuan.live/en/blog/site-post");
+    }
+
+    #[test]
+    fn x_article_derive_exposes_pending_website_sync_tag() {
+        let c = crate::connection(std::path::Path::new(":memory:")).unwrap();
+        let day = "2026-12-20";
+        let fact = "P-X-DERIVE-1";
+        c.execute("INSERT INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES (?1,?2,'x_article','写手','{}')", params![day, fact]).unwrap();
+        c.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES (?1,?2,'x_article',1,'长文','正文','2026-12-20T01:00:00Z')", params![day, fact]).unwrap();
+        c.execute("INSERT INTO draft_reviews(day,fact,channel,rev,decision,note,reviewed_at) VALUES (?1,?2,'x_article',1,'approved','通过','2026-12-20T01:10:00Z')", params![day, fact]).unwrap();
+        c.execute(
+            "INSERT INTO website_publications(source_kind,source_day,source_fact,source_channel,title,x_post_url,role_work_id,status,created_at,updated_at)
+             VALUES ('x_article_sync',?1,?2,'x_article','长文','https://x.com/ymtuanlive/status/1234567890123456789',NULL,'pending_sync','2026-12-20T02:00:00Z','2026-12-20T02:00:00Z')",
+            params![day, fact],
+        ).unwrap();
+        let out = derive(&c, day, "PLAN-X-1", false, &[fact.to_owned()]).unwrap();
+        assert_eq!(out["website_sync"]["status"], "pending_sync");
+        assert_eq!(out["website_sync"]["label"], "待同步官网");
     }
 
     #[test]

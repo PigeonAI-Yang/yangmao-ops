@@ -17,6 +17,7 @@ import {Morning} from "./morning";
 import {route} from "./controls";
 import {Writing} from "./writing";
 import {CreativePlan} from "./creative-plan";
+import {WebsiteBlog} from "./website-blog";
 import {Ledger} from "./ledger";
 import {PluginsPage} from "./plugins-page";
 import {UpdateBanner} from "./update-center";
@@ -31,11 +32,12 @@ import "./daily-production.css";
 import "./publisher.css";
 import "./plugins-install.css";
 import "./update-center.css";
+import "./website-blog.css";
 import "./tokens.css";
 import "./primitives.css";
 
 const groups=[
-  ["日常",[["today","今天","今天","cal-marks"],["creative-plan","每日创作清单","每日创作清单","table"],["write","写稿","选题与草稿","pen"],["work","派单与交接","新任务","handoff"],["daily-production","日报制作协作","日报制作协作","file"],["publisher","发布中心","发布中心","send"],["queue","短帖队列","短帖队列","line"],["calendar","发布排期","排期","schedcal"],["relationships","账号互动","账号互动","people"]]],
+  ["日常",[["today","今天","今天","cal-marks"],["creative-plan","每日创作清单","每日创作清单","table"],["website-blog","官网博客","官网博客","book"],["write","写稿","选题与草稿","pen"],["work","派单与交接","新任务","handoff"],["daily-production","日报制作协作","日报制作协作","file"],["publisher","发布中心","发布中心","send"],["queue","短帖队列","短帖队列","line"],["calendar","发布排期","排期","schedcal"],["relationships","账号互动","账号互动","people"]]],
   ["数据",[["social","社媒总览","社媒总览","bars"],["insights","经营","经营","layers"],["timeline","时间线","时间线","trending"]]],
   ["系统",[["task-admin","任务管理","任务管理","square-check"],["ledger","台账","台账","data"],["plugins","插件中心","插件中心","layers"]]]
 ] as const;
@@ -107,7 +109,7 @@ function Frame({page,date,dates,day,error,notImported,writing,chooseDate,navigat
     <div className="app-body"><aside className="rail"><nav aria-label="主导航">{groups.map(([g,items])=><div className="nav-group" key={g}><p>{g}</p>{items.map(item)}</div>)}</nav><nav className="nav-foot" aria-label="设置">{item(settings)}</nav></aside>
     <main key={routeVisit} aria-label="当前页面"><UpdateBanner/>{page==="日报制作协作"&&date?<DailyProduction key={date} date={date}/>:page==="发布中心"?<Publisher key={params.get("dir")||"default"} initialDir={params.get("dir")||undefined}/>:page==="账号互动"&&date?<><RelationshipInboxLinks date={date} day={day}/><Relationships key={date} date={date} day={day} error={error}/></>:page==="经营"?<Business key={date} date={date} day={day} error={error}/>:page==="任务管理"?<><nav className="ds-subnav" aria-label="任务管理入口"><a href={route("task-admin",date)} aria-current={!tab&&!morningDirect?"page":undefined}>班次管理</a><a href={morningLink(date)} aria-current={tab==="morning"||morningDirect?"page":undefined}>资讯晨采</a><a href={relationshipsLink(date)} aria-current={tab==="relationships"?"page":undefined}>关系待办</a></nav>
       {(tab==="morning"||morningDirect)&&date?<Morning key={date} date={date} day={day} error={error}/>:tab==="relationships"&&date?<RelationshipInboxLinks date={date} day={day}/>:<TaskAdmin selectedDay={params.has("date")?date:null} Layout={Jobs} diagnosticsInSettings/>}</>:page==="设置"?<Settings date={date} day={day} dayError={error} theme={theme} setTheme={setTheme} font={font} setFont={setFont}/>:page==="排期"&&date?<Schedule key={date} date={date} day={day}/>:page==="新任务"&&date?<Work key={date} date={date} day={day}/>:page==="短帖队列"&&date?<Queue key={date} date={date} day={day}/>:page==="今天"&&date?<Today key={date} date={date} dates={dates} day={day} notImported={notImported} error={error}/>:page==="选题与草稿"&&date?<>{params.get("moved")==="inbox"&&<LegacyInboxNotice date={date}/>}
-      {tab==="daily-script"||tab==="handoffs"?<WriterRecords key={date} date={date} day={day} error={error} tab={tab}/>:<Writing key={date} date={date} day={day} error={error} writing={writing}/>}</>:page==="每日创作清单"&&date?<CreativePlan key={date} date={date}/>:page==="时间线"&&date?<AxisPage key={date} date={date} dates={dates}/>:page==="社媒总览"&&date?<Social key={date} date={date} theme={theme}/>:page==="插件中心"?<PluginsPage/>:page==="台账"?(day?<Ledger key={date} day={day}/>:<p role="status">{error||"正在读取台账…"}</p>):<div className="business-content">{children}</div>}</main></div>
+      {tab==="daily-script"||tab==="handoffs"?<WriterRecords key={date} date={date} day={day} error={error} tab={tab}/>:<Writing key={date} date={date} day={day} error={error} writing={writing}/>}</>:page==="官网博客"?<WebsiteBlog date={date}/>:page==="每日创作清单"&&date?<CreativePlan key={date} date={date}/>:page==="时间线"&&date?<AxisPage key={date} date={date} dates={dates}/>:page==="社媒总览"&&date?<Social key={date} date={date} theme={theme}/>:page==="插件中心"?<PluginsPage/>:page==="台账"?(day?<Ledger key={date} day={day}/>:<p role="status">{error||"正在读取台账…"}</p>):<div className="business-content">{children}</div>}</main></div>
     <dialog ref={jump} aria-label="跳转页面"><header className="dialog-title"><h2>跳转页面</h2><form method="dialog"><button className="icon-button plain" aria-label="关闭">×</button></form></header><div className="dialog-content"><input ref={searchInput} onKeyDown={e=>{
       if(e.key==="Enter"&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){
         e.preventDefault();jump.current?.querySelector<HTMLAnchorElement>(".nav-group a")?.click();

@@ -152,6 +152,8 @@ GET    /api/webhooks/deliveries?limit=30
 | `writing.approved` | 终审签发或 approve 自动桥接完成签发 | `/api/role-work/open` |
 | `writing.assignment_overdue` | 已分配未领取任务跨过 `assigned_timeout_minutes`；每任务每阈值只发一次 | `/api/role-work/open` |
 | `ops.incident` | 发布/采集可行动异常，例如长文 `awaiting_reconciliation`、发布任务 `failed`、采集车道停点或采集租约失效未交回 | `/api/role-work/open` |
+| `website.sync_required` | X 长文确认发布或 `web` 原创签发后，官网博客同步/发布台账新建；幂等重放不重复发 | `/api/website-blog` |
+| `website.published` | 官网博客中英 canonical URL 登记并核验完成，关联任务签收 | `/api/website-blog` |
 | `webhook.ping` | 订阅连通性测试 | `/api/webhooks/deliveries` |
 
 ### 4.3 统一 POST payload

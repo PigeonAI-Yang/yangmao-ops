@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -150,6 +150,23 @@ fn valid_x_status_link(value: &str) -> bool {
     };
     let id = rest.split(['?', '#']).next().unwrap_or("");
     (15..=22).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_website_blog_link(value: &str) -> bool {
+    let slug = value
+        .strip_prefix(crate::website_blog::ZH_PREFIX)
+        .or_else(|| value.strip_prefix(crate::website_blog::EN_PREFIX));
+    slug.is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 200
+            && !s.ends_with('/')
+            && !s.contains(['/', '?', '#', '\\'])
+            && !s.bytes().any(|b| b <= 32)
+    })
+}
+
+fn valid_publication_link(value: &str) -> bool {
+    valid_x_status_link(value) || valid_website_blog_link(value)
 }
 
 #[derive(Clone, Debug)]
@@ -1215,7 +1232,7 @@ fn history_attempt(
     let prior_granted = parse_time(&regrant.granted_at).filter(|at| *at <= obs.at);
     let published = visible_event(receipt.published_at.as_deref(), obs);
     let confirmed_time = confirmation_visible(receipt, obs);
-    let permalink = if receipt.permalink.as_deref().is_some_and(valid_x_status_link)
+    let permalink = if receipt.permalink.as_deref().is_some_and(valid_publication_link)
         && confirmed_time.is_some()
     {
         receipt.permalink.clone()
@@ -1285,7 +1302,7 @@ fn classify_terminal(
 ) -> AttemptResult {
     let confirmed_time = confirmation_visible(receipt, obs);
     let permalink_raw = receipt.permalink.as_deref();
-    let permalink_valid = permalink_raw.is_some_and(valid_x_status_link);
+    let permalink_valid = permalink_raw.is_some_and(valid_publication_link);
     let published = visible_event(receipt.published_at.as_deref(), obs)
         .filter(|_| confirmed_time.is_some());
     let mut result = AttemptResult {
@@ -3331,6 +3348,154 @@ fn derive_no_visible_jobs(
     ))
 }
 
+fn derive_website_publication(c: &Connection, task_id: i64, obs: Observation) -> Result<Option<Value>> {
+    let row: Option<(
+        String, String, String, String, Option<i64>, Option<String>, Option<String>, Option<String>,
+        Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>,
+    )> = c
+        .query_row(
+            "SELECT w.day,w.state,w.assignee,w.recipient,p.id,p.status,p.slug,p.zh_url,p.en_url,
+                    p.zh_published_at,p.en_published_at,p.updated_at,p.source_kind,p.title,p.x_post_url
+             FROM role_work w
+             LEFT JOIN website_publications p ON p.role_work_id=w.id
+             WHERE w.id=?1",
+            [task_id],
+            |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
+                    r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        day, work_state, assignee, recipient, pub_id, ledger_status, slug, zh_url, en_url,
+        zh_at, en_at, updated_at, source_kind, title, x_post_url,
+    )) = row else {
+        return Ok(None);
+    };
+    if obs.replay && updated_at.as_deref().is_some_and(|at| !visible_at(at, obs)) {
+        return Ok(None);
+    }
+    let ledger_status = ledger_status.unwrap_or_else(|| "missing".to_owned());
+    let (status, group, detail, next_step) = match ledger_status.as_str() {
+        "published" => (
+            "confirmed",
+            "no_action",
+            "官网中英双语公开 URL 已登记并闭环".to_owned(),
+            "无需动作；如需更正链接请走官网博客台账".to_owned(),
+        ),
+        "zh_published" => (
+            "in_flight",
+            "actionable",
+            "中文官网已上线，待补英文译本".to_owned(),
+            "登记同 slug 的 https://ymtuan.live/en/blog/ 公开链接".to_owned(),
+        ),
+        "pending_sync" => (
+            "not_submitted",
+            "actionable",
+            "官网博客待同步：尚未登记中文公开 URL".to_owned(),
+            "登记 https://ymtuan.live/blog/ 中文公开链接，随后补英文译本".to_owned(),
+        ),
+        _ => (
+            "not_scheduled",
+            "needs_review",
+            "官网任务缺少 website_publications 台账联接".to_owned(),
+            "先扫描/回填官网台账，再登记公开 URL".to_owned(),
+        ),
+    };
+    let permalink = zh_url.as_deref().filter(|u| valid_website_blog_link(u)).map(str::to_owned);
+    let confirmed_at = if ledger_status == "published" { en_at.clone().or(zh_at.clone()) } else { None };
+    let times = json!({
+        "granted_at": null,
+        "due_at": null,
+        "deadline_at": null,
+        "claimed_at": null,
+        "intent_at": null,
+        "published_at": zh_at.clone(),
+        "confirmed_at": confirmed_at.clone(),
+    });
+    let handoff = match work_state.as_str() {
+        "assigned" => "pending_claim",
+        "claimed" => "pending_delivery",
+        "delivered" => "pending_receipt",
+        _ => "complete",
+    };
+    let owner = if status == "confirmed" { Value::Null } else { json!(assignee) };
+    let evidence_list = vec![evidence(
+        "website_publications",
+        json!({
+            "id": pub_id,
+            "source_kind": source_kind,
+            "status": ledger_status,
+            "slug": slug,
+            "zh_url": zh_url,
+            "en_url": en_url,
+            "updated_at": updated_at,
+        }),
+    )];
+    Ok(Some(json!({
+        "schema": "role_work_publication_v1",
+        "note": BODY_MARKER_NOTE,
+        "observed_at": obs.at.to_rfc3339(),
+        "observed_at_beijing": beijing_at(obs.at),
+        "group": group,
+        "group_label": group_label(group),
+        "status": status,
+        "actual_result": status_label(status),
+        "detail": detail,
+        "next_action": if status == "confirmed" { "none" } else { "record_website_urls" },
+        "next_step": next_step,
+        "owner": owner,
+        "owner_role": if status == "confirmed" { Value::Null } else { json!("网站同步负责人") },
+        "blocked_reason": null,
+        "scope": "website_publication",
+        "draft": null,
+        "times": times,
+        "times_beijing": {
+            "granted_at": null,
+            "due_at": null,
+            "deadline_at": null,
+            "claimed_at": null,
+            "intent_at": null,
+            "published_at": beijing(zh_at.as_deref()),
+            "confirmed_at": beijing(confirmed_at.as_deref()),
+        },
+        "permalink": permalink,
+        "website": {
+            "publication_id": pub_id,
+            "source_kind": source_kind,
+            "title": title,
+            "status": ledger_status,
+            "slug": slug,
+            "zh_url": zh_url,
+            "en_url": en_url,
+            "x_post_url": x_post_url,
+        },
+        "work_order": {
+            "id": task_id,
+            "day": day,
+            "state": work_state,
+            "assignee": assignee,
+            "recipient": recipient,
+            "handoff": handoff,
+            "handoff_label": handoff,
+            "handoff_owner": assignee,
+            "delivery_package": null,
+            "preserved_legacy_state": true,
+            "source_package": null,
+        },
+        "pending_handoff": handoff != "complete",
+        "pending_handoff_label": handoff,
+        "pending_handoff_owner": assignee,
+        "reason": null,
+        "execution_count": 0,
+        "attempts": [],
+        "conflicts": [],
+        "evidence": evidence_list,
+    })))
+}
+
 pub(crate) fn attach_publication(
     c: &Connection,
     tasks: &mut [Value],
@@ -3354,19 +3519,30 @@ pub(crate) fn attach_publication(
             })
         })
         .collect();
-    if metas.is_empty() {
+    let has_website_tasks = tasks
+        .iter()
+        .any(|t| matches!(t["kind"].as_str(), Some("website_publish" | "website_sync")));
+    if metas.is_empty() && !has_website_tasks {
         return Ok(());
     }
-    let ctx = load_context(c, &metas, obs)?;
     let mut views = BTreeMap::new();
-    for meta in &metas {
-        views.insert(meta.id, derive_task(&ctx, meta)?);
+    if !metas.is_empty() {
+        let ctx = load_context(c, &metas, obs)?;
+        for meta in &metas {
+            views.insert(meta.id, derive_task(&ctx, meta)?);
+        }
     }
     for task in tasks.iter_mut() {
         if task["kind"].as_str() == Some("publish") {
             if let Some(id) = task["id"].as_i64() {
                 if let Some(view) = views.get(&id) {
                     task["publication"] = view.clone();
+                }
+            }
+        } else if matches!(task["kind"].as_str(), Some("website_publish" | "website_sync")) {
+            if let Some(id) = task["id"].as_i64() {
+                if let Some(view) = derive_website_publication(c, id, obs)? {
+                    task["publication"] = view;
                 }
             }
         }

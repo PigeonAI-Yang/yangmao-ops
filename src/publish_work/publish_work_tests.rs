@@ -33,7 +33,11 @@ fn db() -> Connection {
          CREATE TABLE plan_item_versions(plan_item_id TEXT,version INTEGER,event TEXT,snapshot TEXT,actor TEXT,
             reason TEXT,changed_at TEXT);
          CREATE TABLE plan_item_links(plan_item_id TEXT,plan_item_version INTEGER,business_day TEXT,fact TEXT,
-            channel TEXT,revision INTEGER,linked_at TEXT);",
+            channel TEXT,revision INTEGER,linked_at TEXT);
+         CREATE TABLE website_publications(id INTEGER PRIMARY KEY,source_kind TEXT,source_day TEXT,source_fact TEXT,
+            source_channel TEXT,title TEXT,x_post_url TEXT,slug TEXT,zh_url TEXT,en_url TEXT,zh_published_at TEXT,
+            en_published_at TEXT,verified_at TEXT,verification_mode TEXT,role_work_id INTEGER,actor TEXT,note TEXT,
+            status TEXT,created_at TEXT,updated_at TEXT);",
     )
     .unwrap();
     c
@@ -177,7 +181,7 @@ fn open_rows(c: &Connection) -> Vec<Value> {
     let mut stmt = c
         .prepare(
             "SELECT id,day,kind,title,assignee,recipient,state,fact
-             FROM role_work WHERE kind='publish' AND state IN ('assigned','claimed','delivered') ORDER BY day,id",
+             FROM role_work WHERE kind IN ('publish','website_publish','website_sync') AND state IN ('assigned','claimed','delivered') ORDER BY day,id",
         )
         .unwrap();
     stmt.query_map([], |r| {
@@ -217,6 +221,46 @@ fn bj(at: &str) -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339(at)
         .unwrap()
         .with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap())
+}
+
+#[test]
+fn website_publish_tasks_use_publication_ledger() {
+    let c = db();
+    c.execute(
+        "INSERT INTO role_work VALUES (910,'2026-12-20','website:web','website_publish','官网发布','发布','P-WEB-PUB','CEO','写手','CEO','assigned','2026-12-20T01:00:00Z',NULL,NULL)",
+        [],
+    ).unwrap();
+    c.execute(
+        "INSERT INTO website_publications(id,source_kind,source_day,source_fact,source_channel,title,slug,zh_url,en_url,role_work_id,status,created_at,updated_at)
+         VALUES (1,'web_original','2026-12-20','P-WEB-PUB','web','官网稿',NULL,NULL,NULL,910,'pending_sync','2026-12-20T01:00:00Z','2026-12-20T01:00:00Z')",
+        [],
+    ).unwrap();
+    let at = "2026-12-20T04:00:00+00:00";
+    let first = publication_at(&c, at);
+    assert_eq!(first["status"], "not_submitted");
+    assert_eq!(first["group"], "actionable");
+    assert_eq!(first["owner"], "写手");
+    assert_eq!(first["website"]["status"], "pending_sync");
+    assert!(first["detail"].as_str().unwrap().contains("待同步"));
+
+    c.execute(
+        "UPDATE website_publications SET slug='site-post',zh_url='https://ymtuan.live/blog/site-post',zh_published_at='2026-12-20T02:00:00Z',status='zh_published',updated_at='2026-12-20T02:00:00Z' WHERE id=1",
+        [],
+    ).unwrap();
+    let zh = publication_at(&c, at);
+    assert_eq!(zh["status"], "in_flight");
+    assert_eq!(zh["permalink"], "https://ymtuan.live/blog/site-post");
+    assert!(zh["detail"].as_str().unwrap().contains("英文"));
+
+    c.execute(
+        "UPDATE website_publications SET en_url='https://ymtuan.live/en/blog/site-post',en_published_at='2026-12-20T03:00:00Z',status='published',updated_at='2026-12-20T03:00:00Z' WHERE id=1",
+        [],
+    ).unwrap();
+    let done = publication_at(&c, at);
+    assert_eq!(done["status"], "confirmed");
+    assert_eq!(done["group"], "no_action");
+    assert_eq!(done["permalink"], "https://ymtuan.live/blog/site-post");
+    assert_eq!(done["website"]["en_url"], "https://ymtuan.live/en/blog/site-post");
 }
 
 #[test]

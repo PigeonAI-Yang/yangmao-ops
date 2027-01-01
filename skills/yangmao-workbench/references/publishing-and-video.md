@@ -198,6 +198,12 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 - confirm 的 intent 文件是永久幂等闸。结果 unknown、提交超时、传输中断或 receipt 未决时，只能检查原帖、History、服务端 intent/audit 与正式 dispatch；不能换文件、换草稿或重跑。
 - `cleanup-intent.mjs` 只是维护闸门。先 `--dry-run` 诊断；真实释放必须提供 `--attest`，历史“点击结果未知”还须 `--allow-uncertain`。它不是跳过幂等闸的发布工具。
 
+### 5. 发布确认后的官网同步派生
+
+当 canonical dispatch 已经取得公开原帖（`post` 或 outcome `url`）并进入 `published` / `awaiting_quote_closure` / `quote_redelivering` / `awaiting_reconciliation` 时，工作台会在同一本地台账链中幂等派生 `website_publications.source_kind="x_article_sync"`、一张 `website_sync` role-work 和 `website.sync_required` 门铃。该派生只表示“这篇 X 长文还需要同步官网中英双语”，不会反过来阻塞、重试或改判 X 发布；quote 钩帖仍按上节原链闭环。
+
+办理官网同步时从 `GET /api/website-blog` 或 open role-work 回原单，最终用 `POST /api/website-blog/:id/record`（或 role-work 同义入口）登记严格 canonical 的中英公开 URL。中文先行时状态只到 `zh_published`，任务不签收；中英同 slug 且只读 live 核验通过后才 `published`、任务签收并发 `website.published`。历史已确认长文用 `POST /api/website-blog/backfill-x-articles` 幂等补账。工作台永远不替 AI 写 `yangmao-web` 或执行官网部署。
+
 ## 多平台发布中心
 
 发布中心把已经产出的媒体包派发给受管扩展，平台枚举固定为 `bilibili`、`channels`、`youtube`、`x`。日报快捷入口的媒体根是 `G:/Yangmao-Media/video`；任意目录扫描/派发 API 本身只验证目录和文件真实存在，不把该根目录当代码级安全边界。操作时仍只使用业务认可素材目录内的真实文件路径。

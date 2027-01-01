@@ -314,6 +314,8 @@ fn delivery_kind_for_channel(channel: &str) -> &'static str {
         "article"
     } else if channel == crate::x_thread::CHANNEL {
         "thread"
+    } else if channel == "web" {
+        "web"
     } else {
         "short"
     }
@@ -1482,17 +1484,23 @@ fn auto_formal_handoff(
     // 以 assigned 态建单,随后立即补 claim 事件并置 claimed——这正是 authorize 的
     // 「publish 单被签收负责人本人 claim」硬条件。
     let publish_task = ensure_publish_task_for_delivery(c, &key.day, delivery_task, handoff_id)?;
-    let at = now();
-    c.execute(
-        "INSERT INTO role_work_events VALUES (?1,'claim','CEO',?2)",
-        params![publish_task, at],
-    )?;
-    c.execute(
-        "UPDATE role_work SET state='claimed' WHERE id=?1 AND state='assigned'",
-        [publish_task],
-    )?;
-    for action in ["dispatch_publish", "publisher_claim", "publish_package"] {
-        complete_chain_action(c, &chain_id, action, publish_task)?;
+    if key.channel == "web" {
+        // web 没有浏览器扩展发帖链；website_publish 单必须保持 assigned 给写手领取，
+        // 不能像 X 一样由 CEO 立即占位 claim，否则官网台账永远不会露出真正待办。
+        complete_chain_action(c, &chain_id, "dispatch_publish", publish_task)?;
+    } else {
+        let at = now();
+        c.execute(
+            "INSERT INTO role_work_events VALUES (?1,'claim','CEO',?2)",
+            params![publish_task, at],
+        )?;
+        c.execute(
+            "UPDATE role_work SET state='claimed' WHERE id=?1 AND state='assigned'",
+            [publish_task],
+        )?;
+        for action in ["dispatch_publish", "publisher_claim", "publish_package"] {
+            complete_chain_action(c, &chain_id, action, publish_task)?;
+        }
     }
 
     c.execute("UPDATE writing_handoff_chains SET state='formal_handoff',updated_at=?2 WHERE chain_id=?1", params![chain_id, now()])?;
@@ -1951,17 +1959,31 @@ fn ensure_publish_task_for_delivery(
          WHERE chain_id=?1 AND action='publish_package'",
         [&chain_id],
     )?;
+    let website = channel == "web";
+    let kind = if website { "website_publish" } else { "publish" };
+    let title = if website {
+        format!("{fact} · 官网发布单")
+    } else {
+        format!("{fact} · 正式发布单")
+    };
+    let brief = if website {
+        format!("按签发 rev{revision} 已交付包派官网发布单；登记中英公开 URL 前不得结案")
+    } else {
+        format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖")
+    };
+    let assignee = if website { "写手" } else { "CEO" };
+    let recipient = if website { "CEO" } else { "采集" };
     let publish_task = insert_role_work_task(
         c,
         day,
         &format!("writing:{handoff_id}:publish"),
-        "publish",
-        &format!("{fact} · 正式发布单"),
-        &format!("按签发 rev{revision} 已交付包派发布单，发布岗领取后不自动发帖"),
+        kind,
+        &title,
+        &brief,
         &fact,
         publish_dispatcher_for_channel(&channel),
-        "CEO",
-        "采集",
+        assignee,
+        recipient,
         "assigned",
         None,
         Some(handoff_id),
@@ -1973,6 +1995,14 @@ fn ensure_publish_task_for_delivery(
         &["dispatch_publish", "publisher_claim", "publish_package"],
         publish_task,
     )?;
+    if website {
+        let draft_title: String = c.query_row(
+            "SELECT title FROM draft_versions WHERE day=?1 AND fact=?2 AND channel='web' AND rev=?3",
+            params![day, fact, revision],
+            |r| r.get(0),
+        )?;
+        crate::website_blog::ensure_web_original_tx(c, day, &fact, &draft_title, publish_task)?;
+    }
     Ok(publish_task)
 }
 #[cfg(test)]
@@ -3528,6 +3558,33 @@ mod tests {
                 audience: None, cover_text: None,
             }).unwrap_or_else(|err| panic!("{channel} rev1 sign_off 不得被 X 短帖硬闸拦截: {}", err.1));
             assert_eq!(signed["handoff"]["state"], "registered");
+            if channel == "web" {
+                let delivery_kind: String = c.query_row(
+                    "SELECT kind FROM role_work WHERE request_key LIKE 'writing:%:delivery' AND fact='P-TEST-WH-01'",
+                    [], |r| r.get(0),
+                ).unwrap();
+                assert_eq!(delivery_kind, "web", "web 渠道不得再退化成 short");
+                let (publish_kind, publish_assignee, publish_recipient, publish_state): (String, String, String, String) = c.query_row(
+                    "SELECT kind,assignee,recipient,state FROM role_work WHERE request_key LIKE 'writing:%:publish' AND fact='P-TEST-WH-01'",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                ).unwrap();
+                assert_eq!((publish_kind.as_str(), publish_assignee.as_str(), publish_recipient.as_str(), publish_state.as_str()),
+                    ("website_publish", "写手", "CEO", "assigned"), "web 发布后必须给写手留可办理的官网发布单");
+                let publish_id: i64 = c.query_row(
+                    "SELECT id FROM role_work WHERE request_key LIKE 'writing:%:publish' AND fact='P-TEST-WH-01'",
+                    [], |r| r.get(0),
+                ).unwrap();
+                let (source, status, linked): (String, String, Option<i64>) = c.query_row(
+                    "SELECT source_kind,status,role_work_id FROM website_publications WHERE source_fact='P-TEST-WH-01' AND source_channel='web'",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).unwrap();
+                assert_eq!((source.as_str(), status.as_str(), linked), ("web_original", "pending_sync", Some(publish_id)));
+                let sync_events: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM workbench_events WHERE event_type='website.sync_required'",
+                    [], |r| r.get(0),
+                ).unwrap();
+                assert_eq!(sync_events, 1);
+            }
         }
     }
 
