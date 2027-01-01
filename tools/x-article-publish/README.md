@@ -132,6 +132,9 @@ writing the dispatch ledger. Provide a full 64-character SHA-256 digest.
 Before the final click the service creates a durable submission marker. If the
 result is uncertain, inspect the original post and receipt; never force a retry.
 The optional quote runs after ledger confirmation and has a separate receipt. This is a live draft action, not an offline test.
+Within the extension alarm, an empty following-scan probe settles before the article
+gates are evaluated; only a scan that is actually executing blocks the editor
+foreground lane.
 The editor stays open if there may be unsaved changes. A transport interruption
 after confirmation is unknown: do not retry or reuse a draft.
 The old CDP harness and --tab / --reuse options are retired.
