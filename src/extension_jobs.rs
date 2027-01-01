@@ -1486,6 +1486,7 @@ pub(crate) fn settle_expired(tx:&Connection,at:&str)->ApiResult<()>{
     for (id,package,day,claimed,worker_seen_at,active_count) in &orphaned{
         let receipt=json!({"reason":"orphaned_preparing_worker_absent",
             "orphan_detection":"fresh_chrome_telemetry_short_post_jobs_omits_job",
+            "settled_at":at,
             "worker_seen_at":worker_seen_at.to_rfc3339(),
             "telemetry_active_job_count":active_count,
             "min_claim_age_seconds":PREPARING_ORPHAN_MIN_CLAIM_AGE_SECONDS}).to_string();
@@ -2698,6 +2699,7 @@ mod tests {
         assert_eq!(state, "not_submitted");
         let receipt: Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(receipt["reason"], json!("orphaned_preparing_worker_absent"));
+        assert_eq!(receipt["settled_at"], json!(at));
         let authorization: String = c.query_row(
             "SELECT state FROM short_schedule_authorizations WHERE fact='f-orphan'", [], |r| r.get(0),
         ).unwrap();
@@ -2765,6 +2767,7 @@ mod tests {
         assert_eq!(state, "not_submitted");
         let receipt: Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(receipt["reason"], json!("orphaned_preparing_worker_absent"));
+        assert!(receipt["settled_at"].as_str().is_some_and(|value|!value.is_empty()));
     }
 
     #[test]
