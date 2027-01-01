@@ -515,19 +515,32 @@ if (typeof globalThis !== "undefined") {
       }
     };
 
+    // busy 只覆盖真实扫页执行期。alarm 每拍顶部 void 本 poll 后,同一同步段
+    // 紧随的关系车道闸门(follow/unfollow 尾巴)读取 busy():若 busy 在首个
+    // await 之前同步置位,闸门每拍必见 true,尾巴车道被确定性饿死(2027-01-01
+    // 实证:0.3.377 部署起 follow/unfollow 全停)。polling 单独承担重入防护。
+    let polling = false;
     return {
       busy: () => busy,
       async poll() {
-        if (busy || reloading()) return;
-        busy = true;
+        if (polling || busy || reloading()) return;
+        // 反向互斥:关系车道(follow/unfollow/readback)在办时本轮不领扫页单,
+        // 避免与尾巴车道同时操作 x.com;扫页执行期 busy=true 反向挡住尾巴。
+        if (typeof deps.laneBusy === "function" && deps.laneBusy()) return;
+        polling = true;
         try {
           const next = await api({ action: "next" }).catch(() => null);
           const job = next && next.job;
           if (!job) return;
           if (!validJob(job) || !validLease(next.lease)) return;
-          await execute(job, next.lease);
+          busy = true;
+          try {
+            await execute(job, next.lease);
+          } finally {
+            busy = false;
+          }
         } finally {
-          busy = false;
+          polling = false;
         }
       },
     };
