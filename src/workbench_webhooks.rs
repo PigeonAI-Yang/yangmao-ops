@@ -1514,9 +1514,6 @@ pub(crate) fn spawn(db: std::path::PathBuf, stop: Arc<std::sync::atomic::AtomicB
                     if let Err(error) = scan_ops_incidents(&db) {
                         eprintln!("[workbench-event-webhook] 可行动异常扫描失败：{error:#}");
                     }
-                    if let Err(error) = crate::website_blog::scan_recent_x_article_confirmations(&db) {
-                        eprintln!("[workbench-event-webhook] 官网同步补单扫描失败：{error:#}");
-                    }
                 }
                 if let Err(error) = drain_once(&db, 8) {
                     eprintln!("[workbench-event-webhook] {error:#}");

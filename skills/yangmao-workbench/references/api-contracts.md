@@ -262,7 +262,7 @@ POST /api/website-blog/backfill-x-articles
 {"start_day":"<YYYY-MM-DD>","end_day":"<YYYY-MM-DD>"}
 ```
 
-日期可省略：默认 `end_day` 为北京今天、`start_day` 为前 30 天。它只扫描工作台已有 `x_local_dispatch` / `firefox_article_work` 发布证据，按稳定事实键幂等补台账与任务；不会访问 X 或官网做写操作。响应 `result.scanned/created/existing/rows` 是审计口径。
+日期可省略：默认 `end_day` 为北京今天、`start_day` 为前 30 天。它只扫描工作台已有 `x_local_dispatch` / `firefox_article_work` 发布证据，按稳定事实键幂等补台账与任务；不会访问 X 或官网做写操作。响应 `result.scanned/created/existing/rows` 是审计口径。历史批量补账只能由这个人工显式入口触发；后台 webhook 投递线程不自动扫描旧 X 长文，避免部署后未经确认批量开门铃。
 
 ### 2. 公开 URL 登记与核验
 

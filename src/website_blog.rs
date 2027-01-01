@@ -409,20 +409,6 @@ fn existing_slug(url: Option<&str>, english: bool) -> Option<String> {
     url?.strip_prefix(prefix).map(str::to_owned)
 }
 
-pub(crate) fn scan_recent_x_article_confirmations(db: &std::path::Path) -> Result<usize> {
-    let mut c = connection(db)?;
-    let end = (Utc::now() + Duration::hours(8)).date_naive();
-    let start = end - Duration::days(45);
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let out = scan_published_x_articles_tx(
-        &tx,
-        &start.format("%Y-%m-%d").to_string(),
-        &end.format("%Y-%m-%d").to_string(),
-    )?;
-    tx.commit()?;
-    Ok(out["created"].as_u64().unwrap_or(0) as usize)
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordInput {
     pub actor: String,
