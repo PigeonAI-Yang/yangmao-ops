@@ -5132,7 +5132,8 @@ const xThreadTransport = globalThis.YangmaoXThreadTransport.create({
   debuggerSessions,tabLedger,createUploadCapture,
   workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),
 });
-const followingScanTransport = globalThis.YangmaoFollowingScanTransport.create({pairingToken,waiting,reloading:()=>reloading});
+const followingScanTransport = globalThis.YangmaoFollowingScanTransport.create({pairingToken,waiting,reloading:()=>reloading,
+  laneBusy:()=>followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followJobs.size>0||nightReviewJobs.size>0});
 const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,runtime:desktopRuntime});
 const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,
   debuggerSessions,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),runtime:desktopRuntime});

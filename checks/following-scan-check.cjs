@@ -261,6 +261,35 @@ function captured(op, variables) {
     ck("hook 缺失 → hook_uninstalled", res3.status === "hook_uninstalled", res3.status);
   }
 
+  // ---- 8. 传输层 busy 语义（2027-01-01 车道饿死回归）----
+  // alarm 每拍顶部 void scanTransport.poll() 后,同一同步段内关系车道闸门读取
+  // busy():busy 必须在首个 await 之后才可能置位(仅真实扫页执行期),否则闸门
+  // 每拍必见 true,follow/unfollow 尾巴被确定性饿死。
+  {
+    const sandbox = {
+      chrome: { scripting: {} },
+      window: {}, location: { href: URL_FOLLOWING },
+      document: { cookie: "", visibilityState: "visible" },
+      navigator: { language: "en" },
+      URL, JSON, Number, String, Array, Object, RegExp, Math, Promise, Error, Date,
+      setTimeout: (fn) => fn(), clearTimeout: () => {},
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({ job: null }), text: async () => "{\"job\":null}" }),
+      console,
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(SRC, sandbox);
+    ck("传输工厂已注册", typeof sandbox.YangmaoFollowingScanTransport === "object" &&
+      typeof sandbox.YangmaoFollowingScanTransport.create === "function");
+    const transport = sandbox.YangmaoFollowingScanTransport.create({
+      pairingToken: async () => "tok", waiting: async () => {}, reloading: () => false,
+    });
+    const pending = transport.poll();
+    ck("poll 同步段不置 busy(闸门不被饿死)", transport.busy() === false);
+    await pending;
+    ck("无单时 poll 完成后 busy 仍为 false", transport.busy() === false);
+  }
+
   console.log(`PASS ${pass} FAIL ${failn}`);
   process.exit(failn ? 1 : 0);
 })().catch(e => { console.error("harness error", e); process.exit(1); });
