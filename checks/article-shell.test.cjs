@@ -1361,6 +1361,11 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
           return new Promise(()=>{});
         }
         if(options.failFirst&&requests.length===1)return {status:422,text:async()=>'{"errors":[{"code":"GRAPHQL_VALIDATION_FAILED","message":"must be defined"}]}'};
+        if(options.hangText)return {status:200,text:async()=>{
+          const error=Error("aborted");error.name="AbortError";
+          if(init?.signal?.aborted)throw error;
+          await new Promise((resolve,reject)=>init.signal.addEventListener("abort",()=>reject(error),{once:true}));
+        }};
         const body=JSON.stringify(payload(tweets));
         return {status:200,text:async()=>body};
       },
@@ -1432,6 +1437,9 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
   const timed=await runScan([], {hookEntries:[],scripts:[ssrScript],hang:true,instantTimeout:true});
   assert.equal(timed.result.status,"api_timeout",JSON.stringify(timed.result));
   assert.equal(timed.result.template_source,"ssr_operation_A");
+  const bodyTimed=await runScan([], {hookEntries:[],scripts:[ssrScript],hangText:true,instantTimeout:true});
+  assert.equal(bodyTimed.result.status,"api_timeout",JSON.stringify(bodyTimed.result));
+  assert.equal(bodyTimed.result.template_source,"ssr_operation_A");
 
   const missingEvidence=await runScan([tweet(quoteId,quoteText,null)]);
   assert.notEqual(missingEvidence.result.status,"hit","same text without quoted-target evidence must never close the scan");

@@ -943,13 +943,13 @@
           "x-twitter-client-language":clientLang,
           "accept":"*/*",
         }});
+        responseText=await response.text();
       }catch(error){
         failure={status:error?.name==="AbortError"?"api_timeout":"api_network_error",...templateDiag};
         break;
       }finally{
         clearTimeout(timeout);
       }
-      try{responseText=await response.text();}catch{responseText="";}
       if(response&&response.status===200){failure=null;break;}
       failure={status:"api_http_error",http_status:response?response.status:null,
         response_excerpt:String(responseText||"").slice(0,180),...templateDiag};
