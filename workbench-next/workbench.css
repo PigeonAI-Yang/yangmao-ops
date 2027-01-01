@@ -133,6 +133,7 @@ html[data-desktop] .top{padding-right:126px}
 .cp-quota-table input:hover,.cp-quota-table textarea:hover{border-color:var(--input-frame)}
 .cp-quota-table input:focus,.cp-quota-table textarea:focus{background:var(--input-bg);border-color:var(--input-frame);outline:2px solid var(--accent);outline-offset:-2px}
 .cp-quota-note{display:block;min-height:24px;line-height:1.35;resize:none;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
+.cp-quota-with-actual{display:grid;gap:calc(var(--ds-space-1) / 4);min-width:0}
 .cp-low input{border-color:#c98811}
 /* 窄屏配额区：数值格两列紧凑排列（站主裁定不白吃纵向高度），备注独占整行。 */
 @media(max-width:720px){
@@ -141,7 +142,7 @@ html[data-desktop] .top{padding-right:126px}
 .cp-quota-table,.cp-quota-table tbody{display:block;width:100%}
 .cp-quota-table colgroup{display:none}
 /* 与清单卡同款缝线网格；标签列定宽、值列对齐，覆盖全局 .tbl 的 :first-child/:last-child 补丁。 */
-.cp-quota-table tbody tr{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}
+.cp-quota-table tbody tr{display:grid;grid-template-columns:1fr 1fr;gap:calc(var(--ds-space-1) / 4);background:var(--line)}
 .cp-quota-table tbody td{display:grid;grid-template-columns:66px minmax(0,1fr);align-items:center;gap:6px;height:auto;min-height:28px;padding:3px 8px;border:0;margin:0;background:var(--panel);text-align:left}
 .cp-quota-table tbody td[data-th="备注"]{grid-column:1 / -1}
 .cp-quota-table tbody td::before{content:attr(data-th);grid-column:1;grid-row:1;color:var(--muted);font-size:var(--ds-text-meta);line-height:1.3;white-space:normal;overflow-wrap:anywhere;text-align:left}

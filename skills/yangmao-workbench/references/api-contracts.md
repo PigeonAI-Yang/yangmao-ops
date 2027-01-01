@@ -204,6 +204,8 @@ X 短帖另有 `submit_saved` 快捷动作，服务端直接读取已保存版�
 
 硬校验：终版必须是当前最新版且不早于送校版；标题/正文与已保存终版一致；X 短帖图序不得相对送校版变化；有硬错未修或新增实质事实未回核会被拒。成功后服务端在同一事务内完成终审任务交付、自动 approve（若该版尚无审定）、CEO 登记、正式交付闭环和发布单领取，链状态推进到 `registered/formal_handoff`，发布单通常为 CEO `claimed`。x_thread 的 canonical 正式交付单为 `kind="thread"`，publish 单保持 dispatcher=哈基米、assignee/publisher=CEO 的分离形状；x 与 x_article 仍走各自既有排期/发布闸。
 
+`web` 渠道签发后的正式交付按官网原创闭环登记：`delivery_kind` 是 `web`，服务端同事务创建 `website_publish` 发布任务，并在 `website_publications` 建立 `pending_sync` 台账。任务与台账都不表示网页已经上线；公开链接仍须按下文官网博客台账人工登记并核验。
+
 X 短帖签发有额外硬闸：`sign_off` 与 workflow `approve` 之前，终审必须先实质改稿并用 `PUT /api/days/:date/drafts/:fact/x` 落盘新版。`rev<=1` 一律 409 `x_short_rev1_approve_forbidden`；若已送校且签发/approve 版本不超过该稿最新 `writing_handoffs.review_revision`，也一律 409 `x_short_coo_rewrite_required`。没有 `override` 参数或例外身份；重复 PUT 相同标题、正文与附件不会空涨 `revision`，不能借此绕过。合法路径是保存 `rev > review_revision` 的真实终审新版后再签发/approve。
 
 `POST /api/days/:date/drafts/:fact/:channel/workflow` 的 `approve` 是双入口之一（workflow 本身不按 writing-handoff 那样做角色硬校验，因此不要用匿名/错角色调用绕开签发纪律）：
@@ -233,6 +235,64 @@ X 短帖签发有额外硬闸：`sign_off` 与 workflow `approve` 之前，终�
 
 前置是签发版未变、正式包已由指定接收人签收。已 `registered` 或 publish 已 claimed 时不要再调它。
 
+## 官网博客发布与同步台账
+
+工作台只登记官网公开事实、任务闭环和只读核验结果；不向 `yangmao-web` 写文件、不执行官网部署。
+
+```text
+GET  /api/website-blog?day=<YYYY-MM-DD>&status=<pending_sync|zh_published|published|all>&limit=<1-500>
+POST /api/website-blog/backfill-x-articles
+POST /api/website-blog/:id/record
+POST /api/days/:date/role-work/:id/website-publish
+GET  /api/website-blog/freshness?refresh=1
+```
+
+### 1. 台账与任务来源
+
+`website_publications` 一行表示一篇官网博客的双语公开闭环：
+
+- `source_kind="web_original"`：`web` 渠道签发后自动登记，并关联 `role_work.kind="website_publish"`。
+- `source_kind="x_article_sync"`：X 长文在 canonical 发布链确认已有公开原帖后自动登记，并关联 `role_work.kind="website_sync"`。这个派生不阻塞 X 发布；同一 `(day,fact,x_article)` 幂等，重复确认不会重复建单或重复发事件。
+- `status` 只有 `pending_sync`（未登记中文公开 URL）、`zh_published`（已登记中文 URL、英文仍缺，任务保持 open）、`published`（中英 canonical URL 齐全）。只有进入 `published` 才自动签收关联 role-work 并发出 `website.published`。
+
+X 长文历史单回填用：
+
+```json
+POST /api/website-blog/backfill-x-articles
+{"start_day":"<YYYY-MM-DD>","end_day":"<YYYY-MM-DD>"}
+```
+
+日期可省略：默认 `end_day` 为北京今天、`start_day` 为前 30 天。它只扫描工作台已有 `x_local_dispatch` / `firefox_article_work` 发布证据，按稳定事实键幂等补台账与任务；不会访问 X 或官网做写操作。响应 `result.scanned/created/existing/rows` 是审计口径。历史批量补账只能由这个人工显式入口触发；后台 webhook 投递线程不自动扫描旧 X 长文，避免部署后未经确认批量开门铃。
+
+### 2. 公开 URL 登记与核验
+
+按台账 id 登记：
+
+```json
+POST /api/website-blog/123/record
+{
+  "actor":"写手",
+  "zh_url":"https://ymtuan.live/blog/<slug>",
+  "en_url":"https://ymtuan.live/en/blog/<slug>",
+  "verify_live":true,
+  "note":"官网后台已发布中英双语"
+}
+```
+
+同义入口 `POST /api/days/:date/role-work/:id/website-publish` 使用同一 body；它按 role-work 反查台账，便于从 open work 原单办理。硬校验：
+
+- 中文 URL 必须严格是 `https://ymtuan.live/blog/<slug>`；英文必须严格是 `https://ymtuan.live/en/blog/<slug>`。slug 是单段 canonical 路径，不能带 `/ ? # \`、空白或尾斜杠。
+- 中英同时存在时 slug 必须一致，否则 409。
+- 至少提交一个 URL。`verify_live` 默认 `true`；服务端对每个已登记 URL 做只读 HTTPS GET，要求 HTTP 200 且不像 Cloudflare 挑战、拒绝访问或错误页。任一核验失败都 409，且整次登记不入账。只有明确修复历史脏数据时才可显式 `verify_live:false`，此时 `verification_mode="recorded"`，不是在线证明。
+- 只登记中文后状态是 `zh_published`，任务仍 open；补齐英文后才 `published`、任务自动 `received`。重复同内容登记幂等，不重复发 `website.published`。
+- `website_sync` / `website_publish` 不能用通用 role-work deliver/receive 手工结案；唯一闭环通道是上面的公开 URL 回执登记。领取任务本身仍可用于标记正在处理。
+
+### 3. 新鲜度只读视图
+
+`GET /api/website-blog` 的 `summary` 与 `by_day` 是全台账概览（`by_day[]` 每项含 `day/total/pending_sync/zh_published/published`）；`total_matching` 与 `items` 才按 `day/status/limit` 过滤。 `items[]` 除台账字段外还带 `role_assignee/role_recipient/role_state`，供看板直接露出负责岗位与回跳原单。
+
+`GET /api/website-blog/freshness` 只读解析 `https://ymtuan.live/sitemap.xml`，并合并本库状态计数。成功时字段包括 `reachable:true`、`latest_blog_date`、`blog_stale_days`、`zh_blog_count`、`en_blog_count`、`en_gap_count`、`en_gap_slugs`（最多 20 个 slug）、`pending_sync_count/zh_only_count/published_count`。结果有 10 分钟内存 TTL；`refresh=1` 强制重新抓取。官网不可达时返回 `reachable:false` 与 `error`；若已有旧缓存则返回 `stale_cache:true` 的上次成功结果，同时 `reachable:false` 如实标记本次抓取未成功，不因一次外网失败把台账视图打挂。
+
 ## 统一事件 Webhook 订阅中心
 
 管理端点：
@@ -248,7 +308,7 @@ GET    /api/webhooks/deliveries?limit=30
 
 创建字段为 `name/delivery_type/events`，可选 `url/orca_target/enabled/debounce_seconds/channel/recipient`；更新字段同名但均可选。`delivery_type` 省略时按旧契约默认 `"http"`：此时 `url` 必填，`https://` 可远端，`http://` 仅 `127.0.0.1/localhost`；GET 只返回 `configured:true` 和主机级 `target`，永不回显完整 URL。`delivery_type:"orca_cli"` 是本机团队首选：不传 `url`，必填 `orca_target`，格式限 `bot:<name>`、`automation:<uuid>`、`session:<orca_session_id>`（可裸 UUID），最长 80 字符且不得含控制字符/换行；GET 可回显无密钥的 `orca_target`。编辑时切换投递方式会清除不再使用的一侧配置。适用范围上，`orca_cli` 仅是本机 Orca 专用通道，其他 agent/外部系统使用 HTTP；未来接其他本机 agent 时按同一模式新增一种 `delivery_type` 并适配其 CLI，当前版本只实现 `http` 与 `orca_cli`。`events` 是标准事件多选或 `["*"]`，`debounce_seconds` 为 `0–300`（默认 `20`）。
 
-标准事件：`intake.closed`、`plan.updated`、`writing.submitted_for_review`、`writing.proofed`、`writing.approved`、`writing.assignment_overdue`、`ops.incident`、`webhook.ping`。
+标准事件：`intake.closed`、`plan.updated`、`writing.submitted_for_review`、`writing.proofed`、`writing.approved`、`writing.assignment_overdue`、`ops.incident`、`website.sync_required`、`website.published`、`webhook.ping`。
 
 同一 `(subscription_id,event_type,day)` 在合并窗口内只发一次投递。统一 payload（HTTP 直接 POST；Orca CLI 用它生成门铃正文与 `--subject`）：
 

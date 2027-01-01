@@ -34,6 +34,7 @@ mod growth_observation;
 mod handoff;
 mod handoff_notifications;
 mod workbench_webhooks;
+mod website_blog;
 mod import;
 mod insights;
 mod jobs;
@@ -374,6 +375,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     work_handoffs::schema(&c)?;
     writing_handoff::schema(&c)?;
     workbench_webhooks::schema(&c)?;
+    website_blog::schema(&c)?;
     relationship::schema(&c)?;
     relationship_schedule::schema(&c)?;
     growth_policy::schema(&c)?;
@@ -1802,6 +1804,11 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/media/:fact/:id",get(layout::read_media))
                 .route("/api/days/:date/calendar",get(calendar::read).post(calendar::apply))
                 .route("/api/role-work/open",get(work_handoffs::read_open))
+                .route("/api/website-blog",get(website_blog::read))
+                .route("/api/website-blog/freshness",get(website_blog::freshness))
+                .route("/api/website-blog/backfill-x-articles",axum::routing::post(website_blog::backfill))
+                .route("/api/website-blog/:id/record",axum::routing::post(website_blog::record))
+                .route("/api/days/:date/role-work/:id/website-publish",axum::routing::post(website_blog::record_for_task))
                 .route("/api/days/:date/growth-observation",axum::routing::post(growth_observation::run))
                 .route("/api/days/:date/growth-observation/next",axum::routing::post(growth_observation::run_next))
                 .route("/api/relationship-unfollow-dispatch",axum::routing::post(relationship::unfollow_queue::serve))

@@ -304,6 +304,19 @@ fn capture_once(a:&Address)->io::Result<(Capture,Option<String>)> {
     }
 }
 
+pub(crate) struct PublicTextPage {
+    pub(crate) status: u32,
+    pub(crate) body: String,
+    pub(crate) final_url: Option<String>,
+}
+
+pub(crate) fn get_https_text(url: &str) -> Result<PublicTextPage> {
+    let a = address(url, false)?;
+    let cap = capture(a).map_err(anyhow::Error::from)?;
+    let body = w1_text(&cap.body, cap.encoding.as_deref())?.into_owned();
+    Ok(PublicTextPage { status: cap.status, body, final_url: cap.final_url })
+}
+
 fn capture(start: Address) -> io::Result<Capture> {
     let mut current=start;
     let mut current_url=url_of(&current);

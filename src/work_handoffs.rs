@@ -41,7 +41,7 @@ fn bounded(s: &str, cap: usize) -> bool {
 }
 
 fn requires_draft(kind: &str) -> bool {
-    matches!(kind, "short" | "article" | "thread" | "image" | "publish")
+    matches!(kind, "short" | "article" | "thread" | "image" | "publish" | "web")
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -92,6 +92,7 @@ fn check_draft(
         "short" => b.channel == "x",
         "article" => b.channel == "x_article",
         "thread" => b.channel == crate::x_thread::CHANNEL,
+        "web" => b.channel == "web",
         "image" | "publish" => matches!(b.channel.as_str(), "x" | "x_article" | "web" | crate::x_thread::CHANNEL),
         _ => false,
     };
@@ -695,6 +696,9 @@ pub(crate) fn apply_local_in_tx(
                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional().map_err(sql)?
                 .ok_or_else(||invalid(StatusCode::NOT_FOUND,"没有这条新任务"))?;
             if row.5=="daily_video"{return Err(conflict("日报任务请通过 daily-production 按当前版本办理"));}
+            if matches!(row.5.as_str(),"website_sync"|"website_publish") && matches!(event,"deliver"|"receive") {
+                return Err(conflict("官网博客任务只能由 website-publish 回执登记在双语公开 URL 核验后自动结案"));
+            }
             if row.5=="interaction" && matches!(event,"claim"|"deliver")
                 && crate::relationship::unfollow_queue::active(&tx,id).map_err(sql)? {
                 return Err(conflict("这张到期复核由原零点班领取和回执，无需手工领取"));
@@ -903,6 +907,49 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn website_sync_task_cannot_close_without_publication_receipt() {
+        let mut db = crate::connection(std::path::Path::new(":memory:")).unwrap();
+        let day = "2026-12-20";
+        let id = 930i64;
+        db.execute(
+            "INSERT INTO snapshots VALUES (?1,?2,1)",
+            params![day, r#"{"facts":[{"id":"P-XSYNC-CLOSE"}]}"#],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO role_work(id,day,request_key,kind,title,brief,fact,dispatcher,assignee,recipient,state,created_at)
+             VALUES (?1,?2,'website:xsync:P-XSYNC-CLOSE','website_sync','官网同步','同步中英双语','P-XSYNC-CLOSE','CEO','写手','CEO','assigned','2026-12-20T01:00:00Z')",
+            params![id, day],
+        ).unwrap();
+        db.execute("INSERT INTO role_work_events VALUES (?1,'assign','CEO','2026-12-20T01:00:00Z')", [id]).unwrap();
+        apply_local(
+            &mut db,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+            day,
+            serde_json::from_value(json!({"action":"claim","id":id,"actor":"写手"})).unwrap(),
+        ).unwrap();
+        let deliver_err = apply_local(
+            &mut db,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+            day,
+            serde_json::from_value(json!({"action":"deliver","id":id,"actor":"写手","result":"已手工发完","artifact":"cms"})).unwrap(),
+        ).unwrap_err();
+        assert_eq!(deliver_err.0, StatusCode::CONFLICT);
+        let receive_err = apply_local(
+            &mut db,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+            day,
+            serde_json::from_value(json!({"action":"receive","id":id,"actor":"CEO"})).unwrap(),
+        ).unwrap_err();
+        assert_eq!(receive_err.0, StatusCode::CONFLICT);
+        let state: String = db.query_row("SELECT state FROM role_work WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(state, "claimed", "没有 website_publications 双语回执前不得出 open 队列");
     }
 
     /* 隔离回放按观测时刻还原工单：观测之后才创建的单、之后才记的事件都不出现。

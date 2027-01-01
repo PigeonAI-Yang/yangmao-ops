@@ -999,6 +999,35 @@ pub async fn apply(
     Ok(Json(load(&conn, task)?.unwrap().view()))
 }
 
+fn observe_article_website_sync(
+    db: &Connection,
+    e: &Entry,
+    state: &str,
+    post: Option<&str>,
+    data: &Value,
+) {
+    if e.channel != "x_article"
+        || !matches!(state, "published" | "awaiting_quote_closure" | "quote_redelivering" | "awaiting_reconciliation")
+    {
+        return;
+    }
+    let outcome_url = data.get("url").and_then(Value::as_str);
+    let Some(x_url) = crate::website_blog::canonical_x_status_url(post.or(e.post.as_deref()), outcome_url) else {
+        return;
+    };
+    let title = crate::website_blog::dispatch_title(e.payload.as_deref().unwrap_or("{}"), &e.fact);
+    if let Err(error) = crate::website_blog::ensure_x_article_sync_tx(db, &e.day, &e.fact, &title, &x_url) {
+        let detail = json!({"state":state,"fact":e.fact,"error":error.to_string(),"x_post_url":x_url});
+        let _ = browser_work::event(
+            db,
+            e.task,
+            "website-sync-derivation-failed",
+            &detail.to_string(),
+        );
+        eprintln!("[website-blog] X 长文同步单派生失败但不阻塞 X 发布：{error:#}");
+    }
+}
+
 fn outcome(
     db: &Connection,
     e: &Entry,
@@ -1015,6 +1044,7 @@ fn outcome(
         &json!({"state":state,"detail":data}).to_string(),
     )
     .map_err(|e| anyhow::anyhow!("{}", e.1))?;
+    observe_article_website_sync(db, e, state, post, data);
     Ok(())
 }
 
@@ -3073,6 +3103,47 @@ mod direct_article_schedule_tests {
     fn tick_once(app: &Arc<App>, path: &Path) {
         let mut tick_db = connection(path).unwrap();
         tick_article_browser(app, &mut tick_db).unwrap();
+    }
+
+    #[test]
+    fn article_publication_outcome_derives_website_sync_once() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        insert_prior_quote_only_reconciliation(&db, &day, TASK, Utc::now());
+        let row = load(&db, TASK).unwrap().unwrap();
+        let data = json!({
+            "url": format!("https://x.com/ymtuanlive/status/{POST_ID}"),
+            "delivery": {"article": "published", "complete": true},
+        });
+        outcome(&db, &row, "published", Some(POST_ID), &data).unwrap();
+        let (status, role): (String, i64) = db.query_row(
+            "SELECT status,role_work_id FROM website_publications WHERE source_day=?1 AND source_fact=?2 AND source_channel='x_article'",
+            params![day, format!("F-prior-{}", TASK)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(status, "pending_sync");
+        let (kind, assignee, state): (String, String, String) = db.query_row(
+            "SELECT kind,assignee,state FROM role_work WHERE id=?1",
+            [role], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((kind.as_str(), assignee.as_str(), state.as_str()), ("website_sync", "写手", "assigned"));
+        let events: i64 = db.query_row(
+            "SELECT COUNT(*) FROM workbench_events WHERE event_type='website.sync_required'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(events, 1);
+
+        let row = load(&db, TASK).unwrap().unwrap();
+        outcome(&db, &row, "published", Some(POST_ID), &data).unwrap();
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM website_publications", [], |r| r.get(0)).unwrap();
+        let events_after: i64 = db.query_row(
+            "SELECT COUNT(*) FROM workbench_events WHERE event_type='website.sync_required'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!((count, events_after), (1, 1), "重复发布确认必须复用同一同步单与同一门铃");
     }
 
     #[test]

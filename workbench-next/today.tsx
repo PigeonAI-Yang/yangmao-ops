@@ -8,6 +8,14 @@ import {DataTable} from "./data-table";
 import {Badge,LinkAction,PageHeader,Panel} from "./primitives";
 
 type Props=Pick<FrameProps,"date"|"day"|"dates"|"notImported"|"error">;
+type WebsiteFreshness={
+  reachable?:boolean;
+  latest_blog_date?:string|null;
+  blog_stale_days?:number|null;
+  pending_sync_count?:number;
+  zh_only_count?:number;
+  error?:string;
+};
 type Task={
   id:number;
   title:string;
@@ -22,6 +30,7 @@ type Task={
 export function Today({date,day,notImported,error}:Props){
   const tl=useRead<DaySlice[]>("/api/timeline");
   const roles=useRead<{tasks:Task[]}>("/api/days/"+date+"/role-work");
+  const website=useRead<WebsiteFreshness>("/api/website-blog/freshness");
   const {tasks,summary,error:openError}=useOpenWork();
   const pubs=tl.data?.find(d=>d.date===date)?.publications?.filter(p=>!!p.url);
   const posts=[...pubs||[]].sort((a,b)=>(b.published_at||"").localeCompare(a.published_at||""));
@@ -120,19 +129,37 @@ export function Today({date,day,notImported,error}:Props){
         title="当日回执"
         flush
         footer={
-          <div className="ds-metric-strip">
-            <Icon name="layers"/>
-            <strong>采集</strong>
-            {day&&!notImported?(
-              <>
-                <span>去重帖 <b>{day.counts.x_count_complete||day.counts.x_unique_observed?day.counts.x_unique_observed:"—"}</b></span>
-                <span>候选 <b>{day.counts.candidates}</b></span>
-                <span>新事实卡 <b>{day.counts.facts}</b></span>
-              </>
-            ):(
-              <span>{notImported?"当日素材尚未入台":error||"正在读取…"}</span>
-            )}
-          </div>
+          <>
+            <div className="ds-metric-strip">
+              <Icon name="layers"/>
+              <strong>采集</strong>
+              {day&&!notImported?(
+                <>
+                  <span>去重帖 <b>{day.counts.x_count_complete||day.counts.x_unique_observed?day.counts.x_unique_observed:"—"}</b></span>
+                  <span>候选 <b>{day.counts.candidates}</b></span>
+                  <span>新事实卡 <b>{day.counts.facts}</b></span>
+                </>
+              ):(
+                <span>{notImported?"当日素材尚未入台":error||"正在读取…"}</span>
+              )}
+            </div>
+            <div className="ds-metric-strip">
+              <Icon name="book"/>
+              <strong>官网博客</strong>
+              {website.data?(
+                <>
+                  <span>最新 <b>{website.data.latest_blog_date||"—"}</b></span>
+                  <span>断更 <b>{website.data.blog_stale_days==null?"—":website.data.blog_stale_days+" 天"}</b></span>
+                  <span>待同步 <b>{website.data.pending_sync_count??0}</b></span>
+                  <span>待补英文 <b>{website.data.zh_only_count??0}</b></span>
+                  {website.data.reachable===false&&<span className="ds-note">公开站暂不可达</span>}
+                </>
+              ):(
+                <span>{website.error||"正在读取官网状态…"}</span>
+              )}
+              <LinkAction variant="link" size="sm" href={route("website-blog",date)}>同步台账 ›</LinkAction>
+            </div>
+          </>
         }
       >
         <DataTable

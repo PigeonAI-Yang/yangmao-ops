@@ -2,6 +2,7 @@ import React,{useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} fro
 import {DataTable,useMedia,type DTCol} from "./data-table";
 import {CellEditor,cpCount,type EditorSchemaField} from "./cell-editors";
 import {Badge,Button,PageHeader} from "./primitives";
+import {useRead} from "./controls";
 
 // 每日创作清单：编排台账页。清单字段可编辑（题目/方向/素材/载体/门禁/配额），
 // 执行状态与效果字段只读——全部由底层稿件、审核、交接、排期、回踩对象实时推导。
@@ -18,6 +19,7 @@ import {Badge,Button,PageHeader} from "./primitives";
 type DraftRef={fact:string;channel:string;revision:number;image_count?:number;media_gap?:number;
  received_by?:string|null;publish_task?:number|null;publish_state?:string|null};
 type ScheduleRef={job_id:number;due_at?:string;state:string;note?:string};
+type WebsiteRef={id:number;source_kind:string;status:string;label:string;slug?:string|null;zh_url?:string|null;en_url?:string|null;role_work_id?:number|null};
 type Row={
  plan_item_id?:string;plan_item_version?:number;request_key:string;
  priority:string;format:string;section:string;title:string;direction:string;
@@ -25,6 +27,7 @@ type Row={
  last_event?:string;entered_by?:string;entered_at?:string;
  derived_state?:string;next_role?:string|null;draft?:DraftRef|null;schedule?:ScheduleRef|null;
  permalink?:string;effect?:{state:string;metrics?:unknown}|null;unknown_reason?:string|null;
+ website?:WebsiteRef|null;website_sync?:WebsiteRef|null;
  evidence?:unknown[];pending?:boolean;
 };
 type Plan={day:string;quotas?:Record<string,unknown>;items:Row[];page:{total:number};field_schema?:FieldSchema};
@@ -110,7 +113,7 @@ function chipTone(field:string,value:string){
  return "";
 }
 
-const stateText:Record<string,string>={planned:"已列单",drafting:"已成稿待核",needs_changes:"待修改",approved:"已签发",in_delivery:"交付中",delivered:"已交接",scheduled:"已排期",publish_unknown:"待对账",published:"已发布",withdrawn:"已撤题"};
+const stateText:Record<string,string>={planned:"已列单",drafting:"已成稿待核",needs_changes:"待修改",approved:"已签发",in_delivery:"交付中",delivered:"已交接",scheduled:"已排期",publish_unknown:"待对账",zh_published:"中文已上线",published:"已发布",withdrawn:"已撤题"};
 
 // 行成本以像素计：桌面三行长文本约 60px（展开 150px），移动端卡片按列布局估算。
 // 分页由 data-table 组件贪心填充，一行放不下整行顺延下一页，绝不溢出滚动。
@@ -191,6 +194,10 @@ export function CreativePlan({date}:{date:string}){
  },[]);
  const refresh=useCallback(()=>api<Plan>(`/api/days/${date}/creative-plan?limit=500`).then(x=>{applyPlan(x);setError("")}).catch(e=>setError(String((e as Error).message))),[date,applyPlan]);
  useEffect(()=>{setItems(null);setConflicts([]);setSide(null);bases.current={};refresh()},[refresh]);
+ const websiteDay=useRead<{items?:{status?:string}[]}>(`/api/website-blog?day=${date}&status=all&limit=500`);
+ const websiteRows=websiteDay.data?.items||[];
+ const websitePublishedCount=websiteRows.filter(r=>r.status==="published").length;
+ const websiteZhOnlyCount=websiteRows.filter(r=>r.status==="zh_published").length;
  // 自动状态由底层对象推导，产线其他岗位在别处推进后这里要跟上；
  // 只在用户没有正在编辑、没有待处理冲突时静默刷新，避免打断输入。
  useEffect(()=>{
@@ -310,7 +317,7 @@ export function CreativePlan({date}:{date:string}){
  const saveQuotas=useCallback(()=>{
   queueSave(async()=>{
    try{
-    await saveRows([],"配额判定区更新",quotas);
+    await saveRows([],"配额判定区更新",normalizedQuotas(quotas));
     setNotice("配额已保存");
     await refresh();
    }catch(e){setNotice(`配额保存失败：${(e as Error).message}`)}
@@ -470,7 +477,11 @@ export function CreativePlan({date}:{date:string}){
    if(row.pending)return <span className="dim">未创建</span>;
    const st=row.derived_state||"";
    const cls=st==="published"?"cp-state ok":st==="publish_unknown"||st==="needs_changes"?"cp-state warn":st==="withdrawn"?"cp-state dim":"cp-state";
-   return <span className={cls} title={stateText[st]||st||undefined}>{stateText[st]||st||"—"}</span>;
+   const sync=row.website_sync||row.website;
+   return <span className="ds-inline-actions">
+    <span className={cls} title={stateText[st]||st||undefined}>{stateText[st]||st||"—"}</span>
+    {sync&&sync.status!=="published"&&<Badge tone={sync.status==="zh_published"?"warning":"danger"} dot>{sync.label}</Badge>}
+   </span>;
   }
   if(c.key==="entered_by")return <span className="dt-text" title={row.entered_by||undefined}>{row.entered_by||"—"}</span>;
   return null;
@@ -501,7 +512,7 @@ export function CreativePlan({date}:{date:string}){
    actions={<Button size="sm" onClick={()=>refresh()}>刷新</Button>}
   />
 
-  <QuotaPanel quotas={quotas} setQuotas={setQuotas} onSave={saveQuotas}/>
+  <QuotaPanel quotas={quotas} setQuotas={setQuotas} onSave={saveQuotas} websitePublished={websitePublishedCount} websiteZhOnly={websiteZhOnlyCount}/>
 
   <div className="creative-plan-toolbar">
    <label>操作人 <input value={actor} onChange={e=>setActor(e.target.value)} maxLength={40} aria-label="操作人（记账用）"/></label>
@@ -543,6 +554,11 @@ export function CreativePlan({date}:{date:string}){
      <dt>当前版本</dt><dd>v{side.plan_item_version||0}{side.last_event?`（${side.last_event}）`:""}</dd>
      <dt>填单</dt><dd>{side.entered_by||"—"}{side.entered_at?` · ${new Date(side.entered_at).toLocaleString()}`:""}</dd>
      <dt>自动状态</dt><dd>{stateText[side.derived_state||""]||side.derived_state||"—"}</dd>
+     {(side.website_sync||side.website)&&<><dt>官网同步</dt><dd>
+      {(side.website_sync||side.website)?.label}
+      {(side.website_sync||side.website)?.zh_url&&<> · <a href={(side.website_sync||side.website)?.zh_url||""} target="_blank" rel="noreferrer">中文</a></>}
+      {(side.website_sync||side.website)?.en_url&&<> · <a href={(side.website_sync||side.website)?.en_url||""} target="_blank" rel="noreferrer">英文</a></>}
+     </dd></>}
      {side.unknown_reason&&<><dt>待对账原因</dt><dd>{side.unknown_reason}</dd></>}
      {side.permalink&&<><dt>原帖</dt><dd><a href={side.permalink} target="_blank" rel="noreferrer">{side.permalink}</a></dd></>}
      {side.effect&&<><dt>效果回踩</dt><dd>{{followup_received:"已回收到数据",followup_pending:"等待回踩",followup_failed:"回踩失败"}[side.effect.state]||side.effect.state}{side.effect.metrics!=null?<><br/><code className="cp-metrics">{JSON.stringify(side.effect.metrics)}</code></>:null}</dd></>}
@@ -611,6 +627,27 @@ function ScheduleCell({row,date,actor,onDone,onError}:{row:Row;date:string;actor
  </span>;
 }
 
+const QUOTA_ALIASES:Record<string,string[]>={
+ x_short:["x_short_target","short_x"],
+ long_article:["new_longreads","longread_new","outbound_longreads"],
+ daily_script:["daily_bulletin","daily_video"],
+ web_blog:["web_blog_target","website_blog"],
+};
+function quotaValue(quotas:Record<string,unknown>,key:string){
+ if(quotas[key]!=null)return quotas[key];
+ for(const alias of QUOTA_ALIASES[key]||[])if(quotas[alias]!=null)return quotas[alias];
+ return undefined;
+}
+function normalizedQuotas(quotas:Record<string,unknown>){
+ const out={...quotas};
+ for(const [key,aliases] of Object.entries(QUOTA_ALIASES)){
+  if(out[key]==null)for(const alias of aliases){
+   if(out[alias]!=null){out[key]=out[alias];break}
+  }
+ }
+ return out;
+}
+
 function QuotaNoteInput({value,setValue}:{value:string;setValue:(v:string)=>void}){
  const ref=useRef<HTMLTextAreaElement>(null);
  useLayoutEffect(()=>{
@@ -625,24 +662,38 @@ function QuotaNoteInput({value,setValue}:{value:string;setValue:(v:string)=>void
 
 // 配额判定区：站主 12-06 裁定禁止折叠式交互，改为常显表式布局——
 // 逐行字段与值，编辑控件就地可见；关键配额汇总在首行常显。
-function QuotaPanel({quotas,setQuotas,onSave}:{quotas:Record<string,unknown>;setQuotas:(q:Record<string,unknown>)=>void;onSave:()=>void}){
- const num=(k:string)=>quotas[k]==null?"":String(quotas[k]);
+function QuotaPanel({quotas,setQuotas,onSave,websitePublished,websiteZhOnly}:{
+ quotas:Record<string,unknown>;
+ setQuotas:(q:Record<string,unknown>)=>void;
+ onSave:()=>void;
+ websitePublished:number;
+ websiteZhOnly:number;
+}){
+ const num=(k:string)=>quotaValue(quotas,k)==null?"":String(quotaValue(quotas,k));
  const set=(k:string,v:string)=>setQuotas({...quotas,[k]:v===""?undefined:/^\d+$/.test(v)?Number(v):v});
- const target=Number(quotas.daily_notes_target)||0;
- const onhand=Number(quotas.daily_notes_on_hand)||0;
+ const target=Number(quotaValue(quotas,"daily_notes_target"))||0;
+ const onhand=Number(quotaValue(quotas,"daily_notes_on_hand"))||0;
  const low=target>0&&onhand<target;
+ const webTarget=Number(quotaValue(quotas,"web_blog"))||0;
+ const webLow=webTarget>0&&websitePublished<webTarget;
  const note=num("note");
  const cell=(label:string,k:string,ph?:string)=><td data-th={label}><input inputMode="numeric" aria-label={label} value={num(k)} onChange={e=>set(k,e.target.value)} placeholder={ph}/></td>;
  return <section className="cp-quota ds-panel" aria-label="配额判定区">
-  <div className="cp-quota-strip"><strong>配额判定区</strong>{low&&<Badge tone="warning" dot>不足，需补料</Badge>}<Button size="sm" onClick={onSave}>保存配额</Button></div>
+  <div className="cp-quota-strip"><strong>配额判定区</strong>{low&&<Badge tone="warning" dot>不足，需补料</Badge>}{webLow&&<Badge tone="warning" dot>官网差 {webTarget-websitePublished} 篇</Badge>}<Button size="sm" onClick={onSave}>保存配额</Button></div>
   <table className="tbl cp-quota-table">
-   <colgroup><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-tgt"/><col className="qp-tgt"/><col className="qp-note"/></colgroup>
-   <thead><tr><th scope="col">X 短帖</th><th scope="col">合集帖</th><th scope="col">长文</th><th scope="col">日报口播</th><th scope="col">日报线索目标</th><th scope="col">现有线索</th><th scope="col">备注</th></tr></thead>
+   <colgroup><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-num"/><col className="qp-tgt"/><col className="qp-tgt"/><col className="qp-note"/></colgroup>
+   <thead><tr><th scope="col">X 短帖</th><th scope="col">合集帖</th><th scope="col">长文</th><th scope="col">日报口播</th><th scope="col">官网博客目标</th><th scope="col">日报线索目标</th><th scope="col">现有线索</th><th scope="col">备注</th></tr></thead>
    <tbody><tr>
     {cell("X 短帖","x_short")}
     {cell("合集帖","x_collection")}
     {cell("长文","long_article")}
     {cell("日报口播","daily_script")}
+    <td data-th="官网博客目标" className={webLow?"cp-low":""}>
+     <span className="cp-quota-with-actual">
+      <input inputMode="numeric" aria-label="官网博客目标" value={num("web_blog")} onChange={e=>set("web_blog",e.target.value)}/>
+      <small className="ds-note">双语 {websitePublished}/{webTarget||"—"} · 待补英 {websiteZhOnly}</small>
+     </span>
+    </td>
     {cell("日报线索目标","daily_notes_target","8-15")}
     <td data-th="现有线索" className={low?"cp-low":""}><input inputMode="numeric" aria-label="现有线索" value={num("daily_notes_on_hand")} onChange={e=>set("daily_notes_on_hand",e.target.value)}/></td>
     <td data-th="备注"><QuotaNoteInput value={note} setValue={v=>set("note",v)}/></td>
