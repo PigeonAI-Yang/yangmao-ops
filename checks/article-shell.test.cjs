@@ -821,6 +821,36 @@ test("scheduled relationship pages wait for the editor even across alarm ticks",
   assert.deepEqual(events,["article","follow","unfollow"]);
 });
 
+test("empty following-scan probe releases the article lane in the same alarm tick",async()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../browser-extension/background.js"),"utf8");
+  let tick;
+  const events=[],noop=async()=>{},transport={poll:noop,busy:()=>false};
+  let scanBusy=false;
+  const scanTransport={
+    busy:()=>scanBusy,
+    poll:async()=>{
+      if(scanBusy)return;
+      scanBusy=true;
+      events.push("scan-probe");
+      await new Promise(resolve=>setTimeout(resolve,0));
+      scanBusy=false;
+    },
+  };
+  const context={chrome:{alarms:{onAlarm:{addListener:f=>tick=f}}},POLL:"tick",CLOSEOUT_ALARM:"ym-tab-closeout-sweep",wakeBudgetTickWaiters(){},growthPollFromAlarm:noop,
+    jobs:new Map(),reloading:false,jobsWatchdog:noop,pollDue:noop,reportTelemetry:noop,recoverInterruptedJobs:noop,listTransport:transport,biliTransport:transport,
+    readScanTransport:transport,desktopTransport:transport,screenshotTransport:transport,postMetrics:transport,articleTransport:transport,forumRedditTransport:transport,xThreadTransport:transport,w1RenderTransport:transport,
+    tabLedger:null,followDispatchBusy:false,unfollowDispatchBusy:false,followReadbackBusy:false,followingScanTransport:scanTransport,
+    followJobs:new Set(),nightReviewJobs:new Set(),pollPendingFollowReadback:noop,pollGrowthObservation:noop,
+    pollScheduledFollow:noop,pollScheduledUnfollow:noop,
+    articleShell:{busy:()=>false,poll:async()=>events.push("article")}};
+  vm.runInNewContext(src.slice(src.indexOf("chrome.alarms.onAlarm.addListener")),context);
+  await tick({name:"tick"});
+  assert.deepEqual(events,["scan-probe","article"],"空 scan next 探针不得把 article 车道永久饿死");
+  scanBusy=true;
+  await tick({name:"tick"});
+  assert.deepEqual(events,["scan-probe","article"],"scan 真正在执行时仍必须挡住 editor 前台车道");
+});
+
 test("quote page checks compact account, explicit empty state and existing quotes",async()=>{
   const src=fs.readFileSync(path.join(__dirname,"../browser-extension/article-quote.js"),"utf8");
   const scan=vm.runInNewContext("("+src.slice(src.indexOf("function page("),src.indexOf("async function run(")).trim()+")",context());

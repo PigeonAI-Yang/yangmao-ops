@@ -5174,7 +5174,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void screenshotTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});
   void xThreadTransport.poll().catch(()=>{});
-  void followingScanTransport.poll().catch(()=>{});
+  await followingScanTransport.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});
   // 僵尸 in_progress 收割已启用(12-26 三件套裁):走 CLOSEOUT_ALARM 独立
