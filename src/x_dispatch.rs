@@ -1778,10 +1778,38 @@ fn shell_job_for(app: &App, row: &Entry) -> ShellJob {
     }
 }
 
+// local_result...result_409 只允许一种极窄补救形状：submit 已被接受，
+// 但扩展从未 next 领取包；服务端 75 秒未领取租约到期后，本地轮询 result 被 409。
+// 总耗时必须落在首轮未领取租约窗口（70–120 秒）：过短可能是进程重启丢 SLOT
+// 后的执行不明，过长则可能已经进入 next 领取后的 900 秒执行租约。reason 必须是
+// 首轮 result 409 本身（不接受 submit 超时/回执丢失前缀），steps 必须为空；
+// 其它 transport 错误仍全部按结果不明处理。
+fn transport_result_conflict_before_browser_claim(doc: &Value) -> bool {
+    if doc["stage"] != "transport"
+        || !doc["steps"].as_array().is_some_and(|steps| steps.is_empty())
+        || !doc["elapsed_ms"]
+            .as_u64()
+            .is_some_and(|ms| (70_000..120_000).contains(&ms))
+    {
+        return false;
+    }
+    let Some(reason) = doc["reason"].as_str() else {
+        return false;
+    };
+    const MARK: &str = "local_result_article_shell_result_409_";
+    let Some(digits_ms) = reason.strip_prefix(MARK) else {
+        return false;
+    };
+    digits_ms
+        .strip_suffix("ms")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 // 「薄壳 exit 非零 → awaiting_reconciliation」里，有一部分在点发布之前就已失败：
 // publish-article.mjs 的 publish-evidence 记录 ok=false 且 stage 仍是
 // create/load/client_verify/server_verify（article-shell.js 只在 stage=publish 才点发布）。
-// 只有证据文件明确落在这几个阶段、且没有 postUrl/postId 时，才允许按未提交补发。
+// transport 的未领取 result_409 同样发生在包离开本机前。只有证据文件明确落在
+// 这些阶段、且没有 postUrl/postId 时，才允许按未提交补发。
 fn publish_evidence_without_submit(outcome: &Value) -> bool {
     let Some(dir) = outcome["evidence_dir"].as_str().map(Path::new) else {
         return false;
@@ -1817,10 +1845,10 @@ fn publish_evidence_without_submit(outcome: &Value) -> bool {
     }
     latest.is_some_and(|(_, doc)| {
         doc["ok"] == false
-            && matches!(
+            && (matches!(
                 doc["stage"].as_str(),
                 Some("create" | "load" | "client_verify" | "server_verify")
-            )
+            ) || transport_result_conflict_before_browser_claim(&doc))
             && doc["postUrl"].is_null()
             && doc["postId"].is_null()
             && doc["reason"].as_str().is_some_and(|r| !r.is_empty())
@@ -3496,11 +3524,83 @@ mod direct_article_schedule_tests {
     }
 
     #[test]
+    fn transport_result_conflict_before_browser_claim_allows_retry_along_the_same_row() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let (first_due, first_close, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&first_due, &first_close),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        let dir = evidence_dir(
+            "transport-unclaimed",
+            json!({"ok":false,"stage":"transport",
+                "reason":"local_result_article_shell_result_409_1ms",
+                "steps":[],"elapsed_ms":75497,"automatic_retry":false}),
+        );
+        outcome(
+            &db,
+            &row,
+            "awaiting_reconciliation",
+            None,
+            &json!({"reason":"thin_shell_exit_unknown","runner":SHELL_RUNNER,"stage":"publish",
+                "exit":1,"timed_out":false,"automatic_retry":false,
+                "delivery_incident":"article_shell_outcome_unknown","evidence_dir":dir.to_string_lossy()}),
+        )
+        .unwrap();
+
+        let (due_at, closes_at, _) = stamps(120);
+        article_workbench::retry_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+
+        let row = load(&db, TASK).unwrap().unwrap();
+        assert_eq!(row.state, "queued");
+        assert!(row.intent.is_none() && row.payload.is_none() && row.post.is_none());
+        let data: Value = serde_json::from_str(row.outcome.as_deref().unwrap()).unwrap();
+        assert_eq!(data["reason"], "thin_shell_materialize_retry_granted");
+        assert_eq!(data["retry_of"]["reason"], "thin_shell_exit_unknown");
+        assert_eq!(data["retry_of"]["stage"], "publish");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM x_local_dispatch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "transport 结果回报冲突的未领取补救仍必须沿原 dispatch row"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn publish_evidence_at_or_after_publish_click_refuses_retry() {
         for doc in [
             json!({"ok":false,"stage":"publish","reason":"confirm_failed"}),
             json!({"ok":false,"stage":"create","postUrl":"https://x.com/ymtuanlive/status/1","postId":"1","reason":"x"}),
             json!({"ok":false,"stage":"ledger","postUrl":"https://x.com/ymtuanlive/status/1","reason":"x"}),
+            json!({"ok":false,"stage":"transport","reason":"local_result_article_shell_result_409_1ms",
+                "steps":[{"name":"managed"}],"elapsed_ms":75497}),
+            json!({"ok":false,"stage":"transport","reason":"local_result_article_shell_result_409_1ms",
+                "steps":[],"elapsed_ms":900000}),
+            json!({"ok":false,"stage":"transport","reason":"article_shell_result_timeout_outcome_unknown",
+                "steps":[],"elapsed_ms":75497}),
+            json!({"ok":false,"stage":"transport","reason":"local_result_article_shell_result_409_1ms",
+                "steps":[],"elapsed_ms":30000}),
+            json!({"ok":false,"stage":"transport","reason":"submit_timeout_then_local_result_article_shell_result_409_1ms",
+                "steps":[],"elapsed_ms":75497}),
         ] {
             let (app, path) = store();
             drop(app);

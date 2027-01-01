@@ -88,7 +88,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 - 闸门（全部 fail-closed）：`confirmed: true`；`article_delivery::package` 必须成立，即当前版 approved、`approve_layout` 已完成、封面与正文图可核、发布岗已签收且 claimed，且本选题唯一当前交付包来自 canonical `kind='article'` 长文交付单（或上述精确互链的 legacy `short` 交付单）；缺非空 `quote_copy` 直接 409；已有 `article_workbench_receipts` 回执，或 `firefox_article_work` 已装版/已放行/已有原帖的稿件只能沿原操作核对，不能改走直接排期；已有平台排期（`manual_x_handoffs`）或原帖同样拒绝；同参数重复提交幂等返回原行，换稿或换时间 409。
 - 到点后走**同一条** `tick_article_browser`：`queued → ready_for_browser → shell_dispatching`，再由薄壳链 `materialize-from-db.py → materialize.mjs → publish-article.mjs --workbench-scheduled` 与 `/api/article-shell` 闭环钩帖。直接排期行不写 `firefox_article_work`、不需要旧装版回执；`work_claimed`、审定稿版/指纹与 `quote_copy` 在到点与领取两处现场复核，任一变化即 `blocked`，过最终时限即 `missed`。
 - `GET .../browser` 的 `article_workbench.phase` 如实报排期状态（`scheduled`、`ready_for_browser`、`shell_dispatching`、`awaiting_quote_closure`、`quote_redelivering`、`awaiting_reconciliation`、`published`、`schedule_blocked`、`missed`），`run` 为空，`schedule.object` 是上面的哨兵值。
-- 只有尚未离开本机、尚未点发布的失败，或未提交即过窗的 `missed` 直接排期可沿原 dispatch row 补发/重排：原行必须仍是 `object='direct:article-workbench'`、`intent/payload/post` 全空，且满足其一：① `state='blocked'`、outcome 为 `runner='x-article-publish-shell'`、`reason='thin_shell_preparation_failed'`、`stage` 为 `workspace`/`materialize`/`package` 之一；② `state='awaiting_reconciliation'`、outcome 为 `runner='x-article-publish-shell'`、`reason='thin_shell_exit_unknown'`、`stage='publish'`，且 `evidence_dir/publish-evidence/*.json` 最新一份 `ok=false`、`stage` 仍是 `create`/`load`/`client_verify`/`server_verify`（薄壳只在 `stage='publish'` 才点发布）且无 `postUrl`/`postId`；③ `state='missed'`、outcome 为 `reason='window_elapsed_before_submit'`。用同一原发布单提交 `retry_direct`：
+- 只有尚未离开本机、尚未点发布的失败，或未提交即过窗的 `missed` 直接排期可沿原 dispatch row 补发/重排：原行必须仍是 `object='direct:article-workbench'`、`intent/payload/post` 全空，且满足其一：① `state='blocked'`、outcome 为 `runner='x-article-publish-shell'`、`reason='thin_shell_preparation_failed'`、`stage` 为 `workspace`/`materialize`/`package` 之一；② `state='awaiting_reconciliation'`、outcome 为 `runner='x-article-publish-shell'`、`reason='thin_shell_exit_unknown'`、`stage='publish'`，且 `evidence_dir/publish-evidence/*.json` 最新一份 `ok=false`、`stage` 仍是 `create`/`load`/`client_verify`/`server_verify`（薄壳只在 `stage='publish'` 才点发布），或 `stage='transport'` 且 `reason` 为 `local_result_article_shell_result_409_<digits>ms`、`steps=[]`、`70000≤elapsed_ms<120000`（submit 已接受但扩展从未 `next` 领取；领取后租约会延长到 900 秒，70–120 秒首轮未领取租约窗口才按未领取补救；过短/过长或其它 transport 错误仍结果不明），两者都无 `postUrl`/`postId`；③ `state='missed'`、outcome 为 `reason='window_elapsed_before_submit'`。用同一原发布单提交 `retry_direct`：
 
   ```json
   {
@@ -145,7 +145,7 @@ node tools/x-article-publish/publish-article.mjs <输出目录>/note.md --mode p
 关键约束：
 
 - 使用工作台已绑定、已配对的受管 Chrome/扩展。CLI 只向 `/api/article-shell` 提交 Markdown 和媒体；禁止调试端口、临时浏览器、GUI 点击或 DevTools 旁路。
-- `/api/article-shell` 当前硬校验 `day/fact/task/digest` 的形状、长文/钩帖幂等 intent 与同 fact/task 既有 dispatch 冲突；它**不会**替操作者重算签发指纹、证明 `--task` 就是正确 publish 单或复核访问停点。digest/task 传错不会被该端点兜底，调用前必须按上一步原单核对。
+- `/api/article-shell` 当前硬校验 `day/fact/task/digest` 的形状、长文/钩帖幂等 intent 与同 fact/task 既有 dispatch 冲突；本地 `result` 轮询只为尚未被扩展 `next` 领取的 run 续租（不放宽领取后的 900 秒执行上限），调用方仍在等待时不会因前台车道短暂占用把未领取包误判成 409；它**不会**替操作者重算签发指纹、证明 `--task` 就是正确 publish 单或复核访问停点。digest/task 传错不会被该端点兜底，调用前必须按上一步原单核对。
 - `--verify-only` 只创建并核验新草稿，不发布、不钩帖、不落发布台账；这是线上草稿动作，不是离线测试。
 - `--quote-copy` 可改钩帖文案来源；`--no-quote` 只在明确授权时整段跳过，但跳过不是交付完成，不能结 `published`。
 

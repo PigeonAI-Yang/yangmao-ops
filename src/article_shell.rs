@@ -48,6 +48,29 @@ impl Run {
     fn holds_intent(&self, id: &str) -> bool {
         self.intent.as_deref() == Some(id) || self.confirmed.as_deref() == Some(id)
     }
+    // 本地发布进程每 1.5 秒轮询 result；这个轮询本身就是「调用方仍在等」
+    // 的证据。包尚未被扩展 next 领取时续租到至少 75 秒后，扩展短暂被其它
+    // 前台车道占用不会把从未离开本机的包误判成 409。领取后的 900 秒执行
+    // 上限不因 result 轮询放宽；调用方消失后不再续租，原到期清扫语义不变。
+    fn renew_result_wait(&mut self) {
+        if self.packet.is_none() {
+            return;
+        }
+        let renewed = Instant::now() + Duration::from_secs(75);
+        if renewed > self.until {
+            self.until = renewed;
+        }
+    }
+    fn poll_result(&mut self, key: &str) -> Result<Option<Value>, ()> {
+        if self.key != key {
+            return Err(());
+        }
+        if let Some(outcome) = self.outcome.take() {
+            return Ok(Some(outcome));
+        }
+        self.renew_result_wait();
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,11 +249,9 @@ pub(crate) async fn apply(
         *slot = None;
     }
     if action == "result" {
-        let run = slot
-            .as_mut()
-            .filter(|r| r.key == key)
-            .ok_or_else(conflict)?;
-        if let Some(outcome) = run.outcome.take() {
+        let run = slot.as_mut().ok_or_else(conflict)?;
+        let polled = run.poll_result(key).map_err(|_| conflict())?;
+        if let Some(outcome) = polled {
             *slot = None;
             return Ok(Json(json!({"outcome":outcome})));
         }
@@ -916,6 +937,34 @@ mod tests {
         r.outcome = Some(json!({"error":"unknown"}));
         assert!(!r.active("one"));
         assert!(r.claim().is_none());
+    }
+
+    #[test]
+    fn result_poll_renews_only_unclaimed_wait() {
+        let started = Instant::now();
+        let mut r = Run {
+            intent: None,
+            confirmed: None,
+            key: "one".into(),
+            snapshot: Value::Null,
+            until: started + Duration::from_secs(1),
+            packet: Some(json!({"verifyOnly":true})),
+            outcome: None,
+        };
+        assert!(r.poll_result("other").is_err());
+        assert_eq!(r.poll_result("one"), Ok(None));
+        assert!(
+            r.until >= started + Duration::from_secs(74),
+            "活跃 result 轮询必须把未领取包续出 75 秒前台车道等待窗口"
+        );
+        r.packet = None;
+        let claimed_until = started + Duration::from_secs(10);
+        r.until = claimed_until;
+        assert_eq!(r.poll_result("one"), Ok(None));
+        assert_eq!(r.until, claimed_until, "result 轮询不得放宽 next 领取后的执行租约");
+        r.outcome = Some(json!({"ok":false}));
+        assert_eq!(r.poll_result("one"), Ok(Some(json!({"ok":false}))));
+        assert_eq!(r.poll_result("one"), Ok(None));
     }
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
