@@ -483,7 +483,11 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
         (SELECT body FROM browser_extension_preparation_events WHERE job=browser_extension_jobs.id AND kind='resume' ORDER BY id DESC LIMIT 1),
         (SELECT retry_at FROM browser_extension_reconcile_retries WHERE job=browser_extension_jobs.id),
         (SELECT fired_at FROM browser_extension_reconcile_retries WHERE job=browser_extension_jobs.id),
-        package
+        package,
+        (SELECT at FROM browser_extension_preparation_events WHERE job=browser_extension_jobs.id AND kind='prepared'
+            AND claimed_at=browser_extension_jobs.claimed_at ORDER BY id DESC LIMIT 1),
+        (SELECT body FROM browser_extension_preparation_events WHERE job=browser_extension_jobs.id AND kind='prepared'
+            AND claimed_at=browser_extension_jobs.claimed_at ORDER BY id DESC LIMIT 1)
         FROM browser_extension_jobs";
     let read=|where_clause:&str,order:&str,params:&[&dyn rusqlite::ToSql]|->ApiResult<Vec<Value>>{
         let mut q=c.prepare(&format!("{select} {where_clause} {order}")).map_err(db)?;
@@ -498,6 +502,18 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
             let deadline=r.get::<_,String>(8)?;
             let claimed_at=r.get::<_,Option<String>>(9)?;
             let intent_at=r.get::<_,Option<String>>(10)?;
+            let prepared_at=r.get::<_,Option<String>>(18)?;
+            let prepared_body=r.get::<_,Option<String>>(19)?
+                .and_then(|s|serde_json::from_str::<Value>(&s).ok());
+            let preparation=prepared_body.map(|body|{
+                let evidence=&body["evidence"];
+                json!({"kind":"prepared","prepared_at":prepared_at,
+                    "next_allowed_at":body["next_allowed_at"].clone(),
+                    "next_allowed_at_beijing":crate::content_gates::beijing_rfc3339(body["next_allowed_at"].as_str()),
+                    "reasons":body["reasons"].clone(),
+                    "upload_finalize_ready":evidence["upload_finalize"]["ready"].clone(),
+                    "composer_media":evidence["composer_media"].clone()})
+            });
             Ok(json!({"id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"task":r.get::<_,i64>(2)?,
             "purpose":r.get::<_,String>(3)?,"engine":r.get::<_,String>(4)?,
             "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(due_at.as_deref()),
@@ -511,6 +527,7 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
             "diagnostic":r.get::<_,Option<String>>(13)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
             "last_preparation_resume":r.get::<_,Option<String>>(14)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),
             "retry_at":r.get::<_,Option<String>>(15)?,"retry_fired_at":r.get::<_,Option<String>>(16)?,
+            "preparation":preparation,
             "fact":package["fact"].clone(),"revision":package["revision"].clone(),"package":package}))
         }).map_err(db)?;
         Ok(rows.collect::<Result<Vec<_>,_>>().map_err(db)?)
@@ -2333,14 +2350,27 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
     let now_s=now.to_rfc3339();
 
     // ---- 发帖窗口：扩展心跳 + 队列形状 + 近 24h 结局分布 ----
-    let rt:Option<Value>=c.query_row("SELECT build_id,booted_at,last_seen_at,seen_count
-        FROM browser_extension_runtime ORDER BY last_seen_at DESC LIMIT 1",[],|r|Ok(json!({
+    let rt:Option<Value>=c.query_row("SELECT build_id,booted_at,last_seen_at,seen_count,diagnostics
+        FROM browser_extension_runtime WHERE COALESCE(engine,'chrome')='chrome' ORDER BY last_seen_at DESC LIMIT 1",[],|r|Ok(json!({
         "build_id":r.get::<_,String>(0)?,"booted_at":r.get::<_,String>(1)?,
-        "last_seen_at":r.get::<_,String>(2)?,"seen_count":r.get::<_,i64>(3)?}))).optional().map_err(db)?;
+        "last_seen_at":r.get::<_,String>(2)?,"seen_count":r.get::<_,i64>(3)?,
+        "diagnostics":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok())}))).optional().map_err(db)?;
     let hb_min=rt.as_ref().and_then(|v|minutes_since(&now,v["last_seen_at"].as_str().unwrap_or("")));
     let posting_queued:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state='queued'",[],|r|r.get(0)).unwrap_or(0);
-    let posting_inflight:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state IN ('claimed','running','executing')",[],|r|r.get(0)).unwrap_or(0);
+    let posting_preparing:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state='preparing'",[],|r|r.get(0)).unwrap_or(0);
+    let posting_readback:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state='unknown'",[],|r|r.get(0)).unwrap_or(0);
+    let posting_inflight=posting_preparing;
     let posting_next_due:Option<String>=c.query_row("SELECT MIN(due_at) FROM browser_extension_jobs WHERE state='queued' AND due_at IS NOT NULL",[],|r|r.get(0)).optional().map_err(db)?.flatten();
+    let worker_jobs_recorded_at=rt.as_ref()
+        .map(|v|v["diagnostics"]["_recorded_at"].clone()).unwrap_or(Value::Null);
+    let worker_short_post_jobs=rt.as_ref()
+        .and_then(|v|v["diagnostics"]["short_post_jobs"].as_array())
+        .map(|jobs|jobs.iter().take(8).map(|job|json!({
+            "id":job["id"].clone(),"entered_at":job["entered_at"].clone(),
+            "last_progress_at":job["last_progress_at"].clone(),"last_mark":job["last_mark"].clone(),
+            "age_ms":job["age_ms"].clone(),"stall_ms":job["stall_ms"].clone(),
+        })).collect::<Vec<_>>())
+        .unwrap_or_default();
     // 近 24h 结局分布（按 receipt 落账时刻近似：finished 行在库内无独立时间列，用 due_at 窗口取样本）
     let day_cutoff=(now-chrono::Duration::hours(24)).to_rfc3339();
     let mut outcome_counts:serde_json::Map<String,Value>=serde_json::Map::new();
@@ -2357,7 +2387,10 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
         "heartbeat_age_min":hb_min,
         "build_id":rt.as_ref().and_then(|v|v["build_id"].as_str().map(str::to_string)),
         "last_seen_at":rt.as_ref().and_then(|v|v["last_seen_at"].as_str().map(str::to_string)),
-        "queued":posting_queued,"inflight":posting_inflight,"next_due_at":posting_next_due,
+        "queued":posting_queued,"inflight":posting_inflight,"preparing":posting_preparing,
+        "readback":posting_readback,"worker_jobs_recorded_at":worker_jobs_recorded_at,
+        "worker_short_post_jobs":worker_short_post_jobs,
+        "next_due_at":posting_next_due,
         "outcomes_24h":Value::Object(outcome_counts),
     });
 
@@ -2717,6 +2750,96 @@ mod tests {
             "SELECT state FROM browser_extension_jobs WHERE id=714", [], |r| r.get(0),
         ).unwrap();
         assert_eq!(state, "preparing", "a fresh runtime row carrying a stale jobs snapshot is not proof of orphanhood");
+    }
+
+    #[test]
+    fn operations_clock_tick_settles_orphaned_preparing_inside_documented_window() {
+        let (app, _root) = activation_fixture("orphan-clock-tick", "activation-target-test-r162");
+        seed_orphaned_publish_job(&app, 715, false);
+        let settled = super::tick(&app).unwrap();
+        assert_eq!(settled, 1, "the once-per-second operations clock must pick up orphan rows without waiting for a manual claim");
+        let c = crate::connection(&app.db).unwrap();
+        let (state, receipt): (String, String) = c.query_row(
+            "SELECT state,receipt FROM browser_extension_jobs WHERE id=715", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "not_submitted");
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["reason"], json!("orphaned_preparing_worker_absent"));
+    }
+
+    #[test]
+    fn summary_exposes_prepared_budget_wait_without_upload_evidence_blob() {
+        let (app, _root) = activation_fixture("summary-prepared-visibility", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        activation_insert_job(&app, 716, "preparing", None, deadline);
+        let claimed = (chrono::Utc::now() - chrono::Duration::seconds(45)).to_rfc3339();
+        let prepared_at = chrono::Utc::now().to_rfc3339();
+        let next_allowed = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+        let c = crate::connection(&app.db).unwrap();
+        c.execute(
+            "UPDATE browser_extension_jobs SET claimed_at=?1,lease='lease-test',package=?2 WHERE id=716",
+            rusqlite::params![claimed, json!({"fact":"f-visible","revision":1,"fingerprint":"fp-visible"}).to_string()],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(716,'prepared',?1,?2,?3)",
+            rusqlite::params![claimed, prepared_at, json!({
+                "evidence":{
+                    "upload_finalize":{"ready":true,"media_ids":["2139018006290391040"]},
+                    "composer_media":{"image_count":1,"image_loaded":true},
+                    "upload_evidence":[{"url":"large evidence must stay out of the queue projection"}]
+                },
+                "next_allowed_at":next_allowed,
+                "reasons":["minimum_interval"]
+            }).to_string()],
+        ).unwrap();
+        let body = super::summary(&c, None).unwrap();
+        let row = body["jobs"].as_array().unwrap().iter()
+            .find(|job| job["id"] == json!(716)).unwrap();
+        let preparation = &row["preparation"];
+        assert_eq!(preparation["kind"], json!("prepared"));
+        assert_eq!(preparation["next_allowed_at"], json!(next_allowed));
+        assert_eq!(preparation["reasons"], json!(["minimum_interval"]));
+        assert_eq!(preparation["upload_finalize_ready"], json!(true));
+        assert_eq!(preparation["composer_media"]["image_count"], json!(1));
+        assert!(preparation.get("evidence").is_none(), "queue projection must stay compact and must not echo upload evidence blobs");
+    }
+
+    #[tokio::test]
+    async fn window_health_counts_real_active_states_and_exposes_worker_progress() {
+        let (app, _root) = activation_fixture("window-health-active-states", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        activation_insert_job(&app, 717, "preparing", None, deadline.clone());
+        activation_insert_job(&app, 718, "unknown", Some(chrono::Utc::now().to_rfc3339()), deadline);
+        let seen = chrono::Utc::now().to_rfc3339();
+        let recorded_at = seen.clone();
+        activation_insert_worker(
+            &app,
+            "window-health-witness",
+            &seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":recorded_at,"short_post_jobs":[{"id":717,"entered_at":seen,
+                "last_progress_at":seen,"last_mark":"budget_wait_tick","age_ms":45000,"stall_ms":0}]})),
+        );
+        {
+            let firefox_seen=(chrono::Utc::now()+chrono::Duration::seconds(1)).to_rfc3339();
+            let c=crate::connection(&app.db).unwrap();
+            c.execute(
+                "INSERT INTO browser_extension_runtime(build_id,booted_at,manifest_version,extension_url,engine,first_seen_at,last_seen_at,seen_count)
+                 VALUES('window-health-firefox',?1,'0.3.299','moz-extension://window-health-firefox','firefox',?1,?1,1)",
+                [&firefox_seen],
+            ).unwrap();
+        }
+        let body = super::window_health(
+            axum::extract::State(app),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0;
+        assert_eq!(body["posting"]["build_id"], json!("window-health-witness"));
+        assert_eq!(body["posting"]["inflight"], json!(1));
+        assert_eq!(body["posting"]["preparing"], json!(1));
+        assert_eq!(body["posting"]["readback"], json!(1));
+        assert_eq!(body["posting"]["worker_jobs_recorded_at"], json!(seen));
+        assert_eq!(body["posting"]["worker_short_post_jobs"][0]["id"], json!(717));
+        assert_eq!(body["posting"]["worker_short_post_jobs"][0]["last_mark"], json!("budget_wait_tick"));
     }
 
     #[tokio::test]

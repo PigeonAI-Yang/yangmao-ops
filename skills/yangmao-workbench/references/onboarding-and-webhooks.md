@@ -87,7 +87,7 @@ CLI 成功输出一行机器可读 JSON：`ok:true`、目标快照、激活状�
    curl -sS http://127.0.0.1:8774/api/browser-extension/window-health
    ```
 
-   重点看 `posting.status`、`heartbeat_age_min`、`queued/inflight`、采集/关注车道的 `status` 与 `reason`。这只是只读聚合，不替代具体任务回执。
+   重点看 `posting.status`、`heartbeat_age_min`、`queued/inflight/preparing/readback`、采集/关注车道的 `status` 与 `reason`。`posting.inflight` 统计当前占住执行车道的 `preparing` 单；`readback` 是已产生 intent、仍 `unknown` 的对账挂账总数，不代表仍在执行也不阻断后续领单。`worker_jobs_recorded_at` 是 worker jobs 快照落证时刻；`worker_short_post_jobs` 原样投影最新 worker 正在执行的短帖 `last_mark/last_progress_at/stall_ms`（截断到 8 条），例如 `budget_wait_tick` 表示预算等待仍在推进，不是上传死锁。这只是只读聚合，不替代具体任务回执。
 
 4. **角色工作入口**
 
