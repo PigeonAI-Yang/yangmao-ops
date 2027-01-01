@@ -12,6 +12,8 @@ mod execution;
 pub(crate) mod follow_queue;
 #[path = "relationship_unfollow_queue.rs"]
 pub(crate) mod unfollow_queue;
+#[path = "relationship_following_scan.rs"]
+pub(crate) mod following_scan;
 
 pub(crate) const ACCOUNT: &str = "@ymtuanlive";
 
@@ -56,7 +58,8 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
           task INTEGER PRIMARY KEY, actor TEXT NOT NULL, uid TEXT NOT NULL, observation_seq INTEGER NOT NULL,
           approved_at TEXT NOT NULL, FOREIGN KEY(task) REFERENCES role_work(id));")?;
     follow_queue::schema(c)?;
-    unfollow_queue::schema(c)
+    unfollow_queue::schema(c)?;
+    following_scan::schema(c)
 }
 
 pub(crate) fn legacy_episode(c:&Connection,task:i64)->anyhow::Result<Option<Value>> {
@@ -903,7 +906,10 @@ fn preflight(c: &Connection, reader: &Path, id: i64, readback: &Value) -> ApiRes
         // 验收实证：回插 10 单全灭 decision_not_eligible）。队列单的
         // original_task/original_observation 即原关注证据链指针，直接以链校验；
         // 非队列单（旧手工通道）保留原 rounds 成员校验。
-        let original:bool=if let Some((origin_task,origin_seq))=unfollow_queue::origin_chain(c,id).map_err(sql)? {
+        let original:bool=if let Some((origin_task,origin_seq,origin_kind))=unfollow_queue::origin_chain(c,id).map_err(sql)? {
+            if origin_kind=="following_scan" {
+                following_scan::scan_origin_still_valid(c,origin_task,origin_seq,target,uid,id).map_err(sql)?
+            } else {
             c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_observations o
                 JOIN relationship_manual_actions a ON a.task=o.task AND a.confirmed_at IS NOT NULL
                 WHERE o.seq=?1 AND o.task=?2 AND a.uid=?3 AND a.intent='follow_candidate'
@@ -912,6 +918,7 @@ fn preflight(c: &Connection, reader: &Path, id: i64, readback: &Value) -> ApiRes
                   AND NOT EXISTS(SELECT 1 FROM relationship_observations n WHERE n.account=o.account AND n.target=o.target AND n.seq>o.seq
                     AND n.outcome IN ('followed_manually','unfollowed_manually','followback_confirmed','action_unknown')))",
                 params![origin_seq,origin_task,uid,ACCOUNT,target],|r|r.get(0)).map_err(sql)?
+            }
         } else {
             c.query_row("SELECT EXISTS(SELECT 1 FROM relationship_rounds r, json_each(r.body,'$.assigned') item
                 JOIN relationship_observations o ON o.seq=json_extract(item.value,'$.original_observation')

@@ -90,7 +90,7 @@ async function saveFollowTab(h){
 // growth 车道不走槽位几何（windows.create 默认落位不传 left/top/width/height）。
 // x-follow/x-unfollow 各占独立确定性槽位，互不重叠也不撞 x-list slot0——
 // 同窗即同病，故两 lane 必须分窗。
-const RELATIONSHIP_LANE_WINDOW_SLOTS={"x-follow":1,"x-unfollow":2};
+const RELATIONSHIP_LANE_WINDOW_SLOTS={"x-follow":1,"x-unfollow":2,"x-following-scan":3};
 const RELATIONSHIP_LANE_MARK="#ym-lane-";
 
 async function relationshipLaneWindowGeometry(slot) {

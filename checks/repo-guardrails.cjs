@@ -93,6 +93,7 @@ const TAB_CREATE_ALLOWLIST = new Set([
   "browser-extension/forum-reddit-transport.js",
   "browser-extension/growth-chrome.js",
   "browser-extension/relationship-follow.js",
+  "browser-extension/relationship-following-scan.js",
   "browser-extension/screenshot-transport.js",
   "browser-extension/w1-render-transport.js",
   "browser-extension/x-list-transport.js",

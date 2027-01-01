@@ -1,5 +1,5 @@
 importScripts("identity-proof.js");
-importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
+importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "relationship-following-scan.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
 // 就绪等待,真伪裁决全部在发后公开回读;该模块不再装载,文件保留作历史对照。
 importScripts("upload-bind.js");
@@ -27,7 +27,7 @@ if(tabLedger)tabLedger.sweep().catch(()=>{});
 // r48/history pages are intentionally outside this boundary.
 if(tabLedger&&tabLedger.recoverTemporary){
   (async()=>{
-    for(const lane of ["x-follow","x-unfollow","x-post-metrics"])
+    for(const lane of ["x-follow","x-unfollow","x-following-scan","x-post-metrics"])
       await tabLedger.recoverTemporary(lane).catch(()=>{});
   })();
 }
@@ -200,7 +200,7 @@ const TAB_CLOSEOUT_DEFAULTS={
   marker_min_age_ms:30*60*1000,
   zombie_min_age_ms:2*60*60*1000,
   desktop_open_hold_ms:2*60*60*1000,
-  lanes:["x-follow","x-unfollow","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","forum-reddit","w1-render","x-screenshot","desktop-open"],
+  lanes:["x-follow","x-unfollow","x-following-scan","x-list","x-growth-read","x-post-metrics","bilibili-metrics","x-read","forum-reddit","w1-render","x-screenshot","desktop-open"],
 };
 const TAB_CLOSEOUT_BOUNDS={
   interval_minutes:[5,120],
@@ -5008,7 +5008,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
      maintenance.pathname!=="/browser-extension"||maintenance.username||maintenance.password)return;
   if(message?.type==="hello"){
     pairingToken().then(token=>{
-      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||forumRedditTransport.busy()||w1RenderTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||reloading,paired:Boolean(token),
+      respond({version:VERSION,protocol:PROTOCOL,busy:jobs.size>0||listTransport.busy()||forumRedditTransport.busy()||w1RenderTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||followingScanTransport.busy()||reloading,paired:Boolean(token),
         poll:lastPollNote});
     });
     return true;
@@ -5020,7 +5020,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     return;
   }
   if(message?.type==="reload"){
-    if(reloading||jobs.size||listTransport.busy()||forumRedditTransport.busy()||w1RenderTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy){respond({error:"扩展正在办理任务，未重载"});return;}
+    if(reloading||jobs.size||listTransport.busy()||forumRedditTransport.busy()||w1RenderTransport.busy()||postMetrics.busy()||biliTransport.busy()||articleShell.busy()||articleTransport.busy()||desktopTransport.busy()||screenshotTransport.busy()||chromeGrowthJobs.size>0||followJobs.size>0||nightReviewJobs.size>0||unfollowDispatchBusy||followDispatchBusy||followReadbackBusy||followingScanTransport.busy()){respond({error:"扩展正在办理任务，未重载"});return;}
     reloading=true;
     workbenchCall(sender.tab.id,{action:"maintenance_status"}).then(status=>{
       if(!status.may_reload){reloading=false;respond({error:"工作台仍有在办投递，未重载"});return;}
@@ -5132,6 +5132,7 @@ const xThreadTransport = globalThis.YangmaoXThreadTransport.create({
   debuggerSessions,tabLedger,createUploadCapture,
   workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),
 });
+const followingScanTransport = globalThis.YangmaoFollowingScanTransport.create({pairingToken,waiting,reloading:()=>reloading});
 const desktopTransport = globalThis.YangmaoDesktopTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,runtime:desktopRuntime});
 const screenshotTransport = globalThis.YangmaoScreenshotTransport.create({engine,identity:desktopIdentity,pairingToken,reloading:()=>reloading,
   debuggerSessions,workWindow:()=>globalThis.YangmaoDesktopIdentity.workWindow(),runtime:desktopRuntime});
@@ -5173,6 +5174,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void screenshotTransport.poll().catch(()=>{});
   void postMetrics.poll().catch(()=>{});
   void xThreadTransport.poll().catch(()=>{});
+  void followingScanTransport.poll().catch(()=>{});
   if(tabLedger&&!reloading)void tabLedger.recoverTerminal(postMetrics.cleanupStatus).catch(()=>{})
     .then(()=>tabLedger.settleTerminal()).catch(()=>{});
   // 僵尸 in_progress 收割已启用(12-26 三件套裁):走 CLOSEOUT_ALARM 独立
@@ -5181,13 +5183,13 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   // 归属核验。换装前的存量尸体照旧不自动碰,等站主清扫裁决。
   // A relationship task activates its own tab. Keep it out of the editor's foreground interval.
   if(!articleTransport.busy()&&!articleShell.busy()&&!followDispatchBusy&&!unfollowDispatchBusy&&
-     !followReadbackBusy&&!followJobs.size&&!nightReviewJobs.size){
+     !followReadbackBusy&&!followingScanTransport.busy()&&!followJobs.size&&!nightReviewJobs.size){
     await articleShell.poll().catch(()=>{});
   }
-  if(followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followJobs.size||nightReviewJobs.size)return;
+  if(followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followingScanTransport.busy()||followJobs.size||nightReviewJobs.size)return;
   if(!articleTransport.busy()&&!articleShell.busy())await articleTransport.poll().catch(()=>{});
   if(articleShell.busy()||articleTransport.busy()||jobs.size||reloading)return;
-  if(followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followJobs.size||nightReviewJobs.size)return;
+  if(followDispatchBusy||unfollowDispatchBusy||followReadbackBusy||followingScanTransport.busy()||followJobs.size||nightReviewJobs.size)return;
   await pollScheduledFollow().catch(()=>{});
   await pollPendingFollowReadback().catch(()=>{});
   await pollScheduledUnfollow().catch(()=>{});
