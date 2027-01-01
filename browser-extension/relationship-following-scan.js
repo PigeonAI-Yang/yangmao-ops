@@ -41,6 +41,13 @@ async function chromeFollowingScanPage(input) {
       const match = /(?:^|;\s*)ct0=([^;]+)/.exec(document.cookie || "");
       return match ? decodeURIComponent(match[1]) : "";
     };
+    const hookOps = () => {
+      const ops = [];
+      for (const entry of hook.entries.slice(-24)) {
+        if (entry && typeof entry.op === "string" && !ops.includes(entry.op)) ops.push(entry.op);
+      }
+      return ops.slice(0, 12);
+    };
     const fetchJson = async url => {
       const token = ct0();
       if (!token) return { error: "credentials_unconfirmed" };
@@ -98,11 +105,45 @@ async function chromeFollowingScanPage(input) {
     let expectedCount = Number.isSafeInteger(input.expected_count) ? input.expected_count : null;
     let accountTemplateSource = "server";
     if (!accountUid || expectedCount == null) {
-      const template = findCaptured("UserByScreenName", variables =>
+      // 12-22 起 X 主页停发 UserByScreenName XHR：先复用本页/他账号的捕获模板重写
+      // screen_name，再退 night-review 同一已证静态合同；回复仍按 screen/uid/计数三证核验。
+      let template = findCaptured("UserByScreenName", variables =>
         String(variables.screen_name || variables.screenName || "").toLowerCase() === handle);
-      if (!template) return out("account_template_absent", { diagnostics: { hook_entries: hook.entries.length, visibility: document.visibilityState } });
-      const reply = await fetchJson(template.url);
-      if (reply.error) return out("account_unconfirmed", { diagnostics: { fetch: reply, visibility: document.visibilityState } });
+      if (!template) template = findCaptured("UserByScreenName", () => true);
+      let accountUrl = null;
+      let accountSource = null;
+      if (template) {
+        const vars = template.variables;
+        if ("screenName" in vars) vars.screenName = handle;
+        else vars.screen_name = handle;
+        template.url.searchParams.set("variables", JSON.stringify(vars));
+        accountUrl = template.url.toString();
+        accountSource = "captured_user_by_screen_name";
+      } else {
+        const contractVariables = { screen_name: handle, withGrokTranslatedBio: true };
+        const contractFeatures = {
+          hidden_profile_subscriptions_enabled: true,
+          profile_label_improvements_pcf_label_in_post_enabled: true,
+          responsive_web_profile_redirect_enabled: true,
+          rweb_tipjar_consumption_enabled: false,
+          verified_phone_label_enabled: false,
+          subscriptions_verification_info_is_identity_verified_enabled: true,
+          subscriptions_verification_info_verified_since_enabled: true,
+          highlights_tweets_tab_ui_enabled: true,
+          responsive_web_twitter_article_notes_tab_enabled: true,
+          subscriptions_feature_can_gift_premium: false,
+          creator_subscriptions_tweet_preview_api_enabled: true,
+          responsive_web_graphql_timeline_navigation_enabled: true,
+        };
+        const contractToggles = { withPayments: false, withAuxiliaryUserLabels: true };
+        accountUrl = "https://x.com/i/api/graphql/AMIBMjtxEEATh4z8V9GtRg/UserByScreenName?variables=" +
+          encodeURIComponent(JSON.stringify(contractVariables)) +
+          "&features=" + encodeURIComponent(JSON.stringify(contractFeatures)) +
+          "&fieldToggles=" + encodeURIComponent(JSON.stringify(contractToggles));
+        accountSource = "static_user_by_screen_name_contract";
+      }
+      const reply = await fetchJson(accountUrl);
+      if (reply.error) return out("account_unconfirmed", { diagnostics: { fetch: reply, account_template_source: accountSource, hook_entries: hook.entries.length, hook_ops: hookOps(), visibility: document.visibilityState } });
       const user = userResultOf(reply.data);
       const screen = String(user && user.core && user.core.screen_name || user && user.legacy && user.legacy.screen_name || "").toLowerCase();
       const rest = numericUid(user && user.rest_id);
@@ -112,19 +153,21 @@ async function chromeFollowingScanPage(input) {
           has_user: !!user, screen_matches: screen === handle, has_uid: !!rest,
           relationship_count: ((user && user.relationship_counts && user.relationship_counts.following) ?? null),
           friends_count: ((user && user.legacy && user.legacy.friends_count) ?? null),
+          account_template_source: accountSource,
+          hook_entries: hook.entries.length, hook_ops: hookOps(),
           visibility: document.visibilityState,
         } });
       }
       accountUid = rest;
       expectedCount = count;
-      accountTemplateSource = "captured_user_by_screen_name";
+      accountTemplateSource = accountSource;
     }
     const template = findCaptured("Following", variables => {
       if (variables.userId != null) return String(variables.userId) === accountUid;
       if (variables.user_id != null) return String(variables.user_id) === accountUid;
       return true;
     });
-    if (!template) return out("following_template_absent", { diagnostics: { hook_entries: hook.entries.length, visibility: document.visibilityState } });
+    if (!template) return out("following_template_absent", { diagnostics: { hook_entries: hook.entries.length, hook_ops: hookOps(), visibility: document.visibilityState } });
     const variables = template.variables;
     const variableUser = String(variables.userId || variables.user_id || "");
     if (variableUser && variableUser !== accountUid) {
