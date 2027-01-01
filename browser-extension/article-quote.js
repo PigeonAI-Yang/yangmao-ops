@@ -466,10 +466,10 @@
       owned.set(id,url);
       await sleep(6000);
     }
-    const confirmQuoteCandidate=async scanCandidate=>{
+    const confirmQuoteCandidate=async(scanCandidate,forceReadback=false)=>{
       if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(scanCandidate)||scanCandidate===postUrl)
         throw Error("quote_ambiguous");
-      await navigate(scanCandidate);
+      await (forceReadback?navigateReadback:navigate)(scanCandidate);
       let detail=null;
       for(let k=0;k<12&&!detail?.url;k++){
         detail=await act("readback");
@@ -636,37 +636,84 @@
     },25000,"quote_close_timeout");
     markDirty(id,false);
     // 12-23 r144：r143 实证新引用帖已公开在 @ymtuanlive 主页（status2135602362970730609），但 /quotes 回扫无果。
-    // 同时查自己的主页时间线和目标 /quotes；每个落点最多3次，间隔受控 reload，全部带诊断。
+    // 首跑 readback 不能把 X 索引水合当成瞬时事实：profile 仍保留短窗口抢先识别，
+    // /quotes 则在同一个五分钟有界窗口内复用 #369 的只读 Search 正向识别；429/空态
+    // 只触发退避重试，绝不重点提交。所有尝试与上限进 outcome，失败可审计。
+    const READBACK_WINDOW_MS=300000,READBACK_API_MAX_ATTEMPTS=8;
+    const readbackStarted=Date.now(),readbackDeadline=readbackStarted+READBACK_WINDOW_MS;
     const readbackLog=[];
-    async function readback(target,label){
+    const readbackEvidence={deadline_ms:READBACK_WINDOW_MS,max_api_attempts:READBACK_API_MAX_ATTEMPTS,
+      api_attempts:0,rate_limited:0,attempts:[]};
+    const finishReadbackEvidence=()=>({...readbackEvidence,elapsed_ms:Date.now()-readbackStarted,
+      attempts:readbackEvidence.attempts.slice(-READBACK_API_MAX_ATTEMPTS)});
+    const noteApiAttempt=(scan,round)=>{
+      readbackEvidence.api_attempts++;
+      if(scan?.http_status===429)readbackEvidence.rate_limited++;
+      readbackEvidence.attempts.push({round,at_ms:Date.now()-readbackStarted,status:scan?.status||"no_result",
+        http_status:scan?.http_status??null,
+        template_source:scan?.template_source||scan?.diag?.template_source||null,
+        target_quotes:scan?.diag?.target_quotes??null,
+        entries:scan?.diag?.entries??null,
+        error:scan?.error?String(scan.error).slice(0,120):null});
+      readbackEvidence.attempts=readbackEvidence.attempts.slice(-READBACK_API_MAX_ATTEMPTS);
+    };
+    const retryDelay=(scan,attempt)=>{
+      if(scan?.http_status===429)return Math.min(90000,30000*Math.pow(2,Math.max(0,readbackEvidence.rate_limited-1)));
+      return Math.min(60000,10000+attempt*5000);
+    };
+    const confirmReadbackCandidate=async(candidate,round,source)=>{
+      if(await confirmQuoteCandidate(candidate,true))return true;
+      readbackLog.push({page:"detail",round,source,reason:"quote_text_unconfirmed"});
+      return false;
+    };
+    async function readback(target,label,{deadline=null,api=false,maxRounds=3}={}){
       await navigateReadback(target);
-      for(let i=0;i<3;i++){
+      let onTarget=true,lastApi=null;
+      for(let round=1;;round++){
+        if(!onTarget){await navigateReadback(target);onTarget=true;}
         let result=null;
         for(let k=0;k<12&&!result;k++){
           result=await act("readback");
           if(!result)await sleep(500);
         }
-        if(result?.url){readbackLog.push({page:label,round:i+1,found:true});return result.url;}
+        if(result?.url){readbackLog.push({page:label,round,found:true});return result.url;}
         if(result?.candidate){
-          const candidate=result.candidate;
-          if(!/^https:\/\/x\.com\/ymtuanlive\/status\/\d{15,20}$/i.test(candidate)||candidate===postUrl)
-            throw Error("quote_ambiguous");
-          await navigateReadback(candidate);
-          const detail=await act("readback");
-          if(detail?.url===candidate)return candidate;
-          readbackLog.push({page:"detail",round:i+1,reason:"quote_text_unconfirmed"});
-          return null;
+          if(await confirmReadbackCandidate(result.candidate,round,"dom"))return result.candidate;
+          onTarget=false;
+        }else{
+          if(result?.diag?.reason==="quote_ambiguous")throw Error("quote_ambiguous");
+          readbackLog.push({page:label,round,diag:result?.diag||null});
         }
-        if(result?.diag?.reason==="quote_ambiguous")throw Error("quote_ambiguous");
-        readbackLog.push({page:label,round:i+1,diag:result?.diag||null});
-        if(i<2){try{await chrome.tabs.reload(id);}catch(e){} await sleep(8000);}
+        if(api&&readbackEvidence.api_attempts<READBACK_API_MAX_ATTEMPTS){
+          const scan=await apiAct();
+          lastApi=scan;
+          noteApiAttempt(scan,round);
+          if(scan?.url&&(scan.status==="hit"||scan.status==="candidate")){
+            if(await confirmReadbackCandidate(scan.url,round,"api"))return scan.url;
+            onTarget=false;
+          }
+        }
+        const exhausted=!api&&round>=maxRounds;
+        const apiExhausted=api&&readbackEvidence.api_attempts>=READBACK_API_MAX_ATTEMPTS;
+        if(exhausted||apiExhausted||(deadline!=null&&Date.now()>=deadline))break;
+        let delay=api?retryDelay(lastApi,readbackEvidence.api_attempts):8000;
+        if(deadline!=null)delay=Math.min(delay,Math.max(0,deadline-Date.now()));
+        if(api&&readbackEvidence.attempts.length){
+          const lastAttempt=readbackEvidence.attempts[readbackEvidence.attempts.length-1];
+          if(lastAttempt.next_delay_ms===undefined)lastAttempt.next_delay_ms=delay;
+        }
+        if(delay<=0)break;
+        if(onTarget){try{await chrome.tabs.reload(id);}catch(e){}}
+        await sleep(delay);
       }
       return null;
     }
     let quoteUrl=await readback(profile,"profile");
-    if(!quoteUrl)quoteUrl=await readback(quotes,"quotes");
-    if(quoteUrl)return {ok:true,quoteUrl,...(closeTabChanged?{closeTabChanged}:{})};
-    throw Error("quote_readback_unknown:"+JSON.stringify({closeTabChanged,readbackLog}).slice(0,1800));
+    if(!quoteUrl)quoteUrl=await readback(quotes,"quotes",{deadline:readbackDeadline,api:true});
+    const readbackSummary=finishReadbackEvidence();
+    if(quoteUrl)return {ok:true,quoteUrl,...(closeTabChanged?{closeTabChanged}:{}),readback:readbackSummary};
+    return {ok:false,readback:readbackSummary,
+      error:"quote_readback_unknown:"+JSON.stringify({closeTabChanged,readbackLog,readback:readbackSummary}).slice(0,1800)};
   }
   // Read-only positive recognition through X's own already-authorized web API.
   // DOM permalink hydration is unreliable on virtualized /quotes/profile rows;
@@ -884,8 +931,10 @@
       variables.product="Top";
       template.base.searchParams.set("variables",JSON.stringify(variables));
       const templateDiag={template_source:template.source,query_id:template.queryId,operation_name:template.operationName};
+      const controller=new AbortController();
+      const timeout=setTimeout(()=>controller.abort(),15000);
       try{
-        response=await fetch(template.base.toString(),{credentials:"include",headers:{
+        response=await fetch(template.base.toString(),{credentials:"include",signal:controller.signal,headers:{
           "authorization":"Bearer "+bearer,
           "content-type":"application/json",
           "x-csrf-token":ct0,
@@ -894,9 +943,11 @@
           "x-twitter-client-language":clientLang,
           "accept":"*/*",
         }});
-      }catch{
-        failure={status:"api_network_error",...templateDiag};
+      }catch(error){
+        failure={status:error?.name==="AbortError"?"api_timeout":"api_network_error",...templateDiag};
         break;
+      }finally{
+        clearTimeout(timeout);
       }
       try{responseText=await response.text();}catch{responseText="";}
       if(response&&response.status===200){failure=null;break;}

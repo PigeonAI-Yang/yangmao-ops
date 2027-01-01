@@ -57,6 +57,8 @@ outcome["quote"] = {
     "tail": quote.get("tail"),
     "closed_at": datetime.now(timezone.utc).isoformat(),
 }
+if isinstance(quote.get("readback"), dict):
+    outcome["quote"]["readback"] = quote["readback"]
 outcome["delivery"] = {
     "article": "published" if post else "unconfirmed",
     "quote_hook": qstatus,

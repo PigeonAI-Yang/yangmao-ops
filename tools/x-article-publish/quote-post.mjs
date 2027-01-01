@@ -88,6 +88,7 @@ if(existsSync(join(SHELL_DIR,quoteIntent))){
   }
 }
 step("managed",result);
+if(result?.readback)log(`quote_readback=${JSON.stringify(result.readback)}`);
 if(!result.ok||!result.quoteUrl)uncertain("managed",result.error||"quote_unknown");
 const quoteUrl=result.quoteUrl;
 if(result.dedup){

@@ -80,14 +80,23 @@ class QuoteCloseoutTests(unittest.TestCase):
         self.assertEqual(outcome["delivery"]["incident"], "quote_hook_missing")
 
     def test_confirmed_quote_closes_published(self):
+        readback = {
+            "deadline_ms": 300000,
+            "max_api_attempts": 8,
+            "api_attempts": 3,
+            "rate_limited": 1,
+            "attempts": [{"round": 1, "status": "api_http_error", "http_status": 429}],
+        }
         state, outcome = self.closeout(
             {
                 "ran": True,
                 "quoteUrl": "https://x.com/ymtuanlive/status/1234567890123456789",
+                "readback": readback,
             }
         )
         self.assertEqual(state, "published")
         self.assertEqual(outcome["quote"]["status"], "published")
+        self.assertEqual(outcome["quote"]["readback"], readback)
         self.assertTrue(outcome["delivery"]["complete"])
         self.assertIsNone(outcome["delivery"]["incident"])
 

@@ -126,7 +126,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 1. `x_dispatch` 把到期 `queued` 排期核验后推进到 `ready_for_browser`。
 2. 扩展/受管 Chrome 可用且签发保护仍匹配时，服务端把同一 dispatch row 原子切入 `shell_dispatching`。
 3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。package 的 round-trip 校验按源文本块序列逐条 exact 比对；`hr` 等无文本块属于明确的合法省略并写入 `textless_blocks_omitted`，重叠 strong/code/link 标记会按边界拆成非交叉 Markdown 跨度，不再用交叉嵌套序列化。块内软换行序列化为 Markdown 行尾硬换行并还原为同一段内 `<br>`/`\n`（不得拆成两个正文块）；连续同类 ul/ol 项之间不插空行，保持同一列表分组；inline 图除数量外还按源文本块锚位逐位比对并写入 `source_image_positions`/`roundtrip_image_positions`。
-4. 正文发布后自动按审定稿 `quote_copy` 发 X quote 引流钩帖。`--workbench-scheduled` 与 `--no-quote` 不兼容；工作台交付永远要求钩帖闭环。
+4. 正文发布后自动按审定稿 `quote_copy` 发 X quote 引流钩帖。`--workbench-scheduled` 与 `--no-quote` 不兼容；工作台交付永远要求钩帖闭环。钩帖提交点击后的首跑 readback 不把 X 索引当瞬时事实：profile 仍先走原短窗口，`/quotes` 在同一个 5 分钟 deadline 内受控 reload/退避重扫，并复用该页捕获的 `SearchByRawQuery`/`SearchTimeline` 成功响应体或模板做只读正向识别；429、空态、模板不明与单次 API 15 秒超时只进入下一轮退避，绝不再次点击提交。命中仍必须导航 canonical detail 逐字坐实。最多 8 次 API 尝试；`quote-result.json` 与 dispatch `outcome.quote` 会带结构化 `readback`（`deadline_ms`、`max_api_attempts`、`api_attempts`、`rate_limited`、逐次状态/HTTP/模板/命中数与 `at_ms`/`next_delay_ms` 退避），首发 quote 子进程 10 分钟硬上限覆盖该窗口。
 
 薄壳 create 的现行恢复口径：进入 `https://x.com/compose/articles` 后先只读扫描草稿 ID 基线，要求页面完成、无 dialog/busy、create 控件 exactly-1 且基线连续稳定后才点击。create 控件只认 aria/empty-state 或语义新建控件 exactly-1；nav/[role=navigation] 自链与同页 `compose/articles` 目的地链接都不是创建控件，主区尚未水合时返回 false 继续等待。点击分支、counts 与 target 摘要留在 `outcome.createClick`/`createRetryClick`。点击后最多 45 秒等编辑器 URL（尾斜杠/query 会归一为 canonical draft URL）。网络账本同时覆盖 `x.com` 与 `api.x.com` GraphQL：若创建 mutation 已 2xx 但 X 前端没有跳转，只有 exactly-1 个不在基线内、snowflake 时间戳落在点击之后的新草稿 ID 出现在列表时，薄壳才接管该草稿继续装稿；若 8–20 秒窄窗口内账本证明没有文章创建/更新/发布写入、也没有 pending 创建 mutation，且 create 控件 exactly-1 且身份连续稳定，最多补点一次 create。除此之外 `no_editor` 都按未提交 fail-closed：不写标题/正文、不点发布、不把结果当已提交；证据在 outcome `createWait`（baseline、fresh/recent scan、network tail/pending、DOM diag/alerts/mainCandidates）。孤儿草稿不自动复写或续用，canonical 恢复仍是原单 `retry_direct`/人工对账；`retry_direct` 重跑会新建草稿，旧草稿只准只读核验。
 
@@ -192,7 +192,7 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 
 - 装稿核验必须取得服务端持久化封面证据；否则整篇放弃，不带病发布。
 - 发布后必须实读在网文章首图。读不到封面或页面无法核验时，台账仍用于幂等闸，钩帖停发，退出码交人工补封面；不要立刻重发。
-- 长文正文发布成功后，dispatch 先落 `awaiting_quote_closure`；quote 钩帖结果回写后才结算终态。
+- 长文正文发布成功后，dispatch 先落 `awaiting_quote_closure`；quote 钩帖结果回写后才结算终态。`update-quote-ledger.py` 只把 `quote-result.json` 中已结构化的可选 `readback` 证据原样并入 `outcome.quote`，不把扫描不明改判成功。
 - 只有文章在网、封面核验可接受且 quote 钩帖 URL 确认时，终态才是 `published` 且 `delivery.complete=true`。
 - 钩帖缺失、未运行、未确认或被 `--no-quote` 跳过，终态都是 `awaiting_reconciliation`，`delivery.complete=false`，事故为 `quote_hook_missing`。封面实读缺陷或闭环中断同样待裁，不自动重试。
 - confirm 的 intent 文件是永久幂等闸。结果 unknown、提交超时、传输中断或 receipt 未决时，只能检查原帖、History、服务端 intent/audit 与正式 dispatch；不能换文件、换草稿或重跑。
