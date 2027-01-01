@@ -409,6 +409,9 @@ impl Job {
                 &self.origin.target,&self.origin.uid,self.task).map_err(sql)? {
                 return Err(conflict("扫描台账或较新扫描证据已不再支持取关"));
             }
+            if let Some(block)=super::following_scan::cleanup::scan_execution_block(c,&self.origin.uid).map_err(sql)? {
+                return Err(conflict(block));
+            }
         } else if origin(c,&self.origin.target,Some(self.origin.task),Some(self.origin.observation)).map_err(sql)?.as_ref()!=Some(&self.origin) {
             return Err(conflict("原关注流水或 UID 已变化"));
         }
@@ -1552,6 +1555,31 @@ mod tests {
         dead_case(&db,4373,"shitunote",&future);
         assert!(probe_job(5300).verify_origin(&db).is_err(),
             "deadline 未过的挂起动作必须拦截新单");
+    }
+
+    #[test]
+    fn scan_origin_requires_cleanup_approval_to_stay_executable() {
+        let db=test_db();
+        super::super::following_scan::schema(&db).unwrap();
+        let now=Utc::now().to_rfc3339();
+        db.execute("INSERT INTO relationship_following_scan_runs(id,account,handle,state,created_at,updated_at,
+            expected_count,unique_count,scanned_count,malformed_count,finished_at)
+            VALUES(9,?1,'ymtuanlive','complete',?2,?2,1,1,1,0,?2)",params![ACCOUNT,now]).unwrap();
+        db.execute("INSERT INTO relationship_following_scan_entries(id,run_id,position,uid,screen_name,followback,scanned_at,page_index,evidence)
+            VALUES(91,9,1,'11','someone','no',?1,1,'{}')",[now.clone()]).unwrap();
+        let job=Job{task:5301,day:"2026-12-14".into(),origin:Origin{observation:91,task:9,uid:"11".into(),target:"someone".into(),scan:true},
+            due:now.clone(),until:now.clone()};
+        assert!(job.verify_origin(&db).is_err(),"缺人工复核台账时必须 fail-closed");
+        db.execute("INSERT INTO relationship_cleanup_marks(account,uid,target,entry_id,run_id,review_state,human_group,
+            cleanup_decision,whitelist,note,updated_at,updated_by)
+            VALUES(?1,'11','someone',91,9,'confirmed','normal','approved',0,'test approval',?2,'CEO')",
+            params![ACCOUNT,now]).unwrap();
+        job.verify_origin(&db).unwrap_or_else(|e|panic!("已批准账号应通过扫描来源复核: {}",e.1));
+        db.execute("UPDATE relationship_cleanup_marks SET whitelist=1 WHERE uid='11'",[]).unwrap();
+        let err=job.verify_origin(&db).expect_err("白名单复核变化必须拦停执行").1;
+        assert!(err.contains("白名单"),"unexpected error: {err}");
+        db.execute("UPDATE relationship_cleanup_marks SET whitelist=0,cleanup_decision='excluded' WHERE uid='11'",[]).unwrap();
+        assert!(job.verify_origin(&db).is_err(),"排除清理后必须拦停执行");
     }
 
     #[test]

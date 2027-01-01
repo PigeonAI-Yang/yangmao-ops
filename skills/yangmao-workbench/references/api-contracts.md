@@ -441,8 +441,25 @@ POST /api/relationship-following-scan-dispatch    {"action":"next|page|finish",.
 
 - `control/start` 发起一轮只读全量扫描；服务端台账是事实源，扩展 `next` 领取 lease 后在 `x-following-scan` 专用车道逐页回传 `page`（游标分页、uid/screen_name/回关判定/脱敏证据）。计数双源（`relationship_counts.following` 与 `legacy.friends_count`）不一致、账号/UID/模板错位、hook 缺失、429、页证据不齐一律 fail-closed：轮次结 `incomplete`，绝不产生取关动作。`rp` 与 `legacy` 的 `followed_by` 冲突或双缺席的账号落 `followback="unknown"`，永不进入取关批。
 - 轮次只有 `complete` 且 `expected_count`（X 页面 following 数）与台账唯一账号数对平（`count_match:true`）才可排批；任一轮**更新的** complete 扫描中该目标缺席或不再 `no`，旧扫描来源的取关 episode 在执行闸前一律失效。
-- `control/enqueue_batch` 按既有 unfollow pacing 把 `followback="no"` 且无保护的账号排成取关批：**第一批硬上限 20**，首批必须由人工 `verify_batch` 销记核验后才允许放量；白名单/宽限（`review_grace` 与 `unfollow_final`）不可核时排批闸整体关闭。批次行带 scan run/entry 溯源（`origin_kind="following_scan"`），执行仍走原取关车道现场 UID/未回关复核与 readback，证据链不缺口。
-- `read` 供工作台「账号互动 · 不回关清查」页展示轮次、条目、批次与队列状态；`filter` 只影响返回条目，不改台账。
+- `control/enqueue_batch` 按既有 unfollow pacing 排取关批：**第一批硬上限 20**，首批必须由人工 `verify_batch` 销记核验后才允许放量；白名单/宽限（`review_grace` 与 `unfollow_final`）不可核时排批闸整体关闭。Issue #382 后，条目还必须在关系清理台账中完成人工确认/修正且 `cleanup_decision="approved"`；未复核、未批准、白名单、排除、已入批、既有取关 episode、保护账号、已回关或 `unknown` 一律拒绝。批次行带 scan run/entry 溯源（`origin_kind="following_scan"`），执行仍走原取关车道现场 UID/未回关复核与 readback，证据链不缺口。
+- `read` 供工作台「账号互动 · 不回关清查」页展示轮次、条目、批次与队列状态；`filter` 只影响返回条目，不改台账。Issue #382 后条目带 `cleanup_review`，`eligible` 只有在保护账可核、未入批且人工批准清理时才为 true。
+
+## 关系清理工作台（Issue #382）
+
+四个入口分工：
+
+```text
+GET  /api/relationship-cleanup?followback=all|yes|no|unknown&machine_group=all|institution|marketing|zombie|normal|insufficient&review_state=all|unreviewed|confirmed|corrected&cleanup_decision=all|undecided|approved|excluded&whitelist=all|yes|no&batch=all|batched|unbatched&q=&limit=100&offset=0
+POST /api/relationship-cleanup/review     {"actor":"CEO","entry_id":123,"review_state":"confirmed|corrected","human_group":"normal","cleanup_decision":"approved|excluded|undecided","whitelist":false,"note":"..."}
+POST /api/relationship-cleanup/batches    {"actor":"CEO","run_id":2,"entry_ids":[123,124]}
+GET  /api/relationship-cleanup/evidence?entry_id=123
+```
+
+- 机器预筛只辅助排序：`institution/marketing/zombie/normal/insufficient` 与 `machine_reasons` 一起返回；当前 following 扫描合同本身只证明回关关系，缺少身份质量事实的账号保持 `insufficient`，不得把机器分组当作执行依据。
+- `review` 是逐账号人工台账：确认或修正机器分组、写备注、批准清理、排除清理、加入/移出白名单。`approved` 必须先 `confirmed/corrected`；白名单不能同时 approved。所有变化写 `relationship_cleanup_audit`，可按条目回看 before/after。工作台清单支持在当前服务端分页内多选后批量批准/排除/加白名单；前端仍逐条调用本 API，批量动作遇错即停并保留已入账审计，批量批准不会冲开已白名单或已排除账号。
+- `batches` 只接受显式选择的 scan entry（1–100 个）；服务端在同一排批闸里复核 run 计数、人工批准、白名单/排除、保护、既有 episode、冲突单和首批 verify 状态。它仍调用 #373 的同一入队路径；扩展执行前的现场 UID/回关复核、unknown fail-closed、pacing、lease/deadline 与 readback 不改。扫描来源单在领取执行前还会复核清理台账仍保持人工批准：若之后加入白名单、排除、撤销复核或台账缺失，该单按原关系周期变化 fail-closed 结案，不会点击取关。`verify_batch` 仍只走人工 `POST /api/relationship-following-scan/control`，没有自动放量入口。
+- `GET /api/relationship-cleanup` 聚合最新扫描、计数、筛选清单、批次/队列状态、pacing、访问停点/熔断、审计和 outcome/readback 摘要；`evidence` 返回单账号完整 scan evidence、request evidence、before/readback 与条目审计。当前执行合同没有独立每小时/每日 unfollow 硬上限，API 明返 `hourly_limit:null,daily_limit:null` 并说明有效约束，前端不得伪造数字。
+- 粉丝反向视角 `followers` 现阶段只从「following 扫描中曾回关的账号 + 已 confirmed 的取关 readback」派生观察清单，`actions_enabled:false`；它不是独立全量 follower 扫描，不产生任何动作。
 
 
 ## X 串帖放行与分段办理
