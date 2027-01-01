@@ -88,6 +88,8 @@ node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002
 且未写 intent/payload/post 时，canonical 补发入口是原发布单 article_workbench `retry_direct`；`publish` 阶段退出非零走后
 `awaiting_reconciliation`，但 `publish-evidence` 最新一份 `ok=false` 且 `stage` 仍是
 `create`/`load`/`client_verify`/`server_verify`（尚未点发布）且无 `postUrl`/`postId` 时，`retry_direct` 同样受理并沿原行补发；
+`stage='transport'` 的未领取 result 409（`reason` 为 `local_result_article_shell_result_409_<digits>ms`、`steps=[]`、
+`70000≤elapsed_ms<120000`、无 `postUrl`/`postId`）也按同一未提交形状受理；过短/过长、非空 steps、submit 超时/回执丢失前缀和其它 transport 错误仍按结果不明拒绝。
 未提交即过窗的 direct `missed` 行（`reason='window_elapsed_before_submit'`、`intent/payload/post` 全空）也可由 `retry_direct` 沿原行重排
 （只重置同一 dispatch row 的窗口，不新增行）；提交后任何未知都写 `awaiting_reconciliation`。
 
