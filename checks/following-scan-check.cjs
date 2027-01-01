@@ -123,10 +123,70 @@ function captured(op, variables) {
     ck("计数不一致 → count_unconfirmed", res.status === "count_unconfirmed", res.status);
   }
 
-  // ---- 3. 账号模板缺失 → fail-closed ----
+  // ---- 3. 账号模板缺失 → 静态合同兜底；合同不可达仍 fail-closed ----
   {
     const res = await runPage({ hookEntries: [captured("Following", { userId: ACCOUNT_UID })] });
-    ck("无 UserByScreenName 捕获 → account_template_absent", res.status === "account_template_absent", res.status);
+    ck("无捕获且静态合同 404 → account_unconfirmed", res.status === "account_unconfirmed", res.status);
+    ck("诊断带 hook_ops 证据", res.diagnostics && Array.isArray(res.diagnostics.hook_ops) && res.diagnostics.hook_ops.includes("Following"), JSON.stringify(res.diagnostics));
+  }
+
+  // ---- 3b. 静态合同成功：无捕获也能确认账号计数 ----
+  {
+    let staticUrl = null;
+    const folVars = { userId: ACCOUNT_UID, count: 20 };
+    const folUrl = gqlUrl("Following", folVars);
+    const entries = [userEntry("101", "alice", { rp: false, legacy: false }), { entryId: "cursor-bottom-1", content: { cursorType: "Bottom", value: "" } }];
+    const sandbox = {
+      window: { __ymGqlHook: { version: 1, entries: [captured("Following", folVars)] } },
+      location: { href: URL_FOLLOWING },
+      document: { cookie: "ct0=tok", visibilityState: "visible" },
+      navigator: { language: "en" },
+      URL, JSON, Number, String, Array, Object, RegExp, Math, Promise, Error, Date, setTimeout: (fn) => fn(),
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes("/UserByScreenName")) { staticUrl = u; return { status: 200, text: async () => JSON.stringify(accountPayload({})) }; }
+        return { status: 200, text: async () => JSON.stringify(timelinePayload(entries)) };
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(FN + "\n;globalThis.__scan=chromeFollowingScanPage;", sandbox);
+    const res = JSON.parse(await sandbox.__scan({ url: URL_FOLLOWING, handle: HANDLE }));
+    ck("静态合同兜底返回 page", res.status === "page", res.status + " " + JSON.stringify(res.diagnostics || {}).slice(0, 200));
+    ck("静态合同 url 含固定 queryId", staticUrl && staticUrl.includes("/graphql/AMIBMjtxEEATh4z8V9GtRg/UserByScreenName"), staticUrl);
+    const sv = staticUrl ? JSON.parse(new URL(staticUrl).searchParams.get("variables")) : {};
+    ck("variables.screen_name locked to ymtuanlive", sv.screen_name === "ymtuanlive", JSON.stringify(sv));
+    ck("account_template_source 标记静态合同", res.diagnostics && res.diagnostics.account_template_source === "static_user_by_screen_name_contract", res.diagnostics && res.diagnostics.account_template_source);
+    ck("expected_count=300", res.expected_count === 300, res.expected_count);
+  }
+
+  // ---- 3c. 他账号捕获模板被重写为本号 ----
+  {
+    let rewrittenUrl = null;
+    const folVars = { userId: ACCOUNT_UID, count: 20 };
+    const entries = [userEntry("101", "alice", { rp: false }), { entryId: "cursor-bottom-1", content: { cursorType: "Bottom", value: "" } }];
+    const sandbox = {
+      window: { __ymGqlHook: { version: 1, entries: [
+        captured("UserByScreenName", { screen_name: "someoneelse", withGrokTranslatedBio: true }),
+        captured("Following", folVars),
+      ] } },
+      location: { href: URL_FOLLOWING },
+      document: { cookie: "ct0=tok", visibilityState: "visible" },
+      navigator: { language: "en" },
+      URL, JSON, Number, String, Array, Object, RegExp, Math, Promise, Error, Date, setTimeout: (fn) => fn(),
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes("/UserByScreenName")) { rewrittenUrl = u; return { status: 200, text: async () => JSON.stringify(accountPayload({})) }; }
+        return { status: 200, text: async () => JSON.stringify(timelinePayload(entries)) };
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(FN + "\n;globalThis.__scan=chromeFollowingScanPage;", sandbox);
+    const res = JSON.parse(await sandbox.__scan({ url: URL_FOLLOWING, handle: HANDLE }));
+    ck("他账号模板重写后返回 page", res.status === "page", res.status);
+    const rw = rewrittenUrl ? JSON.parse(new URL(rewrittenUrl).searchParams.get("variables")) : {};
+    ck("variables.screen_name 重写为 ymtuanlive", rw.screen_name === "ymtuanlive", JSON.stringify(rw));
+    ck("其余 variables 字段逐字段保留", rw.withGrokTranslatedBio === true, JSON.stringify(rw));
+    ck("标记 captured 来源", res.diagnostics && res.diagnostics.account_template_source === "captured_user_by_screen_name", res.diagnostics && res.diagnostics.account_template_source);
   }
 
   // ---- 4. Following 模板 uid 错位 → fail-closed ----
