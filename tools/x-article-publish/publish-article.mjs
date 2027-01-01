@@ -185,11 +185,16 @@ const runQuote = async (articleUrl) => {
   if (!copy.path || !existsSync(copy.path)) { log(`串帖：未找到钩帖文案 quote-copy.txt 或 hook-x.txt（目录 ${copy.noteDir}），跳过`); return { ran: false, missing_copy: join(copy.noteDir, "quote-copy.txt") }; }
   const qPath = copy.path;
   log(`串帖：配发钩帖，文案 ${qPath}（来源 ${copy.source}）`);
-  const r = spawnSync(process.execPath, [join(HERE, "quote-post.mjs"), "--url", articleUrl, "--text", qPath, "--day",identity.day,"--fact",identity.fact,"--digest",identity.digest,"--task",String(identity.task),"--shell-dir",SHELL_DIR,"--api-base",API_BASE], { encoding: "utf8", timeout: 420000 });
+  const r = spawnSync(process.execPath, [join(HERE, "quote-post.mjs"), "--url", articleUrl, "--text", qPath, "--day",identity.day,"--fact",identity.fact,"--digest",identity.digest,"--task",String(identity.task),"--shell-dir",SHELL_DIR,"--api-base",API_BASE], { encoding: "utf8", timeout: 600000 });
   const out = `${r.stdout || ""}\n${r.stderr || ""}`;
   const m = out.match(/(?:QUOTE POSTED|ALREADY QUOTED) (\S+)/);
   const quoteUrl = m ? m[1] : null;
-  const result = { ran: true, exit: r.status, error: r.error ? String(r.error).slice(0, 120) : null, quoteUrl, tail: out.trim().split("\n").slice(-6).join(" | ").slice(0, 500) };
+  const readbackMatch = out.match(/quote_readback=(\{.*\})/);
+  let readback = null;
+  if (readbackMatch) { try { readback = JSON.parse(readbackMatch[1]); } catch {} }
+  const result = { ran: true, exit: r.status, error: r.error ? String(r.error).slice(0, 120) : null, quoteUrl,
+    ...(readback ? { readback } : {}),
+    tail: out.trim().split("\n").slice(-6).join(" | ").slice(0, 500) };
   step("quote", result);
   if (quoteUrl) log(`串帖：钩帖在网 ${quoteUrl}${r.status === 0 && /ALREADY QUOTED/.test(out) ? "（幂等闸命中既有帖）" : ""}`);
   else log(`串帖：钩帖未确认发出（exit=${r.status}${r.error ? " " + r.error : ""}）——长文不受影响，先核查原帖与回执，禁止自动重试`);

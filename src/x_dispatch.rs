@@ -1548,6 +1548,22 @@ fn quote_url_from_log(log: &str) -> Option<String> {
     None
 }
 
+// quote-post.mjs 在 managed outcome 后单行输出结构化 readback 证据。
+// 补发链与首发链共用 update-quote-ledger.py，因此这里同一判据摘出同一可选字段。
+fn quote_readback_from_log(log: &str) -> Option<Value> {
+    for line in log.lines() {
+        if let Some(at) = line.find("quote_readback=") {
+            let raw = line[at + "quote_readback=".len()..].trim();
+            if let Ok(value) = serde_json::from_str::<Value>(raw) {
+                if value.is_object() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn run_quote_redeliver_job(job: &QuoteRedeliverJob) -> (ShellStep, Option<ShellStep>) {
     let failed = |stage: &'static str, err: &str| ShellStep {
         stage,
@@ -1608,7 +1624,7 @@ fn run_quote_redeliver_job(job: &QuoteRedeliverJob) -> (ShellStep, Option<ShellS
         .chars()
         .take(500)
         .collect();
-    let result = json!({
+    let mut result = json!({
         "ran": true,
         "exit": step.code,
         "error": step.error,
@@ -1617,6 +1633,9 @@ fn run_quote_redeliver_job(job: &QuoteRedeliverJob) -> (ShellStep, Option<ShellS
         "timed_out": step.timed_out,
         "redelivery": true,
     });
+    if let Some(readback) = quote_readback_from_log(&log_text) {
+        result["readback"] = readback;
+    }
     let result_path = job.outdir.join("quote-result.json");
     if let Err(err) = fs::write(&result_path, serde_json::to_string_pretty(&result).unwrap_or_default()) {
         return (step, Some(failed("quote_ledger", &format!("{err:#}"))));
@@ -3684,6 +3703,21 @@ mod direct_article_schedule_tests {
             }),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn quote_log_preserves_structured_readback_evidence() {
+        let log = concat!(
+            "12:00:00 step=managed {\"ok\":false}\n",
+            "12:00:01 quote_readback={\"deadline_ms\":300000,\"api_attempts\":8,\"rate_limited\":1,\"attempts\":[{\"round\":1,\"status\":\"api_timeout\"}]}\n",
+            "12:00:02 UNCERTAIN stage=managed reason=quote_readback_unknown\n"
+        );
+        let readback = quote_readback_from_log(log).unwrap();
+        assert_eq!(readback["deadline_ms"], 300000);
+        assert_eq!(readback["api_attempts"], 8);
+        assert_eq!(readback["rate_limited"], 1);
+        assert_eq!(readback["attempts"][0]["status"], "api_timeout");
+        assert!(quote_readback_from_log("12:00:00 no structured evidence").is_none());
     }
 
     #[test]

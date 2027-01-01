@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteApiResult=null,quoteDetailDelay=0,quoteStealBeforeScan=false}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteApiResult=null,quoteDetailDelay=0,quoteStealBeforeScan=false,quoteDomReadbackMiss=false,quoteApiPostSubmitSequence=null}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -36,7 +36,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   },verifyOnly);
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:quoteReadOnly===true});
   let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null,revertPaste=null,revertUsed=false,lateLoss=null;
-  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0,quoteStealUsed=false,tabActivations=0;
+  let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0,quoteStealUsed=false,tabActivations=0,apiPostSubmitCalls=0;
   const scanActivationStates=[];
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
   const oldDraftId=draft.split("/").pop();
@@ -85,8 +85,15 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         return {id,focused:win.focused};},
       async getAll(){return [{id:9,focused:win.focused,tabs:[...tabs.values()]}];}
     },scripting:{async executeScript({target,args=[],func}){
-      if(func?.name==="apiQuoteScan")
+      if(func?.name==="apiQuoteScan"){
+        const submitted=calls.includes("submit")||calls.includes("mouseReleased");
+        if(quoteApiPostSubmitSequence&&submitted){
+          const index=Math.min(apiPostSubmitCalls,quoteApiPostSubmitSequence.length-1);
+          apiPostSubmitCalls++;
+          return [{result:quoteApiPostSubmitSequence[index]}];
+        }
         return [{result:quoteApiResult||(quoteApiHit?{status:"hit",url:post+"1",diag:{target_quotes:1}}:{status:"template_missing"})}];
+      }
       const [cmd,arg]=args;
       if(cmd===undefined)return [{result:timelineScan||{posts:[]}}];
       const tab=tabs.get(target.tabId);
@@ -102,10 +109,12 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
           return [{result:{x:30+drift,y:50,w:80,h:30,hit:!noHit}}];
         }
         case "readback":
-          if((quoteCandidate||quoteApiHit)&&tab?.url===post+"1"){
+          if((quoteCandidate||quoteApiHit||quoteApiPostSubmitSequence)&&tab?.url===post+"1"){
             candidateReads++;
             return [{result:candidateReads<=quoteDetailDelay?null:{url:post+"1"}}];
           }
+          if(quoteDomReadbackMiss&&(calls.includes("submit")||calls.includes("mouseReleased")))
+            return [{result:{diag:{reason:"no_match",articles:4,rows:[],viewports:1}}}];
           return [{result:calls.includes("submit")||calls.includes("mouseReleased")||quoteExisting?{url:post+"1"}:
             quoteReadOnly?{diag:{reason:"no_match",articles:3,rows:[],viewports:2,deep:true}}:null}];
         case "readback_deep":
@@ -284,7 +293,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
   return {result,calls,tabs,undoCalls,win,createdId,scanActivationStates,
-    get tabActivations(){return tabActivations}};
+    get tabActivations(){return tabActivations},get apiPostSubmitCalls(){return apiPostSubmitCalls}};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
 test("badge 429 is recorded; document and save stops still block",async()=>{
@@ -431,6 +440,57 @@ test("confirm page failure is explicit and never treated as a lost click",async(
     assert.equal(calls.filter(c=>c==="confirm").length,1);
   }
 });
+test("post-submit quote readback retries api recognition through rate-limit and hydration delay",async()=>{
+  const hit={status:"hit",url:post+"1",diag:{target_quotes:1}};
+  const {result,calls,apiPostSubmitCalls}=await replay({quote:true,quoteDomReadbackMiss:true,
+    quoteApiPostSubmitSequence:[
+      {status:"api_http_error",http_status:429,template_source:"captured_xhr",response_excerpt:"rate limited"},
+      {status:"empty",diag:{target_quotes:0}},
+      hit,
+    ]});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(apiPostSubmitCalls,3,"post-submit readback must back off and retry the readonly quote search scan");
+  assert.equal(calls.filter(c=>c==="mouseReleased").length,1,"readback retries must never click submit again");
+  assert.equal(result.readback?.api_attempts,3);
+  assert.equal(result.readback?.rate_limited,1);
+  assert.equal(result.readback?.deadline_ms,300000);
+  assert.equal(result.readback?.attempts[0]?.next_delay_ms,30000);
+  assert.equal(result.readback?.attempts[1]?.next_delay_ms,20000);
+  assert.equal(typeof result.readback?.attempts[0]?.at_ms,"number");
+});
+
+test("post-submit quote readback retries a detail page whose permalink hydration lags",async()=>{
+  const hit={status:"hit",url:post+"1",diag:{target_quotes:1}};
+  const {result,apiPostSubmitCalls}=await replay({quote:true,quoteDomReadbackMiss:true,quoteDetailDelay:13,
+    quoteApiPostSubmitSequence:[hit]});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.quoteUrl,post+"1");
+  assert.equal(apiPostSubmitCalls,2,"an unconfirmed detail candidate must be re-searched and re-confirmed inside the same bounded window");
+  assert.equal(result.readback?.api_attempts,2);
+});
+
+test("post-submit quote readback failure preserves bounded retry evidence in the outcome",async()=>{
+  const empty={status:"empty",diag:{target_quotes:0}};
+  const {result,calls,apiPostSubmitCalls}=await replay({quote:true,quoteDomReadbackMiss:true,
+    quoteApiPostSubmitSequence:Array.from({length:8},()=>empty)});
+  assert.equal(result.ok,false);
+  assert.match(String(result.error),/^quote_readback_unknown:/);
+  assert.equal(apiPostSubmitCalls,8);
+  assert.equal(result.readback?.api_attempts,8);
+  assert.equal(result.readback?.max_api_attempts,8);
+  assert.equal(result.readback?.deadline_ms,300000);
+  assert.equal(result.readback?.attempts.length,8);
+  assert.equal(calls.filter(c=>c==="mouseReleased").length,1,"even exhausted readback retries must never click submit again");
+});
+
+test("first-run quote child timeout covers the bounded post-submit readback window",()=>{
+  const src=fs.readFileSync(path.join(__dirname,"../tools/x-article-publish/publish-article.mjs"),"utf8");
+  const call=src.match(/spawnSync\(process\.execPath,\s*\[join\(HERE,\s*"quote-post\.mjs"\)[\s\S]{0,1200}?timeout:\s*(\d+)/);
+  assert.ok(call,"publish-article must spawn quote-post with an explicit timeout");
+  assert.ok(Number(call[1])>=600000,"quote readback may use a five-minute hydration window after the write path; the child timeout must not kill it first");
+});
+
 test("quote post-submit navigation still reaches readback instead of dying on tab_changed",async()=>{
   const {result,calls}=await replay({quote:true,postSubmitUrl:"https://x.com/explore"});
   assert.equal(result.ok,true,JSON.stringify(result));
@@ -1295,10 +1355,23 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
       document:{cookie:"ct0=test-csrf",getElementsByTagName:()=>scripts.map(text=>({textContent:text}))},
       fetch:async(url,init)=>{
         requests.push({url,headers:init&&init.headers||{}});
+        if(options.hang){
+          if(init?.signal?.aborted){const error=Error("aborted");error.name="AbortError";throw error;}
+          if(!init?.signal)throw Error("missing_abort_signal");
+          return new Promise(()=>{});
+        }
         if(options.failFirst&&requests.length===1)return {status:422,text:async()=>'{"errors":[{"code":"GRAPHQL_VALIDATION_FAILED","message":"must be defined"}]}'};
+        if(options.hangText)return {status:200,text:async()=>{
+          const error=Error("aborted");error.name="AbortError";
+          if(init?.signal?.aborted)throw error;
+          await new Promise((resolve,reject)=>init.signal.addEventListener("abort",()=>reject(error),{once:true}));
+        }};
         const body=JSON.stringify(payload(tweets));
         return {status:200,text:async()=>body};
       },
+      AbortController,
+      setTimeout:options.instantTimeout?(fn=>{fn();return 1;}):setTimeout,
+      clearTimeout,
     };
     const fn=vm.runInNewContext(source,sandbox);
     const result=await fn(post,quoteText);
@@ -1361,6 +1434,13 @@ test("quote api scan uses the captured raw-search template and requires quoted-t
   assert.equal(failed.result.http_status,422);
   assert.equal(failed.result.template_source,"ssr_operation_A");
   assert.match(String(failed.result.response_excerpt||""),/GRAPHQL_VALIDATION_FAILED/);
+  const timed=await runScan([], {hookEntries:[],scripts:[ssrScript],hang:true,instantTimeout:true});
+  assert.equal(timed.result.status,"api_timeout",JSON.stringify(timed.result));
+  assert.equal(timed.result.template_source,"ssr_operation_A");
+  const bodyTimed=await runScan([], {hookEntries:[],scripts:[ssrScript],hangText:true,instantTimeout:true});
+  assert.equal(bodyTimed.result.status,"api_timeout",JSON.stringify(bodyTimed.result));
+  assert.equal(bodyTimed.result.template_source,"ssr_operation_A");
+
   const missingEvidence=await runScan([tweet(quoteId,quoteText,null)]);
   assert.notEqual(missingEvidence.result.status,"hit","same text without quoted-target evidence must never close the scan");
   const wrongTarget=await runScan([tweet(quoteId,quoteText,"999999999999999999")]);
