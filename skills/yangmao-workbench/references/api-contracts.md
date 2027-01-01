@@ -458,7 +458,7 @@ GET  /api/relationship-cleanup/evidence?entry_id=123
 - 机器预筛只辅助排序：`institution/marketing/zombie/normal/insufficient` 与 `machine_reasons` 一起返回；当前 following 扫描合同本身只证明回关关系，缺少身份质量事实的账号保持 `insufficient`，不得把机器分组当作执行依据。
 - `review` 是逐账号人工台账：确认或修正机器分组、写备注、批准清理、排除清理、加入/移出白名单。`approved` 必须先 `confirmed/corrected`；白名单不能同时 approved。所有变化写 `relationship_cleanup_audit`，可按条目回看 before/after。工作台清单支持在当前服务端分页内多选后批量批准/排除/加白名单；前端仍逐条调用本 API，批量动作遇错即停并保留已入账审计，批量批准不会冲开已白名单或已排除账号。
 - `batches` 只接受显式选择的 scan entry（1–100 个）；服务端在同一排批闸里复核 run 计数、人工批准、白名单/排除、保护、既有 episode、冲突单和首批 verify 状态。它仍调用 #373 的同一入队路径；扩展执行前的现场 UID/回关复核、unknown fail-closed、pacing、lease/deadline 与 readback 不改。扫描来源单在领取执行前还会复核清理台账仍保持人工批准：若之后加入白名单、排除、撤销复核或台账缺失，该单按原关系周期变化 fail-closed 结案，不会点击取关。`verify_batch` 仍只走人工 `POST /api/relationship-following-scan/control`，没有自动放量入口。
-- `GET /api/relationship-cleanup` 聚合最新扫描、计数、筛选清单、批次/队列状态、pacing、访问停点/熔断、审计和 outcome/readback 摘要；`evidence` 返回单账号完整 scan evidence、request evidence、before/readback 与条目审计。当前执行合同没有独立每小时/每日 unfollow 硬上限，API 明返 `hourly_limit:null,daily_limit:null` 并说明有效约束，前端不得伪造数字。
+- `GET /api/relationship-cleanup` 聚合最新扫描、计数、筛选清单、批次/队列状态、pacing、访问停点/熔断、审计和 outcome/readback 摘要；`evidence` 返回单账号完整 scan evidence、request evidence、before/readback 与条目审计。执行证据优先取 scan batch item 精确链路（`linkage="scan_batch"`）；若该账号没有扫描批次行，服务端先按 UID、再按 target 回查最新 `relationship_unfollow_queue` episode（`linkage="uid_history"` 或 `"target_history"`），因此非扫描批次产生的历史 confirmed unfollow/readback 也能在单账号证据端点回读。当前执行合同没有独立每小时/每日 unfollow 硬上限，API 明返 `hourly_limit:null,daily_limit:null` 并说明有效约束，前端不得伪造数字。
 - 粉丝反向视角 `followers` 现阶段只从「following 扫描中曾回关的账号 + 已 confirmed 的取关 readback」派生观察清单，`actions_enabled:false`；它不是独立全量 follower 扫描，不产生任何动作。
 
 
