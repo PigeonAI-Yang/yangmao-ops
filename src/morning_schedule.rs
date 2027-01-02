@@ -375,6 +375,9 @@ pub(crate) fn spawn(
                     if let Err(err) = with_clock_role("task-admin",||crate::task_admin::tick(&app)) {
                         eprintln!("工作台任务时钟：{err:#}");
                     }
+                    if let Err(err) = with_clock_role("shop-price-sentinel",||crate::shop_price_sentinel::tick(&app)) {
+                        eprintln!("商城行情哨兵时钟：{err:#}");
+                    }
                     if let Err(err) = with_clock_role("x-dispatch",||crate::x_dispatch::tick(&app)) {
                         eprintln!("X 本机排期时钟：{err:#}");
                     }

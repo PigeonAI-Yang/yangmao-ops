@@ -298,6 +298,26 @@ pub(crate) fn follow(c: &Connection) -> rusqlite::Result<(i64, Follow)> {
     Ok((version, decode_follow(&body)?))
 }
 
+pub(crate) fn shop_price_sentinel(c: &Connection) -> rusqlite::Result<(i64, crate::shop_price_sentinel::Parameters)> {
+    let Some((version, _, _, _, body)) = current(c, crate::shop_price_sentinel::TASK)? else {
+        return Ok((0, crate::shop_price_sentinel::Parameters::default()));
+    };
+    let value: crate::shop_price_sentinel::Parameters = serde_json::from_str(&body).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    if !value.valid() {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "已保存的商城行情哨兵参数无效",
+            )),
+        ));
+    }
+    Ok((version, value))
+}
+
 pub(crate) fn w1_loss(c: &Connection) -> rusqlite::Result<(i64, W1Loss)> {
     let Some((version, _, _, _, body)) = current(c, W1_LOSS)? else {
         return Ok((0, W1Loss::default()));
@@ -405,6 +425,13 @@ fn show(c: &Connection, task: &str) -> Result<Value> {
             "immediate",
             "采集",
         )
+    } else if task == crate::shop_price_sentinel::TASK {
+        (
+            json!(crate::shop_price_sentinel::Parameters::default()),
+            crate::shop_price_sentinel::Parameters::ranges(),
+            "next_scheduled_check",
+            "经营",
+        )
     } else {
         (
             json!(ForumW2::default()),
@@ -462,7 +489,7 @@ pub(crate) enum Action {
 fn known(task: &str) -> ApiResult<()> {
     if !matches!(
         task,
-        FORUM_W2 | W1_LOSS | short_post_budget::TASK | FOLLOW | crate::writer_intake_gate::TASK | crate::intake_closeout::TASK
+        FORUM_W2 | W1_LOSS | short_post_budget::TASK | FOLLOW | crate::writer_intake_gate::TASK | crate::intake_closeout::TASK | crate::shop_price_sentinel::TASK
     ) {
         return Err(invalid(StatusCode::NOT_FOUND, "该任务尚未接入运行参数"));
     }
@@ -578,6 +605,19 @@ pub(crate) async fn put(
             return Err(invalid(
                 StatusCode::BAD_REQUEST,
                 "W1 损耗裁定参数无效：min_read_permille 900–1000，max_external_stop_permille 0–100，transport_max_attempts 1–4，transport_retry_interval_ms 0–5000",
+            ));
+        }
+        serde_json::to_string(&value)
+    } else if task == crate::shop_price_sentinel::TASK {
+        let value: crate::shop_price_sentinel::Parameters = input
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| bad())?
+            .unwrap_or_default();
+        if !value.valid() {
+            return Err(invalid(
+                StatusCode::BAD_REQUEST,
+                "商城行情哨兵参数无效：base_url 须为 HTTPS 域名或测试回环，interval_minutes 15–1440，min_delta_cents 1–100000，主力关键词 1–10 个且非空唯一",
             ));
         }
         serde_json::to_string(&value)

@@ -155,6 +155,7 @@ GET    /api/webhooks/deliveries?limit=30
 | `video.delivery_ready` | 日报 `publish.json` 首次登记并自动创建至少一个四平台发布单；按业务日稳定键去重 | `/api/publisher/overview` |
 | `website.sync_required` | X 长文确认发布、`web` 原创签发或日报视频首个平台 `published` 后，官网同步/发布台账新建；幂等重放不重复发 | `/api/website-blog` |
 | `website.published` | 官网博客中英 canonical URL 登记并核验完成，关联任务签收 | `/api/website-blog` |
+| `shop.price_changed` | 商城价格或库存发生真实变动（涨跌价、新上架、售罄/补货、下架）；首次基线不发 | `/api/shop-price-sentinel/daily-brief` |
 | `webhook.ping` | 订阅连通性测试 | `/api/webhooks/deliveries` |
 
 ### 4.3 统一 POST payload
