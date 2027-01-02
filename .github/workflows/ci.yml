@@ -9,14 +9,24 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: J:\actions-runners\yangmao-ops\cargo-target
+  npm_config_cache: J:\actions-runners\yangmao-ops\npm-cache
+  PYTHONUTF8: "1"
 
 jobs:
   server-tests-build:
     name: Server bin clippy, tests, and build (Windows)
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 30
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -24,16 +34,6 @@ jobs:
         uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96
         with:
           components: clippy
-      - name: Restore Cargo cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
       - name: Run Rust clippy guardrails
         run: cargo clippy --locked --bin yangmao-ops
       - name: Run server binary tests
@@ -43,8 +43,11 @@ jobs:
 
   frontend-build:
     name: Frontend typecheck and production build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 15
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -59,7 +62,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.x
-          cache: npm
       - name: Install frontend dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: TypeScript typecheck
@@ -71,8 +73,11 @@ jobs:
 
   extension-syntax:
     name: Repo guardrails, extension lint and syntax
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 10
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -80,7 +85,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.x
-          cache: npm
       - name: Install dev dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run repo structural guardrails
@@ -107,8 +111,11 @@ jobs:
 
   guardrail-tamper:
     name: Guardrail tamper and ratchet check
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 5
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository with full history
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -126,8 +133,11 @@ jobs:
 
   extension-behavior:
     name: Extension isolated behavior tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 15
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -136,6 +146,7 @@ jobs:
         with:
           node-version: 22.x
       - name: Run isolated extension behavior suites
+        shell: bash
         run: |
           node checks/tab-pileup-recovery-20261215.cjs
           node checks/verify-closeout-paths.cjs browser-extension/background.js
@@ -155,9 +166,9 @@ jobs:
           node checks/night-dispatch-check.cjs
           node checks/verify-inflight-recovery.cjs browser-extension/background.js
       - name: Run x article quote closeout regression
-        run: python3 checks/x-article-quote-closeout-check.py
+        run: python -X utf8 checks/x-article-quote-closeout-check.py
       - name: Run x article materialize roundtrip regression
-        run: python3 checks/x-article-materialize-db-path-check.py
+        run: python -X utf8 checks/x-article-materialize-db-path-check.py
       - name: Upload isolated report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
