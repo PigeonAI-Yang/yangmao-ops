@@ -40,6 +40,8 @@ const QUOTE_CLOSEOUT_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(12 * 60)
 // awaiting_reconciliation；执行态中断由收割器按 outcome unknown 收场。
 const QUOTE_REDELIVERING: &str = "quote_redelivering";
 const QUOTE_REDELIVER_ORPHAN_AFTER: StdDuration = StdDuration::from_secs(20 * 60);
+// 官网同步派生的 tick 兜底只回看近 30 个业务日；与人工 backfill 默认窗口一致。
+const ARTICLE_SYNC_BACKSCAN_DAYS: i64 = 30;
 
 fn lane(channel: &str) -> &str {
     if channel == SHORT {
@@ -999,6 +1001,13 @@ pub async fn apply(
     Ok(Json(load(&conn, task)?.unwrap().view()))
 }
 
+fn article_website_sync_state(state: &str) -> bool {
+    matches!(
+        state,
+        "published" | "awaiting_quote_closure" | "quote_redelivering" | "awaiting_reconciliation"
+    )
+}
+
 fn observe_article_website_sync(
     db: &Connection,
     e: &Entry,
@@ -1006,9 +1015,7 @@ fn observe_article_website_sync(
     post: Option<&str>,
     data: &Value,
 ) {
-    if e.channel != "x_article"
-        || !matches!(state, "published" | "awaiting_quote_closure" | "quote_redelivering" | "awaiting_reconciliation")
-    {
+    if e.channel != "x_article" || !article_website_sync_state(state) {
         return;
     }
     let outcome_url = data.get("url").and_then(Value::as_str);
@@ -1026,6 +1033,22 @@ fn observe_article_website_sync(
         );
         eprintln!("[website-blog] X 长文同步单派生失败但不阻塞 X 发布：{error:#}");
     }
+}
+
+// 薄壳 Python 台账脚本会先于 Rust 收口直写 state/post/outcome。此时不能再依赖
+// outcome() 触发派生：只要行已经带有公开 post，就用行内 outcome 证据补一次同样的
+// 幂等派生。派生失败仍只留事故事件，不反向阻塞 X 发布收口。
+fn observe_existing_article_website_sync(db: &Connection, row: &Entry) {
+    if row.post.as_deref().is_none_or(|post| post.trim().is_empty()) {
+        return;
+    }
+    let data = row
+        .outcome
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}));
+    observe_article_website_sync(db, row, &row.state, row.post.as_deref(), &data);
 }
 
 fn outcome(
@@ -1435,6 +1458,7 @@ fn settle_article_shell_job(db_path: &Path, task: i64, step: &ShellStep, outdir:
         return;
     };
     if row.state != ARTICLE_SHELLING {
+        observe_existing_article_website_sync(&db, &row);
         return;
     }
     let known_no_submit = matches!(step.stage, "workspace" | "materialize" | "package");
@@ -1680,6 +1704,7 @@ fn settle_quote_redeliver_job(
     // update-quote-ledger.py 成功结账时行已落 published/awaiting_reconciliation，
     // 不再覆盖；只有行还停在执行态（closeout 未跑或失败）才按未闭环收场。
     if row.state != QUOTE_REDELIVERING {
+        observe_existing_article_website_sync(&db, &row);
         return;
     }
     let mut data = row
@@ -2177,6 +2202,57 @@ mod shell_closeout_tests {
     }
 }
 
+// 工作台重启、人工直跑 publish-article.mjs 或薄壳直写早于收口都可能错过
+// outcome() 派生。业务时钟每次 tick 只补扫近 30 个业务日内“已有 post 但还没有
+// website_publications 台账”的 x_article 行；真正写入仍走同一个幂等派生函数。
+fn backscan_article_website_sync(db: &mut Connection) -> Result<()> {
+    let start = ((Utc::now() + Duration::hours(8)).date_naive()
+        - Duration::days(ARTICLE_SYNC_BACKSCAN_DAYS))
+        .format("%Y-%m-%d")
+        .to_string();
+    let ids = {
+        let mut q = db.prepare(
+            "SELECT d.task FROM x_local_dispatch d
+             LEFT JOIN website_publications p
+               ON p.source_day=d.day AND p.source_fact=d.fact AND p.source_channel='x_article'
+             WHERE d.channel='x_article'
+               AND d.state IN ('published','awaiting_quote_closure','quote_redelivering','awaiting_reconciliation')
+               AND d.post IS NOT NULL AND d.post<>''
+               AND d.day>=?1
+               AND p.id IS NULL
+             ORDER BY d.day,d.task LIMIT 100",
+        )?;
+        let rows = q
+            .query_map([start], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for task in ids {
+        let Some(row) = load(&tx, task)?.filter(|row| {
+            row.channel == CHANNEL
+                && article_website_sync_state(&row.state)
+                && row.post.as_deref().is_some_and(|post| !post.trim().is_empty())
+        }) else {
+            continue;
+        };
+        let publication_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM website_publications
+             WHERE source_day=?1 AND source_fact=?2 AND source_channel='x_article')",
+            params![row.day, row.fact],
+            |r| r.get(0),
+        )?;
+        if !publication_exists {
+            observe_existing_article_website_sync(&tx, &row);
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn tick_article_browser(app: &App, db: &mut Connection) -> Result<()> {
     let ids = {
         let mut q=db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1
@@ -2239,6 +2315,9 @@ fn tick_article_browser(app: &App, db: &mut Connection) -> Result<()> {
     reap_orphaned_article_shells(db)?;
     reap_interrupted_quote_closures(db)?;
     reap_interrupted_quote_redeliveries(db)?;
+    if let Err(err) = backscan_article_website_sync(db) {
+        eprintln!("X 长文官网同步补扫失败但不阻塞发布 tick：{err:#}");
+    }
     launch_ready_article_shells(app, db)?;
     Ok(())
 }
@@ -3663,6 +3742,182 @@ mod direct_article_schedule_tests {
             assert_eq!(row.state, "awaiting_reconciliation");
             let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
         }
+    }
+
+    fn python_direct_write_article_closeout(db: &Connection, state: &str) {
+        let at = now();
+        let payload = json!({"material":{"title":"直接排期的长文"},"execution":"workbench_article_shell_auto"}).to_string();
+        let outcome = json!({
+            "url": post_url(),
+            "post_id": POST_ID,
+            "source": "x-article-publish-shell",
+            "state": "public_oembed_rich",
+            "quote": {"status": if state == "published" { "published" } else { "unconfirmed" }, "url": null},
+            "delivery": {"article": "published", "quote_hook": if state == "published" { "published" } else { "unconfirmed" },
+                "complete": state == "published", "incident": if state == "published" { Value::Null } else { json!("quote_hook_missing") }},
+        })
+        .to_string();
+        db.execute(
+            "UPDATE x_local_dispatch SET state=?2,intent=?3,payload=?4,post=?5,outcome=?6,updated=?3 WHERE task=?1",
+            params![TASK, state, at, payload, POST_ID, outcome],
+        )
+        .unwrap();
+    }
+
+    fn schedule_then_enter_thin_shell(db: &Connection, day: &str) {
+        seed(db, day);
+        let (due_at, closes_at, _) = stamps(90);
+        article_workbench::schedule_direct(
+            db,
+            day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE x_local_dispatch SET state=?2,outcome=?3,updated=?4 WHERE task=?1",
+            params![TASK, ARTICLE_SHELLING, json!({"reason":"due_for_thin_shell","runner":SHELL_RUNNER}).to_string(), now()],
+        )
+        .unwrap();
+    }
+
+    fn assert_single_website_sync_derivation(db: &Connection, day: &str) {
+        let (status, xurl, role): (String, String, i64) = db
+            .query_row(
+                "SELECT status,x_post_url,role_work_id FROM website_publications
+                 WHERE source_day=?1 AND source_fact=?2 AND source_channel='x_article'",
+                params![day, FACT],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending_sync");
+        assert_eq!(xurl, post_url());
+        let (kind, request_key, assignee, state): (String, String, String, String) = db
+            .query_row(
+                "SELECT kind,request_key,assignee,state FROM role_work WHERE id=?1",
+                [role],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "website_sync");
+        assert_eq!(request_key, format!("website:xsync:{FACT}"));
+        assert_eq!((assignee.as_str(), state.as_str()), ("写手", "assigned"));
+        let publications: i64 = db
+            .query_row("SELECT COUNT(*) FROM website_publications", [], |r| r.get(0))
+            .unwrap();
+        let tasks: i64 = db
+            .query_row("SELECT COUNT(*) FROM role_work WHERE kind='website_sync'", [], |r| r.get(0))
+            .unwrap();
+        let events: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM workbench_events WHERE event_type='website.sync_required'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((publications, tasks, events), (1, 1, 1));
+    }
+
+    #[test]
+    fn python_written_article_closeout_derives_website_sync_at_shell_settle_once() {
+        for state in [
+            "published",
+            "awaiting_quote_closure",
+            "quote_redelivering",
+            "awaiting_reconciliation",
+        ] {
+            let (app, path) = store();
+            drop(app);
+            let db = connection(&path).unwrap();
+            let day = today();
+            schedule_then_enter_thin_shell(&db, &day);
+            // 复现生产旁路：Python 薄壳台账脚本直写 SQLite，不经过 Rust outcome()。
+            python_direct_write_article_closeout(&db, state);
+            let step = ShellStep {
+                stage: "publish",
+                code: Some(0),
+                timed_out: false,
+                log_tail: String::new(),
+                error: None,
+            };
+            let outdir = std::env::temp_dir().join("ym-issue-390-settle-evidence");
+            settle_article_shell_job(&path, TASK, &step, &outdir);
+            assert_eq!(load(&db, TASK).unwrap().unwrap().state, state);
+            assert_single_website_sync_derivation(&db, &day);
+
+            settle_article_shell_job(&path, TASK, &step, &outdir);
+            assert_single_website_sync_derivation(&db, &day);
+        }
+    }
+
+    #[test]
+    fn python_written_quote_closeout_derives_website_sync_at_redeliver_settle_once() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        schedule_then_enter_thin_shell(&db, &day);
+        let started = now();
+        let incident = json!({
+            "url": post_url(),
+            "post_id": POST_ID,
+            "quote_redelivery": {"post_url": post_url(), "started_at": started},
+            "delivery": {"article": "published", "quote_hook": "unconfirmed", "complete": false, "incident": "quote_hook_missing"},
+        })
+        .to_string();
+        db.execute(
+            "UPDATE x_local_dispatch SET state=?2,intent=?3,payload=?4,post=?5,outcome=?6,updated=?3 WHERE task=?1",
+            params![
+                TASK,
+                QUOTE_REDELIVERING,
+                started,
+                json!({"material":{"title":"直接排期的长文"}}).to_string(),
+                POST_ID,
+                incident,
+            ],
+        )
+        .unwrap();
+        // quote-post.mjs 后 update-quote-ledger.py 直写终态；Rust 只负责收口，不能因此漏派官网同步。
+        python_direct_write_article_closeout(&db, "published");
+        let step = ShellStep {
+            stage: "quote",
+            code: Some(0),
+            timed_out: false,
+            log_tail: String::new(),
+            error: None,
+        };
+        let closeout = ShellStep {
+            stage: "quote_ledger",
+            code: Some(0),
+            timed_out: false,
+            log_tail: String::new(),
+            error: None,
+        };
+        let outdir = std::env::temp_dir().join("ym-issue-390-quote-settle-evidence");
+        settle_quote_redeliver_job(&path, TASK, &step, Some(&closeout), &outdir);
+        assert_eq!(load(&db, TASK).unwrap().unwrap().state, "published");
+        assert_single_website_sync_derivation(&db, &day);
+
+        settle_quote_redeliver_job(&path, TASK, &step, Some(&closeout), &outdir);
+        assert_single_website_sync_derivation(&db, &day);
+    }
+
+    #[test]
+    fn tick_backscans_python_written_article_without_publication_once() {
+        let (app, path) = store();
+        let db = connection(&path).unwrap();
+        let day = today();
+        schedule_then_enter_thin_shell(&db, &day);
+        python_direct_write_article_closeout(&db, "published");
+
+        let mut tick_db = connection(&path).unwrap();
+        tick_article_browser(&app, &mut tick_db).unwrap();
+        assert_single_website_sync_derivation(&db, &day);
+
+        tick_article_browser(&app, &mut tick_db).unwrap();
+        assert_single_website_sync_derivation(&db, &day);
     }
 
     // ── quote 钩帖对账补发 ──
