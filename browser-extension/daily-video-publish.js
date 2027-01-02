@@ -2342,6 +2342,8 @@
       const scope = (${X_COMPOSER_SCOPE});
       const editorSelector = ${JSON.stringify(X_EDITOR_SELECTOR)};
       const dialogs = [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')];
+      const roleDialogs = [...document.querySelectorAll('[role=dialog]')];
+      const sheetDialogs = [...document.querySelectorAll('[data-testid="sheetDialog"]')];
       const editors = [...document.querySelectorAll(editorSelector)];
       const fileInputs = [...document.querySelectorAll('input[type=file]')];
       const tag = (el) => String(el?.tagName || '').toLowerCase();
@@ -2349,11 +2351,15 @@
         href: String(location.href || ''),
         dialog_count: dialogs.length,
         visible_dialog_count: dialogs.filter(visible).length,
+        role_dialog_count: roleDialogs.length,
+        visible_role_dialog_count: roleDialogs.filter(visible).length,
+        sheet_dialog_count: sheetDialogs.length,
+        visible_sheet_dialog_count: sheetDialogs.filter(visible).length,
         visible_textbox_count: editors.filter((el) => visible(el) && el.getAttribute?.('role') === 'textbox').length,
         visible_textarea_count: editors.filter((el) => visible(el) && tag(el) === 'textarea').length,
         visible_editor_count: editors.filter(visible).length,
         composer_found: !!scope,
-        file_inputs: fileInputs.slice(0, 16).map((input, index) => ({
+        file_inputs: fileInputs.map((input, index) => ({
           index,
           accept: String(input.getAttribute?.('accept') || input.accept || '').slice(0, 160),
           data_testid: input.getAttribute?.('data-testid') || null,

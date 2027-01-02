@@ -551,6 +551,10 @@ async function runBehaviorChecks() {
           assert.strictEqual(diag.href, "https://x.com/compose/post");
           assert.strictEqual(diag.dialog_count, 2);
           assert.strictEqual(diag.visible_dialog_count, 2);
+          assert.strictEqual(diag.role_dialog_count, 2);
+          assert.strictEqual(diag.visible_role_dialog_count, 2);
+          assert.strictEqual(diag.sheet_dialog_count, 0);
+          assert.strictEqual(diag.visible_sheet_dialog_count, 0);
           assert.strictEqual(diag.visible_textbox_count, 0);
           assert.strictEqual(diag.visible_textarea_count, 0);
           assert.strictEqual(diag.visible_editor_count, 0);
