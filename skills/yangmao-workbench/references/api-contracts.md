@@ -787,14 +787,23 @@ POST /api/x-post-metrics
 {"action":"resume_daily_after_worker_failure","repair":"inactive_window_split_body"}
 ```
 
-该动作只续行当前北京时间日内仍满足以下条件的原单：原发布单仍 `unknown`、无访问停点/核销、无同 intent 在途或更新回采单，且失败回执属于 `profile_post_not_verified`、`script_dispatch_exception`、`original_body_mismatch` 或 `original_media_unconfirmed`。服务端要求最近 90 秒见过 0.3.256 以上读取端；返回 `resumed` 是本次新排数量，重复调用应返回 0。它不确认帖子、不改原发布单，也不清历史 failed 回执。
+`inactive_window_split_body` 只续行失败回执属于 `profile_post_not_verified`、`script_dispatch_exception`、`original_body_mismatch` 或 `original_media_unconfirmed` 的原单，要求最近 90 秒见过 0.3.256 以上读取端。若当天失败被核实全部是 `ViewerBadgeCounts` 旁路 429 误判，则改用：
+
+```json
+POST /api/x-post-metrics
+{"action":"resume_daily_after_worker_failure","repair":"viewer_badge_bypass"}
+```
+
+该续行只接受 `outcome` 为 `access_stop/stop` 且全部 401/403/429 网络证据都只是 exact `ViewerBadgeCounts` 旁路 `page_api` 429 的失败回执，要求最近 90 秒见过 0.3.258 以上读取端。两类续行都只处理当前北京时间日内原发布单仍 `unknown`、无访问停点/核销、无同 intent 在途或更新回采单的原单；返回 `resumed` 是本次新排数量，重复调用应返回 0。它们不确认帖子、不改原发布单，也不清历史 failed 回执。`viewer_badge_bypass` 续行单只向 0.3.258 以上读取端发放/领取，避免旧端继续把旁路徽标 429 上报成停点。
 
 现行自动链分两段：先把仍 `unknown` 的原发布单做每日只读对账，确认 permalink 后服务端再武装普通指标回采。两段都是平台只读。自动新发回读不再借用工作台/用户当前窗口；扩展创建独立、正常大小、不聚焦的窗口，窗口内唯一标签保持活动状态，由 tab ledger 登记并在 durable receipt 后回收。看到这类窗口不要手动聚焦、改导航或关闭；人工接管会让车道释放/保留证据而不是抢占页面。
+
+网络停点口径：真正的主文档停点、登录/挑战/拒绝，以及核心帖子、时间线或指标 API 的 401/403/429 仍按原规则停点；`/i/api/graphql/.../ViewerBadgeCounts` 通知小红点旁路接口的 `page_api` HTTP 429 不属于读取停点。postverify/x_post_metrics 不把该事件放进 `narrow_stops`，也不据此结 `access_stop` 或 `access_restricted`；诊断证据单独留在 receipt 的 `bypassed_network_events`（普通指标回采则仍在 `capture.evidence.observed_request_errors` 中可见）。服务端 `x_daily_access_holds` 对历史回执按同一口径过滤，只有同时存在核心 API/登录侧证据时才继续形成访问挂起。
 
 判断顺序：
 
 1. `received` 且 receipt `outcome:"reconciled"`：每日对账已确认原帖；后续普通回采 `outcome:"capture"` 才是指标采回。
-2. `failed`：读 `receipt.readback.reason/stage/pages` 或普通回采 `receipt.reason`；平台登录、挑战、限流是访问停点，不当程序缺陷重试。
+2. `failed`：读 `receipt.readback.reason/stage/pages` 或普通回采 `receipt.reason`；平台登录、挑战、核心读取 API 限流是访问停点，不当程序缺陷重试；单独出现的 `ViewerBadgeCounts` 旁路 429 不是访问停点。
 3. 原发布单仍 `unknown`：只核原帖、原回执和最新回采 run；不得重复发布，也不要绕过正式车道手工再造第二链路。
 
 ## 排期队列排查

@@ -7,9 +7,26 @@ use std::sync::Arc;
 
 fn no(m: &str) -> crate::ApiError { invalid(StatusCode::CONFLICT, m) }
 
+fn viewer_badge_counts_429_sql(endpoint: &str, status: &str, request_type: &str) -> String {
+    let query=format!("substr({endpoint},16,instr(substr({endpoint},16),'/')-1)");
+    format!("({status}=429 AND {request_type}='page_api' AND {endpoint} LIKE '/i/api/graphql/%/ViewerBadgeCounts' AND length(substr({endpoint},16))>18 AND (length(substr({endpoint},16))-length(replace(substr({endpoint},16),'/','')))=1 AND length(trim({query},'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'))=0)")
+}
+
 pub(crate) fn schema(c: &Connection) -> anyhow::Result<()> {
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS x_post_metrics_jobs(
+    let readback_badge=viewer_badge_counts_429_sql(
+        "json_extract(m.receipt,'$.readback.endpoint')",
+        "json_extract(m.receipt,'$.readback.http_status')",
+        "json_extract(m.receipt,'$.readback.network.request_type')",
+    );
+    let narrow_badge=viewer_badge_counts_429_sql(
+        "json_extract(n.value,'$.endpoint')",
+        "json_extract(n.value,'$.http_status')",
+        "json_extract(n.value,'$.network.request_type')",
+    );
+    let narrow_access=format!("EXISTS(SELECT 1 FROM json_each(m.receipt,'$.readback.narrow_stops') n
+                  WHERE json_extract(n.value,'$.http_status') IN (401,403,429)
+                    AND NOT COALESCE({narrow_badge},0))");
+    let sql=format!("CREATE TABLE IF NOT EXISTS x_post_metrics_jobs(
           id INTEGER PRIMARY KEY,
           post_job INTEGER NOT NULL,
           permalink TEXT NOT NULL,
@@ -29,22 +46,25 @@ pub(crate) fn schema(c: &Connection) -> anyhow::Result<()> {
           ON x_post_metrics_jobs(post_job, target_at);
         CREATE INDEX IF NOT EXISTS x_post_metrics_active
           ON x_post_metrics_jobs(state, deadline);
-        CREATE VIEW IF NOT EXISTS x_daily_access_holds AS
+        DROP VIEW IF EXISTS x_daily_access_holds;
+        CREATE VIEW x_daily_access_holds AS
           SELECT m.id,m.post_job,j.task,j.intent_at,m.receipt
           FROM browser_extension_jobs j JOIN x_post_metrics_jobs m ON m.post_job=j.id
           WHERE j.state='unknown' AND j.purpose='publish' AND j.engine='chrome'
             AND json_extract(m.packet,'$.daily_reconcile.intent')=j.intent_at
-            AND (json_extract(m.receipt,'$.outcome') IN ('access_stop','stop')
-              OR json_extract(m.receipt,'$.readback.read_status')='access_restricted'
-              OR json_extract(m.receipt,'$.readback.http_status') IN (401,403,429)
-              OR EXISTS(SELECT 1 FROM json_each(m.receipt,'$.readback.narrow_stops') n
-                  WHERE json_extract(n.value,'$.http_status') IN (401,403,429)))
+            AND ((json_extract(m.receipt,'$.readback.http_status') IN (401,403,429)
+                AND NOT COALESCE({readback_badge},0))
+              OR {narrow_access}
+              OR ((json_extract(m.receipt,'$.outcome') IN ('access_stop','stop')
+                  OR json_extract(m.receipt,'$.readback.read_status')='access_restricted')
+                AND NOT (COALESCE({readback_badge},0)=1 AND NOT {narrow_access})))
             AND NOT EXISTS(SELECT 1 FROM firefox_effective_stops f
               WHERE f.account='@ymtuanlive' AND f.task=j.task AND f.cleared_at IS NOT NULL
                 AND length(trim(f.review))>0 AND (f.scope='x-daily:'||m.id OR
                   (f.scope='x-short' AND json_extract(m.receipt,'$.outcome')='access_stop'
                    AND julianday(f.cleared_at)>=julianday(coalesce(m.finished_at,m.granted_at)))));",
-    )?;
+    );
+    c.execute_batch(&sql)?;
     Ok(())
 }
 
@@ -253,22 +273,34 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
     if daily_blocked(tx)?{return Err(no("访问停点仍有效，未续行"))}
     let now_supports_mention=repair==Some("inline_mention_markup");
     let now_supports_readback=repair==Some("inactive_window_split_body");
-    let minimum_patch=if now_supports_mention{113}else if now_supports_readback{256}else{112};
+    let now_supports_badge=repair==Some("viewer_badge_bypass");
+    let minimum_patch=if now_supports_mention{113}else if now_supports_readback{256}else if now_supports_badge{258}else{112};
     if !reader_ready(tx,now,minimum_patch)?{return Err(no("尚未见到符合本次修复要求的读取端，未续行"))}
     let zone=chrono::FixedOffset::east_opt(8*3600).unwrap();
     let day=now.with_timezone(&zone).date_naive().format("%Y-%m-%d").to_string();
     let target=now.with_timezone(&zone).to_rfc3339();
     let at=now.to_rfc3339();
     let deadline=(now+chrono::Duration::hours(2)).to_rfc3339();
-    tx.execute("INSERT OR IGNORE INTO x_post_metrics_jobs
+    let readback_badge=viewer_badge_counts_429_sql(
+        "json_extract(m.receipt,'$.readback.endpoint')",
+        "json_extract(m.receipt,'$.readback.http_status')",
+        "json_extract(m.receipt,'$.readback.network.request_type')",
+    );
+    let narrow_badge=viewer_badge_counts_429_sql(
+        "json_extract(n.value,'$.endpoint')",
+        "json_extract(n.value,'$.http_status')",
+        "json_extract(n.value,'$.network.request_type')",
+    );
+    let sql=format!("INSERT OR IGNORE INTO x_post_metrics_jobs
         (post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at)
         SELECT j.id,'','','每日回采续行',CASE WHEN ?5 THEN
             json_set(m.packet,'$.resume_of',m.id,'$.repair','inline_mention_markup')
             WHEN ?6 THEN json_set(m.packet,'$.resume_of',m.id,'$.repair','inactive_window_split_body')
+            WHEN ?7 THEN json_set(m.packet,'$.resume_of',m.id,'$.repair','viewer_badge_bypass')
             ELSE json_set(m.packet,'$.resume_of',m.id) END,'queued',?4,?2,?1
         FROM x_post_metrics_jobs m JOIN browser_extension_jobs j ON j.id=m.post_job
         WHERE date(m.target_at,'+8 hours')=?3 AND m.state='failed'
-          AND ((NOT ?5 AND NOT ?6 AND json_type(m.packet,'$.resume_of') IS NULL
+          AND ((NOT ?5 AND NOT ?6 AND NOT ?7 AND json_type(m.packet,'$.resume_of') IS NULL
             AND json_extract(m.receipt,'$.outcome')='failed' AND json_extract(m.receipt,'$.reason')='publicDocument is not defined')
           OR (?5 AND json_type(m.packet,'$.repair') IS NULL AND json_extract(m.receipt,'$.outcome')='unknown'
             AND json_extract(m.receipt,'$.readback.reason')='original_body_layout_unconfirmed'
@@ -279,7 +311,12 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
               WHERE json_extract(e.value,'$.visible') IS NOT 1 OR json_extract(e.value,'$.loaded') IS NOT 1))
           OR (?6 AND json_type(m.packet,'$.repair') IS NULL AND json_extract(m.receipt,'$.outcome')='unknown'
             AND json_extract(m.receipt,'$.readback.reason') IN
-              ('profile_post_not_verified','script_dispatch_exception','original_body_mismatch','original_media_unconfirmed')))
+              ('profile_post_not_verified','script_dispatch_exception','original_body_mismatch','original_media_unconfirmed'))
+          OR (?7 AND json_type(m.packet,'$.repair') IS NULL AND json_extract(m.receipt,'$.outcome') IN ('access_stop','stop')
+            AND COALESCE({readback_badge},0)=1
+            AND NOT EXISTS(SELECT 1 FROM json_each(m.receipt,'$.readback.narrow_stops') n
+              WHERE json_extract(n.value,'$.http_status') IN (401,403,429)
+                AND NOT COALESCE({narrow_badge},0))))
           AND j.purpose='publish' AND j.engine='chrome' AND j.state='unknown'
           AND j.intent_at=json_extract(m.packet,'$.daily_reconcile.intent')
           AND NOT EXISTS(SELECT 1 FROM x_daily_access_holds h WHERE h.post_job=j.id)
@@ -290,9 +327,22 @@ fn resume_daily_after_worker_failure(tx:&Connection,now:chrono::DateTime<chrono:
             AND e.kind='writeoff' AND json_extract(e.body,'$.prior_intent_at')=j.intent_at)
           AND NOT EXISTS(SELECT 1 FROM x_post_metrics_jobs other WHERE other.post_job=j.id
               AND date(other.target_at,'+8 hours')=?3 AND json_extract(other.packet,'$.daily_reconcile.intent')=j.intent_at
-              AND (other.id>m.id OR (NOT ?5 AND NOT ?6 AND (other.state<>'failed' OR json_extract(other.receipt,'$.outcome') IS NOT 'failed'
-                   OR json_extract(other.receipt,'$.reason') IS NOT 'publicDocument is not defined'))))",
-        params![at,deadline,day,target,now_supports_mention,now_supports_readback]).map_err(|e|anyhow::Error::from(e).into())
+              AND (other.id>m.id OR (NOT ?5 AND NOT ?6 AND NOT ?7 AND (other.state<>'failed' OR json_extract(other.receipt,'$.outcome') IS NOT 'failed'
+                   OR json_extract(other.receipt,'$.reason') IS NOT 'publicDocument is not defined'))))");
+    tx.execute(&sql,
+        params![at,deadline,day,target,now_supports_mention,now_supports_readback,now_supports_badge]).map_err(|e|anyhow::Error::from(e).into())
+}
+
+fn viewer_badge_counts_bypass_429(event: &Value) -> bool {
+    event["http_status"].as_u64()==Some(429)
+        && event["network"]["request_type"].as_str()==Some("page_api")
+        && event["endpoint"].as_str().is_some_and(|endpoint|{
+            let Some(path)=endpoint.strip_prefix("/i/api/graphql/") else{return false};
+            let Some((query,operation))=path.split_once('/') else{return false};
+            !query.is_empty()
+                && query.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
+                && operation=="ViewerBadgeCounts"
+        })
 }
 
 pub(crate) fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
@@ -320,7 +370,8 @@ pub(crate) fn queue_daily_short_checks(tx: &Connection, now: chrono::DateTime<ch
         let receipt:Value=serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
         let read=&receipt["readback"];
         let event=read["narrow_stops"].as_array().and_then(|a|a.iter().find(|n|
-            matches!(n["http_status"].as_u64(),Some(401|403|429)))).unwrap_or(read);
+            matches!(n["http_status"].as_u64(),Some(401|403|429))
+                && !viewer_badge_counts_bypass_429(n))).unwrap_or(read);
         let reason=match event["http_status"].as_u64(){
             Some(401)=>"login",Some(403)=>"forbidden",Some(429)=>"rate_limit",_=>"access_stop"
         };
@@ -561,6 +612,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
         let cleanup_ready=capable&&reader_ready(&reader,now,112)?;
         let mention_ready=capable&&v["inline_mention_readback"]==true&&reader_ready(&reader,now,113)?;
         let readback_repair_ready=capable&&reader_ready(&reader,now,256)?;
+        let badge_repair_ready=capable&&reader_ready(&reader,now,258)?;
         let lane_held=crate::browser_work::held_for(&reader,ACCOUNT,"x-metrics")?.is_some();
         let busy: bool = reader.query_row(
             "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1))",
@@ -578,8 +630,9 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                  AND ((json_type(packet,'$.retry_of') IS NULL AND json_type(packet,'$.resume_of') IS NULL) OR ?4)
                  AND (json_extract(packet,'$.repair') IS NOT 'inline_mention_markup' OR ?5)
                  AND (json_extract(packet,'$.repair') IS NOT 'inactive_window_split_body' OR ?6)
+                 AND (json_extract(packet,'$.repair') IS NOT 'viewer_badge_bypass' OR ?7)
                  ORDER BY target_at,id LIMIT 1",
-                params![at.as_str(),v["profile_lookup"]==true,capable&&!held,cleanup_ready,mention_ready,readback_repair_ready], |r| r.get(0),
+                params![at.as_str(),v["profile_lookup"]==true,capable&&!held,cleanup_ready,mention_ready,readback_repair_ready,badge_repair_ready], |r| r.get(0),
             ).optional().map_err(|e| anyhow::Error::from(e))?
         };
         Some((held, cleanup_ready, mention_ready, lane_held, busy, candidate))
@@ -595,6 +648,7 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                 None=>None,
                 Some("inline_mention_markup")=>Some("inline_mention_markup"),
                 Some("inactive_window_split_body")=>Some("inactive_window_split_body"),
+                Some("viewer_badge_bypass")=>Some("viewer_badge_bypass"),
                 _=>return Err(no("不支持的技术续行类型")),
             };
             json!({"readonly":true,"resumed":resume_daily_after_worker_failure(&tx,now,repair)?})
@@ -710,6 +764,9 @@ pub(crate) async fn apply(State(app): State<Arc<App>>, h: HeaderMap, Json(v): Js
                 }
                 if frozen["repair"]=="inactive_window_split_body"&&!reader_ready(&tx,now,256)?{
                     return Err(no("读取端尚未具备本次每日回读修复"))
+                }
+                if frozen["repair"]=="viewer_badge_bypass"&&!reader_ready(&tx,now,258)?{
+                    return Err(no("读取端尚未具备旁路徽标限流修复"))
                 }
                 let available:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_extension_jobs j JOIN x_post_metrics_jobs m
                     ON m.post_job=j.id WHERE m.id=?1 AND j.state='unknown' AND j.purpose='publish'
@@ -1152,4 +1209,103 @@ fn claimed_dropout_reclaim_releases_single_flight_but_spares_young_claims() {
         "SELECT EXISTS(SELECT 1 FROM x_post_metrics_jobs WHERE state IN ('claimed','reading') AND julianday(deadline)>julianday(?1) AND state='claimed')",
         [now], |r| r.get(0)).unwrap();
     assert!(busy, "年轻 claimed 仍在窗内,单飞闸照常工作——回收只针对掉线死单");
+}
+
+#[cfg(test)]
+#[test]
+fn viewer_badge_bypass_resume_requeues_only_badge_only_access_stops() {
+    let c=Connection::open_in_memory().unwrap();
+    crate::browser_work::schema(&c).unwrap();
+    c.execute_batch("CREATE TABLE IF NOT EXISTS role_work(id INTEGER,day TEXT);
+        CREATE TABLE browser_extension_preparation_events(job INTEGER,kind TEXT,body TEXT);
+        CREATE TABLE article_transport_driver(id INTEGER,version TEXT,last_seen_at TEXT);
+        CREATE TABLE browser_extension_jobs(id INTEGER,purpose TEXT,engine TEXT,state TEXT,
+            intent_at TEXT,deadline TEXT,receipt TEXT,package TEXT,task INTEGER);
+        INSERT INTO browser_extension_jobs VALUES
+          (400,'publish','chrome','unknown','2027-01-01T15:01:00Z','2027-01-01T15:05:00Z','{}',json_object('body','甲'),41),
+          (401,'publish','chrome','unknown','2027-01-01T15:02:00Z','2027-01-01T15:06:00Z','{}',json_object('body','乙'),42),
+          (402,'publish','chrome','unknown','2027-01-01T15:03:00Z','2027-01-01T15:07:00Z','{}',json_object('body','丙'),43);").unwrap();
+    schema(&c).unwrap();
+    let badge=json!({"reason":"rate_limit","http_status":429,
+        "endpoint":"/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/ViewerBadgeCounts",
+        "network":{"request_type":"page_api"}});
+    let core=json!({"reason":"rate_limit","http_status":429,
+        "endpoint":"/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/TweetDetail",
+        "network":{"request_type":"page_api"}});
+    let insert=|id:i64,post_job:i64,receipt:Value|{
+        c.execute("INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,finished_at,receipt)
+            VALUES(?1,?2,'','','每日回采',json_object('post_job',?2,'daily_reconcile',json_object('intent','2027-01-01T15:0'||(?2-399)||':00Z')),
+            'failed','2027-01-02T00:00:00+08:00','2027-01-01T18:00:00Z','2027-01-01T16:00:00Z','2027-01-01T16:10:00Z',?3)",
+            params![id,post_job,receipt.to_string()]).unwrap();
+    };
+    insert(910,400,json!({"outcome":"access_stop","readback":{
+        "endpoint":badge["endpoint"],"http_status":429,"reason":"rate_limit","read_status":"access_restricted",
+        "network":badge["network"].clone(),"narrow_stops":[badge.clone()]}}));
+    insert(911,401,json!({"outcome":"access_stop","readback":{
+        "endpoint":badge["endpoint"],"http_status":429,"reason":"rate_limit","read_status":"access_restricted",
+        "network":badge["network"].clone(),"narrow_stops":[badge.clone(),core.clone()]}}));
+    insert(912,402,json!({"outcome":"access_stop","readback":{
+        "reason":"login","read_status":"access_restricted","narrow_stops":[badge.clone()]}}));
+    let now="2027-01-01T16:30:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    c.execute("INSERT INTO article_transport_driver VALUES(1,'0.3.257',?1)",[now.to_rfc3339()]).unwrap();
+    assert!(resume_daily_after_worker_failure(&c,now,Some("viewer_badge_bypass")).is_err(),
+        "0.3.257 读取端仍会把旁路徽标 429 当停点，不能续行");
+    c.execute("UPDATE article_transport_driver SET version='0.3.258',last_seen_at=?1",[now.to_rfc3339()]).unwrap();
+    let resumed=resume_daily_after_worker_failure(&c,now,Some("viewer_badge_bypass"))
+        .unwrap_or_else(|e|panic!("{}",e.1));
+    assert_eq!(resumed,1);
+    assert_eq!(resume_daily_after_worker_failure(&c,now,Some("viewer_badge_bypass"))
+        .unwrap_or_else(|e|panic!("{}",e.1)),0);
+    let rows:Vec<(i64,i64,String,String)>=c.prepare("SELECT post_job,resume_of,repair,state FROM (
+        SELECT post_job,json_extract(packet,'$.resume_of') resume_of,json_extract(packet,'$.repair') repair,state
+        FROM x_post_metrics_jobs WHERE json_type(packet,'$.resume_of') IS NOT NULL) ORDER BY post_job")
+        .unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+        .collect::<Result<_,_>>().unwrap();
+    assert_eq!(rows,vec![(400,910,"viewer_badge_bypass".to_owned(),"queued".to_owned())]);
+}
+
+#[cfg(test)]
+#[test]
+fn viewer_badge_counts_429_does_not_create_daily_access_hold() {
+    let c=Connection::open_in_memory().unwrap();
+    crate::browser_work::schema(&c).unwrap();
+    c.execute_batch("CREATE TABLE browser_extension_jobs(id INTEGER,purpose TEXT,engine TEXT,state TEXT,
+        intent_at TEXT,deadline TEXT,receipt TEXT,package TEXT,task INTEGER);
+        INSERT INTO browser_extension_jobs VALUES(209,'publish','chrome','unknown',
+          '2027-01-01T15:59:00Z','2027-01-01T16:05:00Z','{}',json_object('body','原稿'),41);").unwrap();
+    schema(&c).unwrap();
+    let badge=json!({"reason":"rate_limit","http_status":429,
+        "endpoint":"/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/ViewerBadgeCounts",
+        "network":{"request_type":"page_api"}});
+    let core=json!({"reason":"rate_limit","http_status":429,
+        "endpoint":"/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/TweetDetail",
+        "network":{"request_type":"page_api"}});
+    let insert=|id:i64,receipt:Value|{
+        let target=format!("2027-01-02T00:{:02}:00+08:00",id-980);
+        c.execute("INSERT INTO x_post_metrics_jobs(id,post_job,permalink,status_id,actor,packet,state,target_at,deadline,granted_at,finished_at,receipt)
+            VALUES(?1,209,'','','每日回采',json_object('post_job',209,'daily_reconcile',json_object('intent','2027-01-01T15:59:00Z')),
+            'failed',?3,'2027-01-01T18:00:00Z','2027-01-01T16:00:00Z','2027-01-01T16:10:00Z',?2)",
+            params![id,receipt.to_string(),target]).unwrap();
+    };
+    insert(984,json!({"outcome":"access_stop","readback":{
+        "endpoint":badge["endpoint"],"http_status":429,"reason":"rate_limit","read_status":"access_restricted",
+        "network":badge["network"].clone(),"narrow_stops":[badge.clone()]}}));
+    insert(985,json!({"outcome":"access_stop","readback":{
+        "endpoint":badge["endpoint"],"http_status":429,"reason":"rate_limit","read_status":"access_restricted",
+        "network":badge["network"].clone(),"narrow_stops":[badge.clone(),core.clone()]}}));
+    insert(986,json!({"outcome":"access_stop","readback":{
+        "reason":"login","read_status":"access_restricted","narrow_stops":[badge.clone()]}}));
+    insert(987,json!({"outcome":"unknown","readback":{
+        "reason":"post_not_rendered","read_status":"incomplete",
+        "bypassed_network_events":[badge.clone()]}}));
+    let malformed=json!({"reason":"rate_limit","http_status":429,
+        "endpoint":"/i/api/graphql/I7FbT7Bfw%2FViewerBadgeCounts/ViewerBadgeCounts",
+        "network":{"request_type":"page_api"}});
+    insert(988,json!({"outcome":"access_stop","readback":{
+        "endpoint":malformed["endpoint"],"http_status":429,"reason":"rate_limit","read_status":"access_restricted",
+        "network":malformed["network"].clone(),"narrow_stops":[malformed.clone()]}}));
+    let ids:Vec<i64>=c.prepare("SELECT id FROM x_daily_access_holds ORDER BY id").unwrap()
+        .query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(ids,vec![985,986,988],
+        "badge-only legacy access_stop/read_restricted receipts must not hold daily reads; core API 429, malformed endpoint shapes and non-network access stops must still hold");
 }

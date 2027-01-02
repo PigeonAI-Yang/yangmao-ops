@@ -105,7 +105,8 @@
       }
       function guard(method){
         const event=stops.get(tabId);
-        const relevant=[event,...(event?.narrow||[])].find(e=>e?.reason && ([401,403,429].includes(e.http_status)||
+        const relevant=[event,...(event?.narrow||[])].find(e=>e?.reason && !globalThis.YangmaoAccessStops.isViewerBadgeCountsBypass429(e) &&
+          ([401,403,429].includes(e.http_status)||
           e.network?.request_type==="document" ||
           (method==="profileMatch"||!packet.permalink)||e.endpoint===new URL(packet.permalink).pathname+(method==="readAnalyticsDetail"?"/analytics":"") ||
           method==="readPermalink" && /\/graphql\/[^/]+\/TweetDetail$/.test(e.endpoint||"")));

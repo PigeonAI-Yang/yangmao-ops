@@ -83,6 +83,7 @@ try {
       @('checks/forum-reddit-transport-check.cjs'),
       @('checks/w1-render-transport-check.cjs'),
       @('checks/x-post-metrics-navigation.cjs'),
+      @('checks/x-access-stops-check.cjs'),
       @('checks/x-read-activation-check.cjs'),
       @('checks/article-shell.test.cjs'),
       @('tools/x-article-publish/article-blocks.test.mjs'),

@@ -307,7 +307,7 @@ function makeSandbox(world, clock, server, extra = {}){
   };
   sandbox.globalThis=sandbox;
   vm.createContext(sandbox);
-  for(const file of ["tab-ledger.js","relationship-follow.js","night-review.js","x-post-metrics-transport.js"])
+  for(const file of ["x-access-stops.js","tab-ledger.js","relationship-follow.js","night-review.js","x-post-metrics-transport.js"])
     vm.runInContext(fs.readFileSync(path.join(EXT,file),"utf8"),sandbox,{filename:file});
   sandbox.metricsTransport=sandbox.YangmaoPostMetricsTransport.create({
     engine:()=> "chrome", pairingToken:async()=> "test-pair-token", reloading:()=>false,

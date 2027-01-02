@@ -284,7 +284,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       return [{result:true}];
     }}}
   });
-  for(const file of ["x-read-scan","article-core","article-quote","article-shell"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/"+file+".js"),"utf8"),ctx);
+  for(const file of ["x-access-stops","x-read-scan","article-core","article-quote","article-shell"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../browser-extension/"+file+".js"),"utf8"),ctx);
   if(read){
     const core=ctx.YangmaoArticleCore,parsed=core.parseNote(note);
     title=parsed.title;cover=!!parsed.coverRef;imgs=parsed.segments.filter(s=>s.type==="image").length;

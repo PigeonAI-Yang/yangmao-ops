@@ -1,3 +1,4 @@
+importScripts("x-access-stops.js");
 importScripts("identity-proof.js");
 importScripts("x-lists.js", "x-list-transport.js", "relationship-follow.js", "relationship-following-scan.js", "night-review.js", "growth-visible.js", "growth-api.js", "growth-chrome.js", "tab-ledger.js");
 // ordered-proof.js 发前连续性门禁已按 2026-12-05 CTO 裁定退役:装版只做
@@ -3734,7 +3735,13 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   const narrowEvidence=()=>{
     const entries=tab==null?null:stops.get(tab.id)?.narrow;
     if(!entries?.length)return null;
-    return entries.slice(-4).map(e=>({reason:e.reason,http_status:e.http_status,endpoint:e.endpoint??null,network:e.network}));
+    const actionable=entries.filter(e=>!globalThis.YangmaoAccessStops.isViewerBadgeCountsBypass429(e)).slice(-4);
+    return actionable.length?actionable.map(e=>({reason:e.reason,http_status:e.http_status,endpoint:e.endpoint??null,network:e.network})):null;
+  };
+  const bypassedNetworkEvidence=()=>{
+    const entries=tab==null?null:stops.get(tab.id)?.narrow;
+    const bypassed=globalThis.YangmaoAccessStops.bypassedNarrowEvents(entries).slice(-4);
+    return bypassed.length?bypassed.map(e=>({reason:e.reason,http_status:e.http_status,endpoint:e.endpoint??null,network:e.network})):null;
   };
   let outcomeState=null, composeOpening=null, composeDocument=null, composeNavigation=null, composerInput=null, possibleDraftEdit=false;
   let confirmedCloseResult=null,taskUrls=[],taskReason=null,otherDraft=false;
@@ -3782,7 +3789,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
   const finish=(state,receipt)=>{
     if(daily){
       const entry=stops.get(tab?.id);
-      const stop=entry?.reason?entry:entry?.narrow?.find(e=>[401,403,429].includes(e.http_status));
+      const stop=globalThis.YangmaoAccessStops.accessStopFromObservation(entry,true);
       if(stop){state="access_stop";receipt={...receipt,...stop};}
       receipt={...receipt,read_status:state==="access_stop"?"access_restricted":
         state==="confirmed"?"confirmed":receipt.reason==="profile_scan_no_match"?"not_matched":"incomplete"};
@@ -3805,6 +3812,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     outcomeState=state;
     taskReason=receipt?.reason;
     const narrow=narrowEvidence();
+    const bypassedNetwork=bypassedNetworkEvidence();
     const booking=(async()=>{
       let mutationEvidenceField=null;
       if(capture){
@@ -3814,7 +3822,8 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
       return send({action:"finish",...core,state,receipt:{gen:"postverify-r1",...receipt,trace,
         ...(daily&&tab?{reader_tab:{tab_id:tab.id,window_id:tab.windowId,document_id:publicDocument||dailyProfileDocument}}:{}),
         ...(mutationEvidenceField?{mutation_evidence:mutationEvidenceField}:{}),
-        ...(narrow?{narrow_stops:narrow}:{}),...(composeNavigation?{compose_navigation:composeNavigation}:{}),
+        ...(narrow?{narrow_stops:narrow}:{}),...(bypassedNetwork?{bypassed_network_events:bypassedNetwork}:{}),
+        ...(composeNavigation?{compose_navigation:composeNavigation}:{}),
         ...(composerInput?{composer_input:composerInput}:{})}});
     })()
       .then(booked=>{
@@ -3970,14 +3979,7 @@ async function execute(message,workbench,pairedReadback=false,daily=null){
     if(job.purpose!=="reconcile")await send({action:"bind_tab",...core,tab_id:tab.id,version:VERSION});
     // 只有主文档级停点(带 reason 的顶层条目)冻结本单;narrow-only 条目
     // 是受影响步骤的证据,不停止输入、编辑或本地操作。
-    const checked=()=>{
-      const entry=stops.get(tab.id);
-      if(daily){
-        const hit=entry?.narrow?.find(e=>[401,403,429].includes(e.http_status));
-        if(hit)return hit;
-      }
-      return entry?.reason?entry:null;
-    };
+    const checked=()=>globalThis.YangmaoAccessStops.accessStopFromObservation(stops.get(tab.id),daily);
     async function view(phase,input=expected,document=null){
       try{
         if(checked())return {stop:checked()};
