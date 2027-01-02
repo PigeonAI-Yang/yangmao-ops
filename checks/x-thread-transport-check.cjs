@@ -1171,9 +1171,11 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
       bare_quote_selector: src.includes(bareQuoteSelector),
     })).filter(row => row.canonical_count < row.minimum || row.bare_quote_selector);
     const articlesSrc = fs.readFileSync(path.join(EXT, "articles.js"), "utf8");
+    const articlesQuoteSelector = '[data-testid="quoteTweet"],[data-testid="quote_tweet"],div[role="link"]';
     ck("lane: quote extraction selectors stay canonical and never self-match a[role=link]",
        selectorDrift.length === 0 &&
-       !articlesSrc.includes('[data-testid="quoteTweet"],[role="link"]'),
+       !articlesSrc.includes('[data-testid="quoteTweet"],[role="link"]') &&
+       articlesSrc.split(articlesQuoteSelector).length - 1 >= 3,
        selectorDrift);
   }
 
