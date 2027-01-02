@@ -200,9 +200,9 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 
 ### 5. 发布确认后的官网同步派生
 
-当 canonical dispatch 已经取得公开原帖（`post` 或 outcome `url`）并进入 `published` / `awaiting_quote_closure` / `quote_redelivering` / `awaiting_reconciliation` 时，工作台会在同一本地台账链中幂等派生 `website_publications.source_kind="x_article_sync"`、一张 `website_sync` role-work 和 `website.sync_required` 门铃。该派生只表示“这篇 X 长文还需要同步官网中英双语”，不会反过来阻塞、重试或改判 X 发布；quote 钩帖仍按上节原链闭环。
+当 canonical dispatch 已经取得公开原帖（`post` 或 outcome `url`）并进入 `published` / `awaiting_quote_closure` / `quote_redelivering` / `awaiting_reconciliation` 时，工作台会在同一本地台账链中幂等派生 `website_publications.source_kind="x_article_sync"`、一张 `website_sync` role-work 和 `website.sync_required` 门铃。除 canonical `outcome()` 外，薄壳 Python 台账直写后 `settle_article_shell_job()` 与 quote 补发收口会在提前返回前用行内 `post/outcome` 立即补派生；业务时钟每次 tick 还会补扫近 30 个业务日已落 `post` 且 `LEFT JOIN website_publications` 仍缺失的 `x_article` 行。该派生只表示“这篇 X 长文还需要同步官网中英双语”，不会反过来阻塞、重试或改判 X 发布；quote 钩帖仍按上节原链闭环。
 
-办理官网同步时从 `GET /api/website-blog` 或 open role-work 回原单，最终用 `POST /api/website-blog/:id/record`（或 role-work 同义入口）登记严格 canonical 的中英公开 URL。中文先行时状态只到 `zh_published`，任务不签收；中英同 slug 且只读 live 核验通过后才 `published`、任务签收并发 `website.published`。历史已确认长文用 `POST /api/website-blog/backfill-x-articles` 人工显式幂等补账；后台不会自动批量回填旧单。工作台永远不替 AI 写 `yangmao-web` 或执行官网部署。
+办理官网同步时从 `GET /api/website-blog` 或 open role-work 回原单，最终用 `POST /api/website-blog/:id/record`（或 role-work 同义入口）登记严格 canonical 的中英公开 URL。中文先行时状态只到 `zh_published`，任务不签收；中英同 slug 且只读 live 核验通过后才 `published`、任务签收并发 `website.published`。超过近 30 个业务日或只有 legacy `firefox_article_work` 证据的历史已确认长文，用 `POST /api/website-blog/backfill-x-articles` 人工显式幂等补账；后台不会自动批量回填这些旧单。工作台永远不替 AI 写 `yangmao-web` 或执行官网部署。
 
 ## 多平台发布中心
 
