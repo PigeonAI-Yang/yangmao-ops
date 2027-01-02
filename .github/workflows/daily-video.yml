@@ -13,10 +13,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   guardrails:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 12
+    env:
+      PYTHONUTF8: "1"
     defaults:
       run:
         working-directory: tools/daily-video
@@ -25,8 +31,13 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: tools/daily-video
-      - run: python3 -m venv "$RUNNER_TEMP/daily" && echo "$RUNNER_TEMP/daily/bin" >> "$GITHUB_PATH"
-      - run: python -m pip install -r requirements.txt
-      - run: python -m playwright install --with-deps chromium
-      - run: node --check render-edition.mjs
-      - run: python -m unittest discover -v
+      - shell: bash
+        run: python -m venv "$RUNNER_TEMP/daily" && echo "$RUNNER_TEMP/daily/Scripts" >> "$GITHUB_PATH"
+      - shell: bash
+        run: python -m pip install -r requirements.txt
+      - shell: bash
+        run: python -m playwright install chromium
+      - shell: bash
+        run: node --check render-edition.mjs
+      - shell: bash
+        run: python -m unittest discover -v

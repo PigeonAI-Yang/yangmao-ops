@@ -9,13 +9,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   desktop:
     name: Build installed desktop shell (Windows)
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 40
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}\target-windows
+      CARGO_TARGET_DIR: J:\actions-runners\yangmao-ops\cargo-target-desktop
       CARGO_TERM_COLOR: always
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
