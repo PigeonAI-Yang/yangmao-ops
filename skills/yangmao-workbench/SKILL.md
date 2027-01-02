@@ -12,7 +12,7 @@ description: 羊毛团运营工作台的 AI 入台、写稿、审稿签发、排
 ## 开工 60 秒自检
 
 1. **宿主活着**：`GET /api/workbench-host` 返回；受管实例应见 `managed:true`、`state:"serving"`。
-2. **扩展在线**：`GET /api/browser-extension/health` 顶层 `state`/`worker.state` 为 `healthy`，且 `worker.heartbeat_age_seconds` 不超过其 `freshness_threshold_seconds`（当前 120 秒）；`workers[].last_seen_at` 用来核对具体 boot。窗口/车道异常再读 `GET /api/browser-extension/window-health`；其中 `posting.inflight` 是占住短帖执行车道的 `preparing` 数，`worker_short_post_jobs` 能直接分辨 `budget_wait_tick` 等活动等待与真停摆。
+2. **扩展在线**：`GET /api/browser-extension/health` 顶层 `state`/`worker.state` 为 `healthy`，且 `worker.heartbeat_age_seconds` 不超过其 `freshness_threshold_seconds`（当前 120 秒）；`workers[].last_seen_at` 用来核对具体 boot。窗口/车道异常再读 `GET /api/browser-extension/window-health`；其中 `posting.inflight` 是占住短帖执行车道的 `preparing` 数，`preparing_jobs[].preparation` 直接给出服务端已落证的预算等待，`worker_short_post_jobs` 只汇总新鲜 jobs 快照，能分辨 `budget_wait_tick` 等活动等待与真停摆。
 3. **先取跨日待办**：`GET /api/role-work/open`，按 `next_role` 找本岗任务，用返回的 `day`、`id`、`detail_url` 回原单办理。
 4. **确认目录角色**：代码/工具在 `yangmao-ops`，业务工作区在 `yangmao-workspace`，生产运行物在 `yangmao-ops-runtime`，官网代码在 `yangmao-web`；不写回错误目录。
 5. **统一时间口径**：库内时间戳多为 UTC；业务日按北京时间（UTC+8）划日。比较到点、过窗、班次前先换算。
