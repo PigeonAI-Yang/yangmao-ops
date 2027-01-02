@@ -90,7 +90,7 @@ Forum/Reddit 的持续归属用 `set_ownership` 登记，防止每天漏签单�
 
 ### 3. 保存草稿
 
-`PUT /api/days/:date/drafts/:fact/:channel`，`channel` 仅 `web`、`x`、`x_article`、`x_thread`。这个端点同样要求 Content-Type 精确为 `application/json`。
+`PUT /api/days/:date/drafts/:fact/:channel`，`channel` 仅 `web`、`x`、`x_article`、`x_thread`、`social_card`。这个端点同样要求 Content-Type 精确为 `application/json`。
 
 普通短帖/长文/网站稿：
 
@@ -120,6 +120,66 @@ Forum/Reddit 的持续归属用 `set_ownership` 登记，防止每天漏签单�
   串帖 2–25 段，每段最多 4000 字、最多 4 个不重复媒体 id；正文首尾不得空白，媒体 id 是上传内容的 64 位小写 SHA-256 hex；不能同时传 `body/layout`。
 - 保存成功返回新 `revision`；版本冲突时重读，不覆盖。
 - 媒体上传走 `POST /api/days/:date/media/:fact`，读取 `GET /api/days/:date/media/:fact/:id`。
+
+## social_card 图文包与取件台
+
+`social_card` 是小红书 + 抖音图文的统一手工交付渠道。工作台只管理文案、卡片图、ZIP 取件和人工发布状态；**严禁**对 `xiaohongshu.com`、`creator.xiaohongshu.com`、`douyin.com`、`creator.douyin.com` 做自动发帖、自动填表、模拟点击、模拟登录或定时发射器。
+
+### 1. 写稿与审稿链
+
+- 清单载体含「小红书」「抖音」或 `social_card` 时绑定 `social_card` 稿。保存仍走 `PUT /api/days/:date/drafts/:fact/social_card`，除 `title/body/expected_revision/plan_item_id/plan_item_version` 外可带 `tags`（字符串数组）与 `cards_meta`（P1–P6 卡片主标/副标/要点 JSON 数组）。保存同步落入 `social_card_packs`，`source_fact` 记录原稿事实键。
+- 写作交接仍走统一 `writing-handoff`：图文写手 `submit_for_review` → 校对 `record_proof` → 哈基米 `sign_off`。签发后服务端复用统一事件 `writing.submitted_for_review` / `writing.proofed` / `writing.approved`，其中签发事件接收岗位为「平面设计师」，并派发 `kind=image` 的图文卡片设计任务；不会创建 X/web 自动发布单。
+- `social_card` 不进入 publish/calendar 自动发布链。公开发布事实只能由站主手工完成后用 `manual-status` 或选题反馈登记。
+
+### 2. 风控硬闸门
+
+保存、送校、签发与 `POST/PUT /api/social-cards*` 都执行同一硬闸门；失败返回中文 `400/422`，错误文案包含字段名与命中词：
+
+- `title` 非空且最多 40 字符；`body + tags` 按发布渲染合计最多 1000 字符。
+- 标题、正文、标签、`cards_meta` 全部扫描：禁止 `http://`、`https://`、`www.`、`ymtuan.live` 和网址形态域名；但 `SOUL.md`、`MEMORY.md`、`Node.js`、`Qwen-Image-3.5`、`FLUX 3`、`$0.012`、`1.55 万星` 等技术文件名、版本号和数字必须放行。
+- 禁止联系方式/导流词：`微信`、`微信号`、`VX/vx`、`QQ/qq群`、`绿泡泡`、`地球号`、`企鹅/企鹅号`、`进群领`、`加群`、`二维码`、`扫码`、`戳主页进站`。
+- 禁止灰产/绝对化触发词：`薅羊毛`、`白嫖`、`薅秃`、`拼车`、`合租`、`代充`、`发卡`、`全网最低`、`100%赚钱`、`稳赚`、`必看神级`。
+- 沿用 `validate_no_verification_tags`；内部核验标签只能放随稿 `verification-notes.md`，不能进标题、正文、标签或卡片文案。
+
+### 3. 取件 API
+
+```text
+GET  /api/social-cards?day=YYYY-MM-DD
+POST /api/social-cards
+GET/PUT /api/social-cards/:id
+POST /api/social-cards/import-dir
+POST /api/social-cards/:id/attach-images
+GET  /api/social-cards/:id/images/:index
+GET  /api/social-cards/:id/download.zip
+POST /api/social-cards/:id/manual-status
+```
+
+- `GET` 返回 `summary.total/ready_count/xhs_published_count/douyin_published_count/daily_target` 与 `items[]`；每个 item 含 `title_chars`、`rendered_chars`、`images[]`（有序、`width/height/mime/url`）和双平台状态。
+- `POST /api/social-cards` 最小 body：`{"day":"YYYY-MM-DD","slug":"01-topic-slug","title":"...","body":"...","tags":["#AI工具"],"cards_meta":[]}`。`PUT` 可只传要改的字段，服务端先合并现状再整体校验；`status` 不能由文案接口直改，只能由写作交接与挂图流程流转。已进入送校/校毕/签发/可取件状态的包不能用文案接口直改，必须保存 `social_card` 草稿新版重新送校；这会把包状态安全退回 `draft`，避免绕过终审。
+- `POST /api/social-cards/import-dir` 默认扫描 `J:\PigeonYang\yangmao-assets\social-cards\<day>\`；body 只需 `{"day":"YYYY-MM-DD"}`，调试时才显式传 `root`。每个子目录读取 `copy.md`（`**标题**` / `**正文**` / `**标签**`）并按 `p1.png`、`p2.png`…数字顺序挂图；导入成功即 `ready`，重复执行按 `(day,slug)` 幂等覆盖文案与图序，响应逐项列出无法导入目录的中文原因。
+- `POST /api/social-cards/:id/attach-images` 支持本地路径绑定：`{"paths":["J:/…/p1.png","J:/…/p2.png"]}` 或 `{"images":[{"path":"…"}]}`；也支持 base64 上传：`{"files":[{"name":"p1.png","data_base64":"…"}]}`。文件必须存在、非空、PNG/JPEG/WebP 可识别、宽高比 `0.75 ± 0.04`（如 1080×1440）；任一不合格整批拒绝。已签发包挂满至少 1 张后进入 `ready`。
+- `GET /api/social-cards/:id/download.zip` 实时打包：图片命名固定 `01-p1.png`、`02-p2.png`…（扩展名随真实 MIME），最后附 `copy.txt`（标题 + 空行 + 正文 + 空行 + 标签）。下载后必须抽核对文件顺序与字节，手机/电脑上传不得靠文件管理器猜顺序。
+- `POST /api/social-cards/:id/manual-status`：`{"platform":"xhs","published":true,"url":"可选笔记 URL"}` 或 `{"platform":"douyin","published":false}`。`xhs` 与 `douyin` 独立写入/清空 `*_published_at` 与 `*_note_url`，可反复撤销，刷新不丢。`url` 只是人工备注，不触发任何平台访问。
+
+### 4. 设计师挂图命令
+
+设计师完成 `kind=image` 的图文卡片设计任务后，把 3:4 图落到当日目录，优先让服务端扫描纳管：
+
+```powershell
+curl.exe -sS -X POST "http://127.0.0.1:8774/api/social-cards/import-dir" `
+  -H "Content-Type: application/json" `
+  -d '{"day":"YYYY-MM-DD"}'
+```
+
+只需给已建包补图时，用真实 id 显式绑定有序路径（顺序即上传顺序）：
+
+```powershell
+curl.exe -sS -X POST "http://127.0.0.1:8774/api/social-cards/<id>/attach-images" `
+  -H "Content-Type: application/json" `
+  -d '{"paths":["J:/PigeonYang/yangmao-assets/social-cards/YYYY-MM-DD/01-slug/p1.png","J:/PigeonYang/yangmao-assets/social-cards/YYYY-MM-DD/01-slug/p2.png"]}'
+```
+
+站主取件只打开 `http://127.0.0.1:8774/?view=social-cards`：切日期、看 `今日可取件 X / 5 篇`、点缩略图灯箱检查、复制标题/正文+标签/全部、下载 ZIP，然后到小红书/抖音客户端手工发布；发布后只点对应「已发」按钮登记。
 
 ## 写作交接、审稿与签发
 
@@ -252,7 +312,7 @@ GET  /api/website-blog/freshness?refresh=1
 `website_publications` 一行表示一篇官网博客的双语公开闭环：
 
 - `source_kind="web_original"`：`web` 渠道签发后自动登记，并关联 `role_work.kind="website_publish"`。
-- `source_kind="x_article_sync"`：X 长文在 canonical 发布链确认已有公开原帖后自动登记，并关联 `role_work.kind="website_sync"`。这个派生不阻塞 X 发布；同一 `(day,fact,x_article)` 幂等，重复确认不会重复建单或重复发事件。
+- `source_kind="x_article_sync"`：X 长文在 canonical 发布链确认已有公开原帖后自动登记，并关联 `role_work.kind="website_sync"`。canonical `outcome()`、薄壳 Python 直写后的 Rust 收口即时补派生、业务时钟近 30 个业务日漏账补扫共用同一幂等入口。这个派生不阻塞 X 发布；同一 `(day,fact,x_article)` 幂等，重复确认不会重复建单或重复发事件。
 - `status` 只有 `pending_sync`（未登记中文公开 URL）、`zh_published`（已登记中文 URL、英文仍缺，任务保持 open）、`published`（中英 canonical URL 齐全）。只有进入 `published` 才自动签收关联 role-work 并发出 `website.published`。
 
 X 长文历史单回填用：
@@ -262,7 +322,7 @@ POST /api/website-blog/backfill-x-articles
 {"start_day":"<YYYY-MM-DD>","end_day":"<YYYY-MM-DD>"}
 ```
 
-日期可省略：默认 `end_day` 为北京今天、`start_day` 为前 30 天。它只扫描工作台已有 `x_local_dispatch` / `firefox_article_work` 发布证据，按稳定事实键幂等补台账与任务；不会访问 X 或官网做写操作。响应 `result.scanned/created/existing/rows` 是审计口径。历史批量补账只能由这个人工显式入口触发；后台 webhook 投递线程不自动扫描旧 X 长文，避免部署后未经确认批量开门铃。
+日期可省略：默认 `end_day` 为北京今天、`start_day` 为前 30 天。它只扫描工作台已有 `x_local_dispatch` / `firefox_article_work` 发布证据，按稳定事实键幂等补台账与任务；不会访问 X 或官网做写操作。响应 `result.scanned/created/existing/rows` 是审计口径。业务时钟会自动补扫近 30 个业务日内已落 `post` 但仍缺台账的 `x_local_dispatch` 行；更早历史单与 legacy `firefox_article_work` 仍只能由这个人工显式入口批量补账，后台不会扫描旧 X 长文。
 
 ### 2. 公开 URL 登记与核验
 

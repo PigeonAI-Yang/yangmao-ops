@@ -159,7 +159,7 @@ fn validate(app: &App, h: &HeaderMap, key: &Key) -> ApiResult<()> {
     valid_day(&key.day)?;
     if !matches!(
         key.channel.as_str(),
-        "x" | "x_article" | "web" | crate::x_thread::CHANNEL
+        "x" | "x_article" | "web" | crate::x_thread::CHANNEL | crate::social_cards::CHANNEL
     ) {
         return Err(invalid(StatusCode::BAD_REQUEST, "未知渠道"));
     }
@@ -938,6 +938,9 @@ fn submit_for_review(
     }
     crate::content_gates::validate_no_verification_tags(title, body, None)
         .map_err(|msg| anyhow::anyhow!(msg))?;
+    if key.channel == crate::social_cards::CHANNEL {
+        crate::social_cards::validate_gate_for_fact(c, &key.day, &key.fact, title, body)?;
+    }
     if key.channel == "x" {
         crate::manual_x::ensure_min_images("x", stored_layout.post_relation(), &stored_layout)
             .map_err(|e| anyhow::anyhow!("{}", e.1))?;
@@ -1016,6 +1019,9 @@ fn submit_for_review(
             "校对",
             json!({"handoff_id":id,"fact":key.fact,"revision":revision,"request_key":request_key,"task_id":proof_task}),
         )?;
+        if key.channel == crate::social_cards::CHANNEL {
+            crate::social_cards::sync_review_state(c, &key.day, &key.fact, "in_review")?;
+        }
     }
     let chain_created = c
         .execute(
@@ -1163,6 +1169,9 @@ fn record_proof(
         "哈基米",
         json!({"handoff_id":handoff_id,"fact":key.fact,"revision":delivered_revision,"request_key":row["request_key"],"task_id":sign_task}),
     )?;
+    if key.channel == crate::social_cards::CHANNEL {
+        crate::social_cards::sync_review_state(c, &key.day, &key.fact, "proofed")?;
+    }
     view(c, handoff_id)
 }
 
@@ -1216,6 +1225,17 @@ fn sign_off(
     }
     crate::content_gates::validate_no_verification_tags(title, body, cover_text)
         .map_err(|msg| anyhow::anyhow!(msg))?;
+    if key.channel == crate::social_cards::CHANNEL {
+        crate::social_cards::validate_gate_for_fact(c, &key.day, &key.fact, title, body)?;
+        crate::review::perform_approve_tx(
+            c,
+            &review_key,
+            final_revision,
+            "签发即审定：图文终审签发覆盖审定实质",
+            actor,
+        )
+        .map_err(|error| anyhow::anyhow!("图文签发审定失败：{}", error.1))?;
+    }
     let proof = events(c, handoff_id)?.into_iter().find(|e| e["action"] == "record_proof")
         .ok_or_else(|| anyhow::anyhow!("没有可追溯的校对记录，不能签发"))?;
     let hard_errors = proof["body"]["hard_errors"].as_array().cloned().unwrap_or_default();
@@ -1265,6 +1285,26 @@ fn sign_off(
         "text_range": {"title": title, "body": body},
     }))?;
     c.execute("UPDATE writing_handoffs SET state='signed',final_revision=?2 WHERE handoff_id=?1", params![handoff_id, final_revision])?;
+    let design_task = if key.channel == crate::social_cards::CHANNEL {
+        Some(insert_role_work_task(
+            c,
+            &key.day,
+            &format!("writing:{handoff_id}:social-card-design"),
+            "image",
+            &format!("{} · 图文卡片设计", key.fact),
+            &format!("按签发 rev{final_revision} 的 cards_meta 制作 3:4 竖图并用 attach-images 挂回图文包"),
+            &key.fact,
+            "哈基米",
+            "平面设计师",
+            "CEO",
+            "assigned",
+            Some("文案已签发，等待设计师挂图"),
+            Some(handoff_id),
+            None,
+        )?)
+    } else {
+        None
+    };
     crate::workbench_webhooks::emit_tx_keyed(
         c,
         "writing.approved",
@@ -1272,10 +1312,13 @@ fn sign_off(
         handoff_id,
         title,
         &key.channel,
-        "CEO",
-        json!({"handoff_id":handoff_id,"fact":key.fact,"revision":final_revision,"request_key":row["request_key"],"task_id":sign_task}),
+        if key.channel == crate::social_cards::CHANNEL { "平面设计师" } else { "CEO" },
+        json!({"handoff_id":handoff_id,"fact":key.fact,"revision":final_revision,"request_key":row["request_key"],"task_id":design_task.unwrap_or(sign_task)}),
         Some(&format!("writing.approved:{}:{handoff_id}:r{final_revision}", key.day)),
     )?;
+    if key.channel == crate::social_cards::CHANNEL {
+        crate::social_cards::sync_review_state(c, &key.day, &key.fact, "approved")?;
+    }
     complete_chain_action(c, &chain_id, "sign_off", sign_task)?;
     // 方案 B(签发即自动交接):x 渠道短帖在签发落账的同一事务内自动完成
     // ceo_register 登记、交付单闭环与发布单领取,把链直接推进到
@@ -1286,32 +1329,34 @@ fn sign_off(
     // 再回退人工通道——否则已落账的 approve/ceo_register 事件会与
     // 人工补办的 assigned 登记单互相打架。签发落账本身在 savepoint 之外,
     // 不受自动交接成败影响。
-    let auto = {
-        c.execute_batch("SAVEPOINT signoff_auto_handoff")?;
-        let outcome = auto_formal_handoff(c, key, handoff_id, final_revision);
-        match outcome {
-            Ok(()) => {
-                c.execute_batch("RELEASE signoff_auto_handoff")?;
-                true
+    if key.channel != crate::social_cards::CHANNEL {
+        let auto = {
+            c.execute_batch("SAVEPOINT signoff_auto_handoff")?;
+            let outcome = auto_formal_handoff(c, key, handoff_id, final_revision);
+            match outcome {
+                Ok(()) => {
+                    c.execute_batch("RELEASE signoff_auto_handoff")?;
+                    true
+                }
+                Err(_) => {
+                    let _ = c.execute_batch("ROLLBACK TO signoff_auto_handoff");
+                    let _ = c.execute_batch("RELEASE signoff_auto_handoff");
+                    false
+                }
             }
-            Err(_) => {
-                let _ = c.execute_batch("ROLLBACK TO signoff_auto_handoff");
-                let _ = c.execute_batch("RELEASE signoff_auto_handoff");
-                false
-            }
+        };
+        if !auto {
+            let ceo_task = insert_role_work_task(
+                c, &key.day, &format!("writing:{handoff_id}:ceo-register"), "short",
+                &format!("{} · CEO 登记签收", key.fact),
+                &format!("登记签发 rev{final_revision} 的审核依据、目标平台与交付包"),
+                &key.fact, "哈基米", "CEO", "CEO", "assigned",
+                Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
+                Some(handoff_id), None,
+            )?;
+            bind_chain_task(c, &chain_id, "ceo_register", ceo_task)?;
+            notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), Some(ceo_task))?;
         }
-    };
-    if !auto {
-        let ceo_task = insert_role_work_task(
-            c, &key.day, &format!("writing:{handoff_id}:ceo-register"), "short",
-            &format!("{} · CEO 登记签收", key.fact),
-            &format!("登记签发 rev{final_revision} 的审核依据、目标平台与交付包"),
-            &key.fact, "哈基米", "CEO", "CEO", "assigned",
-            Some("哈基米已签发，CEO 仅登记审核依据并按包签收"),
-            Some(handoff_id), None,
-        )?;
-        bind_chain_task(c, &chain_id, "ceo_register", ceo_task)?;
-        notify(c, handoff_id, "sign_off", "CEO", row["request_key"].as_str().unwrap_or_default(), Some(ceo_task))?;
     }
     view(c, handoff_id)
 }
@@ -1521,6 +1566,9 @@ pub(crate) fn auto_bridge_on_approve(
     actor: &str,
     note: &str,
 ) -> Result<bool> {
+    if channel == crate::social_cards::CHANNEL {
+        return Ok(false);
+    }
     let required_tables: i64 = c.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN          ('writing_handoffs','writing_handoff_chains','writing_handoff_events','role_work','role_work_packages','role_work_events')",
         [],
@@ -3724,5 +3772,105 @@ mod tests {
             .query_row("SELECT state FROM role_work WHERE id=?1", [pub_task], |r| r.get(0))
             .unwrap();
         assert_eq!(pub_state, "claimed");
+    }
+
+    #[test]
+    fn social_card_chain_signoff_approves_copy_and_dispatches_designer_without_publish() {
+        let mut c = db();
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT OR IGNORE INTO plan_items(plan_item_id,business_day,request_key,created_at,created_by,current_version) VALUES ('PLAN-SOCIAL-01','2026-12-15','social-wh-01','2026-12-15T00:00:00Z','哈基米',1)", []).unwrap();
+            tx.execute("INSERT OR IGNORE INTO plan_item_versions(plan_item_id,version,event,snapshot,actor,reason,changed_at) VALUES ('PLAN-SOCIAL-01',1,'create',?1,'哈基米','图文试点','2026-12-15T00:00:00Z')", [r#"{"request_key":"social-wh-01","title":"小红书图文试点","materials":["P-TEST-WH-01"],"carrier":"小红书图文"}"#]).unwrap();
+            tx.commit().unwrap();
+        }
+        let key = Key { day: "2026-12-15".into(), fact: "P-TEST-WH-01".into(), channel: crate::social_cards::CHANNEL.into() };
+        let save_social = |c: &mut Connection, rev: i64, title: &str, body: &str| {
+            let tx = c.transaction().unwrap();
+            tx.execute("INSERT OR IGNORE INTO drafts(day,fact,channel,owner,fact_snapshot) VALUES ('2026-12-15','P-TEST-WH-01','social_card','图文写手','{}')", []).unwrap();
+            tx.execute("INSERT INTO draft_versions(day,fact,channel,rev,title,body,saved_at) VALUES ('2026-12-15','P-TEST-WH-01','social_card',?1,?2,?3,'2026-12-15T01:00:00Z') ON CONFLICT(day,fact,channel,rev) DO UPDATE SET title=excluded.title,body=excluded.body", params![rev,title,body]).unwrap();
+            creative_plan::bind_draft(&tx,"2026-12-15","P-TEST-WH-01","social_card",rev,"PLAN-SOCIAL-01",1).unwrap();
+            crate::social_cards::sync_draft_copy(
+                &tx,
+                "2026-12-15",
+                "P-TEST-WH-01",
+                title,
+                body,
+                Some(&json!(["#AI工具"])),
+                Some(&json!([{"page":1,"heading":"SOUL.md 实测"}])),
+            ).unwrap();
+            tx.commit().unwrap();
+        };
+        save_social(&mut c, 1, "开源工具省下月费", "SOUL.md 与 Qwen-Image-3.5 实测，单张 $0.012。");
+        let submitted = apply_local(&mut c, &key, Action::SubmitForReview {
+            actor: "写手".into(),
+            request_key: "social-wh-submit-01".into(),
+            revision: 1,
+            title: "开源工具省下月费".into(),
+            body: "SOUL.md 与 Qwen-Image-3.5 实测，单张 $0.012。".into(),
+            source_task: 7601,
+            layout: None,
+            media_ids: vec![],
+            material_refs: vec!["P-TEST-WH-01".into()],
+        }).unwrap();
+        let id = submitted["handoff"]["handoff_id"].as_str().unwrap().to_owned();
+        let status: String = c.query_row("SELECT status FROM social_card_packs WHERE day='2026-12-15' AND source_fact='P-TEST-WH-01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "in_review");
+        apply_local(&mut c, &key, Action::RecordProof {
+            actor: "校对".into(),
+            handoff_id: id.clone(),
+            expected_revision: 1,
+            hard_errors: vec![],
+            fact_bottom_lines: vec!["价格以官方页为准".into()],
+            scope: "标题、正文、标签与卡片文案".into(),
+            checked_media: vec![],
+            evidence_refs: vec!["官方仓库快照".into()],
+            actual_result: None,
+            reason: None,
+            repair_notification_only: false,
+        }).unwrap();
+        let status: String = c.query_row("SELECT status FROM social_card_packs WHERE day='2026-12-15' AND source_fact='P-TEST-WH-01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "proofed");
+        save_social(&mut c, 2, "开源工具省下月费", "SOUL.md、MEMORY.md 与 FLUX 3 实测，仓库 1.55 万星。");
+        let signed = apply_local(&mut c, &key, Action::SignOff {
+            actor: "哈基米".into(),
+            handoff_id: id.clone(),
+            expected_revision: 1,
+            final_revision: 2,
+            title: "开源工具省下月费".into(),
+            body: "SOUL.md、MEMORY.md 与 FLUX 3 实测，仓库 1.55 万星。".into(),
+            change_category: "wording".into(),
+            basis: "依据校对两栏终审签发".into(),
+            signed_scope: "图文标题、正文、标签与卡片文案".into(),
+            audience: None,
+            cover_text: None,
+        }).unwrap();
+        assert_eq!(signed["handoff"]["state"], "signed");
+        let approved: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM draft_reviews WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND channel='social_card' AND rev=2 AND decision='approved')",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(approved);
+        let design: (i64, String, String, String) = c.query_row(
+            "SELECT id,kind,assignee,state FROM role_work WHERE request_key=?1",
+            [format!("writing:{id}:social-card-design")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(design.1, "image");
+        assert_eq!(design.2, "平面设计师");
+        assert_eq!(design.3, "assigned");
+        let publish_tasks: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work WHERE day='2026-12-15' AND fact='P-TEST-WH-01' AND kind='publish'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(publish_tasks, 0);
+        let status: String = c.query_row("SELECT status FROM social_card_packs WHERE day='2026-12-15' AND source_fact='P-TEST-WH-01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "approved");
+        let (recipient, body): (String, String) = c.query_row(
+            "SELECT recipient,body FROM workbench_events WHERE event_type='writing.approved' AND entity_id=?1",
+            [&id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(recipient, "平面设计师");
+        let event_body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(event_body["task_id"].as_i64(), Some(design.0));
     }
 }

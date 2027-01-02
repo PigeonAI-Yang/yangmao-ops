@@ -69,6 +69,7 @@ mod relationship;
 mod relationship_parity;
 mod relationship_schedule;
 mod review;
+mod social_cards;
 mod social_overview;
 mod task_admin;
 mod timeline;
@@ -376,6 +377,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     work_handoffs::schema(&c)?;
     writing_handoff::schema(&c)?;
     workbench_webhooks::schema(&c)?;
+    social_cards::schema(&c)?;
     website_blog::schema(&c)?;
     relationship::schema(&c)?;
     relationship_schedule::schema(&c)?;
@@ -861,6 +863,7 @@ async fn save_draft(
         "x" => "X 写手",
         "x_article" => "X 长文编辑",
         x_thread::CHANNEL => "X 写手",
+        social_cards::CHANNEL => "图文写手",
         _ => return Err(invalid(StatusCode::BAD_REQUEST, "未知渠道")),
     };
     let req: Value = serde_json::from_slice(&body)
@@ -932,11 +935,16 @@ async fn save_draft(
             body,
         )?;
         if channel=="x"{next_layout.short_ids()?;}
-        if has_row && rev>0 && old_title == title && old_body == body && previous_layout == next_layout {
+        let social_meta_changed = channel == social_cards::CHANNEL
+            && social_cards::draft_copy_metadata_changed(&tx, &date, &fact, req.get("tags"), req.get("cards_meta"))?;
+        if has_row && rev>0 && old_title == title && old_body == body && previous_layout == next_layout && !social_meta_changed {
             // Even an unchanged draft must validate the selected plan version.
             // This also binds an older, previously unlinked draft without
             // inventing a new content revision or invalidating its approval.
             creative_plan::bind_draft(&tx, &date, &fact, &channel, rev, &plan_item_id, plan_item_version)?;
+            if channel == social_cards::CHANNEL {
+                social_cards::sync_draft_copy(&tx, &date, &fact, title, body, req.get("tags"), req.get("cards_meta"))?;
+            }
             tx.commit().map_err(anyhow::Error::from)?;
             return Ok(());
         }
@@ -976,6 +984,9 @@ async fn save_draft(
         )
         .map_err(anyhow::Error::from)?;
         next_layout.save(&tx, &date, &fact, &channel, rev + 1)?;
+        if channel == social_cards::CHANNEL {
+            social_cards::sync_draft_copy(&tx, &date, &fact, title, body, req.get("tags"), req.get("cards_meta"))?;
+        }
         tx.commit().map_err(anyhow::Error::from)?;
         Ok(())
     };
@@ -993,6 +1004,7 @@ fn channel_owner(channel: &str) -> Option<&'static str> {
         "x" => Some("X 写手"),
         "x_article" => Some("X 长文编辑"),
         x_thread::CHANNEL => Some("X 写手"),
+        social_cards::CHANNEL => Some("图文写手"),
         _ => None,
     }
 }
@@ -1769,6 +1781,14 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/intake-closeout",get(intake_closeout::status).post(intake_closeout::confirm))
                 .route("/api/timeline",get(timeline::read))
                 .route("/api/social-overview",get(social_overview::read))
+                .route("/api/social-cards",get(social_cards::list).post(social_cards::create))
+                .route("/api/social-cards/import-dir",post(social_cards::import_dir))
+                .route("/api/social-cards/:id",get(social_cards::read_one).put(social_cards::update))
+                .route("/api/social-cards/:id/attach-images",post(social_cards::attach_images)
+                    .layer(axum::extract::DefaultBodyLimit::max(24*1024*1024)))
+                .route("/api/social-cards/:id/images/:index",get(social_cards::image))
+                .route("/api/social-cards/:id/download.zip",get(social_cards::download_zip))
+                .route("/api/social-cards/:id/manual-status",post(social_cards::manual_status))
                 .route("/api/task-admin",get(task_admin::read))
                 .route("/api/browser-routing",get(browser_routing::view).post(browser_routing::update))
                 .route("/api/browser-routing/open",axum::routing::post(browser_routing::open_business))
