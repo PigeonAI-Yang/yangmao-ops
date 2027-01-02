@@ -24,6 +24,9 @@ jobs:
     name: Server bin clippy, tests, and build (Windows)
     runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 30
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -42,6 +45,9 @@ jobs:
     name: Frontend typecheck and production build
     runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 15
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -69,6 +75,9 @@ jobs:
     name: Repo guardrails, extension lint and syntax
     runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 10
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -104,6 +113,9 @@ jobs:
     name: Guardrail tamper and ratchet check
     runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 5
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository with full history
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -123,6 +135,9 @@ jobs:
     name: Extension isolated behavior tests
     runs-on: [self-hosted, Windows, X64, yangmao-ops]
     timeout-minutes: 15
+    env:
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 12
     env:
       PYTHONUTF8: "1"
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
     defaults:
       run:
         working-directory: tools/daily-video

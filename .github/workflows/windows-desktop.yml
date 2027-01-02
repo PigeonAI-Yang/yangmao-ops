@@ -22,6 +22,8 @@ jobs:
       CARGO_TARGET_DIR: J:\actions-runners\yangmao-ops\cargo-target-desktop
       CARGO_TERM_COLOR: always
       npm_config_cache: J:\actions-runners\yangmao-ops\npm-cache
+      TEMP: J:\actions-runners\yangmao-ops\_work\_temp
+      TMP: J:\actions-runners\yangmao-ops\_work\_temp
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out repository
