@@ -66,7 +66,9 @@ node materialize.mjs material.json outdir/
 
 #    块内软换行不是新正文块：materialize 把它序列化为 Markdown 行尾硬换行（`\`），
 #    md.js 往返还原为同一段内 <br>/`\n`；连续同类 ul/ol 项之间不插空行，
-#    避免一个有序列表被拆成多组重新编号。
+#    避免一个有序列表被拆成多组重新编号。行内 strong/em/link/code 显式序列化；
+#    em 首尾空白留在 * 外侧，未知 kind、无效 link 或不能安全往返的边界只保留原文，
+#    绝不生成空链接。
 
 # 3) 发布（production=真稿留网并自动落账 x_local_dispatch；手工直跑 carrier=x-article-publish-shell）
 node publish-article.mjs outdir/note.md --mode production --fact D-20261208-0002 \

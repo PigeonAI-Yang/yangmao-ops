@@ -64,11 +64,13 @@ mod prefill;
 mod process;
 mod process_priority;
 mod public_read;
+mod publish_closeout;
 mod publish_work;
 mod relationship;
 mod relationship_parity;
 mod relationship_schedule;
 mod review;
+mod shop_price_sentinel;
 mod social_cards;
 mod social_overview;
 mod task_admin;
@@ -377,6 +379,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     work_handoffs::schema(&c)?;
     writing_handoff::schema(&c)?;
     workbench_webhooks::schema(&c)?;
+    shop_price_sentinel::schema(&c)?;
     social_cards::schema(&c)?;
     website_blog::schema(&c)?;
     relationship::schema(&c)?;
@@ -1826,6 +1829,9 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/media/:fact/:id",get(layout::read_media))
                 .route("/api/days/:date/calendar",get(calendar::read).post(calendar::apply))
                 .route("/api/role-work/open",get(work_handoffs::read_open))
+                .route("/api/shop-price-sentinel",get(shop_price_sentinel::read))
+                .route("/api/shop-price-sentinel/check",post(shop_price_sentinel::check))
+                .route("/api/shop-price-sentinel/daily-brief",get(shop_price_sentinel::daily_brief))
                 .route("/api/website-blog",get(website_blog::read))
                 .route("/api/website-blog/freshness",get(website_blog::freshness))
                 .route("/api/website-blog/backfill-x-articles",axum::routing::post(website_blog::backfill))
@@ -1846,6 +1852,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/daily-video-publish",get(daily_video_publish::read_day))
                 .route("/api/days/:date/daily-video-publish/dispatch",post(daily_video_publish::dispatch_day))
                 .route("/api/days/:date/daily-video-publish/jobs/:id/cancel",post(daily_video_publish::cancel_job))
+                .route("/api/daily-video/deliver",post(daily_video_publish::deliver_daily_video))
                 .route("/api/daily-video-publish/config",get(daily_video_publish::get_config).post(daily_video_publish::save_config))
                 .route("/api/daily-video-publish/transport",post(daily_video_publish::transport))
                 .route("/api/publisher/overview",get(daily_video_publish::publisher_overview))

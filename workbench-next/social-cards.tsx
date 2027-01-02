@@ -1,4 +1,5 @@
 import React,{useCallback,useEffect,useState} from "react";
+import {copyText} from "./clipboard";
 import {bjDay} from "./controls";
 import {Icon} from "./icons";
 import {Badge,Button,EmptyState,LinkAction,PageHeader,Panel} from "./primitives";
@@ -69,13 +70,6 @@ async function postJson<T>(url:string,body:unknown):Promise<T>{
   const res=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
   if(!res.ok)throw new Error(await readError(res));
   return res.json();
-}
-function copyText(text:string){
-  if(navigator.clipboard?.writeText)return navigator.clipboard.writeText(text);
-  const node=document.createElement("textarea");
-  node.value=text;node.style.position="fixed";node.style.opacity="0";
-  document.body.appendChild(node);node.select();document.execCommand("copy");node.remove();
-  return Promise.resolve();
 }
 function shiftDay(day:string,delta:number){
   const at=new Date(day+"T00:00:00+08:00");

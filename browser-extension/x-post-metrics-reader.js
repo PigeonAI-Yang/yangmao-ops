@@ -15,13 +15,13 @@
   // 卡片内引用容器：role=link 且内含状态链接或时间元素才算引用卡——
   // 「Show more」类 role=link 不含二者,不误伤。
   function quoteRootsOf(card) {
-    return [...card.querySelectorAll('[role="link"],[data-testid="quoteTweet"]')]
+    return [...card.querySelectorAll('div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]')]
       .filter(el => el.querySelector('a[href*="/status/"]') || el.querySelector('time[datetime]') ||
         el.querySelector('[data-testid="tweetText"],[data-testid="quoteTweet"]'));
   }
   function inQuote(card, node) {
     const quotes = quoteRootsOf(card);
-    const q = node.closest('[role="link"],[data-testid="quoteTweet"]');
+    const q = node.closest('div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]');
     return Boolean(q && card.contains(q) && quotes.includes(q));
   }
   // own 域：属于本卡、且不在引用卡内、也不跨引用卡容器。

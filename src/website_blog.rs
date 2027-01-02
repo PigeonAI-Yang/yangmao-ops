@@ -58,7 +58,30 @@ pub(crate) fn schema(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS ix_website_publications_status
           ON website_publications(status,source_day);
         CREATE INDEX IF NOT EXISTS ix_website_publications_role
-          ON website_publications(role_work_id);",
+          ON website_publications(role_work_id);
+        CREATE TABLE IF NOT EXISTS website_daily_video_syncs(
+          id INTEGER PRIMARY KEY,
+          day TEXT NOT NULL UNIQUE,
+          title_zh TEXT NOT NULL,
+          title_en TEXT NOT NULL DEFAULT '',
+          title_zh_hant TEXT NOT NULL DEFAULT '',
+          role_work_id INTEGER NOT NULL REFERENCES role_work(id),
+          status TEXT NOT NULL CHECK(status IN ('pending_sync','published')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_website_daily_video_syncs_status
+          ON website_daily_video_syncs(status,day);
+        CREATE TABLE IF NOT EXISTS website_daily_video_sync_platforms(
+          sync_id INTEGER NOT NULL REFERENCES website_daily_video_syncs(id),
+          day TEXT NOT NULL,
+          platform TEXT NOT NULL,
+          job_id INTEGER NOT NULL,
+          published_url TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(day,platform)
+        );",
     )?;
     Ok(())
 }
@@ -241,6 +264,265 @@ pub(crate) fn ensure_x_article_sync_tx(
     let row = publication_by_id(c, id)?.expect("inserted website publication");
     emit_sync_required(c, id, &row)?;
     Ok((id, role, true))
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_line(value: &str) -> Option<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn latin_title_candidate(value: Option<String>) -> Option<String> {
+    value.filter(|s| {
+        let latin = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        let cjk = s
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .count();
+        latin >= 4 && latin > cjk
+    })
+}
+
+fn daily_video_title_parts(payload: &Value) -> (String, String, String) {
+    let meta = &payload["daily_video"];
+    let meta_zh = non_empty(meta["title_zh"].as_str());
+    let meta_en = non_empty(meta["title_en"].as_str())
+        .or_else(|| latin_title_candidate(non_empty(meta["x_first_line"].as_str())))
+        .or_else(|| latin_title_candidate(payload["text"].as_str().and_then(first_line)))
+        .unwrap_or_default();
+    let meta_hant = non_empty(meta["title_zh_hant"].as_str());
+    let payload_title = non_empty(payload["title"].as_str())
+        .or_else(|| non_empty(payload["shortTitle"].as_str()))
+        .or_else(|| payload["text"].as_str().and_then(first_line));
+    let zh = meta_zh
+        .or_else(|| payload_title.clone())
+        .unwrap_or_else(|| "羊毛团日报".to_owned());
+    let hant = meta_hant
+        .or_else(|| non_empty(payload["title"].as_str()))
+        .unwrap_or_else(|| zh.clone());
+    (zh, meta_en, hant)
+}
+
+fn daily_video_platform_rows(c: &Connection, day: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut q = c.prepare(
+        "SELECT platform,published_url FROM website_daily_video_sync_platforms WHERE day=?1 ORDER BY platform",
+    )?;
+    let rows = q.query_map([day], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    rows.collect()
+}
+
+fn daily_video_brief(
+    day: &str,
+    title_zh: &str,
+    title_en: &str,
+    title_hant: &str,
+    links: &[(String, String)],
+) -> String {
+    let mut out = format!(
+        "日报视频已有平台发布成功，请更新 yangmao-web 的 src/data/published-videos.ts，让官网 /videos 出现 {day} 这期。\n\
+         业务日：{day}\n中文标题：{title_zh}\n英文标题：{}\nYouTube 繁体标题：{}\n\
+         要求：新增/更新 id 为 daily-{day} 的条目；publishedAt 使用业务日；标题和摘要保持双语，publish.json 未提供英文标题时请按日报内容补译；不要改动 yangmao-ops。\n\
+         已确认平台链接：",
+        if title_en.is_empty() { "（publish.json 未提供，需补译）" } else { title_en },
+        if title_hant.is_empty() { "（未提供）" } else { title_hant },
+    );
+    for (platform, url) in links {
+        out.push_str(&format!("\n- {platform}: {url}"));
+    }
+    out.push_str(
+        "\n后续平台发布成功时工作台会补齐本任务与台账链接；同一 day+platform 不重复派生。",
+    );
+    out
+}
+
+fn daily_video_sync_json(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    let row = c.query_row(
+        "SELECT id,day,title_zh,title_en,title_zh_hant,role_work_id,status,created_at,updated_at
+         FROM website_daily_video_syncs WHERE id=?1",
+        [id],
+        |r| Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        )),
+    ).optional()?;
+    let Some((
+        id,
+        day,
+        title_zh,
+        title_en,
+        title_hant,
+        role_work_id,
+        status,
+        created_at,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let links = daily_video_platform_rows(c, &day)?
+        .into_iter()
+        .map(|(platform, url)| json!({"platform":platform,"published_url":url}))
+        .collect::<Vec<_>>();
+    let role = c
+        .query_row(
+            "SELECT assignee,recipient,state,brief FROM role_work WHERE id=?1",
+            [role_work_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(Some(json!({
+        "id": id,
+        "source_kind": "daily_video",
+        "day": day,
+        "title_zh": title_zh,
+        "title_en": title_en,
+        "title_zh_hant": title_hant,
+        "role_work_id": role_work_id,
+        "status": status,
+        "platforms": links,
+        "role_assignee": role.as_ref().map(|r| r.0.clone()),
+        "role_recipient": role.as_ref().map(|r| r.1.clone()),
+        "role_state": role.as_ref().map(|r| r.2.clone()),
+        "role_brief": role.as_ref().map(|r| r.3.clone()),
+        "created_at": created_at,
+        "updated_at": updated_at,
+    })))
+}
+
+pub(crate) fn ensure_daily_video_sync_tx(
+    c: &Connection,
+    day: &str,
+    platform: &str,
+    job_id: i64,
+    published_url: &str,
+    payload: &Value,
+) -> Result<(i64, i64, bool)> {
+    ensure!(
+        !published_url.trim().is_empty(),
+        "日报视频官网同步缺 published_url"
+    );
+    let (title_zh, title_en, title_hant) = daily_video_title_parts(payload);
+    let at = now();
+    let existing = c
+        .query_row(
+            "SELECT id,role_work_id FROM website_daily_video_syncs WHERE day=?1",
+            [day],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let (sync_id, role_id, created) = if let Some((id, role)) = existing {
+        (id, role, false)
+    } else {
+        let role = insert_assigned_role_task(
+            c,
+            day,
+            &format!("website:video-sync:{day}"),
+            "website_sync",
+            &format!("{title_zh} · 官网 /videos 同步单"),
+            "日报视频发布成功，官网 /videos 待更新；平台链接正在登记。",
+            &format!("daily-video-{day}"),
+            "写手",
+            "CEO",
+        )?;
+        c.execute(
+            "INSERT INTO website_daily_video_syncs(day,title_zh,title_en,title_zh_hant,role_work_id,status,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,'pending_sync',?6,?6)",
+            params![day, title_zh, title_en, title_hant, role, at],
+        )?;
+        (c.last_insert_rowid(), role, true)
+    };
+
+    c.execute(
+        "INSERT INTO website_daily_video_sync_platforms(sync_id,day,platform,job_id,published_url,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?6)
+         ON CONFLICT(day,platform) DO UPDATE SET
+           sync_id=excluded.sync_id,
+           job_id=excluded.job_id,
+           published_url=excluded.published_url,
+           updated_at=excluded.updated_at",
+        params![sync_id, day, platform, job_id, published_url.trim(), at],
+    )?;
+    c.execute(
+        "UPDATE website_daily_video_syncs SET
+           title_zh=CASE WHEN trim(title_zh)='' OR title_zh='羊毛团日报' THEN ?2 ELSE title_zh END,
+           title_en=CASE WHEN trim(title_en)='' THEN ?3 ELSE title_en END,
+           title_zh_hant=CASE WHEN trim(title_zh_hant)='' THEN ?4 ELSE title_zh_hant END,
+           updated_at=?5
+         WHERE id=?1",
+        params![sync_id, title_zh, title_en, title_hant, at],
+    )?;
+    let (sync_title_zh, sync_title_en, sync_title_hant) = c.query_row(
+        "SELECT title_zh,title_en,title_zh_hant FROM website_daily_video_syncs WHERE id=?1",
+        [sync_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let links = daily_video_platform_rows(c, day)?;
+    let brief = daily_video_brief(
+        day,
+        &sync_title_zh,
+        &sync_title_en,
+        &sync_title_hant,
+        &links,
+    );
+    c.execute(
+        "UPDATE role_work SET brief=?2 WHERE id=?1",
+        params![role_id, brief],
+    )?;
+    if created {
+        crate::workbench_webhooks::emit_tx_keyed(
+            c,
+            "website.sync_required",
+            day,
+            &format!("daily-video-sync-{sync_id}"),
+            &sync_title_zh,
+            "web",
+            "写手",
+            json!({
+                "daily_video_sync_id": sync_id,
+                "source_kind": "daily_video",
+                "source_day": day,
+                "title_zh": sync_title_zh,
+                "title_en": sync_title_en,
+                "title_zh_hant": sync_title_hant,
+                "role_work_id": role_id,
+                "platforms": links.iter().map(|(platform,url)| json!({"platform":platform,"published_url":url})).collect::<Vec<_>>(),
+                "pull_hint": "/api/website-blog",
+            }),
+            Some(&format!("website.sync_required:daily-video:{day}")),
+        )?;
+    }
+    Ok((sync_id, role_id, created))
 }
 
 pub(crate) fn ensure_web_original_tx(
@@ -739,7 +1021,7 @@ pub(crate) struct ListQuery {
 }
 
 fn list_payload(c: &Connection, q: &ListQuery) -> rusqlite::Result<Value> {
-    let mut summary = json!({"pending_sync":0,"zh_published":0,"published":0,"total":0});
+    let mut summary = json!({"pending_sync":0,"zh_published":0,"published":0,"total":0,"daily_video_total":0,"daily_video_pending_sync":0});
     let total: i64 = c.query_row("SELECT COUNT(*) FROM website_publications", [], |r| r.get(0))?;
     summary["total"] = json!(total);
     let mut counts = c.prepare("SELECT status,COUNT(*) FROM website_publications GROUP BY status")?;
@@ -821,7 +1103,39 @@ fn list_payload(c: &Connection, q: &ListQuery) -> rusqlite::Result<Value> {
             Ok(item)
         })
         .collect::<rusqlite::Result<Vec<Value>>>()?;
-    Ok(json!({"summary":summary,"by_day":by_day,"total_matching":total_matching,"limit":limit,"items":items}))
+
+    let video_total: i64 = c.query_row("SELECT COUNT(*) FROM website_daily_video_syncs", [], |r| r.get(0))?;
+    let video_pending: i64 = c.query_row(
+        "SELECT COUNT(*) FROM website_daily_video_syncs WHERE status='pending_sync'",
+        [],
+        |r| r.get(0),
+    )?;
+    summary["daily_video_total"] = json!(video_total);
+    summary["daily_video_pending_sync"] = json!(video_pending);
+    let video_ids: Vec<i64> = if let Some(day) = q.day.as_deref() {
+        let mut video_stmt = c.prepare(
+            "SELECT id FROM website_daily_video_syncs WHERE day=?1 ORDER BY day DESC,id DESC",
+        )?;
+        let ids = video_stmt
+            .query_map([day], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids
+    } else {
+        let mut video_stmt = c.prepare(
+            "SELECT id FROM website_daily_video_syncs ORDER BY day DESC,id DESC LIMIT ?1",
+        )?;
+        let ids = video_stmt
+            .query_map([limit as i64], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids
+    };
+    let mut daily_video_syncs = Vec::new();
+    for id in video_ids {
+        if let Some(row) = daily_video_sync_json(c, id)? {
+            daily_video_syncs.push(row);
+        }
+    }
+    Ok(json!({"summary":summary,"by_day":by_day,"total_matching":total_matching,"limit":limit,"items":items,"daily_video_syncs":daily_video_syncs}))
 }
 
 pub(crate) async fn read(
@@ -990,6 +1304,36 @@ mod tests {
              VALUES (?1,?2,?3,'x_article',1,'digest','CEO','@ymtuanlive','direct:article-workbench','','https://x.com',?4,?4,?5,?4,?6,?7,?8,?4)",
             params![task, day, fact, format!("{day}T10:00:00+08:00"), state, payload, post, outcome],
         ).unwrap();
+    }
+
+    #[test]
+    fn daily_video_title_parts_uses_x_first_line_as_english_only_when_latin() {
+        let payload = json!({
+            "daily_video": {
+                "title_zh": "中文标题",
+                "title_zh_hant": "繁體標題",
+                "x_first_line": "OpenAI resets free credits again"
+            }
+        });
+        let (_, title_en, _) = daily_video_title_parts(&payload);
+        assert_eq!(title_en, "OpenAI resets free credits again");
+
+        let explicit = json!({
+            "daily_video": {
+                "title_zh": "中文标题",
+                "title_en": "Explicit English title",
+                "x_first_line": "Other English first line"
+            }
+        });
+        assert_eq!(daily_video_title_parts(&explicit).1, "Explicit English title");
+
+        let chinese_first_line = json!({
+            "daily_video": {
+                "title_zh": "中文标题",
+                "x_first_line": "OpenAI 连着 4 天重置额度，今天还有哪些 AI 羊毛"
+            }
+        });
+        assert_eq!(daily_video_title_parts(&chinese_first_line).1, "");
     }
 
     #[test]

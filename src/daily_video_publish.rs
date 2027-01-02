@@ -21,6 +21,7 @@ use std::{
 
 const MEDIA_ROOT: &str = "G:/Yangmao-Media/video";
 const PLATFORMS: [&str; 4] = ["bilibili", "channels", "youtube", "x"];
+const BILI_PINNED_COMMENT_FILE: &str = "B站置顶评论-章节导读.txt";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1032,6 +1033,11 @@ fn load_job_by_id(c: &Connection, id: i64) -> Result<Option<Value>> {
     let Some(mut job) = row else {
         return Ok(None);
     };
+    if job["platform"].as_str() == Some("bilibili") {
+        let delivery_dir = job["delivery_dir"].as_str().unwrap_or("").to_string();
+        let payload = job["payload"].take();
+        job["payload"] = payload_with_bilibili_pinned_comment(payload, &delivery_dir);
+    }
     let segs = list_reply_segments(c, id)?;
     let delete_targets = list_delete_targets(c, id)?;
     if let Some(obj) = job.as_object_mut() {
@@ -1102,6 +1108,56 @@ fn read_opt_text(dir: &FsPath, names: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+
+fn read_bilibili_pinned_comment(delivery_dir: &FsPath) -> String {
+    read_opt_text(delivery_dir, &[BILI_PINNED_COMMENT_FILE])
+}
+
+fn manifest_with_bilibili_pinned_comment(mut manifest: Value, delivery_dir: &FsPath) -> Value {
+    let existing = manifest["platforms"]["bilibili"]["pinned_comment"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let text = existing.unwrap_or_else(|| read_bilibili_pinned_comment(delivery_dir));
+    if !text.is_empty() {
+        if let Some(bilibili) = manifest
+            .get_mut("platforms")
+            .and_then(|platforms| platforms.get_mut("bilibili"))
+            .and_then(Value::as_object_mut)
+        {
+            bilibili.insert("pinned_comment".into(), json!(text));
+        }
+    }
+    manifest
+}
+
+fn payload_with_bilibili_pinned_comment(mut payload: Value, delivery_dir: &str) -> Value {
+    if delivery_dir.trim().is_empty()
+        || payload["pinned_comment"].as_str().is_some_and(|s| !s.trim().is_empty())
+    {
+        return payload;
+    }
+    let text = read_bilibili_pinned_comment(FsPath::new(delivery_dir));
+    if !text.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("pinned_comment".into(), json!(text));
+        }
+    }
+    payload
+}
+
+fn enrich_bilibili_pinned_comment_rows(rows: &mut [Value]) {
+    for row in rows {
+        if row["platform"].as_str() != Some("bilibili") {
+            continue;
+        }
+        let delivery_dir = row["delivery_dir"].as_str().unwrap_or("").to_string();
+        let payload = row["payload"].take();
+        row["payload"] = payload_with_bilibili_pinned_comment(payload, &delivery_dir);
+    }
 }
 
 fn collect_delivery_candidates(dir: &FsPath, day: &str, depth: usize, out: &mut Vec<(bool, u128, PathBuf)>) {
@@ -1223,6 +1279,7 @@ fn synthesize_manifest(day: &str, delivery_dir: &FsPath, site_root: &FsPath) -> 
     let x_mp4 = format!("{day}-yangmao-X.mp4");
     let yt_mp4 = format!("YouTube-繁中/{day}-yangmao-zh-Hant.mp4");
     let yt_srt = format!("YouTube-繁中/{day}-yangmao-zh-Hant.srt");
+    let pinned_comment = read_bilibili_pinned_comment(delivery_dir);
 
     let mut covers = serde_json::Map::new();
     for (k, rel) in [
@@ -1253,6 +1310,7 @@ fn synthesize_manifest(day: &str, delivery_dir: &FsPath, site_root: &FsPath) -> 
                 "copyright": "original",
                 "creation_statement": "none",
                 "collection": "",
+                "pinned_comment": pinned_comment,
                 "covers": ["4x3", "bili-16x9"]
             },
             "channels": {
@@ -1359,6 +1417,7 @@ fn list_jobs_for_day(c: &Connection, day: &str) -> Result<Vec<Value>> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    enrich_bilibili_pinned_comment_rows(&mut rows);
     for row in &mut rows {
         if let Some(job_id) = row["id"].as_i64() {
             let segs = list_reply_segments(c, job_id)?;
@@ -1435,6 +1494,7 @@ pub async fn read_day(
             } else {
                 synthesize_manifest(&day, &dir, &site_root)
             };
+            let manifest = manifest_with_bilibili_pinned_comment(manifest, &dir);
             let assets = resolve_assets(&dir, &manifest);
             (
                 Some(dir.to_string_lossy().replace('\\', "/")),
@@ -1475,6 +1535,53 @@ fn resolve_abs(base: &FsPath, raw: &str) -> String {
         t.replace('\\', "/")
     } else {
         base.join(t).to_string_lossy().replace('\\', "/")
+    }
+}
+
+fn https_url_host(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit('@').next()?.split(':').next()?.trim();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn validate_platform_published_url(
+    platform: &str,
+    raw: &str,
+) -> std::result::Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 500 || url.bytes().any(|b| b <= 32) {
+        return Err("published_url 必须是不含空白的 https 链接".to_string());
+    }
+    if platform == "x" {
+        return parse_x_status_id(url)
+            .map(|(_, canonical)| canonical)
+            .ok_or_else(|| "published_url 不是有效的 X status URL".to_string());
+    }
+    let Some(host) = https_url_host(url) else {
+        return Err("published_url 必须使用 https".to_string());
+    };
+    let lower = url.to_ascii_lowercase();
+    let ok = match platform {
+        "bilibili" => {
+            ((host == "www.bilibili.com" || host == "bilibili.com") && lower.contains("/video/bv"))
+                || host == "b23.tv"
+        }
+        "channels" => (host == "weixin.qq.com" || host == "wechat.com") && lower.contains("sph"),
+        "youtube" => {
+            (host == "www.youtube.com" || host == "youtube.com")
+                && (lower.contains("/watch?") || lower.contains("/shorts/"))
+                || host == "youtu.be"
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(url.to_string())
+    } else {
+        Err(format!(
+            "published_url 与平台 {platform} 的公开链接形态不符"
+        ))
     }
 }
 
@@ -2445,14 +2552,14 @@ pub async fn transport(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let row: Option<(String, String, Option<String>)> = tx
+            let row: Option<(String, String, Option<String>, String, String, String)> = tx
                 .query_row(
-                    "SELECT state, progress_json, published_url FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
+                    "SELECT state, progress_json, published_url, day, platform, payload_json FROM daily_video_publish_jobs WHERE id=?1 AND lease=?2",
                     params![id, lease],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let Some((state, prog_raw, existing_url)) = row else {
+            let Some((state, prog_raw, existing_url, job_day, job_platform, job_payload_raw)) = row else {
                 return Err(invalid(StatusCode::CONFLICT, "租约无效或任务已取消"));
             };
             if !matches!(state.as_str(), "claimed" | "running") {
@@ -2545,10 +2652,24 @@ pub async fn transport(
                     at,
                     serde_json::to_string(&progress)?,
                     result_json,
-                    final_published_url,
+                    final_published_url.clone(),
                     error,
                 ],
             )?;
+            if next_state == "published" {
+                if let Some(url) = final_published_url.as_deref() {
+                    let payload: Value =
+                        serde_json::from_str(&job_payload_raw).unwrap_or_else(|_| json!({}));
+                    crate::website_blog::ensure_daily_video_sync_tx(
+                        &tx,
+                        &job_day,
+                        &job_platform,
+                        id,
+                        url,
+                        &payload,
+                    )?;
+                }
+            }
             json!({"ok": true, "state": next_state, "published_url": final_published_url})
         }
         _ => return Err(invalid(StatusCode::BAD_REQUEST, "未知 transport action")),
@@ -3249,6 +3370,19 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
                 format!("{shared_title}\n\n{shared_desc}")
             }
         });
+    let fallback_pinned_comment = pj_manifest
+        .as_ref()
+        .map(|(base, _)| read_bilibili_pinned_comment(base))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let direct = read_bilibili_pinned_comment(dir);
+            if direct.is_empty() {
+                find_text_by_keywords(&texts, &["b站置顶评论-章节导读", "置顶评论-章节导读"], &[])
+            } else {
+                Some(direct)
+            }
+        })
+        .unwrap_or_default();
 
     let mut drafts = json!({
         "bilibili": {
@@ -3262,6 +3396,7 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
             "collection": cfg.bilibili.collection,
             "copyright": cfg.bilibili.copyright,
             "creation_statement": cfg.bilibili.creation_statement,
+            "pinned_comment": fallback_pinned_comment,
             "auto_submit": cfg.bilibili.auto_submit
         },
         "channels": {
@@ -3331,6 +3466,9 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
             if let Some(d) = b["desc"].as_str().filter(|s| !s.trim().is_empty()) {
                 drafts["bilibili"]["desc"] = json!(d);
                 shared_desc = d.to_string();
+            }
+            if let Some(pinned) = b["pinned_comment"].as_str().filter(|s| !s.trim().is_empty()) {
+                drafts["bilibili"]["pinned_comment"] = json!(pinned.trim());
             }
             if let Some(arr) = b["tags"].as_array() {
                 let tags: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -3464,6 +3602,370 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
     }))
 }
 
+fn valid_delivery_day(day: &str) -> Result<()> {
+    ensure!(
+        chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok(),
+        "业务日必须是 YYYY-MM-DD：{day}"
+    );
+    Ok(())
+}
+
+fn normalize_delivery_dir_input(raw: &str) -> Result<PathBuf> {
+    let cleaned = raw.trim().trim_matches('"');
+    ensure!(!cleaned.is_empty(), "缺少交付目录 delivery_dir");
+    let path = PathBuf::from(cleaned);
+    if path.is_file() && path.file_name().is_some_and(|n| n == "publish.json") {
+        return path
+            .parent()
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("publish.json 缺少父目录"));
+    }
+    ensure!(path.is_dir(), "交付目录不存在或不是文件夹：{cleaned}");
+    Ok(path)
+}
+
+fn read_publish_manifest(delivery_dir: &FsPath) -> Result<Value> {
+    let path = delivery_dir.join("publish.json");
+    ensure!(
+        path.is_file(),
+        "交付目录缺少 publish.json：{}",
+        delivery_dir.display()
+    );
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| anyhow!("读取 publish.json 失败：{}：{e}", path.display()))?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| anyhow!("publish.json 不是有效 JSON：{}：{e}", path.display()))
+}
+
+fn first_nonempty_line(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn delivery_registration_meta(day: &str, scanned: &Value, manifest: &Value) -> Value {
+    let drafts = &scanned["drafts"];
+    let title_zh = drafts["bilibili"]["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            scanned["shared"]["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("羊毛团日报")
+        .trim()
+        .to_string();
+    let title_zh_hant = drafts["youtube"]["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let x_first_line = drafts["x"]["text"]
+        .as_str()
+        .map(first_nonempty_line)
+        .unwrap_or_default();
+    let title_en = manifest["title_en"]
+        .as_str()
+        .or_else(|| manifest["platforms"]["x"]["title_en"].as_str())
+        .or_else(|| manifest["platforms"]["youtube"]["title_en"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    json!({
+        "day": day,
+        "source": "publish_json",
+        "title_zh": title_zh,
+        "title_en": title_en,
+        "title_zh_hant": title_zh_hant,
+        "x_first_line": x_first_line,
+    })
+}
+
+fn validate_delivery_payloads(
+    delivery_dir: &FsPath,
+    scanned: &Value,
+    manifest: &Value,
+    day: &str,
+) -> Result<BTreeMap<String, Value>> {
+    let meta = delivery_registration_meta(day, scanned, manifest);
+    let mut out = BTreeMap::new();
+    for platform in PLATFORMS {
+        let draft = scanned["drafts"][platform].clone();
+        ensure!(
+            draft.is_object(),
+            "publish.json 扫描结果缺 {platform} draft"
+        );
+        let mut payload = validate_platform_payload(platform, delivery_dir, &draft)
+            .map_err(|e| anyhow!("{platform} 发布载荷无效：{e:#}"))?;
+        payload["daily_video"] = meta.clone();
+        out.insert(platform.to_string(), payload);
+    }
+    Ok(out)
+}
+
+fn prepare_delivery_registration(
+    db: &FsPath,
+    delivery_dir: &FsPath,
+    explicit_day: Option<&str>,
+) -> Result<(String, Value, BTreeMap<String, Value>)> {
+    let manifest = read_publish_manifest(delivery_dir)?;
+    let manifest_day = manifest["day"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(day) = manifest_day {
+        valid_delivery_day(day)?;
+    }
+    let path_day = business_day_from_dir(&delivery_dir.to_string_lossy());
+    let day = explicit_day
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| manifest_day.map(str::to_string))
+        .or(path_day)
+        .ok_or_else(|| anyhow!("无法从 publish.json 或路径判断业务日，请显式传 day"))?;
+    valid_delivery_day(&day)?;
+    if let Some(manifest_day) = manifest_day {
+        ensure!(
+            manifest_day == day,
+            "publish.json 业务日 {manifest_day} 与请求业务日 {day} 不一致"
+        );
+    }
+    let cfg = {
+        let c = connection(db)?;
+        load_config(&c)?.0
+    };
+    let scanned =
+        scan_directory(delivery_dir, &cfg).map_err(|e| anyhow!("扫描交付目录失败：{e:#}"))?;
+    ensure!(
+        scanned["has_publish_json"].as_bool().unwrap_or(false),
+        "交付目录 publish.json 未被扫描识别"
+    );
+    let payloads = validate_delivery_payloads(delivery_dir, &scanned, &manifest, &day)?;
+    Ok((day, scanned, payloads))
+}
+
+fn register_prepared_delivery(
+    db: &FsPath,
+    day: &str,
+    delivery_dir: &FsPath,
+    scanned: &Value,
+    payloads: &BTreeMap<String, Value>,
+) -> Result<Value> {
+    let delivery = delivery_dir.to_string_lossy().replace('\\', "/");
+    let label = scanned["label"].as_str().unwrap_or("日报成片交付");
+    let at = Utc::now().to_rfc3339();
+    let mut c = connection(db)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut created_ids = Vec::new();
+    let mut created_platforms = Vec::new();
+    let mut existing = Vec::new();
+    for platform in PLATFORMS {
+        if let Some((id, state)) = tx
+            .query_row(
+                "SELECT id,state FROM daily_video_publish_jobs WHERE day=?1 AND platform=?2 ORDER BY id DESC LIMIT 1",
+                params![day, platform],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            existing.push(json!({"platform":platform,"job_id":id,"state":state}));
+            continue;
+        }
+        let payload = payloads
+            .get(platform)
+            .ok_or_else(|| anyhow!("内部错误：缺 {platform} 发布载荷"))?;
+        if platform == "x" {
+            check_parent_reconciliation_conflict(&tx, payload)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            check_x_delete_target_conflicts(&tx, &delete_targets_from_payload(payload))
+                .map_err(|e| anyhow!("{e:?}"))?;
+        }
+        let auto_submit = payload["auto_submit"].as_bool().unwrap_or(false);
+        tx.execute(
+            "INSERT INTO daily_video_publish_jobs(
+               day,platform,state,auto_submit,delivery_dir,payload_json,created_at,updated_at
+             ) VALUES (?1,?2,'queued',?3,?4,?5,?6,?6)",
+            params![
+                day,
+                platform,
+                auto_submit,
+                delivery,
+                payload.to_string(),
+                at
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        if platform == "x" {
+            insert_reply_segments_from_payload(&tx, id, payload, &at)?;
+            insert_delete_targets_from_payload(&tx, id, payload, &at)?;
+        }
+        created_ids.push(id);
+        created_platforms.push(platform);
+    }
+    tx.execute(
+        "INSERT INTO publisher_recent_dirs(dir,label,last_used_at) VALUES (?1,?2,?3)
+         ON CONFLICT(dir) DO UPDATE SET label=excluded.label,last_used_at=excluded.last_used_at",
+        params![delivery, recent_dir_label(&delivery, label), at],
+    )?;
+    let event_emitted = if created_ids.is_empty() {
+        false
+    } else {
+        crate::workbench_webhooks::emit_tx_keyed(
+            &tx,
+            "video.delivery_ready",
+            day,
+            &format!("daily-video-delivery-{day}"),
+            &format!("羊毛团日报 {day} 成片交付"),
+            "daily_video",
+            "发布",
+            json!({
+                "day": day,
+                "delivery_dir": delivery.clone(),
+                "created_job_ids": created_ids.clone(),
+                "created_platforms": created_platforms.clone(),
+                "existing_platforms": existing.clone(),
+                "pull_hint": "/api/publisher/overview",
+            }),
+            Some(&format!("video.delivery_ready:{day}")),
+        )?
+    };
+    tx.commit()?;
+    let jobs = list_recent_jobs(&c, 20)?;
+    Ok(json!({
+        "ok": true,
+        "day": day,
+        "delivery_dir": delivery,
+        "created_ids": created_ids,
+        "created_platforms": created_platforms,
+        "existing_platforms": existing,
+        "created_count": created_ids.len(),
+        "deduplicated": created_ids.is_empty() && !existing.is_empty(),
+        "event_emitted": event_emitted,
+        "jobs": jobs,
+    }))
+}
+
+fn register_delivery_location(
+    db: &FsPath,
+    delivery_dir: &FsPath,
+    explicit_day: Option<&str>,
+) -> Result<Value> {
+    let (day, scanned, payloads) = prepare_delivery_registration(db, delivery_dir, explicit_day)?;
+    register_prepared_delivery(db, &day, delivery_dir, &scanned, &payloads)
+}
+
+pub(crate) fn scan_media_root_delivery(
+    db: &FsPath,
+    media_root: &FsPath,
+    day: &str,
+) -> Result<Option<Value>> {
+    valid_delivery_day(day)?;
+    let Some((delivery_dir, has_publish_json)) = find_latest_delivery(media_root, day) else {
+        return Ok(None);
+    };
+    if !has_publish_json {
+        return Ok(None);
+    }
+
+    let c = connection(db)?;
+    let mut existing = Vec::new();
+    for platform in PLATFORMS {
+        if let Some((id, state)) = c
+            .query_row(
+                "SELECT id,state FROM daily_video_publish_jobs WHERE day=?1 AND platform=?2 ORDER BY id DESC LIMIT 1",
+                params![day, platform],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            existing.push(json!({"platform":platform,"job_id":id,"state":state}));
+        }
+    }
+    if existing.len() == PLATFORMS.len() {
+        let jobs = list_recent_jobs(&c, 20)?;
+        return Ok(Some(json!({
+            "ok": true,
+            "day": day,
+            "delivery_dir": delivery_dir.to_string_lossy().replace('\\', "/"),
+            "created_ids": [],
+            "created_platforms": [],
+            "existing_platforms": existing,
+            "created_count": 0,
+            "deduplicated": true,
+            "event_emitted": false,
+            "jobs": jobs,
+        })));
+    }
+    drop(c);
+    register_delivery_location(db, &delivery_dir, Some(day)).map(Some)
+}
+
+pub(crate) fn tick(app: &App) -> Result<()> {
+    if !app.daily {
+        return Ok(());
+    }
+    let today = (Utc::now() + Duration::hours(8)).date_naive();
+    for offset in 0..=1 {
+        let day = (today - Duration::days(offset))
+            .format("%Y-%m-%d")
+            .to_string();
+        if let Err(e) = scan_media_root_delivery(&app.db, FsPath::new(MEDIA_ROOT), &day) {
+            eprintln!("日报视频成片交付扫描失败（{day}）：{e:#}");
+        }
+    }
+    Ok(())
+}
+
+pub async fn deliver_daily_video(
+    State(app): State<Arc<App>>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    same_host(&app, &h)?;
+    let explicit_day = v["day"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(day) = explicit_day.as_deref() {
+        valid_day(day)?;
+    }
+    let raw_dir = v["delivery_dir"].as_str().unwrap_or("").trim();
+    let delivery_dir = if raw_dir.is_empty() {
+        let day = explicit_day.clone().unwrap_or_else(|| {
+            (Utc::now() + Duration::hours(8))
+                .format("%Y-%m-%d")
+                .to_string()
+        });
+        let Some((dir, has_publish_json)) = find_latest_delivery(FsPath::new(MEDIA_ROOT), &day)
+        else {
+            return Err(invalid(
+                StatusCode::NOT_FOUND,
+                &format!("未发现 {day} 的日报成片交付目录"),
+            ));
+        };
+        if !has_publish_json {
+            return Err(invalid(
+                StatusCode::NOT_FOUND,
+                &format!("{day} 成片目录已发现，但 publish.json 尚未落盘"),
+            ));
+        }
+        dir
+    } else {
+        normalize_delivery_dir_input(raw_dir)
+            .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?
+    };
+    let out = register_delivery_location(&app.db, &delivery_dir, explicit_day.as_deref())
+        .map_err(|e| invalid(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(out))
+}
+
 fn list_recent_jobs(c: &Connection, limit: i64) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(
         "SELECT id, day, platform, state, auto_submit, delivery_dir, payload_json, schedule,
@@ -3500,6 +4002,7 @@ fn list_recent_jobs(c: &Connection, limit: i64) -> Result<Vec<Value>> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    enrich_bilibili_pinned_comment_rows(&mut rows);
     for row in &mut rows {
         if let Some(job_id) = row["id"].as_i64() {
             let segs = list_reply_segments(c, job_id)?;
@@ -4370,14 +4873,14 @@ pub async fn publisher_reconcile_job(
     let at = Utc::now().to_rfc3339();
     let mut c = connection(&app.db)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let job_row: Option<(String, String, Option<String>, String)> = tx
+    let job_row: Option<(String, String, Option<String>, String, String, String)> = tx
         .query_row(
-            "SELECT state, progress_json, published_url, payload_json FROM daily_video_publish_jobs WHERE id=?1",
+            "SELECT state, progress_json, published_url, payload_json, day, platform FROM daily_video_publish_jobs WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((job_state, prog_raw, existing_root_url, job_payload_raw)) = job_row else {
+    let Some((job_state, prog_raw, existing_root_url, job_payload_raw, job_day, job_platform)) = job_row else {
         return Err(invalid(StatusCode::NOT_FOUND, "未找到对应的发布任务"));
     };
     if matches!(job_state.as_str(), "queued" | "claimed" | "running") {
@@ -4385,6 +4888,47 @@ pub async fn publisher_reconcile_job(
     }
 
     let mut progress: Vec<Value> = serde_json::from_str(&prog_raw).unwrap_or_default();
+
+    if job_platform != "x"
+        && seg_idx == 0
+        && v["delete_target_index"].as_i64().is_none()
+        && resolution == "confirmed_published"
+    {
+        let raw_url = v["published_url"].as_str().unwrap_or("").trim();
+        let canonical_url = validate_platform_published_url(&job_platform, raw_url)
+            .map_err(|msg| invalid(StatusCode::BAD_REQUEST, &msg))?;
+        if let Some(old_url) = existing_root_url.as_deref() {
+            if old_url != canonical_url {
+                return Err(invalid(
+                    StatusCode::CONFLICT,
+                    "该任务已有不同的 published_url，不能覆盖",
+                ));
+            }
+        }
+        if job_state != "published" {
+            progress.push(json!({"at": at, "step": "reconciled", "message": format!("已人工确认 {job_platform} 发布并回填公开 URL：{canonical_url}")}));
+            tx.execute(
+                "UPDATE daily_video_publish_jobs
+                 SET state='published', published_url=?2, error=NULL, finished_at=coalesce(finished_at,?3),
+                     updated_at=?3, progress_json=?4
+                 WHERE id=?1",
+                params![id, canonical_url, at, serde_json::to_string(&progress)?],
+            )?;
+        }
+        let payload: Value = serde_json::from_str(&job_payload_raw).unwrap_or_else(|_| json!({}));
+        crate::website_blog::ensure_daily_video_sync_tx(
+            &tx,
+            &job_day,
+            &job_platform,
+            id,
+            &canonical_url,
+            &payload,
+        )?;
+        tx.commit()?;
+        let job = load_job_by_id(&c, id)?;
+        return Ok(Json(json!({"ok": true, "job": job})));
+    }
+
     if let Some(delete_idx) = v["delete_target_index"].as_i64() {
         if !matches!(resolution, "confirmed_deleted" | "confirmed_not_deleted") {
             return Err(invalid(
@@ -4510,6 +5054,18 @@ pub async fn publisher_reconcile_job(
              WHERE id=?1",
             params![id, next_job_state, at, serde_json::to_string(&progress)?],
         )?;
+        if next_job_state == "published" {
+            if let Some(url) = existing_root_url.as_deref() {
+                crate::website_blog::ensure_daily_video_sync_tx(
+                    &tx,
+                    &job_day,
+                    &job_platform,
+                    id,
+                    url,
+                    &payload,
+                )?;
+            }
+        }
         tx.commit()?;
         let job = load_job_by_id(&c, id)?;
         return Ok(Json(json!({"ok": true, "job": job})));
@@ -4662,14 +5218,28 @@ pub async fn publisher_reconcile_job(
         } else {
             "failed"
         };
-        let next_url = existing_root_url.or(last_seg_url);
+        let next_url = existing_root_url.clone().or(last_seg_url);
         tx.execute(
             "UPDATE daily_video_publish_jobs
              SET state=?2, published_url=coalesce(?3, published_url), error=NULL,
                  updated_at=?4, progress_json=?5
              WHERE id=?1",
-            params![id, next_job_state, next_url, at, serde_json::to_string(&progress)?],
+            params![id, next_job_state, next_url.clone(), at, serde_json::to_string(&progress)?],
         )?;
+        if next_job_state == "published" {
+            if let Some(url) = next_url.as_deref() {
+                let payload: Value =
+                    serde_json::from_str(&job_payload_raw).unwrap_or_else(|_| json!({}));
+                crate::website_blog::ensure_daily_video_sync_tx(
+                    &tx,
+                    &job_day,
+                    &job_platform,
+                    id,
+                    url,
+                    &payload,
+                )?;
+            }
+        }
     }
 
     tx.commit()?;
@@ -4917,6 +5487,336 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, axum::http::HeaderValue::from_static("127.0.0.1:8774"));
         h
+    }
+
+    fn write_daily_publish_fixture(media_root: &FsPath, day: &str) -> PathBuf {
+        let delivery = media_root.join(format!("{day}-daily/daily-v1/delivery"));
+        fs::create_dir_all(delivery.join("YouTube-繁中")).unwrap();
+        fs::write(
+            delivery.join(format!("{day}-yangmao-zh-CN.mp4")),
+            b"cn-video",
+        )
+        .unwrap();
+        fs::write(delivery.join(format!("{day}-yangmao-X.mp4")), b"x-video").unwrap();
+        fs::write(
+            delivery.join(format!("YouTube-繁中/{day}-yangmao-zh-Hant.mp4")),
+            b"yt-video",
+        )
+        .unwrap();
+        fs::write(
+            delivery.join(format!("YouTube-繁中/{day}-yangmao-zh-Hant.srt")),
+            "1\n00:00:00,000 --> 00:00:01,000\n测试\n",
+        )
+        .unwrap();
+        fs::write(delivery.join("cover-16x9.png"), fake_png_bytes(1920, 1080)).unwrap();
+        fs::write(delivery.join("cover-4x3.png"), fake_png_bytes(1440, 1080)).unwrap();
+        fs::write(delivery.join("cover-3x4.png"), fake_png_bytes(1080, 1440)).unwrap();
+        fs::write(
+            delivery.join("YouTube-繁中/封面-YouTube.jpg"),
+            fake_png_bytes(1920, 1080),
+        )
+        .unwrap();
+        let manifest = json!({
+            "version": 1,
+            "day": day,
+            "revision": "daily-v1",
+            "name": format!("羊毛团日报 {day} (daily-v1)"),
+            "video": format!("{day}-yangmao-zh-CN.mp4"),
+            "title_en": "Daily video English regression title",
+            "covers": {
+                "16x9": "cover-16x9.png",
+                "4x3": "cover-4x3.png",
+                "3x4": "cover-3x4.png",
+                "bili-16x9": "cover-16x9.png",
+                "youtube": "YouTube-繁中/封面-YouTube.jpg"
+            },
+            "platforms": {
+                "bilibili": {
+                    "title": "测试中文标题：四平台闭环",
+                    "desc": "测试中文简介",
+                    "tags": ["羊毛团日报", "AI"],
+                    "category": "人工智能",
+                    "topics": [],
+                    "copyright": "original",
+                    "creation_statement": "none",
+                    "collection": "",
+                    "covers": ["4x3", "bili-16x9"]
+                },
+                "channels": {
+                    "shortTitle": "四平台闭环",
+                    "body": "测试视频号正文",
+                    "topics": ["AI", "羊毛团日报"],
+                    "original": true,
+                    "collection": "",
+                    "covers": ["3x4", "4x3"]
+                },
+                "youtube": {
+                    "title": "測試繁體標題：四平台閉環",
+                    "desc": "測試繁體簡介",
+                    "tags": ["AI", "羊毛團日報"],
+                    "video": format!("YouTube-繁中/{day}-yangmao-zh-Hant.mp4"),
+                    "subtitle": format!("YouTube-繁中/{day}-yangmao-zh-Hant.srt"),
+                    "covers": ["youtube"],
+                    "made_for_kids": false,
+                    "visibility": "public",
+                    "playlist": ""
+                },
+                "x": {
+                    "video": format!("{day}-yangmao-X.mp4"),
+                    "text": "测试 X 首行标题\n\nX 正文",
+                    "title_en": "Daily video English regression title"
+                }
+            }
+        });
+        fs::write(
+            delivery.join("publish.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        delivery
+    }
+
+    fn job_id_for(c: &Connection, day: &str, platform: &str) -> i64 {
+        c.query_row(
+            "SELECT id FROM daily_video_publish_jobs WHERE day=?1 AND platform=?2",
+            params![day, platform],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn daily_delivery_scan_creates_four_platform_jobs_once_and_emits_event() {
+        let app = fixture_app("delivery-auto-register");
+        let day = "2027-01-02";
+        let media_root = app.docs.join("media-root");
+        let delivery = write_daily_publish_fixture(&media_root, day);
+        let registration_pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一";
+        fs::write(delivery.join(BILI_PINNED_COMMENT_FILE), registration_pinned).unwrap();
+
+        let first = scan_media_root_delivery(&app.db, &media_root, day)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["created_count"], 4);
+        assert_eq!(first["event_emitted"], true);
+        assert_eq!(first["created_platforms"].as_array().unwrap().len(), 4);
+        let jobs = first["jobs"].as_array().unwrap();
+        assert_eq!(jobs.iter().filter(|j| j["day"] == day).count(), 4);
+        for (platform, auto) in [
+            ("bilibili", false),
+            ("channels", false),
+            ("youtube", true),
+            ("x", true),
+        ] {
+            let job = jobs.iter().find(|j| j["platform"] == platform).unwrap();
+            assert_eq!(job["state"], "queued");
+            assert_eq!(job["auto_submit"], auto);
+            assert_eq!(
+                job["payload"]["daily_video"]["title_zh"],
+                "测试中文标题：四平台闭环"
+            );
+            assert_eq!(
+                job["payload"]["daily_video"]["title_en"],
+                "Daily video English regression title"
+            );
+        }
+
+        let c = connection_read(&app.db).unwrap();
+        let stored_bili_payload: String = c
+            .query_row(
+                "SELECT payload_json FROM daily_video_publish_jobs WHERE day=?1 AND platform='bilibili'",
+                [day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored_bili_payload: Value = serde_json::from_str(&stored_bili_payload).unwrap();
+        assert_eq!(stored_bili_payload["pinned_comment"], registration_pinned);
+        let event_count: i64 = c.query_row(
+            "SELECT COUNT(*) FROM workbench_events WHERE event_type='video.delivery_ready' AND day=?1",
+            [day],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(event_count, 1);
+        let stable_events: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM workbench_events WHERE event_id=?1",
+                [format!("video.delivery_ready:{day}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stable_events, 1);
+        drop(c);
+
+        let second = scan_media_root_delivery(&app.db, &media_root, day)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second["created_count"], 0);
+        assert_eq!(second["deduplicated"], true);
+        assert_eq!(second["event_emitted"], false);
+        assert_eq!(second["existing_platforms"].as_array().unwrap().len(), 4);
+
+        let Json(endpoint) = deliver_daily_video(
+            State(app.clone()),
+            host_headers(),
+            Json(json!({"day": day, "delivery_dir": delivery.to_string_lossy()})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(endpoint["created_count"], 0);
+        assert_eq!(endpoint["deduplicated"], true);
+        let c = connection_read(&app.db).unwrap();
+        let job_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM daily_video_publish_jobs WHERE day=?1",
+                [day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let event_count: i64 = c.query_row(
+            "SELECT COUNT(*) FROM workbench_events WHERE event_type='video.delivery_ready' AND day=?1",
+            [day],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(job_count, 4);
+        assert_eq!(event_count, 1);
+    }
+
+    #[tokio::test]
+    async fn published_daily_video_derives_website_sync_once_and_supplements_platform_links() {
+        let app = fixture_app("published-derives-videos-ledger");
+        let day = "2027-01-03";
+        let media_root = app.docs.join("media-root");
+        write_daily_publish_fixture(&media_root, day);
+        scan_media_root_delivery(&app.db, &media_root, day)
+            .unwrap()
+            .unwrap();
+
+        let x_url = "https://x.com/ymtuanlive/status/2137000000000000001";
+        let bili_url = "https://www.bilibili.com/video/BV1test12345/";
+        let (x_id, bili_id) = {
+            let c = connection_read(&app.db).unwrap();
+            (job_id_for(&c, day, "x"), job_id_for(&c, day, "bilibili"))
+        };
+        {
+            let c = connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE daily_video_publish_jobs SET state='claimed',lease='lease-x-test',claimed_at=?2,updated_at=?2 WHERE id=?1",
+                params![x_id, Utc::now().to_rfc3339()],
+            ).unwrap();
+        }
+        let Json(finished) = transport(
+            State(app.clone()),
+            host_headers(),
+            Json(json!({"action":"finish","id":x_id,"lease":"lease-x-test","state":"published","published_url":x_url})),
+        ).await.unwrap();
+        assert_eq!(finished["state"], "published");
+
+        {
+            let c = connection_read(&app.db).unwrap();
+            let sync_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM website_daily_video_syncs WHERE day=?1",
+                    [day],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let platform_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM website_daily_video_sync_platforms WHERE day=?1",
+                    [day],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let role_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM role_work WHERE day=?1 AND request_key=?2 AND kind='website_sync'",
+                params![day, format!("website:video-sync:{day}")],
+                |r| r.get(0),
+            ).unwrap();
+            let website_event_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM workbench_events WHERE event_type='website.sync_required' AND day=?1",
+                [day],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(
+                (sync_count, platform_count, role_count, website_event_count),
+                (1, 1, 1, 1)
+            );
+            let brief: String = c
+                .query_row(
+                    "SELECT brief FROM role_work WHERE day=?1 AND request_key=?2",
+                    params![day, format!("website:video-sync:{day}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(brief.contains("src/data/published-videos.ts"));
+            assert!(brief.contains(x_url));
+            assert!(brief.contains("测试中文标题：四平台闭环"));
+            assert!(brief.contains("Daily video English regression title"));
+        }
+
+        {
+            let c = connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE daily_video_publish_jobs SET state='awaiting_manual',updated_at=?2 WHERE id=?1",
+                params![bili_id, Utc::now().to_rfc3339()],
+            ).unwrap();
+        }
+        for _ in 0..2 {
+            let Json(reconciled) = publisher_reconcile_job(
+                State(app.clone()),
+                Path(bili_id),
+                host_headers(),
+                Json(json!({"segment_index":0,"resolution":"confirmed_published","published_url":bili_url,"note":"人工核对已投稿"})),
+            ).await.unwrap();
+            assert_eq!(reconciled["job"]["state"], "published");
+            assert_eq!(reconciled["job"]["published_url"], bili_url);
+        }
+
+        let c = connection_read(&app.db).unwrap();
+        let sync_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM website_daily_video_syncs WHERE day=?1",
+                [day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let platform_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM website_daily_video_sync_platforms WHERE day=?1",
+                [day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let distinct_platforms: i64 = c.query_row("SELECT COUNT(DISTINCT platform) FROM website_daily_video_sync_platforms WHERE day=?1", [day], |r| r.get(0)).unwrap();
+        let role_count: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work WHERE day=?1 AND request_key=?2 AND kind='website_sync'",
+            params![day, format!("website:video-sync:{day}")],
+            |r| r.get(0),
+        ).unwrap();
+        let website_event_count: i64 = c.query_row(
+            "SELECT COUNT(*) FROM workbench_events WHERE event_type='website.sync_required' AND day=?1",
+            [day],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(
+            (
+                sync_count,
+                platform_count,
+                distinct_platforms,
+                role_count,
+                website_event_count
+            ),
+            (1, 2, 2, 1, 1)
+        );
+        let brief: String = c
+            .query_row(
+                "SELECT brief FROM role_work WHERE day=?1 AND request_key=?2",
+                params![day, format!("website:video-sync:{day}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(brief.contains(x_url));
+        assert!(brief.contains(bili_url));
     }
 
     #[tokio::test]
@@ -5289,6 +6189,84 @@ mod tests {
 
         let reg = platform_registry();
         assert!(reg.as_array().unwrap().len() >= 6);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bilibili_pinned_comment_scan_publish_json_and_txt_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "ym-dvp-pinned-scan-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一";
+        fs::write(
+            base.join("publish.json"),
+            serde_json::to_string_pretty(&json!({
+                "platforms": {"bilibili": {"title": "新期标题", "pinned_comment": pinned}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg = DailyVideoPublishConfig::default();
+        let scanned = scan_directory(&base, &cfg).unwrap();
+        assert_eq!(scanned["drafts"]["bilibili"]["pinned_comment"], pinned);
+
+        let legacy = base.join("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("publish.json"),
+            serde_json::to_string_pretty(&json!({
+                "platforms": {"bilibili": {"title": "旧期标题"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            legacy.join(BILI_PINNED_COMMENT_FILE),
+            format!("\u{feff}  {pinned}  \n"),
+        )
+        .unwrap();
+        let scanned_legacy = scan_directory(&legacy, &cfg).unwrap();
+        assert_eq!(scanned_legacy["drafts"]["bilibili"]["pinned_comment"], pinned);
+        let manifest = read_publish_manifest(&legacy).unwrap();
+        let enriched = manifest_with_bilibili_pinned_comment(manifest, &legacy);
+        assert_eq!(enriched["platforms"]["bilibili"]["pinned_comment"], pinned);
+        let raw_manifest = fs::read_to_string(legacy.join("publish.json")).unwrap();
+        assert!(!raw_manifest.contains("pinned_comment"), "fallback must not mutate legacy publish.json");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bilibili_job_rows_fallback_to_delivery_txt() {
+        let base = std::env::temp_dir().join(format!(
+            "ym-dvp-pinned-jobs-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一";
+        fs::write(base.join(BILI_PINNED_COMMENT_FILE), pinned).unwrap();
+        let delivery = base.to_string_lossy().replace(char::from(92), "/");
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        c.execute(
+            "INSERT INTO daily_video_publish_jobs(
+                day, platform, state, auto_submit, delivery_dir, payload_json,
+                created_at, updated_at, progress_json
+             ) VALUES('2027-01-02', 'bilibili', 'queued', 0, ?1, '{}', ?2, ?2, '[]')",
+            params![delivery, at],
+        )
+        .unwrap();
+        let job_id = c.last_insert_rowid();
+        for rows in [list_jobs_for_day(&c, "2027-01-02").unwrap(), list_recent_jobs(&c, 20).unwrap()] {
+            assert_eq!(rows[0]["payload"]["pinned_comment"], pinned);
+        }
+        let detail = load_job_by_id(&c, job_id).unwrap().unwrap();
+        assert_eq!(detail["payload"]["pinned_comment"], pinned);
         let _ = fs::remove_dir_all(&base);
     }
 

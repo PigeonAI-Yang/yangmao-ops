@@ -39,6 +39,48 @@ Forum/Reddit 的持续归属用 `set_ownership` 登记，防止每天漏签单�
 
 `effective_day` 必须是尚未到 07:30 的未来班次；它不能追溯授权当天。`owner` 为 `workbench` 或 `legacy`；交回旧采集时用 `owner:"legacy"`。`confirmed_handoff:true` 是硬前置，表示统筹/原采集已确认唯一执行者且旧边或新边无未决请求。持续记录固定覆盖 9 条受管来源（Linux DO、4 个 V2EX 节点、4 个 Reddit 板块），不接管 HN 或 routine-search。`summary` 的 `ownership.current/latest/continuous_authority` 是读回口径；`GET /api/days/:date/morning-round` 的 `release_state.authority_kind` 会区分 `continuous` 与单日原件 `single_day`，单日签署文件始终优先。已有授权/采集单的生效班次禁止换人或覆盖版本。当天已开班后的恢复仍用逐源 `grant`，不要用 `set_ownership` 伪造本班授权。
 
+## 商城行情哨兵与每日福利摘要
+
+`shop_price_sentinel` 是商城 `shop.ymtuan.live` 的 0-Token 只读行情哨兵：服务端用 Rust HTTP 轮询公开无鉴权 JSON，不占浏览器、不用账号密钥、不消耗大模型 Token。首次冷启动只写入全量基线；从后续巡检起，价格涨跌达到阈值、新上架、售罄/补货、连续两次全量成功巡检均缺席的下架才落 `shop_price_changes` 并发射 `shop.price_changed` Webhook。`order_sold` 递增、`"充足" ↔ "一般"` 库存文案和低于阈值的价格抖动都不是业务变动。上游 401/403/429/Cloudflare/5xx/超时/网络失败会落 `blocked` 或 `error` 并保留旧快照，绝不清空商品或误报全站下架。
+
+### 1. 状态与手动复查
+
+```text
+GET  /api/shop-price-sentinel
+POST /api/shop-price-sentinel/check
+GET  /api/shop-price-sentinel/daily-brief?day=YYYY-MM-DD
+```
+
+- 三个端点都遵守 same-host 保护；不要用它们代理外部访问。
+- `GET` 返回 `running/running_detail`、`parameters`、`schedule.next_due_at`、`latest_run`、`counts`、近 7 天 `recent_changes` 与当前 `snapshot` 摘要。`latest_run.status` 只有 `ok/error/blocked`；`trigger` 为 `scheduled/manual`。
+- `POST /check` 是异步手动复查：接受后立即返回当前状态和 `manual_check.accepted:true`；已有巡检时返回 `accepted:false/already_running:true`，不叠跑。完成后重新 `GET` 状态。
+- 后台时钟按参数间隔触发；`enabled:false` 只关闭自动巡检，不禁止显式手动复查。
+
+### 2. 运行参数
+
+`GET/PUT /api/task-admin/shop_price_sentinel/parameters` 沿用统一任务参数信封（`defaults/latest/history/limits`，PUT 带 `action/expected_version/actor/reason`）。字段与默认值：
+
+```json
+{
+  "enabled": true,
+  "base_url": "https://shop.ymtuan.live",
+  "interval_minutes": 60,
+  "min_delta_cents": 100,
+  "flagship_keywords": ["GPT Plus", "Claude pro", "Gemini", "Cursor", "Grok"]
+}
+```
+
+约束：`interval_minutes` 15–1440；`min_delta_cents` 1–100000；`flagship_keywords` 1–10 个非空且大小写去重后的关键词；生产 `base_url` 必须是 HTTPS 域名，只有本地测试允许 `http://127.0.0.1[:port]`，不允许路径、查询、用户信息或 fragment。保存后下一巡检生效。
+
+### 3. 每日福利摘要契约
+
+`GET /api/shop-price-sentinel/daily-brief?day=YYYY-MM-DD` 的 `day` 是北京时间业务日；省略时取当前北京时间日期。
+
+- 当日有真实变动：返回 `mode:"price_change"`、`changes_count`、按降价优先排序的 `changes[]` 和可直接复用的 `summary`。每条带精确分值 `old_price_cents/new_price_cents/delta_cents/delta_pct_bp` 与 `display_name/display_category/summary`。
+- 当日无变动：返回 `mode:"flagship_rotation"`，按 `day` 对匹配 `flagship_keywords` 的真实在售快照做确定性轮播，输出 `rotation` 与一个 `item`（真实 `price_cents/price_text/stock_state/stock_label`）。优先选择有货商品；没有任何匹配快照时 `item:null`，摘要明确“不编造价格”。
+- 所有买方摘要都会去除 `合租/拼车/代充/分销`、URL 和 QQ 群号；复用前仍按发布渠道自身风控复核，不要把原始商品名未经 `display_name` 直接贴到公开内容。
+- 价格字符串如 `"135.85"` 已精确转为分值整数；比较、排序和前端显示都用 `price_cents`，不要自行用浮点重算。
+
 ## 清单、铸槽与存稿
 
 ### 1. 每日清单绑定是硬前置
@@ -313,7 +355,8 @@ GET  /api/website-blog/freshness?refresh=1
 
 - `source_kind="web_original"`：`web` 渠道签发后自动登记，并关联 `role_work.kind="website_publish"`。
 - `source_kind="x_article_sync"`：X 长文在 canonical 发布链确认已有公开原帖后自动登记，并关联 `role_work.kind="website_sync"`。canonical `outcome()`、薄壳 Python 直写后的 Rust 收口即时补派生、业务时钟近 30 个业务日漏账补扫共用同一幂等入口。这个派生不阻塞 X 发布；同一 `(day,fact,x_article)` 幂等，重复确认不会重复建单或重复发事件。
-- `status` 只有 `pending_sync`（未登记中文公开 URL）、`zh_published`（已登记中文 URL、英文仍缺，任务保持 open）、`published`（中英 canonical URL 齐全）。只有进入 `published` 才自动签收关联 role-work 并发出 `website.published`。
+- 日报视频 `/videos` 使用独立的 `website_daily_video_syncs` + `website_daily_video_sync_platforms` 台账，不复用 `website_publications`：任一 `daily_video_publish_jobs` 带 `published_url` 转为 `published` 时按业务日建主行、按 `day+platform` 补平台链接，并首个平台即派一张 `role_work.kind="website_sync"` 给写手更新 `yangmao-web/src/data/published-videos.ts`；后续平台只更新同一台账与同一任务 brief，不重复派生。主行带 `title_zh/title_en/title_zh_hant`；英文标题优先取 publish.json 显式字段，其次在 X text 首行确为拉丁英文标题时使用该首行，当前多数中文 X 随帖不会满足该条件，缺失时写手按日报内容补译。
+- 博客 `website_publications.status` 只有 `pending_sync`（未登记中文公开 URL）、`zh_published`（已登记中文 URL、英文仍缺，任务保持 open）、`published`（中英 canonical URL 齐全）。只有进入 `published` 才自动签收关联 role-work 并发出 `website.published`。
 
 X 长文历史单回填用：
 
@@ -349,7 +392,7 @@ POST /api/website-blog/123/record
 
 ### 3. 新鲜度只读视图
 
-`GET /api/website-blog` 的 `summary` 与 `by_day` 是全台账概览（`by_day[]` 每项含 `day/total/pending_sync/zh_published/published`）；`total_matching` 与 `items` 才按 `day/status/limit` 过滤。 `items[]` 除台账字段外还带 `role_assignee/role_recipient/role_state`，供看板直接露出负责岗位与回跳原单。
+`GET /api/website-blog` 的 `summary` 与 `by_day` 是博客台账概览（`by_day[]` 每项含 `day/total/pending_sync/zh_published/published`）；`summary` 另含 `daily_video_total/daily_video_pending_sync`。`total_matching` 与 `items` 才按 `day/status/limit` 过滤。 `items[]` 除台账字段外还带 `role_assignee/role_recipient/role_state`，供看板直接露出负责岗位与回跳原单。`daily_video_syncs[]` 是日报视频 `/videos` 台账，字段含 `day/title_zh/title_en/title_zh_hant/status/role_work_id/platforms[]` 与写手任务状态；`day` 查询同样过滤这部分。
 
 `GET /api/website-blog/freshness` 只读解析 `https://ymtuan.live/sitemap.xml`，并合并本库状态计数。成功时字段包括 `reachable:true`、`latest_blog_date`、`blog_stale_days`、`zh_blog_count`、`en_blog_count`、`en_gap_count`、`en_gap_slugs`（最多 20 个 slug）、`pending_sync_count/zh_only_count/published_count`。结果有 10 分钟内存 TTL；`refresh=1` 强制重新抓取。官网不可达时返回 `reachable:false` 与 `error`；若已有旧缓存则返回 `stale_cache:true` 的上次成功结果，同时 `reachable:false` 如实标记本次抓取未成功，不因一次外网失败把台账视图打挂。
 
@@ -608,7 +651,7 @@ POST /api/x-thread/transport
 - 全部段未办或下一段可办：`state="execute"`，带本段正文、审定配图（`id/mime/href`）、父帖 permalink（2 段起绑定前一已入账 permalink）、`opens_at/expires_at`。
 - 任何一段已有 intent 未入账：`state="reconcile"` 且带原 `attempt_id/intent_at`——扩展只许凭原 attempt 读本段原帖对账，车道内不存在重投路径。
 
-车道办理序列：首段 `prepare_root`（原生首帖编辑器备齐）→ `begin_root` 登记唯一 intent → 只许一次提交点击 → 公开回读 `reconcile_segment` 入账 permalink；2–5 段在父帖页开原生回复撰写器；回复详情页上方可能有父级上下文，父帖行必须由该行自己的 canonical status 链接精确命中（排除引用卡，找不到即 fail-closed），canonical 链接或回复控件晚于首个 article 水合时只做有界等待。回复段交互前必须激活受管标签/窗口并核验非 hidden/prerender；开回复框与提交都不能用页内 synthetic `.click()`，必须按 reply_chain 同一纪律用 chrome.debugger `Input.dispatchMouseEvent` 真实鼠标点击，且点击点两次瞄准坐标稳定、`elementFromPoint` 命中目标后才出手，任何命中/稳定/激活不确定都 fail-closed。撰写器备齐后才 `begin_segment` 落 intent，同样一次点击、公开回读入账。回复撰写器候选也不只凭「有一个 dialog」：inspect 收到 exact `parent_url` 后，必须取得父帖绑定证据——编辑器所属容器内的显式回复上下文（含英文 `Replying to` 与中文 `回复给/回复 @` 形态，正文文本不算）、compose URL 唯一且精确的 `in_reply_to`、同一 reply modal 内父帖 canonical 卡片链接，或详情页 inline reply 的 exact parent status 路由；modal 内出现他人 canonical 卡片一律 fail-closed，父帖 article 自带的 Reply 动作不计入 composer 提交钮。候选诊断在有界遥测中保留每个候选的 `reason/surface/reply_binding/reply_foreign/in_dialog`，并保留 dialog 拓扑、mount signature 与最近脚本加载计数，不复制正文。主页/线程列表扫描只负责发现候选：X 折叠长帖时可用唯一且足够长的逐字前缀定位 permalink；回复候选的串帖证据是「显式回复上下文 replyTo（嵌套回复/时间线卡片形态）或线程页位置（作者行渲染在父帖行之后）」二选一——X 线程页对父帖的直接回复从不渲染「回复 @…」上下文行（2026-12-30 生产实证：线程页全部行含外人回复 reply_context 均为零），仅认上下文会对直接回复结构性失明；位置证据仍须与作者一致+逐字正文/唯一折叠前缀共同成立，正文不符的作者行不得放行；回复详情页回读的串帖核验同理：焦距回复自身不渲染上下文，父帖在上方上下文区出现（parent_above）与 replyTo 互为并列证据；时间线卡片的 `time[datetime]` 不一定包在 status 链接中，候选 permalink 可按排除引用卡后的 canonical status 链接识别（timed canonical 优先、首个 canonical 兜底）；为穿过 X 时间线虚拟化，候选发现可在本车道业务标签内最多 18 次只读纵向滚动（不点击、不输入、不写页面），但是否入账永远由 permalink 详情页全文精确回读决定。X 详情页焦距帖的时间戳可以是纯文本而不是 status 链接；公开回读和形状核验可用该行自己的 canonical status 链接精确识别/诊断焦距帖，只有 canonical 全缺时才保留首行兜底，焦距行不在首个顶层 article 仍 fail-closed。普通 `a[role="link"]` 时间戳/浏览数链接不是引用卡；显式 quote 容器、引用卡、外来 status 链接与回复上下文仍 fail-closed，正文、作者、媒体与全文精确回读闸不放宽。纯文段的 `image_count` 与 `loaded_image_count` 都必须入账为 0。扫描失败证据只保留有界计数（含 article/permalink/status link/timed status link/author/eligible/exact/folded）、前缀重叠长度、permalink 尾号、滚动步数与注入错误，不复制时间线正文。回复段提交点击之后只观察、绝不重投：先在当前页原地（绝不导航，平台回执 toast 会被重新水合冲掉）有界轮询 toast/dialog/撰写器状态（轮次与时间双界），成功 toast 里的查看链接只作候选发现——仍必须过逐字公开回读闸（详情页全文精确核验正文/作者/媒体），发现路径不等于入账闸；错误 toast 文本（含平台失败/受限原文摘录）是有界取证。随后才允许多轮重新水合扫描线程页。回复段执行的一切结果（含 `permalink_unconfirmed` 等待终局）都必须随附 `click`（点击 readings：坐标/命中/可见性/按钮 label）与 `post_submit`（probe/scan 轮次、最终 dialog/撰写器状态、toast 文本与错误 toast 有界摘录、是否见到 toast 链接）——提交后黑盒属于缺陷，不属于隐私。回复段全程挂网络取证（与短帖 r26 同一语义）：capture 先于任何撰写/上传动作挂上，挂不上即 `upload_capture_unavailable` 硬停——此时提交意图未落，下一拍安全重办，绝不降级成无取证提交。配图段在提交点击前必须先坐实上传管线完成：预览瓷砖由 blob 本地对象 URL 即时渲染、不代表平台已消化输入，X 回复提交钮在上传未竟时不置 disabled，机械命中的点击会被客户端静默吞掉（无 toast、撰写器不关）——门禁把 upload.x.com 上传协议逐请求缝链：INIT（精确字节数+MIME）经 INIT 响应 `media_id_string` 缝到 FINALIZE/STATUS 的 media_id（URL 与 POST 表单参数同权解析），绑定键 md5 优先（FINALIZE 带 `original_md5` 时按它逐位绑）、缺位按 INIT 精确字节+MIME 对位——X 客户端对部分上传根本不在 URL 带 md5，纯 md5 绑定对该形态永远不成立；绑定齐、无矛盾、无失败响应、FINALIZE 2xx 之外还要求服务端处理终局（FINALIZE 响应无 processing_info 即同步完成，否则等 STATUS `succeeded`，显式 `failed` 即 `thread_upload_processing_failed` 硬停），证据不完整时以管道静默 3s 兜底（客户端对未竟处理必定持续轮询）。等不到即 `thread_upload_finalize_unconfirmed` 如实未提交（意图同样未落），上传计数、末轮门禁诊断与逐请求协议证据 `upload_evidence`（命令/参数/状态/响应体截断）随失败结果保留。提交点击之后取证再添两键：`mutation_evidence`（CreateTweet/CreateNoteTweet 三态判决——`seen:false` 客户端未提交、`seen:true`+200 服务端收下、`seen:true`+非 200/错误码服务端拒绝，含 derived 帖 ID/错误码与有界 graphql tail 样本）与 `upload_counts`（INIT/APPEND/FINALIZE 计数、响应状态分布、首个 INIT 与 FINALIZE 耗时跨度）——点击机械完美而撰写器不关时，这两键是分辨「上传未竟吞点击」「客户端未提交」「服务端收下未渲染」的判决层。
+车道办理序列：首段 `prepare_root`（原生首帖编辑器备齐）→ `begin_root` 登记唯一 intent → 只许一次提交点击 → 公开回读 `reconcile_segment` 入账 permalink；2–5 段在父帖页开原生回复撰写器；回复详情页上方可能有父级上下文，父帖行必须由该行自己的 canonical status 链接精确命中（排除引用卡，找不到即 fail-closed），canonical 链接或回复控件晚于首个 article 水合时只做有界等待。回复段交互前必须激活受管标签/窗口并核验非 hidden/prerender；开回复框与提交都不能用页内 synthetic `.click()`，必须按 reply_chain 同一纪律用 chrome.debugger `Input.dispatchMouseEvent` 真实鼠标点击，且点击点两次瞄准坐标稳定、`elementFromPoint` 命中目标后才出手，任何命中/稳定/激活不确定都 fail-closed。撰写器备齐后才 `begin_segment` 落 intent，同样一次点击、公开回读入账。回复撰写器候选也不只凭「有一个 dialog」：inspect 收到 exact `parent_url` 后，必须取得父帖绑定证据——编辑器所属容器内的显式回复上下文（含英文 `Replying to` 与中文 `回复给/回复 @` 形态，正文文本不算）、compose URL 唯一且精确的 `in_reply_to`、同一 reply modal 内父帖 canonical 卡片链接，或详情页 inline reply 的 exact parent status 路由；modal 内出现他人 canonical 卡片一律 fail-closed，父帖 article 自带的 Reply 动作不计入 composer 提交钮。候选诊断在有界遥测中保留每个候选的 `reason/surface/reply_binding/reply_foreign/in_dialog`，并保留 dialog 拓扑、mount signature 与最近脚本加载计数，不复制正文。主页/线程列表扫描只负责发现候选：X 折叠长帖时可用唯一且足够长的逐字前缀定位 permalink；回复候选的串帖证据是「显式回复上下文 replyTo（嵌套回复/时间线卡片形态）或线程页位置（作者行渲染在父帖行之后）」二选一——X 线程页对父帖的直接回复从不渲染「回复 @…」上下文行（2026-12-30 生产实证：线程页全部行含外人回复 reply_context 均为零），仅认上下文会对直接回复结构性失明；位置证据仍须与作者一致+逐字正文/唯一折叠前缀共同成立，正文不符的作者行不得放行；回复详情页回读的串帖核验同理：焦距回复自身不渲染上下文，父帖在上方上下文区出现（parent_above）与 replyTo 互为并列证据；时间线卡片的 `time[datetime]` 不一定包在 status 链接中，候选 permalink 可按排除引用卡后的 canonical status 链接识别（timed canonical 优先、首个 canonical 兜底）；为穿过 X 时间线虚拟化，候选发现可在本车道业务标签内最多 18 次只读纵向滚动（不点击、不输入、不写页面），但是否入账永远由 permalink 详情页全文精确回读决定。X 详情页焦距帖的时间戳可以是纯文本而不是 status 链接；公开回读和形状核验可用该行自己的 canonical status 链接精确识别/诊断焦距帖，只有 canonical 全缺时才保留首行兜底，焦距行不在首个顶层 article 仍 fail-closed。普通 `a[role="link"]` 时间戳/浏览数链接不是引用卡；引用卡判定只允许 `div[role="link"]` 或显式 `quoteTweet/quote_tweet` 容器，禁止退回会把本帖时间戳锚自匹配成引用卡的裸 `[role="link"]`。显式 quote 容器、引用卡、外来 status 链接与回复上下文仍 fail-closed，正文、作者、媒体与全文精确回读闸不放宽。纯文段的 `image_count` 与 `loaded_image_count` 都必须入账为 0。扫描失败证据只保留有界计数（含 article/permalink/status link/timed status link/author/eligible/exact/folded）、前缀重叠长度、permalink 尾号、滚动步数与注入错误，不复制时间线正文。回复段提交点击之后只观察、绝不重投：先在当前页原地（绝不导航，平台回执 toast 会被重新水合冲掉）有界轮询 toast/dialog/撰写器状态（轮次与时间双界），成功 toast 里的查看链接只作候选发现——仍必须过逐字公开回读闸（详情页全文精确核验正文/作者/媒体），发现路径不等于入账闸；错误 toast 文本（含平台失败/受限原文摘录）是有界取证。随后才允许多轮重新水合扫描线程页。回复段执行的一切结果（含 `permalink_unconfirmed` 等待终局）都必须随附 `click`（点击 readings：坐标/命中/可见性/按钮 label）与 `post_submit`（probe/scan 轮次、最终 dialog/撰写器状态、toast 文本与错误 toast 有界摘录、是否见到 toast 链接）——提交后黑盒属于缺陷，不属于隐私。回复段全程挂网络取证（与短帖 r26 同一语义）：capture 先于任何撰写/上传动作挂上，挂不上即 `upload_capture_unavailable` 硬停——此时提交意图未落，下一拍安全重办，绝不降级成无取证提交。配图段在提交点击前必须先坐实上传管线完成：预览瓷砖由 blob 本地对象 URL 即时渲染、不代表平台已消化输入，X 回复提交钮在上传未竟时不置 disabled，机械命中的点击会被客户端静默吞掉（无 toast、撰写器不关）——门禁把 upload.x.com 上传协议逐请求缝链：INIT（精确字节数+MIME）经 INIT 响应 `media_id_string` 缝到 FINALIZE/STATUS 的 media_id（URL 与 POST 表单参数同权解析），绑定键 md5 优先（FINALIZE 带 `original_md5` 时按它逐位绑）、缺位按 INIT 精确字节+MIME 对位——X 客户端对部分上传根本不在 URL 带 md5，纯 md5 绑定对该形态永远不成立；绑定齐、无矛盾、无失败响应、FINALIZE 2xx 之外还要求服务端处理终局（FINALIZE 响应无 processing_info 即同步完成，否则等 STATUS `succeeded`，显式 `failed` 即 `thread_upload_processing_failed` 硬停），证据不完整时以管道静默 3s 兜底（客户端对未竟处理必定持续轮询）。等不到即 `thread_upload_finalize_unconfirmed` 如实未提交（意图同样未落），上传计数、末轮门禁诊断与逐请求协议证据 `upload_evidence`（命令/参数/状态/响应体截断）随失败结果保留。提交点击之后取证再添两键：`mutation_evidence`（CreateTweet/CreateNoteTweet 三态判决——`seen:false` 客户端未提交、`seen:true`+200 服务端收下、`seen:true`+非 200/错误码服务端拒绝，含 derived 帖 ID/错误码与有界 graphql tail 样本）与 `upload_counts`（INIT/APPEND/FINALIZE 计数、响应状态分布、首个 INIT 与 FINALIZE 耗时跨度）——点击机械完美而撰写器不关时，这两键是分辨「上传未竟吞点击」「客户端未提交」「服务端收下未渲染」的判决层。
 
 命令代理只转发 `prepare_root/begin_root/inspect_root/begin_segment/reconcile_segment` 进同一套账本授权，`actor` 由服务端按原 publish 单 publisher 强制注入——扩展交来的 actor 字段一律丢弃，`release` 不在动作白名单内。派单开关 `x_short_local_dispatch` 关闭或账号访问停点未清时 `next` 只回 `job:null`。
 
@@ -767,21 +810,32 @@ POST /api/x-post-metrics
 {"action":"resume_daily_after_worker_failure","repair":"inactive_window_split_body"}
 ```
 
-该动作只续行当前北京时间日内仍满足以下条件的原单：原发布单仍 `unknown`、无访问停点/核销、无同 intent 在途或更新回采单，且失败回执属于 `profile_post_not_verified`、`script_dispatch_exception`、`original_body_mismatch` 或 `original_media_unconfirmed`。服务端要求最近 90 秒见过 0.3.256 以上读取端；返回 `resumed` 是本次新排数量，重复调用应返回 0。它不确认帖子、不改原发布单，也不清历史 failed 回执。
+`inactive_window_split_body` 只续行失败回执属于 `profile_post_not_verified`、`script_dispatch_exception`、`original_body_mismatch` 或 `original_media_unconfirmed` 的原单，要求最近 90 秒见过 0.3.256 以上读取端。若当天失败被核实全部是 `ViewerBadgeCounts` 旁路 429 误判，则改用：
+
+```json
+POST /api/x-post-metrics
+{"action":"resume_daily_after_worker_failure","repair":"viewer_badge_bypass"}
+```
+
+该续行只接受 `outcome` 为 `access_stop/stop` 且全部 401/403/429 网络证据都只是 exact `ViewerBadgeCounts` 旁路 `page_api` 429 的失败回执，要求最近 90 秒见过 0.3.258 以上读取端。两类续行都只处理当前北京时间日内原发布单仍 `unknown`、无访问停点/核销、无同 intent 在途或更新回采单的原单；返回 `resumed` 是本次新排数量，重复调用应返回 0。它们不确认帖子、不改原发布单，也不清历史 failed 回执。`viewer_badge_bypass` 续行单只向 0.3.258 以上读取端发放/领取，避免旧端继续把旁路徽标 429 上报成停点。
 
 现行自动链分两段：先把仍 `unknown` 的原发布单做每日只读对账，确认 permalink 后服务端再武装普通指标回采。两段都是平台只读。自动新发回读不再借用工作台/用户当前窗口；扩展创建独立、正常大小、不聚焦的窗口，窗口内唯一标签保持活动状态，由 tab ledger 登记并在 durable receipt 后回收。看到这类窗口不要手动聚焦、改导航或关闭；人工接管会让车道释放/保留证据而不是抢占页面。
+
+网络停点口径：真正的主文档停点、登录/挑战/拒绝，以及核心帖子、时间线或指标 API 的 401/403/429 仍按原规则停点；`/i/api/graphql/.../ViewerBadgeCounts` 通知小红点旁路接口的 `page_api` HTTP 429 不属于读取停点。postverify/x_post_metrics 不把该事件放进 `narrow_stops`，也不据此结 `access_stop` 或 `access_restricted`；诊断证据单独留在 receipt 的 `bypassed_network_events`（普通指标回采则仍在 `capture.evidence.observed_request_errors` 中可见）。服务端 `x_daily_access_holds` 对历史回执按同一口径过滤，只有同时存在核心 API/登录侧证据时才继续形成访问挂起。
 
 判断顺序：
 
 1. `received` 且 receipt `outcome:"reconciled"`：每日对账已确认原帖；后续普通回采 `outcome:"capture"` 才是指标采回。
-2. `failed`：读 `receipt.readback.reason/stage/pages` 或普通回采 `receipt.reason`；平台登录、挑战、限流是访问停点，不当程序缺陷重试。
+2. `failed`：读 `receipt.readback.reason/stage/pages` 或普通回采 `receipt.reason`；平台登录、挑战、核心读取 API 限流是访问停点，不当程序缺陷重试；单独出现的 `ViewerBadgeCounts` 旁路 429 不是访问停点。
 3. 原发布单仍 `unknown`：只核原帖、原回执和最新回采 run；不得重复发布，也不要绕过正式车道手工再造第二链路。
 
 ## 排期队列排查
 
 `GET /api/browser-extension/jobs` 是队列总览：在途单全量返回，终态单固定 50 条/页，翻页参数 `terminal_after=<上一页最末 id>`。判断顺序：
 
-1. `confirmed`：已闭环，核对公开 URL。
+1. `confirmed`：已闭环，核对公开 URL。即时 postverify 与 `x_read_scan` 对账把原发布单落为 `confirmed` 时，服务端会在同一写事务把对应仍 `claimed` 的 publish role-work 幂等收口为 `received`、`result='已发布'`、`artifact=<公开 permalink>` 并写 `role_work_events(action='receive',actor='workbench')`；业务时钟也会幂等补扫历史已确认但仍开放的 publish 单。看到原 publish 单已 `received` 是正常自动收口，不再要求人工补一次签收。
 2. `not_submitted`、`access_stop`、`published_deleted`、`published_unverified_delete_failed` 等终态：读 `receipt.reason` 与 preparation events；writeoff 不是独立 state，体现为 `state:"not_submitted"` 且 `receipt.reason:"writeoff_not_on_platform"`。签发后改版造成的旧版未提交也不是配置事故：`superseded_by_draft_revision` 表示到点 claim 时同题稿版已前进、旧版不再可投（同时应有 `x_short_superseded_unapproved` incident），`superseded_by_signed_revision` 表示新版放行已原子替代旧槽；两者都必须无 intent，随后只看最新签发版是否自动补位。不把平台合法停点当程序缺陷。
 3. `unknown`：已有提交意图但结果未核实，只能核原帖/原回执；禁止重发。带 intent 的 unknown 不再无限期挂账：finish 落 unknown 时服务端同事务自动下 `publish_verify` 回读单（mutation 取证有唯一成功 ID 走 `status_verify` 直读，否则 `timeline_scan` 扫账号主页，`target.publish_job_id` 互链）。业务时钟的对账 sweep 不在 finish 落 receipt 前抢跑；只有 receipt 已存在、deadline 已过或 intent 后超过 finish 宽限期才接管，若早期无 ID timeline 已在飞而 finish 后来拿到唯一 mutation rest_id，会优先补发精准 `status_verify`，不被旧 timeline 单压住。`timeline_scan` 读到主页顶部且所有可读帖 `posted_at` 完整并全部早于 `intent_at` 时判 `absence_proven=true`，发布单结 `not_submitted/publish_absence_proven`（原 unknown 回执整体并入 `first_finish` 保留），授权退回 `authorized` 允许安全重排——这不是「从未点击」，而是「公开时间线证成未落地」。无候选又证不成缺席（如 `viewport_cap` 顶部存在无完整时间戳的帖）时系统自动补扫：20 秒节律、viewport 扩到 6、最多 6 次尝试，补扫单 `ordered_by='auto_unknown_verify_retry'`。timeline 候选仅媒体读成 `image_count=0/image_loaded=false` 不是缺图定论，会自动升级候选/mutation ID 的 `status_verify`；只有完整直读仍媒体不符才写 `publish_verify_terminal`，reason 可机器区分为 `published_media_mismatch`，detail 带 `media_evidence.canonical_disposition="manual_reconcile_required_do_not_repost"`，绝不双发。其他候选证据矛盾/媒体形状待人工或次数帽耗尽时写 `publish_verify_terminal` 终局挂起，绝不盲重试。补扫有 12 小时决策窗：intent 沉出 timeline 可读窗口后，新扫既证不成缺席（顶帖必然晚于 intent）也够不到候选，无 mutation 直读目标的陈旧单直接写 `verify_evidence_expired` 终局事件等人工，不制造扫描风暴；有唯一成功 mutation ID 的单不受此限，`status_verify` 直读单帖与帖龄无关。已过 deadline 的存量 unknown 由业务时钟同一对账链复用既有扫描证据结案（`publish_verify_reconciled` 事件），deadline 停止的是执行窗不是对账责任。排查时先读 `x_read_scan_events` 的 `publish_verify_settled/publish_verify_status_upgrade/publish_verify_reconciled/publish_verify_terminal` 再决定人工动作；扩展侧 trace 另有 `submit_click`（命中探测/几何/可见性）与 `post_submit_observe`（toast 文本并集/error toast/撰写器存亡）两组诊断,分辨「点击落空」「平台拒发」「静默吞帖」不需真机复核。
 4. `queued/preparing`：看 `due_at/deadline`（UTC）与扩展心跳；过窗无 intent 会由服务端结算为未提交并退回授权，不人工补发。`preparing` 行若带 `preparation.kind:"prepared"`，表示撰写与媒体上传终局已经通过、服务端已留存装版事件，正在等短帖预算或长文优先闸；读 `preparation.next_allowed_at/next_allowed_at_beijing`、`reasons`、`upload_finalize_ready` 与 `composer_media`，不要把这段预算等待误判成 upload FINALIZE 死锁或孤儿。`preparation` 是紧凑投影，不携带完整 `upload_evidence`；需要逐请求证据时等终态回执或查同单审计，不手改库。`preparing` 另有更早的孤儿判据：领取至少 90 秒后，所有带服务端 `_recorded_at` 且仍新鲜的 Chrome telemetry 快照汇总后均不含该单、最新快照晚于领取时刻，服务端按 `not_submitted/orphaned_preparing_worker_absent` 结算并写 `orphan_settled` preparation event；终态 receipt 带 `settled_at` 与 `worker_seen_at`，可直接核算领取龄和证词快照龄。90 秒是允许结算的最小领取年龄，不是保证结算的最长时限；任一 fresh worker 仍在 `short_post_jobs` 中列出该单就保持扩展独占，不按孤儿清理，过期 jobs 快照或没有快照时刻的 runtime 行不构成证词。扩展侧 `ym_inflight_*` 本地标记不仅在 service worker 启动时重放，也在每个业务心跳幂等补跑；本 worker 内存 `jobs` 仍在执行的活单先跳过（长单 finish 前标记本就仍在），只有执行帧消失或 SW 重启后才按孤儿重放。网络/HTTP 5xx 失败留键重试，已有终态/租约失效清键，意图已落库时按 `unknown` 对账，绝不双发。
+
+`GET /api/browser-extension/window-health` 的 `posting.preparing_jobs` 是服务端权威的在途紧凑投影（最多 8 条）：每行带 `claim_age_seconds` 与同一个 `preparation` 投影，即使 worker telemetry 缺失也能直接核验预算等待是否真实存在。`posting.worker_jobs_recorded_at` 是带 `short_post_jobs` 形状的 telemetry 快照服务端落证时刻，`worker_jobs_snapshot_age_seconds/worker_jobs_snapshot_fresh` 标明它是否仍在 120 秒 freshness 内；`worker_short_post_jobs` 只汇总所有新鲜 Chrome worker 快照中的执行行（最多 8 条，带 `worker_build_id/worker_booted_at/snapshot_recorded_at`），快照过期或没有 jobs 形状时不再把旧执行行当成当前进展。业务 claim/finish 心跳会刷新 runtime `last_seen_at`，但不会刷新 `_recorded_at`。

@@ -87,7 +87,7 @@ CLI 成功输出一行机器可读 JSON：`ok:true`、目标快照、激活状�
    curl -sS http://127.0.0.1:8774/api/browser-extension/window-health
    ```
 
-   重点看 `posting.status`、`heartbeat_age_min`、`queued/inflight/preparing/readback`、采集/关注车道的 `status` 与 `reason`。`posting.inflight` 统计当前占住执行车道的 `preparing` 单；`readback` 是已产生 intent、仍 `unknown` 的对账挂账总数，不代表仍在执行也不阻断后续领单。`worker_jobs_recorded_at` 是 worker jobs 快照落证时刻；`worker_short_post_jobs` 原样投影最新 worker 正在执行的短帖 `last_mark/last_progress_at/stall_ms`（截断到 8 条），例如 `budget_wait_tick` 表示预算等待仍在推进，不是上传死锁。这只是只读聚合，不替代具体任务回执。
+   重点看 `posting.status`、`heartbeat_age_min`、`queued/inflight/preparing/readback`、采集/关注车道的 `status` 与 `reason`。`posting.inflight` 统计当前占住执行车道的 `preparing` 单；`readback` 是已产生 intent、仍 `unknown` 的对账挂账总数，不代表仍在执行也不阻断后续领单。`preparing_jobs` 是服务端权威在途投影（最多 8 条），`claim_age_seconds` 与 `preparation.next_allowed_at/reasons/upload_finalize_ready` 可直接分辨真实预算等待和未装版停摆。`worker_jobs_recorded_at` 是带 jobs 形状的 worker 快照落证时刻，`worker_jobs_snapshot_age_seconds/fresh` 标明快照是否仍新鲜；`worker_short_post_jobs` 汇总所有新鲜 Chrome worker 正在执行的短帖 `last_mark/last_progress_at/stall_ms`（截断到 8 条，并带 `worker_build_id/snapshot_recorded_at`），例如 `budget_wait_tick` 表示预算等待仍在推进，不是上传死锁。过期 jobs 快照或没有 jobs 形状的 telemetry 不会被当成当前进展。这只是只读聚合，不替代具体任务回执。
 
 4. **角色工作入口**
 
@@ -152,8 +152,10 @@ GET    /api/webhooks/deliveries?limit=30
 | `writing.approved` | 终审签发或 approve 自动桥接完成签发 | `/api/role-work/open` |
 | `writing.assignment_overdue` | 已分配未领取任务跨过 `assigned_timeout_minutes`；每任务每阈值只发一次 | `/api/role-work/open` |
 | `ops.incident` | 发布/采集可行动异常，例如长文 `awaiting_reconciliation`、发布任务 `failed`、采集车道停点或采集租约失效未交回 | `/api/role-work/open` |
-| `website.sync_required` | X 长文确认发布或 `web` 原创签发后，官网博客同步/发布台账新建；幂等重放不重复发 | `/api/website-blog` |
+| `video.delivery_ready` | 日报 `publish.json` 首次登记并自动创建至少一个四平台发布单；按业务日稳定键去重 | `/api/publisher/overview` |
+| `website.sync_required` | X 长文确认发布、`web` 原创签发或日报视频首个平台 `published` 后，官网同步/发布台账新建；幂等重放不重复发 | `/api/website-blog` |
 | `website.published` | 官网博客中英 canonical URL 登记并核验完成，关联任务签收 | `/api/website-blog` |
+| `shop.price_changed` | 商城价格或库存发生真实变动（涨跌价、新上架、售罄/补货、下架）；首次基线不发 | `/api/shop-price-sentinel/daily-brief` |
 | `webhook.ping` | 订阅连通性测试 | `/api/webhooks/deliveries` |
 
 ### 4.3 统一 POST payload

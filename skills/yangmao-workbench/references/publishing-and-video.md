@@ -125,7 +125,7 @@ POST /api/days/:date/role-work/:id/browser/draft
 
 1. `x_dispatch` 把到期 `queued` 排期核验后推进到 `ready_for_browser`。
 2. 扩展/受管 Chrome 可用且签发保护仍匹配时，服务端把同一 dispatch row 原子切入 `shell_dispatching`。
-3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。package 的 round-trip 校验按源文本块序列逐条 exact 比对；`hr` 等无文本块属于明确的合法省略并写入 `textless_blocks_omitted`，重叠 strong/code/link 标记会按边界拆成非交叉 Markdown 跨度，不再用交叉嵌套序列化。块内软换行序列化为 Markdown 行尾硬换行并还原为同一段内 `<br>`/`\n`（不得拆成两个正文块）；连续同类 ul/ol 项之间不插空行，保持同一列表分组；inline 图除数量外还按源文本块锚位逐位比对并写入 `source_image_positions`/`roundtrip_image_positions`。
+3. 后台执行既有薄壳链：`materialize-from-db.py` 从签发库提取冻结 material → `materialize.mjs` 生成 `note.md/images/quote-copy.txt` → `publish-article.mjs --workbench-scheduled` → 受管 `/api/article-shell` + Chrome 扩展。package 的 round-trip 校验按源文本块序列逐条 exact 比对；`hr` 等无文本块属于明确的合法省略并写入 `textless_blocks_omitted`，strong/em/link/code 标记会按边界拆成非交叉 Markdown 跨度；同一跨度同时含 strong/em 时用 `==` 作 strong 外层、`*...*` 作 em 内层，避免 `***` 歧义。em 首尾空白留在 `*` 外侧；未知 kind 与无效 link 只保留原文，边界或内部字符无法安全往返的标记降级为纯文本，绝不伪造空链接。块内软换行序列化为 Markdown 行尾硬换行并还原为同一段内 `<br>`/`\n`（不得拆成两个正文块）；连续同类 ul/ol 项之间不插空行，保持同一列表分组；inline 图除数量外还按源文本块锚位逐位比对并写入 `source_image_positions`/`roundtrip_image_positions`。
 4. 正文发布后自动按审定稿 `quote_copy` 发 X quote 引流钩帖。`--workbench-scheduled` 与 `--no-quote` 不兼容；工作台交付永远要求钩帖闭环。钩帖提交点击后的首跑 readback 不把 X 索引当瞬时事实：profile 仍先走原短窗口，`/quotes` 在同一个 5 分钟 deadline 内受控 reload/退避重扫，并复用该页捕获的 `SearchByRawQuery`/`SearchTimeline` 成功响应体或模板做只读正向识别；429、空态、模板不明与单次 API 15 秒超时只进入下一轮退避，绝不再次点击提交。命中仍必须导航 canonical detail 逐字坐实。最多 8 次 API 尝试；`quote-result.json` 与 dispatch `outcome.quote` 会带结构化 `readback`（`deadline_ms`、`max_api_attempts`、`api_attempts`、`rate_limited`、逐次状态/HTTP/模板/命中数与 `at_ms`/`next_delay_ms` 退避），首发 quote 子进程 10 分钟硬上限覆盖该窗口。
 
 薄壳 create 的现行恢复口径：进入 `https://x.com/compose/articles` 后先只读扫描草稿 ID 基线，要求页面完成、无 dialog/busy、create 控件 exactly-1 且基线连续稳定后才点击。create 控件只认 aria/empty-state 或语义新建控件 exactly-1；nav/[role=navigation] 自链与同页 `compose/articles` 目的地链接都不是创建控件，主区尚未水合时返回 false 继续等待。点击分支、counts 与 target 摘要留在 `outcome.createClick`/`createRetryClick`。点击后最多 45 秒等编辑器 URL（尾斜杠/query 会归一为 canonical draft URL）。网络账本同时覆盖 `x.com` 与 `api.x.com` GraphQL：若创建 mutation 已 2xx 但 X 前端没有跳转，只有 exactly-1 个不在基线内、snowflake 时间戳落在点击之后的新草稿 ID 出现在列表时，薄壳才接管该草稿继续装稿；若 8–20 秒窄窗口内账本证明没有文章创建/更新/发布写入、也没有 pending 创建 mutation，且 create 控件 exactly-1 且身份连续稳定，最多补点一次 create。除此之外 `no_editor` 都按未提交 fail-closed：不写标题/正文、不点发布、不把结果当已提交；证据在 outcome `createWait`（baseline、fresh/recent scan、network tail/pending、DOM diag/alerts/mainCandidates）。孤儿草稿不自动复写或续用，canonical 恢复仍是原单 `retry_direct`/人工对账；`retry_direct` 重跑会新建草稿，旧草稿只准只读核验。
@@ -193,7 +193,7 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 - 装稿核验必须取得服务端持久化封面证据；否则整篇放弃，不带病发布。
 - 发布后必须实读在网文章首图。读不到封面或页面无法核验时，台账仍用于幂等闸，钩帖停发，退出码交人工补封面；不要立刻重发。
 - 长文正文发布成功后，dispatch 先落 `awaiting_quote_closure`；quote 钩帖结果回写后才结算终态。`update-quote-ledger.py` 只把 `quote-result.json` 中已结构化的可选 `readback` 证据原样并入 `outcome.quote`，不把扫描不明改判成功。
-- 只有文章在网、封面核验可接受且 quote 钩帖 URL 确认时，终态才是 `published` 且 `delivery.complete=true`。
+- 只有文章在网、封面核验可接受且 quote 钩帖 URL 确认时，终态才是 `published` 且 `delivery.complete=true`。此时若原 publish role-work 仍 `claimed`，服务端会幂等收口为 `received`、`result='已发布'`、`artifact=<X 公开链接>` 并写 `role_work_events(action='receive',actor='workbench')`；薄壳 Python 台账直写后的 shell/quote 补发收口点与业务时钟补扫走同一口径。`awaiting_quote_closure`、`quote_redelivering`、`awaiting_reconciliation` 都不是完结态，publish 单必须继续保持 `claimed`，不得提前签收。
 - 钩帖缺失、未运行、未确认或被 `--no-quote` 跳过，终态都是 `awaiting_reconciliation`，`delivery.complete=false`，事故为 `quote_hook_missing`。封面实读缺陷或闭环中断同样待裁，不自动重试。
 - confirm 的 intent 文件是永久幂等闸。结果 unknown、提交超时、传输中断或 receipt 未决时，只能检查原帖、History、服务端 intent/audit 与正式 dispatch；不能换文件、换草稿或重跑。
 - `cleanup-intent.mjs` 只是维护闸门。先 `--dry-run` 诊断；真实释放必须提供 `--attest`，历史“点击结果未知”还须 `--allow-uncertain`。它不是跳过幂等闸的发布工具。
@@ -248,12 +248,17 @@ node tools/wechat-mp-publish/render.mjs <输出目录>/note.md --out <公众号�
 | 目的 | 调用 |
 | --- | --- |
 | 发布总览 | `GET /api/publisher/overview`（无 date 参数；响应含 platforms/config/recent_dirs/jobs/browser/queue） |
+| 登记日报成片交付 | `POST /api/daily-video/deliver`，body 可带 `{ "day": "YYYY-MM-DD", "delivery_dir": "<delivery 目录或 publish.json 路径>" }`；两者都可省略时按北京今天扫描媒体根 |
 | 扫素材目录 | `POST /api/publisher/scan`，body `{ "dir": "<绝对素材目录>" }` |
 | 读取封面预览 | `GET /api/publisher/asset?path=<png/jpg/webp 绝对路径>` |
 | 平台文案/自动提交配置 | `GET /api/daily-video-publish/config`；保存用同路径 `POST` |
 | 打开本机目录选择器 | `POST /api/publisher/pick-dir`（无 body；Windows 返回 `{dir,canceled}`） |
 
 `scan` 响应含 `mode`、`videos/images/subtitles/texts`、`shared` 和每平台 `drafts`。优先把 `drafts` 当作派发 payload 起点并修正缺项；不要自己发明 payload。`overview.recent_dirs` 在读取时会把路径中可识别的日报业务日（`YYYY-MM-DD` 或 `YYYY-MM-DD-daily` 目录段）统一显示为 `日报 YYYY-MM-DD`，包括历史记录里原本存成 `delivery` 的条目；其他目录保留原 label。
+
+日报 B 站置顶时间戳评论通过 `drafts.bilibili.pinned_comment` 暴露给发布中心：新交付优先读 `publish.json` 的 `platforms.bilibili.pinned_comment`；旧交付缺该字段时，后端只读回退同目录 `B站置顶评论-章节导读.txt`（兼容 UTF-8 BOM，去掉首尾空白，保留内部换行），不改写旧 `publish.json`。发布中心在 B 站卡片直接预览完整文本并提供「一键复制 B 站置顶评论」；该字段只是人工置顶操作材料与 job 元数据，不会触发自动评论或自动置顶。`overview.jobs`、业务日 jobs 与单 job detail 也按同一规则补全旧单 payload 展示。
+
+日报成片交付有第二条自动登记链：任务时钟每分钟扫描北京今天与昨天的 `G:/Yangmao-Media/video/<day>-daily/**/delivery/publish.json`，`POST /api/daily-video/deliver` 是同一逻辑的显式登记入口。服务端先按 `publish.json` 与 `/api/publisher/scan` 的同一 draft/文件验证生成四平台 payload，再在一个写事务里补齐 `bilibili/channels/youtube/x` 的 `daily_video_publish_jobs`；`youtube/x` 默认 `auto_submit=true`，`bilibili/channels` 默认 `false`，实际取值仍以 `GET /api/daily-video-publish/config` 为准。同一 `day+platform` 只要已有任意状态单据就跳过，不会因为终端态 retry 或重复扫描再建自动单。只有本次实际创建了至少一张单才写稳定键 `video.delivery_ready:<day>` 的 `video.delivery_ready` 事件；重复扫描响应 `created_count:0`、`deduplicated:true`，不重复敲门铃。
 
 ### 2. 派发端点
 
@@ -300,6 +305,8 @@ POST /api/publisher/dispatch
 - `auto_submit:false` 表示填表后停在待人工确认/复核阶段；`true` 是由服务端记录并交给受管扩展提交的正式授权，不是 AI 自行点按钮。
 - 服务端在同一事务内把选中平台逐条写入 `daily_video_publish_jobs`，初始状态 `queued`。冲突规则不同：业务日端点只在同一 `day+platform` 已有 `queued/claimed/running` 时 409；发布中心端点按平台全局检查，同一 platform 任意业务日有在途单即 409。先读 `jobs` 原行，不重复派发。
 - 取消/重试走与入口匹配的路径：业务日入口 `POST /api/days/:date/daily-video-publish/jobs/:id/cancel`；发布中心 `POST /api/publisher/jobs/:id/cancel` 与 `POST /api/publisher/jobs/:id/retry`。两个取消端点都可取消 `queued/claimed/running/awaiting_manual`，已终结任务 409。发布中心 retry 只接受 `failed/canceled/awaiting_manual` 原单，并复制其原 payload、schedule 与 auto_submit 新建一条 queued job；它不是改状态复活原行，也不替代发布结果核验。
+- 非 X 平台 `auto_submit:false` 填表后由人工在平台页点发时，发布中心任务列表会露出「人工已发？粘贴公开 URL / 回填已发」。API 等价入口是 `POST /api/publisher/jobs/:id/reconcile`，body：`{"segment_index":0,"resolution":"confirmed_published","published_url":"https://...","note":"人工核对说明"}`。服务端按平台校验公开链接形态（B站 BV/b23、视频号 `weixin.qq.com/sph` 或 `wechat.com` sph、YouTube watch/shorts/youtu.be），只登记人工已发生的事实并把终结任务转为 `published`；它不叫平台 API、不二次提交，也不允许覆盖已有的不同 `published_url`。X 仍使用 reply chain/删除目标专用对账规则。
+- 任一平台 job 带着 `published_url` 进入 `published`（YouTube/X 自动 finish、X 对账闭环，或上条非 X 人工回填）时，同一写事务幂等派生官网 `/videos` 台账：主表按业务日唯一，平台表按 `day+platform` 唯一，同时创建/更新一张 `role_work.kind="website_sync"` 给写手维护 `yangmao-web/src/data/published-videos.ts`。首个平台触发 `website.sync_required`；后续平台只补齐台账链接并更新同一张写手任务 brief，不重复派单或重复敲门铃。回读用 `GET /api/website-blog` 的 `daily_video_syncs[]`；工作台仍不写 `yangmao-web`，英文标题优先取 publish.json 显式字段或确为拉丁英文的 X text 首行，仍缺失时由写手按日报内容补译。
 
 ### 3. 服务端硬验证字段
 
@@ -313,6 +320,7 @@ POST /api/publisher/dispatch
 | `x` | 视频主帖模式：`video` 文件存在且 `text` 非空（可同时带 `reply_chain`，但带 `reply_chain` 时禁止 `schedule`）；已发父帖续接模式：不传 `video`，提供 `parent_url` 或 `parent_post_id` 与非空 `reply_chain` |
 
 `desc/tags/topics/playlist/visibility/made_for_kids/covers/subtitle` 等按 scan/config/publish-copy 提供，服务端原样保留并只验证被引用文件存在。平台适配器还可能有更具体的表单停点；那是执行回执事实，不是绕过验证的理由。一个平台成功不代表其他平台成功。
+- X 视频主帖 composer 识别现行口径：遍历可见 `[role=dialog]` / `[data-testid="sheetDialog"]`，只选择内含可见编辑器 `[data-testid="tweetTextarea_0"]` / `[role="textbox"][contenteditable="true"]` / `textarea` 的容器；无可用 dialog 时允许 `/compose/post` 内联 composer 兜底。正文写入后按 `innerText/textContent/value` 回读非空。视频文件输入在 composer 内按 `accept*="video"` → `accept*="mp4"` → `data-testid="fileInput"` → 其他明确媒体 accept 的顺序识别，不再把 `mp4` 字面量当唯一门槛。composer ready/写入超时或回读异常的 `error` 会携带脱敏 DOM 快照（`href`、dialog 数、可见 textbox/textarea/editor 数、文件输入 `accept`/`data-testid`/是否在 composer 内），不包含 Cookie、Token、密钥或草稿正文。
 
 ### 4. X 视频主帖续接多段图文 reply chain（一发五 / 续串）
 

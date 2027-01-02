@@ -470,6 +470,17 @@ pub(crate) fn require_paired(app:&App,h:&HeaderMap)->ApiResult<()>{
 // 翻页游标是上一页最末编号,页大小固定 50。这样办理和待核不受最近若干条
 // 窗口限制,终态历史可以完整翻看。
 const TERMINAL_PAGE: i64 = 50;
+fn compact_preparation(prepared_at:Option<String>,prepared_body:Option<Value>)->Option<Value>{
+    prepared_body.map(|body|{
+        let evidence=&body["evidence"];
+        json!({"kind":"prepared","prepared_at":prepared_at,
+            "next_allowed_at":body["next_allowed_at"].clone(),
+            "next_allowed_at_beijing":crate::content_gates::beijing_rfc3339(body["next_allowed_at"].as_str()),
+            "reasons":body["reasons"].clone(),
+            "upload_finalize_ready":evidence["upload_finalize"]["ready"].clone(),
+            "composer_media":evidence["composer_media"].clone()})
+    })
+}
 fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
     let select="SELECT id,day,task,purpose,engine,due_at,
         CASE WHEN state IN ('queued','preparing') AND intent_at IS NULL AND julianday(deadline)<=julianday('now')
@@ -505,15 +516,7 @@ fn summary(c:&Connection,terminal_after:Option<i64>)->ApiResult<Value>{
             let prepared_at=r.get::<_,Option<String>>(18)?;
             let prepared_body=r.get::<_,Option<String>>(19)?
                 .and_then(|s|serde_json::from_str::<Value>(&s).ok());
-            let preparation=prepared_body.map(|body|{
-                let evidence=&body["evidence"];
-                json!({"kind":"prepared","prepared_at":prepared_at,
-                    "next_allowed_at":body["next_allowed_at"].clone(),
-                    "next_allowed_at_beijing":crate::content_gates::beijing_rfc3339(body["next_allowed_at"].as_str()),
-                    "reasons":body["reasons"].clone(),
-                    "upload_finalize_ready":evidence["upload_finalize"]["ready"].clone(),
-                    "composer_media":evidence["composer_media"].clone()})
-            });
+            let preparation=compact_preparation(prepared_at,prepared_body);
             Ok(json!({"id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"task":r.get::<_,i64>(2)?,
             "purpose":r.get::<_,String>(3)?,"engine":r.get::<_,String>(4)?,
             "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(due_at.as_deref()),
@@ -1537,7 +1540,8 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
             WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
             AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
         let unknown_reconcile=crate::x_read_scan::unknown_reconcile_needed(&c,&at).unwrap_or(false);
-        (before+usize::from(unknown_reconcile),expired_stops)
+        let closeout_backlog=crate::publish_closeout::confirmed_short_backlog_needed(&c).unwrap_or(false);
+        (before+usize::from(unknown_reconcile)+usize::from(closeout_backlog),expired_stops)
     };
     if before==0&&expired_stops==0{return Ok(0);}
     let mut c=connection(&app.db)?;
@@ -1545,6 +1549,7 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
     browser_work::release_short_rate_limit_stops(&tx,chrono::DateTime::parse_from_rfc3339(&at).unwrap().with_timezone(&Utc))?;
     settle_expired(&tx,&at)?;
     crate::x_read_scan::reconcile_unknown_publish_jobs(&tx,&at)?;
+    crate::publish_closeout::close_confirmed_short_backlog(&tx,&at,200)?;
     tx.commit()?;
     Ok(before)
 }
@@ -2270,6 +2275,9 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             if !scan_preconfirmed&&stored!="queued"&&(auto.is_none()||stored=="confirmed") {
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
             }
+            if stored=="confirmed"&&purpose=="publish"{
+                crate::publish_closeout::close_confirmed_short_job(&tx,task,r,&at).map_err(db)?;
+            }
             // unknown 闭环(item 275, 站长 12-12 亲裁):有提交意图但结局未决的发布单,
             // 同事务自动下单读页面核验——捕到 mutation id 走单帖直读,
             // 否则扫账号主页找指纹。核验自身失败不拖死本单的落账,
@@ -2362,16 +2370,68 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
     let posting_readback:i64=c.query_row("SELECT COUNT(*) FROM browser_extension_jobs WHERE state='unknown'",[],|r|r.get(0)).unwrap_or(0);
     let posting_inflight=posting_preparing;
     let posting_next_due:Option<String>=c.query_row("SELECT MIN(due_at) FROM browser_extension_jobs WHERE state='queued' AND due_at IS NOT NULL",[],|r|r.get(0)).optional().map_err(db)?.flatten();
-    let worker_jobs_recorded_at=rt.as_ref()
-        .map(|v|v["diagnostics"]["_recorded_at"].clone()).unwrap_or(Value::Null);
-    let worker_short_post_jobs=rt.as_ref()
-        .and_then(|v|v["diagnostics"]["short_post_jobs"].as_array())
-        .map(|jobs|jobs.iter().take(8).map(|job|json!({
-            "id":job["id"].clone(),"entered_at":job["entered_at"].clone(),
-            "last_progress_at":job["last_progress_at"].clone(),"last_mark":job["last_mark"].clone(),
-            "age_ms":job["age_ms"].clone(),"stall_ms":job["stall_ms"].clone(),
-        })).collect::<Vec<_>>())
-        .unwrap_or_default();
+    let preparing_jobs={
+        let mut q=c.prepare("SELECT id,day,task,purpose,due_at,deadline,claimed_at,
+            (SELECT at FROM browser_extension_preparation_events WHERE job=browser_extension_jobs.id AND kind='prepared'
+                AND claimed_at=browser_extension_jobs.claimed_at ORDER BY id DESC LIMIT 1),
+            (SELECT body FROM browser_extension_preparation_events WHERE job=browser_extension_jobs.id AND kind='prepared'
+                AND claimed_at=browser_extension_jobs.claimed_at ORDER BY id DESC LIMIT 1)
+            FROM browser_extension_jobs WHERE state='preparing'
+            ORDER BY COALESCE(due_at,deadline) LIMIT 8").map_err(db)?;
+        let rows=q.query_map([],|r|{
+            let due_at=r.get::<_,Option<String>>(4)?;
+            let deadline=r.get::<_,String>(5)?;
+            let claimed_at=r.get::<_,Option<String>>(6)?;
+            let prepared_at=r.get::<_,Option<String>>(7)?;
+            let prepared_body=r.get::<_,Option<String>>(8)?
+                .and_then(|s|serde_json::from_str::<Value>(&s).ok());
+            let claim_age_seconds=claimed_at.as_deref().and_then(parse_rfc3339)
+                .map(|claimed|(now-claimed).num_seconds());
+            Ok(json!({"id":r.get::<_,i64>(0)?,"day":r.get::<_,String>(1)?,"task":r.get::<_,i64>(2)?,
+                "purpose":r.get::<_,String>(3)?,
+                "due_at":due_at,"due_at_beijing":crate::content_gates::beijing_rfc3339(due_at.as_deref()),
+                "deadline":deadline,"deadline_beijing":crate::content_gates::beijing_rfc3339(Some(&deadline)),
+                "claimed_at":claimed_at,"claimed_at_beijing":crate::content_gates::beijing_rfc3339(claimed_at.as_deref()),
+                "claim_age_seconds":claim_age_seconds,
+                "preparation":compact_preparation(prepared_at,prepared_body)}))
+        }).map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+    };
+    let mut latest_worker_jobs_recorded:Option<(DateTime<Utc>,String)>=None;
+    let mut worker_short_post_jobs=Vec::new();
+    {
+        let mut q=c.prepare("SELECT build_id,booted_at,diagnostics FROM browser_extension_runtime
+            WHERE COALESCE(engine,'chrome')='chrome' ORDER BY last_seen_at DESC,rowid DESC LIMIT 50").map_err(db)?;
+        let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))
+            .map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+        for (build_id,booted_at,raw) in rows{
+            let Some(raw)=raw else{continue};
+            let Ok(diagnostics)=serde_json::from_str::<Value>(&raw)else{continue};
+            let Some(jobs)=diagnostics.get("short_post_jobs").and_then(Value::as_array)else{continue};
+            let Some(recorded_s)=diagnostics.get("_recorded_at").and_then(Value::as_str).map(str::to_string)else{continue};
+            let Some(recorded)=parse_rfc3339(&recorded_s)else{continue};
+            if latest_worker_jobs_recorded.as_ref().is_none_or(|(seen,_)|recorded>*seen){
+                latest_worker_jobs_recorded=Some((recorded,recorded_s.clone()));
+            }
+            if (now-recorded).num_seconds()>WORKER_HEARTBEAT_FRESHNESS_SECONDS{continue}
+            for job in jobs{
+                if worker_short_post_jobs.len()>=8{break}
+                worker_short_post_jobs.push(json!({
+                    "id":job["id"].clone(),"entered_at":job["entered_at"].clone(),
+                    "last_progress_at":job["last_progress_at"].clone(),"last_mark":job["last_mark"].clone(),
+                    "age_ms":job["age_ms"].clone(),"stall_ms":job["stall_ms"].clone(),
+                    "worker_build_id":build_id.as_str(),"worker_booted_at":booted_at.as_str(),
+                    "snapshot_recorded_at":recorded_s.as_str(),
+                }));
+            }
+        }
+    }
+    let worker_jobs_recorded_at=latest_worker_jobs_recorded.as_ref()
+        .map(|(_,at)|json!(at)).unwrap_or(Value::Null);
+    let worker_jobs_snapshot_age_seconds=latest_worker_jobs_recorded.as_ref()
+        .map(|(recorded,_)|(now-recorded.clone()).num_seconds());
+    let worker_jobs_snapshot_fresh=worker_jobs_snapshot_age_seconds
+        .is_some_and(|age|age<=WORKER_HEARTBEAT_FRESHNESS_SECONDS);
     // 近 24h 结局分布（按 receipt 落账时刻近似：finished 行在库内无独立时间列，用 due_at 窗口取样本）
     let day_cutoff=(now-chrono::Duration::hours(24)).to_rfc3339();
     let mut outcome_counts:serde_json::Map<String,Value>=serde_json::Map::new();
@@ -2389,7 +2449,10 @@ pub(crate) async fn window_health(State(app):State<Arc<App>>,h:HeaderMap)->ApiRe
         "build_id":rt.as_ref().and_then(|v|v["build_id"].as_str().map(str::to_string)),
         "last_seen_at":rt.as_ref().and_then(|v|v["last_seen_at"].as_str().map(str::to_string)),
         "queued":posting_queued,"inflight":posting_inflight,"preparing":posting_preparing,
-        "readback":posting_readback,"worker_jobs_recorded_at":worker_jobs_recorded_at,
+        "readback":posting_readback,"preparing_jobs":preparing_jobs,
+        "worker_jobs_recorded_at":worker_jobs_recorded_at,
+        "worker_jobs_snapshot_age_seconds":worker_jobs_snapshot_age_seconds,
+        "worker_jobs_snapshot_fresh":worker_jobs_snapshot_fresh,
         "worker_short_post_jobs":worker_short_post_jobs,
         "next_due_at":posting_next_due,
         "outcomes_24h":Value::Object(outcome_counts),
@@ -2484,8 +2547,11 @@ mod tests {
         super::schema(&db).unwrap();
         crate::browser_routing::schema(&db).unwrap();
         crate::browser_work::schema(&db).unwrap();
-        // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，夹具只需列存在。
-        db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，publish 收口补扫
+        // 还需要 kind/state/result/artifact 与事件表；夹具补齐这些列即可。
+        db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT,kind TEXT,state TEXT,result TEXT,artifact TEXT);
+            CREATE TABLE role_work_events(task_id INTEGER NOT NULL,action TEXT NOT NULL,actor TEXT NOT NULL,at TEXT NOT NULL,
+            PRIMARY KEY(task_id,action));").unwrap();
         let at = chrono::Utc::now().to_rfc3339();
         let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         db.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
@@ -2843,6 +2909,165 @@ mod tests {
         assert_eq!(body["posting"]["worker_jobs_recorded_at"], json!(seen));
         assert_eq!(body["posting"]["worker_short_post_jobs"][0]["id"], json!(717));
         assert_eq!(body["posting"]["worker_short_post_jobs"][0]["last_mark"], json!("budget_wait_tick"));
+    }
+
+    #[tokio::test]
+    async fn window_health_exposes_server_side_prepared_budget_wait() {
+        let (app, _root) = activation_fixture("window-health-prepared-wait", "activation-target-test-r162");
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        activation_insert_job(&app, 719, "preparing", None, deadline);
+        let claimed = (chrono::Utc::now() - chrono::Duration::seconds(45)).to_rfc3339();
+        let prepared_at = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+        let next_allowed = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+        let c = crate::connection(&app.db).unwrap();
+        c.execute(
+            "UPDATE browser_extension_jobs SET claimed_at=?1,lease='lease-test',package=?2 WHERE id=719",
+            rusqlite::params![claimed, json!({"fact":"f-health-wait","revision":1,"fingerprint":"fp-health-wait"}).to_string()],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO browser_extension_preparation_events(job,kind,claimed_at,at,body) VALUES(719,'prepared',?1,?2,?3)",
+            rusqlite::params![claimed, prepared_at, json!({
+                "evidence":{
+                    "upload_finalize":{"ready":true},
+                    "composer_media":{"image_count":1,"image_loaded":true}
+                },
+                "next_allowed_at":next_allowed,
+                "reasons":["minimum_interval"]
+            }).to_string()],
+        ).unwrap();
+        drop(c);
+        let body = super::window_health(
+            axum::extract::State(app),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0;
+        let row = body["posting"]["preparing_jobs"].as_array().unwrap().iter()
+            .find(|job| job["id"] == json!(719)).unwrap();
+        assert_eq!(row["preparation"]["kind"], json!("prepared"));
+        assert_eq!(row["preparation"]["next_allowed_at"], json!(next_allowed));
+        assert_eq!(row["preparation"]["reasons"], json!(["minimum_interval"]));
+        assert_eq!(row["preparation"]["upload_finalize_ready"], json!(true));
+        assert!(row["claim_age_seconds"].as_i64().unwrap() >= 40);
+    }
+
+    #[tokio::test]
+    async fn window_health_fresh_worker_jobs_are_not_masked_by_idle_chrome_worker() {
+        let (app, _root) = activation_fixture("window-health-multiple-workers", "activation-target-test-r162");
+        let busy_seen = (chrono::Utc::now() - chrono::Duration::seconds(20)).to_rfc3339();
+        let idle_seen = chrono::Utc::now().to_rfc3339();
+        activation_insert_worker(
+            &app,
+            "window-health-busy-witness",
+            &busy_seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":busy_seen,"short_post_jobs":[{"id":720,"entered_at":busy_seen,
+                "last_progress_at":busy_seen,"last_mark":"budget_wait_tick","age_ms":20000,"stall_ms":0}]})),
+        );
+        activation_insert_worker(
+            &app,
+            "window-health-idle-witness",
+            &idle_seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":idle_seen,"short_post_jobs":[]})),
+        );
+        {
+            let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE browser_extension_runtime SET last_seen_at=?1 WHERE build_id='window-health-busy-witness'",
+                [&busy_seen],
+            ).unwrap();
+            c.execute(
+                "UPDATE browser_extension_runtime SET last_seen_at=?1 WHERE build_id='window-health-idle-witness'",
+                [&idle_seen],
+            ).unwrap();
+        }
+        let body = super::window_health(
+            axum::extract::State(app),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0;
+        let row = body["posting"]["worker_short_post_jobs"].as_array().unwrap().iter()
+            .find(|job| job["id"] == json!(720)).unwrap_or_else(|| panic!("fresh busy-worker attestation must not be masked by an idle Chrome worker: {}", body["posting"]));
+        assert_eq!(row["last_mark"], json!("budget_wait_tick"));
+        assert_eq!(row["worker_build_id"], json!("window-health-busy-witness"));
+        assert_eq!(body["posting"]["worker_jobs_recorded_at"], json!(idle_seen));
+        assert_eq!(body["posting"]["worker_jobs_snapshot_fresh"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn window_health_does_not_project_stale_worker_jobs_as_current_progress() {
+        let (app, _root) = activation_fixture("window-health-stale-jobs", "activation-target-test-r162");
+        let stale_recorded = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let business_seen = chrono::Utc::now().to_rfc3339();
+        activation_insert_worker(
+            &app,
+            "window-health-stale-witness",
+            &business_seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":stale_recorded,"short_post_jobs":[{"id":721,"last_mark":"budget_wait_tick"}]})),
+        );
+        let body = super::window_health(
+            axum::extract::State(app),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0;
+        assert_eq!(body["posting"]["worker_jobs_recorded_at"], json!(stale_recorded));
+        assert_eq!(body["posting"]["worker_jobs_snapshot_fresh"], json!(false));
+        assert!(body["posting"]["worker_short_post_jobs"].as_array().unwrap().is_empty(),
+            "a business heartbeat may keep the runtime row fresh, but it must not make an old jobs snapshot look current");
+    }
+
+    #[tokio::test]
+    async fn window_health_ignores_telemetry_without_jobs_shape_for_snapshot_freshness() {
+        let (app, _root) = activation_fixture("window-health-no-jobs-shape", "activation-target-test-r162");
+        let seen = chrono::Utc::now().to_rfc3339();
+        activation_insert_worker(
+            &app,
+            "window-health-no-jobs-witness",
+            &seen,
+            "0.3.299",
+            Some(json!({"_recorded_at":seen,"daily_video_publish":{"busy":false}})),
+        );
+        let body = super::window_health(
+            axum::extract::State(app),
+            crate::finish_entry_tests::host_headers(),
+        ).await.unwrap().0;
+        assert!(body["posting"]["worker_jobs_recorded_at"].is_null());
+        assert_eq!(body["posting"]["worker_jobs_snapshot_fresh"], json!(false));
+        assert!(body["posting"]["worker_short_post_jobs"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn telemetry_snapshot_time_is_not_refreshed_by_late_business_finish() {
+        let (app, _root) = activation_fixture("telemetry-not-refreshed", "activation-target-test-r162");
+        let runtime = json!({
+            "build_id": "telemetry-business-heartbeat",
+            "booted_at": chrono::Utc::now().to_rfc3339(),
+            "manifest_version": "0.3.299",
+            "extension_url": "chrome-extension://telemetry-business-heartbeat",
+            "instance_uuid": "instance-test",
+            "engine": "chrome",
+            "profile_tag": "managed-test"
+        });
+        let _ = super::handle_telemetry(&app, &json!({
+            "runtime": runtime,
+            "jobs": [{"id": 722, "last_mark": "budget_wait_tick"}]
+        })).unwrap();
+        let read = || {
+            let c = crate::connection(&app.db).unwrap();
+            c.query_row(
+                "SELECT last_seen_at,diagnostics FROM browser_extension_runtime WHERE build_id='telemetry-business-heartbeat'",
+                [], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)),
+            ).unwrap()
+        };
+        let (first_seen, first_diagnostics) = read();
+        let first_recorded = serde_json::from_str::<Value>(&first_diagnostics).unwrap()["_recorded_at"].clone();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let c = crate::connection(&app.db).unwrap();
+        super::runtime_seen(&c, &runtime).unwrap();
+        drop(c);
+        let (later_seen, later_diagnostics) = read();
+        let later_diagnostics = serde_json::from_str::<Value>(&later_diagnostics).unwrap();
+        assert_ne!(later_seen, first_seen, "the business heartbeat must still refresh runtime liveness");
+        assert_eq!(later_diagnostics["_recorded_at"], first_recorded,
+            "runtime liveness and jobs-snapshot attestation time are separate facts");
     }
 
     #[tokio::test]
@@ -3915,6 +4140,63 @@ mod tests {
         assert!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().is_some());
     }
 
+
+    #[tokio::test]
+    async fn immediate_finish_confirmed_closes_publish_role_work_once() {
+        let (app, _root) = activation_fixture("publish-closeout-finish", "activation-target-test-r162");
+        let id = 731_i64;
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        let intent = chrono::Utc::now().to_rfc3339();
+        activation_insert_job(&app, id, "unknown", Some(intent), deadline);
+        let package = json!({
+            "body":"即发即确认正文",
+            "fact":"f-closeout-finish",
+            "revision":1,
+            "fingerprint":"fp-closeout-finish",
+            "source_task":id
+        });
+        {
+            let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE browser_extension_jobs SET lease='lease-closeout',package=?2 WHERE id=?1",
+                rusqlite::params![id, package.to_string()],
+            ).unwrap();
+            c.execute("UPDATE role_work SET state='claimed' WHERE id=?1", [id]).unwrap();
+        }
+        let permalink = "https://x.com/ymtuanlive/status/2197310000000000000";
+        let receipt = json!({
+            "permalink":permalink,
+            "published_at":chrono::Utc::now().to_rfc3339(),
+            "body":"即发即确认正文",
+            "account":super::ACCOUNT,
+            "image_count":0
+        });
+        let out = super::apply(
+            axum::extract::State(app.clone()),
+            crate::finish_entry_tests::host_headers(),
+            axum::Json(json!({
+                "action":"finish",
+                "id":id,
+                "lease":"lease-closeout",
+                "state":"confirmed",
+                "receipt":receipt
+            })),
+        ).await.unwrap().0;
+        assert_eq!(out["state"], json!("confirmed"), "{out}");
+        let c = crate::connection(&app.db).unwrap();
+        let (state, result, artifact): (String, String, String) = c.query_row(
+            "SELECT state,result,artifact FROM role_work WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((state, result, artifact), ("received".to_owned(), "已发布".to_owned(), permalink.to_owned()));
+        let receives: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work_events WHERE task_id=?1 AND action='receive' AND actor='workbench'",
+            [id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(receives, 1);
+    }
 
     #[test]
     fn scan_preconfirmed_exemption_requires_scan_evidence() {

@@ -332,6 +332,242 @@ async function runBehaviorChecks() {
     assert.strictEqual(lane.busy(), false);
   }
 
+  // X video root composer regression fixtures (Issue #394): contenteditable editor, interfering dialogs,
+  // inline composer fallback, video/* or data-testid file input, and timeout diagnostics.
+  {
+    function makeXRootComposerFixture({
+      composerKind = "dialog",
+      interferenceDialog = false,
+      fileAccept = "video/*",
+      fileTestid = null,
+      includeEditor = true,
+    } = {}) {
+      const rect = { x: 10, y: 10, width: 100, height: 30, left: 10, top: 10, right: 110, bottom: 40 };
+      let composerText = "";
+      let activeElement = null;
+      let lastFileInput = null;
+      const uploadedBatches = [];
+      const matches = (el, selector) => {
+        const s = selector.trim();
+        const attrs = el.attrs || {};
+        if (s === "textarea") return el.tag === "textarea";
+        if (s === "button") return el.tag === "button";
+        if (s === "form") return el.tag === "form";
+        if (s === "section") return el.tag === "section";
+        if (s === "[role=dialog]") return attrs.role === "dialog";
+        if (s === '[data-testid="sheetDialog"]') return attrs["data-testid"] === "sheetDialog";
+        if (s === '[data-testid="tweetTextarea_0"]') return attrs["data-testid"] === "tweetTextarea_0";
+        if (s === '[role="textbox"][contenteditable="true"]') return attrs.role === "textbox" && attrs.contenteditable === "true";
+        if (s === '[data-testid="inline_reply_offscreen"]') return attrs["data-testid"] === "inline_reply_offscreen";
+        if (s === '[role="region"]') return attrs.role === "region";
+        if (s === "input[type=file]") return el.tag === "input" && attrs.type === "file";
+        if (s === "[role=progressbar]") return attrs.role === "progressbar";
+        if (s === '[data-testid="tweetButton"]') return attrs["data-testid"] === "tweetButton";
+        if (s === '[data-testid="tweetButtonInline"]') return attrs["data-testid"] === "tweetButtonInline";
+        return false;
+      };
+      const matchesAny = (el, selector) => selector.split(",").some((part) => matches(el, part));
+      function makeEl(tag, attrs = {}, options = {}) {
+        const el = {
+          tag,
+          tagName: tag.toUpperCase(),
+          attrs,
+          children: [],
+          parentElement: null,
+          disabled: Boolean(options.disabled),
+          innerText: options.innerText || "",
+          textContent: options.textContent || "",
+          value: options.value || "",
+          visible: options.visible !== false,
+          getClientRects() { return this.visible ? [rect] : []; },
+          getBoundingClientRect() { return rect; },
+          scrollIntoView() {},
+          getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+          hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+          focus() { activeElement = this; },
+          click() {},
+        };
+        el.querySelectorAll = (selector) => {
+          const out = [];
+          const walk = (node) => {
+            for (const child of node.children) {
+              if (matchesAny(child, selector)) out.push(child);
+              walk(child);
+            }
+          };
+          walk(el);
+          return out;
+        };
+        el.querySelector = (selector) => el.querySelectorAll(selector)[0] || null;
+        el.closest = (selector) => {
+          let cur = el;
+          while (cur) {
+            if (matchesAny(cur, selector)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        };
+        el.contains = (other) => {
+          let cur = other;
+          while (cur) {
+            if (cur === el) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        };
+        return el;
+      }
+      const append = (parent, child) => {
+        child.parentElement = parent;
+        parent.children.push(child);
+        return child;
+      };
+      const body = makeEl("body");
+      if (interferenceDialog) append(body, makeEl("div", { role: "dialog" }));
+
+      const editor = includeEditor
+        ? makeEl("div", { "data-testid": "tweetTextarea_0", role: "textbox", contenteditable: "true" })
+        : null;
+      if (editor) {
+        Object.defineProperty(editor, "innerText", { configurable: true, get: () => composerText });
+        Object.defineProperty(editor, "textContent", { configurable: true, get: () => composerText });
+      }
+      const fileAttrs = { type: "file" };
+      if (fileAccept) fileAttrs.accept = fileAccept;
+      if (fileTestid) fileAttrs["data-testid"] = fileTestid;
+      const fileInput = makeEl("input", fileAttrs, { visible: false });
+      const composer = composerKind === "inline"
+        ? makeEl("form")
+        : makeEl("div", composerKind === "sheet" ? { "data-testid": "sheetDialog" } : { role: "dialog" });
+      if (editor) append(composer, editor);
+      append(composer, fileInput);
+      append(body, composer);
+
+      const document = {
+        readyState: "complete",
+        visibilityState: "visible",
+        body,
+        querySelector: (selector) => body.querySelector(selector),
+        querySelectorAll: (selector) => body.querySelectorAll(selector),
+        elementFromPoint: () => null,
+      };
+      const selection = {
+        selectAllChildren(el) { activeElement = el; },
+        collapseToEnd() {},
+      };
+      const pageSandbox = {
+        document,
+        location: { href: "https://x.com/compose/post", origin: "https://x.com" },
+        URL,
+        getSelection: () => selection,
+      };
+      const chrome = fakeChrome((c) => {
+        c.debugger.sendCommand = async (_target, method, params) => {
+          if (method === "Runtime.evaluate") {
+            const val = vm.runInNewContext(params.expression, pageSandbox);
+            if (val && val.tag === "input") lastFileInput = val;
+            return params.returnByValue ? { result: { value: val } } : { result: { objectId: val ? "obj-file-input" : null } };
+          }
+          if (method === "DOM.setFileInputFiles") {
+            uploadedBatches.push([...params.files]);
+            return {};
+          }
+          if (method === "Input.insertText") {
+            if (activeElement === editor) composerText += params.text;
+            return {};
+          }
+          if (method === "Input.dispatchKeyEvent") {
+            if (activeElement === editor && params.type === "char" && params.text === "\r") composerText += "\n";
+            return {};
+          }
+          return {};
+        };
+      });
+      return {
+        chrome,
+        uploadedBatches,
+        composerText: () => composerText,
+        lastFileInput: () => lastFileInput,
+      };
+    }
+
+    async function runXRootComposerFixture(options) {
+      const fixture = makeXRootComposerFixture(options);
+      const m = loadModule({ chrome: fixture.chrome, fastTimers: true });
+      const progressSteps = [];
+      const result = await m._test.runXPublish({
+        tabId: 41,
+        p: { text: "第一行测试\n第二行测试", video: "J:/media/01-01-X.mp4" },
+        job: { id: 39401, payload: {} },
+        schedule: null,
+        autoSubmit: false,
+        progress: async (step) => { progressSteps.push(step); },
+        reportRootPublished: async () => {},
+      });
+      return { fixture, progressSteps, result };
+    }
+
+    for (const scenario of [
+      { name: "sheet dialog + contenteditable + accept video/*", options: { composerKind: "sheet", fileAccept: "video/*" } },
+      { name: "interfering first dialog + contenteditable + video/quicktime", options: { interferenceDialog: true, fileAccept: "video/quicktime" } },
+      { name: "inline composer + data-testid fileInput", options: { composerKind: "inline", fileAccept: "", fileTestid: "fileInput" } },
+    ]) {
+      const { fixture, progressSteps, result } = await runXRootComposerFixture(scenario.options);
+      assert.strictEqual(result.state, "awaiting_manual", scenario.name);
+      assert.strictEqual(result.stop_kind, "manual_review", scenario.name);
+      assert.deepStrictEqual(fixture.uploadedBatches[0], ["J:/media/01-01-X.mp4"], scenario.name);
+      assert(fixture.composerText().includes("第一行测试"), `${scenario.name}: focused contenteditable editor must receive typed text`);
+      assert(fixture.composerText().includes("第二行测试"), `${scenario.name}: multiline typing must reach the contenteditable editor`);
+      assert(progressSteps.includes("fields"), scenario.name);
+      assert(progressSteps.includes("wait_upload"), scenario.name);
+      assert.strictEqual(fixture.lastFileInput()?.getAttribute("accept") || "", scenario.options.fileAccept || "");
+    }
+
+    {
+      const fixture = makeXRootComposerFixture({
+        interferenceDialog: true,
+        includeEditor: false,
+        fileAccept: "image/png",
+        fileTestid: "fileInput",
+      });
+      let tick = 0;
+      const FakeDate = function (...args) { return new Date(...args); };
+      FakeDate.now = () => (tick += 1000);
+      const m = loadModule({ chrome: fixture.chrome, fastTimers: true, Date: FakeDate });
+      await assert.rejects(
+        () => m._test.runXPublish({
+          tabId: 41,
+          p: { text: "诊断测试", video: "J:/media/01-01-X.mp4" },
+          job: { id: 39402, payload: {} },
+          schedule: null,
+          autoSubmit: false,
+          progress: async () => {},
+          reportRootPublished: async () => {},
+        }),
+        (err) => {
+          assert.match(err.message, /X 发帖弹窗加载超时/);
+          assert.match(err.message, /诊断快照=/);
+          const diag = JSON.parse(err.message.split("诊断快照=")[1] || "{}");
+          assert.strictEqual(diag.href, "https://x.com/compose/post");
+          assert.strictEqual(diag.dialog_count, 2);
+          assert.strictEqual(diag.visible_dialog_count, 2);
+          assert.strictEqual(diag.role_dialog_count, 2);
+          assert.strictEqual(diag.visible_role_dialog_count, 2);
+          assert.strictEqual(diag.sheet_dialog_count, 0);
+          assert.strictEqual(diag.visible_sheet_dialog_count, 0);
+          assert.strictEqual(diag.visible_textbox_count, 0);
+          assert.strictEqual(diag.visible_textarea_count, 0);
+          assert.strictEqual(diag.visible_editor_count, 0);
+          assert.strictEqual(diag.composer_found, false);
+          assert.strictEqual(diag.file_inputs[0].accept, "image/png");
+          assert.strictEqual(diag.file_inputs[0].data_testid, "fileInput");
+          assert(!err.message.includes("诊断测试"), "diagnostic snapshot must not leak draft body text");
+          return true;
+        }
+      );
+    }
+  }
+
   // X reply-chain tests: multi-segment chaining + media upload + resume idempotency + unknown-result fail-closed + platform_access vs program_defect
   {
     assert.deepStrictEqual(

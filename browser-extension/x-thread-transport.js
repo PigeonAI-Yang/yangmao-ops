@@ -590,7 +590,7 @@
       // 链接。与 x-read-scan 的生产提取同族，canonical status 链接按
       // timed canonical 优先、canonical 首个兜底；引用卡/嵌套卡里的他人
       // status 链接不得冒充本帖 permalink。最终入账仍只认详情页全文精确回读。
-      const quoteSel = '[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+      const quoteSel = 'div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
       const quoteRoots = card => [...card.querySelectorAll(quoteSel)].filter(el =>
         el.querySelector('a[href*="/status/"]') || el.querySelector("time[datetime]") ||
         el.querySelector('[data-testid="tweetText"],[data-testid="tweetPhoto"],[data-testid="quoteTweet"]'));
@@ -1253,7 +1253,7 @@
         // 上方可能还有父级上下文。父帖必须由该行自己的 canonical 链接精确
         // 命中，绝不能把首个顶层 article 当焦距帖——否则自串帖 3–5 段会
         // 点到上一段的父级而不是上一段。找不到就 fail-closed。
-        const quoteSel = '[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+        const quoteSel = 'div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
         const quoteRoots = card => [...card.querySelectorAll(quoteSel)].filter(el =>
           el.querySelector('a[href*="/status/"]') || el.querySelector("time[datetime]") ||
           el.querySelector('[data-testid="tweetText"],[data-testid="tweetPhoto"],[data-testid="quoteTweet"]'));

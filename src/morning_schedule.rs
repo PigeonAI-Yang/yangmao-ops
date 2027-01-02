@@ -357,6 +357,7 @@ pub(crate) fn spawn(
         .spawn(move || {
             let _lifetime=clock_lifetime;
             let mut last_relationship = None;
+            let mut last_daily_video_delivery_scan = None;
             let mut w1_audit=None;
             let mut x_list_inbox=crate::morning_round::x_lists::LocalInbox::default();
             while !stop.load(Ordering::Acquire) {
@@ -373,6 +374,9 @@ pub(crate) fn spawn(
                     // tick 之间无嵌套调用，blocking_acquire 不会自死锁。
                     if let Err(err) = with_clock_role("task-admin",||crate::task_admin::tick(&app)) {
                         eprintln!("工作台任务时钟：{err:#}");
+                    }
+                    if let Err(err) = with_clock_role("shop-price-sentinel",||crate::shop_price_sentinel::tick(&app)) {
+                        eprintln!("商城行情哨兵时钟：{err:#}");
                     }
                     if let Err(err) = with_clock_role("x-dispatch",||crate::x_dispatch::tick(&app)) {
                         eprintln!("X 本机排期时钟：{err:#}");
@@ -397,6 +401,16 @@ pub(crate) fn spawn(
                     }
                     if let Err(err)=with_clock_role("x-list-inbox",||x_list_inbox.tick(&app)){ eprintln!("X 名单原件收件：{err:#}"); }
                     if let Err(err)=with_clock_role("x-shadow",||crate::morning_round::x_shadow::tick(&app)){ eprintln!("X 名单影子车道授单：{err:#}"); }
+                    if last_daily_video_delivery_scan.is_none_or(|at: std::time::Instant| {
+                        at.elapsed() >= Duration::from_secs(60)
+                    }) {
+                        last_daily_video_delivery_scan = Some(std::time::Instant::now());
+                        if let Err(err) = with_clock_role("daily-video-delivery-scan", || {
+                            crate::daily_video_publish::tick(&app)
+                        }) {
+                            eprintln!("日报视频成片交付扫描：{err:#}");
+                        }
+                    }
                 }
                 if morning {
                     if let Err(err) = with_clock_role("morning-schedule",||tick(&app,&db)) {

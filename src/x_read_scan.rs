@@ -337,10 +337,10 @@ fn timeline_absence_evidence(scan: &Value, intent_at: Option<&str>, at: &str) ->
 // 媒体形状严格的 ordered_media 单不做自动确认(弱核验授权语义不归扫描链裁),
 // 候选证据照留——人工或原有 reconcile 通道裁定。
 fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Value, at: &str) -> anyhow::Result<Value> {
-    let row: Option<(String, String, String, Option<String>, String, String)> = tx.query_row(
-        "SELECT state,package,day,intent_at,COALESCE(receipt,''),deadline FROM browser_extension_jobs WHERE id=?1",
-        [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)) ).optional()?;
-    let Some((state, package, day, intent, prior, job_deadline)) = row else {
+    let row: Option<(String, String, String, Option<String>, String, String, i64, String)> = tx.query_row(
+        "SELECT state,package,day,intent_at,COALESCE(receipt,''),deadline,task,purpose FROM browser_extension_jobs WHERE id=?1",
+        [pub_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)) ).optional()?;
+    let Some((state, package, day, intent, prior, job_deadline, task, purpose)) = row else {
         return Ok(json!({"publish_job_id": pub_id, "settled": false, "reason": "publish_job_missing"}));
     };
     if state != "unknown" {
@@ -542,12 +542,15 @@ fn settle_publish_verify(tx: &Connection, pub_id: i64, scan: &Value, packet: &Va
     if let Some(ff) = first_finish {
         receipt["first_finish"] = ff;
     }
-    tx.execute("UPDATE browser_extension_jobs SET state='confirmed',receipt=?2 WHERE id=?1 AND state='unknown'",
+    let changed = tx.execute("UPDATE browser_extension_jobs SET state='confirmed',receipt=?2 WHERE id=?1 AND state='unknown'",
         params![pub_id, receipt.to_string()])?;
     tx.execute("UPDATE short_schedule_authorizations SET state='confirmed',platform_evidence=?4
         WHERE day=?1 AND fact=?2 AND rev=?3 AND state='extension_dispatch' AND role_task=?5",
         params![day, p["fact"].as_str().unwrap_or(""), p["revision"].as_i64(),
             permalink, p["source_task"].as_i64()])?;
+    if changed == 1 && purpose == "publish" {
+        crate::publish_closeout::close_confirmed_short_job(tx, task, &receipt, at)?;
+    }
     out["settled"] = json!(true);
     out["permalink"] = json!(permalink);
     Ok(out)
@@ -952,10 +955,17 @@ mod tests {
         c.execute_batch("CREATE TABLE browser_extension_jobs(
             id INTEGER PRIMARY KEY, state TEXT, package TEXT, day TEXT,
             intent_at TEXT, receipt TEXT, granted_at TEXT, due_at TEXT, deadline TEXT,
-            purpose TEXT DEFAULT 'publish'
+            task INTEGER DEFAULT 7, purpose TEXT DEFAULT 'publish'
         )").unwrap();
         c.execute_batch("CREATE TABLE short_schedule_authorizations(
             day TEXT, fact TEXT, rev INTEGER, state TEXT, platform_evidence TEXT, role_task INTEGER
+        );
+        CREATE TABLE role_work(
+            id INTEGER PRIMARY KEY,kind TEXT,state TEXT,result TEXT,artifact TEXT
+        );
+        CREATE TABLE role_work_events(
+            task_id INTEGER NOT NULL,action TEXT NOT NULL,actor TEXT NOT NULL,at TEXT NOT NULL,
+            PRIMARY KEY(task_id,action)
         )").unwrap();
         c
     }
@@ -991,6 +1001,38 @@ mod tests {
         assert_eq!(v["first_finish"]["trace"][1]["step"], json!("hint_early_exit"));
         assert!(v["first_finish"]["mutation_evidence"].is_object());
         assert!(v["first_finish"]["first_finish"].is_null(), "不得嵌套 first_finish");
+    }
+
+    #[test]
+    fn read_scan_confirmed_closes_publish_role_work_once() {
+        let c = memdb();
+        insert_unknown(&c, 46, "{}");
+        c.execute("INSERT INTO role_work(id,kind,state) VALUES(7,'publish','claimed')", []).unwrap();
+        let out = settle_scan(&c, 46);
+        assert_eq!(out["settled"], json!(true), "{out}");
+        let (state, result, artifact): (String, String, String) = c.query_row(
+            "SELECT state,result,artifact FROM role_work WHERE id=7",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(state, "received");
+        assert_eq!(result, "已发布");
+        assert_eq!(artifact, "https://x.com/ymtuanlive/status/1999999999999999999");
+        let receives: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work_events WHERE task_id=7 AND action='receive' AND actor='workbench'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(receives, 1);
+
+        let repeat = settle_scan(&c, 46);
+        assert_eq!(repeat["settled"], json!(false));
+        let receives_after: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work_events WHERE task_id=7 AND action='receive' AND actor='workbench'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(receives_after, 1);
     }
 
     #[test]

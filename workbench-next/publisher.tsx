@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { copyText } from "./clipboard";
 import { bjTime } from "./controls";
 import { Icon } from "./icons";
 import { Badge, Button, EmptyState, PageHeader, Panel } from "./primitives";
@@ -97,6 +98,7 @@ type PlatformDraft = Record<string, unknown> & {
   covers?: Record<string, string>;
   subtitle?: string;
   auto_submit?: boolean;
+  pinned_comment?: string;
 };
 type ScanResult = {
   dir: string;
@@ -126,6 +128,7 @@ type PublishJob = {
   updated_at: string;
   finished_at?: string | null;
   progress: ProgressItem[];
+  payload?: Record<string, unknown>;
   published_url?: string | null;
   error?: string | null;
 };
@@ -314,6 +317,35 @@ export function publisherLaneErrorCopy(error: string, at?: string | null, nowMs 
   return { when, detail, raw, text: `${when} · ${detail}` };
 }
 
+function BilibiliPinnedComment({ text, onCopy }: { text: string; onCopy: (text: string) => void }) {
+  if (!text.trim()) return null;
+  return (
+    <section className="pub-pinned-comment" aria-label="B 站置顶时间戳评论">
+      <div className="pub-pinned-comment__head">
+        <div>
+          <strong>B 站置顶时间戳评论</strong>
+          <span>视频发布后粘贴为评论并置顶</span>
+        </div>
+        <Button size="sm" variant="primary" onClick={() => onCopy(text)}>
+          <Icon name="file" />
+          一键复制 B 站置顶评论
+        </Button>
+      </div>
+      <pre>{text}</pre>
+    </section>
+  );
+}
+
+function PublisherToast({ text }: { text: string }) {
+  if (!text) return null;
+  return (
+    <div className="pub-toast" role="status" aria-live="polite">
+      <Icon name="check" />
+      {text}
+    </div>
+  );
+}
+
 export function Publisher({ initialDir }: { initialDir?: string }) {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -332,7 +364,9 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [copyToast, setCopyToast] = useState("");
   const [errMsg, setErrMsg] = useState("");
+  const [manualUrls, setManualUrls] = useState<Record<number, string>>({});
 
   async function fetchOverview(quiet = false): Promise<OverviewData | null> {
     try {
@@ -435,6 +469,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
     return () => window.clearInterval(timer);
   }, [hasActiveJobs]);
 
+  useEffect(() => {
+    if (!copyToast) return;
+    const timer = window.setTimeout(() => setCopyToast(""), 2600);
+    return () => window.clearTimeout(timer);
+  }, [copyToast]);
+
   const activePlatforms = useMemo(
     () => (overview?.platforms || []).filter((p) => p.status === "active"),
     [overview]
@@ -469,6 +509,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
         },
       };
     });
+  }
+
+  function copyPinnedComment(text: string) {
+    copyText(text)
+      .then(() => setCopyToast("B 站置顶评论已复制"))
+      .catch(() => setErrMsg("复制 B 站置顶评论失败，请检查浏览器剪贴板权限"));
   }
 
   function applySharedToSelected() {
@@ -619,6 +665,9 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
             p[f.key] = asStr(d[f.key]);
           }
         }
+        if (plat.id === "bilibili" && asStr(d.pinned_comment).trim()) {
+          p.pinned_comment = asStr(d.pinned_comment);
+        }
         payloads[plat.id] = p;
       }
 
@@ -677,6 +726,42 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
       if (!res.ok) throw new Error(out.error || `重发失败 (${res.status})`);
       setOverview((prev) => (prev ? { ...prev, jobs: out.jobs || prev.jobs } : prev));
       setNotice(`任务 #${id} 已重新入队（新任务 #${out.new_id}），等待受管 Chrome 领取。`);
+    } catch (e) {
+      setErrMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmManualPublished(job: PublishJob) {
+    const url = (manualUrls[job.id] || "").trim();
+    if (!url) {
+      setErrMsg(`请先粘贴 #${job.id} 在 ${platformName(job.platform)} 的公开链接。`);
+      return;
+    }
+    setBusy(true);
+    setErrMsg("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/publisher/jobs/${job.id}/reconcile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          segment_index: 0,
+          resolution: "confirmed_published",
+          published_url: url,
+          note: "发布中心人工核对后回填公开链接",
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || `回填失败 (${res.status})`);
+      setOverview((prev) => (
+        prev
+          ? { ...prev, jobs: prev.jobs.map((item) => (item.id === job.id ? { ...item, ...(out.job || {}) } : item)) }
+          : prev
+      ));
+      setManualUrls((prev) => ({ ...prev, [job.id]: "" }));
+      setNotice(`#${job.id} 已登记为 published；官网 /videos 同步台账与写手任务已幂等派生。`);
     } catch (e) {
       setErrMsg((e as Error).message);
     } finally {
@@ -974,6 +1059,10 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
                   </label>
                 </div>
 
+                {plat.id === "bilibili" && (
+                  <BilibiliPinnedComment text={asStr(d.pinned_comment)} onCopy={copyPinnedComment} />
+                )}
+
                 <div className="pub-form">
                   <div className="pub-media-slots">
                     <label>
@@ -1189,6 +1278,19 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
                           </Button>
                         )}
                       </div>
+                      {job.platform !== "x" && ["awaiting_manual", "failed", "canceled"].includes(job.state) && (
+                        <div className="pub-manual-url">
+                          <input
+                            value={manualUrls[job.id] || ""}
+                            onChange={(e) => setManualUrls((prev) => ({ ...prev, [job.id]: e.target.value }))}
+                            placeholder="人工已发？粘贴公开 URL"
+                            aria-label={`任务 ${job.id} 公开链接`}
+                          />
+                          <Button size="sm" variant="primary" disabled={busy} onClick={() => void confirmManualPublished(job)}>
+                            回填已发
+                          </Button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
@@ -1197,6 +1299,7 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
           </table>
         )}
       </Panel>
+      <PublisherToast text={copyToast} />
     </div>
   );
 }
