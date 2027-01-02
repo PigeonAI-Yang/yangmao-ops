@@ -193,7 +193,7 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 - 装稿核验必须取得服务端持久化封面证据；否则整篇放弃，不带病发布。
 - 发布后必须实读在网文章首图。读不到封面或页面无法核验时，台账仍用于幂等闸，钩帖停发，退出码交人工补封面；不要立刻重发。
 - 长文正文发布成功后，dispatch 先落 `awaiting_quote_closure`；quote 钩帖结果回写后才结算终态。`update-quote-ledger.py` 只把 `quote-result.json` 中已结构化的可选 `readback` 证据原样并入 `outcome.quote`，不把扫描不明改判成功。
-- 只有文章在网、封面核验可接受且 quote 钩帖 URL 确认时，终态才是 `published` 且 `delivery.complete=true`。
+- 只有文章在网、封面核验可接受且 quote 钩帖 URL 确认时，终态才是 `published` 且 `delivery.complete=true`。此时若原 publish role-work 仍 `claimed`，服务端会幂等收口为 `received`、`result='已发布'`、`artifact=<X 公开链接>` 并写 `role_work_events(action='receive',actor='workbench')`；薄壳 Python 台账直写后的 shell/quote 补发收口点与业务时钟补扫走同一口径。`awaiting_quote_closure`、`quote_redelivering`、`awaiting_reconciliation` 都不是完结态，publish 单必须继续保持 `claimed`，不得提前签收。
 - 钩帖缺失、未运行、未确认或被 `--no-quote` 跳过，终态都是 `awaiting_reconciliation`，`delivery.complete=false`，事故为 `quote_hook_missing`。封面实读缺陷或闭环中断同样待裁，不自动重试。
 - confirm 的 intent 文件是永久幂等闸。结果 unknown、提交超时、传输中断或 receipt 未决时，只能检查原帖、History、服务端 intent/audit 与正式 dispatch；不能换文件、换草稿或重跑。
 - `cleanup-intent.mjs` 只是维护闸门。先 `--dry-run` 诊断；真实释放必须提供 `--attest`，历史“点击结果未知”还须 `--allow-uncertain`。它不是跳过幂等闸的发布工具。

@@ -1540,7 +1540,8 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
             WHERE cleared_at IS NULL AND reason='rate_limit' AND not_before IS NOT NULL
             AND julianday(not_before)<=julianday(?1)",[&at],|r|r.get(0))?;
         let unknown_reconcile=crate::x_read_scan::unknown_reconcile_needed(&c,&at).unwrap_or(false);
-        (before+usize::from(unknown_reconcile),expired_stops)
+        let closeout_backlog=crate::publish_closeout::confirmed_short_backlog_needed(&c).unwrap_or(false);
+        (before+usize::from(unknown_reconcile)+usize::from(closeout_backlog),expired_stops)
     };
     if before==0&&expired_stops==0{return Ok(0);}
     let mut c=connection(&app.db)?;
@@ -1548,6 +1549,7 @@ pub(crate) fn tick(app:&App)->anyhow::Result<usize>{
     browser_work::release_short_rate_limit_stops(&tx,chrono::DateTime::parse_from_rfc3339(&at).unwrap().with_timezone(&Utc))?;
     settle_expired(&tx,&at)?;
     crate::x_read_scan::reconcile_unknown_publish_jobs(&tx,&at)?;
+    crate::publish_closeout::close_confirmed_short_backlog(&tx,&at,200)?;
     tx.commit()?;
     Ok(before)
 }
@@ -2273,6 +2275,9 @@ pub(crate) async fn apply(State(app):State<Arc<App>>,h:HeaderMap,Json(v):Json<Va
             if !scan_preconfirmed&&stored!="queued"&&(auto.is_none()||stored=="confirmed") {
                 tx.execute("UPDATE browser_extension_jobs SET state=?2,receipt=?3 WHERE id=?1",params![id,stored,r.to_string()]).map_err(db)?;
             }
+            if stored=="confirmed"&&purpose=="publish"{
+                crate::publish_closeout::close_confirmed_short_job(&tx,task,r,&at).map_err(db)?;
+            }
             // unknown 闭环(item 275, 站长 12-12 亲裁):有提交意图但结局未决的发布单,
             // 同事务自动下单读页面核验——捕到 mutation id 走单帖直读,
             // 否则扫账号主页找指纹。核验自身失败不拖死本单的落账,
@@ -2542,8 +2547,11 @@ mod tests {
         super::schema(&db).unwrap();
         crate::browser_routing::schema(&db).unwrap();
         crate::browser_work::schema(&db).unwrap();
-        // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，夹具只需列存在。
-        db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT);").unwrap();
+        // held_for 的停点查询 LEFT JOIN role_work 取来源业务日，publish 收口补扫
+        // 还需要 kind/state/result/artifact 与事件表；夹具补齐这些列即可。
+        db.execute_batch("CREATE TABLE role_work(id INTEGER PRIMARY KEY,day TEXT,kind TEXT,state TEXT,result TEXT,artifact TEXT);
+            CREATE TABLE role_work_events(task_id INTEGER NOT NULL,action TEXT NOT NULL,actor TEXT NOT NULL,at TEXT NOT NULL,
+            PRIMARY KEY(task_id,action));").unwrap();
         let at = chrono::Utc::now().to_rfc3339();
         let exe = crate::browser_routing::find_engine("chrome").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         db.execute("INSERT INTO desktop_browser_preferences VALUES('global','chrome',?1)", [&at]).unwrap();
@@ -4128,6 +4136,63 @@ mod tests {
         assert!(crate::browser_work::held_for(&c,"@ymtuanlive","x-short").unwrap().is_some());
     }
 
+
+    #[tokio::test]
+    async fn immediate_finish_confirmed_closes_publish_role_work_once() {
+        let (app, _root) = activation_fixture("publish-closeout-finish", "activation-target-test-r162");
+        let id = 731_i64;
+        let deadline = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        let intent = chrono::Utc::now().to_rfc3339();
+        activation_insert_job(&app, id, "unknown", Some(intent), deadline);
+        let package = json!({
+            "body":"即发即确认正文",
+            "fact":"f-closeout-finish",
+            "revision":1,
+            "fingerprint":"fp-closeout-finish",
+            "source_task":id
+        });
+        {
+            let c = crate::connection(&app.db).unwrap();
+            c.execute(
+                "UPDATE browser_extension_jobs SET lease='lease-closeout',package=?2 WHERE id=?1",
+                rusqlite::params![id, package.to_string()],
+            ).unwrap();
+            c.execute("UPDATE role_work SET state='claimed' WHERE id=?1", [id]).unwrap();
+        }
+        let permalink = "https://x.com/ymtuanlive/status/2197310000000000000";
+        let receipt = json!({
+            "permalink":permalink,
+            "published_at":chrono::Utc::now().to_rfc3339(),
+            "body":"即发即确认正文",
+            "account":super::ACCOUNT,
+            "image_count":0
+        });
+        let out = super::apply(
+            axum::extract::State(app.clone()),
+            crate::finish_entry_tests::host_headers(),
+            axum::Json(json!({
+                "action":"finish",
+                "id":id,
+                "lease":"lease-closeout",
+                "state":"confirmed",
+                "receipt":receipt
+            })),
+        ).await.unwrap().0;
+        assert_eq!(out["state"], json!("confirmed"), "{out}");
+        let c = crate::connection(&app.db).unwrap();
+        let (state, result, artifact): (String, String, String) = c.query_row(
+            "SELECT state,result,artifact FROM role_work WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((state, result, artifact), ("received".to_owned(), "已发布".to_owned(), permalink.to_owned()));
+        let receives: i64 = c.query_row(
+            "SELECT COUNT(*) FROM role_work_events WHERE task_id=?1 AND action='receive' AND actor='workbench'",
+            [id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(receives, 1);
+    }
 
     #[test]
     fn scan_preconfirmed_exemption_requires_scan_evidence() {

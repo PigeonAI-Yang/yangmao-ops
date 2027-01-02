@@ -63,6 +63,7 @@ mod prefill;
 mod process;
 mod process_priority;
 mod public_read;
+mod publish_closeout;
 mod publish_work;
 mod relationship;
 mod relationship_parity;
