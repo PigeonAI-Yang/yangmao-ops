@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { parseNote } from "./md.js";
+import { inline as mdInline, parseNote, plainText } from "./md.js";
 
 const [srcPath, outDir] = process.argv.slice(2);
 if (!srcPath || !outDir) { console.error("用法: node materialize.mjs <material.json> <输出目录> [--api-base <工作台地址>]"); process.exit(2); }
@@ -34,14 +34,78 @@ function writeMedia(asset, name) {
   return `images/${name}`;
 }
 
-// marks → markdown 行内语法（kind: strong=** code=` link=[](href)）
-function renderInline(text, marks = []) {
+// marks → markdown 行内语法（kind: strong=**（与 em 同段改用 ==） em=* code=` link=[](href)）。
+// 不能安全往返的标记宁可降级为纯文本，也不能留下会被当成正文的 Markdown 符号。
+const HARD_BREAK = String.fromCharCode(1);
+
+function roundtripPlainText(markdown) {
+  return plainText(mdInline(markdown.replace(/\n/g, HARD_BREAK)));
+}
+
+function validLinkHref(mk) {
+  const href = mk.href || mk.url || "";
+  if (!/^https?:\/\/[^\s)]+$/.test(href)) return null;
+  try {
+    const url = new URL(href);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  return href;
+}
+
+function splitEdgeWhitespace(part) {
+  const leading = part.match(/^\s+/)?.[0] || "";
+  const trailing = part.match(/\s+$/)?.[0] || "";
+  if (leading.length + trailing.length >= part.length) return null;
+  return { leading, core: part.slice(leading.length, part.length - trailing.length), trailing };
+}
+
+function emCanRoundTrip(core, before, after) {
+  if (!core || core.includes("*")) return false;
+  const prev = before.at(-1) || "";
+  const next = after.charAt(0) || "";
+  return !/[\w*]/.test(prev) && !/[\w*]/.test(next);
+}
+
+function renderSegment(part, active, text, start, end) {
+  const edges = splitEdgeWhitespace(part);
+  if (!edges) return part;
+  let rendered = edges.core;
+  const hasStrong = active.some(mk => mk.kind === "strong");
+  const hasEm = active.some(mk => mk.kind === "em");
+  const beforeDelimiter = edges.leading || text.slice(0, start);
+  const afterDelimiter = edges.trailing || text.slice(end);
+  const emSafe = hasEm && emCanRoundTrip(edges.core, beforeDelimiter, afterDelimiter);
+  const strongNeedsEquals = hasStrong && emSafe;
+  for (const mk of active) {
+    if (mk.kind === "strong") {
+      if (strongNeedsEquals) {
+        if (!edges.core.includes("==")) rendered = `==${rendered}==`;
+      } else if (!edges.core.includes("**")) {
+        rendered = `**${rendered}**`;
+      }
+    } else if (mk.kind === "em") {
+      if (emSafe) rendered = `*${rendered}*`;
+    } else if (mk.kind === "link") {
+      const href = validLinkHref(mk);
+      if (href && !rendered.includes("]")) rendered = `[${rendered}](${href})`;
+    } else if (mk.kind === "code") {
+      if (!rendered.includes("`")) rendered = `\`${rendered}\``;
+    }
+  }
+  return edges.leading + rendered + edges.trailing;
+}
+
+function renderInlineOnce(text, marks = []) {
   const newlinePoints = [];
   for (let i = 0; i < text.length; i++) if (text[i] === "\n") newlinePoints.push(i, i + 1);
   if (!marks.length) return text;
   const normalized = [];
   const points = new Set([0, text.length, ...newlinePoints]);
+  const knownKinds = new Set(["strong", "em", "link", "code"]);
   for (const mk of marks) {
+    if (!knownKinds.has(mk.kind)) continue;
     const start = Math.max(0, Math.min(text.length, mk.start ?? 0));
     const end = Math.max(0, Math.min(text.length, mk.end ?? 0));
     if (end <= start) continue;
@@ -50,23 +114,32 @@ function renderInline(text, marks = []) {
   }
   if (!normalized.length) return text;
   const orderedPoints = [...points].sort((a, b) => a - b);
-  const rank = { strong: 0, link: 1, code: 2 };
+  // rank 数值越小越外层；循环按内层→外层包裹。strong/em 同段时 strong 改用 ==，
+  // 避免 *** 被 md.js 按 strong 优先规则误读；未知 kind 不产出任何伪链接。
+  const rank = { strong: 0, em: 1, link: 2, code: 3 };
   let out = "";
   for (let i = 0; i + 1 < orderedPoints.length; i++) {
     const start = orderedPoints[i], end = orderedPoints[i + 1];
     if (end <= start) continue;
-    let part = text.slice(start, end);
+    const part = text.slice(start, end);
     if (part === "\n") { out += part; continue; }
     const active = normalized.filter(mk => mk.start <= start && mk.end >= end)
-      .sort((a, b) => (rank[b.kind] ?? 1) - (rank[a.kind] ?? 1));
-    for (const mk of active) {
-      if (mk.kind === "strong") part = `**${part}**`;
-      else if (mk.kind === "code") part = `\`${part}\``;
-      else part = `[${part}](${mk.href || mk.url || ""})`;
-    }
-    out += part;
+      .sort((a, b) => (rank[b.kind] ?? 99) - (rank[a.kind] ?? 99));
+    out += renderSegment(part, active, text, start, end);
   }
   return out;
+}
+
+function renderInline(text, marks = []) {
+  if (!marks.length) return text;
+  for (const candidate of [
+    renderInlineOnce(text, marks),
+    renderInlineOnce(text, marks.filter(mk => mk.kind !== "em")),
+    text,
+  ]) {
+    if (roundtripPlainText(candidate) === text) return candidate;
+  }
+  return text;
 }
 
 // blocks → 行序列，图片按 after 位置插入

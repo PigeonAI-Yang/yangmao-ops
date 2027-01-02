@@ -264,6 +264,139 @@ def check_soft_newline_marks_image_anchor_roundtrip():
         print("PASS materialize soft-newline marks/image-anchor roundtrip")
 
 
+def check_issue406_em_mark_roundtrip():
+    """Issue #406: em marks must round-trip as italics, never as empty links."""
+
+    def u16_len(text):
+        return len(text.encode("utf-16-le")) // 2
+
+    def span(text, fragment):
+        start = u16_len(text[: text.index(fragment)])
+        return start, start + u16_len(fragment)
+
+    incident_text = "(如果你的工作习惯是先写初稿再找人查错，照样可以按「找资料 → 写初稿 → 核查打回」来拆，道理完全一样——重点是顺着你原本就有的标准流程切，不要让两个 Bot 干同一件事。)"
+    if u16_len(incident_text) != 88:
+        raise AssertionError("task15640 incident block no longer has the production UTF-16 length")
+
+    local_text = "开头局部斜体结尾。"
+    local_start, local_end = span(local_text, "局部斜体")
+    partial_text = "一二三四五六"
+    whitespace_text = "前面 带空白 后面"
+    whitespace_start, whitespace_end = span(whitespace_text, " 带空白 ")
+    ascii_text = "abcitalicdef"
+    ascii_start, ascii_end = span(ascii_text, "italic")
+    blocks = [
+        {
+            "kind": "p",
+            "text": incident_text,
+            "marks": [{"kind": "em", "start": 0, "end": u16_len(incident_text)}],
+        },
+        {
+            "kind": "p",
+            "text": local_text,
+            "marks": [{"kind": "em", "start": local_start, "end": local_end}],
+        },
+        {
+            "kind": "p",
+            "text": "斜体加粗组合",
+            "marks": [
+                {"kind": "strong", "start": 0, "end": u16_len("斜体加粗组合")},
+                {"kind": "em", "start": 0, "end": u16_len("斜体加粗组合")},
+            ],
+        },
+        {
+            "kind": "p",
+            "text": "斜体代码组合",
+            "marks": [
+                {"kind": "code", "start": 0, "end": u16_len("斜体代码组合")},
+                {"kind": "em", "start": 0, "end": u16_len("斜体代码组合")},
+            ],
+        },
+        {
+            "kind": "p",
+            "text": "斜体链接组合",
+            "marks": [
+                {"kind": "link", "start": 0, "end": u16_len("斜体链接组合"), "href": "https://example.com"},
+                {"kind": "em", "start": 0, "end": u16_len("斜体链接组合")},
+            ],
+        },
+        {
+            "kind": "p",
+            "text": partial_text,
+            "marks": [
+                {"kind": "strong", "start": 0, "end": 4},
+                {"kind": "em", "start": 2, "end": 6},
+            ],
+        },
+        {
+            "kind": "p",
+            "text": whitespace_text,
+            "marks": [{"kind": "em", "start": whitespace_start, "end": whitespace_end}],
+        },
+        {
+            "kind": "p",
+            "text": ascii_text,
+            "marks": [{"kind": "em", "start": ascii_start, "end": ascii_end}],
+        },
+        {
+            "kind": "p",
+            "text": "内部*星号",
+            "marks": [{"kind": "em", "start": 0, "end": u16_len("内部*星号")}],
+        },
+        {
+            "kind": "p",
+            "text": "未知标记保持原文",
+            "marks": [{"kind": "mystery", "start": 0, "end": u16_len("未知标记保持原文")}],
+        },
+        {
+            "kind": "p",
+            "text": "无效链接保持原文",
+            "marks": [{"kind": "link", "start": 0, "end": u16_len("无效链接保持原文"), "href": "notaurl"}],
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="ym-issue406-em-roundtrip-") as tmp:
+        tmp_path = Path(tmp)
+        material_path = tmp_path / "material.json"
+        out_dir = tmp_path / "package"
+        out_dir.mkdir()
+        material = {"title": "em 标记往返", "blocks": blocks, "images": [], "quote_copy": "钩帖文案"}
+        material_path.write_text(json.dumps(material, ensure_ascii=False), encoding="utf8")
+        proc = subprocess.run(
+            ["node", str(TOOLS / "materialize.mjs"), str(material_path), str(out_dir), "--api-base", "http://127.0.0.1:1"],
+            cwd=TOOLS,
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"issue-406 em materialize failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        report = json.loads((out_dir / "materialize-report.json").read_text(encoding="utf8"))
+        expected = {"blocks": len(blocks), "source_text_blocks": len(blocks), "roundtrip_blocks": len(blocks)}
+        for key, value in expected.items():
+            if report.get(key) != value:
+                raise AssertionError(f"issue-406 report {key}: got {report.get(key)!r}, want {value!r}; report={report}")
+        if not report.get("ok") or report.get("problems"):
+            raise AssertionError(f"issue-406 em roundtrip rejected valid conversion: {report}")
+        note = (out_dir / "note.md").read_text(encoding="utf8")
+        for fragment in (
+            f"*{incident_text}*",
+            "*局部斜体*",
+            "*带空白*",
+            "abcitalicdef",
+            "内部*星号",
+            "未知标记保持原文",
+            "无效链接保持原文",
+            "https://example.com",
+        ):
+            if fragment not in note:
+                raise AssertionError(f"issue-406 expected fragment missing: {fragment!r}\n{note}")
+        for forbidden in ("[()", "]()", "***", "abc*italic*def", "[未知标记保持原文]", "[无效链接保持原文]"):
+            if forbidden in note:
+                raise AssertionError(f"issue-406 forbidden markdown artifact present: {forbidden!r}\n{note}")
+        print("PASS issue-406 em-mark task15640 roundtrip")
+
+
 def check_issue332_fixture_roundtrip():
     """Issue #332: exact 75 signed text blocks with 11 intra-block soft newlines.
 
@@ -381,6 +514,7 @@ def main():
     check_materialize()
     check_overlapping_mark_roundtrip()
     check_soft_newline_marks_image_anchor_roundtrip()
+    check_issue406_em_mark_roundtrip()
     check_issue332_fixture_roundtrip()
     check_issue360_fixture_roundtrip()
     print("PASS x-article-materialize-db-path-check")
