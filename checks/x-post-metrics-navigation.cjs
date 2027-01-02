@@ -16,6 +16,21 @@ async function check(mode){
     },
   });
   let clicks=0;
+  if(mode==="badge"||mode==="narrow_core"){
+    const badgeEndpoint="/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/ViewerBadgeCounts";
+    const coreEndpoint="/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/TweetDetail";
+    const narrow={
+      reason:"rate_limit",http_status:429,
+      endpoint:mode==="badge"?badgeEndpoint:coreEndpoint,
+      network:{request_type:"page_api",observed_at:"2026-12-15T12:00:00.000Z"},
+    };
+    const updateTab=world.chrome.tabs.update;
+    world.chrome.tabs.update=async (id,change)=>{
+      const tab=await updateTab(id,change);
+      if(change.url===job.packet.permalink)sandbox.stops.set(id,{narrow:[narrow]});
+      return tab;
+    };
+  }
   if(mode==="replace"||mode==="replace_pending"){
     const originalExecute=world.chrome.scripting.executeScript;
     let replaced=false;
@@ -77,12 +92,26 @@ async function check(mode){
   await sandbox.metricsTransport.poll();
   assert.equal(finishes.length,1);
   const result=finishes[0];
+  if(mode==="narrow_core"){
+    assert.equal(result.outcome,"stop",JSON.stringify(result));
+    assert.equal(result.reason,"rate_limit");
+    assert.equal(result.detail.endpoint,"/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/TweetDetail");
+    assert.equal(clicks,0);
+    assert.equal(world.userClosed.length,0);
+    assert.equal([...world.tabs.values()].filter(t=>t.origin!=="user").length,0,"narrow_core leaked a tab");
+    console.log("PASS",mode,result.reason);
+    return;
+  }
   assert.equal(result.outcome,"capture",JSON.stringify(result));
   assert.equal(result.capture.metrics.views.count,53);
   assert.equal(clicks,1);
   assert.equal(world.userClosed.length,0);
   const metrics=result.capture.metrics;
-  if(["spa","new","detached","replace","replace_pending"].includes(mode)){
+  if(mode==="badge"){
+    assert.deepEqual(result.capture.evidence.observed_request_errors?.[0]?.endpoint,
+      "/i/api/graphql/I7FbT7Bfw_If9nT5q6PUQQ/ViewerBadgeCounts");
+  }
+  if(["spa","new","detached","replace","replace_pending","badge"].includes(mode)){
     assert.equal(metrics.impressions,79,mode+": "+metrics.impressions_unavailable);
     assert.equal(reads.length,1);
     assert.equal(metrics.impressions_source,"analytics_detail_page");
@@ -98,5 +127,5 @@ async function check(mode){
   console.log("PASS",mode,metrics.impressions??metrics.impressions_unavailable);
 }
 (async()=>{
-  for(const mode of ["new","spa","detached","replace","replace_pending","wrong","login","rate","taken","absent"])await check(mode);
+  for(const mode of ["new","spa","detached","replace","replace_pending","badge","narrow_core","wrong","login","rate","taken","absent"])await check(mode);
 })().catch(error=>{console.error(error);process.exitCode=1;});
