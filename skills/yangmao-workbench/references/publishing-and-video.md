@@ -283,6 +283,7 @@ POST /api/publisher/dispatch
 | `x` | 视频主帖模式：`video` 文件存在且 `text` 非空（可同时带 `reply_chain`，但带 `reply_chain` 时禁止 `schedule`）；已发父帖续接模式：不传 `video`，提供 `parent_url` 或 `parent_post_id` 与非空 `reply_chain` |
 
 `desc/tags/topics/playlist/visibility/made_for_kids/covers/subtitle` 等按 scan/config/publish-copy 提供，服务端原样保留并只验证被引用文件存在。平台适配器还可能有更具体的表单停点；那是执行回执事实，不是绕过验证的理由。一个平台成功不代表其他平台成功。
+- X 视频主帖 composer 识别现行口径：遍历可见 `[role=dialog]` / `[data-testid="sheetDialog"]`，只选择内含可见编辑器 `[data-testid="tweetTextarea_0"]` / `[role="textbox"][contenteditable="true"]` / `textarea` 的容器；无可用 dialog 时允许 `/compose/post` 内联 composer 兜底。正文写入后按 `innerText/textContent/value` 回读非空。视频文件输入在 composer 内按 `accept*="video"` → `accept*="mp4"` → `data-testid="fileInput"` → 其他明确媒体 accept 的顺序识别，不再把 `mp4` 字面量当唯一门槛。composer ready/写入超时或回读异常的 `error` 会携带脱敏 DOM 快照（`href`、dialog 数、可见 textbox/textarea/editor 数、文件输入 `accept`/`data-testid`/是否在 composer 内），不包含 Cookie、Token、密钥或草稿正文。
 
 ### 4. X 视频主帖续接多段图文 reply chain（一发五 / 续串）
 
