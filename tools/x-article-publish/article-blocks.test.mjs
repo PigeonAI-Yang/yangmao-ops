@@ -186,3 +186,44 @@ test("hard-break folding does not alter code fences, headings, lists or image bo
   assert.equal(parsed.segments[1].ref, "images/a.png");
   assert.deepEqual(parsed.segments[2].texts, [{ t: "after", type: "unstyled" }]);
 });
+
+test("em markdown round-trips Chinese parentheses, punctuation and inline combinations", () => {
+  const cases = [
+    {
+      source: "*(如果你的工作习惯是先写初稿再找人查错。)*",
+      text: "(如果你的工作习惯是先写初稿再找人查错。)",
+      html: "<p><em>(如果你的工作习惯是先写初稿再找人查错。)</em></p>",
+    },
+    {
+      source: "中文*局部斜体*，标点",
+      text: "中文局部斜体，标点",
+      html: "<p>中文<em>局部斜体</em>，标点</p>",
+    },
+    {
+      source: "==*斜体加粗组合*==",
+      text: "斜体加粗组合",
+      html: "<p><strong><em>斜体加粗组合</em></strong></p>",
+    },
+    {
+      source: "*`斜体代码组合`*",
+      text: "斜体代码组合",
+      html: "<p><em>斜体代码组合</em></p>",
+    },
+    {
+      source: "*[斜体链接组合](https://example.com)*",
+      text: "斜体链接组合",
+      html: '<p><em><a href="https://example.com">斜体链接组合</a></em></p>',
+    },
+    {
+      source: "abc*italic*def",
+      text: "abc*italic*def",
+      html: "<p>abc*italic*def</p>",
+    },
+  ];
+  for (const item of cases) {
+    const parsed = parseNote(`# T\n\n${item.source}`);
+    const htmlSeg = parsed.segments.find(s => s.type === "html");
+    assert.equal(htmlSeg.html, item.html);
+    assert.deepEqual(htmlSeg.texts, [{ t: item.text, type: "unstyled" }]);
+  }
+});
