@@ -21,6 +21,7 @@ use std::{
 
 const MEDIA_ROOT: &str = "G:/Yangmao-Media/video";
 const PLATFORMS: [&str; 4] = ["bilibili", "channels", "youtube", "x"];
+const BILI_PINNED_COMMENT_FILE: &str = "B站置顶评论-章节导读.txt";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1032,6 +1033,11 @@ fn load_job_by_id(c: &Connection, id: i64) -> Result<Option<Value>> {
     let Some(mut job) = row else {
         return Ok(None);
     };
+    if job["platform"].as_str() == Some("bilibili") {
+        let delivery_dir = job["delivery_dir"].as_str().unwrap_or("").to_string();
+        let payload = job["payload"].take();
+        job["payload"] = payload_with_bilibili_pinned_comment(payload, &delivery_dir);
+    }
     let segs = list_reply_segments(c, id)?;
     let delete_targets = list_delete_targets(c, id)?;
     if let Some(obj) = job.as_object_mut() {
@@ -1102,6 +1108,56 @@ fn read_opt_text(dir: &FsPath, names: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+
+fn read_bilibili_pinned_comment(delivery_dir: &FsPath) -> String {
+    read_opt_text(delivery_dir, &[BILI_PINNED_COMMENT_FILE])
+}
+
+fn manifest_with_bilibili_pinned_comment(mut manifest: Value, delivery_dir: &FsPath) -> Value {
+    let existing = manifest["platforms"]["bilibili"]["pinned_comment"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let text = existing.unwrap_or_else(|| read_bilibili_pinned_comment(delivery_dir));
+    if !text.is_empty() {
+        if let Some(bilibili) = manifest
+            .get_mut("platforms")
+            .and_then(|platforms| platforms.get_mut("bilibili"))
+            .and_then(Value::as_object_mut)
+        {
+            bilibili.insert("pinned_comment".into(), json!(text));
+        }
+    }
+    manifest
+}
+
+fn payload_with_bilibili_pinned_comment(mut payload: Value, delivery_dir: &str) -> Value {
+    if delivery_dir.trim().is_empty()
+        || payload["pinned_comment"].as_str().is_some_and(|s| !s.trim().is_empty())
+    {
+        return payload;
+    }
+    let text = read_bilibili_pinned_comment(FsPath::new(delivery_dir));
+    if !text.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("pinned_comment".into(), json!(text));
+        }
+    }
+    payload
+}
+
+fn enrich_bilibili_pinned_comment_rows(rows: &mut [Value]) {
+    for row in rows {
+        if row["platform"].as_str() != Some("bilibili") {
+            continue;
+        }
+        let delivery_dir = row["delivery_dir"].as_str().unwrap_or("").to_string();
+        let payload = row["payload"].take();
+        row["payload"] = payload_with_bilibili_pinned_comment(payload, &delivery_dir);
+    }
 }
 
 fn collect_delivery_candidates(dir: &FsPath, day: &str, depth: usize, out: &mut Vec<(bool, u128, PathBuf)>) {
@@ -1223,6 +1279,7 @@ fn synthesize_manifest(day: &str, delivery_dir: &FsPath, site_root: &FsPath) -> 
     let x_mp4 = format!("{day}-yangmao-X.mp4");
     let yt_mp4 = format!("YouTube-繁中/{day}-yangmao-zh-Hant.mp4");
     let yt_srt = format!("YouTube-繁中/{day}-yangmao-zh-Hant.srt");
+    let pinned_comment = read_bilibili_pinned_comment(delivery_dir);
 
     let mut covers = serde_json::Map::new();
     for (k, rel) in [
@@ -1253,6 +1310,7 @@ fn synthesize_manifest(day: &str, delivery_dir: &FsPath, site_root: &FsPath) -> 
                 "copyright": "original",
                 "creation_statement": "none",
                 "collection": "",
+                "pinned_comment": pinned_comment,
                 "covers": ["4x3", "bili-16x9"]
             },
             "channels": {
@@ -1359,6 +1417,7 @@ fn list_jobs_for_day(c: &Connection, day: &str) -> Result<Vec<Value>> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    enrich_bilibili_pinned_comment_rows(&mut rows);
     for row in &mut rows {
         if let Some(job_id) = row["id"].as_i64() {
             let segs = list_reply_segments(c, job_id)?;
@@ -1435,6 +1494,7 @@ pub async fn read_day(
             } else {
                 synthesize_manifest(&day, &dir, &site_root)
             };
+            let manifest = manifest_with_bilibili_pinned_comment(manifest, &dir);
             let assets = resolve_assets(&dir, &manifest);
             (
                 Some(dir.to_string_lossy().replace('\\', "/")),
@@ -3310,6 +3370,19 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
                 format!("{shared_title}\n\n{shared_desc}")
             }
         });
+    let fallback_pinned_comment = pj_manifest
+        .as_ref()
+        .map(|(base, _)| read_bilibili_pinned_comment(base))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let direct = read_bilibili_pinned_comment(dir);
+            if direct.is_empty() {
+                find_text_by_keywords(&texts, &["b站置顶评论-章节导读", "置顶评论-章节导读"], &[])
+            } else {
+                Some(direct)
+            }
+        })
+        .unwrap_or_default();
 
     let mut drafts = json!({
         "bilibili": {
@@ -3323,6 +3396,7 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
             "collection": cfg.bilibili.collection,
             "copyright": cfg.bilibili.copyright,
             "creation_statement": cfg.bilibili.creation_statement,
+            "pinned_comment": fallback_pinned_comment,
             "auto_submit": cfg.bilibili.auto_submit
         },
         "channels": {
@@ -3392,6 +3466,9 @@ fn scan_directory(dir: &FsPath, cfg: &DailyVideoPublishConfig) -> Result<Value> 
             if let Some(d) = b["desc"].as_str().filter(|s| !s.trim().is_empty()) {
                 drafts["bilibili"]["desc"] = json!(d);
                 shared_desc = d.to_string();
+            }
+            if let Some(pinned) = b["pinned_comment"].as_str().filter(|s| !s.trim().is_empty()) {
+                drafts["bilibili"]["pinned_comment"] = json!(pinned.trim());
             }
             if let Some(arr) = b["tags"].as_array() {
                 let tags: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -3925,6 +4002,7 @@ fn list_recent_jobs(c: &Connection, limit: i64) -> Result<Vec<Value>> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    enrich_bilibili_pinned_comment_rows(&mut rows);
     for row in &mut rows {
         if let Some(job_id) = row["id"].as_i64() {
             let segs = list_reply_segments(c, job_id)?;
@@ -5513,6 +5591,8 @@ mod tests {
         let day = "2027-01-02";
         let media_root = app.docs.join("media-root");
         let delivery = write_daily_publish_fixture(&media_root, day);
+        let registration_pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一";
+        fs::write(delivery.join(BILI_PINNED_COMMENT_FILE), registration_pinned).unwrap();
 
         let first = scan_media_root_delivery(&app.db, &media_root, day)
             .unwrap()
@@ -5542,6 +5622,15 @@ mod tests {
         }
 
         let c = connection_read(&app.db).unwrap();
+        let stored_bili_payload: String = c
+            .query_row(
+                "SELECT payload_json FROM daily_video_publish_jobs WHERE day=?1 AND platform='bilibili'",
+                [day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored_bili_payload: Value = serde_json::from_str(&stored_bili_payload).unwrap();
+        assert_eq!(stored_bili_payload["pinned_comment"], registration_pinned);
         let event_count: i64 = c.query_row(
             "SELECT COUNT(*) FROM workbench_events WHERE event_type='video.delivery_ready' AND day=?1",
             [day],
@@ -6100,6 +6189,84 @@ mod tests {
 
         let reg = platform_registry();
         assert!(reg.as_array().unwrap().len() >= 6);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bilibili_pinned_comment_scan_publish_json_and_txt_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "ym-dvp-pinned-scan-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一";
+        fs::write(
+            base.join("publish.json"),
+            serde_json::to_string_pretty(&json!({
+                "platforms": {"bilibili": {"title": "新期标题", "pinned_comment": pinned}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg = DailyVideoPublishConfig::default();
+        let scanned = scan_directory(&base, &cfg).unwrap();
+        assert_eq!(scanned["drafts"]["bilibili"]["pinned_comment"], pinned);
+
+        let legacy = base.join("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("publish.json"),
+            serde_json::to_string_pretty(&json!({
+                "platforms": {"bilibili": {"title": "旧期标题"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            legacy.join(BILI_PINNED_COMMENT_FILE),
+            format!("\u{feff}  {pinned}  \n"),
+        )
+        .unwrap();
+        let scanned_legacy = scan_directory(&legacy, &cfg).unwrap();
+        assert_eq!(scanned_legacy["drafts"]["bilibili"]["pinned_comment"], pinned);
+        let manifest = read_publish_manifest(&legacy).unwrap();
+        let enriched = manifest_with_bilibili_pinned_comment(manifest, &legacy);
+        assert_eq!(enriched["platforms"]["bilibili"]["pinned_comment"], pinned);
+        let raw_manifest = fs::read_to_string(legacy.join("publish.json")).unwrap();
+        assert!(!raw_manifest.contains("pinned_comment"), "fallback must not mutate legacy publish.json");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bilibili_job_rows_fallback_to_delivery_txt() {
+        let base = std::env::temp_dir().join(format!(
+            "ym-dvp-pinned-jobs-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一";
+        fs::write(base.join(BILI_PINNED_COMMENT_FILE), pinned).unwrap();
+        let delivery = base.to_string_lossy().replace(char::from(92), "/");
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c).unwrap();
+        let at = Utc::now().to_rfc3339();
+        c.execute(
+            "INSERT INTO daily_video_publish_jobs(
+                day, platform, state, auto_submit, delivery_dir, payload_json,
+                created_at, updated_at, progress_json
+             ) VALUES('2027-01-02', 'bilibili', 'queued', 0, ?1, '{}', ?2, ?2, '[]')",
+            params![delivery, at],
+        )
+        .unwrap();
+        let job_id = c.last_insert_rowid();
+        for rows in [list_jobs_for_day(&c, "2027-01-02").unwrap(), list_recent_jobs(&c, 20).unwrap()] {
+            assert_eq!(rows[0]["payload"]["pinned_comment"], pinned);
+        }
+        let detail = load_job_by_id(&c, job_id).unwrap().unwrap();
+        assert_eq!(detail["payload"]["pinned_comment"], pinned);
         let _ = fs::remove_dir_all(&base);
     }
 

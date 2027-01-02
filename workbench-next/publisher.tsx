@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { copyText } from "./clipboard";
 import { bjTime } from "./controls";
 import { Icon } from "./icons";
 import { Badge, Button, EmptyState, PageHeader, Panel } from "./primitives";
@@ -96,6 +97,7 @@ type PlatformDraft = Record<string, unknown> & {
   covers?: Record<string, string>;
   subtitle?: string;
   auto_submit?: boolean;
+  pinned_comment?: string;
 };
 type ScanResult = {
   dir: string;
@@ -125,6 +127,7 @@ type PublishJob = {
   updated_at: string;
   finished_at?: string | null;
   progress: ProgressItem[];
+  payload?: Record<string, unknown>;
   published_url?: string | null;
   error?: string | null;
 };
@@ -313,6 +316,35 @@ export function publisherLaneErrorCopy(error: string, at?: string | null, nowMs 
   return { when, detail, raw, text: `${when} · ${detail}` };
 }
 
+function BilibiliPinnedComment({ text, onCopy }: { text: string; onCopy: (text: string) => void }) {
+  if (!text.trim()) return null;
+  return (
+    <section className="pub-pinned-comment" aria-label="B 站置顶时间戳评论">
+      <div className="pub-pinned-comment__head">
+        <div>
+          <strong>B 站置顶时间戳评论</strong>
+          <span>视频发布后粘贴为评论并置顶</span>
+        </div>
+        <Button size="sm" variant="primary" onClick={() => onCopy(text)}>
+          <Icon name="file" />
+          一键复制 B 站置顶评论
+        </Button>
+      </div>
+      <pre>{text}</pre>
+    </section>
+  );
+}
+
+function PublisherToast({ text }: { text: string }) {
+  if (!text) return null;
+  return (
+    <div className="pub-toast" role="status" aria-live="polite">
+      <Icon name="check" />
+      {text}
+    </div>
+  );
+}
+
 export function Publisher({ initialDir }: { initialDir?: string }) {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -331,6 +363,7 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [copyToast, setCopyToast] = useState("");
   const [errMsg, setErrMsg] = useState("");
   const [manualUrls, setManualUrls] = useState<Record<number, string>>({});
 
@@ -435,6 +468,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
     return () => window.clearInterval(timer);
   }, [hasActiveJobs]);
 
+  useEffect(() => {
+    if (!copyToast) return;
+    const timer = window.setTimeout(() => setCopyToast(""), 2600);
+    return () => window.clearTimeout(timer);
+  }, [copyToast]);
+
   const activePlatforms = useMemo(
     () => (overview?.platforms || []).filter((p) => p.status === "active"),
     [overview]
@@ -469,6 +508,12 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
         },
       };
     });
+  }
+
+  function copyPinnedComment(text: string) {
+    copyText(text)
+      .then(() => setCopyToast("B 站置顶评论已复制"))
+      .catch(() => setErrMsg("复制 B 站置顶评论失败，请检查浏览器剪贴板权限"));
   }
 
   function applySharedToSelected() {
@@ -618,6 +663,9 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
           } else {
             p[f.key] = asStr(d[f.key]);
           }
+        }
+        if (plat.id === "bilibili" && asStr(d.pinned_comment).trim()) {
+          p.pinned_comment = asStr(d.pinned_comment);
         }
         payloads[plat.id] = p;
       }
@@ -1010,6 +1058,10 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
                   </label>
                 </div>
 
+                {plat.id === "bilibili" && (
+                  <BilibiliPinnedComment text={asStr(d.pinned_comment)} onCopy={copyPinnedComment} />
+                )}
+
                 <div className="pub-form">
                   <div className="pub-media-slots">
                     <label>
@@ -1244,6 +1296,7 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
           </table>
         )}
       </Panel>
+      <PublisherToast text={copyToast} />
     </div>
   );
 }

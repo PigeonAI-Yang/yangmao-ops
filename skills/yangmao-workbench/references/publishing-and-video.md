@@ -221,6 +221,8 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 
 `scan` 响应含 `mode`、`videos/images/subtitles/texts`、`shared` 和每平台 `drafts`。优先把 `drafts` 当作派发 payload 起点并修正缺项；不要自己发明 payload。`overview.recent_dirs` 在读取时会把路径中可识别的日报业务日（`YYYY-MM-DD` 或 `YYYY-MM-DD-daily` 目录段）统一显示为 `日报 YYYY-MM-DD`，包括历史记录里原本存成 `delivery` 的条目；其他目录保留原 label。
 
+日报 B 站置顶时间戳评论通过 `drafts.bilibili.pinned_comment` 暴露给发布中心：新交付优先读 `publish.json` 的 `platforms.bilibili.pinned_comment`；旧交付缺该字段时，后端只读回退同目录 `B站置顶评论-章节导读.txt`（兼容 UTF-8 BOM，去掉首尾空白，保留内部换行），不改写旧 `publish.json`。发布中心在 B 站卡片直接预览完整文本并提供「一键复制 B 站置顶评论」；该字段只是人工置顶操作材料与 job 元数据，不会触发自动评论或自动置顶。`overview.jobs`、业务日 jobs 与单 job detail 也按同一规则补全旧单 payload 展示。
+
 日报成片交付有第二条自动登记链：任务时钟每分钟扫描北京今天与昨天的 `G:/Yangmao-Media/video/<day>-daily/**/delivery/publish.json`，`POST /api/daily-video/deliver` 是同一逻辑的显式登记入口。服务端先按 `publish.json` 与 `/api/publisher/scan` 的同一 draft/文件验证生成四平台 payload，再在一个写事务里补齐 `bilibili/channels/youtube/x` 的 `daily_video_publish_jobs`；`youtube/x` 默认 `auto_submit=true`，`bilibili/channels` 默认 `false`，实际取值仍以 `GET /api/daily-video-publish/config` 为准。同一 `day+platform` 只要已有任意状态单据就跳过，不会因为终端态 retry 或重复扫描再建自动单。只有本次实际创建了至少一张单才写稳定键 `video.delivery_ready:<day>` 的 `video.delivery_ready` 事件；重复扫描响应 `created_count:0`、`deduplicated:true`，不重复敲门铃。
 
 ### 2. 派发端点
