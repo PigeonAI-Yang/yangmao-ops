@@ -357,6 +357,7 @@ pub(crate) fn spawn(
         .spawn(move || {
             let _lifetime=clock_lifetime;
             let mut last_relationship = None;
+            let mut last_daily_video_delivery_scan = None;
             let mut w1_audit=None;
             let mut x_list_inbox=crate::morning_round::x_lists::LocalInbox::default();
             while !stop.load(Ordering::Acquire) {
@@ -397,6 +398,16 @@ pub(crate) fn spawn(
                     }
                     if let Err(err)=with_clock_role("x-list-inbox",||x_list_inbox.tick(&app)){ eprintln!("X 名单原件收件：{err:#}"); }
                     if let Err(err)=with_clock_role("x-shadow",||crate::morning_round::x_shadow::tick(&app)){ eprintln!("X 名单影子车道授单：{err:#}"); }
+                    if last_daily_video_delivery_scan.is_none_or(|at: std::time::Instant| {
+                        at.elapsed() >= Duration::from_secs(60)
+                    }) {
+                        last_daily_video_delivery_scan = Some(std::time::Instant::now());
+                        if let Err(err) = with_clock_role("daily-video-delivery-scan", || {
+                            crate::daily_video_publish::tick(&app)
+                        }) {
+                            eprintln!("日报视频成片交付扫描：{err:#}");
+                        }
+                    }
                 }
                 if morning {
                     if let Err(err) = with_clock_role("morning-schedule",||tick(&app,&db)) {

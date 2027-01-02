@@ -1844,6 +1844,7 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/daily-video-publish",get(daily_video_publish::read_day))
                 .route("/api/days/:date/daily-video-publish/dispatch",post(daily_video_publish::dispatch_day))
                 .route("/api/days/:date/daily-video-publish/jobs/:id/cancel",post(daily_video_publish::cancel_job))
+                .route("/api/daily-video/deliver",post(daily_video_publish::deliver_daily_video))
                 .route("/api/daily-video-publish/config",get(daily_video_publish::get_config).post(daily_video_publish::save_config))
                 .route("/api/daily-video-publish/transport",post(daily_video_publish::transport))
                 .route("/api/publisher/overview",get(daily_video_publish::publisher_overview))

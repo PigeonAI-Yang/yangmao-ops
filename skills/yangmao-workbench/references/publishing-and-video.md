@@ -213,12 +213,15 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 | 目的 | 调用 |
 | --- | --- |
 | 发布总览 | `GET /api/publisher/overview`（无 date 参数；响应含 platforms/config/recent_dirs/jobs/browser/queue） |
+| 登记日报成片交付 | `POST /api/daily-video/deliver`，body 可带 `{ "day": "YYYY-MM-DD", "delivery_dir": "<delivery 目录或 publish.json 路径>" }`；两者都可省略时按北京今天扫描媒体根 |
 | 扫素材目录 | `POST /api/publisher/scan`，body `{ "dir": "<绝对素材目录>" }` |
 | 读取封面预览 | `GET /api/publisher/asset?path=<png/jpg/webp 绝对路径>` |
 | 平台文案/自动提交配置 | `GET /api/daily-video-publish/config`；保存用同路径 `POST` |
 | 打开本机目录选择器 | `POST /api/publisher/pick-dir`（无 body；Windows 返回 `{dir,canceled}`） |
 
 `scan` 响应含 `mode`、`videos/images/subtitles/texts`、`shared` 和每平台 `drafts`。优先把 `drafts` 当作派发 payload 起点并修正缺项；不要自己发明 payload。`overview.recent_dirs` 在读取时会把路径中可识别的日报业务日（`YYYY-MM-DD` 或 `YYYY-MM-DD-daily` 目录段）统一显示为 `日报 YYYY-MM-DD`，包括历史记录里原本存成 `delivery` 的条目；其他目录保留原 label。
+
+日报成片交付有第二条自动登记链：任务时钟每分钟扫描北京今天与昨天的 `G:/Yangmao-Media/video/<day>-daily/**/delivery/publish.json`，`POST /api/daily-video/deliver` 是同一逻辑的显式登记入口。服务端先按 `publish.json` 与 `/api/publisher/scan` 的同一 draft/文件验证生成四平台 payload，再在一个写事务里补齐 `bilibili/channels/youtube/x` 的 `daily_video_publish_jobs`；`youtube/x` 默认 `auto_submit=true`，`bilibili/channels` 默认 `false`，实际取值仍以 `GET /api/daily-video-publish/config` 为准。同一 `day+platform` 只要已有任意状态单据就跳过，不会因为终端态 retry 或重复扫描再建自动单。只有本次实际创建了至少一张单才写稳定键 `video.delivery_ready:<day>` 的 `video.delivery_ready` 事件；重复扫描响应 `created_count:0`、`deduplicated:true`，不重复敲门铃。
 
 ### 2. 派发端点
 
@@ -265,6 +268,8 @@ POST /api/publisher/dispatch
 - `auto_submit:false` 表示填表后停在待人工确认/复核阶段；`true` 是由服务端记录并交给受管扩展提交的正式授权，不是 AI 自行点按钮。
 - 服务端在同一事务内把选中平台逐条写入 `daily_video_publish_jobs`，初始状态 `queued`。冲突规则不同：业务日端点只在同一 `day+platform` 已有 `queued/claimed/running` 时 409；发布中心端点按平台全局检查，同一 platform 任意业务日有在途单即 409。先读 `jobs` 原行，不重复派发。
 - 取消/重试走与入口匹配的路径：业务日入口 `POST /api/days/:date/daily-video-publish/jobs/:id/cancel`；发布中心 `POST /api/publisher/jobs/:id/cancel` 与 `POST /api/publisher/jobs/:id/retry`。两个取消端点都可取消 `queued/claimed/running/awaiting_manual`，已终结任务 409。发布中心 retry 只接受 `failed/canceled/awaiting_manual` 原单，并复制其原 payload、schedule 与 auto_submit 新建一条 queued job；它不是改状态复活原行，也不替代发布结果核验。
+- 非 X 平台 `auto_submit:false` 填表后由人工在平台页点发时，发布中心任务列表会露出「人工已发？粘贴公开 URL / 回填已发」。API 等价入口是 `POST /api/publisher/jobs/:id/reconcile`，body：`{"segment_index":0,"resolution":"confirmed_published","published_url":"https://...","note":"人工核对说明"}`。服务端按平台校验公开链接形态（B站 BV/b23、视频号 `weixin.qq.com/sph` 或 `wechat.com` sph、YouTube watch/shorts/youtu.be），只登记人工已发生的事实并把终结任务转为 `published`；它不叫平台 API、不二次提交，也不允许覆盖已有的不同 `published_url`。X 仍使用 reply chain/删除目标专用对账规则。
+- 任一平台 job 带着 `published_url` 进入 `published`（YouTube/X 自动 finish、X 对账闭环，或上条非 X 人工回填）时，同一写事务幂等派生官网 `/videos` 台账：主表按业务日唯一，平台表按 `day+platform` 唯一，同时创建/更新一张 `role_work.kind="website_sync"` 给写手维护 `yangmao-web/src/data/published-videos.ts`。首个平台触发 `website.sync_required`；后续平台只补齐台账链接并更新同一张写手任务 brief，不重复派单或重复敲门铃。回读用 `GET /api/website-blog` 的 `daily_video_syncs[]`；工作台仍不写 `yangmao-web`，英文标题优先取 publish.json 显式字段或确为拉丁英文的 X text 首行，仍缺失时由写手按日报内容补译。
 
 ### 3. 服务端硬验证字段
 
