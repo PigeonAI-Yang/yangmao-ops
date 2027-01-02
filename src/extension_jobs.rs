@@ -3238,9 +3238,13 @@ mod tests {
         let old_booted = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
         activation_insert_worker(&app, "activation-old-test-r161", &old_booted, "0.3.299", None);
         // Same single-writer lane as the HTTP write middleware: the handler must hand the
-        // connection back before it blocks on the stop runner.
+        // connection back before it blocks on the stop runner. The budget mirrors the
+        // production write deadline (tx_watchdog::deadline, default 20s): a tighter
+        // budget makes the test depend on machine load instead of the release ordering
+        // it actually asserts, and a held connection still fails at any budget because
+        // the stop runner's checkout then waits out the full remainder.
         let _http_role = crate::pool::enter_http_write_role("POST /api/browser-extension/runtime-activation");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::tx_watchdog::deadline();
         let (status, body) = crate::pool::with_deadline(Some(deadline), || {
             super::request_activation_with_runner(&app, "test", |app| {
                 let c = crate::connection(&app.db)

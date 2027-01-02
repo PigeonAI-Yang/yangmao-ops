@@ -3,6 +3,7 @@ import { copyText } from "./clipboard";
 import { bjTime } from "./controls";
 import { Icon } from "./icons";
 import { Badge, Button, EmptyState, PageHeader, Panel } from "./primitives";
+import { WechatMpPanel } from "./wechat-mp-panel";
 
 type SelectOption = { value: string; label: string };
 type CoverSlotSpec = { key: string; label: string; ratio: string };
@@ -1211,6 +1212,8 @@ export function Publisher({ initialDir }: { initialDir?: string }) {
         {notice && <p className="ds-note">{notice}</p>}
         {errMsg && <p className="ds-note ds-note--danger" role="alert">{errMsg}</p>}
       </Panel>
+
+      <WechatMpPanel />
 
       <Panel
         title="4. 发布任务队列与历史"

@@ -612,6 +612,34 @@ pub(crate) fn scan_ops_incidents(db: &Path) -> Result<usize> {
             }
         }
     }
+    if has_table(&tx, "wechat_mp_dispatches")? {
+        let mut q = tx.prepare(
+            "SELECT id,day,fact,state,error,updated_at,appmsgid FROM wechat_mp_dispatches
+             WHERE state IN ('login_required','failed') ORDER BY updated_at LIMIT 100",
+        )?;
+        let rows = q.query_map([], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?,
+        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for (id, day, fact, state, error, updated, appmsgid) in rows {
+            let dedupe = format!("ops.incident:wechat-mp:{id}:{state}:{updated}");
+            if emit_tx_keyed(
+                &tx,
+                "ops.incident",
+                &day,
+                &format!("wechat-mp-{id}"),
+                &format!("微信公众号草稿异常：{fact}"),
+                "wechat-mp",
+                "哈基米",
+                json!({"source":"wechat_mp_dispatches","dispatch_id":id,"fact":fact,"incident_state":state,"error":error,"appmsgid":appmsgid,"updated_at":updated}),
+                Some(&dedupe),
+            )? {
+                emitted += 1;
+            }
+        }
+    }
     if has_table(&tx, "browser_extension_jobs")? {
         let mut q = tx.prepare(
             "SELECT id,day,task,actor,purpose,state,receipt FROM browser_extension_jobs

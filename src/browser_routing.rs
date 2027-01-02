@@ -513,6 +513,7 @@ fn manual_targets(lane:&str)->Vec<(&'static str,&'static str)>{
     if lane=="x-intake"{return crate::morning_round::manual_browser_sources(lane);}
     let target=metric(lane).or_else(||match lane{
         "x-readback"|"x-validation"=>Some("https://x.com/ymtuanlive"),
+        "wechat-mp"=>Some("https://mp.weixin.qq.com/"),
         _=>None,
     });
     target.map_or_else(Vec::new,|url|vec![("home",url)])
@@ -541,7 +542,7 @@ fn metric(lane: &str) -> Option<&'static str> {
 }
 
 fn shareable(lane: &str) -> bool {
-    metric(lane).is_some() || matches!(lane, "x-article" | "x-short") || relationship_reader(lane)
+    metric(lane).is_some() || matches!(lane, "x-article" | "x-short" | "wechat-mp") || relationship_reader(lane)
 }
 
 pub(crate) fn relationship_reader(lane: &str) -> bool {
@@ -893,7 +894,7 @@ pub(crate) async fn open_business(State(app):State<Arc<App>>,h:HeaderMap,Json(in
 }
 
 fn desktop_lane(lane:&str)->bool{
-    metric(lane).is_some()||matches!(lane,"x-short"|"x-article"|"x-intake"|"x-follow"|"x-unfollow"|"x-readback"|"x-validation")
+    metric(lane).is_some()||matches!(lane,"x-short"|"x-article"|"x-intake"|"x-follow"|"x-unfollow"|"x-readback"|"x-validation"|"wechat-mp")
 }
 
 /// 站点核对用的受管实例清单:仅收录偏好所指 lane 的活实例,且活实例的

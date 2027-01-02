@@ -1,0 +1,139 @@
+/* 羊毛团公众号长文主题：克制、可读、移动端优先。Wenyan 会把这些规则内联化。 */
+#wenyan {
+  line-height: 1.78;
+  font-size: 16px;
+  color: #2f3337;
+  letter-spacing: 0.01em;
+}
+#wenyan h1,
+#wenyan h2,
+#wenyan h3,
+#wenyan h4,
+#wenyan h5,
+#wenyan h6,
+#wenyan p {
+  margin: 1.05em 0;
+}
+#wenyan h1 {
+  font-size: 1.42em;
+  line-height: 1.35;
+  font-weight: 700;
+  color: #17202a;
+}
+#wenyan h2 {
+  margin-top: 1.8em;
+  padding-left: 0.55em;
+  border-left: 4px solid #d59b2d;
+  font-size: 1.18em;
+  line-height: 1.42;
+  font-weight: 700;
+  color: #17202a;
+}
+#wenyan h3,
+#wenyan h4,
+#wenyan h5,
+#wenyan h6 {
+  margin-top: 1.45em;
+  font-size: 1.02em;
+  line-height: 1.5;
+  font-weight: 700;
+  color: #27313a;
+}
+#wenyan p {
+  margin: 1em 0;
+}
+#wenyan strong {
+  color: #9a6208;
+  font-weight: 700;
+}
+#wenyan em {
+  color: #5d6873;
+}
+#wenyan a {
+  color: #576b95;
+  text-decoration: none;
+  border-bottom: 1px solid rgba(87, 107, 149, 0.35);
+  word-break: break-all;
+}
+#wenyan ul,
+#wenyan ol {
+  margin: 1em 0;
+  padding-left: 1.35em;
+}
+#wenyan ul {
+  list-style-type: disc;
+}
+#wenyan ol {
+  list-style-type: decimal;
+}
+#wenyan li {
+  margin: 0.42em 0;
+}
+#wenyan img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.2em auto;
+  border-radius: 6px;
+}
+#wenyan blockquote {
+  margin: 1.35em 0;
+  padding: 0.85em 1em;
+  border-left: 4px solid #d8c7a0;
+  background: #faf7ef;
+  color: #5f5a4f;
+  font-size: 0.94em;
+}
+#wenyan blockquote p {
+  margin: 0.35em 0;
+}
+#wenyan hr {
+  border: none;
+  border-top: 1px solid #e5e1d8;
+  margin: 2em auto;
+}
+#wenyan code {
+  padding: 0.16em 0.34em;
+  border-radius: 4px;
+  background: #f3f4f6;
+  color: #9a3412;
+  font-size: 0.86em;
+}
+#wenyan pre {
+  margin: 1.25em 0;
+  padding: 0.9em 1em;
+  border-radius: 8px;
+  background: #f6f8fa;
+  border: 1px solid #e5e7eb;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.65;
+}
+#wenyan pre code {
+  display: block;
+  padding: 0;
+  background: transparent;
+  color: #24292f;
+  font-size: 13px;
+}
+#wenyan table {
+  width: 100%;
+  margin: 1.3em 0;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 0.88em;
+}
+#wenyan th,
+#wenyan td {
+  padding: 0.55em 0.65em;
+  border: 1px solid #ddd6c8;
+  vertical-align: top;
+  word-break: break-word;
+}
+#wenyan th {
+  background: #f7f2e7;
+  font-weight: 700;
+}
+#wenyan tr:nth-child(even) td {
+  background: #fbfaf7;
+}

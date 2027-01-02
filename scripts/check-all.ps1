@@ -90,6 +90,7 @@ try {
       @('checks/file-delivery-convert-check.cjs'),
       @('checks/night-dispatch-check.cjs'),
       @('checks/daily-video-publish-check.cjs'),
+      @('checks/wechat-mp-check.cjs'),
       @('checks/x-thread-transport-check.cjs'),
       @('checks/verify-inflight-recovery.cjs', 'browser-extension/background.js'),
       @('checks/extension-boot-contract-check.cjs')
@@ -109,6 +110,10 @@ try {
       }
       Write-Host "PASS: $($s[0])"
     }
+  }
+
+  Invoke-Step '5a2. WeChat MP publish render/official API unit tests' {
+    node --test tools/wechat-mp-publish/render.test.mjs tools/wechat-mp-publish/official-api.test.mjs
   }
 
   Invoke-Step '5b. Runtime auto-update and deploy pruning tests' {

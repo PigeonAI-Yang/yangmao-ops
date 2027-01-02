@@ -96,6 +96,7 @@ const TAB_CREATE_ALLOWLIST = new Set([
   "browser-extension/relationship-following-scan.js",
   "browser-extension/screenshot-transport.js",
   "browser-extension/w1-render-transport.js",
+  "browser-extension/wechat-mp.js",
   "browser-extension/x-list-transport.js",
   "browser-extension/x-post-metrics-transport.js",
   "browser-extension/x-read-transport.js",

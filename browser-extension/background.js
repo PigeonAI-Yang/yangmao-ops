@@ -11,6 +11,7 @@ importScripts("article-core.js","article-quote.js","article-shell.js");
 importScripts("articles.js", "article-transport.js");
 importScripts("bilibili-chrome-view.js", "bilibili-chrome.js", "bilibili-transport.js");
 importScripts("daily-video-publish.js");
+importScripts("wechat-mp.js");
 importScripts("x-read-transport.js");
 importScripts("forum-reddit.js");
 importScripts("forum-reddit-transport.js");
@@ -5061,7 +5062,7 @@ async function reportTelemetry(){
     // 遥测里可见(entered_at/last_progress_at/last_mark/stall_ms),
     // 静默掐死不再有藏身之处。服务端 JSON 透传不改 schema。
     await directCall({action:"telemetry",jobs:jobsTelemetry(),
-      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),list_transport:listTransport.diagnostics?.(),x_read_transport:readScanTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),w1_render_transport:w1RenderTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null,unfollow_dispatch:typeof nightUnfollowDiagnostics==="function"?nightUnfollowDiagnostics():null}});
+      diagnostics:{daily_video_publish:dailyVideoPublish.diagnostics?.(),wechat_mp:wechatMp.diagnostics?.(),list_transport:listTransport.diagnostics?.(),x_read_transport:readScanTransport.diagnostics?.(),forum_reddit_transport:forumRedditTransport.diagnostics?.(),x_thread_transport:xThreadTransport.diagnostics?.(),w1_render_transport:w1RenderTransport.diagnostics?.(),growth_surface:typeof chromeGrowthSurfaceDiagnostics==="function"?chromeGrowthSurfaceDiagnostics():null,growth_profile:typeof chromeGrowthProfileDiagnostics==="function"?chromeGrowthProfileDiagnostics():null,growth_poll:typeof growthPollDiagnostics==="function"?growthPollDiagnostics():null,unfollow_dispatch:typeof nightUnfollowDiagnostics==="function"?nightUnfollowDiagnostics():null}});
     lastTelemetryNote = {at:new Date().toISOString(),error:null};
   }catch(error){
     lastTelemetryNote = {at:new Date().toISOString(),error:String(error?.message||error).slice(0,160)};
@@ -5120,6 +5121,9 @@ const biliTransport = YangmaoBiliTransport.create({engine,pairingToken,reloading
 const dailyVideoPublish = typeof YangmaoDailyVideoPublish==="object"&&YangmaoDailyVideoPublish
   ? YangmaoDailyVideoPublish.create({engine,pairingToken,reloading:()=>reloading})
   : {poll:async()=>{},busy:()=>false};
+const wechatMp = typeof YangmaoWechatMp==="object"&&YangmaoWechatMp
+  ? YangmaoWechatMp.create({pairingToken,reloading:()=>reloading})
+  : {poll:async()=>{},busy:()=>false,diagnostics:()=>({})};
 const readScanTransport = YangmaoReadScanTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
 const forumRedditTransport = globalThis.YangmaoForumRedditTransport.create({engine,pairingToken,waiting,reloading:()=>reloading,stops});
 const w1RenderTransport = globalThis.YangmaoW1RenderTransport.create({engine,pairingToken,waiting,reloading:()=>reloading});
@@ -5170,6 +5174,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   void listTransport.poll().catch(()=>{});
   void biliTransport.poll().catch(()=>{});
   if(typeof dailyVideoPublish!=="undefined"&&dailyVideoPublish?.poll)void dailyVideoPublish.poll().catch(()=>{});
+  void wechatMp.poll().catch(()=>{});
   void readScanTransport.poll().catch(()=>{});
   void forumRedditTransport.poll().catch(()=>{});
   void w1RenderTransport.poll().catch(()=>{});

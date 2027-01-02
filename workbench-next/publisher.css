@@ -411,3 +411,45 @@
     justify-content: center;
   }
 }
+
+/* WeChat MP longform draft channel */
+.wxmp-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-2);
+  margin-bottom: var(--ds-space-3);
+}
+
+.wxmp-config {
+  margin: var(--ds-space-3) 0;
+  padding: var(--ds-space-3);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-bg-subtle);
+}
+
+.wxmp-section {
+  margin-top: var(--ds-space-4);
+}
+
+.wxmp-heading {
+  margin: 0 0 var(--ds-space-2);
+  color: var(--ds-ink);
+  font-size: var(--ds-text-body);
+  font-weight: 620;
+}
+
+.wxmp-title {
+  max-width: 420px;
+  color: var(--ds-ink);
+  font-weight: 560;
+  overflow-wrap: anywhere;
+}
+
+.wxmp-meta {
+  margin-top: 2px;
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-text-micro);
+  overflow-wrap: anywhere;
+}

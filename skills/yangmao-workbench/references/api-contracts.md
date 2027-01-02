@@ -657,6 +657,29 @@ POST /api/x-thread/transport
 
 原文直读 `/api/days/:date/media/:fact/:sha` 取审定配图；扩展逐字节核 SHA-256 与类型后才装图。首段当前只接纯文或单图（协议约束），后续段最多 4 图。车道遥测随扩展心跳进 `diagnostics.x_thread_transport`（polls/note/last_job/last_result/last_error/active）；服务端只保留有界遥测，极端超限时落可解析的 `{"truncated":true,"omitted_chars":N}` 标记，不写半截 JSON。
 
+
+## 微信公众号草稿同步（wechat-mp）
+
+同源 UI/AI 端点：
+
+| 目的 | 调用 |
+| --- | --- |
+| 总览（配置、登录态、路由、候选 X 长文、最近分发） | `GET /api/wechat-mp/overview` |
+| 单行详情与结构化回读回执 | `GET /api/wechat-mp/jobs/:id` |
+| 读/存通道配置 | `GET/POST /api/wechat-mp/config` |
+| 单篇已闭环 X 长文入队 | `POST /api/wechat-mp/dispatch`，body `{day,fact,rev}` |
+| 批量入队所有未入队候选 | `POST /api/wechat-mp/batch-enqueue` |
+| 失败/登录停点/已就绪草稿幂等重试 | `POST /api/wechat-mp/jobs/:id/retry` |
+| 扩展资产下载 | `GET /api/wechat-mp/assets/:id/:key`（仅本机或已配对扩展） |
+
+配置 body 形状：`{"config":{"mode":"chrome_session"|"official_api","auto_enqueue":true,"author":"羊毛团","app_id":"...","app_secret":"...","clear_app_secret":false}}`。`app_secret` 只在显式传入非空值时替换，响应永远只回 `app_secret_configured`，不回显密钥。`auto_enqueue` 开启时，`x_local_dispatch` 的 `x_article` 行结 `published` 后会在同一台账链自动插入 `(day,fact,rev)` 唯一公众号待准备行；派生失败只记录 `wechat-mp-derivation-failed`，不影响 X 原发布闭环。
+
+候选只允许 `x_local_dispatch.channel='x_article' AND state='published'`；未闭环的稿件手动 dispatch 返回 409。`wechat_mp_dispatches` 的唯一键是 `(day,fact,rev)`；`state` 现为 `pending_prepare/preparing/queued/claimed/running/draft_ready/login_required/failed`。准备过程在工作台后台线程逐条执行，绝不在 SQLite Immediate 写事务内跑 Python/Node；卡住过久的 `preparing` 自动退回 `pending_prepare`，过期租约自动退回 `queued`。
+
+`POST /api/wechat-mp/transport` 是 paired extension 执行端，不是人工通用入口。动作仅 `next/progress/finish/login_probe`。`finish` 的成功形状必须带合法 `appmsgid`、`https://mp.weixin.qq.com/` 且含 `appmsgid=` 的 `draft_url`，以及结构化 receipt：封面已上传、正文图上传数等于服务端 `image_count`、readback `found/title_matches/cover_present` 全 true、`missing_images` 与 `local_image_residue` 均为空。服务端还会重新读取并 SHA 校验磁盘投递包；同 `(day,fact,rev)` 回读不同 `appmsgid` 会 409，拒绝覆盖。`login_required` 会同步写 `wechat_mp_login_state`、`browser_work` 停点台账与统一 `ops.incident` 事件。
+
+排版 CLI 与浏览器/官方 API 传输细节见 [publishing-and-video.md](publishing-and-video.md#x-长文同步微信公众号草稿链)。正式群发/发布不在自动链中；只有手工微信后台确认，或外部显式调用 `official-api.mjs --auto-publish` 且账号确有 `freepublish` 权限时才可能发生。
+
 ## 多平台发布中心：X 自有帖删除
 
 端点：

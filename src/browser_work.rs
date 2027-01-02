@@ -23,6 +23,7 @@ const LANES: &[(&str, &str)] = &[
     ("bilibili-metrics", "B 站统计"),
     ("youtube-metrics", "YouTube 统计"),
     ("wechat-video-metrics", "微信视频号统计"),
+    ("wechat-mp", "微信公众号"),
     ("gsc", "Google 搜索统计"),
     ("bing", "Bing 搜索统计"),
     ("web-review", "网站审批"),

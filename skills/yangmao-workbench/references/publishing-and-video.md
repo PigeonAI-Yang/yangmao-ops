@@ -204,6 +204,43 @@ node tools/x-article-publish/final-text-to-note.mjs <交付目录> [输出目录
 
 办理官网同步时从 `GET /api/website-blog` 或 open role-work 回原单，最终用 `POST /api/website-blog/:id/record`（或 role-work 同义入口）登记严格 canonical 的中英公开 URL。中文先行时状态只到 `zh_published`，任务不签收；中英同 slug 且只读 live 核验通过后才 `published`、任务签收并发 `website.published`。超过近 30 个业务日或只有 legacy `firefox_article_work` 证据的历史已确认长文，用 `POST /api/website-blog/backfill-x-articles` 人工显式幂等补账；后台不会自动批量回填这些旧单。工作台永远不替 AI 写 `yangmao-web` 或执行官网部署。
 
+
+## X 长文同步微信公众号草稿链
+
+微信公众号不是 X 长文正文发布的前置条件，也不得反向阻塞 X/官网链。它只在 `x_article` 正式发布闭环后按 `(day,fact,rev)` 幂等派生一条 `wechat_mp_dispatches` 台账；目标永远是公众号**草稿箱**。本链不自动点击正式群发/发布按钮。
+
+### 1. 排版包
+
+标准输入仍是 X 长文薄壳链生成的 `note.md + images/`。独立排版 CLI：
+
+```powershell
+node tools/wechat-mp-publish/render.mjs <输出目录>/note.md --out <公众号输出目录> --dry-run `
+  --author 羊毛团 --source-url <X原帖URL> --footer '来源：X @ymtuanlive 长文同步 <X原帖URL>'
+```
+
+硬校验：标题 ≤64 Unicode 字符；frontmatter 必须有 cover；Obsidian `![[...]]` 只允许图片并转成标准 Markdown 图片；正文图不允许外链/data URL/路径越界；单图不能为空或超过 4 MiB；渲染后不得残留 `<style>` 或 `![[...]]`，必须有内联 CSS。封面统一用 sharp 裁切/压缩成 900×383（2.35:1，覆盖 21:9 硬约束）JPG 后放入 `assets/`，正文图按原文件与 SHA-256 放入 `assets/`。输出三件套：`wechat-article.html`、`wechat-preview.html`、`wechat-payload.json`（schema `yangmao.wechat_mp_article.v1`）。服务端领取前和成功落账前都会复核 payload、HTML 与资源 SHA。
+
+**封面/配图色彩硬验收（站主 2027-01-02 追加）**：公众号文章必须强制携带 21:9 彩色封面。裁切后封面逐像素做饱和度统计复核比例与色彩——比例落在 21:9 / 2.35:1 容差带外直接报错不出包；彩色像素占比与平均饱和度低于门槛（即无色彩黑白线稿/纯灰稿）直接报错不出包。正文配图按批校验：整批全部无色彩黑白线稿同样硬拦报错，批次中只要存在彩色图即放行合法混排。payload 的 `cover.color` / `images[].color` 记录 `colorful/colorful_fraction/mean_saturation/luminance_spread` 证据；服务端在投递、重试与落账复核时 fail-closed 校验比例与色彩证据，旧版缺证据投递包一律视为不合规并强制重排版。上游收图/生图环节因此必须交付彩色光影素材，不能再整批交付黑白线稿。
+
+### 2. 默认通道：受管 Chrome 会话
+
+`browser-extension/wechat-mp.js` 复用统一配对扩展与 `wechat-mp` browser-routing 车道，不新建浏览器通道。扩展只向 `POST /api/wechat-mp/transport` 询问：
+
+- `{"action":"next"}`：服务端确认 `wechat-mp` 车道受管 Chrome 实例/Profile 匹配后原子领取最老 `queued` 行，返回 HTML、标题、摘要、作者、封面/正文图资产 URL、既有 `appmsgid` 与租约。无任务时返回 `login_probe:true`，扩展最多每 10 分钟做一次只读登录探测。
+- `{"action":"progress",...}`：只更新同租约进度文本。
+- `{"action":"finish",...}`：终态只接受 `draft_ready` / `login_required` / `failed`。
+- `{"action":"login_probe",...}`：只记录登录态，不执行任务。
+
+执行器不模拟富文本打字：在 `mp.weixin.qq.com` 页面上下文读取会话 token/ticket/svr_time，调用该站自己的 `cgi-bin/filetransfer?action=upload_material` 上传封面与正文图，把本地图片 src 全部替换为返回的 `cdn_url`，再用现代编辑器同形的 `operate_appmsg?t=ajax-response&type=77` 写草稿：新草稿 `sub=create`，已有 `appmsgid` 时 `sub=update` 并带同一 `AppMsgId` 幂等更新；封面绑定使用 filetransfer 返回的 MP 内部 `file_id`（表单 `fileid0`），不是官方 OpenAPI 的 `thumb_media_id`；没有本地 ID 时先按标题/来源 URL 回查草稿箱防重。保存后分页只读回查草稿列表，确认 ID、标题、封面、正文图 URL 全部命中且无本地图片残留，才允许 `draft_ready` 落账。登录墙/会话失效只落 `login_required` 并在统一事件里产生 `ops.incident`，站主在受管 Chrome 扫码后点重试即可，任何情况下不绕登录墙。
+
+### 3. 官方 OpenAPI 兼容通道
+
+配置 `mode="official_api"` 且保存 `WECHAT_MP_APP_ID/WECHAT_MP_APP_SECRET` 后，准备 worker 会在本地执行 `tools/wechat-mp-publish/official-api.mjs`：`token` → `material/add_material` 封面 → `media/uploadimg` 正文图 → `draft/batchget` 按标题/来源防重 → 有 ID 走 `draft/update`，否则 `draft/add` → `draft/get` 回读。CLI 只有显式传 `--auto-publish` 才会调用 `freepublish/submit`；工作台自动链不传该参数，因此默认只写草稿箱。AppSecret 永不从 API 回显。
+
+### 4. 状态与重试
+
+服务端状态：`pending_prepare/preparing`（materialize 与微信排版包准备）→ `queued/claimed/running`（扩展会话执行）→ `draft_ready`；合法异常终态为 `login_required` 与 `failed`。`(day,fact,rev)` 是数据库唯一键；同键重复触发返回原行，不生成第二条。`draft_ready` 后重试/更新重跑也必须沿用原 `appmsgid`，服务端拒绝同键不同 ID 覆盖。失败行若无有效投递包会回到 `pending_prepare` 重新排版；有有效包则回到 `queued` 直接重试。
+
 ## 多平台发布中心
 
 发布中心把已经产出的媒体包派发给受管扩展，平台枚举固定为 `bilibili`、`channels`、`youtube`、`x`。日报快捷入口的媒体根是 `G:/Yangmao-Media/video`；任意目录扫描/派发 API 本身只验证目录和文件真实存在，不把该根目录当代码级安全边界。操作时仍只使用业务认可素材目录内的真实文件路径。
