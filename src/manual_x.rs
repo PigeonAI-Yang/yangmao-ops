@@ -1133,6 +1133,13 @@ pub async fn apply(
                     tx.execute("UPDATE short_schedule_authorizations SET state='confirmed',platform_evidence=?4
                         WHERE day=?1 AND fact=?2 AND rev=?3",params![key.0,key.1,rev,evidence.trim()]).map_err(err)?;
                 }
+                // 人工授权确认短帖的实时收口：platform_evidence 是有效 canonical
+                // X 永久链接时，同一事务内把同 (day, fact) 的 claimed publish 单
+                // 闭环为 received；证据为排期自由文本或未终局长文/串帖渠道在办时
+                // 由收口函数自身守住边界，这里不重复判定。已 confirmed 的幂等
+                // 重登记同样过一遍——老库存量靠它即时补上。
+                crate::publish_closeout::close_confirmed_short_authorization(
+                    &tx,&key.0,&key.1,evidence.trim(),&now.to_rfc3339()).map_err(err)?;
             } else if due <= now {
                 // 2026-12-14 文案级修复：时刻过期与指纹不匹配拆开，
                 // 不再让重排者把过期误读成授权缺失
