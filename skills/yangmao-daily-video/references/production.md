@@ -281,10 +281,12 @@ For every complete daily edition and replacement delivery, put a UTF-8 `publish.
 
 | `platforms` key | Video | Copy fields | Assigned covers |
 | --- | --- | --- | --- |
-| `bilibili` | Simplified Chinese standard | `title`, `desc` | `4x3` for the feed and `bili-16x9` for the profile |
+| `bilibili` | Simplified Chinese standard | `title`, `desc`, `pinned_comment` | `4x3` for the feed and `bili-16x9` for the profile |
 | `channels` | Simplified Chinese standard | `shortTitle`, `body` | `3x4` and `4x3` |
 | `youtube` | Traditional Chinese YouTube MP4, via its `video` override | `title`, `desc` | `16x9` mapped to the Traditional Chinese thumbnail |
 | `x` | X MP4, via its `video` override | `text` (the full approved Simplified Chinese bulletin companion post) | Embedded silent cover; no separate upload cover |
+
+The export assembly reads `B站置顶评论-章节导读.txt` from the same delivery folder and writes its full text to `platforms.bilibili.pinned_comment` (UTF-8 BOM tolerated; outer whitespace trimmed, internal line breaks preserved). Publisher backends may use the same TXT as a read-only fallback for legacy deliveries whose `publish.json` lacks the field, but must not mutate the old manifest. This text is manual pinned-comment copy material only; it does not authorize or trigger automatic commenting or pinning.
 
 Copy the approved X bulletin companion TXT into `platforms.x.text` in full, preserving paragraph and list breaks. This is the detailed, link-free post specified in the [bulletin copy rules](../../yangmao-copywriter/formats/bulletin/SKILL.md#video-titles-and-descriptions-by-platform). Do not substitute an English teaser, use a three-line summary, or truncate it to the ordinary short-post limit. If a delivery tool rejects or truncates the approved text, preserve the text and report the exact failure.
 

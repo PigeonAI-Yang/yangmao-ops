@@ -500,6 +500,8 @@ class FixedDailyTest(unittest.TestCase):
             (frozen / "短标题-视频号.txt").write_text("明早8点AI重置", encoding="utf-8")
             (frozen / "简介-视频号.txt").write_text("视频号简介正文。", encoding="utf-8")
             (frozen / "x-video-post.txt").write_text("X 完整无外链随帖。\n\n要点一", encoding="utf-8")
+            pinned = "📌 本期羊毛团日报时间轴（点时间直接跳）：\n00:00 今日重点速览\n00:43 主线一"
+            (dest / "B站置顶评论-章节导读.txt").write_text(pinned, encoding="utf-8")
             for rel in ("cover-16x9.png", "cover-4x3.png", "cover-3x4.png", "cover-9x16.png",
                         "2026-12-26-yangmao-zh-CN.mp4", "2026-12-26-yangmao-X.mp4",
                         "YouTube-繁中/2026-12-26-yangmao-zh-Hant.mp4",
@@ -512,6 +514,7 @@ class FixedDailyTest(unittest.TestCase):
             self.assertEqual(data["version"], 1)
             self.assertEqual(set(data["platforms"]), {"bilibili", "channels", "youtube", "x"})
             self.assertEqual(data["platforms"]["bilibili"]["title"], "圣诞重置季：OpenAI 第二轮重置")
+            self.assertEqual(data["platforms"]["bilibili"]["pinned_comment"], pinned)
             self.assertEqual(data["platforms"]["channels"]["shortTitle"], "明早8点AI重置")
             self.assertEqual(data["platforms"]["youtube"]["subtitle"], "YouTube-繁中/2026-12-26-yangmao-zh-Hant.srt")
             self.assertFalse(data["platforms"]["youtube"]["made_for_kids"])

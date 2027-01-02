@@ -623,6 +623,7 @@ def write_publish_manifest(day, revision, frozen, dest):
         cover_txt = _read_optional_text(frozen, "封面文字.txt")
         bili_title = cover_txt.splitlines()[0].strip() if cover_txt else f"羊毛团日报 {day}"
     bili_desc = _read_optional_text(frozen, "简介-B站.txt", "简介.txt")
+    bili_pinned = _read_optional_text(dest, "B站置顶评论-章节导读.txt")
     ch_short = _read_optional_text(frozen, "短标题-视频号.txt")
     if not ch_short:
         ch_short = re.split(r"[：:｜|，,]", bili_title)[0].strip()[:16]
@@ -665,6 +666,7 @@ def write_publish_manifest(day, revision, frozen, dest):
                 "copyright": "original",
                 "creation_statement": "none",
                 "collection": "",
+                "pinned_comment": bili_pinned,
                 "covers": [k for k in ("4x3", "bili-16x9") if k in covers],
             },
             "channels": {
