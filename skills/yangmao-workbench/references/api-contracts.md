@@ -313,7 +313,8 @@ GET  /api/website-blog/freshness?refresh=1
 
 - `source_kind="web_original"`：`web` 渠道签发后自动登记，并关联 `role_work.kind="website_publish"`。
 - `source_kind="x_article_sync"`：X 长文在 canonical 发布链确认已有公开原帖后自动登记，并关联 `role_work.kind="website_sync"`。canonical `outcome()`、薄壳 Python 直写后的 Rust 收口即时补派生、业务时钟近 30 个业务日漏账补扫共用同一幂等入口。这个派生不阻塞 X 发布；同一 `(day,fact,x_article)` 幂等，重复确认不会重复建单或重复发事件。
-- `status` 只有 `pending_sync`（未登记中文公开 URL）、`zh_published`（已登记中文 URL、英文仍缺，任务保持 open）、`published`（中英 canonical URL 齐全）。只有进入 `published` 才自动签收关联 role-work 并发出 `website.published`。
+- 日报视频 `/videos` 使用独立的 `website_daily_video_syncs` + `website_daily_video_sync_platforms` 台账，不复用 `website_publications`：任一 `daily_video_publish_jobs` 带 `published_url` 转为 `published` 时按业务日建主行、按 `day+platform` 补平台链接，并首个平台即派一张 `role_work.kind="website_sync"` 给写手更新 `yangmao-web/src/data/published-videos.ts`；后续平台只更新同一台账与同一任务 brief，不重复派生。主行带 `title_zh/title_en/title_zh_hant`；英文标题优先取 publish.json 显式字段，其次在 X text 首行确为拉丁英文标题时使用该首行，当前多数中文 X 随帖不会满足该条件，缺失时写手按日报内容补译。
+- 博客 `website_publications.status` 只有 `pending_sync`（未登记中文公开 URL）、`zh_published`（已登记中文 URL、英文仍缺，任务保持 open）、`published`（中英 canonical URL 齐全）。只有进入 `published` 才自动签收关联 role-work 并发出 `website.published`。
 
 X 长文历史单回填用：
 
@@ -349,7 +350,7 @@ POST /api/website-blog/123/record
 
 ### 3. 新鲜度只读视图
 
-`GET /api/website-blog` 的 `summary` 与 `by_day` 是全台账概览（`by_day[]` 每项含 `day/total/pending_sync/zh_published/published`）；`total_matching` 与 `items` 才按 `day/status/limit` 过滤。 `items[]` 除台账字段外还带 `role_assignee/role_recipient/role_state`，供看板直接露出负责岗位与回跳原单。
+`GET /api/website-blog` 的 `summary` 与 `by_day` 是博客台账概览（`by_day[]` 每项含 `day/total/pending_sync/zh_published/published`）；`summary` 另含 `daily_video_total/daily_video_pending_sync`。`total_matching` 与 `items` 才按 `day/status/limit` 过滤。 `items[]` 除台账字段外还带 `role_assignee/role_recipient/role_state`，供看板直接露出负责岗位与回跳原单。`daily_video_syncs[]` 是日报视频 `/videos` 台账，字段含 `day/title_zh/title_en/title_zh_hant/status/role_work_id/platforms[]` 与写手任务状态；`day` 查询同样过滤这部分。
 
 `GET /api/website-blog/freshness` 只读解析 `https://ymtuan.live/sitemap.xml`，并合并本库状态计数。成功时字段包括 `reachable:true`、`latest_blog_date`、`blog_stale_days`、`zh_blog_count`、`en_blog_count`、`en_gap_count`、`en_gap_slugs`（最多 20 个 slug）、`pending_sync_count/zh_only_count/published_count`。结果有 10 分钟内存 TTL；`refresh=1` 强制重新抓取。官网不可达时返回 `reachable:false` 与 `error`；若已有旧缓存则返回 `stale_cache:true` 的上次成功结果，同时 `reachable:false` 如实标记本次抓取未成功，不因一次外网失败把台账视图打挂。
 

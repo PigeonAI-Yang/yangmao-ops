@@ -316,3 +316,22 @@
   font-size: var(--ds-text-micro);
   color: var(--ds-ink-muted);
 }
+
+.pub-manual-url {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  margin-top: var(--ds-space-1);
+  min-width: 280px;
+}
+
+.pub-manual-url input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 3px 7px;
+  border: 1px solid var(--ds-border-strong);
+  border-radius: var(--ds-radius-xs);
+  background: var(--ds-bg-input);
+  color: var(--ds-ink);
+  font-size: var(--ds-text-micro);
+}

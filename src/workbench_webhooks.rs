@@ -29,7 +29,7 @@ const MAX_ORCA_TARGET_CHARS: usize = 80;
 const ORCA_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ORCA_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
-pub(crate) const EVENTS: [(&str, &str, &str); 10] = [
+pub(crate) const EVENTS: [(&str, &str, &str); 11] = [
     ("intake.closed", "采集收口确认", "/api/days/{day}/morning-overview"),
     ("plan.updated", "创作清单新增或变更", "/api/days/{day}/creative-plan"),
     ("writing.submitted_for_review", "草稿送校", "/api/role-work/open"),
@@ -37,6 +37,7 @@ pub(crate) const EVENTS: [(&str, &str, &str); 10] = [
     ("writing.approved", "终审签发", "/api/role-work/open"),
     ("writing.assignment_overdue", "已分配未领取超时", "/api/role-work/open"),
     ("ops.incident", "采集或发布可行动异常", "/api/role-work/open"),
+    ("video.delivery_ready", "日报视频成片交付就绪", "/api/publisher/overview"),
     ("website.sync_required", "官网双语同步待办", "/api/website-blog"),
     ("website.published", "官网双语发布闭环", "/api/website-blog"),
     ("webhook.ping", "Webhook 连通性测试", "/api/webhooks/deliveries"),
