@@ -35,6 +35,7 @@ mod handoff;
 mod handoff_notifications;
 mod workbench_webhooks;
 mod website_blog;
+mod wechat_mp;
 mod import;
 mod insights;
 mod jobs;
@@ -383,6 +384,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     video_metrics::schema(&c)?;
     video_x::schema(&c)?;
     daily_video_publish::schema(&c)?;
+    wechat_mp::schema(&c)?;
     task_admin::schema(&c)?;
     schema_guard.insert(key);
     Ok(c)
@@ -1837,6 +1839,14 @@ async fn main() -> Result<()> {
                 .route("/api/publisher/jobs/:id/cancel",post(daily_video_publish::publisher_cancel_job))
                 .route("/api/publisher/jobs/:id/retry",post(daily_video_publish::publisher_retry_job))
                 .route("/api/publisher/jobs/:id/reconcile",post(daily_video_publish::publisher_reconcile_job))
+                .route("/api/wechat-mp/overview",get(wechat_mp::overview))
+                .route("/api/wechat-mp/config",get(wechat_mp::get_config).post(wechat_mp::save_config))
+                .route("/api/wechat-mp/dispatch",post(wechat_mp::dispatch_article))
+                .route("/api/wechat-mp/batch-enqueue",post(wechat_mp::batch_enqueue))
+                .route("/api/wechat-mp/jobs/:id",get(wechat_mp::job_detail))
+                .route("/api/wechat-mp/jobs/:id/retry",post(wechat_mp::retry_dispatch))
+                .route("/api/wechat-mp/transport",post(wechat_mp::transport))
+                .route("/api/wechat-mp/assets/:id/:key",get(wechat_mp::asset))
                 .route("/api/daily-package/preview",post(daily_production::preview))
                 .route("/api/days/:date/role-work",get(work_handoffs::read).post(work_handoffs::apply))
                 .route("/api/days/:date/role-work/:id/advance-writing",axum::routing::post(work_handoffs::advance_writing))

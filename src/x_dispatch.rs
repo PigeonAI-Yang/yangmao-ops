@@ -1028,6 +1028,34 @@ fn observe_article_website_sync(
     }
 }
 
+fn observe_wechat_mp_enqueue(db: &Connection, e: &Entry, state: &str, post: Option<&str>, data: &Value) {
+    if e.channel != "x_article" || state != "published" {
+        return;
+    }
+    let outcome_url = data.get("url").and_then(Value::as_str);
+    let Some(x_url) = crate::website_blog::canonical_x_status_url(post.or(e.post.as_deref()), outcome_url) else {
+        return;
+    };
+    if let Err(error) = crate::wechat_mp::auto_enqueue_after_x_publish(
+        db,
+        &e.day,
+        &e.fact,
+        e.task,
+        e.rev,
+        &e.digest,
+        &x_url,
+    ) {
+        let detail = json!({"state":state,"fact":e.fact,"error":error.to_string(),"x_post_url":x_url});
+        let _ = browser_work::event(
+            db,
+            e.task,
+            "wechat-mp-derivation-failed",
+            &detail.to_string(),
+        );
+        eprintln!("[wechat-mp] X 长文公众号派生失败但不阻塞 X 发布：{error:#}");
+    }
+}
+
 fn outcome(
     db: &Connection,
     e: &Entry,
@@ -1045,6 +1073,7 @@ fn outcome(
     )
     .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     observe_article_website_sync(db, e, state, post, data);
+    observe_wechat_mp_enqueue(db, e, state, post, data);
     Ok(())
 }
 

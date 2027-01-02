@@ -1,0 +1,8 @@
+{
+  "name": "yangmao-ops-workbench-next",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint:ds": "node ../checks/ui-design-system-check.cjs"
+  }
+}

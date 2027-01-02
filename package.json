@@ -17,14 +17,16 @@
     "lint": "npm run lint:repo && npm run lint:contract && npm run lint:ds && npm run lint:guardrail && npm run lint:ext && npm run typecheck"
   },
   "dependencies": {
+    "@wenyan-md/core": "3.0.6",
     "react": "19.2.9",
-    "react-dom": "19.2.9"
+    "react-dom": "19.2.9",
+    "sharp": "0.35.5"
   },
   "devDependencies": {
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "eslint": "9.39.2",
     "typescript": "5.9.3",
-    "vite": "6.4.5"
+    "vite": "6.4.6"
   }
 }
