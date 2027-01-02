@@ -11,7 +11,7 @@
   function readScanBatchInPage() {
     if (document.visibilityState !== "visible") return {read_scan_visibility_wait: true};
     const CARD_SEL = 'article[data-testid="tweet"],article';
-    const QUOTEISH = '[role="link"],[data-testid="quoteTweet"]';
+    const QUOTEISH = 'div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
     const quoteRoots = card => [...card.querySelectorAll(QUOTEISH)]
       .filter(el => el.querySelector('a[href*="/status/"]') || el.querySelector('time[datetime]') ||
         el.querySelector('[data-testid="tweetText"],[data-testid="quoteTweet"]'));
@@ -129,7 +129,7 @@
     const absence = articles.length === 0 &&
       /该页面不存在|this page doesn.?t exist|doesn.?t exist|try searching/i.test(body);
     // 与批量提取同族的自包含正文/引用判定（executeScript func 序列化注入）。
-    const QUOTEISH = '[role="link"],[data-testid="quoteTweet"]';
+    const QUOTEISH = 'div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
     const TRANSLATE_RE = /(翻译自|译自|显示原文|查看原文|translated from|show original|view original|show translation)/i;
     const CONTEXT_RE = /(转帖|转发|回复了|回复|推荐|推广|广告|retweet|repost|repl(?:y|ied)|recommend|promot|sponsor)/i;
     const DATE_LINE_RE = /^\s*(?:\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?|\d{1,2}:\d{2}(?:\s*[APap]\.?[Mm]\.?)?|\d+\s*(?:秒|分钟|小时|天|周|个?月|年)前?|\d+\s*(?:secs?|mins?|hrs?|h|s|m|d|w|mo|y|days?)\s*(?:ago)?)(?=[\s\n]|$)/i;

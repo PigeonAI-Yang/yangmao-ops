@@ -109,7 +109,7 @@
       return [...new Set(sorted.map(c=>c.text.trim()))];
     };
     const leafBody=article=>leafBodies(article)[0]||"";
-    const QUOTEISH='[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+    const QUOTEISH='div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
     const quoteRoots=article=>[...(article.querySelectorAll?.(QUOTEISH)||[])].filter(el=>
       el.querySelector?.('a[href*="/status/"]')||el.querySelector?.('time[datetime]')||
       el.querySelector?.('[data-testid="tweetText"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]'));
