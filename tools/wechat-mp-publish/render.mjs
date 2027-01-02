@@ -132,7 +132,56 @@ function sha256File(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function assetRecord(src, noteDir, key, outDir, index) {
+// Issue #387 站主硬验收（2027-01-02 19:05）：公众号封面/配图必须保持丰富色彩与
+// 光影层次，严禁整批无色彩黑白线稿。这里用像素级饱和度统计做可证伪判定：
+// 黑白线稿/纯灰图彩色像素占比趋近 0，彩色插画/照片显著高于门槛。
+async function analyzeColorfulness(input) {
+  const { data, info } = await sharp(input)
+    .flatten({ background: "#ffffff" })
+    .resize(120, 120, { fit: "inside" })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const count = Math.max(1, info.width * info.height);
+  let colorful = 0;
+  let satSum = 0;
+  let lumMin = 1;
+  let lumMax = 0;
+  for (let p = 0; p < info.width * info.height; p++) {
+    const off = p * info.channels;
+    const r = data[off];
+    const g = data[off + 1];
+    const b = data[off + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const sat = max === 0 ? 0 : (max - min) / max;
+    const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    satSum += sat;
+    if (lum < lumMin) lumMin = lum;
+    if (lum > lumMax) lumMax = lum;
+    if (sat >= 0.15 && lum >= 0.04 && lum <= 0.98) colorful++;
+  }
+  const stats = {
+    colorful_fraction: colorful / count,
+    mean_saturation: satSum / count,
+    luminance_spread: lumMax - lumMin,
+  };
+  return { ...stats, colorful: isColorful(stats) };
+}
+
+function isColorful(stats) {
+  return stats.colorful_fraction >= 0.15 || stats.mean_saturation >= 0.1;
+}
+
+function assertCoverRatio(width, height, label) {
+  const ratio = width / Math.max(1, height);
+  // 站主硬验收强制 21:9（≈2.333）并贴合微信首图 2.35:1 规范；投递包封面由本
+  // 管线统一裁成 900×383，这里做 fail-closed 复核，容差覆盖 21:9 与 2.35:1。
+  if (ratio < 2.3 || ratio > 2.4) {
+    throw new Error(`${label}比例 ${width}×${height}（${ratio.toFixed(3)}:1）不符合 21:9 / 2.35:1 公众号首图硬约束`);
+  }
+}
+
+async function assetRecord(src, noteDir, key, outDir, index) {
   const clean = safeLocalSrc(src);
   const source = resolve(noteDir, clean);
   if (!existsSync(source)) throw new Error(`图片不存在：${src}`);
@@ -144,6 +193,12 @@ function assetRecord(src, noteDir, key, outDir, index) {
   const name = `${String(index).padStart(2, "0")}-${sha256.slice(0, 12)}${ext}`;
   const packageRel = `assets/${name}`;
   copyFileSync(source, join(outDir, packageRel));
+  let color = null;
+  try {
+    color = await analyzeColorfulness(source);
+  } catch (error) {
+    throw new Error(`正文配图无法解析色彩：${src} (${error.message})`);
+  }
   return {
     key,
     src: clean,
@@ -152,6 +207,7 @@ function assetRecord(src, noteDir, key, outDir, index) {
     mime: MIME[ext] || "image/png",
     bytes,
     sha256,
+    color,
   };
 }
 
@@ -177,6 +233,16 @@ async function coverAssetRecord(src, noteDir, outDir) {
     .toBuffer();
   if (!buffer.length) throw new Error(`封面图片转换为空：${src}`);
   if (buffer.length > MAX_IMAGE_BYTES) throw new Error(`封面压缩后仍超过 4MB：${src} (${buffer.length} bytes)`);
+  const outMeta = await sharp(buffer).metadata();
+  assertCoverRatio(outMeta.width || 0, outMeta.height || 0, `封面 ${src}`);
+  const color = await analyzeColorfulness(buffer);
+  if (!color.colorful) {
+    throw new Error(
+      `封面色彩硬校验失败：${src} 裁切后彩色像素占比 ${(color.colorful_fraction * 100).toFixed(1)}%、` +
+      `平均饱和度 ${(color.mean_saturation * 100).toFixed(1)}%，判定为无色彩黑白线稿/灰稿；` +
+      `公众号封面必须为 21:9 彩色光影图，请更换彩色封面素材`
+    );
+  }
   const sha256 = createHash("sha256").update(buffer).digest("hex");
   const name = `00-${sha256.slice(0, 12)}-cover.jpg`;
   const packageRel = `assets/${name}`;
@@ -194,6 +260,7 @@ async function coverAssetRecord(src, noteDir, outDir) {
     width: 900,
     height: 383,
     crop_ratio: "2.35:1",
+    color,
   };
 }
 
@@ -246,7 +313,16 @@ export async function renderNote(inputPath, options = {}) {
   const noteDir = dirname(notePath);
   const cover = await coverAssetRecord(coverSrc, noteDir, outDir);
   const inlineSrcs = imageSources(html);
-  const images = inlineSrcs.map((src, i) => assetRecord(src, noteDir, `img${i + 1}`, outDir, i + 1));
+  const images = [];
+  for (let i = 0; i < inlineSrcs.length; i++) {
+    images.push(await assetRecord(inlineSrcs[i], noteDir, `img${i + 1}`, outDir, i + 1));
+  }
+  if (images.length && images.every((image) => !image.color?.colorful)) {
+    throw new Error(
+      `正文配图色彩硬校验失败：全部 ${images.length} 张配图均为无色彩黑白线稿/灰稿；` +
+      `公众号配图须保持丰富色彩与光影层次，严禁整批无色彩黑白线稿`
+    );
+  }
   const assets = [cover, ...images];
   const digestSource = stripTags(html);
   const digest = String(options.digest || "").trim() || [...digestSource].slice(0, 120).join("");
@@ -269,6 +345,10 @@ export async function renderNote(inputPath, options = {}) {
       local_images: images.length,
       image_bytes_total: assets.reduce((n, a) => n + a.bytes, 0),
       max_image_bytes: MAX_IMAGE_BYTES,
+      cover_ratio: "2.35:1",
+      cover_ratio_ok: true,
+      cover_color_ok: true,
+      inline_color_ok: true,
     },
   };
   writeFileSync(join(outDir, "wechat-article.html"), html);

@@ -602,6 +602,26 @@ fn validate_payload(payload: &Value) -> Result<()> {
     ensure!(!html.to_ascii_lowercase().contains("<style"), "投递包仍含 <style> 标签");
     ensure!(!html.contains("![[") , "投递包仍含 Obsidian 图片残留");
     ensure!(html.contains("style=\"") || html.contains("style='"), "投递包没有内联 CSS");
+    // 站主硬验收（issue #387，2027-01-02 19:05）：提交草稿/发布前封面必须是 21:9
+    // （贴合微信首图 2.35:1）彩色光影图。渲染管线已硬拦，这里在投递/重试/回读前
+    // fail-closed 复核；旧版投递包缺少证据字段一律视为不合规，强制重排版。
+    let cover = &payload["cover"];
+    ensure!(cover.is_object(), "投递包缺少封面");
+    let width = cover["width"].as_f64().unwrap_or(0.0);
+    let height = cover["height"].as_f64().unwrap_or(0.0);
+    ensure!(height > 0.0 && width > 0.0, "投递包封面缺少尺寸证据");
+    let ratio = width / height;
+    ensure!((2.3..=2.4).contains(&ratio), "封面比例 {width}×{height} 不符 21:9 / 2.35:1 公众号首图硬约束");
+    ensure!(
+        cover["color"]["colorful"].as_bool() == Some(true),
+        "封面色彩硬校验未通过：必须为彩色光影图，禁止黑白线稿"
+    );
+    if let Some(images) = payload["images"].as_array() {
+        if !images.is_empty() {
+            let any_colorful = images.iter().any(|img| img["color"]["colorful"].as_bool() == Some(true));
+            ensure!(any_colorful, "整批正文配图均为无色彩黑白线稿，不符公众号配图色彩硬约束");
+        }
+    }
     Ok(())
 }
 
@@ -1338,7 +1358,9 @@ mod tests {
     #[test]
     fn payload_validation_rejects_style_embeds_and_bad_title() {
         let base = json!({
-            "schema":"yangmao.wechat_mp_article.v1","title":"有效标题","html":"<section style=\"x\">正文</section>"
+            "schema":"yangmao.wechat_mp_article.v1","title":"有效标题","html":"<section style=\"x\">正文</section>",
+            "cover":{"width":900,"height":383,"color":{"colorful":true}},
+            "images":[{"color":{"colorful":true}}]
         });
         validate_payload(&base).unwrap();
         let mut long = base.clone();
@@ -1350,6 +1372,25 @@ mod tests {
         let mut embed = base.clone();
         embed["html"] = json!("<section style=\"x\">![[images/a.png]]</section>");
         assert!(validate_payload(&embed).is_err());
+        let mut no_cover = base.clone();
+        no_cover["cover"] = Value::Null;
+        assert!(validate_payload(&no_cover).unwrap_err().to_string().contains("封面"));
+        let mut bad_ratio = base.clone();
+        bad_ratio["cover"]["width"] = json!(900);
+        bad_ratio["cover"]["height"] = json!(900);
+        assert!(validate_payload(&bad_ratio).unwrap_err().to_string().contains("21:9"));
+        let mut gray_cover = base.clone();
+        gray_cover["cover"]["color"] = json!({"colorful":false});
+        assert!(validate_payload(&gray_cover).unwrap_err().to_string().contains("黑白线稿"));
+        let mut legacy_cover = base.clone();
+        legacy_cover["cover"] = json!({"width":900,"height":383});
+        assert!(validate_payload(&legacy_cover).is_err());
+        let mut gray_batch = base.clone();
+        gray_batch["images"] = json!([{"color":{"colorful":false}},{"color":{"colorful":false}}]);
+        assert!(validate_payload(&gray_batch).unwrap_err().to_string().contains("整批正文配图"));
+        let mut mixed_batch = base.clone();
+        mixed_batch["images"] = json!([{"color":{"colorful":false}},{"color":{"colorful":true}}]);
+        validate_payload(&mixed_batch).unwrap();
     }
 
 
@@ -1371,8 +1412,8 @@ mod tests {
                 "digest":"摘要",
                 "source_url":"https://x.com/ymtuanlive/status/200001",
                 "html":"<section style=\"x\"><img src=\"images/a.png\"></section>",
-                "cover":{"key":"cover","src":"images/cover.png","package_file":"cover.png","sha256":sha256_bytes(cover),"bytes":cover.len(),"mime":"image/png"},
-                "images":[{"key":"img1","src":"images/a.png","package_file":"image.png","sha256":sha256_bytes(image),"bytes":image.len(),"mime":"image/png"}]
+                "cover":{"key":"cover","src":"images/cover.png","package_file":"cover.png","sha256":sha256_bytes(cover),"bytes":cover.len(),"mime":"image/png","width":900,"height":383,"color":{"colorful":true,"colorful_fraction":0.9,"mean_saturation":0.6}},
+                "images":[{"key":"img1","src":"images/a.png","package_file":"image.png","sha256":sha256_bytes(image),"bytes":image.len(),"mime":"image/png","color":{"colorful":true,"colorful_fraction":0.8,"mean_saturation":0.5}}]
             })).unwrap(),
         ).unwrap();
     }

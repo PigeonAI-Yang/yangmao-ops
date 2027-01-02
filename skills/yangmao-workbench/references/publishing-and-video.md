@@ -218,7 +218,9 @@ node tools/wechat-mp-publish/render.mjs <输出目录>/note.md --out <公众号�
   --author 羊毛团 --source-url <X原帖URL> --footer '来源：X @ymtuanlive 长文同步 <X原帖URL>'
 ```
 
-硬校验：标题 ≤64 Unicode 字符；frontmatter 必须有 cover；Obsidian `![[...]]` 只允许图片并转成标准 Markdown 图片；正文图不允许外链/data URL/路径越界；单图不能为空或超过 4 MiB；渲染后不得残留 `<style>` 或 `![[...]]`，必须有内联 CSS。封面统一用 sharp 裁切/压缩成 900×383（2.35:1）JPG 后放入 `assets/`，正文图按原文件与 SHA-256 放入 `assets/`。输出三件套：`wechat-article.html`、`wechat-preview.html`、`wechat-payload.json`（schema `yangmao.wechat_mp_article.v1`）。服务端领取前和成功落账前都会复核 payload、HTML 与资源 SHA。
+硬校验：标题 ≤64 Unicode 字符；frontmatter 必须有 cover；Obsidian `![[...]]` 只允许图片并转成标准 Markdown 图片；正文图不允许外链/data URL/路径越界；单图不能为空或超过 4 MiB；渲染后不得残留 `<style>` 或 `![[...]]`，必须有内联 CSS。封面统一用 sharp 裁切/压缩成 900×383（2.35:1，覆盖 21:9 硬约束）JPG 后放入 `assets/`，正文图按原文件与 SHA-256 放入 `assets/`。输出三件套：`wechat-article.html`、`wechat-preview.html`、`wechat-payload.json`（schema `yangmao.wechat_mp_article.v1`）。服务端领取前和成功落账前都会复核 payload、HTML 与资源 SHA。
+
+**封面/配图色彩硬验收（站主 2027-01-02 追加）**：公众号文章必须强制携带 21:9 彩色封面。裁切后封面逐像素做饱和度统计复核比例与色彩——比例落在 21:9 / 2.35:1 容差带外直接报错不出包；彩色像素占比与平均饱和度低于门槛（即无色彩黑白线稿/纯灰稿）直接报错不出包。正文配图按批校验：整批全部无色彩黑白线稿同样硬拦报错，批次中只要存在彩色图即放行合法混排。payload 的 `cover.color` / `images[].color` 记录 `colorful/colorful_fraction/mean_saturation/luminance_spread` 证据；服务端在投递、重试与落账复核时 fail-closed 校验比例与色彩证据，旧版缺证据投递包一律视为不合规并强制重排版。上游收图/生图环节因此必须交付彩色光影素材，不能再整批交付黑白线稿。
 
 ### 2. 默认通道：受管 Chrome 会话
 
