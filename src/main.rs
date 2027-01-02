@@ -68,6 +68,7 @@ mod relationship;
 mod relationship_parity;
 mod relationship_schedule;
 mod review;
+mod shop_price_sentinel;
 mod social_cards;
 mod social_overview;
 mod task_admin;
@@ -376,6 +377,7 @@ fn connection(db: &Path) -> Result<pool::Conn> {
     work_handoffs::schema(&c)?;
     writing_handoff::schema(&c)?;
     workbench_webhooks::schema(&c)?;
+    shop_price_sentinel::schema(&c)?;
     social_cards::schema(&c)?;
     website_blog::schema(&c)?;
     relationship::schema(&c)?;
@@ -1824,6 +1826,9 @@ async fn main() -> Result<()> {
                 .route("/api/days/:date/media/:fact/:id",get(layout::read_media))
                 .route("/api/days/:date/calendar",get(calendar::read).post(calendar::apply))
                 .route("/api/role-work/open",get(work_handoffs::read_open))
+                .route("/api/shop-price-sentinel",get(shop_price_sentinel::read))
+                .route("/api/shop-price-sentinel/check",post(shop_price_sentinel::check))
+                .route("/api/shop-price-sentinel/daily-brief",get(shop_price_sentinel::daily_brief))
                 .route("/api/website-blog",get(website_blog::read))
                 .route("/api/website-blog/freshness",get(website_blog::freshness))
                 .route("/api/website-blog/backfill-x-articles",axum::routing::post(website_blog::backfill))

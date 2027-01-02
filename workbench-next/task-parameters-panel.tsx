@@ -1,4 +1,4 @@
-import React,{useState} from "react";
+import React,{useEffect,useState} from "react";
 import {useRead} from "./controls";
 import {Badge,Button,EmptyState,Panel} from "./primitives";
 
@@ -30,6 +30,33 @@ type ForumW2Params={
   reddit_topic_limit:number;
   forum_page_limit:number;
   forum_topic_limit:number;
+};
+
+type ShopPriceParams={
+  enabled:boolean;
+  base_url:string;
+  interval_minutes:number;
+  min_delta_cents:number;
+  flagship_keywords:string[];
+};
+
+type ShopSentinelStatus={
+  generated_at?:string;
+  running?:boolean;
+  running_detail?:{trigger?:string;started_at?:string}|null;
+  parameters?:{version?:number;values?:ShopPriceParams};
+  schedule?:{enabled?:boolean;interval_minutes?:number;next_due_at?:string|null};
+  latest_run?:{
+    id?:number;started_at?:string;finished_at?:string;status?:string;
+    categories_checked?:number;items_checked?:number;changes_count?:number;
+    error?:string|null;trigger?:string;
+  }|null;
+  counts?:{active_items?:number;total_items?:number;sold_out_items?:number};
+  recent_changes?:{
+    id?:number;day?:string;item_id?:number;item_name?:string;category_name?:string;
+    change_kind?:string;old_price_cents?:number|null;new_price_cents?:number|null;
+    delta_cents?:number|null;detected_at?:string;
+  }[];
 };
 
 async function putTaskParams(task:string,body:Record<string,unknown>){
@@ -269,12 +296,158 @@ export function ForumW2ParametersPanel(){
   );
 }
 
+
+function fmtTime(at?:string|null){
+  if(!at)return "未记录";
+  const ms=Date.parse(at);
+  if(!Number.isFinite(ms))return at;
+  return new Date(ms).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false,month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+}
+
+function cents(c?:number|null){
+  return typeof c==="number"?"¥"+(c/100).toFixed(2):"—";
+}
+
+const shopChangeLabel:Record<string,string>={
+  price_drop:"降价",
+  price_rise:"涨价",
+  new_item:"新上架",
+  restocked:"补货",
+  sold_out:"售罄",
+  delisted:"下架",
+};
+
+export function ShopPriceSentinelPanel(){
+  const [rev,refresh]=useState(0);
+  const status=useRead<ShopSentinelStatus>("/api/shop-price-sentinel",rev);
+  const params=useRead<ParamEnvelope<ShopPriceParams>>("/api/task-admin/shop_price_sentinel/parameters",rev);
+  const [editing,edit]=useState(false);
+  const [busy,wait]=useState(false);
+  const [checking,probe]=useState(false);
+  const [message,say]=useState("");
+  const running=status.data?.running===true;
+
+  useEffect(()=>{
+    if(!running)return;
+    const timer=window.setInterval(()=>refresh(v=>v+1),2000);
+    return ()=>window.clearInterval(timer);
+  },[running]);
+
+  async function manualCheck(){
+    if(checking)return;
+    probe(true);say("");
+    try{
+      const res=await fetch("/api/shop-price-sentinel/check",{method:"POST"});
+      const body=await res.json().catch(()=>({}));
+      if(!res.ok)throw Error(body.error||"接口返回 "+res.status);
+      say(body.manual_check?.message||"已触发实时巡检");
+      refresh(v=>v+1);
+    }catch(err){say((err as Error).message)}finally{probe(false)}
+  }
+
+  async function submit(e:React.FormEvent<HTMLFormElement>){
+    e.preventDefault();if(!params.data||busy)return;
+    const form=new FormData(e.currentTarget);
+    const restore=((e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement)?.value==="restore_defaults";
+    if(restore&&!window.confirm("恢复商城行情哨兵默认参数？"))return;
+    const keywords=String(form.get("flagship_keywords")||"").split(/[\n,，]/).map(v=>v.trim()).filter(Boolean);
+    const values:ShopPriceParams={
+      enabled:form.get("enabled")==="on",
+      base_url:String(form.get("base_url")||"").trim(),
+      interval_minutes:Number(form.get("interval_minutes")),
+      min_delta_cents:Number(form.get("min_delta_cents")),
+      flagship_keywords:keywords,
+    };
+    wait(true);say("");
+    try{
+      await putTaskParams("shop_price_sentinel",{
+        action:restore?"restore_defaults":"save",
+        expected_version:params.data.latest.version,
+        actor:String(form.get("actor")||"").trim()||"站长/工作台页面",
+        reason:String(form.get("reason")||"").trim()||(restore?"恢复商城哨兵默认参数":"调整商城哨兵参数"),
+        ...(!restore&&{parameters:values}),
+      });
+      edit(false);refresh(v=>v+1);say(restore?"已恢复默认，下一巡检生效。":"已保存，下一巡检生效。");
+    }catch(err){say((err as Error).message)}finally{wait(false)}
+  }
+
+  const s=status.data;
+  const latest=s?.latest_run;
+  const tone=running?"warning":latest?.status==="ok"?"success":latest?.status?"danger":"neutral";
+  const p=params.data?.latest.parameters;
+  return (
+    <Panel
+      title="商城行情哨兵"
+      meta={<Badge tone={tone} dot>{running?"巡检中":latest?.status==="ok"?"正常":latest?.status==="blocked"?"上游受阻":latest?.status==="error"?"上轮失败":"未建基线"}</Badge>}
+      actions={<>
+        <Button size="sm" variant="primary" onClick={manualCheck} disabled={checking||running}>{running?"巡检中…":checking?"触发中…":"立即复查"}</Button>
+        {params.data&&!editing&&<Button size="sm" onClick={()=>{say("");edit(true)}}>编辑参数</Button>}
+      </>}
+    >
+      <p className="ds-note">只读轮询商城公开 JSON；首轮只建基线，之后涨跌价、新上架、售罄/补货才发门铃。失败时保留旧快照，不误报下架。</p>
+      {status.error&&<p className="ds-note ds-note--danger" role="alert">{status.error}</p>}
+      {!s&&!status.error&&<EmptyState text="正在读取商城哨兵状态…"/>}
+      {s&&(
+        <div className="ds-stack">
+          <table className="tbl data-table rel-param-table" aria-label="商城行情哨兵状态">
+            <tbody>
+              <tr><th scope="row">在售商品</th><td>{s.counts?.active_items??"—"} 款 · 售罄 {s.counts?.sold_out_items??0} 款</td></tr>
+              <tr><th scope="row">最近巡检</th><td>{latest?`${fmtTime(latest.finished_at)} · ${latest.items_checked??0} 款 · 变动 ${latest.changes_count??0} 项`:"尚未巡检"}</td></tr>
+              <tr><th scope="row">下次计划</th><td>{s.schedule?.enabled===false?"已关闭自动巡检":fmtTime(s.schedule?.next_due_at)}</td></tr>
+              {latest?.error&&<tr><th scope="row">上轮错误</th><td>{latest.error}</td></tr>}
+            </tbody>
+          </table>
+          {!!s.recent_changes?.length&&(
+            <div>
+              <p className="ds-note">近 7 天变动</p>
+              <ul className="ds-note">
+                {s.recent_changes.slice(0,4).map(change=>(
+                  <li key={change.id}>{change.day} · {shopChangeLabel[change.change_kind||""]||change.change_kind} · {change.item_name} {change.delta_cents?`（${change.delta_cents>0?"+":""}¥${(change.delta_cents/100).toFixed(2)}）`:""}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      {params.error&&<p className="ds-note ds-note--danger" role="alert">{params.error}</p>}
+      {params.data&&p&&(
+        <form key={params.data.latest.version+"-"+rev} onSubmit={submit}>
+          <fieldset disabled={busy}>
+            <table className="tbl data-table rel-param-table" aria-label="商城行情哨兵参数">
+              <thead><tr><th>参数</th><th>{editing?"修改值":"当前设置"}</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">自动巡检</th><td>{editing?<label><input type="checkbox" name="enabled" defaultChecked={p.enabled}/> 启用</label>:(p.enabled?"已启用":"已关闭")}</td></tr>
+                <tr><th scope="row">商城地址</th><td>{editing?<input type="text" name="base_url" defaultValue={p.base_url} maxLength={200} required/>:p.base_url}</td></tr>
+                <tr><th scope="row">巡检间隔（15–1440 分钟）</th><td>{editing?<input type="number" name="interval_minutes" defaultValue={p.interval_minutes} min={15} max={1440} required/>:`${p.interval_minutes} 分钟`}</td></tr>
+                <tr><th scope="row">价格变动阈值（1–100000 分）</th><td>{editing?<input type="number" name="min_delta_cents" defaultValue={p.min_delta_cents} min={1} max={100000} required/>:`${p.min_delta_cents} 分（${cents(p.min_delta_cents)}）`}</td></tr>
+                <tr><th scope="row">主力轮播关键词</th><td>{editing?<textarea name="flagship_keywords" rows={4} defaultValue={p.flagship_keywords.join("\n")}/>:p.flagship_keywords.join("、")}</td></tr>
+              </tbody>
+            </table>
+            {editing&&(
+              <div className="ds-stack">
+                <div className="rel-audit"><label>办理人<input name="actor" required maxLength={80} defaultValue="站长"/></label><label>变更原因<input name="reason" required maxLength={400}/></label></div>
+                <div className="ds-inline-actions">
+                  <Button variant="primary" size="sm" type="submit">保存商城哨兵参数</Button>
+                  <Button size="sm" onClick={()=>{edit(false);say("");refresh(v=>v+1)}}>取消</Button>
+                  <Button variant="link" size="sm" type="submit" value="restore_defaults">恢复默认</Button>
+                </div>
+              </div>
+            )}
+          </fieldset>
+        </form>
+      )}
+      {message&&<p className="ds-note ds-note--success" role="status">{message}</p>}
+    </Panel>
+  );
+}
+
 export function TaskParametersPanels(){
   return (
     <div className="ds-stack">
       <WriterIntakeGatePanel/>
       <IntakeCloseoutGatePanel/>
       <ForumW2ParametersPanel/>
+      <ShopPriceSentinelPanel/>
     </div>
   );
 }

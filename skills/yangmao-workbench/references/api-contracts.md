@@ -39,6 +39,48 @@ Forum/Reddit 的持续归属用 `set_ownership` 登记，防止每天漏签单�
 
 `effective_day` 必须是尚未到 07:30 的未来班次；它不能追溯授权当天。`owner` 为 `workbench` 或 `legacy`；交回旧采集时用 `owner:"legacy"`。`confirmed_handoff:true` 是硬前置，表示统筹/原采集已确认唯一执行者且旧边或新边无未决请求。持续记录固定覆盖 9 条受管来源（Linux DO、4 个 V2EX 节点、4 个 Reddit 板块），不接管 HN 或 routine-search。`summary` 的 `ownership.current/latest/continuous_authority` 是读回口径；`GET /api/days/:date/morning-round` 的 `release_state.authority_kind` 会区分 `continuous` 与单日原件 `single_day`，单日签署文件始终优先。已有授权/采集单的生效班次禁止换人或覆盖版本。当天已开班后的恢复仍用逐源 `grant`，不要用 `set_ownership` 伪造本班授权。
 
+## 商城行情哨兵与每日福利摘要
+
+`shop_price_sentinel` 是商城 `shop.ymtuan.live` 的 0-Token 只读行情哨兵：服务端用 Rust HTTP 轮询公开无鉴权 JSON，不占浏览器、不用账号密钥、不消耗大模型 Token。首次冷启动只写入全量基线；从后续巡检起，价格涨跌达到阈值、新上架、售罄/补货、连续两次全量成功巡检均缺席的下架才落 `shop_price_changes` 并发射 `shop.price_changed` Webhook。`order_sold` 递增、`"充足" ↔ "一般"` 库存文案和低于阈值的价格抖动都不是业务变动。上游 401/403/429/Cloudflare/5xx/超时/网络失败会落 `blocked` 或 `error` 并保留旧快照，绝不清空商品或误报全站下架。
+
+### 1. 状态与手动复查
+
+```text
+GET  /api/shop-price-sentinel
+POST /api/shop-price-sentinel/check
+GET  /api/shop-price-sentinel/daily-brief?day=YYYY-MM-DD
+```
+
+- 三个端点都遵守 same-host 保护；不要用它们代理外部访问。
+- `GET` 返回 `running/running_detail`、`parameters`、`schedule.next_due_at`、`latest_run`、`counts`、近 7 天 `recent_changes` 与当前 `snapshot` 摘要。`latest_run.status` 只有 `ok/error/blocked`；`trigger` 为 `scheduled/manual`。
+- `POST /check` 是异步手动复查：接受后立即返回当前状态和 `manual_check.accepted:true`；已有巡检时返回 `accepted:false/already_running:true`，不叠跑。完成后重新 `GET` 状态。
+- 后台时钟按参数间隔触发；`enabled:false` 只关闭自动巡检，不禁止显式手动复查。
+
+### 2. 运行参数
+
+`GET/PUT /api/task-admin/shop_price_sentinel/parameters` 沿用统一任务参数信封（`defaults/latest/history/limits`，PUT 带 `action/expected_version/actor/reason`）。字段与默认值：
+
+```json
+{
+  "enabled": true,
+  "base_url": "https://shop.ymtuan.live",
+  "interval_minutes": 60,
+  "min_delta_cents": 100,
+  "flagship_keywords": ["GPT Plus", "Claude pro", "Gemini", "Cursor", "Grok"]
+}
+```
+
+约束：`interval_minutes` 15–1440；`min_delta_cents` 1–100000；`flagship_keywords` 1–10 个非空且大小写去重后的关键词；生产 `base_url` 必须是 HTTPS 域名，只有本地测试允许 `http://127.0.0.1[:port]`，不允许路径、查询、用户信息或 fragment。保存后下一巡检生效。
+
+### 3. 每日福利摘要契约
+
+`GET /api/shop-price-sentinel/daily-brief?day=YYYY-MM-DD` 的 `day` 是北京时间业务日；省略时取当前北京时间日期。
+
+- 当日有真实变动：返回 `mode:"price_change"`、`changes_count`、按降价优先排序的 `changes[]` 和可直接复用的 `summary`。每条带精确分值 `old_price_cents/new_price_cents/delta_cents/delta_pct_bp` 与 `display_name/display_category/summary`。
+- 当日无变动：返回 `mode:"flagship_rotation"`，按 `day` 对匹配 `flagship_keywords` 的真实在售快照做确定性轮播，输出 `rotation` 与一个 `item`（真实 `price_cents/price_text/stock_state/stock_label`）。优先选择有货商品；没有任何匹配快照时 `item:null`，摘要明确“不编造价格”。
+- 所有买方摘要都会去除 `合租/拼车/代充/分销`、URL 和 QQ 群号；复用前仍按发布渠道自身风控复核，不要把原始商品名未经 `display_name` 直接贴到公开内容。
+- 价格字符串如 `"135.85"` 已精确转为分值整数；比较、排序和前端显示都用 `price_cents`，不要自行用浮点重算。
+
 ## 清单、铸槽与存稿
 
 ### 1. 每日清单绑定是硬前置
