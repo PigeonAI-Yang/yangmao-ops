@@ -1051,6 +1051,45 @@ fn observe_existing_article_website_sync(db: &Connection, row: &Entry) {
     observe_article_website_sync(db, row, &row.state, row.post.as_deref(), &data);
 }
 
+fn close_article_publish_role(
+    db: &Connection,
+    e: &Entry,
+    state: &str,
+    post: Option<&str>,
+    data: &Value,
+) {
+    if e.channel != CHANNEL {
+        return;
+    }
+    let post = post.or(e.post.as_deref());
+    let Some(url) = crate::publish_closeout::article_closeout_url(state, post, data) else {
+        return;
+    };
+    if let Err(error) = crate::publish_closeout::close_role_work(db, e.task, &url, &now()) {
+        let detail = json!({"task":e.task,"error":error.to_string(),"x_post_url":url});
+        let _ = browser_work::event(
+            db,
+            e.task,
+            "publish-role-closeout-failed",
+            &detail.to_string(),
+        );
+        eprintln!("[publish-closeout] X 长文发布单自动收口失败但不阻塞 X 发布：{error:#}");
+    }
+}
+
+fn close_existing_article_publish_role(db: &Connection, row: &Entry) {
+    if row.post.as_deref().is_none_or(|post| post.trim().is_empty()) {
+        return;
+    }
+    let data = row
+        .outcome
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}));
+    close_article_publish_role(db, row, &row.state, row.post.as_deref(), &data);
+}
+
 fn outcome(
     db: &Connection,
     e: &Entry,
@@ -1068,6 +1107,7 @@ fn outcome(
     )
     .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     observe_article_website_sync(db, e, state, post, data);
+    close_article_publish_role(db, e, state, post, data);
     Ok(())
 }
 
@@ -1459,6 +1499,7 @@ fn settle_article_shell_job(db_path: &Path, task: i64, step: &ShellStep, outdir:
     };
     if row.state != ARTICLE_SHELLING {
         observe_existing_article_website_sync(&db, &row);
+        close_existing_article_publish_role(&db, &row);
         return;
     }
     let known_no_submit = matches!(step.stage, "workspace" | "materialize" | "package");
@@ -1705,6 +1746,7 @@ fn settle_quote_redeliver_job(
     // 不再覆盖；只有行还停在执行态（closeout 未跑或失败）才按未闭环收场。
     if row.state != QUOTE_REDELIVERING {
         observe_existing_article_website_sync(&db, &row);
+        close_existing_article_publish_role(&db, &row);
         return;
     }
     let mut data = row
@@ -2253,6 +2295,19 @@ fn backscan_article_website_sync(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+// publish 单收口补扫只认最终 published 且交付非 incomplete 的行；
+// awaiting_quote_closure/quote_redelivering/awaiting_reconciliation 留在 claimed，
+// 否则后续 quote 对账与补发复查会被 work_claimed 闸门误挡。
+fn backscan_article_publish_closeout(db: &mut Connection) -> Result<()> {
+    if !crate::publish_closeout::article_backlog_needed(db)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::publish_closeout::close_published_article_backlog(&tx, &now(), 200)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn tick_article_browser(app: &App, db: &mut Connection) -> Result<()> {
     let ids = {
         let mut q=db.prepare("SELECT task FROM x_local_dispatch WHERE carrier=?1
@@ -2317,6 +2372,9 @@ fn tick_article_browser(app: &App, db: &mut Connection) -> Result<()> {
     reap_interrupted_quote_redeliveries(db)?;
     if let Err(err) = backscan_article_website_sync(db) {
         eprintln!("X 长文官网同步补扫失败但不阻塞发布 tick：{err:#}");
+    }
+    if let Err(err) = backscan_article_publish_closeout(db) {
+        eprintln!("X 长文 publish 单收口补扫失败但不阻塞发布 tick：{err:#}");
     }
     launch_ready_article_shells(app, db)?;
     Ok(())
@@ -3783,6 +3841,32 @@ mod direct_article_schedule_tests {
         .unwrap();
     }
 
+    fn publish_role(db: &Connection) -> (String, String, String) {
+        db.query_row(
+            "SELECT state,result,artifact FROM role_work WHERE id=?1",
+            [TASK],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    fn publish_receive_events(db: &Connection) -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM role_work_events WHERE task_id=?1 AND action='receive' AND actor='workbench'",
+            [TASK],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn assert_publish_role_closed_once(db: &Connection) {
+        assert_eq!(
+            publish_role(db),
+            ("received".to_owned(), "已发布".to_owned(), post_url())
+        );
+        assert_eq!(publish_receive_events(db), 1);
+    }
+
     fn assert_single_website_sync_derivation(db: &Connection, day: &str) {
         let (status, xurl, role): (String, String, i64) = db
             .query_row(
@@ -3849,6 +3933,88 @@ mod direct_article_schedule_tests {
 
             settle_article_shell_job(&path, TASK, &step, &outdir);
             assert_single_website_sync_derivation(&db, &day);
+            if state == "published" {
+                assert_publish_role_closed_once(&db);
+            } else {
+                let publish_state: String = db
+                    .query_row("SELECT state FROM role_work WHERE id=?1", [TASK], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(publish_state, "claimed");
+                assert_eq!(publish_receive_events(&db), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_published_closes_publish_role_work_once() {
+        let (app, path) = store();
+        drop(app);
+        let db = connection(&path).unwrap();
+        let day = today();
+        seed(&db, &day);
+        let (due_at, closes_at, _) = stamps(90);
+        article_workbench::schedule_direct(
+            &db,
+            &day,
+            TASK,
+            ACTOR,
+            true,
+            publish_window(&due_at, &closes_at),
+        )
+        .unwrap();
+        let row = load(&db, TASK).unwrap().unwrap();
+        let complete = json!({
+            "url": post_url(),
+            "post_id": POST_ID,
+            "delivery": {"article": "published", "quote_hook": "published", "complete": true},
+        });
+        outcome(&db, &row, "published", Some(POST_ID), &complete).unwrap();
+        assert_publish_role_closed_once(&db);
+
+        outcome(&db, &row, "published", Some(POST_ID), &complete).unwrap();
+        assert_publish_role_closed_once(&db);
+    }
+
+    #[test]
+    fn unfinished_article_closeout_states_keep_publish_role_claimed() {
+        for state in [
+            "awaiting_quote_closure",
+            "quote_redelivering",
+            "awaiting_reconciliation",
+        ] {
+            let (app, path) = store();
+            drop(app);
+            let db = connection(&path).unwrap();
+            let day = today();
+            seed(&db, &day);
+            let (due_at, closes_at, _) = stamps(90);
+            article_workbench::schedule_direct(
+                &db,
+                &day,
+                TASK,
+                ACTOR,
+                true,
+                publish_window(&due_at, &closes_at),
+            )
+            .unwrap();
+            let row = load(&db, TASK).unwrap().unwrap();
+            outcome(
+                &db,
+                &row,
+                state,
+                Some(POST_ID),
+                &json!({
+                    "url": post_url(),
+                    "post_id": POST_ID,
+                    "delivery": {"article": "published", "quote_hook": "unconfirmed", "complete": false},
+                }),
+            )
+            .unwrap();
+            let publish_state: String = db
+                .query_row("SELECT state FROM role_work WHERE id=?1", [TASK], |r| r.get(0))
+                .unwrap();
+            assert_eq!(publish_state, "claimed");
+            assert_eq!(publish_receive_events(&db), 0);
         }
     }
 
@@ -3899,9 +4065,11 @@ mod direct_article_schedule_tests {
         settle_quote_redeliver_job(&path, TASK, &step, Some(&closeout), &outdir);
         assert_eq!(load(&db, TASK).unwrap().unwrap().state, "published");
         assert_single_website_sync_derivation(&db, &day);
+        assert_publish_role_closed_once(&db);
 
         settle_quote_redeliver_job(&path, TASK, &step, Some(&closeout), &outdir);
         assert_single_website_sync_derivation(&db, &day);
+        assert_publish_role_closed_once(&db);
     }
 
     #[test]
@@ -3915,9 +4083,11 @@ mod direct_article_schedule_tests {
         let mut tick_db = connection(&path).unwrap();
         tick_article_browser(&app, &mut tick_db).unwrap();
         assert_single_website_sync_derivation(&db, &day);
+        assert_publish_role_closed_once(&db);
 
         tick_article_browser(&app, &mut tick_db).unwrap();
         assert_single_website_sync_derivation(&db, &day);
+        assert_publish_role_closed_once(&db);
     }
 
     // ── quote 钩帖对账补发 ──
