@@ -2293,24 +2293,105 @@
       return runXReplyChain(ctx, job.published_url);
     }
 
-    const DIALOG = `document.querySelector('[role=dialog]')`;
-    const TEXTAREA = `${DIALOG} && ${DIALOG}.querySelector('textarea')`;
-    const FILE_INPUT = `(()=>{const d=${DIALOG}; if(!d) return null; const inputs=[...d.querySelectorAll('input[type=file]')]; return inputs.find(i=>/mp4/.test(i.accept||'')) || inputs[0] || null})()`;
+    const X_EDITOR_SELECTOR = '[data-testid="tweetTextarea_0"],[role="textbox"][contenteditable="true"],textarea';
+    const X_COMPOSER_SCOPE = `(()=>{
+      const editorSelector = ${JSON.stringify(X_EDITOR_SELECTOR)};
+      const visible = (el) => !!(el && typeof el.getClientRects === 'function' && el.getClientRects().length);
+      const visibleEditor = (root) => {
+        if (!root || typeof root.querySelectorAll !== 'function') return null;
+        return [...root.querySelectorAll(editorSelector)].find(visible) || null;
+      };
+      const dialogs = [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')].filter(visible);
+      for (const d of dialogs) {
+        if (visibleEditor(d)) return d;
+      }
+      const inlineBox = visibleEditor(document);
+      if (inlineBox) {
+        return inlineBox.closest('[data-testid="inline_reply_offscreen"], form, section, [role="region"]')
+          || inlineBox.parentElement?.parentElement?.parentElement
+          || document.body;
+      }
+      return null;
+    })()`;
+    const X_COMPOSER_EDITOR = `(()=>{
+      const scope = (${X_COMPOSER_SCOPE});
+      if (!scope) return null;
+      const visible = (el) => !!(el && typeof el.getClientRects === 'function' && el.getClientRects().length);
+      return [...scope.querySelectorAll(${JSON.stringify(X_EDITOR_SELECTOR)})].find(visible) || null;
+    })()`;
+    const X_COMPOSER_FILE_INPUT = `(()=>{
+      const scope = (${X_COMPOSER_SCOPE});
+      if (!scope) return null;
+      const inputs = [...scope.querySelectorAll('input[type=file]')];
+      const acceptOf = (input) => String(input.getAttribute?.('accept') || input.accept || '').toLowerCase();
+      const testidOf = (input) => String(input.getAttribute?.('data-testid') || '').toLowerCase();
+      const mediaCapable = (accept) => /(image|video|mp4|quicktime|webm|mov|m4v|mpeg|ogg)/.test(accept);
+      return inputs.find((input) => acceptOf(input).includes('video'))
+        || inputs.find((input) => acceptOf(input).includes('mp4'))
+        || inputs.find((input) => testidOf(input) === 'fileinput')
+        || inputs.find((input) => mediaCapable(acceptOf(input)))
+        || null;
+    })()`;
+    const X_COMPOSER_READY = `(()=>{
+      const editor = (${X_COMPOSER_EDITOR});
+      const fileInput = (${X_COMPOSER_FILE_INPUT});
+      return !!(editor && fileInput);
+    })()`;
+    const X_COMPOSER_DIAGNOSTICS = `(()=>{
+      const visible = (el) => !!(el && typeof el.getClientRects === 'function' && el.getClientRects().length);
+      const scope = (${X_COMPOSER_SCOPE});
+      const editorSelector = ${JSON.stringify(X_EDITOR_SELECTOR)};
+      const dialogs = [...document.querySelectorAll('[role=dialog],[data-testid="sheetDialog"]')];
+      const editors = [...document.querySelectorAll(editorSelector)];
+      const fileInputs = [...document.querySelectorAll('input[type=file]')];
+      const tag = (el) => String(el?.tagName || '').toLowerCase();
+      return {
+        href: String(location.href || ''),
+        dialog_count: dialogs.length,
+        visible_dialog_count: dialogs.filter(visible).length,
+        visible_textbox_count: editors.filter((el) => visible(el) && el.getAttribute?.('role') === 'textbox').length,
+        visible_textarea_count: editors.filter((el) => visible(el) && tag(el) === 'textarea').length,
+        visible_editor_count: editors.filter(visible).length,
+        composer_found: !!scope,
+        file_inputs: fileInputs.slice(0, 16).map((input, index) => ({
+          index,
+          accept: String(input.getAttribute?.('accept') || input.accept || '').slice(0, 160),
+          data_testid: input.getAttribute?.('data-testid') || null,
+          in_composer: !!(scope && typeof scope.contains === 'function' && scope.contains(input)),
+        })),
+      };
+    })()`;
+    const collectXComposerDiagnostics = async () => evaluate(T, X_COMPOSER_DIAGNOSTICS).catch((err) => ({
+      diagnostic_error: errorText(err).slice(0, 160),
+    }));
+    const xComposerError = async (base) => {
+      const diagnostics = await collectXComposerDiagnostics();
+      return new Error(`${base}；诊断快照=${JSON.stringify(diagnostics)}`);
+    };
 
-    const ready = await waitFor(T, `(()=>{const d=${DIALOG}; return !!(d && d.querySelector('textarea') && [...d.querySelectorAll('input[type=file]')].some(i=>/mp4/.test(i.accept||'')))})() || /\\/login/.test(location.href)`, 25000);
-    if (!ready) throw new Error("X 发帖弹窗加载超时");
-    if (await evaluate(T, `/\\/login/.test(location.href) || !(${TEXTAREA})`)) {
+    const ready = await waitFor(T, `(${X_COMPOSER_READY}) || /\\/login/.test(location.href)`, 25000);
+    if (!ready) throw await xComposerError("X 发帖弹窗加载超时");
+    if (await evaluate(T, `/\\/login/.test(location.href) || !(${X_COMPOSER_EDITOR})`)) {
       return { state: "awaiting_manual", stop_kind: "platform_access", message: "X 未登录，请在受管 Chrome 标签页登录 @ymtuanlive 后重试" };
     }
 
     await progress("fields", "正在填入 X 完整随帖正文并上传 X 版视频");
-    await focusEnd(T, TEXTAREA);
+    await focusEnd(T, X_COMPOSER_EDITOR);
     await typeLines(T, p.text || "");
-    await setFiles(T, FILE_INPUT, [p.video]);
+    await sleep(300);
+    if (String(p.text || "").trim()) {
+      const written = await evaluate(T, `(()=>{
+        const editor = (${X_COMPOSER_EDITOR});
+        if (!editor) return '';
+        return String(editor.innerText || editor.textContent || editor.value || '').trim();
+      })()`);
+      if (!written) throw await xComposerError("X 正文写入后回读为空");
+    }
+    await setFiles(T, X_COMPOSER_FILE_INPUT, [p.video]);
     await sleep(2500);
 
     if (schedule) {
-      const opened = await evaluate(T, `(()=>{const d=${DIALOG}; if(!d) return false;
+      const opened = await evaluate(T, `(()=>{const d=(${X_COMPOSER_SCOPE}); if(!d) return false;
         const b=[...d.querySelectorAll('button')].find(b=>/预排期|排期帖子|Schedule/i.test(b.getAttribute('aria-label')||''));
         if(!b) return false; b.click(); return true})()`);
       if (opened && await waitFor(T, `[...document.querySelectorAll('[role=dialog]')].some(d=>d.querySelector('input[type=time]'))`, 8000)) {
@@ -2338,19 +2419,26 @@
     }
 
     await progress("wait_upload", "等待 X 视频上传处理完成");
-    await waitUpload(T, `(()=>{const d=${DIALOG}; if(!d) return true; return !(/Uploading|上传中|处理中/.test(d.innerText||'') || !!d.querySelector('[role=progressbar]'))})()`, progress);
+    await waitUpload(T, `(()=>{const d=(${X_COMPOSER_SCOPE}); if(!d) return true; return !(/Uploading|上传中|处理中/.test(d.innerText||'') || !!d.querySelector('[role=progressbar]'))})()`, progress);
 
     if (!autoSubmit) {
       return { state: "awaiting_manual", stop_kind: "manual_review", message: "X 随帖正文与视频已上传就绪，请在标签页核对后点「发帖」" };
     }
 
     await progress("submit", "正在提交 X 帖文");
-    const submitBtn = `(()=>{const d=${DIALOG}; if(!d) return null;
-      return [...d.querySelectorAll('button')].find(b=>b.getClientRects().length && !b.disabled && /^(发帖|发布|Post|安排表|Schedule)$/i.test((b.innerText||'').trim()))||null})()`;
+    const submitBtn = `(()=>{const d=(${X_COMPOSER_SCOPE}); if(!d) return null;
+      return [...d.querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"],button')].find(b=>b.getClientRects().length && !b.disabled && /^(发帖|发布|Post|安排表|Schedule)$/i.test((b.innerText||b.getAttribute('aria-label')||'').trim()))||null})()`;
     if (!await click(T, submitBtn)) {
       return { state: "awaiting_manual", stop_kind: "program_defect", message: "未找到 X 可点击的发帖按钮，请切到标签页手动点发" };
     }
-    const closed = await waitFor(T, `!(${DIALOG})`, 20000);
+    const closed = await waitFor(T, `(()=>{
+      const editor = (${X_COMPOSER_EDITOR});
+      if (!editor) return true;
+      const scope = (${X_COMPOSER_SCOPE});
+      const busy = !!(scope && (/Uploading|上传中|处理中/.test(scope.innerText || '') || scope.querySelector('[role=progressbar]')));
+      const text = String(editor.innerText || editor.textContent || editor.value || '').trim();
+      return !text && !busy;
+    })()`, 20000);
     if (!closed) {
       return { state: "awaiting_manual", stop_kind: "platform_access", message: "已点 X 发帖但弹窗未关闭，请切到标签页核对是否受限" };
     }
@@ -2729,6 +2817,7 @@
       xDeleteDomStepExpr,
       runXDeleteCleanup,
       runXReplyChain,
+      runXPublish,
       sleep,
     },
   };
