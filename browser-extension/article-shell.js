@@ -157,6 +157,10 @@
       (parsed.coverRef&&!cover)||images.some(s=>!packet.media[s.ref])))throw Error("incomplete_material");
     await check();
     const win=await YangmaoDesktopIdentity.workWindow();
+    const articleWriteish=e=>{
+      const text=(e.op||"")+"/"+(e.path||"");
+      return /(?:Create|Update|Delete|Publish)/i.test(text)&&/(?:Article|Draft|NoteTweet)/i.test(text);
+    };
     const owned=new Map(), outcome={ok:false,stage:"create",cleanup:[],
       env:{window:{id:win.id,focused:win.focused===true}}};
     let main;
@@ -203,7 +207,7 @@
         reason:[outcome.stage,outcome.error].filter(Boolean).join(":")};
       const result=typeof ledger?.finishAuto==="function"?await ledger.finishAuto(id,options).catch(()=>null):
         await chrome.tabs.remove(id).then(()=>({closed:true}),()=>null);
-      outcome.cleanup.push({id,closed:result?.closed===true});
+      outcome.cleanup.push({id,closed:result?.closed===true,reason:result?.reason||null});
       owned.delete(id);
       stops.delete(id);
     }
@@ -307,10 +311,7 @@
         const text=(e.op||"")+"/"+(e.path||"");
         return /create/i.test(text)&&/(?:article|draft|notetweet)/i.test(text);
       };
-      const writeish=e=>{
-        const text=(e.op||"")+"/"+(e.path||"");
-        return /(?:Create|Update|Delete|Publish)/i.test(text)&&/(?:Article|Draft|NoteTweet)/i.test(text);
-      };
+      const writeish=articleWriteish;
       const controlKey=scan=>JSON.stringify({via:scan?.via||null,counts:scan?.counts||{},target:scan?.target||null});
       const noteControl=scan=>{
         const key=controlKey(scan);
@@ -608,20 +609,79 @@
       }
       await exec(main,"cleanup");
       outcome.stage="client_verify";
-      async function verifyEditor(){
-        const result=compareBlocks(expected,await exec(main,"texts"));
+      async function readEditor(){
+        const blocks=await exec(main,"texts");
+        const result=compareBlocks(expected,blocks);
         const s=await state();
-        outcome.client={expected:expected.length,actual:result.actual.length,missing:result.missing.length,
+        return {blocks,result,s};
+      }
+      async function verifyEditor(postServer=false){
+        const {result,s}=await readEditor();
+        const evidence={expected:expected.length,actual:result.actual.length,missing:result.missing.length,
           mismatched:result.mismatched.length,title_ok:s.title===parsed.title,cover_ok:!cover||s.hasCover};
-        if(!outcome.client.cover_ok)throw Error("cover_missing");
+        if(postServer)outcome.postServerVerify=evidence;
+        else outcome.client=evidence;
+        if(!evidence.cover_ok)throw Error(postServer?"post_server_verify_cover_missing":"cover_missing");
         if(result.missing.length||result.mismatched.length||s.title!==parsed.title||s.imgs!==images.length||s.busy)
-          throw Error("editor_mismatch");
+          throw Error(postServer?"post_server_verify_main_mismatch":"editor_mismatch");
+      }
+      async function waitForAutosaveIdle(){
+        const ledger=globalThis.YangmaoNetLedger;
+        const wait=outcome.autosaveWait={status:"waiting",min_quiet_ms:12000,max_wait_ms:35000,polls:0,
+          stable_reads:0,network:"unavailable",pending_writes:0};
+        const started=Date.now();
+        let signature=null,stableSince=null,pendingWrites=0,writeAge=null;
+        while(Date.now()-started<wait.max_wait_ms){
+          wait.polls++;
+          const {blocks,result,s}=await readEditor();
+          const complete=!result.missing.length&&!result.mismatched.length&&s.title===parsed.title&&
+            s.imgs===images.length&&!s.busy&&(!cover||s.hasCover);
+          if(!complete){
+            wait.status="editor_unstable";
+            wait.failure={missing:result.missing.length,mismatched:result.mismatched.length,
+              title_ok:s.title===parsed.title,cover_ok:!cover||s.hasCover,imgs:s.imgs??null,busy:s.busy===true};
+            throw Error("editor_autosave_unstable");
+          }
+          const sig=blockSig(blocks)+"\u0003"+s.title+"\u0003"+s.imgs+"\u0003"+(s.hasCover?"1":"0");
+          if(sig!==signature){signature=sig;stableSince=Date.now();wait.stable_reads=1;}
+          else wait.stable_reads++;
+          writeAge=null;
+          if(typeof ledger?.snapshot==="function"){
+            const events=ledger.snapshot(main)||[];
+            const pending=typeof ledger.pending==="function"?ledger.pending(main)||[]:[];
+            const writes=events.filter(articleWriteish);
+            const waitingWrites=pending.filter(articleWriteish);
+            pendingWrites=waitingWrites.length;
+            const ended=writes.map(e=>Date.parse(e.ended_at||"")).filter(Number.isFinite);
+            if(ended.length)writeAge=Math.max(0,Date.now()-Math.max(...ended));
+            wait.network=writes.length?"write_seen":"no_write_seen";
+            wait.pending_writes=pendingWrites;
+            wait.write_age_ms=writeAge;
+            wait.last_write_status=writes.at(-1)?.status??null;
+          }
+          const networkQuiet=!pendingWrites&&(writeAge==null||writeAge>=1200);
+          if(stableSince!=null&&Date.now()-stableSince>=wait.min_quiet_ms&&networkQuiet){
+            wait.status="settled";
+            wait.elapsed_ms=Date.now()-started;
+            return;
+          }
+          await sleep(700);
+        }
+        wait.status="timeout";
+        throw Error(pendingWrites?"autosave_write_pending":"autosave_not_idle");
       }
       await verifyEditor();
       outcome.stage="server_verify";
+      await waitForAutosaveIdle();
+      const staleMain=main;
+      await close(staleMain);
+      const closure=outcome.cleanup.at(-1);
+      outcome.serverVerifyClosure={id:staleMain,closed:closure?.closed===true,reason:closure?.reason||null};
+      if(closure?.closed!==true)throw Error("main_close_unconfirmed");
+      main=null;
       let probeError;
       const probe=await probeServerReadback({draftUrl,expectCover:!!cover,expect:{texts:expected,title:parsed.title},
-        openTabFn:open,closeTabFn:close,execFn:async(id,cmd)=>{
+        adoptOnPass:true,openTabFn:open,closeTabFn:close,execFn:async(id,cmd)=>{
           if(probeError)throw probeError;
           try{
             if(!await ready(id))return null;
@@ -638,11 +698,13 @@
           last.missing===0&&last.mismatched===0;
         throw probeError||Error(coverOnly?"server_cover_missing":"server_mismatch");
       }
+      main=probe.probeTabId;
+      outcome.serverVerifyTabId=main;
       outcome.verify={...outcome.client,cover_ok:!cover||probe.state.hasCover,observed_imgs:probe.state.imgs,
         expected_inline:images.length,cover_evidence:cover?"server_probe_readback":"no_cover",server_probe_tries:probe.tries.length};
       await check();
       if(!(await ensureActive(main)).active)throw Error("editor_no_longer_active");
-      await verifyEditor();
+      await verifyEditor(true);
       if(packet.verifyOnly)return Object.assign(outcome,{ok:true,stage:"verified"});
       outcome.stage="publish";
       outcome.windowFocus=await focusWindow();

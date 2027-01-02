@@ -23,7 +23,7 @@ function identity(href,handles="",links=["https://x.com/ymtuanlive"],dialogs=0){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../browser-extension/identity-proof.js"),"utf8"),ctx);
   return ctx.YangmaoIdentityProof.inPage("@ymtuanlive",href);
 }
-async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteApiResult=null,quoteDetailDelay=0,quoteStealBeforeScan=false,quoteDomReadbackMiss=false,quoteApiPostSubmitSequence=null}={}){
+async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",stop,read=false,truncate=false,partialOnce=false,loseOnImage=false,healOnImage=false,verifyOnly=true,drift=false,quote=false,notReady=false,badProbe=false,dropAt=0,dropAlways=false,stealFocus=false,lateCrop=false,missingCover=false,confirmLost=false,confirmError=null,confirmInjectionError=null,releaseLost=false,publishNav=true,timelineScan=null,netEvents=null,netPending=null,liveCoverRace=0,legacyTarget=false,unstableAim=false,noHit=false,neverClose=false,focusFails=false,createMode="url",transientDialog=false,stuckCrop=false,lingeringCrop=false,flakyControl=false,revertListPaste=false,loseBeforeImage=false,quoteReadOnly=false,quoteExisting=false,postSubmitUrl=null,quoteScanStuck=false,quoteScanAmbiguous=false,quoteCandidate=false,quoteApiHit=false,quoteApiResult=null,quoteDetailDelay=0,quoteStealBeforeScan=false,quoteDomReadbackMiss=false,quoteApiPostSubmitSequence=null,serverRace=false}={}){
   let cropAt=Infinity,applied=false,appliedAt=0,raceLeft=0,transientUntil=0;
   const {material}=await import("../tools/x-article-publish/managed-shell.mjs");
   const packet=material(note,ref=>{
@@ -37,17 +37,22 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
   if(quote)Object.assign(packet,{quote:{postUrl:post,text:"quote"},note:"",verifyOnly:quoteReadOnly===true});
   let now=Date.now(),seq=0,imgs=0,title="",cover=false,checks=0,partialUsed=false,undoCalls=0,undoSnapshot=[],pasteCount=0,heal=null,revertPaste=null,revertUsed=false,lateLoss=null;
   let createdId=null,createNavTicks=0,createInvocations=0,scanInvocations=0,candidateReads=0,quoteStealUsed=false,tabActivations=0,apiPostSubmitCalls=0;
+  let serverProbeReads=0,mainDegraded=false;
   const scanActivationStates=[];
   const snowflakeId=ms=>String((BigInt(ms-1288834974657)<<22n)+1n);
   const oldDraftId=draft.split("/").pop();
-  const calls=[],texts=[],tabs=new Map();
+  const calls=[],texts=[],tabs=new Map(),tabEvents=[],publishTabs=[];
+  const visibleTexts=()=>texts.filter(x=>String(x.text||"").trim()).map(x=>({...x}));
+  const degradedTexts=()=>visibleTexts().slice(0,Math.max(0,visibleTexts().length-9));
+  const raceTextBlocks=id=>!serverRace?texts.length:
+    ((id===1&&mainDegraded)||(id===2&&serverProbeReads===0)?degradedTexts().length:texts.length);
   const stops=new Map();
   // 受管窗口焦点夹具：初始 unfocused；windows.update({focused:true}) 是
   // 唯一置位途径。stealFocus 模拟其他车道在文本粘贴间隙抢走 OS 焦点，
   // 只有插图前的重新聚焦能让 pasteImage 看到 focused=true。
   const win={focused:false,calls:[],atImage:null};
   if(read)Object.assign(packet,{readDraft:draft,sourceNote:note,note:"read-only"});
-  const ctx=vm.createContext({Date:{now:()=>now},setTimeout:(fn,ms)=>{now+=ms;fn();},URL,
+  const ctx=vm.createContext({Date:{now:()=>now,parse:Date.parse},setTimeout:(fn,ms)=>{now+=ms;fn();},URL,
     ...(netEvents?{YangmaoNetLedger:{snapshot:()=>netEvents.slice(),pending:()=>(netPending||[]).slice()}}:{}),
     YangmaoDesktopIdentity:{workWindow:async()=>({id:9,focused:win.focused})},
     chrome:{debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async(target,__,p)=>{
@@ -56,6 +61,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     }},tabs:{
       async create({url,windowId}){assert.equal(windowId,9);const t={url,id:++seq,windowId,status:"complete",active:true};
         if(createMode==="homeSlash"&&url==="https://x.com/compose/articles")t.url=url+"/";
+        tabEvents.push({event:"create",id:seq,url:t.url});
         tabs.set(seq,t);return t;},
       async update(id,{url,active}){
         const t=tabs.get(id);
@@ -76,8 +82,8 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         if(createNavTicks>0&&t.url==="https://x.com/compose/articles"&&--createNavTicks===0)t.url=draft;
         if(t.pendingUrl&&--raceLeft<=0){t.url=t.pendingUrl;delete t.pendingUrl;}
         return t;},
-      async remove(id){assert.ok(tabs.delete(id));},
-      async reload(id){assert.equal(id,2);}
+      async remove(id){tabEvents.push({event:"remove",id});assert.ok(tabs.delete(id));},
+      async reload(id){tabEvents.push({event:"reload",id});assert.equal(id,2);}
     },windows:{
       async get(id){assert.equal(id,9);return {id,focused:win.focused};},
       async update(id,props){assert.equal(id,9);win.calls.push({...props});
@@ -100,6 +106,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
       if(["scan","readback","readback_deep"].includes(cmd))
         scanActivationStates.push({cmd,active:tab?.active===true,focused:win.focused===true});
       calls.push(cmd);
+      if(cmd==="publish")publishTabs.push(target.tabId);
       switch(cmd){
         case "scan":if(quoteScanAmbiguous)throw Error("quote_ambiguous");return [{result:quoteScanStuck?null:{empty:true}}];
         case "target":{
@@ -218,7 +225,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
             }
           }
           return [{result:{title,hasCover:cover&&(target.tabId===1||(!missingCover&&(!lateCrop||applied))),
-            dialogs:Number((!applied&&now>=cropAt)||now<transientUntil||(applied&&lingeringCrop&&now<appliedAt+1500)),composer:true,draftOk:true,textBlocks:texts.length,imgs,
+            dialogs:Number((!applied&&now>=cropAt)||now<transientUntil||(applied&&lingeringCrop&&now<appliedAt+1500)),composer:true,draftOk:true,textBlocks:raceTextBlocks(target.tabId),imgs,
             focus:{docHasFocus:true,activeElement:"composer",activeInComposer:true,domSelCollapsed:true,
               domSelInComposer:true,draftHasFocus:true,draftCollapsed:true,draftAnchorKey:"tail",
               draftAnchorOffset:0,lastBlockKey:"tail",lastBlockType:"unstyled",lastBlockLen:0}}}];
@@ -262,6 +269,15 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
         }
         // 真实 engine 每次返回新数组；这里必须复制，否则粘贴前后签名永远相等
         case "texts":{
+          if(serverRace&&target.tabId===2){
+            serverProbeReads++;
+            if(serverProbeReads===1){
+              mainDegraded=true;
+              return [{result:degradedTexts()}];
+            }
+            return [{result:visibleTexts()}];
+          }
+          if(serverRace&&target.tabId===1&&mainDegraded)return [{result:degradedTexts()}];
           if(heal){heal.reads++;if(heal.reads>=3){texts.splice(0);texts.push(...heal.saved);heal=null;}}
           // revertListPaste：第一次命中后的下一路读取才回滚到粘贴前快照，
           // 模拟 X/Draft 在 2 秒静置/autosave 窗口里撤销纯 list 片段。
@@ -292,7 +308,7 @@ async function replay({note="# Title\n\none\n\ntwo\n\n![[image.png]]\n\nthree",s
     if(truncate)texts.pop();
   }
   const result=await ctx.YangmaoArticleShell.execute(packet,async action=>{if(action==="confirm")calls.push("reserved");if(drift&&++checks===3)throw Error("drift");},stops);
-  return {result,calls,tabs,undoCalls,win,createdId,scanActivationStates,
+  return {result,calls,tabs,undoCalls,win,createdId,scanActivationStates,tabEvents,publishTabs,
     get tabActivations(){return tabActivations},get apiPostSubmitCalls(){return apiPostSubmitCalls}};
 }
 const badge={http_status:429,endpoint:"/i/api/graphql/abc_123-/ViewerBadgeCounts",network:{request_type:"page_api"}};
@@ -785,6 +801,48 @@ test("persistent zero-insert rejects without eating content or leaving tabs",asy
 test("server mismatch never reaches submit",async()=>{
   const {result,calls,tabs}=await replay({badProbe:true,verifyOnly:false});
   assert.equal(result.error,"server_mismatch");assert.ok(!calls.includes("publish"));assert.equal(tabs.size,0);
+});
+test("pending autosave write blocks probe creation and publish",async()=>{
+  const netPending=[{op:"UpdateArticle",type:"xmlhttprequest",status:null,
+    started_at:"2027-01-02T14:30:01.100Z"}];
+  const {result,calls,tabs,tabEvents}=await replay({netEvents:[],netPending,verifyOnly:false});
+  assert.equal(result.error,"autosave_write_pending");
+  assert.equal(result.stage,"server_verify");
+  assert.equal(result.autosaveWait.status,"timeout");
+  assert.ok(!tabEvents.some(e=>e.event==="create"&&e.id===2),"server probe must not open while an article write is pending");
+  assert.ok(!calls.includes("publish"));
+  assert.equal(tabs.size,0);
+});
+test("issue 412 server verify closes the stale editor and publishes only from the verified unique tab",async()=>{
+  const imageAfter=new Set([21,38,40,47,51,58,72]);
+  const parts=["---","cover: cover.png","---","# Issue 412 race"];
+  let image=0;
+  for(let block=1;block<=81;block++){
+    parts.push("race block "+block);
+    if(imageAfter.has(block))parts.push(`![[inline-${++image}.png]]`);
+  }
+  const {result,calls,tabs,tabEvents,publishTabs}=await replay({note:parts.join("\n\n"),verifyOnly:false,serverRace:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.stage,"published");
+  assert.equal(result.verify.actual,81);
+  assert.equal(result.verify.expected_inline,7);
+  assert.equal(result.verify.cover_ok,true);
+  assert.equal(result.tries.length,2);
+  assert.equal(result.tries[0].missing,9);
+  assert.equal(result.tries[1].missing,0);
+  assert.equal(result.serverVerifyClosure.closed,true);
+  assert.equal(result.serverVerifyTabId,2);
+  assert.equal(result.postServerVerify.actual,81);
+  assert.equal(result.postServerVerify.missing,0);
+  assert.equal(result.postServerVerify.mismatched,0);
+  const closeOriginal=tabEvents.findIndex(e=>e.event==="remove"&&e.id===1);
+  const openProbe=tabEvents.findIndex(e=>e.event==="create"&&e.id===2);
+  assert.ok(closeOriginal>=0,"stale main editor must be closed before server verification");
+  assert.ok(openProbe>closeOriginal,"the probe must become the only live editor for the draft");
+  assert.ok(!tabEvents.some(e=>e.event==="reload"&&e.id===1),"stale main is never reloaded or reused");
+  assert.deepEqual(publishTabs,[2],"publish click must happen on the freshly server-verified unique tab");
+  assert.equal(calls.filter(c=>c==="publish").length,1);
+  assert.equal(tabs.size,0);
 });
 test("browser changed",async()=>assert.equal((await replay({drift:true})).result.error,"drift"));
 test("simulated publication confirms once after two reads",async()=>{

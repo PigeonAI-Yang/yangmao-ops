@@ -99,6 +99,8 @@ Create 阶段不是盲点重试：薄壳先扫描 create home 草稿 ID 基线�
 
 正文装载不是单次命中即放行：每段 HTML 逐字命中后再静置 2 秒并连续两次读取一致；回滚或读数不稳按同一 `attempt <= 3` 补贴，完整回滚等同零插入，不用 undo 吃前序正文。每次 `pasteImage` 前先核验 `loaded` 前缀并把 `expected/actual/diff` 写 `imageEvidence.before`。段前缺失报 `pre_image_text_reverted`，插图后缺失才报 `image_changed_text`；只要 publish-evidence 仍是 `stage=load` 且无 `postUrl`/`postId`，两者都仍是未提交失败。
 
+`server_verify` 不得并发打开两个同草稿编辑标签。`client_verify` 通过后薄壳先等待编辑器内容与文章写网络空闲稳定（`autosaveWait`），确认关闭旧 `main`（`serverVerifyClosure`；关不掉报 `main_close_unconfirmed`），再让唯一探针标签打开 `draftUrl` 做服务端回读。探针通过 `missing=0 && mismatched=0 && title_ok && cover_ok && imgs` 后直接被收养为后续 publish 的唯一 `main`（`serverVerifyTabId`）；发布前仍必须在同一标签页复验（`postServerVerify`），失败报 `post_server_verify_main_mismatch` 或 `post_server_verify_cover_missing`。该复验是 fail-closed 闸门，任何缺失都不点发布。
+
 排期行的来源不由本引擎区分：原发布单对已办旧装版的稿件用 `schedule`，对已审定但从未
 办旧装版的稿件用 `schedule_direct`；两者都写同一条 `x_local_dispatch`
 （`carrier=article_workbench`），`schedule_direct` 的行没有 `firefox_article_work`
@@ -116,9 +118,10 @@ Create 阶段不是盲点重试：薄壳先扫描 create home 草稿 ID 基线�
 「移除照片」按钮只证明客户端本地选中过图片，服务端保存失败时它照样存在。
 规矩两条，都在 publish-article.mjs 里硬执行（cover-verify.mjs）：
 
-1. 装期：cover_ok 只认服务端持久化证据。装稿完成后整页 reload 编辑器再读 state，
-   reload 抹掉全部前端本地态，还能看到的封面只可能来自服务端草稿。读不到 =
-   cover_not_persisted_server_side，整篇放弃、非零退出，绝不带病发布。
+1. 装期：cover_ok 只认服务端持久化证据。旧编辑页关闭后，唯一探针/发布页从
+   服务端草稿水合并读 state+texts；还能看到的封面与正文只可能来自服务端草稿。
+   服务端封面缺失按 `server_cover_missing` fail-closed，整篇放弃、非零退出，
+   绝不带病发布。
 2. 发布后：必须实读在网文章页首图——twitterArticleReadView 内
    pbs.twimg.com/media/ 图片出现在 twitter-article-title 之前即封面在网。
    读不到封面（missing_live）或页面核验不了（unverifiable）：台账照写保幂等闸、

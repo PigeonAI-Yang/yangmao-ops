@@ -134,6 +134,8 @@ POST /api/days/:date/role-work/:id/browser/draft
 
 封面裁剪弹层允许 X 的嵌套 dialog shell，但只有裁剪内层 exactly-1、所有 dialog 同属一条嵌套链且启用 Apply/Done/Save/Confirm（含中文）控件 exactly-1 时才点击；独立兄弟 dialog 或多候选一律不点。`cropSeen` 只在 applyDialog 确认裁剪链后置位，瞬态非裁剪弹层不会把封面上传永久锁死；任何 dialog 仍开着都不得放行，弹层关闭且封面非 busy 稳定 2 秒即可继续；已 applied 后只用只读 `dialogScan` 复核，绝不重复点击确认。每次 apply 判定（clicked/isCropDialog/dialogCount/cropDialogs/appliers/buttons/dialogTitles）写入 outcome `coverUpload.apply`/`dialogDiag`，`cover_pending` 超时会附末轮 `coverUpload.final`（dialogs/hasCover/busy），仍是未提交失败，不靠人工猜。
 
+`server_verify` 的现行口径是单标签发布页：`client_verify` 通过后先等待编辑器内容与文章写网络空闲稳定（证据写 `autosaveWait`；内容回退/写流量不停分别报 `editor_autosave_unstable`、`autosave_write_pending` 或 `autosave_not_idle`），再确认关闭旧 `main`（证据写 `serverVerifyClosure`，关不掉报 `main_close_unconfirmed`）。随后唯一探针标签打开同一 `draftUrl` 做服务端回读；首次滞后可在该探针页内 reload 重试，探针内容不齐仍是 `server_mismatch`/封面缺失仍是 `server_cover_missing`。探针一旦 `missing=0 && mismatched=0 && title_ok && cover_ok && imgs` 达标，就被提升为唯一后续 `main`（`serverVerifyTabId`），发布前还必须在该同一标签页复验并把结果写 `postServerVerify`；复验失败报 `post_server_verify_main_mismatch` 或 `post_server_verify_cover_missing`。任意时刻同草稿不得有两个活跃编辑标签，最终发布点击只允许落在刚通过服务端回读与发布前复验的这唯一标签页上。
+
 `final-text-to-note.mjs` 仍保留为外部文件交付包的兼容输入适配器，`publish-article.mjs` 手工入口也只是同一薄壳执行链的显式调用；它们不是第二套发布引擎，不得绕开台内签发、原单或台账。手工命令形状：
 
 ```powershell
