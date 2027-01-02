@@ -889,7 +889,7 @@ async function main() {
       <article>
         <div class="avatar"><a href="/ymtuanlive"><img src="https://pbs.twimg.com/profile_images/1/x_normal.jpg"></a></div>
         <div class="content">
-          <div class="header"><a href="/${author}">@${author}</a><a href="${perm}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
+          <div class="header"><a href="/${author}">@${author}</a><a role="link" href="${perm}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
           <div class="body">${body}</div>
           <div role="group" aria-label="${metricsAria}"><span>26</span><span>155</span><span>264</span></div>
           ${analyticsHtml}
@@ -1101,13 +1101,13 @@ async function main() {
   const timelineHtml = `<main>
     <article>
       <div class="h"><a href="/alice"><span>Alice</span></a>
-        <a href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
+        <a role="link" href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
       <div class="b">First post about AI agents</div>
       <img src="https://pbs.twimg.com/media/AAA/photo.jpg">
     </article>
     <article>
       <div class="h"><a href="/bob"><span>Bob</span></a>
-        <a href="${ORIGIN}/bob/status/${SID_B}"><time datetime="${AT_B}">1h</time></a></div>
+        <a role="link" href="${ORIGIN}/bob/status/${SID_B}"><time datetime="${AT_B}">1h</time></a></div>
       <div class="b">Second post with quote</div>
       <div role="link" class="quote">
         <a href="${ORIGIN}/carol/status/${SID_C}"><time datetime="${AT_C}">3h</time></a>
@@ -1139,7 +1139,7 @@ async function main() {
   {
     const splitTimeline = `<main><article>
       <div class="h"><a href="/alice"><span>Alice</span></a>
-        <a href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
+        <a role="link" href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
       <div lang="en"><span>First scan </span><span>split body</span></div>
     </article></main>`;
     const dom = makeDom(splitTimeline, "https://x.com/home");
@@ -1153,7 +1153,7 @@ async function main() {
   {
     const statusHtml = `<main><article>
       <div class="h"><a href="/ymtuanlive"><span>羊毛团</span></a>
-        <a href="${PERM}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
+        <a role="link" href="${PERM}"><time datetime="${POSTED_AT}">Dec 19</time></a></div>
       <div class="b">Hello world post body</div>
     </article></main>`;
     const dom = makeDom(statusHtml, PERM);
@@ -1215,7 +1215,7 @@ async function main() {
   {
     const lazyTimelineHtml = `<main><article>
       <div class="h"><a href="/alice"><span>Alice</span></a>
-        <a href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
+        <a role="link" href="${ORIGIN}/alice/status/${SID_A}"><time datetime="${AT_A}">2h</time></a></div>
       <div class="b">Lazy timeline media fingerprint body</div>
     </article></main>`;
     const dom = makeDom(lazyTimelineHtml, "https://x.com/alice");

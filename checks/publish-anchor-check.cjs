@@ -172,7 +172,7 @@ console.log('articles.js page()');
   const row=`<article>
     <div><a href="${PROFILE}"><span>羊毛团</span></a><span>@ymtuanlive</span><span>3小时</span></div>
     <div><div>${TITLE}<br>正文第一段内容</div></div>
-    <a href="${PERMALINK}"><span>3小时</span></a></article>`;
+    <a role="link" href="${PERMALINK}"><span>3小时</span></a></article>`;
   t('profile/new-dom snowflake+line-title → profile_candidate',()=>{
     const {w}=boot(`<main>${row}</main>`,url);
     const r=call(w,SRC.articles,input);
@@ -184,7 +184,7 @@ console.log('articles.js page()');
     const rowL=`<article data-testid="tweet">
       <div data-testid="User-Name"><a href="${PROFILE}">羊毛团</a><span>@ymtuanlive</span></div>
       <div data-testid="tweetText"><span>${TITLE}</span><br>正文</div>
-      <a href="${PERMALINK}"><time datetime="${new Date(POST_MS).toISOString()}">3小时</time></a></article>`;
+      <a role="link" href="${PERMALINK}"><time datetime="${new Date(POST_MS).toISOString()}">3小时</time></a></article>`;
     const {w}=boot(`<main>${rowL}</main>`,url);
     const r=call(w,SRC.articles,input);
     assert.equal(r.status,'profile_candidate');
@@ -361,7 +361,7 @@ console.log('article-quote.js page()');
   const quoteRow=extra=>`<article>
     <div><a href="${PROFILE}"><span>羊毛团</span></a><span>@ymtuanlive</span><span>2小时</span></div>
     <div><div>${QUOTE_TEXT}</div></div>
-    <a href="${PERMALINK2}"><span>2小时</span></a>${extra||''}</article>`;
+    <a role="link" href="${PERMALINK2}"><span>2小时</span></a>${extra||''}</article>`;
   t('quote/scan/new-dom → {url:引用帖链接}',()=>{
     const {w}=boot(`<main>${quoteRow()}</main>`,quotesUrl);
     const r=call(w,SRC.quote,'scan',quotesUrl,QUOTE_TEXT,IDENTITY);
@@ -371,7 +371,7 @@ console.log('article-quote.js page()');
     const row=`<article data-testid="tweet">
       <div data-testid="User-Name"><a href="${PROFILE}">羊毛团</a></div>
       <div data-testid="tweetText">${QUOTE_TEXT}</div>
-      <a href="${PERMALINK2}"><time datetime="${new Date(POST_MS-60000).toISOString()}"></time></a></article>`;
+      <a role="link" href="${PERMALINK2}"><time datetime="${new Date(POST_MS-60000).toISOString()}"></time></a></article>`;
     const {w}=boot(`<main>${row}</main>`,quotesUrl);
     const r=call(w,SRC.quote,'scan',quotesUrl,QUOTE_TEXT,IDENTITY);
     assert.deepEqual(r,{url:PERMALINK2});

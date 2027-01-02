@@ -120,7 +120,7 @@ function transportMock(bodies = {}) {
 function chromeMock(scan, pages) {
   const world = {tabs: new Map(), nextTabId: 500, clicks: 0, openTrustedClicks: 0, mouseEvents: [],
     windowFocused: false, windowFocusUpdates: [], debuggerEvents: [], createdTabs: [],
-    navigations: [], identityCalls: [], seeds: [], inspectCalls: [], scrolls: 0};
+    navigations: [], identityCalls: [], seeds: [], inspectCalls: [], scanResults: [], scrolls: 0};
   const pageFor = url => pages && Object.prototype.hasOwnProperty.call(pages, url) ? pages[url] : null;
   const chrome = {
     windows: {
@@ -222,6 +222,7 @@ function chromeMock(scan, pages) {
         // 不用桩绕过候选发现逻辑本身。
         if (scan.realScanner && page) {
           const result = page.window.eval("(" + String(func) + ")(" + JSON.stringify(spec) + ")");
+          world.scanResults.push({spec, result: JSON.parse(JSON.stringify(result))});
           return ret(result);
         }
         if (spec.mode === "find_root")
@@ -561,6 +562,27 @@ function xDetailArticleHtml(statusId, body) {
     <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
     <time datetime="2026-12-29T13:11:51.000Z">2026年12月29日</time></div>
     <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div></article>`;
+}
+
+// Issue #401 production shape: the profile timeline timestamp permalink is an
+// ordinary <a role="link">, while a real quote card is a <div role="link">.
+function xProfileRoleLinkArticleHtml(statusId, body, extra = "") {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a role="link" href="/ymtuanlive/status/${statusId}"><time datetime="2027-01-02T01:00:00Z">1h</time></a></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div>${extra}</article>`;
+}
+
+function xReplyContextRoleLinkArticleHtml(statusId, body, marker, extra = "") {
+  const esc = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<article data-testid="tweet"><div><a href="/ymtuanlive"><span>羊毛团 | Dibo</span></a>
+    <a href="/ymtuanlive"><span>@ymtuanlive</span></a>
+    <a role="link" href="/ymtuanlive/status/${statusId}"><time datetime="2027-01-02T01:00:00Z">1h</time></a></div>
+    <div data-testid="tweetText" dir="auto" lang="zh">${esc(body)}</div>${extra}
+    <button data-testid="reply" data-marker="${esc(marker)}">回复</button></article>`;
 }
 
 // X 也大量使用 a[role=link] 作为普通站内链接；焦距帖自己的时间戳/浏览数
@@ -1134,6 +1156,25 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
     ck("lane: reply opener does not use synthetic DOM click", !/trigger\.click\(\)/.test(lane));
     ck("lane: trusted click uses debugger mouse input", /Input\.dispatchMouseEvent/.test(lane) &&
       /mousePressed/.test(lane) && /mouseReleased/.test(lane));
+    const canonicalQuoteSelector = 'div[role="link"],[data-testid="quoteTweet"],[data-testid="quote_tweet"]';
+    const bareQuoteSelector = "'[role=\"link\"],[data-testid=\"quoteTweet\"]";
+    const quoteSelectorFiles = {
+      "x-thread-transport.js": [lane, 2],
+      "x-read-scan.js": [fs.readFileSync(path.join(EXT, "x-read-scan.js"), "utf8"), 2],
+      "x-post-metrics-reader.js": [fs.readFileSync(path.join(EXT, "x-post-metrics-reader.js"), "utf8"), 2],
+      "article-quote.js": [fs.readFileSync(path.join(EXT, "article-quote.js"), "utf8"), 1],
+    };
+    const selectorDrift = Object.entries(quoteSelectorFiles).map(([file, [src, minimum]]) => ({
+      file,
+      canonical_count: src.split(canonicalQuoteSelector).length - 1,
+      minimum,
+      bare_quote_selector: src.includes(bareQuoteSelector),
+    })).filter(row => row.canonical_count < row.minimum || row.bare_quote_selector);
+    const articlesSrc = fs.readFileSync(path.join(EXT, "articles.js"), "utf8");
+    ck("lane: quote extraction selectors stay canonical and never self-match a[role=link]",
+       selectorDrift.length === 0 &&
+       !articlesSrc.includes('[data-testid="quoteTweet"],[role="link"]'),
+       selectorDrift);
   }
 
   if (JSDOM) {
@@ -1258,6 +1299,39 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
     ck("longroot: text-only root reports zero loaded media to the backend ledger",
        rec && rec.observation && rec.observation.image_count === 0 && rec.observation.loaded_image_count === 0,
        rec && rec.observation && {image_count: rec.observation.image_count, loaded_image_count: rec.observation.loaded_image_count});
+  }
+
+  // ── 10.57 issue #401: profile scan keeps ordinary a[role=link] permalinks and excludes quote cards ──
+  {
+    const body = "Issue 401 首段扫描回归：本帖时间戳是 a role link。";
+    const statusId = "2139000000000000001";
+    const expectedPermalink = "https://x.com/ymtuanlive/status/" + statusId;
+    const quote = `<div role="link" tabindex="0"><a href="/other/status/999">
+      <time datetime="2027-01-02T00:30:00Z">2h</time></a>
+      <div data-testid="tweetText">引用卡里的他人正文</div></div>`;
+    const profileHtml = "<main>" + xProfileRoleLinkArticleHtml(statusId, body, quote) + "</main>";
+    const transport = transportMock({rootBody: body});
+    const job = jobRoot("reconcile", body);
+    job.expires_at = new Date(Date.now() + 2500).toISOString();
+    transport.state.nextJobs = [job];
+    const scan = {realScanner: true};
+    const pages = {
+      ["https://x.com/ymtuanlive"]: makeProofPage(profileHtml, "https://x.com/ymtuanlive", "401a".padEnd(32, "0")),
+    };
+    const {lane, world} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const rootScan = world.scanResults.find(entry => entry.spec.mode === "find_root");
+    ck("issue401: scanPostsInPage keeps the a[role=link] permalink",
+       rootScan && rootScan.result.permalink === expectedPermalink,
+       rootScan && rootScan.result);
+    ck("issue401: scan telemetry counts one own permalink/status link",
+       rootScan && rootScan.result.scan && rootScan.result.scan.status_link_count >= 1 &&
+       rootScan.result.scan.permalink_count >= 1 && rootScan.result.scan.timed_status_link_count >= 1,
+       rootScan && rootScan.result.scan);
+    ck("issue401: quote-card foreign status link stays excluded",
+       rootScan && rootScan.result.scan && rootScan.result.scan.status_link_count === 1 &&
+       rootScan.result.permalink !== "https://x.com/other/status/999",
+       rootScan && {permalink: rootScan.result.permalink, scan: rootScan.result.scan});
   }
 
   // ── 10.56 quote cards remain fatal even though ordinary a[role=link] self links are accepted ──
@@ -1565,6 +1639,42 @@ const HOME_OVERLAY_RECOMMENDATIONS_HTML = `${HOME_NAV}${HOME_CHIP}${HOME_TIMELIN
     ck("replyparent: seg3 reaches confirmed through the correctly bound parent",
        result && result.status === "confirmed" && result.index === 3 && result.permalink === SEG3_PERMALINK,
        result);
+  }
+
+  // ── 12.65 issue #401: reply opener is not blinded by a[role=link] self permalinks ──
+  {
+    const rootId = ROOT_PERMALINK.match(/\/(\d+)$/)[1];
+    const seg2Id = SEG2_PERMALINK.match(/\/(\d+)$/)[1];
+    const quote = `<div role="link" tabindex="0"><a href="/other/status/999">
+      <time datetime="2027-01-02T00:30:00Z">2h</time></a>
+      <div data-testid="tweetText">引用卡里的他人正文</div></div>`;
+    const detailHtml = "<main>" +
+      xReplyContextArticleHtml(rootId, ROOT_BODY, "root-context") +
+      xReplyContextRoleLinkArticleHtml(seg2Id, SEG2_BODY, "focal-parent", quote) +
+      "</main>";
+    const parentPage = makeProofPage(detailHtml, SEG2_PERMALINK, "401b".padEnd(32, "0"));
+    layoutReplyButtons(parentPage);
+    parentPage.window.document.querySelectorAll('[data-testid="reply"]').forEach(button =>
+      button.addEventListener("click", () => {
+        parentPage.window.clickedReplyMarker = button.getAttribute("data-marker");
+      }));
+    const transport = transportMock();
+    transport.state.nextJobs = [jobSeg3("execute")];
+    const scan = {rootVisible: true, replyVisible: true, readConfirmed: true, realReplyTrigger: true};
+    const pages = {
+      [HOME_URL]: makeProofPage(HOME_PAGE_HTML, HOME_URL, "1".repeat(32)),
+      [SEG2_PERMALINK]: parentPage,
+    };
+    const {lane} = await bootLane(scan, transport, pages);
+    await lane.poll();
+    const result = lane.diagnostics().last_result;
+    ck("issue401: replyTriggerTarget hits the exact a[role=link] parent row",
+       parentPage.window.clickedReplyMarker === "focal-parent",
+       {clicked: parentPage.window.clickedReplyMarker, result});
+    ck("issue401: reply opener is not diverted to the embedded quote card",
+       parentPage.window.clickedReplyMarker !== "root-context" &&
+       result && result.status === "confirmed" && result.index === 3,
+       {clicked: parentPage.window.clickedReplyMarker, result});
   }
 
   // ── 12.6 reply opener waits through late canonical-link hydration ──

@@ -365,9 +365,9 @@
       }
       const matches=new Map();
       for(const row of rows) {
-        const own=n=>n.closest('article')===row&&!n.closest('[data-testid="quoteTweet"],[role="link"]');
+        const own=n=>n.closest('article')===row&&!n.closest('[data-testid="quoteTweet"],[data-testid="quote_tweet"],div[role="link"]');
         if(!all(row,'a[href]').some(a=>own(a)&&a.href===profile))continue;
-        if(!all(row,'span,div,h1,h2,h3,p').some(n=>own(n)&&!n.querySelector('article,[role="link"]')&&
+        if(!all(row,'span,div,h1,h2,h3,p').some(n=>own(n)&&!n.querySelector('article,[data-testid="quoteTweet"],[data-testid="quote_tweet"],div[role="link"]')&&
            clean(n.innerText).split("\n").map(v=>v.trim()).includes(title)))continue;
         const times=all(row,'a[href] time[datetime]').filter(own);
         let url=null,at=NaN,published=null,fromTime=false;
@@ -621,7 +621,7 @@
       const viewerCard=viewer.closest('article');
       const card=viewerCard&&topCards.includes(viewerCard)?viewerCard:(topCards.length===1?topCards[0]:null);
       const scope=card||primary;
-      const own=node=>!node.closest('[data-testid="quoteTweet"],[role="link"]')&&
+      const own=node=>!node.closest('[data-testid="quoteTweet"],[data-testid="quote_tweet"],div[role="link"]')&&
         (card?node.closest('article')===card:before(node)&&!node.closest('article'));
       const ownAuthor=a=>a.origin===origin&&a.pathname.toLowerCase()==="/"+input.account.slice(1).toLowerCase()&&!a.search&&!a.hash;
       const authorLinks=all(scope,"a[href]").filter(a=>own(a)&&!viewer.contains(a)&&ownAuthor(a));
