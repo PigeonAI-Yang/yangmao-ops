@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: J:\actions-runners\yangmao-ops\cargo-target
+  npm_config_cache: J:\actions-runners\yangmao-ops\npm-cache
   PYTHONUTF8: "1"
 
 jobs:
@@ -55,7 +56,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.x
-          cache: npm
       - name: Install frontend dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: TypeScript typecheck
@@ -76,7 +76,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.x
-          cache: npm
       - name: Install dev dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run repo structural guardrails

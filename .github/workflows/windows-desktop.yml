@@ -21,6 +21,7 @@ jobs:
     env:
       CARGO_TARGET_DIR: J:\actions-runners\yangmao-ops\cargo-target-desktop
       CARGO_TERM_COLOR: always
+      npm_config_cache: J:\actions-runners\yangmao-ops\npm-cache
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out repository
@@ -31,12 +32,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.13.1
-          cache: npm
-      - name: Install Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: 3.11.9
-          architecture: x64
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96
         with:
