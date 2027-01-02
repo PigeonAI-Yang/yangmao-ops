@@ -93,7 +93,8 @@ fn check_draft(
         "article" => b.channel == "x_article",
         "thread" => b.channel == crate::x_thread::CHANNEL,
         "web" => b.channel == "web",
-        "image" | "publish" => matches!(b.channel.as_str(), "x" | "x_article" | "web" | crate::x_thread::CHANNEL),
+        "image" => matches!(b.channel.as_str(), "x" | "x_article" | "web" | crate::x_thread::CHANNEL | crate::social_cards::CHANNEL),
+        "publish" => matches!(b.channel.as_str(), "x" | "x_article" | "web" | crate::x_thread::CHANNEL),
         _ => false,
     };
     // 交付与派发的稿件必须有每日清单绑定（CTO 方案：新交付一律拒绝未绑定稿）。
@@ -126,11 +127,17 @@ fn check_draft(
         }
         _ => {}
     }
-    if kind == "image" && if b.channel==crate::x_thread::CHANNEL {
-        crate::x_thread::version_media_ids(c,day,&b.fact,b.revision)?.is_empty()
-    } else {crate::layout::Layout::read(c, day, &b.fact, &b.channel, b.revision)?.empty()}
-    {
-        return Err(conflict("请先把配图加入该稿版并保存装版"));
+    if kind == "image" {
+        let missing = if b.channel == crate::social_cards::CHANNEL {
+            crate::social_cards::image_count(c, day, &b.fact)? == 0
+        } else if b.channel==crate::x_thread::CHANNEL {
+            crate::x_thread::version_media_ids(c,day,&b.fact,b.revision)?.is_empty()
+        } else {
+            crate::layout::Layout::read(c, day, &b.fact, &b.channel, b.revision)?.empty()
+        };
+        if missing {
+            return Err(conflict("请先把配图加入该稿版并保存装版"));
+        }
     }
     if kind == "publish" {
         crate::review::approved_fingerprint(

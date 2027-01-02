@@ -56,8 +56,11 @@ fn carrier_matches(carrier: &str, channel: &str) -> bool {
         return true;
     }
     let xish = c.contains('X') || c.contains('x') || c.contains("推特");
-    let webish = c.contains("网站") || c.contains("公众号") || c.contains("小红书") || c.contains("web");
-    if xish {
+    let social_cardish = c.contains("小红书") || c.contains("抖音") || c.eq_ignore_ascii_case("social_card");
+    let webish = c.contains("网站") || c.contains("公众号") || c.contains("web");
+    if social_cardish {
+        channel == crate::social_cards::CHANNEL
+    } else if xish {
         matches!(channel, "x" | "x_article" | crate::x_thread::CHANNEL)
     } else if webish {
         channel == "web"
@@ -1274,6 +1277,17 @@ mod tests {
         let out = derive(&c, day, "PLAN-X-1", false, &[fact.to_owned()]).unwrap();
         assert_eq!(out["website_sync"]["status"], "pending_sync");
         assert_eq!(out["website_sync"]["label"], "待同步官网");
+    }
+
+    #[test]
+    fn carrier_mapping_routes_social_card_without_stealing_existing_web_carriers() {
+        assert!(carrier_matches("小红书图文", crate::social_cards::CHANNEL));
+        assert!(carrier_matches("抖音图文", crate::social_cards::CHANNEL));
+        assert!(carrier_matches("social_card", crate::social_cards::CHANNEL));
+        assert!(!carrier_matches("小红书图文", "web"));
+        assert!(carrier_matches("公众号图文", "web"));
+        assert!(carrier_matches("网站长文", "web"));
+        assert!(!carrier_matches("公众号图文", crate::social_cards::CHANNEL));
     }
 
     #[test]
