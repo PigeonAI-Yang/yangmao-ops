@@ -163,7 +163,7 @@ pub async fn feedback(
     valid_day(&f.review_day)?;
     let observed = chrono::DateTime::parse_from_rfc3339(&f.observed_at)
         .map_err(|_| invalid(StatusCode::BAD_REQUEST, "请填写带时区的观察时间"))?;
-    if !matches!(f.channel.as_str(), "x" | "x_article" | "web")
+    if !matches!(f.channel.as_str(), "x" | "x_article" | "web" | crate::social_cards::CHANNEL)
         || !bounded(&f.quote, 1200)
         || !bounded(&f.decision, 1000)
         || !bounded(&f.owner, 100)
@@ -207,6 +207,10 @@ pub async fn feedback(
                 .map_err(anyhow::Error::from)?;
             let valid_link = match f.channel.as_str() {
                 "web" => f.publication.starts_with("https://ymtuan.live/"),
+                crate::social_cards::CHANNEL => {
+                    f.publication.starts_with("https://www.xiaohongshu.com/")
+                        || f.publication.starts_with("https://www.douyin.com/")
+                }
                 _ => {
                     f.publication.starts_with("https://x.com/")
                         && f.publication.contains("/status/")

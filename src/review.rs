@@ -40,7 +40,7 @@ pub(crate) type Key = (String, String, String);
 fn validate(app: &App, h: &HeaderMap, key: &Key) -> ApiResult<()> {
     same_host(app, h)?;
     valid_day(&key.0)?;
-    if !matches!(key.2.as_str(), "web" | "x" | "x_article" | crate::x_thread::CHANNEL) {
+    if !matches!(key.2.as_str(), "web" | "x" | "x_article" | crate::x_thread::CHANNEL | crate::social_cards::CHANNEL) {
         return Err(invalid(StatusCode::BAD_REQUEST, "未知渠道"));
     }
     Ok(())
@@ -383,11 +383,20 @@ fn perform(
                     "通过需有正文，退回需填写修改意见（最多 1000 字）",
                 ));
             }
+            if approved && key.2 == crate::social_cards::CHANNEL {
+                crate::social_cards::validate_gate_for_fact(tx, &key.0, &key.1, &title, &body)
+                    .map_err(|error| invalid(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()))?;
+            }
             tx.execute(
                 "INSERT INTO draft_reviews VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![key.0, key.1, key.2, rev, next, note, now()],
             )
             .map_err(sql)?;
+            if key.2 == crate::social_cards::CHANNEL {
+                let status = if approved { "approved" } else { "draft" };
+                crate::social_cards::sync_review_state(tx, &key.0, &key.1, status)
+                    .map_err(anyhow::Error::from)?;
+            }
             if approved && bridge_handoff {
                 let _ = crate::writing_handoff::auto_bridge_on_approve(
                     tx,
